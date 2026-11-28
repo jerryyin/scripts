@@ -96,6 +96,15 @@ model and fit.
   `RECIPE_DECODE_LOG_INTERVAL=1` (`--decode-log-interval 1`, in
   `apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh`), and the
   log is decomposed with `--decode-log-interval 1`.
+  With N > 1 the run also gets `batch_log.py interval-fit` over the same window (`interval_fit`); where it
+  is valid (its rule is under `batch_log.py interval-fit` above), each rank's gaps inside the fit's kept
+  intervals take the fit's split: `prefill_time_s` and `decode_time_s` are the line rule's outside them
+  plus the fit's own prefill and decode, the new `peer_wait_s` is the fit's (decode rounds lasting a
+  peer's prefill chunk), `unattributed_s` is left only outside them, `idle_s` keeps its value and
+  `interval_fit_residual_s` is the covered time the fit leaves unexplained (so prefill + decode +
+  peer-wait + unattributed + idle + residual = span); per rank `interval_fit` keeps the line rule's
+  figures beside the fit's. An invalid fit (a single replica, among others) changes nothing and is
+  named in a warning. At N = 1 or without the flag no fit runs and every field is as before.
 
 - `--samples SAMPLES_JSONL` (amd-tracking `gpu_admission.py` admission samples, repeatable) adds to each
   stall the GPU activity of `../../profiling/gpu_activity.py` before, during and after it.

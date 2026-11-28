@@ -13,8 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from log_fixtures import (batch, evalscope_db, finish, finish_acc, hidden_decode_log, ts,  # noqa: E402,F401
-                          write_agentic_c1)
+from log_fixtures import (batch, evalscope_db, finish, finish_acc, hidden_decode_log,  # noqa: E402,F401
+                          lockstep_engine_log, ts, write_agentic_c1)
 
 
 def load(rel: str):
@@ -827,3 +827,42 @@ def test_cli_warns_on_decode_log_interval_above_one() -> None:
         assert json.loads((Path(d) / "o.json").read_text())[0]["ranks"]["0"]["unattributed_s"] > 0.49
         p = subprocess.run(cmd + ["--decode-log-interval", "1"], capture_output=True, text=True, check=True)
         assert "WARNING" not in p.stderr and "unattributed=" not in p.stdout
+
+
+def test_decode_log_interval_uses_a_valid_interval_fit_for_peer_wait_and_decode() -> None:
+    """Two attention-DP ranks at decode log interval 40: batch_log.py interval-fit is valid, so inside its kept
+    intervals prefill, decode and peer_wait_s are the fit's and unattributed_s is the line rule's outside them; the
+    split still sums to the span and peer-wait matches the generator's share. Written with interval 1, the log gives
+    the same fields at --decode-log-interval 1 as without the flag, with no fit."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        lines, truth = lockstep_engine_log(T, rounds=8000, interval=40)
+        log.write_text("".join(lines))
+        end = max(e["ts"] for e in e2e.parse_lines(lines))
+        r = e2e.decompose(str(log), window=(T, end), decode_log_interval=40)
+        assert r["interval_fit"]["valid"] and "interval fit valid" in r["warnings"][-1]
+        for k, x in r["ranks"].items():
+            f = x["interval_fit"]
+            assert x["unattributed_s"] < 0.25 * f["line_rule"]["unattributed_s"]
+            assert abs(x["peer_wait_s"] / f["covered_s"] - truth[int(k)]["peer_wait_s"] / truth[int(k)]["span_s"]) < 0.01
+            assert abs(x["prefill_time_s"] - (f["line_rule"]["prefill_time_s"] - f["line_rule_covered"]["prefill_s"]
+                                              + f["own_prefill_s"])) < 1e-9
+            total = (x["prefill_time_s"] + x["decode_time_s"] + x["peer_wait_s"] + x["unattributed_s"] + x["idle_s"]
+                     + x["interval_fit_residual_s"])
+            assert abs(total - x["span_s"]) < 1e-6
+            assert abs(sum(x["fractions"].values()) - 1) < 1e-9
+        # the single-rank fixture: not valid, nothing replaced
+        one = Path(d) / "one.log"
+        one.write_text("".join(hidden_decode_log(T)))
+        r1 = e2e.decompose(str(one), 8192, decode_log_interval=40)
+        assert not r1["interval_fit"]["valid"] and r1["ranks"]["0"]["interval_fit"] is None
+        assert r1["ranks"]["0"]["peer_wait_s"] == 0.0 and "not valid" in r1["warnings"][-1]
+        lines1, _ = lockstep_engine_log(T, rounds=4000, interval=1)
+        log.write_text("".join(lines1))
+        end = max(e["ts"] for e in e2e.parse_lines(lines1))
+        base, n1 = (e2e.decompose(str(log), window=(T, end), decode_log_interval=n) for n in (None, 1))
+        new = {"decode_log_interval", "prefill_gap_rule", "warnings"}
+        assert n1["interval_fit"] is None
+        assert {k: v for k, v in base.items() if k not in new} == {k: v for k, v in n1.items() if k not in new}

@@ -23,6 +23,16 @@ Attribution rule (per rank, consecutive lines a -> b of that rank, gap = b.ts - 
     it, on a single-rank log with --window-from-aiperf: a request ends only after a decode round commits
     its last token), else unattributed (unattributed_s, neither prefill, decode nor idle); a warning is
     printed. c_med comes from these same gaps (median, robust while most gaps are back-to-back chunks);
+    with N > 1 batch_log.py interval-fit also runs over the same window (one fit for all ranks), and when it is
+    valid (batch_log.INTERVAL_FIT_VALID: at least 2 attention-DP ranks, >= 20 kept Decode-line intervals and at most
+    20% dropped, R^2 >= 0.95, every rank's kept intervals covering >= 80% of the window, physical coefficients),
+    every gap inside a rank's kept intervals takes the fit's split instead: prefill_time_s and decode_time_s
+    become the line rule's outside them plus the fit's own prefill and decode, peer_wait_s (new: this rank's decode
+    rounds lasting a peer's prefill chunk) is the fit's, unattributed_s is the line rule's outside them, idle is
+    unchanged and interval_fit_residual_s (signed) is the covered time the fit leaves unexplained; per rank
+    interval_fit keeps the line rule's figures (line_rule, line_rule_covered) beside the fit's, and the run's
+    interval_fit the fit (coefficients, R^2, valid, invalid_reasons). An invalid fit (e.g. one replica) changes
+    nothing and is named in a warning;
   * a = Prefill/Mix and b = Decode or end: prefill gets min(gap, c_med) where c_med
     is the rank's median Prefill->Prefill gap for that chunk size, the rest is
     decode (unlogged decode rounds follow the chunk);
@@ -33,7 +43,8 @@ Attribution rule (per rank, consecutive lines a -> b of that rank, gap = b.ts - 
   * rank tail after its last line: decode until the rank's estimated end
     = last line + remaining decode tokens / last gen throughput, capped at run end;
     remaining tokens = rank decode tokens - tokens accounted by Decode lines.
-  * idle = run span - prefill - decode - unattributed (start lag + end lag).
+  * idle = run span - prefill - decode - unattributed (start lag + end lag), before a valid interval fit
+    moves covered time to peer_wait_s and interval_fit_residual_s (idle keeps its value).
   * with a given window (--window-from-aiperf) on a single-rank log (Finish lines carry no DP rank),
     a gap a -> b holding at least as many Finish lines as line a's running requests ends them all at
     the last of them (lf): prefill gets min(lf - a, c_med) when a is Prefill/Mix, decode the rest of
@@ -172,7 +183,7 @@ import argparse, bisect, collections, csv, datetime as dt, hashlib, itertools, j
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "profiling"))
-from batch_log import acceptance_by_rid, parse_lines, parse_ts, percentile  # noqa: E402
+from batch_log import acceptance_by_rid, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
 from gpu_activity import (load_samples, own_kfd_pids, parse_iso, window_activity, window_state,  # noqa: E402
                           window_timeline)
 
@@ -328,6 +339,12 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                                 "(Finish line in the gap) or unattributed" if hide else
                                 "Prefill/Mix -> Prefill/Mix gap: whole gap prefill"),
            "warnings": [], "ranks": {}}
+    # decode log interval > 1: batch_log.py interval-fit over the same window; where valid, its own prefill,
+    # peer-wait and decode replace the line rule inside its kept intervals (module docstring)
+    ifit = interval_fit(ev, t0, t1 + 1e-6, decode_log_interval) if hide else None
+    use_fit = bool(ifit and ifit["valid"])
+    res["interval_fit"] = None if ifit is None else {
+        k: v for k, v in ifit.items() if k not in ("kept_spans", "split")}
     if run_fin:
         st = [e["stats"] for e in run_fin]
         res["requeststats"] = {
@@ -376,7 +393,11 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         pgx = {"n_gaps": 0, "unattributed_s": 0.0, "n_hidden_decode_gaps": 0, "hidden_decode_s": 0.0}
         fsplit = {"n": 0, "from_prefill": 0, "prefill_s": 0.0, "decode_s": 0.0, "idle_s": 0.0}
         p2d = []  # (gap, last Prefill/Mix line, first Decode line) per prefill->decode boundary
+        spans = ifit["kept_spans"].get(str(r), []) if use_fit else []
+        span_t0 = [s for s, _ in spans]
+        cov = [0.0, 0.0, 0.0]  # the line rule's prefill, decode and unattributed inside the fit's kept intervals
         for a, b, g in gaps:
+            before = (tp, td, pgx["unattributed_s"])
             lf = all_finished(a, b) if fts else None
             if lf is not None:  # requests ended at lf: [a, lf] is its chunk and/or decode, (lf, b] waits for arrivals
                 c = min(lf - a["ts"], cmed(a.get("new_token", 0))) if a["kind"] in ("Prefill", "Mix") else 0.0
@@ -385,8 +406,7 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                 fsplit["prefill_s"] += c; fsplit["decode_s"] += lf - a["ts"] - c; fsplit["idle_s"] += b["ts"] - lf
                 if a["kind"] in ("Prefill", "Mix") and b["kind"] not in ("Prefill", "Mix"):
                     nb += 1
-                continue
-            if a["kind"] in ("Prefill", "Mix"):
+            elif a["kind"] in ("Prefill", "Mix"):
                 if b["kind"] in ("Prefill", "Mix"):
                     c = cmed(a.get("new_token", 0))
                     if g > 2 * c:
@@ -406,6 +426,10 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                 td += g
             else:  # Decode -> Prefill/Mix: at most one log interval of decode, rest waiting for arrivals
                 c = min(g, dmed); td += c; gap_idle += g - c
+            i = bisect.bisect_right(span_t0, a["ts"]) - 1
+            if i >= 0 and b["ts"] <= spans[i][1]:  # the gap lies in a kept Decode-line interval of the fit
+                for j, v in enumerate((tp, td, pgx["unattributed_s"])):
+                    cov[j] += v - before[j]
         # decode tokens accounted by Decode lines (gap measured from the previous Decode line of the rank, any time)
         prev = None; acc_tok = 0.0; unref = 0
         for e in Lall:
@@ -432,6 +456,20 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         span = t1 - t0
         unattr = pgx["unattributed_s"]
         idle = span - tp - td - unattr
+        peer = resid = 0.0; rank_fit = None
+        if spans:  # valid fit: inside its kept intervals the fit's split replaces the line rule's; idle is kept
+            s = ifit["split"][str(r)]
+            own = sum(s["prefill_s"].values())
+            rank_fit = {"line_rule": {"prefill_time_s": tp, "decode_time_s": td, "unattributed_s": unattr},
+                        "covered_s": s["time_s"], "intervals": s["intervals"],
+                        "line_rule_covered": {"prefill_s": cov[0], "decode_s": cov[1], "unattributed_s": cov[2]},
+                        "own_prefill_s": own, "own_prefill_terms_s": s["prefill_s"], "peer_wait_s": s["peer_wait_s"],
+                        "decode_s": s["decode_s"], "rounds": {"prefill": s["prefill_rounds"],
+                                                              "peer_wait": s["peer_wait_rounds"],
+                                                              "decode": s["decode_rounds"]}}
+            peer = s["peer_wait_s"]
+            resid = sum(cov) - (own + peer + s["decode_s"])
+            tp, td, unattr = tp - cov[0] + own, td - cov[1] + s["decode_s"], unattr - cov[2]
         bs = [e.get("running", 0) for e in dec]
         dts = [g for a, b, g in gaps if a["kind"] == "Decode"]
         # time-weighted decode batch size (decode lines hold until next line)
@@ -472,6 +510,9 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
             "estimated_rank_end_uncapped_s": rank_end_uncapped - t0, "tail_after_last_line_s": tail,
             "prefill_stalls": {"n_gaps_gt_2x_median": stall_n, "excess_s": stall_s},
             "unattributed_s": unattr,
+            # --decode-log-interval > 1 with a valid interval fit (else 0.0 / None): peer-wait (decode rounds lasting
+            # a peer's prefill chunk), the covered time the fit leaves unexplained (signed), the fit's per-rank figures
+            "peer_wait_s": peer, "interval_fit_residual_s": resid, "interval_fit": rank_fit,
             # Prefill/Mix -> Prefill/Mix gaps above the chunk median with --decode-log-interval > 1 (None otherwise)
             "prefill_gap_excess": pgx if hide else None,
             "finish_split_gaps": fsplit if fts else None,
@@ -479,7 +520,8 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
             # Prefill/Mix -> Decode gap: at most one chunk plus one Decode-line interval is expected
             "prefill_to_decode_gap_s": prefill_to_decode_gaps(p2d, cmed, dmed),
             "fractions": {"prefill": tp / span, "decode": td / span, "idle": idle / span,
-                          "unattributed": unattr / span}}
+                          "unattributed": unattr / span, "peer_wait": peer / span,
+                          "interval_fit_residual": resid / span}}
     R = res["ranks"].values()
     if hide:
         ex = sum(x["prefill_gap_excess"]["unattributed_s"] + x["prefill_gap_excess"]["hidden_decode_s"] for x in R)
@@ -488,6 +530,13 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                 f"decode log interval {decode_log_interval} > 1: {ex:.2f} s of Prefill/Mix -> Prefill/Mix gaps above "
                 "the chunk median are reported as hidden decode or unattributed_s, not prefill; decompose a log written "
                 "with --decode-log-interval 1 (amd-tracking RECIPE_DECODE_LOG_INTERVAL=1) for an exact split")
+        if use_fit:
+            res["warnings"].append(
+                f"interval fit valid (R2 {ifit['r2']:.3f}, {ifit['n']} intervals): inside its kept intervals prefill, "
+                "decode and peer_wait_s are batch_log.py interval-fit's, unattributed_s the line rule's outside them")
+        elif ifit is not None:
+            res["warnings"].append("interval fit not valid (" + "; ".join(ifit["invalid_reasons"])
+                                   + "): unattributed_s stays the line rule's")
     elif decode_log_interval is None and any(x["prefill_chunks"] > 1 for x in R):
         res["warnings"].append(
             "decode log interval not given: Prefill/Mix -> Prefill/Mix gaps are counted whole as prefill, an upper "
@@ -1493,7 +1542,9 @@ def main():
                   f"decode={x['decode_time_s']:.2f}s ({fmt(x['decode_tok_per_s_while_decoding'], '.1f')} tok/s, logged {x['decode_tokens_logged']:.0f}/{x['decode_tokens_expected']}) "
                   f"idle={x['idle_s']:.2f}s (between waves {x['idle_between_waves_s']:.2f}) "
                   + (f"unattributed={x['unattributed_s']:.2f}s hidden-decode={x['prefill_gap_excess']['hidden_decode_s']:.2f}s "
-                     if x.get('prefill_gap_excess') else "") + f"stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
+                     if x.get('prefill_gap_excess') else "")
+                  + (f"peer-wait={x['peer_wait_s']:.2f}s fit-residual={x['interval_fit_residual_s']:.2f}s "
+                     if x.get('interval_fit') else "") + f"stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
                   + (f"finish-split={x['finish_split_gaps']['n']} ({x['finish_split_gaps']['from_prefill']} from prefill) "
                      if x.get('finish_split_gaps') else "") + f"p2d={p2d['n']}/{fmt(p2d['median'], '.2f')}/{fmt(p2d['max'], '.2f')}s stalls {len(p2d['stalls'])} tail={x['tail_after_last_line_s']:.2f} lag0={x['first_line_lag_s']:.2f} end={x['estimated_rank_end_s']:.2f} bs={x['decode_batch_size_lines']}")
     for line in stall_activity_lines(runs):
