@@ -10,10 +10,14 @@
 # test_gluon_petit_variants.py, then test/runtime/test_gluon_petit_backend.py; once (switches off)
 # test/runtime/test_deepseek_v4_config.py; prints one summary line each and exits 1 if any failed.
 # Extra pytest arguments for the kernel set: CPU_TESTS_KERNEL_ARGS. Timeout per pytest: CPU_TESTS_TIMEOUT (900 s).
+# CPU_TESTS_ONLY="PATH[::NODE] ..." (TREE-relative, whitespace-separated, never globbed; a word starting
+# with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
+# switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
+# the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,16p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=$HERE:$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
@@ -30,6 +34,29 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   printf '%s' "$out" | summary
   return $rc
 }
+if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
+  read -r -a words <<<"$CPU_TESTS_ONLY"  # read splits without globbing: node IDs keep their [params]
+  opts=() kern=() top=()
+  for w in "${words[@]}"; do
+    case $w in
+      -*) opts+=("$w") ;;
+      *) [[ -e $TREE/${w%%::*} ]] || { echo "run_cpu_tests.sh: CPU_TESTS_ONLY: ${w%%::*} not in $TREE" >&2; exit 2; }
+         if [[ $w == tokenspeed-kernel/* ]]; then kern+=("$w"); else top+=("$w"); fi ;;
+    esac
+  done
+  (( ${#kern[@]} + ${#top[@]} )) || { echo "run_cpu_tests.sh: CPU_TESTS_ONLY names no test path" >&2; exit 2; }
+  only() {  # SWITCHES DIR PATH... (paths TREE-relative)
+    local sw=$1 dir=$2 o rc=0; shift 2
+    o=$(run "$TREE/$dir" "$sw" "${opts[@]}" "${@#"$dir"}") || rc=$?
+    if (( rc )); then echo "[$sw] $*: $o(exit $rc)"; else echo "[$sw] $*: $o"; fi
+    return $rc
+  }
+  for sw in "$@"; do
+    if (( ${#kern[@]} )); then only "$sw" tokenspeed-kernel/ "${kern[@]}" || status=1; fi
+    if (( ${#top[@]} )); then only "$sw" "" "${top[@]}" || status=1; fi
+  done
+  exit $status
+fi
 for sw in "$@"; do
   # shellcheck disable=SC2086
   k=$(run "$TREE/tokenspeed-kernel" "$sw" test/amd/ops/moe/test_gluon_petit.py \

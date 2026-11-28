@@ -21,8 +21,23 @@ switch set, while other users hold the GPUs:
 tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF "TOKENSPEED_PETIT_TRACE=1"
 ```
 
+`CPU_TESTS_ONLY="PATH[::NODE] ..."` runs only the named tests instead of the sets above, under the
+same `no-gpu-run` and platform plugin, each once per switch set given (pass `OFF` alone for a file
+the switches do not affect). Paths are relative to `TREE`, separated by whitespace and never
+globbed, so a node ID keeps its `[param]`; a word starting with `-` is a pytest option given to
+every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-kernel/` run in one
+pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
+two test trees are both packages named `test` and cannot share one pytest. One line per set and
+directory (`(exit N)` appended when pytest fails); exit 1 if any failed, 2 before running anything
+when a named file is not in `TREE`.
+
+```bash
+CPU_TESTS_ONLY="test/runtime/test_startup_process_ownership.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
+```
+
 `test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open
-refused, a failing set fails the run).
+refused, a failing set fails the run; `CPU_TESTS_ONLY` with both packages, a bracketed node ID and
+a missing file).
 
 `compile_check.py compile --ts-src TREE --kernel KERNEL` compiles one TokenSpeed MoE kernel for
 gfx950 without a GPU (a stub Triton driver answers the target queries, nothing is launched) and

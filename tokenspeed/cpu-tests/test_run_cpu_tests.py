@@ -37,7 +37,15 @@ def test_switch():
 PASS = "def test_ok():\n    pass\n"
 
 
-def fake_tree(root: Path) -> Path:
+PARAM = """
+import pytest
+@pytest.mark.parametrize("x", [1, 2], ids=["1", "2"])
+def test_p(x):
+    assert x
+"""
+
+
+def fake_tree(root: Path, packages=False) -> Path:
     files = {
         "tokenspeed-kernel/python/tokenspeed_kernel/__init__.py": "",
         "tokenspeed-kernel/python/tokenspeed_kernel/platform.py": PLATFORM,
@@ -47,16 +55,25 @@ def fake_tree(root: Path) -> Path:
         "test/runtime/test_gluon_petit_backend.py": PASS,
         "test/runtime/test_deepseek_v4_config.py": PASS,
     }
+    if packages:  # as in TokenSpeed: both test trees are packages named `test`
+        files.update({"test/__init__.py": "", "test/runtime/__init__.py": "",
+                      "tokenspeed-kernel/test/__init__.py": "",
+                      "test/runtime/test_param.py": PARAM,
+                      # what the unquoted node ID test_p[1] would glob to
+                      "test/runtime/test_param.py::test_p1": ""})
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     return root
 
 
-def run(tmp_path, *sets):
-    tree = fake_tree(tmp_path / "tree")
+def run(tmp_path, *sets, only=None):
+    tree = fake_tree(tmp_path / "tree", packages=only is not None)
     env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"))
-    return subprocess.run([str(RUN), str(tree), *sets], capture_output=True, text=True, env=env)
+    if only is not None:
+        env["CPU_TESTS_ONLY"] = only
+    return subprocess.run([str(RUN), str(tree), *sets], capture_output=True, text=True, env=env,
+                          cwd=tree)
 
 
 def test_each_switch_set_runs_kernel_and_backend_tests(tmp_path):
@@ -78,3 +95,28 @@ def test_a_failing_set_fails_the_run(tmp_path):
 def test_switch_sets_are_required(tmp_path):
     r = run(tmp_path)
     assert r.returncode == 2 and "SWITCH_SET" in r.stderr
+
+
+KERNEL_FILE = "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py"
+NODE = "test/runtime/test_param.py::test_p[1]"
+
+
+def test_only_runs_the_named_paths_per_set_and_directory(tmp_path):
+    r = run(tmp_path, "OFF", "FAIL_ME=1",
+            only=f"{KERNEL_FILE} test/runtime/test_deepseek_v4_config.py {NODE} -rs")
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 1 and len(lines) == 4, r.stdout + r.stderr
+    assert lines[0].startswith(f"[OFF] {KERNEL_FILE}: 3 passed") and "exit" not in lines[0]
+    # two `test` packages in one pytest would collide; the node ID is passed unglobbed
+    assert lines[1].startswith(f"[OFF] test/runtime/test_deepseek_v4_config.py {NODE}: 2 passed")
+    assert lines[2].startswith("[FAIL_ME=1] ") and "1 failed, 2 passed" in lines[2]
+    assert lines[2].endswith("(exit 1)") and lines[3].startswith("[FAIL_ME=1] test/runtime/")
+    assert "kernel CPU set" not in r.stdout
+
+
+def test_only_a_missing_path_exits_2_before_running(tmp_path):
+    r = run(tmp_path, "OFF", only="test/runtime/test_deepseek_v4_config.py test/runtime/test_nope.py::t")
+    assert r.returncode == 2 and r.stdout == "", r.stdout
+    assert "test/runtime/test_nope.py not in" in r.stderr
+    r = run(tmp_path, "OFF", only="-x")
+    assert r.returncode == 2 and "names no test path" in r.stderr
