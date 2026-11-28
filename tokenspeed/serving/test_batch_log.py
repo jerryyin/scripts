@@ -358,6 +358,90 @@ def test_interval_fit_and_round_sizes_cli() -> None:
         assert "rank1: rounds=" in p.stdout and "gap #new-token [8192," in p.stdout
 
 
+def _decode_pages(t, rank, run, a, c, total=100, queue=0):
+    return batch(t, "Decode", rank, running_req=run, queue_req=queue).replace(
+        ", gen throughput", f", #pages(active/cached/total): {a}/{c}/{total}, page ratio: 0.00, gen throughput")
+
+
+def test_pressure_counts_kinds_slots_queue_and_kv_per_rank() -> None:
+    """From r0004-s4's case: line counts by kind, running from Decode lines, queue over every line, KV peaks."""
+    lines = [batch(T + 1, "Prefill", 0, new_seq=1, running_req=3, queue_req=2), _decode_pages(T + 2, 0, 4, 10, 30),
+             _decode_pages(T + 3, 0, 6, 20, 30), batch(T + 4, "Mix", 1, new_seq=1, running_req=5),
+             _decode_pages(T + 5, 1, 5, 50, 0), _decode_pages(T + 50, 0, 60, 99, 1)]  # the last outside the window
+    res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 10)])["w"]["ranks"]
+    assert res[0]["lines"] == {"Prefill": 1, "Mix": 0, "Decode": 2}
+    assert res[0]["running"] == {"median": 5, "max": 6} and res[0]["rows_max"] == 6
+    assert res[0]["queue"]["max"] == 2 and abs(res[0]["queue"]["share_gt0"] - 1 / 3) < 1e-9
+    kv = res[0]["kv"]
+    assert (kv["active_max"], kv["held_max"], kv["pages_total"]) == (20, 50, 100)
+    assert kv["active_share_max"] == 0.2 and kv["held_share_max"] == 0.5
+    assert kv["held_max_utc"] == ts(T + 3)
+    assert res[1]["lines"] == {"Prefill": 0, "Mix": 1, "Decode": 1} and res[1]["kv"]["active_share_median"] == 0.5
+    assert res[1]["mix_decode_rows"] == {"median": 4, "max": 4}
+
+
+def test_pressure_mix_decode_rows_slots_and_full_budget_rounds() -> None:
+    """From r0004-s5's case: decode rows per Mix line, rows and queue maxima, and full-budget round times (two
+    consecutive extend lines both at the budget; the next line's kind does not matter)."""
+    lines = [batch(T + 0.00, "Mix", 0, new_seq=1, new_token=8000, running_req=33, queue_req=2),
+             batch(T + 0.05, "Mix", 0, new_seq=1, new_token=7000, running_req=31, queue_req=5),
+             batch(T + 0.10, "Prefill", 0, new_seq=2, new_token=8192, running_req=2),
+             batch(T + 0.30, "Mix", 0, new_seq=1, new_token=100, running_req=10),
+             batch(T + 0.50, "Decode", 0, running_req=12),
+             _decode_pages(T + 0.90, 0, 12, 10, 30)]
+    events = batch_log.parse_lines(lines)
+    r = batch_log.pressure(events, [("w", T, T + 10)])["w"]["ranks"][0]
+    assert r["lines"] == {"Prefill": 1, "Mix": 3, "Decode": 2}
+    assert r["mix_decode_rows"] == {"median": 30, "max": 32}
+    assert r["rows_max"] == 33 and r["queue"]["max"] == 5 and r["running"] == {"median": 12, "max": 12}
+    assert r["kv"]["active_share_max"] == 0.1 and r["kv"]["held_share_max"] == 0.4
+    # default budget: the largest #new-token (8192): no two consecutive lines at it
+    assert r["full_budget"]["budget"] == 8192 and r["full_budget"]["mix"]["n"] == 0
+    full = batch_log.pressure(events, [("w", T, T + 10)], budget=7000)["w"]["ranks"][0]["full_budget"]
+    assert full["mix"]["n"] == 2 and abs(full["mix"]["median_ms"] - 50.0) < 0.5  # Mix 8000 -> Mix 7000 -> Prefill 8192
+    assert full["prefill"]["n"] == 0  # the Prefill line's next line carries 100 tokens
+
+
+def test_pressure_retractions_and_request_prefix_cache_tokens_per_window() -> None:
+    """Scheduler retraction lines (spdlog, local time) and ts_request_finished lines carry no DP rank: per window."""
+    spd = lambda t, msg: f"[{datetime.datetime.fromtimestamp(t).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}] [info] {msg}\n"  # noqa: E731
+    fin = lambda t, rid, p, c: (f"[ts] {ts(t)}  INFO ts_control::output: event=ts_request_finished rid=\"{rid}\" "  # noqa: E731
+                                f"role=Mixed prompt_tokens={p} completion_tokens=7 finish_reason=\"length\" "
+                                f"cached_tokens={c} e2e_latency_s=1.0\n")
+    lines = [spd(T + 1, "[Scheduler] retract: suspended request a (5000 tokens) with its image"),
+             spd(T + 2, "[Scheduler] forced retraction of request b refused: its image does not fit"),
+             spd(T + 12, "[Scheduler] retract: suspended request c (10 tokens) with its image"),
+             fin(T + 3, "x", 1000, 600), fin(T + 4, "y", 3000, 0), fin(T + 13, "z", 50, 50),
+             batch(T + 5, "Decode", 0, running_req=1)]
+    assert [e["kind"] for e in batch_log.parse_lines(lines)] == ["Decode"]  # other modes do not see them
+    res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 10), ("v", T + 10, None)],
+                             batch_log.pressure_events(lines))
+    w, v = res["w"]["all"], res["v"]["all"]
+    assert (w["retract"], w["retract_refused"], w["requests_finished"]) == (1, 1, 2)
+    assert (w["prompt_tokens"], w["cached_tokens"], w["new_tokens"], w["cached_share"]) == (4000, 600, 3400, 0.15)
+    assert (v["retract"], v["requests_finished"], v["cached_share"]) == (1, 1, 1.0) and v["new_tokens"] == 0
+    assert res["v"]["ranks"] == {}
+
+
+def test_pressure_cli() -> None:
+    lines = [batch(T + 1, "Mix", 0, new_seq=1, new_token=8192, running_req=4, queue_req=1),
+             batch(T + 1.1, "Mix", 0, new_seq=1, new_token=8192, running_req=4), _decode_pages(T + 2, 0, 3, 40, 10),
+             batch(T + 3, "Prefill", 1, new_seq=2, new_token=900)]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        w = f"w={ts(T)},{ts(T + 10)}"
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w],
+                           capture_output=True, text=True, check=True)
+        assert "| w | 0 | 0/2/1 | 3/3 | 4 | 0/1 (0.333) | 3/3 | 40 (0.4000) | 50 (0.5000) | 100 | 8192 |" in p.stdout, p.stdout
+        assert "w all: retract=0" in p.stdout
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w, "--json"],
+                           capture_output=True, text=True, check=True)
+        import json
+        res = json.loads(p.stdout)["w"]
+        assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

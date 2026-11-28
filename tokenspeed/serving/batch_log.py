@@ -86,6 +86,21 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            #new-seq and tokens per request medians, queue after the round) and the Prefill->Prefill gap by
            #new-token bin (gap_envelope; p10 approaches the round's own time). Prefix-cache shares per rank are
            dp-spread --tokens'.
+       batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
+           per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
+           Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held) and queue
+           (#queue-req median/max and the share of lines with a queue); decode rows per Mix line (#running-req -
+           #new-seq, median/max); the KV pool from the Decode lines' #pages(active/cached/total) (peak pages held by
+           running requests and with the prefix cache's own pages, as pages, shares of the pool and log times,
+           active share median); the full-budget round time by kind (gap from a Prefill or Mix line with
+           #new-token >= the budget to the rank's next batch line when that is one too: back-to-back full rounds,
+           n/p10/median/p90 ms; budget = --budget, default the rank's largest #new-token in the window). Per window
+           (lines without a DP rank): scheduler retractions (`[Scheduler] retract: suspended request` and `forced
+           retraction ... refused` lines) and the finished requests' prompt, prefix-cached and new tokens from
+           `event=ts_request_finished` lines (cached_share exact per request, where dp-spread --tokens' is a lower
+           bound). Left to their owners: prefilled/cached tokens per rank from batch lines (dp-spread --tokens),
+           decode-only round time (e2e_decompose.py --step-table clean gaps), prefill round sizes and the
+           Prefill->Prefill gap by size (round-sizes), the prefill / peer-wait / decode split (interval-fit).
 """
 import collections, datetime as dt, os, re, statistics, sys, time
 
@@ -869,11 +884,170 @@ def interval_fit_main(argv):
     return 0
 
 
+# pressure: the Decode lines' KV pages (held by running requests / held only by the prefix cache / the pool), read
+# from the line (not a FIELD_RES number), and two kinds of line parse_line does not return (other modes never see them)
+PAGES_RE = re.compile(r"#pages\(active/cached/total\): (\d+)/(\d+)/(\d+)")
+RETRACT_RE = re.compile(r"\[Scheduler\] (retract: suspended request|forced retraction of request \S+ refused)")
+REQ_FINISHED_RE = re.compile(r"\bevent=ts_request_finished\b")
+REQ_FIELD_RES = {k: re.compile(r"(?<![\w.'\"])" + k + r"=(\d+)") for k in ("prompt_tokens", "completion_tokens",
+                                                                            "cached_tokens")}
+
+
+def pressure_events(lines):
+    """Events of the lines parse_line leaves out, for pressure(): "Retract" / "RetractRefused" from the scheduler's
+    `[Scheduler] retract: suspended request ...` / `forced retraction of request RID refused ...` lines
+    (tokenspeed-scheduler csrc/scheduler/operations/forward.cpp, spdlog: local time, no DP rank), and
+    "RequestFinished" from ts-control's `event=ts_request_finished` lines (prompt_tokens, completion_tokens and
+    cached_tokens of the request; no DP rank)."""
+    out = []
+    for raw in lines:
+        line = ANSI.sub("", raw.rstrip("\n"))
+        rm = RETRACT_RE.search(line)
+        if rm:
+            out.append({"ts": parse_ts(line)[0], "line": line,
+                        "kind": "Retract" if rm.group(1).startswith("retract") else "RetractRefused"})
+        elif REQ_FINISHED_RE.search(line):
+            ev = {"ts": parse_ts(line)[0], "line": line, "kind": "RequestFinished"}
+            for k, r in REQ_FIELD_RES.items():
+                m = r.search(line)
+                ev[k] = int(m.group(1)) if m else None
+            out.append(ev)
+    return out
+
+
+def _summ_ms(xs):
+    return {"n": len(xs), "p10_ms": None if not xs else 1e3 * percentile(xs, .1),
+            "median_ms": None if not xs else 1e3 * percentile(xs, .5),
+            "p90_ms": None if not xs else 1e3 * percentile(xs, .9)}
+
+
+def _utc(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def pressure(events, windows, extra=(), budget=None):
+    """{window name: {"ranks": {dp_rank: stats}, "all": stats}} for `pressure` (module docstring). `events` are
+    parse_lines output, `extra` pressure_events output; both are windowed by in_windows. Decode lines are written
+    every --decode-log-interval rounds, so with an interval above 1 the Decode-line peaks are lower bounds."""
+    out = {name: {"ranks": {}, "all": {}} for name, _, _ in windows}
+    seq = {name: {} for name, _, _ in windows}
+    for name, e in in_windows(events, windows, ("Prefill", "Mix", "Decode")):
+        seq[name].setdefault(e["dp_rank"], []).append(e)
+    for name, ranks in seq.items():
+        for rank, ev in sorted(ranks.items()):
+            ev = sorted(ev, key=lambda e: e["ts"])
+            dec = [e for e in ev if e["kind"] == "Decode"]
+            mix = [e for e in ev if e["kind"] == "Mix"]
+            run = [e["running"] for e in dec if "running" in e]
+            que = [e["queue"] for e in ev if "queue" in e]
+            rows = [e.get("running", 0) - e.get("new_seq", 0) for e in mix]
+            r = {"lines": {k: sum(e["kind"] == k for e in ev) for k in ("Prefill", "Mix", "Decode")},
+                 "running": {"median": percentile(run, .5), "max": max(run, default=None)},
+                 "rows_max": max((e.get("running", 0) for e in ev), default=None),
+                 "queue": {"median": percentile(que, .5), "max": max(que, default=None),
+                           "share_gt0": sum(q > 0 for q in que) / len(que) if que else None},
+                 "mix_decode_rows": {"median": percentile(rows, .5), "max": max(rows, default=None)}}
+            kv = {"pages_total": None, "decode_lines_with_pages": 0, "active_max": None, "active_max_utc": None,
+                  "held_max": None, "held_max_utc": None}
+            act = []
+            for e in dec:
+                m = PAGES_RE.search(e["line"])
+                if not m or not int(m.group(3)):
+                    continue
+                a, c, t = (int(x) for x in m.groups())
+                kv["pages_total"] = t; kv["decode_lines_with_pages"] += 1; act.append(a / t)
+                if kv["active_max"] is None or a > kv["active_max"]:
+                    kv["active_max"], kv["active_max_utc"] = a, _utc(e["ts"])
+                if kv["held_max"] is None or a + c > kv["held_max"]:
+                    kv["held_max"], kv["held_max_utc"] = a + c, _utc(e["ts"])
+            t = kv["pages_total"]
+            kv["active_share_max"] = kv["active_max"] / t if t else None
+            kv["active_share_median"] = percentile(act, .5)
+            kv["held_share_max"] = kv["held_max"] / t if t else None
+            r["kv"] = kv
+            ext = [e.get("new_token", 0) for e in ev if e["kind"] in ("Prefill", "Mix")]
+            b = budget if budget is not None else max(ext, default=None)
+            full = {"Prefill": [], "Mix": []}
+            if b:
+                for x, y in zip(ev, ev[1:]):
+                    if (x["kind"] in ("Prefill", "Mix") and y["kind"] in ("Prefill", "Mix")
+                            and x.get("new_token", 0) >= b and y.get("new_token", 0) >= b):
+                        full[x["kind"]].append(y["ts"] - x["ts"])
+            r["full_budget"] = {"budget": b, "prefill": _summ_ms(full["Prefill"]), "mix": _summ_ms(full["Mix"])}
+            out[name]["ranks"][rank] = r
+    for name, _, _ in windows:
+        out[name]["all"] = {"retract": 0, "retract_refused": 0, "requests_finished": 0, "prompt_tokens": 0,
+                            "cached_tokens": 0}
+    for name, e in in_windows(extra, windows, ("Retract", "RetractRefused", "RequestFinished")):
+        a = out[name]["all"]
+        if e["kind"] == "RequestFinished":
+            a["requests_finished"] += 1
+            a["prompt_tokens"] += e.get("prompt_tokens") or 0
+            a["cached_tokens"] += e.get("cached_tokens") or 0
+        else:
+            a["retract" if e["kind"] == "Retract" else "retract_refused"] += 1
+    for name in out:
+        a = out[name]["all"]
+        a["new_tokens"] = a["prompt_tokens"] - a["cached_tokens"]
+        a["cached_share"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    return out
+
+
+def render_pressure(res):
+    f = lambda x, p=".3f": "-" if x is None else (f"{x:{p}}" if isinstance(x, float) else str(x))  # noqa: E731
+    g = lambda s: f"{f(s['p10_ms'], '.1f')}/{f(s['median_ms'], '.1f')}/{f(s['p90_ms'], '.1f')} ({s['n']})"  # noqa: E731
+    out = ["| window | rank | Prefill/Mix/Decode lines | running med/max | rows max | queue med/max (share>0) | "
+           "Mix decode rows med/max | KV active peak pages (share) | KV active+cached peak pages (share) | pool pages | "
+           "budget | full-budget Prefill ms p10/med/p90 (n) | full-budget Mix ms p10/med/p90 (n) |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for name, w in res.items():
+        for rank, r in w["ranks"].items():
+            L, kv, q = r["lines"], r["kv"], r["queue"]
+            out.append(f"| {name} | {rank} | {L['Prefill']}/{L['Mix']}/{L['Decode']} | {f(r['running']['median'], 'g')}/"
+                       f"{f(r['running']['max'])} | {f(r['rows_max'])} | {f(q['median'], 'g')}/{f(q['max'])} ({f(q['share_gt0'])}) | "
+                       f"{f(r['mix_decode_rows']['median'], 'g')}/{f(r['mix_decode_rows']['max'])} | "
+                       f"{f(kv['active_max'])} ({f(kv['active_share_max'], '.4f')}) | {f(kv['held_max'])} "
+                       f"({f(kv['held_share_max'], '.4f')}) | {f(kv['pages_total'])} | {f(r['full_budget']['budget'])} | "
+                       f"{g(r['full_budget']['prefill'])} | {g(r['full_budget']['mix'])} |")
+    for name, w in res.items():
+        a = w["all"]
+        out.append(f"{name} all: retract={a['retract']} retract_refused={a['retract_refused']} "
+                   f"requests_finished={a['requests_finished']} prompt_tokens={a['prompt_tokens']} "
+                   f"cached_tokens={a['cached_tokens']} new_tokens={a['new_tokens']} cached_share={f(a['cached_share'], '.4f')}")
+    return "\n".join(out)
+
+
+def pressure_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py pressure",
+                                 description="line counts by kind, request slots, queue, decode rows per Mix line, KV pages, "
+                                             "full-budget round times per attention-DP rank, and retractions and "
+                                             "request-level prefix-cache tokens per time window")
+    ap.add_argument("log")
+    ap.add_argument("--window", action="append", required=True, metavar="NAME=START[,END]")
+    ap.add_argument("--budget", type=int, help="round token budget for the full-budget round times (default: the "
+                                               "rank's largest #new-token in the window)")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
+    a = ap.parse_args(argv)
+    windows = [parse_window(w) for w in a.window]
+    with open(a.log, errors="replace") as fh:
+        lines = fh.readlines()
+    res = pressure(parse_lines(lines), windows, pressure_events(lines), a.budget)
+    if a.json:
+        print(json.dumps({n: {"ranks": {str(k): v for k, v in w["ranks"].items()}, "all": w["all"]}
+                          for n, w in res.items()}, indent=1))
+    else:
+        print(render_pressure(res))
+    return 0
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["interval-fit"]:
         sys.exit(interval_fit_main(sys.argv[2:]))
     if sys.argv[1:2] == ["round-sizes"]:
         sys.exit(round_sizes_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["pressure"]:
+        sys.exit(pressure_main(sys.argv[2:]))
     if sys.argv[1:2] == ["dp-spread"]:
         sys.exit(dp_spread_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefill"]:
