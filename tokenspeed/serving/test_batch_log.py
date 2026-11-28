@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""CPU tests for batch_log.py dp-spread, on synthetic logs from log_fixtures.py (run with pytest or directly)."""
+"""CPU tests for batch_log.py, on synthetic logs from log_fixtures.py (run with pytest or directly)."""
 
 from __future__ import annotations
 
+import datetime
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import batch, finish, finish_acc, ts  # noqa: E402
+from log_fixtures import batch, finish, finish_acc, lockstep_engine_log, ts  # noqa: E402
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -258,6 +259,103 @@ def test_acceptance_by_rid_from_both_finish_line_forms() -> None:
         log.write_text(finish_acc(T, "r1", 4.5) + finish(T + 1, "r2", 10, 0, acc=3.25) + finish(T + 2, "r3", 10, 0)
                        + finish_acc(T + 3, "r4", 0))
         assert batch_log.acceptance_by_rid([str(log)]) == {"r1": 4.5, "r2": 3.25, "r4": 0.0}
+
+
+def engine_log(seed: int = 7, rounds: int = 6000) -> list[str]:
+    """One rank as the engine logs it: every round counted, a Prefill line per prefill round, a Decode line
+    only on a decode round whose count is a multiple of 40; prefill round = 60 ms + 20 ms/request
+    + 25 us/new token + 100 ns/cached token, decode round = 30 ms."""
+    import random
+    rng = random.Random(seed)
+    t, lines = T, []
+    for step in range(1, rounds + 1):
+        if rng.random() < 0.15:
+            seq = rng.choice([1, 1, 1, 2, 3])
+            tok = rng.choice([200, 900, 2500, 4000, 8192])
+            cached = rng.choice([0, 0, 40_000, 120_000])
+            lines.append(batch(t, "Prefill", 0, new_seq=seq, new_token=tok, cached_token=cached, running_req=10))
+            t += 0.060 + 0.020 * seq + 25e-6 * tok + 100e-9 * cached
+        else:
+            if step % 40 == 0:
+                lines.append(batch(t, "Decode", 0, running_req=10))
+            t += 0.030
+    return lines
+
+
+def test_interval_fit_recovers_round_costs_from_counted_decode_lines() -> None:
+    events = batch_log.parse_lines(engine_log())
+    f = batch_log.interval_fit(events, T - 1, T + 1e6, interval=40, lockstep=False)
+    c = f["coef_s"]
+    assert abs(c["fixed_per_round"] - 0.060) < 0.006, c
+    assert abs(c["per_request"] - 0.020) < 0.004, c
+    assert abs(c["per_new_token"] - 25e-6) < 2e-6, c
+    assert abs(c["per_cached_token"] - 100e-9) < 20e-9, c
+    assert abs(c["decode_round"] + 10 * c["decode_per_running"] - 0.030) < 0.002, c
+    assert f["r2"] > 0.99
+
+
+def test_round_sizes_and_gap_envelope() -> None:
+    events = batch_log.parse_lines(engine_log(rounds=2000))
+    rounds = batch_log.prefill_rounds(events, T - 1, T + 1e6)
+    z = batch_log.round_sizes(rounds)["0"]
+    assert z["budget"] == 8192 and 0 < z["share_full_budget"] < 1
+    env = batch_log.gap_envelope(rounds)
+    small = [b for b in env if b["lo"] == 1][0]
+    # a 200-token round alone costs 60 + 20 + 5 ms plus any cached-token time; gaps only add decode rounds
+    assert 85 <= small["p10_ms"] < small["median_ms"]
+
+
+def test_interval_fit_single_rank_is_not_valid() -> None:
+    f = batch_log.interval_fit(batch_log.parse_lines(engine_log()), T - 1, T + 1e6, interval=40)
+    assert not f["valid"] and not f["lockstep"] and "1 rank(s)" in f["invalid_reasons"][0]
+
+
+def _check_lockstep(interval: int) -> None:
+    lines, truth = lockstep_engine_log(T, rounds=8000, interval=interval)
+    events = batch_log.parse_lines(lines)
+    end = max(e["ts"] for e in events) + 1
+    f = batch_log.interval_fit(events, T - 1, end, interval=interval)
+    c = f["coef_s"]
+    assert f["valid"], f["invalid_reasons"]
+    assert f["lockstep"] and f["r2"] > 0.99 and f["count_conflicts"] == 0 and f["dropped_by_trim"] <= 0.1 * f["n"]
+    assert abs(c["fixed_per_round"] + c["per_request"] - 0.080) < 0.004, c
+    assert abs(c["per_new_token"] - 25e-6) < 2e-6 and abs(c["per_cached_token"] - 100e-9) < 20e-9, c
+    assert abs(c["decode_round"] + 10 * c["decode_per_running"] - 0.030) < 0.002, c
+    for r, t in truth.items():
+        s = f["split"][str(r)]
+        assert s["time_s"] > 0.9 * t["span_s"]  # the kept intervals; shares of their time against the truth's
+        for got, want in ((sum(s["prefill_s"].values()), t["prefill_s"]), (s["peer_wait_s"], t["peer_wait_s"]),
+                          (s["decode_s"], t["decode_s"])):
+            assert abs(got / s["time_s"] - want / t["span_s"]) < 0.01, (s, t)
+        assert all(a < b for a, b in f["kept_spans"][str(r)])
+
+
+def test_interval_fit_splits_dp_ranks_into_own_prefill_peer_wait_and_decode() -> None:
+    """Two attention-DP ranks in lockstep at decode log interval 40: the fit recovers the round costs and each rank's
+    own prefill, peer-wait and decode shares within 1 point of the generator's truth, and is valid."""
+    _check_lockstep(40)
+
+
+def test_interval_fit_at_interval_one_is_exact_per_round() -> None:
+    """Every decode round logged: two consecutive Decode lines enclose the own prefill rounds and one round (k = p+1),
+    the round opening the interval being a peer's prefill round when one ran in it."""
+    _check_lockstep(1)
+
+
+def test_interval_fit_and_round_sizes_cli() -> None:
+    lines, _ = lockstep_engine_log(T, rounds=3000)
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        ev = batch_log.parse_lines(lines)
+        iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()  # noqa: E731
+        w = f"w={iso(T)},{iso(max(e['ts'] for e in ev) + 0.1)}"
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "interval-fit", str(log), "--window", w,
+                            "--out-json", str(Path(d) / "f.json")], capture_output=True, text=True, check=True)
+        assert "valid True" in p.stdout and "peer-wait" in p.stdout
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "round-sizes", str(log), "--window", w],
+                           capture_output=True, text=True, check=True)
+        assert "rank1: rounds=" in p.stdout and "gap #new-token [8192," in p.stdout
 
 
 if __name__ == "__main__":

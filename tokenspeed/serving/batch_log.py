@@ -69,6 +69,23 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            whether the chunk completes a request, B=1 or B>=4); --tail gives each valid point's
            final prefill step (last Prefill line to last Finish line) by tail-chunk size and a
            least-squares line final_step_ms = fixed + per_token x tail_tokens over group medians.
+       batch_log.py interval-fit LOG [LOG ...] --window NAME=START,END [--decode-log-interval 40] [--no-lockstep]
+                    [--trim-mad 4] [--peer-tol-ms 50] [--out-json PATH]
+           prefill round cost and each rank's own prefill / peer-wait / decode split from a log written with any
+           decode log interval N (interval_fit): the engine counts every round and logs every Prefill/Mix round
+           but a decode round only when its count is a multiple of N, so two consecutive Decode lines of a rank
+           enclose exactly N*k rounds, p of them its Prefill/Mix lines and k-1 <= p; with attention DP, q more are
+           rounds in which only a peer prefilled (this rank decodes for as long as the peer's chunk). Fits
+           T = sum over prefill rounds (fixed + per_request x #new-seq + per_new_token x #new-token
+           + per_cached_token x #cached-token) + decode rounds x (d0 + d1 x #running-req) and states whether the
+           fit is valid (INTERVAL_FIT_VALID: e2e_decompose.py uses a valid fit in place of its unattributed time).
+           This mode is the one prefill round-cost fit over a serving log; e2e_decompose.py --chunk-fit fits the
+           chunk-time line of synthetic prefill points for its what-ifs.
+       batch_log.py round-sizes LOG [LOG ...] --window NAME=START,END [--out-json PATH]
+           per rank, how big prefill rounds are (round_sizes: full-budget share, rounds under 1024/4096 new tokens,
+           #new-seq and tokens per request medians, queue after the round) and the Prefill->Prefill gap by
+           #new-token bin (gap_envelope; p10 approaches the round's own time). Prefix-cache shares per rank are
+           dp-spread --tokens'.
 """
 import collections, datetime as dt, os, re, statistics, sys, time
 
@@ -565,7 +582,298 @@ def prefill_main(argv):
     return 0 if all(p["valid"] for p in points.values()) else 3
 
 
+def prefill_rounds(events, start, end):
+    """Every Prefill/Mix line of every rank in [start, end), in time order per rank, with its gap to the rank's next
+    batch line (dt_s, next_kind) and its fields (new_seq, new_token, cached_token, queue, running)."""
+    ev = sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
+                 and start <= e["ts"] < end), key=lambda e: e["ts"])
+    rounds = []
+    for r in sorted({e["dp_rank"] for e in ev}):
+        L = [e for e in ev if e["dp_rank"] == r]
+        for a, b in zip(L, L[1:] + [None]):
+            if a["kind"] not in ("Prefill", "Mix"):
+                continue
+            rounds.append({"rank": r, "ts": a["ts"], "kind": a["kind"],
+                           "dt_s": None if b is None else b["ts"] - a["ts"],
+                           "next_kind": None if b is None else b["kind"],
+                           "new_seq": a.get("new_seq", 0), "new_token": a.get("new_token", 0),
+                           "cached_token": a.get("cached_token", 0), "queue": a.get("queue", 0),
+                           "running": a.get("running", 0)})
+    return rounds
+
+
+def round_sizes(rounds):
+    """How big prefill rounds are, per rank: rounds, the budget (largest #new-token seen) and the share of rounds at
+    it with their share of the tokens, the share under 1024 and under 4096 new tokens, the median and P90 of #new-seq,
+    the medians of #new-token and new tokens per request, the share followed by another Prefill/Mix line and the
+    share showing #queue-req > 0. Prefix-cache shares are dp-spread --tokens' (cached_share, hit_lines)."""
+    import numpy as np
+    out = {}
+    for r in sorted({g["rank"] for g in rounds}):
+        R = [g for g in rounds if g["rank"] == r]
+        nt = np.array([g["new_token"] for g in R], float); ns = np.array([g["new_seq"] for g in R], float)
+        top = nt.max()
+        out[str(r)] = {"rounds": len(R), "budget": int(top), "share_full_budget": float((nt >= top).mean()),
+                       "token_share_in_full_budget_rounds": float(nt[nt >= top].sum() / nt.sum()) if nt.sum() else 0.0,
+                       "share_lt_1024": float((nt < 1024).mean()), "share_lt_4096": float((nt < 4096).mean()),
+                       "median_new_seq": float(np.median(ns)), "p90_new_seq": float(np.percentile(ns, 90)),
+                       "median_new_token": float(np.median(nt)),
+                       "median_tokens_per_request": float(np.median(nt / np.maximum(ns, 1))),
+                       "share_next_prefill": float(np.mean([g["next_kind"] in ("Prefill", "Mix") for g in R])),
+                       "share_queue_gt0": float(np.mean([g["queue"] > 0 for g in R]))}
+    return out
+
+
+def gap_envelope(rounds, bins=(1, 512, 1024, 2048, 4096, 8192, 1 << 30)):
+    """Prefill->Prefill gaps of each rank by #new-token bin [lo, hi): n, p10, median, p90 (ms). With a decode log
+    interval above 1 a gap holds the round plus any unlogged decode rounds before the next prefill round, so p10 is
+    near the round's own time (an upper bound of it) and the spread above it is hidden decode and peer-wait."""
+    import numpy as np
+    out = []
+    for r in sorted({g["rank"] for g in rounds}):
+        for lo, hi in zip(bins, bins[1:]):
+            v = [1e3 * g["dt_s"] for g in rounds if g["rank"] == r and g["next_kind"] in ("Prefill", "Mix")
+                 and lo <= g["new_token"] < hi]
+            if v:
+                out.append({"rank": r, "lo": lo, "hi": hi, "n": len(v), "p10_ms": float(np.percentile(v, 10)),
+                            "median_ms": float(np.median(v)), "p90_ms": float(np.percentile(v, 90))})
+    return out
+
+
+def round_sizes_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py round-sizes",
+                                 description="prefill round sizes and the Prefill->Prefill gap envelope by size per rank")
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--out-json")
+    a = ap.parse_args(argv)
+    events = []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            events += parse_lines(fh)
+    name, s, e = parse_window(a.window)
+    if s is None or e is None:
+        ap.error("--window needs START and END")
+    rounds = prefill_rounds(events, s, e)
+    res = {"window": name, "sizes": round_sizes(rounds), "envelope": gap_envelope(rounds)}
+    print(f"== {name} prefill rounds={len(rounds)}")
+    for r, z in res["sizes"].items():
+        print(f" rank{r}: " + " ".join(f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}" for k, v in z.items()))
+    for b in res["envelope"]:
+        print(f" rank{b['rank']} gap #new-token [{b['lo']},{b['hi']}): n={b['n']} p10={b['p10_ms']:.0f} "
+              f"median={b['median_ms']:.0f} p90={b['p90_ms']:.0f} ms")
+    if a.out_json:
+        json.dump(res, open(a.out_json, "w"), indent=1)
+    return 0
+
+
+# when an interval fit may stand in for a line-gap split (interval_fit "valid"; e2e_decompose.py reads it)
+INTERVAL_FIT_VALID = {"min_ranks": 2, "min_intervals": 20, "max_dropped_share": 0.2, "min_r2": 0.95,
+                      "min_coverage": 0.8}
+IFIT_NAMES = ("fixed_per_round", "per_request", "per_new_token", "per_cached_token", "decode_round",
+              "decode_per_running")
+
+
+def prefill_round_clusters(lines, tol_s):
+    """Global prefill rounds from every rank's Prefill/Mix lines (time-ordered): a round starts at the earliest
+    unassigned line and takes each other rank's first line dispatched within tol_s of it (attention-DP ranks step
+    together, one line per rank per round). Returns [(ts, {rank: line}, widest line)], the widest line being the one
+    with the most #new-token (the round lasts as long as its slowest rank)."""
+    out, cur = [], None
+    for e in lines:
+        if cur is not None and e["ts"] - cur[0] <= tol_s and e["dp_rank"] not in cur[1]:
+            cur[1][e["dp_rank"]] = e
+            if e.get("new_token", 0) > cur[2].get("new_token", 0):
+                cur[2] = e
+            continue
+        cur = [e["ts"], {e["dp_rank"]: e}, e]
+        out.append(cur)
+    return [tuple(c) for c in out]
+
+
+def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True):
+    """Exact-count fit of prefill round cost from the round counter behind Decode lines. The engine counts every
+    dispatched round and writes a Decode line only on a decode round whose count is a multiple of `interval`
+    (tokenspeed-engine/crates/ts-control/src/batch_log.rs log_dispatch); Prefill/Mix rounds are always logged. So
+    two consecutive Decode lines a, b of a rank enclose exactly interval*k rounds [a, b), p of them its Prefill/Mix
+    lines, and the k-1 multiples of `interval` inside are its prefill rounds: ceil((p+q)/interval) <= k <= p+1.
+    With lockstep (more than one rank: attention-DP ranks step together, so a rank's decode round lasts its peers'
+    concurrent prefill round) q more rounds are prefill rounds of peers only (prefill_round_clusters). Model:
+      T = sum over the p + q prefill rounds of (a + b*new_seq + c*new_token + e*cached_token)
+          + (interval*k - p - q) * (d0 + d1*running)
+    a round shared with peers taking the widest line's row. k is the allowed integer nearest the current fit; the fit
+    is repeated, and intervals whose residual exceeds trim_mad x max(MAD, 1 ms) (a rank idle between waves, stalls) are dropped.
+    Returns coefficients (coef_s, IFIT_NAMES), R^2, residuals, per rank the split of its kept intervals' time into
+    own prefill (per term), peer-wait (rounds of peers' prefill) and decode, the kept intervals (kept_spans,
+    [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons)."""
+    import math, bisect, numpy as np
+    ev = sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
+                 and start <= e["ts"] < end), key=lambda e: e["ts"])
+    ranks = sorted({e["dp_rank"] for e in ev})
+    multi = lockstep and len(ranks) > 1
+    clusters = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], peer_tol_s) if multi else []
+    cts = [c[0] for c in clusters]
+    row = lambda g: np.array([1.0, g.get("new_seq", 0), g.get("new_token", 0), g.get("cached_token", 0)])  # noqa: E731
+    rows = []
+    for r in ranks:
+        L = [e for e in ev if e["dp_rank"] == r]
+        D = [i for i, e in enumerate(L) if e["kind"] == "Decode"]
+        for i0, i1 in zip(D, D[1:]):
+            a, b = L[i0], L[i1]
+            own = L[i0 + 1:i1]
+            x, xp, q = np.zeros(4), np.zeros(4), 0
+            if multi:
+                # rounds opened in [a - tol, b): own ones (its line is one of own; a round opened up to tol before a
+                # holds an own line dispatched after a) and peers' alone in [a - tol/2, b - tol/2) (the ranks dispatch
+                # a round within tol/2 of each other, so a peer's line up to tol/2 before a is round a's)
+                mine = {id(e) for e in own}; seen = set(); h = peer_tol_s / 2
+                for ts, members, wide in clusters[bisect.bisect_left(cts, a["ts"] - peer_tol_s):bisect.bisect_left(cts, b["ts"])]:
+                    if r in members:
+                        if id(members[r]) in mine:
+                            x += row(wide); seen.add(id(members[r]))
+                    elif a["ts"] - h <= ts < b["ts"] - h:
+                        q += 1; xp += row(wide)
+                for e in own:
+                    if id(e) not in seen:
+                        x += row(e)
+            else:
+                for e in own:
+                    x += row(e)
+            p = len(own)
+            k_lo, k_hi = max(1, math.ceil((p + q) / interval)), p + 1
+            rows.append({"rank": r, "t0": a["ts"], "t1": b["ts"], "T": b["ts"] - a["ts"], "p": p, "q": q,
+                         "x_own": x, "x_peer": xp, "running": a.get("running", 0),
+                         "ks": list(range(k_lo, max(k_lo, k_hi) + 1)), "count_conflict": k_lo > k_hi})
+    if len(rows) < 10:
+        return {"n": len(rows), "error": "too few Decode-line intervals", "valid": False,
+                "invalid_reasons": ["too few Decode-line intervals"]}
+    td0 = np.median([w["T"] / interval for w in rows if w["p"] == 0 and w["q"] == 0] or [0.03])
+    coef = np.array([0.1, 0.0, 25e-6, 0.0, td0, 0.0])
+    keep = np.ones(len(rows), bool)
+    for _ in range(6):
+        X, y = [], []
+        for w in rows:
+            pre, npre = w["x_own"] + w["x_peer"], w["p"] + w["q"]
+            best = None
+            for k in w["ks"]:
+                nd = max(interval * k - npre, 0)
+                pred = pre @ coef[:4] + nd * (coef[4] + coef[5] * w["running"])
+                if best is None or abs(w["T"] - pred) < abs(w["T"] - best[1]):
+                    best = (k, pred, nd)
+            w["k"], w["nd"] = best[0], best[2]
+            X.append(list(pre) + [w["nd"], w["nd"] * w["running"]]); y.append(w["T"])
+        X, y = np.array(X, float), np.array(y, float)
+        coef = np.linalg.lstsq(X[keep], y[keep], rcond=None)[0]
+        res = y - X @ coef
+        mad = max(float(np.median(np.abs(res[keep] - np.median(res[keep])))), 1e-3)  # >= 1 ms: dispatch jitter
+        keep = np.abs(res - np.median(res[keep])) <= trim_mad * mad
+    coef = np.linalg.lstsq(X[keep], y[keep], rcond=None)[0]
+    res = (y - X @ coef)[keep]
+    yk = y[keep]
+    split, spans = {}, {}
+    for w, kp in zip(rows, keep):
+        if not kp:
+            continue
+        s = split.setdefault(str(w["rank"]), {"intervals": 0, "time_s": 0.0, "prefill_rounds": 0, "peer_wait_rounds": 0,
+                                              "decode_rounds": 0, "prefill_s": {n: 0.0 for n in IFIT_NAMES[:4]},
+                                              "peer_wait_s": 0.0, "decode_s": 0.0})
+        s["intervals"] += 1; s["time_s"] += w["T"]; s["prefill_rounds"] += w["p"]; s["peer_wait_rounds"] += w["q"]
+        s["decode_rounds"] += int(w["nd"])
+        for n, c, v in zip(IFIT_NAMES[:4], coef[:4], w["x_own"]):
+            s["prefill_s"][n] += float(c * v)
+        s["peer_wait_s"] += float(w["x_peer"] @ coef[:4])
+        s["decode_s"] += float(w["nd"] * (coef[4] + coef[5] * w["running"]))
+        spans.setdefault(str(w["rank"]), []).append([w["t0"], w["t1"]])
+    ss = float(((yk - yk.mean()) ** 2).sum())
+    out = {"n": int(keep.sum()), "dropped_by_trim": int((~keep).sum()), "interval": interval, "lockstep": multi,
+           "ranks": len(ranks), "window_s": end - start,
+           "count_conflicts": sum(w["count_conflict"] for w in rows),
+           "coef_s": {n: float(c) for n, c in zip(IFIT_NAMES, coef)}, "r2": 1 - float((res ** 2).sum()) / ss if ss else None,
+           "residual_ms": {"rms": 1e3 * float(np.sqrt((res ** 2).mean())), "p10": 1e3 * float(np.percentile(res, 10)),
+                           "p50": 1e3 * float(np.percentile(res, 50)), "p90": 1e3 * float(np.percentile(res, 90)),
+                           "abs_p90": 1e3 * float(np.percentile(np.abs(res), 90))},
+           "mean_interval_s": float(yk.mean()), "running_max": max(w["running"] for w in rows), "split": split,
+           "kept_spans": spans}
+    out["invalid_reasons"] = interval_fit_invalid(out, ranks)
+    out["valid"] = not out["invalid_reasons"]
+    return out
+
+
+def interval_fit_invalid(f, ranks):
+    """Why an interval fit may not stand in for the line-gap split (INTERVAL_FIT_VALID; empty when valid): fewer than
+    min_ranks ranks (one replica: its idle time between turns falls inside Decode-line intervals and the fit puts it
+    into prefill), fewer than min_intervals kept intervals or more than max_dropped_share dropped, R^2 below min_r2,
+    a rank whose kept intervals cover less than min_coverage of the window, or a non-physical fit: a one-request
+    prefill round (fixed + per_request) or the cost per new token not positive, a decode round at no running request
+    or at the largest batch not positive, or a negative term in a rank's split."""
+    V, c, why = INTERVAL_FIT_VALID, f["coef_s"], []
+    if len(ranks) < V["min_ranks"] or not f["lockstep"]:
+        why.append(f"{len(ranks)} rank(s), lockstep {f['lockstep']}: idle time inside intervals is fitted as prefill")
+    if f["n"] < V["min_intervals"]:
+        why.append(f"{f['n']} kept intervals < {V['min_intervals']}")
+    if f["dropped_by_trim"] > V["max_dropped_share"] * (f["n"] + f["dropped_by_trim"]):
+        why.append(f"{f['dropped_by_trim']} of {f['n'] + f['dropped_by_trim']} intervals dropped")
+    if f["r2"] is None or f["r2"] < V["min_r2"]:
+        why.append(f"R2 {f['r2']} < {V['min_r2']}")
+    for r in ranks:
+        s = f["split"].get(str(r))
+        cov = s["time_s"] / f["window_s"] if s and f["window_s"] > 0 else 0.0
+        if cov < V["min_coverage"]:
+            why.append(f"rank {r} kept intervals cover {cov:.2f} of the window < {V['min_coverage']}")
+        if s and (sum(s["prefill_s"].values()) < 0 or s["peer_wait_s"] < 0 or s["decode_s"] < 0):
+            why.append(f"rank {r} has a negative prefill, peer-wait or decode time")
+    if c["fixed_per_round"] + c["per_request"] <= 0 or c["per_new_token"] <= 0:
+        why.append("one-request prefill round or per-new-token cost not positive")
+    if min(c["decode_round"], c["decode_round"] + c["decode_per_running"] * f["running_max"]) <= 0:
+        why.append(f"decode round not positive between 0 and {f['running_max']} running requests")
+    return why
+
+
+def interval_fit_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py interval-fit", description=interval_fit.__doc__.split("\n")[0])
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--decode-log-interval", type=int, default=40)
+    ap.add_argument("--no-lockstep", action="store_true")
+    ap.add_argument("--trim-mad", type=float, default=4.0)
+    ap.add_argument("--peer-tol-ms", type=float, default=50.0)
+    ap.add_argument("--out-json")
+    a = ap.parse_args(argv)
+    events = []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            events += parse_lines(fh)
+    name, s, e = parse_window(a.window)
+    if s is None or e is None:
+        ap.error("--window needs START and END")
+    f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep)
+    print(f"== {name} interval-fit (n={f.get('n')}, trimmed {f.get('dropped_by_trim')}, lockstep {f.get('lockstep')}, "
+          f"valid {f['valid']}{'' if f['valid'] else ': ' + '; '.join(f['invalid_reasons'])})")
+    if "error" in f:
+        print(" ", f["error"]); return 1
+    c = f["coef_s"]
+    print(f" T = rounds x ({c['fixed_per_round']*1e3:.2f} ms + {c['per_request']*1e3:.2f} ms/request + "
+          f"{c['per_new_token']*1e6:.2f} us/new token + {c['per_cached_token']*1e9:.3f} ns/cached token) + decode rounds x "
+          f"({c['decode_round']*1e3:.2f} ms + {c['decode_per_running']*1e3:.3f} ms/running)  R2={f['r2']:.3f}")
+    print(" residual ms: " + " ".join(f"{k}={v:.0f}" for k, v in f["residual_ms"].items())
+          + f" (mean interval {f['mean_interval_s']:.2f} s, round-count conflicts {f['count_conflicts']})")
+    for r, s_ in f["split"].items():
+        pf = sum(s_["prefill_s"].values())
+        print(f" rank{r}: {s_['intervals']} intervals {s_['time_s']:.1f}s; prefill {s_['prefill_rounds']} rounds {pf:.1f}s ("
+              + ", ".join(f"{k} {v:.1f}s" for k, v in s_["prefill_s"].items())
+              + f"); peer-wait {s_['peer_wait_rounds']} rounds {s_['peer_wait_s']:.1f}s; decode {s_['decode_rounds']} rounds {s_['decode_s']:.1f}s")
+    if a.out_json:
+        json.dump(f, open(a.out_json, "w"), indent=1)
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["interval-fit"]:
+        sys.exit(interval_fit_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["round-sizes"]:
+        sys.exit(round_sizes_main(sys.argv[2:]))
     if sys.argv[1:2] == ["dp-spread"]:
         sys.exit(dp_spread_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefill"]:

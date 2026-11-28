@@ -98,6 +98,44 @@ def hidden_decode_log(T, finish_in_gap=False):
     return lines
 
 
+def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill=0.12, gen=700.0):
+    """Attention-DP ranks as the engine logs them (batch_log.py interval-fit, e2e_decompose.py --decode-log-interval):
+    every round all ranks dispatch together and the round lasts its slowest rank; each rank counts every round, logs a
+    Prefill line per prefill round and a Decode line only on a decode round whose count is a multiple of `interval`.
+    Prefill round = 60 ms + 20 ms/request + 25 us/new token + 100 ns/cached token, decode round = 30 ms (10 running),
+    each round +-2 ms of jitter.
+    Returns (lines, truth): truth per rank the seconds of own prefill, peer-wait (its decode rounds lasting a peer's
+    prefill) and decode, and the time from its first to its last Decode line."""
+    import random
+    rng = random.Random(seed)
+    t, lines = T, []
+    hist, dec = [], {r: [] for r in range(ranks)}  # (t, dur, {rank: prefilled}) per round; Decode-line times
+    for step in range(1, rounds + 1):
+        cost = {}
+        for r in range(ranks):
+            if rng.random() < p_prefill:
+                seq = rng.choice([1, 1, 1, 2, 3]); tok = rng.choice([200, 900, 2500, 4000, 8192])
+                cached = rng.choice([0, 0, 40_000, 120_000])
+                lines.append(batch(t + 0.0005 * r, "Prefill", r, new_seq=seq, new_token=tok, cached_token=cached,
+                                   running_req=10))
+                cost[r] = 0.060 + 0.020 * seq + 25e-6 * tok + 100e-9 * cached
+            elif step % interval == 0:
+                lines.append(batch(t + 0.0005 * r, "Decode", r, running_req=10, gen=gen))
+                dec[r].append(t)
+        dur = max([0.030] + list(cost.values())) + rng.uniform(-0.002, 0.002)  # dispatch jitter
+        hist.append((t, dur, cost))
+        t += dur
+    truth = {}
+    for r in range(ranks):
+        lo, hi = dec[r][0], dec[r][-1]
+        d = {"prefill_s": 0.0, "peer_wait_s": 0.0, "decode_s": 0.0, "span_s": hi - lo}
+        for t0, dur, cost in hist:
+            if lo <= t0 < hi:
+                d["prefill_s" if r in cost else "peer_wait_s" if cost else "decode_s"] += dur
+        truth[r] = d
+    return lines, truth
+
+
 def evalscope_db(path: Path, rows) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(path)
