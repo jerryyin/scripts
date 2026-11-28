@@ -29,12 +29,12 @@ profiling/
 - `analyze_trace.py --categories MAP.json --out DIR TRACE...` — splits a decode loop into steps
   (by graph launches, or by GPU idle gaps) and attributes each step's kernel time to categories
   given by an ordered regex map (a project supplies its own map, for example
-  `tokenspeed/step-timing/categories.json`). Stdlib only. On ROCm 7 with PyTorch 2.14, PyTorch's
-  profiler recorded no GPU kernels for TokenSpeed (kineto thread error) and `rocprofv3`
-  kernel tracing deadlocked multi-GPU servers; check both before relying on a trace.
-  At TokenSpeed c4dde966 on ROCm 10.2 / PyTorch 2.15, `/start_profile` still records no GPU kernels
-  (cpu_op only, even with `HSA_TOOLS_DISABLE_REGISTER=0`), and a TokenSpeed TP4 server started under
-  `prof.sh trace` with `PROF_TRACE_OUT` (below) ran and traced all four ranks without a deadlock.
+  `tokenspeed/step-timing/categories.json`). Stdlib only. PyTorch's profiler (TokenSpeed's
+  `/start_profile`) recorded no GPU kernels for TokenSpeed on ROCm 7 / PyTorch 2.14 (kineto thread
+  error) nor on ROCm 10.2 / PyTorch 2.15 (cpu_op only, even with `HSA_TOOLS_DISABLE_REGISTER=0`);
+  `rocprofv3` kernel tracing deadlocked multi-GPU servers on ROCm 7 but not on ROCm 10.2, where a
+  TokenSpeed TP4 server started under `prof.sh trace` with `PROF_TRACE_OUT` (below) traced all four
+  ranks. Check both before relying on a trace.
   `--step-mode anchor --anchor REGEX` starts a step at every kernel matching REGEX (a rocprofv3 trace
   has no graph-launch events), `--window START:END` keeps the kernels that start START..END s after
   the rank's first kernel and `--segment K [--segment-gap 0.5]` the K-th stretch of GPU activity between
@@ -93,8 +93,8 @@ profiling/
   `PROF_WRAP_BIN=$(command -v ts)` and `PROF_TRACE_OUT` in the server job's `--env-file`). rocprofv3
   attach mode (`--attach PID`) does not work on a TokenSpeed rank: the scheduler process has no
   `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
-  Kernel durations in such a trace include about 2.7 us per kernel of tracing cost (a TP4 batch-1
-  decode step of 1459 kernels: 13.8 ms traced, 10.0 ms untraced).
+  Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus
+  untraced step time) / kernels per step before reading absolute times.
 - `prof.sh att <cmd>` — ATT capture. Resolves ROCm without requiring `/opt/rocm` to exist
   (works on therock images, where ROCm lives inside the venv). Every capture archives its
   effective config and environment beside the output, so a trace can always be traced back
@@ -153,5 +153,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py -q    # no GPU required
 ```
