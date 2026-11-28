@@ -52,6 +52,10 @@ chunk and its first decode round (e.g. the first decode after a 50,000-token pre
 in different slices is in neither; a gap split at Finish lines (finish_split_gaps above) ends requests and
 waits for arrivals, so it is not a boundary. The per-rank stdout line prints it as p2d=n/median/max s, stalls N.
 
+--predict-intvty (with --step-table): the median and P90 interactivity of an AgentX run predicted from the step
+table and the achieved acceptance over the requests of the AIPerf export (--intvty-export, default the
+--window-from-aiperf file), with a batch-2 term for overlapping requests; see predict_intvty.
+
 --samples SAMPLES_JSONL (repeatable; amd-tracking apps/shared/gpu_admission.py samples, e.g. the load window's
 and the measurement window's) adds gpu_activity to every stall record: the per-GPU activity, state and timeline
 of profiling/gpu_activity.py for three windows, before_prefill (--samples-window s before the last Prefill/Mix
@@ -583,6 +587,123 @@ def step_table(log, interval, window=None, long_factor=1.5):
     out["prefill_held"] = {"gaps": len(held), "excess_decode_time_s_summed_over_ranks": ex,
                            "time_s_summed_over_ranks": sum(g for _, _, g, _ in held)}
     return out
+
+
+def _infx_percentile(values, p):
+    """Linear interpolation between closest ranks, p in 0-100 (InferenceX infx/results/agentic/common.py
+    percentile, which its AgentX interactivity uses)."""
+    if not values:
+        return None
+    v = sorted(values); k = (len(v) - 1) * p / 100; f = int(k)
+    return v[f] if f + 1 >= len(v) else v[f] + (k - f) * (v[f + 1] - v[f])
+
+
+def _metric(rec, key):
+    v = rec.get("metrics", {}).get(key)
+    return v.get("value") if isinstance(v, dict) else v
+
+
+def predict_intvty(st, export, rank=None, min_bin_n=3):
+    """--predict-intvty: median and P90 interactivity (1 / percentile of per-request ITL, InferenceX's AgentX
+    definition) predicted from a step table (step_table) and the AIPerf profile_export.jsonl's requests.
+
+    Request i (a profiling record without error, InferenceX's load_records rule, OSL >= 2) decodes n_i = OSL_i - 1
+    tokens in R_i = ceil(n_i / A) rounds, A = the rank's clean_all accept_len_mean (achieved tokens per round), so
+    ITL_i = s_i R_i / n_i. "binned": s_i = the batch-1 median step of the request's context bucket (ISL + OSL/2;
+    a bs1 bin with at least min_bin_n clean gaps, else clean_all); "flat": s_i = clean_all's median; "+overlap":
+    s_i = (1 - f_i) s_bs1 + f_i s_bs2, f_i the fraction of the request's decode interval [start + TTFT, end] that
+    another request (any phase, no error) was in flight, s_bs2 the bs2 bin of its bucket, else the median of the
+    bs2 bins, else s_bs1 overall. Also the export's own ITL percentiles (full_response_inter_token_latency, else
+    inter_token_latency), per agent depth (0 / subagent) the requests' median ITL and mean overlap, and the
+    decode-token (OSL) share by context bucket."""
+    ranks = st["ranks"]
+    rank = str(rank) if rank is not None else ("0" if "0" in ranks else sorted(ranks)[0])
+    r = ranks[rank]; allb = r["clean_all"]
+    A = allb["accept_len_mean"]; step = allb["step_ms_median"] / 1e3
+    if not A or not step:
+        raise SystemExit(f"{st['log']}: rank {rank} has no clean decode step or acceptance for --predict-intvty")
+    bins = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()
+            if k.startswith("bs1/") and v["n"] >= min_bin_n}
+    bins2 = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()
+             if k.startswith("bs2/") and v["n"] >= min_bin_n}
+    step2 = statistics.median(bins2.values()) if bins2 else step
+    recs = [json.loads(line) for line in open(export) if line.strip()]
+    ok = [x for x in recs if not x.get("error") and x.get("metadata", {}).get("request_start_ns") is not None
+          and x["metadata"].get("request_end_ns") is not None]
+    iv = [(x["metadata"]["request_start_ns"], x["metadata"]["request_end_ns"]) for x in ok]
+
+    def overlap(x):
+        md = x["metadata"]; s0, e0 = md["request_start_ns"], md["request_end_ns"]
+        d0 = s0 + (_metric(x, "time_to_first_token") or 0) * 1e6
+        segs = sorted((max(a, d0), min(c, e0)) for a, c in iv if (a, c) != (s0, e0) and a < e0 and c > d0)
+        tot = 0; cur = None
+        for a, c in segs:
+            if cur and a <= cur[1]:
+                cur = (cur[0], max(cur[1], c))
+            else:
+                if cur:
+                    tot += cur[1] - cur[0]
+                cur = (a, c)
+        if cur:
+            tot += cur[1] - cur[0]
+        return tot / (e0 - d0) if e0 > d0 else 0.0
+
+    pred, flat, ov, meas, dist, depth = [], [], [], [], {}, {}
+    for x in ok:
+        if x.get("metadata", {}).get("benchmark_phase", "profiling") != "profiling":
+            continue
+        osl, isl = _metric(x, "output_sequence_length"), _metric(x, "input_sequence_length")
+        if not osl or osl < 2:
+            continue
+        n = osl - 1; b = ctx_bucket(isl + osl / 2)
+        dist[b] = dist.get(b, 0) + osl
+        s1 = bins.get(b, step); rounds = math.ceil(n / A); f = overlap(x)
+        pred.append(s1 * rounds / n); flat.append(step * rounds / n)
+        ov.append(((1 - f) * s1 + f * bins2.get(b, step2)) * rounds / n)
+        v = _metric(x, "full_response_inter_token_latency") or _metric(x, "inter_token_latency")
+        if v:
+            meas.append(v / 1e3)
+            depth.setdefault(str(int(bool(x["metadata"].get("agent_depth")))), []).append((v, f))
+    inv = lambda vals, p: (1 / q if (q := _infx_percentile(vals, p)) else None)  # noqa: E731
+    total = sum(dist.values())
+    return {"rank": rank, "export": export, "accept_len": A, "step_ms": step * 1e3, "step_bs2_ms": step2 * 1e3,
+            "bs1_bins_ms": {k: v * 1e3 for k, v in bins.items()}, "bs2_bins_ms": {k: v * 1e3 for k, v in bins2.items()},
+            "a_over_step": A / step, "n_requests": len(pred),
+            "pred_median": inv(pred, 50), "pred_p90": inv(pred, 90),
+            "pred_flat_median": inv(flat, 50), "pred_flat_p90": inv(flat, 90),
+            "pred_overlap_median": inv(ov, 50), "pred_overlap_p90": inv(ov, 90),
+            "export_median": inv(meas, 50), "export_p90": inv(meas, 90),
+            "by_agent_depth": {k: {"n": len(v), "median_itl_ms": statistics.median(a for a, _ in v),
+                                   "mean_overlap": statistics.mean(f for _, f in v)} for k, v in sorted(depth.items())},
+            "decode_tokens_by_context": {k: {"tokens": dist[k], "share": dist[k] / total}
+                                         for k in sorted(dist, key=lambda k: (k == "other", int(k.split("k")[0]) if k != "other" else 0))}}
+
+
+def predict_intvty_markdown(rows):
+    """Three tables for --predict-intvty rows [(label, predict_intvty result)]: predictions against the export's
+    own percentiles, agent depth, and the decode-token share by context."""
+    pct = lambda a, b: f"{100 * (a - b) / b:+.1f}%" if a and b else "-"  # noqa: E731
+    f1 = lambda v: fmt(v, ".1f")  # noqa: E731
+    out = ["| run | A (tok/round) | step bs1 ms | step bs2 ms | A/step | pred median (binned) | pred P90 (binned) | "
+           "pred median (+overlap) | pred P90 (+overlap) | export median | export P90 | median err (+overlap) | "
+           "P90 err (+overlap) | P90 err (flat A/step) |", "|" + "---|" * 14]
+    for label, x in rows:
+        out.append(f"| {label} | {x['accept_len']:.3f} | {x['step_ms']:.2f} | {x['step_bs2_ms']:.2f} | {x['a_over_step']:.1f} | "
+                   f"{f1(x['pred_median'])} | {f1(x['pred_p90'])} | {f1(x['pred_overlap_median'])} | {f1(x['pred_overlap_p90'])} | "
+                   f"{f1(x['export_median'])} | {f1(x['export_p90'])} | {pct(x['pred_overlap_median'], x['export_median'])} | "
+                   f"{pct(x['pred_overlap_p90'], x['export_p90'])} | {pct(x['a_over_step'], x['export_p90'])} |")
+    out += ["", "| run | depth-0 requests: n, median ITL ms, mean decode overlap | subagent requests: n, median ITL ms, mean decode overlap |",
+            "|---|---|---|"]
+    for label, x in rows:
+        cell = lambda d: f"{d['n']}, {d['median_itl_ms']:.3f}, {d['mean_overlap']:.2f}" if d else "-"  # noqa: E731
+        out.append(f"| {label} | {cell(x['by_agent_depth'].get('0'))} | {cell(x['by_agent_depth'].get('1'))} |")
+    buckets = sorted({b for _, x in rows for b in x["decode_tokens_by_context"]},
+                     key=lambda k: (k == "other", int(k.split("k")[0]) if k != "other" else 0))
+    out += ["", "| context (ISL + OSL/2) | " + " | ".join(label for label, _ in rows) + " |", "|---|" + "---|" * len(rows)]
+    for b in buckets:
+        out.append(f"| {b} | " + " | ".join(f"{100 * x['decode_tokens_by_context'][b]['share']:.1f}%"
+                                            if b in x["decode_tokens_by_context"] else "-" for _, x in rows) + " |")
+    return "\n".join(out) + "\n"
 
 
 def step_markdown(st):
@@ -1190,6 +1311,14 @@ def main():
     ap.add_argument("--step-table", action="store_true",
                     help="also give decode round time by running batch and context (needs --decode-log-interval)")
     ap.add_argument("--out-json")
+    ap.add_argument("--predict-intvty", action="store_true",
+                    help="with --step-table: predict median and P90 interactivity from the step table and the "
+                         "achieved acceptance (batch-1 step by context bucket, batch-2 term for decode overlap) over "
+                         "the requests of --intvty-export (default: the run's --window-from-aiperf export), beside "
+                         "the export's own ITL percentiles; prints the decode-token share by context")
+    ap.add_argument("--intvty-export", action="append", default=[],
+                    help="profile_export.jsonl whose requests --predict-intvty predicts, per --log (e.g. the full "
+                         "run's export when --window-from-aiperf is a shortened one)")
     ap.add_argument("--samples", action="append", default=[], metavar="SAMPLES_JSONL",
                     help="amd-tracking gpu_admission.py samples.jsonl (repeatable: load window and measurement windows): "
                     "add gpu_activity (per GPU busy, own cu_occupancy, queues, SDMA delta) before, during and after "
@@ -1280,11 +1409,15 @@ def main():
     runs = []
     if a.step_table and not a.decode_log_interval:
         ap.error("--step-table needs --decode-log-interval")
+    if a.predict_intvty and (not a.step_table or len(a.intvty_export or a.window_from_aiperf) < len(a.log)):
+        ap.error("--predict-intvty needs --step-table and, per --log, --intvty-export or --window-from-aiperf")
     for i, lg in enumerate(a.log):
         win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
         r = decompose(lg, a.prompt_tokens, window=win)
         if a.step_table:
             r["step_table"] = step_table(lg, a.decode_log_interval, win)
+        if a.predict_intvty:
+            r["intvty_prediction"] = predict_intvty(r["step_table"], (a.intvty_export or a.window_from_aiperf)[i])
         r["label"] = a.label[i] if i < len(a.label) else os.path.basename(lg)
         if i < len(a.evalscope):
             es = evalscope(a.evalscope[i]); r["evalscope"] = es
@@ -1331,6 +1464,9 @@ def main():
                 print(f" rank{k}: prefill-held gaps={x['prefill_held_gaps']} "
                       f"prefill rounds with decode resident={x['prefill_rounds_with_decode_resident']}")
             print(step_markdown(r["step_table"]), end="")
+    if a.predict_intvty:
+        print("== interactivity prediction (--predict-intvty)")
+        print(predict_intvty_markdown([(r["label"], r["intvty_prediction"]) for r in runs]), end="")
 
 
 if __name__ == "__main__":

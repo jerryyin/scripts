@@ -671,3 +671,84 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def _pctl(values, p):
+    """InferenceX's linear-interpolation percentile (infx/results/agentic/common.py), p in 0-100."""
+    v = sorted(values); k = (len(v) - 1) * p / 100; f = int(k)
+    return v[f] if f + 1 >= len(v) else v[f] + (k - f) * (v[f + 1] - v[f])
+
+
+def _export(path, rows):
+    """profile_export.jsonl rows (phase, start_s, ttft_ms, end_s, isl, osl, itl_ms, agent_depth, error)."""
+    out = []
+    for phase, start, ttft, end, isl, osl, itl, depth, err in rows:
+        rec = {"metadata": {"benchmark_phase": phase, "request_start_ns": int(start * 1e9),
+                            "request_end_ns": int(end * 1e9), "agent_depth": depth},
+               "metrics": {"time_to_first_token": {"value": ttft}, "input_sequence_length": {"value": isl},
+                           "output_sequence_length": {"value": osl},
+                           "full_response_inter_token_latency": {"value": itl}}}
+        if err:
+            rec["error"] = {"type": "x"}
+        out.append(json.dumps(rec) + "\n")
+    Path(path).write_text("".join(out))
+
+
+def test_predict_intvty_binned_flat_and_overlap_terms() -> None:
+    """--predict-intvty (r0004-p0's probe-a): ITL_i = s_i ceil((OSL_i - 1) / A) / (OSL_i - 1); s_i the batch-1 step of
+    the request's context bucket (bins with >= 3 gaps, else clean_all), with the overlap term
+    (1 - f_i) s_bs1 + f_i s_bs2; interactivity = 1 / InferenceX percentile; decode tokens by context."""
+    e2e = load("e2e_decompose.py")
+    st = {"log": "x", "ranks": {"0": {
+        "clean_all": {"accept_len_mean": 3.5, "step_ms_median": 10.0},
+        "clean_steps": {"bs1/256k-512k": {"n": 5, "step_ms_median": 10.5},
+                        "bs1/0k-32k": {"n": 2, "step_ms_median": 9.0},     # n < 3: clean_all instead
+                        "bs2/256k-512k": {"n": 4, "step_ms_median": 12.0}}}}}
+    with tempfile.TemporaryDirectory() as d:
+        pe = Path(d) / "profile_export.jsonl"
+        _export(pe, [("warmup", -5, 0, 1.1, 1000, 50, 9.0, 0, False),        # overlaps r1's decode by 1.0 s
+                     ("profiling", 0, 100, 10, 300000, 701, 3.1, 0, False),   # r1: 256k-512k, 200 rounds
+                     ("profiling", 2, 0, 3, 5000, 100, 9.9, 0, True),         # errored: neither request nor overlap
+                     ("profiling", 5, 0, 7.5, 10000, 351, 3.3, 1, False),     # r2: subagent inside r1, 100 rounds
+                     ("profiling", 20, 0, 21, 10000, 1, 1.0, 0, False)])      # OSL 1: no ITL
+        x = e2e.predict_intvty(st, str(pe))
+    r1, r2 = 10.5e-3 * 200 / 700, 10.0e-3 * 100 / 350
+    f1 = (1.0 + 2.5) / 9.9
+    o1 = ((1 - f1) * 10.5e-3 + f1 * 12.0e-3) * 200 / 700
+    o2 = 12.0e-3 * 100 / 350  # f = 1, no bs2 bin of 0k-32k: the median of the bs2 bins
+    assert (x["n_requests"], x["accept_len"], x["step_bs2_ms"]) == (2, 3.5, 12.0)
+    assert math.isclose(x["pred_median"], 1 / _pctl([r1, r2], 50)) and math.isclose(x["pred_p90"], 1 / _pctl([r1, r2], 90))
+    flat = [10e-3 * 200 / 700, 10e-3 * 100 / 350]
+    assert math.isclose(x["pred_flat_p90"], 1 / _pctl(flat, 90))
+    assert math.isclose(x["pred_overlap_median"], 1 / _pctl([o1, o2], 50))
+    assert math.isclose(x["pred_overlap_p90"], 1 / _pctl([o1, o2], 90))
+    assert math.isclose(x["export_p90"], 1 / _pctl([3.1e-3, 3.3e-3], 90))
+    assert math.isclose(x["a_over_step"], 350.0)
+    assert x["by_agent_depth"]["1"]["n"] == 1 and x["by_agent_depth"]["1"]["mean_overlap"] == 1.0
+    assert math.isclose(x["by_agent_depth"]["0"]["mean_overlap"], f1)
+    assert {k: v["tokens"] for k, v in x["decode_tokens_by_context"].items()} == {"0k-32k": 351, "256k-512k": 701}
+    md = e2e.predict_intvty_markdown([("p", x)]).splitlines()
+    assert md[2].startswith("| p | 3.500 | 10.00 | 12.00 | 350.0 |"), md[2]
+    assert "| 256k-512k | 66.6% |" in md
+
+
+def test_predict_intvty_cli_and_existing_output_unchanged() -> None:
+    """--predict-intvty on the AgentX C=1 fixture adds its section after the step table and intvty_prediction to
+    the JSON; without it the stdout and JSON carry neither."""
+    with tempfile.TemporaryDirectory() as d:
+        write_agentic_c1(d)
+        log, pe = Path(d) / "server.log", Path(d) / "profile_export.jsonl"
+        base = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--window-from-aiperf", str(pe),
+                "--step-table", "--decode-log-interval", "40"]
+        plain = subprocess.run(base + ["--out-json", str(Path(d) / "a.json")], capture_output=True, text=True, check=True)
+        pred = subprocess.run(base + ["--out-json", str(Path(d) / "b.json"), "--predict-intvty"],
+                              capture_output=True, text=True, check=True)
+        assert pred.stdout.startswith(plain.stdout)
+        assert "intvty" not in plain.stdout and "intvty_prediction" not in json.loads((Path(d) / "a.json").read_text())[0]
+        extra = pred.stdout[len(plain.stdout):].splitlines()
+        assert extra[0] == "== interactivity prediction (--predict-intvty)"
+        x = json.loads((Path(d) / "b.json").read_text())[0]["intvty_prediction"]
+        assert x["accept_len"] == 3.5 and math.isclose(x["step_ms"], 10.66, abs_tol=1e-3)
+        bad = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--predict-intvty",
+                              "--out-json", str(Path(d) / "c.json")], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--predict-intvty needs --step-table" in bad.stderr
