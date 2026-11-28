@@ -13,6 +13,7 @@ profiling/
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
 ├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
 ├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
+├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
 ├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
 ├── test_graph_event_smoke.py  # non-GPU unit tests for its second-replay verdict (pytest)
 ├── dist_timing.py        # per-call event timing of a call every torch.distributed rank makes together
@@ -34,6 +35,14 @@ profiling/
   At TokenSpeed c4dde966 on ROCm 10.2 / PyTorch 2.15, `/start_profile` still records no GPU kernels
   (cpu_op only, even with `HSA_TOOLS_DISABLE_REGISTER=0`), and a TokenSpeed TP4 server started under
   `prof.sh trace` with `PROF_TRACE_OUT` (below) ran and traced all four ranks without a deadlock.
+  `--step-mode anchor --anchor REGEX` starts a step at every kernel matching REGEX (a rocprofv3 trace
+  has no graph-launch events), `--window START:END` keeps the kernels that start START..END s after
+  the rank's first kernel and `--segment K [--segment-gap 0.5]` the K-th stretch of GPU activity between
+  idle periods (one client phase of a whole-server trace, `-1` the last); `--detail [--detail-step I] [--layer-anchor REGEX]` writes
+  `step_kernels.csv` (every kernel of one step in GPU order with its duration, the idle gap before
+  it and its category) and `layers.csv` (the step cut at every `--layer-anchor` kernel: kernels,
+  busy and idle time and per-category time per segment), and the step's wall, kernel-busy time and
+  idle fraction in `report.md`. Tested without a GPU in `test_analyze_trace.py`.
   For a per-kernel-symbol summary without steps, amd-tracking has
   `skills/inference_engine/kernel-profile/scripts/summarize_trace.py`.
 - `graph_event_smoke.py OUT.json` — on one idle GPU, checks that `torch.cuda.Event(enable_timing=True,
@@ -144,5 +153,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py -q    # no GPU required
 ```

@@ -1,0 +1,72 @@
+"""Non-GPU tests of analyze_trace.py's anchor step split and per-kernel detail (pytest)."""
+import csv
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _write_trace(path):
+    # two steps of: A (anchor), L (layer start) x2 each followed by g, then s; times in ns
+    rows, t = [], 1_000_000
+    for _step in range(3):
+        for name, dur, gap in [("A_embed", 2000, 0), ("L_pre", 3000, 1000), ("g_gemm", 5000, 2000),
+                               ("L_pre", 3000, 1000), ("g_gemm", 5000, 0), ("s_argmax", 1000, 4000)]:
+            t += gap
+            rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + dur,
+                         "Agent_Id": "1", "Queue_Id": "0"})
+            t += dur
+        t += 10_000
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_anchor_detail(tmp_path):
+    trace = tmp_path / "t_kernel_trace.csv"
+    _write_trace(trace)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [{"category": "gemm", "regex": "gemm"},
+                                               {"category": "pre", "regex": "L_pre"}], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats),
+                    "--out", str(out), "--step-mode", "anchor", "--anchor", "^A_", "--layer-anchor", "^L_",
+                    "--skip-steps", "0", "--detail", "--detail-step", "1", str(trace)],
+                   check=True, capture_output=True)
+    steps = list(csv.DictReader(open(out / "steps.csv")))
+    assert len(steps) == 3
+    # a step: 19 us of kernels + 8 us of gaps + 10 us after it = 37 us between anchors
+    assert float(steps[0]["wall_us"]) == 37.0
+    assert float(steps[0]["busy_us"]) == 19.0
+    ks = list(csv.DictReader(open(out / "step_kernels.csv")))
+    assert [k["kernel"] for k in ks] == ["A_embed", "L_pre", "g_gemm", "L_pre", "g_gemm", "s_argmax"]
+    assert [float(k["gap_before_us"]) for k in ks] == [0.0, 1.0, 2.0, 1.0, 0.0, 4.0]
+    assert [int(k["segment"]) for k in ks] == [0, 1, 1, 2, 2, 2]
+    layers = {int(r["segment"]): r for r in csv.DictReader(open(out / "layers.csv"))}
+    assert int(layers[1]["n_kernels"]) == 2 and float(layers[1]["idle_gap_us"]) == 3.0
+    assert int(layers[2]["n_kernels"]) == 3 and float(layers[2]["gemm_us"]) == 5.0
+    assert "idle fraction" in (out / "report.md").read_text()
+
+
+def test_segment_select(tmp_path):
+    trace = tmp_path / "t_kernel_trace.csv"
+    _write_trace(trace)
+    rows = list(csv.DictReader(open(trace)))
+    # a second phase 2 s later: one anchored step of two kernels
+    t = int(rows[-1]["End_Timestamp"]) + 2_000_000_000
+    with open(trace, "a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        for name, s0 in (("A_embed", 0), ("g_gemm", 3000)):
+            w.writerow({"Kernel_Name": name, "Start_Timestamp": t + s0, "End_Timestamp": t + s0 + 2000,
+                        "Agent_Id": "1", "Queue_Id": "0"})
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    for seg, n in (("0", 3), ("-1", 1)):
+        out = tmp_path / f"out{seg}"
+        subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats),
+                        "--out", str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0",
+                        "--segment", seg, str(trace)], check=True, capture_output=True)
+        assert len(list(csv.DictReader(open(out / "steps.csv")))) == n

@@ -15,6 +15,16 @@ Step boundaries:
           Requires CPU activity in the trace (default activities CPU+GPU).
   gap:    split the GPU kernel timeline where the GPU is idle > --gap-us (works
           for rocprofv3 and for traces without runtime events).
+  anchor: a step starts at every kernel whose name matches --anchor (the first kernel of
+          the decode graph, e.g. from a rocprofv3 attach trace that has no runtime events).
+Per-kernel detail (--detail): for one analysed step (default the one with the median wall
+time) step_kernels.csv lists every kernel in GPU start order with its duration, the GPU idle
+gap before it (start minus the latest end of all earlier kernels of the step, any queue) and
+its category; with --layer-anchor REGEX the step is cut into segments at every kernel matching
+it (one per layer) and layers.csv gives each segment's kernel count, busy/idle time and
+per-category time. --window START:END keeps only kernels starting START..END s after the rank's
+first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
+idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
 Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
 collective_wait.csv, report.md
 """
@@ -126,6 +136,66 @@ def split_steps(kernels, launches, mode, gap_us):
     return steps
 
 
+def split_anchor(kernels, rx):
+    kernels = sorted(kernels)
+    steps, cur = [], None
+    for k in kernels:
+        if rx.search(k[2]):
+            if cur:
+                steps.append((cur[0][0], cur))
+            cur = [k]
+        elif cur is not None:
+            cur.append(k)
+    if cur:
+        steps.append((cur[0][0], cur))
+    return steps
+
+
+def activity_segments(kernels, gap_us):
+    """Kernels split where the GPU is idle longer than gap_us (start minus the latest earlier end)."""
+    segs, cur, last_end = [], [], None
+    for k in sorted(kernels):
+        if last_end is not None and k[0] - last_end > gap_us:
+            segs.append(cur)
+            cur = []
+        cur.append(k)
+        last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def kernel_rows(ks, pats, default, cache, layer_rx=None):
+    """Kernels of one step in GPU start order: offset, duration, idle gap before (vs. the latest end of
+    all earlier kernels, any queue), category and layer segment (cut at layer_rx matches; 0 = before
+    the first match)."""
+    rows, last_end, seg = [], None, 0
+    t0 = min(k[0] for k in ks)
+    for k in sorted(ks):
+        if layer_rx is not None and layer_rx.search(k[2]):
+            seg += 1
+        gap = 0.0 if last_end is None else max(0.0, k[0] - last_end)
+        rows.append(dict(offset_us=k[0] - t0, dur_us=k[1], gap_us=gap, name=k[2], queue=k[3],
+                         cat=categorize(k[2], pats, default, cache), segment=seg))
+        last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
+    return rows
+
+
+def segment_table(rows, cats):
+    """Per segment: kernel count, summed duration, summed idle gap, span and per-category duration."""
+    segs = {}
+    for r in rows:
+        d = segs.setdefault(r["segment"], dict(n=0, dur=0.0, gap=0.0, start=r["offset_us"], end=0.0,
+                                               cat=defaultdict(float), cat_n=defaultdict(int)))
+        d["n"] += 1
+        d["dur"] += r["dur_us"]
+        d["cat"][r["cat"]] += r["dur_us"]
+        d["cat_n"][r["cat"]] += 1
+        d["gap"] += r["gap_us"]
+        d["end"] = max(d["end"], r["offset_us"] + r["dur_us"])
+    return segs
+
+
 def med(xs):
     return statistics.median(xs) if xs else 0.0
 
@@ -136,11 +206,24 @@ def main():
     ap.add_argument("--categories", required=True,
                     help='ordered kernel-name map {"categories": [{"category", "regex"}], "default"}')
     ap.add_argument("--out", required=True)
-    ap.add_argument("--step-mode", choices=["launch", "gap"], default="launch")
+    ap.add_argument("--step-mode", choices=["launch", "gap", "anchor"], default="launch")
+    ap.add_argument("--anchor", help="regex of the first kernel of a step (--step-mode anchor)")
+    ap.add_argument("--layer-anchor", help="regex of the first kernel of a layer (segments in --detail)")
+    ap.add_argument("--window", help="START:END seconds after a rank's first kernel; only kernels starting inside")
+    ap.add_argument("--segment", type=int,
+                    help="keep only the K-th activity segment (Python index, -1 = last) of a rank's kernels, segments "
+                         "separated by GPU idle > --segment-gap s (one client phase of a whole-server trace)")
+    ap.add_argument("--segment-gap", type=float, default=0.5)
+    ap.add_argument("--detail", action="store_true", help="write step_kernels.csv and layers.csv for one step")
+    ap.add_argument("--detail-step", type=int, help="index of the analysed step to detail (default: median wall)")
     ap.add_argument("--gap-us", type=float, default=300.0)
     ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
     ap.add_argument("--top", type=int, default=30)
     a = ap.parse_args()
+    if a.step_mode == "anchor" and not a.anchor:
+        ap.error("--step-mode anchor needs --anchor")
+    anchor_rx = re.compile(a.anchor) if a.anchor else None
+    layer_rx = re.compile(a.layer_anchor) if a.layer_anchor else None
     pats, default = load_categories(a.categories)
     cats = [c for c, _ in pats] + [default]
     os.makedirs(a.out, exist_ok=True)
@@ -151,8 +234,17 @@ def main():
         data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
         for sub, (kernels, launches) in data.items():
             rk = rank_label(p, i) if sub == "main" else f"{rank_label(p, i)}:{sub}"
-            mode = a.step_mode if launches else "gap"
-            steps = split_steps(kernels, launches, mode, a.gap_us)
+            if a.window and kernels:
+                w0, w1 = (float(x) for x in a.window.split(":"))
+                first = min(k[0] for k in kernels)
+                kernels = [k for k in kernels if w0 * 1e6 <= k[0] - first <= w1 * 1e6]
+            if a.segment is not None and kernels:
+                kernels = activity_segments(kernels, a.segment_gap * 1e6)[a.segment]
+            mode = a.step_mode if (launches or a.step_mode == "anchor") else "gap"
+            if mode == "anchor":
+                steps = split_anchor(kernels, anchor_rx)
+            else:
+                steps = split_steps(kernels, launches, mode, a.gap_us)
             if a.skip_steps and len(steps) > 2 * a.skip_steps:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
@@ -171,7 +263,7 @@ def main():
                         coll.append((c, k[2], k[1]))
                 out.append(dict(step=idx, start_us=t0, gpu_span_us=ge - gs, busy_us=busy,
                                 n_kernels=len(ks), cat=cat_t, coll=coll, gpu_start=gs, gpu_end=ge,
-                                mode=mode))
+                                mode=mode, kernels=ks))
             # wall time per step = distance between consecutive step starts
             for j in range(len(out)):
                 if j + 1 < len(out):
@@ -248,8 +340,44 @@ def main():
         for name, (t, c) in sorted(kern_tot[rk].items(), key=lambda x: -x[1][0])[: a.top]:
             L.append(f"| `{name[:90]}` | {categorize(name, pats, default, cache)} | {t / n:.1f} | {c / n:.1f} |")
         L.append("")
+    if a.detail:
+        L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
     print("\n".join(L[:40]))
+
+
+def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
+    L = []
+    with open(os.path.join(a.out, "step_kernels.csv"), "w", newline="") as f, \
+            open(os.path.join(a.out, "layers.csv"), "w", newline="") as g:
+        w, wl = csv.writer(f), csv.writer(g)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        wl.writerow(["rank", "step", "segment", "n_kernels", "span_us", "kernel_us", "idle_gap_us"]
+                    + [f"{c}_us" for c in cats] + [f"{c}_n" for c in cats])
+        for rk in ranks:
+            st = per_rank[rk]
+            if not st:
+                continue
+            if a.detail_step is not None:
+                pick = st[a.detail_step]
+            else:
+                walls = sorted(st, key=lambda s: s["wall_us"])
+                pick = walls[len(walls) // 2]
+            rows = kernel_rows(pick["kernels"], pats, default, cache, layer_rx)
+            for i, r in enumerate(rows):
+                w.writerow([rk, pick["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
+                            f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]])
+            segs = segment_table(rows, cats)
+            for sg, d in sorted(segs.items()):
+                wl.writerow([rk, pick["step"], sg, d["n"], f"{d['end'] - d['start']:.1f}", f"{d['dur']:.1f}",
+                             f"{d['gap']:.1f}"] + [f"{d['cat'].get(c, 0.0):.1f}" for c in cats]
+                            + [d["cat_n"].get(c, 0) for c in cats])
+            busy = busy_union([(k[0], k[0] + k[1]) for k in pick["kernels"]])
+            L += ["", f"## Detail of {rk} step {pick['step']}", "",
+                  f"wall {pick['wall_us']:.1f} us, kernels {len(rows)}, kernel-busy (union) {busy:.1f} us, "
+                  f"summed idle gaps {sum(r['gap_us'] for r in rows):.1f} us, idle fraction "
+                  f"{max(0.0, pick['wall_us'] - busy) / max(1e-9, pick['wall_us']):.3f}; segments {len(segs)}"]
+    return L
 
 
 if __name__ == "__main__":
