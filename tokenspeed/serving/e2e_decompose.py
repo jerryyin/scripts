@@ -15,7 +15,14 @@ Line semantics (tokenspeed-engine/crates/ts-control/src/batch_log.rs):
     decode rounds since the previous Decode line / wall time since that line.
 
 Attribution rule (per rank, consecutive lines a -> b of that rank, gap = b.ts - a.ts):
-  * a = Prefill/Mix and b = Prefill/Mix: whole gap is prefill (one chunk round);
+  * a = Prefill/Mix and b = Prefill/Mix: whole gap is prefill (one chunk round) when every round is logged
+    (--decode-log-interval 1, or not given: then a warning says the prefill time is an upper bound). With
+    --decode-log-interval N > 1 decode rounds between two Prefill/Mix lines are not logged, so prefill gets
+    min(gap, c_med(chunk size)) and the excess is not prefill: it is hidden decode (decode_time_s, and
+    prefill_gap_excess.hidden_decode_s) where the log proves a decode round ran in the gap (a Finish line in
+    it, on a single-rank log with --window-from-aiperf: a request ends only after a decode round commits
+    its last token), else unattributed (unattributed_s, neither prefill, decode nor idle); a warning is
+    printed. c_med comes from these same gaps (median, robust while most gaps are back-to-back chunks);
   * a = Prefill/Mix and b = Decode or end: prefill gets min(gap, c_med) where c_med
     is the rank's median Prefill->Prefill gap for that chunk size, the rest is
     decode (unlogged decode rounds follow the chunk);
@@ -26,7 +33,7 @@ Attribution rule (per rank, consecutive lines a -> b of that rank, gap = b.ts - 
   * rank tail after its last line: decode until the rank's estimated end
     = last line + remaining decode tokens / last gen throughput, capped at run end;
     remaining tokens = rank decode tokens - tokens accounted by Decode lines.
-  * idle = run span - prefill - decode (start lag + end lag).
+  * idle = run span - prefill - decode - unattributed (start lag + end lag).
   * with a given window (--window-from-aiperf) on a single-rank log (Finish lines carry no DP rank),
     a gap a -> b holding at least as many Finish lines as line a's running requests ends them all at
     the last of them (lf): prefill gets min(lf - a, c_med) when a is Prefill/Mix, decode the rest of
@@ -89,7 +96,9 @@ not swap:
 
 Error: per prefill->decode boundary at most |actual chunk - c_med| (chunk times
 are tight, see chunk_time stats); the tail estimate is bounded by
-decode_log_interval rounds. Mixed batches (if any) are counted as prefill time.
+decode_log_interval rounds. Mixed batches (if any) are counted as prefill time. With --decode-log-interval N > 1
+a Prefill->Prefill gap's excess over c_med is not prefill (hidden decode or unattributed_s, above), so the prefill
+time is then a lower bound up to |actual chunk - c_med| per gap, and prefill + unattributed_s its upper bound.
 
 --chunk-model what-ifs prefill chunk sizes and placements from a two-parameter chunk-time line
 t(x) = a + b x (x tokens in the chunk). --chunk-fit NAME=JSON[,JSON...] fits the line through the medians,
@@ -284,8 +293,12 @@ def point_table_lines(rows):
     return out
 
 
-def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None):
-    """window=(t0, t1) epoch seconds overrides the run start/end rules (e.g. an AIPerf profile window)."""
+def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None):
+    """window=(t0, t1) epoch seconds overrides the run start/end rules (e.g. an AIPerf profile window).
+    decode_log_interval (rounds per Decode line): above 1, the excess of a Prefill/Mix -> Prefill/Mix gap over
+    the rank's median chunk time for that chunk size is hidden decode or unattributed, not prefill (module
+    docstring); None or 1 counts the whole gap as prefill."""
+    hide = decode_log_interval is not None and decode_log_interval > 1
     ev = parse_lines(open(log, errors="replace"))
     fin = [e for e in ev if e["kind"] == "Finish"]
     if req_prompt is None:  # most common prompt length among finished requests >= 1000 tokens
@@ -310,7 +323,11 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
            "run_start_utc_epoch": t0, "run_end_utc_epoch": t1, "server_span_s": t1 - t0,
            "run_start_rule": "given window" if window else f"first Prefill/Mix line with #new-token >= {start_min_tokens}",
            "run_end_rule": "given window" if window else f"last 'Finish! RequestStats' line with prompt_tokens == {req_prompt}",
-           "ranks": {}}
+           "decode_log_interval": decode_log_interval,
+           "prefill_gap_rule": ("Prefill/Mix -> Prefill/Mix gap: min(gap, chunk median) prefill, excess hidden decode "
+                                "(Finish line in the gap) or unattributed" if hide else
+                                "Prefill/Mix -> Prefill/Mix gap: whole gap prefill"),
+           "warnings": [], "ranks": {}}
     if run_fin:
         st = [e["stats"] for e in run_fin]
         res["requeststats"] = {
@@ -356,6 +373,7 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         dd = [g for a, b, g in gaps if a["kind"] == "Decode" and b["kind"] == "Decode"]
         dmed = statistics.median(dd) if dd else None
         tp = td = gap_idle = 0.0; nb = 0; stall_n = 0; stall_s = 0.0
+        pgx = {"n_gaps": 0, "unattributed_s": 0.0, "n_hidden_decode_gaps": 0, "hidden_decode_s": 0.0}
         fsplit = {"n": 0, "from_prefill": 0, "prefill_s": 0.0, "decode_s": 0.0, "idle_s": 0.0}
         p2d = []  # (gap, last Prefill/Mix line, first Decode line) per prefill->decode boundary
         for a, b, g in gaps:
@@ -370,10 +388,17 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                 continue
             if a["kind"] in ("Prefill", "Mix"):
                 if b["kind"] in ("Prefill", "Mix"):
-                    tp += g
                     c = cmed(a.get("new_token", 0))
                     if g > 2 * c:
                         stall_n += 1; stall_s += g - c
+                    if hide and g > c:  # unlogged decode rounds may sit in the excess
+                        tp += c; pgx["n_gaps"] += 1
+                        if fts and last_finish(a["ts"], b["ts"]) is not None:  # a request ended in the gap
+                            td += g - c; pgx["n_hidden_decode_gaps"] += 1; pgx["hidden_decode_s"] += g - c
+                        else:
+                            pgx["unattributed_s"] += g - c
+                    else:
+                        tp += g
                 else:
                     c = min(g, cmed(a.get("new_token", 0))); tp += c; td += g - c; nb += 1
                     p2d.append((g, a, b))
@@ -405,7 +430,8 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         rank_end = min(t1, rank_end_uncapped)
         td += max(rank_end - tail_start, 0.0)
         span = t1 - t0
-        idle = span - tp - td
+        unattr = pgx["unattributed_s"]
+        idle = span - tp - td - unattr
         bs = [e.get("running", 0) for e in dec]
         dts = [g for a, b, g in gaps if a["kind"] == "Decode"]
         # time-weighted decode batch size (decode lines hold until next line)
@@ -445,12 +471,27 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
             "decode_line_interval_median_s": dmed, "decode_lines_without_reference": unref,
             "estimated_rank_end_uncapped_s": rank_end_uncapped - t0, "tail_after_last_line_s": tail,
             "prefill_stalls": {"n_gaps_gt_2x_median": stall_n, "excess_s": stall_s},
+            "unattributed_s": unattr,
+            # Prefill/Mix -> Prefill/Mix gaps above the chunk median with --decode-log-interval > 1 (None otherwise)
+            "prefill_gap_excess": pgx if hide else None,
             "finish_split_gaps": fsplit if fts else None,
             # a request stalled between its last prefill chunk and its first decode round shows as a long
             # Prefill/Mix -> Decode gap: at most one chunk plus one Decode-line interval is expected
             "prefill_to_decode_gap_s": prefill_to_decode_gaps(p2d, cmed, dmed),
-            "fractions": {"prefill": tp / span, "decode": td / span, "idle": idle / span}}
+            "fractions": {"prefill": tp / span, "decode": td / span, "idle": idle / span,
+                          "unattributed": unattr / span}}
     R = res["ranks"].values()
+    if hide:
+        ex = sum(x["prefill_gap_excess"]["unattributed_s"] + x["prefill_gap_excess"]["hidden_decode_s"] for x in R)
+        if ex > 0:
+            res["warnings"].append(
+                f"decode log interval {decode_log_interval} > 1: {ex:.2f} s of Prefill/Mix -> Prefill/Mix gaps above "
+                "the chunk median are reported as hidden decode or unattributed_s, not prefill; decompose a log written "
+                "with --decode-log-interval 1 (amd-tracking RECIPE_DECODE_LOG_INTERVAL=1) for an exact split")
+    elif decode_log_interval is None and any(x["prefill_chunks"] > 1 for x in R):
+        res["warnings"].append(
+            "decode log interval not given: Prefill/Mix -> Prefill/Mix gaps are counted whole as prefill, an upper "
+            "bound unless the log was written with --decode-log-interval 1 (give --decode-log-interval N)")
     res["sum"] = {"prefill_tokens": sum(x["prefill_tokens"] for x in R),
                   "requests_by_prefill_tokens": [x["requests_by_prefill_tokens"] for x in R],
                   "max_rank_prefill_plus_decode_s": max(x["prefill_time_s"] + x["decode_time_s"] for x in R),
@@ -1413,7 +1454,9 @@ def main():
         ap.error("--predict-intvty needs --step-table and, per --log, --intvty-export or --window-from-aiperf")
     for i, lg in enumerate(a.log):
         win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
-        r = decompose(lg, a.prompt_tokens, window=win)
+        r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval)
+        for w in r["warnings"]:
+            print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
         if a.step_table:
             r["step_table"] = step_table(lg, a.decode_log_interval, win)
         if a.predict_intvty:
@@ -1448,7 +1491,9 @@ def main():
             print(f" rank{k}: req={x['requests_by_prefill_tokens']} chunks={x['prefill_chunks']} "
                   f"prefill={x['prefill_time_s']:.2f}s ({fmt(x['prefill_tok_per_s_while_prefilling'], '.0f')} tok/s, chunk med {x['chunk_time_s']['median']*1e3:.1f} ms over {x['chunk_time_s']['n']} gaps) "
                   f"decode={x['decode_time_s']:.2f}s ({fmt(x['decode_tok_per_s_while_decoding'], '.1f')} tok/s, logged {x['decode_tokens_logged']:.0f}/{x['decode_tokens_expected']}) "
-                  f"idle={x['idle_s']:.2f}s (between waves {x['idle_between_waves_s']:.2f}) stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
+                  f"idle={x['idle_s']:.2f}s (between waves {x['idle_between_waves_s']:.2f}) "
+                  + (f"unattributed={x['unattributed_s']:.2f}s hidden-decode={x['prefill_gap_excess']['hidden_decode_s']:.2f}s "
+                     if x.get('prefill_gap_excess') else "") + f"stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
                   + (f"finish-split={x['finish_split_gaps']['n']} ({x['finish_split_gaps']['from_prefill']} from prefill) "
                      if x.get('finish_split_gaps') else "") + f"p2d={p2d['n']}/{fmt(p2d['median'], '.2f')}/{fmt(p2d['max'], '.2f')}s stalls {len(p2d['stalls'])} tail={x['tail_after_last_line_s']:.2f} lag0={x['first_line_lag_s']:.2f} end={x['estimated_rank_end_s']:.2f} bs={x['decode_batch_size_lines']}")
     for line in stall_activity_lines(runs):

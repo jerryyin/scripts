@@ -86,6 +86,18 @@ def write_agentic_c1(d, T=1_800_000_000.0):
     return truth
 
 
+def hidden_decode_log(T, finish_in_gap=False):
+    """One rank (e2e_decompose.py --decode-log-interval): Prefill chunks of 8192 tokens every 0.1 s, one
+    Prefill -> Prefill gap of 0.6 s (0.5 s of decode rounds a --decode-log-interval of 40 leaves unlogged), two
+    more chunks, then Decode lines every 0.4 s; finish_in_gap puts a Finish line inside the long gap."""
+    pf = lambda t: batch(t, "Prefill", 0, new_seq=1, new_token=8192, running_req=2)  # noqa: E731
+    lines = [pf(T + 0.1 * i) for i in range(4)] + [pf(T + 0.9), pf(T + 1.0), pf(T + 1.1)]
+    if finish_in_gap:
+        lines.insert(4, finish_acc(T + 0.6, "early", 3.5))
+    lines += [batch(T + 1.2 + 0.4 * i, "Decode", 0, running_req=2, gen=700.0, acc=3.5) for i in range(4)]
+    return lines
+
+
 def evalscope_db(path: Path, rows) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(path)

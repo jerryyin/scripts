@@ -61,6 +61,21 @@ max(2 x (chunk + Decode-line interval), 1 s): a request stalled between its last
 decode). The busiest rank of a run is the one with the largest prefill + decode time in every table,
 model and fit.
 
+- `--decode-log-interval N` (the server's `--decode-log-interval`, rounds per Decode line; TokenSpeed's
+  default is 40): the engine logs every Prefill/Mix round but a decode round only every N rounds, so
+  decode rounds between two Prefill/Mix lines are invisible. With N > 1 a Prefill/Mix -> Prefill/Mix
+  gap's excess over the rank's median chunk time for that chunk size is not prefill: it is hidden decode
+  (added to `decode_time_s`) where a Finish line inside the gap proves a decode round ran (single-rank
+  log with `--window-from-aiperf`), else `unattributed_s` (neither prefill, decode nor idle; also in
+  `fractions.unattributed`); per rank `prefill_gap_excess` gives the gaps, the unattributed and the
+  hidden-decode seconds, and a warning is printed. Prefill is then a lower bound and prefill +
+  `unattributed_s` its upper bound. With N = 1 every round is logged and the whole gap is prefill, as
+  without the flag (which warns that the prefill time is an upper bound). Decomposition screens should
+  therefore run with every round logged: amd-tracking's DeepSeek V4.1 TokenSpeed recipes take
+  `RECIPE_DECODE_LOG_INTERVAL=1` (`--decode-log-interval 1`, in
+  `apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh`), and the
+  log is decomposed with `--decode-log-interval 1`.
+
 - `--samples SAMPLES_JSONL` (amd-tracking `gpu_admission.py` admission samples, repeatable) adds to each
   stall the GPU activity of `../../profiling/gpu_activity.py` before, during and after it.
 - `--benchmark-json` slices a whole log per phase of an amd-tracking EvalScope matrix run (a phase

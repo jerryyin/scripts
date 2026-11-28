@@ -13,7 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from log_fixtures import batch, evalscope_db, finish, finish_acc, ts, write_agentic_c1  # noqa: E402,F401
+from log_fixtures import (batch, evalscope_db, finish, finish_acc, hidden_decode_log, ts,  # noqa: E402,F401
+                          write_agentic_c1)
 
 
 def load(rel: str):
@@ -752,3 +753,77 @@ def test_predict_intvty_cli_and_existing_output_unchanged() -> None:
         bad = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--predict-intvty",
                               "--out-json", str(Path(d) / "c.json")], capture_output=True, text=True)
         assert bad.returncode == 2 and "--predict-intvty needs --step-table" in bad.stderr
+
+
+def _flat(d, prefix=""):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def test_decode_log_interval_keeps_hidden_decode_out_of_prefill() -> None:
+    """With --decode-log-interval > 1 a Prefill -> Prefill gap's excess over the chunk median is unattributed, not
+    prefill; with 1 (or not given) the whole gap stays prefill, and only the new fields differ."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T)))
+        base, one, forty = (e2e.decompose(str(log), 8192, decode_log_interval=n) for n in (None, 1, 40))
+        x0, x1, x40 = (r["ranks"]["0"] for r in (base, one, forty))
+        assert abs(x0["prefill_time_s"] - (0.3 + 0.6 + 0.2 + 0.1)) < 1e-4  # tail chunk at c_med
+        assert x0["prefill_gap_excess"] is None and x0["unattributed_s"] == 0.0
+        assert base["warnings"] and "not given" in base["warnings"][0] and not one["warnings"]
+        new = {"decode_log_interval", "prefill_gap_rule", "warnings"}
+        assert {k: v for k, v in base.items() if k not in new} == {k: v for k, v in one.items() if k not in new}
+        assert abs(x40["prefill_time_s"] - (x0["prefill_time_s"] - 0.5)) < 1e-4
+        assert abs(x40["unattributed_s"] - 0.5) < 1e-4 and x40["prefill_gap_excess"]["n_gaps"] >= 1  # + timestamp noise
+        assert x40["prefill_gap_excess"]["hidden_decode_s"] == 0.0
+        assert "> 1" in forty["warnings"][0] and "RECIPE_DECODE_LOG_INTERVAL=1" in forty["warnings"][0]
+        # the fields this rule changes on this fixture; every other existing field keeps its value
+        f0, f40 = _flat({k: v for k, v in base.items() if k not in new}), _flat({k: v for k, v in forty.items() if k not in new})
+        changed = {k for k in f0 if f0[k] != f40.get(k) and not (isinstance(f0[k], float) and abs(f0[k] - f40[k]) < 1e-9)}
+        assert changed == {"ranks.0.prefill_time_s", "ranks.0.prefill_overhead_vs_chunk_model_s",
+                           "ranks.0.prefill_tok_per_s_while_prefilling", "ranks.0.unattributed_s",
+                           "ranks.0.fractions.prefill", "ranks.0.fractions.unattributed",
+                           "sum.max_rank_prefill_plus_decode_s", "sum.mean_prefill_time_s",
+                           "sum.max_rank_prefill_plus_decode_plus_between_wave_idle_s"}, changed
+        assert abs(x40["idle_s"] - x0["idle_s"]) < 1e-9 and x40["decode_time_s"] == x0["decode_time_s"]
+        span = x40["span_s"]
+        assert abs(x40["prefill_time_s"] + x40["decode_time_s"] + x40["idle_s"] + x40["unattributed_s"] - span) < 1e-9
+
+
+def test_decode_log_interval_finish_in_gap_is_hidden_decode() -> None:
+    """Single-rank window mode: a Finish line inside the long Prefill -> Prefill gap proves a decode round ran
+    there, so the excess is hidden decode (decode time), not unattributed."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T, finish_in_gap=True)))
+        win = (T, T + 2.4)
+        x0 = e2e.decompose(str(log), window=win)["ranks"]["0"]
+        x40 = e2e.decompose(str(log), window=win, decode_log_interval=40)["ranks"]["0"]
+        g = x40["prefill_gap_excess"]
+        assert g["n_hidden_decode_gaps"] == 1 and abs(g["hidden_decode_s"] - 0.5) < 1e-4
+        assert x40["unattributed_s"] < 1e-5  # timestamp noise only
+        assert abs(x40["decode_time_s"] - (x0["decode_time_s"] + 0.5)) < 1e-4
+        assert abs(x40["prefill_time_s"] - (x0["prefill_time_s"] - 0.5)) < 1e-4
+
+
+def test_cli_warns_on_decode_log_interval_above_one() -> None:
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T)))
+        cmd = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--prompt-tokens", "8192",
+               "--out-json", str(Path(d) / "o.json")]
+        p = subprocess.run(cmd + ["--decode-log-interval", "40"], capture_output=True, text=True, check=True)
+        assert "WARNING" in p.stderr and "unattributed=0.50s" in p.stdout
+        assert json.loads((Path(d) / "o.json").read_text())[0]["ranks"]["0"]["unattributed_s"] > 0.49
+        p = subprocess.run(cmd + ["--decode-log-interval", "1"], capture_output=True, text=True, check=True)
+        assert "WARNING" not in p.stderr and "unattributed=" not in p.stdout
