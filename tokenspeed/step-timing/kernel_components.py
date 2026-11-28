@@ -13,18 +13,26 @@ layer's post-MoE all-reduce; the target layers end at the final norm (_reference
 sampling glue end at _apply_stop_conditions_kernel, and everything after it is the DSpark draft. Kernels before
 the first layer are step glue (input prep, metadata, embedding).
 
-usage: kernel_components.py STEP_KERNELS.csv [--rank R] [--out DIR] [--json FILE]
-Writes components.csv / layers.csv / kernels.csv into DIR and prints markdown tables: components (ms per step,
-kernels, summed idle gaps before them, us per target layer), kernels per layer type (plain; indexer layers by the
-checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and idle gaps a fold removes per step).
+usage: kernel_components.py STEP_KERNELS.csv [--rank R] [--out DIR] [--json FILE] [--tax-us US]
+                            [--list-layers I,J,...] [--list-outside]
+Writes layers.csv / kernels.csv into DIR (--out), the component and fold totals to FILE (--json), and prints
+markdown tables: components (ms per step, kernels, summed idle gaps before them, us per target layer), kernels per
+layer type (plain; indexer layers by the checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and
+idle gaps a fold removes per step).
 """
 import argparse, csv, json, os, re, sys
 from collections import defaultdict
 
-# DeepSeek V4.1 Flash layer types (config.json compress_ratios / indexer layers, decode plan section 1)
-FULL_RATIO2 = {2, 8, 14}
-FULL_RATIO1 = {20}
-CANDIDATES = {24, 28, 32, 36}
+# DeepSeek V4.1 Flash's layer types, the one block of model values: the target layers with an indexer, by
+# type (the checkpoint's config.json compress_ratios, decode plan section 1); every other target layer is
+# plain. They are fixed here, not an input, because the whole tool is that model's decode-plan analysis (its
+# components, their kernel order and the kernel names below are DeepSeek V4.1's on TokenSpeed).
+PLAIN = "plain"
+INDEXER_LAYER_TYPES = (
+    ("index full scan, ratio 2 (2/8/14)", frozenset({2, 8, 14})),
+    ("index full scan, ratio 1 (20)", frozenset({20})),
+    ("index candidates (24-36)", frozenset({24, 28, 32, 36})),
+)
 
 COMPONENTS = [
     "step glue (prep, metadata, embed)",
@@ -65,13 +73,7 @@ RX = {k: re.compile(v) for k, v in {
 
 
 def layer_type(i):
-    if i in FULL_RATIO2:
-        return "index full scan, ratio 2 (2/8/14)"
-    if i in FULL_RATIO1:
-        return "index full scan, ratio 1 (20)"
-    if i in CANDIDATES:
-        return "index candidates (24-36)"
-    return "plain"
+    return next((t for t, layers in INDEXER_LAYER_TYPES if i in layers), PLAIN)
 
 
 def classify(rows):
@@ -128,10 +130,8 @@ def classify(rows):
                 comp = "qkv_a (+q/kv norm)"
             elif phase == "qproj":
                 comp = "q proj + rope"
-            elif phase == "kv":
-                # between the SWA insert and the selected attention: the index path the attention waits on
-                comp = "aux: compressor + indexer chain"
             else:
+                # e.g. between the SWA insert and the selected attention: the index path the attention waits on
                 comp = "aux: compressor + indexer chain"
         r["component"] = comp
         r["layer"] = layer if comp not in ("step glue (prep, metadata, embed)", "head + sampling/accept glue",
@@ -176,8 +176,8 @@ def summarize(rows):
 
 
 def fold(layers, members):
-    """Per step: kernels of the fold, launches removed (kernels - 1 per layer), idle gaps inside the fold
-    (gaps before its kernels except the first of each layer, approximated by all its gaps minus the largest)."""
+    """Per step: kernels of the fold, launches removed (kernels - 1 per layer) and the idle gaps before its
+    kernels (all of them, including the gap before each layer's first kernel of the fold)."""
     n = dur = gap = 0.0
     nl = 0
     for L in layers.values():
@@ -223,7 +223,7 @@ def main():
     for i, L in sorted(layers.items()):
         bytype[layer_type(i)].append((i, L))
     out += ["", "| layer type | layers | kernels/layer | kernel us/layer | idle-gap us/layer |", "|---|---|---|---|---|"]
-    for t in ("plain", "index full scan, ratio 2 (2/8/14)", "index full scan, ratio 1 (20)", "index candidates (24-36)"):
+    for t in (PLAIN,) + tuple(t for t, _ in INDEXER_LAYER_TYPES):
         Ls = bytype.get(t, [])
         if not Ls:
             continue
