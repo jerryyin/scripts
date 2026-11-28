@@ -27,8 +27,11 @@ resolve_rocm_dir() {
       ROCM_DIR=$(readlink -f "$versioned")
     elif [[ -n "$venv" ]]; then
       ROCM_DIR="$venv"   # therock layout
+    elif venv=$(python3 -c 'from rocm_sdk_core._cli import _get_module_path; print(_get_module_path(True))' 2>/dev/null) \
+        && [[ -d "$venv" ]]; then
+      ROCM_DIR="$venv"   # pip rocm-sdk wheels (rocm_sdk_core/_rocm_sdk_devel in site-packages)
     else
-      echo "Error: no ROCm found (/opt/rocm, /opt/rocm-*, or venv _rocm_sdk_devel)"
+      echo "Error: no ROCm found (/opt/rocm, /opt/rocm-*, venv _rocm_sdk_devel or the rocm_sdk_core package)"
       return 1
     fi
   fi
@@ -48,6 +51,19 @@ trace() {
 
   resolve_rocm_dir || exit 1
   setup_hip_env
+
+  # PROF_TRACE_OUT=DIR keeps the CSV of every traced process (DIR/<pid>_kernel_trace.csv, one per
+  # process of a multi-process server, each with its GPU agent ids) instead of printing a summary;
+  # PROF_TRACE_EXTRA adds rocprofv3 options (for example a --collection-period).
+  if [[ -n "${PROF_TRACE_OUT:-}" ]]; then
+    if [[ -e "$PROF_TRACE_OUT" ]]; then
+      echo "Error: $PROF_TRACE_OUT already exists; archive it before the next capture" >&2
+      return 1
+    fi
+    mkdir -p "$PROF_TRACE_OUT"
+    echo "[trace] kernel trace of: $* -> $PROF_TRACE_OUT" >&2
+    exec rocprofv3 --kernel-trace ${PROF_TRACE_EXTRA:-} -d "$PROF_TRACE_OUT" -o "%pid%" --output-format csv -- "$@"
+  fi
 
   rocprofv3 --kernel-trace -o "$OUTBASE" --output-format csv -- "$@"
   local TRACE_FILE="${OUTBASE}_kernel_trace.csv"
@@ -217,6 +233,15 @@ PY
 }
 
 # --- Main entry point ---
+# As a launcher stand-in (for example an amd-tracking recipe's TS_BIN, which is exec'd with the
+# server's arguments only): PROF_WRAP_BIN=<real launcher> makes `prof.sh ARGS...` mean
+# `prof.sh trace <real launcher> ARGS...` (use it with PROF_TRACE_OUT).
+if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
+  wrap_bin=$PROF_WRAP_BIN
+  unset PROF_WRAP_BIN
+  trace "$wrap_bin" "$@"
+  exit $?
+fi
 if [[ $# -lt 2 ]]; then
   show_usage
 fi

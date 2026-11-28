@@ -7,7 +7,7 @@ drift apart.
 ```
 profiling/
 ├── README.md             # this file
-├── prof.sh               # rocprofv3 wrapper: `trace` (kernel trace) and `att` (ATT capture)
+├── prof.sh               # rocprofv3 wrapper: `trace` (kernel trace; also a server launcher stand-in) and `att` (ATT capture)
 ├── att.json              # default ATT config — 1.5 GiB buffer (0x60000000)
 ├── att-probe.json        # small-buffer ATT config — 256 MiB (0x10000000)
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
@@ -31,6 +31,9 @@ profiling/
   `tokenspeed/step-timing/categories.json`). Stdlib only. On ROCm 7 with PyTorch 2.14, PyTorch's
   profiler recorded no GPU kernels for TokenSpeed (kineto thread error) and `rocprofv3`
   kernel tracing deadlocked multi-GPU servers; check both before relying on a trace.
+  At TokenSpeed c4dde966 on ROCm 10.2 / PyTorch 2.15, `/start_profile` still records no GPU kernels
+  (cpu_op only, even with `HSA_TOOLS_DISABLE_REGISTER=0`), and a TokenSpeed TP4 server started under
+  `prof.sh trace` with `PROF_TRACE_OUT` (below) ran and traced all four ranks without a deadlock.
   For a per-kernel-symbol summary without steps, amd-tracking has
   `skills/inference_engine/kernel-profile/scripts/summarize_trace.py`.
 - `graph_event_smoke.py OUT.json` — on one idle GPU, checks that `torch.cuda.Event(enable_timing=True,
@@ -71,6 +74,18 @@ profiling/
   `kernel.yama.ptrace_scope` at most 1.
 - `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
   and scratch usage.
+- `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process
+  (each rank of a multi-process server, with its GPU `Agent_Id`; `<pid>_agent_info.csv` maps agents)
+  instead of printing the summary; `PROF_TRACE_EXTRA` adds rocprofv3 options. The CSVs are written when
+  the processes exit, also on the SIGTERM a server stop sends (rocprofv3's signal finalization).
+  `PROF_WRAP_BIN=<launcher>` makes `prof.sh ARGS...` mean `prof.sh trace <launcher> ARGS...`, so
+  `prof.sh` can stand in for a launcher that a recipe execs without arguments of its own, for example
+  an amd-tracking DeepSeek V4.1 recipe's `TS_BIN` (put `TS_BIN=<toolkit>/profiling/prof.sh`,
+  `PROF_WRAP_BIN=$(command -v ts)` and `PROF_TRACE_OUT` in the server job's `--env-file`). rocprofv3
+  attach mode (`--attach PID`) does not work on a TokenSpeed rank: the scheduler process has no
+  `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
+  Kernel durations in such a trace include about 2.7 us per kernel of tracing cost (a TP4 batch-1
+  decode step of 1459 kernels: 13.8 ms traced, 10.0 ms untraced).
 - `prof.sh att <cmd>` — ATT capture. Resolves ROCm without requiring `/opt/rocm` to exist
   (works on therock images, where ROCm lives inside the venv). Every capture archives its
   effective config and environment beside the output, so a trace can always be traced back
