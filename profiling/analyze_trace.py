@@ -4,7 +4,7 @@
 or rocprofv3 kernel-trace CSV (--kernel-trace --output-format csv).
 
 stdlib only. Usage:
-  analyze_trace.py --categories categories.json --out OUTDIR [--step-mode launch|gap]
+  analyze_trace.py --categories categories.json --out OUTDIR [--step-mode launch|gap|anchor]
                    [--gap-us 300] [--skip-steps 2] TRACE [TRACE ...]
 Each TRACE file is one rank (rank label = DPx-TPy tag from file name, else index).
 rocprofv3 CSV: one file may hold several agents/processes; each becomes a rank.
@@ -125,15 +125,7 @@ def split_steps(kernels, launches, mode, gap_us):
         if cur:
             steps.append((bounds[j], cur))
         return steps
-    cur, last_end = [kernels[0]], kernels[0][0] + kernels[0][1]
-    for k in kernels[1:]:
-        if k[0] - last_end > gap_us:
-            steps.append((cur[0][0], cur))
-            cur = []
-        cur.append(k)
-        last_end = max(last_end, k[0] + k[1])
-    steps.append((cur[0][0], cur))
-    return steps
+    return [(seg[0][0], seg) for seg in activity_segments(kernels, gap_us)]
 
 
 def split_anchor(kernels, rx):
@@ -152,7 +144,8 @@ def split_anchor(kernels, rx):
 
 
 def activity_segments(kernels, gap_us):
-    """Kernels split where the GPU is idle longer than gap_us (start minus the latest earlier end)."""
+    """Kernels split where the GPU is idle longer than gap_us (start minus the latest earlier end): the steps
+    of --step-mode gap and the activity segments of --segment."""
     segs, cur, last_end = [], [], None
     for k in sorted(kernels):
         if last_end is not None and k[0] - last_end > gap_us:
@@ -181,7 +174,7 @@ def kernel_rows(ks, pats, default, cache, layer_rx=None):
     return rows
 
 
-def segment_table(rows, cats):
+def segment_table(rows):
     """Per segment: kernel count, summed duration, summed idle gap, span and per-category duration."""
     segs = {}
     for r in rows:
@@ -367,7 +360,7 @@ def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
             for i, r in enumerate(rows):
                 w.writerow([rk, pick["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
                             f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]])
-            segs = segment_table(rows, cats)
+            segs = segment_table(rows)
             for sg, d in sorted(segs.items()):
                 wl.writerow([rk, pick["step"], sg, d["n"], f"{d['end'] - d['start']:.1f}", f"{d['dur']:.1f}",
                              f"{d['gap']:.1f}"] + [f"{d['cat'].get(c, 0.0):.1f}" for c in cats]
