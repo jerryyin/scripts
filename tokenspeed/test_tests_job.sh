@@ -189,4 +189,13 @@ TESTS_JOB_REPORT_CHARS=A "$here/tests-job.sh" "$t/rA" "$t/ts" test/test_one.py >
 grep -q -- ' -rA test/test_one.py$' "$t/rA/test_one.log" || fail "TESTS_JOB_REPORT_CHARS=A: $(cat "$t/rA/test_one.log")"
 rc=0; TESTS_JOB_REPORT_CHARS='s -x' "$here/tests-job.sh" "$t/rX" "$t/ts" test/test_one.py >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && [ ! -e "$t/rX" ] || fail "a bad TESTS_JOB_REPORT_CHARS was not refused (exit $rc)"
+# --gpus N: one python3 -m pytest on the first N leased GPUs (a test that spawns its own ranks);
+# exclusive with --torchrun, and more GPUs than leased is a usage error
+HIP_VISIBLE_DEVICES=6,7 "$here/tests-job.sh" --gpus 2 "$t/g2" "$t/ts" test/test_dist.py >/dev/null
+grep -q '^python3 cwd=tokenspeed-kernel hip=6,7 args=-m pytest -q -p no:cacheprovider -rs test/test_dist.py$' "$t/g2/test_dist.gpus2.log" || fail "gpus2 argv: $(cat "$t/g2/test_dist.gpus2.log")"
+grep -Eq '^test/test_dist.py gpus=2 rc=0 ' "$t/g2/results.txt" || fail "gpus2 line: $(cat "$t/g2/results.txt")"
+rc=0; "$here/tests-job.sh" --gpus 2 --torchrun 2 "$t/g3" "$t/ts" test/test_dist.py >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/g3" ] || fail "--gpus with --torchrun was not refused (exit $rc)"
+rc=0; HIP_VISIBLE_DEVICES=6 "$here/tests-job.sh" --gpus 2 "$t/g4" "$t/ts" test/test_dist.py >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/g4" ] || fail "--gpus past the lease was not refused (exit $rc)"
 echo "test_tests_job.sh: all passed"

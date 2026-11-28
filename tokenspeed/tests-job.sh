@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# tests-job.sh [--collect-only] [--torchrun N] [--select EXPR] <log-dir> <tokenspeed-worktree> <test-file>...
+# tests-job.sh [--collect-only] [--torchrun N | --gpus N] [--select EXPR] <log-dir> <tokenspeed-worktree> <test-file>...
 # A GPU job: run it inside the GPU lease, e.g. `board/leased-job.sh <record-dir> tokenspeed/tests-job.sh ...`.
 # pytest per file, run from <tokenspeed-worktree>/tokenspeed-kernel: each <test-file> is a path relative to
 # that directory (test/amd/ops/moe/test_gluon_petit.py; ../test/runtime/test_gluon_petit_backend.py for a
 # runtime test) or absolute. Before anything runs, every <test-file> (a `::node` suffix dropped) must be a file
 # there: a missing one (e.g. a path relative to the TokenSpeed root) is named on stderr with this rule and the
 # script exits 2 at once, writing nothing, so the lease is released within seconds.
+# --gpus N: one `python3 -m pytest` on the first N leased GPUs, for a test that spawns its own ranks
+# (torch.multiprocessing, e.g. tokenspeed-kernel/test/amd/gfx950/ops/test_iris_*.py); exclusive with --torchrun.
 # Default: `python3 -m pytest` on the first leased GPU. --torchrun N: `torchrun -m pytest` with N ranks on the
 # first N leased GPUs (a distributed test, e.g. test_gluon_petit_distributed.py at 8 or 4 ranks), on a loopback
 # rendezvous that resolves no host name: `--nnodes=1 --nproc_per_node=N --rdzv-backend=c10d
@@ -51,12 +53,14 @@ set -uo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
 main() {
-np=0; collect=0; select=""
-usage="usage: tests-job.sh [--collect-only] [--torchrun N] [--select EXPR] <log-dir> <tokenspeed-worktree> <test-file>..."
+np=0; ngpus=0; collect=0; select=""
+usage="usage: tests-job.sh [--collect-only] [--torchrun N | --gpus N] [--select EXPR] <log-dir> <tokenspeed-worktree> <test-file>..."
 while [ $# -gt 0 ]; do
   case $1 in
     --torchrun) np=${2:-}; shift 2 || shift
       [[ "$np" =~ ^[1-9][0-9]*$ ]] || { echo "tests-job.sh: --torchrun needs a rank count, got '$np'" >&2; exit 2; } ;;
+    --gpus) ngpus=${2:-}; shift 2 || shift
+      [[ "$ngpus" =~ ^[1-9][0-9]*$ ]] || { echo "tests-job.sh: --gpus needs a GPU count, got '$ngpus'" >&2; exit 2; } ;;
     --collect-only) collect=1; shift ;;
     --select) [ $# -ge 2 ] && [ -n "$2" ] || { echo "tests-job.sh: --select needs a pytest -k expression" >&2; exit 2; }
       select=$2; shift 2 ;;
@@ -65,10 +69,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -ge 3 ] || { echo "$usage" >&2; exit 2; }
+[ "$np" -gt 0 ] && [ "$ngpus" -gt 0 ] && { echo "tests-job.sh: --torchrun and --gpus are exclusive; $usage" >&2; exit 2; }
 report=${TESTS_JOB_REPORT_CHARS:-s}
 [[ "$report" =~ ^[A-Za-z]+$ ]] || { echo "tests-job.sh: TESTS_JOB_REPORT_CHARS='$report' is not a set of pytest -r characters" >&2; exit 2; }
 # the first 1 (or N) of the leased GPUs; an unset HIP_VISIBLE_DEVICES is the default all-eight lease
-need=$(( np > 0 ? np : 1 )); leased_list=${HIP_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}
+need=$(( np > 0 ? np : (ngpus > 0 ? ngpus : 1) )); leased_list=${HIP_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}
 IFS=, read -r -a leased <<<"$leased_list"
 for g in "${leased[@]}"; do
   [[ "$g" =~ ^[0-9]+$ ]] || { echo "tests-job.sh: HIP_VISIBLE_DEVICES='$leased_list' is not a comma list of GPU indices" >&2; exit 2; }
@@ -96,6 +101,9 @@ elif [ "$np" -gt 0 ]; then
   run=(torchrun --nnodes=1 "--nproc_per_node=$np" --rdzv-backend=c10d RDZV_ENDPOINT "--rdzv-id=tests-job-$$"
        --local-addr=127.0.0.1 "--rdzv-conf=is_host=true,join_timeout=$rdzv_t,read_timeout=$rdzv_t" -m pytest)
   tag=".np$np"; ranks=" np=$np"; limit=${TESTS_JOB_TIMEOUT:-3600}
+elif [ "$ngpus" -gt 0 ]; then
+  # one pytest process on the first N leased GPUs; the test spawns its own ranks
+  tag=".gpus$ngpus"; ranks=" gpus=$ngpus"
 fi
 sel=(); seltag=""
 if [ -n "$select" ]; then sel=(-k "$select"); seltag=" select=\"$select\""; fi
