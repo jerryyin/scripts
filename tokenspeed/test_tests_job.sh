@@ -198,4 +198,6 @@ rc=0; "$here/tests-job.sh" --gpus 2 --torchrun 2 "$t/g3" "$t/ts" test/test_dist.
 [ "$rc" -eq 2 ] && [ ! -e "$t/g3" ] || fail "--gpus with --torchrun was not refused (exit $rc)"
 rc=0; HIP_VISIBLE_DEVICES=6 "$here/tests-job.sh" --gpus 2 "$t/g4" "$t/ts" test/test_dist.py >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && [ ! -e "$t/g4" ] || fail "--gpus past the lease was not refused (exit $rc)"
+# tests-job.sh is one main function run by its last line (a rewrite while a job runs cannot reach it)
+[ "$(tail -n 1 "$here/tests-job.sh")" = 'main "$@"; exit' ] || fail "tests-job.sh does not end with main \"\$@\"; exit"
 echo "test_tests_job.sh: all passed"
