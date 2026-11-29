@@ -783,7 +783,8 @@ def test_decode_log_interval_keeps_hidden_decode_out_of_prefill() -> None:
         assert abs(x40["prefill_time_s"] - (x0["prefill_time_s"] - 0.5)) < 1e-4
         assert abs(x40["unattributed_s"] - 0.5) < 1e-4 and x40["prefill_gap_excess"]["n_gaps"] >= 1  # + timestamp noise
         assert x40["prefill_gap_excess"]["hidden_decode_s"] == 0.0
-        assert "> 1" in forty["warnings"][0] and "RECIPE_DECODE_LOG_INTERVAL=1" in forty["warnings"][0]
+        assert "> 1" in forty["warnings"][0] and "server started with --decode-log-interval 1" in forty["warnings"][0]
+        assert "RECIPE_" not in forty["warnings"][0]
         # the fields this rule changes on this fixture; every other existing field keeps its value
         f0, f40 = _flat({k: v for k, v in base.items() if k not in new}), _flat({k: v for k, v in forty.items() if k not in new})
         changed = {k for k in f0 if f0[k] != f40.get(k) and not (isinstance(f0[k], float) and abs(f0[k] - f40[k]) < 1e-9)}

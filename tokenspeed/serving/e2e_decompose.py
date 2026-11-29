@@ -528,8 +528,8 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         if ex > 0:
             res["warnings"].append(
                 f"decode log interval {decode_log_interval} > 1: {ex:.2f} s of Prefill/Mix -> Prefill/Mix gaps above "
-                "the chunk median are reported as hidden decode or unattributed_s, not prefill; decompose a log written "
-                "with --decode-log-interval 1 (amd-tracking RECIPE_DECODE_LOG_INTERVAL=1) for an exact split")
+                "the chunk median are reported as hidden decode or unattributed_s, not prefill; for an exact split decompose "
+                "the log of a server started with --decode-log-interval 1, at --decode-log-interval 1")
         if use_fit:
             res["warnings"].append(
                 f"interval fit valid (R2 {ifit['r2']:.3f}, {ifit['n']} intervals): inside its kept intervals prefill, "
