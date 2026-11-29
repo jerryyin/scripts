@@ -307,3 +307,51 @@ def test_sglang_parts_reproduce_e2(tmp_path):
         mine = [r for r in rows if r["part"] == part]
         assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], part
         assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, part
+
+
+# one SGLang decode round on its aiter path (steps above 48 verify rows leave the monokernel), TP4, 9 requests, from the
+# r0006-e4-sglang-tp4-trace rocprofv3 trace, shortened to one draft layer and one target layer: symbols cut from
+# its sglang-decode-parts-tp4-b9-L110000.csv, each with its part
+SGLANG_AITER_STEP = [
+    ("assign_extend_cache_locs_uniform", "glue"),
+    ("_rmsnorm_sinkhorn_kernel", "DSpark draft"), ("_router_gemv_split_k_kernel", "DSpark draft"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li256ELi32EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiii", "DSpark draft"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t32x128x256_pm1_async_gui_v33", "DSpark draft"),
+    ("void aiter::cross_device_reduce_2stage<std::bfloat16_t, 4, false, false>(aiter::RankData*, aiter::RankData*, "
+     "aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int)", "DSpark draft"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1_SN_LDSB1_AFC0", "DSpark draft"),
+    ("_markov_sample_partial_kernel", "DSpark draft"), ("_markov_sample_finish_kernel", "DSpark draft"),
+    ("_verify_meta_kernel", "sampling+verification"), ("_engram_hash_kernel", "norms+elementwise"),
+    ("_hc_boundary_partial_kernel", "norms+elementwise"), ("_rmsnorm_sinkhorn_kernel", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT16x32x1024_MI16x16x1_SN_LDSB1_AFC0", "dense projections"),
+    ("void sglang::fused_k_norm_rope_flashmla<__hip_bfloat16, 512l, 64l, long, 8>", "attention"),
+    ("pa_mqa_logits_fp4_rowgroup_kernel_0", "indexer+topk"),
+    ("_sparse_mla_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_SPLIT_K_1_MAIN_FMT_FP8_DSV4_MLA_ROPE_SEPARATE_0", "attention"),
+    ("_gfx_sparse_decode_reduce_kernel", "attention"),
+    ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_512_GROUP_SIZE_M_1", "dense projections"),
+    ("void aiter::cross_device_reduce_2stage<std::bfloat16_t, 4, false, false>(aiter::RankData*, aiter::RankData*, "
+     "aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int)", "all-reduce/communication"),
+    ("_router_gemv_split_k_kernel", "router"), ("_router_gate_kernel", "router"),
+    ("void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2>", "routed experts"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li128ELi8EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiii", "routed experts"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t32x128x256_pm1_async_gui_v33", "routed experts"),
+    ("mfma_moe2_afp8_wfp4_bf16_cshuffle_t32x128x128_vscale_fix3_fp4opt_v1_pm1_abuffer", "routed experts"),
+    ("void aiter::mhc_post_kernel<std::bfloat16_t, 4, 4, 1024, false>", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1_SN_LDSB1_AFC0", "sampling+verification"),
+    ("_pad_page_table_kernel", "glue")]
+
+
+def test_sglang_parts_aiter_path():
+    """parts-sglang.json on SGLang's aiter decode path (above 48 rows): the routed MoE (sorting, MXFP4 moe1/moe2 with the
+    shared expert fused in), router, sparse MLA, indexer logits and mHC kernels get their parts in the target region, the
+    draft's own layers on that path are DSpark draft, and the MT128x64x128 head is the draft's or the target's by region."""
+    import json
+    path = os.path.join(HERE, "parts-sglang.json")
+    d = json.load(open(path))
+    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i)
+            for i, (n, _) in enumerate(SGLANG_AITER_STEP)]
+    kc.classify_symbols(rows, d["regions"])
+    assert [r["component"] for r in rows] == ["draft"] * 9 + ["target"] * (len(rows) - 9)
+    rules, default, _ = kc.load_parts(path)
+    kc.assign_parts(rows, rules, default)
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_AITER_STEP]
