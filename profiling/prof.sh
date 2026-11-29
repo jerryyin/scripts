@@ -227,6 +227,28 @@ PY
     return "$ROCPROF_STATUS"
   fi
 
+  # rocprofv3 1.4.2 decodes each process's trace inside that process as it exits. In some
+  # processes of a run (seen: 1-4 of 4 ranks, the same code objects decoding in the other ranks
+  # and offline) every amd_comgr_create_disassembly_info fails ("disassembly.hpp:246 code: 2
+  # failed: INVALID_ARGUMENT", "Unable to load codeobj: <pid>_gfx950_code_object_id_N.out"),
+  # and that process's dispatches are written with "code": null and a header-only stats CSV:
+  # waves without PCs, which no later step can attribute. Name them and fail the capture.
+  local UNDECODED=() DISPATCHES=0 CODE
+  for CODE in "$OUTBASE"/ui_output_agent_*_dispatch_*/code.json; do
+    [[ -f "$CODE" ]] || continue
+    DISPATCHES=$((DISPATCHES + 1))
+    if grep -q '"code":null' "$CODE"; then
+      UNDECODED+=("$(basename "$(dirname "$CODE")")")
+    fi
+  done
+  if [[ ${#UNDECODED[@]} -gt 0 ]]; then
+    printf '%s\n' "${UNDECODED[@]}" > "$OUTBASE/undecoded_dispatches.txt"
+    echo "[ATT] ${#UNDECODED[@]} of $DISPATCHES dispatches were not decoded (the decoder could not load the code objects; listed in $OUTBASE/undecoded_dispatches.txt). Use the decoded dispatches, or archive this capture and take it again; see README 'Undecoded dispatches'." >&2
+    if [[ "${ATT_ALLOW_UNDECODED:-0}" != 1 ]]; then
+      return 3
+    fi
+  fi
+
   # Check if output was generated
   if [[ -d "$OUTBASE" ]]; then
     echo ""

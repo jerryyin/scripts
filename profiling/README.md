@@ -153,6 +153,21 @@ falls through to the gfx10+ default of SIMD 3 even when the config says 0. `prof
 around it by exporting `ROCPROF_ATT_PARAM_SIMD_SELECT` explicitly — if you drive rocprofv3
 yourself, you have to do the same or you will silently decode the wrong SIMD.
 
+**Undecoded dispatches.** rocprofv3 1.4.2 decodes each process's trace inside that process as it
+exits. In some processes every code object then fails to load: the log has
+`disassembly.hpp:246 code: 2 failed: INVALID_ARGUMENT` (`amd_comgr_create_disassembly_info`)
+and `Unable to load codeobj: <dir>/<host>/<pid>_gfx950_code_object_id_N.out`, and that process's
+dispatches are written with `"code": null` in `code.json` and a header-only `stats_*.csv` (77
+bytes). The wave files of such a dispatch carry no PCs, so nothing can attribute them later; only
+a new capture helps. It is per process, not per file: in four-rank `k2_bench.py --att-dispatch`
+captures 0, 1, 2 or 4 of the 4 ranks failed from one run to the next (the regular chain's kernels: 4 of 4 in each of three runs), with byte-identical code
+objects that decoded in the other ranks, and the same files load with `amd_comgr` in a fresh
+process. It does not depend on the output path's length, a symlinked output directory, or the comgr
+cache (`AMD_COMGR_CACHE=0` failed too). `prof.sh att` lists such dispatches in
+`undecoded_dispatches.txt` and exits 3 (`ATT_ALLOW_UNDECODED=1`: warn and exit 0). Use the
+decoded ranks' dispatches (ranks decode independently, and one steady-state dispatch of a
+symmetric multi-rank kernel is enough for a stage split), or archive the capture and take it again.
+
 **`prof.sh` refuses to start if its output directory already exists.** This is deliberate:
 trace data is never rotated or deleted implicitly. Archive the previous capture before
 taking the next one. Set `ATT_OUT_BASE` to write somewhere else (default
@@ -179,6 +194,7 @@ grep -q -- "$FLAG" <<<"$out"
 | `ATT_KERNEL_REGEX` | only trace kernels matching this |
 | `ATT_KERNEL_ITERATION_RANGE` | pick the steady-state dispatch, not a cold warm-up one (counted per kernel, so `.*` with one range takes that dispatch of every kernel) |
 | `ATT_KERNEL_EXCLUDE_REGEX` | skip kernels matching this (setup kernels a `.*` filter would also take) |
+| `ATT_ALLOW_UNDECODED` | `1`: a capture with undecoded dispatches (`undecoded_dispatches.txt`) warns and exits 0 instead of 3 |
 | `ATT_BUFFER_SIZE` | trace buffer size (hex string), to fit a capture over many shader engines |
 | `ATT_TARGET_CU`, `ATT_SHADER_ENGINE_MASK`, `ATT_SIMD_SELECT` | placement (see the WGP note above) |
 | `ATT_PERFCOUNTERS`, `ATT_PERFCOUNTER_CTRL` | counter collection alongside the trace |
