@@ -212,3 +212,98 @@ def test_vllm_parts_by_region_and_symbol(tmp_path):
                                                       "hgemm_bf16_t32x64x64x8_ks1_w2x2x1_gm0_bias0_lnt_pft_0",
                                                       "_block32_packed_kernel")]
     assert [r["part"] for r in kc.assign_parts(b4, rules, default)] == ["indexer+topk"] * 3 + ["dense projections"]
+
+
+# one SGLang decode round in the order SGLang v0.5.23 (sgl-amd-mono monokernel, DSpark, TP2) runs it at batch 1
+# (rocprofv3 trace, r0006-e2), shortened to one plain and one index target layer: symbols cut from e2's
+# sglang-decode-parts-tp2-b1-L110000.csv (the hipBLASLt Cijk_* names truncated after their tile), each with e2's part
+# except the draft head GEMM, which e2 moved to DSpark draft by hand and the draft region now assigns
+CIJK_HEAD = "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x16x128_MI16x16x1_SN_LDSB0_AFC0_AG1"
+SGLANG_STEP = [
+    ("assign_extend_cache_locs_uniform", "glue"), ("_small_copy_kernel", "glue"),
+    ("aiter::dsv41_mono_k1_s5_tp2_kt1_f1_i0_e128_k3_u1_w192", "DSpark draft"),
+    ("aiter::dsv41_mono_k2_s5_tp2_c0_i0_e128_k3_u1_w192", "DSpark draft"),
+    (CIJK_HEAD, "DSpark draft"),  # the draft head: same symbol and shape as the target head below
+    ("(anonymous namespace)::markov_sample_step_kernel((anonymous namespace)::Params)", "DSpark draft"),
+    ("(anonymous namespace)::markov_sample_finish_kernel((anonymous namespace)::Params)", "DSpark draft"),
+    ("_verify_meta_kernel", "sampling+verification"), ("_engram_hash_kernel", "norms+elementwise"),
+    ("_engram_gather_kernel", "norms+elementwise"),
+    ("void aiter::ar_ll128_unroll2<std::bfloat16_t, 2, 256>(std::bfloat16_t const*, std::bfloat16_t*, "
+     "std::bfloat16_t* const*, unsigned int*, int, int)", "all-reduce/communication"),
+    ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_256_GROUP_SIZE_M_1", "dense projections"),
+    ("aiter::dsv41_mono_k1_s6_tp2_kt1_f1_i0_u1", "mono:K1"), ("aiter::dsv41_mono_k2_s6_tp2_c1_i0_u1", "mono:K2"),
+    ("aiter::dsv41_mono_k1_s6_tp2_kt0_f1_i1_q1_u1", "mono:K1-index"),
+    ("Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT16x16x1024_MI16x16x1_SN_LDSB1", "indexer+topk"),
+    ("sglang::topk_mode_1::topk_split_hist(sglang::topk_mode_1::TopKPagedParams, sglang::topk_mode_1::SplitWorkspace)",
+     "indexer+topk"),
+    ("aiter::dsv41_mono_k2i_s6", "indexer+topk"), ("aiter::dsv41_mono_k2_s6_tp2_c1_i1_u1", "mono:K2-index"),
+    ("_post_combine_kernel", "norms+elementwise"), (CIJK_HEAD, "sampling+verification"),  # the target head
+    ("void aiter::allgather_vec<std::bfloat16_t, 2>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, "
+     "std::bfloat16_t*, int, int)", "all-reduce/communication"),
+    ("softcap_inplace_logits_kernel", "sampling+verification"),
+    ("void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, "
+     "long, 4, 4> >(at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, long, 4, 4>)",
+     "sampling+verification"),
+    ("_static_accept_tail_kernel", "sampling+verification"),
+    ("_gemm_afp8wfp8_packed_kernel_BLOCK_SIZE_M_8_BLOCK_SIZE_N_16_BLOCK_SIZE_K_256_K_PACK_2", "DSpark draft"),
+    ("void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, "
+     "at::native::FillFunctor<int>, std::array<char*, 1ul>)", "glue")]
+
+
+def test_sglang_parts_by_region_and_symbol(tmp_path):
+    """parts-sglang.json: the draft region tells the draft head from the target head (one symbol and shape), the
+    monokernel rows, the indexer chain and the draft's own kernels; holds are part lists (decode_floor.py)."""
+    import json
+    path = os.path.join(HERE, "parts-sglang.json")
+    assert kc.parts_classifier(path) == "symbol"
+    d = json.load(open(path))
+    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, (n, _) in enumerate(SGLANG_STEP)]
+    kc.classify_symbols(rows, d["regions"])
+    assert [r["component"] for r in rows] == ["draft"] * 7 + ["target"] * (len(rows) - 7)
+    rules, default, order = kc.load_parts(path)
+    kc.assign_parts(rows, rules, default)
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_STEP]
+    assert {"mono:K1", "mono:K1-index", "mono:K2", "mono:K2-index", "mono:FFN", "idle gaps"} <= set(order)
+    assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
+    # a build without _verify_meta_kernel: the first target K1 (not the draft's *_w192) opens the target region
+    alt = [dict(kernel=n) for n, _ in SGLANG_STEP if n != "_verify_meta_kernel" and "_engram_" not in n]
+    kc.classify_symbols(alt, d["regions"])
+    assert [r["component"] for r in alt].index("target") == [r["kernel"] for r in alt].index(
+        "aiter::dsv41_mono_k1_s6_tp2_kt1_f1_i0_u1")
+    # the CLI takes the map: the regions as components, parts per step
+    step = tmp_path / "step_kernels.csv"
+    with open(step, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(rows):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    pj = tmp_path / "parts.json"
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                          "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
+                         check=True, capture_output=True, text=True).stdout
+    assert "target layers found 0" in out and "| draft | 7 |" in out
+    totals = json.load(open(pj))
+    assert totals["parts"]["DSpark draft"]["kernels"] == 6 and totals["parts"]["sampling+verification"]["kernels"] == 5
+    assert totals["holds"] == d["holds"]
+
+
+def test_sglang_parts_reproduce_e2(tmp_path):
+    """With SGLANG_PARTS_CSV and SGLANG_PARTS_JSON (r0006-e2's kernel_components.py --parts-csv / --parts-json of
+    its TP2 batch-1 trace, made before the draft region existed): every per-symbol row gets e2's part as a target
+    region kernel, and the part totals equal e2's (the draft head row then still counts in sampling+verification;
+    in a traced step the draft region moves its first launch to DSpark draft)."""
+    import json
+    import pytest
+    src, ref = os.environ.get("SGLANG_PARTS_CSV"), os.environ.get("SGLANG_PARTS_JSON")
+    if not (src and ref):
+        pytest.skip("SGLANG_PARTS_CSV / SGLANG_PARTS_JSON not given")
+    rules, default, _ = kc.load_parts(os.path.join(HERE, "parts-sglang.json"))
+    rows = list(csv.DictReader(open(src)))
+    got = kc.assign_parts([dict(kernel=r["kernel"], component="target") for r in rows], rules, default)
+    assert [g["part"] for g in got] == [r["part"] for r in rows]
+    for part, v in json.load(open(ref))["parts"].items():
+        if part == "idle gaps":
+            continue
+        mine = [r for r in rows if r["part"] == part]
+        assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], part
+        assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, part
