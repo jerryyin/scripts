@@ -895,6 +895,11 @@ def interval_fit_main(argv):
     return 0
 
 
+# dp-transitions: a rank's letter in a round's kind (no line in the round: DP_NO_LINE)
+DP_ROUND_LETTER = {"Prefill": "P", "Mix": "M"}
+DP_NO_LINE = "-"
+
+
 def dp_transitions(events, start, end, tol_s=0.02, ranks=None):
     """Attention-DP round kinds from the Prefill/Mix lines in [start, end), and what follows an all-Prefill round.
     Rounds pair the ranks' lines (prefill_round_clusters, tol_s); a rank without a line in a round decoded or idled
@@ -907,9 +912,9 @@ def dp_transitions(events, start, end, tol_s=0.02, ranks=None):
     ev = batch_lines(events, start, end)
     if ranks is None:
         ranks = sorted({e["dp_rank"] for e in ev})
-    rounds = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], tol_s)
-    kinds = ["".join(by[r]["kind"][0] if r in by else "-" for r in ranks) for _, by, _ in rounds]
-    every = "P" * len(ranks)
+    rounds = prefill_round_clusters([e for e in ev if e["kind"] in DP_ROUND_LETTER], tol_s)
+    kinds = ["".join(DP_ROUND_LETTER[by[r]["kind"]] if r in by else DP_NO_LINE for r in ranks) for _, by, _ in rounds]
+    every = DP_ROUND_LETTER["Prefill"] * len(ranks)
     after = collections.Counter(b for a, b in zip(kinds, kinds[1:]) if a == every)
     return {"ranks": list(ranks), "rounds": len(rounds), "kinds": dict(collections.Counter(kinds)),
             "after_all_prefill": dict(after)}
