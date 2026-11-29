@@ -94,6 +94,12 @@ profiling/
   (each rank of a multi-process server, with its GPU `Agent_Id`; `<pid>_agent_info.csv` maps agents)
   instead of printing the summary; `PROF_TRACE_EXTRA` adds rocprofv3 options. The CSVs are written when
   the processes exit, also on the SIGTERM a server stop sends (rocprofv3's signal finalization).
+  Trace a busy server in windows: a whole-run kernel trace of a serving run is tens of GB of CSV.
+  rocprofv3's `--collection-period` (`-P START_DELAY:COLLECTION_TIME:REPEAT`, seconds by default) sets
+  the windows. With rocprofv3 1.4.2, a repeat of 0 (documented as "repeat indefinitely", e.g.
+  `-P 200:6:0`) recorded a single window. To get several windows, give one triplet per window with
+  repeat 1, e.g. `PROF_TRACE_EXTRA='-P 240:10:1 50:10:1 50:10:1'`. Check where the windows fell by the
+  kernel timestamps in the CSV rather than computing it from the delays.
   `PROF_WRAP_BIN=<launcher>` makes `prof.sh ARGS...` mean `prof.sh trace <launcher> ARGS...`, so
   `prof.sh` can stand in for a launcher that a recipe execs without arguments of its own, for example
   an amd-tracking DeepSeek V4.1 recipe's `TS_BIN` (put `TS_BIN=<toolkit>/profiling/prof.sh`,
