@@ -205,6 +205,22 @@ def parse_lines(lines):
     return [e for e in (parse_line(l) for l in lines) if e is not None]
 
 
+def load_events(paths):
+    """parse_lines over each log in paths, in order (the modes that read several logs)."""
+    events = []
+    for log in paths:
+        with open(log, errors="replace") as fh:
+            events += parse_lines(fh)
+    return events
+
+
+def batch_lines(events, start, end):
+    """The Prefill, Mix and Decode events timestamped in [start, end), in time order (log order on ties): the
+    rounds prefill_rounds and interval_fit read."""
+    return sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
+                   and start <= e["ts"] < end), key=lambda e: e["ts"])
+
+
 def acceptance_by_rid(paths):
     """{rid: acceptance} from the server logs at paths: the acc_len of each Finish line (RequestStats, or
     Accept_num_tokens_avg), a request's mean tokens per speculative verify step; a RequestStats line whose
@@ -312,6 +328,15 @@ def parse_window(text):
         d = dt.datetime.fromisoformat(part.replace("Z", "+00:00"))
         bounds.append((d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp())
     return name, bounds[0], bounds[1]
+
+
+def closed_window(ap, text, error="--window needs START and END"):
+    """parse_window for a mode whose window needs START and END (prefill, round-sizes, interval-fit); argparse error
+    `error` otherwise."""
+    name, start, end = parse_window(text)
+    if start is None or end is None:
+        ap.error(error)
+    return name, start, end
 
 
 def render_dp_spread(counts):
@@ -544,10 +569,7 @@ def prefill_main(argv):
         ap.error("give --benchmark-json or --window")
     if a.window and not (a.prompt_tokens and a.requests):
         ap.error("--window needs --prompt-tokens and --requests")
-    events = []
-    for log in a.log:
-        with open(log, errors="replace") as fh:
-            events += parse_lines(fh)
+    events = load_events(a.log)
     specs = []
     if a.benchmark_json:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -561,9 +583,7 @@ def prefill_main(argv):
         specs = [(f'{r["phase"]}/c{int(r["concurrency"])}' if dup else r["phase"], s, e, int(bj["prompt_tokens"]),
                   int(r["concurrency"])) for r, (_, _, s, e) in zip(bj["results"], phase_windows(a.benchmark_json))]
     for w in a.window:
-        name, s, e = parse_window(w)
-        if s is None or e is None:
-            ap.error(f"--window {w!r}: prefill windows need START and END")
+        name, s, e = closed_window(ap, w, f"--window {w!r}: prefill windows need START and END")
         specs.append((name, s, e, a.prompt_tokens, a.requests))
     points = {name: prefill_point(events, L, B, s, e) for name, s, e, L, B in specs}
     res = {"points": points}
@@ -600,8 +620,7 @@ def prefill_main(argv):
 def prefill_rounds(events, start, end):
     """Every Prefill/Mix line of every rank in [start, end), in time order per rank, with its gap to the rank's next
     batch line (dt_s, next_kind) and its fields (new_seq, new_token, cached_token, queue, running)."""
-    ev = sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
-                 and start <= e["ts"] < end), key=lambda e: e["ts"])
+    ev = batch_lines(events, start, end)
     rounds = []
     for r in sorted({e["dp_rank"] for e in ev}):
         L = [e for e in ev if e["dp_rank"] == r]
@@ -663,13 +682,8 @@ def round_sizes_main(argv):
     ap.add_argument("--window", required=True, metavar="NAME=START,END")
     ap.add_argument("--out-json")
     a = ap.parse_args(argv)
-    events = []
-    for log in a.log:
-        with open(log, errors="replace") as fh:
-            events += parse_lines(fh)
-    name, s, e = parse_window(a.window)
-    if s is None or e is None:
-        ap.error("--window needs START and END")
+    events = load_events(a.log)
+    name, s, e = closed_window(ap, a.window)
     rounds = prefill_rounds(events, s, e)
     res = {"window": name, "sizes": round_sizes(rounds), "envelope": gap_envelope(rounds)}
     print(f"== {name} prefill rounds={len(rounds)}")
@@ -723,8 +737,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
     own prefill (per term), peer-wait (rounds of peers' prefill) and decode, the kept intervals (kept_spans,
     [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons)."""
     import math, bisect, numpy as np
-    ev = sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
-                 and start <= e["ts"] < end), key=lambda e: e["ts"])
+    ev = batch_lines(events, start, end)
     ranks = sorted({e["dp_rank"] for e in ev})
     multi = lockstep and len(ranks) > 1
     clusters = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], peer_tol_s) if multi else []
@@ -856,13 +869,8 @@ def interval_fit_main(argv):
     ap.add_argument("--peer-tol-ms", type=float, default=50.0)
     ap.add_argument("--out-json")
     a = ap.parse_args(argv)
-    events = []
-    for log in a.log:
-        with open(log, errors="replace") as fh:
-            events += parse_lines(fh)
-    name, s, e = parse_window(a.window)
-    if s is None or e is None:
-        ap.error("--window needs START and END")
+    events = load_events(a.log)
+    name, s, e = closed_window(ap, a.window)
     f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep)
     print(f"== {name} interval-fit (n={f.get('n')}, trimmed {f.get('dropped_by_trim')}, lockstep {f.get('lockstep')}, "
           f"valid {f['valid']}{'' if f['valid'] else ': ' + '; '.join(f['invalid_reasons'])})")
