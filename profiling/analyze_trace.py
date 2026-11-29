@@ -22,7 +22,12 @@ time) step_kernels.csv lists every kernel in GPU start order with its duration, 
 gap before it (start minus the latest end of all earlier kernels of the step, any queue) and
 its category; with --layer-anchor REGEX the step is cut into segments at every kernel matching
 it (one per layer) and layers.csv gives each segment's kernel count, busy/idle time and
-per-category time. --window START:END keeps only kernels starting START..END s after the rank's
+per-category time. A rocprofv3 trace's launch geometry and resources (workgroups = product over
+x/y/z of ceil(grid / workgroup size), workgroup size, arch/accum VGPRs, SGPRs, LDS and scratch bytes)
+are kept as step_kernels.csv columns (empty for Chrome traces), and --symbol-geometry writes
+symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps and outside them
+(before the first anchor / step, e.g. a phase's prefill), as min/median/max and launch counts.
+--window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
 Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
@@ -76,6 +81,35 @@ def load_chrome(path):
     return {"main": (kernels, sorted(launches))}
 
 
+GEOM_FIELDS = ("grid_wg", "wg_size", "vgpr", "accum_vgpr", "sgpr", "lds_bytes", "scratch_bytes")
+
+
+def _int(row, *names):
+    for n in names:
+        v = row.get(n)
+        if v not in (None, ""):
+            try:
+                return int(float(v))
+            except ValueError:
+                pass
+    return None
+
+
+def rocprof_geometry(row):
+    """(grid_wg, wg_size, vgpr, accum_vgpr, sgpr, lds_bytes, scratch_bytes) of a rocprofv3 kernel-trace row, or ()
+    when the row has no geometry. rocprofv3 gives the grid in work-items per dimension."""
+    wg = [_int(row, f"Workgroup_Size_{d}") for d in "XYZ"]
+    gr = [_int(row, f"Grid_Size_{d}") for d in "XYZ"]
+    if None in wg or None in gr:
+        return ()
+    n = 1
+    for g, w in zip(gr, wg):
+        n *= -(-g // max(1, w))
+    return (n, wg[0] * wg[1] * wg[2], _int(row, "Arch_VGPR_Count", "VGPR_Count"), _int(row, "Accum_VGPR_Count"),
+            _int(row, "SGPR_Count"), _int(row, "LDS_Block_Size", "Group_Segment_Size"),
+            _int(row, "Scratch_Size", "Private_Segment_Size"))
+
+
 def load_rocprof_csv(path):
     ranks = defaultdict(list)
     with open(path, newline="") as f:
@@ -87,7 +121,7 @@ def load_rocprof_csv(path):
                 continue
             key = "agent" + (row.get("Agent_Id") or row.get("gpu-id") or row.get("Process_Id") or "0")
             s, t = int(s) / 1000.0, int(t) / 1000.0
-            ranks[key].append((s, t - s, name, row.get("Queue_Id", 0)))
+            ranks[key].append((s, t - s, name, row.get("Queue_Id", 0), rocprof_geometry(row)))
     return {k: (v, []) for k, v in ranks.items()}
 
 
@@ -169,7 +203,8 @@ def kernel_rows(ks, pats, default, cache, layer_rx=None):
             seg += 1
         gap = 0.0 if last_end is None else max(0.0, k[0] - last_end)
         rows.append(dict(offset_us=k[0] - t0, dur_us=k[1], gap_us=gap, name=k[2], queue=k[3],
-                         cat=categorize(k[2], pats, default, cache), segment=seg))
+                         cat=categorize(k[2], pats, default, cache), segment=seg,
+                         geom=k[4] if len(k) > 4 and k[4] else ()))
         last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
     return rows
 
@@ -209,6 +244,9 @@ def main():
     ap.add_argument("--segment-gap", type=float, default=0.5)
     ap.add_argument("--detail", action="store_true", help="write step_kernels.csv and layers.csv for one step")
     ap.add_argument("--detail-step", type=int, help="index of the analysed step to detail (default: median wall)")
+    ap.add_argument("--symbol-geometry", action="store_true",
+                    help="write symbol_geometry.csv: workgroups per kernel symbol inside the analysed steps and outside "
+                         "them (kernels before the first step, e.g. the prefill of a phase)")
     ap.add_argument("--gap-us", type=float, default=300.0)
     ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
     ap.add_argument("--top", type=int, default=30)
@@ -222,6 +260,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     cache = {}
     per_rank = {}  # rank -> list of step dicts
+    geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
     for i, p in enumerate(a.traces):
         data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
@@ -238,6 +277,15 @@ def main():
                 steps = split_anchor(kernels, anchor_rx)
             else:
                 steps = split_steps(kernels, launches, mode, a.gap_us)
+            if a.symbol_geometry:
+                t_first = steps[0][1][0][0] if steps else float("inf")
+                for k in kernels:
+                    if len(k) > 4 and k[4] and k[0] < t_first:
+                        geo[rk][k[2]]["out"].append(k[4][0])
+                for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
+                    for k in ks:
+                        if len(k) > 4 and k[4]:
+                            geo[rk][k[2]]["in"].append(k[4][0])
             if a.skip_steps and len(steps) > 2 * a.skip_steps:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
@@ -333,10 +381,28 @@ def main():
         for name, (t, c) in sorted(kern_tot[rk].items(), key=lambda x: -x[1][0])[: a.top]:
             L.append(f"| `{name[:90]}` | {categorize(name, pats, default, cache)} | {t / n:.1f} | {c / n:.1f} |")
         L.append("")
+    if a.symbol_geometry:
+        write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
     print("\n".join(L[:40]))
+
+
+def write_symbol_geometry(path, geo, ranks):
+    """Per rank and kernel symbol: launches and min/median/max workgroups inside the analysed steps ('in') and
+    before the first step ('out', e.g. the phase's prefill)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "kernel", "in_launches", "in_wg_min", "in_wg_median", "in_wg_max",
+                    "out_launches", "out_wg_min", "out_wg_median", "out_wg_max"])
+        for rk in ranks:
+            for name, d in sorted(geo[rk].items()):
+                row = [rk, name]
+                for side in ("in", "out"):
+                    v = sorted(d[side])
+                    row += [len(v), v[0], v[len(v) // 2], v[-1]] if v else [0, "", "", ""]
+                w.writerow(row)
 
 
 def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
@@ -344,7 +410,8 @@ def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
     with open(os.path.join(a.out, "step_kernels.csv"), "w", newline="") as f, \
             open(os.path.join(a.out, "layers.csv"), "w", newline="") as g:
         w, wl = csv.writer(f), csv.writer(g)
-        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"]
+                   + list(GEOM_FIELDS))
         wl.writerow(["rank", "step", "segment", "n_kernels", "span_us", "kernel_us", "idle_gap_us"]
                     + [f"{c}_us" for c in cats] + [f"{c}_n" for c in cats])
         for rk in ranks:
@@ -359,7 +426,8 @@ def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
             rows = kernel_rows(pick["kernels"], pats, default, cache, layer_rx)
             for i, r in enumerate(rows):
                 w.writerow([rk, pick["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
-                            f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]])
+                            f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]]
+                           + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))])
             segs = segment_table(rows)
             for sg, d in sorted(segs.items()):
                 wl.writerow([rk, pick["step"], sg, d["n"], f"{d['end'] - d['start']:.1f}", f"{d['dur']:.1f}",

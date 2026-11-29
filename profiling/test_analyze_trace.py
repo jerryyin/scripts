@@ -70,3 +70,34 @@ def test_segment_select(tmp_path):
                         "--out", str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0",
                         "--segment", seg, str(trace)], check=True, capture_output=True)
         assert len(list(csv.DictReader(open(out / "steps.csv")))) == n
+
+
+def test_geometry(tmp_path):
+    # a 'prefill' kernel g_gemm with a large grid before the first anchor, then 2 steps whose g_gemm has a small grid
+    rows, t = [], 1_000_000
+    geo = {"Workgroup_Size_X": 256, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 2,
+           "Arch_VGPR_Count": 128, "Accum_VGPR_Count": 0, "SGPR_Count": 96, "LDS_Block_Size": 65536, "Scratch_Size": 0}
+    for name, grid in [("g_gemm", 256 * 1000)] + [("A_embed", 256), ("g_gemm", 256 * 30 + 1)] * 2:
+        rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + 2000, Agent_Id="1", Queue_Id="0",
+                         Grid_Size_X=grid))
+        t += 5000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--detail", "--detail-step", "0",
+                    "--symbol-geometry", str(trace)], check=True, capture_output=True)
+    ks = list(csv.DictReader(open(out / "step_kernels.csv")))
+    # Z = 2 doubles the workgroups; 30 full + 1 partial workgroup in x
+    assert [(k["kernel"], int(k["grid_wg"]), int(k["wg_size"])) for k in ks] == [("A_embed", 2, 256), ("g_gemm", 62, 256)]
+    assert (ks[1]["vgpr"], ks[1]["accum_vgpr"], ks[1]["sgpr"], ks[1]["lds_bytes"], ks[1]["scratch_bytes"]) == \
+        ("128", "0", "96", "65536", "0")
+    g = {r["kernel"]: r for r in csv.DictReader(open(out / "symbol_geometry.csv"))}
+    assert (g["g_gemm"]["in_launches"], g["g_gemm"]["in_wg_max"], g["g_gemm"]["out_launches"], g["g_gemm"]["out_wg_max"]) \
+        == ("2", "62", "1", "2000")
+    assert g["A_embed"]["out_launches"] == "0"
