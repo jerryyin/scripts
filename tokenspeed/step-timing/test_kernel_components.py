@@ -206,3 +206,9 @@ def test_vllm_parts_by_region_and_symbol(tmp_path):
                          check=True, capture_output=True, text=True).stdout
     assert "target layers found 0" in out and "| draft | 7 |" in out
     assert "| mono:k2 | 2 | 0.010 | 0.008 |" in out and "| idle gaps | 0 | 0.003 | - |" in out
+    # batch 4 (24 rows) selects other GEMM tiles in the indexer chain and another Engram quant kernel
+    b4 = [dict(kernel=n, component="target") for n in ("flydsl_mxpsh_32x16x128_F8_F8_B16_w4_x4_sk1_slrr_wb32x32_pf8_nt",
+                                                      "void wvSplitKrc_<__hip_bfloat16, 64>",
+                                                      "hgemm_bf16_t32x64x64x8_ks1_w2x2x1_gm0_bias0_lnt_pft_0",
+                                                      "_block32_packed_kernel")]
+    assert [r["part"] for r in kc.assign_parts(b4, rules, default)] == ["indexer+topk"] * 3 + ["dense projections"]
