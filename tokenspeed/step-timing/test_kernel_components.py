@@ -96,6 +96,7 @@ def test_parts_map_and_tables(tmp_path):
     assert t["wg_over_cus"] == 300 / 256 and t["waves_per_cu"] == 300 * 4 / 256
     md = "\n".join(kc.parts_markdown(totals, summary, table, order))
     assert "fewer workgroups than the 256 CUs" in md and "| idle gaps | 0 |" in md
+    assert "| part | under-filled launches/step |" in md
 
 
 def test_prefill_geometry(tmp_path):

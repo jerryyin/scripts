@@ -299,7 +299,15 @@ def parts_markdown(totals, summary, table, order, top=30):
     ut, un = sum(t["traced_ms"] for t in under), sum(t["net_ms"] for t in under)
     out += ["", f"Launch shapes with fewer workgroups than the {cus} CUs: {len(under)} shapes, "
             f"{sum(t['calls_per_step'] for t in under)} launches/step, {ut:.3f} ms traced ({ut / summary['wall_ms']:.1%} of "
-            f"the wall), {un:.3f} ms net", "",
+            f"the wall), {un:.3f} ms net", "", "| part | under-filled launches/step | traced ms | net ms | share of the part (traced) |",
+            "|---|---|---|---|---|"]
+    for p in order:
+        sel = [t for t in under if t["part"] == p]
+        if sel and p in totals and totals[p]["traced_ms"]:
+            st = sum(t["traced_ms"] for t in sel)
+            out.append(f"| {p} | {sum(t['calls_per_step'] for t in sel)} | {st:.3f} | {sum(t['net_ms'] for t in sel):.3f} | "
+                       f"{st / totals[p]['traced_ms']:.0%} |")
+    out += ["",
             f"| # | part | kernel | calls | traced ms | net ms | workgroups | WG size | WG/CUs | waves/CU | VGPR (acc) | LDS B | scratch B |"
             " prefill launches | prefill WG min/median/max |",
             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
