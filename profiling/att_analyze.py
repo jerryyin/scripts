@@ -439,9 +439,7 @@ def json_summary(path, label, cats, loop_hitcount, coverage_pct, codeobj):
 
 
 SYNC_MNEMONIC_PREFIXES = ("s_barrier", "s_sleep", "s_sethalt", "s_wakeup")
-WAIT_CATEGORIES = {
-    "s_waitcnt", "s_wait_tensorcnt", "s_wait_dscnt", "s_wait_loadcnt", "s_wait_storecnt",
-}
+WAIT_CATEGORIES = {name for name in CATEGORY_ORDER if name.startswith("s_wait")}
 CYCLE_CLASSES = ("memory_wait", "sync", "issue")
 
 
@@ -547,10 +545,16 @@ def cycle_class(record, labels, rules) -> str:
     return "issue"
 
 
+def in_rule_order(stages, rules):
+    """``stages`` (a dict by stage name) ordered as the stage rules name them, then the others by name."""
+    ranked = [name for name in dict.fromkeys(rule["stage"] for rule in rules["stages"]) if name in stages]
+    ranked += sorted(name for name in stages if name not in ranked)
+    return {name: stages[name] for name in ranked}
+
+
 def stage_breakdown(records, rules, resolver, top=5):
     """Per-stage totals over every executed instruction, with the cycle split."""
     stages = {}
-    order = [rule["stage"] for rule in rules["stages"]]
     for record in records:
         if record["hitcount"] <= 0:
             continue
@@ -578,9 +582,7 @@ def stage_breakdown(records, rules, resolver, top=5):
             }
             for r, kind, frame in rows[:top] if r["stall"] > 0
         ]
-    ranked = [name for name in order if name in stages]
-    ranked += sorted(name for name in stages if name not in ranked)
-    return {name: stages[name] for name in ranked}
+    return in_rule_order(stages, rules)
 
 
 def print_stage_report(stages, label=""):
@@ -639,10 +641,12 @@ def wave_stage_cycles(ui_dir, rules, resolver):
         for name, value in per_stage.items():
             stages[name].append(value)
         waves.append({"file": path.name, "begin": wave["begin"], "end": wave["end"]})
-    order = [rule["stage"] for rule in rules["stages"]]
-    ranked = [name for name in dict.fromkeys(order) if name in stages]
-    ranked += sorted(name for name in stages if name not in ranked)
-    return {name: stages[name] for name in ranked}, waves
+    return in_rule_order(stages, rules), waves
+
+
+def wave_span(waves):
+    """Trace cycles from the first wave's begin to the last wave's end (0 without waves)."""
+    return max(w["end"] for w in waves) - min(w["begin"] for w in waves) if waves else 0
 
 
 def wave_stage_summary(stages, waves):
@@ -669,7 +673,7 @@ def print_wave_report(stages, waves, clock_mhz, label=""):
     if not waves:
         print(f"  {label}: no decoded waves")
         return
-    span = max(w["end"] for w in waves) - min(w["begin"] for w in waves)
+    span = wave_span(waves)
     lifetimes = [w["end"] - w["begin"] for w in waves]
     if label:
         print(f"\n  {label}: per-wave stage time (wall cycles from each instruction's issue to the next)")
@@ -824,7 +828,7 @@ def stages_main(parser, args):
             summary["waves"] = {
                 "clock_mhz": args.clock_mhz,
                 "count": len(waves),
-                "span_cycles": (max(w["end"] for w in waves) - min(w["begin"] for w in waves)) if waves else 0,
+                "span_cycles": wave_span(waves),
                 "stage_cycles": wave_stage_summary(wave_stages, waves),
             }
         summaries.append(summary)
