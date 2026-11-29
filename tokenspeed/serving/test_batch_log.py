@@ -427,8 +427,35 @@ def test_pressure_cli() -> None:
         assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
 
 
+def test_dp_transitions_pairs_ranks_and_counts_what_follows_an_all_prefill_round() -> None:
+    # Rounds 0.5 s apart; the ranks' lines of a round 1 ms apart. Kinds: PP, PM, PP, P-, MM, PP, PP; a Decode line of
+    # rank 1 does not make a round; the last line falls outside the window.
+    plan = [("Prefill", "Prefill"), ("Prefill", "Mix"), ("Prefill", "Prefill"), ("Prefill", None),
+            ("Mix", "Mix"), ("Prefill", "Prefill"), ("Prefill", "Prefill")]
+    lines = []
+    for i, kinds in enumerate(plan):
+        for rank, kind in enumerate(kinds):
+            if kind is not None:
+                lines.append(batch(T + 0.5 * i + 0.001 * rank, kind, rank, new_seq=1, new_token=8192))
+    lines += [batch(T + 1.75, "Decode", 1, running_req=2), batch(T + 20, "Prefill", 0, new_seq=1)]
+    want = {"ranks": [0, 1], "rounds": 7, "kinds": {"PP": 4, "PM": 1, "P-": 1, "MM": 1},
+            "after_all_prefill": {"PM": 1, "P-": 1, "PP": 1}}
+    assert batch_log.dp_transitions(batch_log.parse_lines(lines), T - 1, T + 10) == want
+    # --ranks 3: a rank without lines is "-" in every round
+    three = batch_log.dp_transitions(batch_log.parse_lines(lines), T - 1, T + 10, ranks=(0, 1, 2))
+    assert three["kinds"] == {"PP-": 4, "PM-": 1, "P--": 1, "MM-": 1} and three["after_all_prefill"] == {}
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-transitions", str(log),
+                            "--window", f"w={ts(T - 1)},{ts(T + 10)}"], capture_output=True, text=True, check=True)
+        import json
+        assert json.loads(p.stdout) == {"window": "w", **want}
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()
             print("PASS", name)
+

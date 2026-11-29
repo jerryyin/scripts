@@ -86,6 +86,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            #new-seq and tokens per request medians, queue after the round) and the Prefill->Prefill gap by
            #new-token bin (gap_envelope; p10 approaches the round's own time). Prefix-cache shares per rank are
            dp-spread --tokens'.
+       batch_log.py dp-transitions LOG [LOG ...] --window NAME=START,END [--tol-s 0.02] [--ranks N]
+           attention-DP rounds by kind, one letter per rank (P: every row extends, M: decode rows ride along, -: no
+           Prefill/Mix line), and the kind of the round after each all-Prefill round (dp_transitions), as JSON.
        batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
            per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
            Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held) and queue
@@ -892,6 +895,40 @@ def interval_fit_main(argv):
     return 0
 
 
+def dp_transitions(events, start, end, tol_s=0.02, ranks=None):
+    """Attention-DP round kinds from the Prefill/Mix lines in [start, end), and what follows an all-Prefill round.
+    Rounds pair the ranks' lines (prefill_round_clusters, tol_s); a rank without a line in a round decoded or idled
+    (a Decode line is written only every --decode-log-interval rounds, so decode-only rounds are not seen). A round's
+    kind is one letter per rank in `ranks` order (default: every rank with a batch line in the window): P (every row
+    extends), M (decode rows ride along), - (no line). An all-P round is the only kind in which every rank runs an
+    extend-only batch (what a prefill path gated on all ranks extending needs). Returns {"ranks": [...],
+    "rounds": n, "kinds": {kind: n}, "after_all_prefill": {next kind: n}}, the next round being the next one with a
+    line (all-P included)."""
+    ev = batch_lines(events, start, end)
+    if ranks is None:
+        ranks = sorted({e["dp_rank"] for e in ev})
+    rounds = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], tol_s)
+    kinds = ["".join(by[r]["kind"][0] if r in by else "-" for r in ranks) for _, by, _ in rounds]
+    every = "P" * len(ranks)
+    after = collections.Counter(b for a, b in zip(kinds, kinds[1:]) if a == every)
+    return {"ranks": list(ranks), "rounds": len(rounds), "kinds": dict(collections.Counter(kinds)),
+            "after_all_prefill": dict(after)}
+
+
+def dp_transitions_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py dp-transitions", description=dp_transitions.__doc__.split("\n")[0])
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--tol-s", type=float, default=0.02, help="pairing tolerance of the ranks' lines in a round (s)")
+    ap.add_argument("--ranks", type=int, help="ranks 0..N-1 (default: the ranks with a batch line in the window)")
+    a = ap.parse_args(argv)
+    name, s, e = closed_window(ap, a.window)
+    res = dp_transitions(load_events(a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
+    print(json.dumps({"window": name, **res}, sort_keys=True))
+    return 0
+
+
 # pressure: the Decode lines' KV pages (held by running requests / held only by the prefix cache / the pool), read
 # from the line (not a FIELD_RES number), and two kinds of line parse_line does not return (other modes never see them)
 PAGES_RE = re.compile(r"#pages\(active/cached/total\): (\d+)/(\d+)/(\d+)")
@@ -1060,6 +1097,8 @@ if __name__ == "__main__":
         sys.exit(dp_spread_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefill"]:
         sys.exit(prefill_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["dp-transitions"]:
+        sys.exit(dp_transitions_main(sys.argv[2:]))
     if sys.argv[1:2] == ["line-gaps"]:
         sys.exit(line_gaps_main(sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
