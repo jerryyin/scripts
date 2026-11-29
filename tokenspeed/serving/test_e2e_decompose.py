@@ -696,7 +696,7 @@ def _export(path, rows):
 
 
 def test_predict_intvty_binned_flat_and_overlap_terms() -> None:
-    """--predict-intvty (r0004-p0's probe-a): ITL_i = s_i ceil((OSL_i - 1) / A) / (OSL_i - 1); s_i the batch-1 step of
+    """--predict-intvty: ITL_i = s_i ceil((OSL_i - 1) / A) / (OSL_i - 1); s_i the batch-1 step of
     the request's context bucket (bins with >= 3 gaps, else clean_all), with the overlap term
     (1 - f_i) s_bs1 + f_i s_bs2; interactivity = 1 / InferenceX percentile; decode tokens by context."""
     e2e = load("e2e_decompose.py")

@@ -364,7 +364,7 @@ def _decode_pages(t, rank, run, a, c, total=100, queue=0):
 
 
 def test_pressure_counts_kinds_slots_queue_and_kv_per_rank() -> None:
-    """From r0004-s4's case: line counts by kind, running from Decode lines, queue over every line, KV peaks."""
+    """Line counts by kind, running from Decode lines, queue over every line, KV peaks."""
     lines = [batch(T + 1, "Prefill", 0, new_seq=1, running_req=3, queue_req=2), _decode_pages(T + 2, 0, 4, 10, 30),
              _decode_pages(T + 3, 0, 6, 20, 30), batch(T + 4, "Mix", 1, new_seq=1, running_req=5),
              _decode_pages(T + 5, 1, 5, 50, 0), _decode_pages(T + 50, 0, 60, 99, 1)]  # the last outside the window
@@ -381,7 +381,7 @@ def test_pressure_counts_kinds_slots_queue_and_kv_per_rank() -> None:
 
 
 def test_pressure_mix_decode_rows_slots_and_full_budget_rounds() -> None:
-    """From r0004-s5's case: decode rows per Mix line, rows and queue maxima, and full-budget round times (two
+    """Decode rows per Mix line, rows and queue maxima, and full-budget round times (two
     consecutive extend lines both at the budget; the next line's kind does not matter)."""
     lines = [batch(T + 0.00, "Mix", 0, new_seq=1, new_token=8000, running_req=33, queue_req=2),
              batch(T + 0.05, "Mix", 0, new_seq=1, new_token=7000, running_req=31, queue_req=5),

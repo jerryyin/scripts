@@ -109,11 +109,8 @@ model and fit.
   `fractions.unattributed`); per rank `prefill_gap_excess` gives the gaps, the unattributed and the
   hidden-decode seconds, and a warning is printed. Prefill is then a lower bound and prefill +
   `unattributed_s` its upper bound. With N = 1 every round is logged and the whole gap is prefill, as
-  without the flag (which warns that the prefill time is an upper bound). Decomposition screens should
-  therefore run with every round logged: amd-tracking's DeepSeek V4.1 TokenSpeed recipes take
-  `RECIPE_DECODE_LOG_INTERVAL=1` (`--decode-log-interval 1`, in
-  `apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh`), and the
-  log is decomposed with `--decode-log-interval 1`.
+  without the flag (which warns that the prefill time is an upper bound). For an exact split, serve with
+  every round logged (the server's `--decode-log-interval 1`) and decompose with `--decode-log-interval 1`.
   With N > 1 the run also gets `batch_log.py interval-fit` over the same window (`interval_fit`); where it
   is valid (its rule is under `batch_log.py interval-fit` above), each rank's gaps inside the fit's kept
   intervals take the fit's split: `prefill_time_s` and `decode_time_s` are the line rule's outside them
@@ -158,9 +155,8 @@ model and fit.
   weights in the batch-2 step by the fraction of the request's decode interval another request was in
   flight (AgentX subagents at C=1). It prints the predictions beside the export's own ITL percentiles,
   per agent depth the median ITL and mean overlap, and the decode-token share by context;
-  `intvty_prediction` in `--out-json`. On TP4 C=1 points (r0004-p0) it came within ±0.8% (median) and
-  +0.4..+4.8% (P90 with overlap) of undisturbed full runs, and from a 600 s window within ±1.2% and
-  -1.0..+5.6%; 300 s holds no batch-2 rounds. It does not see transient slowdowns.
+  `intvty_prediction` in `--out-json`. A window without batch-2 rounds gives no batch-2 bins (the `+overlap`
+  term then takes `clean_all`'s step for batch 2); it does not see transient slowdowns.
 - `--predict` models a closed-loop benchmark (R requests of L/O tokens at concurrency C) from prefill and
   decode measurements (`--prefill NAME=` an amd-tracking matrix `--prefill-summary` `benchmark.json`,
   `--tpot NAME=CFG:` a number or `CSV@POINT` of a `report_retained_kv.py --repetitions-only` table) and
