@@ -1,4 +1,5 @@
-"""prof.sh att: environment overrides reach the effective ATT config (no GPU; rocprofv3 is stubbed)."""
+"""prof.sh att: environment overrides reach the effective ATT config, and undecoded dispatches fail the capture
+(no GPU; rocprofv3 is stubbed)."""
 import json
 import os
 import stat
@@ -11,7 +12,8 @@ PROF = Path(__file__).with_name("prof.sh")
 
 
 def _att_proc(tmp_path: Path, env_extra: dict, decoded: tuple = ()) -> subprocess.CompletedProcess:
-    """prof.sh att under a stub rocprofv3. ``decoded``: one bool a dispatch the stub writes, True
+    """prof.sh att under a stub rocprofv3, with no ATT_* variable but ``env_extra``'s. ``decoded``: one bool per
+    dispatch the stub writes, True
     for a decoded one (code listing and a stats row), False for one the decoder could not
     attribute (``"code": null`` and a header-only stats CSV, as rocprofv3 1.4.2 writes it)."""
     bin_dir = tmp_path / "bin"
@@ -33,7 +35,7 @@ def _att_proc(tmp_path: Path, env_extra: dict, decoded: tuple = ()) -> subproces
     )
     stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
     out = tmp_path / "out"
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ATT_")}
     env.update({"PATH": f"{bin_dir}:{env['PATH']}", "ATT_OUT_BASE": str(out), **env_extra})
     # resolve_rocm_dir needs a ROCm root (/opt/rocm, a venv or the rocm_sdk_core package); without
     # one the test is skipped.
@@ -44,8 +46,8 @@ def _att_proc(tmp_path: Path, env_extra: dict, decoded: tuple = ()) -> subproces
 
 
 def _run_att(tmp_path: Path, env_extra: dict) -> tuple[dict, str]:
-    out = tmp_path / "out"
     proc = _att_proc(tmp_path, env_extra)
+    out = tmp_path / "out"
     assert proc.returncode == 0, proc.stdout + proc.stderr
     config = json.loads((out / "effective_att_config.json").read_text())
     environment = (out / "effective_att_environment.txt").read_text()
@@ -64,10 +66,6 @@ def test_buffer_size_and_exclude_regex_overrides(tmp_path: Path) -> None:
 
 
 def test_without_overrides_the_config_is_the_source(tmp_path: Path) -> None:
-    for name in ("ATT_BUFFER_SIZE", "ATT_KERNEL_EXCLUDE_REGEX", "ATT_KERNEL_REGEX", "ATT_KERNEL_ITERATION_RANGE",
-                 "ATT_TARGET_CU", "ATT_SHADER_ENGINE_MASK", "ATT_SIMD_SELECT", "ATT_PERFCOUNTERS",
-                 "ATT_PERFCOUNTER_CTRL"):
-        os.environ.pop(name, None)
     job, _ = _run_att(tmp_path, {})
     source = json.loads(PROF.with_name("att.json").read_text())["jobs"][0]
     assert job == source
@@ -76,7 +74,6 @@ def test_without_overrides_the_config_is_the_source(tmp_path: Path) -> None:
 def test_undecoded_dispatches_fail_the_capture(tmp_path: Path) -> None:
     """A dispatch written with ``"code": null`` (the decoder could not load the code objects) is
     named in undecoded_dispatches.txt and the capture exits 3; decoded dispatches are not named."""
-    os.environ.pop("ATT_ALLOW_UNDECODED", None)
     proc = _att_proc(tmp_path, {}, decoded=(True, False, True, False))
     assert proc.returncode == 3, proc.stdout + proc.stderr
     assert "2 of 4 dispatches were not decoded" in proc.stderr
