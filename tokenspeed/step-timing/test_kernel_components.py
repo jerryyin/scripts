@@ -329,6 +329,7 @@ SGLANG_AITER_STEP = [
     ("_sparse_mla_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_SPLIT_K_1_MAIN_FMT_FP8_DSV4_MLA_ROPE_SEPARATE_0", "attention"),
     ("_gfx_sparse_decode_reduce_kernel", "attention"),
     ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_512_GROUP_SIZE_M_1", "dense projections"),
+    ("_gemm_afp8wfp8_packed_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_64_BLOCK_SIZE_K_256_K_PACK_1", "dense projections"),
     ("void aiter::cross_device_reduce_2stage<std::bfloat16_t, 4, false, false>(aiter::RankData*, aiter::RankData*, "
      "aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int)", "all-reduce/communication"),
     ("_router_gemv_split_k_kernel", "router"), ("_router_gate_kernel", "router"),
