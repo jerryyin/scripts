@@ -172,27 +172,9 @@ def test_explicit_families_keep_stable_categories() -> None:
         assert att_analyze.categorize(instruction) != "other", instruction
 
 
-def main() -> None:
-    tests = sorted(
-        (
-            value
-            for name, value in globals().items()
-            if name.startswith("test_") and callable(value)
-        ),
-        key=lambda test: test.__name__,
-    )
-    for test in tests:
-        test()
-        print(f"  PASS  {test.__name__}")
-    print(f"\n{len(tests)}/{len(tests)} passed")
-
-
-if __name__ == "__main__":
-    main()
-
-
-def _stage_fixture(tmp: Path) -> tuple[Path, Path]:
+def _stage_fixture() -> tuple[Path, Path]:
     """A two-function source file, a stage-rule file and a stats CSV whose Source stacks point into it."""
+    tmp = Path(tempfile.mkdtemp())
     src = tmp / "kern.py"
     src.write_text(
         "def poll_flags():\n    pass\n    pass\n\n"
@@ -227,7 +209,8 @@ def test_parse_frames_keeps_unknown_lines() -> None:
     assert att_analyze.parse_frames("") == []
 
 
-def test_def_resolver_names_innermost_def(tmp_path: Path) -> None:
+def test_def_resolver_names_innermost_def() -> None:
+    tmp_path = Path(tempfile.mkdtemp())
     src = tmp_path / "m.py"
     src.write_text("def outer():\n    def inner():\n        return 1\n    return inner\n", encoding="utf-8")
     resolver = att_analyze.DefResolver()
@@ -239,8 +222,8 @@ def test_def_resolver_names_innermost_def(tmp_path: Path) -> None:
     assert remapped.name("/elsewhere/m.py", 3) == "inner"
 
 
-def test_stage_breakdown_splits_memory_sync_and_issue(tmp_path: Path) -> None:
-    rules_path, csv_path = _stage_fixture(tmp_path)
+def test_stage_breakdown_splits_memory_sync_and_issue() -> None:
+    rules_path, csv_path = _stage_fixture()
     rules = att_analyze.load_stage_rules(rules_path)
     records = att_analyze.parse_att_csv(str(csv_path))
     stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
@@ -256,8 +239,8 @@ def test_stage_breakdown_splits_memory_sync_and_issue(tmp_path: Path) -> None:
     assert stages["unmapped"]["latency"] == 4
 
 
-def test_stage_rules_are_validated(tmp_path: Path) -> None:
-    bad = tmp_path / "bad.json"
+def test_stage_rules_are_validated() -> None:
+    bad = Path(tempfile.mkdtemp()) / "bad.json"
     bad.write_text('{"stages": [{"stage": "x", "frames": []}]}', encoding="utf-8")
     try:
         att_analyze.load_stage_rules(bad)
@@ -267,10 +250,10 @@ def test_stage_rules_are_validated(tmp_path: Path) -> None:
         raise AssertionError("an empty frames list was accepted")
 
 
-def test_wave_stage_cycles_cover_each_wave_lifetime(tmp_path: Path) -> None:
-    rules_path, _ = _stage_fixture(tmp_path)
-    src = tmp_path / "kern.py"
-    ui = tmp_path / "ui"
+def test_wave_stage_cycles_cover_each_wave_lifetime() -> None:
+    rules_path, _ = _stage_fixture()
+    src = rules_path.with_name("kern.py")
+    ui = rules_path.with_name("ui")
     ui.mkdir()
     code = [
         ["global_load_dword", 0, 0, f"{src}:6 -> {src}:10", 1, 4, 1, 0, 0, 0],
@@ -291,3 +274,22 @@ def test_wave_stage_cycles_cover_each_wave_lifetime(tmp_path: Path) -> None:
     summary = att_analyze.wave_stage_summary(stages, waves)
     assert summary["split"]["first_start"] == 10 and summary["body"]["last_end"] == 310
     assert len(waves) == 2
+
+
+def main() -> None:
+    tests = sorted(
+        (
+            value
+            for name, value in globals().items()
+            if name.startswith("test_") and callable(value)
+        ),
+        key=lambda test: test.__name__,
+    )
+    for test in tests:
+        test()
+        print(f"  PASS  {test.__name__}")
+    print(f"\n{len(tests)}/{len(tests)} passed")
+
+
+if __name__ == "__main__":
+    main()
