@@ -15,10 +15,19 @@ the first layer are step glue (input prep, metadata, embedding).
 
 usage: kernel_components.py STEP_KERNELS.csv [--rank R] [--out DIR] [--json FILE] [--tax-us US]
                             [--list-layers I,J,...] [--list-outside]
+                            [--parts parts.json [--wall-us US] [--cus N] [--parts-csv FILE] [--parts-json FILE]]
 Writes layers.csv / kernels.csv into DIR (--out), the component and fold totals to FILE (--json), and prints
 markdown tables: components (ms per step, kernels, summed idle gaps before them, us per target layer), kernels per
 layer type (plain; indexer layers by the checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and
 idle gaps a fold removes per step).
+
+--parts FILE (parts.json beside this tool) maps every kernel, by its component and symbol, to the decode gap table's
+fixed parts and prints ms per step per part (traced and net of --tax-us per kernel), the step's idle gaps (--wall-us,
+the step's wall time, minus the kernel-busy union; without it the gaps inside the kernels' span) and the overlap of
+kernels on concurrent queues, so parts - overlap + idle = wall. With the launch geometry columns of analyze_trace.py
+--detail it also writes --parts-csv: one row per part, symbol and launch shape (calls per step, traced and net ms,
+workgroups, workgroup size, workgroups / --cus, VGPRs, LDS, scratch, waves per CU), and lists the launches with fewer
+workgroups than CUs and their share of the step. --parts-json gets the part totals.
 """
 import argparse, csv, json, os, re, sys
 from collections import defaultdict
@@ -189,6 +198,97 @@ def fold(layers, members):
     return dict(layers=nl, kernels=int(n), launches_removed=int(n - nl), kernel_us=dur, idle_us=gap)
 
 
+def load_parts(path):
+    d = json.load(open(path))
+    rules = [(r["part"], re.compile(r["component"]) if "component" in r else None,
+              re.compile(r["kernel"]) if "kernel" in r else None) for r in d["parts"]]
+    return rules, d.get("default", "other"), d.get("rows", [])
+
+
+def assign_parts(rows, rules, default):
+    """Adds 'part' to each classified row: the first rule matching both its component and its kernel symbol."""
+    for r in rows:
+        r["part"] = next((p for p, c, k in rules if (c is None or c.search(r["component"]))
+                          and (k is None or k.search(r["kernel"]))), default)
+    return rows
+
+
+def _geo(r, key):
+    v = r.get(key)
+    return int(v) if v not in (None, "") else None
+
+
+def part_tables(rows, order, tax, cus, wall_us=None):
+    """Part totals and per-(part, symbol, launch shape) rows of one step. Busy = union of [offset, offset + dur]."""
+    span = max(r["offset_us"] + r["dur_us"] for r in rows)
+    gaps = sum(r["gap_us"] for r in rows)
+    busy = span - gaps
+    total = sum(r["dur_us"] for r in rows)
+    wall = wall_us if wall_us else span
+    parts = {p: dict(n=0, dur=0.0) for p in order}
+    shapes = {}
+    for r in rows:
+        d = parts.setdefault(r["part"], dict(n=0, dur=0.0))
+        d["n"] += 1
+        d["dur"] += r["dur_us"]
+        key = (r["part"], r["kernel"], _geo(r, "grid_wg"), _geo(r, "wg_size"), _geo(r, "vgpr"), _geo(r, "lds_bytes"),
+               _geo(r, "scratch_bytes"), _geo(r, "accum_vgpr"))
+        e = shapes.setdefault(key, dict(n=0, dur=0.0))
+        e["n"] += 1
+        e["dur"] += r["dur_us"]
+    totals = {p: dict(kernels=d["n"], traced_ms=d["dur"] / 1e3, net_ms=max(0.0, d["dur"] - tax * d["n"]) / 1e3)
+              for p, d in parts.items() if p != "idle gaps"}
+    idle = max(0.0, wall - busy)
+    totals["idle gaps"] = dict(kernels=0, traced_ms=idle / 1e3, net_ms=None)
+    summary = dict(wall_ms=wall / 1e3, span_ms=span / 1e3, busy_ms=busy / 1e3, kernel_sum_ms=total / 1e3,
+                   overlap_ms=(total - busy) / 1e3, idle_ms=idle / 1e3, idle_fraction=idle / wall if wall else 0.0,
+                   kernels=len(rows), tax_us=tax, cus=cus)
+    table = []
+    for (part, name, wg, wgs, vgpr, lds, scr, acc), e in shapes.items():
+        waves = None if wg is None or wgs is None else wg * -(-wgs // 64) / cus
+        table.append(dict(part=part, kernel=name, calls_per_step=e["n"], traced_ms=e["dur"] / 1e3,
+                          net_ms=max(0.0, e["dur"] - tax * e["n"]) / 1e3, grid_wg=wg, wg_size=wgs,
+                          wg_over_cus=None if wg is None else wg / cus, vgpr=vgpr, lds_bytes=lds,
+                          scratch_bytes=scr, accum_vgpr=acc, waves_per_cu=waves))
+    table.sort(key=lambda t: -t["traced_ms"])
+    return totals, summary, table
+
+
+PART_CSV_FIELDS = ["part", "kernel", "calls_per_step", "traced_ms", "net_ms", "grid_wg", "wg_size", "wg_over_cus", "vgpr",
+                   "lds_bytes", "scratch_bytes", "accum_vgpr", "waves_per_cu"]
+
+
+def _fmt(v, nd=4):
+    return "" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else v)
+
+
+def parts_markdown(totals, summary, table, order, top=30):
+    out = ["", f"Parts (wall {summary['wall_ms']:.3f} ms, kernels {summary['kernels']}, kernel sum {summary['kernel_sum_ms']:.3f}"
+           f" ms, busy union {summary['busy_ms']:.3f} ms, overlap {summary['overlap_ms']:.3f} ms, idle fraction "
+           f"{summary['idle_fraction']:.3f}; net = traced - {summary['tax_us']:g} us per kernel)", "",
+           "| part | kernels/step | traced ms/step | net ms/step |", "|---|---|---|---|"]
+    for p in order + sorted(set(totals) - set(order)):
+        t = totals.get(p)
+        if t is None:
+            continue
+        net = "-" if t["net_ms"] is None else f"{t['net_ms']:.3f}"
+        out.append(f"| {p} | {t['kernels']} | {t['traced_ms']:.3f} | {net} |")
+    cus = summary["cus"]
+    under = [t for t in table if t["grid_wg"] is not None and t["grid_wg"] < cus]
+    ut, un = sum(t["traced_ms"] for t in under), sum(t["net_ms"] for t in under)
+    out += ["", f"Launch shapes with fewer workgroups than the {cus} CUs: {len(under)} shapes, "
+            f"{sum(t['calls_per_step'] for t in under)} launches/step, {ut:.3f} ms traced ({ut / summary['wall_ms']:.1%} of "
+            f"the wall), {un:.3f} ms net", "",
+            f"| # | part | kernel | calls | traced ms | net ms | workgroups | WG size | WG/CUs | waves/CU | VGPR (acc) | LDS B | scratch B |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for i, t in enumerate(table[:top]):
+        name = ("hipBLASLt " + t["kernel"][:40]) if t["kernel"].startswith("Cijk_") else re.sub(r"\(.*", "", t["kernel"])[:70]
+        out.append(f"| {i + 1} | {t['part']} | `{name}` | {t['calls_per_step']} | {t['traced_ms']:.3f} | {t['net_ms']:.3f} | "
+                   f"{_fmt(t['grid_wg'])} | {_fmt(t['wg_size'])} | {_fmt(t['wg_over_cus'], 2)} | {_fmt(t['waves_per_cu'], 2)} | "
+                   f"{_fmt(t['vgpr'])} ({_fmt(t['accum_vgpr'])}) | {_fmt(t['lds_bytes'])} | {_fmt(t['scratch_bytes'])} |")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step_kernels")
@@ -199,6 +299,12 @@ def main():
                     help="per-kernel tracing cost (us) to subtract in an extra column (traced minus untraced step / kernels)")
     ap.add_argument("--list-layers", default="", help="comma-separated target layers whose kernels are listed")
     ap.add_argument("--list-outside", action="store_true", help="also list glue, head and draft kernels")
+    ap.add_argument("--parts", help="parts.json: the decode gap table's parts by component and symbol")
+    ap.add_argument("--wall-us", type=float, help="the step's wall time (analyze_trace.py steps.csv) for the idle gaps")
+    ap.add_argument("--cus", type=int, default=256, help="compute units of the GPU (MI355X: 256)")
+    ap.add_argument("--parts-csv", help="per part, symbol and launch shape CSV (with --parts)")
+    ap.add_argument("--parts-json", help="part totals JSON (with --parts)")
+    ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
     rows = classify(load(a.step_kernels, a.rank))
     if not rows:
@@ -243,15 +349,30 @@ def main():
     if a.list_outside:
         out += ["", "### outside the target layers (step glue, head and sampling, DSpark draft)", ""]
         out += listing(rows, lambda r: r["layer"] < 0)
+    if a.parts:
+        rules, pdefault, order = load_parts(a.parts)
+        assign_parts(rows, rules, pdefault)
+        totals, summary, table = part_tables(rows, order, tax, a.cus, a.wall_us)
+        out += parts_markdown(totals, summary, table, order, a.top)
+        if a.parts_csv:
+            with open(a.parts_csv, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(PART_CSV_FIELDS)
+                for t in table:
+                    w.writerow([_fmt(t[k], 5) for k in PART_CSV_FIELDS])
+        if a.parts_json:
+            json.dump(dict(parts=totals, step=summary, rows=order), open(a.parts_json, "w"), indent=1)
     print("\n".join(out))
     if a.out:
         os.makedirs(a.out, exist_ok=True)
         with open(os.path.join(a.out, "kernels.csv"), "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["i", "layer", "component", "offset_us", "gap_before_us", "dur_us", "kernel"])
+            w.writerow(["i", "layer", "component", "part", "offset_us", "gap_before_us", "dur_us", "kernel", "grid_wg",
+                        "wg_size"])
             for i, r in enumerate(rows):
-                w.writerow([i, r["layer"], r["component"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
-                            f"{r['dur_us']:.2f}", r["kernel"]])
+                w.writerow([i, r["layer"], r["component"], r.get("part", ""), f"{r['offset_us']:.2f}",
+                            f"{r['gap_us']:.2f}", f"{r['dur_us']:.2f}", r["kernel"], r.get("grid_wg", ""),
+                            r.get("wg_size", "")])
         with open(os.path.join(a.out, "layers.csv"), "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["layer", "type", "kernels", "kernel_us", "idle_gap_us"] + [f"{c} n/us" for c in COMPONENTS])

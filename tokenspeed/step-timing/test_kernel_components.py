@@ -65,3 +65,34 @@ def test_cli_tables(tmp_path):
     out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(path), "--tax-us", "2"],
                          check=True, capture_output=True, text=True).stdout
     assert "| routed MoE | 6 | 0.030 | 0.001 | 15.0 | 0.018 |" in out
+
+
+def test_parts_map_and_tables(tmp_path):
+    """parts.json puts every kernel of the step in one fixed part; totals reconcile with the step's wall."""
+    rows = kc.classify(_step())
+    rules, default, order = kc.load_parts(os.path.join(HERE, "parts.json"))
+    kc.assign_parts(rows, rules, default)
+    layer0 = [r["part"] for r in rows[2:2 + len(LAYER)]]
+    assert layer0 == (["norms+elementwise", "dense projections", "norms+elementwise", "dense projections",
+                       "norms+elementwise", "norms+elementwise", "attention", "attention", "dense projections",
+                       "dense projections", "all-reduce/communication"] + ["norms+elementwise"] * 4
+                      + ["router"] * 2 + ["shared expert"] * 2 + ["routed experts"] * 2 + ["shared expert"] * 2
+                      + ["routed experts", "norms+elementwise", "all-reduce/communication"] + ["norms+elementwise"] * 3)
+    by = {r["kernel"]: r["part"] for r in rows}
+    assert by["fused_decode_input_prep_kernel"] == "glue"
+    assert by["Cijk_Alik_lm_head"] == "sampling+verification" and by["_reference_rmsnorm_kernel"] == "norms+elementwise"
+    assert by["_dsv4_sparse_attention_kernel"] == "DSpark draft"
+    assert default not in {r["part"] for r in rows}
+    for i, r in enumerate(rows):  # launch geometry from analyze_trace.py --detail
+        r["grid_wg"], r["wg_size"], r["vgpr"], r["lds_bytes"] = str(100 + 100 * (i % 3)), "256", "64", "0"
+    wall = rows[-1]["offset_us"] + rows[-1]["dur_us"] + 4.0
+    totals, summary, table = kc.part_tables(rows, order, 1.0, 256, wall)
+    assert summary["kernels"] == len(rows)
+    kernel_sum = sum(t["traced_ms"] for p, t in totals.items() if p != "idle gaps")
+    assert abs(kernel_sum - summary["overlap_ms"] + totals["idle gaps"]["traced_ms"] - wall / 1e3) < 1e-9
+    assert abs(totals["attention"]["net_ms"] - totals["attention"]["traced_ms"] + totals["attention"]["kernels"] / 1e3) < 1e-9
+    assert sum(t["calls_per_step"] for t in table) == len(rows)
+    t = next(t for t in table if t["grid_wg"] == 300)
+    assert t["wg_over_cus"] == 300 / 256 and t["waves_per_cu"] == 300 * 4 / 256
+    md = "\n".join(kc.parts_markdown(totals, summary, table, order))
+    assert "fewer workgroups than the 256 CUs" in md and "| idle gaps | 0 |" in md

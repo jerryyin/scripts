@@ -1,0 +1,22 @@
+{
+ "_doc": "The decode gap table's parts of one kernel-traced DeepSeek V4.1 decode step (kernel_components.py --parts). Ordered rules; the first rule whose 'component' regex matches the kernel's kernel_components.py component AND whose 'kernel' regex matches its symbol (Python re.search; an omitted key matches anything) assigns the part; 'default' takes the rest. 'idle gaps' is not a rule: it is the step's wall time minus its kernel-busy union, reported beside the parts. Part names are fixed by the campaign so the engines' columns line up. Notes: the compressor and indexer chain of the indexer layers (its own projections, norms and rope included) is 'indexer+topk'; the target model's communication (Iris all-reduces, the head's RCCL) is 'all-reduce/communication', the draft's RCCL stays in 'DSpark draft'; the final mHC collapse and norm before the head are 'norms+elementwise'.",
+ "parts": [
+  {"part": "DSpark draft", "component": "^DSpark draft"},
+  {"part": "all-reduce/communication", "kernel": "iris_|nccl|rccl|all_?reduce|all_?gather|cross_device_reduce"},
+  {"part": "attention", "component": "^sparse MLA$"},
+  {"part": "attention", "kernel": "_decode_window|swa_attention|_dsv4_sparse_attention"},
+  {"part": "indexer+topk", "component": "^aux: compressor \\+ indexer chain$"},
+  {"part": "routed experts", "component": "^routed MoE$"},
+  {"part": "router", "component": "^router / top-k$"},
+  {"part": "shared expert", "component": "^shared expert$"},
+  {"part": "dense projections", "component": "^(qkv_a|q proj|wo_a/wo_b|Engram)", "kernel": "gemm|gemv|_mm_|mm_a16w16|mm_mxfp8|Cijk_|matmul|hipblaslt"},
+  {"part": "glue", "component": "^step glue"},
+  {"part": "norms+elementwise", "component": "^head \\+ sampling", "kernel": "mhc|norm|MeanOps"},
+  {"part": "sampling+verification", "component": "^head \\+ sampling"},
+  {"part": "norms+elementwise", "component": "^(mHC seam|KV write|qkv_a|q proj|wo_a/wo_b|post-MoE add|Engram)"}
+ ],
+ "rows": ["attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections",
+          "all-reduce/communication", "norms+elementwise", "sampling+verification", "DSpark draft", "glue", "idle gaps",
+          "other"],
+ "default": "other"
+}
