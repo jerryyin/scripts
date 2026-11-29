@@ -27,7 +27,9 @@ the step's wall time, minus the kernel-busy union; without it the gaps inside th
 kernels on concurrent queues, so parts - overlap + idle = wall. With the launch geometry columns of analyze_trace.py
 --detail it also writes --parts-csv: one row per part, symbol and launch shape (calls per step, traced and net ms,
 workgroups, workgroup size, workgroups / --cus, VGPRs, LDS, scratch, waves per CU), and lists the launches with fewer
-workgroups than CUs and their share of the step. --parts-json gets the part totals.
+workgroups than CUs and their share of the step. --parts-json gets the part totals. --prefill-geometry FILE (an
+analyze_trace.py --symbol-geometry symbol_geometry.csv, e.g. of a phase whose prefill precedes its first step) adds
+each symbol's workgroups before the first step (prefill launches; min/median/max) to the table and the CSV.
 """
 import argparse, csv, json, os, re, sys
 from collections import defaultdict
@@ -255,7 +257,23 @@ def part_tables(rows, order, tax, cus, wall_us=None):
 
 
 PART_CSV_FIELDS = ["part", "kernel", "calls_per_step", "traced_ms", "net_ms", "grid_wg", "wg_size", "wg_over_cus", "vgpr",
-                   "lds_bytes", "scratch_bytes", "accum_vgpr", "waves_per_cu"]
+                   "lds_bytes", "scratch_bytes", "accum_vgpr", "waves_per_cu", "prefill_launches", "prefill_wg_min",
+                   "prefill_wg_median", "prefill_wg_max"]
+PREFILL_FIELDS = PART_CSV_FIELDS[-4:]
+
+
+def add_prefill_geometry(table, path, rank=None):
+    """Adds the symbol's launches and workgroups outside the steps (symbol_geometry.csv 'out_*') to each table row."""
+    geo = {}
+    for r in csv.DictReader(open(path)):
+        if rank is None or r["rank"] == rank:
+            geo.setdefault(r["kernel"], r)
+    for t in table:
+        g = geo.get(t["kernel"])
+        vals = [g["out_launches"], g["out_wg_min"], g["out_wg_median"], g["out_wg_max"]] if g else [0, "", "", ""]
+        for k, v in zip(PREFILL_FIELDS, vals):
+            t[k] = int(v) if v not in ("", None) else None
+    return table
 
 
 def _fmt(v, nd=4):
@@ -279,13 +297,16 @@ def parts_markdown(totals, summary, table, order, top=30):
     out += ["", f"Launch shapes with fewer workgroups than the {cus} CUs: {len(under)} shapes, "
             f"{sum(t['calls_per_step'] for t in under)} launches/step, {ut:.3f} ms traced ({ut / summary['wall_ms']:.1%} of "
             f"the wall), {un:.3f} ms net", "",
-            f"| # | part | kernel | calls | traced ms | net ms | workgroups | WG size | WG/CUs | waves/CU | VGPR (acc) | LDS B | scratch B |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+            f"| # | part | kernel | calls | traced ms | net ms | workgroups | WG size | WG/CUs | waves/CU | VGPR (acc) | LDS B | scratch B |"
+            " prefill launches | prefill WG min/median/max |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for i, t in enumerate(table[:top]):
         name = ("hipBLASLt " + t["kernel"][:40]) if t["kernel"].startswith("Cijk_") else re.sub(r"\(.*", "", t["kernel"])[:70]
         out.append(f"| {i + 1} | {t['part']} | `{name}` | {t['calls_per_step']} | {t['traced_ms']:.3f} | {t['net_ms']:.3f} | "
                    f"{_fmt(t['grid_wg'])} | {_fmt(t['wg_size'])} | {_fmt(t['wg_over_cus'], 2)} | {_fmt(t['waves_per_cu'], 2)} | "
-                   f"{_fmt(t['vgpr'])} ({_fmt(t['accum_vgpr'])}) | {_fmt(t['lds_bytes'])} | {_fmt(t['scratch_bytes'])} |")
+                   f"{_fmt(t['vgpr'])} ({_fmt(t['accum_vgpr'])}) | {_fmt(t['lds_bytes'])} | {_fmt(t['scratch_bytes'])} | "
+                   f"{_fmt(t.get('prefill_launches'))} | {_fmt(t.get('prefill_wg_min'))}/{_fmt(t.get('prefill_wg_median'))}/"
+                   f"{_fmt(t.get('prefill_wg_max'))} |")
     return out
 
 
@@ -304,6 +325,7 @@ def main():
     ap.add_argument("--cus", type=int, default=256, help="compute units of the GPU (MI355X: 256)")
     ap.add_argument("--parts-csv", help="per part, symbol and launch shape CSV (with --parts)")
     ap.add_argument("--parts-json", help="part totals JSON (with --parts)")
+    ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
     rows = classify(load(a.step_kernels, a.rank))
@@ -353,13 +375,15 @@ def main():
         rules, pdefault, order = load_parts(a.parts)
         assign_parts(rows, rules, pdefault)
         totals, summary, table = part_tables(rows, order, tax, a.cus, a.wall_us)
+        if a.prefill_geometry:
+            add_prefill_geometry(table, a.prefill_geometry)
         out += parts_markdown(totals, summary, table, order, a.top)
         if a.parts_csv:
             with open(a.parts_csv, "w", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(PART_CSV_FIELDS)
                 for t in table:
-                    w.writerow([_fmt(t[k], 5) for k in PART_CSV_FIELDS])
+                    w.writerow([_fmt(t.get(k), 5) for k in PART_CSV_FIELDS])
         if a.parts_json:
             json.dump(dict(parts=totals, step=summary, rows=order), open(a.parts_json, "w"), indent=1)
     print("\n".join(out))

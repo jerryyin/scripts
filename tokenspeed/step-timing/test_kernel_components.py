@@ -96,3 +96,13 @@ def test_parts_map_and_tables(tmp_path):
     assert t["wg_over_cus"] == 300 / 256 and t["waves_per_cu"] == 300 * 4 / 256
     md = "\n".join(kc.parts_markdown(totals, summary, table, order))
     assert "fewer workgroups than the 256 CUs" in md and "| idle gaps | 0 |" in md
+
+
+def test_prefill_geometry(tmp_path):
+    g = tmp_path / "symbol_geometry.csv"
+    g.write_text("rank,kernel,in_launches,in_wg_min,in_wg_median,in_wg_max,out_launches,out_wg_min,out_wg_median,"
+                 "out_wg_max\nr0,k_gemm,4,60,60,60,2,4096,5000,6000\nr0,k_norm,4,6,6,6,0,,,\n")
+    table = [dict(kernel="k_gemm"), dict(kernel="k_norm"), dict(kernel="k_new")]
+    kc.add_prefill_geometry(table, str(g))
+    assert [(t["prefill_launches"], t["prefill_wg_min"], t["prefill_wg_median"], t["prefill_wg_max"]) for t in table] == \
+        [(2, 4096, 5000, 6000), (0, None, None, None), (0, None, None, None)]
