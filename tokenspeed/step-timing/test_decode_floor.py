@@ -106,3 +106,27 @@ def test_override_and_ts_parts(tmp_path):
     assert r["floor_launch_ms"] == pytest.approx(12 * 1.5e-3)
     assert r["ts_over_floor"] == pytest.approx(0.5 / r["floor_ms"])
     assert r["ts_implied_max_distinct_experts"] == pytest.approx(0.5e-3 * 8e12 / ((16 * 32 + 16 * 2) / 4) / 4)
+
+
+def test_ref_parts_table(tmp_path, capsys):
+    """--ref-parts: the floor, TokenSpeed and a reference engine per part; the reference's monokernel rows carry the
+    floor of the parts they hold, and a part with no kernels of its own is shown as held."""
+    ts = tmp_path / "ts.json"
+    json.dump({"parts": {"routed experts": {"kernels": 12, "net_ms": 0.5}, "glue": {"kernels": 3, "net_ms": 0.01}}},
+              open(ts, "w"))
+    ref = tmp_path / "vllm.json"
+    json.dump({"parts": {"routed experts": {"kernels": 0, "traced_ms": 0.0, "net_ms": 0.0},
+                         "mono:k2": {"kernels": 4, "traced_ms": 0.25, "net_ms": 0.2},
+                         "glue": {"kernels": 2, "traced_ms": 0.03, "net_ms": 0.02},
+                         "idle gaps": {"kernels": 0, "traced_ms": 0.004, "net_ms": None}},
+               "step": {"kernels": 6, "idle_fraction": 0.01},
+               "holds": {"mono:k2": ["routed experts", "router"], "mono:ffn": ["routed experts"]}}, open(ref, "w"))
+    res, p = run(tmp_path, "--ts-parts", str(ts), "--ref-parts", f"vllm={ref}", "--markdown")
+    out = capsys.readouterr().out
+    held = p["routed experts"]["floor_ms"] + p["router"]["floor_ms"]
+    assert "| part | floor ms | TS net ms | vllm net ms |" in out
+    assert f"| routed experts | {p['routed experts']['floor_ms']:.4f} | 0.500 | in mono:k2 |" in out
+    assert f"| mono:k2 (vllm; holds routed experts, router) | {held:.4f} (held parts) | | 0.200 |" in out
+    assert "mono:ffn" not in out  # a launch the reference never ran gets no row
+    assert "| idle gaps (traced) | | | 0.004 |" in out and "| **parts net sum** |" in out and "| 0.220 |" in out
+    assert "6 launches, idle 1.0%" in out

@@ -31,5 +31,13 @@
  "rows": ["mono:k1", "mono:k2", "mono:k2k1", "mono:ffn", "attention", "indexer+topk", "routed experts", "router",
           "shared expert", "dense projections", "all-reduce/communication", "norms+elementwise",
           "sampling+verification", "DSpark draft", "mono:draft k1", "mono:draft k2", "glue", "idle gaps", "other"],
+ "holds": {
+  "mono:k1": ["norms+elementwise", "dense projections"],
+  "mono:k2": ["attention", "dense projections", "all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts"],
+  "mono:k2k1": ["attention", "dense projections", "all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts"],
+  "mono:ffn": ["all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts"],
+  "mono:draft k1": ["DSpark draft"],
+  "mono:draft k2": ["DSpark draft"]
+ },
  "default": "other"
 }

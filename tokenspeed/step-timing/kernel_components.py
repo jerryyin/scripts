@@ -447,7 +447,8 @@ def main():
                 for t in table:
                     w.writerow([_fmt(t.get(k), 5) for k in PART_CSV_FIELDS])
         if a.parts_json:
-            json.dump(dict(parts=totals, step=summary, rows=order), open(a.parts_json, "w"), indent=1)
+            holds = json.load(open(a.parts)).get("holds", {})
+            json.dump(dict(parts=totals, step=summary, rows=order, holds=holds), open(a.parts_json, "w"), indent=1)
     print("\n".join(out))
     if a.out:
         os.makedirs(a.out, exist_ok=True)

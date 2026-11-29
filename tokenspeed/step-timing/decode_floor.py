@@ -2,7 +2,8 @@
 """First-principles floor per part of a DeepSeek V4.1 decode step (verify round + DSpark draft), per GPU, CPU only.
 
 decode_floor.py --checkpoint DIR --batch B --context L [--tp 4] [--rows-per-seq 6] [--draft-rows 5]
-                [--ts-parts PARTS_JSON] [--out-json FILE] [--markdown] [hardware and layout options]
+                [--ts-parts PARTS_JSON] [--ref-parts NAME=PARTS_JSON ...] [--out-json FILE] [--markdown]
+                [hardware and layout options]
 
 Reads only the checkpoint's config.json and its safetensors headers (8-byte length + JSON; never tensor data)
 and computes, for each part of the decode gap table (the rows of parts.json), per GPU per step:
@@ -302,6 +303,48 @@ def markdown(res: dict) -> str:
     return "\n".join(lines)
 
 
+def ref_table(res: dict, refs: list) -> str:
+    """Per part: the floor, TokenSpeed's net ms (--ts-parts) and each reference engine's net ms (--ref-parts
+    NAME=FILE, kernel_components.py --parts-json of the same phase). A reference's own rows (e.g. vLLM's monokernel
+    launches, mono:*) are listed after the fixed parts with the floor of the fixed parts they hold (the parts file's
+    "holds"); a part held by a launch is marked 'in <launch>' when the reference has no kernels of its own there."""
+    names = [n for n, _ in refs]
+    data = {n: json.load(open(f)) for n, f in refs}
+    floor = {r["part"]: r["floor_ms"] for r in res["parts"]}
+    ts = {r["part"]: r.get("ts_net_ms") for r in res["parts"]}
+    fmt = lambda v: "" if v is None else f"{v:.3f}"
+    lines = ["| part | floor ms | TS net ms | " + " | ".join(f"{n} net ms" for n in names) + " |",
+             "|---|---|---|" + "---|" * len(names)]
+    for part in PARTS:
+        cells = []
+        for n in names:
+            d = data[n]["parts"].get(part)
+            held = [k for k, v in data[n].get("holds", {}).items() if part in v
+                    and (data[n]["parts"].get(k) or {}).get("kernels")]
+            if d and d.get("kernels"):
+                cells.append(fmt(d["net_ms"]) + (f" (+ in {', '.join(held)})" if held else ""))
+            else:
+                cells.append(f"in {', '.join(held)}" if held else fmt(d and d.get("net_ms")))
+        lines.append(f"| {part} | {floor[part]:.4f} | {fmt(ts.get(part))} | " + " | ".join(cells) + " |")
+    for n in names:
+        for k, v in data[n].get("holds", {}).items():
+            d = data[n]["parts"].get(k) or {}
+            if not d.get("kernels"):
+                continue
+            hf = sum(floor.get(p, 0.0) for p in v)
+            cells = [fmt(d["net_ms"]) if m == n else "" for m in names]
+            lines.append(f"| {k} ({n}; holds {', '.join(v)}) | {hf:.4f} (held parts) | | " + " | ".join(cells) + " |")
+    idle = ["" if not data[n]["parts"].get("idle gaps") else fmt(data[n]["parts"]["idle gaps"]["traced_ms"])
+            for n in names]
+    lines.append("| idle gaps (traced) | | | " + " | ".join(idle) + " |")
+    net = [fmt(sum((v.get("net_ms") or 0.0) for k, v in data[n]["parts"].items() if k != "idle gaps")) for n in names]
+    t = res["total"]
+    lines.append(f"| **parts net sum** | {t['floor_ms']:.4f} | {fmt(t.get('ts_net_ms'))} | " + " | ".join(net) + " |")
+    st = [f"{data[n]['step']['kernels']} launches, idle {data[n]['step']['idle_fraction'] * 100:.1f}%" for n in names]
+    lines.append("| launches per step, idle fraction | | | " + " | ".join(st) + " |")
+    return "\n".join(lines)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkpoint", required=True)
@@ -335,6 +378,9 @@ def main(argv=None) -> int:
     p.add_argument("--min-kernel-us", type=float, default=1.5)
     p.add_argument("--persistent-launches-per-layer", type=int, default=2)
     p.add_argument("--ts-parts", help="kernel_components.py --parts-json of the same phase")
+    p.add_argument("--ref-parts", action="append", default=[], metavar="NAME=PARTS_JSON",
+                   help="a reference engine's kernel_components.py --parts-json of the same phase (repeatable): "
+                   "--markdown adds a table of the floor, TokenSpeed and each reference per part")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
@@ -345,6 +391,9 @@ def main(argv=None) -> int:
             json.dump(res, fh, indent=1)
             fh.write("\n")
     print(markdown(res) if args.markdown else json.dumps(res["total"], indent=1))
+    if args.markdown and args.ref_parts:
+        print()
+        print(ref_table(res, [tuple(r.split("=", 1)) for r in args.ref_parts]))
     return 0
 
 
