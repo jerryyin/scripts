@@ -262,24 +262,9 @@ def test_acceptance_by_rid_from_both_finish_line_forms() -> None:
 
 
 def engine_log(seed: int = 7, rounds: int = 6000) -> list[str]:
-    """One rank as the engine logs it: every round counted, a Prefill line per prefill round, a Decode line
-    only on a decode round whose count is a multiple of 40; prefill round = 60 ms + 20 ms/request
-    + 25 us/new token + 100 ns/cached token, decode round = 30 ms."""
-    import random
-    rng = random.Random(seed)
-    t, lines = T, []
-    for step in range(1, rounds + 1):
-        if rng.random() < 0.15:
-            seq = rng.choice([1, 1, 1, 2, 3])
-            tok = rng.choice([200, 900, 2500, 4000, 8192])
-            cached = rng.choice([0, 0, 40_000, 120_000])
-            lines.append(batch(t, "Prefill", 0, new_seq=seq, new_token=tok, cached_token=cached, running_req=10))
-            t += 0.060 + 0.020 * seq + 25e-6 * tok + 100e-9 * cached
-        else:
-            if step % 40 == 0:
-                lines.append(batch(t, "Decode", 0, running_req=10))
-            t += 0.030
-    return lines
+    """One rank as the engine logs it (log_fixtures.lockstep_engine_log with one rank and no jitter): a Prefill line
+    per prefill round (15% of rounds), a Decode line only on a decode round whose count is a multiple of 40."""
+    return lockstep_engine_log(T, rounds=rounds, ranks=1, seed=seed, p_prefill=0.15, gen=100.0, jitter=0.0)[0]
 
 
 def test_interval_fit_recovers_round_costs_from_counted_decode_lines() -> None:

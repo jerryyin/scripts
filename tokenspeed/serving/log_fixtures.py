@@ -98,12 +98,12 @@ def hidden_decode_log(T, finish_in_gap=False):
     return lines
 
 
-def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill=0.12, gen=700.0):
+def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill=0.12, gen=700.0, jitter=0.002):
     """Attention-DP ranks as the engine logs them (batch_log.py interval-fit, e2e_decompose.py --decode-log-interval):
     every round all ranks dispatch together and the round lasts its slowest rank; each rank counts every round, logs a
     Prefill line per prefill round and a Decode line only on a decode round whose count is a multiple of `interval`.
     Prefill round = 60 ms + 20 ms/request + 25 us/new token + 100 ns/cached token, decode round = 30 ms (10 running),
-    each round +-2 ms of jitter.
+    each round +-`jitter` s of dispatch jitter (none at 0).
     Returns (lines, truth): truth per rank the seconds of own prefill, peer-wait (its decode rounds lasting a peer's
     prefill) and decode, and the time from its first to its last Decode line."""
     import random
@@ -122,7 +122,7 @@ def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill
             elif step % interval == 0:
                 lines.append(batch(t + 0.0005 * r, "Decode", r, running_req=10, gen=gen))
                 dec[r].append(t)
-        dur = max([0.030] + list(cost.values())) + rng.uniform(-0.002, 0.002)  # dispatch jitter
+        dur = max([0.030] + list(cost.values())) + (rng.uniform(-jitter, jitter) if jitter else 0.0)
         hist.append((t, dur, cost))
         t += dur
     truth = {}
