@@ -709,9 +709,10 @@ def predict_intvty(st, export, rank=None, min_bin_n=3):
     ranks = st["ranks"]
     rank = str(rank) if rank is not None else ("0" if "0" in ranks else sorted(ranks)[0])
     r = ranks[rank]; allb = r["clean_all"]
-    A = allb["accept_len_mean"]; step = allb["step_ms_median"] / 1e3
-    if not A or not step:
+    A = allb["accept_len_mean"]; step_ms = allb["step_ms_median"]
+    if not A or not step_ms:  # checked before scaling: a rank without a clean gap has step_ms_median None
         raise SystemExit(f"{st['log']}: rank {rank} has no clean decode step or acceptance for --predict-intvty")
+    step = step_ms / 1e3
     bins = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()
             if k.startswith("bs1/") and v["n"] >= min_bin_n}
     bins2 = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()

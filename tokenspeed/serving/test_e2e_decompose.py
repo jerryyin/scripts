@@ -866,3 +866,31 @@ def test_decode_log_interval_uses_a_valid_interval_fit_for_peer_wait_and_decode(
         new = {"decode_log_interval", "prefill_gap_rule", "warnings"}
         assert n1["interval_fit"] is None
         assert {k: v for k, v in base.items() if k not in new} == {k: v for k, v in n1.items() if k not in new}
+
+
+def test_predict_intvty_rank_without_clean_decode_step_exits_with_reason() -> None:
+    """A rank whose clean_all has no step (only Prefill lines, as on an attention-DP rank that served no decode in
+    the window) ends --predict-intvty with its reason, not a TypeError; the decoding rank still predicts."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    lines = [batch(T, "Prefill", 0, new_seq=1, new_token=4000, running_req=1),
+             batch(T + 0.5, "Prefill", 0, new_seq=1, new_token=4000, running_req=2)]
+    lines += [batch(T + 1.0 + 0.01 * i, "Decode", 1, running_req=1, acc=3.0, seq=5000) for i in range(6)]
+    with tempfile.TemporaryDirectory() as d:
+        log, pe = Path(d) / "server.log", Path(d) / "profile_export.jsonl"
+        log.write_text("".join(lines))
+        _export(pe, [("profiling", T + 0.9, 5, T + 1.06, 5000, 16, 3.3, 0, False)])
+        st = e2e.step_table(str(log), 1)
+        assert st["ranks"]["0"]["clean_all"]["step_ms_median"] is None and st["ranks"]["1"]["clean_all"]["n"] == 4
+        try:
+            e2e.predict_intvty(st, str(pe))
+            raise AssertionError("predict_intvty returned for a rank without a clean decode step")
+        except SystemExit as e:
+            assert "rank 0 has no clean decode step or acceptance for --predict-intvty" in str(e)
+        x = e2e.predict_intvty(st, str(pe), rank=1)
+        assert x["accept_len"] == 3.0 and math.isclose(x["step_ms"], 10.0, rel_tol=1e-6)
+        cli = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--step-table",
+                              "--decode-log-interval", "1", "--predict-intvty", "--intvty-export", str(pe),
+                              "--out-json", str(Path(d) / "x.json")], capture_output=True, text=True)
+        assert cli.returncode == 1 and "TypeError" not in cli.stderr
+        assert "rank 0 has no clean decode step or acceptance for --predict-intvty" in cli.stderr
