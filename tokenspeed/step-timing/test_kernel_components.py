@@ -106,3 +106,20 @@ def test_prefill_geometry(tmp_path):
     kc.add_prefill_geometry(table, str(g))
     assert [(t["prefill_launches"], t["prefill_wg_min"], t["prefill_wg_median"], t["prefill_wg_max"]) for t in table] == \
         [(2, 4096, 5000, 6000), (0, None, None, None), (0, None, None, None)]
+
+
+def test_sorted_moe_path():
+    """Batch 16 (TokenSpeed 8245acc9): the sorted MoE path's scale gather and buffer fill are routed MoE, not indexer."""
+    sorted_moe = ["_moe_sorting_stage1_kernel", "_silu_and_mul_fp8_group32_ue8m0", "_moe_sorting_stage2_kernel",
+                  "_moe_sorting_stage3_kernel", "gluon_mm_mxfp8_decode_gfx950", "_moe_sorting_stage4_kernel",
+                  "_mxfp4_quantize_cdna4_scale_kernel", "_gather_package_cdna4_scale_kernel",
+                  "gluon_mxfp4_moe_stage1_kernel", "__amd_rocclr_fillBufferUnAligned", "gluon_mxfp4_moe_stage2_1x2_kernel"]
+    i = LAYER.index("_mxfp4_quantize_cdna4_scale_kernel") - 1  # the routed/shared block after the shared gate_up
+    layer = LAYER[:i] + sorted_moe + LAYER[LAYER.index("_stage2_mxfp4_direct_mfma_gluon") + 1:]
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + layer + ["_reference_rmsnorm_kernel"]
+    rows = kc.classify([dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=6.0 * j) for j, n in enumerate(names)])
+    comp = {r["kernel"]: r["component"] for r in rows}
+    for n in ("_gather_package_cdna4_scale_kernel", "__amd_rocclr_fillBufferUnAligned", "_moe_sorting_stage3_kernel",
+              "gluon_mxfp4_moe_stage2_1x2_kernel"):
+        assert comp[n] == "routed MoE", n
+    assert comp["_silu_and_mul_fp8_group32_ue8m0"] == "shared expert"

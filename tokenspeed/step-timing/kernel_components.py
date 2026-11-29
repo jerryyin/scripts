@@ -73,6 +73,9 @@ RX = {k: re.compile(v) for k, v in {
              r"|gemv_a16w16|_rope_inplace_kernel",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
     "moe": r"_mxfp4_quantize|_stage1_mxfp4|_stage2_mxfp4|_pipelined_moe|moe",
+    # the sorted MoE path TokenSpeed 8245acc9 runs at batch 16 (moe_sorting stages, then these two between the
+    # quantize and gluon_mxfp4_moe_stage1): scale gather and a buffer fill, named only by position
+    "moe_aux": r"_gather_package_cdna4_scale|^__amd_rocclr_fillBuffer",
     "shared": r"gluon_quantize_fp8|_silu_and_mul|gluon_mm_mxfp8",
     "ar": r"iris_pull|ncclDevKernel|all_?reduce",
     "add": r"CUDAFunctor_add<c10::BFloat16>",
@@ -122,7 +125,7 @@ def classify(rows):
                 comp, phase = "KV write (SWA insert)", "kv"
             elif RX["router"].search(n):
                 comp, phase = "router / top-k", "moe"
-            elif RX["moe"].search(n):
+            elif RX["moe"].search(n) or (phase == "moe" and RX["moe_aux"].search(n)):
                 comp, phase = "routed MoE", "moe"
             elif phase == "moe" and RX["add"].search(n):
                 comp, phase = "post-MoE add + all-reduce", "moe_ar"
