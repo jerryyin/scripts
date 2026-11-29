@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import subprocess
 import sys
 import tempfile
@@ -94,7 +95,6 @@ def test_dp_tokens_sums_prefilled_and_cached_tokens_per_rank() -> None:
 
 
 def test_dp_spread_tokens_cli() -> None:
-    import json
 
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
@@ -147,7 +147,6 @@ def test_prefill_point_ranks_validity_chunk_cost_and_tail() -> None:
 
 
 def test_prefill_cli_with_matrix_benchmark_json() -> None:
-    import json
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
         log.write_text("".join(prefill_log()))
@@ -168,7 +167,6 @@ def test_prefill_cli_with_matrix_benchmark_json() -> None:
 def test_prefill_validity_from_prefill_lines_without_requeststats() -> None:
     """A server without RequestStats lines (TokenSpeed e8fd096e) is checked from the Prefill lines'
     #cached-token; batching = steps, present_max and the step sequence."""
-    import json
     lines = [batch(T + 1.0, "Prefill", 0, new_seq=2, new_token=8192, running_req=2, queue_req=6),
              batch(T + 1.5, "Prefill", 0, new_seq=2, new_token=7808, cached_token=0, running_req=2, queue_req=4),
              batch(T + 2.0, "Decode", 0, running_req=8),
@@ -201,7 +199,6 @@ def test_prefill_validity_from_prefill_lines_without_requeststats() -> None:
 
 def test_prefill_cli_matrix_phases_repeated_across_concurrencies() -> None:
     """The matrix names phases measured-1.. for every concurrency; each result must stay its own point."""
-    import json
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
         log.write_text("".join(prefill_log()))
@@ -422,7 +419,6 @@ def test_pressure_cli() -> None:
         assert "w all: retract=0" in p.stdout
         p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w, "--json"],
                            capture_output=True, text=True, check=True)
-        import json
         res = json.loads(p.stdout)["w"]
         assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
 
@@ -449,7 +445,6 @@ def test_dp_transitions_pairs_ranks_and_counts_what_follows_an_all_prefill_round
         log.write_text("".join(lines))
         p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-transitions", str(log),
                             "--window", f"w={ts(T - 1)},{ts(T + 10)}"], capture_output=True, text=True, check=True)
-        import json
         assert json.loads(p.stdout) == {"window": "w", **want}
 
 
@@ -458,4 +453,3 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("PASS", name)
-
