@@ -152,3 +152,57 @@ def test_monokernel_layers():
     # regular layers: the served K2 replaces the sparse MLA, wo_a/wo_b + attention all-reduce and the pre-FFN seam
     _, layers = kc.summarize(kc.classify(_step()))
     assert kc.fold(layers, kc.K2_SERVED)["kernels"] == 2 * (2 + 3 + 4)
+
+
+# one vLLM decode step in the order vLLM 0.34.0rc1.dev897+g9c1d45c21 (--monokernel, TP4, DSpark) runs it at batch 1
+# (rocprofv3 trace, r0006-e3), shortened to one plain layer, one index layer and one draft layer
+VLLM_STEP = ["_expand_idx_mapping_kernel", "_prepare_pos_seq_lens_kernel", "__amd_rocclr_copyBuffer",
+             "_decode_swa_meta_kernel", "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
+             "void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, 2, 2, -2>",
+             "_ZN5aiter25lamportAllReduceWaveSplitIDF16bLi4EEEvPKT_PS1_NS_12LamportPeersEPjii", "_engram_lookup_kernel",
+             "aiter::dsv41_mono_k1_s6_tp4_r0_tl0_f0_i0", "aiter::dsv41_mono_k2_s6_tp4_r0_tl0_i0",
+             "_ZN5aiter15mhc_post_kernelIDF16bLi4ELi4ELi1024ELb0EEEvPT_S2_S2_PfS3_iiiii",
+             "aiter::dsv41_mono_k1_s6_tp4_r2_tl0_f1_i1", "_fused_save_compress_norm_kernel",
+             "_pa_mqa_logits_mxfp4_kernel_NUM_HEADS_32", "void vllm::topKPerRowDecode512DeviceLengthAware<1024, false>",
+             "aiter::dsv41_mono_k2_s6_tp4_r2_tl0_i1", "_hc_head_reduce_store_kernel",
+             "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bDF16bLi256ELi24ELb0ELb0ELb1ELi1ELb0EEEvPT0_PT_PfS4_S4_S4_dbiiiiiiibb",
+             "hgemm_bf16_t16x64x64x9_ks1_w1x2x1_gm0_bias0_lnt_pft_0",
+             "_ZN5aiter17allgather_lastdimIDF16bLi4EEEvPNS_8RankDataENS_11RankSignalsEPNS_6SignalEPT_iii",
+             "_gather_draft_sampled_kernel", "_rejection_kernel", "_post_update_kernel", "_prepare_dflash_inputs_kernel",
+             "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
+             "_ZN5aiter25lamportAllReduceWaveSplitIDF16bLi4EEEvPKT_PS1_NS_12LamportPeersEPjii",
+             "aiter::dsv41_mono_k1_s5_tp4_r0_tl0_f0_i0_e128_k3_g1_w192",
+             "aiter::dsv41_mono_k2_s5_tp4_r0_tl0_i0_e128_k3_g1_w192", "_markov_step_kernel", "_markov_last_kernel"]
+VLLM_PARTS = ["glue"] * 4 + ["glue", "glue", "all-reduce/communication", "dense projections", "mono:k1", "mono:k2",
+              "norms+elementwise", "mono:k1", "indexer+topk", "indexer+topk", "indexer+topk", "mono:k2",
+              "norms+elementwise", "norms+elementwise", "sampling+verification", "all-reduce/communication",
+              "sampling+verification", "sampling+verification", "sampling+verification", "DSpark draft",
+              "DSpark draft", "DSpark draft", "mono:draft k1", "mono:draft k2", "DSpark draft", "DSpark draft"]
+
+
+def test_vllm_parts_by_region_and_symbol(tmp_path):
+    """parts-vllm.json: the symbol classifier's step regions, monokernel rows and the draft's own kernels."""
+    path = os.path.join(HERE, "parts-vllm.json")
+    assert kc.parts_classifier(path) == "symbol" and kc.parts_classifier(os.path.join(HERE, "parts.json")) == "position"
+    import json
+    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, n in enumerate(VLLM_STEP)]
+    kc.classify_symbols(rows, json.load(open(path))["regions"])
+    assert [r["component"] for r in rows[:5]] == ["prep"] * 4 + ["target"]
+    assert rows[16]["component"] == "head" and rows[20]["component"] == "verify" and rows[23]["component"] == "draft"
+    assert rows[24]["component"] == "draft"  # the draft's embedding does not reopen the target region
+    rules, default, order = kc.load_parts(path)
+    kc.assign_parts(rows, rules, default)
+    assert [r["part"] for r in rows] == VLLM_PARTS
+    assert {"mono:k1", "mono:k2", "mono:draft k1", "mono:draft k2", "idle gaps"} <= set(order)
+    # the CLI takes the map: no TokenSpeed layers, the regions as components, parts per step
+    step = tmp_path / "step_kernels.csv"
+    with open(step, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(rows):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                          "--wall-us", str(5.0 * len(rows) + 3.0), "--tax-us", "1"],
+                         check=True, capture_output=True, text=True).stdout
+    assert "target layers found 0" in out and "| draft | 7 |" in out
+    assert "| mono:k2 | 2 | 0.010 | 0.008 |" in out and "| idle gaps | 0 | 0.003 | - |" in out

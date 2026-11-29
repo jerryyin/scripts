@@ -21,6 +21,10 @@ markdown tables: components (ms per step, kernels, summed idle gaps before them,
 layer type (plain; indexer layers by the checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and
 idle gaps a fold removes per step).
 
+Another engine's trace: a parts file with "classifier": "symbol" (parts-vllm.json) replaces the layer state machine by
+its ordered step "regions" (each opened by a start-symbol regex; the region is the kernel's component) and its rules
+match region and symbol; the component and layer tables then show the regions and no layers.
+
 --parts FILE (parts.json beside this tool) maps every kernel, by its component and symbol, to the decode gap table's
 fixed parts and prints ms per step per part (traced and net of --tax-us per kernel), the step's idle gaps (--wall-us,
 the step's wall time, minus the kernel-busy union; without it the gaps inside the kernels' span) and the overlap of
@@ -220,6 +224,28 @@ def fold(layers, members):
     return dict(layers=nl, kernels=int(n), launches_removed=int(n - nl), kernel_us=dur, idle_us=gap)
 
 
+def parts_classifier(path):
+    """A parts file's "classifier": "position" (default, TokenSpeed's layer state machine, classify) or "symbol"
+    (another engine's trace, e.g. parts-vllm.json: its rules match the step region and kernel symbol,
+    classify_symbols)."""
+    return json.load(open(path)).get("classifier", "position")
+
+
+def classify_symbols(rows, regions=()):
+    """Another engine's step, without TokenSpeed's layer state machine: every kernel's component is the step region
+    it falls in and its layer is -1. regions: ordered (name, start regex) pairs (a parts file's "regions"); the step
+    opens in the first region, and region i + 1 begins at the first kernel after region i's start that matches its
+    regex (each region's start is looked for only once the previous one has begun). Without regions every component
+    is 'symbol only'."""
+    regions = [(r["region"], re.compile(r["start"])) for r in regions]
+    cur = 0
+    for r in rows:
+        if regions and cur + 1 < len(regions) and regions[cur + 1][1].search(r["kernel"]):
+            cur += 1
+        r["component"], r["layer"] = (regions[cur][0] if regions else "symbol only"), -1
+    return rows
+
+
 def load_parts(path):
     d = json.load(open(path))
     rules = [(r["part"], re.compile(r["component"]) if "component" in r else None,
@@ -356,7 +382,12 @@ def main():
     ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
-    rows = classify(load(a.step_kernels, a.rank))
+    rows = load(a.step_kernels, a.rank)
+    if a.parts and parts_classifier(a.parts) == "symbol":
+        rows = classify_symbols(rows, json.load(open(a.parts)).get("regions", ()))
+        COMPONENTS.extend(c for c in dict.fromkeys(r["component"] for r in rows) if c not in COMPONENTS)
+    else:
+        rows = classify(rows)
     if not rows:
         sys.exit("no kernels")
     comp, layers = summarize(rows)
