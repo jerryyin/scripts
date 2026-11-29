@@ -35,6 +35,36 @@ def test_switch():
     assert os.environ.get("FAIL_ME") != "1"
 """
 PASS = "def test_ok():\n    pass\n"
+# Triton's driver module as in tokenspeed_triton: with no device no backend is active
+TRITON_DRIVER = """
+class DriverConfig:
+    def __init__(self):
+        self._active = None
+    @property
+    def active(self):
+        if self._active is None:
+            raise RuntimeError("0 active drivers ([]). There should only be one.")
+        return self._active
+    def set_active(self, d):
+        self._active = d
+driver = DriverConfig()
+"""
+TRITON_COMPILER = """
+from collections import namedtuple
+GPUTarget = namedtuple("GPUTarget", "backend arch warp_size")
+"""
+CHILD = """
+import subprocess, sys
+CODE = (
+    "from tokenspeed_kernel import platform\\n"
+    "from tokenspeed_triton.runtime.driver import driver\\n"
+    "d = driver.active\\n"
+    "assert not hasattr(d, 'utils')\\n"
+    "print(platform.Platform.current, d.get_current_target().arch)\\n")
+def test_child_process_sees_the_stand_in():
+    out = subprocess.run([sys.executable, "-c", CODE], capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["platform:mi350", "gfx950"]
+"""
 
 
 PARAM = """
@@ -54,6 +84,13 @@ def fake_tree(root: Path, packages=False) -> Path:
         "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_variants.py": PASS,
         "test/runtime/test_gluon_petit_backend.py": PASS,
         "test/runtime/test_deepseek_v4_config.py": PASS,
+        "test/runtime/test_child_process.py": CHILD,
+        "python/tokenspeed_triton/__init__.py": "",
+        "python/tokenspeed_triton/backends/__init__.py": "",
+        "python/tokenspeed_triton/backends/compiler.py": TRITON_COMPILER,
+        # as in tokenspeed_triton: the package attribute `driver` shadows the submodule
+        "python/tokenspeed_triton/runtime/__init__.py": "from .driver import driver\n",
+        "python/tokenspeed_triton/runtime/driver.py": TRITON_DRIVER,
     }
     if packages:  # as in TokenSpeed: both test trees are packages named `test`
         files.update({"test/__init__.py": "", "test/runtime/__init__.py": "",
@@ -120,3 +157,49 @@ def test_only_a_missing_path_exits_2_before_running(tmp_path):
     assert "test/runtime/test_nope.py not in" in r.stderr
     r = run(tmp_path, "OFF", only="-x")
     assert r.returncode == 2 and "names no test path" in r.stderr
+
+
+def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
+    r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
+    assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr
+
+
+def test_sitecustomize_needs_the_marker_and_runs_the_one_it_shadows(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "sitecustomize.py").write_text("import builtins\nbuiltins.CHAINED = True\n")
+    code = ("import builtins, sys\n"
+            "print(getattr(builtins, 'CHAINED', False), any(type(f).__name__ == '_AfterImport' for f in sys.meta_path))")
+    base = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
+    base["PYTHONPATH"] = f"{RUN.parent}:{other}"
+    for marker, want in ((None, "True False"), ("1", "True True")):
+        env = dict(base, **({"CPU_TESTS_PLATFORM_STANDIN": marker} if marker else {}))
+        out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env, check=True)
+        assert out.stdout.strip() == want, out.stdout + out.stderr
+
+
+def test_stub_driver_answers_target_queries_only():
+    import sys
+    sys.path.insert(0, str(RUN.parent))
+    import cpu_standin
+    d = cpu_standin.StubDriver()
+    assert (d.get_current_device(), d.get_current_stream(), d.is_active()) == (0, 0, True)
+    for name in ("utils", "launcher_cls", "get_benchmarker"):
+        assert not hasattr(d, name)
+    try:
+        d.utils
+        raise AssertionError("stub driver has utils")
+    except cpu_standin.StandInError as e:
+        assert "needs a device" in str(e)
+
+
+def test_apply_triton_driver_finds_the_module_behind_the_package_attribute(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    code = ("import cpu_standin\n"
+            "cpu_standin.apply_triton_driver()\n"
+            "from tokenspeed_triton.runtime import driver\n"
+            "print(driver.active.get_current_target().arch)")
+    env = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
+    env["PYTHONPATH"] = f"{RUN.parent}:{tree / 'python'}"
+    out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env)
+    assert out.returncode == 0 and out.stdout.strip() == "gfx950", out.stdout + out.stderr

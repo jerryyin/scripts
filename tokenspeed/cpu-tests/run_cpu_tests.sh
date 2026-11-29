@@ -3,7 +3,9 @@
 # Run TokenSpeed's Gluon Petit owner tests that need no GPU on one source tree (a checkout or a
 # `git archive` export), once per switch set, under board/no-gpu/no-gpu-run (every /dev/kfd and
 # /dev/dri open refused and logged), with TokenSpeed's platform taken from its owner fixture
-# `mi350_platform` (tokenspeed-kernel/test/conftest.py) by mi350_platform_plugin.py.
+# `mi350_platform` (tokenspeed-kernel/test/conftest.py) and Triton's active driver a stub that answers
+# target queries (gfx950) without a device (cpu_standin.py), in the pytest process (mi350_platform_plugin.py)
+# and in every Python child it starts (sitecustomize.py, with CPU_TESTS_PLATFORM_STANDIN=1).
 # A switch set is one argument of space-separated VAR=VALUE pairs; "OFF" is the empty set
 # (the minimal run: run_cpu_tests.sh TREE OFF).
 # Per set it runs tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py and
@@ -17,11 +19,12 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,16p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,18p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=$HERE:$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
 export TS_KERNEL_TEST=$TREE/tokenspeed-kernel/test
+export CPU_TESTS_PLATFORM_STANDIN=1  # sitecustomize.py: the stand-in in child processes too
 T=${CPU_TESTS_TIMEOUT:-900}
 status=0
 summary() { grep -E "^FAILED|^ERROR|[0-9]+ (passed|failed|error)" | sed 's/ - .*//' | tr '\n' ' '; }

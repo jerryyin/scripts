@@ -7,9 +7,19 @@ switch set, while other users hold the GPUs:
 - each pytest runs under `board/no-gpu/no-gpu-run` (every `/dev/kfd` and `/dev/dri/*` open refused
   and logged), with `PYTHONPATH` pointing at the tree's `tokenspeed-kernel/python`,
   `tokenspeed-kernel-amd/python` and `python`;
-- `mi350_platform_plugin.py` (`-p mi350_platform_plugin`) overrides `tokenspeed_kernel`'s platform
-  with the owner fixture `mi350_platform` of `tokenspeed-kernel/test/conftest.py`, evaluated from
-  that file before any conftest imports `tokenspeed_kernel`, so the tests import without a device;
+- a gfx950 stand-in (`cpu_standin.py`) replaces the two device probes a TokenSpeed import makes:
+  `tokenspeed_kernel`'s platform becomes the owner fixture `mi350_platform` of
+  `tokenspeed-kernel/test/conftest.py` (evaluated from that file), and Triton's active driver becomes
+  a stub that answers the target queries (backend `hip`, arch `gfx950`, wave 64, device 0, stream 0)
+  instead of probing the HIP runtime, which with no device finds `0 active drivers`. Both are static
+  answers: nothing opens a device, and anything that needs one (loading a binary, a launcher, device
+  properties) raises an `AttributeError` that says so. Each is applied right after its module
+  (`tokenspeed_kernel.platform`, `tokenspeed_triton.runtime.driver`) executes. The pytest process
+  installs it through `mi350_platform_plugin.py` (`-p mi350_platform_plugin`), and every Python
+  child process (spawned servers, schedulers, workers) through `sitecustomize.py`: this directory
+  is first on the inherited `PYTHONPATH`, and the runner exports `CPU_TESTS_PLATFORM_STANDIN=1`.
+  Without that marker `sitecustomize.py` installs nothing. With or without it, it then runs the
+  `sitecustomize` it shadows (the next one on `sys.path`);
 - a switch set is one argument of space-separated `VAR=VALUE` pairs (`OFF` = none), at least one
   set; `run_cpu_tests.sh TREE OFF` is the minimal run;
 - per set: `tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py` and
@@ -29,9 +39,14 @@ every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-
 pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
 directory (`(exit N)` appended when pytest fails); exit 1 if any failed, 2 before running anything
-when a named file is not in `TREE`. The platform plugin applies to the pytest process only: a test
-whose child processes import `tokenspeed_kernel` (spawned servers, schedulers, workers) fails there
-with no device, and runs as a GPU job (`tokenspeed/tests-job.sh`) instead.
+when a named file is not in `TREE`. The stand-in covers the platform and Triton target probes in
+child processes too, and nothing else about the device. A test that needs more still fails here and
+runs as a GPU job (`tokenspeed/tests-job.sh`) instead. One example is a test that builds TokenSpeed's
+`ServerArgs`, whose memory resolution asks `torch.cuda` for the GPU's memory capacity
+(`No AMD GPU available`). That includes the launcher tests of
+`test/runtime/test_startup_process_ownership.py` and some cases of `test_deepseek_v4_config.py`. So
+the fixed sets above can report failures that come from a missing device rather than from the
+change being tested. Read the failing case's error before taking it as a regression.
 
 ```bash
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
@@ -39,10 +54,12 @@ CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspe
 
 `test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open
 refused, a failing set fails the run; `CPU_TESTS_ONLY` with both packages, a bracketed node ID and
-a missing file).
+a missing file; a child process sees the platform and the stub Triton driver). It also checks that
+`sitecustomize.py` needs the marker and still runs the one it shadows, and that the stub driver
+answers target queries only.
 
 `compile_check.py compile --ts-src TREE --kernel KERNEL` compiles one TokenSpeed MoE kernel for
-gfx950 without a GPU (a stub Triton driver answers the target queries, nothing is launched) and
+gfx950 without a GPU (`cpu_standin.py`'s stub Triton driver answers the target queries, nothing is launched) and
 prints compile time, VGPRs, LDS bytes and instruction count (`--asm-out` writes the AMDGCN). The
 kernels are Gluon Petit's `stage1`, `stage2`, `combine` and its opt-in variants `stage1_n128`
 (`TOKENSPEED_PETIT_STAGE1_N128`), `stage2_n128` (`TOKENSPEED_PETIT_STAGE2_N128`),

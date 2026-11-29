@@ -29,7 +29,6 @@ paths and line numbers differ; exit 0 when identical, 1 otherwise.
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import os
 import re
@@ -71,31 +70,15 @@ def require_megamoe_config(test_module) -> None:
                          f"{test_module.__file__} imports none")
 
 
-def _platform(ts_src: Path):
-    src = (ts_src / "tokenspeed-kernel/test/conftest.py").read_text()
-    fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "mi350_platform")
-    ret = next(n for n in fn.body if isinstance(n, ast.Return))
-    from tokenspeed_kernel import platform as P
-    P.Platform.override(eval(compile(ast.Expression(ret.value), "conftest", "eval"), {k: getattr(P, k) for k in dir(P)}))
-
-
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash"):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
     import torch
-    from tokenspeed_triton.backends.compiler import GPUTarget
-    from tokenspeed_triton.runtime import driver
+    import cpu_standin  # this directory: the stub Triton driver and the owner fixture's platform
 
-    class StubDriver:  # never touches a device
-        def get_current_device(self): return 0
-        def get_current_stream(self, device=None): return 0
-        def get_current_target(self): return GPUTarget("hip", "gfx950", 64)
-        def get_active_torch_device(self): return torch.device("cpu")
-        def is_active(self): return True
-
-    driver.set_active(StubDriver())
-    _platform(ts_src)
+    cpu_standin.apply_triton_driver()
+    cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
     if kernel == "a4w4_ep_finalize":
         return _compile_a4w4_ep_finalize(profile)
     import test_gluon_petit as t  # the owner test's config helpers
