@@ -43,7 +43,12 @@ profiling/
   `step_kernels.csv` (every kernel of one step in GPU order with its duration, the idle gap before
   it and its category) and `layers.csv` (the step cut at every `--layer-anchor` kernel: kernels,
   busy and idle time and per-category time per segment), and the step's wall, kernel-busy time and
-  idle fraction in `report.md`. Tested without a GPU in `test_analyze_trace.py`.
+  idle fraction in `report.md`. From a rocprofv3 CSV, `step_kernels.csv` also carries each kernel's
+  launch geometry and resources (`grid_wg` = workgroups, the product over x/y/z of ceil(grid work-items /
+  workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_bytes`, `scratch_bytes`), and
+  `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
+  workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
+  kernel's decode grid with its prefill grid. Tested without a GPU in `test_analyze_trace.py`.
   For a per-kernel-symbol summary without steps, amd-tracking has
   `skills/inference_engine/kernel-profile/scripts/summarize_trace.py`.
 - `graph_event_smoke.py OUT.json` — on one idle GPU, checks that `torch.cuda.Event(enable_timing=True,
