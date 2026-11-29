@@ -39,7 +39,9 @@ profiling/
   `--step-mode anchor --anchor REGEX` starts a step at every kernel matching REGEX (a rocprofv3 trace
   has no graph-launch events), `--window START:END` keeps the kernels that start START..END s after
   the rank's first kernel and `--segment K [--segment-gap 0.5]` the K-th stretch of GPU activity between
-  idle periods (one client phase of a whole-server trace, `-1` the last); `--detail [--detail-step I] [--layer-anchor REGEX]` writes
+  idle periods (one client phase of a whole-server trace, `-1` the last), `--anchor-run K [--anchor-run-gap 30]
+  [--anchor-run-min 3]` the K-th run of anchors less than the gap (ms) apart (one request's decode when
+  the GPU never idles between requests; the runs are listed on stderr); `--detail [--detail-step I] [--layer-anchor REGEX]` writes
   `step_kernels.csv` (every kernel of one step in GPU order with its duration, the idle gap before
   it and its category) and `layers.csv` (the step cut at every `--layer-anchor` kernel: kernels,
   busy and idle time and per-category time per segment), and the step's wall, kernel-busy time and

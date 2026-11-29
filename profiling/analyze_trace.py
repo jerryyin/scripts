@@ -209,6 +209,31 @@ def kernel_rows(ks, pats, default, cache, layer_rx=None):
     return rows
 
 
+def anchor_runs(kernels, anchor_rx, gap_us, min_n):
+    """Runs of anchor start times (us): consecutive anchors less than gap_us apart, runs of at least min_n."""
+    ts = sorted(k[0] for k in kernels if anchor_rx.search(k[2]))
+    runs = []
+    for t in ts:
+        if runs and t - runs[-1][-1] < gap_us:
+            runs[-1].append(t)
+        else:
+            runs.append([t])
+    return [r for r in runs if len(r) >= min_n]
+
+
+def anchor_run(kernels, anchor_rx, k, gap_us, min_n, label=""):
+    """The kernels of the k-th anchor run: after the previous run's last anchor, before the next run's first."""
+    runs = anchor_runs(kernels, anchor_rx, gap_us, min_n)
+    first = min(x[0] for x in kernels)
+    for i, r in enumerate(runs):
+        print(f"[anchor-run] {label} {i}: {len(r)} anchors, {(r[0] - first) / 1e6:.4f}..{(r[-1] - first) / 1e6:.4f} s",
+              file=sys.stderr)
+    i = range(len(runs))[k]
+    lo = runs[i - 1][-1] if i > 0 else float("-inf")
+    hi = runs[i + 1][0] if i + 1 < len(runs) else float("inf")
+    return [x for x in kernels if lo < x[0] < hi]
+
+
 def segment_table(rows):
     """Per segment: kernel count, summed duration, summed idle gap, span and per-category duration."""
     segs = {}
@@ -242,6 +267,14 @@ def main():
                     help="keep only the K-th activity segment (Python index, -1 = last) of a rank's kernels, segments "
                          "separated by GPU idle > --segment-gap s (one client phase of a whole-server trace)")
     ap.add_argument("--segment-gap", type=float, default=0.5)
+    ap.add_argument("--anchor-run", type=int,
+                    help="(--step-mode anchor) keep only the K-th run of anchors (Python index, -1 = last): anchors "
+                         "less than --anchor-run-gap ms apart, at least --anchor-run-min of them (one request's "
+                         "decode, when the GPU never idles between requests); kept are the kernels after the previous "
+                         "run's last anchor (its partial step, then e.g. this run's prefill) up to the next run's "
+                         "first anchor; the runs are listed on stderr")
+    ap.add_argument("--anchor-run-gap", type=float, default=30.0)
+    ap.add_argument("--anchor-run-min", type=int, default=3)
     ap.add_argument("--detail", action="store_true", help="write step_kernels.csv and layers.csv for one step")
     ap.add_argument("--detail-step", type=int, help="index of the analysed step to detail (default: median wall)")
     ap.add_argument("--symbol-geometry", action="store_true",
@@ -272,6 +305,8 @@ def main():
                 kernels = [k for k in kernels if w0 * 1e6 <= k[0] - first <= w1 * 1e6]
             if a.segment is not None and kernels:
                 kernels = activity_segments(kernels, a.segment_gap * 1e6)[a.segment]
+            if a.anchor_run is not None and kernels and anchor_rx:
+                kernels = anchor_run(kernels, anchor_rx, a.anchor_run, a.anchor_run_gap * 1e3, a.anchor_run_min, rk)
             mode = a.step_mode if (launches or a.step_mode == "anchor") else "gap"
             if mode == "anchor":
                 steps = split_anchor(kernels, anchor_rx)

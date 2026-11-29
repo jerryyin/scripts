@@ -101,3 +101,33 @@ def test_geometry(tmp_path):
     assert (g["g_gemm"]["in_launches"], g["g_gemm"]["in_wg_max"], g["g_gemm"]["out_launches"], g["g_gemm"]["out_wg_max"]) \
         == ("2", "62", "1", "2000")
     assert g["A_embed"]["out_launches"] == "0"
+
+
+def test_anchor_run_select(tmp_path):
+    """--anchor-run: requests whose decodes are separated only by a short busy stretch (no long GPU idle)."""
+    trace = tmp_path / "t_kernel_trace.csv"
+    rows, t = [], 1_000_000
+    for run, steps in enumerate((3, 4)):
+        for _ in range(4):  # a 'prefill' of busy kernels with no anchor: the GPU never idles long
+            rows.append({"Kernel_Name": "p_prefill", "Start_Timestamp": t, "End_Timestamp": t + 20_000_000,
+                         "Agent_Id": "1", "Queue_Id": "0"})
+            t += 20_000_000
+        for _ in range(steps):  # decode steps 1 ms apart
+            for name, dur in (("A_embed", 100_000), ("g_gemm", 800_000)):
+                rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + dur,
+                             "Agent_Id": "1", "Queue_Id": "0"})
+                t += dur + 50_000
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    for run, n in (("0", 3), ("-1", 4)):
+        out = tmp_path / f"out{run}"
+        r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats),
+                            "--out", str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0",
+                            "--anchor-run", run, str(trace)],
+                           check=True, capture_output=True, text=True)
+        assert len(list(csv.DictReader(open(out / "steps.csv")))) == n
+        assert r.stderr.count("[anchor-run]") == 2
