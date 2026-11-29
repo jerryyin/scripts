@@ -12,7 +12,8 @@ the platform is overridden, and right after `tokenspeed_triton.runtime.driver` e
 (before anything asks Triton for its active driver, which would probe the HIP runtime); modules already
 imported are patched at once. sitecustomize.py calls it in every Python process started with
 CPU_TESTS_PLATFORM_STANDIN=1 and this directory on PYTHONPATH (run_cpu_tests.sh's children included);
-mi350_platform_plugin.py calls it in the pytest process; compile_check.py uses StubDriver.
+mi350_platform_plugin.py calls it in the pytest process; compile_check.py calls apply_triton_driver() and
+apply_platform() directly.
 """
 from __future__ import annotations
 

@@ -43,10 +43,9 @@ when a named file is not in `TREE`. The stand-in covers the platform and Triton 
 child processes too, and nothing else about the device. A test that needs more still fails here and
 runs as a GPU job (`tokenspeed/tests-job.sh`) instead. One example is a test that builds TokenSpeed's
 `ServerArgs`, whose memory resolution asks `torch.cuda` for the GPU's memory capacity
-(`No AMD GPU available`). That includes the launcher tests of
-`test/runtime/test_startup_process_ownership.py` and some cases of `test_deepseek_v4_config.py`. So
-the fixed sets above can report failures that come from a missing device rather than from the
-change being tested. Read the failing case's error before taking it as a regression.
+(`No AMD GPU available`), as launcher tests and cases of `test_deepseek_v4_config.py` can. So the
+fixed sets above can report failures that come from a missing device rather than from the change
+being tested. Read the failing case's error before taking it as a regression.
 
 ```bash
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
