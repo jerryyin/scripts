@@ -103,3 +103,46 @@ def test_live_dump_of_a_sleeping_child(tmp_path) -> None:
     finally:
         os.killpg(child.pid, signal.SIGTERM)
         child.wait()
+
+
+def test_classify_counts_first_matching_class_and_splits_one() -> None:
+    fwd = "forward-loop"
+    recs = [
+        _rec(1.0, 7, [], name=fwd),
+        _rec(1.2, 7, ["JITFunction.run (jit.py:1)", "Model.forward (m.py:2)"], name=fwd),
+        _rec(1.4, 7, ["mm (g.py:3)", "Model.forward (m.py:2)", "replay_wrapper (w.py:1)"], name=fwd),
+        _rec(1.6, 7, ["CUDAGraph.replay (g.py:4)"], name=fwd),
+        _rec(1.7, 7, ["poll (x.py:5)"], name=fwd),
+        _rec(1.8, 7, ["poll (x.py:5)"], name="MainThread"),
+        _rec(1.9, 7, [], error="py-spy could not attach"),
+    ]
+    # first match wins: the mm sample matches both regexes and counts as eager
+    out = stack_sample.classify_samples(
+        recs, [("eager", r"Model\.forward"), ("replay", r"replay")],
+        [("launch", r"JITFunction\.run")], split_class="eager", thread_regex="forward")
+    assert out["samples"] == 5 and out["failed_dumps"] == 1
+    assert out["classes"] == {"eager": 2, "no Python frame": 1, "other": 1, "replay": 1}
+    assert out["subclasses"] == {"launch": 1, "other": 1}
+    assert out["top_innermost"] == {"JITFunction.run": 1, "mm": 1}
+    window = stack_sample.classify_samples(recs, [("eager", "forward")], thread_regex="forward",
+                                           since=1.3, until=1.65)
+    assert window["samples"] == 2 and window["classes"] == {"eager": 1, "other": 1}
+
+
+def test_classify_cli_window_and_argument_checks(tmp_path, capsys) -> None:
+    stacks = tmp_path / "stacks.jsonl"
+    recs = [_rec(100.0 + i, 7, ["CUDAGraph.replay (g.py:4)"] if i % 2 else ["step (s.py:1)"]) for i in range(10)]
+    stacks.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    out_json = tmp_path / "classes.json"
+    # --since/--until are ISO times compared as times (a whole second without fraction included)
+    rc = stack_sample.main(["classify", str(stacks), "--class", r"replay=CUDAGraph\.replay",
+                            "--since", stack_sample.utc(102.0).replace(".000000", ""),
+                            "--until", stack_sample.utc(105.0), "--out-json", str(out_json)])
+    assert rc == 0
+    got = json.loads(out_json.read_text())
+    assert got["samples"] == 4 and got["classes"] == {"other": 2, "replay": 2}
+    assert "4 thread samples" in capsys.readouterr().out
+    for bad in (["--class", "noequals"], ["--class", "a=("], ["--class", "a=x", "--split-class", "b"]):
+        with pytest.raises(SystemExit) as e:
+            stack_sample.main(["classify", str(stacks), *bad])
+        assert e.value.code == 2

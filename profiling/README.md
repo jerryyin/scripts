@@ -19,8 +19,8 @@ profiling/
 ├── test_graph_event_smoke.py  # non-GPU unit tests for its second-replay verdict (pytest)
 ├── dist_timing.py        # per-call event timing of a call every torch.distributed rank makes together
 ├── test_dist_timing.py   # non-GPU unit tests for its statistics and argument helpers (pytest)
-├── stack_sample.py       # py-spy stack samples of running processes (by process group) and runs of identical stacks
-├── test_stack_sample.py  # CPU tests: run summary, attach-failure report, a live dump of a child process (pytest)
+├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
+├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
 └── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes per window (pytest)
 ```
@@ -76,7 +76,13 @@ profiling/
   innermost first, rc and py-spy's error; an attach refusal is named as ptrace and the run exits 2 when no
   dump succeeded). `stack_sample.py summary STACKS.jsonl --frames N --min-run-s S [--thread-regex RE]
   [--out-json]` groups each process's and thread's samples into runs of identical top N frames with start,
-  end and duration, so a long stall in one place is one long run. Blocking dumps pause the target for a few
+  end and duration, so a long stall in one place is one long run. `stack_sample.py classify STACKS.jsonl
+  --class NAME=REGEX [--class ...] [--split-class NAME --subclass NAME=REGEX ...] [--thread-regex RE]
+  [--since UTC] [--until UTC] [--top N] [--out-json]` gives the share of a thread's samples in each
+  activity: each kept thread sample goes to the first `--class` whose regex matches its frames joined by
+  spaces (`other` if none, `no Python frame` for an empty stack, i.e. waiting in native code), and the
+  `--split-class` samples are split again by `--subclass` with their innermost functions counted
+  (`--thread-regex` matches the thread name only; failed dumps are counted and skipped). Blocking dumps pause the target for a few
   ms each; use it beside diagnostic runs, not inside a measurement whose timing is reported. A server
   started by amd-tracking `manage_server.py` records its process group as `process_group` in `server.json`
   (the admission samples' `own` processes carry the same `pgid`). py-spy is `$PY_SPY`, else the one on

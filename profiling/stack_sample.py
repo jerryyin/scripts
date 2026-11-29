@@ -25,11 +25,23 @@ runs (start, end, duration = end - start + interval, sample count, the frames), 
 last at least --min-run-s (a 20-50 s stall in one place shows as one long run); --out-json writes every run.
 --thread-regex keeps threads whose name or innermost frames match (e.g. MainThread).
 
+classify: what share of the samples of the kept threads is in each named activity. A thread sample is kept
+when its dump succeeded, its record's time is within --since/--until (ISO 8601 UTC, as the records' utc)
+and its thread name matches --thread-regex. It goes to the first --class NAME=REGEX (in the order given)
+whose REGEX matches its frames joined by spaces, to "other" when none does, or to "no Python frame" when
+the dump has no frames (the thread waits in native code). The samples of the class named by --split-class
+are split again by the first matching --subclass NAME=REGEX ("other" otherwise), and their innermost
+frames' functions are counted. It prints counts and shares (and the --top innermost functions of the split
+class); --out-json writes them.
+
 Example (beside a server started by amd-tracking manage_server.py, whose server.json records process_group):
 
     python3 stack_sample.py run --pgid "$PGID" --comm-regex 'tokenspeed|python' --interval 1 \\
         --duration 900 --stop-file "$WS/stop-sampling" --out "$WS/stacks.jsonl"
     python3 stack_sample.py summary "$WS/stacks.jsonl" --frames 6 --min-run-s 5
+    python3 stack_sample.py classify "$WS/stacks.jsonl" --thread-regex MainThread \\
+        --class 'replay=CUDAGraph\\.replay' --class 'eager=Model\\.forward' \\
+        --split-class eager --subclass 'launch=JITFunction\\.run'
 """
 from __future__ import annotations
 
@@ -87,6 +99,25 @@ def find_targets(pgids, pids, comm_regex=None, proc: str = "/proc", exclude=()) 
 
 def frame_text(f: dict) -> str:
     return f"{f.get('name')} ({f.get('short_filename') or f.get('filename')}:{f.get('line')})"
+
+
+def frame_function(text: str) -> str:
+    """The function of a frame_text() string: 'func (file:line)' -> 'func'."""
+    return text.rsplit(" (", 1)[0] if text.endswith(")") else text
+
+
+def load_records(path: str) -> list[dict]:
+    """The JSONL records `run` wrote."""
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def parse_utc(text: str) -> float:
+    """ISO 8601 time ('Z' or an offset; naive means UTC) -> epoch seconds, comparable with a record's t."""
+    t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=dt.timezone.utc)
+    return t.timestamp()
 
 
 def parse_dump(stdout: str) -> list[dict]:
@@ -221,7 +252,7 @@ def guess_interval(records) -> float:
 
 
 def summary(a) -> int:
-    records = [json.loads(line) for line in open(a.input, encoding="utf-8") if line.strip()]
+    records = load_records(a.input)
     interval = a.interval if a.interval is not None else guess_interval(records)
     runs = summarize(records, a.frames, interval, a.thread_regex)
     if a.out_json:
@@ -236,6 +267,89 @@ def summary(a) -> int:
                   f"{r['start_utc']} -> {r['end_utc']} {r['duration_s']:.1f} s ({r['samples']} samples)")
             for f in r["frames"]:
                 print(f"    {f}")
+    return 0
+
+
+def _by_count(d: dict) -> dict:
+    return dict(sorted(d.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def classify_samples(records, classes, subclasses=(), split_class=None, thread_regex=None,
+                     since=None, until=None, top=10) -> dict:
+    """Thread samples per class (first matching (name, regex) over the joined frames), the split class's
+    samples per subclass and its innermost functions. since/until are epoch seconds compared with t."""
+    rx = re.compile(thread_regex) if thread_regex else None
+    cls = [(n, re.compile(r)) for n, r in classes]
+    sub = [(n, re.compile(r)) for n, r in subclasses]
+    counts: dict[str, int] = {}
+    subcounts: dict[str, int] = {}
+    inner: dict[str, int] = {}
+    n = skipped_failed = 0
+    for rec in records:
+        if (since is not None and rec["t"] < since) or (until is not None and rec["t"] > until):
+            continue
+        if rec.get("error") is not None:
+            skipped_failed += 1
+            continue
+        for th in rec.get("threads", []):
+            if rx and not rx.search(th.get("name") or ""):
+                continue
+            n += 1
+            frames = th.get("frames") or []
+            if not frames:
+                name = "no Python frame"
+            else:
+                text = " ".join(frames)
+                name = next((c for c, r in cls if r.search(text)), "other")
+                if split_class is not None and name == split_class:
+                    s = next((c for c, r in sub if r.search(text)), "other")
+                    subcounts[s] = subcounts.get(s, 0) + 1
+                    fn = frame_function(frames[0])
+                    inner[fn] = inner.get(fn, 0) + 1
+            counts[name] = counts.get(name, 0) + 1
+    return {"samples": n, "failed_dumps": skipped_failed, "classes": _by_count(counts),
+            "split_class": split_class, "subclasses": _by_count(subcounts),
+            "top_innermost": dict(list(_by_count(inner).items())[:top])}
+
+
+def _name_regex(items, flag, ap) -> list[tuple[str, str]]:
+    out = []
+    for x in items:
+        name, sep, regex = x.partition("=")
+        if not sep or not name or not regex:
+            ap.error(f"{flag} takes NAME=REGEX, got {x!r}")
+        try:
+            re.compile(regex)
+        except re.error as e:
+            ap.error(f"{flag} {x!r}: {e}")
+        out.append((name, regex))
+    return out
+
+
+def classify(a, ap) -> int:
+    classes = _name_regex(a.cls, "--class", ap)
+    subclasses = _name_regex(a.subclass, "--subclass", ap)
+    if a.split_class and a.split_class not in {n for n, _ in classes}:
+        ap.error(f"--split-class {a.split_class!r} is not a --class name")
+    out = classify_samples(load_records(a.input), classes, subclasses, a.split_class, a.thread_regex,
+                           parse_utc(a.since) if a.since else None, parse_utc(a.until) if a.until else None,
+                           a.top)
+    if a.out_json:
+        with open(a.out_json, "w", encoding="utf-8") as f:
+            json.dump({"input": a.input, "classes_given": classes, "subclasses_given": subclasses,
+                       "thread_regex": a.thread_regex, "since": a.since, "until": a.until, **out}, f, indent=1)
+    n = max(1, out["samples"])
+    print(f"{out['samples']} thread samples ({out['failed_dumps']} failed dumps skipped)")
+    for k, v in out["classes"].items():
+        print(f"{v:7d} {v / n:6.1%} {k}")
+    if a.split_class:
+        m = max(1, sum(out["subclasses"].values()))
+        print(f"{a.split_class}, by --subclass:")
+        for k, v in out["subclasses"].items():
+            print(f"{v:7d} {v / m:6.1%} {k}")
+        print(f"{a.split_class}, innermost functions:")
+        for k, v in out["top_innermost"].items():
+            print(f"{v:7d} {k}")
     return 0
 
 
@@ -264,7 +378,21 @@ def main(argv=None) -> int:
     s.add_argument("--min-run-s", type=float, default=0.0, help="print runs at least this long")
     s.add_argument("--thread-regex", help="keep threads whose name or frames match")
     s.add_argument("--out-json")
+    c = sub.add_parser("classify", help="share of thread samples per activity class (regexes over the frames)")
+    c.add_argument("input")
+    c.add_argument("--class", dest="cls", action="append", default=[], metavar="NAME=REGEX", required=True,
+                   help="activity class; the first matching one wins (repeatable, in order)")
+    c.add_argument("--split-class", help="class whose samples are split again by --subclass")
+    c.add_argument("--subclass", action="append", default=[], metavar="NAME=REGEX",
+                   help="subclass of --split-class; the first matching one wins (repeatable, in order)")
+    c.add_argument("--thread-regex", help="keep threads whose name matches")
+    c.add_argument("--since", help="keep records at or after this ISO 8601 UTC time")
+    c.add_argument("--until", help="keep records at or before this ISO 8601 UTC time")
+    c.add_argument("--top", type=int, default=10, help="innermost functions listed for --split-class (default 10)")
+    c.add_argument("--out-json")
     a = ap.parse_args(argv)
+    if a.cmd == "classify":
+        return classify(a, ap)
     if a.cmd == "run":
         if not a.pgid and not a.pid:
             ap.error("run needs --pgid or --pid")
