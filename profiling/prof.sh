@@ -228,7 +228,7 @@ PY
   fi
 
   # rocprofv3 1.4.2 decodes each process's trace inside that process as it exits. In some
-  # processes of a run (seen: 1-4 of 4 ranks, the same code objects decoding in the other ranks
+  # processes of a run (any number of ranks, the same code objects decoding in the other ranks
   # and offline) every amd_comgr_create_disassembly_info fails ("disassembly.hpp:246 code: 2
   # failed: INVALID_ARGUMENT", "Unable to load codeobj: <pid>_gfx950_code_object_id_N.out"),
   # and that process's dispatches are written with "code": null and a header-only stats CSV:

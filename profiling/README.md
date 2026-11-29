@@ -12,7 +12,7 @@ profiling/
 ├── att-probe.json        # small-buffer ATT config — 256 MiB (0x10000000)
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
 ├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
-├── test_prof_att.py      # prof.sh att: env overrides reach the effective config (rocprofv3 stubbed; pytest)
+├── test_prof_att.py      # prof.sh att: env overrides reach the effective config, undecoded dispatches fail it (rocprofv3 stubbed; pytest)
 ├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
 ├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
 ├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
@@ -157,13 +157,12 @@ yourself, you have to do the same or you will silently decode the wrong SIMD.
 exits. In some processes every code object then fails to load: the log has
 `disassembly.hpp:246 code: 2 failed: INVALID_ARGUMENT` (`amd_comgr_create_disassembly_info`)
 and `Unable to load codeobj: <dir>/<host>/<pid>_gfx950_code_object_id_N.out`, and that process's
-dispatches are written with `"code": null` in `code.json` and a header-only `stats_*.csv` (77
-bytes). The wave files of such a dispatch carry no PCs, so nothing can attribute them later; only
-a new capture helps. It is per process, not per file: in four-rank `k2_bench.py --att-dispatch`
-captures 0, 1, 2 or 4 of the 4 ranks failed from one run to the next (the regular chain's kernels: 4 of 4 in each of three runs), with byte-identical code
-objects that decoded in the other ranks, and the same files load with `amd_comgr` in a fresh
-process. It does not depend on the output path's length, a symlinked output directory, or the comgr
-cache (`AMD_COMGR_CACHE=0` failed too). `prof.sh att` lists such dispatches in
+dispatches are written with `"code": null` in `code.json` and a header-only `stats_*.csv`.
+The wave files of such a dispatch carry no PCs, so nothing can attribute them later; only a new
+capture helps. It is per process, not per file: in a multi-rank capture any number of ranks can
+fail from one run to the next, with byte-identical code objects that decoded in the other ranks
+and that load with `amd_comgr` in a fresh process. The output path's length, a symlinked output
+directory and the comgr cache (`AMD_COMGR_CACHE=0`) do not avoid it. `prof.sh att` lists such dispatches in
 `undecoded_dispatches.txt` and exits 3 (`ATT_ALLOW_UNDECODED=1`: warn and exit 0). Use the
 decoded ranks' dispatches (ranks decode independently, and one steady-state dispatch of a
 symmetric multi-rank kernel is enough for a stage split), or archive the capture and take it again.
