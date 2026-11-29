@@ -12,6 +12,7 @@ profiling/
 ├── att-probe.json        # small-buffer ATT config — 256 MiB (0x10000000)
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
 ├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
+├── test_prof_att.py      # prof.sh att: env overrides reach the effective config (rocprofv3 stubbed; pytest)
 ├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
 ├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
 ├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
@@ -146,12 +147,14 @@ grep -q -- "$FLAG" <<<"$out"
 | `ATT_OUT_BASE` | ATT output directory (default `/zyin/rocprof_att`) |
 | `ATT_CONFIG_PATH` | which config to use (default `att.json` beside `prof.sh`) |
 | `ATT_KERNEL_REGEX` | only trace kernels matching this |
-| `ATT_KERNEL_ITERATION_RANGE` | pick the steady-state dispatch, not a cold warm-up one |
+| `ATT_KERNEL_ITERATION_RANGE` | pick the steady-state dispatch, not a cold warm-up one (counted per kernel, so `.*` with one range takes that dispatch of every kernel) |
+| `ATT_KERNEL_EXCLUDE_REGEX` | skip kernels matching this (setup kernels a `.*` filter would also take) |
+| `ATT_BUFFER_SIZE` | trace buffer size (hex string), to fit a capture over many shader engines |
 | `ATT_TARGET_CU`, `ATT_SHADER_ENGINE_MASK`, `ATT_SIMD_SELECT` | placement (see the WGP note above) |
 | `ATT_PERFCOUNTERS`, `ATT_PERFCOUNTER_CTRL` | counter collection alongside the trace |
 
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py -q    # no GPU required
 ```

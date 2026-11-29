@@ -128,6 +128,7 @@ att() {
     return 1
   fi
   if [[ -n "${ATT_KERNEL_REGEX:-}" || -n "${ATT_KERNEL_ITERATION_RANGE:-}" || \
+        -n "${ATT_KERNEL_EXCLUDE_REGEX:-}" || -n "${ATT_BUFFER_SIZE:-}" || \
         -n "${ATT_TARGET_CU:-}" || -n "${ATT_SHADER_ENGINE_MASK:-}" || \
         -n "${ATT_SIMD_SELECT:-}" || -n "${ATT_PERFCOUNTERS+x}" || \
         -n "${ATT_PERFCOUNTER_CTRL:-}" ]]; then
@@ -146,6 +147,10 @@ for job in config["jobs"]:
         job["kernel_include_regex"] = os.environ["ATT_KERNEL_REGEX"]
     if os.environ.get("ATT_KERNEL_ITERATION_RANGE"):
         job["kernel_iteration_range"] = os.environ["ATT_KERNEL_ITERATION_RANGE"]
+    if os.environ.get("ATT_KERNEL_EXCLUDE_REGEX"):
+        job["kernel_exclude_regex"] = os.environ["ATT_KERNEL_EXCLUDE_REGEX"]
+    if os.environ.get("ATT_BUFFER_SIZE"):
+        job["att_buffer_size"] = os.environ["ATT_BUFFER_SIZE"]
     if os.environ.get("ATT_TARGET_CU"):
         job["att_target_cu"] = int(os.environ["ATT_TARGET_CU"], 0)
     if os.environ.get("ATT_SHADER_ENGINE_MASK"):
@@ -206,6 +211,8 @@ PY
     {
       echo "ATT_KERNEL_REGEX=${ATT_KERNEL_REGEX:-}"
       echo "ATT_KERNEL_ITERATION_RANGE=${ATT_KERNEL_ITERATION_RANGE:-}"
+      echo "ATT_KERNEL_EXCLUDE_REGEX=${ATT_KERNEL_EXCLUDE_REGEX:-}"
+      echo "ATT_BUFFER_SIZE=${ATT_BUFFER_SIZE:-}"
       echo "ATT_TARGET_CU=${ATT_TARGET_CU:-}"
       echo "ATT_SHADER_ENGINE_MASK=${ATT_SHADER_ENGINE_MASK:-}"
       echo "ATT_SIMD_SELECT=${ATT_SIMD_SELECT:-}"
