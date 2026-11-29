@@ -29,10 +29,12 @@ every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-
 pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
 directory (`(exit N)` appended when pytest fails); exit 1 if any failed, 2 before running anything
-when a named file is not in `TREE`.
+when a named file is not in `TREE`. The platform plugin applies to the pytest process only: a test
+whose child processes import `tokenspeed_kernel` (spawned servers, schedulers, workers) fails there
+with no device, and runs as a GPU job (`tokenspeed/tests-job.sh`) instead.
 
 ```bash
-CPU_TESTS_ONLY="test/runtime/test_startup_process_ownership.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
+CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
 ```
 
 `test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open
