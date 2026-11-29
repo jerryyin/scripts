@@ -18,10 +18,29 @@ Usage:
 
   # Filter to a code-object load ID and explicitly select a loop hitcount:
   att_analyze.py <stats_csv> --codeobj 2 --loop-hitcount 200
+
+  # Split a whole kernel (for example a persistent kernel's task loop) into
+  # stages by the inline call stack in the Source column, with each stage's
+  # cycles split into memory waits, synchronization, issue and idle:
+  att_analyze.py <stats_csv> --stages stages.json [--top 5]
+
+Stage rules (``--stages``) are JSON: ``{"stages": [{"stage": NAME, "frames":
+[REGEX, ...]}, ...], "sync": [{"frames": [REGEX, ...]}, ...]}``. Each frame
+of an instruction's Source stack (``a.py:12 -> b.py:30 -> kernel.py``) is
+labelled ``<file basename>:<enclosing def>:<line>`` (the def is read from the
+source file when it is readable, else ``?``). A rule matches when every REGEX
+matches some frame label; the first matching stage rule names the stage
+(``unmapped`` if none). An instruction matching a ``sync`` rule (a flag poll
+loop, say) counts as synchronization, as does any s_barrier / s_sleep;
+otherwise s_waitcnt-family latency is a memory wait and all other latency is
+issue. Idle is the decoder's idle column.
 """
 import argparse
+import ast
 import csv
 import json
+import re
+import statistics
 from collections import defaultdict
 from pathlib import Path
 
@@ -419,6 +438,254 @@ def json_summary(path, label, cats, loop_hitcount, coverage_pct, codeobj):
     }
 
 
+SYNC_MNEMONIC_PREFIXES = ("s_barrier", "s_sleep", "s_sethalt", "s_wakeup")
+WAIT_CATEGORIES = {
+    "s_waitcnt", "s_wait_tensorcnt", "s_wait_dscnt", "s_wait_loadcnt", "s_wait_storecnt",
+}
+CYCLE_CLASSES = ("memory_wait", "sync", "issue")
+
+
+def parse_frames(source: str):
+    """Split a decoder Source stack into (path, line or None) frames, innermost first."""
+    frames = []
+    for part in (source or "").split("->"):
+        part = part.strip()
+        if not part:
+            continue
+        path, sep, line = part.rpartition(":")
+        if sep and line.isdigit():
+            frames.append((path, int(line)))
+        elif sep and line == "?":
+            frames.append((path, None))
+        else:
+            frames.append((part, None))
+    return frames
+
+
+class DefResolver:
+    """Name the innermost Python ``def`` enclosing a source line (``?`` when unknown)."""
+
+    def __init__(self, remap=None):
+        self.remap = list(remap or [])
+        self._cache = {}
+
+    def _spans(self, path: str):
+        if path in self._cache:
+            return self._cache[path]
+        spans = []
+        real = path
+        for old, new in self.remap:
+            if real.startswith(old):
+                real = new + real[len(old):]
+                break
+        try:
+            tree = ast.parse(Path(real).read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            tree = None
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    spans.append((node.lineno, node.end_lineno or node.lineno, node.name))
+        self._cache[path] = spans
+        return spans
+
+    def name(self, path: str, line):
+        if line is None:
+            return "?"
+        best = None
+        for start, end, name in self._spans(path):
+            if start <= line <= end and (best is None or start >= best[0]):
+                best = (start, end, name)
+        return best[2] if best else "?"
+
+
+def frame_labels(source: str, resolver: DefResolver):
+    """``basename:def:line`` for each frame of a Source stack, innermost first."""
+    labels = []
+    for path, line in parse_frames(source):
+        base = path.rsplit("/", 1)[-1]
+        labels.append(f"{base}:{resolver.name(path, line)}:{'?' if line is None else line}")
+    return labels
+
+
+def load_stage_rules(path):
+    with open(path, encoding="utf-8") as stream:
+        raw = json.load(stream)
+    rules = {"stages": [], "sync": []}
+    for key in ("stages", "sync"):
+        for rule in raw.get(key, []):
+            frames = rule.get("frames")
+            if not frames:
+                raise ValueError(f"{path}: every {key} rule needs a non-empty 'frames' list")
+            if key == "stages" and not rule.get("stage"):
+                raise ValueError(f"{path}: every stages rule needs a 'stage' name")
+            rules[key].append(
+                {"stage": rule.get("stage"), "frames": [re.compile(p) for p in frames]}
+            )
+    return rules
+
+
+def _rule_matches(labels, rule) -> bool:
+    return all(any(p.search(label) for label in labels) for p in rule["frames"])
+
+
+def stage_of(labels, rules) -> str:
+    for rule in rules["stages"]:
+        if _rule_matches(labels, rule):
+            return rule["stage"]
+    return "unmapped"
+
+
+def cycle_class(record, labels, rules) -> str:
+    mnemonic = record["inst"].split(maxsplit=1)[0].lower() if record["inst"] else ""
+    if mnemonic.startswith(SYNC_MNEMONIC_PREFIXES):
+        return "sync"
+    if any(_rule_matches(labels, rule) for rule in rules["sync"]):
+        return "sync"
+    if record["category"] in WAIT_CATEGORIES:
+        return "memory_wait"
+    return "issue"
+
+
+def stage_breakdown(records, rules, resolver, top=5):
+    """Per-stage totals over every executed instruction, with the cycle split."""
+    stages = {}
+    order = [rule["stage"] for rule in rules["stages"]]
+    for record in records:
+        if record["hitcount"] <= 0:
+            continue
+        labels = frame_labels(record["source"], resolver)
+        stage = stage_of(labels, rules)
+        entry = stages.setdefault(stage, {
+            "instructions": 0, "hits": 0, "latency": 0, "stall": 0, "idle": 0,
+            **{name: 0 for name in CYCLE_CLASSES}, "_rows": [],
+        })
+        kind = cycle_class(record, labels, rules)
+        entry["instructions"] += 1
+        entry["hits"] += record["hitcount"]
+        entry["latency"] += record["latency"]
+        entry["stall"] += record["stall"]
+        entry["idle"] += record["idle"]
+        entry[kind] += record["latency"]
+        entry["_rows"].append((record, kind, labels[0] if labels else ""))
+    for entry in stages.values():
+        rows = sorted(entry.pop("_rows"), key=lambda item: item[0]["stall"], reverse=True)
+        entry["latency_per_hit"] = entry["latency"] / entry["hits"] if entry["hits"] else 0.0
+        entry["top_stalls"] = [
+            {
+                "vaddr": r["vaddr"], "inst": r["inst"], "hitcount": r["hitcount"],
+                "latency": r["latency"], "stall": r["stall"], "class": kind, "frame": frame,
+            }
+            for r, kind, frame in rows[:top] if r["stall"] > 0
+        ]
+    ranked = [name for name in order if name in stages]
+    ranked += sorted(name for name in stages if name not in ranked)
+    return {name: stages[name] for name in ranked}
+
+
+def print_stage_report(stages, label=""):
+    total = sum(entry["latency"] for entry in stages.values()) or 1
+    if label:
+        print(f"\n{'=' * 100}\n  {label}\n{'=' * 100}")
+    print(f"  {'Stage':<18} {'#':>5} {'Hits':>9} {'Latency':>12} {'Lat%':>6} {'Lat/hit':>8}"
+          f" {'MemWait%':>9} {'Sync%':>6} {'Issue%':>7} {'Idle':>11}")
+    for name, entry in stages.items():
+        latency = entry["latency"] or 1
+        print(
+            f"  {name:<18} {entry['instructions']:>5} {entry['hits']:>9,} {entry['latency']:>12,}"
+            f" {100.0 * entry['latency'] / total:>5.1f}% {entry['latency_per_hit']:>8.1f}"
+            f" {100.0 * entry['memory_wait'] / latency:>8.1f}% {100.0 * entry['sync'] / latency:>5.1f}%"
+            f" {100.0 * entry['issue'] / latency:>6.1f}% {entry['idle']:>11,}"
+        )
+    print()
+    for name, entry in stages.items():
+        if not entry["top_stalls"]:
+            continue
+        print(f"  {name}: top instructions by stall")
+        for row in entry["top_stalls"]:
+            print(f"    {row['vaddr']:>8} {row['stall']:>11,} {row['class']:<11} {row['inst'][:48]:<48} {row['frame']}")
+    print()
+
+
+def wave_stage_cycles(ui_dir, rules, resolver):
+    """Per-wave wall cycles of each stage from a decoded ui_output directory.
+
+    Each wave JSON lists its instructions as ``[time, type, stall, duration,
+    code_index]``; an instruction owns the cycles from its issue to the next
+    one's (the last one's to the wave's end), so a wave's stage cycles add up
+    to its lifetime. Returns ``(stages, waves)``: per stage (in rule order) a
+    list with, for each wave that ran it, ``(cycles, first issue, end of its
+    last instruction)`` in trace time, and per wave its file, begin and end.
+    """
+    ui_dir = Path(ui_dir)
+    code = json.loads((ui_dir / "code.json").read_text(encoding="utf-8"))["code"]
+    stage_by_index = {}
+    for entry in code:
+        index, source = entry[2], entry[3]
+        stage_by_index[index] = stage_of(frame_labels(source, resolver), rules)
+    stages = defaultdict(list)
+    waves = []
+    for path in sorted(ui_dir.glob("se*_sm*_sl*_wv*.json")):
+        wave = json.loads(path.read_text(encoding="utf-8"))["wave"]
+        instructions = wave.get("instructions") or []
+        if not instructions:
+            continue
+        per_stage = {}
+        for i, inst in enumerate(instructions):
+            following = instructions[i + 1][0] if i + 1 < len(instructions) else wave["end"]
+            name = stage_by_index.get(inst[4], "unmapped")
+            cycles, first, last = per_stage.get(name, (0, inst[0], following))
+            per_stage[name] = (cycles + max(0, following - inst[0]), min(first, inst[0]), max(last, following))
+        for name, value in per_stage.items():
+            stages[name].append(value)
+        waves.append({"file": path.name, "begin": wave["begin"], "end": wave["end"]})
+    order = [rule["stage"] for rule in rules["stages"]]
+    ranked = [name for name in dict.fromkeys(order) if name in stages]
+    ranked += sorted(name for name in stages if name not in ranked)
+    return {name: stages[name] for name in ranked}, waves
+
+
+def wave_stage_summary(stages, waves):
+    """Median / min / max per-wave cycles of each stage, and when it ran (from the first wave's begin)."""
+    if not waves:
+        return {}
+    origin = min(w["begin"] for w in waves)
+    return {
+        name: {
+            "waves": len(values),
+            "median": statistics.median(v[0] for v in values),
+            "min": min(v[0] for v in values),
+            "max": max(v[0] for v in values),
+            "first_start": min(v[1] for v in values) - origin,
+            "median_start": statistics.median(v[1] for v in values) - origin,
+            "median_end": statistics.median(v[2] for v in values) - origin,
+            "last_end": max(v[2] for v in values) - origin,
+        }
+        for name, values in stages.items()
+    }
+
+
+def print_wave_report(stages, waves, clock_mhz, label=""):
+    if not waves:
+        print(f"  {label}: no decoded waves")
+        return
+    span = max(w["end"] for w in waves) - min(w["begin"] for w in waves)
+    lifetimes = [w["end"] - w["begin"] for w in waves]
+    if label:
+        print(f"\n  {label}: per-wave stage time (wall cycles from each instruction's issue to the next)")
+    print(f"  waves {len(waves)}; traced span {span:,} cycles = {span / clock_mhz:.2f} us;"
+          f" wave lifetime median {statistics.median(lifetimes) / clock_mhz:.2f} us"
+          f" [{min(lifetimes) / clock_mhz:.2f}, {max(lifetimes) / clock_mhz:.2f}] at {clock_mhz:g} MHz")
+    print(f"  {'Stage':<18} {'waves':>6} {'median us':>10} {'min us':>8} {'max us':>8}"
+          f" {'first start':>12} {'median start':>13} {'median end':>11} {'last end':>9}")
+    for name, row in wave_stage_summary(stages, waves).items():
+        print(f"  {name:<18} {row['waves']:>6} {row['median'] / clock_mhz:>10.2f}"
+              f" {row['min'] / clock_mhz:>8.2f} {row['max'] / clock_mhz:>8.2f}"
+              f" {row['first_start'] / clock_mhz:>12.2f} {row['median_start'] / clock_mhz:>13.2f}"
+              f" {row['median_end'] / clock_mhz:>11.2f} {row['last_end'] / clock_mhz:>9.2f}")
+    print()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Analyze ATT stats CSV from rocprofv3")
     parser.add_argument("csv_files", nargs="+", help="ATT stats CSV file(s)")
@@ -437,7 +704,23 @@ def main():
         help="explicit hot-loop hitcount; pass once for all CSVs or once per CSV",
     )
     parser.add_argument("--json-out", type=Path, help="write the metric vector as JSON")
+    parser.add_argument(
+        "--stages", type=Path,
+        help="stage rules JSON: report every executed instruction by stage (see the module doc)",
+    )
+    parser.add_argument("--top", type=int, default=5, help="--stages: top instructions by stall per stage")
+    parser.add_argument(
+        "--waves", type=Path, nargs="*", default=None,
+        help="--stages: decoded ui_output directories (one per CSV, same order) for per-wave stage time",
+    )
+    parser.add_argument("--clock-mhz", type=float, default=2400.0, help="--waves: shader clock for us")
+    parser.add_argument(
+        "--source-remap", action="append", default=[], metavar="OLD=NEW",
+        help="--stages: read Source paths starting with OLD under NEW to name their defs",
+    )
     args = parser.parse_args()
+    if args.stages is not None:
+        return stages_main(parser, args)
     if args.dispatch is not None:
         parser.error(
             "--dispatch was incorrect: the CSV column is Codeobj, not Dispatch_Id; "
@@ -505,6 +788,49 @@ def main():
         args.json_out.write_text(
             json.dumps({"captures": summaries}, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
+        )
+
+
+def stages_main(parser, args):
+    try:
+        rules = load_stage_rules(args.stages)
+    except (OSError, ValueError, re.error) as error:
+        parser.error(str(error))
+    remap = []
+    for item in args.source_remap:
+        old, sep, new = item.partition("=")
+        if not sep:
+            parser.error("--source-remap takes OLD=NEW")
+        remap.append((old, new))
+    if args.waves is not None and len(args.waves) not in (0, len(args.csv_files)):
+        parser.error("--waves takes one ui_output directory per CSV")
+    resolver = DefResolver(remap)
+    summaries = []
+    for i, path in enumerate(args.csv_files):
+        try:
+            records, code_object_id = select_code_object(parse_att_csv(path), args.codeobj)
+        except (OSError, ValueError) as error:
+            parser.error(f"{path}: {error}")
+        label = args.labels[i] if args.labels and i < len(args.labels) else path
+        stages = stage_breakdown(records, rules, resolver, args.top)
+        print_stage_report(stages, label)
+        summary = {
+            "schema_version": 1, "path": str(Path(path).resolve()), "label": label,
+            "code_object_id": code_object_id, "stages": stages,
+        }
+        if args.waves:
+            wave_stages, waves = wave_stage_cycles(args.waves[i], rules, resolver)
+            print_wave_report(wave_stages, waves, args.clock_mhz, label)
+            summary["waves"] = {
+                "clock_mhz": args.clock_mhz,
+                "count": len(waves),
+                "span_cycles": (max(w["end"] for w in waves) - min(w["begin"] for w in waves)) if waves else 0,
+                "stage_cycles": wave_stage_summary(wave_stages, waves),
+            }
+        summaries.append(summary)
+    if args.json_out:
+        args.json_out.write_text(
+            json.dumps({"captures": summaries}, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
 
 

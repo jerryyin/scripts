@@ -104,7 +104,15 @@ profiling/
   still working out placement and just need to see whether anything is captured at all; use
   `att.json` once the capture matters. Select with `ATT_CONFIG_PATH`.
 - `att_analyze.py` — parses the per-instruction stats CSV and reports the breakdown for the
-  hot loop body. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  hot loop body. `--stages RULES.json` instead splits every executed instruction of a kernel
+  (a persistent kernel's task loop, say) into stages by the inline call stack the decoder puts
+  in the Source column (each frame labelled `file:def:line`, the def read from the source file;
+  `--source-remap OLD=NEW` when the sources moved), with each stage's latency split into memory
+  waits (s_waitcnt family), synchronization (s_barrier / s_sleep and frames a `sync` rule names,
+  such as a flag-poll function), issue (the rest) and idle, plus its top instructions by stall.
+  `--waves UI_DIR` (the decoded `ui_output_agent_*_dispatch_*` directory, one per CSV) adds
+  per-wave wall time of each stage and when it ran, in µs at `--clock-mhz`. Rule format in the
+  module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
 
@@ -117,6 +125,16 @@ targeted, you are reasoning about the wrong unit.
 **ATT traces ONE SIMD of ONE WGP per capture.** Covering all four SIMDs of a single WGP
 therefore takes **four separate captures** (`ATT_SIMD_SELECT=0..3`). A single capture is a
 sample of one SIMD and must not be described as coverage of the WGP.
+
+On gfx9-family parts (gfx950 included) a capture decoded waves of all four SIMDs of the
+target CU (wave files `se<N>_sm0..3_*`), and an `ATT_SHADER_ENGINE_MASK` with many bits set
+traces the target CU of each of those shader engines in one capture; with many engines the
+decoder may warn `Data Lost ... bandwidth` / `Wave incomplete`, so check those warnings and the
+wave count before trusting totals.
+
+`ATT_KERNEL_ITERATION_RANGE` counts dispatches per kernel, so `ATT_KERNEL_REGEX='.*'` with one
+range takes that dispatch of every kernel. The rocpd kernel tables of an ATT run can be empty;
+the first row of each `stats_*_dispatch_<id>.csv` names the kernel of that dispatch.
 
 Related: rocprofv3 1.2.2 guards the SIMD export with a truthiness check, so SIMD ID **0**
 falls through to the gfx10+ default of SIMD 3 even when the config says 0. `prof.sh` works
