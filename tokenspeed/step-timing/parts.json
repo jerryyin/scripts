@@ -1,6 +1,8 @@
 {
- "_doc": "The decode gap table's parts of one kernel-traced DeepSeek V4.1 decode step (kernel_components.py --parts). Ordered rules; the first rule whose 'component' regex matches the kernel's kernel_components.py component AND whose 'kernel' regex matches its symbol (Python re.search; an omitted key matches anything) assigns the part; 'default' takes the rest. 'idle gaps' is not a rule: it is the step's wall time minus its kernel-busy union, reported beside the parts. Part names are fixed by the campaign so the engines' columns line up. Notes: the compressor and indexer chain of the indexer layers (its own projections, norms and rope included) is 'indexer+topk'; the target model's communication (Iris all-reduces, the head's RCCL) is 'all-reduce/communication', the draft's RCCL stays in 'DSpark draft'; the final mHC collapse and norm before the head are 'norms+elementwise'; _decode_window_kernel (SWA read/write slot metadata, tokenspeed_kernel ops/attention/dsv41/triton.py) is step 'glue', the SWA attention itself runs inside the sparse MLA kernels.",
+ "_doc": "The decode gap table's parts of one kernel-traced DeepSeek V4.1 decode step (kernel_components.py --parts). Ordered rules; the first rule whose 'component' regex matches the kernel's kernel_components.py component AND whose 'kernel' regex matches its symbol (Python re.search; an omitted key matches anything) assigns the part; 'default' takes the rest. 'idle gaps' is not a rule: it is the step's wall time minus its kernel-busy union, reported beside the parts. Part names are fixed by the campaign so the engines' columns line up. Notes: the compressor and indexer chain of the indexer layers (its own projections, norms and rope included) is 'indexer+topk'; the target model's communication (Iris all-reduces, the head's RCCL) is 'all-reduce/communication', the draft's RCCL stays in 'DSpark draft'; the final mHC collapse and norm before the head are 'norms+elementwise'; _decode_window_kernel (SWA read/write slot metadata, tokenspeed_kernel ops/attention/dsv41/triton.py) is step 'glue', the SWA attention itself runs inside the sparse MLA kernels. K1 and K2 are TokenSpeed dev's decode monokernels (--decode-monokernel): each launch is its own part, spanning several of the fixed parts (K1: mHC seam, qkv_a, q proj + rope, SWA insert; served K2: sparse MLA, wo_a/wo_b, attention all-reduce, pre-FFN mHC seam); in a trace without them both rows are 0.",
  "parts": [
+  {"part": "K1", "component": "^K1 monokernel$"},
+  {"part": "K2", "component": "^K2 monokernel$"},
   {"part": "DSpark draft", "component": "^DSpark draft"},
   {"part": "all-reduce/communication", "kernel": "iris_|nccl|rccl|all_?reduce|all_?gather|cross_device_reduce"},
   {"part": "attention", "component": "^sparse MLA$"},
@@ -15,7 +17,7 @@
   {"part": "sampling+verification", "component": "^head \\+ sampling"},
   {"part": "norms+elementwise", "component": "^(mHC seam|KV write|qkv_a|q proj|wo_a/wo_b|post-MoE add|Engram)"}
  ],
- "rows": ["attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections",
+ "rows": ["K1", "K2", "attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections",
           "all-reduce/communication", "norms+elementwise", "sampling+verification", "DSpark draft", "glue", "idle gaps",
           "other"],
  "default": "other"

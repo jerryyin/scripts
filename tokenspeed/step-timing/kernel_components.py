@@ -62,12 +62,24 @@ COMPONENTS = [
     "Engram",
     "head + sampling/accept glue",
     "DSpark draft (+tail)",
+    "K1 monokernel",
+    "K2 monokernel",
 ]
+# the decode monokernels of TokenSpeed dev (--decode-monokernel, python/tokenspeed/runtime/models/
+# deepseek_v41_monokernel.py at fe59cd8cb735e5d33d7d7ba78d30b72a85e8169f): K1 (k1_kernel; front_kernel on layer 0 and
+# Engram layers, after the regular seam kernels) holds the pre-attention mHC seam, qkv_a + q norm, q proj + rope and
+# the SWA insert; the served K2 (attn_wo_kernel) holds the sparse MLA, wo_a/wo_b, the attention all-reduce and the
+# pre-FFN mHC seam; the MoE after it (router, shared, routed, post-MoE all-reduce) runs the regular kernels
+K1_MONO, K2_MONO = "K1 monokernel", "K2 monokernel"
 K1 = ["mHC seam pre-attention", "qkv_a (+q/kv norm)", "q proj + rope", "KV write (SWA insert)"]
 K2 = ["sparse MLA", "wo_a/wo_b + attn all-reduce", "mHC seam pre-FFN", "router / top-k", "routed MoE",
       "shared expert", "post-MoE add + all-reduce"]
+# what the served K2 (attn_wo_kernel) replaces of the regular layer
+K2_SERVED = ["sparse MLA", "wo_a/wo_b + attn all-reduce", "mHC seam pre-FFN"]
 
 RX = {k: re.compile(v) for k, v in {
+    "k1": r"^(k1_kernel|front_kernel)\b",
+    "k2": r"^attn_wo_kernel\b",
     "mla": r"selected_attention|_dsv4_sparse_attention_kernel",
     "index": r"_compressor_|_pack_index_queries|index_topk|index_block_max|_global_slots|_group_slots|^_pack_kernel"
              r"|gemv_a16w16|_rope_inplace_kernel",
@@ -99,7 +111,8 @@ def classify(rows):
             region, phase, layer = "target", "pre_attn", 0
         elif region == "target" and n.startswith("_reference_rmsnorm_kernel"):
             region = "head"
-        if region == "target" and phase == "moe_ar" and n.startswith("gluon_mhc_post"):
+        # a layer opens at the mHC post after the previous layer's MoE all-reduce, or at K1 (it folds that post in)
+        if region == "target" and phase == "moe_ar" and (n.startswith("gluon_mhc_post") or RX["k1"].search(n)):
             layer, phase = layer + 1, "pre_attn"
         comp = None
         if region == "glue":
@@ -117,6 +130,10 @@ def classify(rows):
                 comp = "Engram"
                 if RX["engram_close"].search(n):
                     engram = False
+            elif RX["k1"].search(n):
+                comp, phase = K1_MONO, "kv"
+            elif RX["k2"].search(n):
+                comp, phase = K2_MONO, "pre_ffn"
             elif RX["mla"].search(n):
                 comp, phase = "sparse MLA", "mla"
             elif RX["index"].search(n):
@@ -151,7 +168,7 @@ def classify(rows):
         r["layer"] = layer if comp not in ("step glue (prep, metadata, embed)", "head + sampling/accept glue",
                                            "DSpark draft (+tail)") else -1
     # the seam after the last layer's all-reduce (mHC post + collapse before the final norm) opens no layer
-    with_mla = {r["layer"] for r in rows if r["component"] == "sparse MLA"}
+    with_mla = {r["layer"] for r in rows if r["component"] in ("sparse MLA", K2_MONO)}
     for r in rows:
         if r["layer"] >= 0 and r["layer"] not in with_mla:
             r["component"], r["layer"] = "head + sampling/accept glue", -1
@@ -370,10 +387,13 @@ def main():
         out.append(f"| {t} | {len(Ls)} ({', '.join(str(i) for i, _ in Ls[:6])}{', ...' if len(Ls) > 6 else ''}) | "
                    f"{'/'.join(str(k) for k in ks)} | {sum(L['dur'] for _, L in Ls) / len(Ls):.1f} | "
                    f"{sum(L['gap'] for _, L in Ls) / len(Ls):.1f} |")
-    f1, f2 = fold(layers, K1), fold(layers, K2)
+    f1, f2, f2s = fold(layers, K1), fold(layers, K2), fold(layers, K2_SERVED)
+    m1, m2 = fold(layers, [K1_MONO]), fold(layers, [K2_MONO])
     out += ["", "| fold | layers | kernels/step | launches removed/step | kernel ms/step | idle-gap ms/step inside |",
             "|---|---|---|---|---|---|"]
-    for name, f in (("K1 (mHC pre-attn seam + attention front)", f1), ("K2 (MLA .. MoE all-reduce)", f2)):
+    for name, f in (("K1 (mHC pre-attn seam + attention front)", f1), ("K2 (MLA .. MoE all-reduce)", f2),
+                    ("K2 served (MLA .. pre-FFN seam)", f2s), ("K1 monokernel launches", m1),
+                    ("K2 monokernel launches", m2)):
         out.append(f"| {name} | {f['layers']} | {f['kernels']} | {f['launches_removed']} | {f['kernel_us'] / 1e3:.3f} | "
                    f"{f['idle_us'] / 1e3:.3f} |")
     sel = {int(x) for x in a.list_layers.split(",") if x}
@@ -415,7 +435,7 @@ def main():
                 w.writerow([i, layer_type(i), L["n"], f"{L['dur']:.1f}", f"{L['gap']:.1f}"]
                            + [f"{L['comp'][c][0]}/{L['comp'][c][1]:.1f}" for c in COMPONENTS])
     if a.json:
-        json.dump(dict(components=comp, folds=dict(K1=f1, K2=f2), target_layers=ntl, kernels=len(rows)),
+        json.dump(dict(components=comp, folds=dict(K1=f1, K2=f2, K2_served=f2s, K1_mono=m1, K2_mono=m2), target_layers=ntl, kernels=len(rows)),
                   open(a.json, "w"), indent=1, default=float)
 
 

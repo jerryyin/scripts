@@ -124,3 +124,31 @@ def test_sorted_moe_path():
               "gluon_mxfp4_moe_stage2_1x2_kernel"):
         assert comp[n] == "routed MoE", n
     assert comp["_silu_and_mul_fp8_group32_ue8m0"] == "shared expert"
+
+
+def test_monokernel_layers():
+    """TokenSpeed dev --decode-monokernel: K1 opens a layer (it folds the previous post in), K2 is followed by the
+    regular MoE; both are their own components and parts, and the regular-mode folds name what they replace."""
+    moe = LAYER[LAYER.index("gluon_router_sqrt_softplus_topk_gemv_gfx950"):LAYER.index("gluon_mhc_post_gfx950", 12)]
+    mono = ["k1_kernel", "attn_wo_kernel"] + moe
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_mhc_apply_pre_gfx950", "front_kernel",
+              "attn_wo_kernel"] + moe + mono + mono
+             + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "_apply_stop_conditions_kernel"])
+    rows = kc.classify([dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=6.0 * j) for j, n in enumerate(names)])
+    by = [(r["kernel"], r["component"], r["layer"]) for r in rows]
+    assert ("front_kernel", "K1 monokernel", 0) in by
+    assert [(c, L) for n, c, L in by if n == "k1_kernel"] == [("K1 monokernel", 1), ("K1 monokernel", 2)]
+    assert [L for n, c, L in by if n == "attn_wo_kernel"] == [0, 1, 2]
+    assert {c for n, c, L in by if n == "attn_wo_kernel"} == {"K2 monokernel"}
+    assert [c for n, c, L in by if n.startswith("gluon_router")] == ["router / top-k"] * 3
+    assert [c for n, c, L in by if n.startswith("_stage1")] == ["routed MoE"] * 3
+    rules, default, order = kc.load_parts(os.path.join(HERE, "parts.json"))
+    kc.assign_parts(rows, rules, default)
+    parts = {r["kernel"]: r["part"] for r in rows}
+    assert parts["k1_kernel"] == parts["front_kernel"] == "K1" and parts["attn_wo_kernel"] == "K2"
+    assert order[:2] == ["K1", "K2"] and default not in {r["part"] for r in rows}
+    _, layers = kc.summarize(rows)
+    assert kc.fold(layers, [kc.K1_MONO])["kernels"] == 3 and kc.fold(layers, [kc.K2_MONO])["layers"] == 3
+    # regular layers: the served K2 replaces the sparse MLA, wo_a/wo_b + attention all-reduce and the pre-FFN seam
+    _, layers = kc.summarize(kc.classify(_step()))
+    assert kc.fold(layers, kc.K2_SERVED)["kernels"] == 2 * (2 + 3 + 4)
