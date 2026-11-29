@@ -104,6 +104,13 @@ def fake_tree(root: Path, packages=False) -> Path:
     return root
 
 
+def python_env(*paths):
+    """This environment without the runner's marker, PYTHONPATH = paths."""
+    env = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
+    env["PYTHONPATH"] = ":".join(str(p) for p in paths)
+    return env
+
+
 def run(tmp_path, *sets, only=None):
     tree = fake_tree(tmp_path / "tree", packages=only is not None)
     env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"))
@@ -170,8 +177,7 @@ def test_sitecustomize_needs_the_marker_and_runs_the_one_it_shadows(tmp_path):
     (other / "sitecustomize.py").write_text("import builtins\nbuiltins.CHAINED = True\n")
     code = ("import builtins, sys\n"
             "print(getattr(builtins, 'CHAINED', False), any(type(f).__name__ == '_AfterImport' for f in sys.meta_path))")
-    base = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
-    base["PYTHONPATH"] = f"{RUN.parent}:{other}"
+    base = python_env(RUN.parent, other)
     for marker, want in ((None, "True False"), ("1", "True True")):
         env = dict(base, **({"CPU_TESTS_PLATFORM_STANDIN": marker} if marker else {}))
         out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env, check=True)
@@ -199,7 +205,5 @@ def test_apply_triton_driver_finds_the_module_behind_the_package_attribute(tmp_p
             "cpu_standin.apply_triton_driver()\n"
             "from tokenspeed_triton.runtime import driver\n"
             "print(driver.active.get_current_target().arch)")
-    env = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
-    env["PYTHONPATH"] = f"{RUN.parent}:{tree / 'python'}"
-    out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env)
+    out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=python_env(RUN.parent, tree / "python"))
     assert out.returncode == 0 and out.stdout.strip() == "gfx950", out.stdout + out.stderr
