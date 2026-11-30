@@ -13,6 +13,7 @@ profiling/
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
 ├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
 ├── test_prof_att.py      # prof.sh att: env overrides reach the effective config, undecoded dispatches fail it (rocprofv3 stubbed; pytest)
+├── test_prof_rocm.py     # prof.sh resolve_rocm_dir: /opt/rocm-*, $ROCM_PATH of an unpacked runtime, venv layout, in that order (pytest)
 ├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
 ├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
 ├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
@@ -116,7 +117,8 @@ profiling/
   Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus
   untraced step time) / kernels per step before reading absolute times.
 - `prof.sh att <cmd>` — ATT capture. Resolves ROCm without requiring `/opt/rocm` to exist
-  (works on therock images, where ROCm lives inside the venv). Every capture archives its
+  (works on therock images, where ROCm lives inside the venv, and with an unpacked image
+  runtime's `$ROCM_PATH` when it holds `bin/rocprofv3`; the trace mode resolves it the same way). Every capture archives its
   effective config and environment beside the output, so a trace can always be traced back
   to the settings that produced it.
 - `att.json` / `att-probe.json` — two buffer sizes. Start with `att-probe.json` when you are
@@ -208,5 +210,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py -q    # no GPU required
 ```

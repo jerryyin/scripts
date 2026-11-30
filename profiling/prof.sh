@@ -13,6 +13,7 @@ show_usage() {
 # Resolve the ROCm root WITHOUT mutating the filesystem, supporting both layouts:
 #   - normal ROCm image:   /opt/rocm  (or a versioned /opt/rocm-*)
 #   - therock image:       ROCm lives in the venv as _rocm_sdk_devel, NO /opt/rocm
+#   - unpacked image runtime (no /opt/rocm on the host): $ROCM_PATH when it holds bin/rocprofv3
 # Sets global ROCM_DIR. rocprofv3 ATT does NOT need /opt/rocm to exist as long as
 # --preload / --att-library-path / LD_LIBRARY_PATH point at the right lib dir, so we
 # never create a symlink here (forcing /opt/rocm in base setup is too invasive).
@@ -25,6 +26,8 @@ resolve_rocm_dir() {
     venv=$(ls -d /opt/venv/lib/python*/site-packages/_rocm_sdk_devel 2>/dev/null | head -1)
     if [[ -n "$versioned" ]]; then
       ROCM_DIR=$(readlink -f "$versioned")
+    elif [[ -n "${ROCM_PATH:-}" && -x "${ROCM_PATH}/bin/rocprofv3" ]]; then
+      ROCM_DIR=$(readlink -f "$ROCM_PATH")   # an unpacked image runtime's ROCm (prepare_runtime.py --kind image)
     elif [[ -n "$venv" ]]; then
       ROCM_DIR="$venv"   # therock layout
     elif venv=$(python3 -c 'from rocm_sdk_core._cli import _get_module_path; print(_get_module_path(True))' 2>/dev/null) \
