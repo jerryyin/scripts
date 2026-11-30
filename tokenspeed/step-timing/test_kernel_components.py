@@ -487,9 +487,12 @@ def test_atom_parts_reproduce_recorded():
 # one plain layer of Petit EP with data-parallel attention (gluon_petit MoE and all2all): LAYER without its
 # all-reduces (iris_pull_oneshot) and post-MoE add, the routed experts in MegaMoE's three launches, the shared expert's
 # tail after the combine (its auxiliary stream)
-EP_LAYER = (LAYER[:10] + LAYER[11:19] + ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombineResidual"] + LAYER[21:23]
+# served order (TokenSpeed 547489a3, EP4 trace): the shared expert's first GEMM, then MegaMoE's activation quantize and
+# two buffer copies (dispatch preparation), Stage1, the shared expert's gate/down on its stream, Stage2, the combine
+EP_LAYER = (LAYER[:10] + LAYER[11:19] + ["MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", "__amd_rocclr_copyBuffer",
+                                         "MegaMoEStage1", "MegaMoEStage2", "MegaMoECombineResidual"] + LAYER[21:23]
             + LAYER[-3:])
-EP_EXPECT = (EXPECT[:10] + EXPECT[11:19] + [kc.PETIT_DISPATCH, "routed MoE", kc.PETIT_COMBINE] + EXPECT[21:23]
+EP_EXPECT = (EXPECT[:10] + EXPECT[11:19] + [kc.PETIT_DISPATCH] * 4 + ["routed MoE", kc.PETIT_COMBINE] + EXPECT[21:23]
              + EXPECT[-3:])
 
 
@@ -512,7 +515,8 @@ def test_petit_ep_layers(tmp_path):
     by = {}
     for r in rows:
         by.setdefault(r["part"], []).append(r["kernel"])
-    assert by["expert dispatch"] == ["MegaMoEStage1"] * 2
+    assert by["expert dispatch"] == (["MegaMoEQuantizeMxFp4Kernel"] + ["__amd_rocclr_copyBuffer"] * 2 + ["MegaMoEStage1"]) * 2
+    assert "indexer+topk" not in by  # the dispatch preparation is not the compressor + indexer chain
     assert by["expert combine"] == ["MegaMoECombineResidual"] * 2
     assert by["routed experts"] == ["MegaMoEStage2"] * 2
     assert "MegaMoEStage1" in by["DSpark draft"]
