@@ -49,6 +49,14 @@ INDEXER_LAYER_TYPES = (
     ("index candidates (24-36)", frozenset({24, 28, 32, 36})),
 )
 
+# Petit expert parallelism (--moe-backend gluon_petit --all2all-backend gluon_petit, attention data-parallel): the
+# routed experts run Gluon Petit's three-launch MegaMoE (tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/
+# mega_moe/mega_moe_two_stage_kernel.py): MegaMoEStage1 sends each rank's routed rows to the experts' ranks over xGMI
+# and runs the gate/up GEMM as they arrive (a rank waits there for its peers' tokens), MegaMoEStage2 the down GEMM,
+# MegaMoECombine(Residual) returns the weighted expert outputs to the rows' ranks. There is no post-MoE all-reduce:
+# after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
+PETIT_DISPATCH, PETIT_COMBINE = "expert dispatch (Petit stage 1)", "expert combine (Petit)"
+
 COMPONENTS = [
     "step glue (prep, metadata, embed)",
     "mHC seam pre-attention",
@@ -68,16 +76,9 @@ COMPONENTS = [
     "DSpark draft (+tail)",
     "K1 monokernel",
     "K2 monokernel",
-    "expert dispatch (Petit stage 1)",
-    "expert combine (Petit)",
+    PETIT_DISPATCH,
+    PETIT_COMBINE,
 ]
-# Petit expert parallelism (--moe-backend gluon_petit --all2all-backend gluon_petit, attention data-parallel): the
-# routed experts run Gluon Petit's three-launch MegaMoE (tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/
-# mega_moe/mega_moe_two_stage_kernel.py): MegaMoEStage1 sends each rank's routed rows to the experts' ranks over xGMI
-# and runs the gate/up GEMM as they arrive (a rank waits there for its peers' tokens), MegaMoEStage2 the down GEMM,
-# MegaMoECombine(Residual) returns the weighted expert outputs to the rows' ranks. There is no post-MoE all-reduce:
-# after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
-PETIT_DISPATCH, PETIT_COMBINE = "expert dispatch (Petit stage 1)", "expert combine (Petit)"
 # the decode monokernels of TokenSpeed dev (--decode-monokernel, python/tokenspeed/runtime/models/
 # deepseek_v41_monokernel.py at fe59cd8cb735e5d33d7d7ba78d30b72a85e8169f): K1 (k1_kernel; front_kernel on layer 0 and
 # Engram layers, after the regular seam kernels) holds the pre-attention mHC seam, qkv_a + q norm, q proj + rope and
