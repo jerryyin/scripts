@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compile TokenSpeed MoE kernels for gfx950 with no GPU (no device opened, nothing launched), and compare
-two AMDGCN listings' instruction streams.
+"""Compile TokenSpeed kernels (the MoE kernels and the gfx950 MXFP8 decode GEMM) for gfx950 with no GPU (no
+device opened, nothing launched), and compare two AMDGCN listings' instruction streams.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
+                           [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
   compile_check.py compare A.s B.s
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
@@ -17,6 +18,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
+  mxfp8_decode                 not MoE: the gfx950 MXFP8 decode GEMM (gemm/mxfp8/decode.py) at --mnk M,N,K, launched
+                               through its own _launch with the config _choose_config picks (or --config, 8 ints
+                               BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,NUM_BUFFERS,SPLIT_K,NUM_XCDS); native UE8M0
+                               scales; also prints the config, grid, SGPRs, spills and scratch bytes
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4; upstream main has none; compile says so and exits), the opt-in kernels the
 commits that add them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
@@ -37,7 +42,7 @@ import time
 from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage2", "stage2_n128", "combine", "combine_residual", "trace_ping",
-           "a4w4_ep_finalize")
+           "a4w4_ep_finalize", "mxfp8_decode")
 
 
 def instructions(asm: str) -> list[str]:
@@ -70,7 +75,7 @@ def require_megamoe_config(test_module) -> None:
                          f"{test_module.__file__} imports none")
 
 
-def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash"):
+def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -81,6 +86,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash"):
     cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
     if kernel == "a4w4_ep_finalize":
         return _compile_a4w4_ep_finalize(profile)
+    if kernel == "mxfp8_decode":
+        return _compile_mxfp8_decode(*mnk, config)
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -138,6 +145,52 @@ def _compile_a4w4_ep_finalize(profile: str):
                  "fma": sum(1 for i in instructions(asm) if "fma" in i.split()[0])}
 
 
+def _asm_field(asm: str, key: str):
+    return next((l.split()[-1] for l in asm.splitlines() if l.strip().startswith(key)), "?")
+
+
+def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
+    """The decode GEMM as decode._launch launches it, with its JIT launch replaced by warmup() (compile only):
+    split-K scratch and the counter check, which need a device, become CPU stand-ins."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
+    config = tuple(config) if config else dec._choose_config(m, n, k)
+    kernel = dec.gluon_mm_mxfp8_decode_gfx950
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["k"] = kernel.warmup(*args, grid=grid, **kwargs)
+                compiled["grid"] = grid
+            return launch
+
+    a = torch.empty((m, k), dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), dtype=torch.float8_e4m3fn)
+    a_s = torch.empty((m, k // 32), dtype=torch.uint8)
+    b_s = torch.empty((n, k // 32), dtype=torch.uint8)
+    c = torch.empty((m, n), dtype=torch.bfloat16)
+    counters = torch.zeros(1 << 16, dtype=torch.int32)
+    saved = (dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters)
+    dec.gluon_mm_mxfp8_decode_gfx950 = _Warmup()
+    dec._get_partial_scratch = lambda device, numel: torch.empty((numel,), dtype=torch.float32)
+    dec.check_splitk_counters = lambda *args: None
+    t0 = time.time()
+    try:
+        dec._launch(a, b, a_s, b_s, c, config, counters)
+    finally:
+        dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters = saved
+    k_ = compiled["k"]
+    asm = k_.asm["amdgcn"]
+    return asm, {"kernel": "mxfp8_decode", "mnk": f"{m},{n},{k}", "config": ",".join(map(str, config)),
+                 "grid": compiled["grid"][0], "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "agprs": _asm_field(asm, ".agpr_count:"),
+                 "sgprs": _asm_field(asm, ".sgpr_count:"), "vgpr_spill": _asm_field(asm, ".vgpr_spill_count:"),
+                 "sgpr_spill": _asm_field(asm, ".sgpr_spill_count:"),
+                 "scratch_bytes": _asm_field(asm, ".private_segment_fixed_size:"),
+                 "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -146,6 +199,10 @@ def main(argv=None) -> int:
     c.add_argument("--kernel", required=True, choices=KERNELS)
     c.add_argument("--profile", default="dsv41_flash", choices=("dsv41_flash", "dsv41_flash_dspark"))
     c.add_argument("--asm-out", default=None)
+    c.add_argument("--mnk", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
+                   help="mxfp8_decode: M,N,K")
+    c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
+                   help="mxfp8_decode: 8 ints instead of _choose_config's")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -154,8 +211,14 @@ def main(argv=None) -> int:
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
         print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
         return 0 if r["identical"] else 1
+    if a.kernel == "mxfp8_decode" and (a.mnk is None or len(a.mnk) != 3):
+        ap.error("--kernel mxfp8_decode needs --mnk M,N,K")
+    if a.kernel != "mxfp8_decode" and (a.mnk is not None or a.config is not None):
+        ap.error(f"--mnk and --config apply to --kernel mxfp8_decode only, not {a.kernel}")
+    if a.config is not None and len(a.config) != 8:
+        ap.error("--config takes 8 ints")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile)
+    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))

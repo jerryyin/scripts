@@ -51,3 +51,23 @@ def test_compile_names_the_tokenspeed_it_needs():
         pcc.require_megamoe_config(UpstreamTest)
     UpstreamTest._megamoe_config = object()
     pcc.require_megamoe_config(UpstreamTest)
+
+
+def test_asm_field_reads_amdhsa_metadata():
+    asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
+    assert pcc._asm_field(asm, ".vgpr_count:") == "104"
+    assert pcc._asm_field(asm, ".sgpr_count:") == "40"
+    assert pcc._asm_field(asm, ".vgpr_spill_count:") == "0"
+    assert pcc._asm_field(asm, ".agpr_count:") == "?"
+
+
+def test_mxfp8_decode_needs_mnk_and_an_eight_int_config(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_decode"]
+    with pytest.raises(SystemExit):
+        pcc.main(base)
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "6,5120"])
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "6,5120,4096", "--config", "16,16,256"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "6,5120,4096"])

@@ -57,23 +57,30 @@ a missing file; a child process sees the platform and the stub Triton driver). I
 `sitecustomize.py` needs the marker and still runs the one it shadows, and that the stub driver
 answers target queries only.
 
-`compile_check.py compile --ts-src TREE --kernel KERNEL` compiles one TokenSpeed MoE kernel for
+`compile_check.py compile --ts-src TREE --kernel KERNEL` compiles one TokenSpeed kernel for
 gfx950 without a GPU (`cpu_standin.py`'s stub Triton driver answers the target queries, nothing is launched) and
 prints compile time, VGPRs, LDS bytes and instruction count (`--asm-out` writes the AMDGCN). The
 kernels are Gluon Petit's `stage1`, `stage2`, `combine` and its opt-in variants `stage1_n128`
 (`TOKENSPEED_PETIT_STAGE1_N128`), `stage2_n128` (`TOKENSPEED_PETIT_STAGE2_N128`),
 `combine_residual` (`TOKENSPEED_PETIT_FUSE_POST`) and `trace_ping` (`TOKENSPEED_PETIT_TRACE=1`),
 and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
-(`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`). TokenSpeed's switches in the environment apply as at a
-server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
+(`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
+(`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
+`_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
+SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
+CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes.
+TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config` (46671ec2c and later on `users/jerryyin/ep4-beats-tp4`; upstream main has none,
 and the tool says so and exits). `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
-usage against the kernel list and the TokenSpeed requirement message.
+usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
+`mxfp8_decode` reads and its `--mnk`/`--config` usage.
 
 ```bash
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel stage2 --asm-out stage2.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel mxfp8_decode --mnk 6,5120,4096
 ```
