@@ -484,23 +484,13 @@ def test_atom_parts_reproduce_recorded():
             assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, (s, part)
 
 
-# one plain layer of Petit EP with data-parallel attention (gluon_petit MoE and all2all): no all-reduce, the routed
-# experts in MegaMoE's three launches, the shared expert's tail after the combine (its auxiliary stream)
-EP_LAYER = ["gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_decode_gfx950", "_rmsnorm_fp8_group32_ue8m0",
-            "gluon_mm_mxfp8_decode_gfx950", "_rope_pad_query", "_swa_rope_insert",
-            "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
-            "gluon_mm_a16w16_medium_gfx950", "gluon_mm_mxfp8_decode_gfx950",
-            "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
-            "gluon_mhc_mixes_reduce_gfx950", "gluon_router_sqrt_softplus_topk_gemv_gfx950",
-            "gluon_sqrt_softplus_topk_gfx950", "gluon_quantize_fp8_group32_ue8m0_gfx950",
-            "gluon_mm_mxfp8_decode_gfx950", "MegaMoEStage1", "MegaMoEStage2", "MegaMoECombineResidual",
-            "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_decode_gfx950", "gluon_mhc_post_gfx950",
-            "gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950"]
-EP_EXPECT = (["mHC seam pre-attention", "qkv_a (+q/kv norm)", "qkv_a (+q/kv norm)", "q proj + rope", "q proj + rope",
-              "KV write (SWA insert)", "sparse MLA", "sparse MLA"] + ["wo_a/wo_b + attn all-reduce"] * 2
-             + ["mHC seam pre-FFN"] * 4 + ["router / top-k"] * 2 + ["shared expert"] * 2
-             + [kc.PETIT_DISPATCH, "routed MoE", kc.PETIT_COMBINE] + ["shared expert"] * 2
-             + ["mHC seam pre-attention"] * 3)
+# one plain layer of Petit EP with data-parallel attention (gluon_petit MoE and all2all): LAYER without its
+# all-reduces (iris_pull_oneshot) and post-MoE add, the routed experts in MegaMoE's three launches, the shared expert's
+# tail after the combine (its auxiliary stream)
+EP_LAYER = (LAYER[:10] + LAYER[11:19] + ["MegaMoEStage1", "MegaMoEStage2", "MegaMoECombineResidual"] + LAYER[21:23]
+            + LAYER[-3:])
+EP_EXPECT = (EXPECT[:10] + EXPECT[11:19] + [kc.PETIT_DISPATCH, "routed MoE", kc.PETIT_COMBINE] + EXPECT[21:23]
+             + EXPECT[-3:])
 
 
 def test_petit_ep_layers(tmp_path):
