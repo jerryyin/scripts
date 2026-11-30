@@ -1,5 +1,6 @@
 """Non-GPU tests of kernel_components.py: position-based component assignment of a traced decode step (pytest)."""
 import csv
+import json
 import os
 import subprocess
 import sys
@@ -35,6 +36,26 @@ def _step():
                 "_dspark_rows_kernel", "_dsv4_sparse_attention_kernel"])
     return [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=1.0 if i % 7 == 0 else 0.0, offset_us=6.0 * i)
             for i, n in enumerate(names)]
+
+
+def _rows(names, pitch=5.0):
+    """Back-to-back kernels of one step, each 5 us long, one per `pitch` us."""
+    return [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=pitch * i) for i, n in enumerate(names)]
+
+
+def _write_step(path, rows):
+    """rows as an analyze_trace.py --detail step_kernels.csv (no geometry columns)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(rows):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+
+
+def _parts(rows, path):
+    """Classifies rows with the parts file's classifier and assigns its parts; returns (rows, rules, default, order)."""
+    rules, default, order = kc.load_parts(path)
+    return kc.assign_parts(kc.classify_by_parts(rows, path), rules, default), rules, default, order
 
 
 def test_classify_layer_positions():
@@ -118,7 +139,7 @@ def test_sorted_moe_path():
     i = LAYER.index("_mxfp4_quantize_cdna4_scale_kernel") - 1  # the routed/shared block after the shared gate_up
     layer = LAYER[:i] + sorted_moe + LAYER[LAYER.index("_stage2_mxfp4_direct_mfma_gluon") + 1:]
     names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + layer + ["_reference_rmsnorm_kernel"]
-    rows = kc.classify([dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=6.0 * j) for j, n in enumerate(names)])
+    rows = kc.classify(_rows(names, 6.0))
     comp = {r["kernel"]: r["component"] for r in rows}
     for n in ("_gather_package_cdna4_scale_kernel", "__amd_rocclr_fillBufferUnAligned", "_moe_sorting_stage3_kernel",
               "gluon_mxfp4_moe_stage2_1x2_kernel"):
@@ -134,7 +155,7 @@ def test_monokernel_layers():
     names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_mhc_apply_pre_gfx950", "front_kernel",
               "attn_wo_kernel"] + moe + mono + mono
              + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "_apply_stop_conditions_kernel"])
-    rows = kc.classify([dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=6.0 * j) for j, n in enumerate(names)])
+    rows = kc.classify(_rows(names, 6.0))
     by = [(r["kernel"], r["component"], r["layer"]) for r in rows]
     assert ("front_kernel", "K1 monokernel", 0) in by
     assert [(c, L) for n, c, L in by if n == "k1_kernel"] == [("K1 monokernel", 1), ("K1 monokernel", 2)]
@@ -184,23 +205,15 @@ def test_vllm_parts_by_region_and_symbol(tmp_path):
     """parts-vllm.json: the symbol classifier's step regions, monokernel rows and the draft's own kernels."""
     path = os.path.join(HERE, "parts-vllm.json")
     assert kc.parts_classifier(path) == "symbol" and kc.parts_classifier(os.path.join(HERE, "parts.json")) == "position"
-    import json
-    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, n in enumerate(VLLM_STEP)]
-    kc.classify_symbols(rows, json.load(open(path))["regions"])
+    rows, rules, default, order = _parts(_rows(VLLM_STEP), path)
     assert [r["component"] for r in rows[:5]] == ["prep"] * 4 + ["target"]
     assert rows[16]["component"] == "head" and rows[20]["component"] == "verify" and rows[23]["component"] == "draft"
     assert rows[24]["component"] == "draft"  # the draft's embedding does not reopen the target region
-    rules, default, order = kc.load_parts(path)
-    kc.assign_parts(rows, rules, default)
     assert [r["part"] for r in rows] == VLLM_PARTS
     assert {"mono:k1", "mono:k2", "mono:draft k1", "mono:draft k2", "idle gaps"} <= set(order)
     # the CLI takes the map: no TokenSpeed layers, the regions as components, parts per step
     step = tmp_path / "step_kernels.csv"
-    with open(step, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
-        for i, r in enumerate(rows):
-            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    _write_step(step, rows)
     out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
                           "--wall-us", str(5.0 * len(rows) + 3.0), "--tax-us", "1"],
                          check=True, capture_output=True, text=True).stdout
@@ -253,15 +266,11 @@ SGLANG_STEP = [
 def test_sglang_parts_by_region_and_symbol(tmp_path):
     """parts-sglang.json: the draft region tells the draft head from the target head (one symbol and shape), the
     monokernel rows, the indexer chain and the draft's own kernels; holds are part lists (decode_floor.py)."""
-    import json
     path = os.path.join(HERE, "parts-sglang.json")
     assert kc.parts_classifier(path) == "symbol"
     d = json.load(open(path))
-    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, (n, _) in enumerate(SGLANG_STEP)]
-    kc.classify_symbols(rows, d["regions"])
+    rows, rules, default, order = _parts(_rows([n for n, _ in SGLANG_STEP]), path)
     assert [r["component"] for r in rows] == ["draft"] * 7 + ["target"] * (len(rows) - 7)
-    rules, default, order = kc.load_parts(path)
-    kc.assign_parts(rows, rules, default)
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_STEP]
     assert {"mono:K1", "mono:K1-index", "mono:K2", "mono:K2-index", "mono:FFN", "idle gaps"} <= set(order)
     assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
@@ -272,11 +281,7 @@ def test_sglang_parts_by_region_and_symbol(tmp_path):
         "aiter::dsv41_mono_k1_s6_tp2_kt1_f1_i0_u1")
     # the CLI takes the map: the regions as components, parts per step
     step = tmp_path / "step_kernels.csv"
-    with open(step, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
-        for i, r in enumerate(rows):
-            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    _write_step(step, rows)
     pj = tmp_path / "parts.json"
     out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
                           "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
@@ -292,7 +297,6 @@ def test_sglang_parts_reproduce_e2(tmp_path):
     its TP2 batch-1 trace, made before the draft region existed): every per-symbol row gets e2's part as a target
     region kernel, and the part totals equal e2's (the draft head row then still counts in sampling+verification;
     in a traced step the draft region moves its first launch to DSpark draft)."""
-    import json
     import pytest
     src, ref = os.environ.get("SGLANG_PARTS_CSV"), os.environ.get("SGLANG_PARTS_JSON")
     if not (src and ref):
@@ -346,15 +350,8 @@ def test_sglang_parts_aiter_path():
     """parts-sglang.json on SGLang's aiter decode path (above 48 rows): the routed MoE (sorting, MXFP4 moe1/moe2 with the
     shared expert fused in), router, sparse MLA, indexer logits and mHC kernels get their parts in the target region, the
     draft's own layers on that path are DSpark draft, and the MT128x64x128 head is the draft's or the target's by region."""
-    import json
-    path = os.path.join(HERE, "parts-sglang.json")
-    d = json.load(open(path))
-    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i)
-            for i, (n, _) in enumerate(SGLANG_AITER_STEP)]
-    kc.classify_symbols(rows, d["regions"])
+    rows = _parts(_rows([n for n, _ in SGLANG_AITER_STEP]), os.path.join(HERE, "parts-sglang.json"))[0]
     assert [r["component"] for r in rows] == ["draft"] * 9 + ["target"] * (len(rows) - 9)
-    rules, default, _ = kc.load_parts(path)
-    kc.assign_parts(rows, rules, default)
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_AITER_STEP]
 
 
@@ -438,30 +435,20 @@ def test_atom_parts_by_region_and_symbol(tmp_path):
     """parts-atom.json: the six step regions (prep, target, head, draftctx, verify, draft) on ATOM's monokernel round
     (batch 1) and on its per-op round (batch 16, 96 rows), the monokernel rows, the target and draft heads (told apart by
     region), the per-op MoE, router, shared expert, sparse MLA and indexer kernels, and the CLI's part totals."""
-    import json
     path = os.path.join(HERE, "parts-atom.json")
     assert kc.parts_classifier(path) == "symbol"
     d = json.load(open(path))
-    rules, default, order = kc.load_parts(path)
-    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, (n, _) in enumerate(ATOM_MONO_STEP)]
-    kc.classify_symbols(rows, d["regions"])
+    rows, rules, default, order = _parts(_rows([n for n, _ in ATOM_MONO_STEP]), path)
     assert [r["component"] for r in rows] == (["prep"] * 3 + ["target"] * 13 + ["head"] * 4 + ["draftctx"] * 3
                                               + ["verify"] * 4 + ["draft"] * 8)
-    kc.assign_parts(rows, rules, default)
     assert [r["part"] for r in rows] == [p for _, p in ATOM_MONO_STEP]
-    perop = [dict(kernel=n) for n, _ in ATOM_PEROP_STEP]
-    kc.classify_symbols(perop, d["regions"])
-    kc.assign_parts(perop, rules, default)
+    perop = _parts([dict(kernel=n) for n, _ in ATOM_PEROP_STEP], path)[0]
     assert [r["part"] for r in perop] == [p for _, p in ATOM_PEROP_STEP]
     assert {"mono:step_begin", "mono:K1", "mono:K1-index", "mono:K2", "mono:draft K1", "mono:draft K2",
             "idle gaps"} <= set(order)
     assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
     step = tmp_path / "step_kernels.csv"
-    with open(step, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
-        for i, r in enumerate(rows):
-            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    _write_step(step, rows)
     pj = tmp_path / "parts.json"
     subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
                     "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
@@ -476,7 +463,6 @@ def test_atom_parts_reproduce_e5():
     TP4 traces, batch 1 or 16), each a comma-separated list of the same length: every per-symbol row's part is the part
     parts-atom.json gives its symbol in one of the step regions, and the rows' calls and traced times add up to e5's part
     totals (the per-symbol table carries no region, so the region that chose each row is not checked here)."""
-    import json
     import pytest
     src, ref = os.environ.get("ATOM_PARTS_CSV"), os.environ.get("ATOM_PARTS_JSON")
     if not (src and ref):
