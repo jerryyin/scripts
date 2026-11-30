@@ -68,7 +68,16 @@ COMPONENTS = [
     "DSpark draft (+tail)",
     "K1 monokernel",
     "K2 monokernel",
+    "expert dispatch (Petit stage 1)",
+    "expert combine (Petit)",
 ]
+# Petit expert parallelism (--moe-backend gluon_petit --all2all-backend gluon_petit, attention data-parallel): the
+# routed experts run Gluon Petit's three-launch MegaMoE (tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/
+# mega_moe/mega_moe_two_stage_kernel.py): MegaMoEStage1 sends each rank's routed rows to the experts' ranks over xGMI
+# and runs the gate/up GEMM as they arrive (a rank waits there for its peers' tokens), MegaMoEStage2 the down GEMM,
+# MegaMoECombine(Residual) returns the weighted expert outputs to the rows' ranks. There is no post-MoE all-reduce:
+# after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
+PETIT_DISPATCH, PETIT_COMBINE = "expert dispatch (Petit stage 1)", "expert combine (Petit)"
 # the decode monokernels of TokenSpeed dev (--decode-monokernel, python/tokenspeed/runtime/models/
 # deepseek_v41_monokernel.py at fe59cd8cb735e5d33d7d7ba78d30b72a85e8169f): K1 (k1_kernel; front_kernel on layer 0 and
 # Engram layers, after the regular seam kernels) holds the pre-attention mHC seam, qkv_a + q norm, q proj + rope and
@@ -99,6 +108,9 @@ RX = {k: re.compile(v) for k, v in {
     "engram_open": r"_mxfp8_embedding_kernel",
     "engram_close": r"_normalized_dot_gate_kernel",
     "engram": r"ngram",
+    "petit_dispatch": r"^MegaMoEStage1\b",
+    "petit_stage2": r"^MegaMoEStage2\b",
+    "petit_combine": r"^MegaMoECombine",
 }.items()}
 
 
@@ -116,7 +128,8 @@ def classify(rows):
         elif region == "target" and n.startswith("_reference_rmsnorm_kernel"):
             region = "head"
         # a layer opens at the mHC post after the previous layer's MoE all-reduce, or at K1 (it folds that post in)
-        if region == "target" and phase == "moe_ar" and (n.startswith("gluon_mhc_post") or RX["k1"].search(n)):
+        if region == "target" and phase in ("moe_ar", "ep_combined") and (
+                n.startswith("gluon_mhc_post") or RX["k1"].search(n)):
             layer, phase = layer + 1, "pre_attn"
         comp = None
         if region == "glue":
@@ -146,13 +159,21 @@ def classify(rows):
                 comp, phase = "KV write (SWA insert)", "kv"
             elif RX["router"].search(n):
                 comp, phase = "router / top-k", "moe"
+            elif RX["petit_dispatch"].search(n):
+                comp, phase = PETIT_DISPATCH, "moe"
+            elif RX["petit_stage2"].search(n):
+                comp, phase = "routed MoE", "moe"
+            elif RX["petit_combine"].search(n):
+                comp, phase = PETIT_COMBINE, "ep_combined"
+            elif phase == "ep_combined" and RX["add"].search(n):
+                comp, phase = "post-MoE add + all-reduce", "moe_ar"
             elif RX["moe"].search(n) or (phase == "moe" and RX["moe_aux"].search(n)):
                 comp, phase = "routed MoE", "moe"
             elif phase == "moe" and RX["add"].search(n):
                 comp, phase = "post-MoE add + all-reduce", "moe_ar"
             elif phase == "moe_ar" and RX["ar"].search(n):
                 comp = "post-MoE add + all-reduce"
-            elif phase == "moe" and RX["shared"].search(n):
+            elif phase in ("moe", "ep_combined") and RX["shared"].search(n):
                 comp = "shared expert"
             elif phase in ("mla", "wo") and not RX["mhc"].search(n):
                 comp, phase = "wo_a/wo_b + attn all-reduce", "wo"

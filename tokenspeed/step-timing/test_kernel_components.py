@@ -482,3 +482,49 @@ def test_atom_parts_reproduce_recorded():
             mine = [r for r in rows if r["part"] == part]
             assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], (s, part)
             assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, (s, part)
+
+
+# one plain layer of Petit EP with data-parallel attention (gluon_petit MoE and all2all): no all-reduce, the routed
+# experts in MegaMoE's three launches, the shared expert's tail after the combine (its auxiliary stream)
+EP_LAYER = ["gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_decode_gfx950", "_rmsnorm_fp8_group32_ue8m0",
+            "gluon_mm_mxfp8_decode_gfx950", "_rope_pad_query", "_swa_rope_insert",
+            "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
+            "gluon_mm_a16w16_medium_gfx950", "gluon_mm_mxfp8_decode_gfx950",
+            "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
+            "gluon_mhc_mixes_reduce_gfx950", "gluon_router_sqrt_softplus_topk_gemv_gfx950",
+            "gluon_sqrt_softplus_topk_gfx950", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+            "gluon_mm_mxfp8_decode_gfx950", "MegaMoEStage1", "MegaMoEStage2", "MegaMoECombineResidual",
+            "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_decode_gfx950", "gluon_mhc_post_gfx950",
+            "gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950"]
+EP_EXPECT = (["mHC seam pre-attention", "qkv_a (+q/kv norm)", "qkv_a (+q/kv norm)", "q proj + rope", "q proj + rope",
+              "KV write (SWA insert)", "sparse MLA", "sparse MLA"] + ["wo_a/wo_b + attn all-reduce"] * 2
+             + ["mHC seam pre-FFN"] * 4 + ["router / top-k"] * 2 + ["shared expert"] * 2
+             + [kc.PETIT_DISPATCH, "routed MoE", kc.PETIT_COMBINE] + ["shared expert"] * 2
+             + ["mHC seam pre-attention"] * 3)
+
+
+def test_petit_ep_layers(tmp_path):
+    """Petit EP: MegaMoEStage1 is the dispatch, Stage2 the routed experts, Combine the combine; the layer closes after
+    the combine (no all-reduce) and the next opens at the mHC post; parts.json gives dispatch and combine own rows."""
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + EP_LAYER + EP_LAYER[:-3]
+             + ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_reference_rmsnorm_kernel",
+                "Cijk_Alik_lm_head", "_apply_stop_conditions_kernel", "MegaMoEStage1"])
+    rows = kc.classify(_rows(names))
+    n = len(EP_LAYER)
+    layer0 = rows[2:2 + n]
+    layer1 = rows[2 + n:2 + 2 * n - 3]
+    assert [r["component"] for r in layer0] == EP_EXPECT
+    assert [r["component"] for r in layer1] == EP_EXPECT[:-3]
+    # layer 1 opens at the mHC post after layer 0's combine (the shared expert's tail before it stays in layer 0)
+    assert [r["layer"] for r in layer0] == [0] * (n - 3) + [1] * 3 and {r["layer"] for r in layer1} == {1}
+    assert rows[-1]["component"] == "DSpark draft (+tail)"  # the draft's Petit MoE stays in the draft
+    rows, rules, default, order = _parts(rows, os.path.join(HERE, "parts.json"))
+    by = {}
+    for r in rows:
+        by.setdefault(r["part"], []).append(r["kernel"])
+    assert by["expert dispatch"] == ["MegaMoEStage1"] * 2
+    assert by["expert combine"] == ["MegaMoECombineResidual"] * 2
+    assert by["routed experts"] == ["MegaMoEStage2"] * 2
+    assert "MegaMoEStage1" in by["DSpark draft"]
+    assert order.index("expert dispatch") == order.index("routed experts") + 1
+    assert "all-reduce/communication" not in by and "other" not in by
