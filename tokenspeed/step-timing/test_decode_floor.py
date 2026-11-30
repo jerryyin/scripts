@@ -130,3 +130,40 @@ def test_ref_parts_table(tmp_path, capsys):
     assert "mono:ffn" not in out  # a launch the reference never ran gets no row
     assert "| idle gaps (traced) | | | 0.004 |" in out and "| **parts net sum** |" in out and "| 0.220 |" in out
     assert "6 launches, idle 1.0%" in out
+
+
+def test_ep_layout(tmp_path):
+    """--ep 4 --tp 1: weights replicated per rank, experts split E/4 and touched by all ranks' rows, no all-reduce,
+    dispatch and combine as their own parts with an off-rank share over 3 links."""
+    write_ckpt(str(tmp_path), TENSORS)
+    out = tmp_path / "ep.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1", "--ep", "4",
+                    "--out-json", str(out)]) == 0
+    res = json.load(open(out))
+    p = {r["part"]: r for r in res["parts"]}
+    rows, ep, K, E, H = 6, 4, 2, 8, 64
+    assert [r["part"] for r in res["parts"]] == df.parts_of(4)
+    assert df.parts_of(1) == df.PARTS and df.parts_of(4)[3:5] == ["expert dispatch", "expert combine"]
+    # dense replicated: wq_a + whole wq_b per layer
+    assert p["dense projections"]["bytes"] == 4 * (32 * 64 + 256 * 32)
+    # head replicated
+    assert p["sampling+verification"]["bytes"] == 100 * 64 * 2
+    # experts: whole experts, the distinct of a rank's E/4 under all ranks' rows
+    d = df.distinct_experts(E, K, rows * ep) / ep
+    assert res["phase"]["distinct_experts_target"] == pytest.approx(d)
+    assert p["routed experts"]["bytes"] == round(4 * d * (16 * 32 + 16 * 2))
+    assert p["routed experts"]["flops_by_dtype"]["fp4"] == 4 * 2 * rows * K * (16 * 32 * 2)
+    # attention: all 8 heads on the rank
+    assert p["attention"]["flops"] == sum(rows * 8 * (16 + s) * 4 * 32 for s in (0, 8, 8, 8))
+    # no all-reduce; dispatch and combine per layer
+    assert p["all-reduce/communication"]["comm_count"] == 0 and p["all-reduce/communication"]["floor_ms"] == 0
+    sent = rows * K * H * 2 * 3 / 4
+    for part in ("expert dispatch", "expert combine"):
+        assert p[part]["comm_count"] == 4 and p[part]["comm_bytes"] == round(4 * sent)
+        assert p[part]["floor_comm_ms"] == pytest.approx(4 * (sent / 3 / 76.8e9 * 1e3 + 2 * 2.0e-3))
+        assert p[part]["floor_ms"] == p[part]["floor_comm_ms"]
+    # the draft's one stage dispatches and combines its 5 rows
+    dsent = 5 * K * H * 2 * 3 / 4
+    assert p["DSpark draft"]["comm_count"] == 2 and p["DSpark draft"]["comm_bytes"] == round(2 * dsent)
+    with pytest.raises(ValueError):
+        df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "4", "--ep", "4"])

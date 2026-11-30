@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """First-principles floor per part of a DeepSeek V4.1 decode step (verify round + DSpark draft), per GPU, CPU only.
 
-decode_floor.py --checkpoint DIR --batch B --context L --tp N [--rows-per-seq 6] [--draft-rows 5]
+decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-per-seq 6] [--draft-rows 5]
                 [--ts-parts PARTS_JSON] [--ref-parts NAME=PARTS_JSON ...] [--out-json FILE] [--markdown]
                 [hardware and layout options]
 
@@ -21,6 +21,16 @@ and computes, for each part of the decode gap table (the rows of parts.json), pe
   floor   max(bytes / HBM, flops / dtype peak, comm), and a launch floor = TokenSpeed launches of the part
           (from --ts-parts, kernel_components.py --parts-json) x --min-kernel-us, beside the step's launch
           floor of a persistent design with --persistent-launches-per-layer launches per layer.
+--ep M (M > 1, with --tp 1) is the expert-parallel layout with data-parallel attention (TokenSpeed's Petit EP:
+--attn-tp-size 1 --dense-tp-size 1 --data-parallel-size M --ep-size M): --batch is the batch of one rank (its own
+requests, so KV and indexer reads are of its own sequences); attention, indexer, dense projections, router, shared
+expert, LM head and the Markov head are replicated per rank (all heads, no shard); routed experts are split E/M per
+rank, whole, and a rank streams the expected distinct experts of its own E/M that the M x rows routed rows of all
+ranks touch, (E/M)*(1-(1-k/E)^(M*rows)) (flops: the rows*k routes a rank serves under balanced routing); there is no
+all-reduce; the tokens travel instead in two new parts per layer, "expert dispatch" (rows x k x hidden x
+--dispatch-dtype-bytes, the share (M-1)/M off-rank, sent over M-1 links in parallel) and "expert combine"
+(rows x k x hidden x --combine-dtype-bytes back), each with a latency floor of --ar-hops x --hop-us; the draft's
+experts, dispatch and combine likewise go into "DSpark draft".
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -36,6 +46,15 @@ import sys
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1, "U8": 1, "F8_E5M2": 1}
 PARTS = ["attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections",
          "all-reduce/communication", "norms+elementwise", "sampling+verification", "DSpark draft", "glue"]
+EP_PARTS = ["expert dispatch", "expert combine"]  # the expert-parallel layout's token movement (--ep)
+
+
+def parts_of(ep: int) -> list[str]:
+    """The parts of a layout: --ep > 1 adds expert dispatch and combine after the routed experts."""
+    if ep <= 1:
+        return list(PARTS)
+    i = PARTS.index("routed experts") + 1
+    return PARTS[:i] + EP_PARTS + PARTS[i:]
 
 
 def read_headers(checkpoint: str) -> dict[str, tuple[str, list[int]]]:
@@ -102,6 +121,10 @@ def numel(shape: list[int]) -> int:
 def compute(args, cfg: dict, tensors: dict) -> dict:
     tc = cfg.get("text_config", cfg)
     tp, B, L = args.tp, args.batch, args.context
+    ep = getattr(args, "ep", 1) or 1
+    if ep > 1 and tp != 1:
+        raise ValueError("--ep > 1 is the data-parallel-attention layout: pass --tp 1")
+    parts = parts_of(ep)
     rows = B * args.rows_per_seq
     drows = B * args.draft_rows
     H, n_layers = tc["hidden_size"], tc["num_hidden_layers"]
@@ -116,7 +139,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     n_draft = len(tc.get("dspark_target_layer_ids", [])) or tc.get("num_nextn_predict_layers", 0)
     peak = {"fp4": args.fp4_tflops, "fp8": args.fp8_tflops, "bf16": args.bf16_tflops, "fp32": args.fp32_tflops}
     acc = {p: {"bytes": 0.0, "flops": {k: 0.0 for k in peak}, "comm_bytes": 0.0, "comm_count": 0,
-               "terms": []} for p in PARTS}
+               "terms": []} for p in parts}
 
     def add(part, nbytes, flops=0.0, dt="bf16", term=None):
         acc[part]["bytes"] += nbytes
@@ -168,20 +191,25 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             summary.setdefault(("DSpark draft", "LM head re-read"), [0, 0])[0] += b
 
     per_layer_expert = expert_bytes["target"] / n_layers if n_layers else 0
-    d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows)
+    if ep > 1:  # a rank holds E/ep whole experts; all ranks' rows route into them
+        d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * ep) / ep
+        where = f"distinct of its {E // ep} local experts (rows={rows} x {ep} ranks, top-{K} of {E})"
+    else:
+        d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows)
+        where = f"distinct of {E} experts (rows={rows}, top-{K})"
     b = per_layer_expert / E * d_t * n_layers
     f = 2.0 * rows * K * (expert_elems["target"] / n_layers / E) * n_layers
     add("routed experts", b, f, "fp4",
-        f"{n_layers} layers x {d_t:.1f} distinct of {E} experts (rows={rows}, top-{K}) x "
+        f"{n_layers} layers x {d_t:.1f} {where} x "
         f"{per_layer_expert / E / 1e6:.3f} MB/expert/GPU (MXFP4 + E8M0 scales, /{tp})")
     d_d = 0.0
     if n_draft:
         per_draft_expert = expert_bytes["draft"] / n_draft / ED
-        d_d = distinct_experts(ED, KD, drows)
+        d_d = distinct_experts(ED, KD, drows * ep) / ep if ep > 1 else distinct_experts(ED, KD, drows)
         add("DSpark draft", per_draft_expert * d_d * n_draft,
             2.0 * drows * KD * expert_elems["draft"] / n_draft / ED * n_draft, "fp4",
-            f"draft experts: {n_draft} stages x {d_d:.1f} distinct of {ED} (rows={drows}, top-{KD}) x "
-            f"{per_draft_expert / 1e6:.3f} MB/expert/GPU")
+            f"draft experts: {n_draft} stages x {d_d:.1f} distinct of {ED // ep if ep > 1 else ED} (rows={drows}"
+            f"{f' x {ep} ranks' if ep > 1 else ''}, top-{KD}) x {per_draft_expert / 1e6:.3f} MB/expert/GPU")
     for (part, what), (bb, ff) in sorted(summary.items()):
         acc[part]["terms"].append(f"{what}: {bb / 1e6:.2f} MB, {ff / 1e9:.3f} GFLOP")
 
@@ -229,6 +257,23 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         return min(nb / link * 1e3 + lat, 2 * (nb / tp) / link * 1e3 + 2 * lat)
     comm = {"all-reduce/communication": (n_target, ar_bytes), "DSpark draft": (n_dr, d_ar_bytes)}
     comm_ms = {}
+    if ep > 1:
+        comm = {}
+        lat = args.ar_hops * args.hop_us * 1e-3
+        for part, nrows, nl, dtb in (("expert dispatch", rows, n_layers, args.dispatch_dtype_bytes),
+                                     ("expert combine", rows, n_layers, args.combine_dtype_bytes),
+                                     ("DSpark draft", drows, n_draft, args.dispatch_dtype_bytes),
+                                     ("DSpark draft", drows, n_draft, args.combine_dtype_bytes)):
+            sent = nrows * K * H * dtb * (ep - 1) / ep  # off-rank share of the routed copies
+            per_link = sent / (ep - 1)                   # spread over the ep-1 peer links in parallel
+            ms = nl * (per_link / link * 1e3 + lat)
+            acc[part]["comm_bytes"] += nl * sent
+            acc[part]["comm_count"] += nl
+            comm_ms[part] = comm_ms.get(part, 0.0) + ms
+            acc[part]["terms"].append(
+                f"{nl} x {sent:.0f} B off-rank (rows {nrows} x top-{K} x {H} x {dtb} B x {ep - 1}/{ep}) over "
+                f"{ep - 1} links of {args.link_gbps} GB/s + {args.ar_hops} hops x {args.hop_us} us = "
+                f"{(per_link / link * 1e3 + lat) * 1e3:.2f} us each")
     for part, (n, nb) in comm.items():
         acc[part]["comm_bytes"] += n * nb
         acc[part]["comm_count"] += n
@@ -243,7 +288,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         ts = json.load(open(args.ts_parts))["parts"]
     hbm = args.hbm_tbps * 1e12
     out = []
-    for part in PARTS:
+    for part in parts:
         a = acc[part]
         bw = a["bytes"] / hbm * 1e3
         cp = sum(a["flops"][k] / (peak[k] * 1e12) for k in peak) * 1e3
@@ -277,7 +322,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     total["ts_net_ms"] = sum(r["ts_net_ms"] or 0 for r in out) if ts else None
     total["persistent_launches"] = step_launches
     total["persistent_launch_floor_ms"] = step_launches * args.min_kernel_us * 1e-3
-    return {"phase": {"batch": B, "context": L, "tp": tp, "rows": rows, "draft_rows": drows,
+    return {"phase": {"batch": B, "context": L, "tp": tp, "ep": ep, "rows": rows, "draft_rows": drows,
                       "distinct_experts_target": d_t, "distinct_experts_draft": d_d},
             "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
                                                        "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us",
@@ -315,7 +360,7 @@ def ref_table(res: dict, refs: list) -> str:
     fmt = lambda v: "" if v is None else f"{v:.3f}"
     lines = ["| part | floor ms | TS net ms | " + " | ".join(f"{n} net ms" for n in names) + " |",
              "|---|---|---|" + "---|" * len(names)]
-    for part in PARTS:
+    for part in [r["part"] for r in res["parts"]]:
         cells = []
         for n in names:
             d = data[n]["parts"].get(part)
@@ -351,6 +396,12 @@ def main(argv=None) -> int:
     p.add_argument("--batch", type=int, required=True)
     p.add_argument("--context", type=int, required=True)
     p.add_argument("--tp", type=int, required=True, help="tensor-parallel degree of the layout")
+    p.add_argument("--ep", type=int, default=1, help="expert-parallel degree with data-parallel attention "
+                   "(needs --tp 1; --batch is then per rank): see the module docstring")
+    p.add_argument("--dispatch-dtype-bytes", type=float, default=2.0,
+                   help="--ep: bytes per hidden element a dispatched token carries (2: BF16)")
+    p.add_argument("--combine-dtype-bytes", type=float, default=2.0,
+                   help="--ep: bytes per hidden element of an expert output returned by the combine (2: BF16)")
     p.add_argument("--rows-per-seq", type=int, default=6, help="verify rows per sequence (1 + speculative)")
     p.add_argument("--draft-rows", type=int, default=5, help="DSpark draft rows per sequence (block size)")
     p.add_argument("--distinct-experts", type=float, help="override the uniform-routing expected distinct "
