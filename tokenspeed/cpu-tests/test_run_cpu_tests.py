@@ -67,6 +67,22 @@ def test_child_process_sees_the_stand_in():
 """
 
 
+# tokenspeed_triton.compile as a compile test calls it: returns the build's AMDGCN and kernel name
+TRITON_INIT = """
+import types
+def compile(source, target=None, options=None):
+    return types.SimpleNamespace(asm={"amdgcn": "v_add " + source}, metadata=types.SimpleNamespace(name=source))
+"""
+COMPILE_TEST = """
+import pytest
+import tokenspeed_triton as triton
+@pytest.mark.parametrize("rows", [1, 6])
+def test_build(rows):
+    triton.compile("k1")
+    triton.compile(f"k2_{rows}")
+"""
+
+
 PARAM = """
 import pytest
 @pytest.mark.parametrize("x", [1, 2], ids=["1", "2"])
@@ -85,7 +101,8 @@ def fake_tree(root: Path, packages=False) -> Path:
         "test/runtime/test_gluon_petit_backend.py": PASS,
         "test/runtime/test_deepseek_v4_config.py": PASS,
         "test/runtime/test_child_process.py": CHILD,
-        "python/tokenspeed_triton/__init__.py": "",
+        "test/runtime/test_compile_listing.py": COMPILE_TEST,
+        "python/tokenspeed_triton/__init__.py": TRITON_INIT,
         "python/tokenspeed_triton/backends/__init__.py": "",
         "python/tokenspeed_triton/backends/compiler.py": TRITON_COMPILER,
         # as in tokenspeed_triton: the package attribute `driver` shadows the submodule
@@ -169,6 +186,22 @@ def test_only_a_missing_path_exits_2_before_running(tmp_path):
 def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
     r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
     assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr
+
+
+def test_asm_dir_writes_each_compile_listing_of_each_test(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    asm = tmp_path / "asm"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ASM_DIR=str(asm),
+               CPU_TESTS_ONLY="test/runtime/test_compile_listing.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and "2 passed" in r.stdout, r.stdout + r.stderr
+    node = "test_runtime_test_compile_listing.py__test_build_"
+    assert sorted(p.name for p in asm.iterdir()) == [
+        f"{node}1_.0.k1.s", f"{node}1_.1.k2_1.s", f"{node}6_.0.k1.s", f"{node}6_.1.k2_6.s"]
+    assert (asm / f"{node}6_.1.k2_6.s").read_text() == "v_add k2_6"
+    env.pop("CPU_TESTS_ASM_DIR")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and len(list(asm.iterdir())) == 4, r.stdout + r.stderr
 
 
 def test_sitecustomize_needs_the_marker_and_runs_the_one_it_shadows(tmp_path):
