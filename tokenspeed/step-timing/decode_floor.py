@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """First-principles floor per part of a DeepSeek V4.1 decode step (verify round + DSpark draft), per GPU, CPU only.
 
-decode_floor.py --checkpoint DIR --batch B --context L [--tp 4] [--rows-per-seq 6] [--draft-rows 5]
+decode_floor.py --checkpoint DIR --batch B --context L --tp N [--rows-per-seq 6] [--draft-rows 5]
                 [--ts-parts PARTS_JSON] [--ref-parts NAME=PARTS_JSON ...] [--out-json FILE] [--markdown]
                 [hardware and layout options]
 
@@ -350,7 +350,7 @@ def main(argv=None) -> int:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--batch", type=int, required=True)
     p.add_argument("--context", type=int, required=True)
-    p.add_argument("--tp", type=int, default=4)
+    p.add_argument("--tp", type=int, required=True, help="tensor-parallel degree of the layout")
     p.add_argument("--rows-per-seq", type=int, default=6, help="verify rows per sequence (1 + speculative)")
     p.add_argument("--draft-rows", type=int, default=5, help="DSpark draft rows per sequence (block size)")
     p.add_argument("--distinct-experts", type=float, help="override the uniform-routing expected distinct "
