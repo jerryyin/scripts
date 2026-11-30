@@ -40,12 +40,17 @@ def salt_of(text):
     return m.group(1) if m else None
 
 
-def read_results(db):
+def select_results(db, columns, where=""):
+    """Rows of the database's result table (tuples in `columns` order, those matching `where`), opened read-only."""
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
-        rows = con.execute(f"select {', '.join(COLUMNS)} from result").fetchall()
+        return con.execute(f"select {', '.join(columns)} from result{' where ' + where if where else ''}").fetchall()
     finally:
         con.close()
+
+
+def read_results(db):
+    rows = select_results(db, COLUMNS)
     out = []
     for row in rows:
         r = dict(zip(COLUMNS, row))
@@ -80,13 +85,8 @@ def steady_bounds(anchor, steady, end=None):
 
 def full_batch_itl(db, margin_s=0.5):
     """ITL (ms) of the chunks that arrive while every successful request of DB decodes (see the module doc)."""
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        reqs = [(s, f, json.loads(itl or "[]"), c) for s, f, itl, c in con.execute(
-            "select start_time, first_chunk_latency, inter_token_latencies, completed_time from result "
-            "where success=1")]
-    finally:
-        con.close()
+    reqs = [(s, f, json.loads(itl or "[]"), c) for s, f, itl, c in select_results(
+        db, ("start_time", "first_chunk_latency", "inter_token_latencies", "completed_time"), "success=1")]
     if not reqs:
         raise ValueError(f"{db}: no successful request")
     lo = max(s + f for s, f, _, _ in reqs) + margin_s
