@@ -224,11 +224,24 @@ def fold(layers, members):
     return dict(layers=nl, kernels=int(n), launches_removed=int(n - nl), kernel_us=dur, idle_us=gap)
 
 
-def parts_classifier(path):
+def read_parts(parts):
+    """A parts file (path) as its dict, read once; a dict is returned as is."""
+    return parts if isinstance(parts, dict) else json.load(open(parts))
+
+
+def parts_classifier(parts):
     """A parts file's "classifier": "position" (default, TokenSpeed's layer state machine, classify) or "symbol"
     (another engine's trace, e.g. parts-vllm.json: its rules match the step region and kernel symbol,
-    classify_symbols)."""
-    return json.load(open(path)).get("classifier", "position")
+    classify_symbols). parts: a path or read_parts' dict."""
+    return read_parts(parts).get("classifier", "position")
+
+
+def classify_by_parts(rows, parts):
+    """Classifies rows with the classifier the parts file names (its "regions" for "symbol")."""
+    d = read_parts(parts)
+    if parts_classifier(d) == "symbol":
+        return classify_symbols(rows, d.get("regions", ()))
+    return classify(rows)
 
 
 def classify_symbols(rows, regions=()):
@@ -246,8 +259,9 @@ def classify_symbols(rows, regions=()):
     return rows
 
 
-def load_parts(path):
-    d = json.load(open(path))
+def load_parts(parts):
+    """(rules, default part, row order) of a parts file (a path or read_parts' dict)."""
+    d = read_parts(parts)
     rules = [(r["part"], re.compile(r["component"]) if "component" in r else None,
               re.compile(r["kernel"]) if "kernel" in r else None) for r in d["parts"]]
     return rules, d.get("default", "other"), d.get("rows", [])
@@ -382,12 +396,10 @@ def main():
     ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
-    rows = load(a.step_kernels, a.rank)
-    if a.parts and parts_classifier(a.parts) == "symbol":
-        rows = classify_symbols(rows, json.load(open(a.parts)).get("regions", ()))
+    spec = read_parts(a.parts) if a.parts else {}
+    rows = classify_by_parts(load(a.step_kernels, a.rank), spec)
+    if parts_classifier(spec) == "symbol":
         COMPONENTS.extend(c for c in dict.fromkeys(r["component"] for r in rows) if c not in COMPONENTS)
-    else:
-        rows = classify(rows)
     if not rows:
         sys.exit("no kernels")
     comp, layers = summarize(rows)
@@ -434,7 +446,7 @@ def main():
         out += ["", "### outside the target layers (step glue, head and sampling, DSpark draft)", ""]
         out += listing(rows, lambda r: r["layer"] < 0)
     if a.parts:
-        rules, pdefault, order = load_parts(a.parts)
+        rules, pdefault, order = load_parts(spec)
         assign_parts(rows, rules, pdefault)
         totals, summary, table = part_tables(rows, order, tax, a.cus, a.wall_us)
         if a.prefill_geometry:
@@ -447,7 +459,7 @@ def main():
                 for t in table:
                     w.writerow([_fmt(t.get(k), 5) for k in PART_CSV_FIELDS])
         if a.parts_json:
-            holds = json.load(open(a.parts)).get("holds", {})
+            holds = spec.get("holds", {})
             json.dump(dict(parts=totals, step=summary, rows=order, holds=holds), open(a.parts_json, "w"), indent=1)
     print("\n".join(out))
     if a.out:
