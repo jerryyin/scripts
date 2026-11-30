@@ -84,3 +84,25 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel mxfp8_decode --mnk 6,5120,4096
 ```
+
+`decode_config_diff.py OLD_decode.py NEW_decode.py [--extra N,K ...]` compares the gfx950 MXFP8 decode
+GEMM's config selection between two revisions of its `decode.py`
+(`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py`, each read with
+`git show REV:PATH`) without importing TokenSpeed: it executes only `DECODE_M_BUCKETS`, `MAX_M`,
+`_DECODE_CONFIGS`, `_HEURISTIC_TILES`, `_MIN_PROGRAMS`, `_heuristic_config` and `_choose_config` from each
+file's AST (annotations dropped, `triton.cdiv` stubbed) and evaluates `_choose_config(M, N, K)` of both for
+every M in 1..`MAX_M` and every `(N, K)` key of either table plus `--extra` shapes (a shape that falls back to
+the heuristic). It prints the keys added and removed, one line per `(N, K)` (`table` or `fallback` in the new
+revision, unchanged or the changed M buckets), each changed bucket's old -> new config and the list of
+changed `(N, K, bucket)`, so a table edit can be shown to change only the cells it means to; exit 0 after the
+report, 2 when a file lacks one of the names or the two revisions' buckets differ. `tools/py_ast_equal.py`
+proves code unchanged; this evaluates what the selection returns when it did change.
+`test_decode_config_diff.py` runs it on a reduced `decode.py` fixture (one added key changes one bucket, a
+fallback shape and identical revisions change nothing, a missing name and different buckets exit 2).
+
+```bash
+F=tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py
+git -C "$TREE" show "$OLD_REV:$F" > old_decode.py
+git -C "$TREE" show "$NEW_REV:$F" > new_decode.py
+python3 tokenspeed/cpu-tests/decode_config_diff.py old_decode.py new_decode.py --extra 5120,1152
+```
