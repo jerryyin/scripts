@@ -16,6 +16,12 @@
 #                      600); gpu-lease exits 75 when it expires. A waiting request holds no GPU (gpu-lease
 #                      drops a partial claim), so one that gives up starts its wait over behind every job
 #                      queued since
+#   GPU_LEASE_SETS     space-separated candidate GPU sets ("0,1 2,3 4,5 6,7"); the job runs on whichever is
+#                      granted first. Every set is requested at once, each with its own gpu-lease wait, so the
+#                      job keeps its place in every queue; the first admitted set claims the job (mkdir of
+#                      <record-dir>/.lease-winner), a set admitted later finds the claim taken and exits at once,
+#                      and the requests still waiting are stopped. The granted set is in <record-dir>/gpus and
+#                      reaches the job as HIP_VISIBLE_DEVICES. Unset: the one set HIP_VISIBLE_DEVICES
 #   GPU_LEASE_LOCK     a lock command run inside the lease, before gpu-job.sh, such as board/gpu-lock (the
 #                      single-file lock the user's other containers take); empty or unset: none
 #   GPU_LEASE_BIN      default /data/lock/gpu-lease: amd-tracking's gpu-lease beside the host's per-GPU
@@ -27,7 +33,9 @@
 #   lock-wait-seconds    gpu-job.sh's lock_acquired_utc minus lock-requested-utc, seconds (NA when the
 #                        job never started, e.g. the lease or the lock was not granted)
 #   lock-released-utc    UTC time (ns) after gpu-lease (and with it the leases and the lock) has exited
-#   lease-dir            the gpu-lease job directory (status.json, events.jsonl)
+#   lease-dir            the gpu-lease job directory (status.json, events.jsonl); with GPU_LEASE_SETS, the
+#                        granted set's
+#   gpus                 the GPU set the job ran on
 #   rc                   exit status of gpu-lease: the command's, 75 not admitted, 124 stopped as idle,
 #                        130 stopped by `gpu-lease stop` or a signal
 # Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, or when
@@ -36,6 +44,14 @@ set -euo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
 main() {
+
+# internal: run inside one candidate set's lease (GPU_LEASE_SETS); the first set to get here claims the job
+if [ "${1:-}" = --claim ]; then
+    mkdir "$2" 2>/dev/null || exit 0
+    echo "$3" > "$2/gpus"
+    shift 3
+    exec "$@"
+fi
 
 if [ "$#" -lt 2 ]; then
     echo "usage: GPU_LEASE_PREFIX=<prefix> leased-job.sh <record-dir> <command> [args...]" >&2
@@ -64,12 +80,54 @@ requested_ns=$(date -u -d "$requested" +%s%N)
 echo "$requested" > "$rec/lock-requested-utc"
 lease_dir="$rec/lease-$(date -u +%Y%m%dT%H%M%S%N)"
 echo "$lease_dir" > "$rec/lease-dir"
-echo "leased-job: GPUs $hip requested $requested ($lease_bin, then $lock_label)" >&2
+echo "leased-job: GPUs ${GPU_LEASE_SETS:-$hip} requested $requested ($lease_bin, then $lock_label)" >&2
 
 rc=0
-"$lease_bin" run --gpus "$hip" --name "$GPU_LEASE_PREFIX$lease_name" --wait "$lease_wait" \
-    --job-dir "$lease_dir" -- \
-    "${lock[@]}" env HIP_VISIBLE_DEVICES="$hip" "$here/gpu-job.sh" "$rec" "$@" || rc=$?
+if [ -z "${GPU_LEASE_SETS:-}" ]; then
+    echo "$hip" > "$rec/gpus"
+    "$lease_bin" run --gpus "$hip" --name "$GPU_LEASE_PREFIX$lease_name" --wait "$lease_wait" \
+        --job-dir "$lease_dir" -- \
+        "${lock[@]}" env HIP_VISIBLE_DEVICES="$hip" "$here/gpu-job.sh" "$rec" "$@" || rc=$?
+else
+    read -r -a sets <<< "$GPU_LEASE_SETS"
+    for s in "${sets[@]}"; do
+        [[ "$s" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "leased-job.sh: GPU_LEASE_SETS holds '$s', not a comma list of GPUs" >&2; exit 2; }
+    done
+    win="$rec/.lease-winner"
+    rm -rf "$win"
+    declare -A set_of=() dir_of=()
+    pids=()
+    for s in "${sets[@]}"; do
+        d="$lease_dir-g${s//,/-}"
+        "$lease_bin" run --gpus "$s" --name "$GPU_LEASE_PREFIX$lease_name-g${s//,/}" --wait "$lease_wait" \
+            --job-dir "$d" -- \
+            "$here/leased-job.sh" --claim "$win" "$s" \
+            "${lock[@]}" env HIP_VISIBLE_DEVICES="$s" "$here/gpu-job.sh" "$rec" "$@" &
+        pids+=("$!"); set_of[$!]=$s; dir_of[$!]=$d
+    done
+    trap 'kill -TERM "${pids[@]}" 2>/dev/null || true' TERM INT HUP
+    while [ ! -s "$win/gpus" ]; do
+        alive=""
+        for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [ -n "$alive" ] || break
+        sleep "${GPU_LEASE_POLL:-2}"
+    done
+    if [ -s "$win/gpus" ]; then
+        granted=$(cat "$win/gpus"); winner=""
+        for p in "${pids[@]}"; do
+            if [ "${set_of[$p]}" = "$granted" ]; then winner=$p; else kill -TERM "$p" 2>/dev/null || true; fi
+        done
+        for p in "${pids[@]}"; do [ "$p" = "$winner" ] || wait "$p" 2>/dev/null || true; done
+        echo "$granted" > "$rec/gpus"
+        echo "${dir_of[$winner]}" > "$rec/lease-dir"
+        echo "leased-job: GPUs $granted granted (candidates: ${sets[*]})" >&2
+        wait "$winner" || rc=$?
+    else
+        rc=75
+        for p in "${pids[@]}"; do st=0; wait "$p" || st=$?; [ "$st" = 75 ] || [ "$st" = 0 ] || rc=$st; done
+    fi
+    trap - TERM INT HUP
+fi
 
 stamp_ns > "$rec/lock-released-utc"
 echo "$rc" > "$rec/rc"
