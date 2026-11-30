@@ -121,10 +121,11 @@ def numel(shape: list[int]) -> int:
 def compute(args, cfg: dict, tensors: dict) -> dict:
     tc = cfg.get("text_config", cfg)
     tp, B, L = args.tp, args.batch, args.context
-    ep = getattr(args, "ep", 1) or 1
+    ep = args.ep or 1
     if ep > 1 and tp != 1:
         raise ValueError("--ep > 1 is the data-parallel-attention layout: pass --tp 1")
     parts = parts_of(ep)
+    split = ep if ep > 1 else 1  # ranks the routed experts are split over, whole (the TP layout: 1)
     rows = B * args.rows_per_seq
     drows = B * args.draft_rows
     H, n_layers = tc["hidden_size"], tc["num_hidden_layers"]
@@ -191,11 +192,11 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             summary.setdefault(("DSpark draft", "LM head re-read"), [0, 0])[0] += b
 
     per_layer_expert = expert_bytes["target"] / n_layers if n_layers else 0
-    if ep > 1:  # a rank holds E/ep whole experts; all ranks' rows route into them
-        d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * ep) / ep
+    # a rank holds E/split whole experts; all split ranks' rows route into them
+    d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * split) / split
+    if ep > 1:
         where = f"distinct of its {E // ep} local experts (rows={rows} x {ep} ranks, top-{K} of {E})"
     else:
-        d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows)
         where = f"distinct of {E} experts (rows={rows}, top-{K})"
     b = per_layer_expert / E * d_t * n_layers
     f = 2.0 * rows * K * (expert_elems["target"] / n_layers / E) * n_layers
@@ -205,10 +206,10 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     d_d = 0.0
     if n_draft:
         per_draft_expert = expert_bytes["draft"] / n_draft / ED
-        d_d = distinct_experts(ED, KD, drows * ep) / ep if ep > 1 else distinct_experts(ED, KD, drows)
+        d_d = distinct_experts(ED, KD, drows * split) / split
         add("DSpark draft", per_draft_expert * d_d * n_draft,
             2.0 * drows * KD * expert_elems["draft"] / n_draft / ED * n_draft, "fp4",
-            f"draft experts: {n_draft} stages x {d_d:.1f} distinct of {ED // ep if ep > 1 else ED} (rows={drows}"
+            f"draft experts: {n_draft} stages x {d_d:.1f} distinct of {ED // split} (rows={drows}"
             f"{f' x {ep} ranks' if ep > 1 else ''}, top-{KD}) x {per_draft_expert / 1e6:.3f} MB/expert/GPU")
     for (part, what), (bb, ff) in sorted(summary.items()):
         acc[part]["terms"].append(f"{what}: {bb / 1e6:.2f} MB, {ff / 1e9:.3f} GFLOP")
@@ -252,14 +253,13 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     n_target = 2 * n_layers + len(tc.get("engram_layer_ids", [])) + args.head_collectives
     n_dr = 2 * n_draft + args.draft_head_collectives
     link = args.link_gbps * 1e9
+    lat = args.ar_hops * args.hop_us * 1e-3  # ms: the hop latency floor of one collective or one exchange
     def one(nb):  # ms: the cheaper of a one-shot pull and a two-shot (reduce-scatter + all-gather)
-        lat = args.ar_hops * args.hop_us * 1e-3
         return min(nb / link * 1e3 + lat, 2 * (nb / tp) / link * 1e3 + 2 * lat)
     comm = {"all-reduce/communication": (n_target, ar_bytes), "DSpark draft": (n_dr, d_ar_bytes)}
     comm_ms = {}
     if ep > 1:
         comm = {}
-        lat = args.ar_hops * args.hop_us * 1e-3
         for part, nrows, nl, dtb in (("expert dispatch", rows, n_layers, args.dispatch_dtype_bytes),
                                      ("expert combine", rows, n_layers, args.combine_dtype_bytes),
                                      ("DSpark draft", drows, n_draft, args.dispatch_dtype_bytes),
