@@ -176,7 +176,7 @@ def test_monokernel_layers():
 
 
 # one vLLM decode step in the order vLLM 0.34.0rc1.dev897+g9c1d45c21 (--monokernel, TP4, DSpark) runs it at batch 1
-# (rocprofv3 trace, r0006-e3), shortened to one plain layer, one index layer and one draft layer
+# (rocprofv3 trace), shortened to one plain layer, one index layer and one draft layer
 VLLM_STEP = ["_expand_idx_mapping_kernel", "_prepare_pos_seq_lens_kernel", "__amd_rocclr_copyBuffer",
              "_decode_swa_meta_kernel", "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
              "void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, 2, 2, -2>",
@@ -228,9 +228,9 @@ def test_vllm_parts_by_region_and_symbol(tmp_path):
 
 
 # one SGLang decode round in the order SGLang v0.5.23 (sgl-amd-mono monokernel, DSpark, TP2) runs it at batch 1
-# (rocprofv3 trace, r0006-e2), shortened to one plain and one index target layer: symbols cut from e2's
-# sglang-decode-parts-tp2-b1-L110000.csv (the hipBLASLt Cijk_* names truncated after their tile), each with e2's part
-# except the draft head GEMM, which e2 moved to DSpark draft by hand and the draft region now assigns
+# (rocprofv3 trace), shortened to one plain and one index target layer: symbols cut from the trace's --parts-csv
+# (the hipBLASLt Cijk_* names truncated after their tile), each with its part; the draft head GEMM is DSpark draft by
+# the draft region
 CIJK_HEAD = "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x16x128_MI16x16x1_SN_LDSB0_AFC0_AG1"
 SGLANG_STEP = [
     ("assign_extend_cache_locs_uniform", "glue"), ("_small_copy_kernel", "glue"),
@@ -292,10 +292,10 @@ def test_sglang_parts_by_region_and_symbol(tmp_path):
     assert totals["holds"] == d["holds"]
 
 
-def test_sglang_parts_reproduce_e2(tmp_path):
-    """With SGLANG_PARTS_CSV and SGLANG_PARTS_JSON (r0006-e2's kernel_components.py --parts-csv / --parts-json of
-    its TP2 batch-1 trace, made before the draft region existed): every per-symbol row gets e2's part as a target
-    region kernel, and the part totals equal e2's (the draft head row then still counts in sampling+verification;
+def test_sglang_parts_reproduce_recorded(tmp_path):
+    """With SGLANG_PARTS_CSV and SGLANG_PARTS_JSON (a recorded kernel_components.py --parts-csv / --parts-json of a
+    trace, made before the draft region existed): every per-symbol row gets its recorded part as a target region
+    kernel, and the part totals equal the recorded ones (the draft head row then still counts in sampling+verification;
     in a traced step the draft region moves its first launch to DSpark draft)."""
     import pytest
     src, ref = os.environ.get("SGLANG_PARTS_CSV"), os.environ.get("SGLANG_PARTS_JSON")
@@ -313,9 +313,9 @@ def test_sglang_parts_reproduce_e2(tmp_path):
         assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, part
 
 
-# one SGLang decode round on its aiter path (steps above 48 verify rows leave the monokernel), TP4, 9 requests, from the
-# r0006-e4-sglang-tp4-trace rocprofv3 trace, shortened to one draft layer and one target layer: symbols cut from
-# its sglang-decode-parts-tp4-b9-L110000.csv, each with its part
+# one SGLang decode round on its aiter path (steps above 48 verify rows leave the monokernel), TP4, 9 requests, from a
+# rocprofv3 trace, shortened to one draft layer and one target layer: symbols cut from its --parts-csv, each with its
+# part
 SGLANG_AITER_STEP = [
     ("assign_extend_cache_locs_uniform", "glue"),
     ("_rmsnorm_sinkhorn_kernel", "DSpark draft"), ("_router_gemv_split_k_kernel", "DSpark draft"),
@@ -355,9 +355,9 @@ def test_sglang_parts_aiter_path():
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_AITER_STEP]
 
 
-# one ATOM decode round, TP4, from the r0006-e5-atom-tp4-trace rocprofv3 traces (110k context), shortened to one or two
-# target layers and symbols cut at their argument lists: from atom-decode-parts-b1-L110000.csv (the monokernel path,
-# 6 rows) and atom-decode-parts-b16-L110000.csv (96 rows: ATOM's per-op path), each with its part there
+# one ATOM decode round, TP4, from rocprofv3 traces, shortened to one or two target layers and symbols cut at their
+# argument lists: from the --parts-csv at batch 1 (the monokernel path, 6 rows) and at batch 16 (96 rows: ATOM's per-op
+# path), each with its part there
 ATOM_LAMPORT = "void aiter::lamportAllReduceWaveSplit<std::bfloat16_t, 4>"
 ATOM_MONO_STEP = [
     ("_fill_deferred_decode_ids_kernel", "glue"), ("scatter_packed_bytes", "glue"), ("__amd_rocclr_copyBuffer", "glue"),
@@ -458,10 +458,10 @@ def test_atom_parts_by_region_and_symbol(tmp_path):
     assert totals["parts"]["sampling+verification"]["kernels"] == 4 and totals["holds"] == d["holds"]
 
 
-def test_atom_parts_reproduce_e5():
-    """With ATOM_PARTS_CSV and ATOM_PARTS_JSON (r0006-e5's kernel_components.py --parts-csv / --parts-json of one of its
-    TP4 traces, batch 1 or 16), each a comma-separated list of the same length: every per-symbol row's part is the part
-    parts-atom.json gives its symbol in one of the step regions, and the rows' calls and traced times add up to e5's part
+def test_atom_parts_reproduce_recorded():
+    """With ATOM_PARTS_CSV and ATOM_PARTS_JSON (recorded kernel_components.py --parts-csv / --parts-json of ATOM
+    traces), each a comma-separated list of the same length: every per-symbol row's part is the part parts-atom.json
+    gives its symbol in one of the step regions, and the rows' calls and traced times add up to the recorded part
     totals (the per-symbol table carries no region, so the region that chose each row is not checked here)."""
     import pytest
     src, ref = os.environ.get("ATOM_PARTS_CSV"), os.environ.get("ATOM_PARTS_JSON")

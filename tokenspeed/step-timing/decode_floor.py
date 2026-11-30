@@ -364,7 +364,7 @@ def main(argv=None) -> int:
     p.add_argument("--hbm-tbps", type=float, default=8.0)
     p.add_argument("--hbm-achievable", type=float, default=0.79,
                    help="achievable fraction of --hbm-tbps (default: TokenSpeed's marginal routed-MoE weight streaming "
-                   "on MI355X, 0.1587 ms/GB = 6.3 TB/s, triton-investigations ep4-beats-tp4 r0002-r1)")
+                   "on MI355X, 0.1587 ms/GB = 6.3 TB/s)")
     p.add_argument("--fp4-tflops", type=float, default=10066.0, help="MXFP4 dense matrix")
     p.add_argument("--fp8-tflops", type=float, default=5033.0, help="FP8 dense matrix")
     p.add_argument("--bf16-tflops", type=float, default=2516.0, help="BF16 dense matrix")
