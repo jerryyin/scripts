@@ -53,9 +53,9 @@ INDEXER_LAYER_TYPES = (
 # routed experts run Gluon Petit's three-launch MegaMoE (tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/
 # mega_moe/mega_moe_two_stage_kernel.py): MegaMoEStage1 sends each rank's routed rows to the experts' ranks over xGMI
 # and runs the gate/up GEMM as they arrive (a rank waits there for its peers' tokens), MegaMoEStage2 the down GEMM,
-# MegaMoECombine(Residual) returns the weighted expert outputs to the rows' ranks; MegaMoEQuantizeMxFp4Kernel and the
-# __amd_rocclr_copyBuffer launches between it and MegaMoEStage1 prepare the dispatch and count as the dispatch (without
-# this they fell through to the compressor + indexer chain). There is no post-MoE all-reduce:
+# MegaMoECombine(Residual) returns the weighted expert outputs to the rows' ranks. MegaMoEQuantizeMxFp4Kernel and the
+# __amd_rocclr_copyBuffer launches between it and MegaMoEStage1 prepare the dispatch and count as the dispatch (a
+# shared-expert kernel among them stays the shared expert). There is no post-MoE all-reduce:
 # after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
 PETIT_DISPATCH, PETIT_COMBINE = "expert dispatch (Petit stage 1)", "expert combine (Petit)"
 
@@ -111,7 +111,6 @@ RX = {k: re.compile(v) for k, v in {
     "engram_open": r"_mxfp8_embedding_kernel",
     "engram_close": r"_normalized_dot_gate_kernel",
     "engram": r"ngram",
-    # MegaMoE's activation quantize (MegaMoEQuantizeMxFp4Kernel) and the buffer copies after it prepare the dispatch
     "petit_pre": r"^MegaMoEQuantize",
     "petit_dispatch": r"^MegaMoEStage1\b",
     "petit_stage2": r"^MegaMoEStage2\b",
