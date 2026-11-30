@@ -356,3 +356,143 @@ def test_sglang_parts_aiter_path():
     rules, default, _ = kc.load_parts(path)
     kc.assign_parts(rows, rules, default)
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_AITER_STEP]
+
+
+# one ATOM decode round, TP4, from the r0006-e5-atom-tp4-trace rocprofv3 traces (110k context), shortened to one or two
+# target layers and symbols cut at their argument lists: from atom-decode-parts-b1-L110000.csv (the monokernel path,
+# 6 rows) and atom-decode-parts-b16-L110000.csv (96 rows: ATOM's per-op path), each with its part there
+ATOM_LAMPORT = "void aiter::lamportAllReduceWaveSplit<std::bfloat16_t, 4>"
+ATOM_MONO_STEP = [
+    ("_fill_deferred_decode_ids_kernel", "glue"), ("scatter_packed_bytes", "glue"), ("__amd_rocclr_copyBuffer", "glue"),
+    ("atom::mono_step_begin_tp4_debug0", "mono:step_begin"), ("_masked_embedding_kernel", "glue"),
+    (ATOM_LAMPORT, "all-reduce/communication"), ("_engram_snapshot_kernel", "norms+elementwise"),
+    ("_engram_hash_kernel", "norms+elementwise"), ("_step_meta_kernel", "glue"),
+    ("atom::v41_attn_pre_s6_f1_ix0_i41_a0_tl0_tpar0", "mono:K1"),
+    ("atom::v41_layer_post_s6_e384_k6_tl0_ix1_i41_im1_tpar0", "mono:K2"),
+    ("aiter::bf16gemm_fp32bf16_tn_32x64_splitk_clean", "indexer+topk"), ("_fused_compress_attn_kernel", "indexer+topk"),
+    ("_write_index_fp4_kernel", "indexer+topk"),
+    ("atom::v41_attn_pre_s6_f1_ix1_i41_a0_tl0_tpar0", "mono:K1-index"),
+    ("atom::v41_layer_post_s6_e384_k6_tl0_ix1_i41_im1_tpar0", "mono:K2"),
+    ("_collapse_kernel", "norms+elementwise"),
+    ("void aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 24, false, false, true, 1, false>",
+     "norms+elementwise"),
+    ("hgemm_bf16_t16x64x64x9_ks1_w1x2x1_gm0_bias0_lnt_pft_0", "sampling+verification"),  # the target head
+    ("void aiter::allgather_lastdim<std::bfloat16_t, 4>", "all-reduce/communication"),
+    ("void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<2u>, "
+     "unsigned int, 3, 128, 1>", "DSpark draft"),
+    ("_fused_draft_kv_tail_kernel", "DSpark draft"), ("_write_window", "DSpark draft"),
+    ("void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, 2, 2, -2>",
+     "sampling+verification"),
+    ("topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1", "sampling+verification"),
+    ("rejection_synthetic_sample_kernel", "sampling+verification"), ("_commit_cursors", "glue"),
+    ("_stage_anchors_kernel", "DSpark draft"), ("atom::mono_step_begin_tp4_debug0", "DSpark draft"),
+    ("atom::v41_attn_pre_s5_f1_ix0_i40_a0_tl0_tpar0", "mono:draft K1"),
+    ("atom::v41_layer_post_s5_e128_k3_tl0_ix0_i40_im0_tpar0", "mono:draft K2"),
+    ("hgemm_bf16_t16x128x64x7_ks1_w1x2x1_gm0_bias0_lnt_pft_0", "DSpark draft"),  # the draft head
+    ("_dspark_markov_argmax_stage1", "DSpark draft"), ("void aiter::allgather_naive<float, 4>", "DSpark draft"),
+    ("_dspark_markov_argmax_stage2", "DSpark draft")]
+ATOM_PEROP_TARGET = [
+    ("_masked_embedding_kernel", "glue"),
+    ("void aiter::lamportAllReduceTwoShotWaveSplit<std::bfloat16_t, 4>", "all-reduce/communication"),
+    ("void aiter::(anonymous namespace)::mega_mhc_kernel<5120, 5, false, true, false, 16, 0, 2>", "norms+elementwise"),
+    ("_fused_dual_rmsnorm_mxfp8_quant_kernel_BLOCK_SIZE_KQ_2048_BLOCK_SIZE_KK_512_QUANT_BLOCK_SIZE_32", "norms+elementwise"),
+    ("flydsl_mxpsh_64x64x256_F8_F8_B16_w4_x4_sk1_slrr_wb32x32_pf3", "dense projections"),
+    ("hgemm_bf16_t16x32x128x4_kst4_w1x2x1_gm0_bias0_lnt_pft_0", "indexer+topk"),
+    ("flydsl_mxpsh_48x32x256_F8_F8_B16_w0_x0_sk1_slrr_wb32x32_pf3", "indexer+topk"),
+    ("void aiter::rope_hadamard_rotate_activation_fp4quant_kernel<std::bfloat16_t, opus::fp4_t, false, 128, 16>",
+     "indexer+topk"),
+    ("void opus_logits::gfx950::rows_kernel<opus_logits::gfx950::rows_traits<6, true, 3, 4, 2>, 1>", "indexer+topk"),
+    ("topk_per_row_decode_k512_w64_v0_s1_packed", "indexer+topk"), ("_indices", "indexer+topk"),
+    ("_rope_window_kernel", "attention"), ("_indptr_scan_all", "attention"), ("_window_rows", "attention"),
+    ("_Z44opus_mla_v41_prefill_a8w8_16mx1_16nx4_kernelI44opus_mla_v41_prefill_a8w8_16mx1_16nx4_traitsILi16ELi64ELi4E"
+     "DB8_DF16bDF16bLb1EEEvNT_10kargs_typeE", "attention"),
+    ("void aiter::pa_decode_ps_reduce_hip_kernel<__hip_bfloat16, float, float, true, 512, 1, 2>", "attention"),
+    ("_ZN5aiter31inverse_rope_group_quant_kernelIDF16bDF16bLi512ELi64ELi32ELi8ELi1ELNS_11ScaleLayoutE0ELNS_9TierOrderE0"
+     "ELb0ELb0EEEvPKT_PDB8_PhPKlPKT0_SD_iiiiiillliiibbii", "attention"),
+    ("bmm_a8w8_mxscale_t48x64x256_w1x4_nb3_sk4_xcd_b2_s32_32x32", "dense projections"),
+    ("hgemm_bf16_t32x32x64x9_kst4_w2x2x1_gm0_bias0_lnt_pft_0", "router"),
+    ("void aiter::topk_gating_kernel_opt<hip_bfloat16, float, 384, true, 0>", "router"),
+    ("void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2<aiter::MoeSortingProblemMp<int, float, "
+     "int, 1, false, true, true> >", "routed experts"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li256ELi32EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiiib", "routed experts"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t16x128x256_pm1_async_gui_v33", "routed experts"),
+    ("mfma_moe2_afp8_wfp4_bf16_cshuffle_t16x128x128_vscale_fix3_fp4opt_v1_pm1_abuffer", "routed experts"),
+    ("bmm_a8w8_mxscale_t48x32x256_w1x2_nb5_sk4_bd2_b1_s32_32x32", "shared expert"),
+    ("_ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb1ELi3EEEvPT0_PS2_if",
+     "shared expert"),
+    ("bmm_a8w8_mxscale_t32x16x128_w1x1_nb5_sk1_xcd_sps_b1_s32_32x32", "shared expert"),
+    ("void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >",
+     "norms+elementwise"),
+    ("_collapse_kernel", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT192x96x128_MI16x16x1_SN_LDSB1_AFC0", "sampling+verification"),
+    ("void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<2u>, "
+     "unsigned int, 3, 128, 1>", "DSpark draft"),
+    ("topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1", "sampling+verification"),
+    ("_stage_anchors_kernel", "DSpark draft"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x128x256_pm1_fp8q_sort_async_gui_v2out_v33", "DSpark draft"),
+    ("_sparse_attn_triton_kernel", "DSpark draft"), (ATOM_LAMPORT, "DSpark draft")]
+ATOM_PEROP_STEP = ATOM_MONO_STEP[:3] + ATOM_PEROP_TARGET
+
+
+def test_atom_parts_by_region_and_symbol(tmp_path):
+    """parts-atom.json: the six step regions (prep, target, head, draftctx, verify, draft) on ATOM's monokernel round
+    (batch 1) and on its per-op round (batch 16, 96 rows), the monokernel rows, the target and draft heads (told apart by
+    region), the per-op MoE, router, shared expert, sparse MLA and indexer kernels, and the CLI's part totals."""
+    import json
+    path = os.path.join(HERE, "parts-atom.json")
+    assert kc.parts_classifier(path) == "symbol"
+    d = json.load(open(path))
+    rules, default, order = kc.load_parts(path)
+    rows = [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=5.0 * i) for i, (n, _) in enumerate(ATOM_MONO_STEP)]
+    kc.classify_symbols(rows, d["regions"])
+    assert [r["component"] for r in rows] == (["prep"] * 3 + ["target"] * 13 + ["head"] * 4 + ["draftctx"] * 3
+                                              + ["verify"] * 4 + ["draft"] * 8)
+    kc.assign_parts(rows, rules, default)
+    assert [r["part"] for r in rows] == [p for _, p in ATOM_MONO_STEP]
+    perop = [dict(kernel=n) for n, _ in ATOM_PEROP_STEP]
+    kc.classify_symbols(perop, d["regions"])
+    kc.assign_parts(perop, rules, default)
+    assert [r["part"] for r in perop] == [p for _, p in ATOM_PEROP_STEP]
+    assert {"mono:step_begin", "mono:K1", "mono:K1-index", "mono:K2", "mono:draft K1", "mono:draft K2",
+            "idle gaps"} <= set(order)
+    assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
+    step = tmp_path / "step_kernels.csv"
+    with open(step, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(rows):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+    pj = tmp_path / "parts.json"
+    subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                    "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
+                   check=True, capture_output=True, text=True)
+    totals = json.load(open(pj))
+    assert totals["parts"]["DSpark draft"]["kernels"] == 9 and totals["parts"]["mono:K2"]["kernels"] == 2
+    assert totals["parts"]["sampling+verification"]["kernels"] == 4 and totals["holds"] == d["holds"]
+
+
+def test_atom_parts_reproduce_e5():
+    """With ATOM_PARTS_CSV and ATOM_PARTS_JSON (r0006-e5's kernel_components.py --parts-csv / --parts-json of one of its
+    TP4 traces, batch 1 or 16), each a comma-separated list of the same length: every per-symbol row's part is the part
+    parts-atom.json gives its symbol in one of the step regions, and the rows' calls and traced times add up to e5's part
+    totals (the per-symbol table carries no region, so the region that chose each row is not checked here)."""
+    import json
+    import pytest
+    src, ref = os.environ.get("ATOM_PARTS_CSV"), os.environ.get("ATOM_PARTS_JSON")
+    if not (src and ref):
+        pytest.skip("ATOM_PARTS_CSV / ATOM_PARTS_JSON not given")
+    path = os.path.join(HERE, "parts-atom.json")
+    regions = [r["region"] for r in json.load(open(path))["regions"]]
+    rules, default, _ = kc.load_parts(path)
+    for s, j in zip(src.split(","), ref.split(","), strict=True):
+        rows = list(csv.DictReader(open(s)))
+        for r in rows:
+            got = {g["part"] for g in kc.assign_parts([dict(kernel=r["kernel"], component=c) for c in regions], rules,
+                                                      default)}
+            assert r["part"] in got, (r["kernel"], r["part"], got)
+        for part, v in json.load(open(j))["parts"].items():
+            if part == "idle gaps":
+                continue
+            mine = [r for r in rows if r["part"] == part]
+            assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], (s, part)
+            assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, (s, part)

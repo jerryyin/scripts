@@ -21,7 +21,7 @@ markdown tables: components (ms per step, kernels, summed idle gaps before them,
 layer type (plain; indexer layers by the checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and
 idle gaps a fold removes per step).
 
-Another engine's trace: a parts file with "classifier": "symbol" (parts-vllm.json, parts-sglang.json) replaces the layer state machine by
+Another engine's trace: a parts file with "classifier": "symbol" (parts-vllm.json, parts-sglang.json, parts-atom.json) replaces the layer state machine by
 its ordered step "regions" (each opened by a start-symbol regex; the region is the kernel's component) and its rules
 match region and symbol; the component and layer tables then show the regions and no layers.
 
