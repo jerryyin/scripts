@@ -60,6 +60,38 @@ def test_prefix_reuse_classifies_turns() -> None:
         assert f["expected_uncached_same_rank"] == 10000 + 5000 + 5000
         assert res["steady"]["requests"] == 2 and res["uniform_placement_uncached"]["seeds"] == 20
 
+def test_full_batch_itl() -> None:
+    """evalscope_db.py full-batch-itl: only chunks between the last first chunk and the first completion count."""
+    import sqlite3
+    import subprocess
+    db = load("evalscope_db.py")
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "benchmark_data.db"
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE result(start_time REAL, first_chunk_latency REAL, inter_token_latencies TEXT, "
+                  "completed_time REAL, success INTEGER)")
+        # request a: first chunk at 1.0, chunks every 0.01 s to 3.0; request b: first chunk at 1.5, chunks every 0.02 s
+        # to 2.5; a failed request c never counts. Window with margin 0.1: [1.6, 2.4].
+        c.execute("INSERT INTO result VALUES (0, 1.0, ?, 3.0, 1)", (json.dumps([0.01] * 200),))
+        c.execute("INSERT INTO result VALUES (0.5, 1.0, ?, 2.5, 1)", (json.dumps([0.02] * 50),))
+        c.execute("INSERT INTO result VALUES (0, 9.0, '[]', 9.0, 0)")
+        c.commit()
+        c.close()
+        r = db.full_batch_itl(path, margin_s=0.1)
+        assert r["requests"] == 2 and abs(r["window_s"] - 0.8) < 1e-9
+        assert 120 <= r["chunks"] <= 122 and abs(r["median_ms"] - 10.0) < 1e-6 and abs(r["p90_ms"] - 20.0) < 1e-6
+        out = subprocess.run([sys.executable, str(HERE / "evalscope_db.py"), "full-batch-itl", str(path), "--margin-s",
+                              "0.1", "--json", str(Path(d) / "r.json")], check=True, capture_output=True, text=True)
+        assert out.stdout.startswith("requests 2 window 0.80 s chunks ") and "median 10.000" in out.stdout
+        assert json.load(open(Path(d) / "r.json"))["chunks"] == r["chunks"]
+        try:
+            db.full_batch_itl(path, margin_s=1.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a window shorter than the margins must fail")
+
+
 def test_steady_window_parsing() -> None:
     db = load("evalscope_db.py")
     assert db.parse_steady("120:900") == (120.0, 900.0) and db.parse_steady("") is None

@@ -10,11 +10,20 @@ salt is the conversation salt build_workload.py puts in the first user message (
 steady_bounds(anchor, "A:B", end) is the window [anchor + A, min(anchor + B, end)]. Each analysis
 names its anchor in its output: analyze_sustained.py uses the first request start (client) and the
 first batch line (server); prefix_reuse.py uses the first commit.
+
+full_batch_itl(db, margin_s) is the inter-chunk latency (ITL) of a fixed batch of requests (for example
+run_evalscope_matrix.py with --number equal to --concurrencies) while every request decodes at once: the
+window runs from the last request's first chunk to the first request's completion, each end shrunk by
+margin_s, and holds the chunks whose arrival (start_time + first_chunk_latency + the ITLs up to it) falls
+in it. Under speculative decoding a chunk is one decode round (its accepted tokens stream together).
+As a command:  evalscope_db.py full-batch-itl BENCHMARK_DATA_DB [--margin-s 0.5] [--json OUT]
+prints the window, its chunk count and their ITL median / p10 / p90 / mean in ms.
 """
 import base64
 import json
 import re
 import sqlite3
+import statistics
 
 SALT = re.compile(r"\[session ([^\]]+)\]")
 RESPONSE_ID = re.compile(
@@ -67,3 +76,55 @@ def parse_steady(spec):
 def steady_bounds(anchor, steady, end=None):
     s0, s1 = anchor + steady[0], anchor + steady[1]
     return s0, s1 if end is None else min(s1, end)
+
+
+def full_batch_itl(db, margin_s=0.5):
+    """ITL (ms) of the chunks that arrive while every successful request of DB decodes (see the module doc)."""
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        reqs = [(s, f, json.loads(itl or "[]"), c) for s, f, itl, c in con.execute(
+            "select start_time, first_chunk_latency, inter_token_latencies, completed_time from result "
+            "where success=1")]
+    finally:
+        con.close()
+    if not reqs:
+        raise ValueError(f"{db}: no successful request")
+    lo = max(s + f for s, f, _, _ in reqs) + margin_s
+    hi = min(c for _, _, _, c in reqs) - margin_s
+    if hi <= lo:
+        raise ValueError(f"{db}: the requests never all decode together for longer than 2 x {margin_s} s")
+    vals = []
+    for s, f, itl, _ in reqs:
+        t = s + f
+        for d in itl:
+            t += d
+            if lo <= t <= hi:
+                vals.append(d * 1e3)
+    if not vals:
+        raise ValueError(f"{db}: no chunk in the full-batch window")
+    vals.sort()
+    q = lambda p: vals[min(len(vals) - 1, int(p * len(vals)))]  # noqa: E731
+    return dict(requests=len(reqs), window_s=hi - lo, chunks=len(vals), median_ms=statistics.median(vals),
+                p10_ms=q(0.1), p90_ms=q(0.9), mean_ms=statistics.mean(vals))
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="EvalScope perf database readers")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    fb = sub.add_parser("full-batch-itl", help="ITL while every request of a fixed batch decodes at once")
+    fb.add_argument("db")
+    fb.add_argument("--margin-s", type=float, default=0.5)
+    fb.add_argument("--json", help="also write the result as JSON here")
+    a = ap.parse_args(argv)
+    r = full_batch_itl(a.db, a.margin_s)
+    print(f"requests {r['requests']} window {r['window_s']:.2f} s chunks {r['chunks']} ITL ms median "
+          f"{r['median_ms']:.3f} p10 {r['p10_ms']:.3f} p90 {r['p90_ms']:.3f} mean {r['mean_ms']:.3f}")
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(r, f, indent=1)
+    return r
+
+
+if __name__ == "__main__":
+    main()
