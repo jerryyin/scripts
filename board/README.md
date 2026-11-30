@@ -135,9 +135,13 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   says to on a `gpu-lease` host: `gpu-lease run --gpus $HIP_VISIBLE_DEVICES --name
   $GPU_LEASE_PREFIX<name> --wait $GPU_LEASE_WAIT -- [$GPU_LEASE_LOCK] gpu-job.sh <record-dir>
   <command...>`, and records into `<record-dir>` when the lease was requested, granted and released,
-  the lease's job directory and its exit status (the command's, 75 not admitted, 124 stopped as
-  idle). The name prefix, the wait and the inner lock are the caller's policy: a project keeps a thin
-  wrapper that sets them (one user's lock only for a job on every GPU, a longer wait). `gpu-job.sh`
+  the lease's job directory, the GPU set (`gpus`) and its exit status (the command's, 75 not
+  admitted, 124 stopped as idle). `GPU_LEASE_SETS="0,1 2,3 4,5 6,7"` instead queues the job for every
+  candidate set at once (one `gpu-lease run` each) and runs it once, on the first set granted, which
+  it records in `gpus` and passes as `HIP_VISIBLE_DEVICES`; the requests still waiting are stopped,
+  and with none granted it exits 75. The name prefix, the wait, the inner lock and the candidate sets
+  are the caller's policy: a project keeps a thin wrapper that sets them (one user's lock only for a
+  job on every GPU, a longer wait, the aligned groups of a GPU count). `gpu-job.sh`
   is the step it runs inside the lease: core dumps off (CPU and GPU), a free-disk floor, `amd-smi`,
   `rocm-smi`, `df`, `/proc/meminfo` and `gpu-lease status` snapshots before and after (the lease status is the only
   one that names other users' GPU processes from inside a container), and a SIGTERM from the lease
