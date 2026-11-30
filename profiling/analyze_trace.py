@@ -110,6 +110,11 @@ def rocprof_geometry(row):
             _int(row, "Scratch_Size", "Private_Segment_Size"))
 
 
+def geom(k):
+    """A kernel tuple's launch geometry (rocprof_geometry), or () for a Chrome trace or a row without it."""
+    return k[4] if len(k) > 4 and k[4] else ()
+
+
 def load_rocprof_csv(path):
     ranks = defaultdict(list)
     with open(path, newline="") as f:
@@ -204,7 +209,7 @@ def kernel_rows(ks, pats, default, cache, layer_rx=None):
         gap = 0.0 if last_end is None else max(0.0, k[0] - last_end)
         rows.append(dict(offset_us=k[0] - t0, dur_us=k[1], gap_us=gap, name=k[2], queue=k[3],
                          cat=categorize(k[2], pats, default, cache), segment=seg,
-                         geom=k[4] if len(k) > 4 and k[4] else ()))
+                         geom=geom(k)))
         last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
     return rows
 
@@ -315,12 +320,12 @@ def main():
             if a.symbol_geometry:
                 t_first = steps[0][1][0][0] if steps else float("inf")
                 for k in kernels:
-                    if len(k) > 4 and k[4] and k[0] < t_first:
-                        geo[rk][k[2]]["out"].append(k[4][0])
+                    if geom(k) and k[0] < t_first:
+                        geo[rk][k[2]]["out"].append(geom(k)[0])
                 for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
                     for k in ks:
-                        if len(k) > 4 and k[4]:
-                            geo[rk][k[2]]["in"].append(k[4][0])
+                        if geom(k):
+                            geo[rk][k[2]]["in"].append(geom(k)[0])
             if a.skip_steps and len(steps) > 2 * a.skip_steps:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
