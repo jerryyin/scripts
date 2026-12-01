@@ -71,3 +71,70 @@ def test_mxfp8_decode_needs_mnk_and_an_eight_int_config(tmp_path):
         pcc.main(base + ["--mnk", "6,5120,4096", "--config", "16,16,256"])
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "6,5120,4096"])
+
+
+ASM_FACTS = """\t.text
+\t.file\t1 "/t/moe" "decode_stage1.py"
+\t.file\t2 "/t/moe" "decode_common.py"
+\t.file\t3 "/t/mono" "experts.py"
+\t.file\t4 "/t/moe" "decode_stage2.py"
+k:
+\t.loc\t3 540 0
+\ts_waitcnt vmcnt(0)
+\t.loc\t1 200 0
+\tbuffer_load_dwordx4 v[0:3], v4, s[0:3], 0 offen
+\t.loc\t2 400 0
+\tv_readfirstlane_b32 s4, v20
+\ts_and_saveexec_b64 s[8:9], s[8:9]
+\tbuffer_load_ubyte v5, v4, s[4:7], 0 offen
+\ts_waitcnt vmcnt(1)
+\tv_mfma_scale_f32_16x16x128_f8f6f4 v[6:9], v[0:7], v[0:7], v[6:9], v5, v5
+\t.loc\t3 620 0
+\tv_readlane_b32 s0, v10, 3
+\t.loc\t4 190 0
+\tbuffer_load_ubyte v5, v4, s[4:7], 0 offen
+\tbuffer_load_ubyte v6, v4, s[4:7], 0 offen
+\tv_mfma_f32_16x16x32_bf16 v[6:9], v[0:3], v[0:3], v[6:9]
+\ts_nop 7
+\ts_endpgm
+\t.amdhsa_kernel k
+\t.end_amdhsa_kernel
+; NumVgprs: 10
+; NumAgprs: 4
+; TotalNumVgprs: 16
+; ScratchSize: 0
+; Occupancy: 8
+; codeLenInByte = 96
+    .group_segment_fixed_size: 512
+    .sgpr_count:     20
+    .sgpr_spill_count: 1
+    .vgpr_spill_count: 0
+"""
+
+
+def test_facts_regions_follow_loc_files():
+    r = pcc.facts(ASM_FACTS, [("ug", r"decode_stage1\.py"), ("down", r"decode_stage2\.py")],
+                  r"decode_common\.py")
+    assert r["resources"] == {"vgprs": 10, "agprs": 4, "total_vgprs": 16, "sgprs": 20, "vgpr_spill": 0,
+                              "sgpr_spill": 1, "scratch_bytes": 0, "lds_bytes": 512,
+                              "occupancy_waves_per_simd": 8, "code_bytes": 96}
+    ug, down = r["regions"]["ug"], r["regions"]["down"]
+    # decode_common.py inherits the ug region; experts.py ends it (its readlane is in neither region).
+    assert ug["loads"] == {"buffer_load_dwordx4": 1, "buffer_load_ubyte": 1}
+    assert ug["load_bytes_per_lane"] == 17 and ug["mfma_scaled"] == 1 and ug["load_bytes_per_lane_per_mfma"] == 17
+    assert ug["waitcnt_vmcnt"] == 1 and ug["waitcnt_vmcnt0"] == 0 and ug["v_readlane"] == 0
+    assert ug["waterfall_loads"] == 1 and ug["v_readfirstlane"] == 1 and down["waterfall_loads"] == 0
+    assert down["loads"] == {"buffer_load_ubyte": 2} and down["mfma"] == 1 and down["mfma_scaled"] == 0
+    assert down["s_nop"] == 1
+    assert (ug["valu"], ug["salu"], down["valu"], down["salu"]) == (1, 1, 0, 1)  # readfirstlane, saveexec, endpgm
+    k = r["kernel"]
+    assert k["waitcnt_vmcnt0"] == 1 and k["v_readlane"] == 1 and k["load_instructions"] == 4
+
+
+def test_cli_facts_rejects_bad_region(tmp_path, capsys):
+    a = tmp_path / "a.s"
+    a.write_text(ASM_FACTS)
+    assert pcc.main(["facts", str(a), "--region", "ug=decode_stage1\\.py", "--inherit", "decode_common"]) == 0
+    assert "ug instructions=6" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        pcc.main(["facts", str(a), "--region", "nodelimiter"])

@@ -99,6 +99,27 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel mxfp8_decode --mnk 6,5120,4096
 ```
 
+`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic
+too: for any AMDGCN listing with `.loc` lines (e.g. one `CPU_TESTS_ASM_DIR` wrote) it prints the kernel's
+resources (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD,
+code bytes) and the static instruction mix of the whole kernel and of each `--region`: vector memory loads by
+kind and width (`buffer_load_ubyte` .. `dwordx4`, `global_load_*`) and the bytes a lane loads, stores,
+`s_waitcnt` (with `vmcnt`, with `vmcnt(0)`), MFMAs (scaled and plain) and loaded bytes a lane per MFMA,
+waterfall-wrapped loads (a load right after `s_and_saveexec`, i.e. a buffer resource the compiler could not
+prove uniform), `v_readfirstlane`, VALU (`v_*` except MFMAs), SALU (`s_*` except scalar memory, `s_waitcnt` and
+`s_nop`), SGPR-spill traffic (`v_readlane` / `v_writelane`), AGPR copies and `s_nop`. An instruction belongs to
+the region of the latest `.loc` whose source file name matches the region's regex; a `.loc` in a file matching
+`--inherit` (default Triton's language files `standard.py|core.py|_triton`) keeps the current region, a `.loc`
+in any other file ends it. `--json` prints one object (`resources`, `kernel`, `regions`) instead of one line
+each. `test_compile_check.py` checks the regions, the inherited and ending files, the counts and the usage
+error on a small listing. E.g. the decode monokernel's MXFP4 expert stages:
+
+```bash
+python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='decode_stage1\.py' \
+    --region down='decode_stage2\.py' \
+    --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
+```
+
 `decode_config_diff.py OLD_decode.py NEW_decode.py [--extra N,K ...]` compares the gfx950 MXFP8 decode
 GEMM's config selection between two revisions of its `decode.py`
 (`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py`, each read with

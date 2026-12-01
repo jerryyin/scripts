@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Compile TokenSpeed kernels (the MoE kernels and the gfx950 MXFP8 decode GEMM) for gfx950 with no GPU (no
-device opened, nothing launched), and compare two AMDGCN listings' instruction streams.
+device opened, nothing launched), compare two AMDGCN listings' instruction streams, and print one listing's
+resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
   compile_check.py compare A.s B.s
+  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
 warmup() compiles one specialization; prints compile time, VGPRs, LDS bytes and the instruction count, and
@@ -30,6 +32,17 @@ board/no-gpu/no-gpu-run when another process holds the GPUs.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
+facts (generic, any AMDGCN listing with .loc lines, e.g. CPU_TESTS_ASM_DIR's): the kernel's resource metadata
+(VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD, code bytes)
+and, for the whole kernel and each --region, the instruction mix: vector memory loads by kind and width
+(buffer_load_ubyte .. dwordx4, global_load_*), the bytes a lane loads, stores, s_waitcnt (with vmcnt, with
+vmcnt(0)), MFMAs (scaled and plain), loaded bytes a lane per MFMA, waterfall-wrapped loads (a load right after
+s_and_saveexec: its buffer resource was not provably uniform), v_readfirstlane, VALU (v_* except MFMAs) and SALU
+(s_* except s_load / s_buffer_load / s_store / s_waitcnt / s_nop) counts, SGPR-spill traffic (v_readlane /
+v_writelane), AGPR copies (v_accvgpr_read / write) and s_nop. Counts are static (instructions in the listing). An instruction belongs to the region of the latest .loc whose
+source file name matches that region's regex; a .loc in a file matching --inherit (default: Triton's language
+files) keeps the current region, any other file ends it. E.g. the MXFP4 expert stages of a decode monokernel:
+--region ug=decode_stage1.py --region down=decode_stage2.py --inherit 'decode_common.py|standard.py'.
 """
 from __future__ import annotations
 
@@ -191,6 +204,109 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
                  "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
 
 
+_LOAD = re.compile(r"^(buffer|global|flat|scratch)_load_(lds_)?(ubyte|sbyte|ushort|sshort|short_d16\w*|dwordx4|dwordx3|dwordx2|dword|b128|b96|b64|b32|u8|i8|u16|i16)")
+_WIDTH = {"ubyte": 1, "sbyte": 1, "u8": 1, "i8": 1, "ushort": 2, "sshort": 2, "u16": 2, "i16": 2, "dword": 4,
+          "b32": 4, "dwordx2": 8, "b64": 8, "dwordx3": 12, "b96": 12, "dwordx4": 16, "b128": 16}
+
+
+def _mix(ops: list[str]) -> dict:
+    """The instruction mix of a list of instruction lines (``instructions()``'s)."""
+    loads, bytes_lane, stores = {}, 0, 0
+    waitcnt = vmcnt = vmcnt0 = mfma = mfma_scaled = readlane = writelane = acc_r = acc_w = nop = 0
+    firstlane = waterfall = valu = salu = 0
+    prev = ""
+    for line in ops:
+        op = line.split()[0]
+        m = _LOAD.match(op)
+        if m:
+            # A load right after s_and_saveexec is a waterfall loop's body (a load separated from it by
+            # another instruction is not counted): its buffer resource (or other
+            # scalar operand) was not provably uniform, so the wave loops over its distinct values.
+            waterfall += prev.startswith("s_and_saveexec")
+            kind = f"{m.group(1)}_load_{m.group(2) or ''}{m.group(3)}"
+            loads[kind] = loads.get(kind, 0) + 1
+            width = m.group(3)
+            bytes_lane += _WIDTH.get(width, 2 if width.startswith("short") else 0)
+        elif re.match(r"^(buffer|global|flat|scratch)_store", op):
+            stores += 1
+        elif op == "s_waitcnt":
+            waitcnt += 1
+            if "vmcnt(" in line:
+                vmcnt += 1
+                vmcnt0 += "vmcnt(0)" in line
+        elif op.startswith("v_mfma"):
+            mfma += 1
+            mfma_scaled += op.startswith("v_mfma_scale")
+        elif op == "v_readlane_b32":
+            readlane += 1
+        elif op == "v_writelane_b32":
+            writelane += 1
+        elif op.startswith("v_accvgpr_read"):
+            acc_r += 1
+        elif op.startswith("v_accvgpr_write"):
+            acc_w += 1
+        elif op == "s_nop":
+            nop += 1
+        if op == "v_readfirstlane_b32":
+            firstlane += 1
+        if op.startswith("v_") and not op.startswith("v_mfma"):
+            valu += 1
+        elif op.startswith("s_") and not op.startswith(("s_load", "s_buffer_load", "s_store", "s_waitcnt", "s_nop")):
+            salu += 1
+        prev = op
+    return {"instructions": len(ops), "loads": dict(sorted(loads.items())), "load_instructions": sum(loads.values()),
+            "load_bytes_per_lane": bytes_lane, "stores": stores, "s_waitcnt": waitcnt, "waitcnt_vmcnt": vmcnt,
+            "waitcnt_vmcnt0": vmcnt0, "mfma": mfma, "mfma_scaled": mfma_scaled,
+            "load_bytes_per_lane_per_mfma": round(bytes_lane / mfma, 1) if mfma else None,
+            "waterfall_loads": waterfall, "v_readfirstlane": firstlane, "valu": valu, "salu": salu,
+            "v_readlane": readlane, "v_writelane": writelane, "v_accvgpr_read": acc_r, "v_accvgpr_write": acc_w,
+            "s_nop": nop}
+
+
+def _resources(asm: str) -> dict:
+    """The listing's register, spill, scratch, LDS, occupancy and code-size facts: the AMDHSA metadata fields
+    through ``_asm_field`` (as ``mxfp8_decode`` reads them), the rest from the compiler's ``;`` comments."""
+    def comment(pattern):
+        m = re.search(pattern, asm, re.M)
+        return int(m.group(1)) if m else None
+
+    def meta(key):
+        v = _asm_field(asm, key)
+        return int(v) if v.isdigit() else None
+    return {"vgprs": comment(r"; NumVgprs: (\d+)"), "agprs": comment(r"; NumAgprs: (\d+)"),
+            "total_vgprs": comment(r"; TotalNumVgprs: (\d+)"), "sgprs": meta(".sgpr_count:"),
+            "vgpr_spill": meta(".vgpr_spill_count:"), "sgpr_spill": meta(".sgpr_spill_count:"),
+            "scratch_bytes": comment(r"; ScratchSize: (\d+)"), "lds_bytes": meta(".group_segment_fixed_size:"),
+            "occupancy_waves_per_simd": comment(r"; Occupancy: (\d+)"),
+            "code_bytes": comment(r"codeLenInByte = (\d+)")}
+
+
+def facts(asm: str, regions: list[tuple[str, str]] = (), inherit: str = r"standard\.py|core\.py|_triton") -> dict:
+    """``_resources`` of the listing and ``_mix`` of the whole kernel and of each region (see the module doc)."""
+    files = {m.group(1): m.group(3) for m in re.finditer(r'^\s*\.file\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"', asm, re.M)}
+    files.update({m.group(1): Path(m.group(2)).name
+                  for m in re.finditer(r'^\s*\.file\s+(\d+)\s+"([^"]*)"\s*$', asm, re.M)})
+    compiled = [(name, re.compile(rx)) for name, rx in regions]
+    keep = re.compile(inherit) if inherit else None
+    by_region = {name: [] for name, _ in regions}
+    current = None
+    for raw in asm.splitlines():
+        line = raw.split(";")[0].rstrip()
+        loc = re.match(r"^\s*\.loc\s+(\d+)\s+(\d+)", line)
+        if loc:
+            fname = files.get(loc.group(1), "")
+            hit = next((name for name, rx in compiled if rx.search(fname)), None)
+            if hit is not None:
+                current = hit
+            elif not (keep and keep.search(fname)):
+                current = None
+            continue
+        if current is not None and re.match(r"^\t[a-z_][a-z0-9_]*", line) and not line.lstrip().startswith("."):
+            by_region[current].append(line.strip())
+    return {"resources": _resources(asm), "kernel": _mix(instructions(asm)),
+            "regions": {name: _mix(ops) for name, ops in by_region.items()}}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -206,7 +322,30 @@ def main(argv=None) -> int:
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
+    f = sub.add_parser("facts")
+    f.add_argument("listing")
+    f.add_argument("--region", action="append", default=[], metavar="NAME=FILE_REGEX",
+                   help="instructions after a .loc in a matching source file, until a .loc in another file")
+    f.add_argument("--inherit", default=r"standard\.py|core\.py|_triton",
+                   help="source files whose .loc keeps the current region")
+    f.add_argument("--json", action="store_true", help="one JSON object instead of text lines")
     a = ap.parse_args(argv)
+    if a.cmd == "facts":
+        regions = []
+        for spec in a.region:
+            name, sep, rx = spec.partition("=")
+            if not sep or not name or not rx:
+                ap.error(f"--region takes NAME=FILE_REGEX, not {spec!r}")
+            regions.append((name, rx))
+        r = facts(Path(a.listing).read_text(), regions, a.inherit)
+        if a.json:
+            import json
+            print(json.dumps(r))
+        else:
+            print("resources " + " ".join(f"{k}={v}" for k, v in r["resources"].items()))
+            for name, mix in [("kernel", r["kernel"]), *r["regions"].items()]:
+                print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
+        return 0
     if a.cmd == "compare":
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
         print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
