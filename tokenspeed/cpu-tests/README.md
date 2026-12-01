@@ -53,6 +53,9 @@ being tested. Read the failing case's error before taking it as a regression.
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
 ```
 
+`CPU_TESTS_LOG=DIR` (with any run) also writes each pytest's whole output, tracebacks included, to
+`DIR/<set, directory and arguments>.log`, since the printed line keeps only the counts and failing node IDs.
+
 `CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
 `test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
 the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line

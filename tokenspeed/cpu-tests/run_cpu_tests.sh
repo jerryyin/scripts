@@ -18,6 +18,7 @@
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
+# CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
 # CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace-separated, never globbed) instead runs
 # `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
 # in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
@@ -29,7 +30,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,28p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,29p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -54,6 +55,10 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   # shellcheck disable=SC2086
   out=$(cd "$dir" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 -m pytest -q -p no:cacheprovider \
         -p mi350_platform_plugin -rf "$@" 2>&1) || rc=$?
+  if [[ -n ${CPU_TESTS_LOG:-} ]]; then  # the whole pytest output, which the one-line summary cuts to its counts
+    mkdir -p "$CPU_TESTS_LOG"
+    printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw ${dir#"$TREE"} $*" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+  fi
   printf '%s\n' "$out" | $filter
   return $rc
 }

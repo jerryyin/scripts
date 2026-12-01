@@ -299,3 +299,14 @@ def test_script_runs_a_file_per_set_from_its_directory(tmp_path):
     env["CPU_TESTS_SCRIPT"] = "tokenspeed-kernel/nope.py"
     r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
     assert r.returncode == 2 and "not in" in r.stderr
+
+
+def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_LOG=str(tmp_path / "logs"))
+    r = subprocess.run([str(RUN), str(tree), "FAIL_ME=1"], capture_output=True, text=True, env=env)
+    assert r.returncode == 1
+    logs = sorted((tmp_path / "logs").iterdir())
+    assert len(logs) == 3, logs  # kernel set, backend, test_deepseek_v4_config.py
+    kernel = next(p for p in logs if "test_gluon_petit.py" in p.name)
+    assert "AssertionError" in kernel.read_text() and "1 failed" in kernel.read_text()
