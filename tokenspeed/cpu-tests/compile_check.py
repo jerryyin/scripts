@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Compile TokenSpeed MoE kernels for gfx950 with no GPU (no device opened, nothing launched), and compare
-two AMDGCN listings' instruction streams.
+"""Compile TokenSpeed kernels (the MoE kernels and the gfx950 MXFP8 decode GEMM) for gfx950 with no GPU (no
+device opened, nothing launched), compare two AMDGCN listings' instruction streams, and print one listing's
+resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
+                           [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
   compile_check.py compare A.s B.s
+  compile_check.py compare-dirs OLD_DIR NEW_DIR
+  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
 warmup() compiles one specialization; prints compile time, VGPRs, LDS bytes and the instruction count, and
@@ -17,6 +21,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
+  mxfp8_decode                 not MoE: the gfx950 MXFP8 decode GEMM (gemm/mxfp8/decode.py) at --mnk M,N,K, launched
+                               through its own _launch with the config _choose_config picks (or --config, 8 ints
+                               BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,NUM_BUFFERS,SPLIT_K,NUM_XCDS); native UE8M0
+                               scales; also prints the config, grid, SGPRs, spills and scratch bytes
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4; upstream main has none; compile says so and exits), the opt-in kernels the
 commits that add them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
@@ -25,11 +33,25 @@ board/no-gpu/no-gpu-run when another process holds the GPUs.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
+compare-dirs (generic): compare for every *.s file name in two directories (e.g. two trees' CPU_TESTS_ASM_DIR, or
+one switch set's subdirectory of each), recursively by relative path; prints each differing file and each file
+present on one side only, then one line 'compared N, identical M, differ D, only-old O, only-new W'; exit 0 when
+both directories hold the same names and every pair is identical, 1 otherwise.
+facts (generic, any AMDGCN listing with .loc lines, e.g. CPU_TESTS_ASM_DIR's): the kernel's resource metadata
+(VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD, code bytes)
+and, for the whole kernel and each --region, the instruction mix: vector memory loads by kind and width
+(buffer_load_ubyte .. dwordx4, global_load_*), the bytes a lane loads, stores, s_waitcnt (with vmcnt, with
+vmcnt(0)), MFMAs (scaled and plain), loaded bytes a lane per MFMA, waterfall-wrapped loads (a load right after
+s_and_saveexec: its buffer resource was not provably uniform), v_readfirstlane, VALU (v_* except MFMAs) and SALU
+(s_* except s_load / s_buffer_load / s_store / s_waitcnt / s_nop) counts, SGPR-spill traffic (v_readlane /
+v_writelane), AGPR copies (v_accvgpr_read / write) and s_nop. Counts are static (instructions in the listing). An instruction belongs to the region of the latest .loc whose
+source file name matches that region's regex; a .loc in a file matching --inherit (default: Triton's language
+files) keeps the current region, any other file ends it. E.g. the MXFP4 expert stages of a decode monokernel:
+--region ug=decode_stage1.py --region down=decode_stage2.py --inherit 'decode_common.py|standard.py'.
 """
 from __future__ import annotations
 
 import argparse
-import ast
 import hashlib
 import os
 import re
@@ -38,7 +60,7 @@ import time
 from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage2", "stage2_n128", "combine", "combine_residual", "trace_ping",
-           "a4w4_ep_finalize")
+           "a4w4_ep_finalize", "mxfp8_decode")
 
 
 def instructions(asm: str) -> list[str]:
@@ -57,6 +79,14 @@ def compare(a: str, b: str) -> dict:
     return {"identical": ia == ib, "lines": (len(ia), len(ib)), "sha256": (digest(ia), digest(ib))}
 
 
+def compare_dirs(old: Path, new: Path) -> dict:
+    """compare() over every *.s file of two directories, paired by relative path."""
+    names = lambda root: {str(p.relative_to(root)) for p in root.rglob("*.s") if p.is_file()}  # noqa: E731
+    a, b = names(old), names(new)
+    differ = sorted(n for n in a & b if not compare((old / n).read_text(), (new / n).read_text())["identical"])
+    return {"compared": len(a & b), "differ": differ, "only_old": sorted(a - b), "only_new": sorted(b - a)}
+
+
 # What compile needs from TokenSpeed beyond upstream main: tokenspeed_kernel.ops.moe.gluon._megamoe_config,
 # which the owner test re-exports (added by TokenSpeed 46671ec2c, "Size Gluon Petit's per-rank token
 # capacity from the server", on branch users/jerryyin/ep4-beats-tp4 of jerryyin/tokenspeed).
@@ -71,33 +101,19 @@ def require_megamoe_config(test_module) -> None:
                          f"{test_module.__file__} imports none")
 
 
-def _platform(ts_src: Path):
-    src = (ts_src / "tokenspeed-kernel/test/conftest.py").read_text()
-    fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "mi350_platform")
-    ret = next(n for n in fn.body if isinstance(n, ast.Return))
-    from tokenspeed_kernel import platform as P
-    P.Platform.override(eval(compile(ast.Expression(ret.value), "conftest", "eval"), {k: getattr(P, k) for k in dir(P)}))
-
-
-def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash"):
+def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
     import torch
-    from tokenspeed_triton.backends.compiler import GPUTarget
-    from tokenspeed_triton.runtime import driver
+    import cpu_standin  # this directory: the stub Triton driver and the owner fixture's platform
 
-    class StubDriver:  # never touches a device
-        def get_current_device(self): return 0
-        def get_current_stream(self, device=None): return 0
-        def get_current_target(self): return GPUTarget("hip", "gfx950", 64)
-        def get_active_torch_device(self): return torch.device("cpu")
-        def is_active(self): return True
-
-    driver.set_active(StubDriver())
-    _platform(ts_src)
+    cpu_standin.apply_triton_driver()
+    cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
     if kernel == "a4w4_ep_finalize":
         return _compile_a4w4_ep_finalize(profile)
+    if kernel == "mxfp8_decode":
+        return _compile_mxfp8_decode(*mnk, config)
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -155,6 +171,155 @@ def _compile_a4w4_ep_finalize(profile: str):
                  "fma": sum(1 for i in instructions(asm) if "fma" in i.split()[0])}
 
 
+def _asm_field(asm: str, key: str):
+    return next((l.split()[-1] for l in asm.splitlines() if l.strip().startswith(key)), "?")
+
+
+def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
+    """The decode GEMM as decode._launch launches it, with its JIT launch replaced by warmup() (compile only):
+    split-K scratch and the counter check, which need a device, become CPU stand-ins."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
+    config = tuple(config) if config else dec._choose_config(m, n, k)
+    kernel = dec.gluon_mm_mxfp8_decode_gfx950
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["k"] = kernel.warmup(*args, grid=grid, **kwargs)
+                compiled["grid"] = grid
+            return launch
+
+    a = torch.empty((m, k), dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), dtype=torch.float8_e4m3fn)
+    a_s = torch.empty((m, k // 32), dtype=torch.uint8)
+    b_s = torch.empty((n, k // 32), dtype=torch.uint8)
+    c = torch.empty((m, n), dtype=torch.bfloat16)
+    counters = torch.zeros(1 << 16, dtype=torch.int32)
+    saved = (dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters)
+    dec.gluon_mm_mxfp8_decode_gfx950 = _Warmup()
+    dec._get_partial_scratch = lambda device, numel: torch.empty((numel,), dtype=torch.float32)
+    dec.check_splitk_counters = lambda *args: None
+    t0 = time.time()
+    try:
+        dec._launch(a, b, a_s, b_s, c, config, counters)
+    finally:
+        dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters = saved
+    k_ = compiled["k"]
+    asm = k_.asm["amdgcn"]
+    return asm, {"kernel": "mxfp8_decode", "mnk": f"{m},{n},{k}", "config": ",".join(map(str, config)),
+                 "grid": compiled["grid"][0], "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "agprs": _asm_field(asm, ".agpr_count:"),
+                 "sgprs": _asm_field(asm, ".sgpr_count:"), "vgpr_spill": _asm_field(asm, ".vgpr_spill_count:"),
+                 "sgpr_spill": _asm_field(asm, ".sgpr_spill_count:"),
+                 "scratch_bytes": _asm_field(asm, ".private_segment_fixed_size:"),
+                 "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+_LOAD = re.compile(r"^(buffer|global|flat|scratch)_load_(lds_)?(ubyte|sbyte|ushort|sshort|short_d16\w*|dwordx4|dwordx3|dwordx2|dword|b128|b96|b64|b32|u8|i8|u16|i16)")
+_WIDTH = {"ubyte": 1, "sbyte": 1, "u8": 1, "i8": 1, "ushort": 2, "sshort": 2, "u16": 2, "i16": 2, "dword": 4,
+          "b32": 4, "dwordx2": 8, "b64": 8, "dwordx3": 12, "b96": 12, "dwordx4": 16, "b128": 16}
+
+
+def _mix(ops: list[str]) -> dict:
+    """The instruction mix of a list of instruction lines (``instructions()``'s)."""
+    loads, bytes_lane, stores = {}, 0, 0
+    waitcnt = vmcnt = vmcnt0 = mfma = mfma_scaled = readlane = writelane = acc_r = acc_w = nop = 0
+    firstlane = waterfall = valu = salu = 0
+    prev = ""
+    for line in ops:
+        op = line.split()[0]
+        m = _LOAD.match(op)
+        if m:
+            # A load right after s_and_saveexec is a waterfall loop's body (a load separated from it by
+            # another instruction is not counted): its buffer resource (or other
+            # scalar operand) was not provably uniform, so the wave loops over its distinct values.
+            waterfall += prev.startswith("s_and_saveexec")
+            kind = f"{m.group(1)}_load_{m.group(2) or ''}{m.group(3)}"
+            loads[kind] = loads.get(kind, 0) + 1
+            width = m.group(3)
+            bytes_lane += _WIDTH.get(width, 2 if width.startswith("short") else 0)
+        elif re.match(r"^(buffer|global|flat|scratch)_store", op):
+            stores += 1
+        elif op == "s_waitcnt":
+            waitcnt += 1
+            if "vmcnt(" in line:
+                vmcnt += 1
+                vmcnt0 += "vmcnt(0)" in line
+        elif op.startswith("v_mfma"):
+            mfma += 1
+            mfma_scaled += op.startswith("v_mfma_scale")
+        elif op == "v_readlane_b32":
+            readlane += 1
+        elif op == "v_writelane_b32":
+            writelane += 1
+        elif op.startswith("v_accvgpr_read"):
+            acc_r += 1
+        elif op.startswith("v_accvgpr_write"):
+            acc_w += 1
+        elif op == "s_nop":
+            nop += 1
+        if op == "v_readfirstlane_b32":
+            firstlane += 1
+        if op.startswith("v_") and not op.startswith("v_mfma"):
+            valu += 1
+        elif op.startswith("s_") and not op.startswith(("s_load", "s_buffer_load", "s_store", "s_waitcnt", "s_nop")):
+            salu += 1
+        prev = op
+    return {"instructions": len(ops), "loads": dict(sorted(loads.items())), "load_instructions": sum(loads.values()),
+            "load_bytes_per_lane": bytes_lane, "stores": stores, "s_waitcnt": waitcnt, "waitcnt_vmcnt": vmcnt,
+            "waitcnt_vmcnt0": vmcnt0, "mfma": mfma, "mfma_scaled": mfma_scaled,
+            "load_bytes_per_lane_per_mfma": round(bytes_lane / mfma, 1) if mfma else None,
+            "waterfall_loads": waterfall, "v_readfirstlane": firstlane, "valu": valu, "salu": salu,
+            "v_readlane": readlane, "v_writelane": writelane, "v_accvgpr_read": acc_r, "v_accvgpr_write": acc_w,
+            "s_nop": nop}
+
+
+def _resources(asm: str) -> dict:
+    """The listing's register, spill, scratch, LDS, occupancy and code-size facts: the AMDHSA metadata fields
+    through ``_asm_field`` (as ``mxfp8_decode`` reads them), the rest from the compiler's ``;`` comments."""
+    def comment(pattern):
+        m = re.search(pattern, asm, re.M)
+        return int(m.group(1)) if m else None
+
+    def meta(key):
+        v = _asm_field(asm, key)
+        return int(v) if v.isdigit() else None
+    return {"vgprs": comment(r"; NumVgprs: (\d+)"), "agprs": comment(r"; NumAgprs: (\d+)"),
+            "total_vgprs": comment(r"; TotalNumVgprs: (\d+)"), "sgprs": meta(".sgpr_count:"),
+            "vgpr_spill": meta(".vgpr_spill_count:"), "sgpr_spill": meta(".sgpr_spill_count:"),
+            "scratch_bytes": comment(r"; ScratchSize: (\d+)"), "lds_bytes": meta(".group_segment_fixed_size:"),
+            "occupancy_waves_per_simd": comment(r"; Occupancy: (\d+)"),
+            "code_bytes": comment(r"codeLenInByte = (\d+)")}
+
+
+def facts(asm: str, regions: list[tuple[str, str]] = (), inherit: str = r"standard\.py|core\.py|_triton") -> dict:
+    """``_resources`` of the listing and ``_mix`` of the whole kernel and of each region (see the module doc)."""
+    files = {m.group(1): m.group(3) for m in re.finditer(r'^\s*\.file\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"', asm, re.M)}
+    files.update({m.group(1): Path(m.group(2)).name
+                  for m in re.finditer(r'^\s*\.file\s+(\d+)\s+"([^"]*)"\s*$', asm, re.M)})
+    compiled = [(name, re.compile(rx)) for name, rx in regions]
+    keep = re.compile(inherit) if inherit else None
+    by_region = {name: [] for name, _ in regions}
+    current = None
+    for raw in asm.splitlines():
+        line = raw.split(";")[0].rstrip()
+        loc = re.match(r"^\s*\.loc\s+(\d+)\s+(\d+)", line)
+        if loc:
+            fname = files.get(loc.group(1), "")
+            hit = next((name for name, rx in compiled if rx.search(fname)), None)
+            if hit is not None:
+                current = hit
+            elif not (keep and keep.search(fname)):
+                current = None
+            continue
+        if current is not None and re.match(r"^\t[a-z_][a-z0-9_]*", line) and not line.lstrip().startswith("."):
+            by_region[current].append(line.strip())
+    return {"resources": _resources(asm), "kernel": _mix(instructions(asm)),
+            "regions": {name: _mix(ops) for name, ops in by_region.items()}}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -163,16 +328,63 @@ def main(argv=None) -> int:
     c.add_argument("--kernel", required=True, choices=KERNELS)
     c.add_argument("--profile", default="dsv41_flash", choices=("dsv41_flash", "dsv41_flash_dspark"))
     c.add_argument("--asm-out", default=None)
+    c.add_argument("--mnk", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
+                   help="mxfp8_decode: M,N,K")
+    c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
+                   help="mxfp8_decode: 8 ints instead of _choose_config's")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
+    dd = sub.add_parser("compare-dirs")
+    dd.add_argument("old", type=Path)
+    dd.add_argument("new", type=Path)
+    f = sub.add_parser("facts")
+    f.add_argument("listing")
+    f.add_argument("--region", action="append", default=[], metavar="NAME=FILE_REGEX",
+                   help="instructions after a .loc in a matching source file, until a .loc in another file")
+    f.add_argument("--inherit", default=r"standard\.py|core\.py|_triton",
+                   help="source files whose .loc keeps the current region")
+    f.add_argument("--json", action="store_true", help="one JSON object instead of text lines")
     a = ap.parse_args(argv)
+    if a.cmd == "facts":
+        regions = []
+        for spec in a.region:
+            name, sep, rx = spec.partition("=")
+            if not sep or not name or not rx:
+                ap.error(f"--region takes NAME=FILE_REGEX, not {spec!r}")
+            regions.append((name, rx))
+        r = facts(Path(a.listing).read_text(), regions, a.inherit)
+        if a.json:
+            import json
+            print(json.dumps(r))
+        else:
+            print("resources " + " ".join(f"{k}={v}" for k, v in r["resources"].items()))
+            for name, mix in [("kernel", r["kernel"]), *r["regions"].items()]:
+                print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
+        return 0
+    if a.cmd == "compare-dirs":
+        for root in (a.old, a.new):
+            if not root.is_dir():
+                ap.error(f"compare-dirs: {root} is not a directory")
+        r = compare_dirs(a.old, a.new)
+        for kind, label in (("differ", "differ"), ("only_old", "only-old"), ("only_new", "only-new")):
+            for name in r[kind]:
+                print(f"{label} {name}")
+        print(f"compared {r['compared']}, identical {r['compared'] - len(r['differ'])}, differ {len(r['differ'])}, "
+              f"only-old {len(r['only_old'])}, only-new {len(r['only_new'])}")
+        return 0 if not (r["differ"] or r["only_old"] or r["only_new"]) else 1
     if a.cmd == "compare":
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
         print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
         return 0 if r["identical"] else 1
+    if a.kernel == "mxfp8_decode" and (a.mnk is None or len(a.mnk) != 3):
+        ap.error("--kernel mxfp8_decode needs --mnk M,N,K")
+    if a.kernel != "mxfp8_decode" and (a.mnk is not None or a.config is not None):
+        ap.error(f"--mnk and --config apply to --kernel mxfp8_decode only, not {a.kernel}")
+    if a.config is not None and len(a.config) != 8:
+        ap.error("--config takes 8 ints")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile)
+    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))

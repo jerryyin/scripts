@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -169,6 +170,149 @@ def test_explicit_families_keep_stable_categories() -> None:
     for instruction, expected in already_classified.items():
         assert att_analyze.categorize(instruction) == expected, instruction
         assert att_analyze.categorize(instruction) != "other", instruction
+
+
+def _stage_fixture() -> tuple[Path, Path]:
+    """A two-function source file, a stage-rule file and a stats CSV whose Source stacks point into it."""
+    tmp = Path(tempfile.mkdtemp())
+    src = tmp / "kern.py"
+    src.write_text(
+        "def poll_flags():\n    pass\n    pass\n\n"
+        "def split_stage():\n    pass\n    pass\n\n"
+        "def kernel():\n    split_stage()\n    poll_flags()\n",
+        encoding="utf-8",
+    )
+    rules = tmp / "stages.json"
+    rules.write_text(
+        '{"stages": [{"stage": "split", "frames": ["kern\\\\.py:split_stage:"]},'
+        ' {"stage": "body", "frames": ["kern\\\\.py:kernel:"]}],'
+        ' "sync": [{"frames": ["kern\\\\.py:poll_flags:"]}]}',
+        encoding="utf-8",
+    )
+    body = (
+        f'1,0,"; kernel",0,0,0,0,""\n'
+        f'1,4,"global_load_dword v0, v1, s[0:1]",8,40,10,2,"{src}:6 -> {src}:10"\n'
+        f'1,8,"s_waitcnt vmcnt(0)",8,400,390,0,"{src}:6 -> {src}:10"\n'
+        f'1,12,"v_add_f32 v0, v0, v0",8,16,0,0,"{src}:7 -> {src}"\n'
+        f'1,16,"s_waitcnt vmcnt(0)",8,800,800,0,"{src}:2 -> {src}:11"\n'
+        f'1,20,"s_barrier",8,300,300,0,"{src}:3 -> {src}:11"\n'
+        f'1,24,"s_endpgm",8,8,0,5,"{src}:10"\n'
+        f'1,28,"s_nop 0",8,4,0,0,""\n'
+    )
+    return rules, write_csv(body)
+
+
+def test_parse_frames_keeps_unknown_lines() -> None:
+    assert att_analyze.parse_frames("/a/b.py:12 -> c.py:? -> k.py") == [
+        ("/a/b.py", 12), ("c.py", None), ("k.py", None),
+    ]
+    assert att_analyze.parse_frames("") == []
+
+
+def test_def_resolver_names_innermost_def() -> None:
+    tmp_path = Path(tempfile.mkdtemp())
+    src = tmp_path / "m.py"
+    src.write_text("def outer():\n    def inner():\n        return 1\n    return inner\n", encoding="utf-8")
+    resolver = att_analyze.DefResolver()
+    assert resolver.name(str(src), 3) == "inner"
+    assert resolver.name(str(src), 4) == "outer"
+    assert resolver.name(str(src), None) == "?"
+    assert resolver.name(str(tmp_path / "missing.py"), 1) == "?"
+    remapped = att_analyze.DefResolver([("/elsewhere", str(tmp_path))])
+    assert remapped.name("/elsewhere/m.py", 3) == "inner"
+
+
+def test_stage_breakdown_splits_memory_sync_and_issue() -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
+    assert list(stages) == ["split", "body", "unmapped"]
+    split = stages["split"]
+    # The inner frame names the stage even where the outer frame has no line.
+    assert split["instructions"] == 3 and split["latency"] == 456
+    assert split["memory_wait"] == 400 and split["issue"] == 56 and split["sync"] == 0
+    body = stages["body"]
+    # The poll function's wait and the barrier are synchronization, not memory waits.
+    assert body["sync"] == 1100 and body["memory_wait"] == 0 and body["issue"] == 8
+    assert body["top_stalls"][0]["stall"] == 800 and body["top_stalls"][0]["class"] == "sync"
+    assert stages["unmapped"]["latency"] == 4
+
+
+def test_stage_breakdown_top_mnemonics_by_latency() -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    plain = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
+    assert "top_mnemonics" not in plain["split"]
+    stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=2)
+    split = stages["split"]["top_mnemonics"]
+    # The split stage runs s_waitcnt (400), global_load_dword (40) and v_add_f32 (16): 456 cycles.
+    assert stages["split"]["latency"] == 456
+    assert [(m["mnemonic"], m["instructions"], m["hits"], m["latency"]) for m in split] == [
+        ("s_waitcnt", 1, 8, 400), ("global_load_dword", 1, 8, 40),
+    ]
+    assert split[0]["latency_pct"] == 100.0 * 400 / 456
+    assert {k: v for k, v in stages["split"].items() if k != "top_mnemonics"} == plain["split"]
+
+
+def test_stage_report_unchanged_without_mnemonics(capsys) -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    att_analyze.print_stage_report(att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2))
+    plain = capsys.readouterr().out
+    assert "mnemonics" not in plain and not plain.endswith("\n\n\n")
+    att_analyze.print_stage_report(
+        att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=3)
+    )
+    extended = capsys.readouterr().out
+    assert extended.startswith(plain)
+    assert "split: idle 0.4% of latency; top mnemonics by latency" in extended
+    assert "v_add_f32" in extended
+
+
+def test_mnemonic_of() -> None:
+    assert att_analyze.mnemonic_of("  S_WAITCNT vmcnt(0)") == "s_waitcnt"
+    assert att_analyze.mnemonic_of("   ") == ""
+    assert att_analyze.mnemonic_of("") == ""
+
+
+def test_stage_rules_are_validated() -> None:
+    bad = Path(tempfile.mkdtemp()) / "bad.json"
+    bad.write_text('{"stages": [{"stage": "x", "frames": []}]}', encoding="utf-8")
+    try:
+        att_analyze.load_stage_rules(bad)
+    except ValueError as error:
+        assert "frames" in str(error)
+    else:
+        raise AssertionError("an empty frames list was accepted")
+
+
+def test_wave_stage_cycles_cover_each_wave_lifetime() -> None:
+    rules_path, _ = _stage_fixture()
+    src = rules_path.with_name("kern.py")
+    ui = rules_path.with_name("ui")
+    ui.mkdir()
+    code = [
+        ["global_load_dword", 0, 0, f"{src}:6 -> {src}:10", 1, 4, 1, 0, 0, 0],
+        ["s_waitcnt vmcnt(0)", 0, 1, f"{src}:2 -> {src}:11", 1, 16, 1, 0, 0, 0],
+        ["s_endpgm", 0, 2, f"{src}:10", 1, 24, 1, 0, 0, 0],
+    ]
+    (ui / "code.json").write_text(json.dumps({"code": code}), encoding="utf-8")
+    for name, begin, times in (("se0_sm0_sl0_wv0.json", 100, (110, 150, 400)),
+                               ("se0_sm1_sl0_wv0.json", 120, (130, 140, 200))):
+        instructions = [[t, 0, 0, 4, i] for i, t in enumerate(times)]
+        wave = {"begin": begin, "end": times[-1] + 10, "instructions": instructions}
+        (ui / name).write_text(json.dumps({"wave": wave}), encoding="utf-8")
+    rules = att_analyze.load_stage_rules(rules_path)
+    stages, waves = att_analyze.wave_stage_cycles(ui, rules, att_analyze.DefResolver())
+    assert list(stages) == ["split", "body"]
+    assert sorted(v[0] for v in stages["split"]) == [10, 40]
+    assert sorted(v[0] for v in stages["body"]) == [70, 260]
+    summary = att_analyze.wave_stage_summary(stages, waves)
+    assert summary["split"]["first_start"] == 10 and summary["body"]["last_end"] == 310
+    assert len(waves) == 2
 
 
 def main() -> None:

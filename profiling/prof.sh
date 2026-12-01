@@ -13,6 +13,7 @@ show_usage() {
 # Resolve the ROCm root WITHOUT mutating the filesystem, supporting both layouts:
 #   - normal ROCm image:   /opt/rocm  (or a versioned /opt/rocm-*)
 #   - therock image:       ROCm lives in the venv as _rocm_sdk_devel, NO /opt/rocm
+#   - unpacked image runtime (no /opt/rocm on the host): $ROCM_PATH when it holds bin/rocprofv3
 # Sets global ROCM_DIR. rocprofv3 ATT does NOT need /opt/rocm to exist as long as
 # --preload / --att-library-path / LD_LIBRARY_PATH point at the right lib dir, so we
 # never create a symlink here (forcing /opt/rocm in base setup is too invasive).
@@ -25,10 +26,15 @@ resolve_rocm_dir() {
     venv=$(ls -d /opt/venv/lib/python*/site-packages/_rocm_sdk_devel 2>/dev/null | head -1)
     if [[ -n "$versioned" ]]; then
       ROCM_DIR=$(readlink -f "$versioned")
+    elif [[ -n "${ROCM_PATH:-}" && -x "${ROCM_PATH}/bin/rocprofv3" ]]; then
+      ROCM_DIR=$(readlink -f "$ROCM_PATH")   # an unpacked image runtime's ROCm (prepare_runtime.py --kind image)
     elif [[ -n "$venv" ]]; then
       ROCM_DIR="$venv"   # therock layout
+    elif venv=$(python3 -c 'from rocm_sdk_core._cli import _get_module_path; print(_get_module_path(True))' 2>/dev/null) \
+        && [[ -d "$venv" ]]; then
+      ROCM_DIR="$venv"   # pip rocm-sdk wheels (rocm_sdk_core/_rocm_sdk_devel in site-packages)
     else
-      echo "Error: no ROCm found (/opt/rocm, /opt/rocm-*, or venv _rocm_sdk_devel)"
+      echo "Error: no ROCm found (/opt/rocm, /opt/rocm-*, venv _rocm_sdk_devel or the rocm_sdk_core package)"
       return 1
     fi
   fi
@@ -48,6 +54,19 @@ trace() {
 
   resolve_rocm_dir || exit 1
   setup_hip_env
+
+  # PROF_TRACE_OUT=DIR keeps the CSV of every traced process (DIR/<pid>_kernel_trace.csv, one per
+  # process of a multi-process server, each with its GPU agent ids) instead of printing a summary;
+  # PROF_TRACE_EXTRA adds rocprofv3 options (for example a --collection-period).
+  if [[ -n "${PROF_TRACE_OUT:-}" ]]; then
+    if [[ -e "$PROF_TRACE_OUT" ]]; then
+      echo "Error: $PROF_TRACE_OUT already exists; archive it before the next capture" >&2
+      return 1
+    fi
+    mkdir -p "$PROF_TRACE_OUT"
+    echo "[trace] kernel trace of: $* -> $PROF_TRACE_OUT" >&2
+    exec rocprofv3 --kernel-trace ${PROF_TRACE_EXTRA:-} -d "$PROF_TRACE_OUT" -o "%pid%" --output-format csv -- "$@"
+  fi
 
   rocprofv3 --kernel-trace -o "$OUTBASE" --output-format csv -- "$@"
   local TRACE_FILE="${OUTBASE}_kernel_trace.csv"
@@ -112,6 +131,7 @@ att() {
     return 1
   fi
   if [[ -n "${ATT_KERNEL_REGEX:-}" || -n "${ATT_KERNEL_ITERATION_RANGE:-}" || \
+        -n "${ATT_KERNEL_EXCLUDE_REGEX:-}" || -n "${ATT_BUFFER_SIZE:-}" || \
         -n "${ATT_TARGET_CU:-}" || -n "${ATT_SHADER_ENGINE_MASK:-}" || \
         -n "${ATT_SIMD_SELECT:-}" || -n "${ATT_PERFCOUNTERS+x}" || \
         -n "${ATT_PERFCOUNTER_CTRL:-}" ]]; then
@@ -130,6 +150,10 @@ for job in config["jobs"]:
         job["kernel_include_regex"] = os.environ["ATT_KERNEL_REGEX"]
     if os.environ.get("ATT_KERNEL_ITERATION_RANGE"):
         job["kernel_iteration_range"] = os.environ["ATT_KERNEL_ITERATION_RANGE"]
+    if os.environ.get("ATT_KERNEL_EXCLUDE_REGEX"):
+        job["kernel_exclude_regex"] = os.environ["ATT_KERNEL_EXCLUDE_REGEX"]
+    if os.environ.get("ATT_BUFFER_SIZE"):
+        job["att_buffer_size"] = os.environ["ATT_BUFFER_SIZE"]
     if os.environ.get("ATT_TARGET_CU"):
         job["att_target_cu"] = int(os.environ["ATT_TARGET_CU"], 0)
     if os.environ.get("ATT_SHADER_ENGINE_MASK"):
@@ -190,6 +214,8 @@ PY
     {
       echo "ATT_KERNEL_REGEX=${ATT_KERNEL_REGEX:-}"
       echo "ATT_KERNEL_ITERATION_RANGE=${ATT_KERNEL_ITERATION_RANGE:-}"
+      echo "ATT_KERNEL_EXCLUDE_REGEX=${ATT_KERNEL_EXCLUDE_REGEX:-}"
+      echo "ATT_BUFFER_SIZE=${ATT_BUFFER_SIZE:-}"
       echo "ATT_TARGET_CU=${ATT_TARGET_CU:-}"
       echo "ATT_SHADER_ENGINE_MASK=${ATT_SHADER_ENGINE_MASK:-}"
       echo "ATT_SIMD_SELECT=${ATT_SIMD_SELECT:-}"
@@ -202,6 +228,28 @@ PY
   [[ $GENERATED_ATT_CFG -eq 1 ]] && rm -f "$ATT_CFG"
   if [[ $ROCPROF_STATUS -ne 0 ]]; then
     return "$ROCPROF_STATUS"
+  fi
+
+  # rocprofv3 1.4.2 decodes each process's trace inside that process as it exits. In some
+  # processes of a run (any number of ranks, the same code objects decoding in the other ranks
+  # and offline) every amd_comgr_create_disassembly_info fails ("disassembly.hpp:246 code: 2
+  # failed: INVALID_ARGUMENT", "Unable to load codeobj: <pid>_gfx950_code_object_id_N.out"),
+  # and that process's dispatches are written with "code": null and a header-only stats CSV:
+  # waves without PCs, which no later step can attribute. Name them and fail the capture.
+  local UNDECODED=() DISPATCHES=0 CODE
+  for CODE in "$OUTBASE"/ui_output_agent_*_dispatch_*/code.json; do
+    [[ -f "$CODE" ]] || continue
+    DISPATCHES=$((DISPATCHES + 1))
+    if grep -q '"code":null' "$CODE"; then
+      UNDECODED+=("$(basename "$(dirname "$CODE")")")
+    fi
+  done
+  if [[ ${#UNDECODED[@]} -gt 0 ]]; then
+    printf '%s\n' "${UNDECODED[@]}" > "$OUTBASE/undecoded_dispatches.txt"
+    echo "[ATT] ${#UNDECODED[@]} of $DISPATCHES dispatches were not decoded (the decoder could not load the code objects; listed in $OUTBASE/undecoded_dispatches.txt). Use the decoded dispatches, or archive this capture and take it again; see README 'Undecoded dispatches'." >&2
+    if [[ "${ATT_ALLOW_UNDECODED:-0}" != 1 ]]; then
+      return 3
+    fi
   fi
 
   # Check if output was generated
@@ -217,6 +265,15 @@ PY
 }
 
 # --- Main entry point ---
+# As a launcher stand-in (for example an amd-tracking recipe's TS_BIN, which is exec'd with the
+# server's arguments only): PROF_WRAP_BIN=<real launcher> makes `prof.sh ARGS...` mean
+# `prof.sh trace <real launcher> ARGS...` (use it with PROF_TRACE_OUT).
+if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
+  wrap_bin=$PROF_WRAP_BIN
+  unset PROF_WRAP_BIN
+  trace "$wrap_bin" "$@"
+  exit $?
+fi
 if [[ $# -lt 2 ]]; then
   show_usage
 fi

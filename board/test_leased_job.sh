@@ -24,21 +24,33 @@ S
 cat > "$t/fake-lease" <<'S'
 #!/usr/bin/env bash
 # stands in for gpu-lease: record its arguments, refuse when FAKE_LEASE_REFUSE is set (exit 75), else
-# export HIP_VISIBLE_DEVICES from --gpus and GPU_LEASE_GRACE_FILE, and run the command after "--"
+# export HIP_VISIBLE_DEVICES from --gpus and GPU_LEASE_GRACE_FILE, and run the command after "--".
+# With FAKE_FREE set (the GPU_LEASE_SETS cases) only the sets it lists are granted; any other set waits
+# FAKE_WAIT seconds (default 30) and exits 75, or at once on SIGTERM, as a waiting gpu-lease does
 set -euo pipefail
 echo "$*" >> "$FAKE_LEASE_LOG"
 [ -n "${FAKE_LEASE_REFUSE:-}" ] && exit 75
+gpus=""
 while [ "$1" != -- ]; do
-  case $1 in --gpus) export HIP_VISIBLE_DEVICES=$2;; --job-dir) mkdir "$2"; export GPU_LEASE_GRACE_FILE=$2/grace;; esac
+  case $1 in --gpus) gpus=$2;; --job-dir) mkdir "$2"; export GPU_LEASE_GRACE_FILE=$2/grace;; esac
   shift
 done
-shift; exec "$@"
+shift
+if [ -n "${FAKE_FREE+set}" ]; then
+  case " $FAKE_FREE " in
+    *" $gpus "*) ;;
+    *) trap 'echo "stopped $gpus" >> "$FAKE_LEASE_LOG"; exit 75' TERM
+       sleep "${FAKE_WAIT:-30}" & wait $!
+       exit 75 ;;
+  esac
+fi
+export HIP_VISIBLE_DEVICES=$gpus; exec "$@"
 S
 chmod +x "$t/fake-smi" "$t/fake-lock" "$t/broken-lock" "$t/fake-lease"
 export GPU_JOB_AMD_SMI=$t/fake-smi GPU_JOB_ROCM_SMI=$t/fake-smi GPU_JOB_DF_PATH=$t GPU_JOB_MIN_FREE_GB=0
 export GPU_LEASE_BIN=$t/fake-lease FAKE_LEASE_LOG=$t/lease.log GPU_LEASE_PREFIX=me-proj-
 # the cases set these themselves; the caller's would change the defaults under test
-unset HIP_VISIBLE_DEVICES GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_LOCK
+unset HIP_VISIBLE_DEVICES GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_LOCK GPU_LEASE_SETS FAKE_FREE
 ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z$'
 
 # 1. waits ~1 s for the lock; default HIP_VISIBLE_DEVICES; gpu-job.sh ran (core dumps off); status passed through
@@ -103,4 +115,46 @@ rc=0; HIP_VISIBLE_DEVICES=0-3 "$here/leased-job.sh" "$t/rec8" touch "$t/ran8" 2>
 for s in leased-job.sh gpu-job.sh; do
   [ "$(tail -n 1 "$here/$s")" = 'main "$@"; exit' ] || fail "$s does not end with main \"\$@\"; exit"
 done
+# candidate sets (GPU_LEASE_SETS): the fake gpu-lease grants only the sets in FAKE_FREE
+# S1. two candidate sets, only 2,3 free: the job runs once on 2,3, the waiting 0,1 request is stopped
+: > "$t/lease.log"; rc=0
+FAKE_FREE="2,3" GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 \
+  "$here/leased-job.sh" "$t/recs1" bash -c 'echo "hip=$HIP_VISIBLE_DEVICES" >> "$0/s1out"; exit 3' "$t" 2> "$t/errs1" || rc=$?
+[ "$rc" -eq 3 ] || fail "S1 exit status $rc, expected 3: $(cat "$t/errs1")"
+[ "$(cat "$t/s1out")" = "hip=2,3" ] || fail "S1 command ran as: $(cat "$t/s1out")"
+[ "$(cat "$t/recs1/gpus")" = "2,3" ] || fail "S1 gpus record: $(cat "$t/recs1/gpus")"
+grep -q '^stopped 0,1$' "$t/lease.log" || fail "S1 waiting set not stopped: $(cat "$t/lease.log")"
+grep -q 'lease-.*-g2-3$' "$t/recs1/lease-dir" || fail "S1 lease-dir: $(cat "$t/recs1/lease-dir")"
+grep -q 'GPUs 2,3 granted (candidates: 0,1 2,3)' "$t/errs1" || fail "S1 grant not printed: $(cat "$t/errs1")"
+
+# S2. both sets free: the job still runs exactly once
+rc=0
+FAKE_FREE="0,1 2,3" GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 \
+  "$here/leased-job.sh" "$t/recs2" bash -c 'echo run >> "$0/s2out"' "$t" 2> "$t/errs2" || rc=$?
+[ "$rc" -eq 0 ] || fail "S2 exit status $rc: $(cat "$t/errs2")"
+[ "$(wc -l < "$t/s2out")" -eq 1 ] || fail "S2 ran $(wc -l < "$t/s2out") times"
+
+# S3. no set granted before every wait ends: 75, the command never ran
+rc=0
+FAKE_FREE="" FAKE_WAIT=1 GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 \
+  "$here/leased-job.sh" "$t/recs3" bash -c 'echo run > "$0/s3out"' "$t" 2> "$t/errs3" || rc=$?
+[ "$rc" -eq 75 ] || fail "S3 exit status $rc, expected 75"
+[ ! -e "$t/s3out" ] || fail "S3 command ran"
+
+# S4. a malformed set is a usage error
+rc=0
+GPU_LEASE_SETS="0-1" "$here/leased-job.sh" "$t/recs4" true 2> /dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "S4 exit status $rc, expected 2"
+
+# S6. the record dir names the job's process group
+[ "$(cat "$t/recs1/pgid")" -gt 0 ] 2>/dev/null || fail "S6 pgid record: $(cat "$t/recs1/pgid" 2>&1)"
+
+# S5. a repeated set is requested once, and its run's exit status is the job's
+: > "$t/lease.log"; rc=0
+FAKE_FREE="2,3" GPU_LEASE_SETS="2,3 0,1 2,3" GPU_LEASE_POLL=0.2 \
+  "$here/leased-job.sh" "$t/recs5" bash -c 'echo run >> "$0/s5out"; exit 4' "$t" 2> "$t/errs5" || rc=$?
+[ "$rc" -eq 4 ] || fail "S5 exit status $rc, expected 4: $(cat "$t/errs5")"
+[ "$(wc -l < "$t/s5out")" -eq 1 ] || fail "S5 ran $(wc -l < "$t/s5out") times"
+grep -q 'GPUs 2,3 granted (candidates: 2,3 0,1)' "$t/errs5" || fail "S5 candidates: $(cat "$t/errs5")"
+
 echo "test_leased_job.sh: all passed"

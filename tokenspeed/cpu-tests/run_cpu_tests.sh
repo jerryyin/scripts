@@ -3,40 +3,116 @@
 # Run TokenSpeed's Gluon Petit owner tests that need no GPU on one source tree (a checkout or a
 # `git archive` export), once per switch set, under board/no-gpu/no-gpu-run (every /dev/kfd and
 # /dev/dri open refused and logged), with TokenSpeed's platform taken from its owner fixture
-# `mi350_platform` (tokenspeed-kernel/test/conftest.py) by mi350_platform_plugin.py.
+# `mi350_platform` (tokenspeed-kernel/test/conftest.py) and Triton's active driver a stub that answers
+# target queries (gfx950) without a device (cpu_standin.py), in the pytest process (mi350_platform_plugin.py)
+# and in every Python child it starts (sitecustomize.py, with CPU_TESTS_PLATFORM_STANDIN=1).
 # A switch set is one argument of space-separated VAR=VALUE pairs; "OFF" is the empty set
 # (the minimal run: run_cpu_tests.sh TREE OFF).
 # Per set it runs tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py and
 # test_gluon_petit_variants.py, then test/runtime/test_gluon_petit_backend.py; once (switches off)
 # test/runtime/test_deepseek_v4_config.py; prints one summary line each and exits 1 if any failed.
 # Extra pytest arguments for the kernel set: CPU_TESTS_KERNEL_ARGS. Timeout per pytest: CPU_TESTS_TIMEOUT (900 s).
+# CPU_TESTS_ONLY="PATH[::NODE] ..." (TREE-relative, whitespace-separated, never globbed; a word starting
+# with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
+# switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
+# the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
+# With --collect-only among the options the line lists each collected node ID on its own line, then the
+# count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
+# CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
+# CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace-separated, never globbed) instead runs
+# `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
+# in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
+# line "[SET] PATH ARG...: exit N": a test file's script modes, e.g. test_deepseek_v41_attn_compile.py
+# --mono-isa DIR. A relative ARG naming an existing path in the caller's directory is made absolute.
+# CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
+# more than one switch set, each set's under DIR/<set> (the set with every character outside
+# [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,29p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
+ASM_BASE=${CPU_TESTS_ASM_DIR:-}
+NSETS=$#
+asm_dir() {  # SWITCHES: the set's listing directory when several sets share CPU_TESTS_ASM_DIR
+  if [[ -n $ASM_BASE ]] && (( NSETS > 1 )); then
+    export CPU_TESTS_ASM_DIR=$ASM_BASE/$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.=-' '_')
+  fi
+}
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=$HERE:$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
 export TS_KERNEL_TEST=$TREE/tokenspeed-kernel/test
+export CPU_TESTS_PLATFORM_STANDIN=1  # sitecustomize.py: the stand-in in child processes too
 T=${CPU_TESTS_TIMEOUT:-900}
 status=0
 summary() { grep -E "^FAILED|^ERROR|[0-9]+ (passed|failed|error)" | sed 's/ - .*//' | tr '\n' ' '; }
+# --collect-only: one collected node ID a line (pytest -q prints them), then its count or errors
+collected() { grep -E '^[^ ]+::[^ ]|[0-9]+ tests? collected|^ERROR|[0-9]+ errors?' | awk '!seen[$0]++'; }
 run() {  # DIR SWITCHES PYTEST-ARGS...
   local dir=$1 sw=$2; shift 2
-  local out rc=0
+  local out rc=0 filter=summary
+  case " $* " in *" --collect-only "*) filter=collected ;; esac
   # shellcheck disable=SC2086
   out=$(cd "$dir" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 -m pytest -q -p no:cacheprovider \
         -p mi350_platform_plugin -rf "$@" 2>&1) || rc=$?
-  printf '%s' "$out" | summary
+  if [[ -n ${CPU_TESTS_LOG:-} ]]; then  # the whole pytest output, which the one-line summary cuts to its counts
+    mkdir -p "$CPU_TESTS_LOG"
+    printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw ${dir#"$TREE"} $*" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+  fi
+  printf '%s\n' "$out" | $filter
   return $rc
 }
+if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
+  read -r -a words <<<"$CPU_TESTS_SCRIPT"
+  path=${words[0]}
+  [[ -f $TREE/$path ]] || { echo "run_cpu_tests.sh: CPU_TESTS_SCRIPT: $path not in $TREE" >&2; exit 2; }
+  args=()
+  for a in "${words[@]:1}"; do
+    if [[ $a != /* && -e $a ]]; then args+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); else args+=("$a"); fi
+  done
+  for sw in "$@"; do
+    asm_dir "$sw"
+    rc=0
+    # shellcheck disable=SC2086
+    (cd "$(dirname "$TREE/$path")" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 "$TREE/$path" "${args[@]}") || rc=$?
+    echo "[$sw] $path ${args[*]}: exit $rc"
+    (( rc )) && status=1
+  done
+  exit $status
+fi
+if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
+  read -r -a words <<<"$CPU_TESTS_ONLY"  # read splits without globbing: node IDs keep their [params]
+  opts=() kern=() top=()
+  for w in "${words[@]}"; do
+    case $w in
+      -*) opts+=("$w") ;;
+      *) [[ -e $TREE/${w%%::*} ]] || { echo "run_cpu_tests.sh: CPU_TESTS_ONLY: ${w%%::*} not in $TREE" >&2; exit 2; }
+         if [[ $w == tokenspeed-kernel/* ]]; then kern+=("$w"); else top+=("$w"); fi ;;
+    esac
+  done
+  (( ${#kern[@]} + ${#top[@]} )) || { echo "run_cpu_tests.sh: CPU_TESTS_ONLY names no test path" >&2; exit 2; }
+  only() {  # SWITCHES DIR PATH... (paths TREE-relative)
+    local sw=$1 dir=$2 o rc=0; shift 2
+    o=$(run "$TREE/$dir" "$sw" "${opts[@]}" "${@#"$dir"}") || rc=$?
+    if (( rc )); then echo "[$sw] $*: $o(exit $rc)"; else echo "[$sw] $*: $o"; fi
+    return $rc
+  }
+  for sw in "$@"; do
+    asm_dir "$sw"
+    if (( ${#kern[@]} )); then only "$sw" tokenspeed-kernel/ "${kern[@]}" || status=1; fi
+    if (( ${#top[@]} )); then only "$sw" "" "${top[@]}" || status=1; fi
+  done
+  exit $status
+fi
 for sw in "$@"; do
+  asm_dir "$sw"
   # shellcheck disable=SC2086
   k=$(run "$TREE/tokenspeed-kernel" "$sw" test/amd/ops/moe/test_gluon_petit.py \
       test/amd/ops/moe/test_gluon_petit_variants.py ${CPU_TESTS_KERNEL_ARGS:-}) || status=1
   b=$(run "$TREE" "$sw" test/runtime/test_gluon_petit_backend.py) || status=1
   echo "[$sw] kernel CPU set: $k| backend: $b"
 done
+asm_dir OFF
 c=$(run "$TREE" OFF test/runtime/test_deepseek_v4_config.py) || status=1
 echo "[OFF] test_deepseek_v4_config.py: $c"
 exit $status

@@ -173,7 +173,7 @@ def test_every_campaign_value_is_required_and_checked() -> None:
 
 def test_dry_run_prints_the_owner_commands_and_writes_nothing() -> None:
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
+        root = Path(d).resolve()  # claim_run.py prints resolved paths; TMPDIR may be a symlink
         plan = make_plan(root, extra=['--stop-on-foreign', 'fused', '--facts', '--decompose', 'canonical-L50000-O500',
                                       '--prompt-tokens', '50000', '--decode-log-interval', '40'])
         out = io.StringIO()

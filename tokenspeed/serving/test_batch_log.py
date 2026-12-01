@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""CPU tests for batch_log.py dp-spread, on synthetic logs from log_fixtures.py (run with pytest or directly)."""
+"""CPU tests for batch_log.py, on synthetic logs from log_fixtures.py (run with pytest or directly)."""
 
 from __future__ import annotations
 
+import datetime
+import json
 import subprocess
 import sys
 import tempfile
@@ -11,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import batch, finish, finish_acc, ts  # noqa: E402
+from log_fixtures import batch, finish, finish_acc, lockstep_engine_log, ts  # noqa: E402
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -93,7 +95,6 @@ def test_dp_tokens_sums_prefilled_and_cached_tokens_per_rank() -> None:
 
 
 def test_dp_spread_tokens_cli() -> None:
-    import json
 
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
@@ -146,7 +147,6 @@ def test_prefill_point_ranks_validity_chunk_cost_and_tail() -> None:
 
 
 def test_prefill_cli_with_matrix_benchmark_json() -> None:
-    import json
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
         log.write_text("".join(prefill_log()))
@@ -167,7 +167,6 @@ def test_prefill_cli_with_matrix_benchmark_json() -> None:
 def test_prefill_validity_from_prefill_lines_without_requeststats() -> None:
     """A server without RequestStats lines (TokenSpeed e8fd096e) is checked from the Prefill lines'
     #cached-token; batching = steps, present_max and the step sequence."""
-    import json
     lines = [batch(T + 1.0, "Prefill", 0, new_seq=2, new_token=8192, running_req=2, queue_req=6),
              batch(T + 1.5, "Prefill", 0, new_seq=2, new_token=7808, cached_token=0, running_req=2, queue_req=4),
              batch(T + 2.0, "Decode", 0, running_req=8),
@@ -200,7 +199,6 @@ def test_prefill_validity_from_prefill_lines_without_requeststats() -> None:
 
 def test_prefill_cli_matrix_phases_repeated_across_concurrencies() -> None:
     """The matrix names phases measured-1.. for every concurrency; each result must stay its own point."""
-    import json
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
         log.write_text("".join(prefill_log()))
@@ -258,6 +256,196 @@ def test_acceptance_by_rid_from_both_finish_line_forms() -> None:
         log.write_text(finish_acc(T, "r1", 4.5) + finish(T + 1, "r2", 10, 0, acc=3.25) + finish(T + 2, "r3", 10, 0)
                        + finish_acc(T + 3, "r4", 0))
         assert batch_log.acceptance_by_rid([str(log)]) == {"r1": 4.5, "r2": 3.25, "r4": 0.0}
+
+
+def engine_log(seed: int = 7, rounds: int = 6000) -> list[str]:
+    """One rank as the engine logs it (log_fixtures.lockstep_engine_log with one rank and no jitter): a Prefill line
+    per prefill round (15% of rounds), a Decode line only on a decode round whose count is a multiple of 40."""
+    return lockstep_engine_log(T, rounds=rounds, ranks=1, seed=seed, p_prefill=0.15, gen=100.0, jitter=0.0)[0]
+
+
+def test_interval_fit_recovers_round_costs_from_counted_decode_lines() -> None:
+    events = batch_log.parse_lines(engine_log())
+    f = batch_log.interval_fit(events, T - 1, T + 1e6, interval=40, lockstep=False)
+    c = f["coef_s"]
+    assert abs(c["fixed_per_round"] - 0.060) < 0.006, c
+    assert abs(c["per_request"] - 0.020) < 0.004, c
+    assert abs(c["per_new_token"] - 25e-6) < 2e-6, c
+    assert abs(c["per_cached_token"] - 100e-9) < 20e-9, c
+    assert abs(c["decode_round"] + 10 * c["decode_per_running"] - 0.030) < 0.002, c
+    assert f["r2"] > 0.99
+
+
+def test_round_sizes_and_gap_envelope() -> None:
+    events = batch_log.parse_lines(engine_log(rounds=2000))
+    rounds = batch_log.prefill_rounds(events, T - 1, T + 1e6)
+    z = batch_log.round_sizes(rounds)["0"]
+    assert z["budget"] == 8192 and 0 < z["share_full_budget"] < 1
+    env = batch_log.gap_envelope(rounds)
+    small = [b for b in env if b["lo"] == 1][0]
+    # a 200-token round alone costs 60 + 20 + 5 ms plus any cached-token time; gaps only add decode rounds
+    assert 85 <= small["p10_ms"] < small["median_ms"]
+
+
+def test_interval_fit_single_rank_is_not_valid() -> None:
+    f = batch_log.interval_fit(batch_log.parse_lines(engine_log()), T - 1, T + 1e6, interval=40)
+    assert not f["valid"] and not f["lockstep"] and "1 rank(s)" in f["invalid_reasons"][0]
+
+
+def _check_lockstep(interval: int) -> None:
+    lines, truth = lockstep_engine_log(T, rounds=8000, interval=interval)
+    events = batch_log.parse_lines(lines)
+    end = max(e["ts"] for e in events) + 1
+    f = batch_log.interval_fit(events, T - 1, end, interval=interval)
+    c = f["coef_s"]
+    assert f["valid"], f["invalid_reasons"]
+    assert f["lockstep"] and f["r2"] > 0.99 and f["count_conflicts"] == 0 and f["dropped_by_trim"] <= 0.1 * f["n"]
+    assert abs(c["fixed_per_round"] + c["per_request"] - 0.080) < 0.004, c
+    assert abs(c["per_new_token"] - 25e-6) < 2e-6 and abs(c["per_cached_token"] - 100e-9) < 20e-9, c
+    assert abs(c["decode_round"] + 10 * c["decode_per_running"] - 0.030) < 0.002, c
+    for r, t in truth.items():
+        s = f["split"][str(r)]
+        assert s["time_s"] > 0.9 * t["span_s"]  # the kept intervals; shares of their time against the truth's
+        for got, want in ((sum(s["prefill_s"].values()), t["prefill_s"]), (s["peer_wait_s"], t["peer_wait_s"]),
+                          (s["decode_s"], t["decode_s"])):
+            assert abs(got / s["time_s"] - want / t["span_s"]) < 0.01, (s, t)
+        assert all(a < b for a, b in f["kept_spans"][str(r)])
+
+
+def test_interval_fit_splits_dp_ranks_into_own_prefill_peer_wait_and_decode() -> None:
+    """Two attention-DP ranks in lockstep at decode log interval 40: the fit recovers the round costs and each rank's
+    own prefill, peer-wait and decode shares within 1 point of the generator's truth, and is valid."""
+    _check_lockstep(40)
+
+
+def test_interval_fit_at_interval_one_is_exact_per_round() -> None:
+    """Every decode round logged: two consecutive Decode lines enclose the own prefill rounds and one round (k = p+1),
+    the round opening the interval being a peer's prefill round when one ran in it."""
+    _check_lockstep(1)
+
+
+def test_interval_fit_and_round_sizes_cli() -> None:
+    lines, _ = lockstep_engine_log(T, rounds=3000)
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        ev = batch_log.parse_lines(lines)
+        iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()  # noqa: E731
+        w = f"w={iso(T)},{iso(max(e['ts'] for e in ev) + 0.1)}"
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "interval-fit", str(log), "--window", w,
+                            "--out-json", str(Path(d) / "f.json")], capture_output=True, text=True, check=True)
+        assert "valid True" in p.stdout and "peer-wait" in p.stdout
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "round-sizes", str(log), "--window", w],
+                           capture_output=True, text=True, check=True)
+        assert "rank1: rounds=" in p.stdout and "gap #new-token [8192," in p.stdout
+
+
+def _decode_pages(t, rank, run, a, c, total=100, queue=0):
+    return batch(t, "Decode", rank, running_req=run, queue_req=queue).replace(
+        ", gen throughput", f", #pages(active/cached/total): {a}/{c}/{total}, page ratio: 0.00, gen throughput")
+
+
+def test_pressure_counts_kinds_slots_queue_and_kv_per_rank() -> None:
+    """Line counts by kind, running from Decode lines, queue over every line, KV peaks."""
+    lines = [batch(T + 1, "Prefill", 0, new_seq=1, running_req=3, queue_req=2), _decode_pages(T + 2, 0, 4, 10, 30),
+             _decode_pages(T + 3, 0, 6, 20, 30), batch(T + 4, "Mix", 1, new_seq=1, running_req=5),
+             _decode_pages(T + 5, 1, 5, 50, 0), _decode_pages(T + 50, 0, 60, 99, 1)]  # the last outside the window
+    res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 10)])["w"]["ranks"]
+    assert res[0]["lines"] == {"Prefill": 1, "Mix": 0, "Decode": 2}
+    assert res[0]["running"] == {"median": 5, "max": 6} and res[0]["rows_max"] == 6
+    assert res[0]["queue"]["max"] == 2 and abs(res[0]["queue"]["share_gt0"] - 1 / 3) < 1e-9
+    kv = res[0]["kv"]
+    assert (kv["active_max"], kv["held_max"], kv["pages_total"]) == (20, 50, 100)
+    assert kv["active_share_max"] == 0.2 and kv["held_share_max"] == 0.5
+    assert kv["held_max_utc"] == ts(T + 3)
+    assert res[1]["lines"] == {"Prefill": 0, "Mix": 1, "Decode": 1} and res[1]["kv"]["active_share_median"] == 0.5
+    assert res[1]["mix_decode_rows"] == {"median": 4, "max": 4}
+
+
+def test_pressure_mix_decode_rows_slots_and_full_budget_rounds() -> None:
+    """Decode rows per Mix line, rows and queue maxima, and full-budget round times (two
+    consecutive extend lines both at the budget; the next line's kind does not matter)."""
+    lines = [batch(T + 0.00, "Mix", 0, new_seq=1, new_token=8000, running_req=33, queue_req=2),
+             batch(T + 0.05, "Mix", 0, new_seq=1, new_token=7000, running_req=31, queue_req=5),
+             batch(T + 0.10, "Prefill", 0, new_seq=2, new_token=8192, running_req=2),
+             batch(T + 0.30, "Mix", 0, new_seq=1, new_token=100, running_req=10),
+             batch(T + 0.50, "Decode", 0, running_req=12),
+             _decode_pages(T + 0.90, 0, 12, 10, 30)]
+    events = batch_log.parse_lines(lines)
+    r = batch_log.pressure(events, [("w", T, T + 10)])["w"]["ranks"][0]
+    assert r["lines"] == {"Prefill": 1, "Mix": 3, "Decode": 2}
+    assert r["mix_decode_rows"] == {"median": 30, "max": 32}
+    assert r["rows_max"] == 33 and r["queue"]["max"] == 5 and r["running"] == {"median": 12, "max": 12}
+    assert r["kv"]["active_share_max"] == 0.1 and r["kv"]["held_share_max"] == 0.4
+    # default budget: the largest #new-token (8192): no two consecutive lines at it
+    assert r["full_budget"]["budget"] == 8192 and r["full_budget"]["mix"]["n"] == 0
+    full = batch_log.pressure(events, [("w", T, T + 10)], budget=7000)["w"]["ranks"][0]["full_budget"]
+    assert full["mix"]["n"] == 2 and abs(full["mix"]["median_ms"] - 50.0) < 0.5  # Mix 8000 -> Mix 7000 -> Prefill 8192
+    assert full["prefill"]["n"] == 0  # the Prefill line's next line carries 100 tokens
+
+
+def test_pressure_retractions_and_request_prefix_cache_tokens_per_window() -> None:
+    """Scheduler retraction lines (spdlog, local time) and ts_request_finished lines carry no DP rank: per window."""
+    spd = lambda t, msg: f"[{datetime.datetime.fromtimestamp(t).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}] [info] {msg}\n"  # noqa: E731
+    fin = lambda t, rid, p, c: (f"[ts] {ts(t)}  INFO ts_control::output: event=ts_request_finished rid=\"{rid}\" "  # noqa: E731
+                                f"role=Mixed prompt_tokens={p} completion_tokens=7 finish_reason=\"length\" "
+                                f"cached_tokens={c} e2e_latency_s=1.0\n")
+    lines = [spd(T + 1, "[Scheduler] retract: suspended request a (5000 tokens) with its image"),
+             spd(T + 2, "[Scheduler] forced retraction of request b refused: its image does not fit"),
+             spd(T + 12, "[Scheduler] retract: suspended request c (10 tokens) with its image"),
+             fin(T + 3, "x", 1000, 600), fin(T + 4, "y", 3000, 0), fin(T + 13, "z", 50, 50),
+             batch(T + 5, "Decode", 0, running_req=1)]
+    assert [e["kind"] for e in batch_log.parse_lines(lines)] == ["Decode"]  # other modes do not see them
+    res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 10), ("v", T + 10, None)],
+                             batch_log.pressure_events(lines))
+    w, v = res["w"]["all"], res["v"]["all"]
+    assert (w["retract"], w["retract_refused"], w["requests_finished"]) == (1, 1, 2)
+    assert (w["prompt_tokens"], w["cached_tokens"], w["new_tokens"], w["cached_share"]) == (4000, 600, 3400, 0.15)
+    assert (v["retract"], v["requests_finished"], v["cached_share"]) == (1, 1, 1.0) and v["new_tokens"] == 0
+    assert res["v"]["ranks"] == {}
+
+
+def test_pressure_cli() -> None:
+    lines = [batch(T + 1, "Mix", 0, new_seq=1, new_token=8192, running_req=4, queue_req=1),
+             batch(T + 1.1, "Mix", 0, new_seq=1, new_token=8192, running_req=4), _decode_pages(T + 2, 0, 3, 40, 10),
+             batch(T + 3, "Prefill", 1, new_seq=2, new_token=900)]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        w = f"w={ts(T)},{ts(T + 10)}"
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w],
+                           capture_output=True, text=True, check=True)
+        assert "| w | 0 | 0/2/1 | 3/3 | 4 | 0/1 (0.333) | 3/3 | 40 (0.4000) | 50 (0.5000) | 100 | 8192 |" in p.stdout, p.stdout
+        assert "w all: retract=0" in p.stdout
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w, "--json"],
+                           capture_output=True, text=True, check=True)
+        res = json.loads(p.stdout)["w"]
+        assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
+
+
+def test_dp_transitions_pairs_ranks_and_counts_what_follows_an_all_prefill_round() -> None:
+    # Rounds 0.5 s apart; the ranks' lines of a round 1 ms apart. Kinds: PP, PM, PP, P-, MM, PP, PP; a Decode line of
+    # rank 1 does not make a round; the last line falls outside the window.
+    plan = [("Prefill", "Prefill"), ("Prefill", "Mix"), ("Prefill", "Prefill"), ("Prefill", None),
+            ("Mix", "Mix"), ("Prefill", "Prefill"), ("Prefill", "Prefill")]
+    lines = []
+    for i, kinds in enumerate(plan):
+        for rank, kind in enumerate(kinds):
+            if kind is not None:
+                lines.append(batch(T + 0.5 * i + 0.001 * rank, kind, rank, new_seq=1, new_token=8192))
+    lines += [batch(T + 1.75, "Decode", 1, running_req=2), batch(T + 20, "Prefill", 0, new_seq=1)]
+    want = {"ranks": [0, 1], "rounds": 7, "kinds": {"PP": 4, "PM": 1, "P-": 1, "MM": 1},
+            "after_all_prefill": {"PM": 1, "P-": 1, "PP": 1}}
+    assert batch_log.dp_transitions(batch_log.parse_lines(lines), T - 1, T + 10) == want
+    # --ranks 3: a rank without lines is "-" in every round
+    three = batch_log.dp_transitions(batch_log.parse_lines(lines), T - 1, T + 10, ranks=(0, 1, 2))
+    assert three["kinds"] == {"PP-": 4, "PM-": 1, "P--": 1, "MM-": 1} and three["after_all_prefill"] == {}
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-transitions", str(log),
+                            "--window", f"w={ts(T - 1)},{ts(T + 10)}"], capture_output=True, text=True, check=True)
+        assert json.loads(p.stdout) == {"window": "w", **want}
 
 
 if __name__ == "__main__":

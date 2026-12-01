@@ -18,6 +18,17 @@ esac
 S
 cat >> "$t/bin/python3" <<'S'
 echo "python3 cwd=$(basename "$PWD") hip=$HIP_VISIBLE_DEVICES args=$*"
+case "$*" in *orphan*)  # an engine as WireDriver starts one: its own session, TERM ignored, outlives pytest
+  setsid bash -c 'trap "" TERM; echo $$ > "$ORPHAN_PID.tmp"; mv "$ORPHAN_PID.tmp" "$ORPHAN_PID"; exec sleep 60' </dev/null >/dev/null 2>&1 &
+  for _ in $(seq 50); do [ -s "$ORPHAN_PID" ] && break; sleep 0.1; done
+  case "$*" in  # stop: pytest ignores TERM for IGNORE_SECONDS (0: dies on it); hang: runs until its timeout
+    *orphan_stop*) echo $$ > "$SLOW_PID"
+      if [ "${IGNORE_SECONDS:-3}" -gt 0 ]; then trap 'echo "pytest ignores TERM"' TERM
+        end=$((SECONDS + IGNORE_SECONDS)); while [ "$SECONDS" -lt "$end" ]; do sleep 0.2; done
+      else sleep 30; fi;;
+    *orphan_hang*) sleep 30;;
+  esac;;
+esac
 case "$*" in *--collect-only*)
   for i in $(seq "${WORLD_SIZE:-1}"); do echo "${@: -1}::test_x[ws${WORLD_SIZE:-1}-$i]"; done
   echo "${WORLD_SIZE:-1} tests collected in 0.05s"; exit 0;; esac
@@ -39,7 +50,7 @@ echo "[rank1]: 19 passed, 4 skipped in 9.10s"
 echo "torchrun: all ranks exited"
 S
 chmod +x "$t/bin/python3" "$t/bin/torchrun"
-for f in test_one fail_two test_dist slow_one slow_two; do : > "$t/ts/tokenspeed-kernel/test/$f.py"; done
+for f in test_one fail_two test_dist slow_one slow_two orphan_ok fail_orphan orphan_stop orphan_hang; do : > "$t/ts/tokenspeed-kernel/test/$f.py"; done
 export PATH="$t/bin:$PATH"
 unset HIP_VISIBLE_DEVICES  # cases 1-7 run as under the default all-eight lease
 
@@ -189,4 +200,54 @@ TESTS_JOB_REPORT_CHARS=A "$here/tests-job.sh" "$t/rA" "$t/ts" test/test_one.py >
 grep -q -- ' -rA test/test_one.py$' "$t/rA/test_one.log" || fail "TESTS_JOB_REPORT_CHARS=A: $(cat "$t/rA/test_one.log")"
 rc=0; TESTS_JOB_REPORT_CHARS='s -x' "$here/tests-job.sh" "$t/rX" "$t/ts" test/test_one.py >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && [ ! -e "$t/rX" ] || fail "a bad TESTS_JOB_REPORT_CHARS was not refused (exit $rc)"
+# --gpus N: one python3 -m pytest on the first N leased GPUs (a test that spawns its own ranks);
+# exclusive with --torchrun, and more GPUs than leased is a usage error
+HIP_VISIBLE_DEVICES=6,7 "$here/tests-job.sh" --gpus 2 "$t/g2" "$t/ts" test/test_dist.py >/dev/null
+grep -q '^python3 cwd=tokenspeed-kernel hip=6,7 args=-m pytest -q -p no:cacheprovider -rs test/test_dist.py$' "$t/g2/test_dist.gpus2.log" || fail "gpus2 argv: $(cat "$t/g2/test_dist.gpus2.log")"
+grep -Eq '^test/test_dist.py gpus=2 rc=0 ' "$t/g2/results.txt" || fail "gpus2 line: $(cat "$t/g2/results.txt")"
+rc=0; "$here/tests-job.sh" --gpus 2 --torchrun 2 "$t/g3" "$t/ts" test/test_dist.py >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/g3" ] || fail "--gpus with --torchrun was not refused (exit $rc)"
+rc=0; HIP_VISIBLE_DEVICES=6 "$here/tests-job.sh" --gpus 2 "$t/g4" "$t/ts" test/test_dist.py >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/g4" ] || fail "--gpus past the lease was not refused (exit $rc)"
+# 11. no process a file's pytest started outlives tests-job.sh, even one in its own session (setsid) that
+#     ignores SIGTERM: gone when it returns after a passed file, a failed file, a timeout, a SIGTERM to its
+#     process group (the lease stopping the job) while pytest ignores TERM, and soon after tests-job.sh is
+#     SIGKILLed; the results lines are as without the orphan
+export ORPHAN_PID=$t/orphan.pid
+gone() { local p; p=$(cat "$ORPHAN_PID"); ! kill -0 "$p" 2>/dev/null || { kill -KILL "$p"; fail "$1: setsid grandchild $p still running"; }; rm -f "$ORPHAN_PID"; }
+rm -f "$ORPHAN_PID"; TESTS_JOB_REAP_GRACE=1 "$here/tests-job.sh" "$t/o1" "$t/ts" test/orphan_ok.py >/dev/null || fail "orphan pass exit non-zero"
+gone "passed file"
+grep -Eq '^test/orphan_ok.py rc=0 [0-9]+s 3 passed, 1 skipped in 0.20s \| imports: ' "$t/o1/results.txt" || fail "orphan pass line: $(cat "$t/o1/results.txt")"
+rc=0; TESTS_JOB_REAP_GRACE=1 "$here/tests-job.sh" "$t/o2" "$t/ts" test/fail_orphan.py >/dev/null || rc=$?
+[ "$rc" -eq 1 ] || fail "orphan fail exit $rc, expected 1"
+gone "failed file"
+grep -Eq '^test/fail_orphan.py rc=1 [0-9]+s 1 failed, 2 passed in 0.10s \| ' "$t/o2/results.txt" || fail "orphan fail line: $(cat "$t/o2/results.txt")"
+rc=0; TESTS_JOB_TIMEOUT=1 TESTS_JOB_REAP_GRACE=1 "$here/tests-job.sh" "$t/o3" "$t/ts" test/orphan_hang.py >/dev/null || rc=$?
+[ "$rc" -eq 1 ] || fail "orphan timeout exit $rc, expected 1"
+gone "timed-out file"
+grep -Eq '^test/orphan_hang.py rc=124 ' "$t/o3/results.txt" || fail "orphan timeout line: $(cat "$t/o3/results.txt")"
+for ignore in 3 0; do  # pytest ignores TERM past the reap grace (SIGKILLed), or exits at once on TERM
+  rm -f "$SLOW_PID" "$ORPHAN_PID"
+  IGNORE_SECONDS=$ignore TESTS_JOB_REAP_GRACE=1 setsid "$here/tests-job.sh" "$t/o4$ignore" "$t/ts" test/orphan_stop.py test/test_one.py >/dev/null & job=$!
+  for _ in $(seq 50); do [ -s "$SLOW_PID" ] && [ -s "$ORPHAN_PID" ] && break; sleep 0.1; done
+  [ -s "$SLOW_PID" ] && [ -s "$ORPHAN_PID" ] || fail "orphan_stop did not start"
+  [ "$(ps -o pgid= -p "$job" | tr -d ' ')" = "$job" ] || fail "tests-job.sh is not its own process group"
+  o=$(cat "$ORPHAN_PID"); [ "$(cut -d' ' -f6 "/proc/$o/stat")" = "$o" ] || fail "the grandchild did not start its own session"
+  kill -TERM -- "-$job"; rc=0; wait "$job" || rc=$?
+  [ "$rc" -eq 143 ] || fail "group TERM (pytest ignores TERM ${ignore}s) exit $rc, expected 143"
+  gone "group TERM, pytest ignores TERM ${ignore}s"
+  ! kill -0 "$(cat "$SLOW_PID")" 2>/dev/null || fail "pytest still running after group TERM (ignores ${ignore}s)"
+  grep -Eq '^test/orphan_stop.py rc=[0-9]+ [0-9]+s stopped by SIGTERM; ' "$t/o4$ignore/results.txt" && [ "$(wc -l < "$t/o4$ignore/results.txt")" -eq 1 ] \
+    || fail "group TERM line: $(cat "$t/o4$ignore/results.txt")"
+done
+rm -f "$SLOW_PID" "$ORPHAN_PID"
+IGNORE_SECONDS=1 TESTS_JOB_REAP_GRACE=1 "$here/tests-job.sh" "$t/o5" "$t/ts" test/orphan_stop.py >/dev/null & job=$!
+for _ in $(seq 50); do [ -s "$SLOW_PID" ] && [ -s "$ORPHAN_PID" ] && break; sleep 0.1; done
+kill -KILL "$job"; wait "$job" 2>/dev/null || true
+for _ in $(seq 50); do kill -0 "$(cat "$ORPHAN_PID")" 2>/dev/null || break; sleep 0.1; done
+gone "tests-job.sh SIGKILLed"
+rc=0; TESTS_JOB_REAP_GRACE=x "$here/tests-job.sh" "$t/o6" "$t/ts" test/test_one.py 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/o6" ] || fail "a bad TESTS_JOB_REAP_GRACE was not refused (exit $rc)"
+# tests-job.sh is one main function run by its last line (a rewrite while a job runs cannot reach it)
+[ "$(tail -n 1 "$here/tests-job.sh")" = 'main "$@"; exit' ] || fail "tests-job.sh does not end with main \"\$@\"; exit"
 echo "test_tests_job.sh: all passed"

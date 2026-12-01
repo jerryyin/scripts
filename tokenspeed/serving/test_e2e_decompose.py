@@ -13,7 +13,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from log_fixtures import batch, evalscope_db, finish, finish_acc, ts, write_agentic_c1  # noqa: E402,F401
+from log_fixtures import (batch, evalscope_db, finish, finish_acc, hidden_decode_log,  # noqa: E402,F401
+                          lockstep_engine_log, ts, write_agentic_c1)
 
 
 def load(rel: str):
@@ -346,6 +347,34 @@ def test_step_table_bins_long_gaps_and_post_prefill() -> None:
         assert x["long_clean_gaps"]["n"] == 1 and abs(x["long_clean_gaps"]["excess_s"] - 1.6) < 1e-4
 
 
+def test_step_table_mix_rounds_when_no_clean_decode_gap_exists() -> None:
+    """--step-table on a mixed-round rank: every round is a Mix line, so no clean Decode gap exists; the
+    rank says why, and mix_rounds bins the Mix -> Mix gaps by decode rows and pools the full-budget ones."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    lines, t = [], T
+    for i in range(9):  # 4 decode rows + a 2044-token chunk (full budget 2048) every 300 ms, then 3 lighter rounds
+        full = i < 6
+        lines.append(batch(t, "Mix", 0, new_seq=1, new_token=2048 if full else 1000, running_req=5, seq=100000))
+        t += 0.3 if full else 0.1
+    lines.append(batch(t, "Decode", 0, running_req=4, gen=100.0, seq=100000))
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        st = e2e.step_table(str(log), 40, (T - 1, T + 30))
+        x = st["ranks"]["0"]
+        assert x["clean_all"]["n"] == 0 and "RECIPE_DECODE_LOG_INTERVAL=1" in x["no_clean_reason"]
+        m = x["mix_rounds"]
+        assert m["budget_tokens"] == 2048 and m["upper_bound"] is True
+        assert m["bins"]["d4/64k-128k"]["n"] == 8 and m["full_budget"]["n"] == 6
+        assert abs(m["full_budget"]["round_ms_median"] - 300.0) < 1e-3
+        assert abs(m["all"]["round_ms_median"] - 300.0) < 1e-3
+        md = e2e.step_markdown(st)
+        assert "| 0 | none | 0 | no clean Decode-to-Decode gap" in md
+        assert "| 0 | full budget (2048 tokens) | 6 | 300.00 [300.00, 300.00] |" in md, md
+        assert "all (upper bound: decode-log-interval > 1) | 8 |" in md
+
+
 def test_window_finish_split_needs_every_running_request_finished() -> None:
     """Two requests running, one Finish line between two Decode lines: the other request keeps
     decoding, so the gap stays decode (no idle); after the second Finish the wait is idle."""
@@ -671,3 +700,226 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def _pctl(values, p):
+    """InferenceX's linear-interpolation percentile (infx/results/agentic/common.py), p in 0-100."""
+    v = sorted(values); k = (len(v) - 1) * p / 100; f = int(k)
+    return v[f] if f + 1 >= len(v) else v[f] + (k - f) * (v[f + 1] - v[f])
+
+
+def _export(path, rows):
+    """profile_export.jsonl rows (phase, start_s, ttft_ms, end_s, isl, osl, itl_ms, agent_depth, error)."""
+    out = []
+    for phase, start, ttft, end, isl, osl, itl, depth, err in rows:
+        rec = {"metadata": {"benchmark_phase": phase, "request_start_ns": int(start * 1e9),
+                            "request_end_ns": int(end * 1e9), "agent_depth": depth},
+               "metrics": {"time_to_first_token": {"value": ttft}, "input_sequence_length": {"value": isl},
+                           "output_sequence_length": {"value": osl},
+                           "full_response_inter_token_latency": {"value": itl}}}
+        if err:
+            rec["error"] = {"type": "x"}
+        out.append(json.dumps(rec) + "\n")
+    Path(path).write_text("".join(out))
+
+
+def test_predict_intvty_binned_flat_and_overlap_terms() -> None:
+    """--predict-intvty: ITL_i = s_i ceil((OSL_i - 1) / A) / (OSL_i - 1); s_i the batch-1 step of
+    the request's context bucket (bins with >= 3 gaps, else clean_all), with the overlap term
+    (1 - f_i) s_bs1 + f_i s_bs2; interactivity = 1 / InferenceX percentile; decode tokens by context."""
+    e2e = load("e2e_decompose.py")
+    st = {"log": "x", "ranks": {"0": {
+        "clean_all": {"accept_len_mean": 3.5, "step_ms_median": 10.0},
+        "clean_steps": {"bs1/256k-512k": {"n": 5, "step_ms_median": 10.5},
+                        "bs1/0k-32k": {"n": 2, "step_ms_median": 9.0},     # n < 3: clean_all instead
+                        "bs2/256k-512k": {"n": 4, "step_ms_median": 12.0}}}}}
+    with tempfile.TemporaryDirectory() as d:
+        pe = Path(d) / "profile_export.jsonl"
+        _export(pe, [("warmup", -5, 0, 1.1, 1000, 50, 9.0, 0, False),        # overlaps r1's decode by 1.0 s
+                     ("profiling", 0, 100, 10, 300000, 701, 3.1, 0, False),   # r1: 256k-512k, 200 rounds
+                     ("profiling", 2, 0, 3, 5000, 100, 9.9, 0, True),         # errored: neither request nor overlap
+                     ("profiling", 5, 0, 7.5, 10000, 351, 3.3, 1, False),     # r2: subagent inside r1, 100 rounds
+                     ("profiling", 20, 0, 21, 10000, 1, 1.0, 0, False)])      # OSL 1: no ITL
+        x = e2e.predict_intvty(st, str(pe))
+    r1, r2 = 10.5e-3 * 200 / 700, 10.0e-3 * 100 / 350
+    f1 = (1.0 + 2.5) / 9.9
+    o1 = ((1 - f1) * 10.5e-3 + f1 * 12.0e-3) * 200 / 700
+    o2 = 12.0e-3 * 100 / 350  # f = 1, no bs2 bin of 0k-32k: the median of the bs2 bins
+    assert (x["n_requests"], x["accept_len"], x["step_bs2_ms"]) == (2, 3.5, 12.0)
+    assert math.isclose(x["pred_median"], 1 / _pctl([r1, r2], 50)) and math.isclose(x["pred_p90"], 1 / _pctl([r1, r2], 90))
+    flat = [10e-3 * 200 / 700, 10e-3 * 100 / 350]
+    assert math.isclose(x["pred_flat_p90"], 1 / _pctl(flat, 90))
+    assert math.isclose(x["pred_overlap_median"], 1 / _pctl([o1, o2], 50))
+    assert math.isclose(x["pred_overlap_p90"], 1 / _pctl([o1, o2], 90))
+    assert math.isclose(x["export_p90"], 1 / _pctl([3.1e-3, 3.3e-3], 90))
+    assert math.isclose(x["a_over_step"], 350.0)
+    assert x["by_agent_depth"]["1"]["n"] == 1 and x["by_agent_depth"]["1"]["mean_overlap"] == 1.0
+    assert math.isclose(x["by_agent_depth"]["0"]["mean_overlap"], f1)
+    assert {k: v["tokens"] for k, v in x["decode_tokens_by_context"].items()} == {"0k-32k": 351, "256k-512k": 701}
+    md = e2e.predict_intvty_markdown([("p", x)]).splitlines()
+    assert md[2].startswith("| p | 3.500 | 10.00 | 12.00 | 350.0 |"), md[2]
+    assert "| 256k-512k | 66.6% |" in md
+
+
+def test_predict_intvty_cli_and_existing_output_unchanged() -> None:
+    """--predict-intvty on the AgentX C=1 fixture adds its section after the step table and intvty_prediction to
+    the JSON; without it the stdout and JSON carry neither."""
+    with tempfile.TemporaryDirectory() as d:
+        write_agentic_c1(d)
+        log, pe = Path(d) / "server.log", Path(d) / "profile_export.jsonl"
+        base = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--window-from-aiperf", str(pe),
+                "--step-table", "--decode-log-interval", "40"]
+        plain = subprocess.run(base + ["--out-json", str(Path(d) / "a.json")], capture_output=True, text=True, check=True)
+        pred = subprocess.run(base + ["--out-json", str(Path(d) / "b.json"), "--predict-intvty"],
+                              capture_output=True, text=True, check=True)
+        assert pred.stdout.startswith(plain.stdout)
+        assert "intvty" not in plain.stdout and "intvty_prediction" not in json.loads((Path(d) / "a.json").read_text())[0]
+        extra = pred.stdout[len(plain.stdout):].splitlines()
+        assert extra[0] == "== interactivity prediction (--predict-intvty)"
+        x = json.loads((Path(d) / "b.json").read_text())[0]["intvty_prediction"]
+        assert x["accept_len"] == 3.5 and math.isclose(x["step_ms"], 10.66, abs_tol=1e-3)
+        bad = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--predict-intvty",
+                              "--out-json", str(Path(d) / "c.json")], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--predict-intvty needs --step-table" in bad.stderr
+
+
+def _flat(d, prefix=""):
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def test_decode_log_interval_keeps_hidden_decode_out_of_prefill() -> None:
+    """With --decode-log-interval > 1 a Prefill -> Prefill gap's excess over the chunk median is unattributed, not
+    prefill; with 1 (or not given) the whole gap stays prefill, and only the new fields differ."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T)))
+        base, one, forty = (e2e.decompose(str(log), 8192, decode_log_interval=n) for n in (None, 1, 40))
+        x0, x1, x40 = (r["ranks"]["0"] for r in (base, one, forty))
+        assert abs(x0["prefill_time_s"] - (0.3 + 0.6 + 0.2 + 0.1)) < 1e-4  # tail chunk at c_med
+        assert x0["prefill_gap_excess"] is None and x0["unattributed_s"] == 0.0
+        assert base["warnings"] and "not given" in base["warnings"][0] and not one["warnings"]
+        new = {"decode_log_interval", "prefill_gap_rule", "warnings"}
+        assert {k: v for k, v in base.items() if k not in new} == {k: v for k, v in one.items() if k not in new}
+        assert abs(x40["prefill_time_s"] - (x0["prefill_time_s"] - 0.5)) < 1e-4
+        assert abs(x40["unattributed_s"] - 0.5) < 1e-4 and x40["prefill_gap_excess"]["n_gaps"] >= 1  # + timestamp noise
+        assert x40["prefill_gap_excess"]["hidden_decode_s"] == 0.0
+        assert "> 1" in forty["warnings"][0] and "server started with --decode-log-interval 1" in forty["warnings"][0]
+        assert "RECIPE_" not in forty["warnings"][0]
+        # the fields this rule changes on this fixture; every other existing field keeps its value
+        f0, f40 = _flat({k: v for k, v in base.items() if k not in new}), _flat({k: v for k, v in forty.items() if k not in new})
+        changed = {k for k in f0 if f0[k] != f40.get(k) and not (isinstance(f0[k], float) and abs(f0[k] - f40[k]) < 1e-9)}
+        assert changed == {"ranks.0.prefill_time_s", "ranks.0.prefill_overhead_vs_chunk_model_s",
+                           "ranks.0.prefill_tok_per_s_while_prefilling", "ranks.0.unattributed_s",
+                           "ranks.0.fractions.prefill", "ranks.0.fractions.unattributed",
+                           "sum.max_rank_prefill_plus_decode_s", "sum.mean_prefill_time_s",
+                           "sum.max_rank_prefill_plus_decode_plus_between_wave_idle_s"}, changed
+        assert abs(x40["idle_s"] - x0["idle_s"]) < 1e-9 and x40["decode_time_s"] == x0["decode_time_s"]
+        span = x40["span_s"]
+        assert abs(x40["prefill_time_s"] + x40["decode_time_s"] + x40["idle_s"] + x40["unattributed_s"] - span) < 1e-9
+
+
+def test_decode_log_interval_finish_in_gap_is_hidden_decode() -> None:
+    """Single-rank window mode: a Finish line inside the long Prefill -> Prefill gap proves a decode round ran
+    there, so the excess is hidden decode (decode time), not unattributed."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T, finish_in_gap=True)))
+        win = (T, T + 2.4)
+        x0 = e2e.decompose(str(log), window=win)["ranks"]["0"]
+        x40 = e2e.decompose(str(log), window=win, decode_log_interval=40)["ranks"]["0"]
+        g = x40["prefill_gap_excess"]
+        assert g["n_hidden_decode_gaps"] == 1 and abs(g["hidden_decode_s"] - 0.5) < 1e-4
+        assert x40["unattributed_s"] < 1e-5  # timestamp noise only
+        assert abs(x40["decode_time_s"] - (x0["decode_time_s"] + 0.5)) < 1e-4
+        assert abs(x40["prefill_time_s"] - (x0["prefill_time_s"] - 0.5)) < 1e-4
+
+
+def test_cli_warns_on_decode_log_interval_above_one() -> None:
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(hidden_decode_log(T)))
+        cmd = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--prompt-tokens", "8192",
+               "--out-json", str(Path(d) / "o.json")]
+        p = subprocess.run(cmd + ["--decode-log-interval", "40"], capture_output=True, text=True, check=True)
+        assert "WARNING" in p.stderr and "unattributed=0.50s" in p.stdout
+        assert json.loads((Path(d) / "o.json").read_text())[0]["ranks"]["0"]["unattributed_s"] > 0.49
+        p = subprocess.run(cmd + ["--decode-log-interval", "1"], capture_output=True, text=True, check=True)
+        assert "WARNING" not in p.stderr and "unattributed=" not in p.stdout
+
+
+def test_decode_log_interval_uses_a_valid_interval_fit_for_peer_wait_and_decode() -> None:
+    """Two attention-DP ranks at decode log interval 40: batch_log.py interval-fit is valid, so inside its kept
+    intervals prefill, decode and peer_wait_s are the fit's and unattributed_s is the line rule's outside them; the
+    split still sums to the span and peer-wait matches the generator's share. Written with interval 1, the log gives
+    the same fields at --decode-log-interval 1 as without the flag, with no fit."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        lines, truth = lockstep_engine_log(T, rounds=8000, interval=40)
+        log.write_text("".join(lines))
+        end = max(e["ts"] for e in e2e.parse_lines(lines))
+        r = e2e.decompose(str(log), window=(T, end), decode_log_interval=40)
+        assert r["interval_fit"]["valid"] and "interval fit valid" in r["warnings"][-1]
+        for k, x in r["ranks"].items():
+            f = x["interval_fit"]
+            assert x["unattributed_s"] < 0.25 * f["line_rule"]["unattributed_s"]
+            assert abs(x["peer_wait_s"] / f["covered_s"] - truth[int(k)]["peer_wait_s"] / truth[int(k)]["span_s"]) < 0.01
+            assert abs(x["prefill_time_s"] - (f["line_rule"]["prefill_time_s"] - f["line_rule_covered"]["prefill_s"]
+                                              + f["own_prefill_s"])) < 1e-9
+            total = (x["prefill_time_s"] + x["decode_time_s"] + x["peer_wait_s"] + x["unattributed_s"] + x["idle_s"]
+                     + x["interval_fit_residual_s"])
+            assert abs(total - x["span_s"]) < 1e-6
+            assert abs(sum(x["fractions"].values()) - 1) < 1e-9
+        # the single-rank fixture: not valid, nothing replaced
+        one = Path(d) / "one.log"
+        one.write_text("".join(hidden_decode_log(T)))
+        r1 = e2e.decompose(str(one), 8192, decode_log_interval=40)
+        assert not r1["interval_fit"]["valid"] and r1["ranks"]["0"]["interval_fit"] is None
+        assert r1["ranks"]["0"]["peer_wait_s"] == 0.0 and "not valid" in r1["warnings"][-1]
+        lines1, _ = lockstep_engine_log(T, rounds=4000, interval=1)
+        log.write_text("".join(lines1))
+        end = max(e["ts"] for e in e2e.parse_lines(lines1))
+        base, n1 = (e2e.decompose(str(log), window=(T, end), decode_log_interval=n) for n in (None, 1))
+        new = {"decode_log_interval", "prefill_gap_rule", "warnings"}
+        assert n1["interval_fit"] is None
+        assert {k: v for k, v in base.items() if k not in new} == {k: v for k, v in n1.items() if k not in new}
+
+
+def test_predict_intvty_rank_without_clean_decode_step_exits_with_reason() -> None:
+    """A rank whose clean_all has no step (only Prefill lines, as on an attention-DP rank that served no decode in
+    the window) ends --predict-intvty with its reason, not a TypeError; the decoding rank still predicts."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    lines = [batch(T, "Prefill", 0, new_seq=1, new_token=4000, running_req=1),
+             batch(T + 0.5, "Prefill", 0, new_seq=1, new_token=4000, running_req=2)]
+    lines += [batch(T + 1.0 + 0.01 * i, "Decode", 1, running_req=1, acc=3.0, seq=5000) for i in range(6)]
+    with tempfile.TemporaryDirectory() as d:
+        log, pe = Path(d) / "server.log", Path(d) / "profile_export.jsonl"
+        log.write_text("".join(lines))
+        _export(pe, [("profiling", T + 0.9, 5, T + 1.06, 5000, 16, 3.3, 0, False)])
+        st = e2e.step_table(str(log), 1)
+        assert st["ranks"]["0"]["clean_all"]["step_ms_median"] is None and st["ranks"]["1"]["clean_all"]["n"] == 4
+        try:
+            e2e.predict_intvty(st, str(pe))
+            raise AssertionError("predict_intvty returned for a rank without a clean decode step")
+        except SystemExit as e:
+            assert "rank 0 has no clean decode step or acceptance for --predict-intvty" in str(e)
+        x = e2e.predict_intvty(st, str(pe), rank=1)
+        assert x["accept_len"] == 3.0 and math.isclose(x["step_ms"], 10.0, rel_tol=1e-6)
+        cli = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--step-table",
+                              "--decode-log-interval", "1", "--predict-intvty", "--intvty-export", str(pe),
+                              "--out-json", str(Path(d) / "x.json")], capture_output=True, text=True)
+        assert cli.returncode == 1 and "TypeError" not in cli.stderr
+        assert "rank 0 has no clean decode step or acceptance for --predict-intvty" in cli.stderr

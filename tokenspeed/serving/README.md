@@ -11,12 +11,182 @@ recipes in `apps/inference_engine_benchmark/recipes/`, `skills/inference_engine/
 
 | Path | Measures |
 | --- | --- |
-| `batch_log.py` | The one parser of the server log (`Prefill`/`Mix`/`Decode batch.` lines and `Finish!` lines: `Finish! RequestStats(...)`, or, in builds that log only the request's mean accepted tokens per verify step (TokenSpeed `1be88db0a7b020d1cc45241eb02935c03d692335`), `Finish! Accept_num_tokens_avg: X`, read as a Finish event with stats `{"acc_len": X}` and no prompt/output token counts) and a log follower; every tool below imports it, and `acceptance_by_rid` is the one reader of per-request acceptance (the `acc_len` of either Finish form, by request id) for `e2e_decompose.py --accept-server-log` and `correctness/compare_outputs.py --accept-server-log`. `batch_log.py dp-spread LOG --window NAME=START[,END] ...` sums `#new-seq` of the Prefill lines per attention-DP rank in each time window (how evenly data-parallel placement spread a run's prefill work). `#new-seq` is the round's extend rows (TokenSpeed `ts-control/src/batch_log.rs`), so these are prefill rows, not requests: a prompt chunked over k rounds counts k times, a request prefilled only in Mix rounds (beside decode rows) not at all, and the lines carry no request id to count requests exactly; `--tokens` adds per window and rank (and `all`), over the Prefill and Mix lines, the prompt tokens prefilled (`#new-token`, which on a Mix line also holds its decode rows' tokens) and served from the prefix cache (`#cached-token`, counted on a request's first chunk), `cached_share` = cached / (cached + prefilled) (a lower bound of the prompt tokens' cache share), `mix_new_seq` and the Prefill, Mix and cache-hit line counts (whether later turns of a session reach the rank holding their prefix), and `--requests NAME=N` (the window's request count from the client, e.g. AIPerf's profiled requests) prefilled and cached tokens per request; `batch_log.py line-gaps THRESHOLD_S LOG...` lists per log and rank every gap above THRESHOLD_S s between consecutive batch lines with both lines' kinds and log timestamps (the times of prefill-chunk stalls); `batch_log.py prefill LOG --benchmark-json BJ [--chunk-cost] [--tail]` reads prefill points (one wave, one output token, e.g. amd-tracking's matrix with `--output-tokens 1 --prefill-summary`) from the log: per-rank chunks, chunk times and request split, validity (prefill tokens = B x L and no prefix-cache hit: RequestStats `cache_tokens == 0` when the log has RequestStats, else every Prefill/Mix line's `#cached-token == 0`; the source used is printed) and batching (steps, most requests present at once, per-step `new_seq/new_token`) |
-| `sustained/` | A multi-turn agentic load replayed with EvalScope for a fixed duration, and the decode batch sizes the server actually ran (`build_workload.py`, `run_sustained.sh`, `analyze_sustained.py`, whose `--steady A:B` also gives client metrics over a steady window and `--instances` conversation counts); `prefix_reuse.py` measures how often later turns reuse their previous turn's cached prefix under data-parallel placement; both read the EvalScope database through `evalscope_db.py`, which also defines the steady window (each output names its anchor); `DATASET.md` characterises `lightseekorg/agentic-dataset` |
-| `e2e_decompose.py` | Split one serving run's server log into per-rank prefill, decode and idle time, with residency, the round time at full batch and per rank `prefill_to_decode_gap_s` (count, median and largest gap between a Prefill/Mix line and the next Decode line, with both line timestamps, and the stalls above max(2 x (chunk + Decode-line interval), 1 s): a request stalled between its last chunk and its first decode); the busiest rank of a run is the one with the largest prefill + decode time in every table, model and fit. `--samples SAMPLES_JSONL` (amd-tracking `gpu_admission.py` admission samples, repeatable) adds to each stall the GPU activity of `../../profiling/gpu_activity.py` before, during and after it. `--benchmark-json` slices a whole log per phase of an amd-tracking EvalScope matrix run (a phase repeated across concurrencies, a matrix ladder, per point as `PHASE-cC`, slice `PHASE-cC.log`); `--markdown` prints one row per run. `--predict` models a closed-loop benchmark (R requests of L/O tokens at concurrency C) from prefill and decode measurements (`--prefill NAME=` an amd-tracking matrix `--prefill-summary` `benchmark.json`, `--tpot NAME=CFG:` a number or `CSV@POINT` of a `report_retained_kv.py --repetitions-only` table) and swaps measured terms between configurations. `--chunk-model` fits a chunk-time line t(x) = a + b x (`--chunk-fit NAME=JSON[,JSON]`, with its fixed share a/t(x) and its [min, max] over repetitions, or a stated `--chunk-line NAME=A_MS:B_US`) and what-ifs chunk size and placement (`--chunk-scenario NAME=LINE:CHUNK:GROUPS[:DECODE]` per `--concurrency-list` C). `--point-table JSON...` with `--decode-log-interval N` tabulates this tool's JSON per run: the busiest rank's chunks x median chunk ms, the full-batch decode round (Decode-line gap / N, upper median over ranks) and the largest `prefill_to_decode_gap_s`. `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`, `--decode-log-interval N` and per-request acceptance (`--accept-requests LABEL=JSONL` from amd-tracking `evalscope_degeneracy.py --requests`, optionally `--accept-server-log LABEL=LOG`) the decode part splits further into decode-step, DSpark-acceptance and other parts, with the acceptance taken as the harmonic mean of per-request values from one source for both sides of a pair (see the module docstring for the formulas). `--window-from-aiperf PROFILE_EXPORT` (one per `--log`) decomposes only an AIPerf `profile_export.jsonl` profiling phase (first request start to last request end, over the records InferenceX's agentic aggregate counts: no `benchmark_phase` is profiling, errored records dropped) instead of the start/end rules, which assume fixed-length requests (agentic runs such as InferenceX AgentX), and reports the window's Finish lines (`window_finish_lines`: count, mean nonzero `acc_len`, requests with `acc_len` 0); on a single-rank log (Finish lines carry no DP rank) a gap holding Finish lines for every request running at its start ends decode at the last of them and counts the rest as idle between waves (`finish_split_gaps` per rank: how many gaps, how many start at a Prefill/Mix line such as a turn shorter than one Decode-line interval, and the prefill, decode and idle seconds they were given); `--step-table` (with `--decode-log-interval N`, rounds per Decode line) gives the decode round time from consecutive Decode lines of each rank (gap / N), binned by running batch and context (`avg_seq_len` bucket) over clean gaps only (no Prefill/Mix line of any rank between or just before them, same batch at both ends), with accepted tokens per round and ms per token per request, and per rank all clean gaps pooled (`clean_all`: n, median, p10, p90, min, max; the table's `all` row when there is more than one bin); it lists clean gaps above 1.5x their bin's median (pauses with no logged prefill), counts prefill-held gaps and their excess over the clean step, and Prefill/Mix rounds run while decode requests were resident. It generalizes the full-batch round time above to every batch size, for variable-batch (agentic) runs |
+| `batch_log.py` | The one parser of the server log and a log follower; every tool below imports it, and `acceptance_by_rid` is the one reader of per-request acceptance. Modes: `dp-spread` (prefill rows and, with `--tokens`, prefilled and prefix-cached tokens per attention-DP rank and time window), `line-gaps` (gaps between batch lines above a threshold), `prefill` (prefill points: chunks, chunk times, validity, batching), `interval-fit` (prefill round cost and each rank's own prefill / peer-wait / decode split from the exact round count between Decode lines), `round-sizes` (prefill round sizes and the gap envelope by size), `dp-transitions` (attention-DP round kinds per rank and what follows an all-Prefill round) and `pressure` (round kinds, request slots, queue, decode rows per Mix line, KV-page peaks and full-budget round times per rank; retractions and request-level prefix-cache tokens per window). [Details](#batch_logpy) |
+| `sustained/` | A multi-turn agentic load replayed with EvalScope for a fixed duration, and the decode batch sizes the server actually ran (`build_workload.py`, `run_sustained.sh`, `analyze_sustained.py`, whose `--steady A:B` also gives client metrics over a steady window and `--instances` conversation counts); `prefix_reuse.py` measures how often later turns reuse their previous turn's cached prefix under data-parallel placement; both read the EvalScope database through `evalscope_db.py`, which also defines the steady window (each output names its anchor) and, as `evalscope_db.py full-batch-itl DB`, gives the ITL of a fixed batch over the window where all its requests decode at once (test `test_full_batch_itl`); `DATASET.md` characterises `lightseekorg/agentic-dataset` |
+| `e2e_decompose.py` | Split one serving run's server log into per-rank prefill, decode and idle time, per phase of an amd-tracking matrix run or over an AIPerf profiling window; the decode round time by batch and context (`--step-table`) and the interactivity it predicts (`--predict-intvty`); a closed-loop prediction from prefill and decode measurements (`--predict`), chunk-time what-ifs (`--chunk-model`) and the split of a latency gap into TTFT, decode-step and acceptance parts (`--accept-split`). [Details](#e2e_decomposepy) |
 | `claim_run.py` | Runs several serving configurations on ONE GPU claim. `run` has amd-tracking `manage_server.py run --config FILE [--client ...] --emit-job` write one job per `--config NAME=FILE` (run dir `OUT/NAME`), records every input in `OUT/plan.json` and queues one `board/gpu-queue add --count N --idle-by --confirm [--hold-busy-free-cap --hold-gate-ranks]` job, `claim_run.py job OUT/plan.json`, which on the claimed GPUs, with core files off, per configuration in order: skips it when `OUT/STOP` exists or fewer than its `--min-seconds` remain before `--deadline-utc`, refuses a `--forbid-env` match in the job environment, waits until the GPUs have had no other user's KFD process for `--quiet-seconds` (amd-tracking `gpu_admission.py quiet`, giving up `--min-seconds` before the deadline, own = the job's group and `GPU_ADMISSION_OWN_PGIDS`, verdict in `OUT/quiet-NAME.json`), runs the emitted job in its own session (killed at the deadline), whose `manage_server.py run` refuses to start unless the TokenSpeed worktree is at `--tokenspeed-commit` without changes (emitted with `--require-tokenspeed-commit` and `--require-clean-tokenspeed`), and stops what it left: the session and, if `manage_server.py status` says it is up or fails, the server (`manage_server.py stop`); SIGTERM, SIGINT or SIGHUP (gpu-queue's process group stopped) stops both the same way, records the configuration as stopped and exits 128+signal. `OUT/STOP` is written on a foreign process during the wait of a `--stop-on-foreign NAME` configuration (guard needed; `quiet --stop-on-foreign` ends the wait at that sighting), a tree manage_server refused (run.json status `tokenspeed-source-refused`), a forbidden variable or an out-of-memory line in the server log; per configuration results in `OUT/claim-run.json`. `--start-method guarded` needs the hold options, puts `board/memgate` first on `PYTHONPATH` and names TokenSpeed's gate table `tokenspeed/memgate-gates.json` in `GPU_HOLD_GATE_TABLE`. After the queue job (or `claim_run.py post OUT/plan.json`), into `OUT/post/`: `--facts` (`manage_server.py facts --markdown --recompute`), `--decompose CLIENT` (`e2e_decompose.py --benchmark-json`, with `--prompt-tokens`, `--decode-log-interval`), `--summarize CLIENT` (`range_compare.py summarize --summary-key --summary-metric --summary-where`) and `--post-command CMD` (with `CLAIM_RUN_DIR_<NAME>` set, for comparisons across runs: `range_compare.py compare`, `decide.py`). Every campaign value is a required input; `--dry-run` prints every command, the in-claim steps included, and writes nothing |
 | `correctness/` | Greedy-output consistency: `greedy_prompts.py` builds a seeded prompt set from a text corpus, `greedy_client.py` records outputs for it, `compare_outputs.py` compares runs token by token (`--pair` for several, `--cache-free` for prompts without prefix-cache hits, `--key prompt_sha256 --where concurrency=1` to pair amd-tracking `evalscope_degeneracy.py --requests` records of two serving runs by prompt, with each side's acceptance and loop period, `--rows` for every row, `--accept-test` for acceptance distributions, paired tests and looping per prompt with a Wilson interval, `--accept-server-log LABEL=LOG` for the server's per-request acceptance), `probe.py` asks the server for its own top-1 token where two outputs first diverge (`--mode decode-path`, `--mode teacher-forced`, `--summarize`); `eval_agreement.py` asks whether configurations agree on an EvalScope accuracy benchmark (per-repetition scores from a `manage_server.py` run, then a binomial agreement verdict per pair; `compare --counts-from-summary` from the summaries' counts alone, `--admissible-only` without repetitions whose window was not admissible) |
 | `decide.py` | Whether configuration X beat a reference REF at each point: from per-repetition benchmark tables, the ratio of medians with a percentile bootstrap interval (`../../numerics/range_compare.py`; at least `--min-repetitions` 5 per side, else `incomplete`), `won` / `lost` / `no verdict`, and three flags read from the owners' outputs: the acceptance share of `e2e_decompose.py --accept-split`, disjoint looping intervals of `correctness/compare_outputs.py --accept-test`, and a canonical-table range verdict opposite to the decision; a flagged point takes a re-run's word (`--rerun-*`) |
+
+### `batch_log.py`
+
+Parses `Prefill`/`Mix`/`Decode batch.` lines and `Finish!` lines: `Finish! RequestStats(...)`, or, in
+builds that log only the request's mean accepted tokens per verify step (TokenSpeed
+`1be88db0a7b020d1cc45241eb02935c03d692335`), `Finish! Accept_num_tokens_avg: X`, read as a Finish
+event with stats `{"acc_len": X}` and no prompt/output token counts. `batch_log.py LOG` prints the count
+of each kind. `acceptance_by_rid` is the one reader of per-request acceptance (the `acc_len` of either
+Finish form, by request id), for `e2e_decompose.py --accept-server-log` and
+`correctness/compare_outputs.py --accept-server-log`.
+
+What the batch-line fields count (TokenSpeed `ts-control/src/batch_log.rs`): `#new-seq` is the round's
+extend rows, so a prompt chunked over k rounds counts k times and a request prefilled only in Mix rounds
+(beside decode rows) not at all; the lines carry no request id to count requests exactly.
+
+- `dp-spread LOG --window NAME=START[,END] ...` sums `#new-seq` of the Prefill lines per attention-DP
+  rank in each time window: how evenly data-parallel placement spread a run's prefill work, in prefill
+  rows, not requests.
+  - `--tokens` adds per window and rank (and `all`), over the Prefill and Mix lines: the prompt tokens
+    prefilled (`#new-token`, which on a Mix line also holds its decode rows' tokens) and served from the
+    prefix cache (`#cached-token`, counted on a request's first chunk), `cached_share` = cached /
+    (cached + prefilled) (a lower bound of the prompt tokens' cache share), `mix_new_seq`, and the
+    Prefill, Mix and cache-hit line counts (whether later turns of a session reach the rank holding
+    their prefix).
+  - `--requests NAME=N` (with `--tokens`; the window's request count from the client, e.g. AIPerf's
+    profiled requests) adds prefilled and cached tokens per request.
+- `line-gaps THRESHOLD_S LOG...` lists per log and rank every gap above THRESHOLD_S s between
+  consecutive batch lines, with both lines' kinds and log timestamps (the times of prefill-chunk stalls).
+- `prefill LOG --benchmark-json BJ [--chunk-cost] [--tail]` reads prefill points (one wave, one output
+  token, e.g. amd-tracking's matrix with `--output-tokens 1 --prefill-summary`) from the log: per-rank
+  chunks, chunk times and request split; validity (prefill tokens = B x L and no prefix-cache hit:
+  RequestStats `cache_tokens == 0` when the log has RequestStats, else every Prefill/Mix line's
+  `#cached-token == 0`; the source used is printed); and batching (steps, most requests present at once,
+  per-step `new_seq/new_token`).
+- `interval-fit LOG --window NAME=START,END --decode-log-interval N [--no-lockstep] [--trim-mad 4]
+  [--peer-tol-ms 50]` is the one fit of prefill round cost over a serving log. The engine counts every
+  round, logs every Prefill/Mix round and a decode round only when its count is a multiple of N
+  (TokenSpeed `tokenspeed-engine/crates/ts-control/src/batch_log.rs` `log_dispatch`), so two consecutive
+  Decode lines of a rank enclose exactly N x k rounds, p of them its Prefill/Mix lines, with
+  ceil((p + q) / N) <= k <= p + 1; under attention DP (more than one rank) q more are rounds in which
+  only a peer prefilled (ranks dispatch a round within `--peer-tol-ms` of each other and step together).
+  It fits interval time = prefill rounds x (fixed + per request + per new token + per cached token) +
+  decode rounds x (d0 + d1 x running), drops intervals beyond `--trim-mad` x max(MAD, 1 ms), and splits
+  each rank's kept intervals into own prefill (per term), peer-wait (its decode rounds lasting a peer's
+  prefill) and decode. The fit is `valid` when the log has at least 2 ranks (one replica's idle time
+  between turns falls inside Decode-line intervals and would be fitted as prefill), at least 20 intervals
+  are kept and at most 20% dropped, R^2 >= 0.95, every rank's kept intervals cover at least 80% of the
+  window, and the fit is physical (a one-request prefill round, the cost per new token and the decode
+  round between 0 and the largest batch all positive; no negative split term); `invalid_reasons` says
+  which failed. `e2e_decompose.py --decode-log-interval N` (N > 1) uses a valid fit (below). At N = 1 the
+  count is exact (k = p + 1).
+- `round-sizes LOG --window NAME=START,END` gives per rank how big prefill rounds are (share at the
+  largest `#new-token`, under 1024 and 4096 tokens, `#new-seq` and tokens per request, queue after the
+  round) and the Prefill -> Prefill gap envelope (p10, median, p90) by `#new-token` bin, whose p10 bounds
+  a round's own time from above. Prefix-cache shares are `dp-spread --tokens`'.
+- `dp-transitions LOG --window NAME=START,END [--tol-s 0.02] [--ranks N]` pairs the attention-DP ranks'
+  Prefill/Mix lines into rounds (a rank's line dispatched within `--tol-s` of the round's first line, the
+  pairing `interval-fit` uses), labels each round with one letter per rank (`P` every row extends, `M` decode
+  rows ride along, `-` no line: the rank decoded or idled) and prints as JSON the count of each round kind and
+  of the kinds of the round after an all-`P` round (the only kind in which every rank runs an extend-only
+  batch). Ranks default to those with a batch line in the window. Decode-only rounds are not counted: a
+  Decode line is written only every decode log interval.
+- `pressure LOG --window NAME=START[,END] ... [--budget N] [--json]` is the one reader of what bounds the
+  scheduler in a window, per attention-DP rank: line counts by kind (Prefill, Mix, Decode); request slots
+  (`#running-req` of the Decode lines, median and max, and the most rows any round held: a Prefill/Mix
+  line's `#running-req` is its round's rows, extend rows included) and the queue (`#queue-req` median, max
+  and share of lines with a queue); decode rows per Mix line (`#running-req - #new-seq`); the KV pool from
+  the Decode lines' `#pages(active/cached/total)`: peak pages held by running requests (active) and with
+  the prefix cache's own pages (active + cached), as pages, shares of the pool and the log time of each
+  peak, and the median active share; and the full-budget round time of Prefill and Mix rounds (the gap
+  from an extend line with `#new-token` >= the budget to the rank's next batch line when that is also one,
+  i.e. back-to-back full rounds; n, p10, median, p90 ms; the budget is `--budget`, by default the rank's
+  largest `#new-token` in the window). Per window, from lines that carry no DP rank: the scheduler's
+  retractions (`[Scheduler] retract: suspended request` and `forced retraction ... refused`, spdlog lines in
+  local time) and the finished requests' prompt, prefix-cached and new tokens from
+  `event=ts_request_finished` lines, whose `cached_share` is exact (dp-spread's is a lower bound). With a
+  decode log interval above 1 the Decode-line figures are samples (peaks are lower bounds). It leaves to
+  their owners the batch-line prefilled and cached tokens per rank (`dp-spread --tokens`), the decode-only
+  round time (`e2e_decompose.py --step-table` clean gaps), prefill round sizes and the gap by size
+  (`round-sizes`) and the prefill / peer-wait / decode split (`interval-fit`).
+
+### `e2e_decompose.py`
+
+Splits one serving run's server log into per-rank prefill, decode and idle time, with residency, the
+round time at full batch and per rank `prefill_to_decode_gap_s` (count, median and largest gap between a
+Prefill/Mix line and the next Decode line, with both line timestamps, and the stalls above
+max(2 x (chunk + Decode-line interval), 1 s): a request stalled between its last chunk and its first
+decode). The busiest rank of a run is the one with the largest prefill + decode time in every table,
+model and fit.
+
+- `--decode-log-interval N` (the server's `--decode-log-interval`, rounds per Decode line; TokenSpeed's
+  default is 40): the engine logs every Prefill/Mix round but a decode round only every N rounds, so
+  decode rounds between two Prefill/Mix lines are invisible. With N > 1 a Prefill/Mix -> Prefill/Mix
+  gap's excess over the rank's median chunk time for that chunk size is not prefill: it is hidden decode
+  (added to `decode_time_s`) where a Finish line inside the gap proves a decode round ran (single-rank
+  log with `--window-from-aiperf`), else `unattributed_s` (neither prefill, decode nor idle; also in
+  `fractions.unattributed`); per rank `prefill_gap_excess` gives the gaps, the unattributed and the
+  hidden-decode seconds, and a warning is printed. Prefill is then a lower bound and prefill +
+  `unattributed_s` its upper bound. With N = 1 every round is logged and the whole gap is prefill, as
+  without the flag (which warns that the prefill time is an upper bound). For an exact split, serve with
+  every round logged (the server's `--decode-log-interval 1`) and decompose with `--decode-log-interval 1`.
+  With N > 1 the run also gets `batch_log.py interval-fit` over the same window (`interval_fit`); where it
+  is valid (its rule is under `batch_log.py interval-fit` above), each rank's gaps inside the fit's kept
+  intervals take the fit's split: `prefill_time_s` and `decode_time_s` are the line rule's outside them
+  plus the fit's own prefill and decode, the new `peer_wait_s` is the fit's (decode rounds lasting a
+  peer's prefill chunk), `unattributed_s` is left only outside them, `idle_s` keeps its value and
+  `interval_fit_residual_s` is the covered time the fit leaves unexplained (so prefill + decode +
+  peer-wait + unattributed + idle + residual = span); per rank `interval_fit` keeps the line rule's
+  figures beside the fit's. An invalid fit (a single replica, among others) changes nothing and is
+  named in a warning. At N = 1 or without the flag no fit runs and every field is as before.
+
+- `--samples SAMPLES_JSONL` (amd-tracking `gpu_admission.py` admission samples, repeatable) adds to each
+  stall the GPU activity of `../../profiling/gpu_activity.py` before, during and after it.
+- `--benchmark-json` slices a whole log per phase of an amd-tracking EvalScope matrix run (a phase
+  repeated across concurrencies, a matrix ladder, per point as `PHASE-cC`, slice `PHASE-cC.log`).
+- `--markdown` prints one row per run.
+- `--window-from-aiperf PROFILE_EXPORT` (one per `--log`) decomposes only an AIPerf
+  `profile_export.jsonl` profiling phase (first request start to last request end, over the records
+  InferenceX's agentic aggregate counts: no `benchmark_phase` is profiling, errored records dropped)
+  instead of the start/end rules, which assume fixed-length requests (agentic runs such as InferenceX
+  AgentX), and reports the window's Finish lines (`window_finish_lines`: count, mean nonzero `acc_len`,
+  requests with `acc_len` 0). On a single-rank log (Finish lines carry no DP rank) a gap holding Finish
+  lines for every request running at its start ends decode at the last of them and counts the rest as
+  idle between waves (`finish_split_gaps` per rank: how many gaps, how many start at a Prefill/Mix line
+  such as a turn shorter than one Decode-line interval, and the prefill, decode and idle seconds they
+  were given).
+- `--step-table` (with `--decode-log-interval N`, rounds per Decode line) gives the decode round time
+  from consecutive Decode lines of each rank (gap / N), for every batch size of variable-batch (agentic)
+  runs, where the full-batch round time does not apply:
+  - binned by running batch and context (`avg_seq_len` bucket) over clean gaps only (no Prefill/Mix line
+    of any rank between or just before them, same batch at both ends), with accepted tokens per round
+    and ms per token per request;
+  - per rank all clean gaps pooled (`clean_all`: n, median, p10, p90, min, max; the table's `all` row
+    when there is more than one bin);
+  - clean gaps above 1.5x their bin's median (pauses with no logged prefill), prefill-held gaps and
+    their excess over the clean step, and Prefill/Mix rounds run while decode requests were resident;
+  - for mixed rounds, where every decode round rides in a Mix line and there may be no clean gap, the
+    Mix -> Mix round time by decode rows and context, and over the full-budget rounds (`mix_rounds`, a
+    second table; an upper bound above `--decode-log-interval 1`), and `no_clean_reason` on a rank with
+    no clean gap (rerun at decode log interval 1, amd-tracking `RECIPE_DECODE_LOG_INTERVAL=1`).
+- `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity
+  (InferenceX's: 1 / the percentile of per-request ITL) from the step table and the achieved acceptance A
+  (`clean_all` accepted tokens per round), over the requests of `--intvty-export` (default the run's
+  `--window-from-aiperf` export; give the full run's export when the window is a shortened one). A request
+  of OSL tokens decodes OSL - 1 tokens in ceil((OSL - 1) / A) rounds of the batch-1 step of its context
+  bucket (ISL + OSL/2; a bin with at least 3 clean gaps, else `clean_all`); the `+overlap` prediction
+  weights in the batch-2 step by the fraction of the request's decode interval another request was in
+  flight (AgentX subagents at C=1). It prints the predictions beside the export's own ITL percentiles,
+  per agent depth the median ITL and mean overlap, and the decode-token share by context;
+  `intvty_prediction` in `--out-json`. A window without batch-2 rounds gives no batch-2 bins (the `+overlap`
+  term then takes `clean_all`'s step for batch 2); it does not see transient slowdowns.
+- `--predict` models a closed-loop benchmark (R requests of L/O tokens at concurrency C) from prefill and
+  decode measurements (`--prefill NAME=` an amd-tracking matrix `--prefill-summary` `benchmark.json`,
+  `--tpot NAME=CFG:` a number or `CSV@POINT` of a `report_retained_kv.py --repetitions-only` table) and
+  swaps measured terms between configurations.
+- `--chunk-model` fits a chunk-time line t(x) = a + b x (`--chunk-fit NAME=JSON[,JSON]`, with its fixed
+  share a/t(x) and its [min, max] over repetitions, or a stated `--chunk-line NAME=A_MS:B_US`) and
+  what-ifs chunk size and placement (`--chunk-scenario NAME=LINE:CHUNK:GROUPS[:DECODE]` per
+  `--concurrency-list` C).
+- `--point-table JSON...` with `--decode-log-interval N` tabulates this tool's JSON per run: the busiest
+  rank's chunks x median chunk ms, the full-batch decode round (Decode-line gap / N, upper median over
+  ranks) and the largest `prefill_to_decode_gap_s`.
+- `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency
+  gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median
+  [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`,
+  `--decode-log-interval N` and per-request acceptance (`--accept-requests LABEL=JSONL` from amd-tracking
+  `evalscope_degeneracy.py --requests`, optionally `--accept-server-log LABEL=LOG`) the decode part splits
+  further into decode-step, DSpark-acceptance and other parts, with the acceptance taken as the harmonic
+  mean of per-request values from one source for both sides of a pair (see the module docstring for the
+  formulas).
 
 Comparing configurations (ratios with a range-overlap verdict) is `../../numerics/range_compare.py`
 over the summary tables these tools write (`decide.py` for a per-point verdict with flags); output degeneracy of any of their outputs is amd-tracking's

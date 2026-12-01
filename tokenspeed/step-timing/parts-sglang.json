@@ -1,0 +1,47 @@
+{
+ "_doc": "SGLang's column of the decode gap table (kernel_components.py --parts parts-sglang.json), sibling of parts.json and parts-vllm.json: the same fixed parts for a rocprofv3 kernel trace of SGLang (lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111: SGLang 6be0d75ae060699396a6cab5f356ef499b90de5a, sgl-amd-mono 7113024f8b2e4612b891d330a525a9a7d57de371, aiter 285579b6211b0da30f35b91a890c29c823597cd1) serving DeepSeek V4.1 Flash with InferenceX's DSpark recipe and the AMD monokernel (deepseek_v41_hip, steps of at most 48 rows). Steps are cut at assign_extend_cache_locs_uniform (analyze_trace.py --step-mode anchor --anchor '^assign_extend_cache_locs_uniform$'), the first kernel of SGLang's DSpark round. 'classifier': 'symbol' skips TokenSpeed's layer state machine; 'regions' cut the step in order: draft (the round opens with the DSpark draft: its prep, its 3 mono layers, the draft head GEMM and the Markov sampler) and target (from _verify_meta_kernel, or the Engram hash or the first target K1 when a build has no verify-meta launch: Engram, the 40 target layers with the indexer chain on the index layers, the final mHC collapse and norm, the target head GEMM, logits all-gather, softcap, argmax and accept, then the DSpark aux projections and bookkeeping). The draft head and the target head are the same hipBLASLt symbol and launch shape (Cijk_..._MT256x16x128, 253 workgroups); the draft region tells them apart (draft head -> DSpark draft, target head -> sampling+verification). Every other rule matches the kernel symbol only. Monokernel launches that span several parts have their own rows (mono:*); a mono kernel that belongs to one part maps to that part (dsv41_mono_k2i = indexer; the draft's mono launches, *_e128_k3_*_w192, are DSpark draft). 'holds' lists the parts each mono row contains (decode_floor.py --ref-parts), '_holds_doc' what it does, from sgl-amd-mono 7113024f deepseek_v41/gfx950 (runner.py k1/k2/ffn docstrings, layer.py, attention/front.py, attention/back.py, stages/moe.py, stages/router.py, stages/seam.py). Steps above 48 verify rows (more than 8 requests: RECIPE_CONC=16) leave the monokernel for SGLang's aiter path: routed experts = aiter's fused_mx_quant_moe_sort + opus moe_sorting + mfma_moe1 (MXFP4 up/gate + SiLU) + mfma_moe2 (down), with the shared expert fused in (--enforce-shared-experts-fusion, so the shared expert row stays empty); router = _router_gemv_split_k + _router_gate; attention = _sparse_mla + _gfx_sparse_decode_reduce + fused_k_norm_rope_flashmla (KV write) + apply_rotary_emb; indexer = pa_mqa_logits_fp4 + index q pack + masks + candidate gathers; mHC (_hc_*, mhc_*) = norms+elementwise; the BF16 Cijk MT16x32x1024 and hgemm = dense projections; the head GEMM is MT128x64x128 there, and its per-layer packed FP8 GEMM (_gemm_afp8wfp8_packed_kernel M32 N64, 40 target launches) is a dense projection, while the draft's aux projections (packed M8) stay DSpark draft. In the draft region the draft's own layers on that path (widths above the draft monokernel's 40) are DSpark draft.",
+ "classifier": "symbol",
+ "regions": [
+  {"region": "draft", "start": "^assign_extend_cache_locs_uniform$"},
+  {"region": "target", "start": "^_verify_meta_kernel$|^_engram_hash_kernel$|dsv41_mono_k1_(?!.*_w192)"}
+ ],
+ "parts": [
+  {"part": "dense projections", "component": "^target$", "kernel": "_gemm_afp8wfp8_packed_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_64_"},
+  {"part": "DSpark draft", "kernel": "dsv41_mono_k[12]_s\\d+_tp\\d+_.*_e128_k3_.*w192|markov_sample|_gemm_afp8wfp8_packed_kernel"},
+  {"part": "DSpark draft", "component": "^draft$", "kernel": "mfma_moe[12]_|moe_sort|_moe_sorting|_fused_append_shared_experts|topk_gating|_sparse_mla_|_gfx_sparse_decode_reduce|_router_g|_hc_|mhc_|_mhc_|rmsnorm|fused_k_norm_rope|apply_rotary_emb|_mxfp8_quant_kernel|Cijk_Alik_Bljk_|hgemm_bf16|_gemm_afp8wfp8_kernel_|cross_device_reduce|allgather|ncclDevKernel"},
+  {"part": "indexer+topk", "kernel": "dsv41_mono_k2i_"},
+  {"part": "mono:K1-index", "kernel": "dsv41_mono_k1_.*_i1_"},
+  {"part": "mono:K1", "kernel": "dsv41_mono_k1_"},
+  {"part": "mono:K2-index", "kernel": "dsv41_mono_k2_.*_i1_"},
+  {"part": "mono:K2", "kernel": "dsv41_mono_k2_"},
+  {"part": "mono:FFN", "kernel": "dsv41_mono_ffn_"},
+  {"part": "routed experts", "kernel": "mfma_moe[12]_|fused_mx_quant_moe_sort|moe_sorting|_moe_sorting_small|_fused_append_shared_experts"},
+  {"part": "router", "kernel": "_router_gemv|_router_gate_kernel|topk_gating"},
+  {"part": "attention", "kernel": "_sparse_mla_|_gfx_sparse_decode_reduce|fused_k_norm_rope_flashmla|apply_rotary_emb"},
+  {"part": "indexer+topk", "kernel": "pa_mqa_logits|_index_q_pack|_mask_indices_by_length|_map_compact_selection|_gather_candidate_blocks"},
+  {"part": "dense projections", "kernel": "Cijk_Alik_Bljk_.*_MT16x32x1024_|hgemm_bf16"},
+  {"part": "all-reduce/communication", "kernel": "ar_ll128|allgather|all_?reduce|cross_device_reduce|nccl|rccl"},
+  {"part": "indexer+topk", "kernel": "topk_mode_1|_map_compact_kernel|_walk_plan_kernel|_candidate_|flash_index_k_split|flash_c[12]_decode|_reindex_table_kernel|Cijk_Alik_Bljk_.*_MT16x16x(1024|256)_"},
+  {"part": "dense projections", "kernel": "_gemm_afp8wfp8_kernel_"},
+  {"part": "DSpark draft", "component": "^draft$", "kernel": "Cijk_Alik_Bljk_.*_MT(256x16|128x64)x128_"},
+  {"part": "sampling+verification", "kernel": "Cijk_Alik_Bljk_.*_MT(256x16|128x64)x128_|softcap|ArgMax|_static_accept|_verify_meta|accept"},
+  {"part": "norms+elementwise", "kernel": "_post_combine_kernel|_post_gate_kernel|add_rmsnorm|rmsnorm|_hc_broadcast|_mxfp8_quant_kernel|_engram_|_hc_|mhc_|_mhc_"},
+  {"part": "glue", "kernel": "assign_extend_cache_locs|_block_meta_kernel|_small_copy_kernel|rocclr_copyBuffer|swa_store|at::native::|_scale_layout|_vocab_parallel_embedding|_pad_page_table"}
+ ],
+ "rows": ["mono:K1", "mono:K1-index", "mono:K2", "mono:K2-index", "mono:FFN", "attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections", "all-reduce/communication", "norms+elementwise", "sampling+verification", "DSpark draft", "glue", "idle gaps", "other"],
+ "holds": {
+  "mono:K1": ["norms+elementwise", "dense projections", "attention"],
+  "mono:K1-index": ["norms+elementwise", "dense projections", "attention", "indexer+topk"],
+  "mono:K2": ["attention", "dense projections", "all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts"],
+  "mono:K2-index": ["attention", "dense projections", "all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts", "indexer+topk"],
+  "mono:FFN": ["all-reduce/communication", "norms+elementwise", "router", "shared expert", "routed experts"]
+ },
+ "_holds_doc": {
+  "mono:K1": "dsv41_mono_k1_s<rows>_tp<tp>_kt1_*: the previous layer's pending FFN post mix (mHC post), this layer's attention mHC seam (pre mix, RMSNorm), the attention front: qkv_a (wq_a/wkv_a FP8 GEMV), q norm, wq_b, RoPE, SWA KV-record insert and K2's key table. Parts: norms+elementwise, dense projections, attention (KV write).",
+  "mono:K1-index": "dsv41_mono_k1_*_kt0_*_i1_q1: K1 of an index-source layer; also computes the index query (wq of the indexer, fused) and leaves the key table to K2. Parts: as mono:K1 plus indexer+topk.",
+  "mono:K2": "dsv41_mono_k2_s<rows>_tp<tp>_c<0|1>_i0: the attention back (sparse MLA over window + compressed top-k keys), wo_a/wo_b, the attention TP reduce, the FFN mHC seam (pre mix, RMSNorm), router (gate GEMV, top-6 of 384), shared expert, routed experts (MXFP4), the MoE TP all-reduce. Parts: attention, dense projections, all-reduce/communication, norms+elementwise, router, shared expert, routed experts.",
+  "mono:K2-index": "dsv41_mono_k2_*_i1: K2 of an index-source layer: first builds the key table from the indexer's top-k, then as mono:K2. Parts: as mono:K2 plus indexer+topk (key table).",
+  "mono:FFN": "dsv41_mono_ffn_*: the FFN-only launch (FFN mHC seam, router, shared expert, routed experts, MoE all-reduce); not launched at batch 1."
+ },
+ "default": "other"
+}

@@ -1,0 +1,199 @@
+{
+ "_doc": "ATOM's column of the decode gap table (kernel_components.py --parts parts-atom.json), sibling of parts.json, parts-vllm.json and parts-sglang.json: the same fixed parts for a rocprofv3 kernel trace of ATOM (rocm/atom-dev:nightly_202611101510 = sha256:160a4ec49379e7f1980a4e783254366b1d5c643b012abca57a21c0bcbbfe83a7: ATOM e5b74bc86f94ef6f2504cb8641b699790baa1d62, aiter-test 541185a720b4fc6b96e73f26f8e5bf495eb70e0c) serving DeepSeek V4.1 Flash with InferenceX's DSpark recipe (atom-dspark5-tp4.sh, TP4, forced acceptance). Steps are cut at _fill_deferred_decode_ids_kernel (analyze_trace.py --step-mode anchor --anchor '^_fill_deferred_decode_ids_kernel$'), the first kernel of ATOM's round (the deferred decode ids and the step's input copies). 'classifier': 'symbol' skips TokenSpeed's layer state machine; 'regions' cut the step in order: prep (deferred ids, packed-byte scatters, H2D copies), target (from atom::mono_step_begin, or the masked embedding on the per-op path: embedding and its Lamport all-reduce, compressor snapshot, Engram, the 40 target layers with the compressor and indexer projections between K1 and K2 of the index layers), head (from the final _collapse_kernel: final mHC collapse, norm, lm head GEMM, logits all-gather), draftctx (from the first CatArrayBatchedCopy after the head: DSpark's target-context projections, the draft KV tail and the draft layers' window writes), verify (from the logits row gather / topk_per_row_argmax / rejection: argmax, synthetic acceptance, the token broadcast, cursor commit), draft (from _stage_anchors_kernel: the DSpark draft's step begin, embedding, 3 layers, head and Markov argmax). Monokernel launches (atom/models/deepseek_v41/mono, FlyDSL; symbols atom::v41_attn_pre_s<rows>_f<fold>_ix<index query>_i<..>_a<..>_tl<timeline>_tpar<token parallel> = K1 and atom::v41_layer_post_s<rows>_e<experts>_k<topk>_..._ix<..>_i<..>_im<..>_tpar<..> = K2 (K2a attn_post + K2b moe in one launch); the draft's are e128_k3) are their own rows. A step above MAX_ROWS = 48 rows (more than 8 requests at 6 rows) leaves the monokernel for ATOM's per-op forward: there the rules map aiter's MoE (opus moe_sorting, fused_moe / flydsl_moe / mfma_moe / ck_moe), the router (topk_gating, grouped topk), opus_mla sparse attention, the indexer (pa_mqa_logits, topk_per_row inside target) and FP8 / BF16 GEMMs by symbol. Per-op path symbols at 16 requests (96 rows; no monokernel): routed experts = opus_moe_sorting + fused_mx_quant_moe_sort + mfma_moe1_silu_mul_afp8_wfp4 + mfma_moe2_afp8_wfp4; router = the BF16 gate hgemm_bf16_t32x32x64x9 + topk_gating_kernel_opt; shared expert = bmm_a8w8_mxscale_t48x32x256_w1x2_nb5_sk4 (gate/up, N 1152) + act_and_mul + bmm_a8w8_mxscale_t32x16x128 (down); attention = _rope_window_kernel (KV write), _indptr_scan_all / _window_rows, opus_mla_v41_prefill_a8w8 (sparse MLA, used by the decode path too), pa_decode_ps_reduce, inverse_rope_group_quant; dense = bmm_a8w8 wqkv_a / wo_a, flydsl_mxpsh wq_b / wo_b and the Engram bmm_a8w8_mxscale_t96x128x128; indexer = flydsl_mxpsh_48x32x256 + hgemm_bf16_t16x32x128x4 projections, rope_hadamard fp4 quant, opus_logits rows/kv scorers, topk_per_row_decode, radix_topk, _block_maxima, _lift, _indices, the compressor (_fused_compress_attn, bf16gemm_fp32bf16, hgemm_bf16_t16x16x128) and _write_index_fp4; mega_mhc / mhc_post / quantize_fp8 / the residual add = norms+elementwise. These tile-named symbols are the ones these widths select; other widths may pick other tiles (check a new trace's 'other' and default rows).",
+ "classifier": "symbol",
+ "regions": [
+  {
+   "region": "prep",
+   "start": "^_fill_deferred_decode_ids_kernel$"
+  },
+  {
+   "region": "target",
+   "start": "^atom::mono_step_begin|^_masked_embedding_kernel$"
+  },
+  {
+   "region": "head",
+   "start": "^_collapse_kernel$"
+  },
+  {
+   "region": "draftctx",
+   "start": "CatArrayBatchedCopy"
+  },
+  {
+   "region": "verify",
+   "start": "indexSelectSmallIndex|^topk_per_row_argmax|^rejection_"
+  },
+  {
+   "region": "draft",
+   "start": "^_stage_anchors_kernel$"
+  }
+ ],
+ "parts": [
+  {
+   "part": "mono:draft K1",
+   "component": "^draft$",
+   "kernel": "^atom::v41_attn_pre_"
+  },
+  {
+   "part": "mono:draft K2",
+   "component": "^draft$",
+   "kernel": "^atom::v41_layer_post_"
+  },
+  {
+   "part": "DSpark draft",
+   "component": "^(draft|draftctx)$"
+  },
+  {
+   "part": "mono:step_begin",
+   "kernel": "^atom::mono_step_begin"
+  },
+  {
+   "part": "mono:K1-index",
+   "kernel": "^atom::v41_attn_pre_.*_ix1_"
+  },
+  {
+   "part": "mono:K1",
+   "kernel": "^atom::v41_attn_pre_"
+  },
+  {
+   "part": "mono:K2",
+   "kernel": "^atom::v41_layer_post_"
+  },
+  {
+   "part": "glue",
+   "component": "^prep$"
+  },
+  {
+   "part": "all-reduce/communication",
+   "kernel": "lamportAllReduce|allgather|all_?reduce|cross_device_reduce|reduce_scatter|nccl|rccl|quick_?reduce"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^verify$",
+   "kernel": "topk_per_row|rejection_|indexSelectSmallIndex|distribution_|argmax|accept|sample"
+  },
+  {
+   "part": "glue",
+   "component": "^verify$"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^head$",
+   "kernel": "mhc|_collapse|rmsnorm|quant"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^head$"
+  },
+  {
+   "part": "glue",
+   "component": "^target$",
+   "kernel": "^_masked_embedding_kernel$|^_step_meta_kernel$|^__amd_rocclr_|FillFunctor|direct_copy|indexSelectSmallIndex"
+  },
+  {
+   "part": "dense projections",
+   "component": "^target$",
+   "kernel": "^flydsl_mxpsh_16x128x256"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^target$",
+   "kernel": "_engram_|_uva_lookup|mhc_|_mhc|quantize_fp8|rmsnorm|_collapse"
+  },
+  {
+   "part": "indexer+topk",
+   "component": "^target$",
+   "kernel": "_compress|_write_index|bf16gemm_fp32bf16|wv_?[sS]plit[kK]|^hgemm_bf16_t16x16x|^hgemm_bf16_t16x32x128x4_|^flydsl_mxpsh_48x32x256_|rope_hadamard|^_indices$|opus_logits|topk_per_row|radix_topk|_block_maxima|^_lift_kernel$|_candidate_table|pa_mqa_logits|_index_|indexer"
+  },
+  {
+   "part": "routed experts",
+   "component": "^target$",
+   "kernel": "moe_sorting|fused_moe|flydsl_moe|mfma_moe|ck_moe|moe_"
+  },
+  {
+   "part": "router",
+   "component": "^target$",
+   "kernel": "topk_gating|grouped_topk|biased_grouped|_router|^hgemm_bf16_t32x32x64x9_"
+  },
+  {
+   "part": "attention",
+   "component": "^target$",
+   "kernel": "opus_mla|sparse_mla|mla_decode|paged_attention|pa_decode|_write_window|_rope_window|swa_|^_indptr_scan_all$|^_window_rows$|inverse_rope_group_quant"
+  },
+  {
+   "part": "shared expert",
+   "component": "^target$",
+   "kernel": "act_and_mul|silu|^bmm_a8w8_mxscale_t48x32x256_w1x2_nb5_sk4_|^bmm_a8w8_mxscale_t32x16x128_"
+  },
+  {
+   "part": "dense projections",
+   "component": "^target$",
+   "kernel": "flydsl_mxpsh|gemm|gemv|Cijk_|hgemm|bmm_|matmul|hipblaslt"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^target$"
+  }
+ ],
+ "rows": [
+  "mono:step_begin",
+  "mono:K1",
+  "mono:K1-index",
+  "mono:K2",
+  "attention",
+  "indexer+topk",
+  "routed experts",
+  "router",
+  "shared expert",
+  "dense projections",
+  "all-reduce/communication",
+  "norms+elementwise",
+  "sampling+verification",
+  "DSpark draft",
+  "mono:draft K1",
+  "mono:draft K2",
+  "glue",
+  "idle gaps",
+  "other"
+ ],
+ "holds": {
+  "mono:step_begin": [
+   "glue"
+  ],
+  "mono:K1": [
+   "norms+elementwise",
+   "dense projections",
+   "attention"
+  ],
+  "mono:K1-index": [
+   "norms+elementwise",
+   "dense projections",
+   "attention",
+   "indexer+topk"
+  ],
+  "mono:K2": [
+   "indexer+topk",
+   "attention",
+   "dense projections",
+   "all-reduce/communication",
+   "norms+elementwise",
+   "router",
+   "shared expert",
+   "routed experts"
+  ],
+  "mono:draft K1": [
+   "DSpark draft"
+  ],
+  "mono:draft K2": [
+   "DSpark draft"
+  ]
+ },
+ "_holds_doc": {
+  "mono:step_begin": "atom::mono_step_begin_tp<tp>_debug0 (atom/mono/runtime/step_begin.py): every mailbox buffer zeroed, then the peer fence (each rank writes its step epoch into every rank's buffer tail and waits for its own slots): glue, and the cross-rank wait at the start of the target and of the draft.",
+  "mono:K1": "atom::v41_attn_pre_s<rows>_* (mono/kernels/attn_pre.py), 256 CTAs x 512 threads: slice (owed mHC post folded into the residual, collapsed layer input, mix projection partials), attn_norm + FP8 quant, wqkv_a FP8 GEMV, the Sinkhorn gate (post/comb and the next pre), q_norm -> MXFP8, kv_norm -> RoPE -> FP8 window ring row, wq_b FP8 GEMV + RoPE: norms+elementwise, dense projections, attention (KV write).",
+  "mono:K1-index": "atom::v41_attn_pre_*_ix1_*: K1 of an index layer, also the indexer query (iw) for K2a's scorer: as mono:K1 plus indexer+topk.",
+  "mono:K2": "atom::v41_layer_post_s<rows>_e384_k6_* (mono/kernels/layer_post.py = attn_post K2a + moe K2b in one launch): a selecting layer's indexer (FP4 scores, top-k), the sparse decode attention over window + compressed keys, wo_a/wo_b, their in-kernel TP all-reduce over the peer buffer, the FFN mHC seam and ffn_norm, then the router (gate GEMV, top-6 of 384), the shared expert, the routed MXFP4 experts and the MoE all-reduce: indexer+topk, attention, dense projections, all-reduce/communication, norms+elementwise, router, shared expert, routed experts. The compressor and Engram stay outside it (original modules).",
+  "mono:draft K1": "The DSpark draft's K1 (atom::v41_attn_pre_s<5 x requests>_*_i40_*), 3 draft layers: DSpark draft.",
+  "mono:draft K2": "The DSpark draft's K2 (atom::v41_layer_post_s<5 x requests>_e128_k3_*), 3 draft layers: DSpark draft."
+ },
+ "default": "other"
+}
