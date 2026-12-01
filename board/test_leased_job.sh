@@ -146,6 +146,9 @@ rc=0
 GPU_LEASE_SETS="0-1" "$here/leased-job.sh" "$t/recs4" true 2> /dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "S4 exit status $rc, expected 2"
 
+# S6. the record dir names the job's process group
+[ "$(cat "$t/recs1/pgid")" -gt 0 ] 2>/dev/null || fail "S6 pgid record: $(cat "$t/recs1/pgid" 2>&1)"
+
 # S5. a repeated set is requested once, and its run's exit status is the job's
 : > "$t/lease.log"; rc=0
 FAKE_FREE="2,3" GPU_LEASE_SETS="2,3 0,1 2,3" GPU_LEASE_POLL=0.2 \

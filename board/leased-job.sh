@@ -34,6 +34,7 @@
 #                      refreshes that grace by touching $GPU_LEASE_GRACE_FILE
 # Records into <record-dir>, beside gpu-job.sh's files (the lock-* names cover the lease plus the lock):
 #   lock-requested-utc   UTC time (ns) just before gpu-lease is invoked
+#   pgid                 the process group of this leased-job.sh (signal it to stop the job, waiting or running)
 #   lock-wait-seconds    gpu-job.sh's lock_acquired_utc minus lock-requested-utc, seconds (NA when the
 #                        job never started, e.g. the lease or the lock was not granted)
 #   lock-released-utc    UTC time (ns) after gpu-lease (and with it the leases and the lock) has exited
@@ -86,6 +87,9 @@ stamp_ns() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
 requested=$(stamp_ns)
 requested_ns=$(date -u -d "$requested" +%s%N)
 echo "$requested" > "$rec/lock-requested-utc"
+# this job's process group, the one to signal to stop it (a `setsid ... &` from a job-control shell leaves $!
+# naming an exiting wrapper)
+ps -o pgid= -p "$$" | tr -d ' ' > "$rec/pgid"
 lease_dir="$rec/lease-$(date -u +%Y%m%dT%H%M%S%N)"
 echo "$lease_dir" > "$rec/lease-dir"
 echo "leased-job: GPUs ${GPU_LEASE_SETS:-$hip} requested $requested ($lease_bin, then $lock_label)" >&2
