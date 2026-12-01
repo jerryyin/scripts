@@ -267,3 +267,35 @@ def test_apply_triton_driver_finds_the_module_behind_the_package_attribute(tmp_p
             "print(driver.active.get_current_target().arch)")
     out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=python_env(RUN.parent, tree / "python"))
     assert out.returncode == 0 and out.stdout.strip() == "gfx950", out.stdout + out.stderr
+
+
+SCRIPT = """
+import os, sys
+from tokenspeed_kernel import platform
+open(sys.argv[1], "w").write(" ".join([os.getcwd(), os.environ.get("TOKENSPEED_X", "-"), *sys.argv[2:]]))
+try:
+    os.close(os.open("/dev/kfd", os.O_RDONLY))
+    sys.exit(3)
+except PermissionError:
+    sys.exit(0 if os.environ.get("FAIL_ME") != "1" else 1)
+"""
+
+
+def test_script_runs_a_file_per_set_from_its_directory(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    rel = "tokenspeed-kernel/test/amd/ops/moe/script_mode.py"
+    (tree / rel).write_text(SCRIPT)
+    out = tmp_path / "out.txt"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"),
+               CPU_TESTS_SCRIPT=f"{rel} {out} --flag value")
+    r = subprocess.run([str(RUN), str(tree), "TOKENSPEED_X=1", "FAIL_ME=1"], capture_output=True,
+                       text=True, env=env, cwd=tmp_path)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert lines[0] == f"[TOKENSPEED_X=1] {rel} {out} --flag value: exit 0"
+    assert lines[1] == f"[FAIL_ME=1] {rel} {out} --flag value: exit 1"
+    # the last set wrote it: run from the file's directory, the set's variables, the args
+    assert out.read_text() == f"{(tree / rel).parent} - --flag value"
+    env["CPU_TESTS_SCRIPT"] = "tokenspeed-kernel/nope.py"
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "not in" in r.stderr

@@ -53,6 +53,11 @@ being tested. Read the failing case's error before taking it as a regression.
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
 ```
 
+`CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
+`test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
+the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line
+`[SET] PATH ARG...: exit N`; a relative argument naming an existing path is made absolute first.
+
 `CPU_TESTS_ASM_DIR=DIR` (with any run) makes the platform plugin also write the AMDGCN of every
 `tokenspeed_triton.compile` call a test makes (a compile test's own builds, Triton cache hits included) to
 `DIR/<node id>.<n>.<kernel>.s` (the node id with every character outside `[A-Za-z0-9_.=-]` replaced by `_`,

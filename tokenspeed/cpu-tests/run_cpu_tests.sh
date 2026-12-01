@@ -18,13 +18,18 @@
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
+# CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace-separated, never globbed) instead runs
+# `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
+# in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
+# line "[SET] PATH ARG...: exit N": a test file's script modes, e.g. test_deepseek_v41_attn_compile.py
+# --mono-isa DIR. A relative ARG naming an existing path in the caller's directory is made absolute.
 # CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
 # more than one switch set, each set's under DIR/<set> (the set with every character outside
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,23p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,28p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -52,6 +57,24 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   printf '%s\n' "$out" | $filter
   return $rc
 }
+if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
+  read -r -a words <<<"$CPU_TESTS_SCRIPT"
+  path=${words[0]}
+  [[ -f $TREE/$path ]] || { echo "run_cpu_tests.sh: CPU_TESTS_SCRIPT: $path not in $TREE" >&2; exit 2; }
+  args=()
+  for a in "${words[@]:1}"; do
+    if [[ $a != /* && -e $a ]]; then args+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); else args+=("$a"); fi
+  done
+  for sw in "$@"; do
+    asm_dir "$sw"
+    rc=0
+    # shellcheck disable=SC2086
+    (cd "$(dirname "$TREE/$path")" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 "$TREE/$path" "${args[@]}") || rc=$?
+    echo "[$sw] $path ${args[*]}: exit $rc"
+    (( rc )) && status=1
+  done
+  exit $status
+fi
 if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
   read -r -a words <<<"$CPU_TESTS_ONLY"  # read splits without globbing: node IDs keep their [params]
   opts=() kern=() top=()
