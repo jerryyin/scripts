@@ -183,6 +183,21 @@ def test_only_a_missing_path_exits_2_before_running(tmp_path):
     assert r.returncode == 2 and "names no test path" in r.stderr
 
 
+def test_only_collect_lists_the_node_ids_and_a_normal_run_keeps_its_summary(tmp_path):
+    r = run(tmp_path, "OFF", only=f"{KERNEL_FILE} {NODE} --collect-only")
+    assert r.returncode == 0, r.stdout + r.stderr
+    kernel, top = r.stdout.split("\n[OFF] ")
+    assert kernel.split("\n") == [
+        f"[OFF] {KERNEL_FILE}: test/amd/ops/moe/test_gluon_petit.py::test_platform_from_owner_fixture",
+        "test/amd/ops/moe/test_gluon_petit.py::test_device_open_refused",
+        "test/amd/ops/moe/test_gluon_petit.py::test_switch",
+        kernel.split("\n")[-1]]
+    assert kernel.split("\n")[-1].startswith("3 tests collected")
+    assert top.startswith(f"{NODE}: {NODE}\n1 test collected"), top
+    r = run(tmp_path, "OFF", only=KERNEL_FILE)
+    assert r.stdout.startswith(f"[OFF] {KERNEL_FILE}: 3 passed") and r.stdout.count("\n") == 1, r.stdout
+
+
 def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
     r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
     assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr

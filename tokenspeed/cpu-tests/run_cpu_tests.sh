@@ -16,13 +16,15 @@
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
 # switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
+# With --collect-only among the options the line lists each collected node ID on its own line, then the
+# count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
 # CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
 # more than one switch set, each set's under DIR/<set> (the set with every character outside
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,21p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,23p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -38,13 +40,16 @@ export CPU_TESTS_PLATFORM_STANDIN=1  # sitecustomize.py: the stand-in in child p
 T=${CPU_TESTS_TIMEOUT:-900}
 status=0
 summary() { grep -E "^FAILED|^ERROR|[0-9]+ (passed|failed|error)" | sed 's/ - .*//' | tr '\n' ' '; }
+# --collect-only: one collected node ID a line (pytest -q prints them), then its count or errors
+collected() { grep -E '^[^ ]+::[^ ]|[0-9]+ tests? collected|^ERROR|[0-9]+ errors?' | awk '!seen[$0]++'; }
 run() {  # DIR SWITCHES PYTEST-ARGS...
   local dir=$1 sw=$2; shift 2
-  local out rc=0
+  local out rc=0 filter=summary
+  case " $* " in *" --collect-only "*) filter=collected ;; esac
   # shellcheck disable=SC2086
   out=$(cd "$dir" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 -m pytest -q -p no:cacheprovider \
         -p mi350_platform_plugin -rf "$@" 2>&1) || rc=$?
-  printf '%s' "$out" | summary
+  printf '%s\n' "$out" | $filter
   return $rc
 }
 if [[ -n ${CPU_TESTS_ONLY:-} ]]; then

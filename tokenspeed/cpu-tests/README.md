@@ -39,7 +39,9 @@ every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-
 pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
 directory (`(exit N)` appended when pytest fails); exit 1 if any failed, 2 before running anything
-when a named file is not in `TREE`. The stand-in covers the platform and Triton target probes in
+when a named file is not in `TREE`. With `--collect-only` among the options, the line instead lists
+each collected node ID on its own line, then pytest's count; give no extra `-q` (the runner already
+passes one, and a second makes pytest print per-file counts instead of IDs). The stand-in covers the platform and Triton target probes in
 child processes too, and nothing else about the device. A test that needs more still fails here and
 runs as a GPU job (`tokenspeed/tests-job.sh`) instead. One example is a test that builds TokenSpeed's
 `ServerArgs`, whose memory resolution asks `torch.cuda` for the GPU's memory capacity
@@ -68,8 +70,8 @@ for f in asm-new/*.s; do python3 tokenspeed/cpu-tests/compile_check.py compare "
 ```
 
 `test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open
-refused, a failing set fails the run; `CPU_TESTS_ONLY` with both packages, a bracketed node ID and
-a missing file; a child process sees the platform and the stub Triton driver). It also checks that
+refused, a failing set fails the run; `CPU_TESTS_ONLY` with both packages, a bracketed node ID,
+`--collect-only` and a missing file; a child process sees the platform and the stub Triton driver). It also checks that
 `sitecustomize.py` needs the marker and still runs the one it shadows, that the stub driver
 answers target queries only, and that `CPU_TESTS_ASM_DIR` writes each compile's listing under its test's
 node id.
