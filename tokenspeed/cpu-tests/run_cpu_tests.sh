@@ -16,11 +16,21 @@
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
 # switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
+# CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
+# more than one switch set, each set's under DIR/<set> (the set with every character outside
+# [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,18p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,21p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
+ASM_BASE=${CPU_TESTS_ASM_DIR:-}
+NSETS=$#
+asm_dir() {  # SWITCHES: the set's listing directory when several sets share CPU_TESTS_ASM_DIR
+  if [[ -n $ASM_BASE ]] && (( NSETS > 1 )); then
+    export CPU_TESTS_ASM_DIR=$ASM_BASE/$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.=-' '_')
+  fi
+}
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=$HERE:$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
 export TS_KERNEL_TEST=$TREE/tokenspeed-kernel/test
@@ -55,18 +65,21 @@ if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
     return $rc
   }
   for sw in "$@"; do
+    asm_dir "$sw"
     if (( ${#kern[@]} )); then only "$sw" tokenspeed-kernel/ "${kern[@]}" || status=1; fi
     if (( ${#top[@]} )); then only "$sw" "" "${top[@]}" || status=1; fi
   done
   exit $status
 fi
 for sw in "$@"; do
+  asm_dir "$sw"
   # shellcheck disable=SC2086
   k=$(run "$TREE/tokenspeed-kernel" "$sw" test/amd/ops/moe/test_gluon_petit.py \
       test/amd/ops/moe/test_gluon_petit_variants.py ${CPU_TESTS_KERNEL_ARGS:-}) || status=1
   b=$(run "$TREE" "$sw" test/runtime/test_gluon_petit_backend.py) || status=1
   echo "[$sw] kernel CPU set: $k| backend: $b"
 done
+asm_dir OFF
 c=$(run "$TREE" OFF test/runtime/test_deepseek_v4_config.py) || status=1
 echo "[OFF] test_deepseek_v4_config.py: $c"
 exit $status

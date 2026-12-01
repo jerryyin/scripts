@@ -204,6 +204,18 @@ def test_asm_dir_writes_each_compile_listing_of_each_test(tmp_path):
     assert r.returncode == 0 and len(list(asm.iterdir())) == 4, r.stdout + r.stderr
 
 
+def test_asm_dir_keeps_each_switch_sets_listings_apart(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    asm = tmp_path / "asm"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ASM_DIR=str(asm),
+               CPU_TESTS_ONLY="test/runtime/test_compile_listing.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF", "TS_A=1 TS_B=x/y"], capture_output=True, text=True,
+                       env=env, cwd=tree)
+    assert r.returncode == 0 and r.stdout.count("2 passed") == 2, r.stdout + r.stderr
+    assert sorted(p.name for p in asm.iterdir()) == ["OFF", "TS_A=1_TS_B=x_y"]
+    assert all(len(list((asm / d).iterdir())) == 4 for d in ("OFF", "TS_A=1_TS_B=x_y"))
+
+
 def test_sitecustomize_needs_the_marker_and_runs_the_one_it_shadows(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
