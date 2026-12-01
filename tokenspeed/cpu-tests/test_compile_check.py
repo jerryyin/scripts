@@ -38,6 +38,22 @@ def test_cli_compare_exit_code(tmp_path):
     assert pcc.main(["compare", str(a), str(b)]) == 1
 
 
+def test_cli_compare_dirs_pairs_listings_by_name(tmp_path, capsys):
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root, asm in ((old, ASM_A), (new, ASM_B)):
+        (root / "OFF").mkdir(parents=True)
+        (root / "OFF" / "t.0.k.s").write_text(asm)
+        (root / "x.0.k.s").write_text(asm)
+    assert pcc.main(["compare-dirs", str(old), str(new)]) == 0
+    assert capsys.readouterr().out == "compared 2, identical 2, differ 0, only-old 0, only-new 0\n"
+    (new / "x.0.k.s").write_text(ASM_B + "\ts_endpgm\n")
+    (old / "gone.0.k.s").write_text(ASM_A)
+    (new / "notes.txt").write_text("not a listing")
+    assert pcc.main(["compare-dirs", str(old), str(new)]) == 1
+    assert capsys.readouterr().out == ("differ x.0.k.s\nonly-old gone.0.k.s\n"
+                                       "compared 2, identical 1, differ 1, only-old 1, only-new 0\n")
+
+
 def test_usage_describes_every_kernel_choice():
     table = [line.split("  ")[1] for line in pcc.__doc__.splitlines() if line.startswith("  ") and line[2] != " "]
     named = {k.strip(" ,") for row in table for k in row.split(", ")}

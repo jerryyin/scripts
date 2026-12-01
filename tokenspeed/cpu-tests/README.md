@@ -58,7 +58,8 @@ CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspe
 `DIR/<node id>.<n>.<kernel>.s` (the node id with every character outside `[A-Za-z0-9_.=-]` replaced by `_`,
 `n` the build's index within the test from 0), so a consolidation can show that every compile case of
 TokenSpeed's `_compile` test files builds the same instructions on two trees: run the same files on both
-with a directory each, then `compile_check.py compare` each pair of same-named listings. With more than one
+with a directory each, then `compile_check.py compare-dirs` the two directories (every same-named pair
+compared, a name on one side only reported; one `compared N, identical M, ...` line, exit 1 on any difference). With more than one
 switch set, each set's listings go to `DIR/<set>` (the set with every character outside `[A-Za-z0-9_.=-]`
 replaced by `_`: `DIR/OFF`, `DIR/TOKENSPEED_X=1`), so one run covers several sets without one set's listing
 overwriting another's.
@@ -66,7 +67,7 @@ overwriting another's.
 ```bash
 CPU_TESTS_ASM_DIR=asm-old CPU_TESTS_ONLY="$COMPILE_TESTS" tokenspeed/cpu-tests/run_cpu_tests.sh "$OLD_TREE" OFF
 CPU_TESTS_ASM_DIR=asm-new CPU_TESTS_ONLY="$COMPILE_TESTS" tokenspeed/cpu-tests/run_cpu_tests.sh "$NEW_TREE" OFF
-for f in asm-new/*.s; do python3 tokenspeed/cpu-tests/compile_check.py compare "asm-old/${f##*/}" "$f"; done
+python3 tokenspeed/cpu-tests/compile_check.py compare-dirs asm-old asm-new
 ```
 
 `test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open

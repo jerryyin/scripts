@@ -6,6 +6,7 @@ resources and instruction mix per source region.
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
   compile_check.py compare A.s B.s
+  compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
@@ -32,6 +33,10 @@ board/no-gpu/no-gpu-run when another process holds the GPUs.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
+compare-dirs (generic): compare for every *.s file name in two directories (e.g. two trees' CPU_TESTS_ASM_DIR, or
+one switch set's subdirectory of each), recursively by relative path; prints each differing file and each file
+present on one side only, then one line 'compared N, identical M, differ D, only-old O, only-new W'; exit 0 when
+both directories hold the same names and every pair is identical, 1 otherwise.
 facts (generic, any AMDGCN listing with .loc lines, e.g. CPU_TESTS_ASM_DIR's): the kernel's resource metadata
 (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD, code bytes)
 and, for the whole kernel and each --region, the instruction mix: vector memory loads by kind and width
@@ -72,6 +77,14 @@ def compare(a: str, b: str) -> dict:
     ia, ib = instructions(a), instructions(b)
     digest = lambda x: hashlib.sha256("\n".join(x).encode()).hexdigest()  # noqa: E731
     return {"identical": ia == ib, "lines": (len(ia), len(ib)), "sha256": (digest(ia), digest(ib))}
+
+
+def compare_dirs(old: Path, new: Path) -> dict:
+    """compare() over every *.s file of two directories, paired by relative path."""
+    names = lambda root: {str(p.relative_to(root)) for p in root.rglob("*.s") if p.is_file()}  # noqa: E731
+    a, b = names(old), names(new)
+    differ = sorted(n for n in a & b if not compare((old / n).read_text(), (new / n).read_text())["identical"])
+    return {"compared": len(a & b), "differ": differ, "only_old": sorted(a - b), "only_new": sorted(b - a)}
 
 
 # What compile needs from TokenSpeed beyond upstream main: tokenspeed_kernel.ops.moe.gluon._megamoe_config,
@@ -322,6 +335,9 @@ def main(argv=None) -> int:
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
+    dd = sub.add_parser("compare-dirs")
+    dd.add_argument("old", type=Path)
+    dd.add_argument("new", type=Path)
     f = sub.add_parser("facts")
     f.add_argument("listing")
     f.add_argument("--region", action="append", default=[], metavar="NAME=FILE_REGEX",
@@ -346,6 +362,17 @@ def main(argv=None) -> int:
             for name, mix in [("kernel", r["kernel"]), *r["regions"].items()]:
                 print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
         return 0
+    if a.cmd == "compare-dirs":
+        for root in (a.old, a.new):
+            if not root.is_dir():
+                ap.error(f"compare-dirs: {root} is not a directory")
+        r = compare_dirs(a.old, a.new)
+        for kind, label in (("differ", "differ"), ("only_old", "only-old"), ("only_new", "only-new")):
+            for name in r[kind]:
+                print(f"{label} {name}")
+        print(f"compared {r['compared']}, identical {r['compared'] - len(r['differ'])}, differ {len(r['differ'])}, "
+              f"only-old {len(r['only_old'])}, only-new {len(r['only_new'])}")
+        return 0 if not (r["differ"] or r["only_old"] or r["only_new"]) else 1
     if a.cmd == "compare":
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
         print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
