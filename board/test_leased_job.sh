@@ -146,4 +146,12 @@ rc=0
 GPU_LEASE_SETS="0-1" "$here/leased-job.sh" "$t/recs4" true 2> /dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "S4 exit status $rc, expected 2"
 
+# S5. a repeated set is requested once, and its run's exit status is the job's
+: > "$t/lease.log"; rc=0
+FAKE_FREE="2,3" GPU_LEASE_SETS="2,3 0,1 2,3" GPU_LEASE_POLL=0.2 \
+  "$here/leased-job.sh" "$t/recs5" bash -c 'echo run >> "$0/s5out"; exit 4' "$t" 2> "$t/errs5" || rc=$?
+[ "$rc" -eq 4 ] || fail "S5 exit status $rc, expected 4: $(cat "$t/errs5")"
+[ "$(wc -l < "$t/s5out")" -eq 1 ] || fail "S5 ran $(wc -l < "$t/s5out") times"
+grep -q 'GPUs 2,3 granted (candidates: 2,3 0,1)' "$t/errs5" || fail "S5 candidates: $(cat "$t/errs5")"
+
 echo "test_leased_job.sh: all passed"

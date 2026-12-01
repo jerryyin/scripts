@@ -18,8 +18,8 @@
 #                      600); gpu-lease exits 75 when it expires. A waiting request holds no GPU (gpu-lease
 #                      drops a partial claim), so one that gives up starts its wait over behind every job
 #                      queued since
-#   GPU_LEASE_SETS     space-separated candidate GPU sets ("0,1 2,3 4,5 6,7"); the job runs on whichever is
-#                      granted first. Every set is requested at once, each with its own gpu-lease wait, so the
+#   GPU_LEASE_SETS     space-separated candidate GPU sets ("0,1 2,3 4,5 6,7", a repeated set counted once); the
+#                      job runs on whichever is granted first. Every set is requested at once, each with its own gpu-lease wait, so the
 #                      job keeps its place in every queue; the first admitted set claims the job (mkdir of
 #                      <record-dir>/.lease-winner), a set admitted later finds the claim taken and exits at once,
 #                      and the requests still waiting are stopped. The granted set is in <record-dir>/gpus and
@@ -97,9 +97,11 @@ if [ -z "${GPU_LEASE_SETS:-}" ]; then
         --job-dir "$lease_dir" -- \
         "${lock[@]}" env HIP_VISIBLE_DEVICES="$hip" "$here/gpu-job.sh" "$rec" "$@" || rc=$?
 else
-    read -r -a sets <<< "$GPU_LEASE_SETS"
-    for s in "${sets[@]}"; do
+    read -r -a given <<< "$GPU_LEASE_SETS"
+    sets=()  # each set once: two requests for one set would share its claim and its pid lookup
+    for s in "${given[@]}"; do
         [[ "$s" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "leased-job.sh: GPU_LEASE_SETS holds '$s', not a comma list of GPUs" >&2; exit 2; }
+        [[ " ${sets[*]} " == *" $s "* ]] || sets+=("$s")
     done
     win="$rec/.lease-winner"
     rm -rf "$win"
