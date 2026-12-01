@@ -131,6 +131,10 @@ profiling/
   `--source-remap OLD=NEW` when the sources moved), with each stage's latency split into memory
   waits (s_waitcnt family), synchronization (s_barrier / s_sleep and frames a `sync` rule names,
   such as a flag-poll function), issue (the rest) and idle, plus its top instructions by stall.
+  `--mnemonics N` adds, per stage, its decoder idle as a percentage of its latency and the N
+  mnemonics with the most latency (instructions, hits, latency, share of the stage's latency;
+  `top_mnemonics` in `--json-out`), for example to see whether a stage's time is in waterfall
+  code (`v_readfirstlane_b32`, `s_and_saveexec_b64`) or in its loads and waits.
   `--waves UI_DIR` (the decoded `ui_output_agent_*_dispatch_*` directory, one per CSV) adds
   per-wave wall time of each stage and when it ran, in µs at `--clock-mhz`. Rule format in the
   module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and

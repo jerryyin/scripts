@@ -22,7 +22,13 @@ Usage:
   # Split a whole kernel (for example a persistent kernel's task loop) into
   # stages by the inline call stack in the Source column, with each stage's
   # cycles split into memory waits, synchronization, issue and idle:
-  att_analyze.py <stats_csv> --stages stages.json [--top 5]
+  att_analyze.py <stats_csv> --stages stages.json [--top 5] [--mnemonics 8]
+
+  (--mnemonics N adds, per stage, the stage's decoder idle as a percentage of
+  its latency and the N mnemonics with the most latency: how many of the
+  stage's instructions have it, their hits and latency, and their share of the
+  stage's latency; in --json-out as each stage's ``top_mnemonics``. Without it
+  the output is unchanged.)
 
 Stage rules (``--stages``) are JSON: ``{"stages": [{"stage": NAME, "frames":
 [REGEX, ...]}, ...], "sync": [{"frames": [REGEX, ...]}, ...]}``. Each frame
@@ -45,9 +51,15 @@ from collections import defaultdict
 from pathlib import Path
 
 
+def mnemonic_of(inst: str) -> str:
+    """The lower-cased first word of an instruction (``""`` for a blank one)."""
+    words = (inst or "").split(maxsplit=1)
+    return words[0].lower() if words else ""
+
+
 def categorize(inst: str) -> str:
     """Classify an instruction into a performance-relevant category."""
-    mnemonic = inst.lstrip().split(maxsplit=1)[0].lower() if inst.strip() else ""
+    mnemonic = mnemonic_of(inst)
     if mnemonic.startswith(("v_mfma", "v_smfma", "v_wmma")):
         return "mfma"
     if (
@@ -535,8 +547,7 @@ def stage_of(labels, rules) -> str:
 
 
 def cycle_class(record, labels, rules) -> str:
-    mnemonic = record["inst"].split(maxsplit=1)[0].lower() if record["inst"] else ""
-    if mnemonic.startswith(SYNC_MNEMONIC_PREFIXES):
+    if mnemonic_of(record["inst"]).startswith(SYNC_MNEMONIC_PREFIXES):
         return "sync"
     if any(_rule_matches(labels, rule) for rule in rules["sync"]):
         return "sync"
@@ -552,8 +563,9 @@ def in_rule_order(stages, rules):
     return {name: stages[name] for name in ranked}
 
 
-def stage_breakdown(records, rules, resolver, top=5):
-    """Per-stage totals over every executed instruction, with the cycle split."""
+def stage_breakdown(records, rules, resolver, top=5, mnemonics=0):
+    """Per-stage totals over every executed instruction, with the cycle split;
+    with ``mnemonics`` > 0 also each stage's top mnemonics by latency."""
     stages = {}
     for record in records:
         if record["hitcount"] <= 0:
@@ -573,6 +585,18 @@ def stage_breakdown(records, rules, resolver, top=5):
         entry[kind] += record["latency"]
         entry["_rows"].append((record, kind, labels[0] if labels else ""))
     for entry in stages.values():
+        if mnemonics > 0:
+            by_mnemonic = {}
+            for r, _kind, _frame in entry["_rows"]:
+                name = mnemonic_of(r["inst"]) or "?"
+                m = by_mnemonic.setdefault(name, {"mnemonic": name, "instructions": 0, "hits": 0, "latency": 0})
+                m["instructions"] += 1
+                m["hits"] += r["hitcount"]
+                m["latency"] += r["latency"]
+            ranked = sorted(by_mnemonic.values(), key=lambda m: (-m["latency"], m["mnemonic"]))
+            for m in ranked:
+                m["latency_pct"] = 100.0 * m["latency"] / entry["latency"] if entry["latency"] else 0.0
+            entry["top_mnemonics"] = ranked[:mnemonics]
         rows = sorted(entry.pop("_rows"), key=lambda item: item[0]["stall"], reverse=True)
         entry["latency_per_hit"] = entry["latency"] / entry["hits"] if entry["hits"] else 0.0
         entry["top_stalls"] = [
@@ -606,6 +630,17 @@ def print_stage_report(stages, label=""):
         print(f"  {name}: top instructions by stall")
         for row in entry["top_stalls"]:
             print(f"    {row['vaddr']:>8} {row['stall']:>11,} {row['class']:<11} {row['inst'][:48]:<48} {row['frame']}")
+    print()
+    if not any(entry.get("top_mnemonics") for entry in stages.values()):
+        return
+    for name, entry in stages.items():
+        if not entry.get("top_mnemonics"):
+            continue
+        idle_pct = 100.0 * entry["idle"] / entry["latency"] if entry["latency"] else 0.0
+        print(f"  {name}: idle {idle_pct:.1f}% of latency; top mnemonics by latency"
+              f" (instructions, hits, latency, % of stage)")
+        for m in entry["top_mnemonics"]:
+            print(f"    {m['mnemonic']:<24} {m['instructions']:>6} {m['hits']:>10,} {m['latency']:>12,} {m['latency_pct']:>6.1f}%")
     print()
 
 
@@ -714,6 +749,10 @@ def main():
     )
     parser.add_argument("--top", type=int, default=5, help="--stages: top instructions by stall per stage")
     parser.add_argument(
+        "--mnemonics", type=int, default=0,
+        help="--stages: also each stage's decoder idle %% and its N mnemonics with the most latency (0: none)",
+    )
+    parser.add_argument(
         "--waves", type=Path, nargs="*", default=None,
         help="--stages: decoded ui_output directories (one per CSV, same order) for per-wave stage time",
     )
@@ -723,6 +762,10 @@ def main():
         help="--stages: read Source paths starting with OLD under NEW to name their defs",
     )
     args = parser.parse_args()
+    if args.mnemonics < 0:
+        parser.error("--mnemonics takes a count of 0 or more")
+    if args.mnemonics and args.stages is None:
+        parser.error("--mnemonics takes --stages")
     if args.stages is not None:
         return stages_main(parser, args)
     if args.dispatch is not None:
@@ -816,7 +859,7 @@ def stages_main(parser, args):
         except (OSError, ValueError) as error:
             parser.error(f"{path}: {error}")
         label = args.labels[i] if args.labels and i < len(args.labels) else path
-        stages = stage_breakdown(records, rules, resolver, args.top)
+        stages = stage_breakdown(records, rules, resolver, args.top, args.mnemonics)
         print_stage_report(stages, label)
         summary = {
             "schema_version": 1, "path": str(Path(path).resolve()), "label": label,

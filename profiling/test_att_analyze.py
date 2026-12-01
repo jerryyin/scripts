@@ -239,6 +239,45 @@ def test_stage_breakdown_splits_memory_sync_and_issue() -> None:
     assert stages["unmapped"]["latency"] == 4
 
 
+def test_stage_breakdown_top_mnemonics_by_latency() -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    plain = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
+    assert "top_mnemonics" not in plain["split"]
+    stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=2)
+    split = stages["split"]["top_mnemonics"]
+    # The split stage runs s_waitcnt (400), global_load_dword (40) and v_add_f32 (16): 456 cycles.
+    assert stages["split"]["latency"] == 456
+    assert [(m["mnemonic"], m["instructions"], m["hits"], m["latency"]) for m in split] == [
+        ("s_waitcnt", 1, 8, 400), ("global_load_dword", 1, 8, 40),
+    ]
+    assert split[0]["latency_pct"] == 100.0 * 400 / 456
+    assert {k: v for k, v in stages["split"].items() if k != "top_mnemonics"} == plain["split"]
+
+
+def test_stage_report_unchanged_without_mnemonics(capsys) -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    att_analyze.print_stage_report(att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2))
+    plain = capsys.readouterr().out
+    assert "mnemonics" not in plain and not plain.endswith("\n\n\n")
+    att_analyze.print_stage_report(
+        att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=3)
+    )
+    extended = capsys.readouterr().out
+    assert extended.startswith(plain)
+    assert "split: idle 0.4% of latency; top mnemonics by latency" in extended
+    assert "v_add_f32" in extended
+
+
+def test_mnemonic_of() -> None:
+    assert att_analyze.mnemonic_of("  S_WAITCNT vmcnt(0)") == "s_waitcnt"
+    assert att_analyze.mnemonic_of("   ") == ""
+    assert att_analyze.mnemonic_of("") == ""
+
+
 def test_stage_rules_are_validated() -> None:
     bad = Path(tempfile.mkdtemp()) / "bad.json"
     bad.write_text('{"stages": [{"stage": "x", "frames": []}]}', encoding="utf-8")
