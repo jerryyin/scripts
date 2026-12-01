@@ -599,7 +599,13 @@ def step_table(log, interval, window=None, long_factor=1.5):
     interval x the clean median step of its bin is decode stall caused by prefill. Also per rank: Prefill/Mix
     rounds dispatched while decode requests were resident (#running-req > #new-seq) and their chunk time
     (gap to the rank's next line when that is a Prefill/Mix line, else the median chunk gap). clean_all pools
-    a rank's clean gaps over its bins (n, median, p10, p90, min, max step ms, accepted tokens per round)."""
+    a rank's clean gaps over its bins (n, median, p10, p90, min, max step ms, accepted tokens per round).
+
+    mix_rounds (per rank): with mixed rounds every decode round rides in a Mix line, so there may be no clean
+    Decode gap at all; each gap from a Mix line to the rank's next line when that is a Mix line too is a round,
+    binned by (decode rows = #running-req - #new-seq, context bucket), with the full-budget rounds (#new-token
+    equal to the window's largest) pooled apart. At --decode-log-interval N > 1 such a gap can also hold decode
+    rounds logged by no line, so read it as an upper bound there. no_clean_reason says why clean_all is empty."""
     ev = [e for e in parse_lines(open(log, errors="replace")) if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"]]
     if window:
         ev = [e for e in ev if window[0] <= e["ts"] <= window[1]]
@@ -663,7 +669,27 @@ def step_table(log, interval, window=None, long_factor=1.5):
                   "p10": percentile(pool, .1), "p90": percentile(pool, .9), "min": min(pool, default=None),
                   "max": max(pool, default=None), "accept_len_mean": pam,
                   "ms_per_token_per_request": statistics.median(pool) / pam if pool and pam else None}
-        out["ranks"][str(r)] = {"clean_steps": rows, "clean_all": pooled, "prefill_held_gaps": len(held_r), "post_prefill_gaps": post_prefill,
+        budget = max((e.get("new_token", 0) for e in L if e["kind"] == "Mix"), default=0)
+        mix = collections.defaultdict(list); full = []
+        for a, b in zip(L, L[1:]):
+            if a["kind"] == "Mix" and b["kind"] == "Mix":
+                ms = (b["ts"] - a["ts"]) * 1e3
+                mix[(a.get("running", 0) - a.get("new_seq", 0), ctx_bucket(a.get("avg_seq_len", 0)))].append(ms)
+                if a.get("new_token", 0) == budget:
+                    full.append(ms)
+        def summary(v):
+            return {"n": len(v), "round_ms_median": statistics.median(v), "p10": percentile(v, .1),
+                    "p90": percentile(v, .9)} if v else {"n": 0}
+        mix_rounds = {"budget_tokens": budget, "bins": {f"d{k[0]}/{k[1]}": summary(mix[k]) for k in sorted(mix)},
+                      "all": summary([x for v in mix.values() for x in v]), "full_budget": summary(full),
+                      "upper_bound": interval > 1}
+        no_clean = None
+        if not pool:
+            no_clean = ("no clean Decode-to-Decode gap: every gap holds a Prefill/Mix line of some rank (mixed rounds or "
+                        "attention-DP prefill each round) or changes the running batch; read mix_rounds, or rerun with "
+                        "--decode-log-interval 1 (amd-tracking: RECIPE_DECODE_LOG_INTERVAL=1)")
+        out["ranks"][str(r)] = {"clean_steps": rows, "clean_all": pooled, "no_clean_reason": no_clean,
+                                "mix_rounds": mix_rounds, "prefill_held_gaps": len(held_r), "post_prefill_gaps": post_prefill,
                                 "long_clean_gaps": {"factor": long_factor, "n": len(long_gaps),
                                                     "excess_s": sum(x["excess_s"] for x in long_gaps), "gaps": long_gaps},
                                 "prefill_rounds_with_decode_resident": {"n": pf_res_n, "tokens": pf_res_tok,
@@ -808,6 +834,17 @@ def step_markdown(st):
             a = v["accept_len_mean"]; t = v["ms_per_token_per_request"]
             lines.append(f"| {r} | {k} | {v['n']} | {v['step_ms_median']:.2f} [{v['p10']:.2f}, {v['p90']:.2f}] | "
                          f"{a:.2f} | {t:.2f} |" if a else f"| {r} | {k} | {v['n']} | {v['step_ms_median']:.2f} | - | - |")
+        if x.get("no_clean_reason"):
+            lines.append(f"| {r} | none | 0 | {x['no_clean_reason']} | - | - |")
+    mixed = [(r, x["mix_rounds"]) for r, x in st["ranks"].items() if x.get("mix_rounds", {}).get("all", {}).get("n")]
+    if mixed:
+        lines += ["", "| rank | Mix rounds (decode rows / context) | n | round ms median [p10, p90] |", "|---|---|---|---|"]
+        for r, m in mixed:
+            bound = " (upper bound: decode-log-interval > 1)" if m["upper_bound"] else ""
+            for k, v in [*m["bins"].items(), ("all" + bound, m["all"]),
+                         (f"full budget ({m['budget_tokens']} tokens)", m["full_budget"])]:
+                if v["n"]:
+                    lines.append(f"| {r} | {k} | {v['n']} | {v['round_ms_median']:.2f} [{v['p10']:.2f}, {v['p90']:.2f}] |")
     return "\n".join(lines) + "\n"
 
 

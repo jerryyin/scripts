@@ -347,6 +347,34 @@ def test_step_table_bins_long_gaps_and_post_prefill() -> None:
         assert x["long_clean_gaps"]["n"] == 1 and abs(x["long_clean_gaps"]["excess_s"] - 1.6) < 1e-4
 
 
+def test_step_table_mix_rounds_when_no_clean_decode_gap_exists() -> None:
+    """--step-table on a mixed-round rank: every round is a Mix line, so no clean Decode gap exists; the
+    rank says why, and mix_rounds bins the Mix -> Mix gaps by decode rows and pools the full-budget ones."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    lines, t = [], T
+    for i in range(9):  # 4 decode rows + a 2044-token chunk (full budget 2048) every 300 ms, then 3 lighter rounds
+        full = i < 6
+        lines.append(batch(t, "Mix", 0, new_seq=1, new_token=2048 if full else 1000, running_req=5, seq=100000))
+        t += 0.3 if full else 0.1
+    lines.append(batch(t, "Decode", 0, running_req=4, gen=100.0, seq=100000))
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        st = e2e.step_table(str(log), 40, (T - 1, T + 30))
+        x = st["ranks"]["0"]
+        assert x["clean_all"]["n"] == 0 and "RECIPE_DECODE_LOG_INTERVAL=1" in x["no_clean_reason"]
+        m = x["mix_rounds"]
+        assert m["budget_tokens"] == 2048 and m["upper_bound"] is True
+        assert m["bins"]["d4/64k-128k"]["n"] == 8 and m["full_budget"]["n"] == 6
+        assert abs(m["full_budget"]["round_ms_median"] - 300.0) < 1e-3
+        assert abs(m["all"]["round_ms_median"] - 300.0) < 1e-3
+        md = e2e.step_markdown(st)
+        assert "| 0 | none | 0 | no clean Decode-to-Decode gap" in md
+        assert "| 0 | full budget (2048 tokens) | 6 | 300.00 [300.00, 300.00] |" in md, md
+        assert "all (upper bound: decode-log-interval > 1) | 8 |" in md
+
+
 def test_window_finish_split_needs_every_running_request_finished() -> None:
     """Two requests running, one Finish line between two Decode lines: the other request keeps
     decoding, so the gap stays decode (no idle); after the second Finish the wait is idle."""

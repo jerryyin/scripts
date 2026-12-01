@@ -152,7 +152,11 @@ model and fit.
   - per rank all clean gaps pooled (`clean_all`: n, median, p10, p90, min, max; the table's `all` row
     when there is more than one bin);
   - clean gaps above 1.5x their bin's median (pauses with no logged prefill), prefill-held gaps and
-    their excess over the clean step, and Prefill/Mix rounds run while decode requests were resident.
+    their excess over the clean step, and Prefill/Mix rounds run while decode requests were resident;
+  - for mixed rounds, where every decode round rides in a Mix line and there may be no clean gap, the
+    Mix -> Mix round time by decode rows and context, and over the full-budget rounds (`mix_rounds`, a
+    second table; an upper bound above `--decode-log-interval 1`), and `no_clean_reason` on a rank with
+    no clean gap (rerun at decode log interval 1, amd-tracking `RECIPE_DECODE_LOG_INTERVAL=1`).
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity
   (InferenceX's: 1 / the percentile of per-request ITL) from the step table and the achieved acceptance A
   (`clean_all` accepted tokens per round), over the requests of `--intvty-export` (default the run's
