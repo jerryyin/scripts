@@ -15,7 +15,7 @@
 #   GPU_LEASE_NAME     the rest of the name; default <parent dir name>-<record-dir name>, so the jobs
 #                      $OUT/w-a/rec and $OUT/w-b/rec differ
 #   GPU_LEASE_WAIT     seconds to wait for the leases and for GPUs free of other users' processes (default
-#                      600); gpu-lease exits 75 when it expires. A waiting request holds no GPU (gpu-lease
+#                      31536000, a year: the job waits until granted); gpu-lease exits 75 when it expires. A waiting request holds no GPU (gpu-lease
 #                      drops a partial claim), so one that gives up starts its wait over behind every job
 #                      queued since
 #   GPU_LEASE_SETS     space-separated candidate GPU sets ("0,1 2,3 4,5 6,7", a repeated set counted once); the
@@ -75,7 +75,7 @@ lease_bin=${GPU_LEASE_BIN:-/data/lock/gpu-lease}
 hip=${HIP_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}
 # gpu-lease takes ranges (0-3,6) but HIP does not, and the set is passed to the job as given.
 [[ "$hip" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "leased-job.sh: HIP_VISIBLE_DEVICES must be a comma list of GPUs, got '$hip'" >&2; exit 2; }
-lease_wait=${GPU_LEASE_WAIT:-600}
+lease_wait=${GPU_LEASE_WAIT:-31536000}
 if [ -n "${GPU_LEASE_LOCK:-}" ]; then
     lock=("$GPU_LEASE_LOCK"); lock_label=$GPU_LEASE_LOCK
 else

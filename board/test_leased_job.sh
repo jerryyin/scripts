@@ -88,10 +88,10 @@ GPU_LEASE_LOCK=$t/broken-lock "$here/leased-job.sh" "$t/rec1" touch "$t/ran" 2>/
 [ "$(cat "$t/rec1/rc")" = 2 ] || fail "rc file after broken lock"
 
 # 4. the lease: all eight GPUs by default, the prefix plus the record dir and its parent (or GPU_LEASE_NAME),
-#    600 s by default or GPU_LEASE_WAIT as given, a new job dir; a refused lease returns 75 and runs nothing
+#    a year (31536000 s) by default or GPU_LEASE_WAIT as given, a new job dir; a refused lease returns 75 and runs nothing
 p=$(basename "$t")
-grep -q -- '--gpus 0,1,2,3,4,5,6,7 --name me-proj-'"$p"'-rec1 --wait 600 --job-dir '"$t"'/rec1/lease-' "$t/lease.log" || fail "lease arguments: $(head -1 "$t/lease.log")"
-grep -q -- '--gpus 3 --name me-proj-'"$p"'-rec2 --wait 600 ' "$t/lease.log" || fail "lease GPUs from HIP_VISIBLE_DEVICES"
+grep -q -- '--gpus 0,1,2,3,4,5,6,7 --name me-proj-'"$p"'-rec1 --wait 31536000 --job-dir '"$t"'/rec1/lease-' "$t/lease.log" || fail "lease arguments: $(head -1 "$t/lease.log")"
+grep -q -- '--gpus 3 --name me-proj-'"$p"'-rec2 --wait 31536000 ' "$t/lease.log" || fail "lease GPUs from HIP_VISIBLE_DEVICES"
 GPU_LEASE_WAIT=18000 "$here/leased-job.sh" "$t/rec3" true 2>/dev/null
 grep -q -- '--name me-proj-'"$p"'-rec3 --wait 18000 ' "$t/lease.log" || fail "GPU_LEASE_WAIT not passed"
 GPU_LEASE_NAME=w-skips "$here/leased-job.sh" "$t/rec7" true 2>/dev/null
