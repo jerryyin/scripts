@@ -259,6 +259,32 @@ class ManageServerPortTest(unittest.TestCase):
                                       text=True, capture_output=True)
                 self.assertEqual(long.returncode, 2)
 
+    def test_client_duration_overrides_an_agentic_clients_profile(self) -> None:
+        """--client-duration NAME=SECONDS runs that infx-agentic client with DURATION=SECONDS (a probe,
+        serving/agentx_probe.py), records it in the emitted record and the job header, and leaves every other
+        client as configured; a non-agentic client, an unknown one or a non-positive value is refused."""
+        config = "agentic-sglang-dp2tp2-c64.json"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, config, "--client-duration", "agentic-c64=1200")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            meta = json.loads(done.stdout)
+            self.assertEqual(meta["client_duration_overrides"], {"agentic-c64": 1200})
+            durations = {c["name"]: c["env"]["DURATION"] for c in meta["clients"] if c["kind"] == "infx-agentic"}
+            self.assertEqual(durations, {"smoke-agentic-c64": "600", "agentic-c64": "1200"})
+            job = (tmp / "job.sh").read_text()
+            self.assertIn("; agentic-c64 AgentX profile 1200 s (--client-duration)", job)
+            self.assertIn("DURATION=1200", job)
+            plain = self.emit(tmp, config)
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertNotIn("client_duration_overrides", json.loads(plain.stdout))
+            self.assertNotIn("--client-duration", (tmp / "job.sh").read_text())
+            for bad in ("smoke=1200", "nosuch=1200", "agentic-c64=0", "agentic-c64=12.5"):
+                with self.subTest(bad=bad):
+                    refused = self.emit(tmp, config, "--client-duration", bad)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("--client-duration", refused.stderr)
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
