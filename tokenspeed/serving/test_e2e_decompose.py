@@ -623,6 +623,21 @@ def test_gap_table_parts_ratios_matched_batch_and_largest_excess() -> None:
     assert row["prefill_time_share"]["values"] == [0.25, 0.45]
     assert row["decode_rounds"]["values"][0] == 2000  # SGLang: Prometheus decode rounds, summed over ranks
     assert row["decode_rounds"]["values"][1] == 10 * 40 + 10 * 40  # TokenSpeed: decode-only rounds = lines x 40
+    # running_source names the source of each value: X's pressure JSON; REF (no pressure, no gauge) has none
+    xs, rs = res["sides"][1]["ranks"]["0"]["running_source"], res["sides"][0]["ranks"]["0"]["running_source"]
+    assert xs == ("median " + e2e.RUNNING_SOURCES["pressure"] + "; max " + e2e.RUNNING_SOURCES["pressure"]), xs
+    assert rs == "median " + e2e.RUNNING_SOURCES["missing"] + "; max " + e2e.RUNNING_SOURCES["missing"], rs
+    # REF with the SGLang gauge: both from it; X without pressure: no median, the max from its own lines
+    gauge = json.loads(json.dumps(ref))
+    gauge["server_metrics"]["ranks"]["0"]["running"] = {"p50": 7, "max": 11}
+    g0 = e2e.gap_parts(gauge)["ranks"]["0"]
+    assert (g0["running_median"], g0["running_max"]) == (7, 11)
+    assert g0["running_source"] == "median " + e2e.RUNNING_SOURCES["gauge"] + "; max " + e2e.RUNNING_SOURCES["gauge"]
+    lines_only = json.loads(json.dumps(x))
+    lines_only["ranks"]["0"]["max_running"] = 13
+    x0 = e2e.gap_parts(lines_only)["ranks"]["0"]
+    assert (x0["running_median"], x0["running_max"]) == (None, 13)
+    assert x0["running_source"] == "median " + e2e.RUNNING_SOURCES["missing"] + "; max " + e2e.RUNNING_SOURCES["lines"]
     assert abs(row["decode_round_ms"]["values"][0] - 1e3 * 130.0 / 2000) < 1e-9
     assert abs(row["prefix_cached_share"]["values"][0] - 16000 / 20000) < 1e-12 and row["prefix_cached_share"]["values"][1] == 0.96
     assert row["queue_time_mean_s"]["values"] == [1.0, None] and row["running_max"]["values"][1] == 12

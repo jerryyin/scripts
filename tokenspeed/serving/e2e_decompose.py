@@ -308,6 +308,12 @@ def point_table_lines(rows):
 
 # --gap-table: one decomposition per engine at the same load, per part side by side (the gap table's first cells).
 GAP_TIME_PARTS = ("prefill_time_s", "decode_time_s", "peer_wait_s", "idle_s", "unattributed_s")
+# Where gap_parts' running_median / running_max came from (running_source names one per value).
+RUNNING_SOURCES = {
+    "pressure": "exact on lines: #running-req on the window's Decode lines (batch_log.py pressure JSON)",
+    "gauge": "approximate: Prometheus num_running_reqs gauge over the scrapes (server metrics p50 / max)",
+    "lines": "exact on lines: max #running-req over the decomposition's Prefill/Mix/Decode lines (no pressure JSON)",
+    "missing": "missing: no pressure JSON, Prometheus gauge or batch line gives it"}
 
 
 def _share(part):
@@ -386,10 +392,16 @@ def gap_parts(run, pressure=None):
                                          if x["prefill_time_s"] is not None and x["prefill_tokens"] else None)
         x["prefill_round_ms"] = (1e3 * x["prefill_time_s"] / x["prefill_rounds"]
                                  if x["prefill_time_s"] is not None and x["prefill_rounds"] else None)
-        run_ = p.get("running") or {}
-        x["running_median"] = run_.get("median", (m.get("running") or {}).get("p50"))
-        x["running_max"] = run_.get("max", (m.get("running") or {}).get("max", rk.get("max_running")))
-        x["running_source"] = "exact on lines: #running-req on Decode lines (batch_log.py pressure)"
+        run_, gauge = p.get("running") or {}, m.get("running") or {}
+        # Each value names the source that gave it: the pressure JSON's Decode lines, else the engine's Prometheus
+        # gauge (SGLang server metrics), else (max only) the decomposition's own lines; none is missing.
+        sources = []
+        for key, cands in (("running_median", ((run_.get("median"), "pressure"), (gauge.get("p50"), "gauge"))),
+                           ("running_max", ((run_.get("max"), "pressure"), (gauge.get("max"), "gauge"),
+                                            (rk.get("max_running"), "lines")))):
+            x[key], src = next(((v, s) for v, s in cands if v is not None), (None, "missing"))
+            sources.append(f"{key.split('_')[1]} " + RUNNING_SOURCES[src])
+        x["running_source"] = "; ".join(sources)
         if eng == "vllm":
             x["running_median"], x["running_max"] = rk.get("running_avg"), rk.get("max_running")
             x["running_source"] = "approximate: num_requests_running gauge, scrape mean (the median row) and max"
