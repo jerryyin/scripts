@@ -194,8 +194,15 @@ class ManageServerPortTest(unittest.TestCase):
             python = tmp / "python"
             python.write_text(FAKE_PYTHON)
             python.chmod(0o755)
+            # SERVER_DEFAULTS' gpu_processes_command is the host's `amd-smi process`: a stub first on PATH answers
+            # it, so the test queries no GPU.
+            stubs = tmp / "bin"
+            stubs.mkdir()
+            (stubs / "amd-smi").write_text("#!/usr/bin/env bash\necho \"amd-smi stub $*\"\n")
+            (stubs / "amd-smi").chmod(0o755)
             port = free_port()
             env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp),
+                   "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                    "VLLM_PYTHON": str(python), "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"),
                    "FAKE_MORI": str(mori), "RECIPE_ENGINE_PORT": str(free_port())}
             done = subprocess.run(
@@ -212,6 +219,9 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertEqual(summary["status"], "ok")
             self.assertEqual([client["rc"] for client in summary["clients"]], [0])
             self.assertTrue(summary["stop"]["process_group_empty"])
+            for when in ("gpu_processes_before", "gpu_processes_after"):
+                self.assertEqual((summary[when]["command"], summary[when]["output"]),
+                                 ("amd-smi process", "amd-smi stub process\n"), summary[when])
             log = (tmp / "log").read_text().splitlines()
             self.assertTrue(log[0].startswith(f"umbp unix://{tmp}/umbp-{port}/standalone.grpc.sock capacity=4096"), log)
             self.assertIn(f"engine {env['RECIPE_ENGINE_PORT']} HIP_VISIBLE_DEVICES=6,7", log)
