@@ -39,9 +39,7 @@ Prometheus (both engines, per DP rank: SGLang label dp_rank, vLLM label engine):
 """
 import collections, datetime as dt, json, math, re, statistics, time
 
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
-NUM = r"([-+]?\d+(?:\.\d+)?)"
-ENGINES = ("tokenspeed", "sglang", "vllm")
+from batch_log import ANSI, NUM  # the log-line patterns of the one parser of TokenSpeed's lines
 
 # ---------------------------------------------------------------------------------------------------------- SGLang
 SGL_RE = re.compile(r"\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:[.,](\d+))?((?: [A-Z]+\d+)*)\] (Prefill|Decode) batch[,.] (.*)$")
@@ -181,9 +179,13 @@ def refine_sglang_times(events, interval=40):
     return quality
 
 
-def parse_sglang_lines(lines, offset_s=None, interval=40):
+def parse_sglang_lines(lines, offset_s=None, interval=40, quality=None):
+    """parse_sglang_line over lines, times refined (refine_sglang_times); quality, a dict, receives the per-rank
+    refinement figures."""
     ev = [e for e in (parse_sglang_line(l, offset_s) for l in lines) if e is not None]
-    refine_sglang_times(ev, interval)
+    q = refine_sglang_times(ev, interval)
+    if quality is not None:
+        quality.update(q)
     return ev
 
 
