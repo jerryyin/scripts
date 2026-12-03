@@ -50,6 +50,12 @@ owner of server start/stop and of the serving job. Its differences from that fil
   "<framework>:".
 - With --config, the toolkit checkout holding this file is a measured repository (--measure-repo
   serving-tools=...) beside amd-tracking.
+- Host memory (HOST_MEMORY_RULE): every start records the server's host-memory need per rank (--host-memory-need-bytes,
+  a configuration's server.host_memory_need_bytes, or derived from the recipe record), every host NUMA node's memory,
+  each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
+  start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
+  under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
+  caller to re-queue.
 """
 
 from __future__ import annotations
@@ -470,7 +476,39 @@ def add_start_arguments(start: argparse.ArgumentParser, required: bool = True) -
         default=[],
         help="flock file that serializes every GPU on the host; held by another process = busy",
     )
+    memory = start.add_argument_group("host memory (HOST_MEMORY_RULE; exit status 76 = re-queue)")
+    memory.add_argument(
+        "--host-memory-need-bytes",
+        default="auto",
+        help="bytes the server pins in host memory per rank (each leased GPU), 'auto' (default: derived from the "
+        "recipe's --print-argv record, run --record recipe_argv=...) or 'off' (recorded, not checked)",
+    )
+    memory.add_argument(
+        "--host-memory-margin-bytes",
+        type=int,
+        help="bytes a checked NUMA node and the host keep beyond the need (default: 5%% of each one's MemTotal)",
+    )
+    memory.add_argument(
+        "--host-memory-scope",
+        choices=("gpu-node", "host"),
+        default="gpu-node",
+        help="check each leased GPU's NUMA node and the host (gpu-node, default) or the host alone",
+    )
+    memory.add_argument(
+        "--host-memory-stall-seconds",
+        type=float,
+        default=HOST_MEMORY_STALL_SECONDS,
+        help="window of the load-stall rule (0: off)",
+    )
+    memory.add_argument(
+        "--node-root", type=Path, default=Path("/sys/devices/system/node"), help="host NUMA nodes (sysfs)"
+    )
     start.add_argument("--execute", action="store_true")
+
+
+# The load's stall window (HOST_MEMORY_RULE): the group's resident memory over the last this many seconds projects
+# the pinning.
+HOST_MEMORY_STALL_SECONDS = 300.0
 
 
 def utc_now() -> str:
@@ -740,13 +778,44 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
         write_state(args.state_file, state)
         raise RuntimeError(str(admission["error"]))
 
+    # HOST_MEMORY_RULE before the spawn: the need, every NUMA node's memory, the GPUs' nodes and the time zone.
+    environment = server_environment(args)
+    scope = getattr(args, "host_memory_scope", None) or "gpu-node"
+    margin = getattr(args, "host_memory_margin_bytes", None)
+    node_root = Path(getattr(args, "node_root", None) or NODE_ROOT)
+    need = resolve_host_memory(args, getattr(args, "recipe_record", None))
+    try:
+        gpu_nodes = gpu_numa_nodes(args.gpu_topology_root.resolve(), args.gpu_count, list(args.gpu_ids))
+    except (OSError, RuntimeError, ValueError) as error:
+        gpu_nodes = {str(gpu): None for gpu in args.gpu_ids}
+        need["gpu_nodes_error"] = f"{type(error).__name__}: {error}"
+    memory = host_numa_memory(node_root, args.proc_root.resolve())
+    host_memory = {
+        "rule": HOST_MEMORY_RULE,
+        "need": need,
+        "ranks": len(args.gpu_ids),
+        "scope": scope,
+        "ranks_cpu_bound": False,
+        "margin_bytes": margin,
+        "margin_fraction": None if margin is not None else HOST_MEMORY_MARGIN_FRACTION,
+        "gpu_numa_nodes": gpu_nodes,
+        "at_start": memory,
+        "check": host_memory_check(need, memory, gpu_nodes, scope, margin),
+    }
+    plan["host_memory"] = host_memory
+    plan["server_time_zone"] = server_time_zone(environment)
+    args.host_memory_last = {"host_memory": host_memory, "server_time_zone": plan["server_time_zone"]}
+    if host_memory["check"]["status"] == "refused":
+        reason = host_memory["check"]["reason"]
+        write_state(args.state_file, {**plan, "status": "host-memory-refused", "host_memory_reason": reason})
+        raise HostMemoryShort("host-memory-refused", reason, host_memory)
+
     args.stdout_log.parent.mkdir(parents=True, exist_ok=True)
     args.stderr_log.parent.mkdir(parents=True, exist_ok=True)
     with (
         args.stdout_log.open("ab", buffering=0) as stdout,
         args.stderr_log.open("ab", buffering=0) as stderr,
     ):
-        environment = server_environment(args)
         visible_devices = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
         environment["GPU_IDS"] = visible_devices
         environment["HIP_VISIBLE_DEVICES"] = visible_devices
@@ -774,7 +843,25 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
     if on_spawn is not None:
         on_spawn(state)
     deadline = time.monotonic() + args.timeout_seconds
+    stall_seconds = float(getattr(args, "host_memory_stall_seconds", HOST_MEMORY_STALL_SECONDS) or 0)
+    watch = (
+        LoadStallWatch(need, gpu_nodes, scope, margin, stall_seconds, deadline)
+        if int(need.get("per_rank_bytes") or 0) > 0 and stall_seconds > 0
+        else None
+    )
     while time.monotonic() < deadline:
+        if watch is not None:
+            stalled = watch.observe(
+                time.monotonic(),
+                group_resident_bytes(int(state["process_group"]), args.proc_root.resolve()),
+                host_numa_memory(node_root, args.proc_root.resolve()),
+            )
+            if stalled:
+                terminate_process_group(state, 30.0)
+                state.update(status="host-memory-stalled", host_memory_reason=stalled, host_memory_stall=watch.last)
+                write_state(args.state_file, state)
+                args.host_memory_last["stall"] = watch.last
+                raise HostMemoryShort("host-memory-stalled", stalled, host_memory)
         return_code = process.poll()
         if return_code is not None:
             process_group = int(state["process_group"])
@@ -839,6 +926,344 @@ def guard_server(args: argparse.Namespace) -> dict[str, object]:
         time.sleep(args.poll_seconds)
     args.reason, args.execute = "guard deadline", True
     return {**stop_server(args), "action": "guard"}
+
+
+# ---- host memory: the server's pinned host need, the host's NUMA nodes, fail fast (HOST_MEMORY_RULE) ----
+
+# Exit status of `run` / `start` when a start ended for host memory (status host-memory-refused before the spawn,
+# host-memory-stalled during the load): the caller re-queues the job; any other non-zero status is a failure.
+HOST_MEMORY_EXIT_STATUS = 76
+HOST_MEMORY_STATUSES = ("host-memory-refused", "host-memory-stalled")
+NODE_ROOT = Path("/sys/devices/system/node")
+# Margin a checked NUMA node (or the host) keeps beyond the need: this fraction of its MemTotal (TokenSpeed's own
+# reserve for host tables it places, models/deepseek_v41_engram.py _CUMEM_NUMA_RESERVE), unless
+# --host-memory-margin-bytes gives one value for every node.
+HOST_MEMORY_MARGIN_FRACTION = 0.05
+# TokenSpeed's other pinned host allocation per rank beside a host Engram table: the L2 executor's retraction
+# snapshot pool (cache/l2/executor.py "Host pinned memory budget: ... snapshot reservation="), 4.57 GB a rank in
+# night 1's DP2TP2 C=64 log (max_num_seqs 192), 4.36 GB at C=256, 4.02 GB at C=384 (slots256); rounded up.
+TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_000_000_000
+HOST_MEMORY_RULE = (
+    "need: the bytes the server pins in host memory per rank (each leased GPU one rank), --host-memory-need-bytes N, "
+    "or derived (auto) from the recipe's --print-argv record: with --engram-host-table, the checkpoint's Engram "
+    "tables (every layers.*.engram.embed weight and scale: rows x (dim + dim/32) bytes, rows / attention TP per rank "
+    "for --engram-host-table-layout sharded, the whole table once per host for shared) plus "
+    "TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES for a TokenSpeed recipe; a reference-engine recipe or no record needs 0 "
+    "(recorded, not checked). Available memory of a NUMA node: MemFree + Active(file) + Inactive(file) + "
+    "SReclaimable of /sys/devices/system/node/nodeN/meminfo (what reclaim can give; other users' shared memory is "
+    "not in it); of the host: /proc/meminfo MemAvailable. Before the spawn (scope gpu-node, the default: ranks are "
+    "not CPU-bound on ROCm, TokenSpeed binds NUMA-local CPUs on NVIDIA only, and a rank's host table is faulted "
+    "where it runs, night 1 stalling on its GPUs' node): refused (host-memory-refused) when a leased GPU's NUMA "
+    "node (KFD topology io_link) cannot hold the need of the ranks on it plus the margin, or the host cannot hold "
+    "every rank's need plus its margin (scope host: the host alone). During the load (spawn to readiness), with "
+    "--host-memory-stall-seconds S > 0: stalled (host-memory-stalled; our server group stopped) when a leased "
+    "GPU's node has less MemFree than the need still to pin there (need total less the group's RssAnon + RssShmem) "
+    "plus the margin, and at the group's growth rate over the last S s the rest cannot be pinned before the "
+    "readiness deadline. Both end the start with exit status 76 for the caller to re-queue."
+)
+
+
+class HostMemoryShort(RuntimeError):
+    """A start ended for host memory: status (HOST_MEMORY_STATUSES) and a one-line reason."""
+
+    def __init__(self, status: str, reason: str, record: dict | None = None):
+        super().__init__(reason)
+        self.status, self.reason, self.record = status, reason, record or {}
+
+
+def _meminfo(path: Path) -> dict[str, int]:
+    """A meminfo file in bytes by field (`Node N ` prefixes dropped)."""
+    out: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        words = line.split()
+        if words[:1] == ["Node"]:
+            words = words[2:]
+        if len(words) >= 2 and words[0].endswith(":") and words[1].isdigit():
+            unit = 1024 if words[2:3] == ["kB"] else 1
+            out[words[0][:-1]] = int(words[1]) * unit
+    return out
+
+
+def host_numa_memory(node_root: Path = NODE_ROOT, proc_root: Path = Path("/proc")) -> dict:
+    """Every host NUMA node's memory (bytes; "available" = MemFree + Active(file) + Inactive(file) + SReclaimable)
+    and the host's /proc/meminfo MemTotal, MemFree, MemAvailable and Shmem."""
+    nodes = {}
+    for directory in sorted(node_root.glob("node[0-9]*"), key=lambda p: int(p.name[4:])):
+        info = _meminfo(directory / "meminfo")
+        fields = ("MemTotal", "MemFree", "Active(file)", "Inactive(file)", "SReclaimable", "Shmem", "FilePages")
+        row = {name: info.get(name) for name in fields}
+        row["available"] = sum(info.get(name, 0) for name in ("MemFree", "Active(file)", "Inactive(file)", "SReclaimable"))
+        nodes[directory.name[4:]] = row
+    host = {}
+    with contextlib.suppress(OSError):
+        info = _meminfo(proc_root / "meminfo")
+        host = {name: info.get(name) for name in ("MemTotal", "MemFree", "MemAvailable", "Shmem")}
+    return {"read_at": utc_now(), "nodes": nodes, "host": host}
+
+
+def gpu_numa_nodes(topology_root: Path, gpu_count: int, gpu_ids: list[int]) -> dict[str, int | None]:
+    """{GPU ordinal: its host NUMA node}: the CPU node (simd_count 0) its KFD topology node's io_link reaches; KFD
+    numbers its CPU nodes in NUMA node order. None when the topology does not say."""
+    nodes: dict[int, dict] = {}
+    for node in topology_root.iterdir():
+        if node.is_dir() and node.name.isdigit():
+            props = {}
+            with contextlib.suppress(OSError):
+                for line in (node / "properties").read_text(encoding="utf-8").splitlines():
+                    name, _, value = line.partition(" ")
+                    props[name] = value.strip()
+            gpu_id = None
+            with contextlib.suppress(OSError, ValueError):
+                gpu_id = int((node / "gpu_id").read_text(encoding="utf-8").strip())
+            nodes[int(node.name)] = {"props": props, "gpu_id": gpu_id, "dir": node}
+    cpu_nodes = sorted(n for n, info in nodes.items() if not info["gpu_id"])
+    by_kfd_id = {info["gpu_id"]: n for n, info in nodes.items() if info["gpu_id"]}
+    kfd_ids = GPU_ADMISSION.gpu_id_map(topology_root, gpu_count)
+    out: dict[str, int | None] = {}
+    for gpu in gpu_ids:
+        node = by_kfd_id.get(kfd_ids.get(gpu))
+        found = None
+        for link in sorted((nodes[node]["dir"] / "io_links").glob("*/properties")) if node is not None else []:
+            with contextlib.suppress(OSError, ValueError):
+                props = dict(
+                    (line.partition(" ")[0], line.partition(" ")[2].strip())
+                    for line in link.read_text(encoding="utf-8").splitlines()
+                )
+                target = int(props.get("node_to", -1))
+                if target in cpu_nodes:
+                    found = cpu_nodes.index(target)
+                    break
+        out[str(gpu)] = found
+    return out
+
+
+def server_time_zone(environment: dict[str, str]) -> dict:
+    """The time zone the server's logs use: its environment's TZ, else /etc/localtime; IANA name, abbreviation and
+    UTC offset now (the reference engines' logs and TokenSpeed's print local time)."""
+    import zoneinfo
+
+    tz = environment.get("TZ")
+    localtime = os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else None
+    name = tz.lstrip(":") if tz else None
+    if name is None and localtime and "/zoneinfo/" in localtime:
+        name = localtime.split("/zoneinfo/", 1)[1]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        local = now.astimezone(zoneinfo.ZoneInfo(name)) if name else now.astimezone()
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        local = now.astimezone()
+    offset = local.utcoffset() or datetime.timedelta(0)
+    minutes = int(offset.total_seconds() // 60)
+    return {
+        "tz_env": tz,
+        "localtime": localtime,
+        "name": name,
+        "abbreviation": local.tzname(),
+        "utc_offset": f"{'+' if minutes >= 0 else '-'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}",
+        "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _argv_value(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def checkpoint_engram_tables(model: Path) -> dict[str, dict]:
+    """{layer prefix: {rows, dim, weight, scale}} of a checkpoint's Engram tables (layers.N.engram.embed.weight
+    [rows, dim] FP8 and .scale [rows, dim/32]), read from model.safetensors.index.json and the shards' headers."""
+    import struct
+
+    index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wanted = {k: v for k, v in index["weight_map"].items() if re.fullmatch(r".*engram\.embed\.(weight|scale)", k)}
+    tables: dict[str, dict] = {}
+    for shard in sorted(set(wanted.values())):
+        with (model / shard).open("rb") as source:
+            (length,) = struct.unpack("<Q", source.read(8))
+            header = json.loads(source.read(length))
+        for name, file in wanted.items():
+            if file == shard:
+                prefix, _, part = name.rpartition(".")
+                entry = header[name]
+                begin, end = entry["data_offsets"]
+                tables.setdefault(prefix, {})[part] = {"shape": entry["shape"], "dtype": entry["dtype"], "bytes": end - begin}
+    for prefix, table in tables.items():
+        table["rows"], table["dim"] = table["weight"]["shape"]
+    return tables
+
+
+def derive_host_memory_need(record: dict | None, ranks: int) -> dict:
+    """HOST_MEMORY_RULE's need of one server from its recipe's --print-argv record (None: no record)."""
+    if not record:
+        return {"per_rank_bytes": 0, "source": "no recipe record: not derived (give --host-memory-need-bytes)"}
+    engine = record.get("engine") or "tokenspeed"
+    argv = list(record.get("argv") or [])
+    if engine != "tokenspeed":
+        return {"per_rank_bytes": 0, "source": f"{engine} recipe: no host need derived (give --host-memory-need-bytes)"}
+    parts = {"other_pinned_per_rank": TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES}
+    source = "TokenSpeed recipe record: TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES"
+    if "--engram-host-table" in argv:
+        model = Path(_argv_value(argv, "--model") or _argv_value(argv, "--model-path") or "")
+        tables = checkpoint_engram_tables(model)
+        tp = int(_argv_value(argv, "--attn-tp-size") or _argv_value(argv, "--tensor-parallel-size")
+                 or _argv_value(argv, "--tp-size") or 1)
+        layout = _argv_value(argv, "--engram-host-table-layout") or "auto"
+        if layout == "auto":
+            layout = "sharded" if tp > 1 else "shared"
+        per_rank = 0
+        for prefix, table in sorted(tables.items()):
+            row_bytes = table["dim"] + table["dim"] // 32  # packed FP8 codes + E8M0 scales (deepseek_v41_engram.py)
+            rows = -(-table["rows"] // tp) if layout == "sharded" else table["rows"]
+            table_bytes = rows * row_bytes
+            per_rank += table_bytes if layout == "sharded" else -(-table_bytes // max(ranks, 1))
+            parts[f"engram {prefix}"] = {"rows": table["rows"], "dim": table["dim"], "rows_per_rank": rows,
+                                         "bytes_per_rank": table_bytes if layout == "sharded" else table_bytes / max(ranks, 1)}
+        parts["engram_per_rank"] = per_rank
+        parts["engram_layout"], parts["attention_tp"] = layout, tp
+        source = (f"derived: --engram-host-table ({layout}, attention TP {tp}) tables of {model} "
+                  "(model.safetensors.index.json, shard headers) + TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES")
+    return {"per_rank_bytes": sum(v for k, v in parts.items() if k in ("engram_per_rank", "other_pinned_per_rank")),
+            "source": source, "parts": parts}
+
+
+def _gb(value: float) -> str:
+    return f"{value / 1e9:.1f} GB"
+
+
+def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None) -> dict:
+    """HOST_MEMORY_RULE before the spawn: {"status": "ok" | "refused" | "not-checked", "reason", "checks"}."""
+    per_gpu = int(need.get("per_rank_bytes") or 0)
+    gpus = list(gpu_nodes)
+    checks = []
+    if per_gpu <= 0:
+        return {"status": "not-checked", "reason": "no host-memory need", "checks": checks}
+
+    def margin(total: int | None) -> int:
+        return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
+
+    if scope == "gpu-node":
+        on_node: dict[str, int] = {}
+        for gpu, node in gpu_nodes.items():
+            if node is None:
+                return {"status": "refused", "checks": checks,
+                        "reason": f"host-memory: GPU {gpu} has no NUMA node in the KFD topology (use --host-memory-scope host)"}
+            on_node[str(node)] = on_node.get(str(node), 0) + 1
+        for node, count in sorted(on_node.items()):
+            row = memory["nodes"].get(node) or {}
+            have, keep = int(row.get("available") or 0), margin(row.get("MemTotal"))
+            ok = have >= count * per_gpu + keep
+            checks.append({"node": node, "ranks": count, "available": have, "need": count * per_gpu, "margin": keep, "ok": ok})
+            if not ok:
+                return {"status": "refused", "checks": checks,
+                        "reason": f"host-memory: node {node} available {_gb(have)} < need {count}x {_gb(per_gpu)} "
+                        f"+ margin {_gb(keep)} (MemFree {_gb(row.get('MemFree') or 0)})"}
+    host = memory.get("host") or {}
+    have, keep = int(host.get("MemAvailable") or 0), margin(host.get("MemTotal"))
+    ok = have >= len(gpus) * per_gpu + keep
+    checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu, "margin": keep, "ok": ok})
+    if not ok:
+        return {"status": "refused", "checks": checks,
+                "reason": f"host-memory: host MemAvailable {_gb(have)} < need {len(gpus)}x {_gb(per_gpu)} + margin {_gb(keep)}"}
+    return {"status": "ok", "reason": None, "checks": checks}
+
+
+def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) -> int:
+    """RssAnon + RssShmem of the processes of a process group and their descendants (this PID namespace)."""
+    pids: set[int] = set()
+    for pid, _ in _group_members(process_group, proc_root):
+        pids |= set(GPU_ADMISSION.process_tree(pid, proc_root))
+    total = 0
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            for line in (proc_root / str(pid) / "status").read_text(encoding="utf-8").splitlines():
+                if line.startswith(("RssAnon:", "RssShmem:")):
+                    total += int(line.split()[1]) * 1024
+    return total
+
+
+def _group_members(process_group: int, proc_root: Path) -> list[tuple[int, int]]:
+    members = []
+    for entry in proc_root.iterdir():
+        if entry.name.isdigit():
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                stat = (entry / "stat").read_text(encoding="utf-8")
+                if int(stat[stat.rindex(")") + 2 :].split()[2]) == process_group:
+                    members.append((int(entry.name), process_group))
+    return members
+
+
+class LoadStallWatch:
+    """HOST_MEMORY_RULE during the load: fed one observation per readiness poll, says when the load stalls."""
+
+    def __init__(self, need: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None, window: float, deadline: float):
+        self.per_gpu = int(need.get("per_rank_bytes") or 0)
+        self.gpu_nodes, self.scope, self.margin_bytes = gpu_nodes, scope, margin_bytes
+        self.window, self.deadline = window, deadline
+        self.history: list[tuple[float, int]] = []
+        self.last: dict = {}
+
+    def observe(self, now: float, resident: int, memory: dict) -> str | None:
+        """A one-line reason when the load stalls, else None."""
+        if self.per_gpu <= 0 or self.window <= 0:
+            return None
+        self.history.append((now, resident))
+        while len(self.history) > 1 and self.history[1][0] <= now - self.window:
+            self.history.pop(0)
+        start_t, start_rss = self.history[0]
+        total = self.per_gpu * len(self.gpu_nodes)
+        remaining = total - resident
+        self.last = {"t": now, "resident": resident, "remaining": remaining}
+        if now - start_t < self.window or remaining <= 0:
+            return None
+        rate = max(0.0, (resident - start_rss) / (now - start_t))
+        left = max(0.0, self.deadline - now)
+        self.last.update(rate_bytes_per_s=rate, seconds_left=left)
+        if rate * left >= remaining:
+            return None
+        nodes = sorted({str(n) for n in self.gpu_nodes.values() if n is not None}) if self.scope == "gpu-node" else []
+        short = []
+        for node in nodes:
+            row = memory["nodes"].get(node) or {}
+            ranks = sum(1 for n in self.gpu_nodes.values() if str(n) == node)
+            still = remaining * ranks / len(self.gpu_nodes)
+            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
+                HOST_MEMORY_MARGIN_FRACTION * (row.get("MemTotal") or 0))
+            if int(row.get("MemFree") or 0) < still + keep:
+                short.append(f"node {node} MemFree {_gb(row.get('MemFree') or 0)} < {_gb(still)} to pin + margin {_gb(keep)}")
+        if not nodes:
+            host = memory.get("host") or {}
+            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
+                HOST_MEMORY_MARGIN_FRACTION * (host.get("MemTotal") or 0))
+            if int(host.get("MemFree") or 0) < remaining + keep:
+                short.append(f"host MemFree {_gb(host.get('MemFree') or 0)} < {_gb(remaining)} to pin + margin {_gb(keep)}")
+        if not short:
+            return None
+        return (f"host-memory: load stalled, {'; '.join(short)}; group resident {_gb(resident)} of {_gb(total)} "
+                f"growing {rate / 1e6:.0f} MB/s over {self.window:.0f} s, {left:.0f} s to the readiness deadline")
+
+
+def resolve_host_memory(args: argparse.Namespace, record: dict | None) -> dict:
+    """The need (HOST_MEMORY_RULE) of this start, from --host-memory-need-bytes or the recipe record."""
+    option = str(getattr(args, "host_memory_need_bytes", None) or "auto")
+    ranks = len(args.gpu_ids or [])
+    if option == "off":
+        return {"per_rank_bytes": 0, "source": "--host-memory-need-bytes off", "checked": False}
+    if option != "auto":
+        return {"per_rank_bytes": int(option), "source": "--host-memory-need-bytes"}
+    try:
+        return derive_host_memory_need(record, ranks)
+    except (OSError, ValueError, KeyError) as error:
+        return {"per_rank_bytes": 0, "source": f"not derived: {type(error).__name__}: {error}"}
+
+
+def recipe_record_of(summary: dict) -> dict | None:
+    """The recipe's --print-argv JSON record from run.json records (recipe_argv), or None."""
+    output = str((summary.get("records", {}).get("recipe_argv") or {}).get("output") or "")
+    for line in reversed(output.strip().splitlines()):
+        with contextlib.suppress(ValueError):
+            record = json.loads(line)
+            if isinstance(record, dict):
+                return record
+    return None
 
 
 class RunInterrupted(Exception):
@@ -1502,6 +1927,8 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         summary["records"][name] = _shell_output(command, environment=record_environment)
     if args.gpu_processes_command:
         summary["gpu_processes_before"] = _shell_output(args.gpu_processes_command)
+    # The recipe's own record of what it starts: HOST_MEMORY_RULE derives the need from it (auto).
+    args.recipe_record = recipe_record_of(summary)
     previous = {
         sig: signal.signal(sig, _raise_interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
     }
@@ -1554,6 +1981,9 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                     break
     except LoadRefused as refused:
         status, error = refused.args[0], json.dumps(refused.args[1], sort_keys=True)
+    except HostMemoryShort as short:
+        # host-memory-refused / host-memory-stalled: the caller re-queues (exit HOST_MEMORY_EXIT_STATUS)
+        status, error = short.status, short.reason
     except RunInterrupted as interrupted:
         status, error = "interrupted", f"signal {interrupted.args[0]}"
         if len(interrupted.args) > 1:
@@ -1602,6 +2032,13 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
             stop_record["process_group"] = process_group
             stop_record["process_group_empty"] = not process_group_exists(int(process_group))
         summary["stop"] = stop_record
+        # HOST_MEMORY_RULE's record of the last start attempt (need, NUMA nodes, GPUs' nodes, check, stall) and the
+        # server's time zone, which its log timestamps use
+        last = getattr(args, "host_memory_last", None) or {}
+        summary["host_memory"] = last.get("host_memory")
+        if last.get("stall"):
+            summary["host_memory"] = {**(summary["host_memory"] or {}), "stall": last["stall"]}
+        summary["server_time_zone"] = last.get("server_time_zone") or server_time_zone(server_environment(args))
         summary["gpu_attribution"] = _attribution(args)
         if _attribution(args) == "placement" and process_group is not None:
             # PLACEMENT_RULE: no GPU of the host keeps a KFD owner after our stop; otherwise no point counts.
@@ -1685,6 +2122,18 @@ SERVER_DEFAULTS = {
     "gpu_processes_command": "amd-smi process",
     "min_token_capacity": None,
     "gpu_attribution": "drm-vram",
+    # HOST_MEMORY_RULE (null: the option's default; the need is then derived from the recipe record)
+    "host_memory_need_bytes": None,
+    "host_memory_margin_bytes": None,
+    "host_memory_scope": None,
+    "host_memory_stall_seconds": None,
+}
+# server fields -> the run option (and its default) they set when not null
+HOST_MEMORY_OPTIONS = {
+    "host_memory_need_bytes": ("--host-memory-need-bytes", "auto"),
+    "host_memory_margin_bytes": ("--host-memory-margin-bytes", None),
+    "host_memory_scope": ("--host-memory-scope", "gpu-node"),
+    "host_memory_stall_seconds": ("--host-memory-stall-seconds", HOST_MEMORY_STALL_SECONDS),
 }
 CLIENT_KINDS = {"smoke", "snapshot", "matrix", "gsm8k", "vram", "infx-agentic"}
 # Client kinds that run in the EvalScope venv (--client-venv); the others need none.
@@ -2379,6 +2828,12 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         argv += ["--drm-root", str(args.drm_root)]
     attribution = pick("gpu_attribution", server["gpu_attribution"])
     argv += ["--gpu-attribution", attribution]
+    # HOST_MEMORY_RULE settings a configuration (server.host_memory_*) or this command line gives; none by default
+    for field, (flag, default) in HOST_MEMORY_OPTIONS.items():
+        given = getattr(args, field, default)
+        value = given if given != default else server[field]
+        if value is not None and value != default:
+            argv += [flag, str(value)]
     for name, value in server_env.items():
         argv += ["--server-env", f"{name}={value}"]
     served = config["served_model_name"]
@@ -2683,7 +3138,11 @@ def server_status(args: argparse.Namespace) -> dict[str, object]:
 def main() -> None:
     args = parse_args()
     if args.command == "start":
-        result = start_server(args)
+        try:
+            result = start_server(args)
+        except HostMemoryShort as short:
+            print(json.dumps({"status": short.status, "reason": short.reason}, sort_keys=True))
+            raise SystemExit(HOST_MEMORY_EXIT_STATUS) from None
     elif args.command == "stop":
         result = stop_server(args)
     elif args.command == "guard":
@@ -2713,6 +3172,8 @@ def main() -> None:
             )
         result = run_job(args)
         print(json.dumps(result, indent=2, sort_keys=True))
+        if args.execute and result["status"] in HOST_MEMORY_STATUSES:
+            raise SystemExit(HOST_MEMORY_EXIT_STATUS)  # re-queue: the start ended for host memory
         if args.execute and (
             result["status"] != "ok" or not result["stop"].get("process_group_empty", True)
         ):
