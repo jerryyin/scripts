@@ -1,0 +1,133 @@
+"""gpu_admission.memory_timeline (``window memory``): roles, free memory, grabs and short foreign jobs."""
+# Toolkit port (jerryyin/scripts serving/) of lightseekorg/amd-tracking apps/shared/tests/test_gpu_admission_memory.py at
+# 312e8f3099daeebd3105280acee3369d1f104b16: the tests of serving/gpu_admission.py, its fixtures in
+# serving/fixtures/gpu-admission/.
+
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SHARED_DIR = Path(__file__).resolve().parent  # serving/: gpu_admission.py
+GiB = 1 << 30
+TOTAL = 288 * GiB
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def sample(t: float, holder: int, server: int, foreign: dict[int, tuple[int, bool]]) -> dict:
+    """GPU 5: holder KFD PID 900 (own 10, pgid 2), server KFD PID 901 (own 20, pgid 1), foreign PIDs."""
+    kfd = {}
+    own = {10: {"comm": "python3", "drm_vram": holder, "kfd_open": True, "pgid": 2}}
+    if holder:
+        kfd[900] = {5: {"vram": holder, "cu_occupancy": 0, "queues": 0, "sdma_us": 0}}
+    if server:
+        kfd[901] = {5: {"vram": server, "cu_occupancy": 0, "queues": 0, "sdma_us": 0}}
+        own[20] = {"comm": "tokenspeed::sch", "drm_vram": server, "kfd_open": True, "pgid": 1}
+    for pid, (vram, active) in foreign.items():
+        kfd[pid] = {
+            5: {"vram": vram, "cu_occupancy": 4 if active else 0, "queues": 0, "sdma_us": 0}
+        }
+    return {"t": 1000.0 + t, "utc": "x", "busy": {5: 0}, "kfd": kfd, "own": own}
+
+
+META = {"gpu_ids": [5], "own_pgids": [1, 2], "match_tolerance": 0.02}
+
+
+class MemoryTimelineTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.admission = load_module("gpu_admission", SHARED_DIR / "gpu_admission.py")
+
+    def test_grab_after_the_holder_yields_and_a_short_job(self) -> None:
+        samples = [
+            sample(0.0, 286 * GiB, 0, {}),  # hold: 2 GiB free
+            sample(0.5, 47 * GiB, 0, {}),  # busy: 241 free
+            sample(1.0, 47 * GiB, 0, {77: (2 * GiB, True)}),  # a short active job
+            sample(1.5, 0, 123 * GiB, {}),  # weights in, holder at 0
+            sample(2.0, 0, 123 * GiB, {88: (140 * GiB, False)}),  # a tenant takes 140 of 165
+        ]
+        timeline = self.admission.memory_timeline(META, samples, TOTAL)
+        rows = timeline["series"]["5"]
+        self.assertEqual([round(r["free"] / GiB) for r in rows], [2, 241, 239, 165, 25])
+        self.assertEqual(rows[1]["holder"], 47 * GiB)
+        self.assertEqual(rows[3]["server"], 123 * GiB)
+        self.assertEqual(timeline["own_kfd"], {"900": "holder", "901": "server"})
+        (grab,) = timeline["grabs"]
+        self.assertEqual(
+            (grab["pid"], grab["free_before_gib"], grab["grab_gib"], grab["s_since_free_rose"]),
+            (88, 165.0, 140.0, 1.5),
+        )
+        self.assertEqual([s["pid"] for s in timeline["short_jobs"]], [77])
+        self.assertTrue(timeline["short_jobs"][0]["active"])
+        self.assertEqual([s["pid"] for s in timeline["large_foreign"]], [88])
+        self.assertEqual(timeline["server"][5]["largest_rise_gib"], 123.0)
+        self.assertIn("grab", self.admission.render_memory(timeline, every=0))
+
+    def test_a_grab_that_leaves_no_free_memory_is_still_timed(self) -> None:
+        # The tenant takes 36 of 38 GiB: free falls to 2 GiB in the grab's own sample; the time since the
+        # free memory rose is measured up to the sample before (here 2.0 - 0.5 s).
+        samples = [
+            sample(0.0, 286 * GiB, 0, {}),
+            sample(0.5, 250 * GiB, 0, {}),  # 38 GiB free
+            sample(1.0, 250 * GiB, 0, {}),
+            sample(2.0, 250 * GiB, 0, {99: (36 * GiB, True)}),
+            sample(2.5, 250 * GiB, 0, {99: (36 * GiB, True)}),
+        ]
+        timeline = self.admission.memory_timeline(META, samples, TOTAL)
+        (grab,) = timeline["grabs"]
+        self.assertEqual((grab["free_before_gib"], grab["grab_gib"]), (38.0, 36.0))
+        self.assertEqual(grab["s_since_free_rose"], 1.5)
+        self.assertEqual(grab["fraction_of_free"], round(36 / 38, 3))
+        self.assertEqual(grab["holder_gib"], 250.0)
+
+    def test_cli_reads_a_recorded_window(self) -> None:
+        samples = [
+            sample(0.0, 286 * GiB, 0, {}),
+            sample(0.5, 47 * GiB, 0, {}),
+            sample(1.0, 47 * GiB, 0, {88: (200 * GiB, False)}),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "load-window"
+            out.mkdir()
+            (out / "window.json").write_text(json.dumps(META), encoding="utf-8")
+            (out / "samples.jsonl").write_text(
+                "".join(json.dumps(s) + "\n" for s in samples), encoding="utf-8"
+            )
+            script = str(SHARED_DIR / "gpu_admission.py")
+            base = [sys.executable, script, "window", "memory", "--out", str(out)]
+            done = subprocess.run(
+                [*base, "--vram-total", str(TOTAL), "--no-series"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            (line,) = done.stdout.splitlines()
+            result = json.loads(line)
+            self.assertNotIn("series", result)
+            self.assertEqual(result["window"], str(out))
+            self.assertEqual([(g["pid"], g["grab_gib"]) for g in result["grabs"]], [(88, 200.0)])
+            text = subprocess.run(
+                [*base, "--vram-total", str(TOTAL), "--text", "--every", "0"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn(f"== {out}", text)
+            self.assertIn("88:200.0", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

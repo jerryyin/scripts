@@ -1,0 +1,148 @@
+{
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign; PIDs present in the pre-window sample keep their attribution there); every other KFD PID on a measured GPU is foreign.",
+ "admissible": true,
+ "window": {
+  "start_utc": "2026-11-13T21:48:05.276841Z",
+  "end_utc": "2026-11-13T21:50:30.307282Z",
+  "samples": 292,
+  "interval_s": 0.5,
+  "max_gap_s": 0.507,
+  "max_gap_limit_s": 1.0,
+  "sample_cost_ms": {
+   "mean": 15.224,
+   "max": 31.907
+  }
+ },
+ "gpus": [
+  1,
+  3,
+  2,
+  0
+ ],
+ "own": {
+  "pgids": [
+   898236,
+   894599
+  ],
+  "processes": {
+   "894599": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   },
+   "897556": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "897557": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "897558": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "897559": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "898236": {
+    "comm": "ts",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "898408": {
+    "comm": "smg::router",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "898802": {
+    "comm": "python3",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "898978": {
+    "comm": "python3",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "899137": {
+    "comm": "python3",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "899305": {
+    "comm": "ts-host",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "899306": {
+    "comm": "ts-host",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "899307": {
+    "comm": "ts-host",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "899308": {
+    "comm": "ts-host",
+    "pgid": 898236,
+    "kfd_open": false
+   },
+   "900374": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   },
+   "900375": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   },
+   "900376": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   },
+   "900377": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   }
+  },
+  "kfd_pids": {
+   "2891215": "drm-vram-match:897559",
+   "2891216": "drm-vram-match:897557",
+   "2891217": "drm-vram-match:897556",
+   "2891218": "drm-vram-match:897558",
+   "2896082": "drm-vram-match:899308",
+   "2896083": "drm-vram-match:899305",
+   "2896084": "drm-vram-match:899307",
+   "2896085": "drm-vram-match:899306"
+  }
+ },
+ "residents": {},
+ "foreign_at_start": [],
+ "activity_source": "per-process: KFD stats_<gpu>/cu_occupancy (instantaneous, every sample) and sdma_<gpu> (cumulative SDMA time); covers every KFD process incl. other tenants; device gpu_busy_percent recorded as context",
+ "idle_checks": {
+  "before": 0,
+  "after": 0
+ },
+ "device_busy_max_in_window": {
+  "1": 100,
+  "3": 100,
+  "2": 100,
+  "0": 100
+ },
+ "violations": [],
+ "samples_file": {
+  "path": "/root/.local/state/triton-investigations/tokenspeed-dsv41-four-gpu-layouts-20261113T213708Z/attempts/20261113T213736Z-85e57110cd/0001-01-adb8358c/workers/r0001-s1-serving/workspace/out/ep4-petit-s1/load-window/samples.jsonl",
+  "sha256": "96c40196f29c0119df8549071fa6216cb167e3106e5ec465df70caa2521e1d2e"
+ }
+}

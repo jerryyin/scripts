@@ -1,0 +1,130 @@
+{
+ "gpu_ids": [
+  1,
+  3,
+  2,
+  0
+ ],
+ "own_pgids": [
+  1082134,
+  1037785
+ ],
+ "interval_s": 0.5,
+ "max_gap_s": 1.0,
+ "gpu_count": 8,
+ "roots": {
+  "topology": "/sys/class/kfd/kfd/topology/nodes",
+  "process": "/sys/class/kfd/kfd/proc",
+  "proc": "/proc",
+  "drm": "/sys/class/drm"
+ },
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign; PIDs present in the pre-window sample keep their attribution there); every other KFD PID on a measured GPU is foreign.",
+ "idle_checks": {
+  "before": {
+   "reads": [
+    {
+     "utc": "2026-11-14T01:58:14.050599Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:14.154697Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:14.258698Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:14.364881Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:14.470948Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  },
+  "after": {
+   "reads": [
+    {
+     "utc": "2026-11-14T01:58:24.510631Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:24.615842Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:24.721138Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:24.825581Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T01:58:24.929836Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  }
+ },
+ "abort": {
+  "pgid": 1082134,
+  "after_s": 3.0,
+  "rule": "with an abort process group, the sampler sends it SIGTERM and writes abort.json once one foreign PID has held more than 1 GiB on a measured GPU in every sample for abort_after_s seconds (attribution as in the admissibility rule, over the samples so far, except that a KFD PID and an own process also match when their VRAM differs by at most 1 GiB; the pairing stays one-to-one, so a KFD PID beyond the own processes is foreign; the verdict keeps the strict match)"
+ },
+ "sampler_pid": 1082092
+}

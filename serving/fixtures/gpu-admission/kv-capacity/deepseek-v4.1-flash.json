@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "model": "deepseek-v4.1-flash",
+  "description": "Test fixture in the format of apps/inference_engine_benchmark/config/kv-capacity/<model>.json: the two layouts the load-window rule tests match and the expected KV pool they check.",
+  "tolerance_gib": 0.5,
+  "layouts": {
+    "tp4-fp8": {
+      "recipe": "tokenspeed-dspark5-tp4ep1.sh",
+      "recipe_env": {"RECIPE_KV_CACHE_DTYPE": "fp8"},
+      "expected": {"unguarded": [], "guarded": []}
+    },
+    "ep4-petit-fp8-chunk4096-sharedaux": {
+      "recipe": "tokenspeed-dspark5-dp4ep4-petit.sh",
+      "recipe_env": {"RECIPE_KV_CACHE_DTYPE": "fp8", "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_PREFILL_CHUNK": "4096"},
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 165.269,
+            "tokenspeed_from": "4b76ebccdbac7880f367280552e5757a63b23c8d",
+            "tokenspeed_through": "6563e500510608f6d38f737ba18f1486557bf1bc"
+          }
+        ],
+        "guarded": []
+      },
+      "predicted": {"guarded": "not measured"}
+    }
+  }
+}
