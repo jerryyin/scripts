@@ -1218,12 +1218,13 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
     def margin(total: int | None) -> int:
         return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
 
-    if scope == "gpu-node":
+    unknown = sorted(gpu for gpu, node in gpu_nodes.items() if node is None)
+    if scope == "gpu-node" and unknown:
+        # the KFD topology does not say where these GPUs are: only the host is checked
+        checks.append({"node": None, "gpus_without_numa_node": unknown, "checked": "host only"})
+    if scope == "gpu-node" and not unknown:
         on_node: dict[str, int] = {}
         for gpu, node in gpu_nodes.items():
-            if node is None:
-                return {"status": "refused", "checks": checks,
-                        "reason": f"host-memory: GPU {gpu} has no NUMA node in the KFD topology (use --host-memory-scope host)"}
             on_node[str(node)] = on_node.get(str(node), 0) + 1
         for node, count in sorted(on_node.items()):
             row = memory["nodes"].get(node) or {}

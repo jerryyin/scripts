@@ -141,6 +141,10 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(self.m.host_memory_check(need, memory, {"4": 1, "5": 1}, "host", None)["status"], "ok")
         self.assertEqual(self.m.host_memory_check({"per_rank_bytes": 0}, memory, {"4": 1}, "gpu-node", None)["status"],
                          "not-checked")
+        # a topology without the GPUs' NUMA nodes: the host alone is checked
+        unknown = self.m.host_memory_check(need, memory, {"4": None, "5": None}, "gpu-node", None)
+        self.assertEqual(unknown["status"], "ok")
+        self.assertEqual(unknown["checks"][0], {"node": None, "gpus_without_numa_node": ["4", "5"], "checked": "host only"})
 
     def test_a_load_stalled_like_night_1s_is_stopped_and_a_fast_one_is_not(self) -> None:
         need = {"per_rank_bytes": 207 * GB}

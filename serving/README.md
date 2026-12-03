@@ -39,7 +39,7 @@ environment's `TZ`, else `/etc/localtime`: name, abbreviation, UTC offset), whic
 - **Before the spawn** the start is refused, status `host-memory-refused`, when a leased GPU's NUMA node cannot
   hold the need of its ranks plus a margin (5 % of the node's MemTotal, or `--host-memory-margin-bytes`), or the
   host's MemAvailable cannot hold every rank's need plus 5 % of its MemTotal. `--host-memory-scope host` checks
-  the host alone. The default checks the GPUs' nodes because ranks are not CPU-bound on ROCm (TokenSpeed binds
+  the host alone, as does a start whose GPUs the KFD topology gives no NUMA node. The default checks the GPUs' nodes because ranks are not CPU-bound on ROCm (TokenSpeed binds
   NUMA-local CPUs on NVIDIA only) and night 1's C=128 load stalled on its GPUs' node 1 (about 51 GB free there)
   while the host had 836 GB available.
 - **During the load** (spawn to readiness) the start is stopped, status `host-memory-stalled`, when a leased GPU's
