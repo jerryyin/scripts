@@ -18,8 +18,9 @@ SGLang (`python -m sglang.launch_server`; scheduler log lines `[YYYY-MM-DD HH:MM
     the stamps (one offset per chain, the intersection of [stamp - C, stamp + 1 - C) over the chain) they give each
     Prefill line's time to about a millisecond (time_refinement reports each rank's widest offset interval). A Decode
     line's "gen throughput" is the tokens of the decode rounds since the previous Decode line over that time; the
-    tokens are estimated as interval x #running-req x accept len (exact only when the batch held still), so a Decode
-    line's time is the previous Decode line's plus that estimate, clamped to its own second and between the refined
+    tokens are estimated as interval x the mean #running-req of the two lines x accept len (exact only when the batch
+    held still; on the smoke run the estimates summed over a rank's ~580 Decode lines came within 0.2-0.5% of the
+    stamps' span), so a Decode line's time is the previous Decode line's plus that estimate, clamped to its own second and between the refined
     Prefill lines around it (approximate; exact at --decode-log-interval 1, where one round's tokens are
     #running-req x accept len).
   * The refined events go through e2e_decompose.decompose and batch_log's modes unchanged, with the SGLang count rule
@@ -113,7 +114,8 @@ def refine_sglang_times(events, interval=40):
             byrank[e["dp_rank"]].append(e)
     for r, L in byrank.items():
         q = {"prefill_lines": 0, "prefill_chains": 0, "prefill_offset_width_max_s": 0.0, "decode_lines": 0,
-             "decode_estimated": 0, "decode_clamped": 0, "decode_gap_estimate_minus_refined_s": 0.0}
+             "decode_estimated": 0, "decode_clamped": 0, "decode_gap_estimate_minus_refined_s": 0.0,
+             "decode_estimate_sum_s": 0.0, "decode_stamp_span_s": 0.0}
         sub = L[0]["subsec"]
         P = [e for e in L if e["kind"] == "Prefill"]
         q["prefill_lines"] = len(P)
@@ -143,14 +145,14 @@ def refine_sglang_times(events, interval=40):
                 chain, C = [e], [0.0]
                 lo, hi = e["ts_stamp"], e["ts_stamp"] + 1.0
             close()
-        # Decode lines: previous Decode time + interval x running x accept len / gen throughput, within the bounds
+        # Decode lines: previous Decode time + interval x mean running x accept len / gen throughput, within the bounds
         nxt_p = [None] * len(L)
         n = None
         for i in range(len(L) - 1, -1, -1):
             nxt_p[i] = n
             if L[i]["kind"] == "Prefill":
                 n = L[i]["ts"]
-        last = None; prev_dec = None
+        last = None; prev_dec = None; prev_run = 0; prev_stamp = None
         for i, e in enumerate(L):
             if e["kind"] == "Decode":
                 q["decode_lines"] += 1
@@ -162,14 +164,18 @@ def refine_sglang_times(events, interval=40):
                     gt = e.get("gen_tput") or 0
                     est = None
                     if prev_dec is not None and gt > 0:
-                        est = prev_dec + interval * e.get("running", 0) * (e.get("avg_accept_len") or 1.0) / gt
+                        b = (prev_run + e.get("running", 0)) / 2
+                        est = prev_dec + interval * b * (e.get("avg_accept_len") or 1.0) / gt
                         q["decode_estimated"] += 1
+                        # the estimates' sum against the stamps' span over the same lines: the estimate's drift
+                        q["decode_estimate_sum_s"] += est - prev_dec
+                        q["decode_stamp_span_s"] += e["ts_stamp"] - prev_stamp
                     t = (lo + hi) / 2 if est is None else min(max(est, lo), hi)
                     if est is not None:
                         q["decode_clamped"] += int(t != est)
                         q["decode_gap_estimate_minus_refined_s"] += est - t
                     e["ts"] = t; e["ts_source"] = "gen-throughput estimate" if est is not None else "stamp"
-                prev_dec = e["ts"]
+                prev_dec, prev_run, prev_stamp = e["ts"], e.get("running", 0), e["ts_stamp"]
             last = e["ts"]
         quality[str(r)] = q
     return quality
@@ -522,7 +528,7 @@ PARTS = [
      "exact: Prometheus cuda_graph_passes{mode=decode_*}; Decode lines x interval (+-interval at the edges)",
      "approximate: spec_decode_num_drafts = request-rounds, not rounds"),
     ("decode time / decode round time by batch", "exact at interval 1; step table from clean Decode gaps",
-     "approximate: Decode-line times estimated (interval x running x accept len / gen throughput) and clamped; step table "
+     "approximate: Decode-line times estimated (interval x mean running x accept len / gen throughput) and clamped; step table "
      "from clean intervals. Exact: --decode-log-interval 1",
      "missing: only per-request request_decode_time / inter-token latency. Needs a per-step record"),
     ("idle per rank", "exact at interval 1", "approximate: window - prefill - decode - unattributed (as TokenSpeed at "

@@ -66,6 +66,9 @@ def test_sglang_prefill_chain_and_decode_estimate() -> None:
         D = [e for e in L if e["kind"] == "Decode"]
         est = [e for e in D if e["ts_source"] == "gen-throughput estimate"]
         assert len(est) == len(D) - 1
+        qr = q[str(r)]
+        assert qr["decode_stamp_span_s"] == D[-1]["ts_stamp"] - D[0]["ts_stamp"]
+        assert abs(qr["decode_estimate_sum_s"] - qr["decode_stamp_span_s"]) < 2.0
 
 
 def sglang_rounds(n_rounds=1500, interval=4, seed=7):

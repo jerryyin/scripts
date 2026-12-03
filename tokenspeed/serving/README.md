@@ -206,8 +206,8 @@ run carries `parts`: per part how the engine's records give it. Naive local log 
   `kv_token_usage` from `full token usage`). SGLang stamps whole seconds: a Prefill line's `input throughput` is its
   `#new-token` over the time since the rank's previous Prefill line, so Prefill-line times are chained and anchored to
   the stamps to about a millisecond (`time_refinement`: chains and the widest offset interval per rank); a Decode
-  line's time is the previous one's plus `N x #running-req x accept len / gen throughput` (exact only when the batch
-  held still), clamped to its own second and between the Prefill lines around it. SGLang counts decode rounds only,
+  line's time is the previous one's plus `N x mean #running-req of the two lines x accept len / gen throughput`
+  (exact only when the batch held still), clamped to its own second and between the Prefill lines around it. SGLang counts decode rounds only,
   so `interval-fit` takes `count_rule` `sglang` (an interval holds N decode rounds plus the rank's own prefill rounds;
   N - q are pure decode when q peer prefill rounds fall in it). `metrics_check` sets the log's prefill lines, decode
   rounds and prefill + decode time beside the scheduler's counters (`cuda_graph_passes`, `scheduler_stage_seconds`).

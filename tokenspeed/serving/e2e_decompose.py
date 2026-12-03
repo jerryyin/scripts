@@ -1492,7 +1492,8 @@ def engine_summary_lines(r):
     for k, q in r["time_refinement"].items():
         out.append(f" rank{k} time refinement: {q['prefill_lines']} Prefill lines in {q['prefill_chains']} chain(s), "
                    f"widest offset {q['prefill_offset_width_max_s'] * 1e3:.1f} ms; {q['decode_lines']} Decode lines, "
-                   f"{q['decode_estimated']} estimated, {q['decode_clamped']} clamped")
+                   f"{q['decode_estimated']} estimated (sum {q['decode_estimate_sum_s']:.1f} s against the stamps' "
+                   f"{q['decode_stamp_span_s']:.0f} s), {q['decode_clamped']} clamped")
     return "\n".join(out)
 
 
