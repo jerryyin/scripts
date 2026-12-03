@@ -245,6 +245,70 @@ class RejudgeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 g.rejudge_point(point)
 
+    def kv_point(self, root: Path) -> Path:
+        """make_point with a load window whose only violation is one sampler gap (its samples kept), a stored KV
+        check without an expected value, the server's Cache profile and an emitted job naming its configuration."""
+        point = self.make_point(root, window(), keep_samples=True)
+        load = window(count=400, gaps={100: 1.706})
+        (point / "load-window" / "verdict.json").write_text(json.dumps(g.window_verdict({**META, "load": True}, load)))
+        (point / "load-window" / "window.json").write_text(json.dumps({**META, "load": True}))
+        (point / "load-window" / "samples.jsonl").write_text("".join(json.dumps(x) + "\n" for x in load))
+        commit = "b" * 40
+        (point / "kv-capacity-check.json").write_text(json.dumps({
+            "status": "no-expected-value", "reason": "layout None not in the kv-capacity table", "layout": None,
+            "start_method": "unguarded", "tokenspeed_commit": commit, "kv_table": "amd-tracking table"}))
+        profile = {"parent_bytes": 3225600, "P": 256, "parents": 25580, "token_capacity": 84579840}
+        (point / "server-capacity.json").write_text(json.dumps({"cache_profiles": [profile, profile]}))
+        (point / "run.emit.json").write_text(json.dumps({"config": "/x/agentic-dp2tp2-fp8-c384-slots256.json"}))
+        return point
+
+    def kv_table(self, root: Path, gib: float) -> Path:
+        entry = {"kv_pool_gib_per_rank": gib, "tokenspeed_from": "b" * 40, "tokenspeed_through": "b" * 40}
+        table = {"tolerance_gib": 0.5, "layouts": {"agentic-dp2tp2-fp8-c384-slots256": {
+            "expected": {"unguarded": [entry], "guarded": []}}}}
+        path = root / f"kv-{gib}.json"
+        path.write_text(json.dumps(table))
+        return path
+
+    def test_rejudge_kv_table_rechecks_the_pool_of_a_tolerable_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.kv_point(Path(tmp))
+            before = self.tree(point)
+            stored = g.rejudge_point(point)["points"]["agentic-c1"]
+            self.assertFalse(stored["admissible"])
+            self.assertEqual(stored["conditions"]["kv_capacity"]["status"], "no-expected-value")
+            self.assertEqual(stored["load_window"]["status"], "tolerable")
+            match = g.rejudge_point(point, kv_table=self.kv_table(Path(tmp), 76.844))["points"]["agentic-c1"]
+            self.assertTrue(match["admissible"])
+            check = match["conditions"]["kv_capacity"]["check"]
+            self.assertEqual((check["status"], check["layout"], check["kv_pool_gib_min_rank"]),
+                             ("match", "agentic-dp2tp2-fp8-c384-slots256", 76.844))
+            self.assertEqual(check["rechecked"]["stored_status"], "no-expected-value")
+            off = g.rejudge_point(point, kv_table=self.kv_table(Path(tmp), 80.0))["points"]["agentic-c1"]
+            self.assertFalse(off["admissible"])
+            self.assertEqual(off["conditions"]["kv_capacity"]["status"], "mismatch")
+            self.assertEqual(self.tree(point), before)
+
+    def test_rejudge_cli_kv_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.kv_point(Path(tmp))
+            cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)]
+            self.assertEqual(subprocess.run(cmd, capture_output=True, text=True, check=False).returncode, 3)
+            run = subprocess.run(cmd + ["--rule-only", "--kv-table", str(self.kv_table(Path(tmp), 76.844))],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(json.loads(run.stdout)["points"]["agentic-c1"]["admissible"])
+            bad = subprocess.run(cmd + ["--tokenspeed-source", tmp], capture_output=True, text=True, check=False)
+            self.assertEqual(bad.returncode, 2)
+
+    def test_toolkit_kv_table_holds_the_dp2tp2_layouts(self) -> None:
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        for layout, gib in (("agentic-dp2tp2-fp8-mixed-gate10-16", 87.292),
+                            ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", 83.249),
+                            ("agentic-dp2tp2-fp8-c384-slots256-mixed-gate10-16", 76.844)):
+            got = g.kv_expected(table, layout, "unguarded", "b85468084261697acbf23ceea705675b82c67283")
+            self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
+
     def test_rejudge_cli_exit_3_when_void(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             samples = window(count=400, gaps={100: 1.5, 200: 1.5, 300: 1.5})

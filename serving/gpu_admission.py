@@ -2999,13 +2999,50 @@ def rejudge_window(directory: Path, samples_path: Path | None = None) -> dict:
     return {**verdict, "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
 
 
+def point_layout(point: Path) -> str | None:
+    """The kv-capacity layout key of a kept point: the stem of the serving configuration its emitted job names
+    (the first *.emit.json with "config"; a kv-capacity table names a configuration's layout by that stem), None
+    when the point holds no such record."""
+    for emit in sorted(Path(point).glob("*.emit.json")):
+        try:
+            config = json.loads(emit.read_text(encoding="utf-8")).get("config")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if config:
+            return Path(config).stem
+    return None
+
+
+def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path | str,
+               source: Path | str | None = None) -> dict:
+    """A kept point's KV check (KV_CAPACITY_RULE) re-derived against ``table`` (a kv-capacity table in the
+    config/kv-capacity/<model>.json format, e.g. one kept beside the toolkit when the server's layout has no
+    entry in amd-tracking's): layout point_layout(point), start method and TokenSpeed commit from the stored
+    kv-capacity-check.json, the pool from the point's server-capacity.json; records the table, its SHA-256 and
+    the stored status ("rechecked")."""
+    stored = stored or {}
+    cap_path = Path(point) / "server-capacity.json"
+    capacity = json.loads(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
+    layout = point_layout(point) or stored.get("layout")
+    expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
+    check = kv_capacity_check(capacity, expected)
+    check["kv_table"] = str(table_path)
+    check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from": "emitted job's config stem"
+                          if point_layout(point) else "stored check", "stored_status": stored.get("status"),
+                          "stored_kv_table": stored.get("kv_table")}
+    return check
+
+
 def rejudge_point(
-    point: Path, measures: Iterable[str] | None = None, samples: Mapping[str, Path] | None = None
+    point: Path, measures: Iterable[str] | None = None, samples: Mapping[str, Path] | None = None,
+    kv_table: Path | None = None, tokenspeed_source: Path | None = None,
 ) -> dict:
     """A kept point (keep_point.sh: measure/NAME/admission/, load-window/, kv-capacity-check.json) re-judged
     without writing: each measurement window by rejudge_window (``samples``: NAME -> its samples.jsonl kept
     elsewhere, checked against the stored verdict's SHA-256), the point by point_verdict with the stored load
-    window (its samples when kept) and KV check. {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
+    window (its samples when kept) and KV check, or with ``kv_table`` the KV check recheck_kv derives against
+    that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges).
+    {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
     point = Path(point)
     names = list(measures or sorted(p.name for p in (point / "measure").glob("*") if (p / "admission").is_dir()))
     load_dir = point / "load-window"
@@ -3019,6 +3056,9 @@ def rejudge_point(
         load_samples = read_window(load_dir)[1]
     kv_path = point / "kv-capacity-check.json"
     kv = json.loads(kv_path.read_text(encoding="utf-8")) if kv_path.is_file() else None
+    if kv_table is not None:
+        kv = recheck_kv(point, kv, json.loads(Path(kv_table).read_text(encoding="utf-8")), kv_table,
+                        tokenspeed_source)
     windows = {
         name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name))
         for name in names
@@ -3075,7 +3115,17 @@ def _rejudge_main(argv: list[str]) -> int:
                         "used only when its SHA-256 equals the stored verdict's samples_file.sha256 (one --point)")
     parser.add_argument("--rule-only", action="store_true",
                         help="omit the window verdicts' rule texts and per-PID details (summary fields only)")
+    parser.add_argument("--kv-table", type=Path,
+                        help="re-derive each point's KV check (KV_CAPACITY_RULE) against this kv-capacity table "
+                        "instead of reading its stored kv-capacity-check.json: layout = the stem of the point's "
+                        "emitted job's serving configuration, start method and TokenSpeed commit as stored, pool "
+                        "from its server-capacity.json (e.g. config/kv-capacity/<model>.json of this toolkit, for a "
+                        "layout amd-tracking's table lacks)")
+    parser.add_argument("--tokenspeed-source", type=Path,
+                        help="with --kv-table: TokenSpeed checkout for the table's commit-range ancestry")
     args = parser.parse_args(argv)
+    if args.tokenspeed_source is not None and args.kv_table is None:
+        parser.error("--tokenspeed-source needs --kv-table")
     if not args.point and not args.window:
         parser.error("give --point or --window")
     samples = {name: Path(path) for name, _, path in (item.partition("=") for item in args.samples)}
@@ -3087,7 +3137,7 @@ def _rejudge_main(argv: list[str]) -> int:
         print(json.dumps(summary, sort_keys=True))
         ok = ok and summary["admissible"] is True
     for directory in args.point:
-        result = rejudge_point(directory, args.measure, samples)
+        result = rejudge_point(directory, args.measure, samples, args.kv_table, args.tokenspeed_source)
         if args.rule_only:
             keep = ("admissible", "window", "violations", "gap_rule", "rejudged", "foreign_at_start")
             result["windows"] = {
