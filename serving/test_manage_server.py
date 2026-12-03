@@ -68,6 +68,58 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
+    def test_the_vllm_dp2_configuration_runs_end_to_end_on_a_stand_in_engine(self) -> None:
+        """run --config --execute: the recipe's UMBP service, engine and router start (a stand-in Python answers
+        HTTP), the smoke client goes through the router, and the stop leaves the server group empty."""
+        sys.path.insert(0, str(HERE))
+        try:
+            from test_reference_recipes import FAKE_PYTHON, free_port
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+            tmp = Path(name)
+            topology, processes, proc, drm = tmp / "topology", tmp / "processes", tmp / "proc", tmp / "drm"
+            for path in (topology, processes, proc, drm):
+                path.mkdir()
+            for ordinal in range(8):
+                node = topology / str(ordinal + 2)
+                node.mkdir()
+                (node / "gpu_id").write_text(f"{1000 + ordinal}\n")
+                (node / "properties").write_text(f"location_id {ordinal * 4096}\n")
+            mori = tmp / "mori"
+            mori.mkdir()
+            (mori / "umbp_standalone_server").write_text(
+                "#!/usr/bin/env bash\necho \"umbp $1 capacity=$UMBP_DRAM_CAPACITY\" >> \"$FAKE_LOG\"\n"
+                "echo '[StandaloneServer] listening'\nexec sleep 300\n")
+            (mori / "umbp_standalone_server").chmod(0o755)
+            python = tmp / "python"
+            python.write_text(FAKE_PYTHON)
+            python.chmod(0o755)
+            port = free_port()
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp),
+                   "VLLM_PYTHON": str(python), "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"),
+                   "FAKE_MORI": str(mori), "RECIPE_ENGINE_PORT": str(free_port())}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--config", str(CONFIGS / "agentic-vllm-dp2-umbp-c256.json"),
+                 "--recipe-root", str(HERE / "recipes"), "--recipe-env", "RECIPE_UMBP_DRAM_BYTES=4096",
+                 "--model-path", "/m", "--tokenspeed-source", str(AMD), "--inferencex", str(tmp),
+                 "--run-dir", str(tmp / "run"), "--server-port", str(port), "--client", "smoke",
+                 "--gpu-ids", "6", "7", "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes),
+                 "--proc-root", str(proc), "--drm-root", str(drm), "--gpu-poll-seconds", "0.1",
+                 "--gpu-timeout-seconds", "2", "--timeout-seconds", "60", "--execute"],
+                env=env, text=True, capture_output=True, timeout=300)
+            summary = json.loads((tmp / "run" / "run.json").read_text())
+            self.assertEqual(done.returncode, 0, done.stderr[-3000:] + json.dumps(summary)[-3000:])
+            self.assertEqual(summary["status"], "ok")
+            self.assertEqual([client["rc"] for client in summary["clients"]], [0])
+            self.assertTrue(summary["stop"]["process_group_empty"])
+            log = (tmp / "log").read_text().splitlines()
+            self.assertTrue(log[0].startswith(f"umbp unix://{tmp}/umbp-{port}/standalone.grpc.sock capacity=4096"), log)
+            self.assertIn(f"engine {env['RECIPE_ENGINE_PORT']} HIP_VISIBLE_DEVICES=6,7", log)
+            self.assertIn("router PYTHONPATH=/opt/router", log)
+            recipe = json.loads(summary["records"]["recipe_argv"]["output"].splitlines()[-1])
+            self.assertEqual(recipe["service"]["env"]["UMBP_DRAM_CAPACITY"], "4096")
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
