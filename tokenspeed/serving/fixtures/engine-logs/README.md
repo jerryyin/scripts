@@ -1,0 +1,21 @@
+# Reference-engine fixtures for test_engine_logs.py
+
+Cut from two GPU smoke runs of the reference recipes (toolkit `serving/manage_server.py run --config
+serving/config/deepseek-v4.1-flash/{agentic-sglang-dp2tp2-c64,agentic-vllm-dp2-umbp-c256}.json`, InferenceX AgentX
+client, 600 s profile). Smoke data: they test parsing and arithmetic, never a reported number. Only the lines,
+metrics and statistics the tests and the code paths they run read are kept.
+
+| file | source (SHA-256 of the source file) | cut |
+| --- | --- | --- |
+| `sglang-dp2tp2-batch-lines.log` | `sglang-dp2tp2-c64/server.stderr.log` (`059c3c8318839b5e5eb5fd83e2a34208339c1a0478fa8727cd3269796d0c7790`) | `sed -n '2671,2744p'`: 01:03:00-01:03:16 local (UTC-05:00), both DP ranks' Prefill and Decode lines and two interleaved non-batch lines |
+| `vllm-dp2-stats-lines.log` | `vllm-dp2-umbp-c256/server.stderr.log` (`390f90d95e1c69381acf00de94223d5ae7c047dbb7fd66593f8117c71a514c31`) | `sed -n '1056,1059p;1076,1077p;1631p'`: three Rust-frontend stats lines with their SpecDecoding lines and one other frontend line |
+| `aiperf-server-metrics-sglang-dp2tp2.json` | `sglang-dp2tp2-c64/smoke-agentic-c64/result/aiperf_artifacts/server_metrics_export.json` (`860881e0037a71f5363d564752ca6d5a996c3871a4eb70f9da123ce0ac570aa9`) | `python3 cut_aiperf_export.py SOURCE sglang aiperf-server-metrics-sglang-dp2tp2.json` |
+| `aiperf-server-metrics-vllm-dp2.json` | `vllm-dp2-umbp-c256/smoke-agentic-c256/result/aiperf_artifacts/server_metrics_export.json` (`a72bbdd65a482040e70c91c71792b94ea9ef256c6ad84f7eb7140b77ea62f093`) | `python3 cut_aiperf_export.py SOURCE vllm aiperf-server-metrics-vllm-dp2.json` |
+
+`cut_aiperf_export.py` keeps of an AIPerf export the profiling phase's time range, the client's target URL and, of each
+metric the tests read (one per reader path: counters, a histogram with and one without buckets, a gauge, a global
+histogram), every scraped endpoint's series with only the statistics `engine_logs.metric_parts` reads (counter
+`total`; histogram `count`, `sum`; gauge `avg`, `p50`, `p90`, `max`) and the buckets of `vllm:iteration_tokens_total`
+(its `share_le_*`). Both vLLM endpoints (router 32300, engine 32301) stay, for the endpoint rule.
+`cut_aiperf_export.py --check CUT FULL ENGINE` sets `engine_logs.metric_parts` and the endpoint choice on a cut beside
+the full export: on these cuts every field they give (those the tests assert among them) equals the full export's.

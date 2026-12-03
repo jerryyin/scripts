@@ -1,0 +1,312 @@
+"""Tests for run_cpu_tests.sh on a fake TokenSpeed tree (no GPU, no TokenSpeed needed)."""
+
+import os
+import subprocess
+from pathlib import Path
+
+RUN = Path(__file__).resolve().parent / "run_cpu_tests.sh"
+
+PLATFORM = """
+class Platform:
+    current = None
+    @classmethod
+    def override(cls, value):
+        cls.current = value
+def make(name):
+    return "platform:" + name
+"""
+CONFTEST = """
+def mi350_platform():
+    return make("mi350")
+"""
+KERNEL_TEST = """
+import os
+from tokenspeed_kernel import platform
+def test_platform_from_owner_fixture():
+    assert platform.Platform.current == "platform:mi350"
+def test_device_open_refused():
+    try:
+        os.close(os.open("/dev/kfd", os.O_RDONLY))
+        raise AssertionError("opened /dev/kfd")
+    except PermissionError:
+        pass
+def test_switch():
+    assert os.environ.get("TOKENSPEED_X", "0") in ("0", "1")
+    assert os.environ.get("FAIL_ME") != "1"
+"""
+PASS = "def test_ok():\n    pass\n"
+# Triton's driver module as in tokenspeed_triton: with no device no backend is active
+TRITON_DRIVER = """
+class DriverConfig:
+    def __init__(self):
+        self._active = None
+    @property
+    def active(self):
+        if self._active is None:
+            raise RuntimeError("0 active drivers ([]). There should only be one.")
+        return self._active
+    def set_active(self, d):
+        self._active = d
+driver = DriverConfig()
+"""
+TRITON_COMPILER = """
+from collections import namedtuple
+GPUTarget = namedtuple("GPUTarget", "backend arch warp_size")
+"""
+CHILD = """
+import subprocess, sys
+CODE = (
+    "from tokenspeed_kernel import platform\\n"
+    "from tokenspeed_triton.runtime.driver import driver\\n"
+    "d = driver.active\\n"
+    "assert not hasattr(d, 'utils')\\n"
+    "print(platform.Platform.current, d.get_current_target().arch)\\n")
+def test_child_process_sees_the_stand_in():
+    out = subprocess.run([sys.executable, "-c", CODE], capture_output=True, text=True, check=True).stdout
+    assert out.split() == ["platform:mi350", "gfx950"]
+"""
+
+
+# tokenspeed_triton.compile as a compile test calls it: returns the build's AMDGCN and kernel name
+TRITON_INIT = """
+import types
+def compile(source, target=None, options=None):
+    return types.SimpleNamespace(asm={"amdgcn": "v_add " + source}, metadata=types.SimpleNamespace(name=source))
+"""
+COMPILE_TEST = """
+import pytest
+import tokenspeed_triton as triton
+@pytest.mark.parametrize("rows", [1, 6])
+def test_build(rows):
+    triton.compile("k1")
+    triton.compile(f"k2_{rows}")
+"""
+
+
+PARAM = """
+import pytest
+@pytest.mark.parametrize("x", [1, 2], ids=["1", "2"])
+def test_p(x):
+    assert x
+"""
+
+
+def fake_tree(root: Path, packages=False) -> Path:
+    files = {
+        "tokenspeed-kernel/python/tokenspeed_kernel/__init__.py": "",
+        "tokenspeed-kernel/python/tokenspeed_kernel/platform.py": PLATFORM,
+        "tokenspeed-kernel/test/conftest.py": CONFTEST,
+        "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py": KERNEL_TEST,
+        "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_variants.py": PASS,
+        "test/runtime/test_gluon_petit_backend.py": PASS,
+        "test/runtime/test_deepseek_v4_config.py": PASS,
+        "test/runtime/test_child_process.py": CHILD,
+        "test/runtime/test_compile_listing.py": COMPILE_TEST,
+        "python/tokenspeed_triton/__init__.py": TRITON_INIT,
+        "python/tokenspeed_triton/backends/__init__.py": "",
+        "python/tokenspeed_triton/backends/compiler.py": TRITON_COMPILER,
+        # as in tokenspeed_triton: the package attribute `driver` shadows the submodule
+        "python/tokenspeed_triton/runtime/__init__.py": "from .driver import driver\n",
+        "python/tokenspeed_triton/runtime/driver.py": TRITON_DRIVER,
+    }
+    if packages:  # as in TokenSpeed: both test trees are packages named `test`
+        files.update({"test/__init__.py": "", "test/runtime/__init__.py": "",
+                      "tokenspeed-kernel/test/__init__.py": "",
+                      "test/runtime/test_param.py": PARAM,
+                      # what the unquoted node ID test_p[1] would glob to
+                      "test/runtime/test_param.py::test_p1": ""})
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    return root
+
+
+def python_env(*paths):
+    """This environment without the runner's marker, PYTHONPATH = paths."""
+    env = {k: v for k, v in os.environ.items() if k != "CPU_TESTS_PLATFORM_STANDIN"}
+    env["PYTHONPATH"] = ":".join(str(p) for p in paths)
+    return env
+
+
+def run(tmp_path, *sets, only=None):
+    tree = fake_tree(tmp_path / "tree", packages=only is not None)
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"))
+    if only is not None:
+        env["CPU_TESTS_ONLY"] = only
+    return subprocess.run([str(RUN), str(tree), *sets], capture_output=True, text=True, env=env,
+                          cwd=tree)
+
+
+def test_each_switch_set_runs_kernel_and_backend_tests(tmp_path):
+    r = run(tmp_path, "OFF", "TOKENSPEED_X=1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.strip().split("\n")
+    assert lines[0].startswith("[OFF] kernel CPU set: 4 passed") and "backend: 1 passed" in lines[0]
+    assert lines[1].startswith("[TOKENSPEED_X=1] kernel CPU set: 4 passed")
+    assert lines[2].startswith("[OFF] test_deepseek_v4_config.py: 1 passed")
+    assert "BLOCKED open /dev/kfd" in (tmp_path / "cache" / "blocked.log").read_text()
+
+
+def test_a_failing_set_fails_the_run(tmp_path):
+    r = run(tmp_path, "OFF", "FAIL_ME=1")
+    assert r.returncode == 1
+    assert "FAILED" in r.stdout.split("\n")[1] and "1 failed" in r.stdout.split("\n")[1]
+
+
+def test_switch_sets_are_required(tmp_path):
+    r = run(tmp_path)
+    assert r.returncode == 2 and "SWITCH_SET" in r.stderr
+
+
+KERNEL_FILE = "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py"
+NODE = "test/runtime/test_param.py::test_p[1]"
+
+
+def test_only_runs_the_named_paths_per_set_and_directory(tmp_path):
+    r = run(tmp_path, "OFF", "FAIL_ME=1",
+            only=f"{KERNEL_FILE} test/runtime/test_deepseek_v4_config.py {NODE} -rs")
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 1 and len(lines) == 4, r.stdout + r.stderr
+    assert lines[0].startswith(f"[OFF] {KERNEL_FILE}: 3 passed") and "exit" not in lines[0]
+    # two `test` packages in one pytest would collide; the node ID is passed unglobbed
+    assert lines[1].startswith(f"[OFF] test/runtime/test_deepseek_v4_config.py {NODE}: 2 passed")
+    assert lines[2].startswith("[FAIL_ME=1] ") and "1 failed, 2 passed" in lines[2]
+    assert lines[2].endswith("(exit 1)") and lines[3].startswith("[FAIL_ME=1] test/runtime/")
+    assert "kernel CPU set" not in r.stdout
+
+
+def test_only_a_missing_path_exits_2_before_running(tmp_path):
+    r = run(tmp_path, "OFF", only="test/runtime/test_deepseek_v4_config.py test/runtime/test_nope.py::t")
+    assert r.returncode == 2 and r.stdout == "", r.stdout
+    assert "test/runtime/test_nope.py not in" in r.stderr
+    r = run(tmp_path, "OFF", only="-x")
+    assert r.returncode == 2 and "names no test path" in r.stderr
+
+
+def test_only_collect_lists_the_node_ids_and_a_normal_run_keeps_its_summary(tmp_path):
+    r = run(tmp_path, "OFF", only=f"{KERNEL_FILE} {NODE} --collect-only")
+    assert r.returncode == 0, r.stdout + r.stderr
+    kernel, top = r.stdout.split("\n[OFF] ")
+    assert kernel.split("\n") == [
+        f"[OFF] {KERNEL_FILE}: test/amd/ops/moe/test_gluon_petit.py::test_platform_from_owner_fixture",
+        "test/amd/ops/moe/test_gluon_petit.py::test_device_open_refused",
+        "test/amd/ops/moe/test_gluon_petit.py::test_switch",
+        kernel.split("\n")[-1]]
+    assert kernel.split("\n")[-1].startswith("3 tests collected")
+    assert top.startswith(f"{NODE}: {NODE}\n1 test collected"), top
+    r = run(tmp_path, "OFF", only=KERNEL_FILE)
+    assert r.stdout.startswith(f"[OFF] {KERNEL_FILE}: 3 passed") and r.stdout.count("\n") == 1, r.stdout
+
+
+def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
+    r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
+    assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr
+
+
+def test_asm_dir_writes_each_compile_listing_of_each_test(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    asm = tmp_path / "asm"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ASM_DIR=str(asm),
+               CPU_TESTS_ONLY="test/runtime/test_compile_listing.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and "2 passed" in r.stdout, r.stdout + r.stderr
+    node = "test_runtime_test_compile_listing.py__test_build_"
+    assert sorted(p.name for p in asm.iterdir()) == [
+        f"{node}1_.0.k1.s", f"{node}1_.1.k2_1.s", f"{node}6_.0.k1.s", f"{node}6_.1.k2_6.s"]
+    assert (asm / f"{node}6_.1.k2_6.s").read_text() == "v_add k2_6"
+    env.pop("CPU_TESTS_ASM_DIR")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and len(list(asm.iterdir())) == 4, r.stdout + r.stderr
+
+
+def test_asm_dir_keeps_each_switch_sets_listings_apart(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    asm = tmp_path / "asm"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ASM_DIR=str(asm),
+               CPU_TESTS_ONLY="test/runtime/test_compile_listing.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF", "TS_A=1 TS_B=x/y"], capture_output=True, text=True,
+                       env=env, cwd=tree)
+    assert r.returncode == 0 and r.stdout.count("2 passed") == 2, r.stdout + r.stderr
+    assert sorted(p.name for p in asm.iterdir()) == ["OFF", "TS_A=1_TS_B=x_y"]
+    assert all(len(list((asm / d).iterdir())) == 4 for d in ("OFF", "TS_A=1_TS_B=x_y"))
+
+
+def test_sitecustomize_needs_the_marker_and_runs_the_one_it_shadows(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "sitecustomize.py").write_text("import builtins\nbuiltins.CHAINED = True\n")
+    code = ("import builtins, sys\n"
+            "print(getattr(builtins, 'CHAINED', False), any(type(f).__name__ == '_AfterImport' for f in sys.meta_path))")
+    base = python_env(RUN.parent, other)
+    for marker, want in ((None, "True False"), ("1", "True True")):
+        env = dict(base, **({"CPU_TESTS_PLATFORM_STANDIN": marker} if marker else {}))
+        out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env, check=True)
+        assert out.stdout.strip() == want, out.stdout + out.stderr
+
+
+def test_stub_driver_answers_target_queries_only():
+    import sys
+    sys.path.insert(0, str(RUN.parent))
+    import cpu_standin
+    d = cpu_standin.StubDriver()
+    assert (d.get_current_device(), d.get_current_stream(), d.is_active()) == (0, 0, True)
+    for name in ("utils", "launcher_cls", "get_benchmarker"):
+        assert not hasattr(d, name)
+    try:
+        d.utils
+        raise AssertionError("stub driver has utils")
+    except cpu_standin.StandInError as e:
+        assert "needs a device" in str(e)
+
+
+def test_apply_triton_driver_finds_the_module_behind_the_package_attribute(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    code = ("import cpu_standin\n"
+            "cpu_standin.apply_triton_driver()\n"
+            "from tokenspeed_triton.runtime import driver\n"
+            "print(driver.active.get_current_target().arch)")
+    out = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=python_env(RUN.parent, tree / "python"))
+    assert out.returncode == 0 and out.stdout.strip() == "gfx950", out.stdout + out.stderr
+
+
+SCRIPT = """
+import os, sys
+from tokenspeed_kernel import platform
+open(sys.argv[1], "w").write(" ".join([os.getcwd(), os.environ.get("TOKENSPEED_X", "-"), *sys.argv[2:]]))
+try:
+    os.close(os.open("/dev/kfd", os.O_RDONLY))
+    sys.exit(3)
+except PermissionError:
+    sys.exit(0 if os.environ.get("FAIL_ME") != "1" else 1)
+"""
+
+
+def test_script_runs_a_file_per_set_from_its_directory(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    rel = "tokenspeed-kernel/test/amd/ops/moe/script_mode.py"
+    (tree / rel).write_text(SCRIPT)
+    out = tmp_path / "out.txt"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"),
+               CPU_TESTS_SCRIPT=f"{rel} {out} --flag value")
+    r = subprocess.run([str(RUN), str(tree), "TOKENSPEED_X=1", "FAIL_ME=1"], capture_output=True,
+                       text=True, env=env, cwd=tmp_path)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert lines[0] == f"[TOKENSPEED_X=1] {rel} {out} --flag value: exit 0"
+    assert lines[1] == f"[FAIL_ME=1] {rel} {out} --flag value: exit 1"
+    # the last set wrote it: run from the file's directory, the set's variables, the args
+    assert out.read_text() == f"{(tree / rel).parent} - --flag value"
+    env["CPU_TESTS_SCRIPT"] = "tokenspeed-kernel/nope.py"
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "not in" in r.stderr
+
+
+def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_LOG=str(tmp_path / "logs"))
+    r = subprocess.run([str(RUN), str(tree), "FAIL_ME=1"], capture_output=True, text=True, env=env)
+    assert r.returncode == 1
+    logs = sorted((tmp_path / "logs").iterdir())
+    assert len(logs) == 3, logs  # kernel set, backend, test_deepseek_v4_config.py
+    kernel = next(p for p in logs if "test_gluon_petit.py" in p.name)
+    assert "AssertionError" in kernel.read_text() and "1 failed" in kernel.read_text()

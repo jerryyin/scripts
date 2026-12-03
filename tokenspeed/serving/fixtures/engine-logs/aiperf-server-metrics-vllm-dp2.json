@@ -1,0 +1,391 @@
+{
+ "aiperf_version": "1.0.14",
+ "input_config": {
+  "endpoint": {
+   "urls": [
+    "http://127.0.0.1:32300"
+   ]
+  }
+ },
+ "metrics": {
+  "vllm:iteration_tokens_total": {
+   "series": [
+    {
+     "buckets": {
+      "+Inf": 7685,
+      "1.0": 0,
+      "1024.0": 7087,
+      "128.0": 3904,
+      "16.0": 17,
+      "16384.0": 7557,
+      "2048.0": 7148,
+      "256.0": 5445,
+      "32.0": 23,
+      "4096.0": 7244,
+      "512.0": 6981,
+      "64.0": 323,
+      "8.0": 6,
+      "8192.0": 7381
+     },
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "count": 7685,
+      "sum": 12429693.0
+     }
+    },
+    {
+     "buckets": {
+      "+Inf": 7689,
+      "1.0": 0,
+      "1024.0": 7063,
+      "128.0": 4908,
+      "16.0": 33,
+      "16384.0": 7536,
+      "2048.0": 7129,
+      "256.0": 5552,
+      "32.0": 38,
+      "4096.0": 7226,
+      "512.0": 7032,
+      "64.0": 547,
+      "8.0": 14,
+      "8192.0": 7349
+     },
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "count": 7689,
+      "sum": 10009106.0
+     }
+    },
+    {
+     "buckets": {
+      "+Inf": 7685,
+      "1.0": 0,
+      "1024.0": 7087,
+      "128.0": 3904,
+      "16.0": 17,
+      "16384.0": 7557,
+      "2048.0": 7148,
+      "256.0": 5445,
+      "32.0": 23,
+      "4096.0": 7244,
+      "512.0": 6981,
+      "64.0": 323,
+      "8.0": 6,
+      "8192.0": 7381
+     },
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "count": 7685,
+      "sum": 12429693.0
+     }
+    },
+    {
+     "buckets": {
+      "+Inf": 7689,
+      "1.0": 0,
+      "1024.0": 7063,
+      "128.0": 4908,
+      "16.0": 33,
+      "16384.0": 7536,
+      "2048.0": 7129,
+      "256.0": 5552,
+      "32.0": 38,
+      "4096.0": 7226,
+      "512.0": 7032,
+      "64.0": 547,
+      "8.0": 14,
+      "8192.0": 7349
+     },
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "count": 7689,
+      "sum": 10009106.0
+     }
+    }
+   ],
+   "type": "histogram"
+  },
+  "vllm:num_requests_running": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "avg": 74.80083203328134,
+      "max": 160.0,
+      "p50": 43.0,
+      "p90": 138.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "avg": 69.20176807072284,
+      "max": 139.0,
+      "p50": 39.0,
+      "p90": 122.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "avg": 74.76079043161727,
+      "max": 160.0,
+      "p50": 43.0,
+      "p90": 138.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "avg": 69.18720748829953,
+      "max": 139.0,
+      "p50": 39.0,
+      "p90": 122.0
+     }
+    }
+   ],
+   "type": "gauge"
+  },
+  "vllm:prompt_tokens_by_source": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 338048.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 167316608.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 10964066.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 352128.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 156263296.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 8697470.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 338048.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 167316608.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 10964066.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 352128.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 156263296.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 8697470.0
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "vllm:spec_decode_num_accepted_tokens": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1048464.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 938417.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1048464.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 938417.0
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "vllm:spec_decode_num_drafts": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 417590.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32300/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 373681.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 417590.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32301/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 373681.0
+     }
+    }
+   ],
+   "type": "counter"
+  }
+ },
+ "metrics_phase": "profiling",
+ "schema_version": "1.1",
+ "summary": {
+  "phase_time_ranges": {
+   "profiling": {
+    "end_ns": 1796277607881475729,
+    "start_ns": 1796276967880374465
+   }
+  }
+ }
+}

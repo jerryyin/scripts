@@ -1,0 +1,207 @@
+{
+ "aiperf_version": "1.0.14",
+ "input_config": {
+  "endpoint": {
+   "urls": [
+    "http://127.0.0.1:32410"
+   ]
+  }
+ },
+ "metrics": {
+  "sglang:cuda_graph_passes": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "0",
+      "mode": "decode_cuda_graph",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "total": 23428.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "0",
+      "mode": "prefill_none",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "total": 513.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "1",
+      "mode": "decode_cuda_graph",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "total": 23301.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "1",
+      "mode": "prefill_none",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "total": 625.0
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "sglang:inter_token_latency_seconds": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {},
+     "stats": {
+      "count": 1288240,
+      "sum": 12723.109374225955
+     }
+    }
+   ],
+   "type": "histogram"
+  },
+  "sglang:num_running_reqs": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "0",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "avg": 8.861595351294241,
+      "max": 23.0,
+      "p50": 7.0,
+      "p90": 18.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "1",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "avg": 11.188061278394084,
+      "max": 26.0,
+      "p50": 9.0,
+      "p90": 21.0
+     }
+    }
+   ],
+   "type": "gauge"
+  },
+  "sglang:queue_time_seconds": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "0",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "count": 590,
+      "sum": 629.323215406388
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "dp_rank": "1",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "count": 880,
+      "sum": 363.25887150119524
+     }
+    }
+   ],
+   "type": "histogram"
+  },
+  "sglang:scheduler_stage_seconds": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "category": "process_batch_result",
+      "dp_rank": "0",
+      "forward_overlap": "none",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "total": 453.9079037240002
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "category": "process_batch_result",
+      "dp_rank": "1",
+      "forward_overlap": "none",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "total": 453.9946815
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "category": "run_batch",
+      "dp_rank": "0",
+      "forward_overlap": "none",
+      "tp_rank": "0"
+     },
+     "stats": {
+      "total": 120.05510422200015
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {
+      "category": "run_batch",
+      "dp_rank": "1",
+      "forward_overlap": "none",
+      "tp_rank": "1"
+     },
+     "stats": {
+      "total": 128.97566986300004
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "sglang:spec_verify_calls": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32411/metrics",
+     "labels": {},
+     "stats": {
+      "total": 336994.0
+     }
+    }
+   ],
+   "type": "counter"
+  }
+ },
+ "metrics_phase": "profiling",
+ "schema_version": "1.1",
+ "summary": {
+  "phase_time_ranges": {
+   "profiling": {
+    "end_ns": 1796278164734149468,
+    "start_ns": 1796277534732373253
+   }
+  }
+ }
+}

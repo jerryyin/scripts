@@ -1,0 +1,525 @@
+"""Non-GPU tests of kernel_components.py: position-based component assignment of a traced decode step (pytest)."""
+import csv
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import kernel_components as kc  # noqa: E402
+
+# one plain layer's kernels in the order TokenSpeed c4dde966 runs them at TP4 batch 1 (rocprofv3 trace)
+LAYER = ["gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_decode_gfx950", "_rmsnorm_fp8_group32_ue8m0",
+         "gluon_mm_mxfp8_decode_gfx950", "_rope_pad_query", "_swa_rope_insert",
+         "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
+         "gluon_mm_a16w16_medium_gfx950", "gluon_mm_mxfp8_decode_gfx950", "iris_pull_oneshot",
+         "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
+         "gluon_mhc_mixes_reduce_gfx950", "gluon_router_sqrt_softplus_topk_gemv_gfx950",
+         "gluon_sqrt_softplus_topk_gfx950", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+         "gluon_mm_mxfp8_decode_gfx950", "_mxfp4_quantize_cdna4_scale_kernel", "_stage1_mxfp4_direct_mfma_gluon",
+         "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_decode_gfx950", "_stage2_mxfp4_direct_mfma_gluon",
+         "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>(int)",
+         "iris_pull_oneshot", "gluon_mhc_post_gfx950", "gluon_mhc_mixes_project_gfx950",
+         "gluon_mhc_mixes_reduce_gfx950"]
+EXPECT = (["mHC seam pre-attention", "qkv_a (+q/kv norm)", "qkv_a (+q/kv norm)", "q proj + rope", "q proj + rope",
+           "KV write (SWA insert)", "sparse MLA", "sparse MLA"] + ["wo_a/wo_b + attn all-reduce"] * 3
+          + ["mHC seam pre-FFN"] * 4 + ["router / top-k"] * 2 + ["shared expert"] * 2 + ["routed MoE"] * 2
+          + ["shared expert"] * 2 + ["routed MoE"] + ["post-MoE add + all-reduce"] * 2
+          + ["mHC seam pre-attention"] * 3)
+
+
+def _step():
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + LAYER + LAYER[:-3]
+             + ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_reference_rmsnorm_kernel",
+                "Cijk_Alik_lm_head", "gluon_argmax_split_fixed_block_gfx950", "_apply_stop_conditions_kernel",
+                "_dspark_rows_kernel", "_dsv4_sparse_attention_kernel"])
+    return [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=1.0 if i % 7 == 0 else 0.0, offset_us=6.0 * i)
+            for i, n in enumerate(names)]
+
+
+def _rows(names, pitch=5.0):
+    """Back-to-back kernels of one step, each 5 us long, one per `pitch` us."""
+    return [dict(rank="r0", kernel=n, dur_us=5.0, gap_us=0.0, offset_us=pitch * i) for i, n in enumerate(names)]
+
+
+def _write_step(path, rows):
+    """rows as an analyze_trace.py --detail step_kernels.csv (no geometry columns)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(rows):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], 0.0, r["dur_us"], 0, "x", r["kernel"]])
+
+
+def _parts(rows, path):
+    """Classifies rows with the parts file's classifier and assigns its parts; returns (rows, rules, default, order)."""
+    rules, default, order = kc.load_parts(path)
+    return kc.assign_parts(kc.classify_by_parts(rows, path), rules, default), rules, default, order
+
+
+def test_classify_layer_positions():
+    rows = kc.classify(_step())
+    assert rows[0]["component"] == "step glue (prep, metadata, embed)"
+    assert rows[1]["component"] == "mHC seam pre-attention" and rows[1]["layer"] == 0
+    layer0 = [r["component"] for r in rows[2:2 + len(LAYER) - 3]]
+    assert layer0 == EXPECT[:len(LAYER) - 3]
+    # the mHC post after layer 0's MoE all-reduce opens layer 1
+    assert rows[2 + len(LAYER) - 3]["layer"] == 1
+    assert [r["component"] for r in rows[-8:]] == (["head + sampling/accept glue"] * 6 + ["DSpark draft (+tail)"] * 2)
+    assert {r["layer"] for r in rows if r["layer"] >= 0} == {0, 1}
+
+
+def test_cli_tables(tmp_path):
+    path = tmp_path / "step_kernels.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"])
+        for i, r in enumerate(_step()):
+            w.writerow(["r0", 0, i, 0, r["offset_us"], r["gap_us"], r["dur_us"], 0, "x", r["kernel"]])
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(path), "--out",
+                          str(tmp_path / "o"), "--list-layers", "0"], check=True, capture_output=True, text=True).stdout
+    assert "target layers found 2" in out
+    assert "| routed MoE | 6 |" in out
+    assert "K2 (MLA .. MoE all-reduce) | 2 | 40 | 38 |" in out
+    assert (tmp_path / "o" / "kernels.csv").exists()
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(path), "--tax-us", "2"],
+                         check=True, capture_output=True, text=True).stdout
+    assert "| routed MoE | 6 | 0.030 | 0.001 | 15.0 | 0.018 |" in out
+
+
+def test_parts_map_and_tables(tmp_path):
+    """parts.json puts every kernel of the step in one fixed part; totals reconcile with the step's wall."""
+    rows = kc.classify(_step())
+    rules, default, order = kc.load_parts(os.path.join(HERE, "parts.json"))
+    kc.assign_parts(rows, rules, default)
+    layer0 = [r["part"] for r in rows[2:2 + len(LAYER)]]
+    assert layer0 == (["norms+elementwise", "dense projections", "norms+elementwise", "dense projections",
+                       "norms+elementwise", "norms+elementwise", "attention", "attention", "dense projections",
+                       "dense projections", "all-reduce/communication"] + ["norms+elementwise"] * 4
+                      + ["router"] * 2 + ["shared expert"] * 2 + ["routed experts"] * 2 + ["shared expert"] * 2
+                      + ["routed experts", "norms+elementwise", "all-reduce/communication"] + ["norms+elementwise"] * 3)
+    by = {r["kernel"]: r["part"] for r in rows}
+    assert by["fused_decode_input_prep_kernel"] == "glue"
+    assert by["Cijk_Alik_lm_head"] == "sampling+verification" and by["_reference_rmsnorm_kernel"] == "norms+elementwise"
+    assert by["_dsv4_sparse_attention_kernel"] == "DSpark draft"
+    assert default not in {r["part"] for r in rows}
+    for i, r in enumerate(rows):  # launch geometry from analyze_trace.py --detail
+        r["grid_wg"], r["wg_size"], r["vgpr"], r["lds_bytes"] = str(100 + 100 * (i % 3)), "256", "64", "0"
+    wall = rows[-1]["offset_us"] + rows[-1]["dur_us"] + 4.0
+    totals, summary, table = kc.part_tables(rows, order, 1.0, 256, wall)
+    assert summary["kernels"] == len(rows)
+    kernel_sum = sum(t["traced_ms"] for p, t in totals.items() if p != "idle gaps")
+    assert abs(kernel_sum - summary["overlap_ms"] + totals["idle gaps"]["traced_ms"] - wall / 1e3) < 1e-9
+    assert abs(totals["attention"]["net_ms"] - totals["attention"]["traced_ms"] + totals["attention"]["kernels"] / 1e3) < 1e-9
+    assert sum(t["calls_per_step"] for t in table) == len(rows)
+    t = next(t for t in table if t["grid_wg"] == 300)
+    assert t["wg_over_cus"] == 300 / 256 and t["waves_per_cu"] == 300 * 4 / 256
+    md = "\n".join(kc.parts_markdown(totals, summary, table, order))
+    assert "fewer workgroups than the 256 CUs" in md and "| idle gaps | 0 |" in md
+    assert "| part | under-filled launches/step |" in md
+
+
+def test_prefill_geometry(tmp_path):
+    g = tmp_path / "symbol_geometry.csv"
+    g.write_text("rank,kernel,in_launches,in_wg_min,in_wg_median,in_wg_max,out_launches,out_wg_min,out_wg_median,"
+                 "out_wg_max\nr0,k_gemm,4,60,60,60,2,4096,5000,6000\nr0,k_norm,4,6,6,6,0,,,\n")
+    table = [dict(kernel="k_gemm"), dict(kernel="k_norm"), dict(kernel="k_new")]
+    kc.add_prefill_geometry(table, str(g))
+    assert [(t["prefill_launches"], t["prefill_wg_min"], t["prefill_wg_median"], t["prefill_wg_max"]) for t in table] == \
+        [(2, 4096, 5000, 6000), (0, None, None, None), (0, None, None, None)]
+
+
+def test_sorted_moe_path():
+    """Batch 16 (TokenSpeed 8245acc9): the sorted MoE path's scale gather and buffer fill are routed MoE, not indexer."""
+    sorted_moe = ["_moe_sorting_stage1_kernel", "_silu_and_mul_fp8_group32_ue8m0", "_moe_sorting_stage2_kernel",
+                  "_moe_sorting_stage3_kernel", "gluon_mm_mxfp8_decode_gfx950", "_moe_sorting_stage4_kernel",
+                  "_mxfp4_quantize_cdna4_scale_kernel", "_gather_package_cdna4_scale_kernel",
+                  "gluon_mxfp4_moe_stage1_kernel", "__amd_rocclr_fillBufferUnAligned", "gluon_mxfp4_moe_stage2_1x2_kernel"]
+    i = LAYER.index("_mxfp4_quantize_cdna4_scale_kernel") - 1  # the routed/shared block after the shared gate_up
+    layer = LAYER[:i] + sorted_moe + LAYER[LAYER.index("_stage2_mxfp4_direct_mfma_gluon") + 1:]
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + layer + ["_reference_rmsnorm_kernel"]
+    rows = kc.classify(_rows(names, 6.0))
+    comp = {r["kernel"]: r["component"] for r in rows}
+    for n in ("_gather_package_cdna4_scale_kernel", "__amd_rocclr_fillBufferUnAligned", "_moe_sorting_stage3_kernel",
+              "gluon_mxfp4_moe_stage2_1x2_kernel"):
+        assert comp[n] == "routed MoE", n
+    assert comp["_silu_and_mul_fp8_group32_ue8m0"] == "shared expert"
+
+
+def test_monokernel_layers():
+    """TokenSpeed dev --decode-monokernel: K1 opens a layer (it folds the previous post in), K2 is followed by the
+    regular MoE; both are their own components and parts, and the regular-mode folds name what they replace."""
+    moe = LAYER[LAYER.index("gluon_router_sqrt_softplus_topk_gemv_gfx950"):LAYER.index("gluon_mhc_post_gfx950", 12)]
+    mono = ["k1_kernel", "attn_wo_kernel"] + moe
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_mhc_apply_pre_gfx950", "front_kernel",
+              "attn_wo_kernel"] + moe + mono + mono
+             + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "_apply_stop_conditions_kernel"])
+    rows = kc.classify(_rows(names, 6.0))
+    by = [(r["kernel"], r["component"], r["layer"]) for r in rows]
+    assert ("front_kernel", "K1 monokernel", 0) in by
+    assert [(c, L) for n, c, L in by if n == "k1_kernel"] == [("K1 monokernel", 1), ("K1 monokernel", 2)]
+    assert [L for n, c, L in by if n == "attn_wo_kernel"] == [0, 1, 2]
+    assert {c for n, c, L in by if n == "attn_wo_kernel"} == {"K2 monokernel"}
+    assert [c for n, c, L in by if n.startswith("gluon_router")] == ["router / top-k"] * 3
+    assert [c for n, c, L in by if n.startswith("_stage1")] == ["routed MoE"] * 3
+    rules, default, order = kc.load_parts(os.path.join(HERE, "parts.json"))
+    kc.assign_parts(rows, rules, default)
+    parts = {r["kernel"]: r["part"] for r in rows}
+    assert parts["k1_kernel"] == parts["front_kernel"] == "K1" and parts["attn_wo_kernel"] == "K2"
+    assert order[:2] == ["K1", "K2"] and default not in {r["part"] for r in rows}
+    _, layers = kc.summarize(rows)
+    assert kc.fold(layers, [kc.K1_MONO])["kernels"] == 3 and kc.fold(layers, [kc.K2_MONO])["layers"] == 3
+    # regular layers: the served K2 replaces the sparse MLA, wo_a/wo_b + attention all-reduce and the pre-FFN seam
+    _, layers = kc.summarize(kc.classify(_step()))
+    assert kc.fold(layers, kc.K2_SERVED)["kernels"] == 2 * (2 + 3 + 4)
+
+
+# one vLLM decode step in the order vLLM 0.34.0rc1.dev897+g9c1d45c21 (--monokernel, TP4, DSpark) runs it at batch 1
+# (rocprofv3 trace), shortened to one plain layer, one index layer and one draft layer
+VLLM_STEP = ["_expand_idx_mapping_kernel", "_prepare_pos_seq_lens_kernel", "__amd_rocclr_copyBuffer",
+             "_decode_swa_meta_kernel", "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
+             "void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, 2, 2, -2>",
+             "_ZN5aiter25lamportAllReduceWaveSplitIDF16bLi4EEEvPKT_PS1_NS_12LamportPeersEPjii", "_engram_lookup_kernel",
+             "aiter::dsv41_mono_k1_s6_tp4_r0_tl0_f0_i0", "aiter::dsv41_mono_k2_s6_tp4_r0_tl0_i0",
+             "_ZN5aiter15mhc_post_kernelIDF16bLi4ELi4ELi1024ELb0EEEvPT_S2_S2_PfS3_iiiii",
+             "aiter::dsv41_mono_k1_s6_tp4_r2_tl0_f1_i1", "_fused_save_compress_norm_kernel",
+             "_pa_mqa_logits_mxfp4_kernel_NUM_HEADS_32", "void vllm::topKPerRowDecode512DeviceLengthAware<1024, false>",
+             "aiter::dsv41_mono_k2_s6_tp4_r2_tl0_i1", "_hc_head_reduce_store_kernel",
+             "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bDF16bLi256ELi24ELb0ELb0ELb1ELi1ELb0EEEvPT0_PT_PfS4_S4_S4_dbiiiiiiibb",
+             "hgemm_bf16_t16x64x64x9_ks1_w1x2x1_gm0_bias0_lnt_pft_0",
+             "_ZN5aiter17allgather_lastdimIDF16bLi4EEEvPNS_8RankDataENS_11RankSignalsEPNS_6SignalEPT_iii",
+             "_gather_draft_sampled_kernel", "_rejection_kernel", "_post_update_kernel", "_prepare_dflash_inputs_kernel",
+             "triton_poi_fused_add_bitwise_and_bitwise_not_bitwise_or_ge_lt_mul_sub_0",
+             "_ZN5aiter25lamportAllReduceWaveSplitIDF16bLi4EEEvPKT_PS1_NS_12LamportPeersEPjii",
+             "aiter::dsv41_mono_k1_s5_tp4_r0_tl0_f0_i0_e128_k3_g1_w192",
+             "aiter::dsv41_mono_k2_s5_tp4_r0_tl0_i0_e128_k3_g1_w192", "_markov_step_kernel", "_markov_last_kernel"]
+VLLM_PARTS = ["glue"] * 4 + ["glue", "glue", "all-reduce/communication", "dense projections", "mono:k1", "mono:k2",
+              "norms+elementwise", "mono:k1", "indexer+topk", "indexer+topk", "indexer+topk", "mono:k2",
+              "norms+elementwise", "norms+elementwise", "sampling+verification", "all-reduce/communication",
+              "sampling+verification", "sampling+verification", "sampling+verification", "DSpark draft",
+              "DSpark draft", "DSpark draft", "mono:draft k1", "mono:draft k2", "DSpark draft", "DSpark draft"]
+
+
+def test_vllm_parts_by_region_and_symbol(tmp_path):
+    """parts-vllm.json: the symbol classifier's step regions, monokernel rows and the draft's own kernels."""
+    path = os.path.join(HERE, "parts-vllm.json")
+    assert kc.parts_classifier(path) == "symbol" and kc.parts_classifier(os.path.join(HERE, "parts.json")) == "position"
+    rows, rules, default, order = _parts(_rows(VLLM_STEP), path)
+    assert [r["component"] for r in rows[:5]] == ["prep"] * 4 + ["target"]
+    assert rows[16]["component"] == "head" and rows[20]["component"] == "verify" and rows[23]["component"] == "draft"
+    assert rows[24]["component"] == "draft"  # the draft's embedding does not reopen the target region
+    assert [r["part"] for r in rows] == VLLM_PARTS
+    assert {"mono:k1", "mono:k2", "mono:draft k1", "mono:draft k2", "idle gaps"} <= set(order)
+    # the CLI takes the map: no TokenSpeed layers, the regions as components, parts per step
+    step = tmp_path / "step_kernels.csv"
+    _write_step(step, rows)
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                          "--wall-us", str(5.0 * len(rows) + 3.0), "--tax-us", "1"],
+                         check=True, capture_output=True, text=True).stdout
+    assert "target layers found 0" in out and "| draft | 7 |" in out
+    assert "| mono:k2 | 2 | 0.010 | 0.008 |" in out and "| idle gaps | 0 | 0.003 | - |" in out
+    # batch 4 (24 rows) selects other GEMM tiles in the indexer chain and another Engram quant kernel
+    b4 = [dict(kernel=n, component="target") for n in ("flydsl_mxpsh_32x16x128_F8_F8_B16_w4_x4_sk1_slrr_wb32x32_pf8_nt",
+                                                      "void wvSplitKrc_<__hip_bfloat16, 64>",
+                                                      "hgemm_bf16_t32x64x64x8_ks1_w2x2x1_gm0_bias0_lnt_pft_0",
+                                                      "_block32_packed_kernel")]
+    assert [r["part"] for r in kc.assign_parts(b4, rules, default)] == ["indexer+topk"] * 3 + ["dense projections"]
+
+
+# one SGLang decode round in the order SGLang v0.5.23 (sgl-amd-mono monokernel, DSpark, TP2) runs it at batch 1
+# (rocprofv3 trace), shortened to one plain and one index target layer: symbols cut from the trace's --parts-csv
+# (the hipBLASLt Cijk_* names truncated after their tile), each with its part; the draft head GEMM is DSpark draft by
+# the draft region
+CIJK_HEAD = "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x16x128_MI16x16x1_SN_LDSB0_AFC0_AG1"
+SGLANG_STEP = [
+    ("assign_extend_cache_locs_uniform", "glue"), ("_small_copy_kernel", "glue"),
+    ("aiter::dsv41_mono_k1_s5_tp2_kt1_f1_i0_e128_k3_u1_w192", "DSpark draft"),
+    ("aiter::dsv41_mono_k2_s5_tp2_c0_i0_e128_k3_u1_w192", "DSpark draft"),
+    (CIJK_HEAD, "DSpark draft"),  # the draft head: same symbol and shape as the target head below
+    ("(anonymous namespace)::markov_sample_step_kernel((anonymous namespace)::Params)", "DSpark draft"),
+    ("(anonymous namespace)::markov_sample_finish_kernel((anonymous namespace)::Params)", "DSpark draft"),
+    ("_verify_meta_kernel", "sampling+verification"), ("_engram_hash_kernel", "norms+elementwise"),
+    ("_engram_gather_kernel", "norms+elementwise"),
+    ("void aiter::ar_ll128_unroll2<std::bfloat16_t, 2, 256>(std::bfloat16_t const*, std::bfloat16_t*, "
+     "std::bfloat16_t* const*, unsigned int*, int, int)", "all-reduce/communication"),
+    ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_256_GROUP_SIZE_M_1", "dense projections"),
+    ("aiter::dsv41_mono_k1_s6_tp2_kt1_f1_i0_u1", "mono:K1"), ("aiter::dsv41_mono_k2_s6_tp2_c1_i0_u1", "mono:K2"),
+    ("aiter::dsv41_mono_k1_s6_tp2_kt0_f1_i1_q1_u1", "mono:K1-index"),
+    ("Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT16x16x1024_MI16x16x1_SN_LDSB1", "indexer+topk"),
+    ("sglang::topk_mode_1::topk_split_hist(sglang::topk_mode_1::TopKPagedParams, sglang::topk_mode_1::SplitWorkspace)",
+     "indexer+topk"),
+    ("aiter::dsv41_mono_k2i_s6", "indexer+topk"), ("aiter::dsv41_mono_k2_s6_tp2_c1_i1_u1", "mono:K2-index"),
+    ("_post_combine_kernel", "norms+elementwise"), (CIJK_HEAD, "sampling+verification"),  # the target head
+    ("void aiter::allgather_vec<std::bfloat16_t, 2>(aiter::RankData*, aiter::RankSignals, aiter::Signal*, "
+     "std::bfloat16_t*, int, int)", "all-reduce/communication"),
+    ("softcap_inplace_logits_kernel", "sampling+verification"),
+    ("void at::native::reduce_kernel<512, 1, at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, "
+     "long, 4, 4> >(at::native::ReduceOp<float, at::native::ArgMaxOps<float>, unsigned int, long, 4, 4>)",
+     "sampling+verification"),
+    ("_static_accept_tail_kernel", "sampling+verification"),
+    ("_gemm_afp8wfp8_packed_kernel_BLOCK_SIZE_M_8_BLOCK_SIZE_N_16_BLOCK_SIZE_K_256_K_PACK_2", "DSpark draft"),
+    ("void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, std::array<char*, 1ul> >(int, "
+     "at::native::FillFunctor<int>, std::array<char*, 1ul>)", "glue")]
+
+
+def test_sglang_parts_by_region_and_symbol(tmp_path):
+    """parts-sglang.json: the draft region tells the draft head from the target head (one symbol and shape), the
+    monokernel rows, the indexer chain and the draft's own kernels; holds are part lists (decode_floor.py)."""
+    path = os.path.join(HERE, "parts-sglang.json")
+    assert kc.parts_classifier(path) == "symbol"
+    d = json.load(open(path))
+    rows, rules, default, order = _parts(_rows([n for n, _ in SGLANG_STEP]), path)
+    assert [r["component"] for r in rows] == ["draft"] * 7 + ["target"] * (len(rows) - 7)
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_STEP]
+    assert {"mono:K1", "mono:K1-index", "mono:K2", "mono:K2-index", "mono:FFN", "idle gaps"} <= set(order)
+    assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
+    # a build without _verify_meta_kernel: the first target K1 (not the draft's *_w192) opens the target region
+    alt = [dict(kernel=n) for n, _ in SGLANG_STEP if n != "_verify_meta_kernel" and "_engram_" not in n]
+    kc.classify_symbols(alt, d["regions"])
+    assert [r["component"] for r in alt].index("target") == [r["kernel"] for r in alt].index(
+        "aiter::dsv41_mono_k1_s6_tp2_kt1_f1_i0_u1")
+    # the CLI takes the map: the regions as components, parts per step
+    step = tmp_path / "step_kernels.csv"
+    _write_step(step, rows)
+    pj = tmp_path / "parts.json"
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                          "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
+                         check=True, capture_output=True, text=True).stdout
+    assert "target layers found 0" in out and "| draft | 7 |" in out
+    totals = json.load(open(pj))
+    assert totals["parts"]["DSpark draft"]["kernels"] == 6 and totals["parts"]["sampling+verification"]["kernels"] == 5
+    assert totals["holds"] == d["holds"]
+
+
+def test_sglang_parts_reproduce_recorded(tmp_path):
+    """With SGLANG_PARTS_CSV and SGLANG_PARTS_JSON (a recorded kernel_components.py --parts-csv / --parts-json of a
+    trace, made before the draft region existed): every per-symbol row gets its recorded part as a target region
+    kernel, and the part totals equal the recorded ones (the draft head row then still counts in sampling+verification;
+    in a traced step the draft region moves its first launch to DSpark draft)."""
+    import pytest
+    src, ref = os.environ.get("SGLANG_PARTS_CSV"), os.environ.get("SGLANG_PARTS_JSON")
+    if not (src and ref):
+        pytest.skip("SGLANG_PARTS_CSV / SGLANG_PARTS_JSON not given")
+    rules, default, _ = kc.load_parts(os.path.join(HERE, "parts-sglang.json"))
+    rows = list(csv.DictReader(open(src)))
+    got = kc.assign_parts([dict(kernel=r["kernel"], component="target") for r in rows], rules, default)
+    assert [g["part"] for g in got] == [r["part"] for r in rows]
+    for part, v in json.load(open(ref))["parts"].items():
+        if part == "idle gaps":
+            continue
+        mine = [r for r in rows if r["part"] == part]
+        assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], part
+        assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, part
+
+
+# one SGLang decode round on its aiter path (steps above 48 verify rows leave the monokernel), TP4, 9 requests, from a
+# rocprofv3 trace, shortened to one draft layer and one target layer: symbols cut from its --parts-csv, each with its
+# part
+SGLANG_AITER_STEP = [
+    ("assign_extend_cache_locs_uniform", "glue"),
+    ("_rmsnorm_sinkhorn_kernel", "DSpark draft"), ("_router_gemv_split_k_kernel", "DSpark draft"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li256ELi32EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiii", "DSpark draft"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t32x128x256_pm1_async_gui_v33", "DSpark draft"),
+    ("void aiter::cross_device_reduce_2stage<std::bfloat16_t, 4, false, false>(aiter::RankData*, aiter::RankData*, "
+     "aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int)", "DSpark draft"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1_SN_LDSB1_AFC0", "DSpark draft"),
+    ("_markov_sample_partial_kernel", "DSpark draft"), ("_markov_sample_finish_kernel", "DSpark draft"),
+    ("_verify_meta_kernel", "sampling+verification"), ("_engram_hash_kernel", "norms+elementwise"),
+    ("_hc_boundary_partial_kernel", "norms+elementwise"), ("_rmsnorm_sinkhorn_kernel", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT16x32x1024_MI16x16x1_SN_LDSB1_AFC0", "dense projections"),
+    ("void sglang::fused_k_norm_rope_flashmla<__hip_bfloat16, 512l, 64l, long, 8>", "attention"),
+    ("pa_mqa_logits_fp4_rowgroup_kernel_0", "indexer+topk"),
+    ("_sparse_mla_BLOCK_M_16_BLOCK_K_64_HEAD_SIZE_512_SPLIT_K_1_MAIN_FMT_FP8_DSV4_MLA_ROPE_SEPARATE_0", "attention"),
+    ("_gfx_sparse_decode_reduce_kernel", "attention"),
+    ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_32_BLOCK_SIZE_K_512_GROUP_SIZE_M_1", "dense projections"),
+    ("_gemm_afp8wfp8_packed_kernel_BLOCK_SIZE_M_32_BLOCK_SIZE_N_64_BLOCK_SIZE_K_256_K_PACK_1", "dense projections"),
+    ("void aiter::cross_device_reduce_2stage<std::bfloat16_t, 4, false, false>(aiter::RankData*, aiter::RankData*, "
+     "aiter::RankSignals, aiter::Signal*, std::bfloat16_t*, int)", "all-reduce/communication"),
+    ("_router_gemv_split_k_kernel", "router"), ("_router_gate_kernel", "router"),
+    ("void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2>", "routed experts"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li128ELi8EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiii", "routed experts"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t32x128x256_pm1_async_gui_v33", "routed experts"),
+    ("mfma_moe2_afp8_wfp4_bf16_cshuffle_t32x128x128_vscale_fix3_fp4opt_v1_pm1_abuffer", "routed experts"),
+    ("void aiter::mhc_post_kernel<std::bfloat16_t, 4, 4, 1024, false>", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1_SN_LDSB1_AFC0", "sampling+verification"),
+    ("_pad_page_table_kernel", "glue")]
+
+
+def test_sglang_parts_aiter_path():
+    """parts-sglang.json on SGLang's aiter decode path (above 48 rows): the routed MoE (sorting, MXFP4 moe1/moe2 with the
+    shared expert fused in), router, sparse MLA, indexer logits and mHC kernels get their parts in the target region, the
+    draft's own layers on that path are DSpark draft, and the MT128x64x128 head is the draft's or the target's by region."""
+    rows = _parts(_rows([n for n, _ in SGLANG_AITER_STEP]), os.path.join(HERE, "parts-sglang.json"))[0]
+    assert [r["component"] for r in rows] == ["draft"] * 9 + ["target"] * (len(rows) - 9)
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_AITER_STEP]
+
+
+# one ATOM decode round, TP4, from rocprofv3 traces, shortened to one or two target layers and symbols cut at their
+# argument lists: from the --parts-csv at batch 1 (the monokernel path, 6 rows) and at batch 16 (96 rows: ATOM's per-op
+# path), each with its part there
+ATOM_LAMPORT = "void aiter::lamportAllReduceWaveSplit<std::bfloat16_t, 4>"
+ATOM_MONO_STEP = [
+    ("_fill_deferred_decode_ids_kernel", "glue"), ("scatter_packed_bytes", "glue"), ("__amd_rocclr_copyBuffer", "glue"),
+    ("atom::mono_step_begin_tp4_debug0", "mono:step_begin"), ("_masked_embedding_kernel", "glue"),
+    (ATOM_LAMPORT, "all-reduce/communication"), ("_engram_snapshot_kernel", "norms+elementwise"),
+    ("_engram_hash_kernel", "norms+elementwise"), ("_step_meta_kernel", "glue"),
+    ("atom::v41_attn_pre_s6_f1_ix0_i41_a0_tl0_tpar0", "mono:K1"),
+    ("atom::v41_layer_post_s6_e384_k6_tl0_ix1_i41_im1_tpar0", "mono:K2"),
+    ("aiter::bf16gemm_fp32bf16_tn_32x64_splitk_clean", "indexer+topk"), ("_fused_compress_attn_kernel", "indexer+topk"),
+    ("_write_index_fp4_kernel", "indexer+topk"),
+    ("atom::v41_attn_pre_s6_f1_ix1_i41_a0_tl0_tpar0", "mono:K1-index"),
+    ("atom::v41_layer_post_s6_e384_k6_tl0_ix1_i41_im1_tpar0", "mono:K2"),
+    ("_collapse_kernel", "norms+elementwise"),
+    ("void aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 24, false, false, true, 1, false>",
+     "norms+elementwise"),
+    ("hgemm_bf16_t16x64x64x9_ks1_w1x2x1_gm0_bias0_lnt_pft_0", "sampling+verification"),  # the target head
+    ("void aiter::allgather_lastdim<std::bfloat16_t, 4>", "all-reduce/communication"),
+    ("void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<2u>, "
+     "unsigned int, 3, 128, 1>", "DSpark draft"),
+    ("_fused_draft_kv_tail_kernel", "DSpark draft"), ("_write_window", "DSpark draft"),
+    ("void at::native::(anonymous namespace)::indexSelectSmallIndex<c10::BFloat16, long, unsigned int, 2, 2, -2>",
+     "sampling+verification"),
+    ("topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1", "sampling+verification"),
+    ("rejection_synthetic_sample_kernel", "sampling+verification"), ("_commit_cursors", "glue"),
+    ("_stage_anchors_kernel", "DSpark draft"), ("atom::mono_step_begin_tp4_debug0", "DSpark draft"),
+    ("atom::v41_attn_pre_s5_f1_ix0_i40_a0_tl0_tpar0", "mono:draft K1"),
+    ("atom::v41_layer_post_s5_e128_k3_tl0_ix0_i40_im0_tpar0", "mono:draft K2"),
+    ("hgemm_bf16_t16x128x64x7_ks1_w1x2x1_gm0_bias0_lnt_pft_0", "DSpark draft"),  # the draft head
+    ("_dspark_markov_argmax_stage1", "DSpark draft"), ("void aiter::allgather_naive<float, 4>", "DSpark draft"),
+    ("_dspark_markov_argmax_stage2", "DSpark draft")]
+ATOM_PEROP_TARGET = [
+    ("_masked_embedding_kernel", "glue"),
+    ("void aiter::lamportAllReduceTwoShotWaveSplit<std::bfloat16_t, 4>", "all-reduce/communication"),
+    ("void aiter::(anonymous namespace)::mega_mhc_kernel<5120, 5, false, true, false, 16, 0, 2>", "norms+elementwise"),
+    ("_fused_dual_rmsnorm_mxfp8_quant_kernel_BLOCK_SIZE_KQ_2048_BLOCK_SIZE_KK_512_QUANT_BLOCK_SIZE_32", "norms+elementwise"),
+    ("flydsl_mxpsh_64x64x256_F8_F8_B16_w4_x4_sk1_slrr_wb32x32_pf3", "dense projections"),
+    ("hgemm_bf16_t16x32x128x4_kst4_w1x2x1_gm0_bias0_lnt_pft_0", "indexer+topk"),
+    ("flydsl_mxpsh_48x32x256_F8_F8_B16_w0_x0_sk1_slrr_wb32x32_pf3", "indexer+topk"),
+    ("void aiter::rope_hadamard_rotate_activation_fp4quant_kernel<std::bfloat16_t, opus::fp4_t, false, 128, 16>",
+     "indexer+topk"),
+    ("void opus_logits::gfx950::rows_kernel<opus_logits::gfx950::rows_traits<6, true, 3, 4, 2>, 1>", "indexer+topk"),
+    ("topk_per_row_decode_k512_w64_v0_s1_packed", "indexer+topk"), ("_indices", "indexer+topk"),
+    ("_rope_window_kernel", "attention"), ("_indptr_scan_all", "attention"), ("_window_rows", "attention"),
+    ("_Z44opus_mla_v41_prefill_a8w8_16mx1_16nx4_kernelI44opus_mla_v41_prefill_a8w8_16mx1_16nx4_traitsILi16ELi64ELi4E"
+     "DB8_DF16bDF16bLb1EEEvNT_10kargs_typeE", "attention"),
+    ("void aiter::pa_decode_ps_reduce_hip_kernel<__hip_bfloat16, float, float, true, 512, 1, 2>", "attention"),
+    ("_ZN5aiter31inverse_rope_group_quant_kernelIDF16bDF16bLi512ELi64ELi32ELi8ELi1ELNS_11ScaleLayoutE0ELNS_9TierOrderE0"
+     "ELb0ELb0EEEvPKT_PDB8_PhPKlPKT0_SD_iiiiiillliiibbii", "attention"),
+    ("bmm_a8w8_mxscale_t48x64x256_w1x4_nb3_sk4_xcd_b2_s32_32x32", "dense projections"),
+    ("hgemm_bf16_t32x32x64x9_kst4_w2x2x1_gm0_bias0_lnt_pft_0", "router"),
+    ("void aiter::topk_gating_kernel_opt<hip_bfloat16, float, 384, true, 0>", "router"),
+    ("void aiter::opus_moe_sorting_entry<aiter::MoeSortingMultiPhaseKernel_P0_v2<aiter::MoeSortingProblemMp<int, float, "
+     "int, 1, false, true, true> >", "routed experts"),
+    ("_ZN5aiter30fused_mx_quant_moe_sort_kernelIDF16bDB8_Li256ELi32EEEvPT0_PhPKT_PKiS9_PKfiiiiiiiiib", "routed experts"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_bf16_t16x128x256_pm1_async_gui_v33", "routed experts"),
+    ("mfma_moe2_afp8_wfp4_bf16_cshuffle_t16x128x128_vscale_fix3_fp4opt_v1_pm1_abuffer", "routed experts"),
+    ("bmm_a8w8_mxscale_t48x32x256_w1x2_nb5_sk4_bd2_b1_s32_32x32", "shared expert"),
+    ("_ZN5aiter18act_and_mul_kernelIDF16bDF16bTnPFfRKT_EXadL_ZNS_11silu_kernelIDF16bEEfS3_EELi8ELb1ELi3EEEvPT0_PS2_if",
+     "shared expert"),
+    ("bmm_a8w8_mxscale_t32x16x128_w1x1_nb5_sk1_xcd_sps_b1_s32_32x32", "shared expert"),
+    ("void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, std::array<char*, 3ul> >",
+     "norms+elementwise"),
+    ("_collapse_kernel", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT192x96x128_MI16x16x1_SN_LDSB1_AFC0", "sampling+verification"),
+    ("void at::native::(anonymous namespace)::CatArrayBatchedCopy_contig<at::native::(anonymous namespace)::OpaqueType<2u>, "
+     "unsigned int, 3, 128, 1>", "DSpark draft"),
+    ("topk_per_row_argmax_fold0_single0_blk256_vec8_tybf16_full1_exact1", "sampling+verification"),
+    ("_stage_anchors_kernel", "DSpark draft"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x128x256_pm1_fp8q_sort_async_gui_v2out_v33", "DSpark draft"),
+    ("_sparse_attn_triton_kernel", "DSpark draft"), (ATOM_LAMPORT, "DSpark draft")]
+ATOM_PEROP_STEP = ATOM_MONO_STEP[:3] + ATOM_PEROP_TARGET
+
+
+def test_atom_parts_by_region_and_symbol(tmp_path):
+    """parts-atom.json: the six step regions (prep, target, head, draftctx, verify, draft) on ATOM's monokernel round
+    (batch 1) and on its per-op round (batch 16, 96 rows), the monokernel rows, the target and draft heads (told apart by
+    region), the per-op MoE, router, shared expert, sparse MLA and indexer kernels, and the CLI's part totals."""
+    path = os.path.join(HERE, "parts-atom.json")
+    assert kc.parts_classifier(path) == "symbol"
+    d = json.load(open(path))
+    rows, rules, default, order = _parts(_rows([n for n, _ in ATOM_MONO_STEP]), path)
+    assert [r["component"] for r in rows] == (["prep"] * 3 + ["target"] * 13 + ["head"] * 4 + ["draftctx"] * 3
+                                              + ["verify"] * 4 + ["draft"] * 8)
+    assert [r["part"] for r in rows] == [p for _, p in ATOM_MONO_STEP]
+    perop = _parts([dict(kernel=n) for n, _ in ATOM_PEROP_STEP], path)[0]
+    assert [r["part"] for r in perop] == [p for _, p in ATOM_PEROP_STEP]
+    assert {"mono:step_begin", "mono:K1", "mono:K1-index", "mono:K2", "mono:draft K1", "mono:draft K2",
+            "idle gaps"} <= set(order)
+    assert all(isinstance(v, list) and set(v) <= set(order) for v in d["holds"].values())
+    step = tmp_path / "step_kernels.csv"
+    _write_step(step, rows)
+    pj = tmp_path / "parts.json"
+    subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                    "--wall-us", str(5.0 * len(rows) + 2.0), "--tax-us", "0", "--parts-json", str(pj)],
+                   check=True, capture_output=True, text=True)
+    totals = json.load(open(pj))
+    assert totals["parts"]["DSpark draft"]["kernels"] == 9 and totals["parts"]["mono:K2"]["kernels"] == 2
+    assert totals["parts"]["sampling+verification"]["kernels"] == 4 and totals["holds"] == d["holds"]
+
+
+def test_atom_parts_reproduce_recorded():
+    """With ATOM_PARTS_CSV and ATOM_PARTS_JSON (recorded kernel_components.py --parts-csv / --parts-json of ATOM
+    traces), each a comma-separated list of the same length: every per-symbol row's part is the part parts-atom.json
+    gives its symbol in one of the step regions, and the rows' calls and traced times add up to the recorded part
+    totals (the per-symbol table carries no region, so the region that chose each row is not checked here)."""
+    import pytest
+    src, ref = os.environ.get("ATOM_PARTS_CSV"), os.environ.get("ATOM_PARTS_JSON")
+    if not (src and ref):
+        pytest.skip("ATOM_PARTS_CSV / ATOM_PARTS_JSON not given")
+    path = os.path.join(HERE, "parts-atom.json")
+    regions = [r["region"] for r in json.load(open(path))["regions"]]
+    rules, default, _ = kc.load_parts(path)
+    for s, j in zip(src.split(","), ref.split(","), strict=True):
+        rows = list(csv.DictReader(open(s)))
+        for r in rows:
+            got = {g["part"] for g in kc.assign_parts([dict(kernel=r["kernel"], component=c) for c in regions], rules,
+                                                      default)}
+            assert r["part"] in got, (r["kernel"], r["part"], got)
+        for part, v in json.load(open(j))["parts"].items():
+            if part == "idle gaps":
+                continue
+            mine = [r for r in rows if r["part"] == part]
+            assert sum(int(r["calls_per_step"]) for r in mine) == v["kernels"], (s, part)
+            assert abs(sum(float(r["traced_ms"]) for r in mine) - v["traced_ms"]) < 1e-6, (s, part)
+
+
+# one plain layer of Petit EP with data-parallel attention (gluon_petit MoE and all2all): LAYER without its
+# all-reduces (iris_pull_oneshot) and post-MoE add, the routed experts in MegaMoE's three launches after its dispatch
+# preparation (MegaMoEQuantizeMxFp4Kernel and two buffer copies), the shared expert's quantize and first GEMM (its
+# auxiliary stream) interleaved with that preparation as a served layer can run them, and its tail after the combine
+EP_LAYER = (LAYER[:10] + LAYER[11:17] + ["MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", LAYER[17],
+                                         "__amd_rocclr_copyBuffer", LAYER[18], "MegaMoEStage1", "MegaMoEStage2",
+                                         "MegaMoECombineResidual"] + LAYER[21:23] + LAYER[-3:])
+EP_EXPECT = (EXPECT[:10] + EXPECT[11:17] + [kc.PETIT_DISPATCH] * 2 + [EXPECT[17], kc.PETIT_DISPATCH, EXPECT[18],
+                                                                       kc.PETIT_DISPATCH, "routed MoE", kc.PETIT_COMBINE]
+             + EXPECT[21:23] + EXPECT[-3:])
+
+
+def test_petit_ep_layers(tmp_path):
+    """Petit EP: MegaMoEStage1 with its preparation is the dispatch, Stage2 the routed experts, Combine the combine; a
+    shared-expert kernel inside the preparation stays the shared expert; the layer closes after the combine (no
+    all-reduce) and the next opens at the mHC post; parts.json gives dispatch and combine own rows."""
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + EP_LAYER + EP_LAYER[:-3]
+             + ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_reference_rmsnorm_kernel",
+                "Cijk_Alik_lm_head", "_apply_stop_conditions_kernel", "MegaMoEStage1"])
+    rows = kc.classify(_rows(names))
+    n = len(EP_LAYER)
+    layer0 = rows[2:2 + n]
+    layer1 = rows[2 + n:2 + 2 * n - 3]
+    assert [r["component"] for r in layer0] == EP_EXPECT
+    assert [r["component"] for r in layer1] == EP_EXPECT[:-3]
+    # layer 1 opens at the mHC post after layer 0's combine (the shared expert's tail before it stays in layer 0)
+    assert [r["layer"] for r in layer0] == [0] * (n - 3) + [1] * 3 and {r["layer"] for r in layer1} == {1}
+    assert rows[-1]["component"] == "DSpark draft (+tail)"  # the draft's Petit MoE stays in the draft
+    rows, rules, default, order = _parts(rows, os.path.join(HERE, "parts.json"))
+    by = {}
+    for r in rows:
+        by.setdefault(r["part"], []).append(r["kernel"])
+    assert by["expert dispatch"] == (["MegaMoEQuantizeMxFp4Kernel"] + ["__amd_rocclr_copyBuffer"] * 2 + ["MegaMoEStage1"]) * 2
+    assert "indexer+topk" not in by  # the dispatch preparation is not the compressor + indexer chain
+    assert by["expert combine"] == ["MegaMoECombineResidual"] * 2
+    assert by["routed experts"] == ["MegaMoEStage2"] * 2
+    assert "MegaMoEStage1" in by["DSpark draft"]
+    assert order.index("expert dispatch") == order.index("routed experts") + 1
+    assert "all-reduce/communication" not in by and "other" not in by

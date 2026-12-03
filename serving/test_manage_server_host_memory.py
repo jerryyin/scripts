@@ -1,0 +1,293 @@
+"""manage_server.py's host-memory rule (HOST_MEMORY_RULE), the VRAM-release wait of `stop` and the run record's time
+zone. No GPU, no server: fake checkpoints, NUMA nodes, KFD topology and process roots. AMD_TRACKING_ROOT names the
+amd-tracking checkout manage_server.py needs; without it every test is skipped.
+
+Night 1's failure (dsv41-mi355-c64-384 round 0001, r1-m-c128): the C=128 DP2TP2 server on GPUs 4,5 (NUMA node 1)
+was still pinning its host Engram tables 35 min after the spawn, RSS growing ~60 MB/s with ~51 GB free on node 1,
+and failed only at the 2400 s readiness timeout.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORT = HERE / "manage_server.py"
+AMD = os.environ.get("AMD_TRACKING_ROOT")
+GB = 10**9
+# DeepSeek-V4.1-Flash-1017's Engram tables (model.safetensors shard headers): layer 1 and layer 14
+ROWS = {"layers.1.engram.embed": 384006168, "layers.14.engram.embed": 384016682}
+
+
+def load_port():
+    spec = importlib.util.spec_from_file_location("manage_server_port", PORT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_checkpoint(directory: Path, rows: dict[str, int], dim: int = 256) -> None:
+    """A checkpoint of only safetensors headers (no data) with the Engram tables' shapes."""
+    directory.mkdir(parents=True, exist_ok=True)
+    weight_map = {}
+    header = {}
+    offset = 0
+    for prefix, count in rows.items():
+        for part, width, dtype in (("weight", dim, "F8_E4M3"), ("scale", dim // 32, "F8_E8M0")):
+            size = count * width
+            header[f"{prefix}.{part}"] = {"dtype": dtype, "shape": [count, width], "data_offsets": [offset, offset + size]}
+            weight_map[f"{prefix}.{part}"] = "model-00001.safetensors"
+            offset += size
+    raw = json.dumps(header).encode()
+    (directory / "model-00001.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw)
+    (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+
+def write_nodes(root: Path, free: dict[int, int], file_pages: int = 0, total: int = 1585 * GB) -> None:
+    for node, value in free.items():
+        d = root / f"node{node}"
+        d.mkdir(parents=True, exist_ok=True)
+        kb = lambda b: b // 1024  # noqa: E731
+        (d / "meminfo").write_text(
+            f"Node {node} MemTotal:       {kb(total)} kB\nNode {node} MemFree:        {kb(value)} kB\n"
+            f"Node {node} Active(file):   {kb(file_pages)} kB\nNode {node} Inactive(file): 0 kB\n"
+            f"Node {node} Shmem:          {kb(1500 * GB)} kB\nNode {node} SReclaimable:   0 kB\n")
+
+
+def write_topology(root: Path) -> None:
+    """KFD topology of this host: CPU nodes 0, 1; GPU ordinals 0-3 on NUMA 0, 4-7 on NUMA 1."""
+    for cpu in (0, 1):
+        d = root / str(cpu)
+        (d / "io_links" / "0").mkdir(parents=True)
+        (d / "gpu_id").write_text("0\n")
+        (d / "properties").write_text("simd_count 0\n")
+        (d / "io_links" / "0" / "properties").write_text(f"type 1\nnode_to {1 - cpu}\n")
+    for ordinal in range(8):
+        d = root / str(ordinal + 2)
+        (d / "io_links" / "0").mkdir(parents=True)
+        (d / "gpu_id").write_text(f"{1000 + ordinal}\n")
+        (d / "properties").write_text(f"simd_count 1024\nlocation_id {ordinal * 4096}\n")
+        (d / "io_links" / "0" / "properties").write_text(f"type 2\nnode_to {0 if ordinal < 4 else 1}\n")
+
+
+@unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
+class HostMemoryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.m = load_port()
+
+    def record(self, model: Path, tp: str = "1", layout: str = "sharded", engine: str | None = None) -> dict:
+        argv = ["serve", "--model", str(model), "--attn-tp-size", tp, "--data-parallel-size", "2",
+                "--engram-host-table", "--engram-host-table-layout", layout]
+        return {"argv": argv, **({"engine": engine} if engine else {})}
+
+    def test_need_of_the_dp2tp2_server_is_the_whole_table_per_rank(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            model = Path(name) / "ckpt"
+            write_checkpoint(model, ROWS)
+            need = self.m.derive_host_memory_need(self.record(model), 2)
+        engram = sum(rows * (256 + 8) for rows in ROWS.values())
+        self.assertEqual(engram, 202_758_032_400)  # 202.76 GB a rank: 2 x [384M, 256] FP8 + E8M0 scales
+        self.assertEqual(need["parts"]["engram_per_rank"], engram)
+        self.assertEqual(need["per_rank_bytes"], engram + self.m.TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES)
+        self.assertEqual(need["parts"]["engram_layout"], "sharded")
+
+    def test_need_shards_by_attention_tp_and_shared_counts_the_table_once(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            model = Path(name) / "ckpt"
+            write_checkpoint(model, {"layers.1.engram.embed": 1001})
+            tp2 = self.m.derive_host_memory_need(self.record(model, tp="2"), 2)
+            shared = self.m.derive_host_memory_need(self.record(model, layout="shared"), 2)
+            auto_tp1 = self.m.derive_host_memory_need(self.record(model, layout="auto"), 2)
+            vllm = self.m.derive_host_memory_need(self.record(model, engine="vllm"), 2)
+        self.assertEqual(tp2["parts"]["engram_per_rank"], 501 * 264)
+        self.assertEqual(shared["parts"]["engram_per_rank"], -(-1001 * 264 // 2))
+        self.assertEqual(auto_tp1["parts"]["engram_layout"], "shared")
+        self.assertEqual(vllm["per_rank_bytes"], 0)
+        self.assertEqual(self.m.derive_host_memory_need(None, 2)["per_rank_bytes"], 0)
+
+    def test_gpu_numa_nodes_from_the_kfd_topology(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            write_topology(Path(name))
+            nodes = self.m.gpu_numa_nodes(Path(name), 8, [0, 3, 4, 5])
+        self.assertEqual(nodes, {"0": 0, "3": 0, "4": 1, "5": 1})
+
+    def test_the_check_refuses_night_1s_node_and_admits_a_free_one(self) -> None:
+        need = {"per_rank_bytes": 207_758_032_400}
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            write_nodes(root / "nodes", {0: 900 * GB, 1: 51 * GB})
+            (root / "proc").mkdir()
+            (root / "proc" / "meminfo").write_text(
+                f"MemTotal: {3170 * GB // 1024} kB\nMemFree: {297 * GB // 1024} kB\nMemAvailable: {836 * GB // 1024} kB\n")
+            memory = self.m.host_numa_memory(root / "nodes", root / "proc")
+        refused = self.m.host_memory_check(need, memory, {"4": 1, "5": 1}, "gpu-node", None)
+        self.assertEqual(refused["status"], "refused")
+        self.assertEqual(refused["reason"],
+                         "host-memory: node 1 available 51.0 GB < need 2x 207.8 GB + margin 79.2 GB (MemFree 51.0 GB)")
+        self.assertEqual(self.m.host_memory_check(need, memory, {"0": 0, "1": 0}, "gpu-node", None)["status"], "ok")
+        # scope host: night 1's host MemAvailable (836 GB) holds 2 x 207.8 GB + 158.5 GB
+        self.assertEqual(self.m.host_memory_check(need, memory, {"4": 1, "5": 1}, "host", None)["status"], "ok")
+        self.assertEqual(self.m.host_memory_check({"per_rank_bytes": 0}, memory, {"4": 1}, "gpu-node", None)["status"],
+                         "not-checked")
+        # a topology without the GPUs' NUMA nodes: the host alone is checked
+        unknown = self.m.host_memory_check(need, memory, {"4": None, "5": None}, "gpu-node", None)
+        self.assertEqual(unknown["status"], "ok")
+        self.assertEqual(unknown["checks"][0], {"node": None, "gpus_without_numa_node": ["4", "5"], "checked": "host only"})
+        # nothing read (a fake proc root, no NUMA sysfs): recorded, not refused
+        blind = self.m.host_memory_check(need, {"nodes": {}, "host": {}}, {"4": 1}, "gpu-node", None)
+        self.assertEqual(blind["status"], "ok")
+        self.assertEqual(blind["checks"][-1]["node"], "host")
+
+    def test_a_load_stalled_like_night_1s_is_stopped_and_a_fast_one_is_not(self) -> None:
+        need = {"per_rank_bytes": 207 * GB}
+        nodes = {"nodes": {"1": {"MemTotal": 1585 * GB, "MemFree": 51 * GB}}, "host": {}}
+        slow = self.m.LoadStallWatch(need, {"4": 1, "5": 1}, "gpu-node", None, 300.0, deadline=2400.0)
+        reasons = [slow.observe(t, 100 * GB + int(t * 60e6), nodes) for t in range(0, 601, 5)]
+        first = next(i for i, r in enumerate(reasons) if r)
+        self.assertEqual(first * 5, 300)  # the window's length after the spawn
+        self.assertIn("host-memory: load stalled, node 1 MemFree 51.0 GB <", reasons[first])
+        self.assertIn("growing 60 MB/s over 300 s", reasons[first])
+        fast = self.m.LoadStallWatch(need, {"4": 1, "5": 1}, "gpu-node", None, 300.0, deadline=2400.0)
+        self.assertFalse(any(fast.observe(t, int(t * 1e9), nodes) for t in range(0, 601, 5)))
+        roomy = {"nodes": {"1": {"MemTotal": 1585 * GB, "MemFree": 1200 * GB}}, "host": {}}
+        idle = self.m.LoadStallWatch(need, {"4": 1, "5": 1}, "gpu-node", None, 300.0, deadline=2400.0)
+        self.assertFalse(any(idle.observe(t, 100 * GB, roomy) for t in range(0, 601, 5)))
+
+    def test_start_refuses_before_the_spawn_with_exit_76(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            write_topology(topology)
+            processes.mkdir()
+            proc.mkdir()
+            (proc / "meminfo").write_text(f"MemTotal: {3170 * GB // 1024} kB\nMemAvailable: {836 * GB // 1024} kB\n")
+            write_nodes(tmp / "nodes", {0: 900 * GB, 1: 51 * GB})
+            command = tmp / "server.sh"
+            command.write_text(f"#!/usr/bin/env bash\necho \"$GPU_IDS\" > {tmp}/spawned\nexec sleep 30\n")
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "start", "--command-file", str(command), "--state-file", str(tmp / "s.json"),
+                 "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"),
+                 "--health-url", "http://127.0.0.1:9/health", "--timeout-seconds", "5", "--poll-seconds", "0.1",
+                 "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root", str(proc),
+                 "--gpu-count", "8", "--gpu-ids", "4", "5", "--gpu-poll-seconds", "0.1", "--gpu-timeout-seconds", "1",
+                 "--host-memory-need-bytes", "207758032400", "--node-root", str(tmp / "nodes"), "--execute"],
+                env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 76, done.stderr[-2000:])
+            state = json.loads((tmp / "s.json").read_text())
+            self.assertFalse((tmp / "spawned").exists())
+        self.assertEqual(state["status"], "host-memory-refused")
+        self.assertTrue(state["host_memory_reason"].startswith("host-memory: node 1 available 51.0 GB < need 2x 207.8 GB"))
+        self.assertEqual(state["host_memory"]["gpu_numa_nodes"], {"4": 1, "5": 1})
+        self.assertEqual(sorted(state["host_memory"]["at_start"]["nodes"]), ["0", "1"])
+        self.assertIn("utc_offset", state["server_time_zone"])
+
+    def test_a_stalled_load_is_stopped_with_exit_76(self) -> None:
+        """run on fake roots: the node holds the need at the start (file pages), but its MemFree stays at 51 GB and
+        the group's resident memory does not grow (a fake proc root): stopped one stall window after the spawn."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            write_topology(topology)
+            processes.mkdir()
+            proc.mkdir()
+            (proc / "meminfo").write_text(f"MemTotal: {3170 * GB // 1024} kB\nMemAvailable: {2000 * GB // 1024} kB\n")
+            write_nodes(tmp / "nodes", {0: 900 * GB, 1: 51 * GB}, file_pages=900 * GB)
+            command = tmp / "server.sh"
+            command.write_text(f"#!/usr/bin/env bash\necho \"$GPU_IDS\" > {tmp}/spawned\nexec sleep 60\n")
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            started = time.monotonic()
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file", str(tmp / "s.json"),
+                 "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"), "--run-dir", str(tmp / "run"),
+                 "--health-url", "http://127.0.0.1:9/health", "--timeout-seconds", "40", "--poll-seconds", "0.2",
+                 "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root", str(proc),
+                 "--gpu-count", "8", "--gpu-ids", "4", "5", "--gpu-poll-seconds", "0.1", "--gpu-timeout-seconds", "1",
+                 "--stop-grace-seconds", "5", "--host-memory-need-bytes", "207758032400",
+                 "--host-memory-stall-seconds", "2", "--node-root", str(tmp / "nodes"), "--execute"],
+                env=env, text=True, capture_output=True, timeout=120)
+            elapsed = time.monotonic() - started
+            self.assertEqual(done.returncode, 76, done.stderr[-2000:])
+            self.assertTrue((tmp / "spawned").exists())
+            run = json.loads((tmp / "run" / "run.json").read_text())
+            state = json.loads((tmp / "s.json").read_text())
+        self.assertLess(elapsed, 30)
+        self.assertEqual(run["status"], "host-memory-stalled")
+        self.assertTrue(run["error"].startswith("host-memory: load stalled, node 1 MemFree 51.0 GB <"), run["error"])
+        self.assertEqual(run["host_memory"]["check"]["status"], "ok")
+        self.assertEqual(run["host_memory"]["stall"]["resident"], 0)
+        self.assertTrue(run["stop"]["process_group_empty"])
+        self.assertEqual(state["status"], "host-memory-stalled")
+        self.assertIn("utc_offset", run["server_time_zone"])
+
+    def test_the_time_zone_is_the_servers_tz(self) -> None:
+        import datetime
+        import zoneinfo
+
+        zone = self.m.server_time_zone({"TZ": "America/New_York"})
+        now = datetime.datetime.now(zoneinfo.ZoneInfo("America/New_York"))
+        self.assertEqual(zone["name"], "America/New_York")
+        self.assertEqual(zone["abbreviation"], now.tzname())
+        self.assertIn(zone["utc_offset"], ("-05:00", "-04:00"))
+
+    def test_stop_waits_until_our_kfd_pid_frees_its_vram(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes = tmp / "topology", tmp / "processes"
+            write_topology(topology)
+            kfd = processes / "4242"
+            kfd.mkdir(parents=True)
+            (kfd / "vram_1006").write_text(f"{279 * GB}\n")
+            state = {"gpu_ids": [6], "gpu_count": 8, "gpu_topology_root": str(topology),
+                     "gpu_process_root": str(processes), "proc_root": str(tmp)}
+            own = {"pids": {"4242": {"6": 279 * GB}}, "own": {"4242": 1}}
+            timer = threading.Timer(1.0, lambda: (kfd / "vram_1006").write_text("0\n"))
+            timer.start()
+            started = time.monotonic()
+            record = self.m.wait_vram_released(state, own, 10.0, poll=0.1)
+            timer.join()
+            self.assertTrue(record["released"])
+            self.assertGreaterEqual(record["waited_seconds"], 0.9)
+            self.assertLess(time.monotonic() - started, 5)
+            (kfd / "vram_1006").write_text(f"{279 * GB}\n")
+            record = self.m.wait_vram_released(state, own, 0.3, poll=0.1)
+            self.assertFalse(record["released"])
+            self.assertEqual(record["left"], {"4242": {"6": 279 * GB}})
+
+    def test_a_configuration_carries_the_need(self) -> None:
+        config = json.loads((HERE / "config/deepseek-v4.1-flash/agentic-sglang-dp2tp2-c64.json").read_text())
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            argvs = {}
+            for need in (None, 123456789):
+                path = tmp / f"c{need}" / "deepseek-v4.1-flash" / "c.json"
+                path.parent.mkdir(parents=True)
+                if need is not None:
+                    config["server"]["host_memory_need_bytes"] = need
+                path.write_text(json.dumps(config))
+                env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+                done = subprocess.run(
+                    [sys.executable, str(PORT), "run", "--config", str(path), "--recipe-root", str(HERE / "recipes"),
+                     "--model-path", "/m", "--tokenspeed-source", str(AMD), "--inferencex", str(tmp),
+                     "--run-dir", str(tmp / "run"), "--emit-job", str(tmp / f"job{need}.sh")],
+                    env=env, text=True, capture_output=True)
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+                argvs[need] = (tmp / f"job{need}.sh").read_text()
+        self.assertNotIn("--host-memory-need-bytes", argvs[None])
+        self.assertIn("--host-memory-need-bytes 123456789", argvs[123456789])
+
+
+if __name__ == "__main__":
+    unittest.main()

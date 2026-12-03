@@ -1,0 +1,1992 @@
+#!/usr/bin/env python3
+"""Decompose one serving run (e.g. an evalscope perf run of R requests of L/O tokens at concurrency C)
+from a TokenSpeed server log slice into per-DP-rank prefill / decode / idle time. --engine sglang|vllm reads a
+reference engine's records instead (engine_logs.py: SGLang's batch lines through the same rules, vLLM's Prometheus
+parts; --server-metrics adds either engine's Prometheus parts; --parts-table says per part how each engine gives it).
+
+Works for DP>1 logs (#dp-rank) and TP single-rank logs (no #dp-rank -> rank 0),
+reads avg_accept_len when present (speculative configs).
+
+Line semantics (tokenspeed-engine/crates/ts-control/src/batch_log.rs):
+  * a line is emitted when a round is DISPATCHED (log_dispatch), so a line's
+    timestamp is the start of its round;
+  * every round with extends logs "Prefill batch." (all extends) or "Mix batch.";
+  * a decode round logs "Decode batch." only when the per-rank round counter
+    (which counts ALL rounds) is a multiple of --decode-log-interval
+    (server_args.py default 40); its "gen throughput" = tokens committed by
+    decode rounds since the previous Decode line / wall time since that line.
+
+Attribution rule (per rank, consecutive lines a -> b of that rank, gap = b.ts - a.ts):
+  * a = Prefill/Mix and b = Prefill/Mix: whole gap is prefill (one chunk round) when every round is logged
+    (--decode-log-interval 1, or not given: then a warning says the prefill time is an upper bound). With
+    --decode-log-interval N > 1 decode rounds between two Prefill/Mix lines are not logged, so prefill gets
+    min(gap, c_med(chunk size)) and the excess is not prefill: it is hidden decode (decode_time_s, and
+    prefill_gap_excess.hidden_decode_s) where the log proves a decode round ran in the gap (a Finish line in
+    it, on a single-rank log with --window-from-aiperf: a request ends only after a decode round commits
+    its last token), else unattributed (unattributed_s, neither prefill, decode nor idle); a warning is
+    printed. c_med comes from these same gaps (median, robust while most gaps are back-to-back chunks);
+    with N > 1 batch_log.py interval-fit also runs over the same window (one fit for all ranks), and when it is
+    valid (batch_log.INTERVAL_FIT_VALID: at least 2 attention-DP ranks, >= 20 kept Decode-line intervals and at most
+    20% dropped, R^2 >= 0.95, every rank's kept intervals covering >= 80% of the window, physical coefficients),
+    every gap inside a rank's kept intervals takes the fit's split instead: prefill_time_s and decode_time_s
+    become the line rule's outside them plus the fit's own prefill and decode, peer_wait_s (new: this rank's decode
+    rounds lasting a peer's prefill chunk) is the fit's, unattributed_s is the line rule's outside them, idle is
+    unchanged and interval_fit_residual_s (signed) is the covered time the fit leaves unexplained; per rank
+    interval_fit keeps the line rule's figures (line_rule, line_rule_covered) beside the fit's, and the run's
+    interval_fit the fit (coefficients, R^2, valid, invalid_reasons). An invalid fit (e.g. one replica) changes
+    nothing and is named in a warning;
+  * a = Prefill/Mix and b = Decode or end: prefill gets min(gap, c_med) where c_med
+    is the rank's median Prefill->Prefill gap for that chunk size, the rest is
+    decode (unlogged decode rounds follow the chunk);
+  * a = Decode, b = Decode: whole gap is decode (any prefill round would have logged a line);
+  * a = Decode, b = Prefill/Mix: decode gets min(gap, median Decode->Decode gap of the
+    rank) (at most one log interval of unlogged decode rounds), the rest is
+    'idle_between_waves' (rank empty, waiting for the client's next requests);
+  * rank tail after its last line: decode until the rank's estimated end
+    = last line + remaining decode tokens / last gen throughput, capped at run end;
+    remaining tokens = rank decode tokens - tokens accounted by Decode lines.
+  * idle = run span - prefill - decode - unattributed (start lag + end lag), before a valid interval fit
+    moves covered time to peer_wait_s and interval_fit_residual_s (idle keeps its value).
+  * with a given window (--window-from-aiperf) on a single-rank log (Finish lines carry no DP rank),
+    a gap a -> b holding at least as many Finish lines as line a's running requests ends them all at
+    the last of them (lf): prefill gets min(lf - a, c_med) when a is Prefill/Mix, decode the rest of
+    [a, lf], and (lf, b] is 'idle_between_waves'; c_med then comes only from Prefill->Prefill gaps
+    without a Finish line (chunks of one request). Such gaps are counted per rank in finish_split_gaps
+    (n; from_prefill, those starting at a Prefill/Mix line, e.g. a turn shorter than one Decode-line
+    interval; and the prefill, decode and idle seconds they were given).
+The busiest rank of a run, in every table, model and fit below, is the rank with the largest prefill + decode
+time (busiest_rank).
+Per rank it also reports residency (max running requests, max queued requests on Decode lines,
+i.e. waiting while the rank decodes) and the gap between
+consecutive Decode lines at the rank's full batch with no prefill between them (one log interval
+of decode rounds; --decode-log-interval converts it to a per-round time).
+
+prefill_to_decode_gap_s (per rank): every Prefill/Mix line followed by a Decode line of the same rank is
+a boundary between a prefill and the decode rounds after it (the first Decode line can come up to one
+--decode-log-interval of rounds after the chunk). Per rank it gives n (boundaries), median and max
+gap (s), the max gap's two line timestamps (max_prefill_line_utc, max_decode_line_utc) and stalls:
+every boundary whose gap exceeds max(2 x (c_med(chunk) + Decode-line interval median), 1 s), with its
+gap_s, prefill_line_utc and decode_line_utc. A long one is a request stalled between its last prefill
+chunk and its first decode round (e.g. the first decode after a 50,000-token prefill). With
+--benchmark-json each (phase, concurrency) slice gets its own record; a boundary whose two lines fall
+in different slices is in neither; a gap split at Finish lines (finish_split_gaps above) ends requests and
+waits for arrivals, so it is not a boundary. The per-rank stdout line prints it as p2d=n/median/max s, stalls N.
+
+--predict-intvty (with --step-table): the median and P90 interactivity of an AgentX run predicted from the step
+table and the achieved acceptance over the requests of the AIPerf export (--intvty-export, default the
+--window-from-aiperf file), with a batch-2 term for overlapping requests; see predict_intvty.
+
+--samples SAMPLES_JSONL (repeatable; amd-tracking apps/shared/gpu_admission.py samples, e.g. the load window's
+and the measurement window's) adds gpu_activity to every stall record: the per-GPU activity, state and timeline
+of profiling/gpu_activity.py for three windows, before_prefill (--samples-window s before the last Prefill/Mix
+line), stall (from --samples-margin s after that line to --samples-margin s plus one Decode-line interval before
+the first Decode line) and after_decode (--samples-window s from the first Decode line), and stall_timeline from
+before_prefill to after_decode. One stdout line per stall window is printed. A window the log shows without a
+Decode line (e.g. after a 1-output request's last Prefill line) is profiling/gpu_activity.py --window's job.
+
+With --benchmark-json (amd-tracking run_evalscope_matrix.py output) the whole server log is
+cut into one slice per phase first, from the phases' recorded start and finish times; a phase with
+one result per concurrency (a matrix ladder) is cut per point and labelled PHASE-cC (slice PHASE-cC.log).
+
+--predict models a closed-loop benchmark of R requests of L prompt and O output tokens at
+concurrency C (R/C waves) from the fixed-batch measurements, and swaps measured terms between
+configurations (what-ifs). Inputs are this tool's JSON of the measured runs (--runs CFG=JSON),
+prefill ladders (--prefill NAME=BENCHMARK_JSON: an amd-tracking run_evalscope_matrix.py
+--prefill-summary benchmark.json; its prompt_tokens must be L and its prefill_summary row of
+concurrency C gives prefill_tok_per_s median) and decode times per output token (--tpot
+NAME=CFG:MS, a number, or NAME=CFG:CSV@POINT, the decode_tpot_ms_median of row POINT of the
+table written by amd-tracking report_retained_kv.py RUN --repetitions-only CSV):
+  prediction(NAME)   = R*L / prefill tok/s(CFG) + waves*(O-1)*MS
+Per configuration the medians over its runs of the busiest rank's prefill P, decode D, idle I and
+the Decode-line step are taken; core = waves*(O-1)*step/acceptance (acceptance = RequestStats mean,
+1 without speculation) and tail = D - core (ramp and drain). Every what-if keeps the terms it does
+not swap:
+  X as measured                      P_X + D_X + I_X
+  X with Y's end-to-end prefill      P_Y + D_X + I_X        (and decode: P_X + D_Y + I_X)
+  X with prefill table T's rate      R*L / tok/s(T) + D_X + I_X
+  X, decode at NAME                  P_X + waves*(O-1)*MS + tail_X + I_X
+  X, acceptance A                    P_X + waves*(O-1)/A*step_X + tail_X + I_X   (--acceptance X=A)
+
+Error: per prefill->decode boundary at most |actual chunk - c_med| (chunk times
+are tight, see chunk_time stats); the tail estimate is bounded by
+decode_log_interval rounds. Mixed batches (if any) are counted as prefill time. With --decode-log-interval N > 1
+a Prefill->Prefill gap's excess over c_med is not prefill (hidden decode or unattributed_s, above), so the prefill
+time is then a lower bound up to |actual chunk - c_med| per gap, and prefill + unattributed_s its upper bound.
+
+--chunk-model what-ifs prefill chunk sizes and placements from a two-parameter chunk-time line
+t(x) = a + b x (x tokens in the chunk). --chunk-fit NAME=JSON[,JSON...] fits the line through the medians,
+per chunk size, of the busiest rank's per-size median chunk time over this tool's measured runs (labels
+measured or measured-N), least squares when more than two sizes (runs of one size give no line but
+can still be a DECODE source); --chunk-line NAME=A_MS:B_US states a line
+instead (an assumption, e.g. a bound). A fitted line also reports its fixed share a / t(x) at the largest
+fitted size x (fixed_share, fixed_share_at: how much of a full chunk's time does not scale with its tokens)
+and its spread over repetitions (spread): per size one median per repetition index N (the runs of every
+input file at N together; label measured is N = 1); the line through every combination of one value per
+size (combinations) gives a, b and the fixed share as [min, max] (a_ms_range, b_us_per_token_range,
+fixed_share_range), beside each size's per-repetition values (per_repetition_points_ms, points_ms_range).
+The line table prints the points with their [min, max], the a and b ranges and the fixed share with its
+range. a, b, points and scenarios are those of the medians as before. --chunk-scenario
+NAME=LINE:CHUNK:GROUPS[:DECODE] puts C prompts of
+--prompt-tokens L round-robin on GROUPS independent prefill groups (1 = one TP group; 4 = four DP ranks),
+each group packing its prompts first come first served into CHUNK-token chunks (a prompt's tail shares a
+chunk with the next prompt's head, as TokenSpeed's chunked prefill does). Per --concurrency C it reports
+  prefill_end_s = chunks of the busiest group x t(CHUNK) (the last partial chunk at t(remainder));
+  ttft_own_mean_s = mean over prompts of the end of the chunk holding the prompt's last token;
+and, with DECODE (a --chunk-fit NAME whose runs give, per concurrency, the busiest rank's full-batch
+Decode-line gap / --decode-log-interval and its line-mean acceptance),
+  decode_s = (--output-tokens - 1) / acceptance x step;  tok_per_s = C x O / (prefill_end_s + decode_s),
+the throughput of one wave whose first tokens wait for the whole wave's prefill. Ratios are printed
+against the first scenario.
+
+--point-table JSON... --decode-log-interval N tabulates this tool's JSON (a decomposition), one row per run with ranks:
+the busiest rank (largest prefill + decode time), its prefill chunks x median chunk ms; the full-batch decode round
+(per rank the median full-batch Decode-line gap / N; over the ranks that have one, the upper median, element n // 2
+of the sorted values); and the largest prefill_to_decode_gap_s max over ranks with its rank (Markdown, --out-json).
+
+--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ... (amd-tracking matrix benchmark.json files of
+the same workload) splits each configuration's mean end-to-end latency gap to the first (REF), per point (phase
+and concurrency) paired with REF's point of the same phase and concurrency (the same prompts and repetition), into
+  ttft_part_ms   = TTFT_X - TTFT_REF                    (EvalScope "Avg TTFT (ms)")
+  decode_part_ms = D x (TPOT_X - TPOT_REF)              (EvalScope "Avg TPOT (ms)", D = O - 1, O "Avg Output Tokens")
+(a pair whose output lengths differ has no parts), and with --accept-decompose LABEL=JSON (this tool's
+decomposition of that run: --benchmark-json --server-log --out-json) for every label and --decode-log-interval
+N the decode part into DSpark acceptance and speed (below).
+Per point and label: output tok/s, mean TTFT and TPOT (EvalScope summary), the decode step s (the full-batch
+decode round of --point-table: per rank median full-batch Decode-line gap / N, upper median over ranks) and
+the acceptance A from per-request values: --accept-requests LABEL=JSONL (amd-tracking evalscope_degeneracy.py
+--requests output: per request EvalScope's (completion tokens - 1) / (stream chunks - 1)) and, matched by
+request id (the stream's completion id is the server's rid), --accept-server-log LABEL=LOG (the server's
+acc_len of each request's Finish line, `Req: RID Finish! Accept_num_tokens_avg: X` or RequestStats, read by
+batch_log.acceptance_by_rid). The server's values are used when
+every request of the point matched one (the server counts verify steps; EvalScope counts stream chunks, which
+can carry more than one step), else EvalScope's per-request values; acceptance_source names the one used and
+the largest per-request difference between the two is reported. A request of A_i tokens per step decodes in
+(O-1) / A_i steps, so the mean TPOT is s x mean(1/A_i) and A is the harmonic mean 1 / mean(1/A_i); the
+arithmetic means (EvalScope's "Avg Decoded Tok/Iter" among them) are shown for information. The decode
+part splits into
+  step_part_ms   = D x (s_X - s_REF) / A_REF          (X's step at REF's acceptance)
+  accept_part_ms = D x s_X x (1/A_X - 1/A_REF)        (X's acceptance at X's step)
+  other_part_ms  = D x [(TPOT_X - s_X/A_X) - (TPOT_REF - s_REF/A_REF)]  (decode time per token that is not
+                   step / acceptance: prefill rounds interleaved at C >= 2, scheduling gaps)
+which sum to decode_part_ms, and with ttft_part_ms to the latency gap, exactly; shares are parts / gap. The
+two points of a pair must take A from the same source; a pair whose sources differ, or a point without
+per-request acceptance, has no step, acceptance or other part (split_incomplete names why).
+In log terms the decode rate is A / s, so log(rate_X / rate_REF) = log(A_X / A_REF) - log(s_X / s_REF)
+(log_accept, log_step). Per label and concurrency the measured points (phase measured, measured-N) give
+median [min, max] of every part, share and ratio over the per-repetition differences (n counts the repetitions
+that have the part); warmup points
+are listed in the per-point table only. --concurrency-list restricts the concurrencies (e.g. 1,2).
+point_summary (and the last Markdown table) gives per label and concurrency the median [min, max] over the
+measured points of tok/s, TTFT, TPOT, the acceptance used (with its source), EvalScope's summary acceptance
+beside it, the decode step and step/A.
+"""
+import argparse, bisect, collections, csv, datetime as dt, hashlib, itertools, json, math, os, statistics, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "profiling"))
+from batch_log import acceptance_by_rid, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
+from gpu_activity import (load_samples, own_kfd_pids, parse_iso, window_activity, window_state,  # noqa: E402
+                          window_timeline)
+
+
+def fmt(value, spec):
+    """value formatted with spec, '-' when it is None (a prefill-only run has no decode rate)."""
+    return "-" if value is None else format(value, spec)
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def busiest_rank(ranks):
+    """(rank id, record) of the busiest rank of a run's "ranks": the largest prefill + decode time. Every table,
+    model and fit of this tool takes this one rank."""
+    k = max(ranks, key=lambda q: ranks[q]["prefill_time_s"] + ranks[q]["decode_time_s"])
+    return k, ranks[k]
+
+
+def prefill_to_decode_gaps(p2d, cmed, dmed):
+    """Gaps between a rank's last Prefill/Mix line and its next Decode line: count, median, the
+    largest with both line timestamps, and the ones longer than expected (a chunk + one Decode-line
+    interval, times 2, and at least 1 s) as stalls."""
+    if not p2d:
+        return {"n": 0, "median": None, "max": None, "max_prefill_line_utc": None,
+                "max_decode_line_utc": None, "stalls": []}
+    iso = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    g, a, b = max(p2d, key=lambda x: x[0])
+    stalls = [{"gap_s": x, "prefill_line_utc": iso(pa["ts"]), "decode_line_utc": iso(pb["ts"])}
+              for x, pa, pb in p2d if x > max(2 * (cmed(pa.get("new_token", 0)) + (dmed or 0)), 1.0)]
+    return {"n": len(p2d), "median": statistics.median(x for x, _, _ in p2d), "max": g,
+            "max_prefill_line_utc": iso(a["ts"]), "max_decode_line_utc": iso(b["ts"]), "stalls": stalls}
+
+
+def attach_samples(runs, samples, window_s=2.0, margin_s=1.0):
+    """Add gpu_activity to every prefill_to_decode_gap_s stall record: the window before the stall (prefill:
+    window_s before the last Prefill/Mix line), the stall itself (from margin_s after that line to the
+    first Decode line minus margin_s plus one Decode-line interval, since that line is logged after up to
+    --decode-log-interval decode rounds) and after it (decode: window_s from the first Decode line)."""
+    own = own_kfd_pids(samples)
+    for r in runs:
+        for x in r["ranks"].values():
+            dli = x.get("decode_line_interval_median_s") or 0.0
+            for st in x["prefill_to_decode_gap_s"]["stalls"]:
+                a, b = parse_iso(st["prefill_line_utc"]), parse_iso(st["decode_line_utc"])
+                stall_end = max(a + margin_s, b - margin_s - dli)
+                acts = {"before_prefill": window_activity(samples, a - window_s, a, own),
+                        "stall": window_activity(samples, a + margin_s, stall_end, own),
+                        "after_decode": window_activity(samples, b, b + window_s, own)}
+                st["gpu_activity"] = {k: {**v, **window_state(v)} for k, v in acts.items()}
+                st["gpu_activity"]["own_kfd_pids"] = sorted(own)
+                st["gpu_activity"]["stall_timeline"] = window_timeline(samples, a - window_s, b + window_s, own)
+    return runs
+
+
+def stall_activity_lines(runs):
+    """One stdout line per stall and window: state and per GPU busy share / own cu_occupancy mean / SDMA share."""
+    out = []
+    for r in runs:
+        for k, x in r["ranks"].items():
+            for st in x["prefill_to_decode_gap_s"]["stalls"]:
+                ga = st.get("gpu_activity")
+                if not ga:
+                    continue
+                out.append(f" stall {r['label']} rank{k} {st['prefill_line_utc']} -> {st['decode_line_utc']} ({st['gap_s']:.2f} s)")
+                for w in ("before_prefill", "stall", "after_decode"):
+                    v = ga[w]
+                    cells = " ".join(
+                        f"g{g}:busy{c['busy_share']:.2f}/cu{fmt(c.get('cu_occupancy_mean'), '.0f')}/sdma{fmt(c.get('sdma_share'), '.3f')}"
+                        for g, c in v["gpus"].items())
+                    out.append(f"   {w:<15} n={v['n_samples']:<3} {v['state']:<9} idle={','.join(v['idle_gpus']) or '-'} {cells}")
+    return out
+
+
+def point_table(paths, interval):
+    """Per run of this tool's JSON(s): the busiest rank (largest prefill + decode time), its prefill chunks x
+    median chunk time, the full-batch decode round (per rank: median full-batch Decode-line gap / interval;
+    over ranks the upper median, element n // 2 of the sorted ranks with a gap) and the largest
+    prefill_to_decode_gap_s max over ranks."""
+    out = []
+    for path in paths:
+        for r in json.load(open(path)):
+            R = r.get("ranks") or {}
+            if not R:
+                continue
+            k, b = busiest_rank(R)
+            chunk = b["chunk_time_s"]["median"] if b.get("chunk_time_s") else None
+            rounds = {q: x["full_batch_line_gap_s"]["median"] / interval for q, x in R.items()
+                      if (x.get("full_batch_line_gap_s") or {}).get("median")}
+            vals = sorted(rounds.values())
+            p2d = {q: x["prefill_to_decode_gap_s"]["max"] or 0.0 for q, x in R.items()}
+            pk = max(p2d, key=p2d.get)
+            out.append({"file": os.path.basename(path), "label": r["label"], "busiest_rank": k,
+                        "prefill_chunks": b["prefill_chunks"], "chunk_median_s": chunk,
+                        "chunks_x_median_s": b["prefill_chunks"] * chunk if chunk is not None else None,
+                        "decode_round_s_by_rank": rounds,
+                        "decode_round_s_upper_median": vals[len(vals) // 2] if vals else None,
+                        "prefill_to_decode_gap_max_s": p2d[pk], "prefill_to_decode_gap_max_rank": pk,
+                        "decode_log_interval": interval})
+    return out
+
+
+def point_table_lines(rows):
+    out = ["| file | run | busiest rank | chunks x median chunk ms = s | full-batch decode round ms (upper median over "
+           "ranks; per rank) | prefill->decode gap max s (rank) |", "|" + "---|" * 6]
+    for x in rows:
+        per = ", ".join(f"{q}:{v * 1e3:.1f}" for q, v in sorted(x["decode_round_s_by_rank"].items()))
+        cm = x["chunk_median_s"]
+        out.append(f"| {x['file']} | {x['label']} | {x['busiest_rank']} | {x['prefill_chunks']} x "
+                   f"{fmt(None if cm is None else cm * 1e3, '.1f')} = {fmt(x['chunks_x_median_s'], '.2f')} | "
+                   f"{fmt(None if x['decode_round_s_upper_median'] is None else x['decode_round_s_upper_median'] * 1e3, '.1f')}"
+                   f" ({per or '-'}) | {x['prefill_to_decode_gap_max_s']:.2f} ({x['prefill_to_decode_gap_max_rank']}) |")
+    return out
+
+
+# --gap-table: one decomposition per engine at the same load, per part side by side (the gap table's first cells).
+GAP_TIME_PARTS = ("prefill_time_s", "decode_time_s", "peer_wait_s", "idle_s", "unattributed_s")
+
+
+def _share(part):
+    """The window-share key of a GAP_TIME_PARTS time part (prefill_time_s -> prefill_time_share)."""
+    return part[:-2] + "_share"
+
+
+def _bins_by_batch(step_ranks):
+    """step_table clean_steps of every rank, collapsed by running batch (the "bsN" of a "bsN/ctx" bin): the
+    n-weighted median of the bins' median step ms, with the bins' n summed and the contexts listed."""
+    by = collections.defaultdict(list)
+    for q, st in (step_ranks or {}).items():
+        for key, b in (st.get("clean_steps") or {}).items():
+            bs, _, ctx = key.partition("/")
+            if bs.startswith("bs") and b.get("step_ms_median") is not None:
+                by[int(bs[2:])].append((b["step_ms_median"], b["n"], f"{q}:{ctx}"))
+    out = {}
+    for bs, rows in sorted(by.items()):
+        flat = sorted(ms for ms, n, _ in rows for _ in range(n))
+        out[bs] = {"step_ms_median": flat[len(flat) // 2], "n": sum(n for _, n, _ in rows),
+                   "bins": [c for _, _, c in rows]}
+    return out
+
+
+def gap_parts(run, pressure=None):
+    """Per DP rank and over the ranks, the gap table's parts of one decomposition (this tool's JSON record for one
+    run, any --engine) and optionally batch_log.py pressure --json of the same log and window (its one window).
+    Each part names its source: exact, approximate (how) or missing, per engine (engine_logs.parts_table)."""
+    import engine_logs
+    eng = run.get("engine", "tokenspeed")
+    window = run.get("server_span_s")
+    interval = run.get("decode_log_interval")
+    sm = ((run.get("server_metrics") or {}).get("ranks") or {}) if eng == "sglang" else {}
+    pr, pall = {}, {}
+    if pressure:
+        if len(pressure) != 1:
+            raise ValueError(f"pressure JSON holds windows {sorted(pressure)}; give batch_log.py pressure --json of "
+                             "the decomposition's one window")
+        pw = next(iter(pressure.values()))
+        pr, pall = pw.get("ranks") or {}, pw.get("all") or {}
+    ranks = {}
+    for q, rk in sorted((run.get("ranks") or {}).items()):
+        m, p = sm.get(q) or {}, pr.get(q) or {}
+        x = {k: rk.get(k) for k in GAP_TIME_PARTS + ("interval_fit_residual_s",)}
+        x["prefill_rounds"] = m.get("prefill_rounds", rk.get("prefill_chunks"))
+        x["prefill_tokens"] = (m.get("tokens") or {}).get("prefill_compute", rk.get("prefill_tokens"))
+        if eng == "sglang":
+            x["prefix_cached_share"] = m.get("prefix_cached_share")
+        else:
+            x["prefix_cached_share"] = rk.get("prefix_cached_share")
+        x["decode_tokens"] = (m.get("tokens") or {}).get("decode", rk.get("decode_tokens_logged", rk.get("decode_tokens")))
+        if eng == "sglang":
+            x["decode_rounds"], x["decode_rounds_source"] = m.get("decode_rounds"), "exact: Prometheus cuda_graph_passes{mode=decode_*}"
+        elif eng == "tokenspeed" and interval and rk.get("decode_lines") is not None:
+            x["decode_rounds"] = max(rk["decode_lines"] * interval - (rk.get("prefill_chunks") or 0), 0)
+            x["decode_rounds_source"] = (f"approximate: Decode lines x {interval} (the round counter counts every "
+                                         "round) - Prefill/Mix rounds")
+        elif eng == "vllm" and rk.get("step_records"):
+            x["decode_rounds"] = rk["step_records"]
+            x["decode_rounds_source"] = ("approximate: iteration_tokens_total records (one per engine-step stats record; "
+                                         "chunked prefill rides in the same steps), round ms = window / records")
+        else:
+            x["decode_rounds"], x["decode_rounds_source"] = None, "missing: no per-step record"
+        dr, dt_ = x["decode_rounds"], x["decode_time_s"]
+        x["decode_tokens_per_round"] = x["decode_tokens"] / dr if dr and x["decode_tokens"] is not None else None
+        x["decode_round_ms"] = 1e3 * dt_ / dr if dr and dt_ is not None else None
+        if eng == "vllm" and rk.get("mean_step_record_s") is not None:
+            x["decode_round_ms"] = 1e3 * rk["mean_step_record_s"]
+        x["prefill_ms_per_1k_tokens"] = (1e6 * x["prefill_time_s"] / x["prefill_tokens"]
+                                         if x["prefill_time_s"] is not None and x["prefill_tokens"] else None)
+        x["prefill_round_ms"] = (1e3 * x["prefill_time_s"] / x["prefill_rounds"]
+                                 if x["prefill_time_s"] is not None and x["prefill_rounds"] else None)
+        run_ = p.get("running") or {}
+        x["running_median"] = run_.get("median", (m.get("running") or {}).get("p50"))
+        x["running_max"] = run_.get("max", (m.get("running") or {}).get("max", rk.get("max_running")))
+        x["running_source"] = "exact on lines: #running-req on Decode lines (batch_log.py pressure)"
+        if eng == "vllm":
+            x["running_median"], x["running_max"] = rk.get("running_avg"), rk.get("max_running")
+            x["running_source"] = "approximate: num_requests_running gauge, scrape mean (the median row) and max"
+        qt = m.get("queue_time_s") or rk.get("queue_time_s") or {}
+        x["queue_time_mean_s"], x["queue_time_p90_s"] = qt.get("mean"), qt.get("p90_estimate")
+        x["queue_share_gt0"] = (p.get("queue") or {}).get("share_gt0")
+        x["queue_max"] = (p.get("queue") or {}).get("max", rk.get("max_queue"))
+        if eng == "tokenspeed":
+            kv = p.get("kv") or {}
+            x["kv_use_median"], x["kv_use_max"] = kv.get("active_share_median"), kv.get("active_share_max")
+            x["kv_use_source"] = "exact: active pages / total pages on Decode lines"
+        elif eng == "sglang":
+            kv = p.get("kv_token_usage") or {}
+            x["kv_use_median"], x["kv_use_max"] = kv.get("median"), kv.get("max")
+            x["kv_use_source"] = "exact on lines: full token usage"
+        else:
+            kv = rk.get("kv_cache_usage") or {}
+            x["kv_use_median"], x["kv_use_max"] = kv.get("p50"), kv.get("max")
+            x["kv_use_source"] = "approximate: kv_cache_usage_perc gauge (scrapes)"
+        x["acceptance"] = rk.get("avg_accept_len_line_mean", rk.get("acceptance_length"))
+        ranks[q] = x
+    def mean(k):
+        v = [r[k] for r in ranks.values() if r.get(k) is not None]
+        return sum(v) / len(v) if v else None
+    def total(k):
+        v = [r[k] for r in ranks.values() if r.get(k) is not None]
+        return sum(v) if len(v) == len(ranks) and v else None
+    allr = {k: mean(k) for k in GAP_TIME_PARTS + ("interval_fit_residual_s", "running_median", "queue_time_mean_s",
+                                                    "queue_share_gt0", "kv_use_median", "acceptance")}
+    for k in ("running_max", "queue_max", "kv_use_max"):
+        v = [r[k] for r in ranks.values() if r.get(k) is not None]
+        allr[k] = max(v) if v else None
+    for k in ("prefill_rounds", "prefill_tokens", "decode_tokens", "decode_rounds"):
+        allr[k] = total(k)
+    allr["decode_tokens_per_round"] = (allr["decode_tokens"] / allr["decode_rounds"]
+                                       if allr["decode_tokens"] is not None and allr["decode_rounds"] else None)
+    dsum = total("decode_time_s")
+    allr["decode_round_ms"] = (1e3 * dsum / allr["decode_rounds"] if dsum is not None and allr["decode_rounds"]
+                               else mean("decode_round_ms"))
+    psum = total("prefill_time_s")
+    allr["prefill_ms_per_1k_tokens"] = 1e6 * psum / allr["prefill_tokens"] if psum is not None and allr["prefill_tokens"] else None
+    allr["prefill_round_ms"] = 1e3 * psum / allr["prefill_rounds"] if psum is not None and allr["prefill_rounds"] else None
+    if eng == "sglang":
+        tk = {q: (sm.get(q) or {}).get("tokens") or {} for q in ranks}
+        c = sum(t.get("prefill_cache", 0) for t in tk.values())
+        n = sum(t.get("prefill_compute", 0) for t in tk.values())
+        allr["prefix_cached_share"] = c / (c + n) if c + n else None
+    elif eng == "vllm":
+        c = sum(rk.get("prefix_cached_tokens") or 0 for rk in run["ranks"].values())
+        n = sum(rk.get("prefill_tokens") or 0 for rk in run["ranks"].values())
+        allr["prefix_cached_share"] = c / (c + n) if c + n else None
+    else:
+        allr["prefix_cached_share"] = pall.get("cached_share")
+    for k in GAP_TIME_PARTS:
+        allr[_share(k)] = allr[k] / window if allr[k] is not None and window else None
+    fit = run.get("interval_fit") or {}
+    return {"label": run.get("label"), "engine": eng, "window_s": window, "decode_log_interval": interval,
+            "ranks": ranks, "all": allr, "step_by_batch": _bins_by_batch((run.get("step_table") or {}).get("ranks")),
+            "interval_fit": {"valid": fit.get("valid"), "invalid_reasons": fit.get("invalid_reasons"),
+                             "coef_s": fit.get("coef_s"), "r2": fit.get("r2")} if fit else None,
+            "parts_source": {p["part"]: p[eng] for p in engine_logs.parts_table()}}
+
+
+def gap_table(specs):
+    """specs: [(label, decomposition JSON path, pressure JSON path or None)], the first the reference (REF). Per
+    part every label's value over the ranks, X / REF for every later label, decode rounds at matched running batch
+    (clean Decode-line steps of the same batch in both, and each interval fit's decode round at REF's median
+    running batch), and per later label the time part whose window share exceeds REF's most (largest_excess)."""
+    sides = []
+    for label, path, ppath in specs:
+        with open(path) as f:
+            runs = json.load(f)
+        if len(runs) != 1:
+            raise ValueError(f"--gap-table {label}: {path} holds {len(runs)} runs; give a one-run decomposition")
+        pressure = None
+        if ppath:
+            with open(ppath) as f:
+                pressure = json.load(f)
+        g = gap_parts(runs[0], pressure)
+        g["label"], g["file"], g["sha256"] = label, path, sha256(path)
+        sides.append(g)
+    ref = sides[0]
+    rows = []
+    keys = (["window_s"] + [k for p in GAP_TIME_PARTS for k in (p, _share(p))] +
+            ["interval_fit_residual_s", "prefill_rounds", "prefill_tokens", "prefill_round_ms", "prefill_ms_per_1k_tokens",
+             "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "running_median",
+             "running_max", "queue_time_mean_s", "queue_share_gt0", "queue_max", "kv_use_median", "kv_use_max",
+             "prefix_cached_share", "acceptance"])
+    for k in keys:
+        vals = [s["window_s"] if k == "window_s" else s["all"].get(k) for s in sides]
+        ratio = [v / vals[0] if v is not None and vals[0] else None for v in vals[1:]]
+        rows.append({"part": k, "values": vals, "ratio_to_ref": ratio})
+    matched = []
+    for bs in sorted(set(ref["step_by_batch"]) & set().union(*(set(s["step_by_batch"]) for s in sides[1:]))):
+        vals = [s["step_by_batch"].get(bs, {}).get("step_ms_median") for s in sides]
+        matched.append({"running": bs, "step_ms": vals, "n": [s["step_by_batch"].get(bs, {}).get("n") for s in sides],
+                        "ratio_to_ref": [v / vals[0] if v is not None and vals[0] else None for v in vals[1:]]})
+    at = ref["all"].get("running_median")
+    fit_round = []
+    for s in sides:
+        c = (s.get("interval_fit") or {}).get("coef_s") or {}
+        fit_round.append(1e3 * (c["decode_round"] + c["decode_per_running"] * at)
+                         if at is not None and "decode_round" in c else None)
+    excess = []
+    for s in sides[1:]:
+        d = {p: (s["all"][_share(p)] - ref["all"][_share(p)]) * s["window_s"]
+             for p in GAP_TIME_PARTS if s["all"].get(_share(p)) is not None and ref["all"].get(_share(p)) is not None}
+        top = max(d, key=d.get) if d else None
+        excess.append({"label": s["label"], "excess_s_at_ref_share": d, "largest": top})
+    return {"labels": [s["label"] for s in sides], "sides": sides, "rows": rows, "matched_batch_steps": matched,
+            "fit_decode_round_ms_at_ref_running_median": {"running": at, "ms": fit_round,
+                                                            "valid": [(s.get("interval_fit") or {}).get("valid") for s in sides]},
+            "largest_excess": excess}
+
+
+def gap_table_markdown(res):
+    L = res["labels"]
+    tail = lambda cells: "".join(f" {c} |" for c in cells)
+    out = ["| part (mean over DP ranks; tokens and rounds summed) |" + tail(L) + tail(f"{x} / {L[0]}" for x in L[1:]),
+           "|" + "---|" * (1 + 2 * len(L) - 1)]
+    for r in res["rows"]:
+        spec = ".4f" if r["part"].endswith("share") or r["part"] in ("acceptance", "kv_use_median", "kv_use_max",
+                                                                       "queue_share_gt0", "prefix_cached_share") else ".2f"
+        out.append(f"| {r['part']} |" + tail(fmt(v, spec) for v in r["values"]) +
+                   tail(fmt(v, ".3f") for v in r["ratio_to_ref"]))
+    out += ["", "| running batch |" + tail(f"{x} step ms (n)" for x in L) + tail(f"{x} / {L[0]}" for x in L[1:]),
+            "|" + "---|" * (1 + 2 * len(L) - 1)]
+    for m in res["matched_batch_steps"]:
+        out.append(f"| {m['running']} |" + tail(f"{fmt(v, '.2f')} ({n or 0})" for v, n in zip(m["step_ms"], m["n"]))
+                   + tail(fmt(v, ".3f") for v in m["ratio_to_ref"]))
+    f = res["fit_decode_round_ms_at_ref_running_median"]
+    out += ["", f"interval-fit decode round at running {fmt(f['running'], '.1f')} (REF's median): " +
+            ", ".join(f"{x} {fmt(v, '.2f')} ms (fit valid: {ok})" for x, v, ok in zip(L, f["ms"], f["valid"]))]
+    for e in res["largest_excess"]:
+        out.append(f"largest excess of {e['label']} over {L[0]} (share difference x {e['label']}'s window, s per rank): "
+                   + ", ".join(f"{k} {v:+.1f}" for k, v in sorted(e["excess_s_at_ref_share"].items(), key=lambda kv: -kv[1]))
+                   + f" -> {e['largest']}")
+    return "\n".join(out) + "\n"
+
+
+def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None,
+              events=None, count_rule="tokenspeed"):
+    """window=(t0, t1) epoch seconds overrides the run start/end rules (e.g. an AIPerf profile window).
+    decode_log_interval (rounds per Decode line): above 1, the excess of a Prefill/Mix -> Prefill/Mix gap over
+    the rank's median chunk time for that chunk size is hidden decode or unattributed, not prefill (module
+    docstring); None or 1 counts the whole gap as prefill. events: the log's parsed events when they are not
+    TokenSpeed's (--engine sglang: engine_logs.parse_sglang_lines), with count_rule the engine's round count rule of
+    batch_log.interval_fit."""
+    hide = decode_log_interval is not None and decode_log_interval > 1
+    ev = parse_lines(open(log, errors="replace")) if events is None else events
+    fin = [e for e in ev if e["kind"] == "Finish"]
+    if req_prompt is None:  # most common prompt length among finished requests >= 1000 tokens
+        c = collections.Counter(int(e["stats"].get("prompt_tokens", 0)) for e in fin
+                                if int(e["stats"].get("prompt_tokens", 0)) >= 1000)
+        req_prompt = c.most_common(1)[0][0] if c else None
+    run_fin = [e for e in fin if req_prompt and int(e["stats"].get("prompt_tokens", 0)) == req_prompt]
+    batch = [e for e in ev if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None]
+    starts = [e["ts"] for e in batch if e["kind"] in ("Prefill", "Mix") and e.get("new_token", 0) >= start_min_tokens]
+    if window:
+        t0, t1 = window
+    else:
+        t0 = min(starts)
+        t1 = max(e["ts"] for e in run_fin) if run_fin else max(e["ts"] for e in batch)
+    if out_tokens is None:
+        out_tokens = statistics.median([int(e["stats"]["output_tokens"]) for e in run_fin]) if run_fin else 0
+    allbatch = batch
+    batch = [e for e in batch if t0 <= e["ts"] <= t1]
+    ranks = sorted({e["dp_rank"] for e in batch})
+    res = {"log": log, "log_sha256": sha256(log), "request_prompt_tokens": req_prompt,
+           "requests_finished_in_log": len(run_fin), "output_tokens_per_request": out_tokens,
+           "run_start_utc_epoch": t0, "run_end_utc_epoch": t1, "server_span_s": t1 - t0,
+           "run_start_rule": "given window" if window else f"first Prefill/Mix line with #new-token >= {start_min_tokens}",
+           "run_end_rule": "given window" if window else f"last 'Finish! RequestStats' line with prompt_tokens == {req_prompt}",
+           "decode_log_interval": decode_log_interval,
+           "prefill_gap_rule": ("Prefill/Mix -> Prefill/Mix gap: min(gap, chunk median) prefill, excess hidden decode "
+                                "(Finish line in the gap) or unattributed" if hide else
+                                "Prefill/Mix -> Prefill/Mix gap: whole gap prefill"),
+           "warnings": [], "ranks": {}}
+    # decode log interval > 1: batch_log.py interval-fit over the same window; where valid, its own prefill,
+    # peer-wait and decode replace the line rule inside its kept intervals (module docstring)
+    ifit = interval_fit(ev, t0, t1 + 1e-6, decode_log_interval, count_rule=count_rule) if hide else None
+    use_fit = bool(ifit and ifit["valid"])
+    res["interval_fit"] = None if ifit is None else {
+        k: v for k, v in ifit.items() if k not in ("kept_spans", "split")}
+    if run_fin:
+        st = [e["stats"] for e in run_fin]
+        res["requeststats"] = {
+            "n": len(st), "prompt_tokens": dict(collections.Counter(int(s["prompt_tokens"]) for s in st)),
+            "output_tokens": dict(collections.Counter(int(s["output_tokens"]) for s in st)),
+            "cache_tokens": dict(collections.Counter(int(s["cache_tokens"]) for s in st)),
+            "prefill_ms_mean": statistics.mean(float(s.get("prefill_ms", 0)) for s in st),
+            "prefill_ms_median": statistics.median(float(s.get("prefill_ms", 0)) for s in st),
+            "decode_tps_mean": statistics.mean(float(s.get("decode_tps", 0)) for s in st),
+            "acc_len_mean": (statistics.mean(float(s["acc_len"]) for s in st if isinstance(s.get("acc_len"), float))
+                             if any(isinstance(s.get("acc_len"), float) for s in st) else None)}
+        accs = [float(s["acc_len"]) for s in st if isinstance(s.get("acc_len"), float)]
+        if accs:
+            res["requeststats"]["acc_len"] = {"median": statistics.median(accs), "min": min(accs), "max": max(accs),
+                                              "n_below_3": sum(1 for x in accs if x < 3)}
+    for r in ranks:
+        L = [e for e in batch if e["dp_rank"] == r]
+        Lall = [e for e in allbatch if e["dp_rank"] == r]
+        pf = [e for e in L if e["kind"] in ("Prefill", "Mix")]
+        dec = [e for e in L if e["kind"] == "Decode"]
+        ptok = sum(e.get("new_token", 0) - (e.get("running", 0) - e.get("new_seq", 0) if e["kind"] == "Mix" else 0) for e in pf)
+        nreq = round(ptok / req_prompt, 2) if req_prompt else None
+        # chunk time by chunk size from Prefill->Prefill gaps
+        bysize = collections.defaultdict(list); gaps = []
+        # window mode (agentic runs of variable-length requests): a Finish line between two lines of a
+        # single-rank log ends a request there, so the gap is not one chunk (or one log interval of decode)
+        fts = sorted(e["ts"] for e in fin if e["ts"] is not None) if (window and len(ranks) == 1) else []
+        def last_finish(x, y):
+            i = bisect.bisect_left(fts, y) - 1
+            return fts[i] if i >= 0 and fts[i] > x else None
+        def all_finished(a, b):  # last Finish in (a, b) when every request running at a finished there
+            n = bisect.bisect_left(fts, b["ts"]) - bisect.bisect_right(fts, a["ts"])
+            return last_finish(a["ts"], b["ts"]) if n and n >= max(a.get("running", 1), 1) else None
+        for a, b in zip(L, L[1:]):
+            g = b["ts"] - a["ts"]; gaps.append((a, b, g))
+            if a["kind"] in ("Prefill", "Mix") and b["kind"] in ("Prefill", "Mix") and last_finish(a["ts"], b["ts"]) is None:
+                bysize[a.get("new_token", 0)].append(g)
+        allc = [g for v in bysize.values() for g in v]
+        cmed_all = statistics.median(allc) if allc else 0.0
+        def cmed(n):
+            v = bysize.get(n)
+            return statistics.median(v) if v and len(v) >= 3 else cmed_all
+        dd = [g for a, b, g in gaps if a["kind"] == "Decode" and b["kind"] == "Decode"]
+        dmed = statistics.median(dd) if dd else None
+        tp = td = gap_idle = 0.0; nb = 0; stall_n = 0; stall_s = 0.0
+        pgx = {"n_gaps": 0, "unattributed_s": 0.0, "n_hidden_decode_gaps": 0, "hidden_decode_s": 0.0}
+        fsplit = {"n": 0, "from_prefill": 0, "prefill_s": 0.0, "decode_s": 0.0, "idle_s": 0.0}
+        p2d = []  # (gap, last Prefill/Mix line, first Decode line) per prefill->decode boundary
+        spans = ifit["kept_spans"].get(str(r), []) if use_fit else []
+        span_t0 = [s for s, _ in spans]
+        cov = [0.0, 0.0, 0.0]  # the line rule's prefill, decode and unattributed inside the fit's kept intervals
+        for a, b, g in gaps:
+            before = (tp, td, pgx["unattributed_s"])
+            lf = all_finished(a, b) if fts else None
+            if lf is not None:  # requests ended at lf: [a, lf] is its chunk and/or decode, (lf, b] waits for arrivals
+                c = min(lf - a["ts"], cmed(a.get("new_token", 0))) if a["kind"] in ("Prefill", "Mix") else 0.0
+                tp += c; td += lf - a["ts"] - c; gap_idle += b["ts"] - lf
+                fsplit["n"] += 1; fsplit["from_prefill"] += a["kind"] in ("Prefill", "Mix")
+                fsplit["prefill_s"] += c; fsplit["decode_s"] += lf - a["ts"] - c; fsplit["idle_s"] += b["ts"] - lf
+                if a["kind"] in ("Prefill", "Mix") and b["kind"] not in ("Prefill", "Mix"):
+                    nb += 1
+            elif a["kind"] in ("Prefill", "Mix"):
+                if b["kind"] in ("Prefill", "Mix"):
+                    c = cmed(a.get("new_token", 0))
+                    if g > 2 * c:
+                        stall_n += 1; stall_s += g - c
+                    if hide and g > c:  # unlogged decode rounds may sit in the excess
+                        tp += c; pgx["n_gaps"] += 1
+                        if fts and last_finish(a["ts"], b["ts"]) is not None:  # a request ended in the gap
+                            td += g - c; pgx["n_hidden_decode_gaps"] += 1; pgx["hidden_decode_s"] += g - c
+                        else:
+                            pgx["unattributed_s"] += g - c
+                    else:
+                        tp += g
+                else:
+                    c = min(g, cmed(a.get("new_token", 0))); tp += c; td += g - c; nb += 1
+                    p2d.append((g, a, b))
+            elif b["kind"] == "Decode" or dmed is None:
+                td += g
+            else:  # Decode -> Prefill/Mix: at most one log interval of decode, rest waiting for arrivals
+                c = min(g, dmed); td += c; gap_idle += g - c
+            i = bisect.bisect_right(span_t0, a["ts"]) - 1
+            if i >= 0 and b["ts"] <= spans[i][1]:  # the gap lies in a kept Decode-line interval of the fit
+                for j, v in enumerate((tp, td, pgx["unattributed_s"])):
+                    cov[j] += v - before[j]
+        # decode tokens accounted by Decode lines (gap measured from the previous Decode line of the rank, any time)
+        prev = None; acc_tok = 0.0; unref = 0
+        for e in Lall:
+            if e["kind"] != "Decode":
+                continue
+            if t0 <= e["ts"] <= t1:
+                if prev is not None:  # gen throughput x time since previous Decode line = tokens (exact up to rounding)
+                    acc_tok += e.get("gen_tput", 0.0) * (e["ts"] - prev["ts"])
+                else:
+                    unref += 1  # logger start time unknown: tokens not counted
+            prev = e
+        dec_tok_expected = (nreq or 0) * max(out_tokens - 1, 0)
+        last = L[-1]
+        if last["kind"] in ("Prefill", "Mix"):
+            c = cmed(last.get("new_token", 0)); tp += c; tail_start = last["ts"] + c
+        else:
+            tail_start = last["ts"]
+        last_tput = dec[-1].get("gen_tput") if dec else None
+        remaining = max(dec_tok_expected - acc_tok, 0.0)
+        tail = remaining / last_tput if last_tput else 0.0
+        rank_end_uncapped = tail_start + tail
+        rank_end = min(t1, rank_end_uncapped)
+        td += max(rank_end - tail_start, 0.0)
+        span = t1 - t0
+        unattr = pgx["unattributed_s"]
+        idle = span - tp - td - unattr
+        peer = resid = 0.0; rank_fit = None
+        if spans:  # valid fit: inside its kept intervals the fit's split replaces the line rule's; idle is kept
+            s = ifit["split"][str(r)]
+            own = sum(s["prefill_s"].values())
+            rank_fit = {"line_rule": {"prefill_time_s": tp, "decode_time_s": td, "unattributed_s": unattr},
+                        "covered_s": s["time_s"], "intervals": s["intervals"],
+                        "line_rule_covered": {"prefill_s": cov[0], "decode_s": cov[1], "unattributed_s": cov[2]},
+                        "own_prefill_s": own, "own_prefill_terms_s": s["prefill_s"], "peer_wait_s": s["peer_wait_s"],
+                        "decode_s": s["decode_s"], "rounds": {"prefill": s["prefill_rounds"],
+                                                              "peer_wait": s["peer_wait_rounds"],
+                                                              "decode": s["decode_rounds"]}}
+            peer = s["peer_wait_s"]
+            resid = sum(cov) - (own + peer + s["decode_s"])
+            tp, td, unattr = tp - cov[0] + own, td - cov[1] + s["decode_s"], unattr - cov[2]
+        bs = [e.get("running", 0) for e in dec]
+        dts = [g for a, b, g in gaps if a["kind"] == "Decode"]
+        # time-weighted decode batch size (decode lines hold until next line)
+        tw = collections.Counter()
+        for a, b, g in gaps:
+            if a["kind"] == "Decode":
+                tw[a.get("running", 0)] += g
+        acc = [e.get("avg_accept_len") for e in dec if e.get("avg_accept_len") is not None]
+        full = max(bs) if bs else 0
+        # consecutive Decode lines at the full batch with no Prefill/Mix line between them
+        fb = [(g, b) for a, b, g in gaps if a["kind"] == b["kind"] == "Decode"
+              and a.get("running") == full and b.get("running") == full]
+        fb_g = [g for g, _ in fb]
+        fb_acc = [b["avg_accept_len"] for _, b in fb if b.get("avg_accept_len") is not None]
+        res["ranks"][str(r)] = {
+            "max_running": max((e.get("running", 0) for e in L), default=0),
+            "max_queue_on_decode_lines": max((e.get("queue", 0) for e in dec), default=0),
+            "full_batch": full,
+            "full_batch_line_gap_s": {"n": len(fb_g), "median": statistics.median(fb_g) if fb_g else None,
+                                      "min": min(fb_g, default=None), "max": max(fb_g, default=None)},
+            "full_batch_accept_len_line_mean": statistics.mean(fb_acc) if fb_acc else None,
+            "first_line_lag_s": L[0]["ts"] - t0, "last_line_s": last["ts"] - t0,
+            "estimated_rank_end_s": rank_end - t0, "end_lag_s": t1 - rank_end,
+            "prefill_chunks": len(pf), "prefill_tokens": ptok, "requests_by_prefill_tokens": nreq,
+            "chunk_tokens_hist": dict(collections.Counter(e.get("new_token", 0) for e in pf)),
+            "chunk_time_s": {"median": cmed_all, "p10": percentile(allc, .1), "p90": percentile(allc, .9), "n": len(allc)},
+            "chunk_time_by_size_median_s": {str(k): statistics.median(v) for k, v in sorted(bysize.items())},
+            "prefill_time_s": tp, "prefill_time_chunk_model_s": len(pf) * cmed_all,
+            "prefill_overhead_vs_chunk_model_s": tp - len(pf) * cmed_all, "prefill_tok_per_s_while_prefilling": ptok / tp if tp else None,
+            "prefill_to_decode_boundaries": nb,
+            "decode_time_s": td, "decode_tokens_expected": dec_tok_expected,
+            "decode_tokens_logged": acc_tok, "decode_tok_per_s_while_decoding": dec_tok_expected / td if td else None,
+            "decode_lines": len(dec), "decode_batch_size_lines": dict(collections.Counter(bs)),
+            "decode_batch_size_time_weighted_s": {str(k): v for k, v in sorted(tw.items())},
+            "avg_accept_len_line_mean": statistics.mean(acc) if acc else None,
+            "idle_s": idle, "idle_between_waves_s": gap_idle, "idle_start_end_s": idle - gap_idle, "span_s": span,
+            "decode_line_interval_median_s": dmed, "decode_lines_without_reference": unref,
+            "estimated_rank_end_uncapped_s": rank_end_uncapped - t0, "tail_after_last_line_s": tail,
+            "prefill_stalls": {"n_gaps_gt_2x_median": stall_n, "excess_s": stall_s},
+            "unattributed_s": unattr,
+            # --decode-log-interval > 1 with a valid interval fit (else 0.0 / None): peer-wait (decode rounds lasting
+            # a peer's prefill chunk), the covered time the fit leaves unexplained (signed), the fit's per-rank figures
+            "peer_wait_s": peer, "interval_fit_residual_s": resid, "interval_fit": rank_fit,
+            # Prefill/Mix -> Prefill/Mix gaps above the chunk median with --decode-log-interval > 1 (None otherwise)
+            "prefill_gap_excess": pgx if hide else None,
+            "finish_split_gaps": fsplit if fts else None,
+            # a request stalled between its last prefill chunk and its first decode round shows as a long
+            # Prefill/Mix -> Decode gap: at most one chunk plus one Decode-line interval is expected
+            "prefill_to_decode_gap_s": prefill_to_decode_gaps(p2d, cmed, dmed),
+            "fractions": {"prefill": tp / span, "decode": td / span, "idle": idle / span,
+                          "unattributed": unattr / span, "peer_wait": peer / span,
+                          "interval_fit_residual": resid / span}}
+    R = res["ranks"].values()
+    if hide:
+        ex = sum(x["prefill_gap_excess"]["unattributed_s"] + x["prefill_gap_excess"]["hidden_decode_s"] for x in R)
+        if ex > 0:
+            res["warnings"].append(
+                f"decode log interval {decode_log_interval} > 1: {ex:.2f} s of Prefill/Mix -> Prefill/Mix gaps above "
+                "the chunk median are reported as hidden decode or unattributed_s, not prefill; for an exact split decompose "
+                "the log of a server started with --decode-log-interval 1, at --decode-log-interval 1")
+        if use_fit:
+            res["warnings"].append(
+                f"interval fit valid (R2 {ifit['r2']:.3f}, {ifit['n']} intervals): inside its kept intervals prefill, "
+                "decode and peer_wait_s are batch_log.py interval-fit's, unattributed_s the line rule's outside them")
+        elif ifit is not None:
+            res["warnings"].append("interval fit not valid (" + "; ".join(ifit["invalid_reasons"])
+                                   + "): unattributed_s stays the line rule's")
+    elif decode_log_interval is None and any(x["prefill_chunks"] > 1 for x in R):
+        res["warnings"].append(
+            "decode log interval not given: Prefill/Mix -> Prefill/Mix gaps are counted whole as prefill, an upper "
+            "bound unless the log was written with --decode-log-interval 1 (give --decode-log-interval N)")
+    res["sum"] = {"prefill_tokens": sum(x["prefill_tokens"] for x in R),
+                  "requests_by_prefill_tokens": [x["requests_by_prefill_tokens"] for x in R],
+                  "max_rank_prefill_plus_decode_s": max(x["prefill_time_s"] + x["decode_time_s"] for x in R),
+                  "mean_prefill_time_s": statistics.mean(x["prefill_time_s"] for x in R),
+                  "mean_decode_time_s": statistics.mean(x["decode_time_s"] for x in R),
+                  "mean_idle_s": statistics.mean(x["idle_s"] for x in R)}
+    res["sum"]["max_rank_prefill_plus_decode_plus_between_wave_idle_s"] = max(
+        x["prefill_time_s"] + x["decode_time_s"] + x["idle_between_waves_s"] for x in R)
+    if window:  # the window's Finish lines (and those up to 1 s after it)
+        wfin = [e for e in fin if e["ts"] and window[0] <= e["ts"] <= window[1] + 1.0]
+        accs = [float(e["stats"]["acc_len"]) for e in wfin if isinstance(e["stats"].get("acc_len"), float)
+                and e["stats"]["acc_len"] > 0]
+        res["window_finish_lines"] = {"n": len(wfin), "acc_len_mean_nonzero": statistics.mean(accs) if accs else None,
+                                      "n_acc_len_zero": sum(1 for e in wfin if e["stats"].get("acc_len") == 0)}
+    return res
+
+
+CTX_EDGES = (0, 32768, 65536, 131072, 262144, 524288, 1048576 + 64)
+
+
+def ctx_bucket(n):
+    for lo, hi in zip(CTX_EDGES, CTX_EDGES[1:]):
+        if lo <= n < hi:
+            return f"{lo // 1024}k-{hi // 1024}k"
+    return "other"
+
+
+def aiperf_window(path, phase="profiling"):
+    """(t0, t1) epoch seconds of an AIPerf profile_export.jsonl phase: first request_start_ns to last request_end_ns.
+
+    Records are counted as InferenceX's agentic aggregate counts them (infx/results/agentic/artifacts.py
+    load_records_with_accounting, request_metrics.py compute_throughput_stats): a record without
+    metadata.benchmark_phase is profiling, a record with an error is dropped, so the window is the one its
+    throughput is divided by."""
+    st, en = [], []
+    for line in open(path):
+        if not line.strip():
+            continue
+        rec = json.loads(line); md = rec.get("metadata", {})
+        if rec.get("error") or md.get("benchmark_phase", "profiling") != phase:
+            continue
+        if md.get("request_start_ns") and md.get("request_end_ns"):
+            st.append(md["request_start_ns"]); en.append(md["request_end_ns"])
+    if not st:
+        raise SystemExit(f"{path}: no {phase} records with request_start_ns/request_end_ns")
+    return min(st) / 1e9, max(en) / 1e9
+
+
+def step_table(log, interval, window=None, long_factor=1.5, events=None):
+    """Decode round time from consecutive Decode lines of one rank (one line per `interval` rounds).
+
+    A gap is "clean" when no Prefill/Mix line of ANY rank lies between the two lines (with attention DP and
+    expert-parallel MoE, another rank's prefill round holds every rank's decode round) and the running batch is
+    the same at both lines; clean gaps are binned by (running batch, context bucket of avg_seq_len) and give
+    step_ms = gap / interval. A gap that holds other ranks' Prefill/Mix lines is "prefill-held": its excess over
+    interval x the clean median step of its bin is decode stall caused by prefill. Also per rank: Prefill/Mix
+    rounds dispatched while decode requests were resident (#running-req > #new-seq) and their chunk time
+    (gap to the rank's next line when that is a Prefill/Mix line, else the median chunk gap). clean_all pools
+    a rank's clean gaps over its bins (n, median, p10, p90, min, max step ms, accepted tokens per round).
+
+    mix_rounds (per rank): with mixed rounds every decode round rides in a Mix line, so there may be no clean
+    Decode gap at all; each gap from a Mix line to the rank's next line when that is a Mix line too is a round,
+    binned by (decode rows = #running-req - #new-seq, context bucket), with the full-budget rounds (#new-token
+    equal to the window's largest) pooled apart. At --decode-log-interval N > 1 such a gap can also hold decode
+    rounds logged by no line, so read it as an upper bound there. no_clean_reason says why clean_all is empty."""
+    ev = [e for e in (parse_lines(open(log, errors="replace")) if events is None else events)
+          if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"]]
+    if window:
+        ev = [e for e in ev if window[0] <= e["ts"] <= window[1]]
+    pts = sorted(e["ts"] for e in ev if e["kind"] in ("Prefill", "Mix"))
+    def n_prefill_between(a, b):
+        return bisect.bisect_left(pts, b) - bisect.bisect_right(pts, a)
+    out = {"log": log, "decode_log_interval": interval, "window": window, "ranks": {}}
+    clean_all = collections.defaultdict(list); held = []
+    for r in sorted({e["dp_rank"] for e in ev}):
+        L = [e for e in ev if e["dp_rank"] == r]
+        bins = collections.defaultdict(list); acc = collections.defaultdict(list)
+        clean_at = collections.defaultdict(list); held_r = []
+        pp = [g for a, b, g in ((a, b, b["ts"] - a["ts"]) for a, b in zip(L, L[1:]))
+              if a["kind"] in ("Prefill", "Mix") and b["kind"] in ("Prefill", "Mix")]
+        cmed = statistics.median(pp) if pp else 0.0
+        pf_res_n = 0; pf_res_s = 0.0; pf_res_tok = 0
+        post_prefill = 0
+        for i, (a, b) in enumerate(zip(L, L[1:])):
+            g = b["ts"] - a["ts"]
+            if a["kind"] in ("Prefill", "Mix") and a.get("running", 0) > a.get("new_seq", 0):
+                pf_res_n += 1; pf_res_tok += a.get("new_token", 0)
+                pf_res_s += g if b["kind"] in ("Prefill", "Mix") else min(g, cmed)
+            if a["kind"] != "Decode" or b["kind"] != "Decode":
+                continue
+            k = (b.get("running", 0), ctx_bucket(b.get("avg_seq_len", 0)))
+            # lines are logged at dispatch and the overlap schedule dispatches a round before the previous
+            # one finishes, so the first Decode gap after a Prefill/Mix line (of any rank) can hold that
+            # prefill's execution: kept out of the clean bins
+            prev_t = L[i - 1]["ts"] if i > 0 else a["ts"] - 1e9
+            if i > 0 and L[i - 1]["kind"] in ("Prefill", "Mix"):
+                post_prefill += 1; continue
+            if n_prefill_between(prev_t, a["ts"]) > 0 and n_prefill_between(a["ts"], b["ts"]) == 0:
+                post_prefill += 1; continue
+            if n_prefill_between(a["ts"], b["ts"]) == 0 and a.get("running") == b.get("running"):
+                bins[k].append(g / interval * 1e3); clean_at[k].append((b["ts"], g))
+                if b.get("avg_accept_len") is not None:
+                    acc[k].append(b["avg_accept_len"])
+                clean_all[k].append(g / interval * 1e3)
+            elif n_prefill_between(a["ts"], b["ts"]) > 0:
+                held_r.append((k, g, n_prefill_between(a["ts"], b["ts"])))
+        rows = {}
+        for k in sorted(bins):
+            v = bins[k]; am = statistics.mean(acc[k]) if acc[k] else None
+            rows[f"bs{k[0]}/{k[1]}"] = {"n": len(v), "step_ms_median": statistics.median(v), "p10": percentile(v, .1),
+                                         "p90": percentile(v, .9), "accept_len_mean": am,
+                                         "ms_per_token_per_request": statistics.median(v) / am if am else None}
+        # clean gaps (no prefill line anywhere) far above their bin's median: decode stalls with no
+        # logged prefill cause (host stalls, compiles, collectives waiting on another rank)
+        long_gaps = []
+        for k, v in clean_at.items():
+            m = statistics.median(bins[k])
+            for t, g in v:
+                if g / interval * 1e3 > long_factor * m:
+                    long_gaps.append({"end_utc": dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%H:%M:%S.%f")[:-3],
+                                      "gap_s": g, "excess_s": g - interval * m / 1e3, "bin": f"bs{k[0]}/{k[1]}"})
+        long_gaps.sort(key=lambda x: x["end_utc"])
+        # every clean gap of the rank pooled over its bins (the rank's overall decode round time)
+        pool = [x for v in bins.values() for x in v]; pacc = [x for v in acc.values() for x in v]
+        pam = statistics.mean(pacc) if pacc else None
+        pooled = {"n": len(pool), "step_ms_median": statistics.median(pool) if pool else None,
+                  "p10": percentile(pool, .1), "p90": percentile(pool, .9), "min": min(pool, default=None),
+                  "max": max(pool, default=None), "accept_len_mean": pam,
+                  "ms_per_token_per_request": statistics.median(pool) / pam if pool and pam else None}
+        budget = max((e.get("new_token", 0) for e in L if e["kind"] == "Mix"), default=0)
+        mix = collections.defaultdict(list); full = []
+        for a, b in zip(L, L[1:]):
+            if a["kind"] == "Mix" and b["kind"] == "Mix":
+                ms = (b["ts"] - a["ts"]) * 1e3
+                mix[(a.get("running", 0) - a.get("new_seq", 0), ctx_bucket(a.get("avg_seq_len", 0)))].append(ms)
+                if a.get("new_token", 0) == budget:
+                    full.append(ms)
+        def summary(v):
+            return {"n": len(v), "round_ms_median": statistics.median(v), "p10": percentile(v, .1),
+                    "p90": percentile(v, .9)} if v else {"n": 0}
+        mix_rounds = {"budget_tokens": budget, "bins": {f"d{k[0]}/{k[1]}": summary(mix[k]) for k in sorted(mix)},
+                      "all": summary([x for v in mix.values() for x in v]), "full_budget": summary(full),
+                      "upper_bound": interval > 1}
+        no_clean = None
+        if not pool:
+            no_clean = ("no clean Decode-to-Decode gap: every gap holds a Prefill/Mix line of some rank (mixed rounds or "
+                        "attention-DP prefill each round) or changes the running batch; read mix_rounds, or rerun with "
+                        "--decode-log-interval 1 (amd-tracking: RECIPE_DECODE_LOG_INTERVAL=1)")
+        out["ranks"][str(r)] = {"clean_steps": rows, "clean_all": pooled, "no_clean_reason": no_clean,
+                                "mix_rounds": mix_rounds, "prefill_held_gaps": len(held_r), "post_prefill_gaps": post_prefill,
+                                "long_clean_gaps": {"factor": long_factor, "n": len(long_gaps),
+                                                    "excess_s": sum(x["excess_s"] for x in long_gaps), "gaps": long_gaps},
+                                "prefill_rounds_with_decode_resident": {"n": pf_res_n, "tokens": pf_res_tok,
+                                                                        "time_s": pf_res_s}}
+        held += [(r,) + h for h in held_r]
+    med = {k: statistics.median(v) for k, v in clean_all.items()}
+    allmed = statistics.median([x for v in clean_all.values() for x in v]) if clean_all else None
+    ex = 0.0
+    for r, k, g, n in held:
+        ex += max(g - interval * med.get(k, allmed or 0) / 1e3, 0.0)
+    out["prefill_held"] = {"gaps": len(held), "excess_decode_time_s_summed_over_ranks": ex,
+                           "time_s_summed_over_ranks": sum(g for _, _, g, _ in held)}
+    return out
+
+
+def _infx_percentile(values, p):
+    """Linear interpolation between closest ranks, p in 0-100 (InferenceX infx/results/agentic/common.py
+    percentile, which its AgentX interactivity uses)."""
+    if not values:
+        return None
+    v = sorted(values); k = (len(v) - 1) * p / 100; f = int(k)
+    return v[f] if f + 1 >= len(v) else v[f] + (k - f) * (v[f + 1] - v[f])
+
+
+def _metric(rec, key):
+    v = rec.get("metrics", {}).get(key)
+    return v.get("value") if isinstance(v, dict) else v
+
+
+def predict_intvty(st, export, rank=None, min_bin_n=3):
+    """--predict-intvty: median and P90 interactivity (1 / percentile of per-request ITL, InferenceX's AgentX
+    definition) predicted from a step table (step_table) and the AIPerf profile_export.jsonl's requests.
+
+    Request i (a profiling record without error, InferenceX's load_records rule, OSL >= 2) decodes n_i = OSL_i - 1
+    tokens in R_i = ceil(n_i / A) rounds, A = the rank's clean_all accept_len_mean (achieved tokens per round), so
+    ITL_i = s_i R_i / n_i. "binned": s_i = the batch-1 median step of the request's context bucket (ISL + OSL/2;
+    a bs1 bin with at least min_bin_n clean gaps, else clean_all); "flat": s_i = clean_all's median; "+overlap":
+    s_i = (1 - f_i) s_bs1 + f_i s_bs2, f_i the fraction of the request's decode interval [start + TTFT, end] that
+    another request (any phase, no error) was in flight, s_bs2 the bs2 bin of its bucket, else the median of the
+    bs2 bins, else s_bs1 overall. Also the export's own ITL percentiles (full_response_inter_token_latency, else
+    inter_token_latency), per agent depth (0 / subagent) the requests' median ITL and mean overlap, and the
+    decode-token (OSL) share by context bucket."""
+    ranks = st["ranks"]
+    rank = str(rank) if rank is not None else ("0" if "0" in ranks else sorted(ranks)[0])
+    r = ranks[rank]; allb = r["clean_all"]
+    A = allb["accept_len_mean"]; step_ms = allb["step_ms_median"]
+    if not A or not step_ms:  # checked before scaling: a rank without a clean gap has step_ms_median None
+        raise SystemExit(f"{st['log']}: rank {rank} has no clean decode step or acceptance for --predict-intvty")
+    step = step_ms / 1e3
+    bins = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()
+            if k.startswith("bs1/") and v["n"] >= min_bin_n}
+    bins2 = {k.split("/", 1)[1]: v["step_ms_median"] / 1e3 for k, v in r["clean_steps"].items()
+             if k.startswith("bs2/") and v["n"] >= min_bin_n}
+    step2 = statistics.median(bins2.values()) if bins2 else step
+    recs = [json.loads(line) for line in open(export) if line.strip()]
+    ok = [x for x in recs if not x.get("error") and x.get("metadata", {}).get("request_start_ns") is not None
+          and x["metadata"].get("request_end_ns") is not None]
+    iv = [(x["metadata"]["request_start_ns"], x["metadata"]["request_end_ns"]) for x in ok]
+
+    def overlap(x):
+        md = x["metadata"]; s0, e0 = md["request_start_ns"], md["request_end_ns"]
+        d0 = s0 + (_metric(x, "time_to_first_token") or 0) * 1e6
+        segs = sorted((max(a, d0), min(c, e0)) for a, c in iv if (a, c) != (s0, e0) and a < e0 and c > d0)
+        tot = 0; cur = None
+        for a, c in segs:
+            if cur and a <= cur[1]:
+                cur = (cur[0], max(cur[1], c))
+            else:
+                if cur:
+                    tot += cur[1] - cur[0]
+                cur = (a, c)
+        if cur:
+            tot += cur[1] - cur[0]
+        return tot / (e0 - d0) if e0 > d0 else 0.0
+
+    pred, flat, ov, meas, dist, depth = [], [], [], [], {}, {}
+    for x in ok:
+        if x.get("metadata", {}).get("benchmark_phase", "profiling") != "profiling":
+            continue
+        osl, isl = _metric(x, "output_sequence_length"), _metric(x, "input_sequence_length")
+        if not osl or osl < 2:
+            continue
+        n = osl - 1; b = ctx_bucket(isl + osl / 2)
+        dist[b] = dist.get(b, 0) + osl
+        s1 = bins.get(b, step); rounds = math.ceil(n / A); f = overlap(x)
+        pred.append(s1 * rounds / n); flat.append(step * rounds / n)
+        ov.append(((1 - f) * s1 + f * bins2.get(b, step2)) * rounds / n)
+        v = _metric(x, "full_response_inter_token_latency") or _metric(x, "inter_token_latency")
+        if v:
+            meas.append(v / 1e3)
+            depth.setdefault(str(int(bool(x["metadata"].get("agent_depth")))), []).append((v, f))
+    inv = lambda vals, p: (1 / q if (q := _infx_percentile(vals, p)) else None)  # noqa: E731
+    total = sum(dist.values())
+    return {"rank": rank, "export": export, "accept_len": A, "step_ms": step * 1e3, "step_bs2_ms": step2 * 1e3,
+            "bs1_bins_ms": {k: v * 1e3 for k, v in bins.items()}, "bs2_bins_ms": {k: v * 1e3 for k, v in bins2.items()},
+            "a_over_step": A / step, "n_requests": len(pred),
+            "pred_median": inv(pred, 50), "pred_p90": inv(pred, 90),
+            "pred_flat_median": inv(flat, 50), "pred_flat_p90": inv(flat, 90),
+            "pred_overlap_median": inv(ov, 50), "pred_overlap_p90": inv(ov, 90),
+            "export_median": inv(meas, 50), "export_p90": inv(meas, 90),
+            "by_agent_depth": {k: {"n": len(v), "median_itl_ms": statistics.median(a for a, _ in v),
+                                   "mean_overlap": statistics.mean(f for _, f in v)} for k, v in sorted(depth.items())},
+            "decode_tokens_by_context": {k: {"tokens": dist[k], "share": dist[k] / total}
+                                         for k in sorted(dist, key=lambda k: (k == "other", int(k.split("k")[0]) if k != "other" else 0))}}
+
+
+def predict_intvty_markdown(rows):
+    """Three tables for --predict-intvty rows [(label, predict_intvty result)]: predictions against the export's
+    own percentiles, agent depth, and the decode-token share by context."""
+    pct = lambda a, b: f"{100 * (a - b) / b:+.1f}%" if a and b else "-"  # noqa: E731
+    f1 = lambda v: fmt(v, ".1f")  # noqa: E731
+    out = ["| run | A (tok/round) | step bs1 ms | step bs2 ms | A/step | pred median (binned) | pred P90 (binned) | "
+           "pred median (+overlap) | pred P90 (+overlap) | export median | export P90 | median err (+overlap) | "
+           "P90 err (+overlap) | P90 err (flat A/step) |", "|" + "---|" * 14]
+    for label, x in rows:
+        out.append(f"| {label} | {x['accept_len']:.3f} | {x['step_ms']:.2f} | {x['step_bs2_ms']:.2f} | {x['a_over_step']:.1f} | "
+                   f"{f1(x['pred_median'])} | {f1(x['pred_p90'])} | {f1(x['pred_overlap_median'])} | {f1(x['pred_overlap_p90'])} | "
+                   f"{f1(x['export_median'])} | {f1(x['export_p90'])} | {pct(x['pred_overlap_median'], x['export_median'])} | "
+                   f"{pct(x['pred_overlap_p90'], x['export_p90'])} | {pct(x['a_over_step'], x['export_p90'])} |")
+    out += ["", "| run | depth-0 requests: n, median ITL ms, mean decode overlap | subagent requests: n, median ITL ms, mean decode overlap |",
+            "|---|---|---|"]
+    for label, x in rows:
+        cell = lambda d: f"{d['n']}, {d['median_itl_ms']:.3f}, {d['mean_overlap']:.2f}" if d else "-"  # noqa: E731
+        out.append(f"| {label} | {cell(x['by_agent_depth'].get('0'))} | {cell(x['by_agent_depth'].get('1'))} |")
+    buckets = sorted({b for _, x in rows for b in x["decode_tokens_by_context"]},
+                     key=lambda k: (k == "other", int(k.split("k")[0]) if k != "other" else 0))
+    out += ["", "| context (ISL + OSL/2) | " + " | ".join(label for label, _ in rows) + " |", "|---|" + "---|" * len(rows)]
+    for b in buckets:
+        out.append(f"| {b} | " + " | ".join(f"{100 * x['decode_tokens_by_context'][b]['share']:.1f}%"
+                                            if b in x["decode_tokens_by_context"] else "-" for _, x in rows) + " |")
+    return "\n".join(out) + "\n"
+
+
+def step_markdown(st):
+    lines = ["| rank | bin (running batch / context) | n gaps | step ms median [p10, p90] | accept/step | ms per token per request |",
+             "|---|---|---|---|---|---|"]
+    for r, x in st["ranks"].items():
+        steps = dict(x["clean_steps"])
+        if len(steps) > 1 and x.get("clean_all", {}).get("n"):
+            steps["all"] = x["clean_all"]
+        for k, v in steps.items():
+            a = v["accept_len_mean"]; t = v["ms_per_token_per_request"]
+            lines.append(f"| {r} | {k} | {v['n']} | {v['step_ms_median']:.2f} [{v['p10']:.2f}, {v['p90']:.2f}] | "
+                         f"{a:.2f} | {t:.2f} |" if a else f"| {r} | {k} | {v['n']} | {v['step_ms_median']:.2f} | - | - |")
+        if x.get("no_clean_reason"):
+            lines.append(f"| {r} | none | 0 | {x['no_clean_reason']} | - | - |")
+    mixed = [(r, x["mix_rounds"]) for r, x in st["ranks"].items() if x.get("mix_rounds", {}).get("all", {}).get("n")]
+    if mixed:
+        lines += ["", "| rank | Mix rounds (decode rows / context) | n | round ms median [p10, p90] |", "|---|---|---|---|"]
+        for r, m in mixed:
+            bound = " (upper bound: decode-log-interval > 1)" if m["upper_bound"] else ""
+            for k, v in [*m["bins"].items(), ("all" + bound, m["all"]),
+                         (f"full budget ({m['budget_tokens']} tokens)", m["full_budget"])]:
+                if v["n"]:
+                    lines.append(f"| {r} | {k} | {v['n']} | {v['round_ms_median']:.2f} [{v['p10']:.2f}, {v['p90']:.2f}] |")
+    return "\n".join(lines) + "\n"
+
+
+def evalscope(d):
+    for root, _, names in os.walk(d):
+        if "benchmark_summary.json" in names:
+            p = os.path.join(root, "benchmark_summary.json")
+            j = json.load(open(p)); j["_path"] = p; j["_sha256"] = sha256(p)
+            return j
+    return None
+
+
+def phase_windows(benchmark_json):
+    """(label, output_dir, start, end) epoch windows of an amd-tracking EvalScope matrix run, from
+    each result's started_at/finished_at; the label is the phase, PHASE-cC for a phase the matrix repeats
+    across concurrencies (measured-1 at c1, c2, ...)."""
+    bj = json.load(open(benchmark_json))
+    missing = [r.get("phase") for r in bj["results"] if "started_at" not in r or "finished_at" not in r]
+    if missing:
+        raise SystemExit(f"{benchmark_json}: phases {missing} have no started_at/finished_at "
+                         "(recorded by amd-tracking's run_evalscope_matrix.py)")
+    labels = phase_labels(bj["results"])
+    dup = [k for k, n in collections.Counter(labels).items() if n > 1]
+    if dup:
+        raise SystemExit(f"{benchmark_json}: results {dup} share a phase and concurrency")
+    return [(n, r["output_dir"], parse_iso(r["started_at"]), parse_iso(r["finished_at"]))
+            for n, r in zip(labels, bj["results"])]
+
+
+def phase_labels(results):
+    """The label of each matrix result: PHASE-cC for a phase with one result per concurrency (a matrix ladder,
+    so the slices of one phase do not overwrite each other), else PHASE. Runs of this tool carry it as "label"."""
+    count = collections.Counter(r["phase"] for r in results)
+    return [f"{r['phase']}-c{int(r['concurrency'])}" if count[r["phase"]] > 1 and "concurrency" in r else r["phase"]
+            for r in results]
+
+
+def write_slices(logs, windows, out_dir):
+    """Write the lines of the server logs that fall in each window to out_dir/LABEL.log."""
+    os.makedirs(out_dir, exist_ok=True)
+    lines = []
+    for log in logs:
+        for raw in open(log, errors="replace"):
+            t = parse_ts(raw)[0]
+            if t is not None:
+                lines.append((t, raw if raw.endswith("\n") else raw + "\n"))
+    lines.sort(key=lambda x: x[0])
+    paths = []
+    for phase, _, a, b in windows:
+        path = os.path.join(out_dir, f"{phase}.log")
+        with open(path, "w") as fh:
+            fh.writelines(text for t, text in lines if a <= t and (b is None or t < b))
+        paths.append(path)
+    return paths
+
+
+def markdown(runs, log_interval=None):
+    head = ("| run | span s | requests per rank | busiest rank prefill s = chunks x median ms (share) | decode s (share) "
+            "| Decode-line batch | full-batch round ms | acceptance (lines; RequestStats) | idle s | prefill->decode "
+            "boundaries |")
+    lines = [head, "|" + "---|" * 10]
+    for r in runs:
+        R = r["ranks"]
+        k, b = busiest_rank(R)
+        span = r["server_span_s"]
+        g = b["full_batch_line_gap_s"]["median"]
+        rnd = f"{g / log_interval * 1e3:.1f}" if g and log_interval else "-"
+        acc = [R[q]["avg_accept_len_line_mean"] for q in sorted(R)]
+        rs = (r.get("requeststats") or {}).get("acc_len_mean")
+        acc_text = ", ".join("-" if x is None else f"{x:.2f}" for x in acc) + ("" if rs is None else f"; {rs:.2f}")
+        nreq = [R[q]["requests_by_prefill_tokens"] for q in sorted(R)]
+        split = "/".join("-" if x is None else f"{x:g}" for x in nreq)
+        lines.append(
+            f"| {r['label']} | {span:.2f} | {split} | "
+            f"{b['prefill_time_s']:.2f} = {b['prefill_chunks']} x {b['chunk_time_s']['median'] * 1e3:.1f} "
+            f"({b['prefill_time_s'] / span * 100:.1f}%) | {b['decode_time_s']:.2f} ({b['decode_time_s'] / span * 100:.1f}%) | "
+            f"{b['full_batch']} | {rnd} | {acc_text} | {b['idle_s']:.2f} | {b['prefill_to_decode_boundaries']} |")
+    return "\n".join(lines) + "\n"
+
+
+def prefill_rate(path, prompt_tokens, batch):
+    """Median prefill tok/s at concurrency `batch` from a run_evalscope_matrix.py --prefill-summary
+    benchmark.json whose prompt_tokens is `prompt_tokens`."""
+    bj = json.load(open(path))
+    if "prefill_summary" not in bj:
+        raise SystemExit(f"{path}: no prefill_summary (run run_evalscope_matrix.py with --prefill-summary)")
+    if bj.get("prompt_tokens") != prompt_tokens:
+        raise SystemExit(f"{path}: prompt_tokens {bj.get('prompt_tokens')} != {prompt_tokens}")
+    for r in bj["prefill_summary"]:
+        if int(r["concurrency"]) == batch:
+            rate = (r.get("prefill_tok_per_s") or {}).get("median")
+            if rate is None:
+                raise SystemExit(f"{path}: concurrency {batch} has no prefill_tok_per_s median")
+            return float(rate)
+    raise SystemExit(f"{path}: no prefill_summary row of concurrency {batch}")
+
+
+def tpot_ms(value):
+    """MS as a number, or CSV@POINT: decode_tpot_ms_median of row POINT of a report_retained_kv.py
+    --repetitions-only table."""
+    path, sep, point = value.rpartition("@")
+    if not sep:
+        return float(value)
+    for r in csv.DictReader(open(path)):
+        if r["point"] == point:
+            if not r.get("decode_tpot_ms_median"):
+                raise SystemExit(f"{path}: point {point} has no decode_tpot_ms_median")
+            return float(r["decode_tpot_ms_median"])
+    raise SystemExit(f"{path}: no point {point}")
+
+
+def run_terms(runs, interval, steps):
+    """Medians over runs of the busiest rank's prefill, decode and idle time and Decode-line step."""
+    if any(not r["ranks"] for r in runs):
+        raise SystemExit("a run has no ranks")
+    b = [busiest_rank(r["ranks"])[1] for r in runs]
+    if any(x["decode_line_interval_median_s"] is None for x in b):
+        raise SystemExit("a run's busiest rank has no consecutive Decode lines")
+    accs = [(r.get("requeststats") or {}).get("acc_len_mean") for r in runs]
+    t = {"span": statistics.median(r["server_span_s"] for r in runs),
+         "prefill": statistics.median(x["prefill_time_s"] for x in b),
+         "decode": statistics.median(x["decode_time_s"] for x in b),
+         "idle": statistics.median(x["idle_s"] for x in b),
+         "step_ms": statistics.median(x["decode_line_interval_median_s"] / interval * 1e3 for x in b),
+         "acceptance": statistics.median(accs) if all(accs) else None}
+    t["tail"] = t["decode"] - steps / (t["acceptance"] or 1) * t["step_ms"] / 1e3
+    return t
+
+
+def predict(runs, prefill, tpots, acceptance, requests, prompt_tokens, output_tokens, concurrency,
+            interval):
+    """Prediction rows and what-ifs (see the module docstring); returns a JSON-able dict."""
+    if requests % concurrency:
+        raise SystemExit(f"--requests {requests} is not a whole number of waves of {concurrency}")
+    steps = requests // concurrency * (output_tokens - 1)
+    work = requests * prompt_tokens
+    rate = {name: prefill_rate(path, prompt_tokens, concurrency) for name, path in prefill.items()}
+    terms = {cfg: run_terms(rs, interval, steps) for cfg, rs in runs.items()}
+    preds = []
+    for name, cfg, ms in tpots:
+        if cfg not in rate:
+            raise SystemExit(f"--tpot {name}: no --prefill table named {cfg}")
+        pre, dec = work / rate[cfg], steps * ms / 1e3
+        preds.append({"name": name, "config": cfg, "prefill_s": pre, "prefill_tok_s": rate[cfg],
+                      "decode_s": dec, "span_s": pre + dec, "req_s": requests / (pre + dec),
+                      "residuals_s": [r["server_span_s"] - pre - dec for r in runs.get(cfg, [])]})
+    whatif = []
+    for x, t in terms.items():
+        whatif.append((f"{x} as measured (model check)", t["prefill"] + t["decode"] + t["idle"]))
+    for x, t in terms.items():
+        for y, u in terms.items():
+            if x != y:
+                whatif.append((f"{x} with {y}'s end-to-end prefill time", u["prefill"] + t["decode"] + t["idle"]))
+                whatif.append((f"{x} with {y}'s end-to-end decode time", t["prefill"] + u["decode"] + t["idle"]))
+        for name, r in rate.items():
+            if name != x:
+                whatif.append((f"{x} with {name}'s prefill-ladder rate", work / r + t["decode"] + t["idle"]))
+    for name, cfg, ms in tpots:
+        if cfg in terms:
+            t = terms[cfg]
+            whatif.append((f"{cfg}, decode at {name} ({ms:g} ms per output token)",
+                           t["prefill"] + steps * ms / 1e3 + t["tail"] + t["idle"]))
+    for cfg, a in acceptance.items():
+        if cfg not in terms:
+            raise SystemExit(f"--acceptance {cfg}: no --runs named {cfg}")
+        t = terms[cfg]
+        whatif.append((f"{cfg}, acceptance {a:g} at the measured step time",
+                       t["prefill"] + steps / a * t["step_ms"] / 1e3 + t["tail"] + t["idle"]))
+    return {"workload": {"requests": requests, "prompt_tokens": prompt_tokens, "output_tokens": output_tokens,
+                         "concurrency": concurrency, "decode_steps": steps},
+            "terms": terms, "predictions": preds,
+            "whatif": [{"name": n, "span_s": v, "req_s": requests / v} for n, v in whatif]}
+
+
+def predict_markdown(res):
+    lines = ["| prediction | prefill term s | decode term s | predicted span s / req/s | residuals (measured - predicted) s |",
+             "|---|---|---|---|---|"]
+    for p in res["predictions"]:
+        lines.append(f"| {p['name']} | {p['prefill_s']:.2f} ({p['prefill_tok_s']:.0f} tok/s) | {p['decode_s']:.2f} | "
+                     f"{p['span_s']:.1f} / {p['req_s']:.3f} | {' / '.join(f'{x:+.1f}' for x in p['residuals_s'])} |")
+    lines += ["", "| what-if (ESTIMATE) | span s | req/s |", "|---|---|---|"]
+    lines += [f"| {w['name']} | {w['span_s']:.2f} | {w['req_s']:.3f} |" for w in res["whatif"]]
+    return "\n".join(lines) + "\n"
+
+
+
+def _repetition(phase, prefix):
+    """Repetition index of a measured phase: 'measured' (one repetition) -> 1, 'measured-N' -> N."""
+    rest = str(phase)[len(prefix):]
+    if rest == "":
+        return 1
+    if rest.startswith("-") and rest[1:].isdigit():
+        return int(rest[1:])
+    return None
+
+
+def _range(values):
+    v = [x for x in values if x is not None]
+    return {"median": statistics.median(v), "min": min(v), "max": max(v), "n": len(v)} if v else None
+
+
+def harmonic_mean(values):
+    """1 / mean(1/v): the acceptance whose step count matches a set of requests' (each decodes in D / A_i steps)."""
+    return len(values) / sum(1 / v for v in values)
+
+
+def accept_points(label, bench, decomp, interval, server_log=None, requests=None, concurrencies=None):
+    """Per (phase, concurrency) point of one run: tok/s, TTFT, TPOT, the decode step (s) from this tool's
+    decomposition JSON and the acceptance: the harmonic mean of per-request values, the server's when every
+    request matched a server line, else EvalScope's per-request values, else None (acceptance_source None)."""
+    bj = json.load(open(bench))
+    steps = {}
+    for row in point_table([decomp], interval) if decomp else []:
+        steps[row["label"]] = row["decode_round_s_upper_median"]
+    server = acceptance_by_rid(server_log) if server_log else {}
+    per_req = collections.defaultdict(list)
+    for path in requests or []:
+        for line in open(path):
+            if line.strip():
+                x = json.loads(line)
+                per_req[(x["phase"], int(x["concurrency"]))].append(x)
+    out = {}
+    for r, name in zip(bj["results"], phase_labels(bj["results"])):
+        c = int(r["concurrency"])
+        if concurrencies and c not in concurrencies:
+            continue
+        s = r["summary"]
+        point = {"label": label, "phase": r["phase"], "concurrency": c,
+                 "output_tokens": float(s["Avg Output Tokens"]),
+                 "tok_per_s": float(s["Output Throughput (tok/s)"]), "ttft_ms": float(s["Avg TTFT (ms)"]),
+                 "tpot_ms": float(s["Avg TPOT (ms)"]), "latency_ms": float(s["Avg Latency (s)"]) * 1e3,
+                 "acceptance": None, "acceptance_source": None,
+                 "acceptance_evalscope_summary": s.get("Avg Decoded Tok/Iter"),
+                 "step_ms": None if steps.get(name) is None else steps[name] * 1e3}
+        reqs = per_req.get((r["phase"], c), [])
+        acc = [x["acc_len"] for x in reqs if x.get("acc_len") is not None]
+        srv = [server[x["request_id"]] for x in reqs if x.get("request_id") in server]
+        if reqs:
+            point["acceptance_requests"] = acc
+            point["acceptance_requests_mean"] = statistics.mean(acc) if acc else None
+        if reqs and server:
+            point["acceptance_server"] = srv
+            point["acceptance_server_mean"] = statistics.mean(srv) if srv else None
+            point["server_matched_requests"] = len(srv)
+            diffs = [abs(x["acc_len"] - server[x["request_id"]]) for x in reqs
+                     if x.get("acc_len") is not None and x.get("request_id") in server]
+            point["acceptance_evalscope_vs_server_max_abs_diff"] = max(diffs) if diffs else None
+        # The server counts verify steps; EvalScope counts stream chunks, and one chunk can carry more than
+        # one step's tokens, so the server's values (when every request matched) are the ones used.
+        if reqs and len(srv) == len(reqs):
+            point["acceptance"], point["acceptance_source"] = harmonic_mean(srv), "server"
+        elif reqs and len(acc) == len(reqs):
+            point["acceptance"], point["acceptance_source"] = harmonic_mean(acc), "evalscope requests"
+        if point["acceptance"] is not None and point["step_ms"]:
+            point["implied_tpot_ms"] = point["step_ms"] / point["acceptance"]
+        out[(r["phase"], c)] = point
+    return out
+
+
+def accept_split(specs, decomps, interval, server_logs=None, requests=None, concurrencies=None,
+                 phase_prefix="measured"):
+    if len(specs) < 2:
+        raise SystemExit("--accept-split needs REF=BENCHMARK_JSON and at least one more LABEL=BENCHMARK_JSON")
+    server_logs, requests, decomps = server_logs or {}, requests or {}, decomps or {}
+    missing = [l for l, _ in specs if l not in decomps]
+    if decomps and missing:
+        raise SystemExit(f"--accept-split: no --accept-decompose for {missing}")
+    prompts = {json.load(open(p)).get("prompt_tokens") for _, p in specs} - {None}
+    if len(prompts) > 1:
+        raise SystemExit(f"--accept-split: prompt lengths differ ({sorted(prompts)})")
+    points = {l: accept_points(l, p, decomps.get(l), interval, server_logs.get(l), requests.get(l), concurrencies)
+              for l, p in specs}
+    ref = specs[0][0]
+    res = {"reference": ref, "decode_log_interval": interval,
+           "inputs": {l: {"benchmark_json": p, "sha256": sha256(p), "decompose_json": decomps.get(l),
+                          "server_logs": server_logs.get(l), "requests": requests.get(l)} for l, p in specs},
+           "points": [pt for l, _ in specs for pt in points[l].values()], "pairs": [], "summary": []}
+    for label, _ in specs[1:]:
+        for key, x in points[label].items():
+            r = points[ref].get(key)
+            if r is None:
+                continue
+            pair = {"label": label, "reference": ref, "phase": key[0], "concurrency": key[1]}
+            d = x["output_tokens"] - 1
+            pair["tok_per_s_ratio"] = x["tok_per_s"] / r["tok_per_s"]
+            pair["log_tok_per_s_ratio"] = math.log(pair["tok_per_s_ratio"])
+            pair["latency_gap_ms"] = ((x["ttft_ms"] + d * x["tpot_ms"])
+                                      - (r["ttft_ms"] + (r["output_tokens"] - 1) * r["tpot_ms"]))
+            pair["ttft_part_ms"] = x["ttft_ms"] - r["ttft_ms"]
+            if x["output_tokens"] != r["output_tokens"]:
+                pair["split_incomplete"] = f"output lengths differ: {x['output_tokens']:g} vs {r['output_tokens']:g}"
+                res["pairs"].append(pair)
+                continue
+            pair["decode_part_ms"] = d * (x["tpot_ms"] - r["tpot_ms"])
+            if not decomps:
+                pair["split_incomplete"] = "no --accept-decompose (TTFT and decode parts only)"
+            elif x["acceptance_source"] != r["acceptance_source"]:
+                pair["split_incomplete"] = (f"acceptance sources differ: {x['acceptance_source']} vs "
+                                            f"{r['acceptance_source']}")
+            elif x["acceptance_source"] is None:
+                pair["split_incomplete"] = "no per-request acceptance (--accept-requests)"
+            elif not (x["step_ms"] and r["step_ms"]):
+                pair["split_incomplete"] = "no decode step in the decomposition"
+            else:
+                ax, ar, sx, sr = x["acceptance"], r["acceptance"], x["step_ms"], r["step_ms"]
+                pair["acceptance_source"] = x["acceptance_source"]
+                pair.update(acceptance_ratio=ax / ar, step_ratio=sx / sr,
+                            log_accept=math.log(ax / ar), log_step=-math.log(sx / sr),
+                            step_part_ms=d * (sx - sr) / ar, accept_part_ms=d * sx * (1 / ax - 1 / ar),
+                            other_part_ms=d * ((x["tpot_ms"] - sx / ax) - (r["tpot_ms"] - sr / ar)))
+                g = pair["latency_gap_ms"]
+                for k in ("ttft", "step", "accept", "other"):
+                    pair[f"{k}_share"] = pair[f"{k}_part_ms"] / g if g else None
+            res["pairs"].append(pair)
+        cs = sorted({p["concurrency"] for p in res["pairs"] if p["label"] == label})
+        for c in cs:
+            meas = [p for p in res["pairs"] if p["label"] == label and p["concurrency"] == c
+                    and str(p["phase"]).startswith(phase_prefix)]
+            row = {"label": label, "reference": ref, "concurrency": c, "repetitions": len(meas),
+                   "split_incomplete": sum("split_incomplete" in p for p in meas)}
+            for k in ("tok_per_s_ratio", "acceptance_ratio", "step_ratio", "latency_gap_ms", "ttft_part_ms",
+                      "decode_part_ms", "step_part_ms", "accept_part_ms", "other_part_ms", "ttft_share", "step_share",
+                      "accept_share", "other_share", "log_tok_per_s_ratio", "log_accept", "log_step"):
+                row[k] = _range([p.get(k) for p in meas])
+            res["summary"].append(row)
+    # per label and concurrency: median [min, max] of each measured point's own values (the reference included)
+    res["point_summary"] = []
+    for label, _ in specs:
+        for c in sorted({k[1] for k in points[label]}):
+            meas = [p for k, p in points[label].items() if k[1] == c and str(k[0]).startswith(phase_prefix)]
+            row = {"label": label, "concurrency": c, "repetitions": len(meas),
+                   "acceptance_source": sorted({str(p["acceptance_source"]) for p in meas})}
+            for k in ("tok_per_s", "ttft_ms", "tpot_ms", "acceptance", "acceptance_evalscope_summary", "step_ms",
+                      "implied_tpot_ms"):
+                row[k] = _range([p.get(k) for p in meas])
+            res["point_summary"].append(row)
+    return res
+
+
+def accept_split_markdown(res):
+    f = lambda v, spec: "-" if v is None else format(v, spec)
+    out = ["| config | phase | C | tok/s | TTFT ms | TPOT ms | acceptance used (harmonic; source) | per-request EvalScope mean "
+           "| server mean (matched) | max abs diff | decode step ms | step/A ms |", "|" + "---|" * 12]
+    for p in res["points"]:
+        out.append(f"| {p['label']} | {p['phase']} | {p['concurrency']} | {p['tok_per_s']:.1f} | {p['ttft_ms']:.1f} | "
+                   f"{p['tpot_ms']:.2f} | {f(p['acceptance'], '.3f')} ({p['acceptance_source'] or '-'}) | "
+                   f"{f(p.get('acceptance_requests_mean'), '.3f')} | "
+                   f"{f(p.get('acceptance_server_mean'), '.3f')} ({p.get('server_matched_requests', '-')}) | "
+                   f"{f(p.get('acceptance_evalscope_vs_server_max_abs_diff'), '.3f')} | {f(p['step_ms'], '.2f')} | "
+                   f"{f(p.get('implied_tpot_ms'), '.2f')} |")
+    out += ["", "| config vs ref | phase | C | tok/s ratio | A ratio | step ratio | latency gap ms | TTFT part | decode part "
+            "| step part | acceptance part | other part | acceptance share |", "|" + "---|" * 13]
+    for p in res["pairs"]:
+        out.append(f"| {p['label']} vs {p['reference']} | {p['phase']} | {p['concurrency']} | {p['tok_per_s_ratio']:.3f} | "
+                   f"{f(p.get('acceptance_ratio'), '.3f')} | {f(p.get('step_ratio'), '.3f')} | {p['latency_gap_ms']:.1f} | "
+                   f"{p['ttft_part_ms']:.1f} | {f(p.get('decode_part_ms'), '.1f')} | {f(p.get('step_part_ms'), '.1f')} | "
+                   f"{f(p.get('accept_part_ms'), '.1f')} | "
+                   f"{f(p.get('other_part_ms'), '.1f')} | {f(p.get('accept_share'), '.2f')} |")
+    rng = lambda x, spec: "-" if not x else f"{format(x['median'], spec)} [{format(x['min'], spec)}, {format(x['max'], spec)}]"
+    out += ["", "| config vs ref | C | reps | tok/s ratio | A ratio | step ratio | latency gap ms | TTFT part ms "
+            "| decode part ms | step part ms | acceptance part ms | other part ms | acceptance share | step share "
+            "| TTFT share |", "|" + "---|" * 15]
+    for r in res["summary"]:
+        out.append(f"| {r['label']} vs {r['reference']} | {r['concurrency']} | {r['repetitions']} | "
+                   f"{rng(r['tok_per_s_ratio'], '.3f')} | {rng(r['acceptance_ratio'], '.3f')} | {rng(r['step_ratio'], '.3f')} | "
+                   f"{rng(r['latency_gap_ms'], '.0f')} | {rng(r['ttft_part_ms'], '.0f')} | {rng(r['decode_part_ms'], '.0f')} | "
+                   f"{rng(r['step_part_ms'], '.0f')} | "
+                   f"{rng(r['accept_part_ms'], '.0f')} | {rng(r['other_part_ms'], '.0f')} | {rng(r['accept_share'], '.2f')} | "
+                   f"{rng(r['step_share'], '.2f')} | {rng(r['ttft_share'], '.2f')} |")
+    out += ["", "| config | C | reps | tok/s | TTFT ms | TPOT ms | acceptance used (harmonic) | EvalScope summary acceptance | decode step ms "
+            "| step/A ms |", "|" + "---|" * 10]
+    for r in res.get("point_summary", []):
+        out.append(f"| {r['label']} | {r['concurrency']} | {r['repetitions']} | {rng(r['tok_per_s'], '.1f')} | "
+                   f"{rng(r['ttft_ms'], '.0f')} | {rng(r['tpot_ms'], '.2f')} | {rng(r['acceptance'], '.2f')} | "
+                   f"{rng(r['acceptance_evalscope_summary'], '.2f')} | {rng(r['step_ms'], '.2f')} | {rng(r['implied_tpot_ms'], '.2f')} |")
+    return "\n".join(out) + "\n"
+
+
+def measured_runs(paths):
+    """this tool's JSON runs of the measured phases (label measured, measured-N or measured-N-cC)."""
+    out = []
+    for path in paths:
+        out += [r for r in json.load(open(path)) if str(r.get("label", "")).startswith("measured")]
+    if not out:
+        raise SystemExit(f"{paths}: no measured runs")
+    return out
+
+
+def run_concurrency(r):
+    """C from a PHASE-cC label, else None."""
+    head, sep, c = str(r.get("label", "")).rpartition("-c")
+    return int(c) if sep and c.isdigit() else None
+
+
+def fit_chunk_line(runs):
+    """(a_s, b_s_per_token, points {size: median s}) of t = a + b x over the runs' busiest ranks."""
+    bysize = collections.defaultdict(list)
+    for r in runs:
+        for k, v in busiest_rank(r["ranks"])[1]["chunk_time_by_size_median_s"].items():
+            bysize[int(k)].append(v)
+    pts = {k: statistics.median(v) for k, v in sorted(bysize.items())}
+    if len(pts) < 2:
+        return None, None, pts  # one chunk size: no line (the runs can still give decode steps)
+    xs, ys = list(pts), list(pts.values())
+    mx, my = statistics.mean(xs), statistics.mean(ys)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    return my - b * mx, b, pts
+
+
+def run_repetition(r):
+    """Repetition index N of a measured run label measured, measured-N or measured-N-cC (measured -> 1)."""
+    head, sep, c = str(r.get("label", "")).rpartition("-c")
+    phase = head if sep and c.isdigit() else str(r.get("label", ""))
+    return _repetition(phase, "measured")
+
+
+def fit_chunk_line_spread(runs):
+    """Spread of the line over repetitions: per chunk size, the median over each repetition's runs of the busiest
+    rank's chunk time (one value per repetition index N, the runs of every input file at N together); the line
+    is fitted through every combination of one per-repetition value per size (the envelope of what the
+    repetitions allow). Returns None for fewer than two sizes, else {points_ms_range, per_repetition_points_ms,
+    a_ms_range, b_us_per_token_range, fixed_share_range, fixed_share_at} where fixed_share = a / t(x) at the
+    largest fitted size x."""
+    by = collections.defaultdict(lambda: collections.defaultdict(list))
+    for r in runs:
+        n = run_repetition(r)
+        for k, v in busiest_rank(r["ranks"])[1]["chunk_time_by_size_median_s"].items():
+            by[int(k)][n].append(v)
+    if len(by) < 2:
+        return None
+    reps = {k: {n: statistics.median(v) for n, v in sorted(d.items())} for k, d in sorted(by.items())}
+    xs, top = list(reps), max(reps)
+    mx = statistics.mean(xs)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    lines = []
+    for ys in itertools.product(*(list(reps[x].values()) for x in xs)):
+        my = statistics.mean(ys)
+        b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+        a = my - b * mx
+        lines.append((a, b, a / (a + b * top)))
+    rng = lambda vals: [min(vals), max(vals)]  # noqa: E731
+    return {"per_repetition_points_ms": {x: {n: v * 1e3 for n, v in d.items()} for x, d in reps.items()},
+            "points_ms_range": {x: rng([v * 1e3 for v in d.values()]) for x, d in reps.items()},
+            "a_ms_range": rng([l[0] * 1e3 for l in lines]), "b_us_per_token_range": rng([l[1] * 1e6 for l in lines]),
+            "fixed_share_range": rng([l[2] for l in lines]), "fixed_share_at": top, "combinations": len(lines)}
+
+
+def decode_steps(runs, interval):
+    """{C: (step_s, acceptance)}: medians over the runs at C of the busiest rank's full-batch line gap / interval
+    and line-mean acceptance."""
+    by = collections.defaultdict(list)
+    for r in runs:
+        c, x = run_concurrency(r), busiest_rank(r["ranks"])[1]
+        if c is not None and x["full_batch_line_gap_s"]["median"] and x["full_batch_accept_len_line_mean"]:
+            by[c].append((x["full_batch_line_gap_s"]["median"] / interval, x["full_batch_accept_len_line_mean"]))
+    return {c: (statistics.median(v[0] for v in vals), statistics.median(v[1] for v in vals)) for c, vals in by.items()}
+
+
+def chunk_wave(a, b, chunk, groups, c, tokens):
+    """(prefill_end_s, ttft_own_mean_s) of C prompts of TOKENS spread round-robin over GROUPS groups."""
+    t = lambda x: a + b * x  # noqa: E731
+    ends, own = [], []
+    for g in range(groups):
+        n = len(range(g, c, groups))
+        if not n:
+            continue
+        total = n * tokens
+        full, rem = divmod(total, chunk)
+        ends.append(full * t(chunk) + (t(rem) if rem else 0.0))
+        for i in range(1, n + 1):
+            k = -(-i * tokens // chunk)  # 1-based index of the chunk holding the prompt's last token
+            own.append(ends[-1] if k > full else k * t(chunk))
+    return max(ends), statistics.mean(own)
+
+
+def chunk_model(fits, lines, scenarios, concurrencies, tokens, output_tokens, interval):
+    models, steps = {}, {}
+    for name, paths in fits:
+        runs = measured_runs(paths.split(","))
+        a, b, pts = fit_chunk_line(runs)
+        if a is not None:
+            top = max(pts)
+            models[name] = {"a_ms": a * 1e3, "b_us_per_token": b * 1e6, "source": "fit",
+                            "points_ms": {k: v * 1e3 for k, v in pts.items()},
+                            "fixed_share": a / (a + b * top), "fixed_share_at": top,
+                            "spread": fit_chunk_line_spread(runs)}
+        else:  # one chunk size: reported, usable as DECODE only
+            models.setdefault("_points", {})[name] = {k: v * 1e3 for k, v in pts.items()}
+        if interval:
+            steps[name] = decode_steps(runs, interval)
+    for name, spec in lines:
+        am, sep, bu = spec.partition(":")
+        if not sep:
+            raise SystemExit(f"--chunk-line {name}={spec!r}: expected NAME=A_MS:B_US")
+        models[name] = {"a_ms": float(am), "b_us_per_token": float(bu), "source": "stated"}
+    rows = []
+    for name, spec in scenarios:
+        parts = spec.split(":")
+        if len(parts) not in (3, 4) or parts[0] not in models or parts[0] == "_points":
+            raise SystemExit(f"--chunk-scenario {name}={spec!r}: expected NAME=LINE:CHUNK:GROUPS[:DECODE], LINE one of {sorted(models)}")
+        m = models[parts[0]]
+        chunk, groups = int(parts[1]), int(parts[2])
+        dec = parts[3] if len(parts) == 4 else None
+        if dec is not None and dec not in steps:
+            raise SystemExit(f"--chunk-scenario {name}: DECODE {dec!r} needs a --chunk-fit of that name and --decode-log-interval")
+        for c in concurrencies:
+            end, own = chunk_wave(m["a_ms"] / 1e3, m["b_us_per_token"] / 1e6, chunk, groups, c, tokens)
+            row = {"scenario": name, "line": parts[0], "chunk": chunk, "groups": groups, "concurrency": c,
+                   "prefill_end_s": end, "ttft_own_mean_s": own}
+            if dec is not None and c in steps[dec]:
+                step, acc = steps[dec][c]
+                row.update(decode_step_ms=step * 1e3, acceptance=acc, decode_s=(output_tokens - 1) / acc * step)
+                row["tok_per_s"] = c * output_tokens / (end + row["decode_s"])
+            rows.append(row)
+    base = {r["concurrency"]: r for r in rows if r["scenario"] == scenarios[0][0]}
+    for r in rows:
+        b0 = base.get(r["concurrency"])
+        if b0 and r.get("tok_per_s") and b0.get("tok_per_s"):
+            r["tok_per_s_ratio_to_first"] = r["tok_per_s"] / b0["tok_per_s"]
+    return {"models": models, "rows": rows, "prompt_tokens": tokens, "output_tokens": output_tokens}
+
+
+def chunk_model_markdown(res):
+    out = ["| line | a ms | b us/token | source | points ms | a ms [min, max] | b us/token [min, max] | fixed share a/t(x) at x [min, max] |",
+           "|---|---|---|---|---|---|---|---|"]
+    for k, m in res["models"].items():
+        if k == "_points":
+            out += [f"| {n} | - | - | one chunk size | " + " ".join(f"{s}:{v:.1f}" for s, v in p.items()) + " | - | - | - |"
+                    for n, p in m.items()]
+            continue
+        sp = m.get("spread")
+        pts = " ".join(f"{s}:{v:.1f}" + (" [{:.1f}, {:.1f}]".format(*sp["points_ms_range"][s]) if sp else "")
+                       for s, v in m.get("points_ms", {}).items()) or "-"
+        ar = "[{:.2f}, {:.2f}]".format(*sp["a_ms_range"]) if sp else "-"
+        br = "[{:.3f}, {:.3f}]".format(*sp["b_us_per_token_range"]) if sp else "-"
+        fs = (f"{m['fixed_share']:.3f} at {m['fixed_share_at']}" + (" [{:.3f}, {:.3f}]".format(*sp["fixed_share_range"]) if sp else "")
+              if "fixed_share" in m else "-")
+        out.append(f"| {k} | {m['a_ms']:.2f} | {m['b_us_per_token']:.3f} | {m['source']} | {pts} | {ar} | {br} | {fs} |")
+    out += ["", "| scenario | line | chunk | groups | C | prefill end s | TTFT own-end mean s | step ms | accept | decode s | wave tok/s | ratio to first |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        out.append(f"| {r['scenario']} | {r['line']} | {r['chunk']} | {r['groups']} | {r['concurrency']} | {r['prefill_end_s']:.3f} | "
+                   f"{r['ttft_own_mean_s']:.3f} | {fmt(r.get('decode_step_ms'), '.2f')} | {fmt(r.get('acceptance'), '.2f')} | "
+                   f"{fmt(r.get('decode_s'), '.3f')} | {fmt(r.get('tok_per_s'), '.1f')} | {fmt(r.get('tok_per_s_ratio_to_first'), '.2f')} |")
+    return "\n".join(out) + "\n"
+
+
+def split_spec(spec, flag):
+    name, sep, value = spec.partition("=")
+    if not sep or not name or not value:
+        raise SystemExit(f"{flag} {spec!r}: expected NAME=VALUE")
+    return name, value
+
+
+def main_predict(a):
+    runs = {}
+    for spec in a.runs:
+        cfg, path = split_spec(spec, "--runs")
+        runs.setdefault(cfg, []).extend(json.load(open(path)))
+    prefill = dict(split_spec(x, "--prefill") for x in a.prefill)
+    tpots = []
+    for spec in a.tpot:
+        name, rest = split_spec(spec, "--tpot")
+        cfg, sep, ms = rest.partition(":")
+        if not sep:
+            raise SystemExit(f"--tpot {spec!r}: expected NAME=CFG:MS or NAME=CFG:CSV@POINT")
+        tpots.append((name, cfg, tpot_ms(ms)))
+    acceptance = {k: float(v) for k, v in (split_spec(x, "--acceptance") for x in a.acceptance)}
+    res = predict(runs, prefill, tpots, acceptance, a.requests, a.prompt_tokens, a.output_tokens,
+                  a.concurrency, a.decode_log_interval)
+    if a.out_json:
+        json.dump(res, open(a.out_json, "w"), indent=1)
+    print(predict_markdown(res), end="")
+
+
+def engine_run(a, i, lg, win):
+    """--engine sglang|vllm: one run's breakdown from engine_logs (module engine_logs.py docstring), with the
+    Prometheus parts (--server-metrics / --metrics-snapshot) and per part how the engine's records give it."""
+    import engine_logs as EL
+    off = EL.utc_offset_s(a.log_utc_offset)
+    norm = None
+    if i < len(a.server_metrics):
+        norm = EL.read_aiperf_server_metrics(a.server_metrics[i], a.metrics_endpoint)
+    elif i < len(a.metrics_snapshot):
+        first, _, last = a.metrics_snapshot[i].partition(",")
+        norm = EL.prom_snapshot_pair(open(first).read(), open(last).read())
+    parts = EL.metric_parts(norm, a.engine) if norm else None
+    sources = [{"part": x["part"], "source": x[a.engine]} for x in EL.parts_table()]
+    if a.engine == "vllm":
+        r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
+        r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
+                  "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
+        return r
+    quality = {}
+    with open(lg, errors="replace") as fh:
+        evs = EL.parse_sglang_lines(fh, off, a.decode_log_interval, quality)
+    r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval, events=evs,
+                  count_rule="sglang")
+    r.update({"engine": "sglang", "time_refinement": quality, "server_metrics": parts, "parts": sources,
+              "setting_for_missing": EL.SETTINGS["sglang"], "_events": evs})
+    if parts:  # the log's split beside the scheduler's own counters (AIPerf's metrics phase, close to the window)
+        r["metrics_check"] = {}
+        for k, x in r["ranks"].items():
+            m = parts["ranks"].get(k, {})
+            r["metrics_check"][k] = {
+                "log_prefill_lines": x["prefill_chunks"], "prom_prefill_rounds": m.get("prefill_rounds"),
+                "log_decode_rounds (lines x interval)": x["decode_lines"] * a.decode_log_interval,
+                "prom_decode_rounds": m.get("decode_rounds"),
+                "log_prefill_plus_decode_s": x["prefill_time_s"] + x["decode_time_s"] + x.get("peer_wait_s", 0.0),
+                "prom_forward_s": m.get("forward_s (run_batch + process_batch_result)"),
+                "prom_scheduler_idle_s": m.get("scheduler_idle_s")}
+    return r
+
+
+def engine_summary_lines(r):
+    """Short text of an --engine sglang|vllm run: per rank the Prometheus parts and, for vLLM, the log summary."""
+    out = []
+    if r["engine"] == "vllm":
+        out.append(f"== {r['label']} (vllm) span {fmt(r['server_span_s'], '.2f')} s")
+        for k, x in r["log_stats"].items():
+            out.append(f" log[{k}]: {x['stats_lines']} stats lines every {fmt(x['line_interval_s'], '.0f')} s, running "
+                       f"med/max {x['running']['median']}/{x['running']['max']}, waiting med/max {x['waiting']['median']}/"
+                       f"{x['waiting']['max']}, KV used med/max {x['kv_used_pct']['median']}/{x['kv_used_pct']['max']} %, "
+                       f"prefix hit mean {fmt(x['prefix_hit_pct_mean'], '.1f')} %, AL {fmt(x['spec']['mean_acceptance_length_drafted_weighted'], '.3f')}")
+        for k, x in r["ranks"].items():
+            q, pf, dc = x["queue_time_s"] or {}, x["request_prefill_time_s"] or {}, x["request_decode_time_s"] or {}
+            out.append(f" rank{k}: prefill tokens {x['prefill_tokens']} cached {x['prefix_cached_tokens']} "
+                       f"(share {fmt(x['prefix_cached_share'], '.4f')}) decode tokens {x['decode_tokens']} step records "
+                       f"{x['step_records']} ({fmt(x['tokens_per_step_record'], '.0f')} tok, {fmt(None if x['mean_step_record_s'] is None else x['mean_step_record_s'] * 1e3, '.1f')} ms each) "
+                       f"running avg/max {fmt(x['running_avg'], '.1f')}/{x['max_running']} queue avg/max {fmt(x['queue_avg'], '.1f')}/{x['max_queue']} "
+                       f"queue time n/mean/p90 {q.get('count')}/{fmt(q.get('mean'), '.3f')}/{fmt(q.get('p90_estimate'), '.3f')} s "
+                       f"request prefill sum/mean {fmt(pf.get('sum'), '.1f')}/{fmt(pf.get('mean'), '.3f')} s decode sum/mean "
+                       f"{fmt(dc.get('sum'), '.1f')}/{fmt(dc.get('mean'), '.2f')} s AL {fmt(x['acceptance_length'], '.4f')}")
+        return "\n".join(out)
+    for k, c in (r.get("metrics_check") or {}).items():
+        out.append(" rank%s metrics check: " % k + ", ".join(f"{n}={fmt(v, '.1f') if isinstance(v, float) else v}"
+                                                         for n, v in c.items()))
+    for k, q in r["time_refinement"].items():
+        out.append(f" rank{k} time refinement: {q['prefill_lines']} Prefill lines in {q['prefill_chains']} chain(s), "
+                   f"widest offset {q['prefill_offset_width_max_s'] * 1e3:.1f} ms; {q['decode_lines']} Decode lines, "
+                   f"{q['decode_estimated']} estimated (sum {q['decode_estimate_sum_s']:.1f} s against the stamps' "
+                   f"{q['decode_stamp_span_s']:.0f} s), {q['decode_clamped']} clamped")
+    return "\n".join(out)
+
+
+def log_engine(log):
+    """Which server wrote ``log``, by its batch lines: "tokenspeed", "sglang" (scheduler Prefill/Decode batch lines),
+    "vllm" (periodic stats lines) or None (none of them)."""
+    import engine_logs as EL
+    with open(log, errors="replace") as fh:
+        lines = fh.readlines()
+    if any(e["kind"] in ("Prefill", "Mix", "Decode") for e in parse_lines(lines)):
+        return "tokenspeed"
+    if any(EL.SGL_RE.search(EL.ANSI.sub("", line)) for line in lines):
+        return "sglang"
+    if any(EL.parse_vllm_line(line, 2026) for line in lines):
+        return "vllm"
+    return None
+
+
+def refuse_foreign_log(log):
+    """--engine tokenspeed on a log with no TokenSpeed batch line: one line naming the engine it looks like."""
+    engine = log_engine(log)
+    if engine == "tokenspeed":
+        return
+    hint = {"sglang": "it looks like an SGLang log (scheduler 'Prefill batch' / 'Decode batch' lines): give --engine "
+                      "sglang --decode-log-interval N",
+            "vllm": "it looks like a vLLM log (periodic stats lines): give --engine vllm (with --server-metrics)"}
+    raise SystemExit(f"e2e_decompose.py: --engine tokenspeed: {log} has no TokenSpeed batch line; "
+                     + hint.get(engine, "no SGLang or vLLM batch/stats line either"))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--log", action="extend", nargs="+", default=[], help="server log slice(s) (repeatable)")
+    ap.add_argument("--evalscope", action="append", default=[], help="evalscope perf output dir per --log")
+    ap.add_argument("--label", action="append", default=[])
+    ap.add_argument("--benchmark-json", help="amd-tracking EvalScope matrix benchmark.json: slice the --server-log "
+                    "per phase into --slices-dir and decompose every phase")
+    ap.add_argument("--server-log", action="append", default=[], help="whole server log(s) for --benchmark-json")
+    ap.add_argument("--slices-dir")
+    ap.add_argument("--prompt-tokens", type=int, default=None,
+                    help="request prompt length (default: the most common one >= 1000); with --predict, L")
+    ap.add_argument("--decode-log-interval", type=int, help="rounds per Decode line, for per-round times")
+    ap.add_argument("--markdown", action="store_true", help="also print one table row per run")
+    ap.add_argument("--window-from-aiperf", action="append", default=[],
+                    help="AIPerf profile_export.jsonl per --log: decompose only its profiling phase (first request start "
+                         "to last request end) instead of the start/end rules (variable-length agentic runs)")
+    ap.add_argument("--step-table", action="store_true",
+                    help="also give decode round time by running batch and context (needs --decode-log-interval)")
+    ap.add_argument("--out-json")
+    eg = ap.add_argument_group("reference engines (engine_logs.py)")
+    eg.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm"), default="tokenspeed",
+                    help="the server whose log --log is (default tokenspeed). sglang: its scheduler batch "
+                         "lines (needs --decode-log-interval, SGLang's default 40), same fields and modes; vllm: its "
+                         "stats lines and, per DP rank, its Prometheus metrics (--server-metrics)")
+    eg.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the reference engine's naive local log times (default the run record's time "
+                         "zone, else this process's TZ)")
+    ap.add_argument("--run-record", metavar="RUN_JSON",
+                    help="manage_server.py run.json / server.json whose server_time_zone the --log local times use "
+                         "(TokenSpeed's and the reference engines'; default: the one beside the first --log, when it "
+                         "has one; --log-utc-offset overrides it)")
+    eg.add_argument("--log-year", type=int, help="year of vLLM's MM-DD stamps (default the window's)")
+    eg.add_argument("--server-metrics", action="append", default=[], metavar="SERVER_METRICS_EXPORT_JSON",
+                    help="per --log: AIPerf's server_metrics_export.json (Prometheus scrapes over the profiling phase)")
+    eg.add_argument("--metrics-snapshot", action="append", default=[], metavar="FIRST,LAST",
+                    help="per --log: two Prometheus text snapshots of /metrics (window start, end) instead")
+    eg.add_argument("--metrics-endpoint", help="substring of the scraped endpoint URL to read (default: engine_logs rule)")
+    eg.add_argument("--parts-table", action="store_true",
+                    help="print which breakdown parts each engine's records give (exact / approximate / missing) and exit")
+    ap.add_argument("--predict-intvty", action="store_true",
+                    help="with --step-table: predict median and P90 interactivity from the step table and the "
+                         "achieved acceptance (batch-1 step by context bucket, batch-2 term for decode overlap) over "
+                         "the requests of --intvty-export (default: the run's --window-from-aiperf export), beside "
+                         "the export's own ITL percentiles; prints the decode-token share by context")
+    ap.add_argument("--intvty-export", action="append", default=[],
+                    help="profile_export.jsonl whose requests --predict-intvty predicts, per --log (e.g. the full "
+                         "run's export when --window-from-aiperf is a shortened one)")
+    ap.add_argument("--samples", action="append", default=[], metavar="SAMPLES_JSONL",
+                    help="amd-tracking gpu_admission.py samples.jsonl (repeatable: load window and measurement windows): "
+                    "add gpu_activity (per GPU busy, own cu_occupancy, queues, SDMA delta) before, during and after "
+                    "every prefill_to_decode_gap_s stall")
+    ap.add_argument("--samples-window", type=float, default=2.0, help="seconds of the before/after windows (default 2)")
+    ap.add_argument("--samples-margin", type=float, default=1.0,
+                    help="seconds trimmed from each end of the stall window (default 1)")
+    ac = ap.add_argument_group("--accept-split")
+    ac.add_argument("--accept-split", action="append", default=[], metavar="LABEL=BENCHMARK_JSON",
+                    help="split each run's latency gap to the first into TTFT and decode parts, and with "
+                    "--accept-decompose, --decode-log-interval and per-request acceptance the decode part into step, "
+                    "acceptance and other")
+    ac.add_argument("--accept-decompose", action="append", default=[], metavar="LABEL=JSON")
+    ac.add_argument("--accept-server-log", action="append", default=[], metavar="LABEL=LOG")
+    ac.add_argument("--accept-requests", action="append", default=[], metavar="LABEL=JSONL")
+    ap.add_argument("--gap-table", action="append", default=[], metavar="LABEL=JSON[,PRESSURE_JSON]",
+                    help="instead of a decomposition: the gap table of one-run decompositions of this tool (any --engine) "
+                    "at the same load, the first LABEL the reference; per part (time and window share per DP rank, "
+                    "rounds, tokens, round ms, running batch, queue, KV use, prefix-cache share, acceptance) each "
+                    "value and X / REF, decode step ms at matched running batch, each interval fit's decode round at "
+                    "REF's median running batch, and the time part with the largest excess over REF; PRESSURE_JSON is "
+                    "batch_log.py pressure --json of the same log and window (running batch, queue share, KV use)")
+    ap.add_argument("--point-table", action="extend", nargs="+", default=[], metavar="JSON",
+                    help="instead of a decomposition: per run of this tool's JSON(s), busiest rank's chunks x median "
+                    "chunk ms, full-batch decode round ms (Decode-line gap / --decode-log-interval, upper median over "
+                    "ranks) and max prefill_to_decode_gap_s over ranks")
+    cm = ap.add_argument_group("--chunk-model")
+    cm.add_argument("--chunk-model", action="store_true", help="chunk-time line fit (with its fixed share a/t(x) and [min, max] over repetitions) and chunk-size/placement what-ifs")
+    cm.add_argument("--chunk-fit", action="append", default=[], metavar="NAME=JSON[,JSON]", help="fit a line from this tool's JSON(s); "
+                    "reports fixed_share and the a, b and fixed-share [min, max] over repetition indexes (spread)")
+    cm.add_argument("--chunk-line", action="append", default=[], metavar="NAME=A_MS:B_US", help="a stated line")
+    cm.add_argument("--chunk-scenario", action="append", default=[], metavar="NAME=LINE:CHUNK:GROUPS[:DECODE]")
+    cm.add_argument("--concurrency-list", help="comma-separated concurrencies for --chunk-model")
+    pr = ap.add_argument_group("--predict")
+    pr.add_argument("--predict", action="store_true", help="prediction and what-ifs instead of decomposition")
+    pr.add_argument("--runs", action="append", default=[], help="CFG=JSON written by this tool (repeatable)")
+    pr.add_argument("--prefill", action="append", default=[], help="NAME=run_evalscope_matrix.py --prefill-summary benchmark.json")
+    pr.add_argument("--tpot", action="append", default=[], help="NAME=CFG:MS or NAME=CFG:CSV@POINT (report_retained_kv.py --repetitions-only table): decode time per output token")
+    pr.add_argument("--acceptance", action="append", default=[], help="CFG=A: what-if acceptance")
+    pr.add_argument("--requests", type=int)
+    pr.add_argument("--output-tokens", type=int)
+    pr.add_argument("--concurrency", type=int)
+    a = ap.parse_args()
+    from batch_log import apply_record_time_zone
+    apply_record_time_zone(a, a.log or a.server_log)
+    if a.parts_table:
+        import engine_logs
+        print(engine_logs.parts_markdown(), end="")
+        return
+    if a.gap_table:
+        specs = []
+        for x in a.gap_table:
+            label, paths = split_spec(x, "--gap-table")
+            path, _, ppath = paths.partition(",")
+            specs.append((label, path, ppath or None))
+        res = gap_table(specs)
+        if a.out_json:
+            json.dump(res, open(a.out_json, "w"), indent=1)
+        print(gap_table_markdown(res), end="")
+        return
+    if a.point_table:
+        if not a.decode_log_interval:
+            ap.error("--point-table needs --decode-log-interval")
+        rows = point_table(a.point_table, a.decode_log_interval)
+        if a.out_json:
+            json.dump(rows, open(a.out_json, "w"), indent=1)
+        print("\n".join(point_table_lines(rows)))
+        return
+    if a.accept_split:
+        if a.accept_decompose and not a.decode_log_interval:
+            ap.error("--accept-decompose needs --decode-log-interval")
+        multi = lambda xs, flag: {k: [v] for k, v in (split_spec(x, flag) for x in xs)}
+        res = accept_split([split_spec(x, "--accept-split") for x in a.accept_split],
+                           dict(split_spec(x, "--accept-decompose") for x in a.accept_decompose),
+                           a.decode_log_interval, multi(a.accept_server_log, "--accept-server-log"),
+                           multi(a.accept_requests, "--accept-requests"),
+                           [int(c) for c in a.concurrency_list.split(",")] if a.concurrency_list else None)
+        if a.out_json:
+            json.dump(res, open(a.out_json, "w"), indent=1)
+        print(accept_split_markdown(res), end="")
+        return
+    if a.chunk_model:
+        if not a.chunk_scenario or not a.prompt_tokens or not a.output_tokens or not a.concurrency_list:
+            ap.error("--chunk-model needs --chunk-scenario, --prompt-tokens, --output-tokens and --concurrency-list")
+        res = chunk_model([split_spec(x, "--chunk-fit") for x in a.chunk_fit],
+                          [split_spec(x, "--chunk-line") for x in a.chunk_line],
+                          [split_spec(x, "--chunk-scenario") for x in a.chunk_scenario],
+                          [int(c) for c in a.concurrency_list.split(",")], a.prompt_tokens, a.output_tokens,
+                          a.decode_log_interval)
+        if a.out_json:
+            json.dump(res, open(a.out_json, "w"), indent=1)
+        print(chunk_model_markdown(res), end="")
+        return
+    if a.predict:
+        missing = [f for f in ("runs", "prefill", "requests", "prompt_tokens", "output_tokens", "concurrency",
+                               "decode_log_interval") if not getattr(a, f)]
+        if missing:
+            ap.error("--predict needs " + ", ".join("--" + f.replace("_", "-") for f in missing))
+        main_predict(a)
+        return
+    if not a.out_json:
+        ap.error("--out-json is required")
+    if a.benchmark_json:
+        if not a.server_log or not a.slices_dir:
+            ap.error("--benchmark-json needs --server-log and --slices-dir")
+        windows = phase_windows(a.benchmark_json)
+        a.log = write_slices(a.server_log, windows, a.slices_dir)
+        a.label = [w[0] for w in windows]
+        a.evalscope = [w[1] for w in windows]
+    if not a.log:
+        ap.error("give --log or --benchmark-json")
+    runs = []
+    if a.step_table and not a.decode_log_interval:
+        ap.error("--step-table needs --decode-log-interval")
+    if a.predict_intvty and (not a.step_table or len(a.intvty_export or a.window_from_aiperf) < len(a.log)):
+        ap.error("--predict-intvty needs --step-table and, per --log, --intvty-export or --window-from-aiperf")
+    if a.engine == "tokenspeed" and (a.server_metrics or a.metrics_snapshot):
+        ap.error("--server-metrics / --metrics-snapshot are read for --engine sglang or vllm")
+    if a.engine == "sglang" and not a.decode_log_interval:
+        ap.error("--engine sglang needs --decode-log-interval (the server's --decode-log-interval; SGLang's default 40)")
+    if a.engine == "vllm" and (a.step_table or a.predict_intvty):
+        ap.error("--engine vllm: no per-round lines for --step-table / --predict-intvty")
+    for i, lg in enumerate(a.log):
+        win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
+        if a.engine != "tokenspeed":
+            r = engine_run(a, i, lg, win)
+            if r["engine"] == "vllm":
+                runs.append(r)
+                continue
+            evs = r.pop("_events")
+        else:
+            refuse_foreign_log(lg)
+            r, evs = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval), None
+        for w in r["warnings"]:
+            print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
+        if a.step_table:
+            r["step_table"] = step_table(lg, a.decode_log_interval, win, events=evs)
+        if a.predict_intvty:
+            r["intvty_prediction"] = predict_intvty(r["step_table"], (a.intvty_export or a.window_from_aiperf)[i])
+        r["label"] = a.label[i] if i < len(a.label) else os.path.basename(lg)
+        if i < len(a.evalscope):
+            es = evalscope(a.evalscope[i]); r["evalscope"] = es
+            if es:
+                n = es["Total Requests"]
+                pred = r["sum"]["max_rank_prefill_plus_decode_plus_between_wave_idle_s"]
+                busiest = busiest_rank(r["ranks"])[1]
+                model = busiest["prefill_time_chunk_model_s"] + busiest["decode_time_s"] + busiest["idle_between_waves_s"]
+                r["reconciliation"] = {
+                    "busiest_rank_model_s (chunks x median chunk + decode + between-wave idle)": model,
+                    "span_minus_model_s (prefill stalls/overheads)": r["server_span_s"] - model,
+                    "req_per_s_model": n / model,
+                    "evalscope_test_duration_s": es["Test Duration (s)"], "server_span_s": r["server_span_s"],
+                    "client_minus_server_s": es["Test Duration (s)"] - r["server_span_s"],
+                    "predicted_busiest_rank_prefill_plus_decode_plus_between_wave_idle_s": pred,
+                    "predicted_minus_server_span_s": pred - r["server_span_s"],
+                    "req_per_s_evalscope": es["Req Throughput (req/s)"],
+                    "req_per_s_server_span": n / r["server_span_s"],
+                    "req_per_s_predicted_busiest_rank": n / pred}
+        runs.append(r)
+    line_runs = [r for r in runs if r.get("engine") != "vllm"]  # runs with per-round lines (not vLLM's)
+    if a.samples:
+        attach_samples(line_runs, load_samples(a.samples), a.samples_window, a.samples_margin)
+    json.dump(runs, open(a.out_json, "w"), indent=1, default=str)
+    for r in runs:
+        if r.get("engine") == "vllm":
+            print(engine_summary_lines(r))
+            continue
+        print("==", r["label"], "span %.2f s" % r["server_span_s"], json.dumps(r.get("reconciliation"), default=str))
+        if r.get("engine") == "sglang":
+            print(engine_summary_lines(r))
+        for k, x in r["ranks"].items():
+            p2d = x["prefill_to_decode_gap_s"]
+            print(f" rank{k}: req={x['requests_by_prefill_tokens']} chunks={x['prefill_chunks']} "
+                  f"prefill={x['prefill_time_s']:.2f}s ({fmt(x['prefill_tok_per_s_while_prefilling'], '.0f')} tok/s, chunk med {x['chunk_time_s']['median']*1e3:.1f} ms over {x['chunk_time_s']['n']} gaps) "
+                  f"decode={x['decode_time_s']:.2f}s ({fmt(x['decode_tok_per_s_while_decoding'], '.1f')} tok/s, logged {x['decode_tokens_logged']:.0f}/{x['decode_tokens_expected']}) "
+                  f"idle={x['idle_s']:.2f}s (between waves {x['idle_between_waves_s']:.2f}) "
+                  + (f"unattributed={x['unattributed_s']:.2f}s hidden-decode={x['prefill_gap_excess']['hidden_decode_s']:.2f}s "
+                     if x.get('prefill_gap_excess') else "")
+                  + (f"peer-wait={x['peer_wait_s']:.2f}s fit-residual={x['interval_fit_residual_s']:.2f}s "
+                     if x.get('interval_fit') else "") + f"stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
+                  + (f"finish-split={x['finish_split_gaps']['n']} ({x['finish_split_gaps']['from_prefill']} from prefill) "
+                     if x.get('finish_split_gaps') else "") + f"p2d={p2d['n']}/{fmt(p2d['median'], '.2f')}/{fmt(p2d['max'], '.2f')}s stalls {len(p2d['stalls'])} tail={x['tail_after_last_line_s']:.2f} lag0={x['first_line_lag_s']:.2f} end={x['estimated_rank_end_s']:.2f} bs={x['decode_batch_size_lines']}")
+    for line in stall_activity_lines(line_runs):
+        print(line)
+    if a.markdown and line_runs:
+        print(markdown(line_runs, a.decode_log_interval), end="")
+    for r in runs:
+        if "step_table" in r:
+            print("== step table", r["label"], json.dumps(r["step_table"]["prefill_held"]))
+            for k, x in r["step_table"]["ranks"].items():
+                print(f" rank{k}: long clean gaps={x['long_clean_gaps']['n']} excess={x['long_clean_gaps']['excess_s']:.2f}s "
+                      + " ".join(f"{g['end_utc']}/{g['gap_s']:.2f}s" for g in x['long_clean_gaps']['gaps']))
+                print(f" rank{k}: prefill-held gaps={x['prefill_held_gaps']} "
+                      f"prefill rounds with decode resident={x['prefill_rounds_with_decode_resident']}")
+            print(step_markdown(r["step_table"]), end="")
+    if a.predict_intvty:
+        print("== interactivity prediction (--predict-intvty)")
+        print(predict_intvty_markdown([(r["label"], r["intvty_prediction"]) for r in runs]), end="")
+
+
+if __name__ == "__main__":
+    main()

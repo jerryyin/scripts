@@ -1,0 +1,3284 @@
+#!/usr/bin/env python3
+"""Start and stop an inference server through a provenance-bound process group.
+
+start waits for the GPU set to be idle (KFD owners and, with --host-lock, a host-wide flock),
+runs the command file in its own session with GPU_IDS and HIP_VISIBLE_DEVICES set, and records
+the process identity in the state file. stop signals only that recorded group and records when and
+why. guard blocks until a deadline and then stops the server if it is still the one started; run
+it in the background as a safety net for unattended work. run = start, then each --client-command
+in order (own session, logs in --run-dir), then stop on every exit path (success, client failure,
+--deadline-utc, SIGINT/SIGTERM, the server's death: status server-died), check the server group is empty
+and write --run-dir/run.json.
+run --measure NAME=CMD is a measured client: measurement_record begin, gpu_admission window start
+(the server's process group as own), CMD, window stop, measurement_record finish --admission; its
+files are in --run-dir/measure/NAME. A matrix client (a benchmark.json among its --measure-result files)
+is judged over its measured ladders (gpu_admission.span_verdict, MEASURED_SPAN_RULE:
+measure/NAME/admission-measured/verdict.json, the whole window's verdict kept in admission/). With
+--load-window, a start whose load window is not admissible only through sampler gaps with no foreign
+process is kept (not retried); every measured client gets a point verdict
+(measure/NAME/point-verdict.json, gpu_admission.point_verdict: load window, tolerated gaps, the KV pool against
+the --kv-table value for --kv-layout, --start-method and the TokenSpeed commit, the measurement window), passed
+to measurement_record finish --point-verdict and listed in run.json "points". run --config FILE expands a serving configuration
+(config/serving/<model>/*.json: layout recipe + recipe_env variant, server settings, clients; a matrix
+client with workload "model" takes the model configuration's canonical workload, random-token prompts
+by default) into run options (--client-command / --measure steps given beside it run after the
+configuration's clients, on the same load); run --require-tokenspeed-commit SHA / --require-clean-tokenspeed
+refuse to start (status tokenspeed-source-refused, nothing started) unless --tokenspeed-source is at SHA / has no
+change, recorded in run.json tokenspeed_source_check (with --config they are passed into the run, so an emitted
+job checks when it executes); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
+and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
+acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
+
+Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
+skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
+owner of server start/stop and of the serving job. Its differences from that file:
+- AMD_TRACKING_ROOT (required) names the amd-tracking checkout whose measurement_record.py,
+  run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
+  uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
+  checkout holding it. An emitted job exports the value it was emitted with.
+- GPU admission is the toolkit's port beside this file (serving/gpu_admission.py, whose drm-vram-importer
+  attribution counts our own UMBP KV-offload server as ours); a copy in amd-tracking's own place keeps
+  amd-tracking's apps/shared/gpu_admission.py.
+- run --config --recipe-root DIR: the configuration's recipe is DIR/<model>/<recipe> (default amd-tracking's
+  apps/inference_engine_benchmark/recipes), e.g. this directory's recipes/ for the reference engines'
+  (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh and a
+  DIR/*-common.sh the recipe itself sources (`/../NAME`).
+- Reference-engine recipes: a recipe whose --print-argv record names an "engine" other than tokenspeed
+  (recipes/reference-recipe-common.sh) starts no `ts`, so its emitted job does not require TS_BIN; its
+  "metrics_url" is the engine's Prometheus endpoint of the infx-agentic clients (AIPERF_SERVER_METRICS_URLS)
+  and an infx-agentic client's framework must be that engine; AIPERF_REQUIRED_SERVER_METRIC_PREFIX is
+  "<framework>:".
+- With --config, the toolkit checkout holding this file is a measured repository (--measure-repo
+  serving-tools=...) beside amd-tracking.
+- Host memory (HOST_MEMORY_RULE): every start records the server's host-memory need per rank (--host-memory-need-bytes,
+  a configuration's server.host_memory_need_bytes, or derived from the recipe record), every host NUMA node's memory,
+  each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
+  start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
+  under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
+  caller to re-queue.
+- stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
+  server's GPUs (vram_release in server.json and the stop result).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+
+
+# Where amd-tracking keeps this file; a copy there uses the checkout holding it.
+AMD_TRACKING_PLACE = ("skills", "inference_engine", "benchmark", "scripts")
+
+
+def amd_tracking_root() -> Path:
+    """The amd-tracking checkout this script uses: AMD_TRACKING_ROOT, required unless this file is in
+    amd-tracking's own place (AMD_TRACKING_PLACE), where it is the checkout holding the file."""
+    configured = os.environ.get("AMD_TRACKING_ROOT")
+    here = Path(__file__).resolve().parent
+    if configured:
+        root = Path(configured).resolve()
+    elif here.parts[-len(AMD_TRACKING_PLACE):] == AMD_TRACKING_PLACE:
+        root = here.parents[len(AMD_TRACKING_PLACE) - 1]
+    else:
+        raise SystemExit(
+            "manage_server.py: set AMD_TRACKING_ROOT to the amd-tracking checkout it uses "
+            "(apps/shared/gpu_admission.py, measurement_record.py, the EvalScope matrix, config/)"
+        )
+    if not (root / "apps/shared/gpu_admission.py").is_file():
+        raise SystemExit(
+            f"manage_server.py: {root} is not an amd-tracking checkout (apps/shared/gpu_admission.py); "
+            "set AMD_TRACKING_ROOT"
+        )
+    return root
+
+
+REPOSITORY_ROOT = amd_tracking_root()
+# The checkout holding this file when it is not amd-tracking itself (the toolkit port), else None.
+SERVING_TOOLS_ROOT = (
+    None if Path(__file__).resolve().is_relative_to(REPOSITORY_ROOT) else Path(__file__).resolve().parent
+)
+AMD_SCRIPTS_DIR = REPOSITORY_ROOT / "skills/inference_engine/benchmark/scripts"
+# GPU admission: the toolkit's port beside this file (serving/gpu_admission.py, whose attribution counts our own
+# UMBP server as ours); a copy in amd-tracking's own place keeps amd-tracking's apps/shared/gpu_admission.py.
+GPU_ADMISSION_PATH = (
+    REPOSITORY_ROOT / "apps/shared/gpu_admission.py"
+    if SERVING_TOOLS_ROOT is None
+    else SERVING_TOOLS_ROOT / "gpu_admission.py"
+)
+APP_DIR = REPOSITORY_ROOT / "apps/inference_engine_benchmark"
+MATRIX_PATH = AMD_SCRIPTS_DIR / "run_evalscope_matrix.py"
+MEASUREMENT_RECORD = REPOSITORY_ROOT / "apps/shared/measurement_record.py"
+# `uv pip freeze` of the EvalScope client venv (EvalScope 1.11.1) that serving jobs check or build.
+EVALSCOPE_LOCK_PATH = AMD_SCRIPTS_DIR / "evalscope-requirements.lock.txt"
+CORPUS_PATH = (
+    REPOSITORY_ROOT / "skills/inference_engine/retained-kv/scripts/prepare_token_corpus.py"
+)
+
+
+def load_gpu_admission():
+    spec = importlib.util.spec_from_file_location("gpu_admission", GPU_ADMISSION_PATH)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load GPU admission helper: {GPU_ADMISSION_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+GPU_ADMISSION = load_gpu_admission()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    start = subparsers.add_parser("start")
+    add_start_arguments(start)
+    run = subparsers.add_parser(
+        "run", help="start, run client commands against the server, always stop (one job)"
+    )
+    add_start_arguments(run, required=False)
+    run.add_argument("--run-dir", type=Path)
+    run.add_argument(
+        "--client-command",
+        action=StepAction,
+        dest="steps",
+        default=[],
+        help="shell command run with bash -c after readiness, in order (repeatable); "
+        "SERVER_BASE_URL, MANAGE_SERVER_STATE_FILE, MANAGE_SERVER_PGID (server group) and MANAGE_SERVER_GPUS are exported",
+    )
+    run.add_argument(
+        "--measure",
+        action=StepAction,
+        dest="steps",
+        metavar="NAME=COMMAND",
+        help="measured client, in order with --client-command: own admissibility window "
+        "(gpu_admission.py window, server group as own) and measurement record",
+    )
+    run.add_argument(
+        "--server-env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="variable for the server command only (recipe variant, MODEL_PATH, SERVER_PORT); with --config "
+        "only a variable the configuration names in host_server_env (a host path such as TOKENIZER_PATH)",
+    )
+    measure = run.add_argument_group("measured clients (--measure)")
+    measure.add_argument(
+        "--measurement-record",
+        type=Path,
+        default=MEASUREMENT_RECORD,
+        help="provenance recorder (default: apps/shared/measurement_record.py)",
+    )
+    measure.add_argument("--measure-repo", action="append", default=[], metavar="NAME=PATH")
+    measure.add_argument("--measure-tool", action="append", default=[], metavar="PATH")
+    measure.add_argument(
+        "--measure-result",
+        action="append",
+        default=[],
+        metavar="NAME=GLOB",
+        help="files of measured client NAME added to its record as results (glob, ** allowed)",
+    )
+    measure.add_argument("--measure-note", default="")
+    measure.add_argument("--window-interval", type=float, default=0.5)
+    measure.add_argument(
+        "--window-gpu-count", type=int, help="GPUs on the host (default --gpu-count)"
+    )
+    measure.add_argument(
+        "--drm-root", type=Path, help="DRM root of the window (default /sys/class/drm)"
+    )
+    measure.add_argument(
+        "--gpu-attribution",
+        choices=("drm-vram", "placement"),
+        help="how every admission window attributes KFD PIDs to the server (gpu_admission.ATTRIBUTION_MODES; "
+        "default drm-vram; a configuration's server.gpu_attribution): placement (gpu_admission.PLACEMENT_RULE) "
+        "for a PID-namespaced container run alone on all GPUs of the host, which also records the KFD owners "
+        "left after the stop in run.json after_stop and makes every point inadmissible when one is left",
+    )
+    load = run.add_argument_group("server load (admissibility and KV capacity)")
+    load.add_argument(
+        "--load-window",
+        action="store_true",
+        help="open an admissibility window at the server's spawn (server group as own) and stop it at readiness; "
+        "its verdict is recorded in run.json and embedded in every measured client's record (finish --load-admission), "
+        "so a foreign arrival during the load makes every record of this server not admissible",
+    )
+    load.add_argument(
+        "--attention-dp",
+        type=int,
+        default=1,
+        help="attention data-parallel size of the server (one KV pool per DP rank) for the capacity total",
+    )
+    load.add_argument(
+        "--min-token-capacity",
+        type=int,
+        help="after readiness, stop the run with status capacity-below-minimum (or capacity-unknown) "
+        "before any client when the smallest per-rank KV token_capacity in the server log is below this",
+    )
+    load.add_argument(
+        "--kv-table",
+        type=Path,
+        help="kv-capacity table (config/kv-capacity/<model>.json; --config sets it): the expected KV pool per "
+        "layout, start method and TokenSpeed commit for the load-window rule's condition (2)",
+    )
+    load.add_argument("--kv-layout", help="layout key of the kv-capacity table (--config sets it)")
+    load.add_argument(
+        "--start-method",
+        choices=("auto", "unguarded", "guarded"),
+        default="auto",
+        help="how the server was started, for the expected KV pool: guarded = under board/memgate "
+        "(auto: guarded when GPU_HOLD_GATE is set in the server environment)",
+    )
+    load.add_argument(
+        "--tokenspeed-commit",
+        help="TokenSpeed commit the server runs (default: the tokenspeed_head --record, as --config records it)",
+    )
+    load.add_argument(
+        "--require-tokenspeed-commit",
+        metavar="SHA",
+        help="refuse to start (status tokenspeed-source-refused) unless --tokenspeed-source is at this full "
+        "commit; checked when run executes, recorded in run.json tokenspeed_source_check",
+    )
+    load.add_argument(
+        "--require-clean-tokenspeed",
+        action="store_true",
+        help="refuse to start (status tokenspeed-source-refused) when `git status --porcelain` of "
+        "--tokenspeed-source lists anything; checked and recorded with --require-tokenspeed-commit",
+    )
+    config = run.add_argument_group("serving configuration (--config)")
+    config.add_argument(
+        "--config", type=Path, help="serving configuration file (config/serving/<model>/)"
+    )
+    config.add_argument(
+        "--emit-job", type=Path, help="write the gpu-queue job for --config; runs nothing"
+    )
+    config.add_argument(
+        "--recipe-root",
+        type=Path,
+        help="directory of the recipes: the configuration's recipe is RECIPE_ROOT/<model>/<recipe> "
+        "(default: amd-tracking's apps/inference_engine_benchmark/recipes)",
+    )
+    config.add_argument(
+        "--model-path", type=Path, help="checkpoint (MODEL_PATH of the recipe, tokenizer)"
+    )
+    config.add_argument(
+        "--tokenspeed-source", type=Path, help="TokenSpeed checkout (GSM8K eval config, corpus)"
+    )
+    config.add_argument(
+        "--client-venv", type=Path, help="EvalScope venv (bin/python, bin/evalscope)"
+    )
+    config.add_argument(
+        "--evalscope-lock",
+        type=Path,
+        default=EVALSCOPE_LOCK_PATH,
+        help="requirements lock the job checks (or builds) the venv against "
+        "(default: the committed evalscope-requirements.lock.txt next to this script)",
+    )
+    config.add_argument(
+        "--token-corpus", type=Path, help="prepare_token_corpus.py --format git-docs output"
+    )
+    config.add_argument(
+        "--inferencex",
+        type=Path,
+        help="InferenceX checkout (its inferencex-e2e/infx runs the infx-agentic clients)",
+    )
+    config.add_argument(
+        "--env-file", type=Path, action="append", default=[], help="file the job sources"
+    )
+    config.add_argument(
+        "--recipe-env",
+        action="append",
+        default=[],
+        metavar="RECIPE_NAME=VALUE",
+        help="override one RECIPE_* variable of the configuration's recipe_env for this run (repeatable; e.g. "
+        "RECIPE_DECODE_LOG_INTERVAL=1 for a step table); recorded in run.json, and the kv-capacity layout is "
+        "looked up with the override, so a variant no table entry measured gives no-expected-value",
+    )
+    config.add_argument(
+        "--server-port",
+        type=int,
+        help="override the configuration's server port; an attention-DP recipe's DIST_INIT_ADDR moves with it "
+        "(127.0.0.1:<port - 90>) unless the configuration sets DIST_INIT_ADDR",
+    )
+    config.add_argument(
+        "--client",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="run only this configured client (repeatable; configuration order is kept; unknown names are "
+        "refused); recorded in the job header and in run.json selected_clients",
+    )
+    run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
+    run.add_argument(
+        "--deadline-utc",
+        help="stop clients and server at this ISO 8601 time; with --config "
+        "--emit-job it is written into the job (SERVING_DEADLINE_UTC in the job's environment overrides it)",
+    )
+    run.add_argument("--stop-grace-seconds", type=float, default=180.0)
+    run.add_argument(
+        "--record",
+        action="append",
+        default=[],
+        metavar="NAME=COMMAND",
+        help="shell command whose output is recorded in run.json before the start (repeatable); it runs with the "
+        "--server-env variables, as the server command does (without GPU_IDS / HIP_VISIBLE_DEVICES)",
+    )
+    run.add_argument(
+        "--gpu-processes-command",
+        help="shell command listing GPU processes, recorded before the start and after the stop",
+    )
+    stop = subparsers.add_parser("stop")
+    stop.add_argument("--state-file", type=Path, required=True)
+    stop.add_argument("--grace-seconds", type=float, required=True)
+    stop.add_argument("--reason", default="manual")
+    stop.add_argument("--execute", action="store_true")
+    stop.add_argument(
+        "--vram-release-seconds",
+        type=float,
+        default=VRAM_RELEASE_SECONDS,
+        help="after the group is gone, wait at most this long until no KFD process of our group holds VRAM on the "
+        "server's GPUs (recorded as vram_release; 0: no wait)",
+    )
+    guard = subparsers.add_parser(
+        "guard", help="stop the started server at a deadline unless it is already gone"
+    )
+    guard.add_argument("--state-file", type=Path, required=True)
+    guard.add_argument("--deadline-utc", required=True, help="ISO 8601, e.g. 2026-11-10T06:00:00Z")
+    guard.add_argument("--grace-seconds", type=float, required=True)
+    guard.add_argument("--poll-seconds", type=float, default=10.0)
+    status = subparsers.add_parser("status")
+    status.add_argument("--state-file", type=Path, required=True)
+    acceptance = subparsers.add_parser(
+        "infx-acceptance",
+        help="write the speculative acceptance an infx-agentic point achieved beside its result",
+    )
+    acceptance.add_argument("--result-dir", type=Path, required=True, help="the point's RESULT_DIR")
+    acceptance.add_argument("--inferencex", type=Path, required=True, help="InferenceX checkout")
+    acceptance.add_argument("--engine", default="tokenspeed", help="InferenceX spec_decode READERS key")
+    acceptance.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.command == "run" and args.config is None:
+        missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
+        if missing:
+            parser.error(
+                "run needs "
+                + ", ".join("--" + name.replace("_", "-") for name in missing)
+                + " (or --config)"
+            )
+    if (
+        args.command == "run"
+        and args.config is None
+        and getattr(args, "gpu_attribution", None) == "placement"
+        and len(args.gpu_ids) < (args.window_gpu_count or args.gpu_count)
+    ):
+        # gpu_admission.PLACEMENT_RULE needs every GPU of the host: on fewer, no window can admit the load,
+        # so the start would only be retried and every point be inadmissible
+        parser.error(
+            f"--gpu-attribution placement needs every GPU of the host: {len(args.gpu_ids)} --gpu-ids of "
+            f"{args.window_gpu_count or args.gpu_count} (--window-gpu-count or --gpu-count); use drm-vram"
+        )
+    if args.command == "run" and args.emit_job is not None and args.config is None:
+        parser.error("--emit-job needs --config")
+    if args.command == "run" and (args.require_tokenspeed_commit or args.require_clean_tokenspeed):
+        if args.tokenspeed_source is None:
+            parser.error(
+                "--require-tokenspeed-commit/--require-clean-tokenspeed need --tokenspeed-source"
+            )
+        if args.require_tokenspeed_commit and not re.fullmatch(
+            r"[0-9a-f]{40}", args.require_tokenspeed_commit
+        ):
+            parser.error("--require-tokenspeed-commit needs a full 40-digit commit hash")
+    return args
+
+
+START_REQUIRED = (
+    "command_file",
+    "state_file",
+    "stdout_log",
+    "stderr_log",
+    "health_url",
+    "timeout_seconds",
+    "poll_seconds",
+    "gpu_topology_root",
+    "gpu_process_root",
+    "proc_root",
+    "gpu_count",
+    "gpu_ids",
+    "gpu_poll_seconds",
+    "gpu_timeout_seconds",
+)
+
+
+class StepAction(argparse.Action):
+    """--client-command and --measure append to one ordered list of client steps."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        steps = list(getattr(namespace, self.dest, None) or [])
+        if option_string == "--measure":
+            name, separator, command = values.partition("=")
+            if not separator or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                parser.error(
+                    f"--measure needs NAME=COMMAND with NAME in [A-Za-z0-9._-]: {values!r}"
+                )
+            if any(step.get("name") == name for step in steps):
+                parser.error(f"--measure name {name} is used twice")
+            steps.append({"measure": True, "name": name, "command": command})
+        else:
+            steps.append({"measure": False, "command": values})
+        setattr(namespace, self.dest, steps)
+
+
+def extra_step_argv(steps: list[dict]) -> list[str]:
+    """--client-command / --measure steps given beside --config, as run options.
+
+    They run after the configuration's own clients, in the order given, on the same server load
+    (e.g. a correctness client the configuration does not define)."""
+    argv: list[str] = []
+    for step in steps:
+        if step["measure"]:
+            argv += ["--measure", f"{step['name']}={step['command']}"]
+        else:
+            argv += ["--client-command", step["command"]]
+    return argv
+
+
+def add_start_arguments(start: argparse.ArgumentParser, required: bool = True) -> None:
+    start.add_argument("--command-file", type=Path, required=required)
+    start.add_argument("--state-file", type=Path, required=required)
+    start.add_argument("--stdout-log", type=Path, required=required)
+    start.add_argument("--stderr-log", type=Path, required=required)
+    start.add_argument("--health-url", required=required)
+    start.add_argument("--timeout-seconds", type=float, required=required)
+    start.add_argument("--poll-seconds", type=float, required=required)
+    start.add_argument("--gpu-topology-root", type=Path, required=required)
+    start.add_argument("--gpu-process-root", type=Path, required=required)
+    start.add_argument("--proc-root", type=Path, required=required)
+    start.add_argument("--gpu-count", type=int, required=required)
+    start.add_argument("--gpu-ids", type=int, nargs="+", required=required)
+    start.add_argument("--gpu-poll-seconds", type=float, required=required)
+    start.add_argument("--gpu-timeout-seconds", type=float, required=required)
+    start.add_argument(
+        "--ignore-owner-max-vram-bytes",
+        type=int,
+        default=None,
+        help="admit the GPU set despite KFD owners whose VRAM on every target GPU is at most "
+        "this many bytes (recorded as ignored_owners in the admission receipt); larger owners still block",
+    )
+    start.add_argument(
+        "--host-lock",
+        type=Path,
+        action="append",
+        default=[],
+        help="flock file that serializes every GPU on the host; held by another process = busy",
+    )
+    memory = start.add_argument_group("host memory (HOST_MEMORY_RULE; exit status 76 = re-queue)")
+    memory.add_argument(
+        "--host-memory-need-bytes",
+        default="auto",
+        help="bytes the server pins in host memory per rank (each leased GPU), 'auto' (default: derived from the "
+        "recipe's --print-argv record, run --record recipe_argv=...) or 'off' (recorded, not checked)",
+    )
+    memory.add_argument(
+        "--host-memory-margin-bytes",
+        type=int,
+        help="bytes a checked NUMA node and the host keep beyond the need (default: 5%% of each one's MemTotal)",
+    )
+    memory.add_argument(
+        "--host-memory-scope",
+        choices=("gpu-node", "host"),
+        default="gpu-node",
+        help="check each leased GPU's NUMA node and the host (gpu-node, default) or the host alone",
+    )
+    memory.add_argument(
+        "--host-memory-stall-seconds",
+        type=float,
+        default=HOST_MEMORY_STALL_SECONDS,
+        help="window of the load-stall rule (0: off)",
+    )
+    memory.add_argument(
+        "--node-root", type=Path, default=Path("/sys/devices/system/node"), help="host NUMA nodes (sysfs)"
+    )
+    start.add_argument("--execute", action="store_true")
+
+
+# The load's stall window (HOST_MEMORY_RULE): the group's resident memory over the last this many seconds projects
+# the pinning.
+HOST_MEMORY_STALL_SECONDS = 300.0
+
+
+def utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def process_start_ticks(pid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    _, separator, suffix = raw.rpartition(") ")
+    if not separator:
+        raise RuntimeError(f"invalid process stat for PID {pid}")
+    fields = suffix.split()
+    if fields[0] == "Z":
+        return None
+    return int(fields[19])
+
+
+def process_matches(state: dict[str, object]) -> bool:
+    try:
+        pid = int(state["pid"])
+        expected_ticks = int(state["process_start_ticks"])
+        expected_group = int(state["process_group"])
+    except (KeyError, TypeError, ValueError):
+        # Pre-spawn terminal states such as capacity-timeout intentionally have
+        # no process identity. They are valid states, but cannot own a server.
+        return False
+    actual_ticks = process_start_ticks(pid)
+    if actual_ticks != expected_ticks:
+        return False
+    try:
+        return os.getpgid(pid) == expected_group
+    except ProcessLookupError:
+        return False
+
+
+def write_state(path: Path, state: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def health_ready(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return 200 <= response.status < 300
+    except (OSError, urllib.error.URLError):
+        return False
+
+
+def wait_for_exit(pid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while process_start_ticks(pid) is not None:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def wait_for_gpu_admission(
+    topology_root: Path,
+    process_root: Path,
+    proc_root: Path,
+    gpu_count: int,
+    gpu_ids: list[int],
+    poll_seconds: float,
+    timeout_seconds: float,
+    host_locks: list[Path] = (),
+    ignore_owner_max_vram_bytes: int | None = None,
+) -> dict[str, object]:
+    if poll_seconds <= 0 or timeout_seconds <= 0:
+        raise ValueError("GPU admission intervals must be positive")
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+    attempts = 0
+    while True:
+        attempts += 1
+        observe_options = (
+            {}
+            if ignore_owner_max_vram_bytes is None
+            else {"ignore_owner_max_vram_bytes": ignore_owner_max_vram_bytes}
+        )
+        observation = GPU_ADMISSION.observe_gpu_set(
+            topology_root,
+            process_root,
+            proc_root,
+            gpu_count,
+            gpu_ids,
+            own_pgids=GPU_ADMISSION.own_pgids_from_environment(),
+            **observe_options,
+        )
+        held = GPU_ADMISSION.held_host_locks(host_locks)
+        ignored = (
+            {
+                "ignored_owners": observation.get("ignored_owners", {}),
+                "ignore_owner_max_vram_bytes": ignore_owner_max_vram_bytes,
+            }
+            if ignore_owner_max_vram_bytes is not None
+            else {}
+        )
+        if observation["status"] == "idle" and not held:
+            return {
+                "status": "idle",
+                "gpu_ids": gpu_ids,
+                "attempts": attempts,
+                "waited_seconds": max(0.0, time.monotonic() - started),
+                **ignored,
+            }
+        now = time.monotonic()
+        if now >= deadline:
+            return {
+                "status": "timeout",
+                "gpu_ids": gpu_ids,
+                "attempts": attempts,
+                "waited_seconds": max(0.0, now - started),
+                **ignored,
+                "error": (
+                    "target GPU set is busy: "
+                    + GPU_ADMISSION.summarize_owners(observation)
+                    + "".join(f" host-lock={path}" for path in held)
+                ),
+            }
+        time.sleep(min(poll_seconds, deadline - now))
+
+
+def process_group_exists(process_group: int) -> bool:
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_for_process_group_exit(process_group: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while process_group_exists(process_group):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def terminate_started_process_group(process_group: int, grace_seconds: float) -> None:
+    """Stop a just-created group whose leader failed during startup.
+
+    This is called synchronously by the process that created the session, so
+    the recorded process group cannot have been recycled while members remain.
+    """
+    if not process_group_exists(process_group):
+        return
+    os.killpg(process_group, signal.SIGINT)
+    if wait_for_process_group_exit(process_group, grace_seconds):
+        return
+    os.killpg(process_group, signal.SIGTERM)
+    if wait_for_process_group_exit(process_group, min(30.0, grace_seconds)):
+        return
+    os.killpg(process_group, signal.SIGKILL)
+    if not wait_for_process_group_exit(process_group, 5.0):
+        raise RuntimeError(f"failed startup group {process_group} did not stop")
+
+
+def terminate_orphaned_process_group(state: dict[str, object], grace_seconds: float) -> None:
+    """Stop members a server left in its group after the leader exited.
+
+    A process-group ID stays reserved while any member is alive, so when the
+    recorded leader PID is gone or a zombie, a live group with that ID is still
+    this server's. A live process at that PID means the group already ended and
+    the PID was reused, so nothing is signalled.
+    """
+    try:
+        pid = int(state["pid"])
+        process_group = int(state["process_group"])
+    except (KeyError, TypeError, ValueError):
+        return
+    if process_group != pid or process_start_ticks(pid) is not None:
+        return
+    terminate_started_process_group(process_group, grace_seconds)
+
+
+def terminate_process_group(state: dict[str, object], grace_seconds: float) -> None:
+    if not process_matches(state):
+        terminate_orphaned_process_group(state, grace_seconds)
+        return
+    process_group = int(state["process_group"])
+    pid = int(state["pid"])
+    os.killpg(process_group, signal.SIGINT)
+    if wait_for_exit(pid, grace_seconds):
+        return
+    if not process_matches(state):
+        return
+    os.killpg(process_group, signal.SIGTERM)
+    if wait_for_exit(pid, min(30.0, grace_seconds)) and wait_for_process_group_exit(
+        process_group, 10.0
+    ):
+        return
+    # A server whose ranks are stuck in a device wait ignores SIGINT and SIGTERM.
+    # Escalate to SIGKILL for exactly the recorded group; a group id stays in use
+    # while any member lives, so it cannot have been recycled.
+    try:
+        os.killpg(process_group, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    if not wait_for_process_group_exit(process_group, 30.0):
+        raise RuntimeError(f"server process group {process_group} did not stop")
+
+
+def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
+    """Admit, spawn, wait for health. on_spawn(state) runs right after the spawn (process group known)."""
+    command_file = args.command_file.resolve()
+    if not command_file.is_file():
+        raise FileNotFoundError(command_file)
+    if args.timeout_seconds <= 0 or args.poll_seconds <= 0:
+        raise ValueError("timeouts must be positive")
+    subprocess.run(["bash", "-n", str(command_file)], check=True)
+    command_text = command_file.read_text(encoding="utf-8")
+    if "GPU_IDS" not in command_text:
+        raise ValueError("server command must consume the admitted GPU_IDS")
+    if re.search(
+        r"^\s*(?:export\s+)?HIP_VISIBLE_DEVICES=[0-9,]+\s*$",
+        command_text,
+        flags=re.MULTILINE,
+    ):
+        raise ValueError("server command must not hardcode HIP_VISIBLE_DEVICES")
+    plan: dict[str, object] = {
+        "schema_version": 1,
+        "action": "start",
+        "execute": args.execute,
+        "command_file": str(command_file),
+        "command_sha256": sha256_file(command_file),
+        "state_file": str(args.state_file.resolve()),
+        "health_url": args.health_url,
+        "gpu_ids": args.gpu_ids,
+        "host_locks": [str(path) for path in args.host_lock],
+        # the roots `stop` reads KFD from (its VRAM-release wait)
+        "gpu_count": args.gpu_count,
+        "gpu_topology_root": str(args.gpu_topology_root),
+        "gpu_process_root": str(args.gpu_process_root),
+        "proc_root": str(args.proc_root),
+    }
+    if not args.execute:
+        return plan
+    if args.state_file.is_file():
+        existing = json.loads(args.state_file.read_text(encoding="utf-8"))
+        if existing.get("status") == "running" and process_matches(existing):
+            raise RuntimeError(f"server already running: {args.state_file}")
+
+    admission = wait_for_gpu_admission(
+        args.gpu_topology_root.resolve(),
+        args.gpu_process_root.resolve(),
+        args.proc_root.resolve(),
+        args.gpu_count,
+        args.gpu_ids,
+        args.gpu_poll_seconds,
+        args.gpu_timeout_seconds,
+        args.host_lock,
+        getattr(args, "ignore_owner_max_vram_bytes", None),
+    )
+    plan["gpu_admission"] = admission
+    if admission["status"] != "idle":
+        state = {**plan, "status": "capacity-timeout"}
+        write_state(args.state_file, state)
+        raise RuntimeError(str(admission["error"]))
+
+    # HOST_MEMORY_RULE before the spawn: the need, every NUMA node's memory, the GPUs' nodes and the time zone.
+    environment = server_environment(args)
+    scope = getattr(args, "host_memory_scope", None) or "gpu-node"
+    margin = getattr(args, "host_memory_margin_bytes", None)
+    node_root = Path(getattr(args, "node_root", None) or NODE_ROOT)
+    need = resolve_host_memory(args, getattr(args, "recipe_record", None))
+    try:
+        gpu_nodes = gpu_numa_nodes(args.gpu_topology_root.resolve(), args.gpu_count, list(args.gpu_ids))
+    except (OSError, RuntimeError, ValueError) as error:
+        gpu_nodes = {str(gpu): None for gpu in args.gpu_ids}
+        need["gpu_nodes_error"] = f"{type(error).__name__}: {error}"
+    memory = host_numa_memory(node_root, args.proc_root.resolve())
+    host_memory = {
+        "rule": HOST_MEMORY_RULE,
+        "need": need,
+        "ranks": len(args.gpu_ids),
+        "scope": scope,
+        "ranks_cpu_bound": False,
+        "margin_bytes": margin,
+        "margin_fraction": None if margin is not None else HOST_MEMORY_MARGIN_FRACTION,
+        "gpu_numa_nodes": gpu_nodes,
+        "at_start": memory,
+        "check": host_memory_check(need, memory, gpu_nodes, scope, margin),
+    }
+    plan["host_memory"] = host_memory
+    plan["server_time_zone"] = server_time_zone(environment)
+    args.host_memory_last = {"host_memory": host_memory, "server_time_zone": plan["server_time_zone"]}
+    if host_memory["check"]["status"] == "refused":
+        reason = host_memory["check"]["reason"]
+        write_state(args.state_file, {**plan, "status": "host-memory-refused", "host_memory_reason": reason})
+        raise HostMemoryShort("host-memory-refused", reason, host_memory)
+
+    args.stdout_log.parent.mkdir(parents=True, exist_ok=True)
+    args.stderr_log.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        args.stdout_log.open("ab", buffering=0) as stdout,
+        args.stderr_log.open("ab", buffering=0) as stderr,
+    ):
+        visible_devices = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
+        environment["GPU_IDS"] = visible_devices
+        environment["HIP_VISIBLE_DEVICES"] = visible_devices
+        process = subprocess.Popen(
+            ["bash", str(command_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            env=environment,
+            start_new_session=True,
+        )
+    start_ticks = process_start_ticks(process.pid)
+    if start_ticks is None:
+        raise RuntimeError("server process exited before its identity was recorded")
+    state = {
+        **plan,
+        "status": "starting",
+        "pid": process.pid,
+        "process_group": os.getpgid(process.pid),
+        "process_start_ticks": start_ticks,
+        "stdout_log": str(args.stdout_log.resolve()),
+        "stderr_log": str(args.stderr_log.resolve()),
+    }
+    write_state(args.state_file, state)
+    if on_spawn is not None:
+        on_spawn(state)
+    deadline = time.monotonic() + args.timeout_seconds
+    stall_seconds = float(getattr(args, "host_memory_stall_seconds", HOST_MEMORY_STALL_SECONDS) or 0)
+    watch = (
+        LoadStallWatch(need, gpu_nodes, scope, margin, stall_seconds, deadline)
+        if int(need.get("per_rank_bytes") or 0) > 0 and stall_seconds > 0
+        else None
+    )
+    while time.monotonic() < deadline:
+        if watch is not None:
+            stalled = watch.observe(
+                time.monotonic(),
+                group_resident_bytes(int(state["process_group"]), args.proc_root.resolve()),
+                host_numa_memory(node_root, args.proc_root.resolve()),
+            )
+            if stalled:
+                terminate_process_group(state, 30.0)
+                state.update(status="host-memory-stalled", host_memory_reason=stalled, host_memory_stall=watch.last)
+                write_state(args.state_file, state)
+                args.host_memory_last["stall"] = watch.last
+                raise HostMemoryShort("host-memory-stalled", stalled, host_memory)
+        return_code = process.poll()
+        if return_code is not None:
+            process_group = int(state["process_group"])
+            terminate_started_process_group(process_group, 5.0)
+            state.update(
+                {
+                    "status": "failed",
+                    "return_code": return_code,
+                    "process_group_cleaned": not process_group_exists(process_group),
+                }
+            )
+            write_state(args.state_file, state)
+            raise RuntimeError(f"server exited during startup with code {return_code}")
+        if health_ready(args.health_url):
+            state["status"] = "running"
+            state["gpu_queue_holder"] = GPU_ADMISSION.mark_server_ready()
+            write_state(args.state_file, state)
+            return state
+        time.sleep(args.poll_seconds)
+    terminate_process_group(state, 30.0)
+    state["status"] = "startup-timeout"
+    write_state(args.state_file, state)
+    raise RuntimeError(f"server health check timed out: {args.health_url}")
+
+
+def stop_server(args: argparse.Namespace) -> dict[str, object]:
+    if args.grace_seconds <= 0:
+        raise ValueError("grace-seconds must be positive")
+    if not args.state_file.is_file():
+        raise FileNotFoundError(args.state_file)
+    state = json.loads(args.state_file.read_text(encoding="utf-8"))
+    result = {
+        "schema_version": 1,
+        "action": "stop",
+        "execute": args.execute,
+        "state_file": str(args.state_file.resolve()),
+        "pid": state.get("pid"),
+        "process_group": state.get("process_group"),
+        "matched": process_matches(state),
+        "reason": args.reason,
+    }
+    if not args.execute:
+        return result
+    release_seconds = float(getattr(args, "vram_release_seconds", VRAM_RELEASE_SECONDS))
+    own_kfd = own_kfd_vram(state) if release_seconds > 0 and process_matches(state) else None
+    terminate_process_group(state, args.grace_seconds)
+    state.update({"status": "stopped", "stop_reason": args.reason, "stopped_at": utc_now()})
+    if own_kfd is not None:
+        # KFD frees a stopped rank's VRAM a few seconds after the process is gone (night 1: 279 GB on GPU 6):
+        # the GPUs are released only when none of our KFD PIDs holds VRAM on them.
+        state["vram_release"] = wait_vram_released(state, own_kfd, release_seconds)
+        result["vram_release"] = state["vram_release"]
+    write_state(args.state_file, state)
+    result["status"] = "stopped"
+    result["matched"] = False
+    return result
+
+
+VRAM_RELEASE_SECONDS = 60.0
+
+
+def _kfd_roots(state: dict) -> tuple[Path, Path, Path, int, list[int]]:
+    return (
+        Path(state.get("gpu_topology_root") or SERVER_DEFAULTS["topology_root"]),
+        Path(state.get("gpu_process_root") or SERVER_DEFAULTS["process_root"]),
+        Path(state.get("proc_root") or SERVER_DEFAULTS["proc_root"]),
+        int(state.get("gpu_count") or SERVER_DEFAULTS["gpu_count_host"]),
+        [int(gpu) for gpu in state.get("gpu_ids") or []],
+    )
+
+
+def own_kfd_vram(state: dict) -> dict:
+    """Before a stop: the KFD PIDs of the server's process group (gpu_admission.own_kfd_owners, by DRM fdinfo VRAM)
+    and their VRAM on its GPUs, {"pids": {KFD PID: {GPU: bytes}}, "own": {KFD PID: our PID}} or {"error": ...}."""
+    topology, process, proc, count, gpus = _kfd_roots(state)
+    if not gpus:
+        return {"error": "no gpu_ids in the state"}
+    try:
+        held = GPU_ADMISSION.vram_by_process(topology, process, count, gpus)
+        vram: dict[int, dict[int, int]] = {}
+        for gpu, by_pid in held.items():
+            for pid, value in by_pid.items():
+                vram.setdefault(pid, {})[gpu] = value
+        own = GPU_ADMISSION.own_kfd_owners(set(vram), vram, [int(state["process_group"])], proc)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+    return {
+        "pids": {str(pid): {str(g): v for g, v in vram[pid].items()} for pid in sorted(own)},
+        "own": {str(pid): own[pid] for pid in sorted(own)},
+    }
+
+
+def wait_vram_released(state: dict, own_kfd: dict, timeout: float, poll: float = 0.5) -> dict:
+    """Wait (bounded) until none of ``own_kfd``'s KFD PIDs holds VRAM on the server's GPUs; the record of the wait."""
+    record = {"own_kfd_pids": own_kfd.get("pids", {}), "timeout_seconds": timeout}
+    if "error" in own_kfd:
+        return {**record, "released": None, "error": own_kfd["error"]}
+    topology, process, _, count, gpus = _kfd_roots(state)
+    pids = {int(pid) for pid in own_kfd.get("pids", {})}
+    started = time.monotonic()
+    left: dict = {}
+    while True:
+        try:
+            held = GPU_ADMISSION.vram_by_process(topology, process, count, gpus)
+        except (OSError, RuntimeError, ValueError) as error:
+            return {**record, "released": None, "error": f"{type(error).__name__}: {error}"}
+        left = {str(pid): {str(g): held[g][pid] for g in gpus if pid in held[g]} for pid in pids}
+        left = {pid: row for pid, row in left.items() if row}
+        waited = time.monotonic() - started
+        if not left or waited >= timeout:
+            break
+        time.sleep(poll)
+    return {**record, "released": not left, "waited_seconds": round(waited, 3), "left": left, "checked_at": utc_now()}
+
+
+def guard_server(args: argparse.Namespace) -> dict[str, object]:
+    deadline = datetime.datetime.fromisoformat(args.deadline_utc.replace("Z", "+00:00"))
+    if deadline.tzinfo is None:
+        raise ValueError("--deadline-utc needs a time zone, e.g. a trailing Z")
+    if args.poll_seconds <= 0:
+        raise ValueError("poll-seconds must be positive")
+    state = json.loads(args.state_file.read_text(encoding="utf-8"))
+    while datetime.datetime.now(datetime.timezone.utc) < deadline:
+        if not process_matches(state):
+            return {"schema_version": 1, "action": "guard", "status": "server-gone"}
+        time.sleep(args.poll_seconds)
+    args.reason, args.execute = "guard deadline", True
+    return {**stop_server(args), "action": "guard"}
+
+
+# ---- host memory: the server's pinned host need, the host's NUMA nodes, fail fast (HOST_MEMORY_RULE) ----
+
+# Exit status of `run` / `start` when a start ended for host memory (status host-memory-refused before the spawn,
+# host-memory-stalled during the load): the caller re-queues the job; any other non-zero status is a failure.
+HOST_MEMORY_EXIT_STATUS = 76
+HOST_MEMORY_STATUSES = ("host-memory-refused", "host-memory-stalled")
+NODE_ROOT = Path("/sys/devices/system/node")
+# Margin a checked NUMA node (or the host) keeps beyond the need: this fraction of its MemTotal (TokenSpeed's own
+# reserve for host tables it places, models/deepseek_v41_engram.py _CUMEM_NUMA_RESERVE), unless
+# --host-memory-margin-bytes gives one value for every node.
+HOST_MEMORY_MARGIN_FRACTION = 0.05
+# TokenSpeed's other pinned host allocation per rank beside a host Engram table: the L2 executor's retraction
+# snapshot pool (cache/l2/executor.py "Host pinned memory budget: ... snapshot reservation="), 4.57 GB a rank in
+# night 1's DP2TP2 C=64 log (max_num_seqs 192), 4.36 GB at C=256, 4.02 GB at C=384 (slots256); rounded up.
+TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_000_000_000
+HOST_MEMORY_RULE = (
+    "need: the bytes the server pins in host memory per rank (each leased GPU one rank), --host-memory-need-bytes N, "
+    "or derived (auto) from the recipe's --print-argv record: with --engram-host-table, the checkpoint's Engram "
+    "tables (every layers.*.engram.embed weight and scale: rows x (dim + dim/32) bytes, rows / attention TP per rank "
+    "for --engram-host-table-layout sharded, the whole table once per host for shared) plus "
+    "TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES for a TokenSpeed recipe; a reference-engine recipe or no record needs 0 "
+    "(recorded, not checked). Available memory of a NUMA node: MemFree + Active(file) + Inactive(file) + "
+    "SReclaimable of /sys/devices/system/node/nodeN/meminfo (what reclaim can give; other users' shared memory is "
+    "not in it); of the host: /proc/meminfo MemAvailable. Before the spawn (scope gpu-node, the default: ranks are "
+    "not CPU-bound on ROCm, TokenSpeed binds NUMA-local CPUs on NVIDIA only, and a rank's host table is faulted "
+    "where it runs, night 1 stalling on its GPUs' node): refused (host-memory-refused) when a leased GPU's NUMA "
+    "node (KFD topology io_link) cannot hold the need of the ranks on it plus the margin, or the host cannot hold "
+    "every rank's need plus its margin (scope host: the host alone). During the load (spawn to readiness), with "
+    "--host-memory-stall-seconds S > 0: stalled (host-memory-stalled; our server group stopped) when a leased "
+    "GPU's node has less MemFree than the need still to pin there (need total less the group's RssAnon + RssShmem) "
+    "plus the margin, and at the group's growth rate over the last S s the rest cannot be pinned before the "
+    "readiness deadline. Both end the start with exit status 76 for the caller to re-queue."
+)
+
+
+class HostMemoryShort(RuntimeError):
+    """A start ended for host memory: status (HOST_MEMORY_STATUSES) and a one-line reason."""
+
+    def __init__(self, status: str, reason: str, record: dict | None = None):
+        super().__init__(reason)
+        self.status, self.reason, self.record = status, reason, record or {}
+
+
+def _meminfo(path: Path) -> dict[str, int]:
+    """A meminfo file in bytes by field (`Node N ` prefixes dropped)."""
+    out: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        words = line.split()
+        if words[:1] == ["Node"]:
+            words = words[2:]
+        if len(words) >= 2 and words[0].endswith(":") and words[1].isdigit():
+            unit = 1024 if words[2:3] == ["kB"] else 1
+            out[words[0][:-1]] = int(words[1]) * unit
+    return out
+
+
+def host_numa_memory(node_root: Path = NODE_ROOT, proc_root: Path = Path("/proc")) -> dict:
+    """Every host NUMA node's memory (bytes; "available" = MemFree + Active(file) + Inactive(file) + SReclaimable)
+    and the host's /proc/meminfo MemTotal, MemFree, MemAvailable and Shmem."""
+    nodes = {}
+    for directory in sorted(node_root.glob("node[0-9]*"), key=lambda p: int(p.name[4:])):
+        info = _meminfo(directory / "meminfo")
+        fields = ("MemTotal", "MemFree", "Active(file)", "Inactive(file)", "SReclaimable", "Shmem", "FilePages")
+        row = {name: info.get(name) for name in fields}
+        row["available"] = sum(info.get(name, 0) for name in ("MemFree", "Active(file)", "Inactive(file)", "SReclaimable"))
+        nodes[directory.name[4:]] = row
+    host = {}
+    with contextlib.suppress(OSError):
+        info = _meminfo(proc_root / "meminfo")
+        host = {name: info.get(name) for name in ("MemTotal", "MemFree", "MemAvailable", "Shmem")}
+    return {"read_at": utc_now(), "nodes": nodes, "host": host}
+
+
+def gpu_numa_nodes(topology_root: Path, gpu_count: int, gpu_ids: list[int]) -> dict[str, int | None]:
+    """{GPU ordinal: its host NUMA node}: the CPU node (simd_count 0) its KFD topology node's io_link reaches; KFD
+    numbers its CPU nodes in NUMA node order. None when the topology does not say."""
+    nodes: dict[int, dict] = {}
+    for node in topology_root.iterdir():
+        if node.is_dir() and node.name.isdigit():
+            props = {}
+            with contextlib.suppress(OSError):
+                for line in (node / "properties").read_text(encoding="utf-8").splitlines():
+                    name, _, value = line.partition(" ")
+                    props[name] = value.strip()
+            gpu_id = None
+            with contextlib.suppress(OSError, ValueError):
+                gpu_id = int((node / "gpu_id").read_text(encoding="utf-8").strip())
+            nodes[int(node.name)] = {"props": props, "gpu_id": gpu_id, "dir": node}
+    cpu_nodes = sorted(n for n, info in nodes.items() if not info["gpu_id"])
+    by_kfd_id = {info["gpu_id"]: n for n, info in nodes.items() if info["gpu_id"]}
+    kfd_ids = GPU_ADMISSION.gpu_id_map(topology_root, gpu_count)
+    out: dict[str, int | None] = {}
+    for gpu in gpu_ids:
+        node = by_kfd_id.get(kfd_ids.get(gpu))
+        found = None
+        for link in sorted((nodes[node]["dir"] / "io_links").glob("*/properties")) if node is not None else []:
+            with contextlib.suppress(OSError, ValueError):
+                props = dict(
+                    (line.partition(" ")[0], line.partition(" ")[2].strip())
+                    for line in link.read_text(encoding="utf-8").splitlines()
+                )
+                target = int(props.get("node_to", -1))
+                if target in cpu_nodes:
+                    found = cpu_nodes.index(target)
+                    break
+        out[str(gpu)] = found
+    return out
+
+
+def server_time_zone(environment: dict[str, str]) -> dict:
+    """The time zone the server's logs use: its environment's TZ, else /etc/localtime; IANA name, abbreviation and
+    UTC offset now (the reference engines' logs and TokenSpeed's print local time)."""
+    import zoneinfo
+
+    tz = environment.get("TZ")
+    localtime = os.path.realpath("/etc/localtime") if os.path.exists("/etc/localtime") else None
+    name = tz.lstrip(":") if tz else None
+    if name is None and localtime and "/zoneinfo/" in localtime:
+        name = localtime.split("/zoneinfo/", 1)[1]
+    now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        local = now.astimezone(zoneinfo.ZoneInfo(name)) if name else now.astimezone()
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        local = now.astimezone()
+    offset = local.utcoffset() or datetime.timedelta(0)
+    minutes = int(offset.total_seconds() // 60)
+    return {
+        "tz_env": tz,
+        "localtime": localtime,
+        "name": name,
+        "abbreviation": local.tzname(),
+        "utc_offset": f"{'+' if minutes >= 0 else '-'}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}",
+        "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _argv_value(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else None
+
+
+def checkpoint_engram_tables(model: Path) -> dict[str, dict]:
+    """{layer prefix: {rows, dim, weight, scale}} of a checkpoint's Engram tables (layers.N.engram.embed.weight
+    [rows, dim] FP8 and .scale [rows, dim/32]), read from model.safetensors.index.json and the shards' headers."""
+    import struct
+
+    index = json.loads((model / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    wanted = {k: v for k, v in index["weight_map"].items() if re.fullmatch(r".*engram\.embed\.(weight|scale)", k)}
+    tables: dict[str, dict] = {}
+    for shard in sorted(set(wanted.values())):
+        with (model / shard).open("rb") as source:
+            (length,) = struct.unpack("<Q", source.read(8))
+            header = json.loads(source.read(length))
+        for name, file in wanted.items():
+            if file == shard:
+                prefix, _, part = name.rpartition(".")
+                entry = header[name]
+                begin, end = entry["data_offsets"]
+                tables.setdefault(prefix, {})[part] = {"shape": entry["shape"], "dtype": entry["dtype"], "bytes": end - begin}
+    for prefix, table in tables.items():
+        table["rows"], table["dim"] = table["weight"]["shape"]
+    return tables
+
+
+def derive_host_memory_need(record: dict | None, ranks: int) -> dict:
+    """HOST_MEMORY_RULE's need of one server from its recipe's --print-argv record (None: no record)."""
+    if not record:
+        return {"per_rank_bytes": 0, "source": "no recipe record: not derived (give --host-memory-need-bytes)"}
+    engine = record.get("engine") or "tokenspeed"
+    argv = list(record.get("argv") or [])
+    if engine != "tokenspeed":
+        return {"per_rank_bytes": 0, "source": f"{engine} recipe: no host need derived (give --host-memory-need-bytes)"}
+    parts = {"other_pinned_per_rank": TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES}
+    source = "TokenSpeed recipe record: TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES"
+    if "--engram-host-table" in argv:
+        model = Path(_argv_value(argv, "--model") or _argv_value(argv, "--model-path") or "")
+        tables = checkpoint_engram_tables(model)
+        tp = int(_argv_value(argv, "--attn-tp-size") or _argv_value(argv, "--tensor-parallel-size")
+                 or _argv_value(argv, "--tp-size") or 1)
+        layout = _argv_value(argv, "--engram-host-table-layout") or "auto"
+        if layout == "auto":
+            layout = "sharded" if tp > 1 else "shared"
+        per_rank = 0
+        for prefix, table in sorted(tables.items()):
+            row_bytes = table["dim"] + table["dim"] // 32  # packed FP8 codes + E8M0 scales (deepseek_v41_engram.py)
+            rows = -(-table["rows"] // tp) if layout == "sharded" else table["rows"]
+            table_bytes = rows * row_bytes
+            per_rank += table_bytes if layout == "sharded" else -(-table_bytes // max(ranks, 1))
+            parts[f"engram {prefix}"] = {"rows": table["rows"], "dim": table["dim"], "rows_per_rank": rows,
+                                         "bytes_per_rank": table_bytes if layout == "sharded" else table_bytes / max(ranks, 1)}
+        parts["engram_per_rank"] = per_rank
+        parts["engram_layout"], parts["attention_tp"] = layout, tp
+        source = (f"derived: --engram-host-table ({layout}, attention TP {tp}) tables of {model} "
+                  "(model.safetensors.index.json, shard headers) + TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES")
+    return {"per_rank_bytes": sum(v for k, v in parts.items() if k in ("engram_per_rank", "other_pinned_per_rank")),
+            "source": source, "parts": parts}
+
+
+def _gb(value: float) -> str:
+    return f"{value / 1e9:.1f} GB"
+
+
+def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None) -> dict:
+    """HOST_MEMORY_RULE before the spawn: {"status": "ok" | "refused" | "not-checked", "reason", "checks"}."""
+    per_gpu = int(need.get("per_rank_bytes") or 0)
+    gpus = list(gpu_nodes)
+    checks = []
+    if per_gpu <= 0:
+        return {"status": "not-checked", "reason": "no host-memory need", "checks": checks}
+
+    def margin(total: int | None) -> int:
+        return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
+
+    # GPUs whose NUMA node the KFD topology does not give, or whose node's meminfo was not read
+    unknown = sorted(gpu for gpu, node in gpu_nodes.items() if node is None or str(node) not in memory["nodes"])
+    if scope == "gpu-node" and unknown:
+        # the KFD topology does not say where these GPUs are: only the host is checked
+        checks.append({"node": None, "gpus_without_numa_node": unknown, "checked": "host only"})
+    if scope == "gpu-node" and not unknown:
+        on_node: dict[str, int] = {}
+        for gpu, node in gpu_nodes.items():
+            on_node[str(node)] = on_node.get(str(node), 0) + 1
+        for node, count in sorted(on_node.items()):
+            row = memory["nodes"].get(node) or {}
+            have, keep = int(row.get("available") or 0), margin(row.get("MemTotal"))
+            ok = have >= count * per_gpu + keep
+            checks.append({"node": node, "ranks": count, "available": have, "need": count * per_gpu, "margin": keep, "ok": ok})
+            if not ok:
+                return {"status": "refused", "checks": checks,
+                        "reason": f"host-memory: node {node} available {_gb(have)} < need {count}x {_gb(per_gpu)} "
+                        f"+ margin {_gb(keep)} (MemFree {_gb(row.get('MemFree') or 0)})"}
+    host = memory.get("host") or {}
+    if host.get("MemAvailable") is None:
+        checks.append({"node": "host", "checked": "no MemAvailable read (proc root without meminfo)"})
+        return {"status": "ok", "reason": None, "checks": checks}
+    have, keep = int(host.get("MemAvailable") or 0), margin(host.get("MemTotal"))
+    ok = have >= len(gpus) * per_gpu + keep
+    checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu, "margin": keep, "ok": ok})
+    if not ok:
+        return {"status": "refused", "checks": checks,
+                "reason": f"host-memory: host MemAvailable {_gb(have)} < need {len(gpus)}x {_gb(per_gpu)} + margin {_gb(keep)}"}
+    return {"status": "ok", "reason": None, "checks": checks}
+
+
+def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) -> int:
+    """RssAnon + RssShmem of the processes of a process group and their descendants (this PID namespace)."""
+    pids: set[int] = set()
+    for pid, _ in _group_members(process_group, proc_root):
+        pids |= set(GPU_ADMISSION.process_tree(pid, proc_root))
+    total = 0
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            for line in (proc_root / str(pid) / "status").read_text(encoding="utf-8").splitlines():
+                if line.startswith(("RssAnon:", "RssShmem:")):
+                    total += int(line.split()[1]) * 1024
+    return total
+
+
+def _group_members(process_group: int, proc_root: Path) -> list[tuple[int, int]]:
+    members = []
+    for entry in proc_root.iterdir():
+        if entry.name.isdigit():
+            with contextlib.suppress(OSError, ValueError, IndexError):
+                stat = (entry / "stat").read_text(encoding="utf-8")
+                if int(stat[stat.rindex(")") + 2 :].split()[2]) == process_group:
+                    members.append((int(entry.name), process_group))
+    return members
+
+
+class LoadStallWatch:
+    """HOST_MEMORY_RULE during the load: fed one observation per readiness poll, says when the load stalls."""
+
+    def __init__(self, need: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None, window: float, deadline: float):
+        self.per_gpu = int(need.get("per_rank_bytes") or 0)
+        self.gpu_nodes, self.scope, self.margin_bytes = gpu_nodes, scope, margin_bytes
+        self.window, self.deadline = window, deadline
+        self.history: list[tuple[float, int]] = []
+        self.last: dict = {}
+
+    def observe(self, now: float, resident: int, memory: dict) -> str | None:
+        """A one-line reason when the load stalls, else None."""
+        if self.per_gpu <= 0 or self.window <= 0:
+            return None
+        self.history.append((now, resident))
+        while len(self.history) > 1 and self.history[1][0] <= now - self.window:
+            self.history.pop(0)
+        start_t, start_rss = self.history[0]
+        total = self.per_gpu * len(self.gpu_nodes)
+        remaining = total - resident
+        self.last = {"t": now, "resident": resident, "remaining": remaining}
+        if now - start_t < self.window or remaining <= 0:
+            return None
+        rate = max(0.0, (resident - start_rss) / (now - start_t))
+        left = max(0.0, self.deadline - now)
+        self.last.update(rate_bytes_per_s=rate, seconds_left=left)
+        if rate * left >= remaining:
+            return None
+        nodes = sorted({str(n) for n in self.gpu_nodes.values() if n is not None}) if self.scope == "gpu-node" else []
+        short = []
+        for node in nodes:
+            row = memory["nodes"].get(node) or {}
+            ranks = sum(1 for n in self.gpu_nodes.values() if str(n) == node)
+            still = remaining * ranks / len(self.gpu_nodes)
+            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
+                HOST_MEMORY_MARGIN_FRACTION * (row.get("MemTotal") or 0))
+            if int(row.get("MemFree") or 0) < still + keep:
+                short.append(f"node {node} MemFree {_gb(row.get('MemFree') or 0)} < {_gb(still)} to pin + margin {_gb(keep)}")
+        if not nodes:
+            host = memory.get("host") or {}
+            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
+                HOST_MEMORY_MARGIN_FRACTION * (host.get("MemTotal") or 0))
+            if int(host.get("MemFree") or 0) < remaining + keep:
+                short.append(f"host MemFree {_gb(host.get('MemFree') or 0)} < {_gb(remaining)} to pin + margin {_gb(keep)}")
+        if not short:
+            return None
+        return (f"host-memory: load stalled, {'; '.join(short)}; group resident {_gb(resident)} of {_gb(total)} "
+                f"growing {rate / 1e6:.0f} MB/s over {self.window:.0f} s, {left:.0f} s to the readiness deadline")
+
+
+def resolve_host_memory(args: argparse.Namespace, record: dict | None) -> dict:
+    """The need (HOST_MEMORY_RULE) of this start, from --host-memory-need-bytes or the recipe record."""
+    option = str(getattr(args, "host_memory_need_bytes", None) or "auto")
+    ranks = len(args.gpu_ids or [])
+    if option == "off":
+        return {"per_rank_bytes": 0, "source": "--host-memory-need-bytes off", "checked": False}
+    if option != "auto":
+        return {"per_rank_bytes": int(option), "source": "--host-memory-need-bytes"}
+    try:
+        return derive_host_memory_need(record, ranks)
+    except (OSError, ValueError, KeyError) as error:
+        return {"per_rank_bytes": 0, "source": f"not derived: {type(error).__name__}: {error}"}
+
+
+def recipe_record_of(summary: dict) -> dict | None:
+    """The recipe's --print-argv JSON record from run.json records (recipe_argv), or None."""
+    output = str((summary.get("records", {}).get("recipe_argv") or {}).get("output") or "")
+    for line in reversed(output.strip().splitlines()):
+        with contextlib.suppress(ValueError):
+            record = json.loads(line)
+            if isinstance(record, dict):
+                return record
+    return None
+
+
+class RunInterrupted(Exception):
+    pass
+
+
+def _raise_interrupted(signum, frame) -> None:
+    raise RunInterrupted(signal.Signals(signum).name)
+
+
+def _shell_output(
+    command: str, timeout: float = 120.0, environment: dict[str, str] | None = None
+) -> dict[str, object]:
+    try:
+        done = subprocess.run(
+            ["bash", "-c", command],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=environment,
+        )
+        return {"command": command, "rc": done.returncode, "output": done.stdout + done.stderr}
+    except subprocess.TimeoutExpired:
+        return {"command": command, "rc": None, "output": f"timeout after {timeout} s"}
+
+
+def server_environment(args: argparse.Namespace) -> dict[str, str]:
+    """os.environ with the --server-env variables applied: what the server command and the --record commands see."""
+    environment = os.environ.copy()
+    for item in getattr(args, "server_env", None) or []:
+        name, _, value = item.partition("=")
+        environment[name] = value
+    return environment
+
+
+def _deadline_seconds(deadline_utc: str | None) -> float | None:
+    if deadline_utc is None:
+        return None
+    deadline = datetime.datetime.fromisoformat(deadline_utc.replace("Z", "+00:00"))
+    if deadline.tzinfo is None:
+        raise ValueError("--deadline-utc needs a time zone, e.g. a trailing Z")
+    return deadline.timestamp()
+
+
+def _stop_client_group(process: subprocess.Popen) -> None:
+    """SIGINT, SIGTERM, then SIGKILL the client's own session, reaping its leader in between."""
+    for sig, grace in ((signal.SIGINT, 30.0), (signal.SIGTERM, 30.0), (signal.SIGKILL, 5.0)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            continue
+        if wait_for_process_group_exit(process.pid, grace):
+            break
+    process.poll()
+
+
+SERVER_POLL_SECONDS = 5.0  # how often a running client checks that the server's process group lives
+
+
+class ServerDied(Exception):
+    """The server's process group was gone while a client ran."""
+
+
+def _run_client(
+    command: str,
+    index: int,
+    run_dir: Path,
+    environment: dict[str, str],
+    deadline: float | None,
+    server_group: int | None = None,
+) -> dict[str, object]:
+    """Run one client in its own session; on timeout or interruption stop exactly its group. With
+    server_group, a client whose server's process group is gone (the server died) is stopped too, recorded
+    as stopped "server-died" with server_died_at, instead of running on to the deadline."""
+    record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
+    stdout_path = run_dir / f"client-{index}.stdout.log"
+    stderr_path = run_dir / f"client-{index}.stderr.log"
+    record.update({"stdout_log": str(stdout_path), "stderr_log": str(stderr_path)})
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        process = subprocess.Popen(
+            ["bash", "-c", command],
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
+            stderr=stderr,
+            env=environment,
+            start_new_session=True,
+        )
+        try:
+            while True:
+                timeout = None if deadline is None else max(0.0, deadline - time.time())
+                if server_group is not None:
+                    timeout = SERVER_POLL_SECONDS if timeout is None else min(timeout, SERVER_POLL_SECONDS)
+                try:
+                    record["rc"] = process.wait(timeout=timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    if deadline is not None and time.time() >= deadline:
+                        raise
+                    if server_group is not None:
+                        # the server leads its own group (start_new_session) as this process's child: reap
+                        # it if it exited, or the zombie keeps its group alive
+                        _reap_child(server_group)
+                    if server_group is not None and not process_group_exists(server_group):
+                        record["server_died_at"] = utc_now()
+                        raise ServerDied() from None
+        except (subprocess.TimeoutExpired, RunInterrupted, ServerDied) as error:
+            _stop_client_group(process)
+            record["rc"] = process.returncode
+            record["stopped"] = (
+                "deadline"
+                if isinstance(error, subprocess.TimeoutExpired)
+                else "server-died"
+                if isinstance(error, ServerDied)
+                else str(error)
+            )
+            record["finished_at"] = utc_now()
+            if isinstance(error, RunInterrupted):
+                record["interrupted"] = True
+                raise RunInterrupted(str(error), record) from error
+            return record
+    record["finished_at"] = utc_now()
+    return record
+
+
+def _measure_results(args: argparse.Namespace, name: str) -> list[Path]:
+    found: list[Path] = []
+    for item in args.measure_result:
+        key, _, pattern = item.partition("=")
+        if key != name:
+            continue
+        path = Path(pattern)
+        anchor = Path(path.anchor) if path.is_absolute() else Path(".")
+        relative = str(path.relative_to(anchor)) if path.is_absolute() else pattern
+        found += sorted(match for match in anchor.glob(relative) if match.is_file())
+    return found
+
+
+def _measured_span(results: list[Path]) -> tuple[str, str] | None:
+    """The measured span of a run_evalscope_matrix.py run among a client's results (its benchmark.json):
+    the first measured ladder's start and the last one's finish; None for any other client."""
+    for path in results:
+        if path.name != "benchmark.json":
+            continue
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8")).get("results") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        measured = [
+            row
+            for row in rows
+            if str(row.get("phase", "")).startswith("measured")
+            and row.get("started_at")
+            and row.get("finished_at")
+        ]
+        if measured:
+            return (
+                min(row["started_at"] for row in measured),
+                max(row["finished_at"] for row in measured),
+            )
+    return None
+
+
+def _run_measured(
+    args: argparse.Namespace,
+    step: dict,
+    index: int,
+    environment: dict[str, str],
+    deadline: float | None,
+    server_group: int,
+) -> dict[str, object]:
+    """measurement_record begin, window start (server group = own), client, window stop, finish."""
+    name, command = step["name"], step["command"]
+    directory = args.run_dir / "measure" / name
+    directory.mkdir(parents=True, exist_ok=True)
+    record_file, window_dir = directory / "record.json", directory / "admission"
+    gpus = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
+    python, recorder = sys.executable, str(args.measurement_record)
+    begin = [
+        python,
+        recorder,
+        "begin",
+        str(record_file),
+        "--label",
+        name,
+        "--gpus",
+        gpus,
+        "--cmd",
+        f"{name}={command}",
+    ]
+    for repo in args.measure_repo:
+        begin += ["--repo", repo]
+    for tool in [str(Path(__file__).resolve()), str(GPU_ADMISSION_PATH), *args.measure_tool]:
+        begin += ["--tool", tool]
+    roots = _window_roots(args)
+    window = [python, str(GPU_ADMISSION_PATH), "window"]
+
+    def logged(stage: str, argv: list[str]) -> int:
+        with (directory / f"{stage}.log").open("w", encoding="utf-8") as log:
+            return subprocess.run(
+                argv, stdout=log, stderr=subprocess.STDOUT, check=False
+            ).returncode
+
+    measured: dict[str, object] = {"measure": name, "dir": str(directory.resolve())}
+    measured["record_begin_rc"] = logged("record-begin", begin)
+    measured["window_start_rc"] = logged(
+        "window-start",
+        [
+            *window,
+            "start",
+            "--gpus",
+            gpus,
+            "--own-pgid",
+            str(server_group),
+            "--interval",
+            str(args.window_interval),
+            *roots,
+            "--out",
+            str(window_dir),
+        ],
+    )
+    client: dict[str, object] = {"index": index, "command": command}
+    try:
+        client = _run_client(command, index, args.run_dir, environment, deadline, server_group)
+    except RunInterrupted as interrupted:
+        if len(interrupted.args) > 1:
+            client = interrupted.args[1]
+        raise
+    finally:
+        if measured["window_start_rc"] == 0:
+            measured["window_stop_rc"] = logged(
+                "window-stop", [*window, "stop", "--out", str(window_dir)]
+            )
+        verdict_file = window_dir / "verdict.json"
+        span = _measured_span(_measure_results(args, name)) if verdict_file.is_file() else None
+        if span is not None:
+            # A matrix: its points are judged over the measured ladders (MEASURED_SPAN_RULE); the whole
+            # window's verdict (warmup ladders and idle included) stays in admission/verdict.json.
+            whole = json.loads(verdict_file.read_text(encoding="utf-8"))
+            measured["window_admissible"] = whole.get("admissible")
+            spanned = GPU_ADMISSION.span_verdict(
+                whole, GPU_ADMISSION.read_window(window_dir)[1], *span
+            )
+            span_dir = directory / "admission-measured"
+            span_dir.mkdir(parents=True, exist_ok=True)
+            verdict_file = span_dir / "verdict.json"
+            verdict_file.write_text(json.dumps(spanned, indent=1) + "\n", encoding="utf-8")
+            measured["measured_span"] = {
+                "start_utc": span[0],
+                "end_utc": span[1],
+                "excluded_gaps": spanned["measured_span"]["excluded_gaps"],
+                "verdict": str(verdict_file.resolve()),
+            }
+        finish = [python, recorder, "finish", str(record_file)]
+        measured["admissible"] = None
+        if verdict_file.is_file():
+            finish += ["--admission", str(verdict_file)]
+            measured["admissible"] = json.loads(verdict_file.read_text(encoding="utf-8")).get(
+                "admissible"
+            )
+        load_verdict = getattr(args, "load_verdict", None)
+        if load_verdict is not None:
+            finish += ["--load-admission", str(load_verdict)]
+            load_json = json.loads(Path(load_verdict).read_text(encoding="utf-8"))
+            measured["load_admissible"] = load_json.get("admissible")
+            # The point: this load's window (gap-tolerant by LOAD_WINDOW_RULE), this measurement window
+            # (its verdict: sampler gaps judged by SAMPLER_GAP_RULE) and the KV pool against its expected value.
+            point = GPU_ADMISSION.point_verdict(
+                load_json,
+                {
+                    name: json.loads(verdict_file.read_text(encoding="utf-8"))
+                    if verdict_file.is_file()
+                    else None
+                },
+                getattr(args, "kv_check", None),
+                GPU_ADMISSION.read_window(Path(load_verdict).parent)[1],
+            )
+            point_file = directory / "point-verdict.json"
+            point_file.write_text(
+                json.dumps(point, indent=1, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            finish += ["--point-verdict", str(point_file)]
+            measured["point"] = _point_summary(name, point)
+            measured["point_admissible"] = point["admissible"]
+        capacity_file = getattr(args, "capacity_file", None)
+        if capacity_file is not None:
+            finish += ["--server-capacity", str(capacity_file)]
+        for path in _measure_results(args, name):
+            finish += ["--result", str(path)]
+        note = f"client rc={client.get('rc')}" + (
+            f"; {args.measure_note}" if args.measure_note else ""
+        )
+        finish += ["--note", note]
+        measured["record_finish_rc"] = logged("record-finish", finish)
+        if record_file.is_file():
+            measured["record"] = str(record_file.resolve())
+            measured["record_admissible"] = json.loads(record_file.read_text(encoding="utf-8")).get(
+                "admissible"
+            )
+        client.update(measured)
+    return client
+
+
+def _window_roots(args: argparse.Namespace) -> list[str]:
+    roots = [
+        "--gpu-count",
+        str(args.window_gpu_count or args.gpu_count),
+        "--topology-root",
+        str(args.gpu_topology_root),
+        "--process-root",
+        str(args.gpu_process_root),
+        "--proc-root",
+        str(args.proc_root),
+    ]
+    if args.drm_root is not None:
+        roots += ["--drm-root", str(args.drm_root)]
+    return roots + ["--attribution", _attribution(args)]
+
+
+def _attribution(args: argparse.Namespace) -> str:
+    return getattr(args, "gpu_attribution", None) or "drm-vram"
+
+
+class LoadRefused(Exception):
+    """The server came up, but its load is not one the run may measure (named status in args[0])."""
+
+
+LOAD_ABORT_AFTER_SECONDS = 3.0  # a tenant joining a load for this long stops the start
+AFTER_STOP_SECONDS = 60.0  # placement: how long run waits for the GPUs to have no KFD owner after the stop
+START_ATTEMPTS = 3
+
+
+def _load_window_start(args: argparse.Namespace, record: dict, process_group: int):
+    """Open the load window in this process; it stops the server group by the abort rule."""
+    directory = args.run_dir / "load-window"
+    roots = {
+        "topology": args.gpu_topology_root,
+        "process": args.gpu_process_root,
+        "proc": args.proc_root,
+        "drm": args.drm_root or Path("/sys/class/drm"),
+    }
+    window = GPU_ADMISSION.AdmissionWindow(
+        directory,
+        list(args.gpu_ids),
+        [process_group, *GPU_ADMISSION.own_pgids_from_environment()],
+        interval=args.window_interval,
+        gpu_count=args.window_gpu_count or args.gpu_count,
+        roots=roots,
+        abort_pgid=process_group,
+        abort_after=LOAD_ABORT_AFTER_SECONDS,
+        load=True,
+        attribution=_attribution(args),
+    )
+    window.start()
+    record.update(dir=str(directory.resolve()), own_pgid=process_group, started_at=utc_now())
+    return window
+
+
+def _load_window_stop(window, record: dict) -> None:
+    if window is None:
+        record["admissible"] = None
+        return
+    verdict = window.stop()
+    record["stopped_at"] = utc_now()
+    verdict_file = window.out / "verdict.json"
+    if window.aborted is not None:
+        record["aborted"] = window.aborted
+    judgement = GPU_ADMISSION.load_window_judgement(
+        verdict, GPU_ADMISSION.read_window(window.out)[1]
+    )
+    record.update(
+        verdict=str(verdict_file.resolve()),
+        verdict_sha256=sha256_file(verdict_file),
+        admissible=verdict.get("admissible"),
+        window=verdict.get("window"),
+        violations=len(verdict.get("violations", [])),
+        violation_kinds=sorted({str(v.get("kind")) for v in verdict.get("violations", [])}),
+        judgement=judgement["status"],
+        judgement_reason=judgement.get("reason"),
+        foreign_pids=judgement.get("foreign_pids", []),
+        tolerated_gaps=judgement.get("tolerated_gaps", [])
+        if judgement["status"] == "tolerable"
+        else [],
+    )
+
+
+def _server_capacity(args: argparse.Namespace, summary: dict) -> dict:
+    logs = [path for path in (args.stdout_log, args.stderr_log) if path is not None]
+    capacity = GPU_ADMISSION.server_capacity(logs, args.attention_dp)
+    capacity["check"] = GPU_ADMISSION.capacity_check(capacity, args.min_token_capacity)
+    path = args.run_dir / "server-capacity.json"
+    write_state(path, capacity)
+    summary["server_capacity"] = {**capacity, "file": str(path.resolve())}
+    return capacity
+
+
+def _retry_reason(load_window: dict, capacity: dict) -> str | None:
+    """Why a start is tried again (None: keep it). A load window that is not admissible only through sampler
+    gaps with no foreign process (judgement tolerable, gpu_admission.LOAD_WINDOW_RULE) is kept: its points are
+    judged by point_verdict (KV pool against the expected value, measurement windows by their verdicts)."""
+    if load_window.get("aborted"):
+        return "load-aborted"
+    if load_window.get("admissible") is False and load_window.get("judgement") != "tolerable":
+        return "load-window-not-admissible"
+    if capacity["check"]["status"] == "capacity-below-minimum":
+        return "capacity-below-minimum"
+    return None
+
+
+def _set_aside_attempt(args: argparse.Namespace, attempt: int) -> dict[str, str]:
+    """Stop the attempt's server and rename its load window and logs with the attempt number."""
+    if args.state_file.is_file():
+        state = json.loads(args.state_file.read_text(encoding="utf-8"))
+        if state.get("status") in ("starting", "running"):
+            stop_server(
+                argparse.Namespace(
+                    state_file=args.state_file,
+                    grace_seconds=args.stop_grace_seconds,
+                    reason=f"start attempt {attempt} retried",
+                    execute=True,
+                )
+            )
+        _reap_child(state.get("pid"))
+        if state.get("process_group") is not None:
+            wait_for_process_group_exit(int(state["process_group"]), 30.0)
+    moved = {}
+    for path in (args.run_dir / "load-window", args.stdout_log, args.stderr_log):
+        if path is not None and path.exists():
+            target = path.with_name(f"{path.name}.attempt-{attempt}")
+            path.rename(target)
+            moved[str(path)] = str(target)
+    return moved
+
+
+def _start_with_retries(args: argparse.Namespace, summary: dict, load_window: dict) -> dict:
+    """Start the server up to START_ATTEMPTS times; returns the KV capacity of the kept start."""
+    rule = dict(load_window)
+    attempts: list[dict] = []
+    summary["start_attempts"] = attempts
+    for attempt in range(1, START_ATTEMPTS + 1):
+        load_window.clear()
+        load_window.update(rule)
+        windows = []
+
+        def on_spawn(state: dict, windows: list = windows) -> None:
+            windows.append(_load_window_start(args, load_window, int(state["process_group"])))
+
+        try:
+            try:
+                summary["start"] = start_server(args, on_spawn if args.load_window else None)
+            finally:
+                if args.load_window:
+                    _load_window_stop(windows[0] if windows else None, load_window)
+        except RuntimeError:
+            if not load_window.get("aborted"):
+                raise  # a startup failure the load window did not cause
+        capacity = _server_capacity(args, summary)
+        reason = _retry_reason(load_window, capacity)
+        if reason is None or attempt == START_ATTEMPTS:
+            return capacity
+        attempts.append(
+            {
+                "attempt": attempt,
+                "reason": reason,
+                "load_window": {k: v for k, v in load_window.items() if k != "samples"},
+                "token_capacity_min_rank": capacity.get("token_capacity_min_rank"),
+                "moved": _set_aside_attempt(args, attempt),
+            }
+        )
+    raise AssertionError("unreachable")
+
+
+def _start_method(args: argparse.Namespace) -> str:
+    method = getattr(args, "start_method", "auto") or "auto"
+    if method != "auto":
+        return method
+    return "guarded" if server_environment(args).get("GPU_HOLD_GATE") else "unguarded"
+
+
+def _tokenspeed_commit(args: argparse.Namespace, summary: dict) -> str | None:
+    if getattr(args, "tokenspeed_commit", None):
+        return args.tokenspeed_commit
+    head = summary.get("records", {}).get("tokenspeed_head") or {}
+    output = str(head.get("output") or "").strip()
+    return output if head.get("rc") == 0 and re.fullmatch(r"[0-9a-f]{40}", output) else None
+
+
+SOURCE_CHANGES_LISTED = 20  # changed paths listed in tokenspeed_source_check (all are counted)
+
+
+def tokenspeed_source_check(source: Path, commit: str | None, clean: bool) -> dict:
+    """The TokenSpeed checkout's HEAD and `git status --porcelain` against a required commit and/or a
+    clean tree; status "ok" or "refused" with the reasons."""
+
+    def git(*words: str) -> subprocess.CompletedProcess:
+        # --no-optional-locks: status must not refresh the checkout's index, which may belong to a
+        # repository the caller only reads (capture-equivalence.sh runs this once per configuration)
+        return subprocess.run(
+            ["git", "-C", str(source), "--no-optional-locks", *words], capture_output=True, text=True
+        )
+
+    reasons = []
+    head = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain")
+    for done in (head, status):
+        if done.returncode != 0:
+            reasons.append(f"{shlex.join(done.args)} failed: {done.stderr.strip()}")
+    head_commit = head.stdout.strip() if head.returncode == 0 else None
+    changes = status.stdout.splitlines() if status.returncode == 0 else []
+    if commit and head_commit is not None and head_commit != commit:
+        reasons.append(f"{source} is at {head_commit}, not {commit}")
+    if clean and changes:
+        reasons.append(f"{source} has {len(changes)} changed path(s): {changes[:5]}")
+    return {
+        "source": str(source.resolve()),
+        "head": head_commit,
+        "required_commit": commit,
+        "require_clean": clean,
+        "change_count": len(changes),
+        "changes": changes[:SOURCE_CHANGES_LISTED],
+        "status": "refused" if reasons else "ok",
+        "reasons": reasons,
+    }
+
+
+def _kv_capacity(args: argparse.Namespace, summary: dict, capacity: dict) -> dict:
+    """The kept start's KV pool against the expected value (gpu_admission.kv_capacity_check)."""
+    table = None
+    if getattr(args, "kv_table", None) is not None:
+        table = json.loads(Path(args.kv_table).read_text(encoding="utf-8"))
+    expected = GPU_ADMISSION.kv_expected(
+        table,
+        getattr(args, "kv_layout", None),
+        _start_method(args),
+        _tokenspeed_commit(args, summary),
+        getattr(args, "tokenspeed_source", None),
+    )
+    check = GPU_ADMISSION.kv_capacity_check(capacity, expected)
+    check["kv_table"] = str(Path(args.kv_table).resolve()) if table is not None else None
+    path = args.run_dir / "kv-capacity-check.json"
+    write_state(path, check)
+    summary["kv_capacity"] = {**check, "file": str(path.resolve())}
+    return check
+
+
+def _point_summary(name: str, point: dict) -> dict:
+    kv = point["conditions"]["kv_capacity"]["check"]
+    return {
+        "measure": name,
+        "admissible": point["admissible"],
+        "basis": point["basis"],
+        "load_window": point["load_window"]["status"],
+        "tolerated_gaps": point["tolerated_gaps"],
+        "foreign_pids": point["conditions"]["no_foreign_process"]["foreign_pids"],
+        "kv_capacity": {
+            k: kv.get(k)
+            for k in (
+                "status",
+                "kv_pool_gib_min_rank",
+                "expected_gib",
+                "tolerance_gib",
+                "start_method",
+                "tokenspeed_commit",
+                "reason",
+            )
+        },
+        "measurement_windows": {
+            n: {"admissible": m["admissible"], "kinds": m["kinds"]}
+            for n, m in point["measurement_windows"].items()
+        },
+    }
+
+
+def _reap_child(pid: object) -> None:
+    if not isinstance(pid, int):
+        return
+    with contextlib.suppress(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def pythonpath_entries(pythonpath: str) -> list[dict]:
+    """Each non-empty PYTHONPATH entry in order: its path, and for a directory inside a git checkout that
+    checkout's top level, HEAD and changed paths (tokenspeed_source_check's fields)."""
+    entries = []
+    for entry in (part for part in pythonpath.split(os.pathsep) if part):
+        path = Path(entry)
+        record: dict[str, object] = {"path": entry, "exists": path.is_dir()}
+        if path.is_dir():
+            top = subprocess.run(
+                ["git", "-C", entry, "--no-optional-locks", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+            )
+            if top.returncode == 0:
+                check = tokenspeed_source_check(Path(top.stdout.strip()), None, False)
+                record.update(
+                    checkout=check["source"], head=check["head"], change_count=check["change_count"],
+                    changes=check["changes"],
+                )
+        entries.append(record)
+    return entries
+
+
+def run_job(args: argparse.Namespace) -> dict[str, object]:
+    """start + client commands + stop on every exit path; writes run_dir/run.json."""
+    if not args.execute:
+        return {**start_server(args), "action": "run", "steps": args.steps}
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    deadline = _deadline_seconds(args.deadline_utc)
+    summary: dict[str, object] = {
+        "schema_version": 1,
+        "action": "run",
+        "run_dir": str(args.run_dir.resolve()),
+        "started_at": utc_now(),
+        "deadline_utc": args.deadline_utc,
+        "records": {},
+        "clients": [],
+        "selected_clients": list(args.client) or None,
+    }
+    load_window: dict[str, object] = {
+        "enabled": bool(args.load_window),
+        "rule": "spawn to readiness, server process group as own; a record of this server counts when "
+        "its point verdict does (gpu_admission.LOAD_WINDOW_RULE: this window admissible, or only sampler "
+        "gaps with no foreign process, the KV pool as expected and every measurement window admissible)",
+    }
+    summary["load_window"] = load_window
+    # The benchmark tools' own checkout (recipes, serving configurations, this script), as the measured
+    # clients' records hold it, so a same-commit check can be made from run.json alone.
+    summary["amd_tracking_source"] = {
+        k: v
+        for k, v in tokenspeed_source_check(REPOSITORY_ROOT, None, False).items()
+        if k in ("source", "head", "change_count", "changes", "reasons")
+    }
+    # A PYTHONPATH the server inherits can shadow the installed TokenSpeed (an overlay tree); record each
+    # entry and, for one inside a git checkout, that checkout's HEAD and changes, so a point says what ran.
+    summary["pythonpath_entries"] = pythonpath_entries(server_environment(args).get("PYTHONPATH", ""))
+    required_commit = getattr(args, "require_tokenspeed_commit", None)
+    if required_commit or getattr(args, "require_clean_tokenspeed", False):
+        check = tokenspeed_source_check(
+            args.tokenspeed_source, required_commit, bool(args.require_clean_tokenspeed)
+        )
+        summary["tokenspeed_source_check"] = check
+        if check["status"] != "ok":
+            summary.update(
+                status="tokenspeed-source-refused",
+                error="; ".join(check["reasons"]),
+                stop={"skipped": "not started: TokenSpeed source refused"},
+                points=[],
+                finished_at=utc_now(),
+            )
+            write_state(args.run_dir / "run.json", summary)
+            return summary
+    # --record commands see the server's --server-env (MODEL_PATH, SERVER_PORT, recipe variant), so a recipe's
+    # --print-argv record resolves exactly the argv the server is started with.
+    record_environment = server_environment(args)
+    for item in args.record:
+        name, _, command = item.partition("=")
+        summary["records"][name] = _shell_output(command, environment=record_environment)
+    if args.gpu_processes_command:
+        summary["gpu_processes_before"] = _shell_output(args.gpu_processes_command)
+    # The recipe's own record of what it starts: HOST_MEMORY_RULE derives the need from it (auto).
+    args.recipe_record = recipe_record_of(summary)
+    previous = {
+        sig: signal.signal(sig, _raise_interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    status, error = "ok", None
+    try:
+        capacity = _start_with_retries(args, summary, load_window)
+        if load_window.get("aborted"):
+            raise LoadRefused("load-aborted", load_window["aborted"])
+        if capacity["check"]["status"] in ("capacity-below-minimum", "capacity-unknown"):
+            raise LoadRefused(capacity["check"]["status"], capacity["check"])
+        if args.load_window:
+            if load_window.get("admissible") is None:
+                raise LoadRefused("load-window-failed", load_window)
+            args.load_verdict = load_window["verdict"]
+            args.kv_check = _kv_capacity(args, summary, capacity)
+        args.capacity_file = Path(summary["server_capacity"]["file"])
+        parsed = urllib.parse.urlsplit(args.health_url)
+        environment = os.environ.copy()
+        environment["SERVER_BASE_URL"] = f"{parsed.scheme}://{parsed.netloc}"
+        environment["MANAGE_SERVER_STATE_FILE"] = str(args.state_file.resolve())
+        server_group = int(json.loads(args.state_file.read_text(encoding="utf-8"))["process_group"])
+        environment["MANAGE_SERVER_PGID"] = str(server_group)
+        environment["MANAGE_SERVER_GPUS"] = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
+        for index, step in enumerate(args.steps):
+            command = step["command"]
+            if deadline is not None and time.time() >= deadline:
+                summary["clients"].append(
+                    {
+                        "index": index,
+                        "command": command,
+                        "skipped": "deadline",
+                        **({"measure": step["name"]} if step["measure"] else {}),
+                    }
+                )
+                status = "deadline"
+                continue
+            if step["measure"]:
+                record = _run_measured(args, step, index, environment, deadline, server_group)
+            else:
+                record = _run_client(command, index, args.run_dir, environment, deadline, server_group)
+            summary["clients"].append(record)
+            if record.get("stopped") == "server-died":
+                status = "server-died"
+                break
+            if record.get("stopped") == "deadline":
+                status = "deadline"
+            elif record["rc"] != 0:
+                status = "client-failed"
+                if not args.keep_going:
+                    break
+    except LoadRefused as refused:
+        status, error = refused.args[0], json.dumps(refused.args[1], sort_keys=True)
+    except HostMemoryShort as short:
+        # host-memory-refused / host-memory-stalled: the caller re-queues (exit HOST_MEMORY_EXIT_STATUS)
+        status, error = short.status, short.reason
+    except RunInterrupted as interrupted:
+        status, error = "interrupted", f"signal {interrupted.args[0]}"
+        if len(interrupted.args) > 1:
+            summary["clients"].append(interrupted.args[1])
+    except Exception as failure:  # noqa: BLE001 - recorded, then the server is stopped
+        status, error = "failed", f"{type(failure).__name__}: {failure}"
+    finally:
+        # A signal that arrives while the server is being stopped (gpu-lease's follow-up SIGTERM) is
+        # recorded, not acted on: the previous handler would end this process mid-stop and leave the
+        # server group running with no run.json. The previous handlers come back after run.json.
+        late_signals: list[int] = []
+        for sig in previous:
+            signal.signal(sig, lambda signum, frame: late_signals.append(signum))
+        stop_record: dict[str, object] = {"requested_at": utc_now(), "reason": f"run {status}"}
+        process_group = None
+        if args.state_file.is_file():
+            state = json.loads(args.state_file.read_text(encoding="utf-8"))
+            process_group = state.get("process_group")
+            if state.get("status") in ("starting", "running") and process_group is not None:
+                try:
+                    stop_record["result"] = stop_server(
+                        argparse.Namespace(
+                            state_file=args.state_file,
+                            grace_seconds=args.stop_grace_seconds,
+                            reason=f"run {status}",
+                            execute=True,
+                        )
+                    )
+                except Exception as failure:  # noqa: BLE001
+                    stop_record["error"] = f"{type(failure).__name__}: {failure}"
+            else:
+                stop_record["skipped"] = f"server state {state.get('status')}"
+        else:
+            stop_record["skipped"] = "no state file"
+        stop_record["finished_at"] = utc_now()
+        if "server_capacity" not in summary and args.stdout_log is not None:
+            try:
+                _server_capacity(args, summary)
+            except Exception as failure:  # noqa: BLE001 - diagnostics only
+                summary["server_capacity"] = {"error": f"{type(failure).__name__}: {failure}"}
+        if process_group is not None:
+            # run started the server leader itself: reap it so its zombie does not keep the group.
+            _reap_child(state.get("pid"))
+            # workers that outlive the leader (ATOM's) get the stop's grace to exit, not a fixed 10 s
+            wait_for_process_group_exit(int(process_group), max(10.0, args.stop_grace_seconds))
+            stop_record["process_group"] = process_group
+            stop_record["process_group_empty"] = not process_group_exists(int(process_group))
+        summary["stop"] = stop_record
+        # HOST_MEMORY_RULE's record of the last start attempt (need, NUMA nodes, GPUs' nodes, check, stall) and the
+        # server's time zone, which its log timestamps use
+        last = getattr(args, "host_memory_last", None) or {}
+        summary["host_memory"] = last.get("host_memory")
+        if last.get("stall"):
+            summary["host_memory"] = {**(summary["host_memory"] or {}), "stall": last["stall"]}
+        summary["server_time_zone"] = last.get("server_time_zone") or server_time_zone(server_environment(args))
+        summary["gpu_attribution"] = _attribution(args)
+        if _attribution(args) == "placement" and process_group is not None:
+            # PLACEMENT_RULE: no GPU of the host keeps a KFD owner after our stop; otherwise no point counts.
+            roots = {
+                "topology": args.gpu_topology_root,
+                "process": args.gpu_process_root,
+                "proc": args.proc_root,
+            }
+            after = GPU_ADMISSION.owners_after_stop(
+                roots, args.window_gpu_count or args.gpu_count, timeout=AFTER_STOP_SECONDS
+            )
+            summary["after_stop"] = after
+            if not after["clean"]:
+                for client in summary["clients"]:
+                    if client.get("point"):
+                        client["point"]["admissible"] = False
+                        client["point"]["after_stop"] = "KFD owners left after the stop"
+                        client["point_admissible"] = False
+        summary["points"] = [c["point"] for c in summary["clients"] if c.get("point")]
+        if args.gpu_processes_command:
+            summary["gpu_processes_after"] = _shell_output(args.gpu_processes_command)
+        if late_signals:
+            stop_record["signals_during_stop"] = late_signals
+        summary.update({"status": status, "error": error, "finished_at": utc_now()})
+        write_state(args.run_dir / "run.json", summary)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return summary
+
+
+# ---- serving configurations (config/serving/<model>/*.json) -> run options / gpu-queue job ----
+
+SERVING_FIELDS = {
+    "schema_version",
+    "description",
+    "model",
+    "gpu_count",
+    "recipe",
+    "recipe_env",
+    "served_model_name",
+    "server",
+    "matrix_defaults",
+    "token_corpus",
+    "server_env",
+    "host_server_env",
+    "clients",
+}
+# server_env / host_server_env of a configuration: the server's environment beyond the RECIPE_* variant
+# (e.g. TOKENSPEED_KERNEL_VERBOSE, a draft checkpoint the recipe reads); never what the job itself sets.
+RESERVED_SERVER_ENV = {
+    "MODEL_PATH",
+    "SERVER_HOST",
+    "SERVER_PORT",
+    "GPU_IDS",
+    "HIP_VISIBLE_DEVICES",
+    "TS_BIN",
+}
+# A --server-port override moves the attention-DP rendezvous with it. Every recipe that sets --dist-init-addr
+# reads DIST_INIT_ADDR with the default 127.0.0.1:31890, and the engine derives its control-plane port cluster
+# upward from that port (TokenSpeed server_args.py PortArgs.init_new: about a dozen ports above it at DP8), so
+# two jobs on disjoint GPUs at different server ports would still share the rendezvous. With an override, and
+# when the configuration does not set DIST_INIT_ADDR itself, the job's server env gets
+# DIST_INIT_ADDR=127.0.0.1:<server port + DIST_INIT_PORT_OFFSET>: the recipes' default at the default port
+# 31980, below the server port and its metrics port (+1). Without an override nothing changes.
+DIST_INIT_PORT_OFFSET = -90
+SERVER_DEFAULTS = {
+    "port": 31980,
+    "health_path": "/readiness",
+    "timeout_seconds": 1800,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 1,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": None,
+    "keep_going": True,
+    "gpu_count_host": 8,
+    "topology_root": "/sys/class/kfd/kfd/topology/nodes",
+    "process_root": "/sys/class/kfd/kfd/proc",
+    "proc_root": "/proc",
+    "window_interval": 0.5,
+    "gpu_processes_command": "amd-smi process",
+    "min_token_capacity": None,
+    "gpu_attribution": "drm-vram",
+    # HOST_MEMORY_RULE (null: the option's default; the need is then derived from the recipe record)
+    "host_memory_need_bytes": None,
+    "host_memory_margin_bytes": None,
+    "host_memory_scope": None,
+    "host_memory_stall_seconds": None,
+}
+# server fields -> the run option (and its default) they set when not null
+HOST_MEMORY_OPTIONS = {
+    "host_memory_need_bytes": ("--host-memory-need-bytes", "auto"),
+    "host_memory_margin_bytes": ("--host-memory-margin-bytes", None),
+    "host_memory_scope": ("--host-memory-scope", "gpu-node"),
+    "host_memory_stall_seconds": ("--host-memory-stall-seconds", HOST_MEMORY_STALL_SECONDS),
+}
+CLIENT_KINDS = {"smoke", "snapshot", "matrix", "gsm8k", "vram", "infx-agentic"}
+# Client kinds that run in the EvalScope venv (--client-venv); the others need none.
+VENV_CLIENT_KINDS = {"matrix", "gsm8k"}
+# infx-agentic: InferenceX's `python3 -m infx.bench agentic` (the AgentX trace replay through AIPerf, then
+# InferenceX's own result processing and validation) at one concurrency against the managed server. The
+# variables below are InferenceX's runtime defaults (inferencex-e2e/benchmarks/runtime_settings.sh) and the
+# single-node, non-power, non-KV-offload point; a client's "env" adds or overrides any of them (for example
+# AIPERF_EXTRA_INPUTS, AIPERF_MAX_CONTEXT_LENGTH) except those the job sets (INFX_AGENTIC_JOB_ENV).
+INFX_AGENTIC_DEFAULT_ENV = {
+    "EVAL_ONLY": "false",
+    "IS_MULTINODE": "false",
+    "KV_OFFLOADING": "none",
+    "ENABLE_AGENTX_POWER": "0",
+    "REQUIRE_POWER": "0",
+    "AIPERF_EXPERIMENTAL_FAST": "0",
+    "AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING": "1",
+    "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID": "false",
+    "AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS": "3600",
+    # Warmup can leave bytes unacknowledged past AIPerf's 30 s default (InferenceX recipes set it).
+    "AIPERF_HTTP_TCP_USER_TIMEOUT": "900000",
+}
+INFX_AGENTIC_JOB_ENV = {
+    "RESULT_DIR",
+    "RESULT_FILENAME",
+    "AGENTIC_OUTPUT_DIR",
+    "AIPERF_RUNTIME_DIR",
+    "AIPERF_SERVER_URL",
+    "SERVED_MODEL_NAME",
+    "TOKENIZER",
+    "MODEL",
+    "CONC",
+    "DURATION",
+    "GPU_COUNT",
+}
+# model_prefix and precision are the model's own InferenceX values and required; the others default to
+# this TokenSpeed tool's framework (tokenspeed), tp = ep = 1, no attention DP and spec_decoding none.
+INFX_AGENTIC_FIELDS = {
+    "name",
+    "kind",
+    "concurrency",
+    "duration",
+    "model_prefix",
+    "precision",
+    "framework",
+    "tp",
+    "ep",
+    "dp_attention",
+    "spec_decoding",
+    "env",
+}
+SMOKE_TIMEOUT_SECONDS = 120  # a smoke client's curl -m without its own timeout_seconds
+# Matrix prompt sources: run_evalscope_matrix.py's random-token prompts (the canonical workload of
+# SKILL.md) or a prepare_token_corpus.py bank (--token-corpus).
+PROMPT_SOURCES = {"random", "token-corpus"}
+# The matrix options a model configuration's `workload` defines (config/models/<model>.json).
+WORKLOAD_FLAGS = (
+    "prompt_tokens",
+    "output_tokens",
+    "concurrencies",
+    "seed",
+    "warmup_one_offset",
+    "warmup_two_offset",
+    "measured_offset",
+    "idle_seconds",
+)
+
+
+def kv_table_path_of(model: str) -> Path:
+    """The expected-KV table of a model (gpu_admission.kv_expected)."""
+    return APP_DIR / "config" / "kv-capacity" / f"{model}.json"
+
+
+def model_config_path(model: str) -> Path:
+    return APP_DIR / "config" / "models" / f"{model}.json"
+
+
+def model_workload_flags(model: str) -> dict:
+    """The matrix options of the model configuration's canonical `workload`, by matrix option name."""
+    path = model_config_path(model)
+    if not path.is_file():
+        raise ValueError(f"workload 'model': no model configuration {path}")
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    workload = spec.get("workload")
+    if spec.get("id") != model or not isinstance(workload, dict):
+        raise ValueError(f"{path}: model id {model} with a workload object expected")
+    offsets = workload.get("warmup_offsets")
+    if not (isinstance(offsets, list) and len(offsets) == 2):
+        raise ValueError(f"{path}: workload.warmup_offsets must hold the two warmup offsets")
+    missing = [
+        key
+        for key in (
+            "prompt_tokens",
+            "output_tokens",
+            "concurrencies",
+            "seed",
+            "measured_offset",
+            "idle_seconds",
+        )
+        if key not in workload
+    ]
+    if missing:
+        raise ValueError(f"{path}: workload lacks {missing}")
+    return {
+        "prompt_tokens": workload["prompt_tokens"],
+        "output_tokens": workload["output_tokens"],
+        "concurrencies": list(workload["concurrencies"]),
+        "seed": workload["seed"],
+        "warmup_one_offset": offsets[0],
+        "warmup_two_offset": offsets[1],
+        "measured_offset": workload["measured_offset"],
+        "idle_seconds": workload["idle_seconds"],
+    }
+
+
+def matrix_client_options(config: dict, client: dict) -> dict:
+    """A matrix client's options: matrix_defaults, then (workload "model") the model configuration's
+    workload, then the client's own `matrix`. Returns the options, the prompt source and the workload
+    options the client overrides (none for the canonical workload)."""
+    workload = client.get("workload")
+    if workload not in (None, "model"):
+        raise ValueError(f"{client['name']}: workload must be 'model' or absent, not {workload!r}")
+    source = client.get("prompt_source", "random" if workload == "model" else "token-corpus")
+    if source not in PROMPT_SOURCES:
+        raise ValueError(
+            f"{client['name']}: prompt_source {source!r} not in {sorted(PROMPT_SOURCES)}"
+        )
+    own = client.get("matrix", {})
+    flags = dict(config.get("matrix_defaults", {}))
+    overrides: list[str] = []
+    if workload == "model":
+        canonical = model_workload_flags(config["model"])
+        flags.update(canonical)
+        overrides = sorted(k for k in own if k in canonical and own[k] != canonical[k])
+    flags.update(own)
+    return {"flags": flags, "prompt_source": source, "workload": workload, "overrides": overrides}
+
+
+def matrix_flags() -> set[str]:
+    """The matrix's own option names: a matrix client in a configuration uses only these."""
+    return set(
+        re.findall(r'add_argument\(\s*"--([a-z0-9-]+)"', MATRIX_PATH.read_text(encoding="utf-8"))
+    )
+
+
+def load_serving_config(path: Path) -> dict:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    unknown = set(config) - SERVING_FIELDS
+    if config.get("schema_version") != 1 or unknown:
+        raise ValueError(
+            f"{path}: serving configuration schema 1 expected; unknown fields {sorted(unknown)}"
+        )
+    for field in ("model", "gpu_count", "recipe", "recipe_env", "served_model_name", "clients"):
+        if field not in config:
+            raise ValueError(f"{path}: missing {field}")
+    if not all(
+        re.fullmatch(r"RECIPE_[A-Z0-9_]+", k) and isinstance(v, str)
+        for k, v in config["recipe_env"].items()
+    ):
+        raise ValueError(f"{path}: recipe_env maps RECIPE_* variables to strings")
+    server_env = config.setdefault("server_env", {})
+    host_env = config.setdefault("host_server_env", [])
+
+    def plain_name(name: object) -> bool:
+        return (
+            isinstance(name, str)
+            and re.fullmatch(r"[A-Z_][A-Z0-9_]*", name) is not None
+            and not name.startswith("RECIPE_")
+            and name not in RESERVED_SERVER_ENV
+        )
+
+    if not (
+        isinstance(server_env, dict)
+        and all(plain_name(k) and isinstance(v, str) for k, v in server_env.items())
+    ):
+        raise ValueError(
+            f"{path}: server_env maps variables to strings (not RECIPE_*, which are recipe_env, "
+            f"nor {sorted(RESERVED_SERVER_ENV)}, which the job sets)"
+        )
+    if not (
+        isinstance(host_env, list)
+        and all(plain_name(k) for k in host_env)
+        and len(set(host_env)) == len(host_env)
+        and not set(host_env) & set(server_env)
+    ):
+        raise ValueError(
+            f"{path}: host_server_env lists distinct variable names that server_env does not set"
+        )
+    server = {**SERVER_DEFAULTS, **config.get("server", {})}
+    if set(server) - set(SERVER_DEFAULTS):
+        raise ValueError(
+            f"{path}: unknown server fields {sorted(set(server) - set(SERVER_DEFAULTS))}"
+        )
+    config["server"] = server
+    if server["gpu_attribution"] == "placement" and config["gpu_count"] != server["gpu_count_host"]:
+        raise ValueError(
+            f"{path}: server.gpu_attribution placement needs every GPU of the host "
+            f"(gpu_count {config['gpu_count']} of gpu_count_host {server['gpu_count_host']}); use drm-vram"
+        )
+    allowed = matrix_flags()
+    names: set[str] = set()
+    for client in config["clients"]:
+        if client.get("kind") not in CLIENT_KINDS or not re.fullmatch(
+            r"[A-Za-z0-9._-]+", str(client.get("name"))
+        ):
+            raise ValueError(
+                f"{path}: client needs name and kind in {sorted(CLIENT_KINDS)}: {client}"
+            )
+        if client["name"] in names:
+            raise ValueError(f"{path}: client name {client['name']} used twice")
+        names.add(client["name"])
+        if client["kind"] == "matrix":
+            try:
+                flags = matrix_client_options(config, client)["flags"]
+            except ValueError as error:
+                raise ValueError(f"{path}: {error}") from None
+            bad = {key for key in flags if key.replace("_", "-") not in allowed}
+            owned = {
+                "evalscope_bin",
+                "url",
+                "model_name",
+                "tokenizer_path",
+                "output_root",
+                "server_command_file",
+                "token_corpus",
+                "execute",
+            } & set(flags)
+            if bad or owned:
+                raise ValueError(
+                    f"{path}: {client['name']}: not matrix options {sorted(bad)}; "
+                    f"set by the job {sorted(owned)}"
+                )
+        if client["kind"] == "infx-agentic":
+            problem = infx_agentic_problem(client)
+            if problem:
+                raise ValueError(f"{path}: {client['name']}: {problem}")
+        timeout = client.get("timeout_seconds", SMOKE_TIMEOUT_SECONDS)
+        if client["kind"] == "smoke" and not (isinstance(timeout, int) and timeout > 0):
+            raise ValueError(f"{path}: {client['name']}: timeout_seconds is a positive integer")
+        if client["kind"] in ("matrix", "gsm8k") and not client.get("measure", True):
+            raise ValueError(f"{path}: {client['name']}: matrix and gsm8k clients are measured")
+    return config
+
+
+def infx_agentic_problem(client: dict) -> str | None:
+    """Why an infx-agentic client entry is malformed, or None."""
+    unknown = set(client) - INFX_AGENTIC_FIELDS
+    if unknown:
+        return f"unknown infx-agentic fields {sorted(unknown)} (allowed {sorted(INFX_AGENTIC_FIELDS)})"
+    for field in ("concurrency", "duration", "tp", "ep"):
+        value = client.get(field, 1 if field in ("tp", "ep") else None)
+        if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            return f"{field} is a positive integer"
+    for field, variable in (("model_prefix", "MODEL_PREFIX"), ("precision", "PRECISION")):
+        if not isinstance(client.get(field), str) or not client[field]:
+            return f"{field} (InferenceX {variable}, the model's own value) is required"
+    env = client.get("env", {})
+    if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+        return "env maps variable names to strings"
+    owned = sorted(set(env) & INFX_AGENTIC_JOB_ENV)
+    if owned:
+        return f"env sets {owned}, which the job sets"
+    return None
+
+
+def infx_agentic_command(
+    client: dict,
+    *,
+    out: Path,
+    inferencex: Path,
+    served: str,
+    model_path: Path,
+    gpu_count: int,
+    metrics_url: str | None,
+) -> tuple[str, dict[str, str]]:
+    """The bash command of one infx-agentic client and the variables it sets (recorded beside the job).
+
+    InferenceX's agentic runner bootstraps its own uv venv unless the running python is the venv's
+    (infx/bench/agentic/venv.py Runtime.active). The job instead runs the client in the python3 that runs
+    this script, with agentx-harness installed into it: AIPERF_RUNTIME_DIR/venv/bin holds links named
+    python, agentx and hf to those executables, and the runner is started through that python link.
+    """
+    runtime = out / "runtime"
+    env = {
+        **INFX_AGENTIC_DEFAULT_ENV,
+        "MODEL_PREFIX": client["model_prefix"],
+        "PRECISION": client["precision"],
+        "FRAMEWORK": client.get("framework", "tokenspeed"),
+        "TP": str(client.get("tp", 1)),
+        "EP_SIZE": str(client.get("ep", 1)),
+        "DP_ATTENTION": "true" if client.get("dp_attention") else "false",
+        "SPEC_DECODING": client.get("spec_decoding", "none"),
+    }
+    if metrics_url:
+        # The engine's Prometheus endpoint (recipe --metrics-port); InferenceX reads acceptance from it.
+        env["AIPERF_SERVER_METRICS_URLS"] = metrics_url
+        env["AIPERF_REQUIRED_SERVER_METRIC_PREFIX"] = f"{env['FRAMEWORK']}:"
+    env.update(client.get("env", {}))
+    env.update(
+        {
+            "RESULT_DIR": str(out / "result"),
+            "RESULT_FILENAME": client["name"],
+            "AGENTIC_OUTPUT_DIR": str(out),
+            "AIPERF_RUNTIME_DIR": str(runtime),
+            "SERVED_MODEL_NAME": served,
+            "MODEL": served,
+            "TOKENIZER": str(model_path),
+            "CONC": str(client["concurrency"]),
+            "DURATION": str(client["duration"]),
+            "GPU_COUNT": str(gpu_count),
+        }
+    )
+    q = shlex.quote
+    venv_bin = runtime / "venv" / "bin"
+    # agentx and hf are looked up on the job's PATH when the client starts.
+    links = f"ln -sfn {q(sys.executable)} {q(str(venv_bin / 'python'))}" + "".join(
+        f' && {{ tool=$(command -v {tool}) || {{ echo "infx-agentic: {tool} is not on PATH'
+        f' (pip install agentx-harness)" >&2; exit 4; }}; }} && ln -sfn "$tool" {q(str(venv_bin / tool))}'
+        for tool in ("agentx", "hf")
+    )
+    assignments = " ".join(f"{name}={q(value)}" for name, value in sorted(env.items()))
+    command = (
+        f"mkdir -p {q(str(venv_bin))} && {links} && cd {q(str(inferencex / 'inferencex-e2e'))} && "
+        f'env {assignments} AIPERF_SERVER_URL="$SERVER_BASE_URL" '
+        f"{q(str(venv_bin / 'python'))} -m infx.bench agentic"
+    )
+    if metrics_url:
+        # The acceptance the point achieved, beside InferenceX's result (<name>.acceptance.json).
+        command += (
+            f" && {q(sys.executable)} {q(str(Path(__file__).resolve()))} infx-acceptance"
+            f" --result-dir {q(str(out / 'result'))} --inferencex {q(str(inferencex))}"
+            f" --engine {q(env['FRAMEWORK'])} --output {q(str(out / (client['name'] + '.acceptance.json')))}"
+        )
+    return command, env
+
+
+def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspeed") -> dict:
+    """The acceptance length an infx-agentic point achieved, from AIPerf's server_metrics_export.json.
+
+    AL = 1 + accepted draft tokens / verifications over AIPerf's profile window (each counter series'
+    stats.total, the increase AIPerf measured), read by InferenceX's own
+    infx/results/agentic/spec_decode.py READERS[engine] (for TokenSpeed
+    tokenspeed:spec_decode_num_accepted_tokens / tokenspeed:spec_decode_num_drafts), imported from
+    the InferenceX checkout. acceptance_length is None, with a reason, when no export or no counter.
+    """
+    exports = sorted(result_dir.rglob("server_metrics_export.json"))
+    record: dict = {
+        "schema_version": 1,
+        "engine": engine,
+        "source": None,
+        "accepted_draft_tokens": None,
+        "verifications": None,
+        "acceptance_length": None,
+        "reason": None,
+        "reader": f"{inferencex}/inferencex-e2e/infx/results/agentic/spec_decode.py READERS[{engine!r}]",
+    }
+    if len(exports) != 1:
+        record["reason"] = f"expected one server_metrics_export.json under {result_dir}, found {len(exports)}"
+        return record
+    record["source"] = str(exports[0])
+    sys.path.insert(0, str(inferencex / "inferencex-e2e"))
+    try:
+        from infx.results.agentic.spec_decode import READERS
+    finally:
+        sys.path.pop(0)
+    counters: dict[str, list[tuple[dict[str, str], float]]] = {}
+    for name, metric in (json.loads(exports[0].read_text()).get("metrics") or {}).items():
+        for series in metric.get("series") or []:
+            total = (series.get("stats") or {}).get("total")
+            if total is not None:
+                family = counters.setdefault(name.removesuffix("_total"), [])
+                family.append((series.get("labels") or {}, float(total)))
+    reading = READERS[engine](counters)
+    if reading is None or not reading[1]:
+        record["reason"] = f"no {engine} verification counter (or zero verifications) in the export"
+        return record
+    accepted, verifications = reading
+    record.update(
+        accepted_draft_tokens=accepted,
+        verifications=verifications,
+        acceptance_length=1.0 + accepted / verifications,
+    )
+    return record
+
+
+def recipe_metrics_url(resolved: dict) -> str | None:
+    """http://HOST:PORT/metrics of the recipe's --enable-metrics endpoint, or None without metrics; a reference
+    recipe's record names its engine's endpoint itself ("metrics_url")."""
+    if resolved.get("metrics_url"):
+        return str(resolved["metrics_url"])
+    argv = resolved.get("argv") or []
+    if "--enable-metrics" not in argv or "--metrics-port" not in argv:
+        return None
+    host = argv[argv.index("--metrics-host") + 1] if "--metrics-host" in argv else "127.0.0.1"
+    return f"http://{host}:{argv[argv.index('--metrics-port') + 1]}/metrics"
+
+
+def recipe_path(config: dict, root: Path | None = None) -> Path:
+    """The configuration's recipe: ROOT/<model>/<recipe> (ROOT: --recipe-root, default amd-tracking's recipes/)."""
+    root = (root if root is not None else APP_DIR / "recipes").resolve()
+    path = (root / config["model"] / config["recipe"]).resolve()
+    if not path.is_file() or path.parent != (root / config["model"]).resolve():
+        raise ValueError(f"recipe {config['recipe']} is not a file in {root}/{config['model']}/")
+    return path
+
+
+def derived_dist_init_addr(
+    server_port: int | None, default_port: int, server_env: dict[str, str], resolved: dict
+) -> str | None:
+    """The DIST_INIT_ADDR a --server-port override gives the job (DIST_INIT_PORT_OFFSET), or None: no override,
+    the override equals the configuration's port, the configuration sets DIST_INIT_ADDR, or the recipe's
+    argv has no --dist-init-addr (no attention DP)."""
+    if server_port is None or server_port == default_port or "DIST_INIT_ADDR" in server_env:
+        return None
+    if "--dist-init-addr" not in (resolved.get("argv") or []):
+        return None
+    port = server_port + DIST_INIT_PORT_OFFSET
+    if not 1024 <= port <= 65535:
+        raise ValueError(
+            f"--server-port {server_port}: the derived rendezvous port {port} (server port "
+            f"{DIST_INIT_PORT_OFFSET:+d}) is outside 1024-65535"
+        )
+    return f"127.0.0.1:{port}"
+
+
+def recipe_print_argv(recipe: Path, server_env: dict[str, str]) -> dict:
+    """The recipe's own resolution of its variant (bash <recipe> --print-argv; starts nothing)."""
+    environment = {**os.environ, **server_env}
+    done = subprocess.run(
+        ["bash", str(recipe), "--print-argv"], env=environment, capture_output=True, text=True
+    )
+    if done.returncode != 0:
+        raise ValueError(f"recipe {recipe.name} refused {server_env}: {done.stderr.strip()}")
+    resolved = json.loads(done.stdout.strip().splitlines()[-1])
+    if resolved.get("rejected_at_e8fd096e"):
+        raise ValueError(
+            f"recipe {recipe.name} ({resolved['layout']}) is rejected by the pinned "
+            f"TokenSpeed: {resolved['rejected_at_e8fd096e']}"
+        )
+    return resolved
+
+
+def _matrix_argv(flags: dict) -> list[str]:
+    argv: list[str] = []
+    for key, value in flags.items():
+        flag = "--" + key.replace("_", "-")
+        if value is True:
+            argv.append(flag)
+        elif value is False or value is None:
+            continue
+        elif isinstance(value, list):
+            argv += [flag, *(str(item) for item in value)]
+        else:
+            argv += [flag, str(value)]
+    return argv
+
+
+def gsm8k_command(
+    eval_config: Path, evalscope: Path, served_model: str, work_dir: Path, runner_temp: Path
+) -> str:
+    """TokenSpeed's eval command (eval.command of its CI eval config) pointed at the managed server, with
+    EvalScope's dataset cache (--dataset-dir, gsm8k_dataset_dir) under RUNNER_TEMP, inside the job's run
+    directory, instead of its default under ~/.cache/modelscope."""
+    import yaml  # TokenSpeed's eval configuration is YAML
+
+    spec = yaml.safe_load(eval_config.read_text(encoding="utf-8"))
+    words = shlex.split(spec["eval"]["command"])
+    out: list[str] = [f"RUNNER_TEMP={shlex.quote(str(runner_temp))}"]
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.endswith("/bin/evalscope"):
+            out.append(shlex.quote(str(evalscope)))
+        elif word == "--api-url":
+            out += [word, '"$SERVER_BASE_URL/v1"']
+            index += 1
+        elif word == "--model":
+            out += [word, shlex.quote(served_model)]
+            index += 1
+        elif word.startswith("HF_HOME="):
+            # An HF_HOME already in the job's environment (an --env-file holding a prepared dataset cache, with
+            # HF_HUB_OFFLINE / HF_DATASETS_OFFLINE) is kept; otherwise the CI default under RUNNER_TEMP.
+            default = word.partition("=")[2].replace("${RUNNER_TEMP:-/tmp}", "$RUNNER_TEMP")
+            out.append(f'HF_HOME="${{HF_HOME:-{default}}}"')
+        else:
+            out.append(shlex.quote(word))
+        index += 1
+    if "--dataset-dir" not in words:
+        out += ["--dataset-dir", shlex.quote(str(gsm8k_dataset_dir(runner_temp)))]
+    return " ".join(out + ["--work-dir", shlex.quote(str(work_dir))])
+
+
+def gsm8k_dataset_dir(runner_temp: Path) -> Path:
+    """EvalScope's dataset directory of the GSM8K clients (recorded with each gsm8k client)."""
+    return runner_temp / "evalscope-datasets"
+
+
+def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
+    """Expand --config into manage_server.py run options (all but --gpu-ids/--execute)."""
+    config_path = args.config.resolve()
+    config = load_serving_config(config_path)
+    overrides = dict(item.partition("=")[::2] for item in getattr(args, "recipe_env", None) or [])
+    bad = sorted(name for name in overrides if not re.fullmatch(r"RECIPE_[A-Z0-9_]+", name))
+    if bad:
+        raise ValueError(f"--recipe-env takes RECIPE_* names only, not {bad}")
+    if overrides:
+        config = {**config, "recipe_env": {**config["recipe_env"], **overrides}}
+    # A RECIPE_* variable set by an --env-file reaches the server but not the recipe's --print-argv
+    # record, so the record would not say what ran: such a variant goes through --recipe-env.
+    for env_file in [path for path in getattr(args, "env_file", None) or [] if Path(path).is_file()]:
+        assigned = re.findall(
+            r"^\s*(?:export\s+)?(RECIPE_[A-Za-z0-9_]*)=", Path(env_file).read_text(encoding="utf-8"), re.M
+        )
+        if assigned:
+            raise ValueError(
+                f"--env-file {env_file} sets {sorted(set(assigned))}: give a recipe variant with --recipe-env "
+                "(or a configuration), so the recorded recipe_argv is the one the server runs"
+            )
+    configured = [client["name"] for client in config["clients"]]
+    unknown = [name for name in args.client if name not in configured]
+    if unknown:
+        raise ValueError(f"--client {unknown} not in {config_path.name} (clients: {configured})")
+    selected = [name for name in configured if not args.client or name in args.client]
+    kinds = {client["kind"] for client in config["clients"] if client["name"] in selected}
+    need_venv = bool(kinds & VENV_CLIENT_KINDS)
+    for name in (
+        "model_path",
+        "tokenspeed_source",
+        *(["client_venv"] if need_venv else []),
+        *(["inferencex"] if "infx-agentic" in kinds else []),
+        "run_dir",
+    ):
+        if getattr(args, name, None) is None:
+            raise ValueError(f"--config needs --{name.replace('_', '-')}")
+    matrix_options = {
+        client["name"]: matrix_client_options(config, client)
+        for client in config["clients"]
+        if client["kind"] == "matrix" and client["name"] in selected
+    }
+    # Only a selected token-corpus matrix client needs the bank; random-token prompts need none.
+    need_bank = any(o["prompt_source"] == "token-corpus" for o in matrix_options.values())
+    if need_bank and args.token_corpus is None:
+        raise ValueError(
+            "--config needs --token-corpus (a selected matrix client uses token-corpus prompts)"
+        )
+    server = config["server"]
+    port = args.server_port or server["port"]
+    recipe = recipe_path(config, getattr(args, "recipe_root", None))
+    run_dir = args.run_dir.resolve()
+    absolute = lambda path: Path(os.path.abspath(path))  # noqa: E731 - keep the given names
+    model_path, source = absolute(args.model_path), absolute(args.tokenspeed_source)
+    # Without a selected EvalScope client the venv is not used (its path, when given, is still recorded).
+    venv = absolute(args.client_venv) if args.client_venv is not None else Path("/nonexistent-client-venv")
+    bank = absolute(args.token_corpus) if args.token_corpus is not None else None
+    python, evalscope = venv / "bin/python", venv / "bin/evalscope"
+    # --server-env beside --config gives only the host values the configuration asks for (host_server_env).
+    host_env = dict(item.partition("=")[::2] for item in getattr(args, "server_env", None) or [])
+    stray = sorted(set(host_env) - set(config["host_server_env"]))
+    missing = sorted(set(config["host_server_env"]) - set(host_env))
+    if stray or missing:
+        raise ValueError(
+            f"{config_path.name}: --server-env gives only host_server_env "
+            f"{config['host_server_env']}: not named {stray}, missing {missing}"
+        )
+    server_env = {
+        **config["recipe_env"],
+        **config["server_env"],
+        "MODEL_PATH": str(model_path),
+        "SERVER_HOST": "127.0.0.1",
+        "SERVER_PORT": str(port),
+        **{name: host_env[name] for name in config["host_server_env"]},
+    }
+    resolved = recipe_print_argv(recipe, server_env)
+    engine = resolved.get("engine") or "tokenspeed"
+    for client in config["clients"]:
+        framework = client.get("framework", "tokenspeed")
+        if client["kind"] == "infx-agentic" and client["name"] in selected and framework != engine:
+            raise ValueError(
+                f"{config_path.name}: {client['name']}: framework {framework} is not the recipe's engine {engine}"
+            )
+    dist_init_addr = derived_dist_init_addr(args.server_port, server["port"], server_env, resolved)
+    if dist_init_addr is not None:
+        server_env["DIST_INIT_ADDR"] = dist_init_addr
+        resolved = recipe_print_argv(recipe, server_env)
+        words = resolved.get("argv") or []
+        if words[words.index("--dist-init-addr") + 1] != dist_init_addr:
+            raise ValueError(
+                f"recipe {recipe.name} ignores DIST_INIT_ADDR={dist_init_addr} (--server-port {args.server_port})"
+            )
+
+    def pick(name, default):
+        value = getattr(args, name, None)
+        return str(value if value is not None else default)
+
+    argv = [
+        "--command-file",
+        str(recipe),
+        "--state-file",
+        str(run_dir / "server.json"),
+        "--stdout-log",
+        str(run_dir / "server.stdout.log"),
+        "--stderr-log",
+        str(run_dir / "server.stderr.log"),
+        "--health-url",
+        f"http://127.0.0.1:{port}{server['health_path']}",
+        "--timeout-seconds",
+        pick("timeout_seconds", server["timeout_seconds"]),
+        "--poll-seconds",
+        pick("poll_seconds", server["poll_seconds"]),
+        "--gpu-topology-root",
+        pick("gpu_topology_root", server["topology_root"]),
+        "--gpu-process-root",
+        pick("gpu_process_root", server["process_root"]),
+        "--proc-root",
+        pick("proc_root", server["proc_root"]),
+        "--gpu-count",
+        pick("gpu_count", server["gpu_count_host"]),
+        "--gpu-poll-seconds",
+        pick("gpu_poll_seconds", server["gpu_poll_seconds"]),
+        "--gpu-timeout-seconds",
+        pick("gpu_timeout_seconds", server["gpu_timeout_seconds"]),
+        "--run-dir",
+        str(run_dir),
+        "--stop-grace-seconds",
+        str(server["stop_grace_seconds"]),
+        "--measurement-record",
+        str(args.measurement_record),
+        "--window-interval",
+        str(server["window_interval"]),
+        "--measure-repo",
+        f"amd-tracking={REPOSITORY_ROOT}",
+        "--measure-repo",
+        f"tokenspeed={source}",
+        "--measure-tool",
+        str(config_path),
+        "--measure-tool",
+        str(recipe),
+        "--measure-tool",
+        str(MATRIX_PATH),
+        "--measure-note",
+        f"serving configuration {config_path.name}",
+        "--record",
+        f"recipe_argv=bash {shlex.quote(str(recipe))} --print-argv",
+        "--record",
+        f"tokenspeed_head=git -C {shlex.quote(str(source))} rev-parse HEAD",
+    ]
+    if SERVING_TOOLS_ROOT is not None:
+        # The toolkit port and the recipes beside it are measured tools: their checkout's head and changes.
+        argv += ["--measure-repo", f"serving-tools={SERVING_TOOLS_ROOT}"]
+    for sibling in sorted(recipe.parent.glob("*-common.sh")):
+        argv += ["--measure-tool", str(sibling)]
+    recipe_text = recipe.read_text(encoding="utf-8")
+    for shared in sorted(recipe.parent.parent.glob("*-common.sh")):  # recipes/<shared>-common.sh
+        if f"/../{shared.name}" in recipe_text:
+            argv += ["--measure-tool", str(shared)]
+    if any(o["workload"] == "model" for o in matrix_options.values()):
+        argv += ["--measure-tool", str(model_config_path(config["model"]))]
+    # Every configuration run opens a load window at the spawn and records the server's KV capacity.
+    attention_dp = int((resolved.get("variant") or {}).get("data_parallel_size") or 1)
+    argv += ["--load-window", "--attention-dp", str(attention_dp)]
+    kv_table_path = kv_table_path_of(config["model"])
+    if kv_table_path.is_file():
+        argv += ["--kv-table", str(kv_table_path)]
+        table = json.loads(kv_table_path.read_text(encoding="utf-8"))
+        layout = GPU_ADMISSION.kv_layout(table, config["recipe"], config["recipe_env"])
+        if layout is not None:
+            argv += ["--kv-layout", layout]
+    argv += ["--start-method", getattr(args, "start_method", None) or "auto"]
+    argv += ["--tokenspeed-source", str(source)]
+    if getattr(args, "tokenspeed_commit", None):
+        argv += ["--tokenspeed-commit", args.tokenspeed_commit]
+    if getattr(args, "require_tokenspeed_commit", None):
+        argv += ["--require-tokenspeed-commit", args.require_tokenspeed_commit]
+    if getattr(args, "require_clean_tokenspeed", False):
+        argv.append("--require-clean-tokenspeed")
+    min_capacity = (
+        args.min_token_capacity
+        if args.min_token_capacity is not None
+        else server["min_token_capacity"]
+    )
+    if min_capacity is not None:
+        argv += ["--min-token-capacity", str(int(min_capacity))]
+    for name in selected if args.client else []:
+        argv += ["--client", name]
+    if server["ignore_owner_max_vram_bytes"] is not None:
+        argv += ["--ignore-owner-max-vram-bytes", str(server["ignore_owner_max_vram_bytes"])]
+    if server["keep_going"]:
+        argv.append("--keep-going")
+    if server["gpu_processes_command"]:
+        argv += ["--gpu-processes-command", server["gpu_processes_command"]]
+    if args.drm_root is not None:
+        argv += ["--drm-root", str(args.drm_root)]
+    attribution = pick("gpu_attribution", server["gpu_attribution"])
+    argv += ["--gpu-attribution", attribution]
+    # HOST_MEMORY_RULE settings a configuration (server.host_memory_*) or this command line gives; none by default
+    for field, (flag, default) in HOST_MEMORY_OPTIONS.items():
+        given = getattr(args, field, default)
+        value = given if given != default else server[field]
+        if value is not None and value != default:
+            argv += [flag, str(value)]
+    for name, value in server_env.items():
+        argv += ["--server-env", f"{name}={value}"]
+    served = config["served_model_name"]
+    gsm8k_temp = run_dir / "gsm8k-cache"  # RUNNER_TEMP of the GSM8K clients (their dataset cache)
+    clients = []
+    for client in config["clients"]:
+        name, kind = client["name"], client["kind"]
+        if name not in selected:
+            continue
+        out = run_dir / name
+        if kind == "smoke":
+            body = json.dumps(
+                {
+                    "model": served,
+                    "prompt": client.get("prompt", "The capital of France is"),
+                    "max_tokens": client.get("max_tokens", 16),
+                    "temperature": 0,
+                }
+            )
+            command = (
+                f"mkdir -p {shlex.quote(str(out))} && curl -sS -f -m {int(client.get('timeout_seconds', SMOKE_TIMEOUT_SECONDS))} "
+                '"$SERVER_BASE_URL/v1/completions" '
+                f"-H 'Content-Type: application/json' -d {shlex.quote(body)} -o {shlex.quote(str(out / 'smoke.json'))}"
+                f" && cat {shlex.quote(str(out / 'smoke.json'))}"
+            )
+            argv += ["--client-command", command]
+        elif kind == "vram":
+            # VRAM use per GPU and the GPU processes at readiness (information, not a measurement).
+            q = shlex.quote
+            command = (
+                f"mkdir -p {q(str(out))}; "
+                f"rocm-smi --showmemuse --showmeminfo vram > {q(str(out / 'rocm-smi.txt'))} 2>&1; "
+                f"rocm-smi --showmeminfo vram --json > {q(str(out / 'rocm-smi.json'))} 2>&1; "
+                f"amd-smi process > {q(str(out / 'amd-smi-process.txt'))} 2>&1; "
+                f"cat {q(str(out / 'rocm-smi.txt'))} || true"
+            )
+            argv += ["--client-command", command]
+        elif kind == "snapshot":
+            command = (
+                f"mkdir -p {shlex.quote(str(out))}; "
+                f"{shlex.quote(sys.executable)} {shlex.quote(str(GPU_ADMISSION_PATH))} window run "
+                f'--gpus "$MANAGE_SERVER_GPUS" --own-pgid "$MANAGE_SERVER_PGID" '
+                f"--interval {server['window_interval']} --seconds {client.get('seconds', 2)} "
+                f"--gpu-count {pick('gpu_count', server['gpu_count_host'])} "
+                f"--topology-root {shlex.quote(pick('gpu_topology_root', server['topology_root']))} "
+                f"--process-root {shlex.quote(pick('gpu_process_root', server['process_root']))} "
+                f"--proc-root {shlex.quote(pick('proc_root', server['proc_root']))} "
+                + (f"--drm-root {shlex.quote(str(args.drm_root))} " if args.drm_root else "")
+                + f"--attribution {attribution} "
+                + f'--out {shlex.quote(str(out))} || echo "snapshot {name}: window rc=$? (information only)"'
+            )
+            argv += ["--client-command", command]
+        elif kind == "matrix":
+            options = matrix_options[name]
+            flags = options["flags"]
+            fixed = [
+                str(python),
+                str(MATRIX_PATH),
+                "--evalscope-bin",
+                str(evalscope),
+                "--model-name",
+                served,
+                "--tokenizer-path",
+                str(model_path),
+                "--server-command-file",
+                str(recipe),
+                "--output-root",
+                str(out),
+            ]
+            if options["prompt_source"] == "token-corpus":
+                fixed += ["--token-corpus", str(bank)]
+            command = (
+                " ".join(shlex.quote(word) for word in fixed)
+                + ' --url "$SERVER_BASE_URL/v1/completions" '
+                + " ".join(shlex.quote(word) for word in _matrix_argv(flags))
+                + " --execute"
+            )
+            argv += [
+                "--measure",
+                f"{name}={command}",
+                "--measure-result",
+                f"{name}={out}/**/*.json",
+            ]
+        elif kind == "infx-agentic":
+            inferencex = absolute(args.inferencex)
+            command, agentic_env = infx_agentic_command(
+                client,
+                out=out,
+                inferencex=inferencex,
+                served=served,
+                model_path=model_path,
+                gpu_count=config["gpu_count"],
+                metrics_url=recipe_metrics_url(resolved),
+            )
+            argv += [
+                "--measure",
+                f"{name}={command}",
+                "--measure-result",
+                f"{name}={out}/{name}.json",
+                "--measure-result",
+                f"{name}={out}/{name}.acceptance.json",
+            ]
+            record = f"inferencex_head=git -C {shlex.quote(str(inferencex))} rev-parse HEAD"
+            if record not in argv:
+                # InferenceX is a measured repository: its commit and clean state go into each record.
+                argv += ["--record", record, "--measure-repo", f"inferencex={inferencex}"]
+        else:
+            eval_config = source / client["eval_config"]
+            command = f"mkdir -p {shlex.quote(str(out))} && " + gsm8k_command(
+                eval_config, evalscope, served, out, gsm8k_temp
+            )
+            argv += [
+                "--measure",
+                f"{name}={command}",
+                "--measure-result",
+                f"{name}={out}/**/reports/**/*.json",
+                "--measure-tool",
+                str(eval_config),
+            ]
+        entry = {"name": name, "kind": kind, "measured": kind in ("matrix", "gsm8k", "infx-agentic")}
+        if kind == "infx-agentic":
+            entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env)
+        if kind == "gsm8k":
+            entry["dataset_dir"] = str(gsm8k_dataset_dir(gsm8k_temp))
+        if kind == "matrix":
+            # What the matrix runs, beside the job: its options and where its prompts come from.
+            entry.update(
+                prompt_source=options["prompt_source"],
+                workload=options["workload"],
+                workload_overrides=options["overrides"],
+                matrix_argv=_matrix_argv(flags),
+            )
+        clients.append(entry)
+    meta = {
+        "config": str(config_path),
+        "config_sha256": sha256_file(config_path),
+        "recipe": str(recipe),
+        "recipe_sha256": sha256_file(recipe),
+        "recipe_argv": resolved,
+        "server_env": server_env,
+        "recipe_env_overrides": overrides,
+        "clients": clients,
+        "gpu_count": config["gpu_count"],
+        "client_python": str(python),
+        "token_corpus": str(bank) if bank is not None else None,
+        "need_token_corpus": need_bank,
+        "need_client_venv": need_venv,
+        "token_corpus_spec": config.get("token_corpus", {}),
+        "tokenspeed_source": str(source),
+        "model_path": str(model_path),
+        "selected_clients": selected if args.client else None,
+        "engine": engine,
+        "attention_dp": attention_dp,
+        "min_token_capacity": min_capacity,
+        "server_port": port,
+    }
+    return argv, meta
+
+
+JOB = r"""#!/usr/bin/env bash
+# Generated by manage_server.py run --config --emit-job; do not edit, regenerate.
+# config: @CONFIG@ sha256 @CONFIG_SHA256@
+# recipe: @RECIPE@ sha256 @RECIPE_SHA256@ variant @VARIANT@
+# clients: @CLIENTS@
+# deadline: @DEADLINE_NOTE@
+# evalscope lock: @LOCK_NOTE@
+# Run under gpu-queue (it sets HIP_VISIBLE_DEVICES / GPU_QUEUE_HIP to the claimed GPUs).
+# Precedence: SERVING_DEADLINE_UTC=<ISO 8601> in the environment of the job (or an --env-file) overrides the
+# emitted deadline; either stops clients and server at that time.
+set -uo pipefail
+for env_file in @ENV_FILES@; do set -a; . "$env_file"; set +a; done
+OUT=@RUN_DIR@
+mkdir -p "$OUT"
+GPUS="${GPU_QUEUE_HIP:-${HIP_VISIBLE_DEVICES:?run under gpu-queue, which sets HIP_VISIBLE_DEVICES}}"
+read -r -a GPU_LIST <<<"${GPUS//,/ }"
+[ "${#GPU_LIST[@]}" -eq @GPU_COUNT@ ] || { echo "job: needs @GPU_COUNT@ GPUs, got $GPUS" >&2; exit 2; }
+log() { printf '%s job: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/job-events.log" >&2; }
+@TS_BIN_CHECK@
+@ZMQ_SOCKET_DIR@@AMD_TRACKING_EXPORT@# Client prerequisites: EvalScope venv equal to the lock; the real-token corpus of token-corpus
+# matrix clients (built when missing; random-token clients need none).
+VENV=@VENV@ LOCK=@LOCK@ BANK=@BANK@
+if [ -n "$LOCK" ] && ((@NEED_VENV@)); then
+  # uv: the uv module of python3 when it has one, else the uv executable on PATH (a host whose python3 has no
+  # uv module, and whose `python3 -m venv` lacks ensurepip: `uv venv --seed` seeds pip itself). The cache of uv
+  # follows UV_CACHE_DIR (or XDG_CACHE_HOME) in the environment of the job, e.g. from an --env-file.
+  if python3 -m uv --version >/dev/null 2>&1; then uv_() { python3 -m uv "$@"; }; UV_NOTE="python3 -m uv"
+  else uv_() { uv "$@"; }; UV_NOTE="$(command -v uv || echo 'uv (not on PATH)')"; fi
+  frozen() { diff <(NO_COLOR=1 uv_ pip freeze --python "$VENV/bin/python" 2>/dev/null | sort) <(sort "$LOCK") >/dev/null; }
+  if ! frozen; then
+    log "client venv differs from the lock: building $VENV with $UV_NOTE (cache ${UV_CACHE_DIR:-uv default})"
+    uv_ venv --seed --clear "$VENV" && NO_COLOR=1 uv_ pip install --python "$VENV/bin/python" -r "$LOCK" \
+      || { log "venv build failed"; exit 4; }
+    frozen || { log "venv freeze differs from the lock after the build"; exit 4; }
+  fi
+  log "client venv freeze equals the lock"
+fi
+if ((@NEED_VENV@)); then
+  [ -x "$VENV/bin/python" ] && [ -x "$VENV/bin/evalscope" ] || { log "no client venv at $VENV"; exit 4; }
+else log "no EvalScope client selected: client venv not needed"; fi
+if ((@NEED_BANK@)) && [ ! -f "$BANK/tokens.u32le" ]; then
+  log "building the token corpus $BANK"
+  "$VENV/bin/python" @CORPUS@ --source @TS_SRC@ --format git-docs --git-revision @TS_REV@ --model @MODEL_PATH@     --trust-remote-code no --token-count @TOKEN_COUNT@ --output "$BANK" || { log "token corpus build failed"; exit 4; }
+fi
+if ((@NEED_BANK@)); then log "token corpus $BANK/tokens.u32le sha256 $(sha256sum "$BANK/tokens.u32le" | cut -d' ' -f1)"
+else log "no token-corpus matrix client selected: token corpus not needed"; fi
+EMITTED_DEADLINE_UTC=@DEADLINE@
+DEADLINE_UTC="${SERVING_DEADLINE_UTC:-$EMITTED_DEADLINE_UTC}"
+if [ -n "${SERVING_DEADLINE_UTC:-}" ]; then log "deadline $DEADLINE_UTC (SERVING_DEADLINE_UTC; emitted: ${EMITTED_DEADLINE_UTC:-none})"
+elif [ -n "$DEADLINE_UTC" ]; then log "deadline $DEADLINE_UTC (emitted with --deadline-utc)"
+else log "no deadline"; fi
+log "run on GPUs $GPUS"
+exec python3 @MANAGE_SERVER@ run @RUN_ARGV@ --gpu-ids "${GPU_LIST[@]}" ${DEADLINE_UTC:+--deadline-utc "$DEADLINE_UTC"} --execute
+"""
+
+
+def emit_job(args: argparse.Namespace) -> dict:
+    _deadline_seconds(args.deadline_utc)  # refuse a malformed deadline before anything is written
+    argv, meta = config_run_argv(args)
+    meta["deadline_utc"] = args.deadline_utc
+    q = shlex.quote
+    lock = args.evalscope_lock.resolve() if args.evalscope_lock else None
+    if lock is not None and not lock.is_file():
+        raise ValueError(f"--evalscope-lock {lock} is not a file")
+    lock_sha256 = sha256_file(lock) if lock else None
+    meta["evalscope_lock"] = str(lock) if lock else None
+    meta["evalscope_lock_sha256"] = lock_sha256
+    source = Path(meta["tokenspeed_source"])
+    revision = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    variant = " ".join(
+        f"{k}={v}" for k, v in sorted(meta["server_env"].items()) if k.startswith("RECIPE_")
+    )
+    values = {
+        "CONFIG": meta["config"],
+        "CONFIG_SHA256": meta["config_sha256"],
+        "RECIPE": meta["recipe"],
+        "RECIPE_SHA256": meta["recipe_sha256"],
+        "VARIANT": variant or "plain",
+        "CLIENTS": (" ".join(meta["selected_clients"]) + " (selected with --client)")
+        if meta["selected_clients"]
+        else "all configured: " + " ".join(c["name"] for c in meta["clients"]),
+        "ENV_FILES": " ".join(q(str(p.resolve())) for p in args.env_file),
+        "RUN_DIR": q(str(args.run_dir.resolve())),
+        "GPU_COUNT": str(meta["gpu_count"]),
+        "VENV": q(str(args.client_venv.resolve())) if args.client_venv else "''",
+        "LOCK": q(str(lock)) if lock else "''",
+        "LOCK_NOTE": f"{lock} sha256 {lock_sha256}" if lock else "none",
+        "BANK": q(meta["token_corpus"]) if meta["token_corpus"] else "''",
+        "CORPUS": q(str(CORPUS_PATH)),
+        "TS_SRC": q(str(source)),
+        "TS_REV": revision,
+        "MODEL_PATH": q(meta["model_path"]),
+        "TOKEN_COUNT": str(meta["token_corpus_spec"].get("token_count", 420000)),
+        "MANAGE_SERVER": q(str(Path(__file__).resolve())),
+        "TS_BIN_CHECK": ': "${TS_BIN:?TS_BIN (the ts launcher the recipe starts) must be set, e.g. by an --env-file}"'
+        if meta["engine"] == "tokenspeed"
+        else f"# {meta['engine']} recipe: it starts no ts (no TS_BIN needed)",
+        # TokenSpeed's gateway/engine IPC sockets (tokenspeed cli/_proc.py zmq_socket_dir, SMG's serve.py) default to
+        # /tmp/smg-zmq-<uid>, shared by every job of the user: the job puts them below its own TMPDIR (an explicit
+        # SMG_ZMQ_SOCKET_DIR, e.g. from an --env-file, is kept), one directory per server port.
+        "ZMQ_SOCKET_DIR": (
+            "# TokenSpeed's IPC sockets (SMG_ZMQ_SOCKET_DIR, default /tmp/smg-zmq-<uid>) below the job's TMPDIR\n"
+            f'export SMG_ZMQ_SOCKET_DIR="${{SMG_ZMQ_SOCKET_DIR:-${{TMPDIR:-/tmp}}/smg-zmq-{meta["server_port"]}}}"\n'
+            '[ "${#SMG_ZMQ_SOCKET_DIR}" -le 80 ] || { log "SMG_ZMQ_SOCKET_DIR $SMG_ZMQ_SOCKET_DIR is longer than 80 '
+            'bytes: its AF_UNIX socket paths would pass 107; point TMPDIR at a short path"; exit 2; }\n'
+            'mkdir -p "$SMG_ZMQ_SOCKET_DIR" && log "SMG_ZMQ_SOCKET_DIR $SMG_ZMQ_SOCKET_DIR"\n'
+        )
+        if meta["engine"] == "tokenspeed"
+        else "",
+        # The toolkit port exports the amd-tracking checkout it was emitted with (the original needs none).
+        "AMD_TRACKING_EXPORT": f"export AMD_TRACKING_ROOT={q(str(REPOSITORY_ROOT))}\n"
+        if SERVING_TOOLS_ROOT is not None
+        else "",
+        "NEED_BANK": "1" if meta["need_token_corpus"] else "0",
+        "NEED_VENV": "1" if meta["need_client_venv"] else "0",
+        "DEADLINE": q(args.deadline_utc) if args.deadline_utc else "''",
+        "DEADLINE_NOTE": (
+            f"{args.deadline_utc} (emitted with --deadline-utc)"
+            if args.deadline_utc
+            else "none emitted"
+        ),
+        "RUN_ARGV": "".join(
+            (" \\\n  " if word.startswith("--") else " ") + q(word)
+            for word in argv + extra_step_argv(args.steps)
+        ).lstrip(),
+    }
+    text = JOB
+    for key, value in values.items():
+        text = text.replace(f"@{key}@", value)
+    unfilled = re.findall(r"@[A-Z_0-9]+@", text)
+    if unfilled:
+        raise AssertionError(f"unfilled job template fields {unfilled}")
+    args.emit_job.parent.mkdir(parents=True, exist_ok=True)
+    args.emit_job.write_text(text, encoding="utf-8")
+    args.emit_job.chmod(0o755)
+    return {
+        **meta,
+        "emitted_job": str(args.emit_job.resolve()),
+        "emitted_job_sha256": sha256_file(args.emit_job),
+    }
+
+
+def server_status(args: argparse.Namespace) -> dict[str, object]:
+    if not args.state_file.is_file():
+        return {
+            "schema_version": 1,
+            "status": "missing",
+            "state_file": str(args.state_file.resolve()),
+        }
+    state = json.loads(args.state_file.read_text(encoding="utf-8"))
+    return {**state, "matched": process_matches(state)}
+
+
+def main() -> None:
+    args = parse_args()
+    if args.command == "start":
+        try:
+            result = start_server(args)
+        except HostMemoryShort as short:
+            print(json.dumps({"status": short.status, "reason": short.reason}, sort_keys=True))
+            raise SystemExit(HOST_MEMORY_EXIT_STATUS) from None
+    elif args.command == "stop":
+        result = stop_server(args)
+    elif args.command == "guard":
+        result = guard_server(args)
+    elif args.command == "status":
+        result = server_status(args)
+    elif args.command == "infx-acceptance":
+        result = infx_acceptance(args.result_dir.resolve(), args.inferencex.resolve(), args.engine)
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    elif args.command == "run":
+        if args.config is not None and args.emit_job is not None:
+            print(json.dumps(emit_job(args), indent=2, sort_keys=True))
+            return
+        if args.config is not None:
+            argv, _ = config_run_argv(args)
+            gpu_ids = args.gpu_ids or []
+            args = parse_args(
+                [
+                    "run",
+                    *argv,
+                    *extra_step_argv(args.steps),
+                    "--gpu-ids",
+                    *(str(g) for g in gpu_ids),
+                    *(["--deadline-utc", args.deadline_utc] if args.deadline_utc else []),
+                    *(["--execute"] if args.execute else []),
+                ]
+            )
+        result = run_job(args)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        if args.execute and result["status"] in HOST_MEMORY_STATUSES:
+            raise SystemExit(HOST_MEMORY_EXIT_STATUS)  # re-queue: the start ended for host memory
+        if args.execute and (
+            result["status"] != "ok" or not result["stop"].get("process_group_empty", True)
+        ):
+            raise SystemExit(1)
+        return
+    else:
+        raise AssertionError(args.command)
+    print(json.dumps(result, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

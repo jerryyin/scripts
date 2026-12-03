@@ -1,0 +1,157 @@
+# tokenspeed/cpu-tests/ — TokenSpeed's tests without a GPU
+
+`run_cpu_tests.sh TREE SWITCH_SET [SWITCH_SET...]` runs TokenSpeed's Gluon Petit owner tests that need no
+device on one source tree (a checkout or a `git archive` export with patches applied), once per
+switch set, while other users hold the GPUs:
+
+- each pytest runs under `board/no-gpu/no-gpu-run` (every `/dev/kfd` and `/dev/dri/*` open refused
+  and logged), with `PYTHONPATH` pointing at the tree's `tokenspeed-kernel/python`,
+  `tokenspeed-kernel-amd/python` and `python`;
+- a gfx950 stand-in (`cpu_standin.py`) replaces the two device probes a TokenSpeed import makes:
+  `tokenspeed_kernel`'s platform becomes the owner fixture `mi350_platform` of
+  `tokenspeed-kernel/test/conftest.py` (evaluated from that file), and Triton's active driver becomes
+  a stub that answers the target queries (backend `hip`, arch `gfx950`, wave 64, device 0, stream 0)
+  instead of probing the HIP runtime, which with no device finds `0 active drivers`. Both are static
+  answers: nothing opens a device, and anything that needs one (loading a binary, a launcher, device
+  properties) raises an `AttributeError` that says so. Each is applied right after its module
+  (`tokenspeed_kernel.platform`, `tokenspeed_triton.runtime.driver`) executes. The pytest process
+  installs it through `mi350_platform_plugin.py` (`-p mi350_platform_plugin`), and every Python
+  child process (spawned servers, schedulers, workers) through `sitecustomize.py`: this directory
+  is first on the inherited `PYTHONPATH`, and the runner exports `CPU_TESTS_PLATFORM_STANDIN=1`.
+  Without that marker `sitecustomize.py` installs nothing. With or without it, it then runs the
+  `sitecustomize` it shadows (the next one on `sys.path`);
+- a switch set is one argument of space-separated `VAR=VALUE` pairs (`OFF` = none), at least one
+  set; `run_cpu_tests.sh TREE OFF` is the minimal run;
+- per set: `tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py` and
+  `test_gluon_petit_variants.py` (extra arguments in `CPU_TESTS_KERNEL_ARGS`), then
+  `test/runtime/test_gluon_petit_backend.py`; once, switches off,
+  `test/runtime/test_deepseek_v4_config.py`. One summary line each; exit 1 if any failed.
+
+```bash
+tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF "TOKENSPEED_PETIT_TRACE=1"
+```
+
+`CPU_TESTS_ONLY="PATH[::NODE] ..."` runs only the named tests instead of the sets above, under the
+same `no-gpu-run` and platform plugin, each once per switch set given (pass `OFF` alone for a file
+the switches do not affect). Paths are relative to `TREE`, separated by whitespace and never
+globbed, so a node ID keeps its `[param]`; a word starting with `-` is a pytest option given to
+every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-kernel/` run in one
+pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
+two test trees are both packages named `test` and cannot share one pytest. One line per set and
+directory (`(exit N)` appended when pytest fails); exit 1 if any failed, 2 before running anything
+when a named file is not in `TREE`. With `--collect-only` among the options, the line instead lists
+each collected node ID on its own line, then pytest's count; give no extra `-q` (the runner already
+passes one, and a second makes pytest print per-file counts instead of IDs). The stand-in covers the platform and Triton target probes in
+child processes too, and nothing else about the device. A test that needs more still fails here and
+runs as a GPU job (`tokenspeed/tests-job.sh`) instead. One example is a test that builds TokenSpeed's
+`ServerArgs`, whose memory resolution asks `torch.cuda` for the GPU's memory capacity
+(`No AMD GPU available`), as launcher tests and cases of `test_deepseek_v4_config.py` can. So the
+fixed sets above can report failures that come from a missing device rather than from the change
+being tested. Read the failing case's error before taking it as a regression.
+
+```bash
+CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
+```
+
+`CPU_TESTS_LOG=DIR` (with any run) also writes each pytest's whole output, tracebacks included, to
+`DIR/<set, directory and arguments>.log`, since the printed line keeps only the counts and failing node IDs.
+
+`CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
+`test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
+the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line
+`[SET] PATH ARG...: exit N`; a relative argument naming an existing path is made absolute first.
+
+`CPU_TESTS_ASM_DIR=DIR` (with any run) makes the platform plugin also write the AMDGCN of every
+`tokenspeed_triton.compile` call a test makes (a compile test's own builds, Triton cache hits included) to
+`DIR/<node id>.<n>.<kernel>.s` (the node id with every character outside `[A-Za-z0-9_.=-]` replaced by `_`,
+`n` the build's index within the test from 0), so a consolidation can show that every compile case of
+TokenSpeed's `_compile` test files builds the same instructions on two trees: run the same files on both
+with a directory each, then `compile_check.py compare-dirs` the two directories (every same-named pair
+compared, a name on one side only reported; one `compared N, identical M, ...` line, exit 1 on any difference). With more than one
+switch set, each set's listings go to `DIR/<set>` (the set with every character outside `[A-Za-z0-9_.=-]`
+replaced by `_`: `DIR/OFF`, `DIR/TOKENSPEED_X=1`), so one run covers several sets without one set's listing
+overwriting another's.
+
+```bash
+CPU_TESTS_ASM_DIR=asm-old CPU_TESTS_ONLY="$COMPILE_TESTS" tokenspeed/cpu-tests/run_cpu_tests.sh "$OLD_TREE" OFF
+CPU_TESTS_ASM_DIR=asm-new CPU_TESTS_ONLY="$COMPILE_TESTS" tokenspeed/cpu-tests/run_cpu_tests.sh "$NEW_TREE" OFF
+python3 tokenspeed/cpu-tests/compile_check.py compare-dirs asm-old asm-new
+```
+
+`test_run_cpu_tests.py` runs it on a fake tree (platform taken from the fixture, device open
+refused, a failing set fails the run; `CPU_TESTS_ONLY` with both packages, a bracketed node ID,
+`--collect-only` and a missing file; a child process sees the platform and the stub Triton driver). It also checks that
+`sitecustomize.py` needs the marker and still runs the one it shadows, that the stub driver
+answers target queries only, and that `CPU_TESTS_ASM_DIR` writes each compile's listing under its test's
+node id.
+
+`compile_check.py compile --ts-src TREE --kernel KERNEL` compiles one TokenSpeed kernel for
+gfx950 without a GPU (`cpu_standin.py`'s stub Triton driver answers the target queries, nothing is launched) and
+prints compile time, VGPRs, LDS bytes and instruction count (`--asm-out` writes the AMDGCN). The
+kernels are Gluon Petit's `stage1`, `stage2`, `combine` and its opt-in variants `stage1_n128`
+(`TOKENSPEED_PETIT_STAGE1_N128`), `stage2_n128` (`TOKENSPEED_PETIT_STAGE2_N128`),
+`combine_residual` (`TOKENSPEED_PETIT_FUSE_POST`) and `trace_ping` (`TOKENSPEED_PETIT_TRACE=1`),
+and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
+(`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
+(`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
+`_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
+SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
+CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes.
+TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
+`_megamoe_config` (46671ec2c and later on `users/jerryyin/ep4-beats-tp4`; upstream main has none,
+and the tool says so and exits). `compile_check.py compare A.s B.s` is generic: it compares the
+instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
+to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
+`compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
+usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
+`mxfp8_decode` reads and its `--mnk`/`--config` usage.
+
+```bash
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel stage2 --asm-out stage2.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel mxfp8_decode --mnk 6,5120,4096
+```
+
+`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic
+too: for any AMDGCN listing with `.loc` lines (e.g. one `CPU_TESTS_ASM_DIR` wrote) it prints the kernel's
+resources (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD,
+code bytes) and the static instruction mix of the whole kernel and of each `--region`: vector memory loads by
+kind and width (`buffer_load_ubyte` .. `dwordx4`, `global_load_*`) and the bytes a lane loads, stores,
+`s_waitcnt` (with `vmcnt`, with `vmcnt(0)`), MFMAs (scaled and plain) and loaded bytes a lane per MFMA,
+waterfall-wrapped loads (a load right after `s_and_saveexec`, i.e. a buffer resource the compiler could not
+prove uniform), `v_readfirstlane`, VALU (`v_*` except MFMAs), SALU (`s_*` except scalar memory, `s_waitcnt` and
+`s_nop`), SGPR-spill traffic (`v_readlane` / `v_writelane`), AGPR copies and `s_nop`. An instruction belongs to
+the region of the latest `.loc` whose source file name matches the region's regex; a `.loc` in a file matching
+`--inherit` (default Triton's language files `standard.py|core.py|_triton`) keeps the current region, a `.loc`
+in any other file ends it. `--json` prints one object (`resources`, `kernel`, `regions`) instead of one line
+each. `test_compile_check.py` checks the regions, the inherited and ending files, the counts and the usage
+error on a small listing. E.g. the decode monokernel's MXFP4 expert stages:
+
+```bash
+python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='decode_stage1\.py' \
+    --region down='decode_stage2\.py' \
+    --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
+```
+
+`decode_config_diff.py OLD_decode.py NEW_decode.py [--extra N,K ...]` compares the gfx950 MXFP8 decode
+GEMM's config selection between two revisions of its `decode.py`
+(`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py`, each read with
+`git show REV:PATH`) without importing TokenSpeed: it executes only `DECODE_M_BUCKETS`, `MAX_M`,
+`_DECODE_CONFIGS`, `_HEURISTIC_TILES`, `_MIN_PROGRAMS`, `_heuristic_config` and `_choose_config` from each
+file's AST (annotations dropped, `triton.cdiv` stubbed) and evaluates `_choose_config(M, N, K)` of both for
+every M in 1..`MAX_M` and every `(N, K)` key of either table plus `--extra` shapes (a shape that falls back to
+the heuristic). It prints the keys added and removed, one line per `(N, K)` (`table` or `fallback` in the new
+revision, unchanged or the changed M buckets), each changed bucket's old -> new config and the list of
+changed `(N, K, bucket)`, so a table edit can be shown to change only the cells it means to; exit 0 after the
+report, 2 when a file lacks one of the names or the two revisions' buckets differ. `tools/py_ast_equal.py`
+proves code unchanged; this evaluates what the selection returns when it did change.
+`test_decode_config_diff.py` runs it on a reduced `decode.py` fixture (one added key changes one bucket, a
+fallback shape and identical revisions change nothing, a missing name and different buckets exit 2).
+
+```bash
+F=tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py
+git -C "$TREE" show "$OLD_REV:$F" > old_decode.py
+git -C "$TREE" show "$NEW_REV:$F" > new_decode.py
+python3 tokenspeed/cpu-tests/decode_config_diff.py old_decode.py new_decode.py --extra 5120,1152
+```

@@ -1,0 +1,152 @@
+"""capture-equivalence.sh's toolkit modes: a capture compared with itself is all `same`, and a change shows as
+`differ` (or, on a changed fixture, `subset`) in exactly the records it touches. No GPU, no server.
+
+The trees are trimmed copies of this checkout: one reference layout (SGLang TP2, no serving configuration, so no
+job is emitted) for --toolkit, and tokenspeed/serving with numerics/range_compare.py and profiling/gpu_activity.py for --decompose (no
+run directories).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+TOOL = HERE / "capture-equivalence.sh"
+LAYOUT = "sglang-dspark5-tp2"
+
+
+def run(*argv: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", str(TOOL), *argv], env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **(env or {})},
+                          text=True, capture_output=True)
+
+
+def compare(a: Path, b: Path, *names: str) -> tuple[int, dict[str, str], str]:
+    """(exit status, {record: verdict} of the printed records, counts line)."""
+    done = run("--compare", str(a), str(b), *names)
+    lines = done.stdout.splitlines()
+    verdicts = {line.split(" ", 1)[1]: line.split(" ", 1)[0] for line in lines
+                if line and not line.startswith(("    ", "counts ", "masked texts:"))}
+    return done.returncode, verdicts, lines[-1]
+
+
+class ToolkitCaptureTest(unittest.TestCase):
+    def test_same_tree_same_and_one_flag_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            recipes = tmp / "tree" / "serving" / "recipes"
+            (recipes / "deepseek-v4.1-flash").mkdir(parents=True)
+            shutil.copy2(HERE / "recipes" / "reference-recipe-common.sh", recipes)
+            for f in ("sglang-dspark5-common.sh", f"{LAYOUT}.sh"):
+                shutil.copy2(HERE / "recipes" / "deepseek-v4.1-flash" / f, recipes / "deepseek-v4.1-flash")
+            # no configuration, so nothing reads these
+            env = {"AMD_TRACKING_ROOT": "/dummy/amd-tracking", "TS_SRC": "/dummy/tokenspeed"}
+            for out in ("a", "b"):
+                done = run("--toolkit", str(tmp / "tree"), str(tmp / out), env=env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+            records = sorted((tmp / "a" / "argv").glob("*.txt"))
+            # concurrencies x acceptance x logging, RECIPE_STATE_DIR at each concurrency and a relative one, default, nomodel
+            self.assertEqual(len(records), 11 * 3 * 4 + 11 + 1 + 2)
+            rc, verdicts, counts = compare(tmp / "a", tmp / "b")
+            self.assertEqual((rc, verdicts, counts), (0, {}, f"counts same={len(records)}"))
+            # one flag of one override block (C=16) changed: exactly that block's accepted records differ (the
+            # refused acceptance and logging values print no argv)
+            layout = recipes / "deepseek-v4.1-flash" / f"{LAYOUT}.sh"
+            text = layout.read_text()
+            self.assertEqual(text.count("--swa-prefix-tails 1024"), 1)
+            layout.write_text(text.replace("--swa-prefix-tails 1024", "--swa-prefix-tails 2048"))
+            done = run("--toolkit", str(tmp / "tree"), str(tmp / "c"), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rc, verdicts, counts = compare(tmp / "a", tmp / "c")
+            c16 = {f"argv/ref-{LAYOUT}-c16-al{al}-log{log}.txt" for al in ("off", "3.51") for log in ("off", "1", "40")}
+            c16.add(f"argv/ref-{LAYOUT}-c16-state.txt")
+            self.assertEqual(rc, 1)
+            # every other record differs only in the recipe's digest (same-run)
+            self.assertEqual({r for r, v in verdicts.items() if v != "same-run"}, c16)
+            self.assertEqual({verdicts[r] for r in c16}, {"differ:text"})  # the argv lines differ
+            self.assertEqual(counts, f"counts differ={len(c16)} same={len(records) - len(verdicts)} "
+                                     f"same-run={len(verdicts) - len(c16)}")
+            # a record named alone; an exit status that differs
+            self.assertEqual(compare(tmp / "a", tmp / "c", f"ref-{LAYOUT}-c32-aloff-logoff")[1],
+                             {f"argv/ref-{LAYOUT}-c32-aloff-logoff.txt": "same-run"})
+            (tmp / "c" / "argv" / f"ref-{LAYOUT}-c32-aloff-logoff.rc").write_text("1\n")
+            self.assertEqual(compare(tmp / "a", tmp / "c", f"ref-{LAYOUT}-c32-aloff-logoff")[1],
+                             {f"argv/ref-{LAYOUT}-c32-aloff-logoff.txt": "differ:rc"})
+
+
+@unittest.skipUnless(os.environ.get("AMD_TRACKING_ROOT"), "set AMD_TRACKING_ROOT (manage_server.py needs it)")
+class EmitCaptureTest(unittest.TestCase):
+    def test_two_manage_servers_compare_line_by_line(self) -> None:
+        """--emit of one configuration by two copies of the port: same; a copy whose job template differs in one
+        line: every job differs in exactly that line, printed under its verdict."""
+        config = HERE / "config" / "deepseek-v4.1-flash" / "agentic-sglang-dp2tp2-c64.json"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            ts = tmp / "ts"
+            ts.mkdir()
+            git = ["git", "-C", str(ts), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            copies = {}
+            for side in ("a", "b", "c"):
+                (tmp / side).mkdir()
+                for f in ("manage_server.py", "gpu_admission.py"):
+                    shutil.copy2(HERE / f, tmp / side / f)
+                copies[side] = tmp / side / "manage_server.py"
+            text = copies["c"].read_text()
+            copies["c"].write_text(text.replace('log "run on GPUs $GPUS"', 'log "run on the GPUs $GPUS"', 1))
+            env = {"TS_SRC": str(ts), "TS_COMMIT": head, "EMIT_RECIPE_ROOT": str(HERE / "recipes")}
+            for side in copies:
+                done = run("--emit", str(copies[side]), str(tmp / f"out-{side}"), str(config), env=env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+            jobs = sorted(p.name for p in (tmp / "out-a" / "emit").glob("*.job"))
+            names = json.loads(config.read_text())["clients"]
+            self.assertEqual(len(jobs), 1 + len(names))
+            rc, verdicts, counts = compare(tmp / "out-a", tmp / "out-b")
+            # the jobs differ only in the path of the manage_server.py they exec (and the toolkit checkout measured)
+            self.assertEqual(rc, 1)
+            done = run("--compare", str(tmp / "out-a"), str(tmp / "out-c"))
+            detail = [line.strip() for line in done.stdout.splitlines() if line.startswith("    ")]
+            self.assertIn('-log "run on GPUs $GPUS"', detail)
+            self.assertIn('+log "run on the GPUs $GPUS"', detail)
+
+
+class DecomposeCaptureTest(unittest.TestCase):
+    def test_same_tree_same_and_changed_fixture_reported(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            serving = tmp / "tree" / "tokenspeed" / "serving"
+            shutil.copytree(ROOT / "tokenspeed" / "serving", serving, ignore=shutil.ignore_patterns("__pycache__"))
+            for sub, f in (("numerics", "range_compare.py"), ("profiling", "gpu_activity.py")):  # what they import
+                (tmp / "tree" / sub).mkdir()
+                shutil.copy2(ROOT / sub / f, tmp / "tree" / sub)
+            for out in ("a", "b"):
+                done = run("--decompose", str(tmp / "tree"), str(tmp / out))
+                self.assertEqual(done.returncode, 0, done.stderr)
+            outputs = sorted((tmp / "a" / "decompose").iterdir())
+            rc, verdicts, counts = compare(tmp / "a", tmp / "b")
+            self.assertEqual((rc, verdicts, counts), (0, {}, f"counts same={len(outputs)}"))
+            # the vLLM fixture's first stats line dropped: only outputs on that fixture change, and the meta file
+            # tells the fixtures changed
+            log = serving / "fixtures" / "engine-logs" / "vllm-dp2-stats-lines.log"
+            lines = log.read_text().splitlines(keepends=True)
+            self.assertIn("Avg prompt tput", lines[0])
+            log.write_text("".join(lines[1:]))
+            done = run("--decompose", str(tmp / "tree"), str(tmp / "c"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rc, verdicts, counts = compare(tmp / "a", tmp / "c")
+            # e2e_decompose.py's vLLM breakdown counts one stats line fewer (batch_log.py has no vLLM mode here)
+            changed = {f"decompose/e2e-fx-vll{k}.{s}" for k in ("", "-router") for s in ("json", "out")}
+            self.assertEqual((rc, verdicts), (1, dict.fromkeys(changed, "differ")))
+            self.assertEqual(counts, f"counts differ={len(changed)} same={len(outputs) - len(changed)}")
+
+
+if __name__ == "__main__":
+    unittest.main()

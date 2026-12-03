@@ -1,0 +1,218 @@
+# profiling/ — ROCm capture and trace reduction
+
+Capturing hardware traces with `rocprofv3` and reducing them to something readable.
+Capture configuration and the reducers that consume it live together so the two cannot
+drift apart.
+
+```
+profiling/
+├── README.md             # this file
+├── prof.sh               # rocprofv3 wrapper: `trace` (kernel trace; also a server launcher stand-in) and `att` (ATT capture)
+├── att.json              # default ATT config — 1.5 GiB buffer (0x60000000)
+├── att-probe.json        # small-buffer ATT config — 256 MiB (0x10000000)
+├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
+├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
+├── test_prof_att.py      # prof.sh att: env overrides reach the effective config, undecoded dispatches fail it (rocprofv3 stubbed; pytest)
+├── test_prof_rocm.py     # prof.sh resolve_rocm_dir: /opt/rocm-*, $ROCM_PATH of an unpacked runtime, venv layout, in that order (pytest)
+├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
+├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
+├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
+├── test_graph_event_smoke.py  # non-GPU unit tests for its second-replay verdict (pytest)
+├── dist_timing.py        # per-call event timing of a call every torch.distributed rank makes together
+├── test_dist_timing.py   # non-GPU unit tests for its statistics and argument helpers (pytest)
+├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
+├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
+├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes per window (pytest)
+```
+
+## Files
+
+- `analyze_trace.py --categories MAP.json --out DIR TRACE...` — splits a decode loop into steps
+  (by graph launches, or by GPU idle gaps) and attributes each step's kernel time to categories
+  given by an ordered regex map (a project supplies its own map, for example
+  `tokenspeed/step-timing/categories.json`). Stdlib only. PyTorch's profiler (TokenSpeed's
+  `/start_profile`) recorded no GPU kernels for TokenSpeed on ROCm 7 / PyTorch 2.14 (kineto thread
+  error) nor on ROCm 10.2 / PyTorch 2.15 (cpu_op only, even with `HSA_TOOLS_DISABLE_REGISTER=0`);
+  `rocprofv3` kernel tracing deadlocked multi-GPU servers on ROCm 7 but not on ROCm 10.2, where a
+  TokenSpeed TP4 server started under `prof.sh trace` with `PROF_TRACE_OUT` (below) traced all four
+  ranks. Check both before relying on a trace.
+  `--step-mode anchor --anchor REGEX` starts a step at every kernel matching REGEX (a rocprofv3 trace
+  has no graph-launch events), `--window START:END` keeps the kernels that start START..END s after
+  the rank's first kernel and `--segment K [--segment-gap 0.5]` the K-th stretch of GPU activity between
+  idle periods (one client phase of a whole-server trace, `-1` the last), `--anchor-run K [--anchor-run-gap 30]
+  [--anchor-run-min 3]` the K-th run of anchors less than the gap (ms) apart (one request's decode when
+  the GPU never idles between requests; the runs are listed on stderr); `--detail [--detail-step I] [--layer-anchor REGEX]` writes
+  `step_kernels.csv` (every kernel of one step in GPU order with its duration, the idle gap before
+  it and its category) and `layers.csv` (the step cut at every `--layer-anchor` kernel: kernels,
+  busy and idle time and per-category time per segment), and the step's wall, kernel-busy time and
+  idle fraction in `report.md`. From a rocprofv3 CSV, `step_kernels.csv` also carries each kernel's
+  launch geometry and resources (`grid_wg` = workgroups, the product over x/y/z of ceil(grid work-items /
+  workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_bytes`, `scratch_bytes`), and
+  `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
+  workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
+  kernel's decode grid with its prefill grid. Tested without a GPU in `test_analyze_trace.py`.
+  For a per-kernel-symbol summary without steps, amd-tracking has
+  `skills/inference_engine/kernel-profile/scripts/summarize_trace.py`.
+- `graph_event_smoke.py OUT.json` — on one idle GPU, checks that `torch.cuda.Event(enable_timing=True,
+  external=True)` recorded during stream capture becomes a timed event-record node, on the
+  capture stream and on a forked stream, and measures the per-node overhead. Run it before
+  instrumenting a captured graph with timing events. The second-replay check fails when an event is
+  not refreshed by a replay (stale: outside replay 2) or moves inside the graph by 0.5 ms or more
+  relative to the graph's first event; a shift of the host launch gap before the graph
+  (`launch_gap_ms`, `max_offset_shift_ms`) is reported, not failed. Its verdict logic
+  (`replay_checks`) is tested without a GPU in `test_graph_event_smoke.py`.
+- `dist_timing.py` — importable core for timing one collective call (a layer with a token
+  exchange, a collective) on every rank of a `torchrun` job, eager or as CUDA-graph replay (pass
+  `graph.replay`): `time_calls` puts timing events around each call after a device sync and a
+  barrier; `reduce_repetition` takes the per-rank median and, per call, the max over ranks (the
+  step waits for the slowest rank); `aggregate` gives median/min/max over repetitions;
+  `first_call` reports the host time of the first call and the files it added to
+  `TRITON_CACHE_DIR` (a JIT compile, to be excluded by warmup); `gpu_context` records
+  `HIP_VISIBLE_DEVICES`, the matching amd-smi indices and the GPU processes there, through
+  `board/gpu-wait.py`; `appeared` lists the PIDs (host PIDs) that showed up between two snapshots. Run alone it prints `gpu_context()`. Project wrappers supply the call and
+  its correctness check, for example `tokenspeed/petit-layer/petit_layer.py`.
+- `gpu_activity.py --samples SAMPLES_JSONL --window LABEL=START_UTC,END_UTC [--margin S] [--cache-listing
+  LISTING] --out-json OUT` — what the GPUs did in a stated window, from amd-tracking `gpu_admission.py`
+  admission samples: per GPU device busy and, for the measured process's own KFD processes, `cu_occupancy`,
+  queues and SDMA time, each GPU busy, idle or unobserved; with `--cache-listing` (a Triton cache file
+  listing) the cache files written in each window grouped per kernel, to tell a JIT compile from a hang.
+- `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
+  [--native | --nonblocking] --out STACKS.jsonl` — where a running program's host side is: every interval
+  it runs `py-spy dump --json` on every process of the process groups (rescanned each sample, so ranks that
+  start later are included) in parallel and writes one JSONL record per process per sample (frames
+  innermost first, rc and py-spy's error; an attach refusal is named as ptrace and the run exits 2 when no
+  dump succeeded). `stack_sample.py summary STACKS.jsonl --frames N --min-run-s S [--thread-regex RE]
+  [--out-json]` groups each process's and thread's samples into runs of identical top N frames with start,
+  end and duration, so a long stall in one place is one long run. `stack_sample.py classify STACKS.jsonl
+  --class NAME=REGEX [--class ...] [--split-class NAME --subclass NAME=REGEX ...] [--thread-regex RE]
+  [--since UTC] [--until UTC] [--top N] [--out-json]` gives the share of a thread's samples in each
+  activity: each kept thread sample goes to the first `--class` whose regex matches its frames joined by
+  spaces (`other` if none, `no Python frame` for an empty stack, i.e. waiting in native code), and the
+  `--split-class` samples are split again by `--subclass` with their innermost functions counted
+  (`--thread-regex` matches the thread name only; failed dumps are counted and skipped). Blocking dumps pause the target for a few
+  ms each; use it beside diagnostic runs, not inside a measurement whose timing is reported. A server
+  started by amd-tracking `manage_server.py` records its process group as `process_group` in `server.json`
+  (the admission samples' `own` processes carry the same `pgid`). py-spy is `$PY_SPY`, else the one on
+  `PATH` (`--py-spy` overrides both); attaching needs CAP_SYS_PTRACE, or root with
+  `kernel.yama.ptrace_scope` at most 1.
+- `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
+  and scratch usage.
+- `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process
+  (each rank of a multi-process server, with its GPU `Agent_Id`; `<pid>_agent_info.csv` maps agents)
+  instead of printing the summary; `PROF_TRACE_EXTRA` adds rocprofv3 options. The CSVs are written when
+  the processes exit, also on the SIGTERM a server stop sends (rocprofv3's signal finalization).
+  Trace a busy server in windows: a whole-run kernel trace of a serving run is tens of GB of CSV.
+  rocprofv3's `--collection-period` (`-P START_DELAY:COLLECTION_TIME:REPEAT`, seconds by default) sets
+  the windows. With rocprofv3 1.4.2, a repeat of 0 (documented as "repeat indefinitely", e.g.
+  `-P 200:6:0`) recorded a single window. To get several windows, give one triplet per window with
+  repeat 1, e.g. `PROF_TRACE_EXTRA='-P 240:10:1 50:10:1 50:10:1'`. Check where the windows fell by the
+  kernel timestamps in the CSV rather than computing it from the delays.
+  `PROF_WRAP_BIN=<launcher>` makes `prof.sh ARGS...` mean `prof.sh trace <launcher> ARGS...`, so
+  `prof.sh` can stand in for a launcher that a recipe execs without arguments of its own, for example
+  an amd-tracking DeepSeek V4.1 recipe's `TS_BIN` (put `TS_BIN=<toolkit>/profiling/prof.sh`,
+  `PROF_WRAP_BIN=$(command -v ts)` and `PROF_TRACE_OUT` in the server job's `--env-file`). rocprofv3
+  attach mode (`--attach PID`) does not work on a TokenSpeed rank: the scheduler process has no
+  `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
+  Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus
+  untraced step time) / kernels per step before reading absolute times.
+- `prof.sh att <cmd>` — ATT capture. Resolves ROCm without requiring `/opt/rocm` to exist
+  (works on therock images, where ROCm lives inside the venv, and with an unpacked image
+  runtime's `$ROCM_PATH` when it holds `bin/rocprofv3`; the trace mode resolves it the same way). Every capture archives its
+  effective config and environment beside the output, so a trace can always be traced back
+  to the settings that produced it.
+- `att.json` / `att-probe.json` — two buffer sizes. Start with `att-probe.json` when you are
+  still working out placement and just need to see whether anything is captured at all; use
+  `att.json` once the capture matters. Select with `ATT_CONFIG_PATH`.
+- `att_analyze.py` — parses the per-instruction stats CSV and reports the breakdown for the
+  hot loop body. `--stages RULES.json` instead splits every executed instruction of a kernel
+  (a persistent kernel's task loop, say) into stages by the inline call stack the decoder puts
+  in the Source column (each frame labelled `file:def:line`, the def read from the source file;
+  `--source-remap OLD=NEW` when the sources moved), with each stage's latency split into memory
+  waits (s_waitcnt family), synchronization (s_barrier / s_sleep and frames a `sync` rule names,
+  such as a flag-poll function), issue (the rest) and idle, plus its top instructions by stall.
+  `--mnemonics N` adds, per stage, its decoder idle as a percentage of its latency and the N
+  mnemonics with the most latency (instructions, hits, latency, share of the stage's latency;
+  `top_mnemonics` in `--json-out`), for example to see whether a stage's time is in waterfall
+  code (`v_readfirstlane_b32`, `s_and_saveexec_b64`) or in its loads and waits.
+  `--waves UI_DIR` (the decoded `ui_output_agent_*_dispatch_*` directory, one per CSV) adds
+  per-wave wall time of each stage and when it ran, in µs at `--clock-mhz`. Rule format in the
+  module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
+  a simulator-vs-hardware comparison cannot be measuring two different bucketings.
+
+## Gotchas that will cost you a capture
+
+**`--att-target-cu` selects a WGP, not a CU, on gfx10 and later.** The option name is
+historical and was never updated. If you are reasoning about which compute unit you
+targeted, you are reasoning about the wrong unit.
+
+**ATT traces ONE SIMD of ONE WGP per capture.** Covering all four SIMDs of a single WGP
+therefore takes **four separate captures** (`ATT_SIMD_SELECT=0..3`). A single capture is a
+sample of one SIMD and must not be described as coverage of the WGP.
+
+On gfx9-family parts (gfx950 included) a capture decoded waves of all four SIMDs of the
+target CU (wave files `se<N>_sm0..3_*`), and an `ATT_SHADER_ENGINE_MASK` with many bits set
+traces the target CU of each of those shader engines in one capture; with many engines the
+decoder may warn `Data Lost ... bandwidth` / `Wave incomplete`, so check those warnings and the
+wave count before trusting totals.
+
+`ATT_KERNEL_ITERATION_RANGE` counts dispatches per kernel, so `ATT_KERNEL_REGEX='.*'` with one
+range takes that dispatch of every kernel. The rocpd kernel tables of an ATT run can be empty;
+the first row of each `stats_*_dispatch_<id>.csv` names the kernel of that dispatch.
+
+Related: rocprofv3 1.2.2 guards the SIMD export with a truthiness check, so SIMD ID **0**
+falls through to the gfx10+ default of SIMD 3 even when the config says 0. `prof.sh` works
+around it by exporting `ROCPROF_ATT_PARAM_SIMD_SELECT` explicitly — if you drive rocprofv3
+yourself, you have to do the same or you will silently decode the wrong SIMD.
+
+**Undecoded dispatches.** rocprofv3 1.4.2 decodes each process's trace inside that process as it
+exits. In some processes every code object then fails to load: the log has
+`disassembly.hpp:246 code: 2 failed: INVALID_ARGUMENT` (`amd_comgr_create_disassembly_info`)
+and `Unable to load codeobj: <dir>/<host>/<pid>_gfx950_code_object_id_N.out`, and that process's
+dispatches are written with `"code": null` in `code.json` and a header-only `stats_*.csv`.
+The wave files of such a dispatch carry no PCs, so nothing can attribute them later; only a new
+capture helps. It is per process, not per file: in a multi-rank capture any number of ranks can
+fail from one run to the next, with byte-identical code objects that decoded in the other ranks
+and that load with `amd_comgr` in a fresh process. The output path's length, a symlinked output
+directory and the comgr cache (`AMD_COMGR_CACHE=0`) do not avoid it. `prof.sh att` lists such dispatches in
+`undecoded_dispatches.txt` and exits 3 (`ATT_ALLOW_UNDECODED=1`: warn and exit 0). Use the
+decoded ranks' dispatches (ranks decode independently, and one steady-state dispatch of a
+symmetric multi-rank kernel is enough for a stage split), or archive the capture and take it again.
+
+**`prof.sh` refuses to start if its output directory already exists.** This is deliberate:
+trace data is never rotated or deleted implicitly. Archive the previous capture before
+taking the next one. Set `ATT_OUT_BASE` to write somewhere else (default
+`/zyin/rocprof_att`).
+
+**Never pipe `llc` or `rocprofv3` output into `grep -q` under `set -o pipefail`.** `grep -q`
+exits at its first match, which kills the writer with SIGPIPE; the pipeline reports exit
+**141** and a perfectly good binary or run is rejected. The failure is maddening because it
+depends on output length — a short output is fully buffered and survives, a long one does
+not, so the same idiom "works" in one probe and fails in the next. Read the output into a
+variable in full, then match against it:
+
+```bash
+out="$(llc --help-list-hidden 2>&1 || true)"
+grep -q -- "$FLAG" <<<"$out"
+```
+
+## Environment
+
+| Variable | Effect |
+| --- | --- |
+| `ATT_OUT_BASE` | ATT output directory (default `/zyin/rocprof_att`) |
+| `ATT_CONFIG_PATH` | which config to use (default `att.json` beside `prof.sh`) |
+| `ATT_KERNEL_REGEX` | only trace kernels matching this |
+| `ATT_KERNEL_ITERATION_RANGE` | pick the steady-state dispatch, not a cold warm-up one (counted per kernel, so `.*` with one range takes that dispatch of every kernel) |
+| `ATT_KERNEL_EXCLUDE_REGEX` | skip kernels matching this (setup kernels a `.*` filter would also take) |
+| `ATT_ALLOW_UNDECODED` | `1`: a capture with undecoded dispatches (`undecoded_dispatches.txt`) warns and exits 0 instead of 3 |
+| `ATT_BUFFER_SIZE` | trace buffer size (hex string), to fit a capture over many shader engines |
+| `ATT_TARGET_CU`, `ATT_SHADER_ENGINE_MASK`, `ATT_SIMD_SELECT` | placement (see the WGP note above) |
+| `ATT_PERFCOUNTERS`, `ATT_PERFCOUNTER_CTRL` | counter collection alongside the trace |
+
+## Tests
+
+```bash
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py -q    # no GPU required
+```

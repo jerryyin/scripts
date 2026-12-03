@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "description": "vLLM with InferenceX's recipe of its published point 448424 (DeepSeek V4.1 Flash MI355X FP4 AgentX, vLLM TP2, no router, no KV offload, C=64, 2 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-vllm-agentic-dspark, search space {gpus-per-worker 2, tp 2, kv-offloading none, conc-list [1..64]}, agentic.yaml block override_tp2_c64, image vllm/vllm-openai-rocm:nightly-9c1d45c21836370104d4eb51d3b46eda20719c47@sha256:694108707f333787b1041caa0e948dd18b86f2450365a94e38819f026275ee32, InferenceX d490919c996b5169a3e9345ae3c64e32ccfba357): recipe vllm-dspark5-tp2.sh (serving/recipes, --recipe-root) at RECIPE_CONC=64 (--tensor-parallel-size 2, --engram-config {\"cpu_offload\":true}, --max-cudagraph-capture-size 1024, --max-num-batched-tokens 16384, --monokernel kept) with InferenceX's forced acceptance 3.51 (golden AL, thinking on, 5 DSpark tokens). The server job needs VLLM_ENV_FILE (the image runtime's runtime.env) in its environment (an --env-file). vLLM's --engram-config {\"cpu_offload\":true} pins the checkpoint's two Engram tables (384,006,168 and 384,016,682 rows x 264 B, 202.76 GB) in host memory split over the server's two ranks: TP2 shards the hash heads over its TP ranks, and TP1 x DP2 either shares one copy between the DP ranks (/dev/shm, when it can hold 193,365 MiB) or, on this host (night 1's vLLM log: 'Insufficient space in /dev/shm ... Sharding the offloaded Engram tables across DP replicas'), shards it over them; the larger rank holds 384,014,094 rows, 101,379,720,816 B (2 x 47.21 GiB in the log), rounded up to 101,380,000,000 B a rank. The host-memory need (server.host_memory_need_bytes, per rank; manage_server.py derives 0 for a reference-engine recipe, not checked, which is wrong for vLLM) is 101,380,000,000 B a rank, 202,760,000,000 B for the server: the Engram share only. Scope host (server.host_memory_scope): vLLM places none of it on the GPUs' NUMA node (pinned private tables and /dev/shm follow the faulting thread's node). Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client).",
+  "model": "deepseek-v4.1-flash",
+  "gpu_count": 2,
+  "recipe": "vllm-dspark5-tp2.sh",
+  "recipe_env": {
+    "RECIPE_CONC": "64",
+    "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+  },
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "server": {
+    "port": 31980,
+    "health_path": "/health",
+    "timeout_seconds": 3600,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 10,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": 1073741824,
+    "keep_going": true,
+    "window_interval": 0.5,
+    "host_memory_need_bytes": 101380000000,
+    "host_memory_scope": "host"
+  },
+  "clients": [
+    {
+      "name": "smoke",
+      "kind": "smoke"
+    },
+    {
+      "name": "snapshot-first",
+      "kind": "snapshot",
+      "seconds": 2
+    },
+    {
+      "name": "smoke-agentic-c64",
+      "kind": "infx-agentic",
+      "concurrency": 64,
+      "duration": 600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": false,
+      "spec_decoding": "mtp"
+    },
+    {
+      "name": "agentic-c64",
+      "kind": "infx-agentic",
+      "concurrency": 64,
+      "duration": 3600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": false,
+      "spec_decoding": "mtp"
+    },
+    {
+      "name": "snapshot-last",
+      "kind": "snapshot",
+      "seconds": 2
+    }
+  ]
+}

@@ -1,0 +1,882 @@
+{
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign; PIDs present in the pre-window sample keep their attribution there); every other KFD PID on a measured GPU is foreign.",
+ "admissible": false,
+ "window": {
+  "start_utc": "2026-11-13T21:02:46.528487Z",
+  "end_utc": "2026-11-13T21:05:10.435681Z",
+  "samples": 289,
+  "interval_s": 0.5,
+  "max_gap_s": 0.508,
+  "max_gap_limit_s": 1.0,
+  "sample_cost_ms": {
+   "mean": 15.715,
+   "max": 34.161
+  }
+ },
+ "gpus": [
+  1,
+  3,
+  2,
+  0
+ ],
+ "own": {
+  "pgids": [
+   870364,
+   870665,
+   863987
+  ],
+  "processes": {
+   "863987": {
+    "comm": "python3",
+    "pgid": 863987,
+    "kfd_open": false
+   },
+   "869634": {
+    "comm": "python3",
+    "pgid": 863987,
+    "kfd_open": true
+   },
+   "869635": {
+    "comm": "python3",
+    "pgid": 863987,
+    "kfd_open": true
+   },
+   "869636": {
+    "comm": "python3",
+    "pgid": 863987,
+    "kfd_open": true
+   },
+   "869637": {
+    "comm": "python3",
+    "pgid": 863987,
+    "kfd_open": true
+   },
+   "870364": {
+    "comm": "python3",
+    "pgid": 870364,
+    "kfd_open": false
+   },
+   "870665": {
+    "comm": "python3",
+    "pgid": 870665,
+    "kfd_open": false
+   },
+   "871229": {
+    "comm": "python3",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871409": {
+    "comm": "python3",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871570": {
+    "comm": "python3",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871730": {
+    "comm": "ts-host",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871731": {
+    "comm": "ts-host",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871732": {
+    "comm": "ts-host",
+    "pgid": 871229,
+    "kfd_open": false
+   },
+   "871733": {
+    "comm": "ts-host",
+    "pgid": 871229,
+    "kfd_open": false
+   }
+  },
+  "kfd_pids": {
+   "2459567": "drm-vram-match:869634",
+   "2459568": "drm-vram-match:869636",
+   "2459569": "drm-vram-match:869635",
+   "2459570": "drm-vram-match:869637",
+   "2466385": "drm-vram-match:871730",
+   "2466386": "drm-vram-match:871733",
+   "2466387": "drm-vram-match:871732",
+   "2466388": "drm-vram-match:871731"
+  }
+ },
+ "residents": {},
+ "foreign_at_start": [],
+ "activity_source": "per-process: KFD stats_<gpu>/cu_occupancy (instantaneous, every sample) and sdma_<gpu> (cumulative SDMA time); covers every KFD process incl. other tenants; device gpu_busy_percent recorded as context",
+ "idle_checks": {
+  "before": 0,
+  "after": 3
+ },
+ "device_busy_max_in_window": {
+  "1": 100,
+  "3": 100,
+  "2": 100,
+  "0": 100
+ },
+ "violations": [
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 2097152
+   }
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 2097152
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 2097152
+   }
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 2097152
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 2097152
+   }
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 2097152
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 2097152
+   }
+  },
+  {
+   "sample": 240,
+   "utc": "2026-11-13T21:04:46.536573Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 2097152
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 2097152
+   }
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 2097152
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 2097152
+   }
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 2097152
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 2097152
+   }
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 2097152
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 2097152
+   }
+  },
+  {
+   "sample": 241,
+   "utc": "2026-11-13T21:04:47.036598Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 2097152
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 842883072
+   }
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 842883072
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 842883072
+   }
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 842883072
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 838688768
+   }
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 838688768
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 842883072
+   }
+  },
+  {
+   "sample": 242,
+   "utc": "2026-11-13T21:04:47.536601Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 842883072
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 11149742080
+   }
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 11149742080
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-activity-sdma",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 1393007498854
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 11216850944
+   }
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 11216850944
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-activity-sdma",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 1387245573652
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 11149742080
+   }
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 11149742080
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-activity-sdma",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 1238206036541
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 10948415488
+   }
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 10948415488
+  },
+  {
+   "sample": 243,
+   "utc": "2026-11-13T21:04:48.036613Z",
+   "kind": "foreign-activity-sdma",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 1301017079234
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 11149742080
+   }
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 11149742080
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 11216850944
+   }
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 11216850944
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 11149742080
+   }
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 11149742080
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 10948415488
+   }
+  },
+  {
+   "sample": 244,
+   "utc": "2026-11-13T21:04:48.536568Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 10948415488
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 22904049664
+   }
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 22904049664
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 24399319040
+   }
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 24399319040
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 22904049664
+   }
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 22904049664
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 22727888896
+   }
+  },
+  {
+   "sample": 245,
+   "utc": "2026-11-13T21:04:49.036608Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 22727888896
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 18586013696
+   }
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 18586013696
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 18471292928
+   }
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 18471292928
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 18586013696
+   }
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 18586013696
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 18409852928
+   }
+  },
+  {
+   "sample": 246,
+   "utc": "2026-11-13T21:04:49.536617Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 18409852928
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 18586013696
+   }
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 18586013696
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 18471292928
+   }
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 18471292928
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 18586013696
+   }
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 18586013696
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 18409852928
+   }
+  },
+  {
+   "sample": 247,
+   "utc": "2026-11-13T21:04:50.036561Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 18409852928
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-appeared",
+   "pid": 2480707,
+   "gpu": [
+    3
+   ],
+   "detail": {
+    "3": 18584801280
+   }
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-vram",
+   "pid": 2480707,
+   "gpu": 3,
+   "detail": 18584801280
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-appeared",
+   "pid": 2480708,
+   "gpu": [
+    0
+   ],
+   "detail": {
+    "0": 18470080512
+   }
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-vram",
+   "pid": 2480708,
+   "gpu": 0,
+   "detail": 18470080512
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-appeared",
+   "pid": 2480709,
+   "gpu": [
+    2
+   ],
+   "detail": {
+    "2": 18584801280
+   }
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-vram",
+   "pid": 2480709,
+   "gpu": 2,
+   "detail": 18584801280
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-appeared",
+   "pid": 2480710,
+   "gpu": [
+    1
+   ],
+   "detail": {
+    "1": 18409852928
+   }
+  },
+  {
+   "sample": 248,
+   "utc": "2026-11-13T21:04:50.536571Z",
+   "kind": "foreign-vram",
+   "pid": 2480710,
+   "gpu": 1,
+   "detail": 18409852928
+  }
+ ],
+ "samples_file": {
+  "path": "/root/.local/state/triton-investigations/tokenspeed-dsv41-four-gpu-layouts-20261113T155137Z/attempts/20261113T155140Z-d07f0eb19e/0001-01-c7285920/workers/r0004c-d4-decode-both/workspace/out/tp4-fp8-deploy-50k-s1/load-admission/samples.jsonl",
+  "sha256": "fe0b652826d07274d68b2fa9a4dd405875f558f08479d0ebcbc75465bc4cc866"
+ }
+}

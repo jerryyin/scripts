@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Per-decode-step GPU time breakdown from torch-profiler Chrome traces
+(TokenSpeed /start_profile output, one <id>-DP<d>-TP<t>.trace.json.gz per rank)
+or rocprofv3 kernel-trace CSV (--kernel-trace --output-format csv).
+
+stdlib only. Usage:
+  analyze_trace.py --categories categories.json --out OUTDIR [--step-mode launch|gap|anchor]
+                   [--gap-us 300] [--skip-steps 2] TRACE [TRACE ...]
+Each TRACE file is one rank (rank label = DPx-TPy tag from file name, else index).
+rocprofv3 CSV: one file may hold several agents/processes; each becomes a rank.
+
+Step boundaries:
+  launch: host-side hipGraphLaunch/cudaGraphLaunch (cat cuda_runtime) starts a step;
+          a step = [launch_i, launch_{i+1}); kernels are assigned by GPU start ts.
+          Requires CPU activity in the trace (default activities CPU+GPU).
+  gap:    split the GPU kernel timeline where the GPU is idle > --gap-us (works
+          for rocprofv3 and for traces without runtime events).
+  anchor: a step starts at every kernel whose name matches --anchor (the first kernel of
+          the decode graph, e.g. from a rocprofv3 attach trace that has no runtime events).
+Per-kernel detail (--detail): for one analysed step (default the one with the median wall
+time) step_kernels.csv lists every kernel in GPU start order with its duration, the GPU idle
+gap before it (start minus the latest end of all earlier kernels of the step, any queue) and
+its category; with --layer-anchor REGEX the step is cut into segments at every kernel matching
+it (one per layer) and layers.csv gives each segment's kernel count, busy/idle time and
+per-category time. A rocprofv3 trace's launch geometry and resources (workgroups = product over
+x/y/z of ceil(grid / workgroup size), workgroup size, arch/accum VGPRs, SGPRs, LDS and scratch bytes)
+are kept as step_kernels.csv columns (empty for Chrome traces), and --symbol-geometry writes
+symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps and outside them
+(before the first anchor / step, e.g. a phase's prefill), as min/median/max and launch counts.
+--window START:END keeps only kernels starting START..END s after the rank's
+first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
+idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
+Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
+collective_wait.csv, report.md
+"""
+import argparse, csv, gzip, json, os, re, statistics, sys
+from collections import defaultdict
+
+GPU_CATS = {"kernel", "gpu_memcpy", "gpu_memset"}
+LAUNCH_RE = re.compile(r"(hip|cuda)GraphLaunch", re.I)
+
+
+def load_categories(path):
+    d = json.load(open(path))
+    pats = [(c["category"], re.compile(c["regex"], re.I)) for c in d["categories"]]
+    return pats, d.get("default", "other")
+
+
+def categorize(name, pats, default, cache):
+    c = cache.get(name)
+    if c is None:
+        c = default
+        for cat, rx in pats:
+            if rx.search(name):
+                c = cat
+                break
+        cache[name] = c
+    return c
+
+
+def rank_label(path, idx):
+    m = re.search(r"(DP\d+-)?TP\d+", os.path.basename(path))
+    return m.group(0) if m else f"r{idx}"
+
+
+def load_chrome(path):
+    op = gzip.open if path.endswith(".gz") else open
+    with op(path, "rt") as f:
+        d = json.load(f)
+    evs = d["traceEvents"] if isinstance(d, dict) else d
+    kernels, launches = [], []
+    for e in evs:
+        if e.get("ph") != "X":
+            continue
+        cat = e.get("cat", "")
+        if cat in GPU_CATS:
+            kernels.append((float(e["ts"]), float(e.get("dur", 0)), e.get("name", "?"),
+                            (e.get("args") or {}).get("stream", 0)))
+        elif LAUNCH_RE.search(e.get("name", "")):
+            launches.append(float(e["ts"]))
+    return {"main": (kernels, sorted(launches))}
+
+
+GEOM_FIELDS = ("grid_wg", "wg_size", "vgpr", "accum_vgpr", "sgpr", "lds_bytes", "scratch_bytes")
+
+
+def _int(row, *names):
+    for n in names:
+        v = row.get(n)
+        if v not in (None, ""):
+            try:
+                return int(float(v))
+            except ValueError:
+                pass
+    return None
+
+
+def rocprof_geometry(row):
+    """(grid_wg, wg_size, vgpr, accum_vgpr, sgpr, lds_bytes, scratch_bytes) of a rocprofv3 kernel-trace row, or ()
+    when the row has no geometry. rocprofv3 gives the grid in work-items per dimension."""
+    wg = [_int(row, f"Workgroup_Size_{d}") for d in "XYZ"]
+    gr = [_int(row, f"Grid_Size_{d}") for d in "XYZ"]
+    if None in wg or None in gr:
+        return ()
+    n = 1
+    for g, w in zip(gr, wg):
+        n *= -(-g // max(1, w))
+    return (n, wg[0] * wg[1] * wg[2], _int(row, "Arch_VGPR_Count", "VGPR_Count"), _int(row, "Accum_VGPR_Count"),
+            _int(row, "SGPR_Count"), _int(row, "LDS_Block_Size", "Group_Segment_Size"),
+            _int(row, "Scratch_Size", "Private_Segment_Size"))
+
+
+def geom(k):
+    """A kernel tuple's launch geometry (rocprof_geometry), or () for a Chrome trace or a row without it."""
+    return k[4] if len(k) > 4 and k[4] else ()
+
+
+def load_rocprof_csv(path):
+    ranks = defaultdict(list)
+    with open(path, newline="") as f:
+        for row in csv.DictReader(f):
+            name = row.get("Kernel_Name") or row.get("KernelName") or row.get("Name")
+            s = row.get("Start_Timestamp") or row.get("BeginNs")
+            t = row.get("End_Timestamp") or row.get("EndNs")
+            if name is None or s is None or t is None:
+                continue
+            key = "agent" + (row.get("Agent_Id") or row.get("gpu-id") or row.get("Process_Id") or "0")
+            s, t = int(s) / 1000.0, int(t) / 1000.0
+            ranks[key].append((s, t - s, name, row.get("Queue_Id", 0), rocprof_geometry(row)))
+    return {k: (v, []) for k, v in ranks.items()}
+
+
+def busy_union(iv):
+    tot, cur_s, cur_e = 0.0, None, None
+    for s, e in sorted(iv):
+        if cur_e is None or s > cur_e:
+            if cur_e is not None:
+                tot += cur_e - cur_s
+            cur_s, cur_e = s, e
+        else:
+            cur_e = max(cur_e, e)
+    if cur_e is not None:
+        tot += cur_e - cur_s
+    return tot
+
+
+def split_steps(kernels, launches, mode, gap_us):
+    kernels = sorted(kernels)
+    if not kernels:
+        return []
+    steps = []
+    if mode == "launch" and len(launches) >= 2:
+        bounds = launches + [float("inf")]
+        j = 0
+        cur = []
+        for k in kernels:
+            while j + 1 < len(bounds) and k[0] >= bounds[j + 1]:
+                if cur:
+                    steps.append((bounds[j], cur))
+                cur = []
+                j += 1
+            if k[0] >= bounds[0]:
+                cur.append(k)
+        if cur:
+            steps.append((bounds[j], cur))
+        return steps
+    return [(seg[0][0], seg) for seg in activity_segments(kernels, gap_us)]
+
+
+def split_anchor(kernels, rx):
+    kernels = sorted(kernels)
+    steps, cur = [], None
+    for k in kernels:
+        if rx.search(k[2]):
+            if cur:
+                steps.append((cur[0][0], cur))
+            cur = [k]
+        elif cur is not None:
+            cur.append(k)
+    if cur:
+        steps.append((cur[0][0], cur))
+    return steps
+
+
+def activity_segments(kernels, gap_us):
+    """Kernels split where the GPU is idle longer than gap_us (start minus the latest earlier end): the steps
+    of --step-mode gap and the activity segments of --segment."""
+    segs, cur, last_end = [], [], None
+    for k in sorted(kernels):
+        if last_end is not None and k[0] - last_end > gap_us:
+            segs.append(cur)
+            cur = []
+        cur.append(k)
+        last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
+    if cur:
+        segs.append(cur)
+    return segs
+
+
+def kernel_rows(ks, pats, default, cache, layer_rx=None):
+    """Kernels of one step in GPU start order: offset, duration, idle gap before (vs. the latest end of
+    all earlier kernels, any queue), category and layer segment (cut at layer_rx matches; 0 = before
+    the first match)."""
+    rows, last_end, seg = [], None, 0
+    t0 = min(k[0] for k in ks)
+    for k in sorted(ks):
+        if layer_rx is not None and layer_rx.search(k[2]):
+            seg += 1
+        gap = 0.0 if last_end is None else max(0.0, k[0] - last_end)
+        rows.append(dict(offset_us=k[0] - t0, dur_us=k[1], gap_us=gap, name=k[2], queue=k[3],
+                         cat=categorize(k[2], pats, default, cache), segment=seg,
+                         geom=geom(k)))
+        last_end = k[0] + k[1] if last_end is None else max(last_end, k[0] + k[1])
+    return rows
+
+
+def anchor_runs(kernels, anchor_rx, gap_us, min_n):
+    """Runs of anchor start times (us): consecutive anchors less than gap_us apart, runs of at least min_n."""
+    ts = sorted(k[0] for k in kernels if anchor_rx.search(k[2]))
+    runs = []
+    for t in ts:
+        if runs and t - runs[-1][-1] < gap_us:
+            runs[-1].append(t)
+        else:
+            runs.append([t])
+    return [r for r in runs if len(r) >= min_n]
+
+
+def anchor_run(kernels, anchor_rx, k, gap_us, min_n, label=""):
+    """The kernels of the k-th anchor run: after the previous run's last anchor, before the next run's first."""
+    runs = anchor_runs(kernels, anchor_rx, gap_us, min_n)
+    first = min(x[0] for x in kernels)
+    for i, r in enumerate(runs):
+        print(f"[anchor-run] {label} {i}: {len(r)} anchors, {(r[0] - first) / 1e6:.4f}..{(r[-1] - first) / 1e6:.4f} s",
+              file=sys.stderr)
+    i = range(len(runs))[k]
+    lo = runs[i - 1][-1] if i > 0 else float("-inf")
+    hi = runs[i + 1][0] if i + 1 < len(runs) else float("inf")
+    return [x for x in kernels if lo < x[0] < hi]
+
+
+def segment_table(rows):
+    """Per segment: kernel count, summed duration, summed idle gap, span and per-category duration."""
+    segs = {}
+    for r in rows:
+        d = segs.setdefault(r["segment"], dict(n=0, dur=0.0, gap=0.0, start=r["offset_us"], end=0.0,
+                                               cat=defaultdict(float), cat_n=defaultdict(int)))
+        d["n"] += 1
+        d["dur"] += r["dur_us"]
+        d["cat"][r["cat"]] += r["dur_us"]
+        d["cat_n"][r["cat"]] += 1
+        d["gap"] += r["gap_us"]
+        d["end"] = max(d["end"], r["offset_us"] + r["dur_us"])
+    return segs
+
+
+def med(xs):
+    return statistics.median(xs) if xs else 0.0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("traces", nargs="+")
+    ap.add_argument("--categories", required=True,
+                    help='ordered kernel-name map {"categories": [{"category", "regex"}], "default"}')
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--step-mode", choices=["launch", "gap", "anchor"], default="launch")
+    ap.add_argument("--anchor", help="regex of the first kernel of a step (--step-mode anchor)")
+    ap.add_argument("--layer-anchor", help="regex of the first kernel of a layer (segments in --detail)")
+    ap.add_argument("--window", help="START:END seconds after a rank's first kernel; only kernels starting inside")
+    ap.add_argument("--segment", type=int,
+                    help="keep only the K-th activity segment (Python index, -1 = last) of a rank's kernels, segments "
+                         "separated by GPU idle > --segment-gap s (one client phase of a whole-server trace)")
+    ap.add_argument("--segment-gap", type=float, default=0.5)
+    ap.add_argument("--anchor-run", type=int,
+                    help="(--step-mode anchor) keep only the K-th run of anchors (Python index, -1 = last): anchors "
+                         "less than --anchor-run-gap ms apart, at least --anchor-run-min of them (one request's "
+                         "decode, when the GPU never idles between requests); kept are the kernels after the previous "
+                         "run's last anchor (its partial step, then e.g. this run's prefill) up to the next run's "
+                         "first anchor; the runs are listed on stderr")
+    ap.add_argument("--anchor-run-gap", type=float, default=30.0)
+    ap.add_argument("--anchor-run-min", type=int, default=3)
+    ap.add_argument("--detail", action="store_true", help="write step_kernels.csv and layers.csv for one step")
+    ap.add_argument("--detail-step", type=int, help="index of the analysed step to detail (default: median wall)")
+    ap.add_argument("--symbol-geometry", action="store_true",
+                    help="write symbol_geometry.csv: workgroups per kernel symbol inside the analysed steps and outside "
+                         "them (kernels before the first step, e.g. the prefill of a phase)")
+    ap.add_argument("--gap-us", type=float, default=300.0)
+    ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
+    ap.add_argument("--top", type=int, default=30)
+    a = ap.parse_args()
+    if a.step_mode == "anchor" and not a.anchor:
+        ap.error("--step-mode anchor needs --anchor")
+    anchor_rx = re.compile(a.anchor) if a.anchor else None
+    layer_rx = re.compile(a.layer_anchor) if a.layer_anchor else None
+    pats, default = load_categories(a.categories)
+    cats = [c for c, _ in pats] + [default]
+    os.makedirs(a.out, exist_ok=True)
+    cache = {}
+    per_rank = {}  # rank -> list of step dicts
+    geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
+    kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
+    for i, p in enumerate(a.traces):
+        data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
+        for sub, (kernels, launches) in data.items():
+            rk = rank_label(p, i) if sub == "main" else f"{rank_label(p, i)}:{sub}"
+            if a.window and kernels:
+                w0, w1 = (float(x) for x in a.window.split(":"))
+                first = min(k[0] for k in kernels)
+                kernels = [k for k in kernels if w0 * 1e6 <= k[0] - first <= w1 * 1e6]
+            if a.segment is not None and kernels:
+                kernels = activity_segments(kernels, a.segment_gap * 1e6)[a.segment]
+            if a.anchor_run is not None and kernels and anchor_rx:
+                kernels = anchor_run(kernels, anchor_rx, a.anchor_run, a.anchor_run_gap * 1e3, a.anchor_run_min, rk)
+            mode = a.step_mode if (launches or a.step_mode == "anchor") else "gap"
+            if mode == "anchor":
+                steps = split_anchor(kernels, anchor_rx)
+            else:
+                steps = split_steps(kernels, launches, mode, a.gap_us)
+            if a.symbol_geometry:
+                t_first = steps[0][1][0][0] if steps else float("inf")
+                for k in kernels:
+                    if geom(k) and k[0] < t_first:
+                        geo[rk][k[2]]["out"].append(geom(k)[0])
+                for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
+                    for k in ks:
+                        if geom(k):
+                            geo[rk][k[2]]["in"].append(geom(k)[0])
+            if a.skip_steps and len(steps) > 2 * a.skip_steps:
+                steps = steps[a.skip_steps:-a.skip_steps]
+            out = []
+            for idx, (t0, ks) in enumerate(steps):
+                gs = min(k[0] for k in ks)
+                ge = max(k[0] + k[1] for k in ks)
+                busy = busy_union([(k[0], k[0] + k[1]) for k in ks])
+                cat_t = defaultdict(float)
+                coll = []
+                for k in ks:
+                    c = categorize(k[2], pats, default, cache)
+                    cat_t[c] += k[1]
+                    kern_tot[rk][k[2]][0] += k[1]
+                    kern_tot[rk][k[2]][1] += 1
+                    if c in ("collective_comm", "moe_dispatch", "moe_combine"):
+                        coll.append((c, k[2], k[1]))
+                out.append(dict(step=idx, start_us=t0, gpu_span_us=ge - gs, busy_us=busy,
+                                n_kernels=len(ks), cat=cat_t, coll=coll, gpu_start=gs, gpu_end=ge,
+                                mode=mode, kernels=ks))
+            # wall time per step = distance between consecutive step starts
+            for j in range(len(out)):
+                if j + 1 < len(out):
+                    out[j]["wall_us"] = out[j + 1]["start_us"] - out[j]["start_us"]
+                else:
+                    out[j]["wall_us"] = out[j]["gpu_end"] - out[j]["start_us"]
+                out[j]["idle_us"] = max(0.0, out[j]["wall_us"] - out[j]["busy_us"])
+            per_rank[rk] = out
+    ranks = sorted(per_rank)
+    with open(os.path.join(a.out, "steps.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "step", "mode", "wall_us", "gpu_span_us", "busy_us", "idle_us", "n_kernels"] + cats)
+        for rk in ranks:
+            for s in per_rank[rk]:
+                w.writerow([rk, s["step"], s["mode"], f"{s['wall_us']:.1f}", f"{s['gpu_span_us']:.1f}", f"{s['busy_us']:.1f}",
+                            f"{s['idle_us']:.1f}", s["n_kernels"]] + [f"{s['cat'].get(c, 0.0):.1f}" for c in cats])
+    with open(os.path.join(a.out, "top_kernels.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "kernel", "category", "total_us", "count", "us_per_step"])
+        for rk in ranks:
+            n = max(1, len(per_rank[rk]))
+            for name, (t, c) in sorted(kern_tot[rk].items(), key=lambda x: -x[1][0])[: a.top]:
+                w.writerow([rk, name, categorize(name, pats, default, cache), f"{t:.1f}", c, f"{t / n:.1f}"])
+    # cross-rank medians
+    rows = []
+    for c in ["wall_us", "busy_us", "idle_us", "n_kernels"] + cats:
+        row = [c]
+        for rk in ranks:
+            st = per_rank[rk]
+            vals = [s[c] if c in s else s["cat"].get(c, 0.0) for s in st]
+            row.append(med(vals))
+        rows.append(row)
+    with open(os.path.join(a.out, "cross_rank.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["metric_median_per_step"] + ranks)
+        for r in rows:
+            w.writerow([r[0]] + [f"{v:.1f}" for v in r[1:]])
+    # collective wait: align step k across ranks; per comm category, min across ranks ~ transfer
+    wait_rows = []
+    nsteps = min((len(per_rank[r]) for r in ranks), default=0)
+    for c in ("collective_comm", "moe_dispatch", "moe_combine"):
+        per_r = {rk: [] for rk in ranks}
+        mins = []
+        for k in range(nsteps):
+            vals = {rk: per_rank[rk][k]["cat"].get(c, 0.0) for rk in ranks}
+            m = min(vals.values())
+            mins.append(m)
+            for rk in ranks:
+                per_r[rk].append(vals[rk] - m)
+        wait_rows.append([c, f"{med(mins):.1f}"] + [f"{med(per_r[rk]):.1f}" for rk in ranks])
+    with open(os.path.join(a.out, "collective_wait.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["category", "median_min_across_ranks_us(~transfer)"] + [f"excess_{rk}(~wait)" for rk in ranks])
+        w.writerows(wait_rows)
+    # markdown
+    L = ["# Decode-step breakdown", "", f"traces: {len(a.traces)}; ranks: {', '.join(ranks)}; steps analysed per rank: "
+         + ", ".join(f"{rk}={len(per_rank[rk])}({per_rank[rk][0]['mode'] if per_rank[rk] else '-'})" for rk in ranks), "",
+         "## Median per step (us)", "", "| metric | " + " | ".join(ranks) + " |", "|---|" + "---|" * len(ranks)]
+    for r in rows:
+        if r[0] in cats and all(v == 0 for v in r[1:]):
+            continue
+        L.append(f"| {r[0]} | " + " | ".join(f"{v:.1f}" for v in r[1:]) + " |")
+    L += ["", "Sanity: busy/wall ratio per rank: " + ", ".join(
+        f"{rk}={(med([s['busy_us'] for s in per_rank[rk]]) / max(1e-9, med([s['wall_us'] for s in per_rank[rk]]))):.2f}" for rk in ranks),
+          "", "## Communication time split (step k aligned across ranks)", "",
+          "| category | min across ranks (~transfer) | " + " | ".join(f"excess {rk} (~wait)" for rk in ranks) + " |",
+          "|---|---|" + "---|" * len(ranks)]
+    for r in wait_rows:
+        L.append("| " + " | ".join(r) + " |")
+    L += ["", f"## Top {a.top} kernels per rank", ""]
+    for rk in ranks:
+        n = max(1, len(per_rank[rk]))
+        L += [f"### {rk}", "", "| kernel | category | us/step | count/step |", "|---|---|---|---|"]
+        for name, (t, c) in sorted(kern_tot[rk].items(), key=lambda x: -x[1][0])[: a.top]:
+            L.append(f"| `{name[:90]}` | {categorize(name, pats, default, cache)} | {t / n:.1f} | {c / n:.1f} |")
+        L.append("")
+    if a.symbol_geometry:
+        write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
+    if a.detail:
+        L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
+    open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
+    print("\n".join(L[:40]))
+
+
+def write_symbol_geometry(path, geo, ranks):
+    """Per rank and kernel symbol: launches and min/median/max workgroups inside the analysed steps ('in') and
+    before the first step ('out', e.g. the phase's prefill)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "kernel", "in_launches", "in_wg_min", "in_wg_median", "in_wg_max",
+                    "out_launches", "out_wg_min", "out_wg_median", "out_wg_max"])
+        for rk in ranks:
+            for name, d in sorted(geo[rk].items()):
+                row = [rk, name]
+                for side in ("in", "out"):
+                    v = sorted(d[side])
+                    row += [len(v), v[0], v[len(v) // 2], v[-1]] if v else [0, "", "", ""]
+                w.writerow(row)
+
+
+def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
+    L = []
+    with open(os.path.join(a.out, "step_kernels.csv"), "w", newline="") as f, \
+            open(os.path.join(a.out, "layers.csv"), "w", newline="") as g:
+        w, wl = csv.writer(f), csv.writer(g)
+        w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"]
+                   + list(GEOM_FIELDS))
+        wl.writerow(["rank", "step", "segment", "n_kernels", "span_us", "kernel_us", "idle_gap_us"]
+                    + [f"{c}_us" for c in cats] + [f"{c}_n" for c in cats])
+        for rk in ranks:
+            st = per_rank[rk]
+            if not st:
+                continue
+            if a.detail_step is not None:
+                pick = st[a.detail_step]
+            else:
+                walls = sorted(st, key=lambda s: s["wall_us"])
+                pick = walls[len(walls) // 2]
+            rows = kernel_rows(pick["kernels"], pats, default, cache, layer_rx)
+            for i, r in enumerate(rows):
+                w.writerow([rk, pick["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
+                            f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]]
+                           + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))])
+            segs = segment_table(rows)
+            for sg, d in sorted(segs.items()):
+                wl.writerow([rk, pick["step"], sg, d["n"], f"{d['end'] - d['start']:.1f}", f"{d['dur']:.1f}",
+                             f"{d['gap']:.1f}"] + [f"{d['cat'].get(c, 0.0):.1f}" for c in cats]
+                            + [d["cat_n"].get(c, 0) for c in cats])
+            busy = busy_union([(k[0], k[0] + k[1]) for k in pick["kernels"]])
+            L += ["", f"## Detail of {rk} step {pick['step']}", "",
+                  f"wall {pick['wall_us']:.1f} us, kernels {len(rows)}, kernel-busy (union) {busy:.1f} us, "
+                  f"summed idle gaps {sum(r['gap_us'] for r in rows):.1f} us, idle fraction "
+                  f"{max(0.0, pick['wall_us'] - busy) / max(1e-9, pick['wall_us']):.3f}; segments {len(segs)}"]
+    return L
+
+
+if __name__ == "__main__":
+    main()

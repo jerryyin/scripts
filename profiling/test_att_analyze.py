@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Non-GPU unit tests for the ATT CSV reducer."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import att_analyze
+
+
+HEADER = "Codeobj,Vaddr,Instruction,Hitcount,Latency,Stall,Idle,Source\n"
+
+
+def write_csv(body: str, header: str = HEADER) -> Path:
+    path = Path(tempfile.mkdtemp()) / "stats.csv"
+    path.write_text(header + body, encoding="utf-8")
+    return path
+
+
+def test_parse_and_explicit_loop_selection() -> None:
+    path = write_csv(
+        "7,4096,v_wmma_scale_f32,20,200,40,10,kernel.py:10\n"
+        "7,4100,s_waitcnt,20,100,80,5,kernel.py:11\n"
+        "7,4104,s_endpgm,1,10,0,0,kernel.py:12\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    categories, hitcount, coverage = att_analyze.analyze(records, 20)
+    assert hitcount == 20
+    assert categories["mfma"]["latency"] == 200
+    assert categories["s_waitcnt"]["stall"] == 80
+    assert 96.0 < coverage < 97.0
+
+
+def test_malformed_row_is_not_silently_dropped() -> None:
+    path = write_csv("7,not-an-address,v_add_f32,20,200,0,0,kernel.py:10\n")
+    try:
+        att_analyze.parse_att_csv(str(path))
+    except ValueError as error:
+        assert "malformed" in str(error)
+        return
+    raise AssertionError("malformed ATT row was silently accepted")
+
+
+def test_missing_required_column_is_rejected() -> None:
+    path = write_csv(
+        "7,4096,v_add_f32,20,200,0,kernel.py:10\n",
+        header="Codeobj,Vaddr,Instruction,Hitcount,Latency,Stall,Source\n",
+    )
+    try:
+        att_analyze.parse_att_csv(str(path))
+    except ValueError as error:
+        assert "idle" in str(error)
+        return
+    raise AssertionError("ATT CSV with a missing column was accepted")
+
+
+def test_code_object_selection_is_explicit_and_unambiguous() -> None:
+    path = write_csv(
+        "7,4096,v_add_f32,20,200,0,0,kernel.py:10\n"
+        "8,4100,v_add_f32,20,100,0,0,kernel.py:11\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    try:
+        att_analyze.select_code_object(records)
+    except ValueError as error:
+        assert "multiple Codeobj" in str(error)
+    else:
+        raise AssertionError("multiple code-object load IDs were silently combined")
+    selected, code_object_id = att_analyze.select_code_object(records, 8)
+    assert code_object_id == 8
+    assert len(selected) == 1
+
+
+def test_zero_stall_remains_zero_in_json_summary() -> None:
+    categories = {"alu": {"count": 1, "latency": 10, "stall": 0, "idle": 0}}
+    summary = att_analyze.json_summary(
+        "stats.csv", "sample", categories, 5, 100.0, 7
+    )
+    assert summary["totals"]["stall"] == 0
+    assert summary["totals"]["stall_rate_pct"] == 0.0
+    assert summary["totals"]["latency_per_hitcount"] == 2.0
+
+
+def test_gfx12_clause_and_wait_xcnt_are_not_other() -> None:
+    path = write_csv(
+        "7,4096,s_clause 0x3,20,200,40,10,kernel.py:10\n"
+        "7,4100,s_wait_xcnt null,20,100,80,5,kernel.py:11\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    categories, hitcount, _coverage = att_analyze.analyze(records, 20)
+    assert hitcount == 20
+    assert categories["s_clause"]["latency"] == 200
+    assert categories["s_waitcnt"]["stall"] == 80
+    assert "other" not in categories
+
+
+def test_gfx12_suffixed_alu_families_are_not_other() -> None:
+    path = write_csv(
+        "7,4096,v_mad_nc_i64_i32,20,200,40,10,kernel.py:10\n"
+        "7,4100,v_dual_lshlrev_b32,20,100,20,5,kernel.py:11\n"
+        "7,4104,v_pk_fma_f32,20,80,10,2,kernel.py:12\n"
+        "7,4108,v_cvt_scale_pk8_f32_fp8,20,60,0,0,kernel.py:13\n"
+        "7,4112,s_cselect_b32,20,40,0,0,kernel.py:14\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    categories, hitcount, _coverage = att_analyze.analyze(records, 20)
+    assert hitcount == 20
+    assert categories["alu"]["latency"] == 480
+    assert "other" not in categories
+
+
+def test_memory_and_lane_families_are_explicit() -> None:
+    path = write_csv(
+        "7,4096,s_load_dword,20,100,90,0,kernel.py:10\n"
+        "7,4100,flat_load_dword,20,80,70,0,kernel.py:11\n"
+        "7,4104,v_readlane_b32,20,40,0,0,kernel.py:12\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    categories, hitcount, _coverage = att_analyze.analyze(records, 20)
+    assert hitcount == 20
+    assert categories["scalar_load"]["latency"] == 100
+    assert categories["flat_load"]["latency"] == 80
+    assert categories["v_perm"]["latency"] == 40
+    assert "other" not in categories
+
+
+def test_gfx1250_tensor_and_wait_families_are_not_other() -> None:
+    path = write_csv(
+        "7,4096,tensor_load_to_lds,20,200,40,10,kernel.py:10\n"
+        "7,4100,s_wait_tensorcnt 0x0,20,100,80,5,kernel.py:11\n"
+        "7,4104,s_wait_alu { va_vdst: 0 },20,60,20,0,kernel.py:12\n"
+        "7,4108,s_delay_alu instid0(VALU_DEP_1),20,40,0,0,kernel.py:13\n"
+        "7,4112,v_div_scale_f32,20,30,0,0,kernel.py:14\n"
+        "7,4116,global_prefetch_b8,20,20,0,0,kernel.py:15\n"
+        "7,4120,s_set_vgpr_msb 0x1,20,10,0,0,kernel.py:16\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    categories, hitcount, _coverage = att_analyze.analyze(records, 20)
+    assert hitcount == 20
+    assert categories["tensor_load_to_lds"]["latency"] == 200
+    assert categories["s_wait_tensorcnt"]["latency"] == 100
+    assert categories["s_waitcnt"]["latency"] == 60
+    assert categories["nop"]["latency"] == 40
+    assert categories["alu"]["latency"] == 40
+    assert categories["global_load"]["latency"] == 20
+    assert "other" not in categories
+
+
+def test_explicit_families_keep_stable_categories() -> None:
+    already_classified = {
+        "v_wmma_f32_16x16x16_f16": "mfma",
+        "global_load_async_to_lds_b128": "buffer_load_lds",
+        "global_load_b128": "global_load",
+        "s_load_dwordx4": "scalar_load",
+        "ds_read_b128": "ds_read",
+        "s_waitcnt vmcnt(0)": "s_waitcnt",
+        "s_wait_loadcnt 0x0": "s_wait_loadcnt",
+        "s_wait_storecnt 0x0": "s_wait_storecnt",
+        "s_wait_dscnt 0x0": "s_wait_dscnt",
+        "s_wait_tensorcnt 0x0": "s_wait_tensorcnt",
+        "s_clause 0x3": "s_clause",
+        "v_perm_b32": "v_perm",
+        "v_add_f32": "alu",
+        "s_cbranch_scc1": "branch",
+        "s_nop 0": "nop",
+        "s_endpgm": "s_endpgm",
+    }
+    for instruction, expected in already_classified.items():
+        assert att_analyze.categorize(instruction) == expected, instruction
+        assert att_analyze.categorize(instruction) != "other", instruction
+
+
+def _stage_fixture() -> tuple[Path, Path]:
+    """A two-function source file, a stage-rule file and a stats CSV whose Source stacks point into it."""
+    tmp = Path(tempfile.mkdtemp())
+    src = tmp / "kern.py"
+    src.write_text(
+        "def poll_flags():\n    pass\n    pass\n\n"
+        "def split_stage():\n    pass\n    pass\n\n"
+        "def kernel():\n    split_stage()\n    poll_flags()\n",
+        encoding="utf-8",
+    )
+    rules = tmp / "stages.json"
+    rules.write_text(
+        '{"stages": [{"stage": "split", "frames": ["kern\\\\.py:split_stage:"]},'
+        ' {"stage": "body", "frames": ["kern\\\\.py:kernel:"]}],'
+        ' "sync": [{"frames": ["kern\\\\.py:poll_flags:"]}]}',
+        encoding="utf-8",
+    )
+    body = (
+        f'1,0,"; kernel",0,0,0,0,""\n'
+        f'1,4,"global_load_dword v0, v1, s[0:1]",8,40,10,2,"{src}:6 -> {src}:10"\n'
+        f'1,8,"s_waitcnt vmcnt(0)",8,400,390,0,"{src}:6 -> {src}:10"\n'
+        f'1,12,"v_add_f32 v0, v0, v0",8,16,0,0,"{src}:7 -> {src}"\n'
+        f'1,16,"s_waitcnt vmcnt(0)",8,800,800,0,"{src}:2 -> {src}:11"\n'
+        f'1,20,"s_barrier",8,300,300,0,"{src}:3 -> {src}:11"\n'
+        f'1,24,"s_endpgm",8,8,0,5,"{src}:10"\n'
+        f'1,28,"s_nop 0",8,4,0,0,""\n'
+    )
+    return rules, write_csv(body)
+
+
+def test_parse_frames_keeps_unknown_lines() -> None:
+    assert att_analyze.parse_frames("/a/b.py:12 -> c.py:? -> k.py") == [
+        ("/a/b.py", 12), ("c.py", None), ("k.py", None),
+    ]
+    assert att_analyze.parse_frames("") == []
+
+
+def test_def_resolver_names_innermost_def() -> None:
+    tmp_path = Path(tempfile.mkdtemp())
+    src = tmp_path / "m.py"
+    src.write_text("def outer():\n    def inner():\n        return 1\n    return inner\n", encoding="utf-8")
+    resolver = att_analyze.DefResolver()
+    assert resolver.name(str(src), 3) == "inner"
+    assert resolver.name(str(src), 4) == "outer"
+    assert resolver.name(str(src), None) == "?"
+    assert resolver.name(str(tmp_path / "missing.py"), 1) == "?"
+    remapped = att_analyze.DefResolver([("/elsewhere", str(tmp_path))])
+    assert remapped.name("/elsewhere/m.py", 3) == "inner"
+
+
+def test_stage_breakdown_splits_memory_sync_and_issue() -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
+    assert list(stages) == ["split", "body", "unmapped"]
+    split = stages["split"]
+    # The inner frame names the stage even where the outer frame has no line.
+    assert split["instructions"] == 3 and split["latency"] == 456
+    assert split["memory_wait"] == 400 and split["issue"] == 56 and split["sync"] == 0
+    body = stages["body"]
+    # The poll function's wait and the barrier are synchronization, not memory waits.
+    assert body["sync"] == 1100 and body["memory_wait"] == 0 and body["issue"] == 8
+    assert body["top_stalls"][0]["stall"] == 800 and body["top_stalls"][0]["class"] == "sync"
+    assert stages["unmapped"]["latency"] == 4
+
+
+def test_stage_breakdown_top_mnemonics_by_latency() -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    plain = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2)
+    assert "top_mnemonics" not in plain["split"]
+    stages = att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=2)
+    split = stages["split"]["top_mnemonics"]
+    # The split stage runs s_waitcnt (400), global_load_dword (40) and v_add_f32 (16): 456 cycles.
+    assert stages["split"]["latency"] == 456
+    assert [(m["mnemonic"], m["instructions"], m["hits"], m["latency"]) for m in split] == [
+        ("s_waitcnt", 1, 8, 400), ("global_load_dword", 1, 8, 40),
+    ]
+    assert split[0]["latency_pct"] == 100.0 * 400 / 456
+    assert {k: v for k, v in stages["split"].items() if k != "top_mnemonics"} == plain["split"]
+
+
+def test_stage_report_unchanged_without_mnemonics(capsys) -> None:
+    rules_path, csv_path = _stage_fixture()
+    rules = att_analyze.load_stage_rules(rules_path)
+    records = att_analyze.parse_att_csv(str(csv_path))
+    att_analyze.print_stage_report(att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2))
+    plain = capsys.readouterr().out
+    assert "mnemonics" not in plain and not plain.endswith("\n\n\n")
+    att_analyze.print_stage_report(
+        att_analyze.stage_breakdown(records, rules, att_analyze.DefResolver(), top=2, mnemonics=3)
+    )
+    extended = capsys.readouterr().out
+    assert extended.startswith(plain)
+    assert "split: idle 0.4% of latency; top mnemonics by latency" in extended
+    assert "v_add_f32" in extended
+
+
+def test_mnemonic_of() -> None:
+    assert att_analyze.mnemonic_of("  S_WAITCNT vmcnt(0)") == "s_waitcnt"
+    assert att_analyze.mnemonic_of("   ") == ""
+    assert att_analyze.mnemonic_of("") == ""
+
+
+def test_stage_rules_are_validated() -> None:
+    bad = Path(tempfile.mkdtemp()) / "bad.json"
+    bad.write_text('{"stages": [{"stage": "x", "frames": []}]}', encoding="utf-8")
+    try:
+        att_analyze.load_stage_rules(bad)
+    except ValueError as error:
+        assert "frames" in str(error)
+    else:
+        raise AssertionError("an empty frames list was accepted")
+
+
+def test_wave_stage_cycles_cover_each_wave_lifetime() -> None:
+    rules_path, _ = _stage_fixture()
+    src = rules_path.with_name("kern.py")
+    ui = rules_path.with_name("ui")
+    ui.mkdir()
+    code = [
+        ["global_load_dword", 0, 0, f"{src}:6 -> {src}:10", 1, 4, 1, 0, 0, 0],
+        ["s_waitcnt vmcnt(0)", 0, 1, f"{src}:2 -> {src}:11", 1, 16, 1, 0, 0, 0],
+        ["s_endpgm", 0, 2, f"{src}:10", 1, 24, 1, 0, 0, 0],
+    ]
+    (ui / "code.json").write_text(json.dumps({"code": code}), encoding="utf-8")
+    for name, begin, times in (("se0_sm0_sl0_wv0.json", 100, (110, 150, 400)),
+                               ("se0_sm1_sl0_wv0.json", 120, (130, 140, 200))):
+        instructions = [[t, 0, 0, 4, i] for i, t in enumerate(times)]
+        wave = {"begin": begin, "end": times[-1] + 10, "instructions": instructions}
+        (ui / name).write_text(json.dumps({"wave": wave}), encoding="utf-8")
+    rules = att_analyze.load_stage_rules(rules_path)
+    stages, waves = att_analyze.wave_stage_cycles(ui, rules, att_analyze.DefResolver())
+    assert list(stages) == ["split", "body"]
+    assert sorted(v[0] for v in stages["split"]) == [10, 40]
+    assert sorted(v[0] for v in stages["body"]) == [70, 260]
+    summary = att_analyze.wave_stage_summary(stages, waves)
+    assert summary["split"]["first_start"] == 10 and summary["body"]["last_end"] == 310
+    assert len(waves) == 2
+
+
+def main() -> None:
+    tests = sorted(
+        (
+            value
+            for name, value in globals().items()
+            if name.startswith("test_") and callable(value)
+        ),
+        key=lambda test: test.__name__,
+    )
+    for test in tests:
+        test()
+        print(f"  PASS  {test.__name__}")
+    print(f"\n{len(tests)}/{len(tests)} passed")
+
+
+if __name__ == "__main__":
+    main()

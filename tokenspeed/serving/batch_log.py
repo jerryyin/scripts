@@ -1,0 +1,1203 @@
+#!/usr/bin/env python3
+"""Parse a TokenSpeed server log: batch lines and request-finish lines.
+
+Shared by the sustained, end-to-end and correctness tools in this directory.
+
+parse_line(text) returns None for any other line, else a dict with "ts" (epoch seconds or None),
+"subsec", "tz_explicit", "line" and "kind":
+  "Prefill" | "Mix" | "Decode"  from `ts_control::batch_log` lines, with the fields of FIELD_RES
+                                that are present ("dp_rank" defaults to 0 for single-rank logs);
+  "Finish"                      from `Req: RID Finish! RequestStats(...)`, with "rid" and "stats"
+                                (numbers as int/float, quoted strings unquoted, None as None), or from
+                                `Req: RID Finish! Accept_num_tokens_avg: X` with stats {"acc_len": X}.
+acceptance_by_rid(paths) maps each request id to its acceptance: the acc_len of its Finish line, either form.
+LogTail follows a growing log from its current end.
+dp_spread(events, windows) sums "#new-seq" of "Prefill batch." lines per attention-DP rank inside each
+named time window [start, end) (in_windows); dp_tokens(events, windows) sums the Prefill and Mix lines'
+tokens and line counts the same way (--tokens below).
+
+What the batch-line fields count (TokenSpeed tokenspeed-engine/crates/ts-control/src/batch_log.rs, the same
+from 1be88db0 to 377b44e4): a line is written per dispatched round that holds extend (prefill) rows,
+"Prefill" when every row extends, "Mix" when decode rows ride along. "#new-seq" is the round's extend rows,
+so a prompt chunked over k rounds counts k times; "#new-token" is the tokens every row feeds the round
+(extend chunks plus, on a Mix line, the decode rows' tokens); "#cached-token" is the prefix-cache tokens
+ahead of the extend rows the rank logs for the first time (a request's first chunk), 0 for later chunks.
+The lines carry no request id, so requests per rank cannot be counted exactly from them.
+
+usage: batch_log.py LOG   prints the count of each kind (a quick check that a log parses)
+       batch_log.py dp-spread LOG --window NAME=START[,END] [--window ...] [--json]
+                    [--tokens [--requests NAME=N ...]]
+           new-sequence rows per DP rank in each window; START/END are ISO 8601 times (UTC when no offset
+           is given, e.g. 2026-11-12T23:05:00Z); a window without START counts nothing, one without END
+           runs to the end of the log. Prints "NAME rank0=K rank1=K ... total=K" per window. K is the sum of
+           "#new-seq" over Prefill lines, i.e. prefill rows, not requests: a chunked prompt counts once
+           per chunk (over-counting), and a request whose chunks all ran in Mix rounds is not counted
+           (under-counting). It shows how evenly placement spread prefill work, not request counts.
+           --tokens adds dp_tokens per window and rank (and "all") over its Prefill and Mix lines: new_seq
+           (as above) and mix_new_seq (#new-seq of Mix lines), prefilled (#new-token: prompt tokens
+           computed, plus the decode rows' tokens on Mix lines) and cached (#cached-token: prompt tokens
+           served from the prefix cache), cached_share = cached / (cached + prefilled) (a lower bound of
+           the prompt tokens' cache share, as prefilled includes those decode tokens), and the line counts
+           prefill_lines, mix_lines and hit_lines (lines with #cached-token > 0), i.e. whether later turns
+           of a session reach the rank that holds their prefix. --requests NAME=N (a window's request
+           count from the client, e.g. AIPerf's profiled requests) adds prefilled and cached tokens per
+           request on that window's "all" row. With --json the output is {"spread": ..., "tokens": ...}.
+       batch_log.py line-gaps THRESHOLD_S LOG [LOG ...] [--out-json PATH]
+           per log and attention-DP rank, every gap above THRESHOLD_S seconds between consecutive
+           Prefill/Mix/Decode lines of that rank, with both lines' kinds and log timestamps (the times of
+           prefill-chunk stalls, e.g. as bounds of a GPU-activity window).
+       batch_log.py prefill LOG [LOG ...] (--benchmark-json BJ | --window NAME=START,END ...
+                    --prompt-tokens L --requests B) [--chunk-cost] [--tail] [--out-json PATH]
+           prefill points (one wave of B simultaneous requests of L prompt tokens, one output token)
+           read from the server log. Windows come from an amd-tracking run_evalscope_matrix.py
+           benchmark.json (each result's started_at/finished_at; L = prompt_tokens, B = concurrency;
+           once any phase name repeats, as the matrix repeats them across concurrencies, every point
+           is named PHASE/cB, a phase that does not repeat included)
+           or from --window. Per point and attention-DP rank: Prefill/Mix chunks, prefill tokens,
+           requests (tokens / L), chunk time (median of same-rank Prefill->Prefill line gaps, i.e.
+           round-dispatch to next round-dispatch), p10/p90, by chunk size, prefill span and tok/s.
+           A point is valid when the ranks' prefill tokens sum to B*L and no prompt token came from
+           the prefix cache. The cache check uses the RequestStats lines when the window has any (B of
+           them, each with prompt_tokens == L and cache_tokens == 0); a server that logs no RequestStats
+           (e.g. TokenSpeed e8fd096e, whose Finish! lines carry Accept_num_tokens_avg instead) is
+           checked from the "#cached-token" of every Prefill/Mix batch line in the window (all present
+           and 0). "validity_source" names the source used ("requeststats", "prefill-lines" or "none").
+           Per point it also gives the batching: steps (Prefill/Mix lines), present_max (most requests
+           the scheduler held at once, max of #running-req + #queue-req over the steps) and the per-step
+           sequence "new_seq/new_token" in log order (e.g. 1/8000 2/8192 2/8192 1/7616).
+           --chunk-cost pools the chunk gaps of valid points by (chunk tokens, new sequences,
+           whether the chunk completes a request, B=1 or B>=4); --tail gives each valid point's
+           final prefill step (last Prefill line to last Finish line) by tail-chunk size and a
+           least-squares line final_step_ms = fixed + per_token x tail_tokens over group medians.
+       batch_log.py interval-fit LOG [LOG ...] --window NAME=START,END [--decode-log-interval 40] [--no-lockstep]
+                    [--trim-mad 4] [--peer-tol-ms 50] [--out-json PATH]
+           prefill round cost and each rank's own prefill / peer-wait / decode split from a log written with any
+           decode log interval N (interval_fit): the engine counts every round and logs every Prefill/Mix round
+           but a decode round only when its count is a multiple of N, so two consecutive Decode lines of a rank
+           enclose exactly N*k rounds, p of them its Prefill/Mix lines and k-1 <= p; with attention DP, q more are
+           rounds in which only a peer prefilled (this rank decodes for as long as the peer's chunk). Fits
+           T = sum over prefill rounds (fixed + per_request x #new-seq + per_new_token x #new-token
+           + per_cached_token x #cached-token) + decode rounds x (d0 + d1 x #running-req) and states whether the
+           fit is valid (INTERVAL_FIT_VALID: e2e_decompose.py uses a valid fit in place of its unattributed time).
+           This mode is the one prefill round-cost fit over a serving log; e2e_decompose.py --chunk-fit fits the
+           chunk-time line of synthetic prefill points for its what-ifs.
+       batch_log.py round-sizes LOG [LOG ...] --window NAME=START,END [--out-json PATH]
+           per rank, how big prefill rounds are (round_sizes: full-budget share, rounds under 1024/4096 new tokens,
+           #new-seq and tokens per request medians, queue after the round) and the Prefill->Prefill gap by
+           #new-token bin (gap_envelope; p10 approaches the round's own time). Prefix-cache shares per rank are
+           dp-spread --tokens'.
+       batch_log.py dp-transitions LOG [LOG ...] --window NAME=START,END [--tol-s 0.02] [--ranks N]
+           attention-DP rounds by kind, one letter per rank (P: every row extends, M: decode rows ride along, -: no
+           Prefill/Mix line), and the kind of the round after each all-Prefill round (dp_transitions), as JSON.
+       batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
+           per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
+           Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held) and queue
+           (#queue-req median/max and the share of lines with a queue); decode rows per Mix line (#running-req -
+           #new-seq, median/max); the KV pool from the Decode lines' #pages(active/cached/total) (peak pages held by
+           running requests and with the prefix cache's own pages, as pages, shares of the pool and log times,
+           active share median); the full-budget round time by kind (gap from a Prefill or Mix line with
+           #new-token >= the budget to the rank's next batch line when that is one too: back-to-back full rounds,
+           n/p10/median/p90 ms; budget = --budget, default the rank's largest #new-token in the window). Per window
+           (lines without a DP rank): scheduler retractions (`[Scheduler] retract: suspended request` and `forced
+           retraction ... refused` lines) and the finished requests' prompt, prefix-cached and new tokens from
+           `event=ts_request_finished` lines (cached_share exact per request, where dp-spread --tokens' is a lower
+           bound). Left to their owners: prefilled/cached tokens per rank from batch lines (dp-spread --tokens),
+           decode-only round time (e2e_decompose.py --step-table clean gaps), prefill round sizes and the
+           Prefill->Prefill gap by size (round-sizes), the prefill / peer-wait / decode split (interval-fit).
+"""
+import collections, datetime as dt, os, re, statistics, sys, time
+
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "numerics"))
+from range_compare import percentile  # noqa: E402
+
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+TS_PATTERNS = [
+    # ISO 8601 (Rust tracing default), e.g. 2026-11-06T22:30:01.123456Z
+    (re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:?\d{2})?"), "iso"),
+    # python logging, e.g. 2026-11-06 17:22:37,194
+    (re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:[,.](\d+))?"), "py"),
+]
+NUM = r"([-+]?\d+(?:\.\d+)?)"
+FIELD_RES = {
+    "dp_rank": re.compile(r"#dp-rank: (\d+)"),
+    "new_seq": re.compile(r"#new-seq: (\d+)"),
+    "new_token": re.compile(r"#new-token: (\d+)"),
+    "cached_token": re.compile(r"#cached-token: (\d+)"),
+    "running": re.compile(r"#running-req: (\d+)"),
+    "queue": re.compile(r"#queue-req: (\d+)"),
+    "avg_seq_len": re.compile(r"avg_seq_len: " + NUM),
+    "gen_tput": re.compile(r"gen throughput \(token/s\): " + NUM),
+    "avg_accept_len": re.compile(r"avg_accept_len: " + NUM),
+    "accept_rate": re.compile(r"accept_rate: " + NUM),
+}
+KIND_RE = re.compile(r"\b(Prefill|Mix|Decode) batch\.")
+FINISH_RE = re.compile(r"Req: (\S+) Finish! RequestStats\((.*)\)")
+# TokenSpeed builds whose Finish! line carries only the request's mean accepted tokens per verify step
+# (e.g. 1be88db0: "Req: RID Finish! Accept_num_tokens_avg: 3.4"); parsed as a Finish event whose stats
+# hold only "acc_len" (0 for a request that never ran a verify step, e.g. one output token).
+FINISH_ACC_RE = re.compile(r"Req: (\S+) Finish! Accept_num_tokens_avg: " + NUM)
+STAT_RE = re.compile(r"(\w+)=('[^']*'|[^,()]+)")
+
+
+def parse_ts(line):
+    """Return (epoch_seconds_or_None, has_subsecond, tz_explicit)."""
+    for pat, kind in TS_PATTERNS:
+        m = pat.search(line)
+        if not m:
+            continue
+        if kind == "iso":
+            s, tz = m.group(1), m.group(2)
+            sub = "." in s
+            fmt = "%Y-%m-%dT%H:%M:%S.%f" if sub else "%Y-%m-%dT%H:%M:%S"
+            d = dt.datetime.strptime(s, fmt)
+            if tz:
+                tzs = "+00:00" if tz == "Z" else tz
+                d = d.replace(tzinfo=dt.datetime.strptime(tzs.replace(":", ""), "%z").tzinfo)
+                return d.timestamp(), sub, True
+            return time.mktime(d.timetuple()) + d.microsecond / 1e6, sub, False
+        s, frac = m.group(1), m.group(2)
+        d = dt.datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+        t = time.mktime(d.timetuple())  # local time
+        if frac:
+            t += int(frac) / (10 ** len(frac))
+        return t, bool(frac), False
+    return None, False, False
+
+
+def stat_value(text):
+    v = text.strip()
+    if v.startswith("'") and v.endswith("'"):
+        return v[1:-1]
+    if v == "None":
+        return None
+    try:
+        return float(v) if "." in v else int(v)
+    except ValueError:
+        return v
+
+
+def parse_line(raw):
+    line = ANSI.sub("", raw.rstrip("\n"))
+    m = KIND_RE.search(line)
+    fm = FINISH_RE.search(line)
+    fa = None if (m or fm) else FINISH_ACC_RE.search(line)
+    if not m and not fm and not fa:
+        return None
+    ts, sub, tzx = parse_ts(line)
+    ev = {"ts": ts, "subsec": sub, "tz_explicit": tzx, "line": line}
+    if m:
+        ev["kind"] = m.group(1)
+        for k, r in FIELD_RES.items():
+            mm = r.search(line)
+            if mm:
+                v = mm.group(1)
+                ev[k] = float(v) if "." in v else int(v)
+        ev.setdefault("dp_rank", 0)
+    elif fm:
+        ev["kind"] = "Finish"
+        ev["rid"] = fm.group(1)
+        ev["stats"] = {k: stat_value(v) for k, v in STAT_RE.findall(fm.group(2))}
+    else:
+        ev["kind"] = "Finish"
+        ev["rid"] = fa.group(1)
+        ev["stats"] = {"acc_len": float(fa.group(2))}
+    return ev
+
+
+def parse_lines(lines, engine=None, utc_offset=None, interval=40):
+    """parse_line over lines (engine None or "tokenspeed"). engine "sglang" reads SGLang's scheduler batch lines
+    instead (engine_logs.parse_sglang_lines: the same event fields, times refined below a second from the lines'
+    throughput fields; utc_offset "+HH:MM" names the server's local time, None this process's TZ; interval is the
+    server's --decode-log-interval). vLLM writes no per-round line: e2e_decompose.py --engine vllm reads its
+    Prometheus metrics."""
+    if engine in (None, "tokenspeed"):
+        return [e for e in (parse_line(l) for l in lines) if e is not None]
+    import engine_logs
+    if engine == "sglang":
+        return engine_logs.parse_sglang_lines(lines, engine_logs.utc_offset_s(utc_offset), interval)
+    raise SystemExit(f"--engine {engine}: no per-round batch lines to read (vLLM: e2e_decompose.py --engine vllm "
+                     "--server-metrics reads its Prometheus metrics)")
+
+
+def load_events(paths, engine=None, utc_offset=None, interval=40):
+    """parse_lines over each log in paths, in order (the modes that read several logs)."""
+    events = []
+    for log in paths:
+        with open(log, errors="replace") as fh:
+            events += parse_lines(fh, engine, utc_offset, interval)
+    return events
+
+
+def apply_record_time_zone(a, logs):
+    """The log's time zone from the server's run record, when --log-utc-offset is not given: --run-record FILE, else
+    the run.json or server.json beside the first log (serving/manage_server.py's server_time_zone: the server's TZ
+    name and UTC offset at its start) becomes this process's TZ, so the naive local timestamps of TokenSpeed's,
+    SGLang's and vLLM's logs read as the server wrote them when aligned to an AIPerf window. A record without
+    server_time_zone (older runs) leaves this process's TZ; --run-record naming one is an error. Returns a note."""
+    import json
+    if getattr(a, "log_utc_offset", None):
+        return None
+    given = getattr(a, "run_record", None)
+    logs = [logs] if isinstance(logs, str) else list(logs or [])
+    paths = [given] if given else [os.path.join(os.path.dirname(os.path.abspath(logs[0])), n)
+                                   for n in ("run.json", "server.json")] if logs else []
+    for path in paths:
+        try:
+            with open(path) as fh:
+                zone = json.load(fh).get("server_time_zone")
+        except (OSError, ValueError, AttributeError):
+            zone = None
+        if not zone:
+            continue
+        if zone.get("name"):
+            os.environ["TZ"] = zone["name"]
+        elif zone.get("utc_offset"):
+            sign, hh, mm = zone["utc_offset"][0], zone["utc_offset"][1:3], zone["utc_offset"][4:6]
+            os.environ["TZ"] = f"SRV{'-' if sign == '+' else '+'}{hh}:{mm}"  # POSIX: east of UTC is negative
+        else:
+            continue
+        time.tzset()
+        note = f"log times read in {os.environ['TZ']} ({zone.get('utc_offset')} at start), server_time_zone of {path}"
+        print(note, file=sys.stderr)
+        return note
+    if given:
+        raise SystemExit(f"--run-record {given}: no server_time_zone (give --log-utc-offset)")
+    return None
+
+
+def add_engine_args(ap, interval=True):
+    """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode."""
+    ap.add_argument("--engine", choices=("tokenspeed", "sglang"), default="tokenspeed",
+                    help="the server whose log this is (default tokenspeed; sglang: scheduler 'Prefill batch, ' / "
+                         "'Decode batch, ' lines, DP rank from the line prefix)")
+    ap.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the log's naive local timestamps (SGLang's; default the run record's time zone, "
+                         "else this process's TZ)")
+    ap.add_argument("--run-record", metavar="RUN_JSON",
+                    help="manage_server.py run.json / server.json whose server_time_zone the log's local times use "
+                         "(default: the one beside the log, when it has one)")
+    if interval:
+        ap.add_argument("--decode-log-interval", type=int, default=40,
+                        help="the server's decode log interval (SGLang default 40), for --engine sglang Decode-line times")
+
+
+def engine_events(a, paths):
+    return load_events(paths, a.engine, a.log_utc_offset, a.decode_log_interval)
+
+
+def batch_lines(events, start, end):
+    """The Prefill, Mix and Decode events timestamped in [start, end), in time order (log order on ties): the
+    rounds prefill_rounds and interval_fit read."""
+    return sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
+                   and start <= e["ts"] < end), key=lambda e: e["ts"])
+
+
+def acceptance_by_rid(paths):
+    """{rid: acceptance} from the server logs at paths: the acc_len of each Finish line (RequestStats, or
+    Accept_num_tokens_avg), a request's mean tokens per speculative verify step; a RequestStats line whose
+    acc_len is not a number (None without speculative decoding) gives none."""
+    out = {}
+    for path in paths:
+        with open(path, errors="replace") as fh:
+            for e in parse_lines(fh):
+                v = e["stats"].get("acc_len") if e["kind"] == "Finish" else None
+                if isinstance(v, (int, float)):
+                    out[e["rid"]] = float(v)
+    return out
+
+
+class LogTail:
+    """Lines appended to PATH after construction; poll() returns all complete lines so far."""
+
+    def __init__(self, path):
+        self.path = path; self.f = open(path, "r", errors="replace")
+        self.f.seek(0, 2); self.start_offset = self.f.tell(); self.lines = []; self.buf = ""
+
+    def poll(self):
+        data = self.f.read()
+        if data:
+            data = self.buf + data
+            parts = data.split("\n"); self.buf = parts.pop()
+            self.lines.extend(p + "\n" for p in parts)
+        return self.lines
+
+
+def in_windows(events, windows, kinds):
+    """(window name, event) for each timestamped event of `kinds` in each window (name, start_epoch_or_None,
+    end_epoch_or_None) with start <= ts < end, in log order; a window without start holds nothing, one without
+    end runs to the end of the log. The window rule of dp_spread and dp_tokens."""
+    for e in events:
+        if e["kind"] not in kinds or e["ts"] is None:
+            continue
+        for name, start, end in windows:
+            if start is not None and e["ts"] >= start and (end is None or e["ts"] < end):
+                yield name, e
+
+
+def dp_spread(events, windows):
+    """{window name: {dp_rank: sum of #new-seq}} over the Prefill events in each window (in_windows). #new-seq is the
+    round's extend rows: a chunked prompt counts once per chunk, Mix rounds are not read (module docstring)."""
+    counts = {name: {} for name, _, _ in windows}
+    for name, e in in_windows(events, windows, ("Prefill",)):
+        if "new_seq" in e:
+            counts[name][e["dp_rank"]] = counts[name].get(e["dp_rank"], 0) + e["new_seq"]
+    return counts
+
+
+TOKEN_KEYS = ("new_seq", "mix_new_seq", "new_token", "cached_token", "prefill_lines", "mix_lines", "hit_lines")
+
+
+def dp_tokens(events, windows):
+    """{window name: {dp_rank: {key: sum}}} over the Prefill and Mix events in each window (in_windows), keys
+    TOKEN_KEYS: new_seq / mix_new_seq the #new-seq of Prefill / Mix lines (extend rows: a chunked prompt
+    counts once per chunk), new_token and cached_token the sums of #new-token and #cached-token over both
+    (a chunked prompt continues on later lines; #cached-token is nonzero only on a request's first chunk;
+    #new-token of a Mix line includes its decode rows' tokens), and the Prefill, Mix and cache-hit line
+    counts. See the module docstring for what each field counts."""
+    out = {name: {} for name, _, _ in windows}
+    for name, e in in_windows(events, windows, ("Prefill", "Mix")):
+        r = out[name].setdefault(e["dp_rank"], dict.fromkeys(TOKEN_KEYS, 0))
+        mix = e["kind"] == "Mix"
+        r["mix_new_seq" if mix else "new_seq"] += e.get("new_seq") or 0
+        r["mix_lines" if mix else "prefill_lines"] += 1
+        r["new_token"] += e.get("new_token") or 0
+        r["cached_token"] += e.get("cached_token") or 0
+        r["hit_lines"] += 1 if (e.get("cached_token") or 0) > 0 else 0
+    return out
+
+
+def render_dp_tokens(tokens, requests=None):
+    """One row per window and rank plus an "all" row; requests {window: N} adds per-request figures to "all"."""
+    rows = []
+    for name, ranks in tokens.items():
+        tot = {k: sum(r[k] for r in ranks.values()) for k in TOKEN_KEYS}
+        for label, r in [(f"rank{k}", ranks[k]) for k in sorted(ranks)] + [("all", tot)]:
+            seen = r["new_token"] + r["cached_token"]
+            row = (f"{name} {label} new_seq={r['new_seq']} mix_new_seq={r['mix_new_seq']} prefilled={r['new_token']} "
+                   f"cached={r['cached_token']} cached_share={r['cached_token'] / seen if seen else 0:.3f} "
+                   f"prefill_lines={r['prefill_lines']} mix_lines={r['mix_lines']} hit_lines={r['hit_lines']}")
+            n = (requests or {}).get(name)
+            if label == "all" and n:
+                row += (f" requests={n} prefilled_per_request={r['new_token'] / n:.0f}"
+                        f" cached_per_request={r['cached_token'] / n:.0f}")
+            rows.append(row)
+    return "\n".join(rows)
+
+
+def parse_window(text):
+    """NAME=START[,END] -> (name, start_epoch_or_None, end_epoch_or_None); times are ISO 8601, UTC unless an
+    offset is given."""
+    name, _, span = text.partition("=")
+    if not name or not _:
+        raise ValueError(f"expected NAME=START[,END], got {text!r}")
+    bounds = []
+    for part in (span.split(",") + [""])[:2]:
+        part = part.strip()
+        if not part:
+            bounds.append(None)
+            continue
+        d = dt.datetime.fromisoformat(part.replace("Z", "+00:00"))
+        bounds.append((d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp())
+    return name, bounds[0], bounds[1]
+
+
+def closed_window(ap, text, error="--window needs START and END"):
+    """parse_window for a mode whose window needs START and END (prefill, round-sizes, interval-fit); argparse error
+    `error` otherwise."""
+    name, start, end = parse_window(text)
+    if start is None or end is None:
+        ap.error(error)
+    return name, start, end
+
+
+def render_dp_spread(counts):
+    return "\n".join(f"{name} " + " ".join(f"rank{r}={c[r]}" for r in sorted(c)) + f" total={sum(c.values())}"
+                     for name, c in counts.items())
+
+
+def dp_spread_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py dp-spread",
+                                 description="#new-seq (prefill rows: a chunked prompt counts once per chunk) per attention-DP rank "
+                                             "per time window, from Prefill lines")
+    ap.add_argument("log")
+    ap.add_argument("--window", action="append", required=True, metavar="NAME=START[,END]")
+    ap.add_argument("--json", action="store_true", help="print {window: {rank: count}} as JSON instead")
+    ap.add_argument("--tokens", action="store_true",
+                    help="also prefilled and prefix-cached prompt tokens and line counts per rank over Prefill and "
+                         "Mix lines (dp_tokens); with --json the output is {\"spread\": ..., \"tokens\": ...}")
+    ap.add_argument("--requests", action="append", default=[], metavar="NAME=N",
+                    help="with --tokens: window NAME served N requests (from the client); adds per-request tokens")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    windows = [parse_window(w) for w in a.window]
+    requests = {}
+    for text in a.requests:
+        name, _, n = text.partition("=")
+        if not _ or name not in {w[0] for w in windows} or not n.isdigit():
+            ap.error(f"--requests expects NAME=N for a --window NAME, got {text!r}")
+        requests[name] = int(n)
+    if requests and not a.tokens:
+        ap.error("--requests needs --tokens")
+    events = engine_events(a, [a.log])
+    counts = dp_spread(events, windows)
+    spread = {n: {str(r): k for r, k in sorted(c.items())} for n, c in counts.items()}
+    if not a.tokens:
+        print(json.dumps(spread) if a.json else render_dp_spread(counts))
+        return 0
+    tokens = dp_tokens(events, windows)
+    if a.json:
+        print(json.dumps({"spread": spread, "tokens": {n: {str(r): v for r, v in sorted(t.items())}
+                                                       for n, t in tokens.items()}, "requests": requests}))
+    else:
+        print(render_dp_spread(counts))
+        print(render_dp_tokens(tokens, requests))
+    return 0
+
+
+def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40):
+    """Per log and rank, every gap > threshold s between consecutive Prefill/Mix/Decode lines of that rank
+    (batch_log.parse_line; no #dp-rank -> rank 0), with both lines' kinds and timestamps as written in the log.
+    Gives timestamps to the prefill-chunk stalls e2e_decompose.py only counts (prefill_stalls), e.g. as
+    activity-window bounds."""
+    iso = next(p for p, kind in TS_PATTERNS if kind == "iso")
+    out = []
+    for path in paths:
+        prev = {}
+        for e in parse_lines(open(path, errors="replace"), engine, utc_offset, interval):
+            if e["kind"] == "Finish" or e["ts"] is None:
+                continue
+            m = iso.search(e["line"]); r = e["dp_rank"]
+            text = m.group(0) if m else dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).isoformat()
+            if r in prev and e["ts"] - prev[r][0] > threshold:
+                out.append({"log": os.path.basename(path), "rank": r, "from_kind": prev[r][1], "to_kind": e["kind"],
+                            "from_utc": prev[r][2], "to_utc": text, "gap_s": e["ts"] - prev[r][0]})
+            prev[r] = (e["ts"], e["kind"], text)
+    return out
+
+
+def line_gap_lines(gaps):
+    return [f"{g['log']} rank {g['rank']} {g['from_kind']} -> {g['to_kind']} {g['from_utc']} -> {g['to_utc']} "
+            f"{g['gap_s']:.2f}s" for g in gaps]
+
+
+def line_gaps_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py line-gaps",
+                                 description="per log and rank, every gap above THRESHOLD_S between consecutive batch lines")
+    ap.add_argument("threshold", type=float, metavar="THRESHOLD_S")
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--out-json")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval)
+    if a.out_json:
+        json.dump(gaps, open(a.out_json, "w"), indent=1)
+    print("\n".join(line_gap_lines(gaps)))
+    return 0
+
+
+def prefill_point(events, prompt_tokens, requests, start=None, end=None):
+    """Server-side metrics of one prefill point from parsed events in [start, end) (see `prefill` in
+    the module docstring). Chunk time = gap from a rank's Prefill/Mix line to its next line (lines are
+    written when a round is dispatched); without a following Prefill/Mix line, the median of gaps to
+    any next line, else the median RequestStats prefill_ms (an upper bound: includes queueing)."""
+    ev = sorted((e for e in events if e["ts"] is not None and (start is None or e["ts"] >= start)
+                 and (end is None or e["ts"] < end)), key=lambda e: e["ts"])
+    pf = [e for e in ev if e["kind"] in ("Prefill", "Mix")]
+    fin = [e for e in ev if e["kind"] == "Finish"]
+    ranks = {}
+    for r in sorted({e["dp_rank"] for e in pf}):
+        P = [e for e in pf if e["dp_rank"] == r]
+        allr = [e for e in ev if e.get("dp_rank") == r and e["kind"] != "Finish"]
+        gaps = [{"chunk_tokens": a.get("new_token", 0), "new_seq": a.get("new_seq", 0),
+                 "dt_s": b["ts"] - a["ts"], "next_kind": b["kind"]}
+                for a, b in zip(allr, allr[1:]) if a["kind"] in ("Prefill", "Mix")]
+        pp = [g["dt_s"] for g in gaps if g["next_kind"] in ("Prefill", "Mix")]
+        if pp:
+            med, src = statistics.median(pp), "prefill->prefill line gaps"
+        elif gaps:
+            med, src = statistics.median(g["dt_s"] for g in gaps), "prefill->any next line gaps"
+        else:
+            pm = [float(e["stats"].get("prefill_ms") or 0) / 1e3 for e in fin]
+            med, src = (statistics.median(pm) if pm else None), "RequestStats prefill_ms median (upper bound)"
+        tok = sum(e.get("new_token", 0) for e in P)
+        span = P[-1]["ts"] - P[0]["ts"] + (med or 0)
+        by = {}
+        for g in gaps:
+            if g["next_kind"] in ("Prefill", "Mix"):
+                by.setdefault(g["chunk_tokens"], []).append(g["dt_s"])
+        ranks[str(r)] = {
+            "chunks": len(P), "prefill_tokens": tok, "requests_by_tokens": tok / prompt_tokens,
+            "first_prefill_line_s": P[0]["ts"], "last_prefill_line_s": P[-1]["ts"],
+            "last_chunk_tokens": P[-1].get("new_token", 0),
+            "chunk_time_median_s": med, "chunk_time_source": src,
+            "chunk_time_p10_s": percentile(pp, .1), "chunk_time_p90_s": percentile(pp, .9),
+            "chunk_time_by_tokens": {str(k): {"n": len(v), "median_s": statistics.median(v)}
+                                     for k, v in sorted(by.items())},
+            "prefill_span_s": span, "prefill_tok_per_s": tok / span if span else None,
+            "chunk_gaps": gaps}
+    stats = [e["stats"] for e in fin]
+    total = sum(x["prefill_tokens"] for x in ranks.values())
+    longest = max((x["prefill_span_s"] for x in ranks.values()), default=0)
+    rs_ok = len(stats) == requests and all(
+        stat_int(s, "prompt_tokens") == prompt_tokens and stat_int(s, "cache_tokens") == 0 for s in stats)
+    cached = [e.get("cached_token") for e in pf]
+    lines_ok = bool(pf) and all(c == 0 for c in cached)
+    if stats:
+        source, cache_ok = "requeststats", rs_ok
+    elif pf and all(c is not None for c in cached):
+        source, cache_ok = "prefill-lines", lines_ok
+    else:
+        source, cache_ok = "none", False
+    return {"prompt_tokens": prompt_tokens, "requests": requests, "ranks": ranks,
+            "prefill_tokens_total": total, "prefill_tokens_expected": requests * prompt_tokens,
+            "prefill_tokens_ok": total == requests * prompt_tokens,
+            "requeststats_n": len(stats),
+            "requeststats_prompt_tokens": sorted({stat_int(s, "prompt_tokens") for s in stats}),
+            "requeststats_cache_tokens": sorted({stat_int(s, "cache_tokens") for s in stats}),
+            "requeststats_ok": rs_ok,
+            "prefill_lines_cached_tokens": sorted({-1 if c is None else c for c in cached}),
+            "prefill_lines_cached_token_sum": sum(c or 0 for c in cached),
+            "prefill_lines_ok": lines_ok,
+            "validity_source": source,
+            "cache_tokens": (sorted({stat_int(s, "cache_tokens") for s in stats}) if source == "requeststats"
+                             else sorted({-1 if c is None else c for c in cached})),
+            "steps": len(pf),
+            "present_max": max((e.get("running", 0) + e.get("queue", 0) for e in pf), default=0),
+            "steps_seq": [f'{e.get("new_seq", 0)}/{e.get("new_token", 0)}' for e in pf],
+            "last_finish_s": max((e["ts"] for e in fin), default=None),
+            "server_tok_per_s_all_ranks": total / longest if longest > 0 else None,
+            "valid": total == requests * prompt_tokens and cache_ok}
+
+
+def stat_int(stats, key):
+    v = stats.get(key)
+    return int(v) if isinstance(v, (int, float)) else -1
+
+
+def chunk_cost(points):
+    """Chunk gaps of valid points pooled by (chunk tokens, new seq, completes a request, batch class);
+    requests are taken as prefilled in order on each rank."""
+    pool = {}
+    for p in points:
+        if not p["valid"]:
+            continue
+        for rank in p["ranks"].values():
+            done = 0
+            for g in rank["chunk_gaps"]:
+                before, done = done, done + g["chunk_tokens"]
+                if g["next_kind"] not in ("Prefill", "Mix"):
+                    continue
+                completes = done // p["prompt_tokens"] > before // p["prompt_tokens"]
+                key = (g["chunk_tokens"], g["new_seq"], "final" if completes else "intermediate",
+                       "B1" if p["requests"] == 1 else "B>=4")
+                pool.setdefault(key, []).append(g["dt_s"])
+    return [{"chunk_tokens": k[0], "new_seq": k[1], "completes_request": k[2], "batch_class": k[3], "n": len(v),
+             "median_ms": 1e3 * statistics.median(v), "p10_ms": 1e3 * percentile(v, .1),
+             "p90_ms": 1e3 * percentile(v, .9), "tok_per_s": k[0] / statistics.median(v)}
+            for k, v in sorted(pool.items())]
+
+
+def tail(points):
+    """Final prefill step of each valid point (last Prefill line of any rank to the last Finish line;
+    ranks step together) by tail-chunk size, and a line through the group medians per batch class."""
+    rows = []
+    for name, p in points.items():
+        if not p["valid"] or not p["ranks"] or p["last_finish_s"] is None:
+            continue
+        sizes = sorted({r["last_chunk_tokens"] for r in p["ranks"].values()})
+        last = max(r["last_prefill_line_s"] for r in p["ranks"].values())
+        rows.append({"point": name, "L": p["prompt_tokens"], "B": p["requests"], "tail_tokens": sizes,
+                     "final_step_ms": 1e3 * (p["last_finish_s"] - last)})
+    groups = {}
+    for r in rows:
+        if len(r["tail_tokens"]) == 1:
+            groups.setdefault((r["tail_tokens"][0], "B1" if r["B"] == 1 else "B>=4"), []).append(r["final_step_ms"])
+    summary = [{"tail_tokens": k[0], "batch_class": k[1], "n": len(v), "median_ms": statistics.median(v),
+                "min_ms": min(v), "max_ms": max(v)} for k, v in sorted(groups.items())]
+    fits = {}
+    for bc in ("B1", "B>=4"):
+        pts = [(x["tail_tokens"], x["median_ms"]) for x in summary if x["batch_class"] == bc]
+        if len({x for x, _ in pts}) > 1:
+            mx, my = statistics.mean(x for x, _ in pts), statistics.mean(y for _, y in pts)
+            b = sum((x - mx) * (y - my) for x, y in pts) / sum((x - mx) ** 2 for x, _ in pts)
+            fits[bc] = {"fixed_ms": my - b * mx, "per_token_ms": b}
+    return {"rows": rows, "summary": summary, "fit_group_medians": fits}
+
+
+def prefill_main(argv):
+    import argparse, json, os
+    ap = argparse.ArgumentParser(prog="batch_log.py prefill", description="prefill points from the server log")
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--benchmark-json", help="amd-tracking run_evalscope_matrix.py benchmark.json (phase windows, "
+                    "prompt_tokens, concurrency)")
+    ap.add_argument("--window", action="append", default=[], metavar="NAME=START,END")
+    ap.add_argument("--prompt-tokens", type=int); ap.add_argument("--requests", type=int)
+    ap.add_argument("--chunk-cost", action="store_true"); ap.add_argument("--tail", action="store_true")
+    ap.add_argument("--out-json")
+    a = ap.parse_args(argv)
+    if bool(a.benchmark_json) == bool(a.window):
+        ap.error("give --benchmark-json or --window")
+    if a.window and not (a.prompt_tokens and a.requests):
+        ap.error("--window needs --prompt-tokens and --requests")
+    events = load_events(a.log)
+    specs = []
+    if a.benchmark_json:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from e2e_decompose import phase_windows
+        bj = json.load(open(a.benchmark_json))
+        # one point per result; the matrix reuses phase names across concurrencies (measured-1 at c1, c2, ...),
+        # so once any phase name repeats every name gets "/c<concurrency>" (e2e_decompose.py phase_windows labels
+        # only the repeated names, PHASE-cC; only its times are used here, so this tool's names stay as they were)
+        names = [r["phase"] for r in bj["results"]]
+        dup = len(set(names)) < len(names)
+        specs = [(f'{r["phase"]}/c{int(r["concurrency"])}' if dup else r["phase"], s, e, int(bj["prompt_tokens"]),
+                  int(r["concurrency"])) for r, (_, _, s, e) in zip(bj["results"], phase_windows(a.benchmark_json))]
+    for w in a.window:
+        name, s, e = closed_window(ap, w, f"--window {w!r}: prefill windows need START and END")
+        specs.append((name, s, e, a.prompt_tokens, a.requests))
+    points = {name: prefill_point(events, L, B, s, e) for name, s, e, L, B in specs}
+    res = {"points": points}
+    print("| point | L | B | valid | cache_tokens | validity source | steps | present max | step new_seq/new_token "
+          "| ranks: requests / chunks / chunk ms median | server tok/s |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for name, p in points.items():
+        ranks = "; ".join(f"r{k} {v['requests_by_tokens']:g}/{v['chunks']}/"
+                          + ("-" if v["chunk_time_median_s"] is None else f"{1e3 * v['chunk_time_median_s']:.2f}")
+                          for k, v in p["ranks"].items())
+        tps = p["server_tok_per_s_all_ranks"]
+        print(f"| {name} | {p['prompt_tokens']} | {p['requests']} | {p['valid']} | {p['cache_tokens']} | "
+              f"{p['validity_source']} | {p['steps']} | {p['present_max']} | {' '.join(p['steps_seq'])} | "
+              f"{ranks} | {'-' if tps is None else f'{tps:.0f}'} |")
+    if a.chunk_cost:
+        res["chunk_cost"] = chunk_cost(points.values())
+        print("\n| chunk tokens | new seq | completes a request | batch | n | median ms | p10 ms | p90 ms | tok/s |")
+        print("|---|---|---|---|---|---|---|---|---|")
+        for c in res["chunk_cost"]:
+            print(f"| {c['chunk_tokens']} | {c['new_seq']} | {c['completes_request']} | {c['batch_class']} | {c['n']} | "
+                  f"{c['median_ms']:.2f} | {c['p10_ms']:.2f} | {c['p90_ms']:.2f} | {c['tok_per_s']:.0f} |")
+    if a.tail:
+        res["tail"] = tail(points)
+        print("\n| tail tokens | batch | n | final step median ms | min | max |\n|---|---|---|---|---|---|")
+        for t in res["tail"]["summary"]:
+            print(f"| {t['tail_tokens']} | {t['batch_class']} | {t['n']} | {t['median_ms']:.1f} | {t['min_ms']:.1f} | {t['max_ms']:.1f} |")
+        for bc, v in res["tail"]["fit_group_medians"].items():
+            print(f"fit {bc}: final_step_ms = {v['fixed_ms']:.1f} + {v['per_token_ms'] * 1e3:.2f} ms per 1000 tokens")
+    if a.out_json:
+        json.dump(res, open(a.out_json, "w"), indent=1)
+    return 0 if all(p["valid"] for p in points.values()) else 3
+
+
+def prefill_rounds(events, start, end):
+    """Every Prefill/Mix line of every rank in [start, end), in time order per rank, with its gap to the rank's next
+    batch line (dt_s, next_kind) and its fields (new_seq, new_token, cached_token, queue, running)."""
+    ev = batch_lines(events, start, end)
+    rounds = []
+    for r in sorted({e["dp_rank"] for e in ev}):
+        L = [e for e in ev if e["dp_rank"] == r]
+        for a, b in zip(L, L[1:] + [None]):
+            if a["kind"] not in ("Prefill", "Mix"):
+                continue
+            rounds.append({"rank": r, "ts": a["ts"], "kind": a["kind"],
+                           "dt_s": None if b is None else b["ts"] - a["ts"],
+                           "next_kind": None if b is None else b["kind"],
+                           "new_seq": a.get("new_seq", 0), "new_token": a.get("new_token", 0),
+                           "cached_token": a.get("cached_token", 0), "queue": a.get("queue", 0),
+                           "running": a.get("running", 0)})
+    return rounds
+
+
+def round_sizes(rounds):
+    """How big prefill rounds are, per rank: rounds, the budget (largest #new-token seen) and the share of rounds at
+    it with their share of the tokens, the share under 1024 and under 4096 new tokens, the median and P90 of #new-seq,
+    the medians of #new-token and new tokens per request, the share followed by another Prefill/Mix line and the
+    share showing #queue-req > 0. Prefix-cache shares are dp-spread --tokens' (cached_share, hit_lines)."""
+    import numpy as np
+    out = {}
+    for r in sorted({g["rank"] for g in rounds}):
+        R = [g for g in rounds if g["rank"] == r]
+        nt = np.array([g["new_token"] for g in R], float); ns = np.array([g["new_seq"] for g in R], float)
+        top = nt.max()
+        out[str(r)] = {"rounds": len(R), "budget": int(top), "share_full_budget": float((nt >= top).mean()),
+                       "token_share_in_full_budget_rounds": float(nt[nt >= top].sum() / nt.sum()) if nt.sum() else 0.0,
+                       "share_lt_1024": float((nt < 1024).mean()), "share_lt_4096": float((nt < 4096).mean()),
+                       "median_new_seq": float(np.median(ns)), "p90_new_seq": float(np.percentile(ns, 90)),
+                       "median_new_token": float(np.median(nt)),
+                       "median_tokens_per_request": float(np.median(nt / np.maximum(ns, 1))),
+                       "share_next_prefill": float(np.mean([g["next_kind"] in ("Prefill", "Mix") for g in R])),
+                       "share_queue_gt0": float(np.mean([g["queue"] > 0 for g in R]))}
+    return out
+
+
+def gap_envelope(rounds, bins=(1, 512, 1024, 2048, 4096, 8192, 1 << 30)):
+    """Prefill->Prefill gaps of each rank by #new-token bin [lo, hi): n, p10, median, p90 (ms). With a decode log
+    interval above 1 a gap holds the round plus any unlogged decode rounds before the next prefill round, so p10 is
+    near the round's own time (an upper bound of it) and the spread above it is hidden decode and peer-wait."""
+    import numpy as np
+    out = []
+    for r in sorted({g["rank"] for g in rounds}):
+        for lo, hi in zip(bins, bins[1:]):
+            v = [1e3 * g["dt_s"] for g in rounds if g["rank"] == r and g["next_kind"] in ("Prefill", "Mix")
+                 and lo <= g["new_token"] < hi]
+            if v:
+                out.append({"rank": r, "lo": lo, "hi": hi, "n": len(v), "p10_ms": float(np.percentile(v, 10)),
+                            "median_ms": float(np.median(v)), "p90_ms": float(np.percentile(v, 90))})
+    return out
+
+
+def round_sizes_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py round-sizes",
+                                 description="prefill round sizes and the Prefill->Prefill gap envelope by size per rank")
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--out-json")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    events = engine_events(a, a.log)
+    name, s, e = closed_window(ap, a.window)
+    rounds = prefill_rounds(events, s, e)
+    res = {"window": name, "sizes": round_sizes(rounds), "envelope": gap_envelope(rounds)}
+    print(f"== {name} prefill rounds={len(rounds)}")
+    for r, z in res["sizes"].items():
+        print(f" rank{r}: " + " ".join(f"{k}={v:.3g}" if isinstance(v, float) else f"{k}={v}" for k, v in z.items()))
+    for b in res["envelope"]:
+        print(f" rank{b['rank']} gap #new-token [{b['lo']},{b['hi']}): n={b['n']} p10={b['p10_ms']:.0f} "
+              f"median={b['median_ms']:.0f} p90={b['p90_ms']:.0f} ms")
+    if a.out_json:
+        json.dump(res, open(a.out_json, "w"), indent=1)
+    return 0
+
+
+# when an interval fit may stand in for a line-gap split (interval_fit "valid"; e2e_decompose.py reads it)
+INTERVAL_FIT_VALID = {"min_ranks": 2, "min_intervals": 20, "max_dropped_share": 0.2, "min_r2": 0.95,
+                      "min_coverage": 0.8}
+IFIT_NAMES = ("fixed_per_round", "per_request", "per_new_token", "per_cached_token", "decode_round",
+              "decode_per_running")
+
+
+def prefill_round_clusters(lines, tol_s):
+    """Global prefill rounds from every rank's Prefill/Mix lines (time-ordered): a round starts at the earliest
+    unassigned line and takes each other rank's first line dispatched within tol_s of it (attention-DP ranks step
+    together, one line per rank per round). Returns [(ts, {rank: line}, widest line)], the widest line being the one
+    with the most #new-token (the round lasts as long as its slowest rank)."""
+    out, cur = [], None
+    for e in lines:
+        if cur is not None and e["ts"] - cur[0] <= tol_s and e["dp_rank"] not in cur[1]:
+            cur[1][e["dp_rank"]] = e
+            if e.get("new_token", 0) > cur[2].get("new_token", 0):
+                cur[2] = e
+            continue
+        cur = [e["ts"], {e["dp_rank"]: e}, e]
+        out.append(cur)
+    return [tuple(c) for c in out]
+
+
+def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True, count_rule="tokenspeed"):
+    """Exact-count fit of prefill round cost from the round counter behind Decode lines. The engine counts every
+    dispatched round and writes a Decode line only on a decode round whose count is a multiple of `interval`
+    (tokenspeed-engine/crates/ts-control/src/batch_log.rs log_dispatch); Prefill/Mix rounds are always logged. So
+    two consecutive Decode lines a, b of a rank enclose exactly interval*k rounds [a, b), p of them its Prefill/Mix
+    lines, and the k-1 multiples of `interval` inside are its prefill rounds: ceil((p+q)/interval) <= k <= p+1.
+    With lockstep (more than one rank: attention-DP ranks step together, so a rank's decode round lasts its peers'
+    concurrent prefill round) q more rounds are prefill rounds of peers only (prefill_round_clusters). Model:
+      T = sum over the p + q prefill rounds of (a + b*new_seq + c*new_token + e*cached_token)
+          + (interval*k - p - q) * (d0 + d1*running)
+    a round shared with peers taking the widest line's row. k is the allowed integer nearest the current fit; the fit
+    is repeated, and intervals whose residual exceeds trim_mad x max(MAD, 1 ms) (a rank idle between waves, stalls) are dropped.
+    Returns coefficients (coef_s, IFIT_NAMES), R^2, residuals, per rank the split of its kept intervals' time into
+    own prefill (per term), peer-wait (rounds of peers' prefill) and decode, the kept intervals (kept_spans,
+    [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons).
+    count_rule "sglang": SGLang counts decode rounds only (forward_ct_decode) and logs every `interval`-th, so two
+    consecutive Decode lines enclose exactly `interval` decode rounds plus the rank's p own prefill rounds (k = 1);
+    under lockstep q of those decode rounds last a peer's prefill round, so nd = interval - q."""
+    import math, bisect, numpy as np
+    ev = batch_lines(events, start, end)
+    ranks = sorted({e["dp_rank"] for e in ev})
+    multi = lockstep and len(ranks) > 1
+    clusters = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], peer_tol_s) if multi else []
+    cts = [c[0] for c in clusters]
+    row = lambda g: np.array([1.0, g.get("new_seq", 0), g.get("new_token", 0), g.get("cached_token", 0)])  # noqa: E731
+    rows = []
+    for r in ranks:
+        L = [e for e in ev if e["dp_rank"] == r]
+        D = [i for i, e in enumerate(L) if e["kind"] == "Decode"]
+        for i0, i1 in zip(D, D[1:]):
+            a, b = L[i0], L[i1]
+            own = L[i0 + 1:i1]
+            x, xp, q = np.zeros(4), np.zeros(4), 0
+            if multi:
+                # rounds opened in [a - tol, b): own ones (its line is one of own; a round opened up to tol before a
+                # holds an own line dispatched after a) and peers' alone in [a - tol/2, b - tol/2) (the ranks dispatch
+                # a round within tol/2 of each other, so a peer's line up to tol/2 before a is round a's)
+                mine = {id(e) for e in own}; seen = set(); h = peer_tol_s / 2
+                for ts, members, wide in clusters[bisect.bisect_left(cts, a["ts"] - peer_tol_s):bisect.bisect_left(cts, b["ts"])]:
+                    if r in members:
+                        if id(members[r]) in mine:
+                            x += row(wide); seen.add(id(members[r]))
+                    elif a["ts"] - h <= ts < b["ts"] - h:
+                        q += 1; xp += row(wide)
+                for e in own:
+                    if id(e) not in seen:
+                        x += row(e)
+            else:
+                for e in own:
+                    x += row(e)
+            p = len(own)
+            k_lo, k_hi = (1, 1) if count_rule == "sglang" else (max(1, math.ceil((p + q) / interval)), p + 1)
+            rows.append({"rank": r, "t0": a["ts"], "t1": b["ts"], "T": b["ts"] - a["ts"], "p": p, "q": q,
+                         "x_own": x, "x_peer": xp, "running": a.get("running", 0),
+                         "ks": list(range(k_lo, max(k_lo, k_hi) + 1)), "count_conflict": k_lo > k_hi})
+    if len(rows) < 10:
+        return {"n": len(rows), "error": "too few Decode-line intervals", "valid": False,
+                "invalid_reasons": ["too few Decode-line intervals"]}
+    td0 = np.median([w["T"] / interval for w in rows if w["p"] == 0 and w["q"] == 0] or [0.03])
+    coef = np.array([0.1, 0.0, 25e-6, 0.0, td0, 0.0])
+    keep = np.ones(len(rows), bool)
+    for _ in range(6):
+        X, y = [], []
+        for w in rows:
+            pre, npre = w["x_own"] + w["x_peer"], w["p"] + w["q"]
+            best = None
+            for k in w["ks"]:
+                nd = max(interval - w["q"], 0) if count_rule == "sglang" else max(interval * k - npre, 0)
+                pred = pre @ coef[:4] + nd * (coef[4] + coef[5] * w["running"])
+                if best is None or abs(w["T"] - pred) < abs(w["T"] - best[1]):
+                    best = (k, pred, nd)
+            w["k"], w["nd"] = best[0], best[2]
+            X.append(list(pre) + [w["nd"], w["nd"] * w["running"]]); y.append(w["T"])
+        X, y = np.array(X, float), np.array(y, float)
+        coef = np.linalg.lstsq(X[keep], y[keep], rcond=None)[0]
+        res = y - X @ coef
+        mad = max(float(np.median(np.abs(res[keep] - np.median(res[keep])))), 1e-3)  # >= 1 ms: dispatch jitter
+        keep = np.abs(res - np.median(res[keep])) <= trim_mad * mad
+    coef = np.linalg.lstsq(X[keep], y[keep], rcond=None)[0]
+    res = (y - X @ coef)[keep]
+    yk = y[keep]
+    split, spans = {}, {}
+    for w, kp in zip(rows, keep):
+        if not kp:
+            continue
+        s = split.setdefault(str(w["rank"]), {"intervals": 0, "time_s": 0.0, "prefill_rounds": 0, "peer_wait_rounds": 0,
+                                              "decode_rounds": 0, "prefill_s": {n: 0.0 for n in IFIT_NAMES[:4]},
+                                              "peer_wait_s": 0.0, "decode_s": 0.0})
+        s["intervals"] += 1; s["time_s"] += w["T"]; s["prefill_rounds"] += w["p"]; s["peer_wait_rounds"] += w["q"]
+        s["decode_rounds"] += int(w["nd"])
+        for n, c, v in zip(IFIT_NAMES[:4], coef[:4], w["x_own"]):
+            s["prefill_s"][n] += float(c * v)
+        s["peer_wait_s"] += float(w["x_peer"] @ coef[:4])
+        s["decode_s"] += float(w["nd"] * (coef[4] + coef[5] * w["running"]))
+        spans.setdefault(str(w["rank"]), []).append([w["t0"], w["t1"]])
+    ss = float(((yk - yk.mean()) ** 2).sum())
+    out = {"n": int(keep.sum()), "dropped_by_trim": int((~keep).sum()), "interval": interval, "lockstep": multi,
+           "count_rule": count_rule,
+           "ranks": len(ranks), "window_s": end - start,
+           "count_conflicts": sum(w["count_conflict"] for w in rows),
+           "coef_s": {n: float(c) for n, c in zip(IFIT_NAMES, coef)}, "r2": 1 - float((res ** 2).sum()) / ss if ss else None,
+           "residual_ms": {"rms": 1e3 * float(np.sqrt((res ** 2).mean())), "p10": 1e3 * float(np.percentile(res, 10)),
+                           "p50": 1e3 * float(np.percentile(res, 50)), "p90": 1e3 * float(np.percentile(res, 90)),
+                           "abs_p90": 1e3 * float(np.percentile(np.abs(res), 90))},
+           "mean_interval_s": float(yk.mean()), "running_max": max(w["running"] for w in rows), "split": split,
+           "kept_spans": spans}
+    out["invalid_reasons"] = interval_fit_invalid(out, ranks)
+    out["valid"] = not out["invalid_reasons"]
+    return out
+
+
+def interval_fit_invalid(f, ranks):
+    """Why an interval fit may not stand in for the line-gap split (INTERVAL_FIT_VALID; empty when valid): fewer than
+    min_ranks ranks (one replica: its idle time between turns falls inside Decode-line intervals and the fit puts it
+    into prefill), fewer than min_intervals kept intervals or more than max_dropped_share dropped, R^2 below min_r2,
+    a rank whose kept intervals cover less than min_coverage of the window, or a non-physical fit: a one-request
+    prefill round (fixed + per_request) or the cost per new token not positive, a decode round at no running request
+    or at the largest batch not positive, or a negative term in a rank's split."""
+    V, c, why = INTERVAL_FIT_VALID, f["coef_s"], []
+    if len(ranks) < V["min_ranks"] or not f["lockstep"]:
+        why.append(f"{len(ranks)} rank(s), lockstep {f['lockstep']}: idle time inside intervals is fitted as prefill")
+    if f["n"] < V["min_intervals"]:
+        why.append(f"{f['n']} kept intervals < {V['min_intervals']}")
+    if f["dropped_by_trim"] > V["max_dropped_share"] * (f["n"] + f["dropped_by_trim"]):
+        why.append(f"{f['dropped_by_trim']} of {f['n'] + f['dropped_by_trim']} intervals dropped")
+    if f["r2"] is None or f["r2"] < V["min_r2"]:
+        why.append(f"R2 {f['r2']} < {V['min_r2']}")
+    for r in ranks:
+        s = f["split"].get(str(r))
+        cov = s["time_s"] / f["window_s"] if s and f["window_s"] > 0 else 0.0
+        if cov < V["min_coverage"]:
+            why.append(f"rank {r} kept intervals cover {cov:.2f} of the window < {V['min_coverage']}")
+        if s and (sum(s["prefill_s"].values()) < 0 or s["peer_wait_s"] < 0 or s["decode_s"] < 0):
+            why.append(f"rank {r} has a negative prefill, peer-wait or decode time")
+    if c["fixed_per_round"] + c["per_request"] <= 0 or c["per_new_token"] <= 0:
+        why.append("one-request prefill round or per-new-token cost not positive")
+    if min(c["decode_round"], c["decode_round"] + c["decode_per_running"] * f["running_max"]) <= 0:
+        why.append(f"decode round not positive between 0 and {f['running_max']} running requests")
+    return why
+
+
+def interval_fit_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py interval-fit", description=interval_fit.__doc__.split("\n")[0])
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--decode-log-interval", type=int, default=40)
+    ap.add_argument("--no-lockstep", action="store_true")
+    ap.add_argument("--trim-mad", type=float, default=4.0)
+    ap.add_argument("--peer-tol-ms", type=float, default=50.0)
+    ap.add_argument("--out-json")
+    add_engine_args(ap, interval=False)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    events = engine_events(a, a.log)
+    name, s, e = closed_window(ap, a.window)
+    f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep,
+                     count_rule=a.engine)
+    print(f"== {name} interval-fit (n={f.get('n')}, trimmed {f.get('dropped_by_trim')}, lockstep {f.get('lockstep')}, "
+          f"valid {f['valid']}{'' if f['valid'] else ': ' + '; '.join(f['invalid_reasons'])})")
+    if "error" in f:
+        print(" ", f["error"]); return 1
+    c = f["coef_s"]
+    print(f" T = rounds x ({c['fixed_per_round']*1e3:.2f} ms + {c['per_request']*1e3:.2f} ms/request + "
+          f"{c['per_new_token']*1e6:.2f} us/new token + {c['per_cached_token']*1e9:.3f} ns/cached token) + decode rounds x "
+          f"({c['decode_round']*1e3:.2f} ms + {c['decode_per_running']*1e3:.3f} ms/running)  R2={f['r2']:.3f}")
+    print(" residual ms: " + " ".join(f"{k}={v:.0f}" for k, v in f["residual_ms"].items())
+          + f" (mean interval {f['mean_interval_s']:.2f} s, round-count conflicts {f['count_conflicts']})")
+    for r, s_ in f["split"].items():
+        pf = sum(s_["prefill_s"].values())
+        print(f" rank{r}: {s_['intervals']} intervals {s_['time_s']:.1f}s; prefill {s_['prefill_rounds']} rounds {pf:.1f}s ("
+              + ", ".join(f"{k} {v:.1f}s" for k, v in s_["prefill_s"].items())
+              + f"); peer-wait {s_['peer_wait_rounds']} rounds {s_['peer_wait_s']:.1f}s; decode {s_['decode_rounds']} rounds {s_['decode_s']:.1f}s")
+    if a.out_json:
+        json.dump(f, open(a.out_json, "w"), indent=1)
+    return 0
+
+
+# dp-transitions: a rank's letter in a round's kind (no line in the round: DP_NO_LINE)
+DP_ROUND_LETTER = {"Prefill": "P", "Mix": "M"}
+DP_NO_LINE = "-"
+
+
+def dp_transitions(events, start, end, tol_s=0.02, ranks=None):
+    """Attention-DP round kinds from the Prefill/Mix lines in [start, end), and what follows an all-Prefill round.
+    Rounds pair the ranks' lines (prefill_round_clusters, tol_s); a rank without a line in a round decoded or idled
+    (a Decode line is written only every --decode-log-interval rounds, so decode-only rounds are not seen). A round's
+    kind is one letter per rank in `ranks` order (default: every rank with a batch line in the window): P (every row
+    extends), M (decode rows ride along), - (no line). An all-P round is the only kind in which every rank runs an
+    extend-only batch (what a prefill path gated on all ranks extending needs). Returns {"ranks": [...],
+    "rounds": n, "kinds": {kind: n}, "after_all_prefill": {next kind: n}}, the next round being the next one with a
+    line (all-P included)."""
+    ev = batch_lines(events, start, end)
+    if ranks is None:
+        ranks = sorted({e["dp_rank"] for e in ev})
+    rounds = prefill_round_clusters([e for e in ev if e["kind"] in DP_ROUND_LETTER], tol_s)
+    kinds = ["".join(DP_ROUND_LETTER[by[r]["kind"]] if r in by else DP_NO_LINE for r in ranks) for _, by, _ in rounds]
+    every = DP_ROUND_LETTER["Prefill"] * len(ranks)
+    after = collections.Counter(b for a, b in zip(kinds, kinds[1:]) if a == every)
+    return {"ranks": list(ranks), "rounds": len(rounds), "kinds": dict(collections.Counter(kinds)),
+            "after_all_prefill": dict(after)}
+
+
+def dp_transitions_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py dp-transitions", description=dp_transitions.__doc__.split("\n")[0])
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    ap.add_argument("--tol-s", type=float, default=0.02, help="pairing tolerance of the ranks' lines in a round (s)")
+    ap.add_argument("--ranks", type=int, help="ranks 0..N-1 (default: the ranks with a batch line in the window)")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    name, s, e = closed_window(ap, a.window)
+    res = dp_transitions(engine_events(a, a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
+    print(json.dumps({"window": name, **res}, sort_keys=True))
+    return 0
+
+
+# pressure: the Decode lines' KV pages (held by running requests / held only by the prefix cache / the pool), read
+# from the line (not a FIELD_RES number), and two kinds of line parse_line does not return (other modes never see them)
+PAGES_RE = re.compile(r"#pages\(active/cached/total\): (\d+)/(\d+)/(\d+)")
+RETRACT_RE = re.compile(r"\[Scheduler\] (retract: suspended request|forced retraction of request \S+ refused)")
+REQ_FINISHED_RE = re.compile(r"\bevent=ts_request_finished\b")
+REQ_FIELD_RES = {k: re.compile(r"(?<![\w.'\"])" + k + r"=(\d+)") for k in ("prompt_tokens", "completion_tokens",
+                                                                            "cached_tokens")}
+
+
+def pressure_events(lines):
+    """Events of the lines parse_line leaves out, for pressure(): "Retract" / "RetractRefused" from the scheduler's
+    `[Scheduler] retract: suspended request ...` / `forced retraction of request RID refused ...` lines
+    (tokenspeed-scheduler csrc/scheduler/operations/forward.cpp, spdlog: local time, no DP rank), and
+    "RequestFinished" from ts-control's `event=ts_request_finished` lines (prompt_tokens, completion_tokens and
+    cached_tokens of the request; no DP rank)."""
+    out = []
+    for raw in lines:
+        line = ANSI.sub("", raw.rstrip("\n"))
+        rm = RETRACT_RE.search(line)
+        if rm:
+            out.append({"ts": parse_ts(line)[0], "line": line,
+                        "kind": "Retract" if rm.group(1).startswith("retract") else "RetractRefused"})
+        elif REQ_FINISHED_RE.search(line):
+            ev = {"ts": parse_ts(line)[0], "line": line, "kind": "RequestFinished"}
+            for k, r in REQ_FIELD_RES.items():
+                m = r.search(line)
+                ev[k] = int(m.group(1)) if m else None
+            out.append(ev)
+    return out
+
+
+def _summ_ms(xs):
+    return {"n": len(xs), "p10_ms": None if not xs else 1e3 * percentile(xs, .1),
+            "median_ms": None if not xs else 1e3 * percentile(xs, .5),
+            "p90_ms": None if not xs else 1e3 * percentile(xs, .9)}
+
+
+def _utc(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def pressure(events, windows, extra=(), budget=None):
+    """{window name: {"ranks": {dp_rank: stats}, "all": stats}} for `pressure` (module docstring). `events` are
+    parse_lines output, `extra` pressure_events output; both are windowed by in_windows. Decode lines are written
+    every --decode-log-interval rounds, so with an interval above 1 the Decode-line peaks are lower bounds."""
+    out = {name: {"ranks": {}, "all": {}} for name, _, _ in windows}
+    seq = {name: {} for name, _, _ in windows}
+    for name, e in in_windows(events, windows, ("Prefill", "Mix", "Decode")):
+        seq[name].setdefault(e["dp_rank"], []).append(e)
+    for name, ranks in seq.items():
+        for rank, ev in sorted(ranks.items()):
+            ev = sorted(ev, key=lambda e: e["ts"])
+            dec = [e for e in ev if e["kind"] == "Decode"]
+            mix = [e for e in ev if e["kind"] == "Mix"]
+            run = [e["running"] for e in dec if "running" in e]
+            que = [e["queue"] for e in ev if "queue" in e]
+            rows = [e.get("running", 0) - e.get("new_seq", 0) for e in mix]
+            r = {"lines": {k: sum(e["kind"] == k for e in ev) for k in ("Prefill", "Mix", "Decode")},
+                 "running": {"median": percentile(run, .5), "max": max(run, default=None)},
+                 "rows_max": max((e.get("running", 0) for e in ev), default=None),
+                 "queue": {"median": percentile(que, .5), "max": max(que, default=None),
+                           "share_gt0": sum(q > 0 for q in que) / len(que) if que else None},
+                 "mix_decode_rows": {"median": percentile(rows, .5), "max": max(rows, default=None)}}
+            kv = {"pages_total": None, "decode_lines_with_pages": 0, "active_max": None, "active_max_utc": None,
+                  "held_max": None, "held_max_utc": None}
+            act = []
+            for e in dec:
+                m = PAGES_RE.search(e["line"])
+                if not m or not int(m.group(3)):
+                    continue
+                a, c, t = (int(x) for x in m.groups())
+                kv["pages_total"] = t; kv["decode_lines_with_pages"] += 1; act.append(a / t)
+                if kv["active_max"] is None or a > kv["active_max"]:
+                    kv["active_max"], kv["active_max_utc"] = a, _utc(e["ts"])
+                if kv["held_max"] is None or a + c > kv["held_max"]:
+                    kv["held_max"], kv["held_max_utc"] = a + c, _utc(e["ts"])
+            t = kv["pages_total"]
+            kv["active_share_max"] = kv["active_max"] / t if t else None
+            kv["active_share_median"] = percentile(act, .5)
+            kv["held_share_max"] = kv["held_max"] / t if t else None
+            r["kv"] = kv
+            tu = [(e["token_usage"], e["ts"]) for e in ev if isinstance(e.get("token_usage"), (int, float))]
+            if tu:  # SGLang lines (--engine sglang) carry the KV pool's use as "full token usage" instead of pages
+                top = max(tu, key=lambda x: x[0])
+                r["kv_token_usage"] = {"lines": len(tu), "max": top[0], "max_utc": _utc(top[1]),
+                                       "median": percentile([x for x, _ in tu], .5)}
+            ext = [e.get("new_token", 0) for e in ev if e["kind"] in ("Prefill", "Mix")]
+            b = budget if budget is not None else max(ext, default=None)
+            full = {"Prefill": [], "Mix": []}
+            if b:
+                for x, y in zip(ev, ev[1:]):
+                    if (x["kind"] in ("Prefill", "Mix") and y["kind"] in ("Prefill", "Mix")
+                            and x.get("new_token", 0) >= b and y.get("new_token", 0) >= b):
+                        full[x["kind"]].append(y["ts"] - x["ts"])
+            r["full_budget"] = {"budget": b, "prefill": _summ_ms(full["Prefill"]), "mix": _summ_ms(full["Mix"])}
+            out[name]["ranks"][rank] = r
+    for name, _, _ in windows:
+        out[name]["all"] = {"retract": 0, "retract_refused": 0, "requests_finished": 0, "prompt_tokens": 0,
+                            "cached_tokens": 0}
+    for name, e in in_windows(extra, windows, ("Retract", "RetractRefused", "RequestFinished")):
+        a = out[name]["all"]
+        if e["kind"] == "RequestFinished":
+            a["requests_finished"] += 1
+            a["prompt_tokens"] += e.get("prompt_tokens") or 0
+            a["cached_tokens"] += e.get("cached_tokens") or 0
+        else:
+            a["retract" if e["kind"] == "Retract" else "retract_refused"] += 1
+    for name in out:
+        a = out[name]["all"]
+        a["new_tokens"] = a["prompt_tokens"] - a["cached_tokens"]
+        a["cached_share"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    return out
+
+
+def render_pressure(res):
+    f = lambda x, p=".3f": "-" if x is None else (f"{x:{p}}" if isinstance(x, float) else str(x))  # noqa: E731
+    g = lambda s: f"{f(s['p10_ms'], '.1f')}/{f(s['median_ms'], '.1f')}/{f(s['p90_ms'], '.1f')} ({s['n']})"  # noqa: E731
+    out = ["| window | rank | Prefill/Mix/Decode lines | running med/max | rows max | queue med/max (share>0) | "
+           "Mix decode rows med/max | KV active peak pages (share) | KV active+cached peak pages (share) | pool pages | "
+           "budget | full-budget Prefill ms p10/med/p90 (n) | full-budget Mix ms p10/med/p90 (n) |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for name, w in res.items():
+        for rank, r in w["ranks"].items():
+            L, kv, q = r["lines"], r["kv"], r["queue"]
+            out.append(f"| {name} | {rank} | {L['Prefill']}/{L['Mix']}/{L['Decode']} | {f(r['running']['median'], 'g')}/"
+                       f"{f(r['running']['max'])} | {f(r['rows_max'])} | {f(q['median'], 'g')}/{f(q['max'])} ({f(q['share_gt0'])}) | "
+                       f"{f(r['mix_decode_rows']['median'], 'g')}/{f(r['mix_decode_rows']['max'])} | "
+                       f"{f(kv['active_max'])} ({f(kv['active_share_max'], '.4f')}) | {f(kv['held_max'])} "
+                       f"({f(kv['held_share_max'], '.4f')}) | {f(kv['pages_total'])} | {f(r['full_budget']['budget'])} | "
+                       f"{g(r['full_budget']['prefill'])} | {g(r['full_budget']['mix'])} |")
+    for name, w in res.items():
+        a = w["all"]
+        out.append(f"{name} all: retract={a['retract']} retract_refused={a['retract_refused']} "
+                   f"requests_finished={a['requests_finished']} prompt_tokens={a['prompt_tokens']} "
+                   f"cached_tokens={a['cached_tokens']} new_tokens={a['new_tokens']} cached_share={f(a['cached_share'], '.4f')}")
+    return "\n".join(out)
+
+
+def pressure_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py pressure",
+                                 description="line counts by kind, request slots, queue, decode rows per Mix line, KV pages, "
+                                             "full-budget round times per attention-DP rank, and retractions and "
+                                             "request-level prefix-cache tokens per time window")
+    ap.add_argument("log")
+    ap.add_argument("--window", action="append", required=True, metavar="NAME=START[,END]")
+    ap.add_argument("--budget", type=int, help="round token budget for the full-budget round times (default: the "
+                                               "rank's largest #new-token in the window)")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    windows = [parse_window(w) for w in a.window]
+    with open(a.log, errors="replace") as fh:
+        lines = fh.readlines()
+    res = pressure(parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval), windows,
+                   pressure_events(lines), a.budget)
+    if a.json:
+        print(json.dumps({n: {"ranks": {str(k): v for k, v in w["ranks"].items()}, "all": w["all"]}
+                          for n, w in res.items()}, indent=1))
+    else:
+        print(render_pressure(res))
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["interval-fit"]:
+        sys.exit(interval_fit_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["round-sizes"]:
+        sys.exit(round_sizes_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["pressure"]:
+        sys.exit(pressure_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["dp-spread"]:
+        sys.exit(dp_spread_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["prefill"]:
+        sys.exit(prefill_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["dp-transitions"]:
+        sys.exit(dp_transitions_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["line-gaps"]:
+        sys.exit(line_gaps_main(sys.argv[2:]))
+    if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0 if len(sys.argv) == 2 else 2)
+    with open(sys.argv[1], errors="replace") as fh:
+        print(dict(collections.Counter(e["kind"] for e in parse_lines(fh))))

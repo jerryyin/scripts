@@ -1,0 +1,85 @@
+# shellcheck shell=bash
+# vLLM `vllm serve` for DeepSeek V4.1 Flash with DSpark (five drafts), InferenceX's recipe.
+# Sourced by vllm-dspark5-tp2.sh / vllm-dspark5-tp4.sh / vllm-dspark5-dp2.sh; never run directly.
+# A port of lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/vllm-dspark5-common.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16 with recipe_log_detail (below).
+#
+# Source of every flag and variable below (verbatim, YAML key -> --key): InferenceX
+# inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml at
+# InferenceX commit d490919c996b5169a3e9345ae3c64e32ccfba357 (amd-master.yaml entry
+# dsv41flash-fp4-mi355x-vllm-agentic-dspark, image
+# vllm/vllm-openai-rocm:nightly-9c1d45c21836370104d4eb51d3b46eda20719c47@sha256:694108707f333787b1041caa0e948dd18b86f2450365a94e38819f026275ee32).
+# recipe_base_argv is its `base.roles.agg.args`, recipe_env its `base.roles.agg.env`; each layout script's
+# recipe_conc_overrides is its `override_tp<N>_c<C>` block.
+#
+# Environment: ../reference-recipe-common.sh (MODEL_PATH, SERVER_HOST, SERVER_PORT, GPU_IDS, RECIPE_CONC,
+# --print-argv), and
+#   VLLM_ENV_FILE      the image runtime's runtime.env (prepare_runtime.py --kind image); sourced first,
+#                      it sets RT_PYTHON and the image's environment
+#   VLLM_PYTHON        the engine's Python (default: $RT_PYTHON from VLLM_ENV_FILE)
+#   RECIPE_SYNTHETIC_ACCEPTANCE off (default) | AL -> InferenceX's forced acceptance for a vLLM role
+#                      (inferencex-e2e/infx/srt_slurm/synthetic_acceptance.py, engine "vllm"): the
+#                      speculative config's rejection_sample_method becomes "synthetic" and
+#                      synthetic_acceptance_length AL is appended
+#   RECIPE_LOG_STATS_INTERVAL off (default: vLLM's own 10 s, as InferenceX's MI355X recipe serves) | N ->
+#                      VLLM_LOG_STATS_INTERVAL=N (seconds between the periodic stats lines that
+#                      tokenspeed/serving/e2e_decompose.py --engine vllm summarizes; InferenceX's GB200/GB300/B300
+#                      AgentX recipes set 1). It adds no per-step record: vLLM's prefill/decode time stays missing
+
+# shellcheck source=../reference-recipe-common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
+RECIPE_MODEL_NAME="DeepSeek V4.1 Flash"
+RECIPE_ENGINE=VLLM
+RECIPE_PORT_FLAG=--port
+
+recipe_speculative_config() {
+  local al=${RECIPE_SYNTHETIC_ACCEPTANCE:-off}
+  if [[ $al == off ]]; then
+    echo '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+    return
+  fi
+  recipe_check_acceptance "$al"
+  echo "{\"method\": \"dspark\", \"num_speculative_tokens\": 5, \"draft_sample_method\": \"probabilistic\", \"rejection_sample_method\": \"synthetic\", \"enable_adaptive_verification\": false, \"synthetic_acceptance_length\": $al}"
+}
+
+recipe_base_argv() {
+  RECIPE_ARGV=(
+    -m vllm.entrypoints.cli.main serve "${MODEL_PATH}"
+    --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    --language-model-only
+    --tokenizer-mode deepseek_v41
+    --tool-call-parser deepseek_v41
+    --enable-auto-tool-choice
+    --reasoning-parser deepseek_v41
+    --moe-backend aiter
+    --gpu-memory-utilization 0.9
+    --attention-config '{"indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+    --block-size 128
+    --speculative-config "$(recipe_speculative_config)"
+    --max-model-len 1048576
+    --monokernel
+    --disable-uvicorn-access-log
+  )
+  RECIPE_ENV=(
+    VLLM_ROCM_USE_AITER=1
+    VLLM_ROCM_USE_AITER_MOE=1
+    VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=NONE
+    AITER_TRITON_LOG_LEVEL=ERROR
+    VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=True
+    VLLM_USE_BREAKABLE_CUDAGRAPH=1
+    OMP_NUM_THREADS=1
+    VLLM_USE_RUST_FRONTEND=1
+    PYTHONUNBUFFERED=1
+  )
+}
+
+# The speculative config carries the forced acceptance (recipe_speculative_config, in recipe_base_argv).
+recipe_synthetic_acceptance() { :; }
+
+recipe_log_detail() {
+  local n=${RECIPE_LOG_STATS_INTERVAL:-off}
+  [[ $n == off ]] && return
+  recipe_check_count RECIPE_LOG_STATS_INTERVAL "$n"
+  recipe_env_set VLLM_LOG_STATS_INTERVAL="$n"
+  RECIPE_LOG_DETAIL_RESOLVED="log_stats_interval=$n"
+}

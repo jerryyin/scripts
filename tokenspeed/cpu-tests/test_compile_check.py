@@ -1,0 +1,156 @@
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("compile_check", HERE / "compile_check.py")
+pcc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pcc)
+
+ASM_A = """\t.text
+\t.file\t1 "/a/tree/mega_moe" "k.py"
+k:
+\t.loc\t1 695 0 prologue_end ; k.py:695:0
+\ts_load_dwordx2 s[0:1], s[0:1], 0x0 ; comment
+\tv_add_f32_e32 v1, v2, v3
+.Lfunc_end0:
+\t.size\tk, .Lfunc_end0-k
+"""
+ASM_B = ASM_A.replace("/a/tree", "/another/tree").replace("695", "723")
+
+
+def test_instructions_drop_directives_paths_and_comments():
+    assert pcc.instructions(ASM_A) == ["s_load_dwordx2 s[0:1], s[0:1], 0x0", "v_add_f32_e32 v1, v2, v3"]
+
+
+def test_compare_ignores_paths_and_lines_but_not_code():
+    assert pcc.compare(ASM_A, ASM_B)["identical"]
+    assert not pcc.compare(ASM_A, ASM_B.replace("v_add_f32_e32", "v_mul_f32_e32"))["identical"]
+
+
+def test_cli_compare_exit_code(tmp_path):
+    a, b = tmp_path / "a.s", tmp_path / "b.s"
+    a.write_text(ASM_A)
+    b.write_text(ASM_B)
+    assert pcc.main(["compare", str(a), str(b)]) == 0
+    b.write_text(ASM_B + "\ts_endpgm\n")
+    assert pcc.main(["compare", str(a), str(b)]) == 1
+
+
+def test_cli_compare_dirs_pairs_listings_by_name(tmp_path, capsys):
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root, asm in ((old, ASM_A), (new, ASM_B)):
+        (root / "OFF").mkdir(parents=True)
+        (root / "OFF" / "t.0.k.s").write_text(asm)
+        (root / "x.0.k.s").write_text(asm)
+    assert pcc.main(["compare-dirs", str(old), str(new)]) == 0
+    assert capsys.readouterr().out == "compared 2, identical 2, differ 0, only-old 0, only-new 0\n"
+    (new / "x.0.k.s").write_text(ASM_B + "\ts_endpgm\n")
+    (old / "gone.0.k.s").write_text(ASM_A)
+    (new / "notes.txt").write_text("not a listing")
+    assert pcc.main(["compare-dirs", str(old), str(new)]) == 1
+    assert capsys.readouterr().out == ("differ x.0.k.s\nonly-old gone.0.k.s\n"
+                                       "compared 2, identical 1, differ 1, only-old 1, only-new 0\n")
+
+
+def test_usage_describes_every_kernel_choice():
+    table = [line.split("  ")[1] for line in pcc.__doc__.splitlines() if line.startswith("  ") and line[2] != " "]
+    named = {k.strip(" ,") for row in table for k in row.split(", ")}
+    assert set(pcc.KERNELS) <= named, set(pcc.KERNELS) - named
+
+
+def test_compile_names_the_tokenspeed_it_needs():
+    class UpstreamTest:  # the owner test module of a TokenSpeed without _megamoe_config
+        __file__ = "test_gluon_petit.py"
+    with pytest.raises(SystemExit, match="46671ec2c"):
+        pcc.require_megamoe_config(UpstreamTest)
+    UpstreamTest._megamoe_config = object()
+    pcc.require_megamoe_config(UpstreamTest)
+
+
+def test_asm_field_reads_amdhsa_metadata():
+    asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
+    assert pcc._asm_field(asm, ".vgpr_count:") == "104"
+    assert pcc._asm_field(asm, ".sgpr_count:") == "40"
+    assert pcc._asm_field(asm, ".vgpr_spill_count:") == "0"
+    assert pcc._asm_field(asm, ".agpr_count:") == "?"
+
+
+def test_mxfp8_decode_needs_mnk_and_an_eight_int_config(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_decode"]
+    with pytest.raises(SystemExit):
+        pcc.main(base)
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "6,5120"])
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "6,5120,4096", "--config", "16,16,256"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "6,5120,4096"])
+
+
+ASM_FACTS = """\t.text
+\t.file\t1 "/t/moe" "decode_stage1.py"
+\t.file\t2 "/t/moe" "decode_common.py"
+\t.file\t3 "/t/mono" "experts.py"
+\t.file\t4 "/t/moe" "decode_stage2.py"
+k:
+\t.loc\t3 540 0
+\ts_waitcnt vmcnt(0)
+\t.loc\t1 200 0
+\tbuffer_load_dwordx4 v[0:3], v4, s[0:3], 0 offen
+\t.loc\t2 400 0
+\tv_readfirstlane_b32 s4, v20
+\ts_and_saveexec_b64 s[8:9], s[8:9]
+\tbuffer_load_ubyte v5, v4, s[4:7], 0 offen
+\ts_waitcnt vmcnt(1)
+\tv_mfma_scale_f32_16x16x128_f8f6f4 v[6:9], v[0:7], v[0:7], v[6:9], v5, v5
+\t.loc\t3 620 0
+\tv_readlane_b32 s0, v10, 3
+\t.loc\t4 190 0
+\tbuffer_load_ubyte v5, v4, s[4:7], 0 offen
+\tbuffer_load_ubyte v6, v4, s[4:7], 0 offen
+\tv_mfma_f32_16x16x32_bf16 v[6:9], v[0:3], v[0:3], v[6:9]
+\ts_nop 7
+\ts_endpgm
+\t.amdhsa_kernel k
+\t.end_amdhsa_kernel
+; NumVgprs: 10
+; NumAgprs: 4
+; TotalNumVgprs: 16
+; ScratchSize: 0
+; Occupancy: 8
+; codeLenInByte = 96
+    .group_segment_fixed_size: 512
+    .sgpr_count:     20
+    .sgpr_spill_count: 1
+    .vgpr_spill_count: 0
+"""
+
+
+def test_facts_regions_follow_loc_files():
+    r = pcc.facts(ASM_FACTS, [("ug", r"decode_stage1\.py"), ("down", r"decode_stage2\.py")],
+                  r"decode_common\.py")
+    assert r["resources"] == {"vgprs": 10, "agprs": 4, "total_vgprs": 16, "sgprs": 20, "vgpr_spill": 0,
+                              "sgpr_spill": 1, "scratch_bytes": 0, "lds_bytes": 512,
+                              "occupancy_waves_per_simd": 8, "code_bytes": 96}
+    ug, down = r["regions"]["ug"], r["regions"]["down"]
+    # decode_common.py inherits the ug region; experts.py ends it (its readlane is in neither region).
+    assert ug["loads"] == {"buffer_load_dwordx4": 1, "buffer_load_ubyte": 1}
+    assert ug["load_bytes_per_lane"] == 17 and ug["mfma_scaled"] == 1 and ug["load_bytes_per_lane_per_mfma"] == 17
+    assert ug["waitcnt_vmcnt"] == 1 and ug["waitcnt_vmcnt0"] == 0 and ug["v_readlane"] == 0
+    assert ug["waterfall_loads"] == 1 and ug["v_readfirstlane"] == 1 and down["waterfall_loads"] == 0
+    assert down["loads"] == {"buffer_load_ubyte": 2} and down["mfma"] == 1 and down["mfma_scaled"] == 0
+    assert down["s_nop"] == 1
+    assert (ug["valu"], ug["salu"], down["valu"], down["salu"]) == (1, 1, 0, 1)  # readfirstlane, saveexec, endpgm
+    k = r["kernel"]
+    assert k["waitcnt_vmcnt0"] == 1 and k["v_readlane"] == 1 and k["load_instructions"] == 4
+
+
+def test_cli_facts_rejects_bad_region(tmp_path, capsys):
+    a = tmp_path / "a.s"
+    a.write_text(ASM_FACTS)
+    assert pcc.main(["facts", str(a), "--region", "ug=decode_stage1\\.py", "--inherit", "decode_common"]) == 0
+    assert "ug instructions=6" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        pcc.main(["facts", str(a), "--region", "nodelimiter"])
