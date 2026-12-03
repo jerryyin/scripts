@@ -35,7 +35,8 @@
 # RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), RECIPE_STATE_DIR (an absolute directory at each RECIPE_CONC,
 # ref-<layout>-c<C>-state, and a refused relative one, ref-<layout>-state-relative), its default, its start-path
 # refusal without MODEL_PATH (OUT_DIR/argv/ref-<layout>-*.{txt,err,rc}), and `serving/manage_server.py run --config C --recipe-root
-# TK_TREE/serving/recipes --emit-job` of every serving/config/<model>/*.json, all clients and each client alone
+# TK_TREE/serving/recipes --emit-job` of every serving/config/<model>/*.json (not the kv-capacity tables in
+# serving/config/kv-capacity/), all clients and each client alone
 # (OUT_DIR/emit/<model>__<config>[__<client>].{job,out}; jobs are written first to TK_TREE.jobs). Needs
 # AMD_TRACKING_ROOT (the amd-tracking checkout the port uses) and TS_SRC (recorded as --tokenspeed-source). No
 # start record: a reference recipe's start path is its supervisor's (serving/test_reference_recipes.py).
@@ -143,6 +144,7 @@ toolkit() {
   # jobs are emitted at one path per tree (TK.jobs) so the emitted JSON's emitted_job is comparable
   local JOBS="$TK.jobs"; rm -rf "$JOBS"; mkdir -p "$JOBS"
   for cfg in "$TK"/serving/config/*/*.json; do
+    [[ $cfg != */serving/config/kv-capacity/* ]] || continue  # kv-capacity tables (gpu_admission.py --kv-table)
     m="$(basename "$(dirname "$cfg")")"; b="$(basename "$cfg" .json)"
     for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$cfg"); do
       n="${m}__$b${client:+__$client}"; sel=()
