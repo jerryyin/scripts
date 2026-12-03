@@ -100,6 +100,57 @@ def colors_for(series: list[str]) -> dict[str, str]:
     return out
 
 
+DASHBOARD_COLORS = {"tokenspeed": "#ec6a72", "vllm": "#8f1014", "sglang": "#2e8b57", "atom": "#6a3d9a"}
+
+
+def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path, y_max: float | None,
+                   y_step: float | None, x_max: float | None, hardware: str = "MI355X") -> None:
+    """The InferenceX dashboard's "Optimal Only" view: one smooth curve per series through its frontier,
+    small dots, one boxed name tag per curve, no per-point labels."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.ticker import FuncFormatter, MultipleLocator
+
+    fig, ax = plt.subplots(figsize=(10, 5.6))
+    for name, pts in series.items():
+        front = sorted(frontier([{**r, "x": float(r[x])} for r in pts], "x"), key=lambda r: r["x"])
+        if not front:
+            continue
+        c = DASHBOARD_COLORS.get(name.split()[0].lower(), "black")
+        xs = np.array([r["x"] for r in front])
+        ys = np.array([float(r["tput_per_gpu"]) for r in front])
+        if len(front) >= 3:
+            from scipy.interpolate import PchipInterpolator
+
+            grid = np.linspace(xs[0], xs[-1], 200)
+            ax.plot(grid, PchipInterpolator(xs, ys)(grid), color=c, lw=1.8)
+        elif len(front) == 2:
+            ax.plot(xs, ys, color=c, lw=1.8)
+        ax.scatter(xs, ys, color=c, s=14, zorder=3)
+        tag = front[len(front) // 2]
+        pretty = {"tokenspeed": "TokenSpeed", "vllm": "vLLM", "sglang": "SGLang", "atom": "ATOM"}
+        label = " ".join(pretty.get(w.lower(), w) for w in name.split())
+        ax.annotate(f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), xytext=(8, 10), textcoords="offset points",
+                    fontsize=8.5, color="white", fontweight="bold",
+                    bbox=dict(boxstyle="round,pad=0.3", fc=c, ec="white", lw=1.2))
+    ax.set_xlabel("P90 Interactivity (tok/s/user)" if x == "intvty" else "P90 E2E Normalized Interactivity (tok/s/user)")
+    ax.set_ylabel("Token Throughput per Chip (tok/s/chip)")
+    ax.set_title(title, loc="left", fontsize=11, fontweight="bold")
+    ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
+    ax.set_xlim(0, x_max) if x_max else ax.set_xlim(left=0)
+    if y_step:
+        ax.yaxis.set_major_locator(MultipleLocator(y_step))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:,.0f}k"))
+    ax.grid(color="#e5e5e5", lw=0.8)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=130)
+
+
 def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path, y_scale: str = "linear",
          y_max: float | None = None, y_step: float | None = None, x_max: float | None = None,
          best_label: str | None = None, by_date: bool = False) -> None:
@@ -207,6 +258,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--by-date", action="store_true",
                         help="one published line per engine and publication date (all its points drawn, the line "
                              "through its frontier), e.g. vLLM 2026-12-03 against vLLM 2026-11-03")
+    parser.add_argument("--style", choices=["frontier", "dashboard"], default="frontier",
+                        help="dashboard: the InferenceX dashboard's Optimal Only view, one smooth curve per engine "
+                             "(measured series by name, published rows by engine across dates), one name tag each")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
     parser.add_argument("--y-max", type=float, help="top of a linear throughput axis (tok/s/GPU)")
     parser.add_argument("--y-step", type=float, help="tick spacing of a linear throughput axis, e.g. 50000")
@@ -235,7 +289,16 @@ def main(argv: list[str] | None = None) -> int:
             w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
             w.writeheader()
             w.writerows(sorted(measured, key=lambda r: (r["series"], r["conc"])) + published)
-    if args.out:
+    if args.out and args.style == "dashboard":
+        series: dict[str, list[dict]] = {}
+        for r in measured:
+            series.setdefault(r["series"], []).append(r)
+        key = "intvty_p90" if args.x == "intvty" else "e2e_norm_intvty_p90"
+        for r in published:
+            if r.get(key) not in (None, ""):
+                series.setdefault(r["engine"], []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
+        plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max)
+    elif args.out:
         plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
              args.best_of, args.by_date)
     for r in sorted(measured, key=lambda r: (r["series"], r["conc"])):
