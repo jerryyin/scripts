@@ -551,14 +551,17 @@ PARTS = [
 ]
 SETTINGS = {
     "sglang": "--decode-log-interval 1 (toolkit recipe RECIPE_DECODE_LOG_INTERVAL=1): one Decode line per decode round per "
-              "rank; at C=64 about 80-100 rounds/s/rank, each a Python log call and its stats (expected well under 1% of a "
-              "~10 ms round; measure before relying on it, and never on a reported point)",
+              "rank, whose gen throughput then gives that round's time (#running-req x accept len / gen throughput) and "
+              "chains like the Prefill lines; at C=64 about 50-90 decode rounds/s/rank (10-25 ms rounds), each adding "
+              "SGLang's decode-stats pass (pool and cache counts, the Prometheus gauges with --enable-metrics) and one log "
+              "write, an estimated 50-200 us, i.e. about 0.5-2% of decode time; a breakdown run's setting: screen its cost "
+              "against the default before relying on it, never on a reported point",
     "vllm": "a per-step record: VLLM_LOG_STATS_INTERVAL=1 (toolkit recipe RECIPE_LOG_STATS_INTERVAL=1) only shortens the "
             "stats lines to 1 s (still summed over engines, no step time); per-step times need vLLM's iteration-details "
             "logging (upstream ObservabilityConfig enable_logging_iteration_details, --enable-logging-iteration-details: "
             "per step its context/generation requests and tokens and elapsed ms) if the image has it, or the torch "
-            "profiler; expected cost of a log line per step per engine (~15-80 steps/s) about 0.1-0.5%; not verified "
-            "against this image",
+            "profiler; expected cost one log line per step per engine (~12-80 steps/s against 12-80 ms steps), under "
+            "0.5%; whether this image (vLLM 0.34.0rc1.dev897+g9c1d45c21, Rust frontend) has the flag is not verified",
 }
 
 
