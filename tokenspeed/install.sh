@@ -11,6 +11,12 @@
 # on every run because their versions do not change with their source.
 # Prerequisites (torch, ROCm requirements, apt packages) come from
 # setup/linux/packages/tokenspeed.sh, which leaves these packages to this script.
+#
+# GPU: the install itself needs none. It checks where the packages resolve from without importing
+# them (importlib.util.find_spec runs no package code). Importing TokenSpeed initialises the GPU
+# runtime, so the import check is opt-in: INSTALL_IMPORT_CHECK=1 imports every package as well, and
+# must run under the caller's GPU lease (e.g. the campaign's locked-job.sh with GPU_LEASE_COUNT=1
+# around this script), never on a host's GPUs without one.
 
 set -euo pipefail
 
@@ -41,16 +47,24 @@ fi
 "$python" -m pip install "${editable[@]}" ./python
 set +x
 
-# Run from / so the checkout's directories cannot satisfy the imports.
-(cd / && "$python" - "$checkout" <<'EOF'
-import sys
+# Run from / so the checkout's directories cannot satisfy the lookups. Without INSTALL_IMPORT_CHECK=1
+# nothing is imported (no GPU); with it, every package is imported too (under the caller's GPU lease).
+(cd / && "$python" - "$checkout" "${INSTALL_IMPORT_CHECK:-0}" <<'EOF'
+import importlib, importlib.util, sys
 from pathlib import Path
-import tokenspeed, tokenspeed_kernel, tokenspeed_kernel_amd, tokenspeed_scheduler
-checkout = Path(sys.argv[1])
-for module in (tokenspeed, tokenspeed_kernel, tokenspeed_kernel_amd):
-    source = Path(module.__file__).resolve()
-    if checkout not in source.parents:
-        sys.exit(f'{module.__name__} loads from {source}, not from {checkout}')
+checkout, imports = Path(sys.argv[1]), sys.argv[2] == "1"
+for name in ("tokenspeed", "tokenspeed_kernel", "tokenspeed_kernel_amd", "tokenspeed_scheduler"):
+    spec = importlib.util.find_spec(name)
+    if spec is None or spec.origin is None:
+        sys.exit(f'{name} is not installed')
+    source = Path(spec.origin).resolve()
+    if name != "tokenspeed_scheduler" and checkout not in source.parents:
+        sys.exit(f'{name} resolves to {source}, not into {checkout}')
+    if imports:
+        module = importlib.import_module(name)
+        if name != "tokenspeed_scheduler" and checkout not in Path(module.__file__).resolve().parents:
+            sys.exit(f'{name} loads from {module.__file__}, not from {checkout}')
+print("packages resolve into the checkout" + (" and import" if imports else " (INSTALL_IMPORT_CHECK=1 also imports them)"))
 EOF
 )
 echo "TokenSpeed $rev from $checkout installed into $(command -v "$python")"
