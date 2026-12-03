@@ -102,7 +102,7 @@ def colors_for(series: list[str]) -> dict[str, str]:
 
 def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path, y_scale: str = "linear",
          y_max: float | None = None, y_step: float | None = None, x_max: float | None = None,
-         best_label: str | None = None) -> None:
+         best_label: str | None = None, by_date: bool = False) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -121,7 +121,28 @@ def plot(measured: list[dict], published: list[dict], x: str, title: str, out: P
         for r in front:
             ax.annotate(f"c{r['conc']} {r['layout']}", (r[x], r["tput_per_gpu"]), fontsize=7, xytext=(3, 3),
                         textcoords="offset points")
-    if published and best_label:
+    if published and by_date:
+        key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
+        groups = list(dict.fromkeys((r["engine"], r["date"]) for r in published))
+        shade = {}
+        for engine, date in groups:
+            rows = [{**r, "x": r[key]} for r in published if r["engine"] == engine and r["date"] == date
+                    and r.get(key) not in (None, "")]
+            n = shade.setdefault(engine, 0)
+            shade[engine] += 1
+            base = ENGINE_COLORS.get(engine, "black")
+            c = base if n == 0 else EXTRA_COLORS[(n - 1) % len(EXTRA_COLORS)]
+            front = frontier(rows, "x")
+            ax.plot([r["x"] for r in front], [r["tput_per_gpu"] for r in front], color=c, alpha=0.7, ls="--",
+                    marker="o", markerfacecolor="white", markersize=7, markeredgewidth=1.5,
+                    label=f"{engine}, InferenceX published {date}")
+            off = [r for r in rows if r not in front]
+            ax.scatter([r["x"] for r in off], [r["tput_per_gpu"] for r in off], facecolors="white", edgecolors=c,
+                       s=40, linewidths=1.2, alpha=0.8)
+            for r in rows:
+                ax.annotate(f"c{r['conc']} {r['layout']}", (r["x"], r["tput_per_gpu"]), fontsize=7, xytext=(4, 4),
+                            textcoords="offset points", color="dimgray")
+    elif published and best_label:
         key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
         rows = [{**r, "x": r[key]} for r in published if r.get(key) not in (None, "")]
         front = frontier(rows, "x")
@@ -183,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--best-of", metavar="LABEL",
                         help="draw the published rows as ONE frontier named LABEL (the best published point at each "
                              "interactivity, any engine and layout) instead of one line per engine and GPU count")
+    parser.add_argument("--by-date", action="store_true",
+                        help="one published line per engine and publication date (all its points drawn, the line "
+                             "through its frontier), e.g. vLLM 2026-12-03 against vLLM 2026-11-03")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
     parser.add_argument("--y-max", type=float, help="top of a linear throughput axis (tok/s/GPU)")
     parser.add_argument("--y-step", type=float, help="tick spacing of a linear throughput axis, e.g. 50000")
@@ -213,7 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             w.writerows(sorted(measured, key=lambda r: (r["series"], r["conc"])) + published)
     if args.out:
         plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
-             args.best_of)
+             args.best_of, args.by_date)
     for r in sorted(measured, key=lambda r: (r["series"], r["conc"])):
         print(f"{r['series']:<16} c{r['conc']:<5} {r['layout']:<6} {r['tput_per_gpu']:>11,.0f} tok/s/GPU  "
               f"{r[x]:>6.1f} {args.x}")
