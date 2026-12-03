@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "description": "vLLM with InferenceX's recipe of its published point 448419 (DeepSeek V4.1 Flash MI355X FP4 AgentX, vLLM TP1 x DP2 attention behind vllm-router 0.1.14 consistent_hash, UMBP KV offload to DRAM, C=256, 2 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-vllm-agentic-dspark-umbp, override_dp2_umbp_c256, image vllm/vllm-openai-rocm:nightly-9c1d45c21836370104d4eb51d3b46eda20719c47@sha256:694108707f333787b1041caa0e948dd18b86f2450365a94e38819f026275ee32): recipe vllm-dspark5-dp2.sh (serving/recipes, --recipe-root) at RECIPE_CONC=256 with InferenceX's forced acceptance 3.51 (golden AL, thinking on, 5 DSpark tokens). The server job needs VLLM_ENV_FILE (the image runtime's runtime.env) and VLLM_ROUTER_PATH (vllm-router==0.1.14 pip --target) in its environment (an --env-file); RECIPE_UMBP_DRAM_BYTES (default InferenceX's 449000000000) through --recipe-env. Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client).",
+  "model": "deepseek-v4.1-flash",
+  "gpu_count": 2,
+  "recipe": "vllm-dspark5-dp2.sh",
+  "recipe_env": {
+    "RECIPE_CONC": "256",
+    "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+  },
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "server": {
+    "port": 31980,
+    "health_path": "/health",
+    "timeout_seconds": 3600,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 10,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": 1073741824,
+    "keep_going": true,
+    "window_interval": 0.5
+  },
+  "clients": [
+    {
+      "name": "smoke",
+      "kind": "smoke"
+    },
+    {
+      "name": "snapshot-first",
+      "kind": "snapshot",
+      "seconds": 2
+    },
+    {
+      "name": "smoke-agentic-c256",
+      "kind": "infx-agentic",
+      "concurrency": 256,
+      "duration": 600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "KV_OFFLOADING": "dram",
+        "KV_OFFLOAD_BACKEND": "umbp",
+        "KV_OFFLOAD_BACKEND_METADATA": "{\"name\":\"umbp\",\"version\":\"1.2.3.post1\"}",
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.14\"}"
+      }
+    },
+    {
+      "name": "agentic-c256",
+      "kind": "infx-agentic",
+      "concurrency": 256,
+      "duration": 3600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "KV_OFFLOADING": "dram",
+        "KV_OFFLOAD_BACKEND": "umbp",
+        "KV_OFFLOAD_BACKEND_METADATA": "{\"name\":\"umbp\",\"version\":\"1.2.3.post1\"}",
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.14\"}"
+      }
+    },
+    {
+      "name": "snapshot-last",
+      "kind": "snapshot",
+      "seconds": 2
+    }
+  ]
+}

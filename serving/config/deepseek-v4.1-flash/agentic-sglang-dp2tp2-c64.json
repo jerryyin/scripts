@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "description": "SGLang with InferenceX's recipe of its published point 448180 (DeepSeek V4.1 Flash MI355X FP4 AgentX, SGLang TP2 + DP2 attention behind the SGLang Model Gateway cache_aware dp-aware, C=64, 2 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-sglang-agentic-dspark, override_tp2_c64_dp, image lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111, which the registry resolved on 2026-12-03 to sha256:190c60d49255f084121606f63728265c27dfd98acbfa3eb4996928c128b57a1c): recipe sglang-dspark5-dp2tp2.sh (serving/recipes, --recipe-root) at RECIPE_CONC=64 with InferenceX's forced acceptance 3.51 (SGLANG_SIMULATE_ACC_*). The server job needs SGLANG_ENV_FILE (the image runtime's runtime.env) in its environment (an --env-file). Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client); the client env is the block's benchmark env.",
+  "model": "deepseek-v4.1-flash",
+  "gpu_count": 2,
+  "recipe": "sglang-dspark5-dp2tp2.sh",
+  "recipe_env": {
+    "RECIPE_CONC": "64",
+    "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+  },
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "server": {
+    "port": 31980,
+    "health_path": "/health",
+    "timeout_seconds": 3600,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 10,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": 1073741824,
+    "keep_going": true,
+    "window_interval": 0.5
+  },
+  "clients": [
+    {
+      "name": "smoke",
+      "kind": "smoke"
+    },
+    {
+      "name": "snapshot-first",
+      "kind": "snapshot",
+      "seconds": 2
+    },
+    {
+      "name": "smoke-agentic-c64",
+      "kind": "infx-agentic",
+      "concurrency": 64,
+      "duration": 600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "sglang",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "AIPERF_HTTP_X_SMG_ROUTING_KEY_FROM_CORRELATION_ID": "true",
+        "AGENTIC_WARMUP_GRACE_PERIOD": "3600"
+      }
+    },
+    {
+      "name": "agentic-c64",
+      "kind": "infx-agentic",
+      "concurrency": 64,
+      "duration": 3600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "sglang",
+      "tp": 2,
+      "ep": 1,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "AIPERF_HTTP_X_SMG_ROUTING_KEY_FROM_CORRELATION_ID": "true",
+        "AGENTIC_WARMUP_GRACE_PERIOD": "3600"
+      }
+    },
+    {
+      "name": "snapshot-last",
+      "kind": "snapshot",
+      "seconds": 2
+    }
+  ]
+}

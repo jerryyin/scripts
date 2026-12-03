@@ -1,0 +1,122 @@
+"""The toolkit port of amd-tracking's manage_server.py. No GPU, no server.
+
+- amd-tracking's own manage_server tests pass with the port in the original's place (a `git archive` copy of
+  the AMD_TRACKING_ROOT checkout with serving/manage_server.py over skills/inference_engine/benchmark/scripts/):
+  the port keeps the original's behaviour there.
+- From the toolkit, --recipe-root serves this directory's reference recipes: the two serving configurations
+  emit jobs that start no `ts`, export AMD_TRACKING_ROOT, scrape the engine's own /metrics with its prefix and
+  record the toolkit checkout; an infx-agentic client whose framework is not the recipe's engine is refused.
+AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking, 312e8f3099daeebd3105280acee3369d1f104b16
+or later); without it every test is skipped.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORT = HERE / "manage_server.py"
+AMD = os.environ.get("AMD_TRACKING_ROOT")
+CONFIGS = HERE / "config" / "deepseek-v4.1-flash"
+# amd-tracking's tests of manage_server.py (test_tools.py), as selected for the port's check.
+ORIGINAL_TESTS = "server_manager or infx_acceptance or pythonpath or tokenspeed_source or client_stops"
+
+
+@unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
+class ManageServerPortTest(unittest.TestCase):
+    def emit(self, tmp: Path, config: str, *extra: str, root: Path | None = HERE / "recipes") -> subprocess.CompletedProcess:
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+        argv = [sys.executable, str(PORT), "run", "--config", str(CONFIGS / config), "--model-path", "/m",
+                "--tokenspeed-source", str(AMD), "--inferencex", str(tmp / "infx"), "--run-dir", str(tmp / "run"),
+                "--emit-job", str(tmp / "job.sh"), "--server-port", "32300", *extra]
+        if root is not None:
+            argv += ["--recipe-root", str(root)]
+        return subprocess.run(argv, env=env, text=True, capture_output=True)
+
+    def test_reference_configurations_emit_jobs(self) -> None:
+        cases = {
+            "agentic-vllm-dp2-umbp-c256.json": ("vllm", "smoke-agentic-c256", "vllm-dspark5-dp2.sh"),
+            "agentic-sglang-dp2tp2-c64.json": ("sglang", "smoke-agentic-c64", "sglang-dspark5-dp2tp2.sh"),
+        }
+        for config, (engine, client, recipe) in cases.items():
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                done = self.emit(tmp, config, "--client", "smoke", "--client", client)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                meta = json.loads(done.stdout)
+                self.assertEqual(meta["engine"], engine)
+                self.assertEqual(meta["attention_dp"], 2)
+                self.assertEqual(Path(meta["recipe"]), HERE / "recipes" / "deepseek-v4.1-flash" / recipe)
+                self.assertEqual(meta["recipe_argv"]["metrics_url"], "http://127.0.0.1:32301/metrics")
+                agentic = next(c for c in meta["clients"] if c["name"] == client)
+                self.assertEqual(agentic["env"]["AIPERF_SERVER_METRICS_URLS"], "http://127.0.0.1:32301/metrics")
+                self.assertEqual(agentic["env"]["AIPERF_REQUIRED_SERVER_METRIC_PREFIX"], f"{engine}:")
+                self.assertEqual(agentic["env"]["FRAMEWORK"], engine)
+                job = (tmp / "job.sh").read_text()
+                self.assertNotIn("TS_BIN:?", job)
+                self.assertIn(f"# {engine} recipe: it starts no ts", job)
+                self.assertIn(f"export AMD_TRACKING_ROOT={Path(AMD).resolve()}", job)
+                self.assertIn(f"--measure-repo serving-tools={HERE}", job)
+                self.assertIn(f"--health-url http://127.0.0.1:32300/health", job)
+                self.assertIn(f"--engine {engine} --output", job)
+                self.assertIn(f"exec python3 {PORT} run", job)
+
+    def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("is not a file in", done.stderr)
+
+    def test_an_agentic_client_of_another_framework_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            config = json.loads((CONFIGS / "agentic-sglang-dp2tp2-c64.json").read_text())
+            for client in config["clients"]:
+                if client["kind"] == "infx-agentic":
+                    client["framework"] = "vllm"
+            (tmp / "cfg").mkdir()
+            path = tmp / "cfg" / "c.json"
+            path.write_text(json.dumps(config))
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--config", str(path), "--recipe-root", str(HERE / "recipes"),
+                 "--model-path", "/m", "--tokenspeed-source", str(AMD), "--inferencex", str(tmp),
+                 "--run-dir", str(tmp / "run"), "--emit-job", str(tmp / "job.sh")],
+                env=env, text=True, capture_output=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("is not the recipe's engine sglang", done.stderr)
+
+    def test_without_amd_tracking_it_says_what_to_set(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "AMD_TRACKING_ROOT"}
+        done = subprocess.run([sys.executable, str(PORT), "--help"], env=env, text=True, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("set AMD_TRACKING_ROOT", done.stderr)
+
+    @unittest.skipUnless(os.environ.get("SERVING_PORT_ORIGINAL_TESTS") == "1",
+                         "SERVING_PORT_ORIGINAL_TESTS=1 runs amd-tracking's manage_server tests (about 8 minutes)")
+    def test_amd_tracking_tests_pass_with_the_port_in_place(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tree = Path(name) / "amd-tracking"
+            tree.mkdir()
+            archive = subprocess.run(["git", "-C", str(AMD), "archive", "HEAD"], capture_output=True, check=True)
+            subprocess.run(["tar", "-x", "-C", str(tree)], input=archive.stdout, check=True)
+            shutil.copy(PORT, tree / "skills/inference_engine/benchmark/scripts/manage_server.py")
+            env = {k: v for k, v in os.environ.items() if k != "AMD_TRACKING_ROOT"}
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                 "apps/inference_engine_benchmark/tests/test_tools.py", "-k", ORIGINAL_TESTS],
+                cwd=tree, env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-2000:])
+            print(f"amd-tracking test_tools.py -k '{ORIGINAL_TESTS}' with the port: {done.stdout.splitlines()[-1]}")
+
+
+if __name__ == "__main__":
+    unittest.main()
