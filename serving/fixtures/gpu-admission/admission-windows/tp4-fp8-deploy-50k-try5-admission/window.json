@@ -1,0 +1,127 @@
+{
+ "gpu_ids": [
+  5,
+  7,
+  6,
+  4
+ ],
+ "own_pgids": [
+  701525,
+  702082,
+  702646,
+  701103
+ ],
+ "interval_s": 0.5,
+ "max_gap_s": 1.0,
+ "gpu_count": 8,
+ "roots": {
+  "topology": "/sys/class/kfd/kfd/topology/nodes",
+  "process": "/sys/class/kfd/kfd/proc",
+  "proc": "/proc",
+  "drm": "/sys/class/drm"
+ },
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are matched by DRM fdinfo VRAM, else attributed by count (at most one KFD PID per own process that has /dev/kfd open and >= 1 MiB DRM VRAM, largest VRAM first, and only for own processes whose DRM VRAM matches no KFD PID in any sample of the window); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign; PIDs present in the pre-window sample keep their attribution there); every other KFD PID on a measured GPU is foreign.",
+ "idle_checks": {
+  "before": {
+   "reads": [
+    {
+     "utc": "2026-11-13T16:38:01.483440Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    },
+    {
+     "utc": "2026-11-13T16:38:01.587904Z",
+     "busy": {
+      "5": 1,
+      "7": 0,
+      "6": 1,
+      "4": 2
+     }
+    },
+    {
+     "utc": "2026-11-13T16:38:01.691987Z",
+     "busy": {
+      "5": 51,
+      "7": 50,
+      "6": 55,
+      "4": 55
+     }
+    },
+    {
+     "utc": "2026-11-13T16:38:01.796413Z",
+     "busy": {
+      "5": 80,
+      "7": 80,
+      "6": 83,
+      "4": 84
+     }
+    },
+    {
+     "utc": "2026-11-13T16:38:01.900390Z",
+     "busy": {
+      "5": 93,
+      "7": 93,
+      "6": 94,
+      "4": 94
+     }
+    }
+   ],
+   "max_busy": 94
+  },
+  "after": {
+   "reads": [
+    {
+     "utc": "2026-11-13T16:42:29.381900Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    },
+    {
+     "utc": "2026-11-13T16:42:29.485748Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    },
+    {
+     "utc": "2026-11-13T16:42:29.589882Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    },
+    {
+     "utc": "2026-11-13T16:42:29.694673Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    },
+    {
+     "utc": "2026-11-13T16:42:29.798777Z",
+     "busy": {
+      "5": 0,
+      "7": 0,
+      "6": 0,
+      "4": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  }
+ },
+ "sampler_pid": 704608
+}

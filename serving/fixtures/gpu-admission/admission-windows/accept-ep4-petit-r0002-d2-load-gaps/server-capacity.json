@@ -1,0 +1,46 @@
+{
+ "cache_profiles": [
+  {
+   "parent_bytes": 3225600,
+   "P": 256,
+   "parents": 61939,
+   "token_capacity": 216955136,
+   "log": "server.stderr.log"
+  },
+  {
+   "parent_bytes": 3225600,
+   "P": 256,
+   "parents": 61939,
+   "token_capacity": 216955136,
+   "log": "server.stderr.log"
+  },
+  {
+   "parent_bytes": 3225600,
+   "P": 256,
+   "parents": 61939,
+   "token_capacity": 216955136,
+   "log": "server.stderr.log"
+  },
+  {
+   "parent_bytes": 3225600,
+   "P": 256,
+   "parents": 61939,
+   "token_capacity": 216955136,
+   "log": "server.stderr.log"
+  }
+ ],
+ "token_capacity_per_rank": [
+  216955136,
+  216955136,
+  216955136,
+  216955136
+ ],
+ "kv_cache_gb_per_rank": [
+  186.07,
+  186.07,
+  186.07,
+  186.07
+ ],
+ "attention_dp": 4,
+ "token_capacity_min_rank": 216955136
+}

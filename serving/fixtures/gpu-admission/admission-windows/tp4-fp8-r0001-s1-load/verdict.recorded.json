@@ -1,0 +1,128 @@
+{
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign; PIDs present in the pre-window sample keep their attribution there); every other KFD PID on a measured GPU is foreign.",
+ "admissible": true,
+ "window": {
+  "start_utc": "2026-11-13T21:53:07.552349Z",
+  "end_utc": "2026-11-13T21:54:42.793159Z",
+  "samples": 192,
+  "interval_s": 0.5,
+  "max_gap_s": 0.508,
+  "max_gap_limit_s": 1.0,
+  "sample_cost_ms": {
+   "mean": 14.536,
+   "max": 20.034
+  }
+ },
+ "gpus": [
+  1,
+  3,
+  2,
+  0
+ ],
+ "own": {
+  "pgids": [
+   903884,
+   894599
+  ],
+  "processes": {
+   "894599": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": false
+   },
+   "903169": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "903170": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "903171": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "903172": {
+    "comm": "python3",
+    "pgid": 894599,
+    "kfd_open": true
+   },
+   "903884": {
+    "comm": "ts",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904061": {
+    "comm": "smg::router",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904455": {
+    "comm": "python3",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904626": {
+    "comm": "python3",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904787": {
+    "comm": "python3",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904946": {
+    "comm": "ts-host",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904947": {
+    "comm": "ts-host",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904948": {
+    "comm": "ts-host",
+    "pgid": 903884,
+    "kfd_open": false
+   },
+   "904949": {
+    "comm": "ts-host",
+    "pgid": 903884,
+    "kfd_open": false
+   }
+  },
+  "kfd_pids": {
+   "2940452": "drm-vram-match:903171",
+   "2940453": "drm-vram-match:903169",
+   "2940454": "drm-vram-match:903170",
+   "2940455": "drm-vram-match:903172",
+   "2944910": "drm-vram-match:904948",
+   "2944911": "drm-vram-match:904949",
+   "2944912": "drm-vram-match:904946",
+   "2944913": "drm-vram-match:904949"
+  }
+ },
+ "residents": {},
+ "foreign_at_start": [],
+ "activity_source": "per-process: KFD stats_<gpu>/cu_occupancy (instantaneous, every sample) and sdma_<gpu> (cumulative SDMA time); covers every KFD process incl. other tenants; device gpu_busy_percent recorded as context",
+ "idle_checks": {
+  "before": 0,
+  "after": 15
+ },
+ "device_busy_max_in_window": {
+  "1": 100,
+  "3": 100,
+  "2": 100,
+  "0": 100
+ },
+ "violations": [],
+ "samples_file": {
+  "path": "/root/.local/state/triton-investigations/tokenspeed-dsv41-four-gpu-layouts-20261113T213708Z/attempts/20261113T213736Z-85e57110cd/0001-01-adb8358c/workers/r0001-s1-serving/workspace/out/tp4-s1/load-window/samples.jsonl",
+  "sha256": "3f7ae4228cfe9b0b7745104fc31ebf3ac9d032b7bfe6e95ac482bff41d79f61c"
+ }
+}
