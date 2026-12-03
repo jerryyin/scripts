@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -172,6 +172,23 @@ class AgentxProbeTest(unittest.TestCase):
                                  f"x={a}", f"y={b}")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("ranking (steady estimate)", done.stdout)
+
+    def test_bias_splits_the_profile_into_ramp_steady_and_rest(self) -> None:
+        records, _ = self.ix.load(TS384)
+        b = AP.bias(records, 2, 1200, 600)
+        self.assertEqual(sum(w["requests"] for w in b["rates"].values()), len(records))
+        t0 = AP.t0_of(records)
+        inflight = [r for r in records if int(r["metadata"]["request_start_ns"]) <= t0 + 1200e9
+                    < int(r["metadata"]["request_end_ns"])]
+        self.assertEqual(b["inflight_at_cut"]["requests"], len(inflight))
+        kept = AP.cut_records(records, 1200)
+        self.assertAlmostEqual(b["mean_osl"]["cut"], statistics.mean(
+            r["metrics"]["output_sequence_length"]["value"] for r in kept))
+        self.assertEqual(set(b["p90_intvty_by_start"]), {"ramp", "steady", "rest"})
+        with tempfile.TemporaryDirectory() as name:
+            done = self.run_tool("bias", "--cut-s", "1200", str(self.point(Path(name), "p", TS384, 384)))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("| p | 384 |", done.stdout)
 
 
 if __name__ == "__main__":
