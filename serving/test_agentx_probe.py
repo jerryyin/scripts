@@ -1,0 +1,154 @@
+"""serving/agentx_probe.py on cut AIPerf exports (fixtures/agentx-probe/, README there). No GPU, no server.
+
+INFERENCEX_E2E names InferenceX's inferencex-e2e directory (SemiAnalysisAI/InferenceX
+d490919c996b5169a3e9345ae3c64e32ccfba357 or later), whose code computes every metric; without it every test is
+skipped.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TOOL = HERE / "agentx_probe.py"
+FIXTURES = HERE / "fixtures" / "agentx-probe"
+TS384 = FIXTURES / "tokenspeed-dp2tp2-c384-records.jsonl"
+VLLM256 = FIXTURES / "vllm-dp2-umbp-c256-records.jsonl"
+INFX = os.environ.get("INFERENCEX_E2E")
+sys.path.insert(0, str(HERE))
+import agentx_probe as AP  # noqa: E402
+
+
+@unittest.skipUnless(INFX, "set INFERENCEX_E2E to InferenceX's inferencex-e2e directory")
+class AgentxProbeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ix = AP.import_infx(Path(INFX))
+
+    def point(self, tmp: Path, name: str, source: Path, conc: int, gpus: int = 2, osl_scale: int = 1) -> Path:
+        """A kept point: aiperf/profile_export.jsonl (the fixture, output lengths scaled by osl_scale) and the
+        aggregate InferenceX's code gives for it (request_metrics as process_agentic_result nests them)."""
+        d = tmp / name
+        (d / "aiperf").mkdir(parents=True)
+        lines = []
+        for line in source.read_text().splitlines():
+            rec = json.loads(line)
+            if osl_scale != 1 and "output_sequence_length" in rec["metrics"]:
+                rec["metrics"]["output_sequence_length"]["value"] *= osl_scale
+            lines.append(json.dumps(rec))
+        export = d / "aiperf" / "profile_export.jsonl"
+        export.write_text("\n".join(lines) + "\n")
+        records, accounting = self.ix.load(export)
+        _, nested = self.ix.request(records, {})
+        flat, _ = self.ix.request(records, {})
+        nested["throughput"]["per_gpu"] = {"total_tput_tps": flat["total_tput_tps"] / gpus,
+                                           "output_tput_tps": flat["output_tput_tps"] / gpus}
+        agg = self.ix.round_floats({"conc": conc, "num_gpus": gpus, "framework": "tokenspeed",
+                                    "request_accounting": accounting, "request_metrics": nested})
+        path = d / f"agentic-c{conc}.json"
+        path.write_text(json.dumps(agg))
+        return path
+
+    def run_tool(self, *argv: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "INFERENCEX_E2E": INFX, "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, str(TOOL), *argv], env=env, text=True, capture_output=True)
+
+    def test_cut_keeps_the_profiling_records_ended_by_t0_plus_t(self) -> None:
+        """The cut drops warmup and errored records (InferenceX's loader), then every record ending after t0 + T,
+        t0 the earliest credit_issued_ns; its metrics are InferenceX's over exactly those records."""
+        for source, warmup, errored in ((TS384, 11, 0), (VLLM256, 9, 2)):
+            with self.subTest(source=source.name):
+                records, accounting = self.ix.load(source)
+                self.assertEqual((accounting["records_warmup_dropped"], accounting["records_error_dropped"]),
+                                 (warmup, errored))
+                t0 = min(int(r["metadata"]["credit_issued_ns"]) for r in records)
+                kept = AP.cut_records(records, 1200)
+                self.assertTrue(kept and len(kept) < len(records))
+                self.assertEqual(kept, [r for r in records if int(r["metadata"]["request_end_ns"]) <= t0 + 1200e9])
+                self.assertIs(AP.cut_records(records, None), records)
+                m = AP.metrics(self.ix, kept, 2)
+                flat, _ = self.ix.latency(kept)
+                tput, _ = self.ix.throughput(kept)
+                self.assertEqual(m["total"], tput["total_tput_tps"] / 2)
+                self.assertEqual(m["output"], tput["output_tput_tps"] / 2)
+                # the dashboard's AgentX interactivity: 1 / the full-response ITL percentile where records have it
+                self.assertEqual(m["p90"], 1 / flat["p90_full_response_itl"])
+                self.assertEqual(m["requests"], len(kept))
+
+    def test_verify_reproduces_the_aggregate_and_reports_a_difference(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            agg = self.point(tmp, "p", TS384, 384)
+            done = self.run_tool("verify", str(agg))
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertTrue(done.stdout.startswith("equal C=384"), done.stdout)
+            data = json.loads(agg.read_text())
+            data["request_metrics"]["throughput"]["per_gpu"]["output_tput_tps"] += 1
+            agg.write_text(json.dumps(data))
+            done = self.run_tool("verify", str(agg))
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("DIFFER per_gpu_output_tput_tps", done.stdout)
+
+    def test_calibrate_then_predict_divides_the_cut_by_the_ratio_and_flags_another_speed(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a = self.point(tmp, "a", TS384, 384)
+            fast = self.point(tmp, "fast", TS384, 384, osl_scale=2)
+            cal = tmp / "cal.json"
+            done = self.run_tool("calibrate", "--cut-s", "1200", "--out", str(cal), f"x={a}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            table = json.loads(cal.read_text())
+            self.assertEqual(table["cut_s"], 1200)
+            row = table["by_concurrency"]["384"]
+            records, _ = self.ix.load(a.parent / "aiperf" / "profile_export.jsonl")
+            full, cut = AP.metrics(self.ix, records, 2), AP.metrics(self.ix, AP.cut_records(records, 1200), 2)
+            for m in AP.METRICS:
+                self.assertAlmostEqual(row["ratio"][m], cut[m] / full[m], places=12)
+            out = tmp / "pred.json"
+            done = self.run_tool("--json", str(out), "predict", "--calibration", str(cal), str(a), str(fast))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            same, other = json.loads(out.read_text())
+            for m in AP.METRICS:  # the calibration point predicts its own full values
+                self.assertAlmostEqual(same["prediction"][m], full[m], delta=1e-9 * full[m])
+            self.assertIsNone(same["warning"])
+            self.assertAlmostEqual(other["speed"], 2.0, places=2)
+            self.assertIn("extrapolated", other["warning"])
+            refused = self.run_tool("predict", "--calibration", str(cal), str(self.point(tmp, "c64", TS384, 64)))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("no point at C=64", refused.stderr)
+
+    def test_validate_leaves_the_configuration_out_and_counts_pairs_across_configurations(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a1, a2 = self.point(tmp, "a1", TS384, 384), self.point(tmp, "a2", TS384, 384)
+            b = self.point(tmp, "b", TS384, 384, osl_scale=2)
+            lone = self.point(tmp, "lone", VLLM256, 256)
+            out = tmp / "v.json"
+            done = self.run_tool("--json", str(out), "validate", "--cut-s", "1200", "--band", "256:384",
+                                 f"x={a1}", f"x={a2}", f"y={b}", f"z={lone}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            v = json.loads(out.read_text())
+            rows = {r["name"]: r for r in v["rows"]}
+            self.assertIsNone(rows["lone"]["prediction"])  # no other configuration at C=256
+            # a1 is predicted from y's ratio alone (a2 is its own configuration): output scales with OSL in both,
+            # so the ratios are equal up to the ISL share of total
+            ratio_b = json.loads(json.dumps(AP.ratio_table(
+                [AP.load_point(self.ix, AP.parse_point(f"y={b}", True), [1200.0])], "1200")))["384"]["ratio"]
+            a = AP.load_point(self.ix, AP.parse_point(f"x={a1}", True), [1200.0])
+            for m in AP.METRICS:
+                self.assertAlmostEqual(rows["a1"]["prediction"][m], a["cuts"]["1200"][m] / ratio_b[m], places=6)
+            # pairs across configurations at one concurrency: (a1, b), (a2, b), three metrics each
+            self.assertEqual(v["ranking"]["all"][1], 6)
+            self.assertEqual(v["ranking_by_band"]["256-384"]["all"][1], 6)
+            self.assertEqual(v["summary"]["output"]["n"], 3)
+            self.assertIn("| 256-384 | output tok/s/GPU | 3 |", done.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
