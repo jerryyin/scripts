@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""agentx_probe.py: predict a full InferenceX AgentX point (a 3600 s profile) from a probe, an AgentX run of the
+same configuration with a short profile, and validate that prediction against full points.
+
+A probe is `manage_server.py run --config C --client agentic-cN --client-duration agentic-cN=T` (T = 1200 s by
+default): the same server start, InferenceX client and warmup as the full point, only the profile is shorter. Its
+metrics are InferenceX's own (infx.results.agentic.artifacts.load_records_with_accounting,
+request_metrics.compute_latency_stats / compute_throughput_stats, published_metrics.interactivity, per GPU = / the
+aggregate's num_gpus) over the profiling records that ended by t0 + T, t0 the earliest credit_issued_ns of the
+profiling records (CUT_RULE). A record that ends by t0 + T is the same in a T-second profile and in a full one (the
+profile's stop changes only what is issued after T and the grace-period drain), so a full point's records give the
+probe it would have had; the probe drops its own drain the same way.
+
+The cut is biased low and consistently so (BIAS): over the first minutes all C lanes start at once (an empty server,
+then a prefill burst), the requests in flight at t0 + T are not counted while their work is, and the AgentX replay is
+nearly deterministic at one concurrency (the same conversations in nearly the same order), so its token mix over the
+hour is the same in every run. The prediction divides the cut by the ratio cut / full that full points at the same
+concurrency had (`calibrate`): full = cut / ratio(C), per metric (total and output tok/s/GPU, P90 interactivity).
+
+Modes (POINT is AGGREGATE_JSON, InferenceX's agentic-cN.json, its profile_export.jsonl found beside it in
+aiperf/ (a kept point) or result/aiperf_artifacts/ (a run directory), or AGGREGATE_JSON,EXPORT; CONFIG=POINT names its
+configuration for the leave-one-configuration-out rule and the ranking):
+
+  verify POINT...                  recompute each aggregate's request metrics from its export with InferenceX's
+                                   compute_request_metrics and round_floats; exit 1 unless every compared field
+                                   (VERIFY_FIELDS) and the request accounting are equal
+  cut [--cut-s T...] POINT...      InferenceX's metrics over the records ended by t0 + T, beside the aggregate's
+  calibrate --cut-s T CONFIG=POINT... --out CAL.json
+                                   per point cut / full per metric; per concurrency the median ratio (CAL.json)
+  predict --calibration CAL.json POINT...
+                                   the probe's cut at the calibration's T divided by the ratio at its concurrency;
+                                   "speed" = the probe's cut output tok/s/GPU over the calibration points' median at
+                                   that concurrency, with a warning outside [1 - SPEED_TOLERANCE, 1 + SPEED_TOLERANCE]
+                                   (the ratio depends on how far into the replay the server gets; see the README)
+  validate --cut-s T [--resolve F] CONFIG=POINT...
+                                   per point the prediction from the ratios of the other configurations at its
+                                   concurrency (leave one configuration out), its error per metric, the mean |error|,
+                                   bias and worst; the ranking agreement among configurations at each concurrency,
+                                   over all pairs of points of different configurations and over the pairs whose full
+                                   values differ by more than F (default 0.03, about a full run's own repetition spread)
+                                   compared on the plain cut (a common ratio does not reorder points); --band LO:HI
+                                   adds the summary and ranking over LO <= C <= HI
+
+--inferencex DIR (default: $INFERENCEX_E2E, else the inferencex-e2e directory of $INFERENCEX_ROOT) is the InferenceX
+checkout's inferencex-e2e directory whose code computes every metric. --json OUT writes the mode's result.
+"""
+from __future__ import annotations
+
+import argparse
+import itertools
+import json
+import os
+import statistics
+import sys
+from pathlib import Path
+
+METRICS = ("total", "output", "p90")  # tok/s/GPU total, output; P90 interactivity (tok/s/user)
+LABELS = {"total": "total tok/s/GPU", "output": "output tok/s/GPU", "p90": "P90 interactivity"}
+DEFAULT_CUT_S = 1200.0
+DEFAULT_RESOLVE = 0.03
+SPEED_TOLERANCE = 0.25
+CUT_RULE = ("InferenceX's metrics over the profiling records (load_records_with_accounting) whose request_end_ns <= "
+            "t0 + T, t0 the earliest credit_issued_ns of those records")
+VERIFY_FIELDS = ("total_tput_tps", "output_tput_tps", "input_tput_tps", "duration_seconds", "p90_itl", "p50_itl",
+                 "p90_full_response_itl", "p90_ttft", "p50_e2el")
+
+
+def infx_path(arg: str | None) -> Path:
+    if arg:
+        return Path(arg)
+    if os.environ.get("INFERENCEX_E2E"):
+        return Path(os.environ["INFERENCEX_E2E"])
+    if os.environ.get("INFERENCEX_ROOT"):
+        return Path(os.environ["INFERENCEX_ROOT"]) / "inferencex-e2e"
+    raise SystemExit("give --inferencex DIR (InferenceX's inferencex-e2e directory) or set INFERENCEX_E2E")
+
+
+def import_infx(path: Path):
+    """InferenceX's own metric code from the checkout at ``path`` (inferencex-e2e)."""
+    sys.path.insert(0, str(path))
+    try:
+        from infx.results.agentic.artifacts import load_records_with_accounting
+        from infx.results.agentic.common import round_floats
+        from infx.results.agentic.request_metrics import (compute_latency_stats, compute_request_metrics,
+                                                          compute_throughput_stats)
+        from infx.results.published_metrics import interactivity
+    finally:
+        sys.path.pop(0)
+    return argparse.Namespace(load=load_records_with_accounting, round_floats=round_floats,
+                              latency=compute_latency_stats, throughput=compute_throughput_stats,
+                              request=compute_request_metrics, interactivity=interactivity)
+
+
+def parse_point(text: str, with_config: bool) -> dict:
+    """CONFIG=AGG[,EXPORT] (with_config) or AGG[,EXPORT]: the aggregate, its export and a name."""
+    config = None
+    if with_config:
+        config, sep, text = text.partition("=")
+        if not sep or not config:
+            raise SystemExit(f"{text!r}: give CONFIG=AGGREGATE_JSON[,EXPORT]")
+    agg, _, export = text.partition(",")
+    agg = Path(agg)
+    if not export:
+        for candidate in (agg.parent / "aiperf" / "profile_export.jsonl",
+                          agg.parent / "result" / "aiperf_artifacts" / "profile_export.jsonl"):
+            if candidate.is_file():
+                export = str(candidate)
+                break
+        else:
+            raise SystemExit(f"{agg}: no profile_export.jsonl in aiperf/ or result/aiperf_artifacts/ beside it")
+    name = agg.parent.name if agg.parent.name != agg.stem else agg.parent.parent.name
+    return {"config": config, "name": name, "aggregate": str(agg), "export": export}
+
+
+def t0_of(records: list[dict]) -> int:
+    return min(int(r["metadata"]["credit_issued_ns"]) for r in records
+               if (r.get("metadata") or {}).get("credit_issued_ns") is not None)
+
+
+def cut_records(records: list[dict], seconds: float | None) -> list[dict]:
+    """CUT_RULE: the records that ended by t0 + seconds (all records when seconds is None)."""
+    if seconds is None:
+        return records
+    limit = t0_of(records) + seconds * 1e9
+    return [r for r in records if (r.get("metadata") or {}).get("request_end_ns") is not None
+            and int(r["metadata"]["request_end_ns"]) <= limit]
+
+
+def metrics(ix, records: list[dict], gpus: int) -> dict:
+    """InferenceX's total and output tok/s/GPU, P90 and median interactivity, requests and duration."""
+    flat, _ = ix.latency(records)
+    tput, _ = ix.throughput(records)
+    shaped = {"benchmark_type": "agentic_traces", "metrics": flat}
+    return {"total": tput["total_tput_tps"] / gpus, "output": tput["output_tput_tps"] / gpus,
+            "p90": ix.interactivity(shaped, "p90"), "median": ix.interactivity(shaped, "p50"),
+            "requests": len(records), "duration_s": tput["duration_seconds"]}
+
+
+def load_point(ix, point: dict, cuts: list[float]) -> dict:
+    agg = json.loads(Path(point["aggregate"]).read_text())
+    records, _ = ix.load(Path(point["export"]))
+    gpus, conc = agg["num_gpus"], agg["conc"]
+    per_gpu = agg["request_metrics"]["throughput"]["per_gpu"]
+    full = metrics(ix, records, gpus)
+    stored = {"total": per_gpu["total_tput_tps"], "output": per_gpu["output_tput_tps"],
+              "p90": ix.interactivity({"benchmark_type": "agentic_traces", "metrics": {
+                  f"{s}_{m}": v for m, st in agg["request_metrics"]["latency"].items() for s, v in st.items()}}, "p90")}
+    return {**point, "conc": conc, "gpus": gpus, "framework": agg.get("framework"), "full": full,
+            "aggregate_values": stored,
+            "cuts": {f"{c:g}": metrics(ix, cut_records(records, c), gpus) for c in cuts}}
+
+
+def verify(ix, point: dict) -> dict:
+    agg = json.loads(Path(point["aggregate"]).read_text())
+    records, accounting = ix.load(Path(point["export"]))
+    flat, _ = ix.request(records, {})
+    gpus = agg["num_gpus"]
+    mine = ix.round_floats({**{k: flat.get(k) for k in VERIFY_FIELDS},
+                            **{f"per_gpu_{k}": flat[k] / gpus for k in ("total_tput_tps", "output_tput_tps")}})
+    rm = agg["request_metrics"]
+    lat = rm["latency"]
+    theirs = {"total_tput_tps": rm["throughput"]["total"]["tokens_per_second"],
+              "output_tput_tps": rm["throughput"]["output"]["tokens_per_second"],
+              "input_tput_tps": rm["throughput"]["input"]["tokens_per_second"],
+              "duration_seconds": rm["throughput"]["duration_seconds"],
+              "p90_itl": lat["itl"].get("p90"), "p50_itl": lat["itl"].get("p50"),
+              "p90_full_response_itl": (lat.get("full_response_itl") or {}).get("p90"),
+              "p90_ttft": lat["ttft"].get("p90"), "p50_e2el": lat["e2el"].get("p50"),
+              "per_gpu_total_tput_tps": rm["throughput"]["per_gpu"]["total_tput_tps"],
+              "per_gpu_output_tput_tps": rm["throughput"]["per_gpu"]["output_tput_tps"]}
+    differ = sorted(k for k in theirs if mine.get(k) != theirs[k])
+    if accounting != agg.get("request_accounting"):
+        differ.append("request_accounting")
+    return {**point, "conc": agg["conc"], "gpus": gpus, "requests": len(records), "recomputed": mine,
+            "aggregate": theirs, "differ": differ, "equal": not differ}
+
+
+def ratio_table(points: list[dict], key: str) -> dict:
+    """Per concurrency: the median cut / full ratio per metric over ``points`` and the points' own ratios."""
+    out: dict[str, dict] = {}
+    for p in points:
+        out.setdefault(str(p["conc"]), {"points": []})["points"].append(
+            {"name": p["name"], "config": p["config"], "framework": p["framework"],
+             "ratio": {m: p["cuts"][key][m] / p["full"][m] for m in METRICS},
+             "cut_output": p["cuts"][key]["output"]})
+    for row in out.values():
+        row["ratio"] = {m: statistics.median(q["ratio"][m] for q in row["points"]) for m in METRICS}
+        row["cut_output_median"] = statistics.median(q["cut_output"] for q in row["points"])
+    return out
+
+
+def predict_one(cut: dict, row: dict) -> dict:
+    pred = {m: cut[m] / row["ratio"][m] for m in METRICS}
+    speed = cut["output"] / row["cut_output_median"]
+    warning = None
+    if abs(speed - 1) > SPEED_TOLERANCE:
+        warning = (f"the probe's cut output tok/s/GPU is {speed:.2f}x the calibration points' median at this "
+                   "concurrency: the ratio is extrapolated (a server this much faster or slower gets elsewhere in "
+                   "the replay in T seconds)")
+    return {"prediction": pred, "speed": speed, "warning": warning}
+
+
+def errors(points: list[dict], preds: dict[str, dict], bands: list[tuple[int, int]] | None = None) -> dict:
+    rows = []
+    for p in points:
+        pred = preds.get(p["name"])
+        if pred is None:
+            rows.append({"name": p["name"], "config": p["config"], "conc": p["conc"], "prediction": None})
+            continue
+        e = {m: pred[m] / p["full"][m] - 1 for m in METRICS}
+        rows.append({"name": p["name"], "config": p["config"], "conc": p["conc"], "gpus": p["gpus"],
+                     "full": {m: p["full"][m] for m in METRICS}, "prediction": pred, "error": e})
+    def summarize(rs):
+        out = {}
+        for m in METRICS:
+            v = [r["error"][m] for r in rs if r["prediction"] is not None]
+            out[m] = {"n": len(v), "mean_abs": statistics.mean(abs(x) for x in v) if v else None,
+                      "bias": statistics.mean(v) if v else None, "worst": max(v, key=abs) if v else None}
+        return out
+    by_conc = {str(c): summarize([r for r in rows if r["conc"] == c]) for c in sorted({r["conc"] for r in rows})}
+    by_band = {f"{lo}-{hi}": summarize([r for r in rows if lo <= r["conc"] <= hi]) for lo, hi in bands or []}
+    return {"rows": rows, "summary": summarize(rows), "summary_by_concurrency": by_conc,
+            "summary_by_band": by_band}
+
+
+def ranking(points: list[dict], key: str, resolve: float) -> dict:
+    """Pairs of points of different configurations at one concurrency ordered the same by the cut as by the full
+    values, per metric: over all pairs and over those whose full values differ by more than ``resolve``."""
+    out = {"all": [0, 0], "resolved": [0, 0], "misordered": []}
+    for a, b in itertools.combinations(points, 2):
+        if a["conc"] != b["conc"] or a["config"] == b["config"]:
+            continue
+        for m in METRICS:
+            d = a["full"][m] / b["full"][m] - 1
+            same = (d > 0) == (a["cuts"][key][m] > b["cuts"][key][m]) and d != 0
+            out["all"][0] += same
+            out["all"][1] += 1
+            if abs(d) > resolve:
+                out["resolved"][0] += same
+                out["resolved"][1] += 1
+                if not same:
+                    out["misordered"].append({"conc": a["conc"], "metric": m, "a": a["name"], "b": b["name"],
+                                              "full_a_over_b": 1 + d,
+                                              "cut_a_over_b": a["cuts"][key][m] / b["cuts"][key][m]})
+    return out
+
+
+def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int, int]] | None = None) -> dict:
+    preds = {}
+    for p in points:
+        others = [q for q in points if q["conc"] == p["conc"] and q["config"] != p["config"]]
+        if others:
+            row = ratio_table(others, key)[str(p["conc"])]
+            preds[p["name"]] = predict_one(p["cuts"][key], row)["prediction"]
+    return {"cut_s": float(key), "rule": CUT_RULE, **errors(points, preds, bands),
+            "ranking": ranking(points, key, resolve), "ranking_by_band": {
+                f"{lo}-{hi}": ranking([p for p in points if lo <= p["conc"] <= hi], key, resolve) for lo, hi in bands or []},
+            "resolve": resolve}
+
+
+def pct(x) -> str:
+    return "-" if x is None else f"{100 * x:+.1f}%"
+
+
+def markdown_validate(v: dict) -> str:
+    lines = [f"cut {v['cut_s']:g} s, leave-one-configuration-out", "",
+             "| C | GPUs | point | configuration | full total | full output | full P90 | pred total | pred output | "
+             "pred P90 | err total | err output | err P90 |", "|" + "---|" * 13]
+    for r in sorted(v["rows"], key=lambda r: (r["conc"], r["config"] or "", r["name"])):
+        if r["prediction"] is None:
+            lines.append(f"| {r['conc']} | - | {r['name']} | {r['config']} | no other configuration at this "
+                         "concurrency |" + " |" * 8)
+            continue
+        f, p, e = r["full"], r["prediction"], r["error"]
+        lines.append(f"| {r['conc']} | {r['gpus']} | {r['name']} | {r['config']} | {f['total']:,.1f} | "
+                     f"{f['output']:,.2f} | {f['p90']:.2f} | {p['total']:,.1f} | {p['output']:,.2f} | {p['p90']:.2f} | "
+                     f"{pct(e['total'])} | {pct(e['output'])} | {pct(e['p90'])} |")
+    lines += ["", "| C | metric | n | mean abs error | bias | worst |", "|---|---|---|---|---|---|"]
+    for conc, summary in [*v["summary_by_concurrency"].items(), *v["summary_by_band"].items(), ("all", v["summary"])]:
+        for m in METRICS:
+            s = summary[m]
+            if s["n"]:
+                lines.append(f"| {conc} | {LABELS[m]} | {s['n']} | {100 * s['mean_abs']:.1f}% | {pct(s['bias'])} | "
+                             f"{pct(s['worst'])} |")
+    rk = v["ranking"]
+    lines += ["", f"ranking (plain cut): {rk['all'][0]}/{rk['all'][1]} pairs ordered as the full values; "
+              f"{rk['resolved'][0]}/{rk['resolved'][1]} of the pairs whose full values differ by more than "
+              f"{100 * v['resolve']:g}%"]
+    for band, r in v["ranking_by_band"].items():
+        lines.append(f"- C={band}: {r['all'][0]}/{r['all'][1]} pairs; {r['resolved'][0]}/{r['resolved'][1]} resolved")
+    for x in rk["misordered"]:
+        lines.append(f"- misordered C={x['conc']} {LABELS[x['metric']]}: {x['a']} / {x['b']} full "
+                     f"{x['full_a_over_b']:.3f}, cut {x['cut_a_over_b']:.3f}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--inferencex", help="InferenceX's inferencex-e2e directory (default $INFERENCEX_E2E)")
+    ap.add_argument("--json", type=Path, help="write the result here")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    v = sub.add_parser("verify")
+    v.add_argument("points", nargs="+")
+    c = sub.add_parser("cut")
+    c.add_argument("--cut-s", type=float, action="append")
+    c.add_argument("points", nargs="+")
+    cal = sub.add_parser("calibrate")
+    cal.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
+    cal.add_argument("--out", type=Path, required=True)
+    cal.add_argument("points", nargs="+", metavar="CONFIG=POINT")
+    pr = sub.add_parser("predict")
+    pr.add_argument("--calibration", type=Path, required=True)
+    pr.add_argument("points", nargs="+")
+    va = sub.add_parser("validate")
+    va.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
+    va.add_argument("--resolve", type=float, default=DEFAULT_RESOLVE)
+    va.add_argument("--band", action="append", default=[], metavar="LO:HI",
+                    help="also summarize the points with LO <= C <= HI (repeatable)")
+    va.add_argument("points", nargs="+", metavar="CONFIG=POINT")
+    args = ap.parse_args(argv)
+    ix = import_infx(infx_path(args.inferencex))
+    status = 0
+    if args.mode == "verify":
+        result = [verify(ix, parse_point(p, False)) for p in args.points]
+        for r in result:
+            print(f"{'equal' if r['equal'] else 'DIFFER ' + ','.join(r['differ'])} C={r['conc']} "
+                  f"requests={r['requests']} total/GPU {r['recomputed']['per_gpu_total_tput_tps']} "
+                  f"p90_itl {r['recomputed']['p90_itl']} {r['aggregate_path'] if 'aggregate_path' in r else r['name']}")
+        status = 0 if all(r["equal"] for r in result) else 1
+    elif args.mode == "cut":
+        cuts = args.cut_s or [DEFAULT_CUT_S]
+        result = [load_point(ix, parse_point(p, False), cuts) for p in args.points]
+        for r in result:
+            print(f"{r['name']} C={r['conc']} GPUs={r['gpus']}")
+            for key, row in [("full", r["full"]), *[(f"cut {k} s", x) for k, x in r["cuts"].items()]]:
+                print(f"  {key:>10}: requests {row['requests']} duration {row['duration_s']:.1f} s total "
+                      f"{row['total']:,.1f} output {row['output']:,.2f} P90 {row['p90']:.2f} median {row['median']:.2f}")
+    elif args.mode == "calibrate":
+        points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
+        result = {"schema_version": 1, "cut_s": args.cut_s, "rule": CUT_RULE,
+                  "by_concurrency": ratio_table(points, f"{args.cut_s:g}"),
+                  "points": [{k: p[k] for k in ("name", "config", "aggregate", "export", "conc", "gpus", "full")}
+                             for p in points]}
+        args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+        for conc, row in sorted(result["by_concurrency"].items(), key=lambda kv: int(kv[0])):
+            print(f"C={conc}: ratio " + " ".join(f"{m} {row['ratio'][m]:.4f}" for m in METRICS)
+                  + f" over {len(row['points'])} points")
+    elif args.mode == "predict":
+        cal = json.loads(args.calibration.read_text())
+        key = f"{cal['cut_s']:g}"
+        result = []
+        for text in args.points:
+            p = load_point(ix, parse_point(text, False), [cal["cut_s"]])
+            row = cal["by_concurrency"].get(str(p["conc"]))
+            if row is None:
+                raise SystemExit(f"{p['name']}: the calibration has no point at C={p['conc']}")
+            pred = predict_one(p["cuts"][key], row)
+            result.append({**{k: p[k] for k in ("name", "aggregate", "export", "conc", "gpus")}, "cut": p["cuts"][key],
+                           "ratio": row["ratio"], **pred, "probe_aggregate": p["aggregate_values"]})
+            print(f"{p['name']} C={p['conc']}: cut {cal['cut_s']:g} s " + " ".join(
+                f"{m} {p['cuts'][key][m]:,.2f}" for m in METRICS) + " -> predicted full " + " ".join(
+                f"{m} {pred['prediction'][m]:,.2f}" for m in METRICS) + f" (speed {pred['speed']:.2f})")
+            if pred["warning"]:
+                print(f"  warning: {pred['warning']}")
+    else:
+        key = f"{args.cut_s:g}"
+        points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
+        bands = [tuple(int(x) for x in b.split(":")) for b in args.band]
+        result = validate(points, key, args.resolve, bands)
+        print(markdown_validate(result), end="")
+    if args.json:
+        args.json.write_text(json.dumps(result, indent=1, sort_keys=True, default=str) + "\n")
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
