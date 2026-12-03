@@ -623,6 +623,9 @@ def test_gap_table_parts_ratios_matched_batch_and_largest_excess() -> None:
     assert row["prefill_time_share"]["values"] == [0.25, 0.45]
     assert row["decode_rounds"]["values"][0] == 2000  # SGLang: Prometheus decode rounds, summed over ranks
     assert row["decode_rounds"]["values"][1] == 10 * 40 + 10 * 40  # TokenSpeed: decode-only rounds = lines x 40
+    # mean round over all rounds: window x ranks / (Prefill/Mix + decode-only rounds); per rank window / its rounds
+    assert row["mean_round_ms"]["values"] == [1e3 * 100.0 * 2 / (30 + 2000), 1e3 * 200.0 * 2 / (80 + 800)]
+    assert res["sides"][1]["ranks"]["0"]["mean_round_ms"] == 1e3 * 200.0 / (50 + 400)
     # running_source names the source of each value: X's pressure JSON; REF (no pressure, no gauge) has none
     xs, rs = res["sides"][1]["ranks"]["0"]["running_source"], res["sides"][0]["ranks"]["0"]["running_source"]
     assert xs == ("median " + e2e.RUNNING_SOURCES["pressure"] + "; max " + e2e.RUNNING_SOURCES["pressure"]), xs
