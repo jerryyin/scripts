@@ -20,6 +20,39 @@ watchdog, lease grace) runs the jobs emitted here unchanged.
 | `recipes/deepseek-v4.1-flash/{vllm,sglang}-dspark5-*.sh` | InferenceX's DeepSeek V4.1 Flash MI355X FP4 AgentX recipes (`inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/{vllm,sglang}/mi355x-fp4-mtp/agentic.yaml` at InferenceX `d490919c996b5169a3e9345ae3c64e32ccfba357`), one file per layout, `RECIPE_CONC` the override block and `RECIPE_SYNTHETIC_ACCEPTANCE` InferenceX's forced acceptance, and two opt-in logging variants for the server-log breakdown (`tokenspeed/serving/e2e_decompose.py --engine`), off by default so the published recipe is unchanged and recorded as the variant's `log_detail` when set: SGLang `RECIPE_DECODE_LOG_INTERVAL=N` (`--decode-log-interval N`; 1 logs every decode round, the exact split) and vLLM `RECIPE_LOG_STATS_INTERVAL=N` (`VLLM_LOG_STATS_INTERVAL=N`, the stats lines' period): `vllm-dspark5-{tp2,tp4}.sh` and `sglang-dspark5-{tp2,tp4}.sh` (amd-tracking's, SGLang TP2 with its C=64 block), `vllm-dspark5-dp2.sh` (TP1 x DP2 behind vllm-router: `override_dp2_c128`, `override_dp2_umbp_c256` and `c384` with the UMBP DRAM KV-offload server) and `sglang-dspark5-dp2tp2.sh` (TP2 + DP2 attention behind the Model Gateway: `override_tp2_c32_dp`, `override_tp2_c64_dp`). Each runs on an image runtime from amd-tracking's `skills/inference_engine/recipe-discovery/scripts/prepare_runtime.py --kind image` (`VLLM_ENV_FILE`, `SGLANG_ENV_FILE`); `vllm-dspark5-dp2.sh` also needs `VLLM_ROUTER_PATH` (`pip install --target DIR vllm-router==0.1.14`). Tests: `test_reference_recipes.py` (every concurrency's argv and record, the logging variants off and on, and the supervisor with a stand-in engine) |
 | `config/deepseek-v4.1-flash/agentic-*.json` | Serving configurations of InferenceX's published points served with those recipes: `agentic-vllm-dp2-umbp-c256.json` (448419), `agentic-sglang-dp2tp2-c64.json` (448180); clients `smoke`, a 600 s AgentX smoke and the 3600 s InferenceX-length run (`--client` picks) |
 
+### Host memory at a server start (`manage_server.py`, `HOST_MEMORY_RULE`)
+
+Every start records in `server.json` and `run.json` (`host_memory`, `server_time_zone`): the server's host-memory
+need per rank, every host NUMA node's `/sys/devices/system/node/node*/meminfo` (MemTotal, MemFree, file pages,
+SReclaimable, Shmem and the available estimate MemFree + Active(file) + Inactive(file) + SReclaimable) and
+`/proc/meminfo`, each leased GPU's NUMA node (KFD topology io_link), the check and the time zone (the server
+environment's `TZ`, else `/etc/localtime`: name, abbreviation, UTC offset), which the server's log timestamps use.
+
+- **Need.** `--host-memory-need-bytes N` per rank (a configuration's `server.host_memory_need_bytes`), or `auto`
+  (default): derived from the recipe's `--print-argv` record. For a TokenSpeed recipe with `--engram-host-table`,
+  the checkpoint's Engram tables read from `model.safetensors.index.json` and the shard headers (rows x (dim +
+  dim/32) bytes; rows / attention TP per rank for `--engram-host-table-layout sharded`, the table once per host for
+  `shared`), plus 5 GB a rank for TokenSpeed's retraction-snapshot pool. The two-GPU DP2TP2 configurations
+  (attention TP 1, sharded) pin the whole table on each rank: DeepSeek V4.1 Flash 1017's two tables
+  (384,006,168 and 384,016,682 rows x 264 B) are 202.76 GB, so 207.76 GB a rank, 415.5 GB for the server. A
+  reference-engine recipe needs 0 unless given (recorded, not checked).
+- **Before the spawn** the start is refused, status `host-memory-refused`, when a leased GPU's NUMA node cannot
+  hold the need of its ranks plus a margin (5 % of the node's MemTotal, or `--host-memory-margin-bytes`), or the
+  host's MemAvailable cannot hold every rank's need plus 5 % of its MemTotal. `--host-memory-scope host` checks
+  the host alone, as does a start whose GPUs the KFD topology gives no NUMA node. The default checks the GPUs' nodes because ranks are not CPU-bound on ROCm (TokenSpeed binds
+  NUMA-local CPUs on NVIDIA only) and night 1's C=128 load stalled on its GPUs' node 1 (about 51 GB free there)
+  while the host had 836 GB available.
+- **During the load** (spawn to readiness) the start is stopped, status `host-memory-stalled`, when a leased GPU's
+  node has less MemFree than the need still to pin there (the need less the server group's RssAnon + RssShmem)
+  plus the margin and, at the group's growth over the last `--host-memory-stall-seconds` (300 s; 0 turns it
+  off), the rest cannot be pinned before the readiness deadline. Night 1's load (about 60 MB/s) is stopped
+  300 s after the spawn instead of at the 2400 s timeout.
+- **Re-queue.** Both end `run` (and `start`) with exit status **76**, which `server-job.sh` and the GPU lease
+  pass on; `run.json` has `status` `host-memory-refused` or `host-memory-stalled` and `error` the one-line reason
+  (e.g. `host-memory: node 1 available 51.0 GB < need 2x 207.8 GB + margin 79.2 GB (MemFree 51.0 GB)`). Re-queue
+  such a job; any other non-zero status (1: `failed`, `server-died`, `client-failed`, a startup timeout, ...) is a
+  server or client failure.
+
 A reference-engine job, emitted and run under the host's GPU lease:
 
 ```bash
