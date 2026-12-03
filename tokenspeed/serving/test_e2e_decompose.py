@@ -622,7 +622,7 @@ def test_gap_table_parts_ratios_matched_batch_and_largest_excess() -> None:
     assert row["prefill_time_s"]["values"] == [25.0, 90.0] and abs(row["prefill_time_s"]["ratio_to_ref"][0] - 3.6) < 1e-12
     assert row["prefill_time_share"]["values"] == [0.25, 0.45]
     assert row["decode_rounds"]["values"][0] == 2000  # SGLang: Prometheus decode rounds, summed over ranks
-    assert row["decode_rounds"]["values"][1] == (10 * 40 - 50) + (10 * 40 - 30)  # TokenSpeed: lines x 40 - Prefill/Mix
+    assert row["decode_rounds"]["values"][1] == 10 * 40 + 10 * 40  # TokenSpeed: decode-only rounds = lines x 40
     assert abs(row["decode_round_ms"]["values"][0] - 1e3 * 130.0 / 2000) < 1e-9
     assert abs(row["prefix_cached_share"]["values"][0] - 16000 / 20000) < 1e-12 and row["prefix_cached_share"]["values"][1] == 0.96
     assert row["queue_time_mean_s"]["values"] == [1.0, None] and row["running_max"]["values"][1] == 12
@@ -657,6 +657,35 @@ def test_gap_table_parts_ratios_matched_batch_and_largest_excess() -> None:
                 assert "runs" in str(err) or "windows" in str(err)
             else:
                 raise AssertionError(f"no refusal for {specs}")
+
+
+def test_gap_table_decode_rounds_are_decode_lines_times_the_interval() -> None:
+    """TokenSpeed's batch logger counts every round and writes a Decode line on a count that is a multiple of the
+    interval only when that round is decode-only, so Decode lines x interval estimates the decode-only rounds with the
+    Prefill/Mix rounds already left out. On a synthetic two-rank log with known rounds (half of them Prefill, as at
+    C=384) gap_parts gives each rank's Prefill rounds exactly and its decode-only rounds within 5 %; the former
+    lines x interval - Prefill rounds took the Prefill rounds out twice. At interval 1 the count is exact."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        for interval in (40, 1):
+            lines, truth = lockstep_engine_log(T, rounds=16000 if interval > 1 else 2000, interval=interval,
+                                               p_prefill=0.5, jitter=0.0)
+            log.write_text("".join(lines))
+            end = max(e["ts"] for e in e2e.parse_lines(lines)) + 1
+            g = e2e.gap_parts(e2e.decompose(str(log), window=(T - 1, end), decode_log_interval=interval))
+            for r, t in truth.items():
+                x = g["ranks"][str(r)]
+                assert x["prefill_rounds"] == t["rounds_prefill"], (x["prefill_rounds"], t)
+                if interval == 1:
+                    assert x["decode_rounds"] == t["rounds_decode_only"] and x["decode_rounds_source"].startswith("exact")
+                    continue
+                assert abs(x["decode_rounds"] / t["rounds_decode_only"] - 1) < 0.05, (x["decode_rounds"], t)
+                assert x["decode_rounds"] - x["prefill_rounds"] < 0.2 * t["rounds_decode_only"]  # the former formula
+                assert x["decode_rounds_source"].startswith("approximate: decode-only rounds = Decode lines x 40")
+                assert x["decode_round_ms"] == 1e3 * x["decode_time_s"] / x["decode_rounds"]
+            assert g["all"]["decode_rounds"] == sum(x["decode_rounds"] for x in g["ranks"].values())
 
 
 def _accept_bench(path, rows):

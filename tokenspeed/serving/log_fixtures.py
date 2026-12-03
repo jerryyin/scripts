@@ -105,11 +105,13 @@ def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill
     Prefill round = 60 ms + 20 ms/request + 25 us/new token + 100 ns/cached token, decode round = 30 ms (10 running),
     each round +-`jitter` s of dispatch jitter (none at 0).
     Returns (lines, truth): truth per rank the seconds of own prefill, peer-wait (its decode rounds lasting a peer's
-    prefill) and decode, and the time from its first to its last Decode line."""
+    prefill) and decode, and the time from its first to its last Decode line, and over the whole log its rounds by
+    kind (rounds_prefill, rounds_decode_only)."""
     import random
     rng = random.Random(seed)
     t, lines = T, []
     hist, dec = [], {r: [] for r in range(ranks)}  # (t, dur, {rank: prefilled}) per round; Decode-line times
+    kinds = {r: {"rounds_prefill": 0, "rounds_decode_only": 0} for r in range(ranks)}
     for step in range(1, rounds + 1):
         cost = {}
         for r in range(ranks):
@@ -119,7 +121,10 @@ def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill
                 lines.append(batch(t + 0.0005 * r, "Prefill", r, new_seq=seq, new_token=tok, cached_token=cached,
                                    running_req=10))
                 cost[r] = 0.060 + 0.020 * seq + 25e-6 * tok + 100e-9 * cached
-            elif step % interval == 0:
+                kinds[r]["rounds_prefill"] += 1
+                continue
+            kinds[r]["rounds_decode_only"] += 1
+            if step % interval == 0:
                 lines.append(batch(t + 0.0005 * r, "Decode", r, running_req=10, gen=gen))
                 dec[r].append(t)
         dur = max([0.030] + list(cost.values())) + (rng.uniform(-jitter, jitter) if jitter else 0.0)
@@ -132,7 +137,7 @@ def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill
         for t0, dur, cost in hist:
             if lo <= t0 < hi:
                 d["prefill_s" if r in cost else "peer_wait_s" if cost else "decode_s"] += dur
-        truth[r] = d
+        truth[r] = {**d, **kinds[r]}
     return lines, truth
 
 

@@ -362,9 +362,15 @@ def gap_parts(run, pressure=None):
         if eng == "sglang":
             x["decode_rounds"], x["decode_rounds_source"] = m.get("decode_rounds"), "exact: Prometheus cuda_graph_passes{mode=decode_*}"
         elif eng == "tokenspeed" and interval and rk.get("decode_lines") is not None:
-            x["decode_rounds"] = max(rk["decode_lines"] * interval - (rk.get("prefill_chunks") or 0), 0)
-            x["decode_rounds_source"] = (f"approximate: Decode lines x {interval} (the round counter counts every "
-                                         "round) - Prefill/Mix rounds")
+            # TokenSpeed's batch logger (ts-control batch_log.rs) counts every round, Prefill/Mix included, and
+            # writes a Decode line for a round whose count is a multiple of the interval only when that round is
+            # decode-only: a Prefill/Mix round on such a count writes its own line instead. So one decode-only
+            # round in `interval` writes a line, and the Prefill/Mix rounds are already out of the line count.
+            x["decode_rounds"] = rk["decode_lines"] * interval
+            x["decode_rounds_source"] = ("exact: Decode lines (one per decode round)" if interval == 1 else
+                                         f"approximate: decode-only rounds = Decode lines x {interval} (the round "
+                                         "counter counts every round; a Decode line is written on a count that is a "
+                                         f"multiple of {interval} only when that round is decode-only)")
         elif eng == "vllm" and rk.get("step_records"):
             x["decode_rounds"] = rk["step_records"]
             x["decode_rounds_source"] = ("approximate: iteration_tokens_total records (one per engine-step stats record; "
