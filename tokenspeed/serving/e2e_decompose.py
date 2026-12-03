@@ -1496,6 +1496,43 @@ def engine_summary_lines(r):
     return "\n".join(out)
 
 
+def log_engine(log, year=None):
+    """Which server wrote ``log``, by its batch lines: "tokenspeed", "sglang" (scheduler Prefill/Decode batch lines),
+    "vllm" (periodic stats lines) or None (none of them). ``year`` completes vLLM's MM-DD stamps (the window's year;
+    default this year, as engine_logs.vllm_decompose); a stamp that year cannot hold (02-29 outside a leap year) is
+    still a vLLM line."""
+    import engine_logs as EL
+    with open(log, errors="replace") as fh:
+        lines = fh.readlines()
+    if any(e["kind"] in ("Prefill", "Mix", "Decode") for e in parse_lines(lines)):
+        return "tokenspeed"
+    if any(EL.SGL_RE.search(EL.ANSI.sub("", line)) for line in lines):
+        return "sglang"
+    year = year if year is not None else dt.datetime.now(dt.timezone.utc).year
+
+    def vllm_line(line):
+        try:
+            return EL.parse_vllm_line(line, year) is not None
+        except ValueError:  # the line matched; only its MM-DD has no date in `year`
+            return True
+    if any(vllm_line(line) for line in lines):
+        return "vllm"
+    return None
+
+
+def refuse_foreign_log(log, year=None):
+    """--engine tokenspeed on a log with no TokenSpeed batch line: one line naming the engine it looks like (``year``
+    as log_engine's)."""
+    engine = log_engine(log, year)
+    if engine == "tokenspeed":
+        return
+    hint = {"sglang": "it looks like an SGLang log (scheduler 'Prefill batch' / 'Decode batch' lines): give --engine "
+                      "sglang --decode-log-interval N",
+            "vllm": "it looks like a vLLM log (periodic stats lines): give --engine vllm (with --server-metrics)"}
+    raise SystemExit(f"e2e_decompose.py: --engine tokenspeed: {log} has no TokenSpeed batch line; "
+                     + hint.get(engine, "no SGLang or vLLM batch/stats line either"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", action="extend", nargs="+", default=[], help="server log slice(s) (repeatable)")
@@ -1656,6 +1693,8 @@ def main():
                 continue
             evs = r.pop("_events")
         else:
+            refuse_foreign_log(lg, a.log_year or (dt.datetime.fromtimestamp(win[0], dt.timezone.utc).year
+                                                   if win else None))
             r, evs = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval), None
         for w in r["warnings"]:
             print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
