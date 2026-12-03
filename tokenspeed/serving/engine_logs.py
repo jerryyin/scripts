@@ -19,10 +19,9 @@ SGLang (`python -m sglang.launch_server`; scheduler log lines `[YYYY-MM-DD HH:MM
     Prefill line's time to about a millisecond (time_refinement reports each rank's widest offset interval). A Decode
     line's "gen throughput" is the tokens of the decode rounds since the previous Decode line over that time; the
     tokens are estimated as interval x the mean #running-req of the two lines x accept len (exact only when the batch
-    held still; on the smoke run the estimates summed over a rank's ~580 Decode lines came within 0.2-0.5% of the
-    stamps' span), so a Decode line's time is the previous Decode line's plus that estimate, clamped to its own second and between the refined
-    Prefill lines around it (approximate; exact at --decode-log-interval 1, where one round's tokens are
-    #running-req x accept len).
+    held still; time_refinement sets the estimates' sum beside the stamps' span per rank), so a Decode line's time is
+    the previous Decode line's plus that estimate, clamped to its own second and between the refined Prefill lines
+    around it (approximate; exact at --decode-log-interval 1, where one round's tokens are #running-req x accept len).
   * The refined events go through e2e_decompose.decompose and batch_log's modes unchanged, with the SGLang count rule
     in batch_log.interval_fit (two consecutive Decode lines of a rank enclose exactly `interval` decode rounds plus
     the rank's own prefill rounds between them).
@@ -541,7 +540,7 @@ PARTS = [
     ("queueing", "#queue-req on lines; client TTFT", "exact: queue_time_seconds per rank (sum/count; percentiles bucketed); "
      "#queue-req on lines", "exact: request_queue_time_seconds per rank (sum/count); num_requests_waiting gauge (scrapes)"),
     ("running batch / slots", "exact: #running-req on lines", "exact on lines (Decode lines every interval rounds); "
-     "num_running_reqs gauge", "approximate: num_requests_running gauge (scrapes every ~0.33 s); stats lines every 10 s (all engines summed)"),
+     "num_running_reqs gauge", "approximate: num_requests_running gauge (scrape samples); stats lines every 10 s (all engines summed)"),
     ("KV use", "exact: #pages(active/cached/total) on Decode lines", "exact on lines: full token usage / #full token; "
      "token_usage, kv_used_tokens gauges", "approximate: kv_cache_usage_perc gauge (scrapes); KV offload bytes (umbp_transfer_bytes)"),
     ("prefix-cache hit share", "exact: event=ts_request_finished", "exact: realtime_tokens prefill_cache / (cache + compute)",
@@ -554,16 +553,15 @@ PARTS = [
 SETTINGS = {
     "sglang": "--decode-log-interval 1 (toolkit recipe RECIPE_DECODE_LOG_INTERVAL=1): one Decode line per decode round per "
               "rank, whose gen throughput then gives that round's time (#running-req x accept len / gen throughput) and "
-              "chains like the Prefill lines; at C=64 about 50-90 decode rounds/s/rank (10-25 ms rounds), each adding "
-              "SGLang's decode-stats pass (pool and cache counts, the Prometheus gauges with --enable-metrics) and one log "
-              "write, an estimated 50-200 us, i.e. about 0.5-2% of decode time; a breakdown run's setting: screen its cost "
-              "against the default before relying on it, never on a reported point",
+              "chains like the Prefill lines; every decode round then adds SGLang's decode-stats pass (pool and cache "
+              "counts, the Prometheus gauges with --enable-metrics) and one log write; a breakdown run's setting: screen "
+              "its cost against the default before relying on it, never on a reported point",
     "vllm": "a per-step record: VLLM_LOG_STATS_INTERVAL=1 (toolkit recipe RECIPE_LOG_STATS_INTERVAL=1) only shortens the "
             "stats lines to 1 s (still summed over engines, no step time); per-step times need vLLM's iteration-details "
             "logging (upstream ObservabilityConfig enable_logging_iteration_details, --enable-logging-iteration-details: "
-            "per step its context/generation requests and tokens and elapsed ms) if the image has it, or the torch "
-            "profiler; expected cost one log line per step per engine (~12-80 steps/s against 12-80 ms steps), under "
-            "0.5%; whether this image (vLLM 0.34.0rc1.dev897+g9c1d45c21, Rust frontend) has the flag is not verified",
+            "per step its context/generation requests and tokens and elapsed ms) where the image has it (`vllm serve "
+            "--help=all`), or the torch profiler; it adds one log line per step per engine: screen its cost against "
+            "the default before relying on it, never on a reported point",
 }
 
 

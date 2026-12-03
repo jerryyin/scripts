@@ -191,7 +191,7 @@ model and fit.
 
 ### Reference engines (`--engine sglang|vllm`, `engine_logs.py`)
 
-The breakdown above reads TokenSpeed's batch lines. `--engine` (default `tokenspeed`, unchanged) reads a vLLM or
+The breakdown above reads TokenSpeed's batch lines. `--engine` (default `tokenspeed`) reads a vLLM or
 SGLang server's records instead, over the same `--window-from-aiperf` window and per DP rank; `--server-metrics
 server_metrics_export.json` (AIPerf's scrapes of the engine's `/metrics`, beside `profile_export.jsonl`; with a router
 and the engine both scraped, the engine's endpoint is read, `--metrics-endpoint SUBSTR` picks another) or

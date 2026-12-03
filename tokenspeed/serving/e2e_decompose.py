@@ -1517,7 +1517,7 @@ def main():
     ap.add_argument("--out-json")
     eg = ap.add_argument_group("reference engines (engine_logs.py)")
     eg.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm"), default="tokenspeed",
-                    help="the server whose log --log is (default tokenspeed, unchanged). sglang: its scheduler batch "
+                    help="the server whose log --log is (default tokenspeed). sglang: its scheduler batch "
                          "lines (needs --decode-log-interval, SGLang's default 40), same fields and modes; vllm: its "
                          "stats lines and, per DP rank, its Prometheus metrics (--server-metrics)")
     eg.add_argument("--log-utc-offset", metavar="+HH:MM",
