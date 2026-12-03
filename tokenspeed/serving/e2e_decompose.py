@@ -1438,16 +1438,15 @@ def engine_run(a, i, lg, win):
         first, _, last = a.metrics_snapshot[i].partition(",")
         norm = EL.prom_snapshot_pair(open(first).read(), open(last).read())
     parts = EL.metric_parts(norm, a.engine) if norm else None
-    col = {"sglang": "sglang", "vllm": "vllm"}[a.engine]
-    sources = [{"part": x["part"], "source": x[col]} for x in EL.parts_table()]
+    sources = [{"part": x["part"], "source": x[a.engine]} for x in EL.parts_table()]
     if a.engine == "vllm":
         r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
         r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
                   "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
         return r
+    quality = {}
     with open(lg, errors="replace") as fh:
-        evs = [e for e in (EL.parse_sglang_line(x, off) for x in fh) if e is not None]
-    quality = EL.refine_sglang_times(evs, a.decode_log_interval)
+        evs = EL.parse_sglang_lines(fh, off, a.decode_log_interval, quality)
     r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval, events=evs,
                   count_rule="sglang")
     r.update({"engine": "sglang", "time_refinement": quality, "server_metrics": parts, "parts": sources,
