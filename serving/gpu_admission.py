@@ -577,6 +577,7 @@ def drm_vram_per_process(
     proc_root: Path,
     timer=_untimed,
     by_device: dict[int, dict[str, int]] | None = None,
+    shared: dict[int, int] | None = None,
 ) -> dict[int, int]:
     """Largest DRM fdinfo ``drm-memory-vram`` over the DRM clients each given PID holds.
 
@@ -587,6 +588,7 @@ def drm_vram_per_process(
     PID's largest VRAM per PCI device (fdinfo ``drm-pdev``) is also stored there.
     """
     held: dict[int, int] = {}
+    shared_held: dict[int, int] = {}
     for pid in pids:
         try:
             fdinfos = list((proc_root / str(pid) / "fdinfo").iterdir())
@@ -604,10 +606,19 @@ def drm_vram_per_process(
             amount, _, unit = fields["drm-memory-vram"].strip().partition(" ")
             scale = {"": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}[unit.strip()]
             held[pid] = max(held.get(pid, 0), int(amount) * scale)
+            if shared is not None and "drm-shared-vram" in fields:
+                # memory this fd shares (exported or imported dma-bufs): the importer pass's own-allocation bound
+                s_amount, _, s_unit = fields["drm-shared-vram"].strip().partition(" ")
+                s_scale = {"": 1, "KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}.get(s_unit.strip())
+                if s_scale is not None and s_amount.isdigit():
+                    shared_held[pid] = max(shared_held.get(pid, 0), int(s_amount) * s_scale)
             device = fields.get("drm-pdev", "").strip()
             if by_device is not None and device and int(amount) > 0:
                 devices = by_device.setdefault(pid, {})
                 devices[device] = max(devices.get(device, 0), int(amount) * scale)
+    if shared is not None:
+        # largest fdinfo drm-shared-vram per PID that holds VRAM (where the kernel reports it)
+        shared.update({pid: shared_held.get(pid, 0) for pid, vram in held.items() if vram > 0 and pid in shared_held})
     return {pid: vram for pid, vram in held.items() if vram > 0}
 
 
@@ -708,7 +719,13 @@ ADMISSIBILITY_RULE = (
     "the window attributes the KFD PIDs the first left unmatched in the same way within the larger of the "
     "match tolerance and 1 GiB (drm-vram-near: small own processes whose KFD and DRM VRAM differ by a fixed "
     "few hundred MiB), and drops that attribution from every KFD PID present in a sample that has more own KFD "
-    "PIDs than own processes (of that sample and the one before); attribution is made "
+    "PIDs than own processes (of that sample and the one before); a third pass (drm-vram-importer) gives an own "
+    "process that maps memory our own GPU processes exported (its DRM VRAM above 1 GiB, more than the KFD VRAM "
+    "of its candidate by no more than the VRAM our attributed KFD PIDs hold on the measured GPUs, as the "
+    "UMBP KV-offload server once vLLM registers its KV cache with it) the KFD PID left unmatched in that "
+    "sample that holds at most 1 GiB on every measured GPU (within the near bound of its DRM VRAM less its "
+    "drm-shared-vram where the sample records it), only when such KFD PIDs are no more than such processes, "
+    "and the same drop rule applies to it; attribution is made "
     "over the whole window before the checks (a "
     "KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window "
     "is open are not foreign, and a PID of the pre-window sample is foreign there only when no sample matches "
@@ -841,7 +858,8 @@ def own_processes(
             if pid not in tree:
                 tree.update(process_tree(pid, proc_root))
     by_device: dict[int, dict[str, int]] = {}
-    drm = drm_vram_per_process(tree, proc_root, timer, by_device)
+    shared: dict[int, int] = {}
+    drm = drm_vram_per_process(tree, proc_root, timer, by_device, shared)
     out: dict[int, dict[str, object]] = {}
     for pid, pgid in tree.items():
         kfd_open = False
@@ -862,6 +880,8 @@ def own_processes(
         except OSError:
             comm = "unknown"
         out[pid] = {"pgid": pgid, "comm": comm, "kfd_open": kfd_open, "drm_vram": drm.get(pid, 0)}
+        if pid in shared:
+            out[pid]["drm_shared_vram"] = shared[pid]
         if pid in by_device:
             out[pid]["drm_vram_by_pdev"] = dict(sorted(by_device[pid].items()))
     return out
@@ -1016,6 +1036,83 @@ def _attribute(
     for own, pid in sorted(paired.items()):
         if pid not in own_kfd:
             own_kfd[pid] = f"{label}:{own}"
+
+
+# The KFD VRAM an importing own process may hold itself (drm-vram-importer): at most a resident's.
+IMPORTER_MAX_KFD_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
+
+
+def _attribute_importers(
+    sample: dict, own_kfd: dict[int, str], gpu_ids: list[int], tolerance: float, slack: int
+) -> None:
+    """Add to ``own_kfd`` the KFD PIDs of own processes that map memory our own GPU processes exported.
+
+    Such a process (the UMBP KV-offload server, once vLLM registers its KV cache with it for IPC; toolkit port
+    fix of amd-tracking 312e8f30, whose verdicts called it foreign) has DRM fdinfo VRAM that counts the imported
+    memory while its KFD VRAM does not: DRM 129.8 GB, KFD 2-698 MB in night 1's vLLM C=256 window. An own process
+    is an importer in this sample when it holds /dev/kfd, more than IMPORTER_MAX_KFD_VRAM_BYTES of DRM VRAM and
+    no attributed KFD PID present keeps it (pairing within max(tolerance, slack) as the passes above). A
+    candidate is a KFD PID of the sample no pass attributed, holding at most IMPORTER_MAX_KFD_VRAM_BYTES on every
+    measured GPU, whose DRM-minus-KFD excess over the importer is no more than the VRAM the attributed KFD PIDs
+    present hold on the measured GPUs (what it can have imported from us) and, where the sample records the
+    importer's drm_shared_vram, within max(tolerance, slack) of its DRM VRAM less that shared VRAM. Candidates
+    are attributed only when they are no more than the importers (one-to-one, so a foreign PID can only be called
+    own in place of one of our importers, never beside them)."""
+    holders = {
+        pid: info
+        for pid, info in sample["own"].items()
+        if info["kfd_open"] and info["drm_vram"] >= OWN_MIN_DRM_VRAM_BYTES
+    }
+    vram = {pid: max(g["vram"] for g in row.values()) for pid, row in sample["kfd"].items()}
+    present = [pid for pid in sample["kfd"] if pid in own_kfd]
+
+    def near(drm: int, v: int) -> bool:
+        return bool(v) and abs(drm - v) <= max(tolerance * max(v, drm), slack)
+
+    # the own processes the attributed KFD PIDs present keep (one-to-one, nearest first)
+    # an importer an earlier sample paired keeps its KFD PID while that PID is present
+    kept = {
+        int(own_kfd[pid].split(":", 1)[1]) for pid in present if own_kfd[pid].startswith("drm-vram-importer:")
+    }
+    for pid in sorted(present, key=lambda pid: (-vram[pid], pid)):
+        if own_kfd[pid].startswith("drm-vram-importer:"):
+            continue
+        free = [own for own, info in holders.items() if own not in kept and near(int(info["drm_vram"]), vram[pid])]
+        if free:
+            kept.add(min(free, key=lambda own: (abs(int(holders[own]["drm_vram"]) - vram[pid]), own)))
+    importers = {
+        own: info
+        for own, info in holders.items()
+        if own not in kept and int(info["drm_vram"]) > IMPORTER_MAX_KFD_VRAM_BYTES
+    }
+    if not importers:
+        return
+    ours = sum(g["vram"] for pid in present for gpu, g in sample["kfd"][pid].items() if gpu in gpu_ids)
+    candidates: dict[int, list[int]] = {}
+    for pid, row in sample["kfd"].items():
+        if pid in own_kfd or vram[pid] > IMPORTER_MAX_KFD_VRAM_BYTES:
+            continue
+        fits = []
+        for own, info in importers.items():
+            drm = int(info["drm_vram"])
+            if drm - vram[pid] > ours:
+                continue
+            shared = info.get("drm_shared_vram")
+            if shared is not None and not near(drm - int(shared), vram[pid]):
+                continue
+            fits.append(own)
+        if fits:
+            candidates[pid] = fits
+    if not candidates or len(candidates) > len(importers):
+        return
+    paired: dict[int, int] = {}  # KFD PID -> importer
+    for pid in sorted(candidates, key=lambda pid: (-vram[pid], pid)):
+        own = next((own for own in sorted(candidates[pid]) if own not in paired.values()), None)
+        if own is None:
+            return  # more candidates than the importers they fit: this pass attributes none
+        paired[pid] = own
+    for pid, own in paired.items():
+        own_kfd[pid] = f"drm-vram-importer:{own}"
 
 
 ATTRIBUTION_MODES = ("drm-vram", "placement")
@@ -1232,6 +1329,25 @@ def window_verdict(
             if len(present) > counted:
                 for pid in present:
                     if own_kfd[pid].startswith("drm-vram-near:"):
+                        del own_kfd[pid]
+        # Third pass: own processes that map memory our own GPU processes exported (the UMBP KV-offload server
+        # once vLLM registers its KV cache with it for IPC) read far more DRM VRAM than their KFD VRAM, so no
+        # pass above can pair them; their KFD PID holds at most 1 GiB (IMPORTER_MAX_KFD_VRAM_BYTES).
+        for sample in samples:
+            if any(pid not in own_kfd for pid in sample["kfd"]):
+                _attribute_importers(sample, own_kfd, gpu_ids, tolerance, near_slack)
+        previous = set()
+        for sample in samples:
+            holders = {
+                pid
+                for pid, info in sample["own"].items()
+                if info["kfd_open"] and info["drm_vram"] >= OWN_MIN_DRM_VRAM_BYTES
+            }
+            present = [pid for pid in sample["kfd"] if pid in own_kfd]
+            counted, previous = len(holders | previous), holders
+            if len(present) > counted:
+                for pid in present:
+                    if own_kfd[pid].startswith("drm-vram-importer:"):
                         del own_kfd[pid]
     foreign_base = {pid: row for pid, row in base["kfd"].items() if pid not in own_kfd}
     residents = {
@@ -2913,6 +3029,29 @@ def rejudge_point(
             "windows": windows, "points": points}
 
 
+def window_summary(directory: Path) -> dict:
+    """rejudge_window of one recorded window, summarized beside its stored verdict: admissibility, violation kinds
+    and own KFD PIDs (the attribution) of each, and the sampler-gap rule's judgement of the re-derived one."""
+    directory = Path(directory)
+    verdict = rejudge_window(directory)
+    stored_path = directory / "verdict.json"
+    stored = json.loads(stored_path.read_text(encoding="utf-8")) if stored_path.is_file() else {}
+    return {
+        "window": str(directory),
+        "admissible": verdict.get("admissible"),
+        "violation_kinds": _violation_kinds(verdict),
+        "own_kfd_pids": (verdict.get("own") or {}).get("kfd_pids"),
+        "gap_rule_tolerated": (verdict.get("gap_rule") or {}).get("tolerated"),
+        "rejudged_from": (verdict.get("rejudged") or {}).get("from"),
+        "stored": {
+            "admissible": stored.get("admissible"),
+            "violation_kinds": _violation_kinds(stored) if stored else None,
+            "own_kfd_pids": (stored.get("own") or {}).get("kfd_pids"),
+            "gap_rule_tolerated": (stored.get("gap_rule") or {}).get("tolerated"),
+        },
+    }
+
+
 def _rejudge_main(argv: list[str]) -> int:
     import argparse
 
@@ -2922,8 +3061,13 @@ def _rejudge_main(argv: list[str]) -> int:
         "their point verdicts (LOAD_WINDOW_RULE) from the stored files, writing nothing; prints one JSON object "
         "per point; exit 0 when every point is admissible, 3 when not. " + SAMPLER_GAP_RULE,
     )
-    parser.add_argument("--point", type=Path, action="append", required=True,
+    parser.add_argument("--point", type=Path, action="append", default=[],
                         help="kept point directory (measure/NAME/admission/, load-window/; repeatable)")
+    parser.add_argument("--window", type=Path, action="append", default=[],
+                        help="any recorded window directory (a load, measurement or snapshot window; repeatable): "
+                        "one JSON object each, its verdict re-derived by rejudge_window beside the stored one's "
+                        "admissibility and violation kinds and the own KFD PIDs of each; exit 3 when one is not "
+                        "admissible (toolkit port addition)")
     parser.add_argument("--measure", action="append", default=None,
                         help="measure NAME (default: every measure/NAME/admission of the point; repeatable)")
     parser.add_argument("--samples", action="append", default=[], metavar="NAME=FILE",
@@ -2932,10 +3076,16 @@ def _rejudge_main(argv: list[str]) -> int:
     parser.add_argument("--rule-only", action="store_true",
                         help="omit the window verdicts' rule texts and per-PID details (summary fields only)")
     args = parser.parse_args(argv)
+    if not args.point and not args.window:
+        parser.error("give --point or --window")
     samples = {name: Path(path) for name, _, path in (item.partition("=") for item in args.samples)}
     if samples and len(args.point) != 1:
         parser.error("--samples needs exactly one --point")
     ok = True
+    for directory in args.window:
+        summary = window_summary(directory)
+        print(json.dumps(summary, sort_keys=True))
+        ok = ok and summary["admissible"] is True
     for directory in args.point:
         result = rejudge_point(directory, args.measure, samples)
         if args.rule_only:
