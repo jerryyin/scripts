@@ -70,11 +70,11 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"exec python3 {PORT} run", job)
 
     def test_vllm_target_configurations_emit_their_blocks_clients_and_host_need(self) -> None:
-        """The configurations of InferenceX's vLLM points 448424 (TP2 C=64), 448416 (DP2 C=128) and 448422 (DP2 +
-        UMBP C=384) emit a job, all clients: the recipe record is the InferenceX block (agentic.yaml at d490919c),
+        """The configurations of InferenceX's vLLM points 448424 (TP2 C=64), 448416 (DP2 C=128), 448419 (DP2 + UMBP
+        C=256) and 448422 (DP2 + UMBP C=384) emit a job, all clients: the recipe record is the InferenceX block (agentic.yaml at d490919c),
         the AgentX clients run at the point's concurrency for 600 s and 3600 s with its matrix entry's env, and the
         job passes the configuration's host-memory need: the Engram tables' larger per-rank share (night 1's vLLM
-        log: 384,014,094 rows x 264 B) rounded up to 10 MB, plus half the UMBP pool at C=384, scope host."""
+        log: 384,014,094 rows x 264 B) rounded up to 10 MB, plus half the UMBP pool at C=256 and C=384, scope host."""
         engram_rank = 384_014_094 * (256 + 256 // 32)
         engram_need = -(-engram_rank // 10_000_000) * 10_000_000
         router = {"ROUTER_METADATA": '{"name":"vllm-router","version":"0.1.14"}'}
@@ -85,6 +85,8 @@ class ManageServerPortTest(unittest.TestCase):
             "agentic-vllm-tp2-c64.json": ("vllm-dspark5-tp2.sh", 64, 1, 0, engram_need, {"KV_OFFLOADING": "none"}),
             "agentic-vllm-dp2-c128.json": ("vllm-dspark5-dp2.sh", 128, 2, 1, engram_need,
                                            {"KV_OFFLOADING": "none", **router}),
+            "agentic-vllm-dp2-umbp-c256.json": ("vllm-dspark5-dp2.sh", 256, 2, 1,
+                                                engram_need + 449_000_000_000 // 2, umbp),
             "agentic-vllm-dp2-umbp-c384.json": ("vllm-dspark5-dp2.sh", 384, 2, 1,
                                                 engram_need + 449_000_000_000 // 2, umbp),
         }
@@ -121,8 +123,8 @@ class ManageServerPortTest(unittest.TestCase):
                                      ("1", "2", "fp8_e4m3", "11"))
                     self.assertNotIn("--monokernel", argv)
                     self.assertIn("consistent_hash", record["frontend"]["argv"])
-                self.assertEqual("--kv-transfer-config" in argv, conc == 384)
-                if conc == 384:
+                self.assertEqual("--kv-transfer-config" in argv, conc in (256, 384))
+                if conc in (256, 384):
                     self.assertEqual(json.loads(value["--kv-transfer-config"])["kv_connector"], "UMBPStoreConnector")
                     self.assertEqual(record["service"]["env"]["UMBP_DRAM_CAPACITY"], "449000000000")
                 else:
