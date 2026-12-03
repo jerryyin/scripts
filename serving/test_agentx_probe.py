@@ -149,6 +149,30 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertEqual(v["summary"]["output"]["n"], 3)
             self.assertIn("| 256-384 | output tok/s/GPU | 3 |", done.stdout)
 
+    def test_candidate_estimators(self) -> None:
+        """--estimator cut predicts the cut itself; steady keeps the ramp's records and weighs the later ones to fill
+        the hour: with a horizon of the cut's own length every weight is 1, so its throughput is the cut's tokens
+        over the cut's duration and its P90 the cut's up to the weighted percentile's interpolation."""
+        records, _ = self.ix.load(TS384)
+        cut = AP.metrics(self.ix, AP.cut_records(records, 1200), 2)
+        full_weight = AP.steady(records, 2, 1200, 600, horizon_s=1200)  # weight (1200-600)/(1200-600) = 1
+        self.assertAlmostEqual(full_weight["output"], cut["output"] * cut["duration_s"] / (1200 + cut["duration_s"]
+                               - 1200), places=6)
+        self.assertAlmostEqual(full_weight["p90"], cut["p90"], delta=0.05 * cut["p90"])
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a, b = self.point(tmp, "a", TS384, 384), self.point(tmp, "b", TS384, 384, osl_scale=2)
+            out = tmp / "v.json"
+            done = self.run_tool("--json", str(out), "validate", "--estimator", "cut", f"x={a}", f"y={b}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = {r["name"]: r for r in json.loads(out.read_text())["rows"]}
+            for m in AP.METRICS:
+                self.assertAlmostEqual(rows["a"]["prediction"][m], cut[m], places=9)
+            done = self.run_tool("--json", str(out), "validate", "--estimator", "steady", "--ramp-s", "600",
+                                 f"x={a}", f"y={b}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("ranking (steady estimate)", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,8 +38,12 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    bias and worst; the ranking agreement among configurations at each concurrency,
                                    over all pairs of points of different configurations and over the pairs whose full
                                    values differ by more than F (default 0.03, about a full run's own repetition spread)
-                                   compared on the plain cut (a common ratio does not reorder points); --band LO:HI
-                                   adds the summary and ranking over LO <= C <= HI
+                                   compared on the plain cut, or the steady estimate for the steady estimators (a
+                                   common ratio does not reorder points); --band LO:HI
+                                   adds the summary and ranking over LO <= C <= HI; --estimator picks the
+                                   probe (calibrated-cut) or a candidate it was judged against: cut (no
+                                   calibration), steady (steady(): the records after --ramp-s stand for the rest
+                                   of the hour, no calibration) and calibrated-steady
 
 --inferencex DIR (default: $INFERENCEX_E2E, else the inferencex-e2e directory of $INFERENCEX_ROOT) is the InferenceX
 checkout's inferencex-e2e directory whose code computes every metric. --json OUT writes the mode's result.
@@ -136,7 +140,55 @@ def metrics(ix, records: list[dict], gpus: int) -> dict:
             "requests": len(records), "duration_s": tput["duration_seconds"]}
 
 
-def load_point(ix, point: dict, cuts: list[float]) -> dict:
+def steady(records: list[dict], gpus: int, seconds: float, ramp_s: float, horizon_s: float = 3600.0) -> dict:
+    """--estimator steady: the cut's records extended to the full profile without a calibration. Records that
+    completed in [t0 + ramp_s, t0 + seconds] (the steady state after the ramp) stand for the hour after the ramp,
+    each weighted (horizon_s - ramp_s) / (seconds - ramp_s); the ramp's records weigh 1. Throughput is the weighted
+    tokens over horizon_s + (the cut's duration - seconds); P90 interactivity is 1 / the weighted 90th percentile
+    of the per-request ITL InferenceX's interactivity reads (full-response where records have it; midpoint
+    weighted percentile)."""
+    kept = cut_records(records, seconds)
+    t0 = t0_of(records)
+
+    def value(r, key):
+        v = (r.get("metrics") or {}).get(key)
+        v = v.get("value") if isinstance(v, dict) else v
+        return float(v) if isinstance(v, (int, float)) else None
+
+    weight = (horizon_s - ramp_s) / (seconds - ramp_s)
+    start = min(int(r["metadata"]["request_start_ns"]) for r in kept)
+    end = max(int(r["metadata"]["request_end_ns"]) for r in kept)
+    duration = horizon_s + ((end - start) / 1e9 - seconds)
+    itl_key = ("full_response_inter_token_latency"
+               if any(value(r, "full_response_inter_token_latency") is not None for r in kept) else "inter_token_latency")
+    tokens = out_tokens = 0.0
+    itls = []
+    for r in kept:
+        w = weight if int(r["metadata"]["request_end_ns"]) >= t0 + ramp_s * 1e9 else 1.0
+        isl, osl = value(r, "input_sequence_length") or 0, value(r, "output_sequence_length") or 0
+        tokens += w * (isl + osl)
+        out_tokens += w * osl
+        itl = value(r, itl_key)
+        if itl is not None and itl > 0:
+            itls.append((itl, w))
+    itls.sort()
+    total_w = sum(w for _, w in itls)
+    acc, positions = 0.0, []
+    for _, w in itls:
+        positions.append((acc + w / 2) / total_w)
+        acc += w
+    p90 = itls[-1][0]
+    for (v0, _), (v1, _), q0, q1 in zip(itls, itls[1:], positions, positions[1:]):
+        if q0 <= 0.9 <= q1:
+            p90 = v0 + (v1 - v0) * (0.9 - q0) / (q1 - q0)
+            break
+    else:
+        if positions and 0.9 < positions[0]:
+            p90 = itls[0][0]
+    return {"total": tokens / duration / gpus, "output": out_tokens / duration / gpus, "p90": 1000.0 / p90}
+
+
+def load_point(ix, point: dict, cuts: list[float], ramp_s: float | None = None) -> dict:
     agg = json.loads(Path(point["aggregate"]).read_text())
     records, _ = ix.load(Path(point["export"]))
     gpus, conc = agg["num_gpus"], agg["conc"]
@@ -147,7 +199,8 @@ def load_point(ix, point: dict, cuts: list[float]) -> dict:
                   f"{s}_{m}": v for m, st in agg["request_metrics"]["latency"].items() for s, v in st.items()}}, "p90")}
     return {**point, "conc": conc, "gpus": gpus, "framework": agg.get("framework"), "full": full,
             "aggregate_values": stored,
-            "cuts": {f"{c:g}": metrics(ix, cut_records(records, c), gpus) for c in cuts}}
+            "cuts": {f"{c:g}": metrics(ix, cut_records(records, c), gpus) for c in cuts},
+            "steady": {f"{c:g}": steady(records, gpus, c, ramp_s) for c in cuts} if ramp_s is not None else {}}
 
 
 def verify(ix, point: dict) -> dict:
@@ -175,13 +228,14 @@ def verify(ix, point: dict) -> dict:
             "aggregate": theirs, "differ": differ, "equal": not differ}
 
 
-def ratio_table(points: list[dict], key: str) -> dict:
-    """Per concurrency: the median cut / full ratio per metric over ``points`` and the points' own ratios."""
+def ratio_table(points: list[dict], key: str, source: str = "cuts") -> dict:
+    """Per concurrency: the median cut / full ratio per metric over ``points`` and the points' own ratios
+    (``source`` "steady": of the steady estimate)."""
     out: dict[str, dict] = {}
     for p in points:
         out.setdefault(str(p["conc"]), {"points": []})["points"].append(
             {"name": p["name"], "config": p["config"], "framework": p["framework"],
-             "ratio": {m: p["cuts"][key][m] / p["full"][m] for m in METRICS},
+             "ratio": {m: p[source][key][m] / p["full"][m] for m in METRICS},
              "cut_output": p["cuts"][key]["output"]})
     for row in out.values():
         row["ratio"] = {m: statistics.median(q["ratio"][m] for q in row["points"]) for m in METRICS}
@@ -223,7 +277,7 @@ def errors(points: list[dict], preds: dict[str, dict], bands: list[tuple[int, in
             "summary_by_band": by_band}
 
 
-def ranking(points: list[dict], key: str, resolve: float) -> dict:
+def ranking(points: list[dict], key: str, resolve: float, source: str = "cuts") -> dict:
     """Pairs of points of different configurations at one concurrency ordered the same by the cut as by the full
     values, per metric: over all pairs and over those whose full values differ by more than ``resolve``."""
     out = {"all": [0, 0], "resolved": [0, 0], "misordered": []}
@@ -232,7 +286,7 @@ def ranking(points: list[dict], key: str, resolve: float) -> dict:
             continue
         for m in METRICS:
             d = a["full"][m] / b["full"][m] - 1
-            same = (d > 0) == (a["cuts"][key][m] > b["cuts"][key][m]) and d != 0
+            same = (d > 0) == (a[source][key][m] > b[source][key][m]) and d != 0
             out["all"][0] += same
             out["all"][1] += 1
             if abs(d) > resolve:
@@ -241,20 +295,32 @@ def ranking(points: list[dict], key: str, resolve: float) -> dict:
                 if not same:
                     out["misordered"].append({"conc": a["conc"], "metric": m, "a": a["name"], "b": b["name"],
                                               "full_a_over_b": 1 + d,
-                                              "cut_a_over_b": a["cuts"][key][m] / b["cuts"][key][m]})
+                                              "cut_a_over_b": a[source][key][m] / b[source][key][m]})
     return out
 
 
-def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int, int]] | None = None) -> dict:
+ESTIMATORS = ("calibrated-cut", "cut", "steady", "calibrated-steady")
+
+
+def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int, int]] | None = None,
+             estimator: str = "calibrated-cut") -> dict:
+    """``estimator``: calibrated-cut (the probe: cut / the other configurations' ratio at the point's concurrency),
+    cut (the cut itself), steady (steady(), no calibration) or calibrated-steady (steady / their ratio)."""
+    source = "steady" if estimator.endswith("steady") else "cuts"
     preds = {}
     for p in points:
+        if not estimator.startswith("calibrated"):
+            preds[p["name"]] = {m: p[source][key][m] for m in METRICS}
+            continue
         others = [q for q in points if q["conc"] == p["conc"] and q["config"] != p["config"]]
         if others:
-            row = ratio_table(others, key)[str(p["conc"])]
-            preds[p["name"]] = predict_one(p["cuts"][key], row)["prediction"]
-    return {"cut_s": float(key), "rule": CUT_RULE, **errors(points, preds, bands),
-            "ranking": ranking(points, key, resolve), "ranking_by_band": {
-                f"{lo}-{hi}": ranking([p for p in points if lo <= p["conc"] <= hi], key, resolve) for lo, hi in bands or []},
+            row = ratio_table(others, key, source)[str(p["conc"])]
+            pred = {m: p[source][key][m] / row["ratio"][m] for m in METRICS}
+            preds[p["name"]] = pred
+    return {"cut_s": float(key), "rule": CUT_RULE, "estimator": estimator, **errors(points, preds, bands),
+            "ranking": ranking(points, key, resolve, source), "ranking_by_band": {
+                f"{lo}-{hi}": ranking([p for p in points if lo <= p["conc"] <= hi], key, resolve, source)
+                for lo, hi in bands or []},
             "resolve": resolve}
 
 
@@ -263,7 +329,7 @@ def pct(x) -> str:
 
 
 def markdown_validate(v: dict) -> str:
-    lines = [f"cut {v['cut_s']:g} s, leave-one-configuration-out", "",
+    lines = [f"cut {v['cut_s']:g} s, estimator {v['estimator']} (calibrated: leave one configuration out)", "",
              "| C | GPUs | point | configuration | full total | full output | full P90 | pred total | pred output | "
              "pred P90 | err total | err output | err P90 |", "|" + "---|" * 13]
     for r in sorted(v["rows"], key=lambda r: (r["conc"], r["config"] or "", r["name"])):
@@ -283,7 +349,8 @@ def markdown_validate(v: dict) -> str:
                 lines.append(f"| {conc} | {LABELS[m]} | {s['n']} | {100 * s['mean_abs']:.1f}% | {pct(s['bias'])} | "
                              f"{pct(s['worst'])} |")
     rk = v["ranking"]
-    lines += ["", f"ranking (plain cut): {rk['all'][0]}/{rk['all'][1]} pairs ordered as the full values; "
+    source = "steady estimate" if v["estimator"].endswith("steady") else "plain cut"
+    lines += ["", f"ranking ({source}): {rk['all'][0]}/{rk['all'][1]} pairs ordered as the full values; "
               f"{rk['resolved'][0]}/{rk['resolved'][1]} of the pairs whose full values differ by more than "
               f"{100 * v['resolve']:g}%"]
     for band, r in v["ranking_by_band"].items():
@@ -314,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
     va = sub.add_parser("validate")
     va.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
     va.add_argument("--resolve", type=float, default=DEFAULT_RESOLVE)
+    va.add_argument("--estimator", choices=ESTIMATORS, default="calibrated-cut",
+                    help="the probe (calibrated-cut, default) or a candidate it was judged against")
+    va.add_argument("--ramp-s", type=float, default=600.0, help="steady estimators: the ramp left as measured")
     va.add_argument("--band", action="append", default=[], metavar="LO:HI",
                     help="also summarize the points with LO <= C <= HI (repeatable)")
     va.add_argument("points", nargs="+", metavar="CONFIG=POINT")
@@ -364,9 +434,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  warning: {pred['warning']}")
     else:
         key = f"{args.cut_s:g}"
-        points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
+        ramp = args.ramp_s if args.estimator.endswith("steady") else None
+        points = [load_point(ix, parse_point(p, True), [args.cut_s], ramp) for p in args.points]
         bands = [tuple(int(x) for x in b.split(":")) for b in args.band]
-        result = validate(points, key, args.resolve, bands)
+        result = validate(points, key, args.resolve, bands, args.estimator)
         print(markdown_validate(result), end="")
     if args.json:
         args.json.write_text(json.dumps(result, indent=1, sort_keys=True, default=str) + "\n")
