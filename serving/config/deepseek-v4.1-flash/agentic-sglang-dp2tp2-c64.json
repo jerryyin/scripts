@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "SGLang with InferenceX's recipe of its published point 448180 (DeepSeek V4.1 Flash MI355X FP4 AgentX, SGLang TP2 + DP2 attention behind the SGLang Model Gateway cache_aware dp-aware, C=64, 2 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-sglang-agentic-dspark, override_tp2_c64_dp, image lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111, which the registry resolved on 2026-12-03 to sha256:190c60d49255f084121606f63728265c27dfd98acbfa3eb4996928c128b57a1c): recipe sglang-dspark5-dp2tp2.sh (serving/recipes, --recipe-root) at RECIPE_CONC=64 with InferenceX's forced acceptance 3.51 (SGLANG_SIMULATE_ACC_*). The server job needs SGLANG_ENV_FILE (the image runtime's runtime.env) in its environment (an --env-file). Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client); the client env is the block's benchmark env.",
+  "description": "SGLang with InferenceX's recipe of its published point 448180 (DeepSeek V4.1 Flash MI355X FP4 AgentX, SGLang TP2 + DP2 attention behind the SGLang Model Gateway cache_aware dp-aware, C=64, 2 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-sglang-agentic-dspark, override_tp2_c64_dp, image lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111, which the registry resolved on 2026-12-03 to sha256:190c60d49255f084121606f63728265c27dfd98acbfa3eb4996928c128b57a1c): recipe sglang-dspark5-dp2tp2.sh (serving/recipes, --recipe-root) at RECIPE_CONC=64 with InferenceX's forced acceptance 3.51 (SGLANG_SIMULATE_ACC_*). The server job needs SGLANG_ENV_FILE (the image runtime's runtime.env) in its environment (an --env-file). Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client); the client env is the block's benchmark env. Readiness is the gateway's /readiness (503 until a healthy worker is registered): its /health answers 200 before the background worker registration ends, and a request in that second gets 503.",
   "model": "deepseek-v4.1-flash",
   "gpu_count": 2,
   "recipe": "sglang-dspark5-dp2tp2.sh",
@@ -11,7 +11,7 @@
   "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
   "server": {
     "port": 31980,
-    "health_path": "/health",
+    "health_path": "/readiness",
     "timeout_seconds": 3600,
     "poll_seconds": 5,
     "stop_grace_seconds": 120,

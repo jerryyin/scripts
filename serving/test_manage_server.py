@@ -42,10 +42,11 @@ class ManageServerPortTest(unittest.TestCase):
 
     def test_reference_configurations_emit_jobs(self) -> None:
         cases = {
-            "agentic-vllm-dp2-umbp-c256.json": ("vllm", "smoke-agentic-c256", "vllm-dspark5-dp2.sh"),
-            "agentic-sglang-dp2tp2-c64.json": ("sglang", "smoke-agentic-c64", "sglang-dspark5-dp2tp2.sh"),
+            "agentic-vllm-dp2-umbp-c256.json": ("vllm", "smoke-agentic-c256", "vllm-dspark5-dp2.sh", "/health"),
+            # The Model Gateway's /health is 200 before its worker registration ends; /readiness waits for it.
+            "agentic-sglang-dp2tp2-c64.json": ("sglang", "smoke-agentic-c64", "sglang-dspark5-dp2tp2.sh", "/readiness"),
         }
-        for config, (engine, client, recipe) in cases.items():
+        for config, (engine, client, recipe, health) in cases.items():
             with self.subTest(config=config), tempfile.TemporaryDirectory() as name:
                 tmp = Path(name)
                 done = self.emit(tmp, config, "--client", "smoke", "--client", client)
@@ -64,7 +65,7 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"# {engine} recipe: it starts no ts", job)
                 self.assertIn(f"export AMD_TRACKING_ROOT={Path(AMD).resolve()}", job)
                 self.assertIn(f"--measure-repo serving-tools={HERE}", job)
-                self.assertIn(f"--health-url http://127.0.0.1:32300/health", job)
+                self.assertIn(f"--health-url http://127.0.0.1:32300{health}", job)
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
