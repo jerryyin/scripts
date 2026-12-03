@@ -19,3 +19,7 @@ histogram), every scraped endpoint's series with only the statistics `engine_log
 (its `share_le_*`). Both vLLM endpoints (router 32300, engine 32301) stay, for the endpoint rule.
 `cut_aiperf_export.py --check CUT FULL ENGINE` sets `engine_logs.metric_parts` and the endpoint choice on a cut beside
 the full export: on these cuts every field they give (those the tests assert among them) equals the full export's.
+
+`cut_aiperf_export.py --records SOURCE OUT N` cuts an AIPerf `profile_export.jsonl` instead: every Nth record and every
+record with an error or without an input length, with only the fields InferenceX's request metrics read; its
+fixtures are `serving/fixtures/agentx-probe/` (README there).
