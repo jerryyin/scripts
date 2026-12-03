@@ -42,10 +42,14 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            of a session reach the rank that holds their prefix. --requests NAME=N (a window's request
            count from the client, e.g. AIPerf's profiled requests) adds prefilled and cached tokens per
            request on that window's "all" row. With --json the output is {"spread": ..., "tokens": ...}.
-       batch_log.py line-gaps THRESHOLD_S LOG [LOG ...] [--out-json PATH]
+       batch_log.py line-gaps THRESHOLD_S LOG [LOG ...] [--window START,END] [--summary S[,S...]]
+                    [--out-json PATH]
            per log and attention-DP rank, every gap above THRESHOLD_S seconds between consecutive
            Prefill/Mix/Decode lines of that rank, with both lines' kinds and log timestamps (the times of
-           prefill-chunk stalls, e.g. as bounds of a GPU-activity window).
+           prefill-chunk stalls, e.g. as bounds of a GPU-activity window). --window keeps the gaps whose
+           two lines both lie in [START, END] (ISO 8601, e.g. an AIPerf profiling window); --summary adds,
+           per log and rank and for each threshold S (>= THRESHOLD_S), the count and summed seconds of the
+           kept gaps of at least S s ("summary" in --out-json, which then holds {"gaps", "summary"}).
        batch_log.py prefill LOG [LOG ...] (--benchmark-json BJ | --window NAME=START,END ...
                     --prompt-tokens L --requests B) [--chunk-cost] [--tail] [--out-json PATH]
            prefill points (one wave of B simultaneous requests of L prompt tokens, one output token)
@@ -477,6 +481,28 @@ def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40):
     return out
 
 
+def parse_iso_utc(text):
+    """Epoch seconds of an ISO 8601 time as line_gaps writes it (UTC when it carries no offset)."""
+    t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).timestamp()
+
+
+def line_gaps_in_window(gaps, start, end):
+    """The gaps of line_gaps whose two lines both lie in [start, end] (epoch seconds)."""
+    return [g for g in gaps if start <= parse_iso_utc(g["from_utc"]) and parse_iso_utc(g["to_utc"]) <= end]
+
+
+def line_gaps_summary(gaps, thresholds):
+    """Per "LOG rank R" and threshold S: the count and summed seconds of the gaps of at least S s."""
+    keys = list(dict.fromkeys(f"{g['log']} rank {g['rank']}" for g in gaps))
+    out = {}
+    for key in keys:
+        sel = [g for g in gaps if f"{g['log']} rank {g['rank']}" == key]
+        out[key] = {f">={t:g}s": {"n": sum(1 for g in sel if g["gap_s"] >= t),
+                                  "sum_s": sum(g["gap_s"] for g in sel if g["gap_s"] >= t)} for t in thresholds}
+    return out
+
+
 def line_gap_lines(gaps):
     return [f"{g['log']} rank {g['rank']} {g['from_kind']} -> {g['to_kind']} {g['from_utc']} -> {g['to_utc']} "
             f"{g['gap_s']:.2f}s" for g in gaps]
@@ -489,13 +515,30 @@ def line_gaps_main(argv):
     ap.add_argument("threshold", type=float, metavar="THRESHOLD_S")
     ap.add_argument("log", nargs="+")
     ap.add_argument("--out-json")
+    ap.add_argument("--window", metavar="START,END",
+                    help="keep the gaps whose two lines lie in [START, END] (ISO 8601; UTC without an offset)")
+    ap.add_argument("--summary", metavar="S[,S...]",
+                    help="per log and rank, the count and summed seconds of the gaps of at least each S s")
     add_engine_args(ap)
     a = ap.parse_args(argv)
     apply_record_time_zone(a, a.log)
     gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval)
+    if a.window:
+        start, sep, end = a.window.partition(",")
+        if not sep:
+            ap.error("--window needs START,END")
+        gaps = line_gaps_in_window(gaps, parse_iso_utc(start), parse_iso_utc(end))
+    summary = None
+    if a.summary:
+        thresholds = [float(x) for x in a.summary.split(",")]
+        if min(thresholds) < a.threshold:
+            ap.error("--summary thresholds must be at least THRESHOLD_S")
+        summary = line_gaps_summary(gaps, thresholds)
     if a.out_json:
-        json.dump(gaps, open(a.out_json, "w"), indent=1)
+        json.dump(gaps if summary is None else {"gaps": gaps, "summary": summary}, open(a.out_json, "w"), indent=1)
     print("\n".join(line_gap_lines(gaps)))
+    for key, row in (summary or {}).items():
+        print(f"summary {key} " + " ".join(f"{t}: n={v['n']} sum={v['sum_s']:.1f}s" for t, v in row.items()))
     return 0
 
 
