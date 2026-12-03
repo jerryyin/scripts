@@ -26,27 +26,25 @@ configuration's clients, on the same load); run --require-tokenspeed-commit SHA 
 refuse to start (status tokenspeed-source-refused, nothing started) unless --tokenspeed-source is at SHA / has no
 change, recorded in run.json tokenspeed_source_check (with --config they are passed into the run, so an emitted
 job checks when it executes); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
-and runs it, and runs nothing. facts RUN_DIR ... [--markdown] [--recompute] reads finished run dirs
-(run_facts(): status, clients, load and measurement window attribution, start attempts and
-abort.json, KV capacity, the server log's layout and MoE kernel lines, batch_log, degeneracy) and
-writes nothing.
+and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
+acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
 
 Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
 skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
-owner of server start/stop and of the serving job from that commit on. Differences, everything else unchanged:
-- It runs outside amd-tracking: the amd-tracking checkout whose gpu_admission.py, measurement_record.py,
-  run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity}
-  it uses is AMD_TRACKING_ROOT (default: the checkout holding this file, as in the original's place). An
-  emitted job exports the value it was emitted with.
+owner of server start/stop and of the serving job. Its differences from that file:
+- AMD_TRACKING_ROOT (required) names the amd-tracking checkout whose gpu_admission.py, measurement_record.py,
+  run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
+  uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
+  checkout holding it. An emitted job exports the value it was emitted with.
 - run --config --recipe-root DIR: the configuration's recipe is DIR/<model>/<recipe> (default amd-tracking's
   apps/inference_engine_benchmark/recipes), e.g. this directory's recipes/ for the reference engines'
-  (vLLM, SGLang) recipes; a recipe's siblings DIR/<model>/*-common.sh and the DIR/*-common.sh it sources are
-  recorded as before.
+  (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh and a
+  DIR/*-common.sh the recipe itself sources (`/../NAME`).
 - Reference-engine recipes: a recipe whose --print-argv record names an "engine" other than tokenspeed
   (recipes/reference-recipe-common.sh) starts no `ts`, so its emitted job does not require TS_BIN; its
   "metrics_url" is the engine's Prometheus endpoint of the infx-agentic clients (AIPERF_SERVER_METRICS_URLS)
   and an infx-agentic client's framework must be that engine; AIPERF_REQUIRED_SERVER_METRIC_PREFIX is
-  "<framework>:" (tokenspeed: as before).
+  "<framework>:".
 - With --config, the toolkit checkout holding this file is a measured repository (--measure-repo
   serving-tools=...) beside amd-tracking.
 """
@@ -73,14 +71,24 @@ from pathlib import Path
 
 
 
+# Where amd-tracking keeps this file; a copy there uses the checkout holding it.
+AMD_TRACKING_PLACE = ("skills", "inference_engine", "benchmark", "scripts")
+
+
 def amd_tracking_root() -> Path:
-    """The amd-tracking checkout this script uses: AMD_TRACKING_ROOT, else the one holding this file."""
+    """The amd-tracking checkout this script uses: AMD_TRACKING_ROOT, required unless this file is in
+    amd-tracking's own place (AMD_TRACKING_PLACE), where it is the checkout holding the file."""
     configured = os.environ.get("AMD_TRACKING_ROOT")
+    here = Path(__file__).resolve().parent
     if configured:
         root = Path(configured).resolve()
+    elif here.parts[-len(AMD_TRACKING_PLACE):] == AMD_TRACKING_PLACE:
+        root = here.parents[len(AMD_TRACKING_PLACE) - 1]
     else:
-        parents = Path(__file__).resolve().parents
-        root = parents[4] if len(parents) > 4 else Path("/nonexistent-amd-tracking")
+        raise SystemExit(
+            "manage_server.py: set AMD_TRACKING_ROOT to the amd-tracking checkout it uses "
+            "(apps/shared/gpu_admission.py, measurement_record.py, the EvalScope matrix, config/)"
+        )
     if not (root / "apps/shared/gpu_admission.py").is_file():
         raise SystemExit(
             f"manage_server.py: {root} is not an amd-tracking checkout (apps/shared/gpu_admission.py); "
@@ -2243,12 +2251,11 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     resolved = recipe_print_argv(recipe, server_env)
     engine = resolved.get("engine") or "tokenspeed"
     for client in config["clients"]:
-        if client["kind"] == "infx-agentic" and client["name"] in selected:
-            if client.get("framework", "tokenspeed") != engine:
-                raise ValueError(
-                    f"{config_path.name}: {client['name']}: framework {client.get('framework', 'tokenspeed')} "
-                    f"is not the recipe's engine {engine}"
-                )
+        framework = client.get("framework", "tokenspeed")
+        if client["kind"] == "infx-agentic" and client["name"] in selected and framework != engine:
+            raise ValueError(
+                f"{config_path.name}: {client['name']}: framework {framework} is not the recipe's engine {engine}"
+            )
     dist_init_addr = derived_dist_init_addr(args.server_port, server["port"], server_env, resolved)
     if dist_init_addr is not None:
         server_env["DIST_INIT_ADDR"] = dist_init_addr
