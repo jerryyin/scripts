@@ -1,8 +1,8 @@
 """Reference-engine recipes (InferenceX's DeepSeek V4.1 Flash recipes for vLLM and SGLang): argv per concurrency,
 the --print-argv record manage_server.py reads, and the supervisor of the router and sidecar layouts. No GPU.
 
-Ported from lightseekorg/amd-tracking apps/inference_engine_benchmark/tests/test_reference_recipes.py at
-312e8f3099daeebd3105280acee3369d1f104b16 (its vLLM and SGLang cases), with the layouts added here.
+The vLLM and SGLang cases of lightseekorg/amd-tracking apps/inference_engine_benchmark/tests/test_reference_recipes.py
+at 312e8f3099daeebd3105280acee3369d1f104b16, and the router and sidecar layouts' cases.
 """
 
 from __future__ import annotations
