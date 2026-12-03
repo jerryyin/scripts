@@ -11,6 +11,7 @@ Development setup, execution infrastructure, and GPU engineering tools.
 | [profiling](profiling/README.md) | Hardware trace capture, analysis, and event replay |
 | [am](am/README.md) | AM/FFM simulator execution, downloads, and instruction trace analysis |
 | [board](board/README.md) | GPU access coordination and board preparation |
+| [serving](serving/README.md) | Serving an inference engine for a measurement: server start/stop and the job of server, clients and admission windows; reference-engine (vLLM, SGLang) recipes and serving configurations |
 | `triton`, `iree`, `llvm`, `tokenspeed` | Project experiments, reproducers, analysis, build configuration, and project-specific benchmarks (for example [tokenspeed](tokenspeed/README.md), `iree/thirdparty_bench/`) |
 | [numerics](numerics/README.md) | Numerical comparison and test-data generation |
 | `archive` | Historical workflows |
