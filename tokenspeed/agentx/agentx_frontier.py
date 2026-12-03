@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Plot and tabulate InferenceX AgentX points as throughput per GPU against interactivity.
+
+    agentx_frontier.py --point SERIES=RESULT.json [--point ...] [--published TABLE.json]
+                       [--x intvty|e2e_norm_intvty] [--min-conc N] [--max-conc N]
+                       [--title TEXT] [--out PNG] [--csv CSV]
+
+--point: one InferenceX AgentX result (the `agentic-c<N>.json` that `python3 -m infx.bench agentic`
+writes, scored by `process_agentic_result`), in the series SERIES ("tokenspeed", "vllm",
+"tokenspeed ep8", ...). A glob is expanded. --published: a `table.json` of the dashboard rows
+(the reference_table.py reader's output: rows with engine, gpus, conc, tput_per_gpu,
+intvty_p90, date); its rows are drawn hollow in their engine's colour and listed in the CSV.
+
+Y is total (input plus output) tokens/s per GPU, on a log scale; X is P90 interactivity,
+1 / P90 inter-token latency (`--x intvty`, the dashboard's default) or the P90
+end-to-end-normalized interactivity (`--x e2e_norm_intvty`). Each series' Pareto frontier is
+drawn as a line (walking from high to low interactivity, a point joins when it raises
+throughput); points off it are drawn faded. Labels read `c<conc> <layout>`, the layout from the
+result: tp<N>, dp<N> (data-parallel attention) or dep<N> (data-parallel attention with expert
+parallelism). The style follows lightseekorg/amd-tracking#40's figure.
+
+Writes the CSV (one row per point and published row) without matplotlib; the PNG needs it.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import json
+import sys
+from pathlib import Path
+
+ENGINE_COLORS = {"tokenspeed": "tab:red", "vllm": "tab:blue", "sglang": "tab:green", "atom": "tab:purple"}
+EXTRA_COLORS = ["tab:orange", "tab:brown", "tab:pink", "tab:olive", "tab:cyan", "tab:gray"]
+CSV_FIELDS = ["series", "source", "engine", "layout", "gpus", "conc", "tput_per_gpu", "output_tput_per_gpu",
+              "intvty_p90", "e2e_norm_intvty_p90", "ttft_p90_s", "itl_p50_ms", "requests", "date", "file"]
+
+
+def layout(tp: int, ep: int, dp_attention: bool) -> str:
+    if dp_attention and ep > 1:
+        return f"dep{ep}"
+    if dp_attention:
+        return f"dp{tp}"
+    return f"tp{tp}"
+
+
+def truthy(value) -> bool:
+    return str(value).lower() in ("1", "true", "yes")
+
+
+def read_result(series: str, path: Path) -> dict:
+    """One InferenceX AgentX result as a CSV row."""
+    d = json.loads(path.read_text(encoding="utf-8"))
+    m = d["request_metrics"]
+    lat, tput = m["latency"], m["throughput"]["per_gpu"]
+    tp, ep = int(d.get("tp") or 1), int(d.get("ep") or 1)
+    return {
+        "series": series, "source": "measured", "engine": d.get("framework", ""),
+        "layout": layout(tp, ep, truthy(d.get("dp_attention"))), "gpus": int(d.get("num_gpus") or tp),
+        "conc": int(d["conc"]), "tput_per_gpu": tput["total_tput_tps"], "output_tput_per_gpu": tput["output_tput_tps"],
+        "intvty_p90": lat["intvty"]["p90"], "e2e_norm_intvty_p90": lat["e2e_norm_intvty"]["p90"],
+        "ttft_p90_s": lat["ttft"]["p90"], "itl_p50_ms": lat["itl"]["p50"] * 1000,
+        "requests": d.get("num_requests_successful"), "date": "", "file": str(path),
+    }
+
+
+def read_published(path: Path, min_conc: int, max_conc: int) -> list[dict]:
+    """Dashboard rows of a reference_table.py table.json, within the concurrency range."""
+    rows = []
+    for r in json.loads(path.read_text(encoding="utf-8"))["rows"]:
+        if not min_conc <= int(r["conc"]) <= max_conc:
+            continue
+        lay = str(r.get("layout", ""))
+        short = "dep" + lay.split("EP")[1].split()[0].split("+")[0] if "EP" in lay and "DPA" in lay else (
+            "dp" + str(r["gpus"]) if "DPA" in lay else "tp" + str(r["gpus"]))
+        rows.append({
+            "series": f"{r['engine']} (InferenceX)", "source": f"InferenceX {r['id']}", "engine": r["engine"],
+            "layout": short, "gpus": r["gpus"], "conc": int(r["conc"]), "tput_per_gpu": r["tput_per_gpu"],
+            "output_tput_per_gpu": r.get("output_tput_per_gpu"), "intvty_p90": r.get("intvty_p90"),
+            "e2e_norm_intvty_p90": r.get("e2e_norm_intvty_p90", ""), "ttft_p90_s": r.get("ttft_p90_s"),
+            "itl_p50_ms": r.get("itl_median_ms"), "requests": r.get("requests"), "date": r.get("date", ""), "file": "",
+        })
+    return rows
+
+
+def frontier(points: list[dict], x: str) -> list[dict]:
+    """Pareto frontier from high to low interactivity: a point joins when it raises throughput."""
+    front, best = [], float("-inf")
+    for r in sorted(points, key=lambda r: -float(r[x])):
+        if float(r["tput_per_gpu"]) > best:
+            front.append(r)
+            best = float(r["tput_per_gpu"])
+    return front
+
+
+def colors_for(series: list[str]) -> dict[str, str]:
+    out, extra = {}, iter(EXTRA_COLORS)
+    for s in series:
+        out[s] = ENGINE_COLORS.get(s.split()[0].lower()) if s.lower() in ENGINE_COLORS else next(extra, "black")
+    return out
+
+
+def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    series = list(dict.fromkeys(r["series"] for r in measured))
+    color = colors_for(series)
+    fig, ax = plt.subplots(figsize=(9, 6))
+    for s in series:
+        pts = [r for r in measured if r["series"] == s]
+        front = frontier(pts, x)
+        ax.plot([r[x] for r in front], [r["tput_per_gpu"] for r in front], color=color[s], alpha=0.6, marker="o", label=s)
+        off = [r for r in pts if r not in front]
+        if off:
+            ax.scatter([r[x] for r in off], [r["tput_per_gpu"] for r in off], color=color[s], alpha=0.25)
+        for r in front:
+            ax.annotate(f"c{r['conc']} {r['layout']}", (r[x], r["tput_per_gpu"]), fontsize=7, xytext=(3, 3),
+                        textcoords="offset points")
+    if published:
+        key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
+        for engine in dict.fromkeys(r["engine"] for r in published):
+            rows = [r for r in published if r["engine"] == engine and r.get(key) not in (None, "")]
+            if not rows:
+                continue
+            c = ENGINE_COLORS.get(engine, "black")
+            dates = sorted({r["date"] for r in rows if r["date"]})
+            ax.scatter([r[key] for r in rows], [r["tput_per_gpu"] for r in rows], facecolors="none", edgecolors=c,
+                       s=60, linewidths=1.5, label=f"{engine}, InferenceX published {', '.join(dates)}")
+    ax.set_xlabel("P90 interactivity (tok/s/user)" if x == "intvty" else "P90 E2E normalized interactivity (tok/s/user)")
+    ax.set_ylabel("Total throughput per GPU (tok/s)")
+    ax.set_yscale("log")
+    ax.set_title(title)
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out, dpi=130)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--point", action="append", default=[], metavar="SERIES=RESULT.json")
+    parser.add_argument("--published", type=Path, help="reference_table.py table.json of dashboard rows")
+    parser.add_argument("--x", choices=["intvty", "e2e_norm_intvty"], default="intvty")
+    parser.add_argument("--min-conc", type=int, default=0)
+    parser.add_argument("--max-conc", type=int, default=1 << 30)
+    parser.add_argument("--title", default="DeepSeek-V4.1-Flash AgentX, MI355X")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--csv", type=Path)
+    args = parser.parse_args(argv)
+    measured = []
+    for spec in args.point:
+        series, sep, pattern = spec.partition("=")
+        if not sep:
+            parser.error(f"--point {spec!r}: expected SERIES=RESULT.json")
+        paths = sorted(glob.glob(pattern)) or [pattern]
+        measured += [read_result(series, Path(p)) for p in paths]
+    measured = [r for r in measured if args.min_conc <= r["conc"] <= args.max_conc]
+    published = read_published(args.published, args.min_conc, args.max_conc) if args.published else []
+    if not measured and not published:
+        parser.error("no points")
+    x = "intvty_p90" if args.x == "intvty" else "e2e_norm_intvty_p90"
+    for r in measured:
+        r["intvty"] = r["intvty_p90"]
+        r["e2e_norm_intvty"] = r["e2e_norm_intvty_p90"]
+    if args.csv:
+        with args.csv.open("w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(sorted(measured, key=lambda r: (r["series"], r["conc"])) + published)
+    if args.out:
+        plot(measured, published, args.x, args.title, args.out)
+    for r in sorted(measured, key=lambda r: (r["series"], r["conc"])):
+        print(f"{r['series']:<16} c{r['conc']:<5} {r['layout']:<6} {r['tput_per_gpu']:>11,.0f} tok/s/GPU  "
+              f"{r[x]:>6.1f} {args.x}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

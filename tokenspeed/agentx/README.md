@@ -1,0 +1,7 @@
+# AgentX results
+
+Tools over InferenceX AgentX results (the `agentic-c<N>.json` that `python3 -m infx.bench agentic` writes), for comparing TokenSpeed with other engines on InferenceX's chart.
+
+| Tool | What it does |
+| --- | --- |
+| `agentx_frontier.py` | Throughput per GPU against P90 interactivity: one Pareto line per series (`--point SERIES=RESULT.json`, globs allowed, e.g. `tokenspeed`, `vllm`, `tokenspeed ep8` for a feature), the dashboard's published rows hollow (`--published` a `reference_table.py` `table.json`), labels `c<conc> <layout>`, log throughput axis, the style of lightseekorg/amd-tracking#40's figure. `--x e2e_norm_intvty` for the end-to-end-normalized axis; `--min-conc`/`--max-conc`; `--csv` writes every point's throughput, interactivity, TTFT and ITL (needs no matplotlib). Test: `test_agentx_frontier.py` |
