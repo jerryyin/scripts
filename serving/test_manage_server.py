@@ -131,6 +131,46 @@ class ManageServerPortTest(unittest.TestCase):
             recipe = json.loads(summary["records"]["recipe_argv"]["output"].splitlines()[-1])
             self.assertEqual(recipe["service"]["env"]["UMBP_DRAM_CAPACITY"], "4096")
 
+    def test_amd_trackings_tokenspeed_dp2tp2_configurations_emit_jobs(self) -> None:
+        """The port emits a TokenSpeed job for amd-tracking's DP2TP2 configurations (default recipe root), whose
+        SMG_ZMQ_SOCKET_DIR is below the job's TMPDIR unless the environment sets one."""
+        amd_configs = Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash"
+        cases = {
+            "agentic-dp2tp2-fp8-mixed-gate10-16.json": "agentic-c128",
+            "agentic-dp2tp2-fp8-c256-mixed-gate10-16.json": "agentic-c256",
+            "agentic-dp2tp2-fp8-c384-slots256-mixed-gate10-16.json": "agentic-c384",
+        }
+        for config, client in cases.items():
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+                done = subprocess.run(
+                    [sys.executable, str(PORT), "run", "--config", str(amd_configs / config), "--model-path", "/m",
+                     "--tokenspeed-source", str(AMD), "--inferencex", str(tmp / "infx"), "--run-dir",
+                     str(tmp / "run"), "--emit-job", str(tmp / "job.sh"), "--server-port", "32600",
+                     "--client", client], env=env, text=True, capture_output=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                meta = json.loads(done.stdout)
+                self.assertEqual((meta["engine"], meta["attention_dp"], meta["server_port"]), ("tokenspeed", 2, 32600))
+                job = (tmp / "job.sh").read_text()
+                self.assertIn('TS_BIN:?', job)
+                subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
+                block = [line for line in job.splitlines() if "SMG_ZMQ_SOCKET_DIR" in line]
+                self.assertEqual(len(block), 4, block)
+                script = "log() { echo \"$*\"; }\n" + "\n".join(block[1:]) + '\necho "dir=$SMG_ZMQ_SOCKET_DIR"\n'
+                for preset, expected in ((None, f"{tmp}/smg-zmq-32600"), (f"{tmp}/preset", f"{tmp}/preset")):
+                    run_env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp)}
+                    if preset:
+                        run_env["SMG_ZMQ_SOCKET_DIR"] = preset
+                    out = subprocess.run(["bash", "-c", script], env=run_env, text=True, capture_output=True)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertIn(f"dir={expected}", out.stdout)
+                    self.assertTrue(Path(expected).is_dir())
+                # refused before its mkdir: nothing is created
+                long = subprocess.run(["bash", "-c", script], env={"PATH": os.environ["PATH"], "TMPDIR": "/" + "x" * 90},
+                                      text=True, capture_output=True)
+                self.assertEqual(long.returncode, 2)
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)

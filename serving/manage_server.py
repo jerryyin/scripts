@@ -3071,6 +3071,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         "engine": engine,
         "attention_dp": attention_dp,
         "min_token_capacity": min_capacity,
+        "server_port": port,
     }
     return argv, meta
 
@@ -3094,7 +3095,7 @@ read -r -a GPU_LIST <<<"${GPUS//,/ }"
 [ "${#GPU_LIST[@]}" -eq @GPU_COUNT@ ] || { echo "job: needs @GPU_COUNT@ GPUs, got $GPUS" >&2; exit 2; }
 log() { printf '%s job: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/job-events.log" >&2; }
 @TS_BIN_CHECK@
-@AMD_TRACKING_EXPORT@# Client prerequisites: EvalScope venv equal to the lock; the real-token corpus of token-corpus
+@ZMQ_SOCKET_DIR@@AMD_TRACKING_EXPORT@# Client prerequisites: EvalScope venv equal to the lock; the real-token corpus of token-corpus
 # matrix clients (built when missing; random-token clients need none).
 VENV=@VENV@ LOCK=@LOCK@ BANK=@BANK@
 if [ -n "$LOCK" ] && ((@NEED_VENV@)); then
@@ -3174,6 +3175,18 @@ def emit_job(args: argparse.Namespace) -> dict:
         "TS_BIN_CHECK": ': "${TS_BIN:?TS_BIN (the ts launcher the recipe starts) must be set, e.g. by an --env-file}"'
         if meta["engine"] == "tokenspeed"
         else f"# {meta['engine']} recipe: it starts no ts (no TS_BIN needed)",
+        # TokenSpeed's gateway/engine IPC sockets (tokenspeed cli/_proc.py zmq_socket_dir, SMG's serve.py) default to
+        # /tmp/smg-zmq-<uid>, shared by every job of the user: the job puts them below its own TMPDIR (an explicit
+        # SMG_ZMQ_SOCKET_DIR, e.g. from an --env-file, is kept), one directory per server port.
+        "ZMQ_SOCKET_DIR": (
+            "# TokenSpeed's IPC sockets (SMG_ZMQ_SOCKET_DIR, default /tmp/smg-zmq-<uid>) below the job's TMPDIR\n"
+            f'export SMG_ZMQ_SOCKET_DIR="${{SMG_ZMQ_SOCKET_DIR:-${{TMPDIR:-/tmp}}/smg-zmq-{meta["server_port"]}}}"\n'
+            '[ "${#SMG_ZMQ_SOCKET_DIR}" -le 80 ] || { log "SMG_ZMQ_SOCKET_DIR $SMG_ZMQ_SOCKET_DIR is longer than 80 '
+            'bytes: its AF_UNIX socket paths would pass 107; point TMPDIR at a short path"; exit 2; }\n'
+            'mkdir -p "$SMG_ZMQ_SOCKET_DIR" && log "SMG_ZMQ_SOCKET_DIR $SMG_ZMQ_SOCKET_DIR"\n'
+        )
+        if meta["engine"] == "tokenspeed"
+        else "",
         # The toolkit port exports the amd-tracking checkout it was emitted with (the original needs none).
         "AMD_TRACKING_EXPORT": f"export AMD_TRACKING_ROOT={q(str(REPOSITORY_ROOT))}\n"
         if SERVING_TOOLS_ROOT is not None
