@@ -124,14 +124,13 @@ recipe_frontend_endpoints() {
 
 # recipe_record SCRIPT: the --print-argv JSON line (python3 encodes it; arrays are passed as counted lists).
 recipe_record() {
-  local script=$1 common=$2 layout engine metrics_port
+  local script=$1 common=$2 layout engine
   engine=$(tr '[:upper:]' '[:lower:]' <<< "${RECIPE_ENGINE}")
   layout=$(basename "$script" .sh)
   layout=${layout#*-*-}
-  metrics_port=${RECIPE_ENGINE_PORT_RESOLVED}
   RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
     "${RECIPE_DATA_PARALLEL_SIZE}" "${RECIPE_ENGINE_PORT_RESOLVED}" \
-    "http://${SERVER_HOST}:${metrics_port}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
+    "http://${SERVER_HOST}:${RECIPE_ENGINE_PORT_RESOLVED}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
     "${RECIPE_FRONTEND_WAIT}" "${RECIPE_SERVICE_READY}" "${RECIPE_SERVICE_LOG}" "${RECIPE_RAISE_MEMLOCK}" \
     "${#RECIPE_ARGV[@]}" "${RECIPE_ARGV[@]}" "${#RECIPE_ENV[@]}" "${RECIPE_ENV[@]}" \
     "${#RECIPE_FRONTEND[@]}" "${RECIPE_FRONTEND[@]}" "${#RECIPE_SERVICE[@]}" "${RECIPE_SERVICE[@]}" \
@@ -230,18 +229,19 @@ recipe_main() {
     recipe_frontend_endpoints
   fi
   RECIPE_ARGV+=(--host "${SERVER_HOST}" "${RECIPE_PORT_FLAG}" "${RECIPE_ENGINE_PORT_RESOLVED}")
-  local common
+  local common layout
   common=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+  layout=$(cd "$(dirname "$script")" && pwd)/$(basename "$script")
   if [[ ${1:-} == --print-argv ]]; then
     printf '%s\n' "${RECIPE_ARGV[@]}"
     printf 'env %s\n' "${RECIPE_ENV[@]}"
-    recipe_record "$(cd "$(dirname "$script")" && pwd)/$(basename "$script")" "$common"
+    recipe_record "$layout" "$common"
     return 0
   fi
   [[ $# -eq 0 ]] || { echo "usage: $script [--print-argv]" >&2; exit 2; }
   : "${GPU_IDS:?Set GPU_IDS to the admitted physical GPU set}"
   # The record goes to the server log before the runtime's environment (its PATH) is in place.
-  echo "recipe-resolved $(recipe_record "$(cd "$(dirname "$script")" && pwd)/$(basename "$script")" "$common")" >&2
+  echo "recipe-resolved $(recipe_record "$layout" "$common")" >&2
   local env_file=${RECIPE_ENGINE}_ENV_FILE python_var=${RECIPE_ENGINE}_PYTHON
   if [[ -n ${!env_file:-} ]]; then
     # shellcheck source=/dev/null
