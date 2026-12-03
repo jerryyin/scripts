@@ -36,8 +36,6 @@
       OUT/claim-run.json. Exit 0 when every configuration ran with exit 0.
   claim_run.py post OUT/plan.json
       The post-processing of the plan again, on whatever run dirs exist; outputs in OUT/post/:
-      --facts: manage_server.py facts RUN_DIRS --markdown --recompute (facts.md) and the JSON
-        (facts-recompute.json);
       --decompose CLIENT: e2e_decompose.py --benchmark-json OUT/NAME/CLIENT/tokenspeed/benchmark.json
         --server-log OUT/NAME/server.stderr.log (NAME-CLIENT-decompose.json), with --prompt-tokens and
         --decode-log-interval;
@@ -101,7 +99,6 @@ class Config:
 
 @dataclasses.dataclass
 class Post:
-    facts: bool
     decompose: list[str]
     prompt_tokens: int | None
     decode_log_interval: int | None
@@ -165,7 +162,9 @@ class Plan:
     def load(path: Path) -> 'Plan':
         data = json.loads(path.read_text())
         data['configs'] = [Config(**c) for c in data['configs']]
-        data['post'] = Post(**data['post'])
+        # a plan written while claim_run.py had --facts (a manage_server.py subcommand that never existed) loads
+        # without it
+        data['post'] = Post(**{k: v for k, v in data['post'].items() if k != 'facts'})
         return Plan(**data)
 
 
@@ -255,10 +254,6 @@ def post_steps(plan: Plan, only_existing: bool) -> list[Step]:
     run_dirs = [c.run_dir for c in plan.configs
                 if not only_existing or (Path(c.run_dir) / 'run.json').is_file()]
     steps = []
-    if post.facts and run_dirs:
-        facts = [sys.executable, plan.manage_server, 'facts', *run_dirs]
-        steps += [Step(facts + ['--markdown', '--recompute'], out / 'facts.md'),
-                  Step(facts + ['--recompute'], out / 'facts-recompute.json')]
     for cfg in plan.configs:
         for client in post.decompose:
             if not only_existing or benchmark_json(cfg, client).is_file():
@@ -654,7 +649,7 @@ def build_plan(a: argparse.Namespace) -> Plan:
                         int(minimum[name]), name in a.stop_on_foreign, str(out / name),
                         str(out / 'jobs' / f'{name}.sh'))
                  for name, path in configs.items()],
-        post=Post(a.facts, a.decompose, a.prompt_tokens, a.decode_log_interval, a.summarize, a.summary_key,
+        post=Post(a.decompose, a.prompt_tokens, a.decode_log_interval, a.summarize, a.summary_key,
                   a.summary_metric, a.summary_where, a.post_command))
 
 
@@ -695,7 +690,6 @@ def add_run_arguments(r: argparse.ArgumentParser) -> None:
     r.add_argument('--hold-busy-free-cap', type=float, metavar='GIB', help='gpu-queue (needed when guarded)')
     r.add_argument('--hold-gate-ranks', type=int, metavar='N', help='gpu-queue (needed when guarded)')
     p = r.add_argument_group('post-processing')
-    p.add_argument('--facts', action='store_true', help='manage_server.py facts over the run dirs')
     p.add_argument('--decompose', action='append', default=[], metavar='CLIENT', help='e2e_decompose.py')
     p.add_argument('--prompt-tokens', type=int)
     p.add_argument('--decode-log-interval', type=int)
