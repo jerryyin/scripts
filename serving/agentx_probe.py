@@ -27,6 +27,10 @@ configuration for the leave-one-configuration-out rule and the ranking):
   cut [--cut-s T...] POINT...      InferenceX's metrics over the records ended by t0 + T, beside the aggregate's
   calibrate --cut-s T CONFIG=POINT... --out CAL.json
                                    per point cut / full per metric; per concurrency the median ratio (CAL.json)
+  bias [--cut-s T] [--ramp-s R] POINT...
+                                   where a full point's cut loses (bias()): completed-token rates over the ramp,
+                                   the steady window and the rest of the profile, the requests in flight at the cut,
+                                   the cut's mean lengths beside the full set's, P90 interactivity by start window
   predict --calibration CAL.json POINT...
                                    the probe's cut at the calibration's T divided by the ratio at its concurrency;
                                    "speed" = the probe's cut output tok/s/GPU over the calibration points' median at
@@ -228,6 +232,53 @@ def verify(ix, point: dict) -> dict:
             "aggregate": theirs, "differ": differ, "equal": not differ}
 
 
+def bias(records: list[dict], gpus: int, seconds: float, ramp_s: float) -> dict:
+    """bias mode: where a full point's cut at ``seconds`` loses against the full value. Completed tokens per second
+    per GPU (total and output, by completion time, from t0) over the ramp [0, ramp_s), the steady window
+    [ramp_s, seconds] and the rest of the profile (seconds, last end]; the requests in flight at t0 + seconds
+    (started before, ended after: the cut drops them, the full point counts them) with their tokens as a share of
+    the cut's; the cut's and the full set's mean input and output length; and the P90 interactivity (1 / the
+    90th percentile of the ITL InferenceX reads, InferenceX's interpolation) of the requests started in each window."""
+    t0 = t0_of(records)
+    rel = lambda r, k: (int(r["metadata"][k]) - t0) / 1e9  # noqa: E731
+
+    def value(r, key):
+        v = (r.get("metrics") or {}).get(key)
+        v = v.get("value") if isinstance(v, dict) else v
+        return float(v) if isinstance(v, (int, float)) else 0.0
+
+    itl_key = ("full_response_inter_token_latency"
+               if any((r.get("metrics") or {}).get("full_response_inter_token_latency") for r in records)
+               else "inter_token_latency")
+    last = max(rel(r, "request_end_ns") for r in records)
+    windows = {"ramp": (0.0, ramp_s), "steady": (ramp_s, seconds), "rest": (seconds, last + 1e-9)}
+    rates, intvty = {}, {}
+    for name, (lo, hi) in windows.items():
+        done = [r for r in records if lo <= rel(r, "request_end_ns") < hi]
+        span = hi - lo
+        rates[name] = {"requests": len(done),
+                       "total": sum(value(r, "input_sequence_length") + value(r, "output_sequence_length")
+                                    for r in done) / span / gpus,
+                       "output": sum(value(r, "output_sequence_length") for r in done) / span / gpus}
+        itls = sorted(value(r, itl_key) for r in records if lo <= rel(r, "request_start_ns") < hi
+                      and value(r, itl_key) > 0)
+        if itls:
+            k = (len(itls) - 1) * 0.9
+            f = int(k)
+            q = itls[f] + (k - f) * (itls[min(f + 1, len(itls) - 1)] - itls[f])
+            intvty[name] = 1000.0 / q
+    kept = cut_records(records, seconds)
+    inflight = [r for r in records if rel(r, "request_start_ns") <= seconds < rel(r, "request_end_ns")]
+    tok = lambda rs: sum(value(r, "input_sequence_length") + value(r, "output_sequence_length") for r in rs)  # noqa: E731
+    mean = lambda rs, k: statistics.mean(value(r, k) for r in rs)  # noqa: E731
+    return {"seconds": seconds, "ramp_s": ramp_s, "rates": rates, "p90_intvty_by_start": intvty,
+            "inflight_at_cut": {"requests": len(inflight), "tokens_share_of_cut": tok(inflight) / tok(kept),
+                                "output_share_of_cut": sum(value(r, "output_sequence_length") for r in inflight)
+                                / sum(value(r, "output_sequence_length") for r in kept)},
+            "mean_isl": {"cut": mean(kept, "input_sequence_length"), "full": mean(records, "input_sequence_length")},
+            "mean_osl": {"cut": mean(kept, "output_sequence_length"), "full": mean(records, "output_sequence_length")}}
+
+
 def ratio_table(points: list[dict], key: str, source: str = "cuts") -> dict:
     """Per concurrency: the median cut / full ratio per metric over ``points`` and the points' own ratios
     (``source`` "steady": of the steady estimate)."""
@@ -375,6 +426,10 @@ def main(argv: list[str] | None = None) -> int:
     cal.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
     cal.add_argument("--out", type=Path, required=True)
     cal.add_argument("points", nargs="+", metavar="CONFIG=POINT")
+    bi = sub.add_parser("bias")
+    bi.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
+    bi.add_argument("--ramp-s", type=float, default=600.0)
+    bi.add_argument("points", nargs="+")
     pr = sub.add_parser("predict")
     pr.add_argument("--calibration", type=Path, required=True)
     pr.add_argument("points", nargs="+")
@@ -415,6 +470,24 @@ def main(argv: list[str] | None = None) -> int:
         for conc, row in sorted(result["by_concurrency"].items(), key=lambda kv: int(kv[0])):
             print(f"C={conc}: ratio " + " ".join(f"{m} {row['ratio'][m]:.4f}" for m in METRICS)
                   + f" over {len(row['points'])} points")
+    elif args.mode == "bias":
+        result = []
+        print("| point | C | total ramp / steady / rest | output ramp / steady / rest | P90 intvty by start ramp / "
+              "steady / rest | in flight at cut (requests, tokens / cut's) | mean ISL cut / full | mean OSL cut / full |")
+        print("|" + "---|" * 8)
+        for text in args.points:
+            point = parse_point(text, False)
+            agg = json.loads(Path(point["aggregate"]).read_text())
+            records, _ = ix.load(Path(point["export"]))
+            b = {**point, "conc": agg["conc"], **bias(records, agg["num_gpus"], args.cut_s, args.ramp_s)}
+            result.append(b)
+            r, i = b["rates"], b["p90_intvty_by_start"]
+            print(f"| {b['name']} | {b['conc']} | " + " / ".join(f"{r[w]['total']:,.0f}" for w in r) + " | "
+                  + " / ".join(f"{r[w]['output']:,.0f}" for w in r) + " | "
+                  + " / ".join(f"{i.get(w, float('nan')):.2f}" for w in r) + " | "
+                  + f"{b['inflight_at_cut']['requests']}, {100 * b['inflight_at_cut']['tokens_share_of_cut']:.1f}% | "
+                  f"{b['mean_isl']['cut']:,.0f} / {b['mean_isl']['full']:,.0f} | "
+                  f"{b['mean_osl']['cut']:,.0f} / {b['mean_osl']['full']:,.0f} |")
     elif args.mode == "predict":
         cal = json.loads(args.calibration.read_text())
         key = f"{cal['cut_s']:g}"
