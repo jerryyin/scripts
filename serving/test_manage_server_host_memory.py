@@ -1,4 +1,5 @@
-"""manage_server.py's host-memory rule (HOST_MEMORY_RULE) and the run record's time zone. No GPU, no server: fake checkpoints, NUMA nodes, KFD topology and process roots. AMD_TRACKING_ROOT names the
+"""manage_server.py's host-memory rule (HOST_MEMORY_RULE), the VRAM-release wait of `stop` and the run record's time
+zone. No GPU, no server: fake checkpoints, NUMA nodes, KFD topology and process roots. AMD_TRACKING_ROOT names the
 amd-tracking checkout manage_server.py needs; without it every test is skipped.
 
 Night 1's failure (dsv41-mi355-c64-384 round 0001, r1-m-c128): the C=128 DP2TP2 server on GPUs 4,5 (NUMA node 1)
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -193,6 +195,30 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(zone["name"], "America/New_York")
         self.assertEqual(zone["abbreviation"], now.tzname())
         self.assertIn(zone["utc_offset"], ("-05:00", "-04:00"))
+
+    def test_stop_waits_until_our_kfd_pid_frees_its_vram(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes = tmp / "topology", tmp / "processes"
+            write_topology(topology)
+            kfd = processes / "4242"
+            kfd.mkdir(parents=True)
+            (kfd / "vram_1006").write_text(f"{279 * GB}\n")
+            state = {"gpu_ids": [6], "gpu_count": 8, "gpu_topology_root": str(topology),
+                     "gpu_process_root": str(processes), "proc_root": str(tmp)}
+            own = {"pids": {"4242": {"6": 279 * GB}}, "own": {"4242": 1}}
+            timer = threading.Timer(1.0, lambda: (kfd / "vram_1006").write_text("0\n"))
+            timer.start()
+            started = time.monotonic()
+            record = self.m.wait_vram_released(state, own, 10.0, poll=0.1)
+            timer.join()
+            self.assertTrue(record["released"])
+            self.assertGreaterEqual(record["waited_seconds"], 0.9)
+            self.assertLess(time.monotonic() - started, 5)
+            (kfd / "vram_1006").write_text(f"{279 * GB}\n")
+            record = self.m.wait_vram_released(state, own, 0.3, poll=0.1)
+            self.assertFalse(record["released"])
+            self.assertEqual(record["left"], {"4242": {"6": 279 * GB}})
 
     def test_a_configuration_carries_the_need(self) -> None:
         config = json.loads((HERE / "config/deepseek-v4.1-flash/agentic-sglang-dp2tp2-c64.json").read_text())

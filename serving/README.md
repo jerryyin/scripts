@@ -53,6 +53,11 @@ environment's `TZ`, else `/etc/localtime`: name, abbreviation, UTC offset), whic
   such a job; any other non-zero status (1: `failed`, `server-died`, `client-failed`, a startup timeout, ...) is a
   server or client failure.
 
+`stop` (and every stop of `run`) waits, at most `--vram-release-seconds` (60 s), after the group is gone until
+none of the group's KFD processes (attributed by DRM VRAM before the stop) holds VRAM on the server's GPUs,
+recorded in `server.json` / the stop result as `vram_release` (night 1 saw a stopped rank's 279 GB on GPU 6 for a
+few seconds after the stop).
+
 A reference-engine job, emitted and run under the host's GPU lease:
 
 ```bash

@@ -56,6 +56,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
   start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
   under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
   caller to re-queue.
+- stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
+  server's GPUs (vram_release in server.json and the stop result).
 """
 
 from __future__ import annotations
@@ -344,6 +346,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     stop.add_argument("--grace-seconds", type=float, required=True)
     stop.add_argument("--reason", default="manual")
     stop.add_argument("--execute", action="store_true")
+    stop.add_argument(
+        "--vram-release-seconds",
+        type=float,
+        default=VRAM_RELEASE_SECONDS,
+        help="after the group is gone, wait at most this long until no KFD process of our group holds VRAM on the "
+        "server's GPUs (recorded as vram_release; 0: no wait)",
+    )
     guard = subparsers.add_parser(
         "guard", help="stop the started server at a deadline unless it is already gone"
     )
@@ -753,6 +762,11 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
         "health_url": args.health_url,
         "gpu_ids": args.gpu_ids,
         "host_locks": [str(path) for path in args.host_lock],
+        # the roots `stop` reads KFD from (its VRAM-release wait)
+        "gpu_count": args.gpu_count,
+        "gpu_topology_root": str(args.gpu_topology_root),
+        "gpu_process_root": str(args.gpu_process_root),
+        "proc_root": str(args.proc_root),
     }
     if not args.execute:
         return plan
@@ -905,12 +919,76 @@ def stop_server(args: argparse.Namespace) -> dict[str, object]:
     }
     if not args.execute:
         return result
+    release_seconds = float(getattr(args, "vram_release_seconds", VRAM_RELEASE_SECONDS))
+    own_kfd = own_kfd_vram(state) if release_seconds > 0 and process_matches(state) else None
     terminate_process_group(state, args.grace_seconds)
     state.update({"status": "stopped", "stop_reason": args.reason, "stopped_at": utc_now()})
+    if own_kfd is not None:
+        # KFD frees a stopped rank's VRAM a few seconds after the process is gone (night 1: 279 GB on GPU 6):
+        # the GPUs are released only when none of our KFD PIDs holds VRAM on them.
+        state["vram_release"] = wait_vram_released(state, own_kfd, release_seconds)
+        result["vram_release"] = state["vram_release"]
     write_state(args.state_file, state)
     result["status"] = "stopped"
     result["matched"] = False
     return result
+
+
+VRAM_RELEASE_SECONDS = 60.0
+
+
+def _kfd_roots(state: dict) -> tuple[Path, Path, Path, int, list[int]]:
+    return (
+        Path(state.get("gpu_topology_root") or SERVER_DEFAULTS["topology_root"]),
+        Path(state.get("gpu_process_root") or SERVER_DEFAULTS["process_root"]),
+        Path(state.get("proc_root") or SERVER_DEFAULTS["proc_root"]),
+        int(state.get("gpu_count") or SERVER_DEFAULTS["gpu_count_host"]),
+        [int(gpu) for gpu in state.get("gpu_ids") or []],
+    )
+
+
+def own_kfd_vram(state: dict) -> dict:
+    """Before a stop: the KFD PIDs of the server's process group (gpu_admission.own_kfd_owners, by DRM fdinfo VRAM)
+    and their VRAM on its GPUs, {"pids": {KFD PID: {GPU: bytes}}, "own": {KFD PID: our PID}} or {"error": ...}."""
+    topology, process, proc, count, gpus = _kfd_roots(state)
+    if not gpus:
+        return {"error": "no gpu_ids in the state"}
+    try:
+        held = GPU_ADMISSION.vram_by_process(topology, process, count, gpus)
+        vram: dict[int, dict[int, int]] = {}
+        for gpu, by_pid in held.items():
+            for pid, value in by_pid.items():
+                vram.setdefault(pid, {})[gpu] = value
+        own = GPU_ADMISSION.own_kfd_owners(set(vram), vram, [int(state["process_group"])], proc)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+    return {
+        "pids": {str(pid): {str(g): v for g, v in vram[pid].items()} for pid in sorted(own)},
+        "own": {str(pid): own[pid] for pid in sorted(own)},
+    }
+
+
+def wait_vram_released(state: dict, own_kfd: dict, timeout: float, poll: float = 0.5) -> dict:
+    """Wait (bounded) until none of ``own_kfd``'s KFD PIDs holds VRAM on the server's GPUs; the record of the wait."""
+    record = {"own_kfd_pids": own_kfd.get("pids", {}), "timeout_seconds": timeout}
+    if "error" in own_kfd:
+        return {**record, "released": None, "error": own_kfd["error"]}
+    topology, process, _, count, gpus = _kfd_roots(state)
+    pids = {int(pid) for pid in own_kfd.get("pids", {})}
+    started = time.monotonic()
+    left: dict = {}
+    while True:
+        try:
+            held = GPU_ADMISSION.vram_by_process(topology, process, count, gpus)
+        except (OSError, RuntimeError, ValueError) as error:
+            return {**record, "released": None, "error": f"{type(error).__name__}: {error}"}
+        left = {str(pid): {str(g): held[g][pid] for g in gpus if pid in held[g]} for pid in pids}
+        left = {pid: row for pid, row in left.items() if row}
+        waited = time.monotonic() - started
+        if not left or waited >= timeout:
+            break
+        time.sleep(poll)
+    return {**record, "released": not left, "waited_seconds": round(waited, 3), "left": left, "checked_at": utc_now()}
 
 
 def guard_server(args: argparse.Namespace) -> dict[str, object]:
