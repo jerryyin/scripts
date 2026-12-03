@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # vLLM `vllm serve` for DeepSeek V4.1 Flash with DSpark (five drafts), InferenceX's recipe.
 # Sourced by vllm-dspark5-tp2.sh / vllm-dspark5-tp4.sh / vllm-dspark5-dp2.sh; never run directly.
-# Ported from lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/vllm-dspark5-common.sh at
-# 312e8f3099daeebd3105280acee3369d1f104b16; unchanged but for this note and the dp2 layout above.
+# A port of lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/vllm-dspark5-common.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16 with recipe_log_detail (below).
 #
 # Source of every flag and variable below (verbatim, YAML key -> --key): InferenceX
 # inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml at
