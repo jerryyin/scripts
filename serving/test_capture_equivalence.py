@@ -8,6 +8,7 @@ run directories).
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -75,6 +76,44 @@ class ToolkitCaptureTest(unittest.TestCase):
             (tmp / "c" / "argv" / f"ref-{LAYOUT}-c32-aloff-logoff.rc").write_text("1\n")
             self.assertEqual(compare(tmp / "a", tmp / "c", f"ref-{LAYOUT}-c32-aloff-logoff")[1],
                              {f"argv/ref-{LAYOUT}-c32-aloff-logoff.txt": "differ:rc"})
+
+
+@unittest.skipUnless(os.environ.get("AMD_TRACKING_ROOT"), "set AMD_TRACKING_ROOT (manage_server.py needs it)")
+class EmitCaptureTest(unittest.TestCase):
+    def test_two_manage_servers_compare_line_by_line(self) -> None:
+        """--emit of one configuration by two copies of the port: same; a copy whose job template differs in one
+        line: every job differs in exactly that line, printed under its verdict."""
+        config = HERE / "config" / "deepseek-v4.1-flash" / "agentic-sglang-dp2tp2-c64.json"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            ts = tmp / "ts"
+            ts.mkdir()
+            git = ["git", "-C", str(ts), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            copies = {}
+            for side in ("a", "b", "c"):
+                (tmp / side).mkdir()
+                for f in ("manage_server.py", "gpu_admission.py"):
+                    shutil.copy2(HERE / f, tmp / side / f)
+                copies[side] = tmp / side / "manage_server.py"
+            text = copies["c"].read_text()
+            copies["c"].write_text(text.replace('log "run on GPUs $GPUS"', 'log "run on the GPUs $GPUS"', 1))
+            env = {"TS_SRC": str(ts), "TS_COMMIT": head, "EMIT_RECIPE_ROOT": str(HERE / "recipes")}
+            for side in copies:
+                done = run("--emit", str(copies[side]), str(tmp / f"out-{side}"), str(config), env=env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+            jobs = sorted(p.name for p in (tmp / "out-a" / "emit").glob("*.job"))
+            names = json.loads(config.read_text())["clients"]
+            self.assertEqual(len(jobs), 1 + len(names))
+            rc, verdicts, counts = compare(tmp / "out-a", tmp / "out-b")
+            # the jobs differ only in the path of the manage_server.py they exec (and the toolkit checkout measured)
+            self.assertEqual(rc, 1)
+            done = run("--compare", str(tmp / "out-a"), str(tmp / "out-c"))
+            detail = [line.strip() for line in done.stdout.splitlines() if line.startswith("    ")]
+            self.assertIn('-log "run on GPUs $GPUS"', detail)
+            self.assertIn('+log "run on the GPUs $GPUS"', detail)
 
 
 class DecomposeCaptureTest(unittest.TestCase):

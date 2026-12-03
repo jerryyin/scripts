@@ -52,6 +52,16 @@
 # the tree's engine_logs SETTINGS and PARTS and the SHA-256 of each fixture, for --compare. TZ=America/New_York
 # and --log-utc-offset=-05:00 are fixed.
 #
+# capture-equivalence.sh --emit MANAGE_SERVER OUT_DIR CONFIG...: `MANAGE_SERVER run --config CONFIG --emit-job` of
+# each serving configuration, all clients and each client alone (OUT_DIR/emit/<model>__<config>[__<client>].{job,out},
+# <model> the configuration's directory), with the fixed dummy inputs of the amd-tracking-tree mode (--model-path
+# /dummy/model, --client-venv /dummy/venv, --inferencex /dummy/inferencex, --run-dir /dummy/run/<model>/<config>,
+# --require-tokenspeed-commit TS_COMMIT --require-clean-tokenspeed, --server-port EMIT_SERVER_PORT, default 32600)
+# and --token-corpus /dummy/token-corpus where a matrix client reads one (EMIT_RECIPE_ROOT: --recipe-root). Capture the same configurations with two
+# manage_server.py files, e.g. amd-tracking's (skills/inference_engine/benchmark/scripts/, in a `git archive`
+# extraction) and this toolkit's port (serving/, with AMD_TRACKING_ROOT that extraction), and --compare them: every
+# command the jobs run, server argv and environment included, is compared line by line. Needs TS_SRC and TS_COMMIT.
+#
 # capture-equivalence.sh --compare OUT_A OUT_B [NAME... | --all-records]: compare two captures field by field (no
 # TS_SRC needed). It compares every argv/*.txt record, emit/*.job, start/*.txt and decompose/* file of the two, or
 # only those named: a NAME is argv/NAME.txt, emit/<model>__<config> is emit/<model>__<config>.job, and
@@ -66,7 +76,8 @@
 # and `# config: PATH sha256 HEX` header lines, the digests of the recipe script and the serving
 # configuration, so every command the job runs is equal: a configuration edit that changes no command,
 # such as its description, is same-run), `differ` (any
-# other byte) or `only-a`/`only-b`; a NAME in neither capture is `missing`. A NAME out/<model>__<config>
+# other byte; followed by every differing line of the two jobs, headers' digests masked, `-` A's and `+` B's, at most
+# 80) or `only-a`/`only-b`; a NAME in neither capture is `missing`. A NAME out/<model>__<config>
 # compares the `recipe_argv` record of emit/<model>__<config>.out (the --print-argv record
 # manage_server.py resolved for that configuration: its argv, env, variant and variant_id) with the
 # argv records' verdicts (`differ:text` when a side has no such record: an .out that is not UTF-8, holds no
@@ -88,7 +99,7 @@
 set -euo pipefail
 usage() {
   echo "usage: capture-equivalence.sh AT_TREE OUT_DIR | --toolkit TK_TREE OUT_DIR | --decompose TK_TREE OUT_DIR" \
-    "| --compare OUT_A OUT_B [NAME... | --all-records]" >&2
+    "| --emit MANAGE_SERVER OUT_DIR CONFIG... | --compare OUT_A OUT_B [NAME... | --all-records]" >&2
   exit 2
 }
 # toolkit TK_TREE OUT_DIR: the --toolkit capture (header)
@@ -135,6 +146,30 @@ toolkit() {
         >"$OUT/emit/$n.out" 2>&1 || rc=$?
       echo "rc=$rc" >>"$OUT/emit/$n.out"
       [[ ! -f "$JOBS/$n.job" ]] || mv "$JOBS/$n.job" "$OUT/emit/"
+    done
+  done
+}
+# emit MANAGE_SERVER OUT_DIR CONFIG...: the --emit capture (header)
+emit() {
+  local MS OUT c m b client n rc sel extra
+  MS="$(realpath "$1")"; OUT="$2"; shift 2
+  : "${TS_SRC:?TS_SRC: the clean TokenSpeed checkout the emitted jobs record}"
+  : "${TS_COMMIT:?TS_COMMIT: its full commit, required by the emitted jobs}"
+  mkdir -p "$OUT/emit"
+  for c in "$@"; do
+    c="$(realpath "$c")"; m="$(basename "$(dirname "$c")")"; b="$(basename "$c" .json)"
+    extra=()
+    grep -q '"prompt_source": *"random"' "$c" || extra+=(--token-corpus /dummy/token-corpus)
+    for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$c"); do
+      n="${m}__$b${client:+__$client}"; sel=()
+      [[ -z $client ]] || sel=(--client "$client")
+      rc=0
+      python3 "$MS" run --config "$c" --emit-job "$OUT/emit/$n.job" --run-dir "/dummy/run/$m/$b" \
+        --model-path /dummy/model --tokenspeed-source "$TS_SRC" --require-tokenspeed-commit "$TS_COMMIT" \
+        --require-clean-tokenspeed --client-venv /dummy/venv --inferencex /dummy/inferencex \
+        --server-port "${EMIT_SERVER_PORT:-32600}" ${EMIT_RECIPE_ROOT:+--recipe-root "$EMIT_RECIPE_ROOT"} \
+        "${extra[@]}" "${sel[@]}" >"$OUT/emit/$n.out" 2>&1 || rc=$?
+      echo "rc=$rc" >>"$OUT/emit/$n.out"
     done
   done
 }
@@ -358,7 +393,13 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
     elif sub == "decompose":
         return decompose_verdict(f, ra, rb)
     elif sub == "emit":
-        v = "same-run" if job_body(ra) == job_body(rb) else "differ"
+        if job_body(ra) == job_body(rb):
+            v = "same-run"
+        else:  # every differing line of the two jobs (headers' digests masked), A's "-", B's "+"
+            diff = list(difflib.unified_diff(job_body(ra).decode(errors="replace").splitlines(),
+                                             job_body(rb).decode(errors="replace").splitlines(), lineterm="", n=0))
+            lines = [d for d in diff[2:] if not d.startswith("@@")]
+            return "differ", lines[:80] + ([f"... {len(lines) - 80} more"] if len(lines) > 80 else [])
     elif sub == "start":
         v = "differ"
     else:
@@ -386,7 +427,7 @@ for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start",
         if names or sub == "emit" or v != "same":
             print(f"{v} {sub}/{f}")
             for line in detail:
-                print("    " + line[:300])
+                print("    " + (line if sub == "emit" else line[:300]))
         key = v.split(":")[0]
         counts[key] = counts.get(key, 0) + 1
         bad |= key not in ("same", "same-run", "same-text", "subset", "subset-text")
@@ -399,6 +440,7 @@ fi
 case "${1:-}" in
   --toolkit) [[ $# -eq 3 ]] || usage; toolkit "$2" "$3"; return ;;
   --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
+  --emit) [[ $# -ge 4 ]] || usage; shift; emit "$@"; return ;;
   -*|"") usage ;;
 esac
 AT="$(realpath "$1")"; OUT="$2"; TS_SRC="${TS_SRC:?TS_SRC: TokenSpeed source checkout}"
