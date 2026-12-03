@@ -9,7 +9,7 @@
 writes, scored by `process_agentic_result`), in the series SERIES ("tokenspeed", "vllm",
 "tokenspeed ep8", ...). A glob is expanded. --published: a `table.json` of the dashboard rows
 (the reference_table.py reader's output: rows with engine, gpus, conc, tput_per_gpu,
-intvty_p90, date); each engine's published frontier is drawn dashed with hollow markers in its colour and listed in the CSV.
+intvty_p90, date); each engine's published frontier per GPU count is drawn in its colour with hollow markers (dashed for its smallest GPU count, dotted with squares for larger ones) and listed in the CSV.
 
 Y is total (input plus output) tokens/s per GPU, linear by default (--y-max, --y-step; --y-scale log); X is P90 interactivity,
 1 / P90 inter-token latency (`--x intvty`, the dashboard's default) or the P90
@@ -122,19 +122,23 @@ def plot(measured: list[dict], published: list[dict], x: str, title: str, out: P
                         textcoords="offset points")
     if published:
         key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
-        for engine in dict.fromkeys(r["engine"] for r in published):
-            rows = [r for r in published if r["engine"] == engine and r.get(key) not in (None, "")]
+        measured_at = {(m["engine"], m["gpus"], m["conc"]) for m in measured}
+        groups = list(dict.fromkeys((r["engine"], int(r["gpus"])) for r in published))
+        for engine, gpus in groups:
+            rows = [r for r in published if r["engine"] == engine and int(r["gpus"]) == gpus and r.get(key) not in (None, "")]
             if not rows:
                 continue
             c = ENGINE_COLORS.get(engine, "black")
             dates = sorted({r["date"] for r in rows if r["date"]})
+            layouts = "/".join(dict.fromkeys(r["layout"] for r in rows))
             front = frontier([{**r, "x": r[key]} for r in rows], "x")
-            ax.plot([r["x"] for r in front], [r["tput_per_gpu"] for r in front], color=c, alpha=0.6, ls="--",
-                    marker="o", markerfacecolor="white", markersize=7, markeredgewidth=1.5,
-                    label=f"{engine}, InferenceX published {', '.join(dates)}")
-            measured_at = {(m["engine"], m["conc"]) for m in measured}
+            ax.plot([r["x"] for r in front], [r["tput_per_gpu"] for r in front], color=c, alpha=0.6,
+                    ls="--" if gpus == min(g for e, g in groups if e == engine) else ":",
+                    marker="o" if gpus == min(g for e, g in groups if e == engine) else "s",
+                    markerfacecolor="white", markersize=7, markeredgewidth=1.5,
+                    label=f"{engine} {layouts} ({gpus} GPUs), InferenceX published {', '.join(dates)}")
             for r in front:
-                if (engine, r["conc"]) in measured_at:
+                if (engine, gpus, r["conc"]) in measured_at:
                     continue
                 ax.annotate(f"c{r['conc']} {r['layout']}", (r["x"], r["tput_per_gpu"]), fontsize=7, xytext=(-40, -12),
                             textcoords="offset points", color="dimgray")
