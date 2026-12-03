@@ -24,7 +24,8 @@ configuration for the leave-one-configuration-out rule and the ranking):
   verify POINT...                  recompute each aggregate's request metrics from its export with InferenceX's
                                    compute_request_metrics and round_floats; exit 1 unless every compared field
                                    (VERIFY_FIELDS) and the request accounting are equal
-  cut [--cut-s T...] POINT...      InferenceX's metrics over the records ended by t0 + T, beside the aggregate's
+  cut [--cut-s T...] POINT...      InferenceX's metrics over the records ended by t0 + T, beside the full set's,
+                                   and the warmup phase's records and span (warmup_span(), part of the cost)
   calibrate --cut-s T CONFIG=POINT... --out CAL.json
                                    per point cut / full per metric; per concurrency the median ratio (CAL.json)
   bias [--cut-s T] [--ramp-s R] POINT...
@@ -190,6 +191,23 @@ def steady(records: list[dict], gpus: int, seconds: float, ramp_s: float, horizo
         if positions and 0.9 < positions[0]:
             p90 = itls[0][0]
     return {"total": tokens / duration / gpus, "output": out_tokens / duration / gpus, "p90": 1000.0 / p90}
+
+
+def warmup_span(export: str) -> dict:
+    """The AgentX warmup phase of an export (records whose benchmark_phase is set and not profiling): its
+    records and its span, first request start to last request end, in seconds (part of a probe's cost)."""
+    starts, ends = [], []
+    with open(export) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            md = json.loads(line).get("metadata") or {}
+            if md.get("benchmark_phase") not in (None, "profiling"):
+                if md.get("request_start_ns") is not None:
+                    starts.append(int(md["request_start_ns"]))
+                if md.get("request_end_ns") is not None:
+                    ends.append(int(md["request_end_ns"]))
+    return {"records": len(starts), "span_s": (max(ends) - min(starts)) / 1e9 if starts and ends else None}
 
 
 def load_point(ix, point: dict, cuts: list[float], ramp_s: float | None = None) -> dict:
@@ -456,7 +474,9 @@ def main(argv: list[str] | None = None) -> int:
         cuts = args.cut_s or [DEFAULT_CUT_S]
         result = [load_point(ix, parse_point(p, False), cuts) for p in args.points]
         for r in result:
-            print(f"{r['name']} C={r['conc']} GPUs={r['gpus']}")
+            r["warmup"] = warmup_span(r["export"])
+            print(f"{r['name']} C={r['conc']} GPUs={r['gpus']} warmup {r['warmup']['records']} records "
+                  f"{r['warmup']['span_s'] or 0:.0f} s")
             for key, row in [("full", r["full"]), *[(f"cut {k} s", x) for k, x in r["cuts"].items()]]:
                 print(f"  {key:>10}: requests {row['requests']} duration {row['duration_s']:.1f} s total "
                       f"{row['total']:,.1f} output {row['output']:,.2f} P90 {row['p90']:.2f} median {row['median']:.2f}")
