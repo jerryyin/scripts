@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""CPU tests for engine_logs.py and the --engine modes of e2e_decompose.py / batch_log.py, on fixtures cut from the
-r1-ref-serve smoke runs of round 0001 of the dsv41-mi355-c64-384 campaign (fixtures/engine-logs/README.md) and small
-synthetic inputs (run with pytest or directly)."""
+"""CPU tests for engine_logs.py and the --engine modes of e2e_decompose.py / batch_log.py, on fixtures cut from two
+reference-engine smoke runs (fixtures/engine-logs/README.md) and small synthetic inputs (run with pytest or
+directly)."""
 
 from __future__ import annotations
 
