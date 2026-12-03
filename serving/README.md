@@ -58,6 +58,12 @@ none of the group's KFD processes (attributed by DRM VRAM before the stop) holds
 recorded in `server.json` / the stop result as `vram_release` (night 1 saw a stopped rank's 279 GB on GPU 6 for a
 few seconds after the stop).
 
+A TokenSpeed job (amd-tracking's serving configurations, e.g. `agentic-dp2tp2-fp8-mixed-gate10-16.json`, with
+amd-tracking's recipes, the default `--recipe-root`) exports `SMG_ZMQ_SOCKET_DIR=${TMPDIR:-/tmp}/smg-zmq-<server port>`
+(TokenSpeed's and the SMG gateway's IPC sockets; their default `/tmp/smg-zmq-<uid>` is shared by every job of the
+user) unless its environment sets one, and refuses (exit 2) a directory longer than 80 bytes, whose socket paths
+would pass the AF_UNIX limit.
+
 A reference-engine job, emitted and run under the host's GPU lease:
 
 ```bash
