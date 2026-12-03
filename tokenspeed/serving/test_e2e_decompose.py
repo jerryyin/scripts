@@ -923,3 +923,15 @@ def test_predict_intvty_rank_without_clean_decode_step_exits_with_reason() -> No
                               "--out-json", str(Path(d) / "x.json")], capture_output=True, text=True)
         assert cli.returncode == 1 and "TypeError" not in cli.stderr
         assert "rank 0 has no clean decode step or acceptance for --predict-intvty" in cli.stderr
+
+
+def test_a_reference_engines_log_read_as_tokenspeed_is_named_not_a_traceback() -> None:
+    fx = HERE / "fixtures" / "engine-logs"
+    cases = {"sglang-dp2tp2-batch-lines.log": "it looks like an SGLang log", "vllm-dp2-stats-lines.log": "it looks like a vLLM log"}
+    with tempfile.TemporaryDirectory() as d:
+        for log, said in cases.items():
+            cli = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--engine", "tokenspeed", "--log",
+                                  str(fx / log), "--out-json", str(Path(d) / "x.json")], capture_output=True, text=True)
+            assert cli.returncode == 1 and "Traceback" not in cli.stderr, cli.stderr
+            assert cli.stderr.count("\n") == 1 and said in cli.stderr, cli.stderr
+            assert cli.stderr.startswith(f"e2e_decompose.py: --engine tokenspeed: {fx / log} has no TokenSpeed batch line")
