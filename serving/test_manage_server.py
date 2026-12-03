@@ -77,7 +77,7 @@ class ManageServerPortTest(unittest.TestCase):
             from test_reference_recipes import FAKE_PYTHON, free_port
         finally:
             sys.path.pop(0)
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
             topology, processes, proc, drm = tmp / "topology", tmp / "processes", tmp / "proc", tmp / "drm"
             for path in (topology, processes, proc, drm):
