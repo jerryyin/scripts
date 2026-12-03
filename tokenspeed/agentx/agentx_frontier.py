@@ -311,6 +311,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--point-labels", action="store_true",
                         help="with --style dashboard: label every drawn point with its layout and concurrency "
                              "(e.g. DEP8 C=1024)")
+    parser.add_argument("--split-gpus", action="append", default=[], metavar="ENGINE",
+                        help="with --style dashboard: one curve per GPU count for ENGINE (repeatable), e.g. vLLM's "
+                             "2-GPU points beside its 8-GPU DEP8 points")
     parser.add_argument("--split-dates", action="append", default=[], metavar="ENGINE",
                         help="with --style dashboard: one curve per publication date for ENGINE (repeatable)")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
@@ -348,7 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         key = "intvty_p90" if args.x == "intvty" else "e2e_norm_intvty_p90"
         for r in published:
             if r.get(key) not in (None, ""):
-                name = f"{r['engine']} {r['date']}" if r["engine"] in args.split_dates else r["engine"]
+                name = r["engine"]
+                if r["engine"] in args.split_gpus:
+                    name += f" {r['gpus']}-GPU"
+                if r["engine"] in args.split_dates:
+                    name += f" {r['date']}"
                 series.setdefault(name, []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
         plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max,
                        point_labels=args.point_labels)
