@@ -66,6 +66,34 @@ class ReferenceRecipeTest(unittest.TestCase):
             with self.subTest(name=name, conc="unknown"):
                 self.assertEqual(print_argv(name, RECIPE_CONC="3").returncode, 2)
 
+    def test_log_detail_variants_are_opt_in(self) -> None:
+        """RECIPE_DECODE_LOG_INTERVAL (SGLang) and RECIPE_LOG_STATS_INTERVAL (vLLM): off by default (argv, environment
+        and record as published); set, one flag or one variable more, recorded as the variant's log_detail."""
+        cases = (("sglang-dspark5-dp2tp2.sh", "64"), ("sglang-dspark5-tp2.sh", "64"), ("sglang-dspark5-tp4.sh", "1"))
+        for name, conc in cases:
+            with self.subTest(name=name):
+                off = record(name, RECIPE_CONC=conc)
+                self.assertNotIn("--decode-log-interval", off["argv"])
+                self.assertNotIn("log_detail", off["variant"])
+                self.assertEqual(off["variant_id"], f"conc={conc},al=off")
+                on = record(name, RECIPE_CONC=conc, RECIPE_DECODE_LOG_INTERVAL="1")
+                i = on["argv"].index("--decode-log-interval")
+                self.assertEqual(on["argv"][i + 1], "1")
+                self.assertEqual(on["argv"][:i] + on["argv"][i + 2:], off["argv"])
+                self.assertEqual(on["env"], off["env"])
+                self.assertEqual(on["variant"]["log_detail"], "decode_log_interval=1")
+                self.assertEqual(on["variant_id"], f"conc={conc},al=off,log=decode_log_interval=1")
+                self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_DECODE_LOG_INTERVAL="0").returncode, 2)
+        for name, conc in (("vllm-dspark5-dp2.sh", "256"), ("vllm-dspark5-tp2.sh", "64")):
+            with self.subTest(name=name):
+                off = record(name, RECIPE_CONC=conc)
+                self.assertNotIn("VLLM_LOG_STATS_INTERVAL", off["env"])
+                on = record(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="1")
+                self.assertEqual(on["argv"], off["argv"])
+                self.assertEqual(on["env"], {**off["env"], "VLLM_LOG_STATS_INTERVAL": "1"})
+                self.assertEqual(on["variant"]["log_detail"], "log_stats_interval=1")
+                self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="x").returncode, 2)
+
     def test_sglang_forced_acceptance_is_infx_environment(self) -> None:
         off = print_argv("sglang-dspark5-tp4.sh").stdout
         self.assertNotIn("SGLANG_SIMULATE_ACC_LEN", off)
