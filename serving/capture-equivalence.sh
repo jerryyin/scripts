@@ -106,7 +106,7 @@ usage() {
 }
 # toolkit TK_TREE OUT_DIR: the --toolkit capture (header)
 toolkit() {
-  local TK OUT R l f conc al log lv cfg m b client n rc sel
+  local TK OUT R l f conc al log lv cfg
   TK="$(realpath "$1")"; OUT="$2"
   : "${AMD_TRACKING_ROOT:?AMD_TRACKING_ROOT: the amd-tracking checkout serving/manage_server.py uses}"
   : "${TS_SRC:?TS_SRC: the --tokenspeed-source the emitted jobs record}"
@@ -145,42 +145,43 @@ toolkit() {
   local JOBS="$TK.jobs"; rm -rf "$JOBS"; mkdir -p "$JOBS"
   for cfg in "$TK"/serving/config/*/*.json; do
     [[ $cfg != */serving/config/kv-capacity/* ]] || continue  # kv-capacity tables (gpu_admission.py --kv-table)
-    m="$(basename "$(dirname "$cfg")")"; b="$(basename "$cfg" .json)"
-    for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$cfg"); do
-      n="${m}__$b${client:+__$client}"; sel=()
-      [[ -z $client ]] || sel=(--client "$client")
-      rc=0
-      python3 "$TK/serving/manage_server.py" run --config "$cfg" --recipe-root "$R" \
-        --emit-job "$JOBS/$n.job" --run-dir "/dummy/run/$m/$b" --model-path /dummy/model \
-        --tokenspeed-source "$TS_SRC" --inferencex /dummy/inferencex --server-port 30000 "${sel[@]}" \
-        >"$OUT/emit/$n.out" 2>&1 || rc=$?
-      echo "rc=$rc" >>"$OUT/emit/$n.out"
-      [[ ! -f "$JOBS/$n.job" ]] || mv "$JOBS/$n.job" "$OUT/emit/"
-    done
+    emit_clients "$TK/serving/manage_server.py" "$cfg" "$JOBS" "$OUT" --recipe-root "$R" --model-path /dummy/model \
+      --tokenspeed-source "$TS_SRC" --inferencex /dummy/inferencex --server-port 30000
+  done
+}
+# emit_clients MANAGE_SERVER CONFIG JOBS OUT_DIR ARG...: `MANAGE_SERVER run --config CONFIG --emit-job JOBS/NAME.job
+# --run-dir /dummy/run/<model>/<config> ARG...` with all clients and with each client alone (--client), NAME
+# <model>__<config>[__<client>], <model> CONFIG's directory; stdout and stderr, then rc=N, in OUT_DIR/emit/NAME.out,
+# and the job moved to OUT_DIR/emit/ when JOBS is another directory. --toolkit and --emit share it.
+emit_clients() {
+  local ms="$1" c="$2" jobs="$3" out="$4" m b client n rc sel
+  shift 4
+  m="$(basename "$(dirname "$c")")"; b="$(basename "$c" .json)"
+  for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$c"); do
+    n="${m}__$b${client:+__$client}"; sel=()
+    [[ -z $client ]] || sel=(--client "$client")
+    rc=0
+    python3 "$ms" run --config "$c" --emit-job "$jobs/$n.job" --run-dir "/dummy/run/$m/$b" "$@" "${sel[@]}" \
+      >"$out/emit/$n.out" 2>&1 || rc=$?
+    echo "rc=$rc" >>"$out/emit/$n.out"
+    [[ $jobs == "$out/emit" || ! -f "$jobs/$n.job" ]] || mv "$jobs/$n.job" "$out/emit/"
   done
 }
 # emit MANAGE_SERVER OUT_DIR CONFIG...: the --emit capture (header)
 emit() {
-  local MS OUT c m b client n rc sel extra
+  local MS OUT c extra
   MS="$(realpath "$1")"; OUT="$2"; shift 2
   : "${TS_SRC:?TS_SRC: the clean TokenSpeed checkout the emitted jobs record}"
   : "${TS_COMMIT:?TS_COMMIT: its full commit, required by the emitted jobs}"
   mkdir -p "$OUT/emit"
   for c in "$@"; do
-    c="$(realpath "$c")"; m="$(basename "$(dirname "$c")")"; b="$(basename "$c" .json)"
+    c="$(realpath "$c")"
     extra=()
     grep -q '"prompt_source": *"random"' "$c" || extra+=(--token-corpus /dummy/token-corpus)
-    for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$c"); do
-      n="${m}__$b${client:+__$client}"; sel=()
-      [[ -z $client ]] || sel=(--client "$client")
-      rc=0
-      python3 "$MS" run --config "$c" --emit-job "$OUT/emit/$n.job" --run-dir "/dummy/run/$m/$b" \
-        --model-path /dummy/model --tokenspeed-source "$TS_SRC" --require-tokenspeed-commit "$TS_COMMIT" \
-        --require-clean-tokenspeed --client-venv /dummy/venv --inferencex /dummy/inferencex \
-        --server-port "${EMIT_SERVER_PORT:-32600}" ${EMIT_RECIPE_ROOT:+--recipe-root "$EMIT_RECIPE_ROOT"} \
-        "${extra[@]}" "${sel[@]}" >"$OUT/emit/$n.out" 2>&1 || rc=$?
-      echo "rc=$rc" >>"$OUT/emit/$n.out"
-    done
+    emit_clients "$MS" "$c" "$OUT/emit" "$OUT" --model-path /dummy/model --tokenspeed-source "$TS_SRC" \
+      --require-tokenspeed-commit "$TS_COMMIT" --require-clean-tokenspeed --client-venv /dummy/venv \
+      --inferencex /dummy/inferencex --server-port "${EMIT_SERVER_PORT:-32600}" \
+      ${EMIT_RECIPE_ROOT:+--recipe-root "$EMIT_RECIPE_ROOT"} "${extra[@]}"
   done
 }
 # decompose TK_TREE OUT_DIR: the --decompose capture (header); a subshell, as it works from tokenspeed/serving
