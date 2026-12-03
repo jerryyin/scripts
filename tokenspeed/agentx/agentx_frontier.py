@@ -115,11 +115,20 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
     from matplotlib.ticker import FuncFormatter, MultipleLocator
 
     fig, ax = plt.subplots(figsize=(10, 5.6))
-    for name, pts in series.items():
+    seen: dict[str, int] = {}
+    def order(kv):  # per engine, the newest publication first, so it takes the engine's own colour
+        words = kv[0].split()
+        return (words[0], "".join(chr(255 - ord(ch)) for ch in " ".join(words[1:])))
+
+    tags_placed = 0
+    for name, pts in sorted(series.items(), key=order):
         front = sorted(frontier([{**r, "x": float(r[x])} for r in pts], "x"), key=lambda r: r["x"])
         if not front:
             continue
-        c = DASHBOARD_COLORS.get(name.split()[0].lower(), "black")
+        engine = name.split()[0].lower()
+        n = seen.setdefault(engine, 0)
+        seen[engine] += 1
+        c = DASHBOARD_COLORS.get(engine, "black") if n == 0 else ["#d4823a", "#b8860b", "#556b2f"][(n - 1) % 3]
         xs = np.array([r["x"] for r in front])
         ys = np.array([float(r["tput_per_gpu"]) for r in front])
         if len(front) >= 3:
@@ -131,9 +140,11 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
             ax.plot(xs, ys, color=c, lw=1.8)
         ax.scatter(xs, ys, color=c, s=14, zorder=3)
         tag = front[len(front) // 2]
+        offset = (8, 10) if len(front) > 1 else (8, -22 - 18 * (tags_placed % 2))
+        tags_placed += len(front) == 1
         pretty = {"tokenspeed": "TokenSpeed", "vllm": "vLLM", "sglang": "SGLang", "atom": "ATOM"}
         label = " ".join(pretty.get(w.lower(), w) for w in name.split())
-        ax.annotate(f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), xytext=(8, 10), textcoords="offset points",
+        ax.annotate(f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), xytext=offset, textcoords="offset points",
                     fontsize=8.5, color="white", fontweight="bold",
                     bbox=dict(boxstyle="round,pad=0.3", fc=c, ec="white", lw=1.2))
     ax.set_xlabel("P90 Interactivity (tok/s/user)" if x == "intvty" else "P90 E2E Normalized Interactivity (tok/s/user)")
@@ -261,6 +272,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--style", choices=["frontier", "dashboard"], default="frontier",
                         help="dashboard: the InferenceX dashboard's Optimal Only view, one smooth curve per engine "
                              "(measured series by name, published rows by engine across dates), one name tag each")
+    parser.add_argument("--split-dates", action="append", default=[], metavar="ENGINE",
+                        help="with --style dashboard: one curve per publication date for ENGINE (repeatable)")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
     parser.add_argument("--y-max", type=float, help="top of a linear throughput axis (tok/s/GPU)")
     parser.add_argument("--y-step", type=float, help="tick spacing of a linear throughput axis, e.g. 50000")
@@ -296,7 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         key = "intvty_p90" if args.x == "intvty" else "e2e_norm_intvty_p90"
         for r in published:
             if r.get(key) not in (None, ""):
-                series.setdefault(r["engine"], []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
+                name = f"{r['engine']} {r['date']}" if r["engine"] in args.split_dates else r["engine"]
+                series.setdefault(name, []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
         plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max)
     elif args.out:
         plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
