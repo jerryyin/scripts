@@ -194,6 +194,44 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(sorted(state["host_memory"]["at_start"]["nodes"]), ["0", "1"])
         self.assertIn("utc_offset", state["server_time_zone"])
 
+    def test_a_stalled_load_is_stopped_with_exit_76(self) -> None:
+        """run on fake roots: the node holds the need at the start (file pages), but its MemFree stays at 51 GB and
+        the group's resident memory does not grow (a fake proc root): stopped one stall window after the spawn."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            write_topology(topology)
+            processes.mkdir()
+            proc.mkdir()
+            (proc / "meminfo").write_text(f"MemTotal: {3170 * GB // 1024} kB\nMemAvailable: {2000 * GB // 1024} kB\n")
+            write_nodes(tmp / "nodes", {0: 900 * GB, 1: 51 * GB}, file_pages=900 * GB)
+            command = tmp / "server.sh"
+            command.write_text(f"#!/usr/bin/env bash\necho \"$GPU_IDS\" > {tmp}/spawned\nexec sleep 60\n")
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            started = time.monotonic()
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file", str(tmp / "s.json"),
+                 "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"), "--run-dir", str(tmp / "run"),
+                 "--health-url", "http://127.0.0.1:9/health", "--timeout-seconds", "40", "--poll-seconds", "0.2",
+                 "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root", str(proc),
+                 "--gpu-count", "8", "--gpu-ids", "4", "5", "--gpu-poll-seconds", "0.1", "--gpu-timeout-seconds", "1",
+                 "--stop-grace-seconds", "5", "--host-memory-need-bytes", "207758032400",
+                 "--host-memory-stall-seconds", "2", "--node-root", str(tmp / "nodes"), "--execute"],
+                env=env, text=True, capture_output=True, timeout=120)
+            elapsed = time.monotonic() - started
+            self.assertEqual(done.returncode, 76, done.stderr[-2000:])
+            self.assertTrue((tmp / "spawned").exists())
+            run = json.loads((tmp / "run" / "run.json").read_text())
+            state = json.loads((tmp / "s.json").read_text())
+        self.assertLess(elapsed, 30)
+        self.assertEqual(run["status"], "host-memory-stalled")
+        self.assertTrue(run["error"].startswith("host-memory: load stalled, node 1 MemFree 51.0 GB <"), run["error"])
+        self.assertEqual(run["host_memory"]["check"]["status"], "ok")
+        self.assertEqual(run["host_memory"]["stall"]["resident"], 0)
+        self.assertTrue(run["stop"]["process_group_empty"])
+        self.assertEqual(state["status"], "host-memory-stalled")
+        self.assertIn("utc_offset", run["server_time_zone"])
+
     def test_the_time_zone_is_the_servers_tz(self) -> None:
         import datetime
         import zoneinfo
