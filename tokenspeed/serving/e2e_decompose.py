@@ -388,6 +388,11 @@ def gap_parts(run, pressure=None):
         x["decode_round_ms"] = 1e3 * dt_ / dr if dr and dt_ is not None else None
         if eng == "vllm" and rk.get("mean_step_record_s") is not None:
             x["decode_round_ms"] = 1e3 * rk["mean_step_record_s"]
+        # The mean round over every round of the window, Prefill/Mix and decode-only (vLLM: its step records are
+        # every step already); round / acceptance is comparable with the client's inter-token latency.
+        rounds = (x["prefill_rounds"] + dr) if dr is not None and x["prefill_rounds"] is not None else None
+        x["mean_round_ms"] = (x["decode_round_ms"] if eng == "vllm" else
+                              1e3 * window / rounds if window and rounds else None)
         x["prefill_ms_per_1k_tokens"] = (1e6 * x["prefill_time_s"] / x["prefill_tokens"]
                                          if x["prefill_time_s"] is not None and x["prefill_tokens"] else None)
         x["prefill_round_ms"] = (1e3 * x["prefill_time_s"] / x["prefill_rounds"]
@@ -441,6 +446,9 @@ def gap_parts(run, pressure=None):
     dsum = total("decode_time_s")
     allr["decode_round_ms"] = (1e3 * dsum / allr["decode_rounds"] if dsum is not None and allr["decode_rounds"]
                                else mean("decode_round_ms"))
+    allr["mean_round_ms"] = (1e3 * window * len(ranks) / (allr["prefill_rounds"] + allr["decode_rounds"])
+                             if eng != "vllm" and window and allr["prefill_rounds"] is not None
+                             and allr["decode_rounds"] else mean("mean_round_ms"))
     psum = total("prefill_time_s")
     allr["prefill_ms_per_1k_tokens"] = 1e6 * psum / allr["prefill_tokens"] if psum is not None and allr["prefill_tokens"] else None
     allr["prefill_round_ms"] = 1e3 * psum / allr["prefill_rounds"] if psum is not None and allr["prefill_rounds"] else None
@@ -487,7 +495,8 @@ def gap_table(specs):
     rows = []
     keys = (["window_s"] + [k for p in GAP_TIME_PARTS for k in (p, _share(p))] +
             ["interval_fit_residual_s", "prefill_rounds", "prefill_tokens", "prefill_round_ms", "prefill_ms_per_1k_tokens",
-             "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "running_median",
+             "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "mean_round_ms",
+             "running_median",
              "running_max", "queue_time_mean_s", "queue_share_gt0", "queue_max", "kv_use_median", "kv_use_max",
              "prefix_cached_share", "acceptance"])
     for k in keys:
