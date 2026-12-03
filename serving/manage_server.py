@@ -32,10 +32,13 @@ acceptance length an infx-agentic point achieved (InferenceX's reader over AIPer
 Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
 skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
 owner of server start/stop and of the serving job. Its differences from that file:
-- AMD_TRACKING_ROOT (required) names the amd-tracking checkout whose gpu_admission.py, measurement_record.py,
+- AMD_TRACKING_ROOT (required) names the amd-tracking checkout whose measurement_record.py,
   run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
   uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
   checkout holding it. An emitted job exports the value it was emitted with.
+- GPU admission is the toolkit's port beside this file (serving/gpu_admission.py, whose drm-vram-importer
+  attribution counts our own UMBP KV-offload server as ours); a copy in amd-tracking's own place keeps
+  amd-tracking's apps/shared/gpu_admission.py.
 - run --config --recipe-root DIR: the configuration's recipe is DIR/<model>/<recipe> (default amd-tracking's
   apps/inference_engine_benchmark/recipes), e.g. this directory's recipes/ for the reference engines'
   (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh and a
@@ -103,7 +106,13 @@ SERVING_TOOLS_ROOT = (
     None if Path(__file__).resolve().is_relative_to(REPOSITORY_ROOT) else Path(__file__).resolve().parent
 )
 AMD_SCRIPTS_DIR = REPOSITORY_ROOT / "skills/inference_engine/benchmark/scripts"
-GPU_ADMISSION_PATH = REPOSITORY_ROOT / "apps/shared/gpu_admission.py"
+# GPU admission: the toolkit's port beside this file (serving/gpu_admission.py, whose attribution counts our own
+# UMBP server as ours); a copy in amd-tracking's own place keeps amd-tracking's apps/shared/gpu_admission.py.
+GPU_ADMISSION_PATH = (
+    REPOSITORY_ROOT / "apps/shared/gpu_admission.py"
+    if SERVING_TOOLS_ROOT is None
+    else SERVING_TOOLS_ROOT / "gpu_admission.py"
+)
 APP_DIR = REPOSITORY_ROOT / "apps/inference_engine_benchmark"
 MATRIX_PATH = AMD_SCRIPTS_DIR / "run_evalscope_matrix.py"
 MEASUREMENT_RECORD = REPOSITORY_ROOT / "apps/shared/measurement_record.py"
