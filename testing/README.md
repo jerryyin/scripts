@@ -1,0 +1,28 @@
+# testing/ — maintaining this toolkit's tests
+
+Tools for changing the toolkit without changing what it does: run a tree's owner tests per file, so a base tree's
+counts can be compared with a head tree's, and find which fixture files the tests read, so fixtures no test reads
+can be cut. They run no GPU work and need no device. A project's own test runner stays with that project (for
+example `tokenspeed/cpu-tests/run_cpu_tests.sh` for TokenSpeed's tests).
+
+| Path | Job |
+| --- | --- |
+| `run_owner_tests.sh` | `run_owner_tests.sh TREE OUTDIR` runs the serving owner tests of TREE (a clone of this toolkit at one commit: `serving/test_*.py`, `tokenspeed/serving/test_*.py`, `tokenspeed/test_install.py`, `tokenspeed/serving/{sustained,correctness}/test_*.py`, in that order), one `pytest -q` per file from its directory, and prints `PATH: <pytest's last line>` per file; each file's whole output is in `OUTDIR/<PATH with / as _>.log`. `AMD_TRACKING_ROOT` and `INFERENCEX_E2E` are required, with no default. `amd-smi` and `rocm-smi` stubs under `OUTDIR/stub-bin`, first on `PATH`, keep every test from querying the GPUs; their calls are in `OUTDIR/smi-calls.log`. Tests: `test_run_owner_tests.py` |
+| `fixture_audit.sh` | `fixture_audit.sh [--unread DIR]... LOG -- COMMAND [ARG...]` runs COMMAND with the audit hook `fixture-audit/sitecustomize.py` first on `PYTHONPATH` and `FIXTURE_AUDIT_LOG=LOG`: every Python process it starts appends each opened path containing `fixtures` to LOG. It prints the count of distinct files read and, per `--unread DIR`, each file under DIR no process read and the read/unread counts; exit status COMMAND's. Tests: `test_fixture_audit.py` |
+
+Compare a base and a head tree's counts (the durations differ from run to run; the counts must not):
+
+```bash
+testing/run_owner_tests.sh "$BASE_TREE" out-base > base.txt
+testing/run_owner_tests.sh "$HEAD_TREE" out-head > head.txt
+diff <(sed -E 's/ in [0-9.]+s( \([0-9:]+\))?$//' base.txt) <(sed -E 's/ in [0-9.]+s( \([0-9:]+\))?$//' head.txt)
+```
+
+List the fixtures of `serving/fixtures/` that the GPU admission tests never read:
+
+```bash
+cd serving && ../testing/fixture_audit.sh --unread fixtures "$OUT/audit.log" -- \
+  python3 -m pytest -q -p no:cacheprovider test_gpu_admission*.py
+```
+
+Tests: `cd testing && python3 -m pytest -q -p no:cacheprovider test_run_owner_tests.py test_fixture_audit.py`.
