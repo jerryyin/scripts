@@ -69,6 +69,102 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
+    def test_vllm_target_configurations_emit_their_blocks_clients_and_host_need(self) -> None:
+        """The configurations of InferenceX's vLLM points 448424 (TP2 C=64), 448416 (DP2 C=128) and 448422 (DP2 +
+        UMBP C=384) emit a job, all clients: the recipe record is the InferenceX block (agentic.yaml at d490919c),
+        the AgentX clients run at the point's concurrency for 600 s and 3600 s with its matrix entry's env, and the
+        job passes the configuration's host-memory need: the Engram tables' larger per-rank share (night 1's vLLM
+        log: 384,014,094 rows x 264 B) rounded up to 10 MB, plus half the UMBP pool at C=384, scope host."""
+        engram_rank = 384_014_094 * (256 + 256 // 32)
+        engram_need = -(-engram_rank // 10_000_000) * 10_000_000
+        router = {"ROUTER_METADATA": '{"name":"vllm-router","version":"0.1.14"}'}
+        umbp = {"KV_OFFLOADING": "dram", "KV_OFFLOAD_BACKEND": "umbp",
+                "KV_OFFLOAD_BACKEND_METADATA": '{"name":"umbp","version":"1.2.3.post1"}', **router}
+        cases = {
+            # config: (recipe, conc, attention DP, health/metrics port offset, need per rank, client env)
+            "agentic-vllm-tp2-c64.json": ("vllm-dspark5-tp2.sh", 64, 1, 0, engram_need, {"KV_OFFLOADING": "none"}),
+            "agentic-vllm-dp2-c128.json": ("vllm-dspark5-dp2.sh", 128, 2, 1, engram_need,
+                                           {"KV_OFFLOADING": "none", **router}),
+            "agentic-vllm-dp2-umbp-c384.json": ("vllm-dspark5-dp2.sh", 384, 2, 1,
+                                                engram_need + 449_000_000_000 // 2, umbp),
+        }
+        self.assertEqual(engram_need, 101_380_000_000)
+        for config, (recipe, conc, dp, offset, need, client_env) in cases.items():
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                done = self.emit(tmp, config)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                meta = json.loads(done.stdout)
+                self.assertEqual((meta["engine"], meta["gpu_count"], meta["attention_dp"]), ("vllm", 2, dp))
+                self.assertEqual(Path(meta["recipe"]), HERE / "recipes" / "deepseek-v4.1-flash" / recipe)
+                record = meta["recipe_argv"]
+                self.assertEqual(record["variant"], {"conc": str(conc), "synthetic_acceptance": "3.51",
+                                                     "data_parallel_size": dp})
+                argv = record["argv"]
+                value = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag.startswith("--")}
+                spec = json.loads(value["--speculative-config"])
+                self.assertEqual((spec["method"], spec["num_speculative_tokens"], spec["rejection_sample_method"],
+                                  spec["synthetic_acceptance_length"]), ("dspark", 5, "synthetic", 3.51))
+                self.assertEqual(json.loads(value["--engram-config"]), {"cpu_offload": True})
+                self.assertEqual((value["--max-cudagraph-capture-size"], value["--max-num-batched-tokens"]),
+                                 ("1024", "16384"))
+                self.assertNotIn("--max-num-seqs", argv)
+                if dp == 1:  # override_tp2_c64: TP2, mono decode on, no router, no UMBP
+                    self.assertEqual(value["--tensor-parallel-size"], "2")
+                    self.assertIn("--monokernel", argv)
+                    for flag in ("--data-parallel-size", "--kv-cache-dtype", "--prefill-schedule-interval"):
+                        self.assertNotIn(flag, argv)
+                    self.assertFalse(record["frontend"])
+                else:  # override_dp2_c128 / override_dp2_umbp_c384
+                    self.assertEqual((value["--tensor-parallel-size"], value["--data-parallel-size"],
+                                      value["--kv-cache-dtype"], value["--prefill-schedule-interval"]),
+                                     ("1", "2", "fp8_e4m3", "11"))
+                    self.assertNotIn("--monokernel", argv)
+                    self.assertIn("consistent_hash", record["frontend"]["argv"])
+                self.assertEqual("--kv-transfer-config" in argv, conc == 384)
+                if conc == 384:
+                    self.assertEqual(json.loads(value["--kv-transfer-config"])["kv_connector"], "UMBPStoreConnector")
+                    self.assertEqual(record["service"]["env"]["UMBP_DRAM_CAPACITY"], "449000000000")
+                else:
+                    self.assertFalse(record["service"])
+                self.assertEqual(record["metrics_url"], f"http://127.0.0.1:{32300 + offset}/metrics")
+                self.assertEqual(meta["server_env"]["RECIPE_CONC"], str(conc))
+                names = [client["name"] for client in meta["clients"]]
+                self.assertEqual(names, ["smoke", "snapshot-first", f"smoke-agentic-c{conc}", f"agentic-c{conc}",
+                                         "snapshot-last"])
+                job = (tmp / "job.sh").read_text()
+                subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
+                for client, duration in ((f"smoke-agentic-c{conc}", "600"), (f"agentic-c{conc}", "3600")):
+                    env = next(c for c in meta["clients"] if c["name"] == client)["env"]
+                    expected = {"CONC": str(conc), "DURATION": duration, "TP": "2", "EP_SIZE": "1",
+                                "DP_ATTENTION": "true" if dp == 2 else "false", "FRAMEWORK": "vllm",
+                                "SPEC_DECODING": "mtp", "GPU_COUNT": "2", "MODEL_PREFIX": "dsv41flash",
+                                "PRECISION": "fp4", "AIPERF_REQUIRED_SERVER_METRIC_PREFIX": "vllm:",
+                                "AIPERF_SERVER_METRICS_URLS": record["metrics_url"], **client_env}
+                    self.assertEqual({k: env.get(k) for k in expected}, expected)
+                    if "ROUTER_METADATA" not in client_env:
+                        self.assertNotIn("ROUTER_METADATA", env)
+                    if client_env["KV_OFFLOADING"] == "none":
+                        self.assertNotIn("KV_OFFLOAD_BACKEND", env)
+                    self.assertIn(f"--measure '{client}=", job)
+                    self.assertIn(f"CONC={conc} ", job)
+                self.assertIn(f"--host-memory-need-bytes {need} \\", job)
+                self.assertIn("--host-memory-scope host \\", job)
+                self.assertIn("--health-url http://127.0.0.1:32300/health", job)
+                self.assertIn(f"--attention-dp {dp} \\", job)
+        # A smaller UMBP pool through --recipe-env takes its need from the run option, which overrides the file's.
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c384.json", "--recipe-env",
+                             "RECIPE_UMBP_DRAM_BYTES=64000000000", "--host-memory-need-bytes",
+                             str(engram_need + 32_000_000_000), "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout)["recipe_argv"]["service"]["env"]["UMBP_DRAM_CAPACITY"],
+                             "64000000000")
+            job = (tmp / "job.sh").read_text()
+            self.assertIn(f"--host-memory-need-bytes {engram_need + 32_000_000_000} \\", job)
+            self.assertNotIn("--host-memory-need-bytes 325880000000", job)
+
     def test_the_vllm_dp2_configuration_runs_end_to_end_on_a_stand_in_engine(self) -> None:
         """run --config --execute: the recipe's UMBP service, engine and router start (a stand-in Python answers
         HTTP), the smoke client goes through the router, and the stop leaves the server group empty."""
