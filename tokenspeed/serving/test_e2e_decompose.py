@@ -583,6 +583,126 @@ def test_point_table_busiest_rank_upper_median_round_and_p2d_max() -> None:
     assert "| 1 | 14 x 110.0 = 1.54 | 17.5 (0:20.0, 1:15.0, 3:17.5) | 2.50 (1) |" in text
 
 
+def test_gap_table_parts_ratios_matched_batch_and_largest_excess() -> None:
+    e2e = load("e2e_decompose.py")
+
+    def rank(tp, td, idle, unat, peer, chunks, tokens, lines=None, acc=3.5):
+        return {"prefill_time_s": tp, "decode_time_s": td, "idle_s": idle, "unattributed_s": unat, "peer_wait_s": peer,
+                "interval_fit_residual_s": 0.0, "prefill_chunks": chunks, "prefill_tokens": tokens,
+                "decode_lines": lines, "decode_tokens_logged": 4000.0, "avg_accept_len_line_mean": acc}
+
+    def steps(bs_ms):
+        return {"clean_steps": {f"bs{bs}/64k-128k": {"n": n, "step_ms_median": ms} for bs, (ms, n) in bs_ms.items()}}
+
+    ref = {"engine": "sglang", "label": "r", "server_span_s": 100.0, "decode_log_interval": 40,
+           "ranks": {"0": rank(20.0, 70.0, 5.0, 1.0, 4.0, 10, 1000), "1": rank(30.0, 60.0, 5.0, 1.0, 4.0, 20, 3000)},
+           "server_metrics": {"ranks": {
+               "0": {"prefill_rounds": 10, "decode_rounds": 1000, "tokens": {"prefill_compute": 1000, "prefill_cache": 9000, "decode": 3000},
+                     "queue_time_s": {"mean": 0.5, "p90_estimate": 1.0}},
+               "1": {"prefill_rounds": 20, "decode_rounds": 1000, "tokens": {"prefill_compute": 3000, "prefill_cache": 7000, "decode": 3000},
+                     "queue_time_s": {"mean": 1.5, "p90_estimate": 2.0}}}},
+           "interval_fit": {"valid": True, "coef_s": {"decode_round": 0.010, "decode_per_running": 0.001}},
+           "step_table": {"ranks": {"0": steps({4: (14.0, 3), 8: (18.0, 1)}), "1": steps({4: (16.0, 1)})}}}
+    x = {"engine": "tokenspeed", "label": "x", "server_span_s": 200.0, "decode_log_interval": 40,
+         "ranks": {"0": rank(100.0, 60.0, 4.0, 36.0, 0.0, 50, 2000, lines=10), "1": rank(80.0, 80.0, 4.0, 36.0, 0.0, 30, 2000, lines=10)},
+         "interval_fit": {"valid": False, "coef_s": {"decode_round": 0.050, "decode_per_running": 0.0002}},
+         "step_table": {"ranks": {"0": steps({4: (28.0, 2), 6: (30.0, 1)})}}}
+    pres = {"profile": {"ranks": {"0": {"running": {"median": 6, "max": 9}, "queue": {"share_gt0": 0.2, "max": 3},
+                                        "kv": {"active_share_median": 0.05, "active_share_max": 0.1}},
+                                  "1": {"running": {"median": 8, "max": 12}, "queue": {"share_gt0": 0.4, "max": 5},
+                                        "kv": {"active_share_median": 0.07, "active_share_max": 0.2}}},
+                        "all": {"cached_share": 0.96}}}
+    with tempfile.TemporaryDirectory() as d:
+        pr, px, pp = Path(d) / "r.json", Path(d) / "x.json", Path(d) / "p.json"
+        pr.write_text(json.dumps([ref])); px.write_text(json.dumps([x])); pp.write_text(json.dumps(pres))
+        res = e2e.gap_table([("sgl", str(pr), None), ("ts", str(px), str(pp))])
+        out = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--gap-table", f"sgl={pr}",
+                              "--gap-table", f"ts={px},{pp}"], capture_output=True, text=True, check=True).stdout
+    row = {r["part"]: r for r in res["rows"]}
+    assert row["prefill_time_s"]["values"] == [25.0, 90.0] and abs(row["prefill_time_s"]["ratio_to_ref"][0] - 3.6) < 1e-12
+    assert row["prefill_time_share"]["values"] == [0.25, 0.45]
+    assert row["decode_rounds"]["values"][0] == 2000  # SGLang: Prometheus decode rounds, summed over ranks
+    assert row["decode_rounds"]["values"][1] == 10 * 40 + 10 * 40  # TokenSpeed: decode-only rounds = lines x 40
+    # running_source names the source of each value: X's pressure JSON; REF (no pressure, no gauge) has none
+    xs, rs = res["sides"][1]["ranks"]["0"]["running_source"], res["sides"][0]["ranks"]["0"]["running_source"]
+    assert xs == ("median " + e2e.RUNNING_SOURCES["pressure"] + "; max " + e2e.RUNNING_SOURCES["pressure"]), xs
+    assert rs == "median " + e2e.RUNNING_SOURCES["missing"] + "; max " + e2e.RUNNING_SOURCES["missing"], rs
+    # REF with the SGLang gauge: both from it; X without pressure: no median, the max from its own lines
+    gauge = json.loads(json.dumps(ref))
+    gauge["server_metrics"]["ranks"]["0"]["running"] = {"p50": 7, "max": 11}
+    g0 = e2e.gap_parts(gauge)["ranks"]["0"]
+    assert (g0["running_median"], g0["running_max"]) == (7, 11)
+    assert g0["running_source"] == "median " + e2e.RUNNING_SOURCES["gauge"] + "; max " + e2e.RUNNING_SOURCES["gauge"]
+    lines_only = json.loads(json.dumps(x))
+    lines_only["ranks"]["0"]["max_running"] = 13
+    x0 = e2e.gap_parts(lines_only)["ranks"]["0"]
+    assert (x0["running_median"], x0["running_max"]) == (None, 13)
+    assert x0["running_source"] == "median " + e2e.RUNNING_SOURCES["missing"] + "; max " + e2e.RUNNING_SOURCES["lines"]
+    assert abs(row["decode_round_ms"]["values"][0] - 1e3 * 130.0 / 2000) < 1e-9
+    assert abs(row["prefix_cached_share"]["values"][0] - 16000 / 20000) < 1e-12 and row["prefix_cached_share"]["values"][1] == 0.96
+    assert row["queue_time_mean_s"]["values"] == [1.0, None] and row["running_max"]["values"][1] == 12
+    assert row["kv_use_max"]["values"][1] == 0.2 and abs(row["kv_use_median"]["values"][1] - 0.06) < 1e-12
+    # matched batch: only bs4 in both; REF n-weighted median of 14 (3) and 16 (1) is 14
+    assert [(m["running"], m["step_ms"], m["n"]) for m in res["matched_batch_steps"]] == [(4, [14.0, 28.0], [4, 2])]
+    f = res["fit_decode_round_ms_at_ref_running_median"]
+    assert f["running"] is None and f["ms"] == [None, None]  # REF has no pressure: no running median
+    e = res["largest_excess"][0]
+    # share difference x X's window: prefill (0.45-0.25)x200 = +40, unattributed (0.18-0.01)x200 = +34
+    assert e["largest"] == "prefill_time_s" and abs(e["excess_s_at_ref_share"]["unattributed_s"] - 34.0) < 1e-9
+    assert "| prefill_time_s | 25.00 | 90.00 | 3.600 |" in out and "-> prefill_time_s" in out
+    # with REF's pressure: REF's running median is the mean of its ranks' (10, 14) = 12, each fit's decode round there
+    ref_pres = {"profile": {"ranks": {"0": {"running": {"median": 10, "max": 20}}, "1": {"running": {"median": 14, "max": 30}}},
+                            "all": {}}}
+    with tempfile.TemporaryDirectory() as d:
+        pr, px, pp, prp = (Path(d) / n for n in ("r.json", "x.json", "p.json", "rp.json"))
+        pr.write_text(json.dumps([ref])); px.write_text(json.dumps([x])); pp.write_text(json.dumps(pres))
+        prp.write_text(json.dumps(ref_pres))
+        f = e2e.gap_table([("sgl", str(pr), str(prp)), ("ts", str(px), str(pp))])["fit_decode_round_ms_at_ref_running_median"]
+        assert f["running"] == 12 and abs(f["ms"][0] - 22.0) < 1e-9 and abs(f["ms"][1] - 52.4) < 1e-9
+        assert f["valid"] == [True, False]
+        # refusals: a decomposition of two runs, a pressure JSON of two windows
+        two = Path(d) / "two.json"
+        two.write_text(json.dumps([ref, ref]))
+        for specs in ([("sgl", str(two), None)], [("sgl", str(pr), None), ("ts", str(px), str(pp) + ".2")]):
+            if specs[-1][2]:
+                Path(specs[-1][2]).write_text(json.dumps({"a": pres["profile"], "b": pres["profile"]}))
+            try:
+                e2e.gap_table(specs)
+            except ValueError as err:
+                assert "runs" in str(err) or "windows" in str(err)
+            else:
+                raise AssertionError(f"no refusal for {specs}")
+
+
+def test_gap_table_decode_rounds_are_decode_lines_times_the_interval() -> None:
+    """TokenSpeed's batch logger counts every round and writes a Decode line on a count that is a multiple of the
+    interval only when that round is decode-only, so Decode lines x interval estimates the decode-only rounds with the
+    Prefill/Mix rounds already left out. On a synthetic two-rank log with known rounds (half of them Prefill, as at
+    C=384) gap_parts gives each rank's Prefill rounds exactly and its decode-only rounds within 5 %; the former
+    lines x interval - Prefill rounds took the Prefill rounds out twice. At interval 1 the count is exact."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        for interval in (40, 1):
+            lines, truth = lockstep_engine_log(T, rounds=16000 if interval > 1 else 2000, interval=interval,
+                                               p_prefill=0.5, jitter=0.0)
+            log.write_text("".join(lines))
+            end = max(e["ts"] for e in e2e.parse_lines(lines)) + 1
+            g = e2e.gap_parts(e2e.decompose(str(log), window=(T - 1, end), decode_log_interval=interval))
+            for r, t in truth.items():
+                x = g["ranks"][str(r)]
+                assert x["prefill_rounds"] == t["rounds_prefill"], (x["prefill_rounds"], t)
+                if interval == 1:
+                    assert x["decode_rounds"] == t["rounds_decode_only"] and x["decode_rounds_source"].startswith("exact")
+                    continue
+                assert abs(x["decode_rounds"] / t["rounds_decode_only"] - 1) < 0.05, (x["decode_rounds"], t)
+                assert x["decode_rounds"] - x["prefill_rounds"] < 0.2 * t["rounds_decode_only"]  # the former formula
+                assert x["decode_rounds_source"].startswith("approximate: decode-only rounds = Decode lines x 40")
+                assert x["decode_round_ms"] == 1e3 * x["decode_time_s"] / x["decode_rounds"]
+            assert g["all"]["decode_rounds"] == sum(x["decode_rounds"] for x in g["ranks"].values())
+
+
 def _accept_bench(path, rows):
     """benchmark.json with one result per (phase, tok/s, TTFT ms, TPOT ms, EvalScope summary acceptance), O = 101."""
     results = [{"phase": ph, "concurrency": 1, "summary": {

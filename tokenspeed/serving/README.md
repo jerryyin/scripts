@@ -180,6 +180,15 @@ model and fit.
 - `--point-table JSON...` with `--decode-log-interval N` tabulates this tool's JSON per run: the busiest
   rank's chunks x median chunk ms, the full-batch decode round (Decode-line gap / N, upper median over
   ranks) and the largest `prefill_to_decode_gap_s`.
+- `--gap-table REF=JSON[,PRESSURE_JSON] --gap-table X=JSON[,PRESSURE_JSON] ...` is the gap table at one load:
+  one-run decompositions of this tool (any `--engine`, e.g. SGLang as REF and TokenSpeed as X), with
+  `batch_log.py pressure --json` of the same log and window, side by side per part (time and window share
+  per DP rank, prefill and decode rounds, tokens and round ms, running batch, queue, KV use, prefix-cache
+  share, acceptance), X / REF, the decode step ms at a running batch both have clean Decode-line steps for,
+  each interval fit's decode round at REF's median running batch, and the time part whose window share
+  exceeds REF's most (`largest_excess`, in seconds per rank of X's window). Each side's `parts_source` says
+  how its engine gives each part (`--parts-table`). One label tabulates one engine alone (vLLM: Prometheus
+  parts only, step records as approximate rounds).
 - `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency
   gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median
   [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`,
