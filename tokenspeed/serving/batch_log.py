@@ -204,17 +204,44 @@ def parse_line(raw):
     return ev
 
 
-def parse_lines(lines):
-    return [e for e in (parse_line(l) for l in lines) if e is not None]
+def parse_lines(lines, engine=None, utc_offset=None, interval=40):
+    """parse_line over lines (engine None or "tokenspeed"). engine "sglang" reads SGLang's scheduler batch lines
+    instead (engine_logs.parse_sglang_lines: the same event fields, times refined below a second from the lines'
+    throughput fields; utc_offset "+HH:MM" names the server's local time, None this process's TZ; interval is the
+    server's --decode-log-interval). vLLM writes no per-round line: e2e_decompose.py --engine vllm reads its
+    Prometheus metrics."""
+    if engine in (None, "tokenspeed"):
+        return [e for e in (parse_line(l) for l in lines) if e is not None]
+    import engine_logs
+    if engine == "sglang":
+        return engine_logs.parse_sglang_lines(lines, engine_logs.utc_offset_s(utc_offset), interval)
+    raise SystemExit(f"--engine {engine}: no per-round batch lines to read (vLLM: e2e_decompose.py --engine vllm "
+                     "--server-metrics reads its Prometheus metrics)")
 
 
-def load_events(paths):
+def load_events(paths, engine=None, utc_offset=None, interval=40):
     """parse_lines over each log in paths, in order (the modes that read several logs)."""
     events = []
     for log in paths:
         with open(log, errors="replace") as fh:
-            events += parse_lines(fh)
+            events += parse_lines(fh, engine, utc_offset, interval)
     return events
+
+
+def add_engine_args(ap, interval=True):
+    """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode."""
+    ap.add_argument("--engine", choices=("tokenspeed", "sglang"), default="tokenspeed",
+                    help="the server whose log this is (default tokenspeed; sglang: scheduler 'Prefill batch, ' / "
+                         "'Decode batch, ' lines, DP rank from the line prefix)")
+    ap.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the log's naive local timestamps (SGLang's; default this process's TZ)")
+    if interval:
+        ap.add_argument("--decode-log-interval", type=int, default=40,
+                        help="the server's decode log interval (SGLang default 40), for --engine sglang Decode-line times")
+
+
+def engine_events(a, paths):
+    return load_events(paths, a.engine, a.log_utc_offset, a.decode_log_interval)
 
 
 def batch_lines(events, start, end):
@@ -360,6 +387,7 @@ def dp_spread_main(argv):
                          "Mix lines (dp_tokens); with --json the output is {\"spread\": ..., \"tokens\": ...}")
     ap.add_argument("--requests", action="append", default=[], metavar="NAME=N",
                     help="with --tokens: window NAME served N requests (from the client); adds per-request tokens")
+    add_engine_args(ap)
     a = ap.parse_args(argv)
     windows = [parse_window(w) for w in a.window]
     requests = {}
@@ -370,8 +398,7 @@ def dp_spread_main(argv):
         requests[name] = int(n)
     if requests and not a.tokens:
         ap.error("--requests needs --tokens")
-    with open(a.log, errors="replace") as fh:
-        events = parse_lines(fh)
+    events = engine_events(a, [a.log])
     counts = dp_spread(events, windows)
     spread = {n: {str(r): k for r, k in sorted(c.items())} for n, c in counts.items()}
     if not a.tokens:
@@ -387,7 +414,7 @@ def dp_spread_main(argv):
     return 0
 
 
-def line_gaps(paths, threshold):
+def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40):
     """Per log and rank, every gap > threshold s between consecutive Prefill/Mix/Decode lines of that rank
     (batch_log.parse_line; no #dp-rank -> rank 0), with both lines' kinds and timestamps as written in the log.
     Gives timestamps to the prefill-chunk stalls e2e_decompose.py only counts (prefill_stalls), e.g. as
@@ -396,7 +423,7 @@ def line_gaps(paths, threshold):
     out = []
     for path in paths:
         prev = {}
-        for e in parse_lines(open(path, errors="replace")):
+        for e in parse_lines(open(path, errors="replace"), engine, utc_offset, interval):
             if e["kind"] == "Finish" or e["ts"] is None:
                 continue
             m = iso.search(e["line"]); r = e["dp_rank"]
@@ -420,8 +447,9 @@ def line_gaps_main(argv):
     ap.add_argument("threshold", type=float, metavar="THRESHOLD_S")
     ap.add_argument("log", nargs="+")
     ap.add_argument("--out-json")
+    add_engine_args(ap)
     a = ap.parse_args(argv)
-    gaps = line_gaps(a.log, a.threshold)
+    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval)
     if a.out_json:
         json.dump(gaps, open(a.out_json, "w"), indent=1)
     print("\n".join(line_gap_lines(gaps)))
@@ -684,8 +712,9 @@ def round_sizes_main(argv):
     ap.add_argument("log", nargs="+")
     ap.add_argument("--window", required=True, metavar="NAME=START,END")
     ap.add_argument("--out-json")
+    add_engine_args(ap)
     a = ap.parse_args(argv)
-    events = load_events(a.log)
+    events = engine_events(a, a.log)
     name, s, e = closed_window(ap, a.window)
     rounds = prefill_rounds(events, s, e)
     res = {"window": name, "sizes": round_sizes(rounds), "envelope": gap_envelope(rounds)}
@@ -724,7 +753,7 @@ def prefill_round_clusters(lines, tol_s):
     return [tuple(c) for c in out]
 
 
-def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True):
+def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True, count_rule="tokenspeed"):
     """Exact-count fit of prefill round cost from the round counter behind Decode lines. The engine counts every
     dispatched round and writes a Decode line only on a decode round whose count is a multiple of `interval`
     (tokenspeed-engine/crates/ts-control/src/batch_log.rs log_dispatch); Prefill/Mix rounds are always logged. So
@@ -738,7 +767,10 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
     is repeated, and intervals whose residual exceeds trim_mad x max(MAD, 1 ms) (a rank idle between waves, stalls) are dropped.
     Returns coefficients (coef_s, IFIT_NAMES), R^2, residuals, per rank the split of its kept intervals' time into
     own prefill (per term), peer-wait (rounds of peers' prefill) and decode, the kept intervals (kept_spans,
-    [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons)."""
+    [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons).
+    count_rule "sglang": SGLang counts decode rounds only (forward_ct_decode) and logs every `interval`-th, so two
+    consecutive Decode lines enclose exactly `interval` decode rounds plus the rank's p own prefill rounds (k = 1);
+    under lockstep q of those decode rounds last a peer's prefill round, so nd = interval - q."""
     import math, bisect, numpy as np
     ev = batch_lines(events, start, end)
     ranks = sorted({e["dp_rank"] for e in ev})
@@ -772,7 +804,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
                 for e in own:
                     x += row(e)
             p = len(own)
-            k_lo, k_hi = max(1, math.ceil((p + q) / interval)), p + 1
+            k_lo, k_hi = (1, 1) if count_rule == "sglang" else (max(1, math.ceil((p + q) / interval)), p + 1)
             rows.append({"rank": r, "t0": a["ts"], "t1": b["ts"], "T": b["ts"] - a["ts"], "p": p, "q": q,
                          "x_own": x, "x_peer": xp, "running": a.get("running", 0),
                          "ks": list(range(k_lo, max(k_lo, k_hi) + 1)), "count_conflict": k_lo > k_hi})
@@ -788,7 +820,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
             pre, npre = w["x_own"] + w["x_peer"], w["p"] + w["q"]
             best = None
             for k in w["ks"]:
-                nd = max(interval * k - npre, 0)
+                nd = max(interval - w["q"], 0) if count_rule == "sglang" else max(interval * k - npre, 0)
                 pred = pre @ coef[:4] + nd * (coef[4] + coef[5] * w["running"])
                 if best is None or abs(w["T"] - pred) < abs(w["T"] - best[1]):
                     best = (k, pred, nd)
@@ -818,6 +850,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
         spans.setdefault(str(w["rank"]), []).append([w["t0"], w["t1"]])
     ss = float(((yk - yk.mean()) ** 2).sum())
     out = {"n": int(keep.sum()), "dropped_by_trim": int((~keep).sum()), "interval": interval, "lockstep": multi,
+           "count_rule": count_rule,
            "ranks": len(ranks), "window_s": end - start,
            "count_conflicts": sum(w["count_conflict"] for w in rows),
            "coef_s": {n: float(c) for n, c in zip(IFIT_NAMES, coef)}, "r2": 1 - float((res ** 2).sum()) / ss if ss else None,
@@ -871,10 +904,12 @@ def interval_fit_main(argv):
     ap.add_argument("--trim-mad", type=float, default=4.0)
     ap.add_argument("--peer-tol-ms", type=float, default=50.0)
     ap.add_argument("--out-json")
+    add_engine_args(ap, interval=False)
     a = ap.parse_args(argv)
-    events = load_events(a.log)
+    events = engine_events(a, a.log)
     name, s, e = closed_window(ap, a.window)
-    f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep)
+    f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep,
+                     count_rule=a.engine)
     print(f"== {name} interval-fit (n={f.get('n')}, trimmed {f.get('dropped_by_trim')}, lockstep {f.get('lockstep')}, "
           f"valid {f['valid']}{'' if f['valid'] else ': ' + '; '.join(f['invalid_reasons'])})")
     if "error" in f:
@@ -927,9 +962,10 @@ def dp_transitions_main(argv):
     ap.add_argument("--window", required=True, metavar="NAME=START,END")
     ap.add_argument("--tol-s", type=float, default=0.02, help="pairing tolerance of the ranks' lines in a round (s)")
     ap.add_argument("--ranks", type=int, help="ranks 0..N-1 (default: the ranks with a batch line in the window)")
+    add_engine_args(ap)
     a = ap.parse_args(argv)
     name, s, e = closed_window(ap, a.window)
-    res = dp_transitions(load_events(a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
+    res = dp_transitions(engine_events(a, a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
     print(json.dumps({"window": name, **res}, sort_keys=True))
     return 0
 
@@ -1015,6 +1051,11 @@ def pressure(events, windows, extra=(), budget=None):
             kv["active_share_median"] = percentile(act, .5)
             kv["held_share_max"] = kv["held_max"] / t if t else None
             r["kv"] = kv
+            tu = [(e["token_usage"], e["ts"]) for e in ev if isinstance(e.get("token_usage"), (int, float))]
+            if tu:  # SGLang lines (--engine sglang) carry the KV pool's use as "full token usage" instead of pages
+                top = max(tu, key=lambda x: x[0])
+                r["kv_token_usage"] = {"lines": len(tu), "max": top[0], "max_utc": _utc(top[1]),
+                                       "median": percentile([x for x, _ in tu], .5)}
             ext = [e.get("new_token", 0) for e in ev if e["kind"] in ("Prefill", "Mix")]
             b = budget if budget is not None else max(ext, default=None)
             full = {"Prefill": [], "Mix": []}
@@ -1078,11 +1119,13 @@ def pressure_main(argv):
     ap.add_argument("--budget", type=int, help="round token budget for the full-budget round times (default: the "
                                                "rank's largest #new-token in the window)")
     ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
+    add_engine_args(ap)
     a = ap.parse_args(argv)
     windows = [parse_window(w) for w in a.window]
     with open(a.log, errors="replace") as fh:
         lines = fh.readlines()
-    res = pressure(parse_lines(lines), windows, pressure_events(lines), a.budget)
+    res = pressure(parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval), windows,
+                   pressure_events(lines), a.budget)
     if a.json:
         print(json.dumps({n: {"ranks": {str(k): v for k, v in w["ranks"].items()}, "all": w["all"]}
                           for n, w in res.items()}, indent=1))

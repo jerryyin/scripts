@@ -13,6 +13,7 @@ recipes in `apps/inference_engine_benchmark/recipes/`, `skills/inference_engine/
 | --- | --- |
 | `batch_log.py` | The one parser of the server log and a log follower; every tool below imports it, and `acceptance_by_rid` is the one reader of per-request acceptance. Modes: `dp-spread` (prefill rows and, with `--tokens`, prefilled and prefix-cached tokens per attention-DP rank and time window), `line-gaps` (gaps between batch lines above a threshold), `prefill` (prefill points: chunks, chunk times, validity, batching), `interval-fit` (prefill round cost and each rank's own prefill / peer-wait / decode split from the exact round count between Decode lines), `round-sizes` (prefill round sizes and the gap envelope by size), `dp-transitions` (attention-DP round kinds per rank and what follows an all-Prefill round) and `pressure` (round kinds, request slots, queue, decode rows per Mix line, KV-page peaks and full-budget round times per rank; retractions and request-level prefix-cache tokens per window). [Details](#batch_logpy) |
 | `sustained/` | A multi-turn agentic load replayed with EvalScope for a fixed duration, and the decode batch sizes the server actually ran (`build_workload.py`, `run_sustained.sh`, `analyze_sustained.py`, whose `--steady A:B` also gives client metrics over a steady window and `--instances` conversation counts); `prefix_reuse.py` measures how often later turns reuse their previous turn's cached prefix under data-parallel placement; both read the EvalScope database through `evalscope_db.py`, which also defines the steady window (each output names its anchor) and, as `evalscope_db.py full-batch-itl DB`, gives the ITL of a fixed batch over the window where all its requests decode at once (test `test_full_batch_itl`); `DATASET.md` characterises `lightseekorg/agentic-dataset` |
+| `engine_logs.py` | The reference engines' records for `e2e_decompose.py --engine sglang\|vllm` and `batch_log.py MODE --engine sglang`: SGLang's scheduler batch lines (same event fields, times refined below a second from their throughput fields), vLLM's periodic stats lines, and both engines' Prometheus metrics per DP rank from AIPerf's `server_metrics_export.json` or a pair of `/metrics` snapshots; `PARTS` says per breakdown part what each engine gives exactly, approximately (how) or not at all (and the server setting that would); `e2e_decompose.py --parts-table` prints it (below) |
 | `e2e_decompose.py` | Split one serving run's server log into per-rank prefill, decode and idle time, per phase of an amd-tracking matrix run or over an AIPerf profiling window; the decode round time by batch and context (`--step-table`) and the interactivity it predicts (`--predict-intvty`); a closed-loop prediction from prefill and decode measurements (`--predict`), chunk-time what-ifs (`--chunk-model`) and the split of a latency gap into TTFT, decode-step and acceptance parts (`--accept-split`). [Details](#e2e_decomposepy) |
 | `claim_run.py` | Runs several serving configurations on ONE GPU claim. `run` has amd-tracking `manage_server.py run --config FILE [--client ...] --emit-job` write one job per `--config NAME=FILE` (run dir `OUT/NAME`), records every input in `OUT/plan.json` and queues one `board/gpu-queue add --count N --idle-by --confirm [--hold-busy-free-cap --hold-gate-ranks]` job, `claim_run.py job OUT/plan.json`, which on the claimed GPUs, with core files off, per configuration in order: skips it when `OUT/STOP` exists or fewer than its `--min-seconds` remain before `--deadline-utc`, refuses a `--forbid-env` match in the job environment, waits until the GPUs have had no other user's KFD process for `--quiet-seconds` (amd-tracking `gpu_admission.py quiet`, giving up `--min-seconds` before the deadline, own = the job's group and `GPU_ADMISSION_OWN_PGIDS`, verdict in `OUT/quiet-NAME.json`), runs the emitted job in its own session (killed at the deadline), whose `manage_server.py run` refuses to start unless the TokenSpeed worktree is at `--tokenspeed-commit` without changes (emitted with `--require-tokenspeed-commit` and `--require-clean-tokenspeed`), and stops what it left: the session and, if `manage_server.py status` says it is up or fails, the server (`manage_server.py stop`); SIGTERM, SIGINT or SIGHUP (gpu-queue's process group stopped) stops both the same way, records the configuration as stopped and exits 128+signal. `OUT/STOP` is written on a foreign process during the wait of a `--stop-on-foreign NAME` configuration (guard needed; `quiet --stop-on-foreign` ends the wait at that sighting), a tree manage_server refused (run.json status `tokenspeed-source-refused`), a forbidden variable or an out-of-memory line in the server log; per configuration results in `OUT/claim-run.json`. `--start-method guarded` needs the hold options, puts `board/memgate` first on `PYTHONPATH` and names TokenSpeed's gate table `tokenspeed/memgate-gates.json` in `GPU_HOLD_GATE_TABLE`. After the queue job (or `claim_run.py post OUT/plan.json`), into `OUT/post/`: `--facts` (`manage_server.py facts --markdown --recompute`), `--decompose CLIENT` (`e2e_decompose.py --benchmark-json`, with `--prompt-tokens`, `--decode-log-interval`), `--summarize CLIENT` (`range_compare.py summarize --summary-key --summary-metric --summary-where`) and `--post-command CMD` (with `CLAIM_RUN_DIR_<NAME>` set, for comparisons across runs: `range_compare.py compare`, `decide.py`). Every campaign value is a required input; `--dry-run` prints every command, the in-claim steps included, and writes nothing |
 | `correctness/` | Greedy-output consistency: `greedy_prompts.py` builds a seeded prompt set from a text corpus, `greedy_client.py` records outputs for it, `compare_outputs.py` compares runs token by token (`--pair` for several, `--cache-free` for prompts without prefix-cache hits, `--key prompt_sha256 --where concurrency=1` to pair amd-tracking `evalscope_degeneracy.py --requests` records of two serving runs by prompt, with each side's acceptance and loop period, `--rows` for every row, `--accept-test` for acceptance distributions, paired tests and looping per prompt with a Wilson interval, `--accept-server-log LABEL=LOG` for the server's per-request acceptance), `probe.py` asks the server for its own top-1 token where two outputs first diverge (`--mode decode-path`, `--mode teacher-forced`, `--summarize`); `eval_agreement.py` asks whether configurations agree on an EvalScope accuracy benchmark (per-repetition scores from a `manage_server.py` run, then a binomial agreement verdict per pair; `compare --counts-from-summary` from the summaries' counts alone, `--admissible-only` without repetitions whose window was not admissible) |
@@ -188,10 +189,52 @@ model and fit.
   mean of per-request values from one source for both sides of a pair (see the module docstring for the
   formulas).
 
+### Reference engines (`--engine sglang|vllm`, `engine_logs.py`)
+
+The breakdown above reads TokenSpeed's batch lines. `--engine` (default `tokenspeed`, unchanged) reads a vLLM or
+SGLang server's records instead, over the same `--window-from-aiperf` window and per DP rank; `--server-metrics
+server_metrics_export.json` (AIPerf's scrapes of the engine's `/metrics`, beside `profile_export.jsonl`; with a router
+and the engine both scraped, the engine's endpoint is read, `--metrics-endpoint SUBSTR` picks another) or
+`--metrics-snapshot FIRST,LAST` (two `/metrics` text snapshots) adds the Prometheus parts (`server_metrics`), and every
+run carries `parts`: per part how the engine's records give it. Naive local log times take `--log-utc-offset=+HH:MM`
+(write a negative one as `--log-utc-offset=-05:00`; default this process's TZ).
+
+- `--engine sglang --decode-log-interval N` (SGLang's `--decode-log-interval`, default 40): SGLang's `Prefill batch, ` /
+  `Decode batch, ` lines become the same events (DP rank from the `DPn` prefix; `accept len` is `avg_accept_len`,
+  `#full token / #running-req` the context) and run through `decompose`, `--step-table` and the `batch_log.py` modes
+  (`--engine sglang`: `dp-spread`, `line-gaps`, `round-sizes`, `interval-fit`, `dp-transitions`, `pressure`, which adds
+  `kv_token_usage` from `full token usage`). SGLang stamps whole seconds: a Prefill line's `input throughput` is its
+  `#new-token` over the time since the rank's previous Prefill line, so Prefill-line times are chained and anchored to
+  the stamps to about a millisecond (`time_refinement`: chains and the widest offset interval per rank); a Decode
+  line's time is the previous one's plus `N x mean #running-req of the two lines x accept len / gen throughput`
+  (exact only when the batch held still), clamped to its own second and between the Prefill lines around it. SGLang counts decode rounds only,
+  so `interval-fit` takes `count_rule` `sglang` (an interval holds N decode rounds plus the rank's own prefill rounds;
+  N - q are pure decode when q peer prefill rounds fall in it). `metrics_check` sets the log's prefill lines, decode
+  rounds and prefill + decode time beside the scheduler's counters (`cuda_graph_passes`, `scheduler_stage_seconds`).
+  Exact: serve with `--decode-log-interval 1` (toolkit recipe `RECIPE_DECODE_LOG_INTERVAL=1`) and decompose at 1.
+- `--engine vllm`: vLLM writes no per-round line. Per DP rank (`engine` label) the Prometheus parts give prefill
+  (computed), prefix-cached and external (KV-offload) prompt tokens, decode tokens, step records and tokens per record
+  (`iteration_tokens_total`), running / waiting / KV gauges, queue time and the per-request prefill and decode time
+  sums; the stats lines (`Avg prompt throughput` per engine, or the Rust frontend's sum over engines) are summarized
+  in `log_stats`. `prefill_time_s`, `decode_time_s` and `idle_s` are `None`; `setting_for_missing` names what would
+  give them.
+
+```bash
+python3 e2e_decompose.py --engine sglang --log RUN/server.stderr.log --log-utc-offset=-05:00 --decode-log-interval 40 \
+  --window-from-aiperf RUN/CLIENT/result/aiperf_artifacts/profile_export.jsonl \
+  --server-metrics RUN/CLIENT/result/aiperf_artifacts/server_metrics_export.json --step-table --out-json sglang.json
+python3 e2e_decompose.py --engine vllm --log RUN/server.stderr.log --log-utc-offset=-05:00 \
+  --window-from-aiperf RUN/CLIENT/result/aiperf_artifacts/profile_export.jsonl \
+  --server-metrics RUN/CLIENT/result/aiperf_artifacts/server_metrics_export.json --out-json vllm.json
+python3 e2e_decompose.py --parts-table
+```
+
+Tests: `test_engine_logs.py`, on fixtures cut from two reference smoke runs (`fixtures/engine-logs/README.md`).
+
 Comparing configurations (ratios with a range-overlap verdict) is `../../numerics/range_compare.py`
 over the summary tables these tools write (`decide.py` for a per-point verdict with flags); output degeneracy of any of their outputs is amd-tracking's
 `skills/inference_engine/benchmark/scripts/evalscope_degeneracy.py --input LABEL=PATH`.
-Tests (CPU, synthetic logs from `log_fixtures.py`): `test_batch_log.py`, `test_e2e_decompose.py`, `test_decide.py`, `test_claim_run.py` (a fake host: no GPU, queue or server), `sustained/test_sustained.py`,
+Tests (CPU, synthetic logs from `log_fixtures.py`): `test_batch_log.py`, `test_e2e_decompose.py`, `test_engine_logs.py`, `test_decide.py`, `test_claim_run.py` (a fake host: no GPU, queue or server), `sustained/test_sustained.py`,
 `correctness/test_correctness.py`, `correctness/test_eval_agreement.py`.
 
 Requirements: the model directory in `MODEL` (or `--tokenizer`), a client Python with `aiohttp`,
