@@ -56,6 +56,9 @@ owner of server start/stop and of the serving job. Its differences from that fil
   start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
   under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
   caller to re-queue.
+- run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
+  SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
+  record names it (client_duration_overrides) and the job header's clients line says it.
 - stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
   server's GPUs (vram_release in server.json and the stop result).
 """
@@ -321,6 +324,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="NAME",
         help="run only this configured client (repeatable; configuration order is kept; unknown names are "
         "refused); recorded in the job header and in run.json selected_clients",
+    )
+    config.add_argument(
+        "--client-duration",
+        action="append",
+        default=[],
+        metavar="NAME=SECONDS",
+        help="run the configured infx-agentic client NAME with this AgentX profile duration (DURATION, "
+        "agentx profile --benchmark-duration) in place of its configured one (repeatable; a positive integer; "
+        "e.g. a serving/agentx_probe.py probe of 1200 s); recorded in the emitted record's "
+        "client_duration_overrides, its clients' commands and the job header",
     )
     run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
     run.add_argument(
@@ -2736,6 +2749,21 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 "(or a configuration), so the recorded recipe_argv is the one the server runs"
             )
     configured = [client["name"] for client in config["clients"]]
+    durations = {}
+    for item in getattr(args, "client_duration", None) or []:
+        name, _, seconds = item.partition("=")
+        kind = next((c["kind"] for c in config["clients"] if c["name"] == name), None)
+        if kind != "infx-agentic":
+            raise ValueError(f"--client-duration {item}: {name!r} is not an infx-agentic client of {config_path.name}")
+        if not re.fullmatch(r"[1-9][0-9]*", seconds):
+            raise ValueError(f"--client-duration {item}: SECONDS is a positive integer")
+        durations[name] = int(seconds)
+    if durations:
+        config = {
+            **config,
+            "clients": [{**c, "duration": durations[c["name"]]} if c["name"] in durations else c
+                        for c in config["clients"]],
+        }
     unknown = [name for name in args.client if name not in configured]
     if unknown:
         raise ValueError(f"--client {unknown} not in {config_path.name} (clients: {configured})")
@@ -3073,6 +3101,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         "min_token_capacity": min_capacity,
         "server_port": port,
     }
+    if durations:
+        meta["client_duration_overrides"] = durations
     return argv, meta
 
 
@@ -3156,9 +3186,15 @@ def emit_job(args: argparse.Namespace) -> dict:
         "RECIPE": meta["recipe"],
         "RECIPE_SHA256": meta["recipe_sha256"],
         "VARIANT": variant or "plain",
-        "CLIENTS": (" ".join(meta["selected_clients"]) + " (selected with --client)")
-        if meta["selected_clients"]
-        else "all configured: " + " ".join(c["name"] for c in meta["clients"]),
+        "CLIENTS": (
+            (" ".join(meta["selected_clients"]) + " (selected with --client)")
+            if meta["selected_clients"]
+            else "all configured: " + " ".join(c["name"] for c in meta["clients"])
+        )
+        + "".join(
+            f"; {name} AgentX profile {seconds} s (--client-duration)"
+            for name, seconds in (meta.get("client_duration_overrides") or {}).items()
+        ),
         "ENV_FILES": " ".join(q(str(p.resolve())) for p in args.env_file),
         "RUN_DIR": q(str(args.run_dir.resolve())),
         "GPU_COUNT": str(meta["gpu_count"]),
