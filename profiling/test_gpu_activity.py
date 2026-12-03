@@ -86,6 +86,32 @@ def test_cache_writes_group_compiles_inside_window() -> None:
     assert w[1]["span_s"] == 0 and w[1]["source_bytes"] == 182_000
 
 
+def test_evicted_increase_sums_own_counter_growth_per_gpu() -> None:
+    """evicted_ms_delta adds each own process's evicted_ms increases between samples (no credit for a counter's
+    first value, none for a foreign process) and evicted_samples counts the intervals in which it grew; a
+    gzip-compressed samples file loads the same."""
+    s = [_sample(10.0 + 0.5 * k, [100] * 4, [32] * 4) for k in range(5)]
+    counters = [500, 500, 1700, 1700, 2000]  # GPU 0's own process: +1200 ms, then +300 ms
+    for x, c in zip(s, counters):
+        x["memory"] = {"evicted_ms": {"100": {"0": c}, "101": {"1": 7}, "300": {"0": 10 * c}}}
+    own = ga.own_kfd_pids(s)
+    act = ga.window_activity(s, 10.0, 12.0, own)
+    assert act["gpus"]["0"]["evicted_ms_delta"] == 1500 and act["gpus"]["0"]["evicted_samples"] == 2
+    assert act["gpus"]["1"]["evicted_ms_delta"] == 0 and act["gpus"]["2"]["evicted_samples"] == 0
+    assert "evicted=1.5s" in ga.activity_window_lines(
+        {"windows": [{"label": "w", **act, **ga.window_state(act)}]})[0]
+    with tempfile.TemporaryDirectory() as d:
+        import gzip
+        path = Path(d) / "samples.jsonl.gz"
+        with gzip.open(path, "wt") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in s))
+        assert ga.load_samples([str(path)]) == s
+    # a counter that falls (a new process under the PID) adds nothing; its growth after that counts
+    for x, c in zip(s, [500, 900, 100, 400, 400]):
+        x["memory"]["evicted_ms"]["100"]["0"] = c
+    assert ga.evicted_increase(s, "0", own) == (400 + 300, 2)
+
+
 def test_parse_iso() -> None:
     assert ga.parse_iso("2027-01-15T08:00:00Z") == 1_800_000_000.0
     assert ga.parse_iso(ts(1_800_000_000.25)) == 1_800_000_000.25

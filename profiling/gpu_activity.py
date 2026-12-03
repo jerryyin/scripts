@@ -11,11 +11,14 @@ gpu_admission.py, used here only to label; gpu_admission.py's own matching is th
 Per window (--window LABEL=START_UTC,END_UTC, trimmed by --margin s at both ends), per GPU: device
 busy (mean, max, share of samples > 0) and, summed over the own KFD processes there, cu_occupancy
 (mean, max, share > 0), queues [min, max] and the SDMA time added (sdma_us_delta, sdma_share of wall
-time); each GPU busy (busy or cu_occupancy > 0 in at least half the samples), idle, or unobserved (no
-own KFD process seen) and the window all-busy, all-idle or mixed (busy_gpus, idle_gpus); the timeline
-over the untrimmed window (every sample where a GPU's pair (device busy > 0, own cu_occupancy) changes,
-with all GPUs' pairs); and "observed", every GPU's state over all samples. One GPU idle while its
-peers spin at a constant cu_occupancy is one rank held up on the host while the others wait in a
+time) and the KFD queue eviction time the own processes accumulated (evicted_ms_delta, the increases
+of the samples' memory.evicted_ms counters, and evicted_samples, the sample intervals in which it grew;
+a samples file may be gzip-compressed, *.gz, as keep_point.sh keeps it); each GPU busy (busy or
+cu_occupancy > 0 in at least half the samples), idle, or unobserved (no own KFD process seen) and the
+window all-busy, all-idle or mixed (busy_gpus, idle_gpus); the timeline over the untrimmed window
+(every sample where a GPU's pair (device busy > 0, own cu_occupancy) changes, with all GPUs' pairs);
+and "observed", every GPU's state over all samples. One GPU idle while its peers spin at a constant
+cu_occupancy is one rank held up on the host while the others wait in a
 device-side exchange. --cache-listing LISTING (a `find DIR -type f -printf '%T@ %s %p\\n'` listing
 of a Triton cache, repeatable) adds cache_writes to each window: the files modified in it grouped per
 (hash directory, kernel) with the compile span (first to last write) and the .source size.
@@ -26,7 +29,7 @@ of a Triton cache, repeatable) adds cache_writes to each window: the files modif
 tokenspeed/serving/e2e_decompose.py --samples applies the same windows around each stall it finds
 in a server log. Standard library only.
 """
-import argparse, datetime as dt, json, statistics
+import argparse, datetime as dt, gzip, json, statistics
 
 
 def parse_iso(text):
@@ -41,7 +44,7 @@ def load_samples(paths):
     """Admission samples (see the module docstring) from one or more files, merged by time, duplicates dropped."""
     rows = {}
     for path in paths:
-        with open(path) as f:
+        with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as f:
             for line in f:
                 if line.strip():
                     x = json.loads(line)
@@ -62,6 +65,23 @@ def own_kfd_pids(samples, tolerance=0.05):
             if vram and any(abs(vram - d) <= tolerance * d for d in drm):
                 own.add(pid)
     return own
+
+
+def evicted_increase(xs, g, own):
+    """KFD queue eviction time the server's own KFD processes accumulated on GPU g over the samples xs: the sum
+    of the increases of memory.evicted_ms[pid][g] (the KFD per-process evicted_ms counter the sampler reads)
+    between consecutive samples, over the own PIDs (a PID first seen inside xs adds nothing until its
+    second sample), and the number of sample intervals in which it grew. While a process is evicted its
+    queues do not run, so the GPU idles whatever the host submits."""
+    total, grew, prev = 0, 0, {}
+    for s in xs:
+        ev = s.get("memory", {}).get("evicted_ms", {})
+        cur = {pid: (row.get(g) or 0) for pid, row in ev.items() if pid in own and g in row}
+        d = sum(max(0, v - prev[pid]) for pid, v in cur.items() if pid in prev)
+        total += d
+        grew += d > 0
+        prev = cur
+    return total, grew
 
 
 def window_activity(samples, t0, t1, own):
@@ -95,8 +115,10 @@ def window_activity(samples, t0, t1, own):
             if seen:
                 cu.append(c); q.append(qq); sd.append(d)
         span = xs[-1]["t"] - xs[0]["t"]
+        ev_ms, ev_n = evicted_increase(xs, g, own)
         row = {"busy_mean": statistics.mean(busy), "busy_max": max(busy),
-               "busy_share": sum(1 for b in busy if b > 0) / len(busy), "foreign_active_samples": foreign}
+               "busy_share": sum(1 for b in busy if b > 0) / len(busy), "foreign_active_samples": foreign,
+               "evicted_ms_delta": ev_ms, "evicted_samples": ev_n}
         if cu:
             sdma = sd[-1] - sd[0]
             row.update({"cu_occupancy_mean": statistics.mean(cu), "cu_occupancy_max": max(cu),
@@ -204,7 +226,8 @@ def activity_window_lines(res):
     """One stdout line per --window and one for 'observed'."""
     def cells(v):
         return " ".join(f"g{g}:busy={r['busy_share']:.2f}/cu={r.get('cu_occupancy_mean', float('nan')):.1f}"
-                        f"/sdma={(r.get('sdma_share') or 0):.3f}" for g, r in v.get("gpus", {}).items())
+                        f"/sdma={(r.get('sdma_share') or 0):.3f}/evicted={r.get('evicted_ms_delta', 0) / 1000:.1f}s"
+                        for g, r in v.get("gpus", {}).items())
     out = []
     if "observed" in res:
         o = res["observed"]
