@@ -1732,9 +1732,11 @@ def engine_summary_lines(r):
     return "\n".join(out)
 
 
-def log_engine(log):
+def log_engine(log, year=None):
     """Which server wrote ``log``, by its batch lines: "tokenspeed", "sglang" (scheduler Prefill/Decode batch lines),
-    "vllm" (periodic stats lines) or None (none of them)."""
+    "vllm" (periodic stats lines) or None (none of them). ``year`` completes vLLM's MM-DD stamps (the window's year;
+    default this year, as engine_logs.vllm_decompose); a stamp that year cannot hold (02-29 outside a leap year) is
+    still a vLLM line."""
     import engine_logs as EL
     with open(log, errors="replace") as fh:
         lines = fh.readlines()
@@ -1742,14 +1744,22 @@ def log_engine(log):
         return "tokenspeed"
     if any(EL.SGL_RE.search(EL.ANSI.sub("", line)) for line in lines):
         return "sglang"
-    if any(EL.parse_vllm_line(line, 2026) for line in lines):
+    year = year if year is not None else dt.datetime.now(dt.timezone.utc).year
+
+    def vllm_line(line):
+        try:
+            return EL.parse_vllm_line(line, year) is not None
+        except ValueError:  # the line matched; only its MM-DD has no date in `year`
+            return True
+    if any(vllm_line(line) for line in lines):
         return "vllm"
     return None
 
 
-def refuse_foreign_log(log):
-    """--engine tokenspeed on a log with no TokenSpeed batch line: one line naming the engine it looks like."""
-    engine = log_engine(log)
+def refuse_foreign_log(log, year=None):
+    """--engine tokenspeed on a log with no TokenSpeed batch line: one line naming the engine it looks like (``year``
+    as log_engine's)."""
+    engine = log_engine(log, year)
     if engine == "tokenspeed":
         return
     hint = {"sglang": "it looks like an SGLang log (scheduler 'Prefill batch' / 'Decode batch' lines): give --engine "
@@ -1937,7 +1947,8 @@ def main():
                 continue
             evs = r.pop("_events")
         else:
-            refuse_foreign_log(lg)
+            refuse_foreign_log(lg, a.log_year or (dt.datetime.fromtimestamp(win[0], dt.timezone.utc).year
+                                                   if win else None))
             r, evs = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval), None
         for w in r["warnings"]:
             print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)

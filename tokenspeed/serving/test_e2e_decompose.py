@@ -1046,6 +1046,7 @@ def test_predict_intvty_rank_without_clean_decode_step_exits_with_reason() -> No
 
 
 def test_a_reference_engines_log_read_as_tokenspeed_is_named_not_a_traceback() -> None:
+    e2e = load("e2e_decompose.py")
     fx = HERE / "fixtures" / "engine-logs"
     cases = {"sglang-dp2tp2-batch-lines.log": "it looks like an SGLang log", "vllm-dp2-stats-lines.log": "it looks like a vLLM log"}
     with tempfile.TemporaryDirectory() as d:
@@ -1055,3 +1056,12 @@ def test_a_reference_engines_log_read_as_tokenspeed_is_named_not_a_traceback() -
             assert cli.returncode == 1 and "Traceback" not in cli.stderr, cli.stderr
             assert cli.stderr.count("\n") == 1 and said in cli.stderr, cli.stderr
             assert cli.stderr.startswith(f"e2e_decompose.py: --engine tokenspeed: {fx / log} has no TokenSpeed batch line")
+        # vLLM stamps carry no year: a 02-29 stamp is a vLLM line in a leap year (the window's) and in any other year
+        leap = Path(d) / "vllm-02-29.log"
+        leap.write_text((fx / "vllm-dp2-stats-lines.log").read_text().replace("m12-03 ", "m02-29 "))
+        assert leap.read_text().count("m02-29 ") == 7
+        assert [e2e.log_engine(str(leap), y) for y in (2028, 2027, None)] == ["vllm"] * 3
+        cli = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--engine", "tokenspeed", "--log",
+                              str(leap), "--log-year", "2027", "--out-json", str(Path(d) / "x.json")],
+                             capture_output=True, text=True)
+        assert cli.returncode == 1 and "Traceback" not in cli.stderr and "it looks like a vLLM log" in cli.stderr, cli.stderr
