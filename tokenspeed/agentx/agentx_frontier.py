@@ -103,8 +103,41 @@ def colors_for(series: list[str]) -> dict[str, str]:
 DASHBOARD_COLORS = {"tokenspeed": "#ec6a72", "vllm": "#8f1014", "sglang": "#2e8b57", "atom": "#6a3d9a"}
 
 
+def place_labels(fig, ax, items: list) -> None:
+    """Draw (text, (x, y), colour, is_tag) labels one by one, each at the first candidate offset whose box
+    overlaps no label already drawn, no data point and stays inside the axes; tags (boxed series names) first."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    taken = []
+    points = [ax.transData.transform(xy) for _, xy, _, _ in items]
+    inside = ax.get_window_extent(renderer)
+    tag_offsets = [(8, 10), (8, -24), (10, 26), (10, -44), (-10, 12), (-10, -26), (14, 46), (14, -64)]
+    label_offsets = [(5, 6), (5, -12), (-5, 6), (-5, -12), (8, 18), (8, -24), (-8, 18), (-8, -24)]
+    for text, xy, colour, is_tag in items:
+        chosen = None
+        for dx, dy in tag_offsets if is_tag else label_offsets:
+            style = dict(fontsize=8.5, color="white", fontweight="bold",
+                         bbox=dict(boxstyle="round,pad=0.3", fc=colour, ec="white", lw=1.2)) if is_tag else dict(
+                fontsize=7, color=colour)
+            a = ax.annotate(text, xy, xytext=(dx, dy), textcoords="offset points", ha="left" if dx >= 0 else "right",
+                            **style)
+            box = a.get_window_extent(renderer).expanded(1.05, 1.15)
+            clash = (any(box.overlaps(b) for b in taken) or any(box.contains(px, py) for px, py in points)
+                     or box.x0 < inside.x0 or box.x1 > inside.x1 or box.y0 < inside.y0 or box.y1 > inside.y1)
+            if not clash:
+                chosen = box
+                break
+            a.remove()
+        if chosen is None:  # nowhere free: keep the first candidate
+            dx, dy = (tag_offsets if is_tag else label_offsets)[0]
+            a = ax.annotate(text, xy, xytext=(dx, dy), textcoords="offset points", **style)
+            chosen = a.get_window_extent(renderer)
+        taken.append(chosen)
+
+
 def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path, y_max: float | None,
-                   y_step: float | None, x_max: float | None, hardware: str = "MI355X") -> None:
+                   y_step: float | None, x_max: float | None, hardware: str = "MI355X",
+                   point_labels: bool = False) -> None:
     """The InferenceX dashboard's "Optimal Only" view: one smooth curve per series through its frontier,
     small dots, one boxed name tag per curve, no per-point labels."""
     import matplotlib
@@ -120,7 +153,8 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
         words = kv[0].split()
         return (words[0], "".join(chr(255 - ord(ch)) for ch in " ".join(words[1:])))
 
-    tags_placed = 0
+    tags: list = []
+    labels: list = []
     for name, pts in sorted(series.items(), key=order):
         front = sorted(frontier([{**r, "x": float(r[x])} for r in pts], "x"), key=lambda r: r["x"])
         if not front:
@@ -139,16 +173,18 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
         elif len(front) == 2:
             ax.plot(xs, ys, color=c, lw=1.8)
         ax.scatter(xs, ys, color=c, s=14, zorder=3)
+        if point_labels:
+            for r in front:
+                labels.append((f"{str(r['layout']).upper()} C={r['conc']}", (r["x"], float(r["tput_per_gpu"])), c, False))
         tag = front[len(front) // 2]
-        offset = (8, 10) if len(front) > 1 else (8, -22 - 18 * (tags_placed % 2))
-        tags_placed += len(front) == 1
         pretty = {"tokenspeed": "TokenSpeed", "vllm": "vLLM", "sglang": "SGLang", "atom": "ATOM"}
         label = " ".join(pretty.get(w.lower(), w) for w in name.split())
-        ax.annotate(f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), xytext=offset, textcoords="offset points",
-                    fontsize=8.5, color="white", fontweight="bold",
-                    bbox=dict(boxstyle="round,pad=0.3", fc=c, ec="white", lw=1.2))
+        tags.append((f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), c, True))
     ax.set_xlabel("P90 Interactivity (tok/s/user)" if x == "intvty" else "P90 E2E Normalized Interactivity (tok/s/user)")
     ax.set_ylabel("Token Throughput per Chip (tok/s/chip)")
+    ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
+    ax.set_xlim(0, x_max) if x_max else ax.set_xlim(left=0)
+    place_labels(fig, ax, tags + labels)
     ax.set_title(title, loc="left", fontsize=11, fontweight="bold")
     ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
     ax.set_xlim(0, x_max) if x_max else ax.set_xlim(left=0)
@@ -272,6 +308,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--style", choices=["frontier", "dashboard"], default="frontier",
                         help="dashboard: the InferenceX dashboard's Optimal Only view, one smooth curve per engine "
                              "(measured series by name, published rows by engine across dates), one name tag each")
+    parser.add_argument("--point-labels", action="store_true",
+                        help="with --style dashboard: label every drawn point with its layout and concurrency "
+                             "(e.g. DEP8 C=1024)")
     parser.add_argument("--split-dates", action="append", default=[], metavar="ENGINE",
                         help="with --style dashboard: one curve per publication date for ENGINE (repeatable)")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
@@ -311,7 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             if r.get(key) not in (None, ""):
                 name = f"{r['engine']} {r['date']}" if r["engine"] in args.split_dates else r["engine"]
                 series.setdefault(name, []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
-        plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max)
+        plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max,
+                       point_labels=args.point_labels)
     elif args.out:
         plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
              args.best_of, args.by_date)
