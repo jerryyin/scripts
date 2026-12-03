@@ -145,6 +145,10 @@ class HostMemoryTest(unittest.TestCase):
         unknown = self.m.host_memory_check(need, memory, {"4": None, "5": None}, "gpu-node", None)
         self.assertEqual(unknown["status"], "ok")
         self.assertEqual(unknown["checks"][0], {"node": None, "gpus_without_numa_node": ["4", "5"], "checked": "host only"})
+        # nothing read (a fake proc root, no NUMA sysfs): recorded, not refused
+        blind = self.m.host_memory_check(need, {"nodes": {}, "host": {}}, {"4": 1}, "gpu-node", None)
+        self.assertEqual(blind["status"], "ok")
+        self.assertEqual(blind["checks"][-1]["node"], "host")
 
     def test_a_load_stalled_like_night_1s_is_stopped_and_a_fast_one_is_not(self) -> None:
         need = {"per_rank_bytes": 207 * GB}

@@ -1218,7 +1218,8 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
     def margin(total: int | None) -> int:
         return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
 
-    unknown = sorted(gpu for gpu, node in gpu_nodes.items() if node is None)
+    # GPUs whose NUMA node the KFD topology does not give, or whose node's meminfo was not read
+    unknown = sorted(gpu for gpu, node in gpu_nodes.items() if node is None or str(node) not in memory["nodes"])
     if scope == "gpu-node" and unknown:
         # the KFD topology does not say where these GPUs are: only the host is checked
         checks.append({"node": None, "gpus_without_numa_node": unknown, "checked": "host only"})
@@ -1236,6 +1237,9 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
                         "reason": f"host-memory: node {node} available {_gb(have)} < need {count}x {_gb(per_gpu)} "
                         f"+ margin {_gb(keep)} (MemFree {_gb(row.get('MemFree') or 0)})"}
     host = memory.get("host") or {}
+    if host.get("MemAvailable") is None:
+        checks.append({"node": "host", "checked": "no MemAvailable read (proc root without meminfo)"})
+        return {"status": "ok", "reason": None, "checks": checks}
     have, keep = int(host.get("MemAvailable") or 0), margin(host.get("MemTotal"))
     ok = have >= len(gpus) * per_gpu + keep
     checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu, "margin": keep, "ok": ok})
