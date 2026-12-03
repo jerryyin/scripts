@@ -94,6 +94,36 @@ class ReferenceRecipeTest(unittest.TestCase):
                 self.assertEqual(on["variant"]["log_detail"], "log_stats_interval=1")
                 self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="x").returncode, 2)
 
+    def test_state_dir_is_opt_in_and_recorded(self) -> None:
+        """RECIPE_STATE_DIR: off by default (no "state" in the record, which is the published recipe's); set to an
+        absolute directory, argv, env and variant unchanged and the record's "state" names every engine state and
+        cache variable below it; a relative directory or / is refused."""
+        for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh") if not p.name.endswith("-common.sh")):
+            conc = {"vllm-dspark5-dp2.sh": "256", "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
+            with self.subTest(name=name):
+                off = record(name, RECIPE_CONC=conc)
+                self.assertNotIn("state", off)
+                on = record(name, RECIPE_CONC=conc, RECIPE_STATE_DIR="/s/state/")
+                state = on.pop("state")
+                self.assertEqual(on, off)
+                self.assertEqual(state["dir"], "/s/state")
+                self.assertEqual(state["env"], {
+                    "HOME": "/s/state/home", "XDG_CACHE_HOME": "/s/state/home/.cache",
+                    "XDG_CONFIG_HOME": "/s/state/home/.config", "CARGO_HOME": "/s/state/cargo",
+                    "CCACHE_DIR": "/s/state/ccache", "AITER_JIT_DIR": "/s/state/aiter-jit",
+                    "FLYDSL_RUNTIME_CACHE_DIR": "/s/state/flydsl-cache", "TRITON_CACHE_DIR": "/s/state/triton",
+                    "AMD_COMGR_CACHE_DIR": "/s/state/comgr", "TORCHINDUCTOR_CACHE_DIR": "/s/state/torchinductor",
+                    "TORCH_EXTENSIONS_DIR": "/s/state/torch-extensions", "VLLM_CACHE_ROOT": "/s/state/vllm-cache",
+                    "VLLM_CONFIG_ROOT": "/s/state/vllm-config"})
+                self.assertIn("./.cargo", state["seed"]["home"]["exclude"])
+                self.assertIn("./build", state["seed"]["aiter_jit"]["exclude"])
+                self.assertEqual(print_argv(name, RECIPE_CONC=conc).stdout.splitlines()[:-1],
+                                 print_argv(name, RECIPE_CONC=conc, RECIPE_STATE_DIR="/s/state").stdout.splitlines()[:-1])
+                for bad in ("state", "/"):
+                    done = print_argv(name, RECIPE_CONC=conc, RECIPE_STATE_DIR=bad)
+                    self.assertEqual(done.returncode, 2, done.stdout)
+                    self.assertIn("RECIPE_STATE_DIR must be", done.stderr)
+
     def test_sglang_forced_acceptance_is_infx_environment(self) -> None:
         off = print_argv("sglang-dspark5-tp4.sh").stdout
         self.assertNotIn("SGLANG_SIMULATE_ACC_LEN", off)
@@ -253,6 +283,95 @@ class StartRuleTest(unittest.TestCase):
                                       text=True, capture_output=True)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("Set GPU_IDS", done.stderr)
+
+
+# A stand-in image runtime: runtime.env exports HOME inside its rootfs (as prepare_runtime.py --kind image's does),
+# its Python finds an aiter package with prebuilt JIT modules, and the engine writes its environment and exits.
+FAKE_RUNTIME_PYTHON = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ $1 == -c ]]; then PYTHONPATH=$FAKE_PKG exec python3 "$@"; fi
+    env > "$FAKE_ENV_OUT"
+    """
+)
+
+
+class StateDirStartTest(unittest.TestCase):
+    """RECIPE_STATE_DIR on the start path: the runtime is only read; HOME, aiter's JIT directory and FlyDSL's cache
+    are seeded once from it, without its toolchains and build trees, and every state variable points below it."""
+
+    def runtime(self, tmp: Path) -> Path:
+        rootfs = tmp / "rt" / "rootfs"
+        files = {
+            "root/.cache/sglang/jit/gfx950/k.so": "jit", "root/.cache/sglang/rust_extensions/artifacts/a.so": "rust",
+            "root/.cache/sglang/rust_extensions/targets/t/big.rlib": "target", "root/.cache/tvm-ffi/addon.so": "tvm",
+            "root/.cache/ccache/0/c": "ccache", "root/.cargo/registry/crate": "crate", "root/.rustup/settings.toml": "",
+            "root/.tilelang/cache/k": "tl", "pkg/aiter/__init__.py": "", "pkg/aiter/jit/__init__.py": "",
+            "pkg/aiter/jit/module_x.so": "mod", "pkg/aiter/jit/build/obj.o": "obj", "pkg/aiter/jit/flydsl_cache/f.bin": "fly",
+        }
+        for rel, text in files.items():
+            (rootfs / rel).parent.mkdir(parents=True, exist_ok=True)
+            (rootfs / rel).write_text(text)
+        python = tmp / "rt" / "python"
+        python.write_text(FAKE_RUNTIME_PYTHON)
+        python.chmod(0o755)
+        env_file = tmp / "rt" / "runtime.env"
+        env_file.write_text(f"export RT_ROOTFS='{rootfs}'\nexport HOME='{rootfs}/root'\n"
+                            f"export CCACHE_DIR='{rootfs}/root/.cache/ccache'\nexport RT_PYTHON='{python}'\n")
+        return rootfs
+
+    def snapshot(self, root: Path) -> dict[str, tuple[int, int]]:
+        return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(root.rglob("*"))}
+
+    def start(self, tmp: Path, **extra: str) -> dict[str, str]:
+        env = {**os.environ, "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "1", "GPU_IDS": "0",
+               "RECIPE_CONC": "1", "SGLANG_ENV_FILE": str(tmp / "rt" / "runtime.env"),
+               "FAKE_PKG": str(tmp / "rt" / "rootfs" / "pkg"), "FAKE_ENV_OUT": str(tmp / "env.out"), **extra}
+        for name in ("RECIPE_STATE_DIR", "AITER_JIT_DIR", "FLYDSL_RUNTIME_CACHE_DIR", "RUSTUP_HOME", "CARGO_HOME"):
+            if name not in extra:
+                env.pop(name, None)
+        done = subprocess.run(["bash", str(RECIPES / "sglang-dspark5-tp2.sh")], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.stderr = done.stderr
+        return dict(line.split("=", 1) for line in (tmp / "env.out").read_text().splitlines() if "=" in line)
+
+    def test_off_keeps_the_runtime_env(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rootfs = self.runtime(tmp)
+            env = self.start(tmp)
+            self.assertEqual(env["HOME"], f"{rootfs}/root")
+            self.assertNotIn("AITER_JIT_DIR", env)
+            self.assertNotIn("recipe: state:", self.stderr)
+
+    def test_on_seeds_once_and_reads_the_runtime_only(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rootfs = self.runtime(tmp)
+            before = self.snapshot(tmp / "rt")
+            state = tmp / "state"
+            env = self.start(tmp, RECIPE_STATE_DIR=str(state))
+            self.assertEqual(self.snapshot(tmp / "rt"), before)  # the runtime is only read
+            for var, rel in (("HOME", "home"), ("XDG_CACHE_HOME", "home/.cache"), ("AITER_JIT_DIR", "aiter-jit"),
+                             ("FLYDSL_RUNTIME_CACHE_DIR", "flydsl-cache"), ("CCACHE_DIR", "ccache"),
+                             ("CARGO_HOME", "cargo"), ("TRITON_CACHE_DIR", "triton"), ("VLLM_CONFIG_ROOT", "vllm-config")):
+                self.assertEqual(env[var], f"{state}/{rel}", var)
+                self.assertTrue((state / rel).is_dir(), rel)
+            self.assertEqual(env["RUSTUP_HOME"], f"{rootfs}/root/.rustup")
+            for rel in ("home/.cache/sglang/jit/gfx950/k.so", "home/.cache/sglang/rust_extensions/artifacts/a.so",
+                        "home/.cache/tvm-ffi/addon.so", "home/.tilelang/cache/k", "aiter-jit/module_x.so",
+                        "aiter-jit/__init__.py", "flydsl-cache/f.bin"):
+                self.assertTrue((state / rel).is_file(), rel)
+            for rel in ("home/.cargo", "home/.rustup", "home/.cache/ccache", "home/.cache/sglang/rust_extensions/targets",
+                        "aiter-jit/build", "aiter-jit/flydsl_cache"):
+                self.assertFalse((state / rel).exists(), rel)
+            # a later start reuses the state: no second seed over what the engines wrote
+            (state / "aiter-jit" / "module_x.so").write_text("rebuilt")
+            self.start(tmp, RECIPE_STATE_DIR=str(state))
+            self.assertEqual((state / "aiter-jit" / "module_x.so").read_text(), "rebuilt")
+            self.assertNotIn("seeded", self.stderr)
+            self.assertEqual(self.snapshot(tmp / "rt"), before)
 
 
 class SupervisorTest(unittest.TestCase):

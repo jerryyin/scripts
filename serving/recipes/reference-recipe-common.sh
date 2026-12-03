@@ -46,12 +46,22 @@
 #   GPU_IDS                                required to start (exported as HIP_VISIBLE_DEVICES)
 #   RECIPE_CONC        1 (default) | a concurrency of the layout's override blocks
 #   RECIPE_ENGINE_PORT the engine's own port behind a frontend (default SERVER_PORT + 1)
+#   RECIPE_STATE_DIR   off (default: every engine state and cache where the runtime's env and the engines put
+#                      them; an image runtime's runtime.env exports HOME=<runtime>/rootfs/root, and aiter writes
+#                      its JIT modules and FlyDSL cache into its package directory when that is writable, so the
+#                      runtime is written) | an absolute directory: after sourcing <ENGINE>_ENV_FILE the recipe
+#                      puts every engine state and cache below it (RECIPE_STATE_ENV: HOME, XDG_CACHE_HOME,
+#                      XDG_CONFIG_HOME, CARGO_HOME, CCACHE_DIR, AITER_JIT_DIR, FLYDSL_RUNTIME_CACHE_DIR,
+#                      TRITON_CACHE_DIR, AMD_COMGR_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR, TORCH_EXTENSIONS_DIR,
+#                      VLLM_CACHE_ROOT, VLLM_CONFIG_ROOT), so the runtime is only read; the first start seeds
+#                      it from the runtime (recipe_state_seed) and later starts reuse it. Recorded as the
+#                      record's "state" (absent when off); TMPDIR stays the caller's (UMBP's socket path)
 #   --print-argv       print the server argv (one per line) and the recipe environment, then one JSON line
 #                      (the record): {"schema_version":1,"engine","layout","variant":{"conc",
 #                      "synthetic_acceptance","data_parallel_size"[,"log_detail"]},"variant_id","recipe",
 #                      "recipe_sha256","common","common_sha256","argv","env","engine_port","metrics_url",
 #                      "frontend":{"argv","pythonpath","wait_for_engine","port"}|null,"service":{"argv","env",
-#                      "ready","log"}|null,"raise_memlock"}; start nothing
+#                      "ready","log"}|null,"raise_memlock"[,"state":{"dir","env","seed"}]}; start nothing
 
 RECIPE_ARGV=()
 RECIPE_ENV=()
@@ -115,6 +125,60 @@ recipe_check_acceptance() {
   [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "RECIPE_SYNTHETIC_ACCEPTANCE must be off or a number: $1" >&2; exit 2; }
 }
 
+# recipe_state_env: RECIPE_STATE_ENV, the variables RECIPE_STATE_DIR (an absolute directory, not /) sets after
+# the runtime's env is sourced: every engine state and cache the engines and the runtime env write below it.
+recipe_state_env() {
+  local s=${RECIPE_STATE_DIR%/}
+  [[ ${RECIPE_STATE_DIR} == /* && -n $s ]] || {
+    echo "RECIPE_STATE_DIR must be off or an absolute directory other than /: ${RECIPE_STATE_DIR}" >&2; exit 2; }
+  RECIPE_STATE_ENV=(
+    "HOME=$s/home" "XDG_CACHE_HOME=$s/home/.cache" "XDG_CONFIG_HOME=$s/home/.config"
+    "CARGO_HOME=$s/cargo" "CCACHE_DIR=$s/ccache"
+    "AITER_JIT_DIR=$s/aiter-jit" "FLYDSL_RUNTIME_CACHE_DIR=$s/flydsl-cache"
+    "TRITON_CACHE_DIR=$s/triton" "AMD_COMGR_CACHE_DIR=$s/comgr" "TORCHINDUCTOR_CACHE_DIR=$s/torchinductor"
+    "TORCH_EXTENSIONS_DIR=$s/torch-extensions" "VLLM_CACHE_ROOT=$s/vllm-cache" "VLLM_CONFIG_ROOT=$s/vllm-config"
+  )
+}
+
+# What recipe_state_seed copies (the record's state.seed); the source is only read.
+RECIPE_STATE_SEED_HOME_EXCLUDES=(./.cargo ./.rustup ./go ./.cache/ccache ./.cache/pip ./.cache/sglang/rust_extensions/targets)
+RECIPE_STATE_SEED_JIT_EXCLUDES=(./build ./__pycache__ ./flydsl_cache)
+
+# recipe_state_seed PYTHON: on the first start with this RECIPE_STATE_DIR (no seed marker), copy what the engines
+# need from the runtime into it, reading the runtime only: the runtime's HOME (runtime.env's, when it lies in
+# RT_ROOTFS) without its toolchains and build trees (RECIPE_STATE_SEED_HOME_EXCLUDES) into HOME, e.g. SGLang's
+# built Rust extensions and JIT kernels (~/.cache/sglang), tvm-ffi's addon, tilelang's kernels; and aiter's
+# prebuilt JIT modules (the package's jit directory, found by PYTHON without importing aiter, less
+# RECIPE_STATE_SEED_JIT_EXCLUDES) into AITER_JIT_DIR, which aiter then imports them from, and its FlyDSL cache
+# into FLYDSL_RUNTIME_CACHE_DIR. The runtime's rustup toolchains stay where they are (RUSTUP_HOME, read: SGLang's
+# Rust-extension loader fingerprints `cargo --version` and `rustc -vV`). Then export RECIPE_STATE_ENV.
+recipe_state_seed() {
+  local python=$1 rt_home=$HOME s=${RECIPE_STATE_DIR%/} jit kv dirs=() ex=()
+  for kv in "${RECIPE_STATE_ENV[@]}"; do dirs+=("${kv#*=}"); done
+  mkdir -p "${dirs[@]}"
+  if [[ -n ${RT_ROOTFS:-} && $rt_home == "${RT_ROOTFS%/}"/* && -d $rt_home ]]; then
+    if [[ ! -e $s/home/.recipe-state-seed ]]; then
+      for kv in "${RECIPE_STATE_SEED_HOME_EXCLUDES[@]}"; do ex+=("--exclude=$kv"); done
+      tar -C "$rt_home" "${ex[@]}" -cf - . | tar -C "$s/home" -xf -
+      echo "$rt_home" > "$s/home/.recipe-state-seed"
+      echo "recipe: state: seeded $s/home from $rt_home" >&2
+    fi
+    if [[ -d $rt_home/.rustup ]]; then export RUSTUP_HOME="$rt_home/.rustup"; fi
+  fi
+  jit=$("$python" -c 'import importlib.util as u, os; s = u.find_spec("aiter")
+print(os.path.join(os.path.dirname(s.origin), "jit") if s and s.origin else "")' 2>/dev/null) || jit=""
+  if [[ -n $jit && -d $jit && ! -e $s/aiter-jit/.recipe-state-seed ]]; then
+    ex=()
+    for kv in "${RECIPE_STATE_SEED_JIT_EXCLUDES[@]}"; do ex+=("--exclude=$kv"); done
+    tar -C "$jit" "${ex[@]}" -cf - . | tar -C "$s/aiter-jit" -xf -
+    if [[ -d $jit/flydsl_cache ]]; then tar -C "$jit/flydsl_cache" -cf - . | tar -C "$s/flydsl-cache" -xf -; fi
+    echo "$jit" > "$s/aiter-jit/.recipe-state-seed"
+    echo "recipe: state: seeded $s/aiter-jit and $s/flydsl-cache from $jit" >&2
+  fi
+  export "${RECIPE_STATE_ENV[@]}"
+  echo "recipe: state: ${RECIPE_STATE_ENV[*]}${RUSTUP_HOME:+ RUSTUP_HOME=$RUSTUP_HOME}" >&2
+}
+
 # recipe_frontend_endpoints: the router arguments srt-slurm owns (StaticRouterFrontend.build_router_command):
 # the one worker URL, then the router's host and port.
 recipe_frontend_endpoints() {
@@ -128,7 +192,10 @@ recipe_record() {
   engine=$(tr '[:upper:]' '[:lower:]' <<< "${RECIPE_ENGINE}")
   layout=$(basename "$script" .sh)
   layout=${layout#*-*-}
-  RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
+  local state=""
+  if [[ -n ${RECIPE_STATE_DIR:-} ]]; then state=$(printf '%s\n' "${RECIPE_STATE_DIR%/}" "${RECIPE_STATE_ENV[@]}"); fi
+  RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} RECIPE_STATE_RESOLVED=$state \
+    RECIPE_STATE_SEED_RESOLVED="${RECIPE_STATE_SEED_HOME_EXCLUDES[*]}|${RECIPE_STATE_SEED_JIT_EXCLUDES[*]}" python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
     "${RECIPE_DATA_PARALLEL_SIZE}" "${RECIPE_ENGINE_PORT_RESOLVED}" \
     "http://${SERVER_HOST}:${RECIPE_ENGINE_PORT_RESOLVED}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
     "${RECIPE_FRONTEND_WAIT}" "${RECIPE_SERVICE_READY}" "${RECIPE_SERVICE_LOG}" "${RECIPE_RAISE_MEMLOCK}" \
@@ -150,7 +217,7 @@ variant = {"conc": conc, "synthetic_acceptance": acceptance, "data_parallel_size
 log_detail = os.environ.get("RECIPE_LOG_DETAIL_RESOLVED")
 if log_detail:  # an opt-in logging variant (recipe_log_detail); absent from the published recipe's record
     variant["log_detail"] = log_detail
-print(json.dumps({
+record = {
     "schema_version": 1, "engine": engine, "layout": layout, "variant": variant,
     "variant_id": f"conc={conc},al={acceptance}" + (f",log={log_detail}" if log_detail else ""), "recipe": script, "recipe_sha256": sha(script),
     "common": common, "common_sha256": sha(common), "argv": argv, "env": pairs(env),
@@ -159,7 +226,17 @@ print(json.dumps({
                  "port": int(server_port)} if frontend else None,
     "service": {"argv": service, "env": pairs(service_env), "ready": ready, "log": slog} if service else None,
     "raise_memlock": memlock == "1",
-}, separators=(",", ":")))
+}
+state = os.environ.get("RECIPE_STATE_RESOLVED")
+if state:  # the opt-in RECIPE_STATE_DIR (recipe_state_env); absent from the published recipe's record
+    lines = state.splitlines()
+    home_ex, jit_ex = (x.split() for x in os.environ["RECIPE_STATE_SEED_RESOLVED"].split("|"))
+    record["state"] = {"dir": lines[0], "env": pairs(lines[1:]), "seed": {
+        "home": {"from": "the runtime's HOME (runtime.env), when in RT_ROOTFS", "exclude": home_ex},
+        "aiter_jit": {"from": "the aiter package's jit directory (the engine's Python)", "exclude": jit_ex},
+        "flydsl_cache": {"from": "the aiter package's jit/flydsl_cache"},
+        "rustup_home": "the runtime HOME's .rustup, read in place", "when": "no .recipe-state-seed marker yet"}}
+print(json.dumps(record, separators=(",", ":")))
 PY
 }
 
@@ -229,6 +306,10 @@ recipe_main() {
     recipe_frontend_endpoints
   fi
   RECIPE_ARGV+=(--host "${SERVER_HOST}" "${RECIPE_PORT_FLAG}" "${RECIPE_ENGINE_PORT_RESOLVED}")
+  RECIPE_STATE_ENV=()
+  if [[ -n ${RECIPE_STATE_DIR:-} ]]; then
+    recipe_state_env
+  fi
   local common layout
   common=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
   layout=$(cd "$(dirname "$script")" && pwd)/$(basename "$script")
@@ -249,6 +330,9 @@ recipe_main() {
   fi
   local python=${!python_var:-${RT_PYTHON:-}}
   [[ -n $python ]] || { echo "Set ${python_var} or ${env_file}" >&2; exit 2; }
+  if [[ -n ${RECIPE_STATE_DIR:-} ]]; then
+    recipe_state_seed "$python"
+  fi
   export HIP_VISIBLE_DEVICES="${GPU_IDS}"
   if [[ ${RECIPE_RAISE_MEMLOCK} == 1 ]]; then
     ulimit -S -l "$(ulimit -H -l)"

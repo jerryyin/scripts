@@ -28,7 +28,8 @@
 # ship (sglang-mm, rust_tree_core) with the image's cargo into $HOME/.cache/sglang
 # (srt/rust_extensions/loader.py, SGLANG_RUST_BUILD_MODE auto; "never" fails on rust_tree_core). Under an
 # image runtime HOME is the image's /root, so the build stays in the runtime; CARGO_BUILD_JOBS (image: 4)
-# bounds it.
+# bounds it. With RECIPE_STATE_DIR (../reference-recipe-common.sh) HOME, and so this cache, is below that
+# directory, seeded from the runtime HOME's built extensions, and the runtime is only read.
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
