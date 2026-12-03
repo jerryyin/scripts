@@ -9,9 +9,9 @@
 writes, scored by `process_agentic_result`), in the series SERIES ("tokenspeed", "vllm",
 "tokenspeed ep8", ...). A glob is expanded. --published: a `table.json` of the dashboard rows
 (the reference_table.py reader's output: rows with engine, gpus, conc, tput_per_gpu,
-intvty_p90, date); its rows are drawn hollow in their engine's colour and listed in the CSV.
+intvty_p90, date); each engine's published frontier is drawn dashed with hollow markers in its colour and listed in the CSV.
 
-Y is total (input plus output) tokens/s per GPU, on a log scale; X is P90 interactivity,
+Y is total (input plus output) tokens/s per GPU, linear by default (--y-max, --y-step; --y-scale log); X is P90 interactivity,
 1 / P90 inter-token latency (`--x intvty`, the dashboard's default) or the P90
 end-to-end-normalized interactivity (`--x e2e_norm_intvty`). Each series' Pareto frontier is
 drawn as a line (walking from high to low interactivity, a point joins when it raises
@@ -100,7 +100,8 @@ def colors_for(series: list[str]) -> dict[str, str]:
     return out
 
 
-def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path) -> None:
+def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path, y_scale: str = "linear",
+         y_max: float | None = None, y_step: float | None = None, x_max: float | None = None) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -127,11 +128,28 @@ def plot(measured: list[dict], published: list[dict], x: str, title: str, out: P
                 continue
             c = ENGINE_COLORS.get(engine, "black")
             dates = sorted({r["date"] for r in rows if r["date"]})
-            ax.scatter([r[key] for r in rows], [r["tput_per_gpu"] for r in rows], facecolors="none", edgecolors=c,
-                       s=60, linewidths=1.5, label=f"{engine}, InferenceX published {', '.join(dates)}")
+            front = frontier([{**r, "x": r[key]} for r in rows], "x")
+            ax.plot([r["x"] for r in front], [r["tput_per_gpu"] for r in front], color=c, alpha=0.6, ls="--",
+                    marker="o", markerfacecolor="white", markersize=7, markeredgewidth=1.5,
+                    label=f"{engine}, InferenceX published {', '.join(dates)}")
+            measured_at = {(m["engine"], m["conc"]) for m in measured}
+            for r in front:
+                if (engine, r["conc"]) in measured_at:
+                    continue
+                ax.annotate(f"c{r['conc']} {r['layout']}", (r["x"], r["tput_per_gpu"]), fontsize=7, xytext=(-40, -12),
+                            textcoords="offset points", color="dimgray")
     ax.set_xlabel("P90 interactivity (tok/s/user)" if x == "intvty" else "P90 E2E normalized interactivity (tok/s/user)")
     ax.set_ylabel("Total throughput per GPU (tok/s)")
-    ax.set_yscale("log")
+    if y_scale == "log":
+        ax.set_yscale("log")
+    else:
+        from matplotlib.ticker import FuncFormatter, MultipleLocator
+        ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
+        if y_step:
+            ax.yaxis.set_major_locator(MultipleLocator(y_step))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:,.0f}k"))
+    if x_max:
+        ax.set_xlim(0, x_max)
     ax.set_title(title)
     ax.grid(alpha=0.3)
     ax.legend()
@@ -146,6 +164,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--x", choices=["intvty", "e2e_norm_intvty"], default="intvty")
     parser.add_argument("--min-conc", type=int, default=0)
     parser.add_argument("--max-conc", type=int, default=1 << 30)
+    parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
+    parser.add_argument("--y-max", type=float, help="top of a linear throughput axis (tok/s/GPU)")
+    parser.add_argument("--y-step", type=float, help="tick spacing of a linear throughput axis, e.g. 50000")
+    parser.add_argument("--x-max", type=float, help="right end of the interactivity axis")
     parser.add_argument("--title", default="DeepSeek-V4.1-Flash AgentX, MI355X")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--csv", type=Path)
@@ -171,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             w.writeheader()
             w.writerows(sorted(measured, key=lambda r: (r["series"], r["conc"])) + published)
     if args.out:
-        plot(measured, published, args.x, args.title, args.out)
+        plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max)
     for r in sorted(measured, key=lambda r: (r["series"], r["conc"])):
         print(f"{r['series']:<16} c{r['conc']:<5} {r['layout']:<6} {r['tput_per_gpu']:>11,.0f} tok/s/GPU  "
               f"{r[x]:>6.1f} {args.x}")
