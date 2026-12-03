@@ -8,6 +8,11 @@ cut_aiperf_export.py --check CUT FULL ENGINE    engine_logs.read_aiperf_server_m
                                                 on FULL: every field the cut gives against the full's, the chosen
                                                 endpoint and (vLLM) the endpoint matching "32300"; exit 1 on a
                                                 difference
+cut_aiperf_export.py --records SOURCE OUT N     write OUT: of an AIPerf profile_export.jsonl SOURCE, every Nth line
+                                                (0, N, 2N, ...) and every record with an error or without an
+                                                input_sequence_length, each with only RECORD_METADATA, the error and
+                                                the RECORD_METRICS InferenceX's request metrics read (the fixtures of
+                                                serving/test_agentx_probe.py)
 """
 import json, os, sys
 
@@ -48,6 +53,32 @@ def cut(src, engine, out):
         fh.write("\n")
 
 
+RECORD_METADATA = ("benchmark_phase", "credit_issued_ns", "request_start_ns", "request_end_ns", "conversation_id",
+                   "turn_index", "was_cancelled")
+RECORD_METRICS = ("input_sequence_length", "output_sequence_length", "time_to_first_token", "request_latency",
+                  "inter_token_latency", "full_response_inter_token_latency")
+
+
+def cut_records(src, out, every):
+    """--records: every ``every``th line of SOURCE and the records with an error or no input_sequence_length."""
+    kept = []
+    with open(src) as fh:
+        for index, line in enumerate(fh):
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            metrics = rec.get("metrics") or {}
+            if index % every and not rec.get("error") and "input_sequence_length" in metrics:
+                continue
+            row = {"metadata": {k: rec["metadata"][k] for k in RECORD_METADATA if k in (rec.get("metadata") or {})},
+                   "metrics": {k: metrics[k] for k in RECORD_METRICS if k in metrics}}
+            if rec.get("error"):
+                row["error"] = rec["error"]
+            kept.append(json.dumps(row, sort_keys=True))
+    with open(out, "w") as fh:
+        fh.write("\n".join(kept) + "\n")
+
+
 def flat(x, p=""):
     if isinstance(x, dict):
         out = {}
@@ -81,6 +112,8 @@ def check(cut_path, full_path, engine):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--records"] and len(sys.argv) == 5:
+        sys.exit(cut_records(sys.argv[2], sys.argv[3], int(sys.argv[4])))
     if sys.argv[1:2] == ["--check"] and len(sys.argv) == 5:
         sys.exit(check(*sys.argv[2:5]))
     if len(sys.argv) != 4 or sys.argv[2] not in KEEP:
