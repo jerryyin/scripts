@@ -248,6 +248,38 @@ def test_line_gaps_per_rank_with_log_timestamps() -> None:
     assert cli == batch_log.line_gap_lines(gaps)
 
 
+def test_line_gaps_window_and_summary() -> None:
+    """--window keeps the gaps whose two lines lie in it; --summary counts and sums them per rank and threshold."""
+    lines = [batch(T, "Mix", 0, new_token=4096), batch(T + 3.0, "Mix", 0, new_token=4096),  # rank 0: 3 s
+             batch(T + 0.5, "Mix", 1, new_token=4096), batch(T + 6.5, "Decode", 1, running_req=1),  # rank 1: 6 s
+             batch(T + 20.0, "Mix", 0, new_token=4096)]  # rank 0: 17 s, its second line after the window
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        gaps = batch_log.line_gaps([str(log)], 2.0)
+        kept = batch_log.line_gaps_in_window(gaps, T, T + 10.0)
+        assert [(g["rank"], round(g["gap_s"], 3)) for g in kept] == [(0, 3.0), (1, 6.0)]
+        summary = batch_log.line_gaps_summary(kept, [2.0, 5.0])
+        assert summary["server.stderr.log rank 0"][">=5s"] == {"n": 0, "sum_s": 0}
+        assert summary["server.stderr.log rank 1"][">=5s"]["n"] == 1
+        assert abs(summary["server.stderr.log rank 1"][">=2s"]["sum_s"] - 6.0) < 1e-6
+        out = Path(d) / "gaps.json"
+        cli = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "line-gaps", "2.0", str(log), "--window",
+                              f"{ts(T)},{ts(T + 10.0)}", "--summary", "2,5", "--out-json", str(out)],
+                             capture_output=True, text=True, check=True).stdout.splitlines()
+        assert cli[-1] == "summary server.stderr.log rank 1 >=2s: n=1 sum=6.0s >=5s: n=1 sum=6.0s"
+        assert json.loads(out.read_text())["summary"] == json.loads(json.dumps(summary))
+        # without --summary the JSON stays the gap list; a window without END and a summary threshold below
+        # THRESHOLD_S are usage errors
+        subprocess.run([sys.executable, str(HERE / "batch_log.py"), "line-gaps", "2.0", str(log), "--window",
+                        f"{ts(T)},{ts(T + 10.0)}", "--out-json", str(out)], capture_output=True, check=True)
+        assert [g["gap_s"] for g in json.loads(out.read_text())] == [g["gap_s"] for g in kept]
+        for bad in (["--window", ts(T)], ["--summary", "1,5"]):
+            p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "line-gaps", "2.0", str(log), *bad],
+                               capture_output=True, text=True)
+            assert p.returncode == 2 and "error:" in p.stderr, (bad, p.stderr)
+
+
 def test_acceptance_by_rid_from_both_finish_line_forms() -> None:
     """One reader for both forms: Accept_num_tokens_avg (0 included: no verify step) and RequestStats acc_len (None
     without speculative decoding gives no value)."""
