@@ -9,7 +9,7 @@
 writes, scored by `process_agentic_result`), in the series SERIES ("tokenspeed", "vllm",
 "tokenspeed ep8", ...). A glob is expanded. --published: a `table.json` of the dashboard rows
 (the reference_table.py reader's output: rows with engine, gpus, conc, tput_per_gpu,
-intvty_p90, date); each engine's published frontier per GPU count is drawn in its colour with hollow markers (dashed for its smallest GPU count, dotted with squares for larger ones) and listed in the CSV.
+intvty_p90, date); each engine's published frontier per GPU count is drawn in its colour with hollow markers (dashed for its smallest GPU count, dotted with squares for larger ones) and listed in the CSV; --best-of LABEL draws all of them as one frontier instead, each point labelled with its engine and layout.
 
 Y is total (input plus output) tokens/s per GPU, linear by default (--y-max, --y-step; --y-scale log); X is P90 interactivity,
 1 / P90 inter-token latency (`--x intvty`, the dashboard's default) or the P90
@@ -101,7 +101,8 @@ def colors_for(series: list[str]) -> dict[str, str]:
 
 
 def plot(measured: list[dict], published: list[dict], x: str, title: str, out: Path, y_scale: str = "linear",
-         y_max: float | None = None, y_step: float | None = None, x_max: float | None = None) -> None:
+         y_max: float | None = None, y_step: float | None = None, x_max: float | None = None,
+         best_label: str | None = None) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -120,7 +121,18 @@ def plot(measured: list[dict], published: list[dict], x: str, title: str, out: P
         for r in front:
             ax.annotate(f"c{r['conc']} {r['layout']}", (r[x], r["tput_per_gpu"]), fontsize=7, xytext=(3, 3),
                         textcoords="offset points")
-    if published:
+    if published and best_label:
+        key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
+        rows = [{**r, "x": r[key]} for r in published if r.get(key) not in (None, "")]
+        front = frontier(rows, "x")
+        dates = sorted({r["date"] for r in front if r["date"]})
+        ax.plot([r["x"] for r in front], [r["tput_per_gpu"] for r in front], color="tab:blue", alpha=0.7, ls="--",
+                marker="o", markerfacecolor="white", markersize=7, markeredgewidth=1.5,
+                label=f"{best_label}, InferenceX published {', '.join(dates)}")
+        for r in front:
+            ax.annotate(f"c{r['conc']} {r['engine']} {r['layout']}", (r["x"], r["tput_per_gpu"]), fontsize=7,
+                        xytext=(4, 4), textcoords="offset points", color="dimgray")
+    elif published:
         key = "intvty_p90" if x == "intvty" else "e2e_norm_intvty_p90"
         measured_at = {(m["engine"], m["gpus"], m["conc"]) for m in measured}
         groups = list(dict.fromkeys((r["engine"], int(r["gpus"])) for r in published))
@@ -168,6 +180,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--x", choices=["intvty", "e2e_norm_intvty"], default="intvty")
     parser.add_argument("--min-conc", type=int, default=0)
     parser.add_argument("--max-conc", type=int, default=1 << 30)
+    parser.add_argument("--best-of", metavar="LABEL",
+                        help="draw the published rows as ONE frontier named LABEL (the best published point at each "
+                             "interactivity, any engine and layout) instead of one line per engine and GPU count")
     parser.add_argument("--y-scale", choices=["linear", "log"], default="linear")
     parser.add_argument("--y-max", type=float, help="top of a linear throughput axis (tok/s/GPU)")
     parser.add_argument("--y-step", type=float, help="tick spacing of a linear throughput axis, e.g. 50000")
@@ -197,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
             w.writeheader()
             w.writerows(sorted(measured, key=lambda r: (r["series"], r["conc"])) + published)
     if args.out:
-        plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max)
+        plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
+             args.best_of)
     for r in sorted(measured, key=lambda r: (r["series"], r["conc"])):
         print(f"{r['series']:<16} c{r['conc']:<5} {r['layout']:<6} {r['tput_per_gpu']:>11,.0f} tok/s/GPU  "
               f"{r[x]:>6.1f} {args.x}")
