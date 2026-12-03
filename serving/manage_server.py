@@ -937,7 +937,7 @@ def stop_server(args: argparse.Namespace) -> dict[str, object]:
     terminate_process_group(state, args.grace_seconds)
     state.update({"status": "stopped", "stop_reason": args.reason, "stopped_at": utc_now()})
     if own_kfd is not None:
-        # KFD frees a stopped rank's VRAM a few seconds after the process is gone (night 1: 279 GB on GPU 6):
+        # KFD frees a stopped rank's VRAM a few seconds after the process is gone:
         # the GPUs are released only when none of our KFD PIDs holds VRAM on them.
         state["vram_release"] = wait_vram_released(state, own_kfd, release_seconds)
         result["vram_release"] = state["vram_release"]
@@ -1093,20 +1093,15 @@ def host_numa_memory(node_root: Path = NODE_ROOT, proc_root: Path = Path("/proc"
 
 
 def gpu_numa_nodes(topology_root: Path, gpu_count: int, gpu_ids: list[int]) -> dict[str, int | None]:
-    """{GPU ordinal: its host NUMA node}: the CPU node (simd_count 0) its KFD topology node's io_link reaches; KFD
+    """{GPU ordinal: its host NUMA node}: the CPU node (gpu_id 0) its KFD topology node's io_link reaches; KFD
     numbers its CPU nodes in NUMA node order. None when the topology does not say."""
     nodes: dict[int, dict] = {}
     for node in topology_root.iterdir():
         if node.is_dir() and node.name.isdigit():
-            props = {}
-            with contextlib.suppress(OSError):
-                for line in (node / "properties").read_text(encoding="utf-8").splitlines():
-                    name, _, value = line.partition(" ")
-                    props[name] = value.strip()
             gpu_id = None
             with contextlib.suppress(OSError, ValueError):
                 gpu_id = int((node / "gpu_id").read_text(encoding="utf-8").strip())
-            nodes[int(node.name)] = {"props": props, "gpu_id": gpu_id, "dir": node}
+            nodes[int(node.name)] = {"gpu_id": gpu_id, "dir": node}
     cpu_nodes = sorted(n for n, info in nodes.items() if not info["gpu_id"])
     by_kfd_id = {info["gpu_id"]: n for n, info in nodes.items() if info["gpu_id"]}
     kfd_ids = GPU_ADMISSION.gpu_id_map(topology_root, gpu_count)
@@ -1220,6 +1215,12 @@ def _gb(value: float) -> str:
     return f"{value / 1e9:.1f} GB"
 
 
+def host_memory_margin(margin_bytes: int | None, total: int | None) -> int:
+    """The bytes a checked NUMA node (or the host) of MemTotal ``total`` keeps beyond the need (HOST_MEMORY_RULE):
+    --host-memory-margin-bytes when given, else HOST_MEMORY_MARGIN_FRACTION of its MemTotal."""
+    return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
+
+
 def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None) -> dict:
     """HOST_MEMORY_RULE before the spawn: {"status": "ok" | "refused" | "not-checked", "reason", "checks"}."""
     per_gpu = int(need.get("per_rank_bytes") or 0)
@@ -1227,9 +1228,6 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
     checks = []
     if per_gpu <= 0:
         return {"status": "not-checked", "reason": "no host-memory need", "checks": checks}
-
-    def margin(total: int | None) -> int:
-        return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
 
     # GPUs whose NUMA node the KFD topology does not give, or whose node's meminfo was not read
     unknown = sorted(gpu for gpu, node in gpu_nodes.items() if node is None or str(node) not in memory["nodes"])
@@ -1242,7 +1240,7 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
             on_node[str(node)] = on_node.get(str(node), 0) + 1
         for node, count in sorted(on_node.items()):
             row = memory["nodes"].get(node) or {}
-            have, keep = int(row.get("available") or 0), margin(row.get("MemTotal"))
+            have, keep = int(row.get("available") or 0), host_memory_margin(margin_bytes, row.get("MemTotal"))
             ok = have >= count * per_gpu + keep
             checks.append({"node": node, "ranks": count, "available": have, "need": count * per_gpu, "margin": keep, "ok": ok})
             if not ok:
@@ -1253,7 +1251,7 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
     if host.get("MemAvailable") is None:
         checks.append({"node": "host", "checked": "no MemAvailable read (proc root without meminfo)"})
         return {"status": "ok", "reason": None, "checks": checks}
-    have, keep = int(host.get("MemAvailable") or 0), margin(host.get("MemTotal"))
+    have, keep = int(host.get("MemAvailable") or 0), host_memory_margin(margin_bytes, host.get("MemTotal"))
     ok = have >= len(gpus) * per_gpu + keep
     checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu, "margin": keep, "ok": ok})
     if not ok:
@@ -1265,7 +1263,7 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
 def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) -> int:
     """RssAnon + RssShmem of the processes of a process group and their descendants (this PID namespace)."""
     pids: set[int] = set()
-    for pid, _ in _group_members(process_group, proc_root):
+    for pid in _group_members(process_group, proc_root):
         pids |= set(GPU_ADMISSION.process_tree(pid, proc_root))
     total = 0
     for pid in pids:
@@ -1276,14 +1274,15 @@ def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) ->
     return total
 
 
-def _group_members(process_group: int, proc_root: Path) -> list[tuple[int, int]]:
+def _group_members(process_group: int, proc_root: Path) -> list[int]:
+    """The PIDs (this namespace) whose process group is ``process_group``."""
     members = []
     for entry in proc_root.iterdir():
         if entry.name.isdigit():
             with contextlib.suppress(OSError, ValueError, IndexError):
                 stat = (entry / "stat").read_text(encoding="utf-8")
                 if int(stat[stat.rindex(")") + 2 :].split()[2]) == process_group:
-                    members.append((int(entry.name), process_group))
+                    members.append(int(entry.name))
     return members
 
 
@@ -1321,14 +1320,12 @@ class LoadStallWatch:
             row = memory["nodes"].get(node) or {}
             ranks = sum(1 for n in self.gpu_nodes.values() if str(n) == node)
             still = remaining * ranks / len(self.gpu_nodes)
-            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
-                HOST_MEMORY_MARGIN_FRACTION * (row.get("MemTotal") or 0))
+            keep = host_memory_margin(self.margin_bytes, row.get("MemTotal"))
             if int(row.get("MemFree") or 0) < still + keep:
                 short.append(f"node {node} MemFree {_gb(row.get('MemFree') or 0)} < {_gb(still)} to pin + margin {_gb(keep)}")
         if not nodes:
             host = memory.get("host") or {}
-            keep = int(self.margin_bytes) if self.margin_bytes is not None else int(
-                HOST_MEMORY_MARGIN_FRACTION * (host.get("MemTotal") or 0))
+            keep = host_memory_margin(self.margin_bytes, host.get("MemTotal"))
             if int(host.get("MemFree") or 0) < remaining + keep:
                 short.append(f"host MemFree {_gb(host.get('MemFree') or 0)} < {_gb(remaining)} to pin + margin {_gb(keep)}")
         if not short:
