@@ -10,11 +10,13 @@ true. A measurement's provenance record is written by amd-tracking's
 agent/unattended/
 ├── README.md                        # this file
 ├── heartbeat.py                     # status file where every field carries its own vintage
+├── loop_revive.py                   # restart a local-round-loop run whose supervisor died (host reboot)
 └── verdict_run_correspondence.py    # is this go/no-go verdict from the LATEST check, or an old one?
 ```
 
 ## Files
 
+- `loop_revive.py --campaign NAME` — keeps a `local-round-loop.py` campaign going after a host reboot: when the newest state root's run is armed or running but its supervisor is dead, it stops that run and continues it in a new state root with the same deadline (`continue-run`, a generic "continue the open round" order, commit, doctor, publish, arm `--carry-from`, start). Anything else (no run, a terminal run, a live supervisor, under 30 minutes plus closeout left, a doctor blocker) changes nothing. One JSON line per call, also appended to `STATE_PARENT/NAME.revive.log`. `--force --reason` restarts a live run the same way after a rules change; `--dry-run` only decides. Meant for a host cron that first starts the container (`docker start`), since the container has no cron. Test: `test_loop_revive.py`.
 - `heartbeat.py` — writes a JSON status file for a long run. Import it and call `write()`,
   or run it directly for a manual write.
 
