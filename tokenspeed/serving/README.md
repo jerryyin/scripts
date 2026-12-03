@@ -183,7 +183,8 @@ model and fit.
 - `--gap-table REF=JSON[,PRESSURE_JSON] --gap-table X=JSON[,PRESSURE_JSON] ...` is the gap table at one load:
   one-run decompositions of this tool (any `--engine`, e.g. SGLang as REF and TokenSpeed as X), with
   `batch_log.py pressure --json` of the same log and window, side by side per part (time and window share
-  per DP rank, prefill and decode rounds, tokens and round ms, running batch, queue, KV use, prefix-cache
+  per DP rank, prefill and decode rounds, tokens and round ms, the mean round over all rounds
+  (`mean_round_ms`, window / (Prefill/Mix + decode-only rounds)), running batch, queue, KV use, prefix-cache
   share, acceptance), X / REF, the decode step ms at a running batch both have clean Decode-line steps for,
   each interval fit's decode round at REF's median running batch, and the time part whose window share
   exceeds REF's most (`largest_excess`, in seconds per rank of X's window). Each side's `parts_source` says
