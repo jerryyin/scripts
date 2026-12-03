@@ -185,6 +185,9 @@ class AgentxProbeTest(unittest.TestCase):
         self.assertAlmostEqual(b["mean_osl"]["cut"], statistics.mean(
             r["metrics"]["output_sequence_length"]["value"] for r in kept))
         self.assertEqual(set(b["p90_intvty_by_start"]), {"ramp", "steady", "rest"})
+        warm = AP.warmup_span(str(TS384))
+        self.assertEqual(warm["records"], 11)
+        self.assertGreater(warm["span_s"], 0)
         with tempfile.TemporaryDirectory() as name:
             done = self.run_tool("bias", "--cut-s", "1200", str(self.point(Path(name), "p", TS384, 384)))
             self.assertEqual(done.returncode, 0, done.stderr)
