@@ -51,7 +51,8 @@ class ToolkitCaptureTest(unittest.TestCase):
                 done = run("--toolkit", str(tmp / "tree"), str(tmp / out), env=env)
                 self.assertEqual(done.returncode, 0, done.stderr)
             records = sorted((tmp / "a" / "argv").glob("*.txt"))
-            self.assertEqual(len(records), 11 * 3 * 4 + 2)  # concurrencies x acceptance x logging, default, nomodel
+            # concurrencies x acceptance x logging, RECIPE_STATE_DIR at each concurrency and a relative one, default, nomodel
+            self.assertEqual(len(records), 11 * 3 * 4 + 11 + 1 + 2)
             rc, verdicts, counts = compare(tmp / "a", tmp / "b")
             self.assertEqual((rc, verdicts, counts), (0, {}, f"counts same={len(records)}"))
             # one flag of one override block (C=16) changed: exactly that block's accepted records differ (the
@@ -64,6 +65,7 @@ class ToolkitCaptureTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             rc, verdicts, counts = compare(tmp / "a", tmp / "c")
             c16 = {f"argv/ref-{LAYOUT}-c16-al{al}-log{log}.txt" for al in ("off", "3.51") for log in ("off", "1", "40")}
+            c16.add(f"argv/ref-{LAYOUT}-c16-state.txt")
             self.assertEqual(rc, 1)
             # every other record differs only in the recipe's digest (same-run)
             self.assertEqual({r for r, v in verdicts.items() if v != "same-run"}, c16)

@@ -32,8 +32,9 @@
 # manage_server.py and the reference-engine recipes): every serving/recipes/<model>/{vllm,sglang}-*.sh layout's
 # --print-argv record over RECIPE_CONC (each override block and 3, which none has), RECIPE_SYNTHETIC_ACCEPTANCE
 # (off, 3.51, a refused value) and the engine's opt-in logging variant (RECIPE_DECODE_LOG_INTERVAL /
-# RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), its default, its start-path refusal without MODEL_PATH
-# (OUT_DIR/argv/ref-<layout>-*.{txt,err,rc}), and `serving/manage_server.py run --config C --recipe-root
+# RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), RECIPE_STATE_DIR (an absolute directory at each RECIPE_CONC,
+# ref-<layout>-c<C>-state, and a refused relative one, ref-<layout>-state-relative), its default, its start-path
+# refusal without MODEL_PATH (OUT_DIR/argv/ref-<layout>-*.{txt,err,rc}), and `serving/manage_server.py run --config C --recipe-root
 # TK_TREE/serving/recipes --emit-job` of every serving/config/<model>/*.json, all clients and each client alone
 # (OUT_DIR/emit/<model>__<config>[__<client>].{job,out}; jobs are written first to TK_TREE.jobs). Needs
 # AMD_TRACKING_ROOT (the amd-tracking checkout the port uses) and TS_SRC (recorded as --tokenspeed-source). No
@@ -129,6 +130,13 @@ toolkit() {
         done
       done
     done
+    # the opt-in RECIPE_STATE_DIR (an absolute directory; a relative one is refused) at every concurrency
+    for conc in 1 2 3 4 8 16 32 64 128 256 384; do
+      refrec "ref-$l-c$conc-state" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
+        TMPDIR=/dummy/tmp RECIPE_CONC=$conc RECIPE_STATE_DIR=/dummy/state
+    done
+    refrec "ref-$l-state-relative" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
+      TMPDIR=/dummy/tmp RECIPE_STATE_DIR=dummy/state
     refrec "ref-$l-default" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
     refrec "ref-$l-nomodel" "$f" -u MODEL_PATH SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
   done
