@@ -21,6 +21,10 @@
 #                      (inferencex-e2e/infx/srt_slurm/synthetic_acceptance.py, engine "vllm"): the
 #                      speculative config's rejection_sample_method becomes "synthetic" and
 #                      synthetic_acceptance_length AL is appended
+#   RECIPE_LOG_STATS_INTERVAL off (default: vLLM's own 10 s, as InferenceX's MI355X recipe serves) | N ->
+#                      VLLM_LOG_STATS_INTERVAL=N (seconds between the periodic stats lines that
+#                      tokenspeed/serving/e2e_decompose.py --engine vllm summarizes; InferenceX's GB200/GB300/B300
+#                      AgentX recipes set 1). It adds no per-step record: vLLM's prefill/decode time stays missing
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
@@ -71,3 +75,11 @@ recipe_base_argv() {
 
 # The speculative config carries the forced acceptance (recipe_speculative_config, in recipe_base_argv).
 recipe_synthetic_acceptance() { :; }
+
+recipe_log_detail() {
+  local n=${RECIPE_LOG_STATS_INTERVAL:-off}
+  [[ $n == off ]] && return
+  recipe_check_count RECIPE_LOG_STATS_INTERVAL "$n"
+  recipe_env_set VLLM_LOG_STATS_INTERVAL="$n"
+  RECIPE_LOG_DETAIL_RESOLVED="log_stats_interval=$n"
+}

@@ -16,7 +16,9 @@
 #   RECIPE_PORT_FLAG   the engine's HTTP port flag, given its port after --host SERVER_HOST
 # and defines recipe_base_argv (RECIPE_ARGV and RECIPE_ENV of the base role) and
 # recipe_synthetic_acceptance (RECIPE_SYNTHETIC_ACCEPTANCE's flags or environment, after the layout's
-# overrides). A layout script defines recipe_conc_overrides CONC and calls recipe_main "${BASH_SOURCE[0]}" "$@".
+# overrides), and may define recipe_log_detail (an opt-in logging variant for the server-log breakdown,
+# tokenspeed/serving/e2e_decompose.py --engine; off by default, so the published recipe is unchanged; it sets
+# RECIPE_LOG_DETAIL_RESOLVED, recorded as the variant's "log_detail"). A layout script defines recipe_conc_overrides CONC and calls recipe_main "${BASH_SOURCE[0]}" "$@".
 # recipe_conc_overrides may also set
 #   RECIPE_FRONTEND=(module args...)  a router started as `<python> -m module args...` in front of the engine
 #                      (InferenceX `frontend: {type: vllm-router | sglang-router}`): the router serves
@@ -103,6 +105,11 @@ recipe_env_set() {
   RECIPE_ENV+=("$1")
 }
 
+# recipe_check_count NAME VALUE: refuse a logging variant that is not a positive integer.
+recipe_check_count() {
+  [[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "$1 must be off or a positive integer: $2" >&2; exit 2; }
+}
+
 # recipe_check_acceptance AL: refuse an RECIPE_SYNTHETIC_ACCEPTANCE that is not a number (off is the caller's).
 recipe_check_acceptance() {
   [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "RECIPE_SYNTHETIC_ACCEPTANCE must be off or a number: $1" >&2; exit 2; }
@@ -122,14 +129,14 @@ recipe_record() {
   layout=$(basename "$script" .sh)
   layout=${layout#*-*-}
   metrics_port=${RECIPE_ENGINE_PORT_RESOLVED}
-  python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
+  RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
     "${RECIPE_DATA_PARALLEL_SIZE}" "${RECIPE_ENGINE_PORT_RESOLVED}" \
     "http://${SERVER_HOST}:${metrics_port}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
     "${RECIPE_FRONTEND_WAIT}" "${RECIPE_SERVICE_READY}" "${RECIPE_SERVICE_LOG}" "${RECIPE_RAISE_MEMLOCK}" \
     "${#RECIPE_ARGV[@]}" "${RECIPE_ARGV[@]}" "${#RECIPE_ENV[@]}" "${RECIPE_ENV[@]}" \
     "${#RECIPE_FRONTEND[@]}" "${RECIPE_FRONTEND[@]}" "${#RECIPE_SERVICE[@]}" "${RECIPE_SERVICE[@]}" \
     "${#RECIPE_SERVICE_ENV[@]}" "${RECIPE_SERVICE_ENV[@]}" <<'PY'
-import hashlib, json, sys
+import hashlib, json, os, sys
 a = sys.argv[1:]
 (engine, layout, script, common, conc, acceptance, dp, engine_port, metrics_url, server_port, fpath, fwait,
  ready, slog, memlock) = a[:15]
@@ -141,9 +148,12 @@ argv, env, frontend, service, service_env = take(), take(), take(), take(), take
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 pairs = lambda items: dict(item.split("=", 1) for item in items)
 variant = {"conc": conc, "synthetic_acceptance": acceptance, "data_parallel_size": int(dp)}
+log_detail = os.environ.get("RECIPE_LOG_DETAIL_RESOLVED")
+if log_detail:  # an opt-in logging variant (recipe_log_detail); absent from the published recipe's record
+    variant["log_detail"] = log_detail
 print(json.dumps({
     "schema_version": 1, "engine": engine, "layout": layout, "variant": variant,
-    "variant_id": f"conc={conc},al={acceptance}", "recipe": script, "recipe_sha256": sha(script),
+    "variant_id": f"conc={conc},al={acceptance}" + (f",log={log_detail}" if log_detail else ""), "recipe": script, "recipe_sha256": sha(script),
     "common": common, "common_sha256": sha(common), "argv": argv, "env": pairs(env),
     "engine_port": int(engine_port), "metrics_url": metrics_url,
     "frontend": {"argv": frontend, "pythonpath": fpath or None, "wait_for_engine": fwait == "1",
@@ -211,6 +221,10 @@ recipe_main() {
   recipe_base_argv
   recipe_conc_overrides "${RECIPE_CONC:-1}"
   recipe_synthetic_acceptance
+  RECIPE_LOG_DETAIL_RESOLVED=""
+  if declare -F recipe_log_detail > /dev/null; then
+    recipe_log_detail
+  fi
   if ((${#RECIPE_FRONTEND[@]})); then
     RECIPE_ENGINE_PORT_RESOLVED=${RECIPE_ENGINE_PORT:-$((SERVER_PORT + 1))}
     recipe_frontend_endpoints
