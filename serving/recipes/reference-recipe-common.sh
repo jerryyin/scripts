@@ -1,9 +1,9 @@
 # shellcheck shell=bash
 # The part every reference-engine recipe shares (InferenceX's recipes for SGLang and vLLM, one
 # <engine>-<method>-common.sh per engine and model, one <engine>-<method>-<layout>.sh per layout).
-# Ported from lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/reference-recipe-common.sh at
-# 312e8f3099daeebd3105280acee3369d1f104b16; what a layout without a frontend prints and starts is unchanged.
-# Added here: the --print-argv record line manage_server.py run --config reads, and the layouts InferenceX
+# A port of lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/reference-recipe-common.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16 (a layout without a frontend or service prints and starts what that
+# file's does) with the --print-argv record line manage_server.py run --config reads, and the layouts InferenceX
 # serves behind a router (srt-slurm `frontend`) with a sidecar service started before the engine (srt-slurm
 # `services`, e.g. vLLM's UMBP KV-offload server).
 #
@@ -48,10 +48,10 @@
 #   RECIPE_ENGINE_PORT the engine's own port behind a frontend (default SERVER_PORT + 1)
 #   --print-argv       print the server argv (one per line) and the recipe environment, then one JSON line
 #                      (the record): {"schema_version":1,"engine","layout","variant":{"conc",
-#                      "synthetic_acceptance","data_parallel_size",...},"recipe","recipe_sha256","common",
-#                      "common_sha256","argv","env","engine_port","metrics_url","frontend":{"argv","env",
-#                      "pythonpath","port"}|null,"service":{"argv","env","ready","log"}|null,"raise_memlock"};
-#                      start nothing
+#                      "synthetic_acceptance","data_parallel_size"[,"log_detail"]},"variant_id","recipe",
+#                      "recipe_sha256","common","common_sha256","argv","env","engine_port","metrics_url",
+#                      "frontend":{"argv","pythonpath","wait_for_engine","port"}|null,"service":{"argv","env",
+#                      "ready","log"}|null,"raise_memlock"}; start nothing
 
 RECIPE_ARGV=()
 RECIPE_ENV=()

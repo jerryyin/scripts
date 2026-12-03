@@ -3,9 +3,9 @@ set -euo pipefail
 # SGLang TP2 on two GPUs, InferenceX's override_tp2_c<C> blocks of
 # inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/sglang/mi355x-fp4-mtp/agentic.yaml
 # (InferenceX d490919c996b5169a3e9345ae3c64e32ccfba357). Environment and --print-argv: sglang-dspark5-common.sh.
-# Ported from lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/sglang-dspark5-tp2.sh at
-# 312e8f3099daeebd3105280acee3369d1f104b16; added: the override_tp2_c64 block (TP2 without DP attention,
-# no monokernel-backend); DP attention at C=32, 64 is sglang-dspark5-dp2tp2.sh.
+# A port of lightseekorg/amd-tracking apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/sglang-dspark5-tp2.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16 with the override_tp2_c64 block (TP2 without DP attention, no
+# monokernel-backend); DP attention at C=32, 64 is sglang-dspark5-dp2tp2.sh.
 source "$(dirname "${BASH_SOURCE[0]}")/sglang-dspark5-common.sh"
 
 recipe_conc_overrides() {
