@@ -174,7 +174,7 @@ def test_every_campaign_value_is_required_and_checked() -> None:
 def test_dry_run_prints_the_owner_commands_and_writes_nothing() -> None:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d).resolve()  # claim_run.py prints resolved paths; TMPDIR may be a symlink
-        plan = make_plan(root, extra=['--stop-on-foreign', 'fused', '--facts', '--decompose', 'canonical-L50000-O500',
+        plan = make_plan(root, extra=['--stop-on-foreign', 'fused', '--decompose', 'canonical-L50000-O500',
                                       '--prompt-tokens', '50000', '--decode-log-interval', '40'])
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -198,7 +198,7 @@ def test_dry_run_prints_the_owner_commands_and_writes_nothing() -> None:
                 f"> {plan.out}/quiet-unfused.json" in text)
         assert 'git ' not in text
         assert f"manage_server.py stop --state-file {plan.out}/unfused/server.json --grace-seconds 60" in text
-        assert f"manage_server.py facts {plan.out}/fused {plan.out}/unfused --markdown --recompute" in text
+        assert 'facts' not in text, 'manage_server.py has no facts subcommand'
         assert '--prompt-tokens 50000 --decode-log-interval 40' in text
 
 
@@ -368,7 +368,7 @@ def test_guarded_needs_the_gate_and_puts_memgate_first() -> None:
 def test_run_emits_queues_once_waits_and_post_processes() -> None:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
-        plan = make_plan(root, extra=['--facts', '--summarize', 'canonical-L50000-O500', '--summary-key',
+        plan = make_plan(root, extra=['--summarize', 'canonical-L50000-O500', '--summary-key',
                                       'concurrency', '--summary-metric', 'summary.Avg TPOT (ms)',
                                       '--post-command', 'echo $CLAIM_RUN_DIR_FUSED'])
         plan.queue = str(root / 'q')
@@ -392,9 +392,6 @@ def test_run_emits_queues_once_waits_and_post_processes() -> None:
         assert len([c for c in host.calls if 'add' in c]) == 1
         saved = cr.Plan.load(Path(plan.out) / 'plan.json')
         assert saved == plan, 'the job reads back the plan run wrote'
-        facts = [c for c in host.calls if 'facts' in c]
-        assert facts and facts[0][3:] == [plan.configs[0].run_dir, '--markdown', '--recompute'], \
-            'facts only over run dirs that have a run.json'
         summaries = [c for c in host.calls if 'summarize' in c]
         assert len(summaries) == 1
         assert summaries[0][-1] == str(Path(plan.configs[0].run_dir, 'canonical-L50000-O500/tokenspeed/benchmark.json'))
@@ -509,3 +506,23 @@ if __name__ == '__main__':
         if name.startswith('test_'):
             fn()
     print('ok')
+
+
+def test_facts_is_gone_and_an_old_plan_with_it_loads() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        plan = make_plan(root)
+        Path(plan.out).mkdir(parents=True)
+        path = Path(plan.out) / 'plan.json'
+        plan.save(path)
+        data = json.loads(path.read_text())
+        data['post']['facts'] = True  # written by claim_run.py before --facts was removed
+        path.write_text(json.dumps(data))
+        assert cr.Plan.load(path).post == plan.post
+    with contextlib.redirect_stderr(io.StringIO()):
+        try:
+            make_plan(root, extra=['--facts'])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError('--facts is refused')
