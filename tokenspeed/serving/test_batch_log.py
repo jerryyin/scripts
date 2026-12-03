@@ -448,6 +448,30 @@ def test_dp_transitions_pairs_ranks_and_counts_what_follows_an_all_prefill_round
         assert json.loads(p.stdout) == {"window": "w", **want}
 
 
+def test_the_run_record_names_the_logs_time_zone():
+    """A TokenSpeed log's naive local times read in the server's zone from manage_server.py's run.json beside it
+    (server_time_zone), whatever this process's TZ; --log-utc-offset or no zone in the record keep the old reading."""
+    line = "[2026-12-03 01:23:13,176 ATTN TP RANK 0] Decode batch. #running-req: 4, #new-seq: 0, #new-token: 0\n"
+    code = ("import sys, json; sys.path.insert(0, sys.argv[1]); import batch_log as b; "
+            "ns = type('A', (), {'log_utc_offset': None, 'run_record': None})(); "
+            "b.apply_record_time_zone(ns, sys.argv[2]); print(json.dumps(b.parse_ts(open(sys.argv[2]).read())[0]))")
+    with tempfile.TemporaryDirectory() as name:
+        d = Path(name)
+        (d / "server.stderr.log").write_text(line)
+        env = {"TZ": "UTC", "PATH": "/usr/bin:/bin"}
+        read = lambda: json.loads(subprocess.run([sys.executable, "-c", code, str(HERE), str(d / "server.stderr.log")],
+                                                 env=env, capture_output=True, text=True, check=True).stdout)
+        naive = read()  # no record: this process's TZ (UTC)
+        (d / "run.json").write_text(json.dumps({"server_time_zone": {"name": "America/New_York", "utc_offset": "-05:00"}}))
+        new_york = read()
+        (d / "run.json").write_text(json.dumps({"server_time_zone": {"name": None, "utc_offset": "-05:00"}}))
+        offset_only = read()
+    utc = datetime.datetime(2026, 12, 3, 1, 23, 13, 176000, tzinfo=datetime.timezone.utc).timestamp()
+    assert abs(naive - utc) < 1e-3, naive
+    assert abs(new_york - (utc + 5 * 3600)) < 1e-3, new_york
+    assert abs(offset_only - (utc + 5 * 3600)) < 1e-3, offset_only
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

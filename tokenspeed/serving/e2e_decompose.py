@@ -1521,7 +1521,12 @@ def main():
                          "lines (needs --decode-log-interval, SGLang's default 40), same fields and modes; vllm: its "
                          "stats lines and, per DP rank, its Prometheus metrics (--server-metrics)")
     eg.add_argument("--log-utc-offset", metavar="+HH:MM",
-                    help="UTC offset of the reference engine's naive local log times (default this process's TZ)")
+                    help="UTC offset of the reference engine's naive local log times (default the run record's time "
+                         "zone, else this process's TZ)")
+    ap.add_argument("--run-record", metavar="RUN_JSON",
+                    help="manage_server.py run.json / server.json whose server_time_zone the --log local times use "
+                         "(TokenSpeed's and the reference engines'; default: the one beside the first --log, when it "
+                         "has one; --log-utc-offset overrides it)")
     eg.add_argument("--log-year", type=int, help="year of vLLM's MM-DD stamps (default the window's)")
     eg.add_argument("--server-metrics", action="append", default=[], metavar="SERVER_METRICS_EXPORT_JSON",
                     help="per --log: AIPerf's server_metrics_export.json (Prometheus scrapes over the profiling phase)")
@@ -1574,6 +1579,8 @@ def main():
     pr.add_argument("--output-tokens", type=int)
     pr.add_argument("--concurrency", type=int)
     a = ap.parse_args()
+    from batch_log import apply_record_time_zone
+    apply_record_time_zone(a, a.log or a.server_log)
     if a.parts_table:
         import engine_logs
         print(engine_logs.parts_markdown(), end="")
