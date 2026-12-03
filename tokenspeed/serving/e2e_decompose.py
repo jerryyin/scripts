@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Decompose one serving run (e.g. an evalscope perf run of R requests of L/O tokens at concurrency C)
-from a TokenSpeed server log slice into per-DP-rank prefill / decode / idle time.
+from a TokenSpeed server log slice into per-DP-rank prefill / decode / idle time. --engine sglang|vllm reads a
+reference engine's records instead (engine_logs.py: SGLang's batch lines through the same rules, vLLM's Prometheus
+parts; --server-metrics adds either engine's Prometheus parts; --parts-table says per part how each engine gives it).
 
 Works for DP>1 logs (#dp-rank) and TP single-rank logs (no #dp-rank -> rank 0),
 reads avg_accept_len when present (speculative configs).
@@ -304,13 +306,16 @@ def point_table_lines(rows):
     return out
 
 
-def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None):
+def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None,
+              events=None, count_rule="tokenspeed"):
     """window=(t0, t1) epoch seconds overrides the run start/end rules (e.g. an AIPerf profile window).
     decode_log_interval (rounds per Decode line): above 1, the excess of a Prefill/Mix -> Prefill/Mix gap over
     the rank's median chunk time for that chunk size is hidden decode or unattributed, not prefill (module
-    docstring); None or 1 counts the whole gap as prefill."""
+    docstring); None or 1 counts the whole gap as prefill. events: the log's parsed events when they are not
+    TokenSpeed's (--engine sglang: engine_logs.parse_sglang_lines), with count_rule the engine's round count rule of
+    batch_log.interval_fit."""
     hide = decode_log_interval is not None and decode_log_interval > 1
-    ev = parse_lines(open(log, errors="replace"))
+    ev = parse_lines(open(log, errors="replace")) if events is None else events
     fin = [e for e in ev if e["kind"] == "Finish"]
     if req_prompt is None:  # most common prompt length among finished requests >= 1000 tokens
         c = collections.Counter(int(e["stats"].get("prompt_tokens", 0)) for e in fin
@@ -341,7 +346,7 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
            "warnings": [], "ranks": {}}
     # decode log interval > 1: batch_log.py interval-fit over the same window; where valid, its own prefill,
     # peer-wait and decode replace the line rule inside its kept intervals (module docstring)
-    ifit = interval_fit(ev, t0, t1 + 1e-6, decode_log_interval) if hide else None
+    ifit = interval_fit(ev, t0, t1 + 1e-6, decode_log_interval, count_rule=count_rule) if hide else None
     use_fit = bool(ifit and ifit["valid"])
     res["interval_fit"] = None if ifit is None else {
         k: v for k, v in ifit.items() if k not in ("kept_spans", "split")}
@@ -589,7 +594,7 @@ def aiperf_window(path, phase="profiling"):
     return min(st) / 1e9, max(en) / 1e9
 
 
-def step_table(log, interval, window=None, long_factor=1.5):
+def step_table(log, interval, window=None, long_factor=1.5, events=None):
     """Decode round time from consecutive Decode lines of one rank (one line per `interval` rounds).
 
     A gap is "clean" when no Prefill/Mix line of ANY rank lies between the two lines (with attention DP and
@@ -606,7 +611,8 @@ def step_table(log, interval, window=None, long_factor=1.5):
     binned by (decode rows = #running-req - #new-seq, context bucket), with the full-budget rounds (#new-token
     equal to the window's largest) pooled apart. At --decode-log-interval N > 1 such a gap can also hold decode
     rounds logged by no line, so read it as an upper bound there. no_clean_reason says why clean_all is empty."""
-    ev = [e for e in parse_lines(open(log, errors="replace")) if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"]]
+    ev = [e for e in (parse_lines(open(log, errors="replace")) if events is None else events)
+          if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"]]
     if window:
         ev = [e for e in ev if window[0] <= e["ts"] <= window[1]]
     pts = sorted(e["ts"] for e in ev if e["kind"] in ("Prefill", "Mix"))
@@ -1420,6 +1426,76 @@ def main_predict(a):
     print(predict_markdown(res), end="")
 
 
+def engine_run(a, i, lg, win):
+    """--engine sglang|vllm: one run's breakdown from engine_logs (module engine_logs.py docstring), with the
+    Prometheus parts (--server-metrics / --metrics-snapshot) and per part how the engine's records give it."""
+    import engine_logs as EL
+    off = EL.utc_offset_s(a.log_utc_offset)
+    norm = None
+    if i < len(a.server_metrics):
+        norm = EL.read_aiperf_server_metrics(a.server_metrics[i], a.metrics_endpoint)
+    elif i < len(a.metrics_snapshot):
+        first, _, last = a.metrics_snapshot[i].partition(",")
+        norm = EL.prom_snapshot_pair(open(first).read(), open(last).read())
+    parts = EL.metric_parts(norm, a.engine) if norm else None
+    col = {"sglang": "sglang", "vllm": "vllm"}[a.engine]
+    sources = [{"part": x["part"], "source": x[col]} for x in EL.parts_table()]
+    if a.engine == "vllm":
+        r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
+        r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
+                  "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
+        return r
+    with open(lg, errors="replace") as fh:
+        evs = [e for e in (EL.parse_sglang_line(x, off) for x in fh) if e is not None]
+    quality = EL.refine_sglang_times(evs, a.decode_log_interval)
+    r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval, events=evs,
+                  count_rule="sglang")
+    r.update({"engine": "sglang", "time_refinement": quality, "server_metrics": parts, "parts": sources,
+              "setting_for_missing": EL.SETTINGS["sglang"], "_events": evs})
+    if parts:  # the log's split beside the scheduler's own counters (AIPerf's metrics phase, close to the window)
+        r["metrics_check"] = {}
+        for k, x in r["ranks"].items():
+            m = parts["ranks"].get(k, {})
+            r["metrics_check"][k] = {
+                "log_prefill_lines": x["prefill_chunks"], "prom_prefill_rounds": m.get("prefill_rounds"),
+                "log_decode_rounds (lines x interval)": x["decode_lines"] * a.decode_log_interval,
+                "prom_decode_rounds": m.get("decode_rounds"),
+                "log_prefill_plus_decode_s": x["prefill_time_s"] + x["decode_time_s"] + x.get("peer_wait_s", 0.0),
+                "prom_forward_s": m.get("forward_s (run_batch + process_batch_result)"),
+                "prom_scheduler_idle_s": m.get("scheduler_idle_s")}
+    return r
+
+
+def engine_summary_lines(r):
+    """Short text of an --engine sglang|vllm run: per rank the Prometheus parts and, for vLLM, the log summary."""
+    out = []
+    if r["engine"] == "vllm":
+        out.append(f"== {r['label']} (vllm) span {fmt(r['server_span_s'], '.2f')} s")
+        for k, x in r["log_stats"].items():
+            out.append(f" log[{k}]: {x['stats_lines']} stats lines every {fmt(x['line_interval_s'], '.0f')} s, running "
+                       f"med/max {x['running']['median']}/{x['running']['max']}, waiting med/max {x['waiting']['median']}/"
+                       f"{x['waiting']['max']}, KV used med/max {x['kv_used_pct']['median']}/{x['kv_used_pct']['max']} %, "
+                       f"prefix hit mean {fmt(x['prefix_hit_pct_mean'], '.1f')} %, AL {fmt(x['spec']['mean_acceptance_length_drafted_weighted'], '.3f')}")
+        for k, x in r["ranks"].items():
+            q, pf, dc = x["queue_time_s"] or {}, x["request_prefill_time_s"] or {}, x["request_decode_time_s"] or {}
+            out.append(f" rank{k}: prefill tokens {x['prefill_tokens']} cached {x['prefix_cached_tokens']} "
+                       f"(share {fmt(x['prefix_cached_share'], '.4f')}) decode tokens {x['decode_tokens']} step records "
+                       f"{x['step_records']} ({fmt(x['tokens_per_step_record'], '.0f')} tok, {fmt(None if x['mean_step_record_s'] is None else x['mean_step_record_s'] * 1e3, '.1f')} ms each) "
+                       f"running avg/max {fmt(x['running_avg'], '.1f')}/{x['max_running']} queue avg/max {fmt(x['queue_avg'], '.1f')}/{x['max_queue']} "
+                       f"queue time n/mean/p90 {q.get('count')}/{fmt(q.get('mean'), '.3f')}/{fmt(q.get('p90_estimate'), '.3f')} s "
+                       f"request prefill sum/mean {fmt(pf.get('sum'), '.1f')}/{fmt(pf.get('mean'), '.3f')} s decode sum/mean "
+                       f"{fmt(dc.get('sum'), '.1f')}/{fmt(dc.get('mean'), '.2f')} s AL {fmt(x['acceptance_length'], '.4f')}")
+        return "\n".join(out)
+    for k, c in (r.get("metrics_check") or {}).items():
+        out.append(" rank%s metrics check: " % k + ", ".join(f"{n}={fmt(v, '.1f') if isinstance(v, float) else v}"
+                                                         for n, v in c.items()))
+    for k, q in r["time_refinement"].items():
+        out.append(f" rank{k} time refinement: {q['prefill_lines']} Prefill lines in {q['prefill_chains']} chain(s), "
+                   f"widest offset {q['prefill_offset_width_max_s'] * 1e3:.1f} ms; {q['decode_lines']} Decode lines, "
+                   f"{q['decode_estimated']} estimated, {q['decode_clamped']} clamped")
+    return "\n".join(out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", action="extend", nargs="+", default=[], help="server log slice(s) (repeatable)")
@@ -1439,6 +1515,21 @@ def main():
     ap.add_argument("--step-table", action="store_true",
                     help="also give decode round time by running batch and context (needs --decode-log-interval)")
     ap.add_argument("--out-json")
+    eg = ap.add_argument_group("reference engines (engine_logs.py)")
+    eg.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm"), default="tokenspeed",
+                    help="the server whose log --log is (default tokenspeed, unchanged). sglang: its scheduler batch "
+                         "lines (needs --decode-log-interval, SGLang's default 40), same fields and modes; vllm: its "
+                         "stats lines and, per DP rank, its Prometheus metrics (--server-metrics)")
+    eg.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the reference engine's naive local log times (default this process's TZ)")
+    eg.add_argument("--log-year", type=int, help="year of vLLM's MM-DD stamps (default the window's)")
+    eg.add_argument("--server-metrics", action="append", default=[], metavar="SERVER_METRICS_EXPORT_JSON",
+                    help="per --log: AIPerf's server_metrics_export.json (Prometheus scrapes over the profiling phase)")
+    eg.add_argument("--metrics-snapshot", action="append", default=[], metavar="FIRST,LAST",
+                    help="per --log: two Prometheus text snapshots of /metrics (window start, end) instead")
+    eg.add_argument("--metrics-endpoint", help="substring of the scraped endpoint URL to read (default: engine_logs rule)")
+    eg.add_argument("--parts-table", action="store_true",
+                    help="print which breakdown parts each engine's records give (exact / approximate / missing) and exit")
     ap.add_argument("--predict-intvty", action="store_true",
                     help="with --step-table: predict median and P90 interactivity from the step table and the "
                          "achieved acceptance (batch-1 step by context bucket, batch-2 term for decode overlap) over "
@@ -1483,6 +1574,10 @@ def main():
     pr.add_argument("--output-tokens", type=int)
     pr.add_argument("--concurrency", type=int)
     a = ap.parse_args()
+    if a.parts_table:
+        import engine_logs
+        print(engine_logs.parts_markdown(), end="")
+        return
     if a.point_table:
         if not a.decode_log_interval:
             ap.error("--point-table needs --decode-log-interval")
@@ -1539,13 +1634,26 @@ def main():
         ap.error("--step-table needs --decode-log-interval")
     if a.predict_intvty and (not a.step_table or len(a.intvty_export or a.window_from_aiperf) < len(a.log)):
         ap.error("--predict-intvty needs --step-table and, per --log, --intvty-export or --window-from-aiperf")
+    if a.engine == "tokenspeed" and (a.server_metrics or a.metrics_snapshot):
+        ap.error("--server-metrics / --metrics-snapshot are read for --engine sglang or vllm")
+    if a.engine == "sglang" and not a.decode_log_interval:
+        ap.error("--engine sglang needs --decode-log-interval (the server's --decode-log-interval; SGLang's default 40)")
+    if a.engine == "vllm" and (a.step_table or a.predict_intvty):
+        ap.error("--engine vllm: no per-round lines for --step-table / --predict-intvty")
     for i, lg in enumerate(a.log):
         win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
-        r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval)
+        if a.engine != "tokenspeed":
+            r = engine_run(a, i, lg, win)
+            if r["engine"] == "vllm":
+                runs.append(r)
+                continue
+            evs = r.pop("_events")
+        else:
+            r, evs = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval), None
         for w in r["warnings"]:
             print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
         if a.step_table:
-            r["step_table"] = step_table(lg, a.decode_log_interval, win)
+            r["step_table"] = step_table(lg, a.decode_log_interval, win, events=evs)
         if a.predict_intvty:
             r["intvty_prediction"] = predict_intvty(r["step_table"], (a.intvty_export or a.window_from_aiperf)[i])
         r["label"] = a.label[i] if i < len(a.label) else os.path.basename(lg)
@@ -1568,11 +1676,17 @@ def main():
                     "req_per_s_server_span": n / r["server_span_s"],
                     "req_per_s_predicted_busiest_rank": n / pred}
         runs.append(r)
+    line_runs = [r for r in runs if r.get("engine") != "vllm"]  # runs with per-round lines (not vLLM's)
     if a.samples:
-        attach_samples(runs, load_samples(a.samples), a.samples_window, a.samples_margin)
+        attach_samples(line_runs, load_samples(a.samples), a.samples_window, a.samples_margin)
     json.dump(runs, open(a.out_json, "w"), indent=1, default=str)
     for r in runs:
+        if r.get("engine") == "vllm":
+            print(engine_summary_lines(r))
+            continue
         print("==", r["label"], "span %.2f s" % r["server_span_s"], json.dumps(r.get("reconciliation"), default=str))
+        if r.get("engine") == "sglang":
+            print(engine_summary_lines(r))
         for k, x in r["ranks"].items():
             p2d = x["prefill_to_decode_gap_s"]
             print(f" rank{k}: req={x['requests_by_prefill_tokens']} chunks={x['prefill_chunks']} "
@@ -1585,10 +1699,10 @@ def main():
                      if x.get('interval_fit') else "") + f"stalls={x['prefill_stalls']['n_gaps_gt_2x_median']}/{x['prefill_stalls']['excess_s']:.2f}s "
                   + (f"finish-split={x['finish_split_gaps']['n']} ({x['finish_split_gaps']['from_prefill']} from prefill) "
                      if x.get('finish_split_gaps') else "") + f"p2d={p2d['n']}/{fmt(p2d['median'], '.2f')}/{fmt(p2d['max'], '.2f')}s stalls {len(p2d['stalls'])} tail={x['tail_after_last_line_s']:.2f} lag0={x['first_line_lag_s']:.2f} end={x['estimated_rank_end_s']:.2f} bs={x['decode_batch_size_lines']}")
-    for line in stall_activity_lines(runs):
+    for line in stall_activity_lines(line_runs):
         print(line)
-    if a.markdown:
-        print(markdown(runs, a.decode_log_interval), end="")
+    if a.markdown and line_runs:
+        print(markdown(line_runs, a.decode_log_interval), end="")
     for r in runs:
         if "step_table" in r:
             print("== step table", r["label"], json.dumps(r["step_table"]["prefill_held"]))
