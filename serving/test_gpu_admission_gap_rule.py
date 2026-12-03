@@ -1,0 +1,262 @@
+"""SAMPLER_GAP_RULE (gpu_admission.gap_tolerance): a measurement window whose only violations are sampler gaps is
+admissible when no foreign process appears in it (none at its start, none in any sample), the process set and our
+server's memory per measured GPU are the same on both sides of every gap, no gap exceeds 30 s and all gaps
+together are under 1 % of the window. Synthetic windows: one own rank (KFD PID 1001, own PID 501) on GPU 0."""
+# Toolkit port (jerryyin/scripts serving/) of lightseekorg/amd-tracking apps/shared/tests/test_gpu_admission_gap_rule.py at
+# 312e8f3099daeebd3105280acee3369d1f104b16: the tests of serving/gpu_admission.py, its fixtures in
+# serving/fixtures/gpu-admission/.
+
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SHARED_DIR = Path(__file__).resolve().parent  # serving/: gpu_admission.py
+GIB = 1 << 30
+V = 150 * GIB
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+g = load_module("gpu_admission_gap_rule", SHARED_DIR / "gpu_admission.py")
+META = {"gpu_ids": [0], "own_pgids": [500], "interval_s": 0.5, "max_gap_s": 1.0, "load": False}
+
+
+def window(count: int = 2000, gaps: dict[int, float] | None = None, interval: float = 0.5) -> list[dict]:
+    """count samples ``interval`` s apart; gaps {index: seconds} puts that gap before sample index."""
+    samples, t = [], 1_764_316_800.0
+    for index in range(count):
+        if index:
+            t += (gaps or {}).get(index, interval)
+        samples.append(
+            {
+                "t": t,
+                "utc": g._utc(t),
+                "kfd": {"1001": {"0": {"vram": V, "queues": 6, "cu_occupancy": 0, "sdma_us": 0}}},
+                "busy": {"0": 100},
+                "own": {"501": {"comm": "tokenspeed::sch", "drm_vram": V, "kfd_open": True, "pgid": 500}},
+                "cost_ms": 15.0,
+            }
+        )
+    return samples
+
+
+class GapRuleTest(unittest.TestCase):
+    def verdict(self, samples, meta=META):
+        return g.window_verdict(meta, samples)
+
+    def assert_void_by(self, verdict, failed: list[str]) -> None:
+        self.assertFalse(verdict["admissible"])
+        self.assertEqual(verdict["gap_rule"]["failed"], failed)
+        self.assertFalse(verdict["gap_rule"]["tolerated"])
+
+    def test_admissible_gap_is_listed_with_both_sides(self) -> None:
+        verdict = self.verdict(window(gaps={200: 4.189}))
+        self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
+        self.assertTrue(verdict["admissible"])
+        rule = verdict["gap_rule"]
+        self.assertTrue(rule["tolerated"])
+        self.assertEqual(rule["failed"], [])
+        self.assertTrue(all(c["ok"] for c in rule["conditions"].values()))
+        (gap,) = rule["gaps"]
+        self.assertEqual(gap["gap_s"], 4.189)
+        self.assertEqual(gap["before"]["processes"], {"0": [1001]})
+        self.assertEqual(gap["before"]["own_vram"], {"0": V})
+        self.assertEqual(gap["after"], {**gap["before"], "utc": gap["end_utc"]})
+        self.assertLess(rule["conditions"]["gap_fraction"]["fraction"], 0.01)
+
+    def test_window_without_gap_has_no_gap_rule(self) -> None:
+        verdict = self.verdict(window())
+        self.assertTrue(verdict["admissible"])
+        self.assertNotIn("gap_rule", verdict)
+
+    def test_foreign_process_at_start_voids(self) -> None:
+        samples = window(gaps={200: 2.0})
+        for sample in samples:  # a resident (<= 1 GiB, unchanged): ADMISSIBILITY_RULE alone allows it
+            sample["kfd"]["2002"] = {"0": {"vram": GIB // 2, "queues": 0, "cu_occupancy": 0, "sdma_us": 0}}
+        verdict = self.verdict(samples)
+        self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
+        self.assert_void_by(verdict, ["no_foreign_at_start", "no_foreign_in_samples"])
+        self.assertEqual(verdict["gap_rule"]["conditions"]["no_foreign_at_start"]["pids"], ["2002"])
+
+    def test_foreign_process_in_a_sample_voids(self) -> None:
+        samples = window(gaps={200: 2.0})
+        samples[300]["kfd"]["2002"] = {"0": {"vram": 4 * GIB, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
+        verdict = self.verdict(samples)
+        self.assert_void_by(verdict, ["only_sampler_gaps", "no_foreign_in_samples"])
+        self.assertEqual(verdict["gap_rule"]["conditions"]["no_foreign_in_samples"]["pids"], ["2002"])
+
+    def test_process_set_change_across_a_gap_voids(self) -> None:
+        samples = window(gaps={200: 2.0})
+        for sample in samples[200:]:  # a second own rank appears in the sample after the gap
+            sample["kfd"]["1002"] = {"0": {"vram": 2 * GIB, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
+            sample["own"]["502"] = {"comm": "python3", "drm_vram": 2 * GIB, "kfd_open": True, "pgid": 500}
+        verdict = self.verdict(samples)
+        self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
+        self.assert_void_by(verdict, ["process_set_across_gaps", "own_memory_across_gaps"])
+        (gap,) = verdict["gap_rule"]["gaps"]
+        self.assertEqual((gap["before"]["processes"], gap["after"]["processes"]), ({"0": [1001]}, {"0": [1001, 1002]}))
+
+    def test_own_memory_change_across_a_gap_voids(self) -> None:
+        samples = window(gaps={200: 2.0})
+        for sample in samples[200:]:
+            sample["kfd"]["1001"]["0"]["vram"] = V + (2 << 20)
+            sample["own"]["501"]["drm_vram"] = V + (2 << 20)
+        verdict = self.verdict(samples)
+        self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
+        self.assert_void_by(verdict, ["own_memory_across_gaps"])
+        (gap,) = verdict["gap_rule"]["gaps"]
+        self.assertEqual((gap["before"]["own_vram"], gap["after"]["own_vram"]), ({"0": V}, {"0": V + (2 << 20)}))
+
+    def test_gap_over_30_s_voids(self) -> None:
+        samples = window(count=4200, gaps={2000: 30.5}, interval=0.9)  # 3809 s: 30.5 s is 0.8 %
+        verdict = self.verdict(samples)
+        self.assert_void_by(verdict, ["max_gap"])
+        self.assertLess(verdict["gap_rule"]["conditions"]["gap_fraction"]["fraction"], 0.01)
+        self.assertTrue(self.verdict(window(count=4200, gaps={2000: 30.0}, interval=0.9))["admissible"])
+
+    def test_gaps_summing_to_one_percent_void(self) -> None:
+        verdict = self.verdict(window(count=400, gaps={100: 1.5, 200: 1.5, 300: 1.5}))  # 4.5 s of 204 s
+        self.assert_void_by(verdict, ["gap_fraction"])
+        self.assertEqual(len(verdict["gap_rule"]["gaps"]), 3)
+        self.assertEqual(verdict["gap_rule"]["conditions"]["gap_fraction"]["gaps_total_s"], 4.5)
+
+    def test_load_window_keeps_its_rule(self) -> None:
+        samples = window(gaps={200: 2.0})
+        for sample in samples[200:]:  # a loading server's memory grows across its gaps
+            sample["kfd"]["1001"]["0"]["vram"] = V + GIB
+            sample["own"]["501"]["drm_vram"] = V + GIB
+        verdict = self.verdict(samples, {**META, "load": True})
+        self.assertFalse(verdict["admissible"])
+        self.assertNotIn("gap_rule", verdict)
+        judgement = g.load_window_judgement(verdict, samples)
+        self.assertEqual(judgement["status"], "tolerable")
+        self.assertEqual(judgement["gap_rule"]["failed"], ["own_memory_across_gaps"])
+        self.assertEqual(judgement["tolerated_gaps"][0]["gap_s"], 2.0)
+
+    def test_point_lists_measurement_gaps(self) -> None:
+        load = self.verdict(window(count=20), {**META, "load": True})
+        measured = self.verdict(window(gaps={200: 4.189}))
+        point = g.point_verdict(load, {"agentic-c1": measured}, None)
+        self.assertTrue(point["admissible"])
+        self.assertEqual([x["gap_s"] for x in point["measurement_windows"]["agentic-c1"]["tolerated_gaps"]], [4.189])
+
+    def test_span_verdict_judges_kept_gaps(self) -> None:
+        samples = window(count=400, gaps={100: 1.5, 200: 1.5, 300: 1.5})
+        whole = self.verdict(samples)
+        self.assertFalse(whole["admissible"])
+        spanned = g.span_verdict(whole, samples, samples[150]["utc"], samples[399]["utc"])
+        self.assertEqual(len(spanned["measured_span"]["excluded_gaps"]), 1)
+        self.assertFalse(spanned["admissible"])  # 3.0 s of 204 s
+        spanned = g.span_verdict(whole, samples, samples[150]["utc"], samples[250]["utc"])
+        self.assertTrue(spanned["admissible"])
+        self.assertEqual([x["gap_s"] for x in spanned["gap_rule"]["gaps"]], [1.5])
+
+
+class RejudgeTest(unittest.TestCase):
+    """rejudge reads a kept point (keep_point.sh layout, samples.jsonl left out) and writes nothing."""
+
+    def make_point(self, root: Path, samples: list[dict], keep_samples: bool) -> Path:
+        point = root / "point"
+        admission = point / "measure" / "agentic-c1" / "admission"
+        admission.mkdir(parents=True)
+        (point / "load-window").mkdir()
+        load = g.window_verdict({**META, "load": True}, window(count=20))
+        (point / "load-window" / "verdict.json").write_text(json.dumps(load))
+        (admission / "window.json").write_text(json.dumps(META))
+        text = "".join(json.dumps(s) + "\n" for s in samples)
+        raw = root / "samples.jsonl"
+        raw.write_text(text)
+        stored = g.window_verdict({**META, "max_gap_s": 1.0}, samples)
+        stored["admissible"] = not stored["violations"]  # a stored verdict that SAMPLER_GAP_RULE did not judge
+        stored.pop("gap_rule", None)
+        stored["samples_file"] = {"path": str(raw), "sha256": hashlib.sha256(text.encode()).hexdigest()}
+        (admission / "verdict.json").write_text(json.dumps(stored))
+        if keep_samples:
+            (admission / "samples.jsonl").write_text(text)
+        return point
+
+    def tree(self, point: Path) -> dict:
+        return {str(p): p.read_bytes() for p in sorted(point.rglob("*")) if p.is_file()}
+
+    def test_rejudge_without_samples_cannot_check_across_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.make_point(Path(tmp), window(gaps={200: 4.189}), keep_samples=False)
+            before = self.tree(point)
+            result = g.rejudge_point(point)
+            self.assertEqual(self.tree(point), before)
+            rule = result["windows"]["agentic-c1"]["gap_rule"]
+            self.assertEqual(rule["failed"], ["process_set_across_gaps", "own_memory_across_gaps"])
+            self.assertTrue(rule["conditions"]["own_memory_across_gaps"]["unchecked"])
+            self.assertEqual(rule["gaps"][0]["gap_s"], 4.189)
+            self.assertEqual(rule["gaps"][0]["start_utc"], g._utc(window(gaps={200: 4.189})[199]["t"]))
+            self.assertFalse(result["points"]["agentic-c1"]["admissible"])
+            # the samples kept elsewhere, checked against the stored verdict's sha256
+            result = g.rejudge_point(point, samples={"agentic-c1": Path(tmp) / "samples.jsonl"})
+            self.assertTrue(result["windows"]["agentic-c1"]["admissible"])
+            self.assertTrue(result["points"]["agentic-c1"]["admissible"])
+            other = Path(tmp) / "other.jsonl"
+            other.write_text("".join(json.dumps(s) + "\n" for s in window()))
+            with self.assertRaises(ValueError):
+                g.rejudge_point(point, samples={"agentic-c1": other})
+
+    def test_rejudge_cli_with_samples_in_the_point(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.make_point(Path(tmp), window(gaps={200: 4.189}), keep_samples=True)
+            before = self.tree(point)
+            run = subprocess.run(
+                [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(self.tree(point), before)
+            result = json.loads(run.stdout)
+            window_verdict = result["windows"]["agentic-c1"]
+            self.assertTrue(window_verdict["admissible"])
+            self.assertFalse(window_verdict["rejudged"]["stored_admissible"])
+            self.assertEqual(window_verdict["rejudged"]["from"], "samples")
+            self.assertTrue(result["points"]["agentic-c1"]["admissible"])
+
+    def test_rejudge_reads_gzipped_samples_checked_against_the_verdict(self) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.make_point(Path(tmp), window(gaps={200: 4.189}), keep_samples=False)
+            admission = point / "measure" / "agentic-c1" / "admission"
+            (admission / "samples.jsonl.gz").write_bytes(gzip.compress((Path(tmp) / "samples.jsonl").read_bytes()))
+            result = g.rejudge_point(point)
+            self.assertTrue(result["windows"]["agentic-c1"]["rejudged"]["samples_sha256_checked"])
+            self.assertTrue(result["points"]["agentic-c1"]["admissible"])
+            other = "".join(json.dumps(s) + "\n" for s in window())
+            (admission / "samples.jsonl.gz").write_bytes(gzip.compress(other.encode()))
+            with self.assertRaises(ValueError):
+                g.rejudge_point(point)
+
+    def test_rejudge_cli_exit_3_when_void(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = window(count=400, gaps={100: 1.5, 200: 1.5, 300: 1.5})
+            point = self.make_point(Path(tmp), samples, keep_samples=True)
+            run = subprocess.run(
+                [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point),
+                 "--rule-only"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(run.returncode, 3, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["windows"]["agentic-c1"]["gap_rule"]["failed"], ["gap_fraction"])
+
+
+if __name__ == "__main__":
+    unittest.main()

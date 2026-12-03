@@ -1,0 +1,126 @@
+{
+ "gpu_ids": [
+  1,
+  3,
+  2,
+  0
+ ],
+ "own_pgids": [
+  1370818,
+  1370851
+ ],
+ "interval_s": 0.5,
+ "max_gap_s": 1.0,
+ "gpu_count": 8,
+ "roots": {
+  "topology": "/sys/class/kfd/kfd/topology/nodes",
+  "process": "/sys/class/kfd/kfd/proc",
+  "proc": "/proc",
+  "drm": "/sys/class/drm"
+ },
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); a second pass over the window attributes the KFD PIDs the first left unmatched in the same way within the larger of the match tolerance and 0.5 GiB (drm-vram-near: small own ranks whose KFD and DRM VRAM differ by a fixed few hundred MiB), and drops that attribution from every KFD PID present in a sample that has more own KFD PIDs than own processes (of that sample and the one before); attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign, and a PID of the pre-window sample is foreign there only when no sample matches it); every other KFD PID on a measured GPU is foreign. In a load window (server spawn to readiness) a foreign PID that appears during the window, never holds more than 1 GiB on a measured GPU and is gone by its end is tolerated and listed under tolerated: it cannot have shrunk the server's KV pool, which is checked separately against its minimum.",
+ "idle_checks": {
+  "before": {
+   "reads": [
+    {
+     "utc": "2026-11-14T10:51:06.646373Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:06.751537Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:06.855841Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:06.960404Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:07.064640Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  },
+  "after": {
+   "reads": [
+    {
+     "utc": "2026-11-14T10:51:10.542742Z",
+     "busy": {
+      "1": 4,
+      "3": 4,
+      "2": 4,
+      "0": 5
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:10.646247Z",
+     "busy": {
+      "1": 1,
+      "3": 1,
+      "2": 1,
+      "0": 2
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:10.751221Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 1
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:10.854868Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    },
+    {
+     "utc": "2026-11-14T10:51:10.963038Z",
+     "busy": {
+      "1": 0,
+      "3": 0,
+      "2": 0,
+      "0": 0
+     }
+    }
+   ],
+   "max_busy": 5
+  }
+ },
+ "load": false,
+ "sampler_pid": 1371453
+}
