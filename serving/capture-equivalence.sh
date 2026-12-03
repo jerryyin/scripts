@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# capture-equivalence.sh: before/after equivalence of a tree's serving tools. A capture runs the tree's tools on
+# fixed dummy host inputs and writes their outputs to OUT_DIR; --compare tells two captures' records apart field
+# by field. Extract the two trees (`git archive`) at one path in turn, capture each, then compare. No GPU, no
+# server. The toolkit port of lightseekorg/amd-tracking skills/inference_engine/benchmark/scripts/
+# capture-equivalence.sh at 312e8f3099daeebd3105280acee3369d1f104b16: its mode for an amd-tracking tree
+# (AT_TREE) is unchanged; --toolkit and --decompose capture a jerryyin/scripts tree; --compare covers all three.
+#
 # capture-equivalence.sh AT_TREE OUT_DIR: write, for an amd-tracking tree (a `git archive`
 # extraction or a worktree), every TokenSpeed recipe's --print-argv record over the layouts and
 # RECIPE_* variants the serving configurations, tests and SKILL.md use (OUT_DIR/argv/*.txt, stdout
@@ -21,12 +28,40 @@
 # Needs TS_SRC (a clean TokenSpeed checkout at TS_COMMIT) and TS_COMMIT (its full commit hash): the emission
 # requires both. Beside the tree it writes the emitted jobs first to AT_TREE.jobs and the stub to AT_TREE.stub.
 #
+# capture-equivalence.sh --toolkit TK_TREE OUT_DIR: the same for a jerryyin/scripts tree (its serving/ port of
+# manage_server.py and the reference-engine recipes): every serving/recipes/<model>/{vllm,sglang}-*.sh layout's
+# --print-argv record over RECIPE_CONC (each override block and 3, which none has), RECIPE_SYNTHETIC_ACCEPTANCE
+# (off, 3.51, a refused value) and the engine's opt-in logging variant (RECIPE_DECODE_LOG_INTERVAL /
+# RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), its default, its start-path refusal without MODEL_PATH
+# (OUT_DIR/argv/ref-<layout>-*.{txt,err,rc}), and `serving/manage_server.py run --config C --recipe-root
+# TK_TREE/serving/recipes --emit-job` of every serving/config/<model>/*.json, all clients and each client alone
+# (OUT_DIR/emit/<model>__<config>[__<client>].{job,out}; jobs are written first to TK_TREE.jobs). Needs
+# AMD_TRACKING_ROOT (the amd-tracking checkout the port uses) and TS_SRC (recorded as --tokenspeed-source). No
+# start record: a reference recipe's start path is its supervisor's (serving/test_reference_recipes.py).
+#
+# capture-equivalence.sh --decompose TK_TREE OUT_DIR: the server-log decomposition of a jerryyin/scripts tree,
+# tokenspeed/serving/e2e_decompose.py and every batch_log.py mode (dp-spread --tokens --json, line-gaps,
+# round-sizes, interval-fit, dp-transitions, pressure and pressure --json, each with --engine
+# tokenspeed|sglang|vllm, a refusal captured as any output; prefill; the bare event count), on each input: the tree's fixtures
+# (tokenspeed/serving/fixtures/engine-logs/, fx-*), synthetic TokenSpeed logs the tree's log_fixtures.py writes
+# to TK_TREE.logs (ts-*) and, when set, two reference-engine runs of serving/manage_server.py: SGLANG_RUN /
+# VLLM_RUN (run directories) with SGLANG_CLIENT / VLLM_CLIENT (the infx-agentic client whose AIPerf artifacts give
+# the window and the Prometheus export), run-*. e2e_decompose.py runs on each (--engine sglang / vllm with and
+# without --server-metrics, --metrics-endpoint, tokenspeed), and its --parts-table, refusals and --help. Each
+# output is OUT_DIR/decompose/NAME.{out,err,rc} (and NAME.json for --out-json); OUT_DIR/decompose-meta.json holds
+# the tree's engine_logs SETTINGS and PARTS and the SHA-256 of each fixture, for --compare. TZ=America/New_York
+# and --log-utc-offset=-05:00 are fixed.
+#
 # capture-equivalence.sh --compare OUT_A OUT_B [NAME... | --all-records]: compare two captures field by field (no
-# TS_SRC needed). It compares every argv/*.txt record and emit/*.job of the two, or only those named:
-# a NAME is argv/NAME.txt, and emit/<model>__<config> is emit/<model>__<config>.job. An argv record is
+# TS_SRC needed). It compares every argv/*.txt record, emit/*.job, start/*.txt and decompose/* file of the two, or
+# only those named: a NAME is argv/NAME.txt, emit/<model>__<config> is emit/<model>__<config>.job, and
+# decompose/FILE is that file. An argv record is
 # `same` (bytes equal), `same-run` (the JSON records differ only in recipe_sha256/common_sha256, the
-# digests of the recipe's scripts, so argv, env and variant are equal), `differ:<fields>` (the
-# differing JSON keys; `differ:text` when either side is not a JSON object) or `only-a`/`only-b`; a job
+# digests of the recipe's scripts, so argv, env and variant are equal; for a record after argv and env lines,
+# the --toolkit reference recipes', those lines are equal too), `differ:<fields>` (the
+# differing JSON keys; `differ:text` when either side is not a JSON object, or a reference recipe's argv or
+# env lines differ), `differ:rc` (a same or
+# same-run record whose argv/NAME.rc exit status differs) or `only-a`/`only-b`; a job
 # is `same`, `same-run` (the jobs differ only in the sha256 of their `# recipe: PATH sha256 HEX ...`
 # and `# config: PATH sha256 HEX` header lines, the digests of the recipe script and the serving
 # configuration, so every command the job runs is equal: a configuration edit that changes no command,
@@ -36,21 +71,178 @@
 # manage_server.py resolved for that configuration: its argv, env, variant and variant_id) with the
 # argv records' verdicts (`differ:text` when a side has no such record: an .out that is not UTF-8, holds no
 # JSON object, or whose recipe_argv is not an object); it is compared only when named, or with --all-records
-# (in place of NAMEs), which compares every argv, emit, start and out record. A NAME start/<model>__<config> compares
-# start/<model>__<config>.txt (`same` or `differ`); without NAMEs every start/*.txt is compared. It prints
+# (in place of NAMEs), which compares every argv, emit, start, out and decompose record. A NAME
+# start/<model>__<config> compares start/<model>__<config>.txt (`same` or `differ`). A decompose/ file is `same`
+# (bytes equal), `same-text` (equal once the engine_logs SETTINGS values and PARTS cells that differ between the
+# two captures' decompose-meta.json are each replaced by one token, both raw and JSON-escaped, and the line
+# numbers of `File "...", line N` and `.sh: line N` are masked), `subset` (when the fixtures differ between the
+# two meta files: a .json output on the fixtures, fx-* or e2e-fx-*, every non-null field of B equal to A's),
+# `subset-text` (the .out beside such a `subset` .json), `differ` or `only-a`/`only-b`; a `differ` or
+# `subset-text` is followed by its first ten differing lines (masked), a `subset` by its field counts, and the
+# masked tokens are listed on a `masked texts:` line. It prints
 # `<verdict> argv/<name>.txt` or `<verdict> emit/<name>.job` per job and per named record, and per
-# unnamed argv or start record unless it is `same`; the last line is `counts <verdict>=<n>...`. Exit 0 when
-# every compared record is same or same-run, 1 otherwise, 2 on a usage error.
+# unnamed argv, start or decompose record unless it is `same`; the last line is `counts <verdict>=<n>...`. Exit 0
+# when every compared record is same, same-run, same-text, subset or subset-text, 1 otherwise, 2 on a usage error.
 # `diff -r` of two OUT_DIRs is enough only when no recipe or common script changed between the trees: after
 # such a change it flags every record of that recipe family, where --compare tells digest-only (same-run) apart.
 set -euo pipefail
+usage() {
+  echo "usage: capture-equivalence.sh AT_TREE OUT_DIR | --toolkit TK_TREE OUT_DIR | --decompose TK_TREE OUT_DIR" \
+    "| --compare OUT_A OUT_B [NAME... | --all-records]" >&2
+  exit 2
+}
+# toolkit TK_TREE OUT_DIR: the --toolkit capture (header)
+toolkit() {
+  local TK OUT R l f conc al log lv cfg m b client n rc sel
+  TK="$(realpath "$1")"; OUT="$2"
+  : "${AMD_TRACKING_ROOT:?AMD_TRACKING_ROOT: the amd-tracking checkout serving/manage_server.py uses}"
+  : "${TS_SRC:?TS_SRC: the --tokenspeed-source the emitted jobs record}"
+  mkdir -p "$OUT/argv" "$OUT/emit"
+  R="$TK/serving/recipes"
+  shopt -s nullglob  # a tree without an engine's layouts or without serving configurations captures none
+  refrec() { # refrec NAME LAYOUT [VAR=VAL]*
+    local name="$1" layout="$2" rc=0; shift 2
+    env "$@" bash "$layout" --print-argv >"$OUT/argv/$name.txt" 2>"$OUT/argv/$name.err" || rc=$?
+    echo "$rc" >"$OUT/argv/$name.rc"
+  }
+  for f in "$R"/*/vllm-*.sh "$R"/*/sglang-*.sh; do
+    l="$(basename "$f" .sh)"
+    [[ $l != *-common ]] || continue
+    case $l in vllm-*) lv=RECIPE_LOG_STATS_INTERVAL ;; *) lv=RECIPE_DECODE_LOG_INTERVAL ;; esac
+    # every concurrency any layout has an override block for, and 3, which none has
+    for conc in 1 2 3 4 8 16 32 64 128 256 384; do
+      for al in off 3.51 high; do
+        for log in off 1 40 0; do
+          refrec "ref-$l-c$conc-al$al-log$log" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
+            TMPDIR=/dummy/tmp RECIPE_CONC=$conc RECIPE_SYNTHETIC_ACCEPTANCE=$al $lv=$log
+        done
+      done
+    done
+    refrec "ref-$l-default" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
+    refrec "ref-$l-nomodel" "$f" -u MODEL_PATH SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
+  done
+  # jobs are emitted at one path per tree (TK.jobs) so the emitted JSON's emitted_job is comparable
+  local JOBS="$TK.jobs"; rm -rf "$JOBS"; mkdir -p "$JOBS"
+  for cfg in "$TK"/serving/config/*/*.json; do
+    m="$(basename "$(dirname "$cfg")")"; b="$(basename "$cfg" .json)"
+    for client in "" $(python3 -c 'import json, sys; print(" ".join(c["name"] for c in json.load(open(sys.argv[1]))["clients"]))' "$cfg"); do
+      n="${m}__$b${client:+__$client}"; sel=()
+      [[ -z $client ]] || sel=(--client "$client")
+      rc=0
+      python3 "$TK/serving/manage_server.py" run --config "$cfg" --recipe-root "$R" \
+        --emit-job "$JOBS/$n.job" --run-dir "/dummy/run/$m/$b" --model-path /dummy/model \
+        --tokenspeed-source "$TS_SRC" --inferencex /dummy/inferencex --server-port 30000 "${sel[@]}" \
+        >"$OUT/emit/$n.out" 2>&1 || rc=$?
+      echo "rc=$rc" >>"$OUT/emit/$n.out"
+      [[ ! -f "$JOBS/$n.job" ]] || mv "$JOBS/$n.job" "$OUT/emit/"
+    done
+  done
+}
+# decompose TK_TREE OUT_DIR: the --decompose capture (header); a subshell, as it works from tokenspeed/serving
+decompose() (
+  T="$(realpath "$1")"; O="$(realpath -m "$2")/decompose"; META="$(realpath -m "$2")/decompose-meta.json"
+  L="$T.logs"; mkdir -p "$O" "$L"
+  export PYTHONDONTWRITEBYTECODE=1 TZ=America/New_York
+  S="$T/tokenspeed/serving"; FX="$S/fixtures/engine-logs"
+  cap() { # cap NAME CMD [ARG]*: stdout, stderr, exit status
+    local n=$1 rc=0; shift
+    "$@" >"$O/$n.out" 2>"$O/$n.err" || rc=$?
+    echo "rc=$rc" >"$O/$n.rc"
+  }
+  cd "$S"
+  # what --compare masks and whether the fixtures changed: the tree's SETTINGS and PARTS, each fixture's SHA-256
+  python3 - "$META" <<'PY'
+import hashlib, json, os, sys
+sys.path.insert(0, ".")
+import engine_logs
+fx = "fixtures/engine-logs"
+fixtures = {f: hashlib.sha256(open(os.path.join(fx, f), "rb").read()).hexdigest()
+            for f in sorted(os.listdir(fx)) if os.path.isfile(os.path.join(fx, f))}
+with open(sys.argv[1], "w") as out:
+    json.dump({"settings": engine_logs.SETTINGS, "parts": engine_logs.PARTS, "fixtures": fixtures}, out, indent=1)
+    out.write("\n")
+PY
+  python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "."); from log_fixtures import lockstep_engine_log, write_agentic_c1
+d = Path(sys.argv[1]); lines, _ = lockstep_engine_log(1_800_000_000.0); d.joinpath("lockstep.log").write_text("".join(lines)); write_agentic_c1(d)' "$L"
+  win() { # win PROFILE_EXPORT: NAME=START,END of its profiling window (e2e_decompose.aiperf_window)
+    python3 -c 'import sys, datetime as dt; sys.path.insert(0, "."); from e2e_decompose import aiperf_window
+s, e = aiperf_window(sys.argv[1]); f = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+print(f"profile={f(s)},{f(e)}")' "$1"
+  }
+  # the fixtures' windows: the cut AIPerf exports' profiling phase does not cover the fixture log slices, so fixed
+  # ones (the sglang window as test_engine_logs.py's)
+  python3 - "$L" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+def exp(p, t0, t1):
+    recs = [{"metadata": {"benchmark_phase": "profiling", "request_start_ns": int(t0 * 1e9), "request_end_ns": int((t0 + 1) * 1e9)}},
+            {"metadata": {"benchmark_phase": "profiling", "request_start_ns": int((t0 + 1) * 1e9), "request_end_ns": int(t1 * 1e9)}}]
+    p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+exp(d / "pe-fx-sgl.jsonl", 1796277780.0 + 0.5, 1796277780.0 + 15.0)
+exp(d / "pe-fx-vll.jsonl", 1796277253.0 - 1.0, 1796277253.0 + 21.0)
+PY
+  INPUTS=("fx-sgl|$FX/sglang-dp2tp2-batch-lines.log|w=2026-12-03T06:03:00Z,2026-12-03T06:03:17Z"
+          "fx-vll|$FX/vllm-dp2-stats-lines.log|w=2026-12-03T05:54:12Z,2026-12-03T05:54:34Z"
+          "ts-lock|$L/lockstep.log|w=2027-01-15T08:00:00Z,2027-01-15T08:02:00Z"
+          "ts-agentic|$L/server.log|w=2027-01-15T08:00:00Z,2027-01-15T08:02:00Z")
+  if [[ -n ${SGLANG_RUN:-} ]]; then
+    SGA="$SGLANG_RUN/${SGLANG_CLIENT:?SGLANG_CLIENT: the infx-agentic client of SGLANG_RUN}/result/aiperf_artifacts"
+    INPUTS+=("run-sgl|$SGLANG_RUN/server.stderr.log|$(win "$SGA/profile_export.jsonl")")
+  fi
+  if [[ -n ${VLLM_RUN:-} ]]; then
+    VLA="$VLLM_RUN/${VLLM_CLIENT:?VLLM_CLIENT: the infx-agentic client of VLLM_RUN}/result/aiperf_artifacts"
+    INPUTS+=("run-vll|$VLLM_RUN/server.stderr.log|$(win "$VLA/profile_export.jsonl")")
+  fi
+  for spec in "${INPUTS[@]}"; do
+    IFS='|' read -r n lg w <<<"$spec"
+    for eng in tokenspeed sglang vllm; do
+      E=(--engine "$eng" --log-utc-offset=-05:00)
+      cap "$n-$eng-dp-spread" python3 batch_log.py dp-spread "$lg" --window "$w" --tokens --requests "${w%%=*}=100" --json "${E[@]}"
+      cap "$n-$eng-line-gaps" python3 batch_log.py line-gaps 0.05 "$lg" "${E[@]}" --out-json "$O/$n-$eng-line-gaps.json"
+      cap "$n-$eng-round-sizes" python3 batch_log.py round-sizes "$lg" --window "$w" "${E[@]}" --out-json "$O/$n-$eng-round-sizes.json"
+      cap "$n-$eng-interval-fit" python3 batch_log.py interval-fit "$lg" --window "$w" "${E[@]}" --decode-log-interval 40 --out-json "$O/$n-$eng-interval-fit.json"
+      cap "$n-$eng-dp-transitions" python3 batch_log.py dp-transitions "$lg" --window "$w" "${E[@]}"
+      cap "$n-$eng-pressure" python3 batch_log.py pressure "$lg" --window "$w" "${E[@]}"
+      cap "$n-$eng-pressure-json" python3 batch_log.py pressure "$lg" --window "$w" "${E[@]}" --json
+    done
+    cap "$n-prefill" python3 batch_log.py prefill "$lg" --window "$w" --prompt-tokens 8192 --requests 10
+    cap "$n-count" python3 batch_log.py "$lg"
+  done
+  for eng in "" "--engine tokenspeed"; do
+    k=${eng:+-explicit}
+    # shellcheck disable=SC2086 # eng is empty or two words
+    cap "e2e-ts-lock$k" python3 e2e_decompose.py $eng --log "$L/lockstep.log" --decode-log-interval 40 --step-table --markdown --out-json "$O/e2e-ts-lock$k.json"
+    # shellcheck disable=SC2086
+    cap "e2e-ts-agentic$k" python3 e2e_decompose.py $eng --log "$L/server.log" --window-from-aiperf "$L/profile_export.jsonl" --decode-log-interval 40 --step-table --predict-intvty --out-json "$O/e2e-ts-agentic$k.json"
+  done
+  SM="$FX/aiperf-server-metrics-sglang-dp2tp2.json"; VM="$FX/aiperf-server-metrics-vllm-dp2.json"
+  cap e2e-fx-sgl python3 e2e_decompose.py --engine sglang --log "$FX/sglang-dp2tp2-batch-lines.log" --log-utc-offset=-05:00 --decode-log-interval 40 --window-from-aiperf "$L/pe-fx-sgl.jsonl" --server-metrics "$SM" --step-table --markdown --out-json "$O/e2e-fx-sgl.json"
+  cap e2e-fx-vll python3 e2e_decompose.py --engine vllm --log "$FX/vllm-dp2-stats-lines.log" --log-utc-offset=-05:00 --window-from-aiperf "$L/pe-fx-vll.jsonl" --server-metrics "$VM" --out-json "$O/e2e-fx-vll.json"
+  cap e2e-fx-vll-router python3 e2e_decompose.py --engine vllm --log "$FX/vllm-dp2-stats-lines.log" --log-utc-offset=-05:00 --window-from-aiperf "$L/pe-fx-vll.jsonl" --server-metrics "$VM" --metrics-endpoint 32300 --out-json "$O/e2e-fx-vll-router.json"
+  if [[ -n ${SGLANG_RUN:-} ]]; then
+    cap e2e-run-sgl python3 e2e_decompose.py --engine sglang --log "$SGLANG_RUN/server.stderr.log" --log-utc-offset=-05:00 --decode-log-interval 40 --window-from-aiperf "$SGA/profile_export.jsonl" --server-metrics "$SGA/server_metrics_export.json" --step-table --markdown --out-json "$O/e2e-run-sgl.json"
+    cap e2e-run-sgl-noprom python3 e2e_decompose.py --engine sglang --log "$SGLANG_RUN/server.stderr.log" --log-utc-offset=-05:00 --decode-log-interval 40 --window-from-aiperf "$SGA/profile_export.jsonl" --out-json "$O/e2e-run-sgl-noprom.json"
+    cap e2e-run-ts-on-sgl python3 e2e_decompose.py --engine tokenspeed --log "$SGLANG_RUN/server.stderr.log" --decode-log-interval 40 --window-from-aiperf "$SGA/profile_export.jsonl" --out-json "$O/e2e-run-ts-on-sgl.json"
+    cap e2e-err-sgl-nointerval python3 e2e_decompose.py --engine sglang --log "$SGLANG_RUN/server.stderr.log"
+  fi
+  if [[ -n ${VLLM_RUN:-} ]]; then
+    cap e2e-run-vll python3 e2e_decompose.py --engine vllm --log "$VLLM_RUN/server.stderr.log" --log-utc-offset=-05:00 --window-from-aiperf "$VLA/profile_export.jsonl" --server-metrics "$VLA/server_metrics_export.json" --out-json "$O/e2e-run-vll.json"
+    cap e2e-run-vll-nometrics python3 e2e_decompose.py --engine vllm --log "$VLLM_RUN/server.stderr.log" --log-utc-offset=-05:00 --window-from-aiperf "$VLA/profile_export.jsonl" --out-json "$O/e2e-run-vll-nometrics.json"
+    cap e2e-err-vll-step python3 e2e_decompose.py --engine vllm --log "$VLLM_RUN/server.stderr.log" --decode-log-interval 40 --step-table
+  fi
+  cap e2e-parts python3 e2e_decompose.py --parts-table
+  cap e2e-err-ts-metrics python3 e2e_decompose.py --log "$L/lockstep.log" --server-metrics x.json
+  cap e2e-help python3 e2e_decompose.py --help
+  for m in dp-spread line-gaps prefill round-sizes interval-fit dp-transitions pressure; do cap "help-$m" python3 batch_log.py "$m" --help; done
+)
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
 main() {
 if [[ "${1:-}" == --compare ]]; then
   shift
   exec python3 - "$@" <<'PY'
-import json, os, re, sys
+import difflib, json, os, re, sys
 if len(sys.argv) < 3 or not all(os.path.isdir(d) for d in sys.argv[1:3]):
     print("usage: capture-equivalence.sh --compare OUT_A OUT_B [NAME...] (two capture directories)",
           file=sys.stderr)
@@ -89,10 +281,12 @@ named_out = [n[len("out/"):] + ".out" for n in names if n.startswith("out/")]
 if all_records:
     named_out = sorted(f for f in rel("emit") if f.endswith(".out"))
 named_start = [n[len("start/"):] + ".txt" for n in names if n.startswith("start/")]
-named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/"))]
+named_dec = [n[len("decompose/"):] for n in names if n.startswith("decompose/")]
+named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/", "decompose/"))]
 starts = named_start if names else sorted(f for f in rel("start") if f.endswith(".txt"))
 argv = named_argv if names else sorted(f for f in rel("argv") if f.endswith(".txt"))
 jobs = named_jobs if names else sorted(f for f in rel("emit") if f.endswith(".job"))
+decs = named_dec if names else sorted(rel("decompose"))
 def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job stdout (.out)
     try:  # not UTF-8, no JSON value, or a last value that is not an object: no record
         text = raw.decode()
@@ -101,43 +295,112 @@ def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job 
         return None
     record = doc.get("recipe_argv") if isinstance(doc, dict) else None
     return json.dumps(record, sort_keys=True).encode() if isinstance(record, dict) else None
-counts, bad = {}, False
-for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts)):
-    for f in files:
-        pa, pb = (os.path.join(a, "emit" if sub == "out" else sub, f),
-                  os.path.join(b, "emit" if sub == "out" else sub, f))
-        if not os.path.exists(pa) and not os.path.exists(pb):
-            verdict = "missing"  # a NAME in neither capture
-        elif not os.path.exists(pa) or not os.path.exists(pb):
-            verdict = "only-a" if os.path.exists(pa) else "only-b"
+# decompose/: each capture's decompose-meta.json (its tree's engine_logs SETTINGS and PARTS, its fixtures' SHA-256)
+def meta(side):
+    try:
+        with open(os.path.join(side, "decompose-meta.json")) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+ma, mb = meta(a), meta(b)
+sa, sb = ma.get("settings") or {}, mb.get("settings") or {}
+texts = [(sa[k], sb.get(k), f"<SETTINGS:{k}>") for k in sa if sa[k] != sb.get(k)]
+texts += [(ca, cb, f"<PARTS:{i}:{j}>") for i, (ra, rb) in enumerate(zip(ma.get("parts") or [], mb.get("parts") or []))
+          for j, (ca, cb) in enumerate(zip(ra, rb)) if ca != cb]
+fixtures_changed = ma.get("fixtures") != mb.get("fixtures")
+LINE = re.compile(r'((?:File "[^"]+", line |\.sh: line ))\d+')
+def mask(text, side):  # side 0 is A, 1 is B
+    for t in texts:
+        if isinstance(t[side], str) and t[side]:
+            text = text.replace(json.dumps(t[side])[1:-1], t[2]).replace(t[side], t[2])
+    return LINE.sub(r"\1N", text)
+def flat(x, p=""):
+    if isinstance(x, dict):
+        return {k2: v2 for k, v in x.items() for k2, v2 in flat(v, f"{p}/{k}").items()}
+    if isinstance(x, list):
+        return {k2: v2 for i, v in enumerate(x) for k2, v2 in flat(v, f"{p}[{i}]").items()}
+    return {p: x}
+def lines_differ(ta, tb):
+    return list(difflib.unified_diff(mask(ta, 0).splitlines(), mask(tb, 1).splitlines(), lineterm="", n=0))[2:12]
+def decompose_verdict(f, ra, rb):  # (verdict, detail lines) of two differing decompose/ files
+    ta, tb = ra.decode(errors="replace"), rb.decode(errors="replace")
+    if ta == tb:
+        return "same", []
+    if mask(ta, 0) == mask(tb, 1):
+        return "same-text", []
+    on_fixtures = fixtures_changed and f.startswith(("fx-", "e2e-fx-"))
+    if on_fixtures and f.endswith(".json"):
+        try:
+            fa, fb = flat(json.loads(mask(ta, 0))), flat(json.loads(mask(tb, 1)))
+        except ValueError:
+            return "differ", lines_differ(ta, tb)
+        off = [k for k, x in fb.items() if x is not None and fa.get(k, "<absent>") != x]
+        return ("subset" if not off else "differ"), [
+            f"non-null fields of B {sum(x is not None for x in fb.values())} of {len(fb)}, A has {len(fa)}"
+            + (f"; unequal {off[:10]}" if off else "")]
+    if on_fixtures and f.endswith(".out") and verdict("decompose", f[: -len(".out")] + ".json")[0] == "subset":
+        return "subset-text", lines_differ(ta, tb)  # the summary of a JSON output that is a subset
+    return "differ", lines_differ(ta, tb)
+def verdict(sub, f):  # (verdict, detail lines) of one record
+    pa, pb = (os.path.join(side, "emit" if sub == "out" else sub, f) for side in (a, b))
+    if not os.path.exists(pa) and not os.path.exists(pb):
+        return "missing", []  # a NAME in neither capture
+    if not os.path.exists(pa) or not os.path.exists(pb):
+        return ("only-a" if os.path.exists(pa) else "only-b"), []
+    ra, rb = load(pa), load(pb)
+    if sub == "out":
+        ra, rb = out_record(ra) or b"", out_record(rb) or b""
+        if not (ra and rb):
+            return "differ:text", []
+    if ra == rb:
+        v = "same"
+    elif sub == "decompose":
+        return decompose_verdict(f, ra, rb)
+    elif sub == "emit":
+        v = "same-run" if job_body(ra) == job_body(rb) else "differ"
+    elif sub == "start":
+        v = "differ"
+    else:
+        ja, jb = record(ra), record(rb)
+        if not isinstance(ja, dict) or not isinstance(jb, dict):
+            # a reference recipe's --print-argv: argv and env lines, then the record as the last line
+            la, lb = ra.rstrip(b"\n").rsplit(b"\n", 1), rb.rstrip(b"\n").rsplit(b"\n", 1)
+            if len(la) == len(lb) == 2 and la[0] == lb[0]:
+                ja, jb = record(la[1]), record(lb[1])
+        if not isinstance(ja, dict) or not isinstance(jb, dict):
+            v = "differ:text"
         else:
-            ra, rb = load(pa), load(pb)
-            if sub == "out":
-                ra, rb = out_record(ra) or b"", out_record(rb) or b""
-            if sub == "out" and not (ra and rb):
-                verdict = "differ:text"
-            elif ra == rb:
-                verdict = "same"
-            elif sub == "emit":
-                verdict = "same-run" if job_body(ra) == job_body(rb) else "differ"
-            elif sub == "start":
-                verdict = "differ"
-            else:
-                ja, jb = record(ra), record(rb)
-                if not isinstance(ja, dict) or not isinstance(jb, dict):
-                    verdict = "differ:text"
-                else:
-                    fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
-                    verdict = "same-run" if set(fields) <= HASH_ONLY else "differ:" + ",".join(fields)
-        if names or sub == "emit" or verdict != "same":
-            print(f"{verdict} {sub}/{f}")
-        key = verdict.split(":")[0]
+            fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
+            v = "same-run" if set(fields) <= HASH_ONLY else "differ:" + ",".join(fields)
+    if sub == "argv" and v in ("same", "same-run"):
+        # the exit status beside the record (argv/NAME.rc), where both captures have one
+        rca, rcb = (os.path.join(side, "argv", f[: -len(".txt")] + ".rc") for side in (a, b))
+        if os.path.exists(rca) and os.path.exists(rcb) and load(rca) != load(rcb):
+            v = "differ:rc"
+    return v, []
+counts, bad = {}, False
+for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts), ("decompose", decs)):
+    for f in files:
+        v, detail = verdict(sub, f)
+        if names or sub == "emit" or v != "same":
+            print(f"{v} {sub}/{f}")
+            for line in detail:
+                print("    " + line[:300])
+        key = v.split(":")[0]
         counts[key] = counts.get(key, 0) + 1
-        bad |= key not in ("same", "same-run")
+        bad |= key not in ("same", "same-run", "same-text", "subset", "subset-text")
+if decs:
+    print("masked texts: " + " ".join(t[2] for t in texts))
 print("counts " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
 sys.exit(1 if bad else 0)
 PY
 fi
+case "${1:-}" in
+  --toolkit) [[ $# -eq 3 ]] || usage; toolkit "$2" "$3"; return ;;
+  --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
+  -*|"") usage ;;
+esac
 AT="$(realpath "$1")"; OUT="$2"; TS_SRC="${TS_SRC:?TS_SRC: TokenSpeed source checkout}"
 TS_COMMIT="${TS_COMMIT:?TS_COMMIT: the TokenSpeed commit to require}"
 mkdir -p "$OUT/argv" "$OUT/emit"
