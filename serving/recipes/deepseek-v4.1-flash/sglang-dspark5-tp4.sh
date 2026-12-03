@@ -27,4 +27,6 @@ recipe_conc_overrides() {
   recipe_set --monokernel-backend amd
 }
 
+# The admitted GPUs (manage_server.py start passes GPU_IDS; recipe_main exports them as HIP_VISIBLE_DEVICES).
+[[ ${1:-} == --print-argv ]] || : "${GPU_IDS:?Set GPU_IDS to the admitted physical GPU set}"
 recipe_main "${BASH_SOURCE[0]}" "$@"

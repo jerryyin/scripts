@@ -188,21 +188,43 @@ FAKE_PYTHON = textwrap.dedent(
     set -euo pipefail
     log=$FAKE_LOG
     if [[ $1 == -c ]]; then echo "$FAKE_MORI"; exit 0; fi
-    if [[ $2 == vllm.entrypoints.cli.main ]]; then
-      port=""; prev=""; for a in "$@"; do [[ $prev == --port ]] && port=$a; prev=$a; done
-      echo "engine $port" >> "$log"
-      [[ -n ${FAKE_ENGINE_EXIT:-} ]] && { sleep 1; exit "$FAKE_ENGINE_EXIT"; }
+    port=""; prev=""; for a in "$@"; do [[ $prev == --port ]] && port=$a; prev=$a; done
+    serve() {  # answer every GET and POST with 200 on $port
       exec python3 -c 'import http.server, sys
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+            self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0)); self.do_GET()
         def log_message(self, *a): pass
     http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$port"
+    }
+    if [[ $2 == vllm.entrypoints.cli.main ]]; then
+      echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES" >> "$log"
+      [[ -n ${FAKE_ENGINE_EXIT:-} ]] && { sleep 1; exit "$FAKE_ENGINE_EXIT"; }
+      serve
     fi
-    if [[ $2 == vllm_router.launch_router ]]; then echo "router PYTHONPATH=${PYTHONPATH:-}" >> "$log"; exec sleep 300; fi
+    if [[ $2 == vllm_router.launch_router ]]; then echo "router PYTHONPATH=${PYTHONPATH:-}" >> "$log"; serve; fi
     echo "unknown $*" >> "$log"; exit 9
     """
 )
+
+
+class StartRuleTest(unittest.TestCase):
+    def test_every_layout_consumes_gpu_ids_and_parses(self) -> None:
+        """manage_server.py start's rules for a command file: bash -n, names GPU_IDS, no fixed HIP_VISIBLE_DEVICES."""
+        for path in sorted(RECIPES.glob("*-dspark5-*.sh")):
+            if path.name.endswith("-common.sh"):
+                continue
+            with self.subTest(recipe=path.name):
+                self.assertEqual(subprocess.run(["bash", "-n", str(path)]).returncode, 0)
+                self.assertIn("GPU_IDS", path.read_text())
+                done = subprocess.run(["bash", str(path)], env={**os.environ, "MODEL_PATH": "/m",
+                                      "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "1", "RECIPE_CONC": "64"
+                                      if "dp2tp2" in path.name or "tp" in path.name else "256"},
+                                      text=True, capture_output=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("Set GPU_IDS", done.stderr)
 
 
 class SupervisorTest(unittest.TestCase):
