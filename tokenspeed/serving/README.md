@@ -197,7 +197,11 @@ server_metrics_export.json` (AIPerf's scrapes of the engine's `/metrics`, beside
 and the engine both scraped, the engine's endpoint is read, `--metrics-endpoint SUBSTR` picks another) or
 `--metrics-snapshot FIRST,LAST` (two `/metrics` text snapshots) adds the Prometheus parts (`server_metrics`), and every
 run carries `parts`: per part how the engine's records give it. Naive local log times take `--log-utc-offset=+HH:MM`
-(write a negative one as `--log-utc-offset=-05:00`; default this process's TZ).
+(write a negative one as `--log-utc-offset=-05:00`). Without it, `e2e_decompose.py` and every `batch_log.py` mode read
+the server's time zone from its run record (`--run-record RUN_JSON`, else the `run.json` or `server.json` beside the
+(first) log: `serving/manage_server.py` records `server_time_zone`, the server's `TZ` name and UTC offset) and read
+TokenSpeed's, SGLang's and vLLM's naive log times in it (stderr names the record); a record without it (runs
+before that field) leaves this process's TZ.
 
 - `--engine sglang --decode-log-interval N` (SGLang's `--decode-log-interval`, default 40): SGLang's `Prefill batch, ` /
   `Decode batch, ` lines become the same events (DP rank from the `DPn` prefix; `accept len` is `avg_accept_len`,

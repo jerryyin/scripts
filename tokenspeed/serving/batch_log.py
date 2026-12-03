@@ -228,13 +228,54 @@ def load_events(paths, engine=None, utc_offset=None, interval=40):
     return events
 
 
+def apply_record_time_zone(a, logs):
+    """The log's time zone from the server's run record, when --log-utc-offset is not given: --run-record FILE, else
+    the run.json or server.json beside the first log (serving/manage_server.py's server_time_zone: the server's TZ
+    name and UTC offset at its start) becomes this process's TZ, so the naive local timestamps of TokenSpeed's,
+    SGLang's and vLLM's logs read as the server wrote them when aligned to an AIPerf window. A record without
+    server_time_zone (older runs) leaves this process's TZ; --run-record naming one is an error. Returns a note."""
+    import json
+    if getattr(a, "log_utc_offset", None):
+        return None
+    given = getattr(a, "run_record", None)
+    logs = [logs] if isinstance(logs, str) else list(logs or [])
+    paths = [given] if given else [os.path.join(os.path.dirname(os.path.abspath(logs[0])), n)
+                                   for n in ("run.json", "server.json")] if logs else []
+    for path in paths:
+        try:
+            with open(path) as fh:
+                zone = json.load(fh).get("server_time_zone")
+        except (OSError, ValueError, AttributeError):
+            zone = None
+        if not zone:
+            continue
+        if zone.get("name"):
+            os.environ["TZ"] = zone["name"]
+        elif zone.get("utc_offset"):
+            sign, hh, mm = zone["utc_offset"][0], zone["utc_offset"][1:3], zone["utc_offset"][4:6]
+            os.environ["TZ"] = f"SRV{'-' if sign == '+' else '+'}{hh}:{mm}"  # POSIX: east of UTC is negative
+        else:
+            continue
+        time.tzset()
+        note = f"log times read in {os.environ['TZ']} ({zone.get('utc_offset')} at start), server_time_zone of {path}"
+        print(note, file=sys.stderr)
+        return note
+    if given:
+        raise SystemExit(f"--run-record {given}: no server_time_zone (give --log-utc-offset)")
+    return None
+
+
 def add_engine_args(ap, interval=True):
     """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode."""
     ap.add_argument("--engine", choices=("tokenspeed", "sglang"), default="tokenspeed",
                     help="the server whose log this is (default tokenspeed; sglang: scheduler 'Prefill batch, ' / "
                          "'Decode batch, ' lines, DP rank from the line prefix)")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM",
-                    help="UTC offset of the log's naive local timestamps (SGLang's; default this process's TZ)")
+                    help="UTC offset of the log's naive local timestamps (SGLang's; default the run record's time zone, "
+                         "else this process's TZ)")
+    ap.add_argument("--run-record", metavar="RUN_JSON",
+                    help="manage_server.py run.json / server.json whose server_time_zone the log's local times use "
+                         "(default: the one beside the log, when it has one)")
     if interval:
         ap.add_argument("--decode-log-interval", type=int, default=40,
                         help="the server's decode log interval (SGLang default 40), for --engine sglang Decode-line times")
@@ -389,6 +430,7 @@ def dp_spread_main(argv):
                     help="with --tokens: window NAME served N requests (from the client); adds per-request tokens")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     windows = [parse_window(w) for w in a.window]
     requests = {}
     for text in a.requests:
@@ -449,6 +491,7 @@ def line_gaps_main(argv):
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval)
     if a.out_json:
         json.dump(gaps, open(a.out_json, "w"), indent=1)
@@ -714,6 +757,7 @@ def round_sizes_main(argv):
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     events = engine_events(a, a.log)
     name, s, e = closed_window(ap, a.window)
     rounds = prefill_rounds(events, s, e)
@@ -906,6 +950,7 @@ def interval_fit_main(argv):
     ap.add_argument("--out-json")
     add_engine_args(ap, interval=False)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     events = engine_events(a, a.log)
     name, s, e = closed_window(ap, a.window)
     f = interval_fit(events, s, e, a.decode_log_interval, a.peer_tol_ms / 1e3, a.trim_mad, not a.no_lockstep,
@@ -964,6 +1009,7 @@ def dp_transitions_main(argv):
     ap.add_argument("--ranks", type=int, help="ranks 0..N-1 (default: the ranks with a batch line in the window)")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     name, s, e = closed_window(ap, a.window)
     res = dp_transitions(engine_events(a, a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
     print(json.dumps({"window": name, **res}, sort_keys=True))
@@ -1121,6 +1167,7 @@ def pressure_main(argv):
     ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
     windows = [parse_window(w) for w in a.window]
     with open(a.log, errors="replace") as fh:
         lines = fh.readlines()
