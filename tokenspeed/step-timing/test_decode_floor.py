@@ -283,3 +283,28 @@ def test_extend_round_ced_narrowing(tmp_path, monkeypatch):
     ar = p2["all-reduce/communication"]
     assert ar["comm_count"] == 2 * 4 and ar["comm_bytes"] == 2 * sum(ffn_rows) * 64 * 2
     assert ar["floor_comm_ms"] == pytest.approx(sum(2 * (r * 64 * 2 / 76.8e9 * 1e3 + 2 * 2.0e-3) for r in ffn_rows))
+
+
+def test_ref_parts_table_extend_sum(tmp_path, capsys):
+    """An extend step's 'decode rows (graph step)' is no floor part: neither TokenSpeed's nor the reference's parts
+    net sum holds it; it gets its own row with both values, as does a reference's 'other', and the step walls are
+    listed."""
+    ts = tmp_path / "ts.json"
+    json.dump({"parts": {"routed experts": {"kernels": 12, "net_ms": 0.5},
+                         "decode rows (graph step)": {"kernels": 9, "net_ms": 2.0}},
+               "step": {"wall_ms": 3.0}}, open(ts, "w"))
+    ref = tmp_path / "sglang.json"
+    json.dump({"parts": {"routed experts": {"kernels": 4, "traced_ms": 0.4, "net_ms": 0.4},
+                         "decode rows (graph step)": {"kernels": 7, "traced_ms": 1.0, "net_ms": 1.0},
+                         "idle gaps": {"kernels": 0, "traced_ms": 0.1, "net_ms": None}},
+               "step": {"kernels": 11, "idle_fraction": 0.07, "wall_ms": 1.5}}, open(ref, "w"))
+    # a kernel the reference's parts file left in 'other' is listed beside the sum, not hidden in it
+    doc = json.load(open(ref))
+    doc["parts"]["other"] = {"kernels": 1, "traced_ms": 0.05, "net_ms": 0.05}
+    json.dump(doc, open(ref, "w"))
+    run(tmp_path, "--ts-parts", str(ts), "--ref-parts", f"sglang={ref}", "--markdown")
+    out = capsys.readouterr().out
+    assert [c for c in out.splitlines() if c.startswith("| **parts net sum**")][0].endswith("| 0.500 | 0.400 |")
+    assert "| decode rows (graph step) (outside the floor's parts, not summed) | | 2.000 | 1.000 |" in out
+    assert "| step wall (mean) | | 3.000 | 1.500 |" in out
+    assert "| other (outside the floor's parts, not summed) | |  | 0.050 |" in out

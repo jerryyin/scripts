@@ -381,9 +381,10 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             f"over one {args.link_gbps} GB/s link + {args.ar_hops} hops x {args.hop_us} us, two-shot "
             f"{2 * nb / tp / link * 1e6:.2f} us + {2 * args.ar_hops} hops) = {one(nb) * 1e3:.2f} us")
 
-    ts = {}
+    ts, ts_doc = {}, {}
     if args.ts_parts:
-        ts = json.load(open(args.ts_parts))["parts"]
+        ts_doc = json.load(open(args.ts_parts))
+        ts = ts_doc["parts"]
     hbm = args.hbm_tbps * 1e12
     out = []
     for part in parts:
@@ -426,7 +427,8 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
                                                        "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us",
                                                        "ar_hops", "min_kernel_us")},
-            "parts": out, "total": total}
+            "parts": out, "total": total,
+            "ts_doc": {"parts": ts, "step": ts_doc.get("step", {})} if args.ts_parts else {}}
 
 
 def markdown(res: dict) -> str:
@@ -481,9 +483,21 @@ def ref_table(res: dict, refs: list) -> str:
     idle = ["" if not data[n]["parts"].get("idle gaps") else fmt(data[n]["parts"]["idle gaps"]["traced_ms"])
             for n in names]
     lines.append("| idle gaps (traced) | | | " + " | ".join(idle) + " |")
-    net = [fmt(sum((v.get("net_ms") or 0.0) for k, v in data[n]["parts"].items() if k != "idle gaps")) for n in names]
+    # the sum covers what TokenSpeed's sum covers: the floor's parts and the reference's own launches holding them
+    # (a part outside both, e.g. an extend step's 'decode rows (graph step)', is listed below and not summed)
+    fixed = set(floor) | {k for n in names for k in data[n].get("holds", {})}
+    net = [fmt(sum((v.get("net_ms") or 0.0) for k, v in data[n]["parts"].items() if k in fixed)) for n in names]
     t = res["total"]
     lines.append(f"| **parts net sum** | {t['floor_ms']:.4f} | {fmt(t.get('ts_net_ms'))} | " + " | ".join(net) + " |")
+    ts_doc = res.get("ts_doc") or {}
+    extra = sorted({k for d in [ts_doc] + [data[n] for n in names] for k, v in d.get("parts", {}).items()
+                    if k not in fixed and k != "idle gaps" and (v or {}).get("kernels")})
+    for k in extra:
+        tv = (ts_doc.get("parts", {}).get(k) or {}).get("net_ms")
+        cells = [fmt((data[n]["parts"].get(k) or {}).get("net_ms")) for n in names]
+        lines.append(f"| {k} (outside the floor's parts, not summed) | | {fmt(tv)} | " + " | ".join(cells) + " |")
+    walls = [fmt(data[n].get("step", {}).get("wall_ms")) for n in names]
+    lines.append(f"| step wall (mean) | | {fmt(ts_doc.get('step', {}).get('wall_ms'))} | " + " | ".join(walls) + " |")
     st = [f"{data[n]['step']['kernels']} launches, idle {data[n]['step']['idle_fraction'] * 100:.1f}%" for n in names]
     lines.append("| launches per step, idle fraction | | | " + " | ".join(st) + " |")
     return "\n".join(lines)
