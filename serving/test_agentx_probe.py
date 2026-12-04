@@ -26,15 +26,28 @@ sys.path.insert(0, str(HERE))
 import agentx_probe as AP  # noqa: E402
 
 
+def command_line(conc: int, warmup: str) -> str:
+    """The agentx argv InferenceX's replay_argv writes (benchmark_command.txt): standard (no warmup option, the
+    preset's), fast (InferenceX's fast mode: 1200 s, --warmup-requests-per-lane 1) or the option's value."""
+    duration, option = ("3600", []) if warmup == "standard" else (
+        ("1200", ["--warmup-requests-per-lane", "1"]) if warmup == "fast" else ("1200", [warmup]))
+    return " ".join(["/x/agentx", "profile", "--url", "http://127.0.0.1:1", "--concurrency", str(conc),
+                     "--benchmark-duration", duration, *option, "--tokenizer-trust-remote-code",
+                     "--public-dataset", "semianalysis_cc_traces_weka_062126"]) + "\n"
+
+
 @unittest.skipUnless(INFX, "set INFERENCEX_E2E to InferenceX's inferencex-e2e directory")
 class AgentxProbeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.ix = AP.import_infx(Path(INFX))
 
-    def point(self, tmp: Path, name: str, source: Path, conc: int, gpus: int = 2, osl_scale: int = 1) -> Path:
-        """A kept point: aiperf/profile_export.jsonl (the fixture, output lengths scaled by osl_scale) and the
-        aggregate InferenceX's code gives for it (request_metrics as process_agentic_result nests them)."""
+    def point(self, tmp: Path, name: str, source: Path, conc: int, gpus: int = 2, osl_scale: int = 1,
+              warmup: str | None = "standard") -> Path:
+        """A kept point: aiperf/profile_export.jsonl (the fixture, output lengths scaled by osl_scale), the
+        aggregate InferenceX's code gives for it (request_metrics as process_agentic_result nests them) and
+        aiperf/benchmark_command.txt, the agentx argv of a standard (InferenceX's default) or fast
+        (AIPERF_EXPERIMENTAL_FAST=1) warmup; warmup None writes none."""
         d = tmp / name
         (d / "aiperf").mkdir(parents=True)
         lines = []
@@ -54,6 +67,8 @@ class AgentxProbeTest(unittest.TestCase):
                                     "request_accounting": accounting, "request_metrics": nested})
         path = d / f"agentic-c{conc}.json"
         path.write_text(json.dumps(agg))
+        if warmup is not None:
+            (d / "aiperf" / "benchmark_command.txt").write_text(command_line(conc, warmup))
         return path
 
     def run_tool(self, *argv: str) -> subprocess.CompletedProcess:
@@ -260,6 +275,101 @@ class AgentxProbeTest(unittest.TestCase):
                                  f"x={a}", f"y={b}")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("ranking (steady estimate)", done.stdout)
+
+    def test_warmup_kind_reads_the_agentx_argv_else_the_warmup_records(self) -> None:
+        """WARMUP_RULE: benchmark_command.txt (aiperf/ of a kept point, result/ of a run directory) declares the
+        kind; without it the aggregate's warmup records per lane decide; without both it is unknown."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            cases = (("standard", "standard", None), ("fast", "fast", "1"),
+                     ("--warmup-requests-per-lane=1", "fast", "1"), ("--warmup-requests-per-lane=5", "per-lane-5", "5"))
+            for warmup, kind, declared in cases:
+                with self.subTest(warmup=warmup):
+                    agg = self.point(tmp, f"k-{kind}-{len(warmup)}", TS384, 384, warmup=warmup)
+                    got = AP.warmup_kind(agg, json.loads(agg.read_text()))
+                    self.assertEqual((got["kind"], got["declared_per_lane"], got["source"], got["records"]),
+                                     (kind, declared, "aiperf/benchmark_command.txt", 11))
+            run = tmp / "job" / "run" / "agentic-c384-fast-warmup"
+            (run / "result").mkdir(parents=True)
+            (run / "result" / "benchmark_command.txt").write_text(command_line(384, "fast"))
+            got = AP.warmup_kind(run / "agentic-c384-fast-warmup.json", {"conc": 384})
+            self.assertEqual((got["kind"], got["source"]), ("fast", "result/benchmark_command.txt"))
+            bare = tmp / "bare" / "agentic-c384.json"
+            for warm, kind in ((4249, "standard"), (384, "fast")):
+                got = AP.warmup_kind(bare, {"conc": 384, "request_accounting": {"records_warmup_dropped": warm}})
+                self.assertEqual((got["kind"], got["source"], got["per_lane"]), (kind, "warmup records", warm / 384))
+            self.assertEqual(AP.warmup_kind(bare, {"conc": 384})["kind"], "unknown")
+
+    def test_calibrate_and_validate_refuse_mixed_warmup_and_predict_refuses_another_kind(self) -> None:
+        """calibrate and validate refuse points of two warmup kinds; calibrate records its kind; predict refuses a
+        probe of another kind unless --cross-warmup, which warns; a calibration without a kind is standard."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a, b = self.point(tmp, "a", TS384, 384), self.point(tmp, "b", TS384, 384, osl_scale=2)
+            fast = self.point(tmp, "f", TS384, 384, warmup="fast")
+            cal = tmp / "cal.json"
+            for mode in (("calibrate", "--cut-s", "1200", "--out", str(cal)), ("validate",)):
+                with self.subTest(mode=mode[0]):
+                    refused = self.run_tool(*mode, f"x={a}", f"y={fast}")
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn(f"{mode[0]}: the points mix warmup kinds ['fast', 'standard']", refused.stderr)
+            done = self.run_tool("calibrate", "--cut-s", "1200", "--out", str(cal), f"x={a}", f"y={b}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("(warmup standard)", done.stdout)
+            table = json.loads(cal.read_text())
+            self.assertEqual(table["warmup_kind"], "standard")
+            self.assertEqual({p["warmup_kind"]["kind"] for p in table["points"]}, {"standard"})
+            refused = self.run_tool("predict", "--calibration", str(cal), str(fast))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("a fast-warmup probe on a standard-warmup calibration", refused.stderr)
+            out = tmp / "pred.json"
+            done = self.run_tool("--json", str(out), "predict", "--cross-warmup", "--calibration", str(cal), str(fast))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            (row,) = json.loads(out.read_text())
+            self.assertEqual((row["warmup_kind"], row["calibration_warmup_kind"]), ("fast", "standard"))
+            self.assertIn("cross-warmup: a fast-warmup probe on a standard-warmup calibration", row["warning"])
+            done = self.run_tool("--json", str(out), "predict", "--calibration", str(cal), str(a))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            (row,) = json.loads(out.read_text())
+            self.assertNotIn("cross-warmup", row["warning"] or "")
+            self.assertEqual(row["calibration_warmup_kind"], "standard")
+            del table["warmup_kind"]  # a calibration written before the warmup rule
+            cal.write_text(json.dumps(table))
+            done = self.run_tool("--json", str(out), "predict", "--calibration", str(cal), str(a))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(out.read_text())[0]["calibration_warmup_kind"], "standard")
+            self.assertNotEqual(self.run_tool("predict", "--calibration", str(cal), str(fast)).returncode, 0)
+
+    def test_pair_compares_the_probes_cut_with_the_full_points_cut(self) -> None:
+        """pair: probe cut / full point's cut - 1 per metric at T, each point's warmup kind and span, exit 1 when a
+        tolerance fails; points of another concurrency are refused."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            full = self.point(tmp, "full", TS384, 384)
+            same = self.point(tmp, "same", TS384, 384, warmup="fast")
+            other = self.point(tmp, "other", TS384, 384, osl_scale=2, warmup="fast")
+            out = tmp / "pair.json"
+            done = self.run_tool("--json", str(out), "pair", "--tolerance", "total=0.003", "--tolerance",
+                                 "output=0.017", "--tolerance", "p90=0.056", str(full), str(same))
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            result = json.loads(out.read_text())
+            self.assertEqual((result["full_point"]["warmup_kind"]["kind"], result["probe"]["warmup_kind"]["kind"]),
+                             ("standard", "fast"))
+            self.assertEqual(result["difference"], {m: 0.0 for m in AP.METRICS})
+            self.assertTrue(result["within"])
+            self.assertEqual(result["probe"]["warmup"]["records"], 11)
+            self.assertIn("output +0.0% (tolerance 1.7%: within)", done.stdout)
+            done = self.run_tool("--json", str(out), "pair", "--tolerance", "output=0.017", str(full), str(other))
+            self.assertEqual(done.returncode, 1, done.stderr)
+            result = json.loads(out.read_text())
+            self.assertFalse(result["checks"]["output"]["within"])
+            self.assertGreater(result["difference"]["output"], 0.5)
+            self.assertIn("OUTSIDE", done.stdout)
+            refused = self.run_tool("pair", str(full), str(self.point(tmp, "c64", TS384, 64, warmup="fast")))
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("pair: the full point's conc 384 is not the probe's 64", refused.stderr)
+            bad = self.run_tool("pair", "--tolerance", "ttft=0.1", str(full), str(same))
+            self.assertNotEqual(bad.returncode, 0)
 
     def test_bias_splits_the_profile_into_ramp_steady_and_rest(self) -> None:
         records, _ = self.ix.load(TS384)
