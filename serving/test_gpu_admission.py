@@ -1569,10 +1569,6 @@ class SmallOwnRanksTest(unittest.TestCase):
             self.assertIsNone(result["foreign"][pid]["nearest_free_own"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 ALL_GPUS = tuple(range(8))
 
 
@@ -1821,3 +1817,7 @@ class PlacementAttributionTest(unittest.TestCase):
         for gpu in range(8):
             self.host.kfd_gone(9000 + gpu)
         self.assertTrue(self.admission.owners_after_stop(self.host.roots, 8, timeout=0.0)["clean"])
+
+
+if __name__ == "__main__":
+    unittest.main()
