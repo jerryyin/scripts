@@ -34,9 +34,11 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    the cut's mean lengths beside the full set's, P90 interactivity by start window
   predict --calibration CAL.json POINT...
                                    the probe's cut at the calibration's T divided by the ratio at its concurrency;
-                                   "speed" = the probe's cut output tok/s/GPU over the calibration points' median at
-                                   that concurrency, with a warning outside [1 - SPEED_TOLERANCE, 1 + SPEED_TOLERANCE]
-                                   (the ratio depends on how far into the replay the server gets; see the README)
+                                   "speed" = the probe's cut output tok/s per server (per GPU x GPUs; at one
+                                   concurrency that is the per-lane progress through the replay) over the calibration
+                                   points' median at that concurrency, with a warning outside [1 - SPEED_TOLERANCE,
+                                   1 + SPEED_TOLERANCE] (the ratio depends on how far into the replay each lane gets;
+                                   see the README) and one when the probe's GPU count is not the calibration's
   validate --cut-s T [--resolve F] CONFIG=POINT...
                                    per point the prediction from the ratios of the other configurations at its
                                    concurrency (leave one configuration out), its error per metric, the mean |error|,
@@ -44,7 +46,9 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    over all pairs of points of different configurations and over the pairs whose full
                                    values differ by more than F (default 0.03, about a full run's own repetition spread)
                                    compared on the plain cut, or the steady estimate for the steady estimators (a
-                                   common ratio does not reorder points); --band LO:HI
+                                   common ratio does not reorder points); the repeatability per configuration and
+                                   concurrency with 2+ points (repeatability(): the spread of the cut beside the full
+                                   values', the probe's own repetition noise); --band LO:HI
                                    adds the summary and ranking over LO <= C <= HI; --estimator picks the
                                    probe (calibrated-cut) or a candidate it was judged against: cut (no
                                    calibration), steady (steady(): the records after --ramp-s stand for the rest
@@ -117,8 +121,30 @@ def parse_point(text: str, with_config: bool) -> dict:
                 break
         else:
             raise SystemExit(f"{agg}: no profile_export.jsonl in aiperf/ or result/aiperf_artifacts/ beside it")
-    name = agg.parent.name if agg.parent.name != agg.stem else agg.parent.parent.name
-    return {"config": config, "name": name, "aggregate": str(agg), "export": export}
+    return {"config": config, "name": point_name(agg), "aggregate": str(agg), "export": export}
+
+
+GENERIC_DIRS = {"run", "result", "aiperf", "points", "kept", "runs", "jobs"}
+
+
+def point_name(agg: Path) -> str:
+    """The point's name: the nearest directory above the aggregate that is not named after it (agentic-cN) or a
+    generic run-layout directory (GENERIC_DIRS), so a manage_server.py run directory <job>/run/agentic-cN/ is
+    named <job>, not "run"."""
+    for d in agg.parents:
+        if d.name and d.name != agg.stem and d.name not in GENERIC_DIRS:
+            return d.name
+    return agg.stem
+
+
+def unique_names(points: list[dict]) -> None:
+    """validate keys predictions by point name: two points of one name are refused, not silently merged."""
+    seen: dict[str, str] = {}
+    for p in points:
+        if p["name"] in seen:
+            raise SystemExit(f"two points are named {p['name']!r} ({seen[p['name']]}, {p['aggregate']}): "
+                             "give each point its own directory name")
+        seen[p["name"]] = p["aggregate"]
 
 
 def t0_of(records: list[dict]) -> int:
@@ -305,22 +331,35 @@ def ratio_table(points: list[dict], key: str, source: str = "cuts") -> dict:
         out.setdefault(str(p["conc"]), {"points": []})["points"].append(
             {"name": p["name"], "config": p["config"], "framework": p["framework"],
              "ratio": {m: p[source][key][m] / p["full"][m] for m in METRICS},
-             "cut_output": p["cuts"][key]["output"]})
+             "cut_output": p["cuts"][key]["output"], "gpus": p["gpus"],
+             "cut_output_server": p["cuts"][key]["output"] * p["gpus"]})
     for row in out.values():
         row["ratio"] = {m: statistics.median(q["ratio"][m] for q in row["points"]) for m in METRICS}
         row["cut_output_median"] = statistics.median(q["cut_output"] for q in row["points"])
+        row["cut_output_server_median"] = statistics.median(q["cut_output_server"] for q in row["points"])
+        row["gpus"] = sorted({q["gpus"] for q in row["points"]})
     return out
 
 
-def predict_one(cut: dict, row: dict) -> dict:
+def predict_one(cut: dict, row: dict, gpus: int | None = None) -> dict:
+    """The prediction and its speed check. Speed is per server (cut output tok/s/GPU x GPUs): at one concurrency
+    that is each lane's progress through the replay, which the ratio depends on, whatever the GPU count; a
+    calibration written before the per-server median existed (no cut_output_server_median) or a call without
+    ``gpus`` compares per GPU, as before."""
     pred = {m: cut[m] / row["ratio"][m] for m in METRICS}
-    speed = cut["output"] / row["cut_output_median"]
-    warning = None
+    if gpus is not None and "cut_output_server_median" in row:
+        speed, unit = cut["output"] * gpus / row["cut_output_server_median"], "tok/s per server"
+    else:
+        speed, unit = cut["output"] / row["cut_output_median"], "tok/s/GPU"
+    warnings = []
     if abs(speed - 1) > SPEED_TOLERANCE:
-        warning = (f"the probe's cut output tok/s/GPU is {speed:.2f}x the calibration points' median at this "
-                   "concurrency: the ratio is extrapolated (a server this much faster or slower gets elsewhere in "
-                   "the replay in T seconds)")
-    return {"prediction": pred, "speed": speed, "warning": warning}
+        warnings.append(f"the probe's cut output {unit} is {speed:.2f}x the calibration points' median at this "
+                        "concurrency: the ratio is extrapolated (a server this much faster or slower gets elsewhere "
+                        "in the replay in T seconds)")
+    if gpus is not None and row.get("gpus") and gpus not in row["gpus"]:
+        warnings.append(f"the probe ran on {gpus} GPUs, the calibration points on {row['gpus']}: no full point of "
+                        "this GPU count calibrates it")
+    return {"prediction": pred, "speed": speed, "warning": "; ".join(warnings) or None}
 
 
 def errors(points: list[dict], preds: dict[str, dict], bands: list[tuple[int, int]] | None = None) -> dict:
@@ -368,6 +407,25 @@ def ranking(points: list[dict], key: str, resolve: float, source: str = "cuts") 
     return out
 
 
+def repeatability(points: list[dict], key: str, source: str = "cuts") -> list[dict]:
+    """Per configuration and concurrency with two or more points (repetitions): the spread (max / min - 1) of the
+    estimator's own values (the cut, or the steady estimate) and of the full values, per metric. A common ratio does
+    not change the spread, so the cut's spread is the calibrated probe's own repetition noise: two configurations
+    whose full values differ by less than about it are not ordered reliably by one probe each."""
+    groups: dict[tuple, list[dict]] = {}
+    for p in points:
+        groups.setdefault((p["conc"], p["config"]), []).append(p)
+    out = []
+    for (conc, config), ps in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+        if len(ps) < 2:
+            continue
+        spread = lambda vs: max(vs) / min(vs) - 1  # noqa: E731
+        out.append({"conc": conc, "config": config, "n": len(ps), "names": [p["name"] for p in ps],
+                    "probe": {m: spread([p[source][key][m] for p in ps]) for m in METRICS},
+                    "full": {m: spread([p["full"][m] for p in ps]) for m in METRICS}})
+    return out
+
+
 ESTIMATORS = ("calibrated-cut", "cut", "steady", "calibrated-steady")
 
 
@@ -376,6 +434,7 @@ def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int
     """``estimator``: calibrated-cut (the probe: cut / the other configurations' ratio at the point's concurrency),
     cut (the cut itself), steady (steady(), no calibration) or calibrated-steady (steady / their ratio)."""
     source = "steady" if estimator.endswith("steady") else "cuts"
+    unique_names(points)
     preds = {}
     for p in points:
         if not estimator.startswith("calibrated"):
@@ -390,7 +449,7 @@ def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int
             "ranking": ranking(points, key, resolve, source), "ranking_by_band": {
                 f"{lo}-{hi}": ranking([p for p in points if lo <= p["conc"] <= hi], key, resolve, source)
                 for lo, hi in bands or []},
-            "resolve": resolve}
+            "resolve": resolve, "repeatability": repeatability(points, key, source)}
 
 
 def pct(x) -> str:
@@ -427,6 +486,13 @@ def markdown_validate(v: dict) -> str:
     for x in rk["misordered"]:
         lines.append(f"- misordered C={x['conc']} {LABELS[x['metric']]}: {x['a']} / {x['b']} full "
                      f"{x['full_a_over_b']:.3f}, cut {x['cut_a_over_b']:.3f}")
+    if v.get("repeatability"):
+        lines += ["", f"repeatability (max / min - 1 over the repetitions of one configuration; {source} beside "
+                  "the full values)", "", "| C | configuration | n | " + " | ".join(
+                      f"{LABELS[m]} probe / full" for m in METRICS) + " |", "|" + "---|" * (3 + len(METRICS))]
+        for r in v["repeatability"]:
+            lines.append(f"| {r['conc']} | {r['config']} | {r['n']} | " + " | ".join(
+                f"{100 * r['probe'][m]:.1f}% / {100 * r['full'][m]:.1f}%" for m in METRICS) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -517,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             row = cal["by_concurrency"].get(str(p["conc"]))
             if row is None:
                 raise SystemExit(f"{p['name']}: the calibration has no point at C={p['conc']}")
-            pred = predict_one(p["cuts"][key], row)
+            pred = predict_one(p["cuts"][key], row, p["gpus"])
             result.append({**{k: p[k] for k in ("name", "aggregate", "export", "conc", "gpus")}, "cut": p["cuts"][key],
                            "ratio": row["ratio"], **pred, "probe_aggregate": p["aggregate_values"]})
             print(f"{p['name']} C={p['conc']}: cut {cal['cut_s']:g} s " + " ".join(

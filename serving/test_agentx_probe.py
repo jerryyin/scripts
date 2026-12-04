@@ -119,6 +119,15 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertIsNone(same["warning"])
             self.assertAlmostEqual(other["speed"], 2.0, places=2)
             self.assertIn("extrapolated", other["warning"])
+            # the same records served by 8 GPUs: per-lane progress (output per server) is the calibration's, so the
+            # speed is 1, but no 8-GPU full point calibrates it
+            eight = self.point(tmp, "eight", TS384, 384, gpus=8)
+            done = self.run_tool("--json", str(out), "predict", "--calibration", str(cal), str(eight))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            (wide,) = json.loads(out.read_text())
+            self.assertAlmostEqual(wide["speed"], 1.0, places=9)
+            self.assertIn("ran on 8 GPUs, the calibration points on [2]", wide["warning"])
+            self.assertNotIn("extrapolated", wide["warning"])
             refused = self.run_tool("predict", "--calibration", str(cal), str(self.point(tmp, "c64", TS384, 64)))
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("no point at C=64", refused.stderr)
@@ -148,6 +157,41 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertEqual(v["ranking_by_band"]["256-384"]["all"][1], 6)
             self.assertEqual(v["summary"]["output"]["n"], 3)
             self.assertIn("| 256-384 | output tok/s/GPU | 3 |", done.stdout)
+
+    def test_validate_reports_repeatability_and_refuses_duplicate_names(self) -> None:
+        """Repetitions of one configuration at one concurrency: the spread of the cut beside the spread of the
+        full values; two points of one name would merge their predictions, so validate refuses them."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a1, a2 = self.point(tmp, "a1", TS384, 384), self.point(tmp, "a2", TS384, 384, osl_scale=2)
+            b = self.point(tmp, "b", TS384, 384, osl_scale=3)
+            out = tmp / "v.json"
+            done = self.run_tool("--json", str(out), "validate", f"x={a1}", f"x={a2}", f"y={b}")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            (rep,) = json.loads(out.read_text())["repeatability"]
+            self.assertEqual((rep["conc"], rep["config"], rep["n"]), (384, "x", 2))
+            pa1, pa2 = (AP.load_point(self.ix, AP.parse_point(f"x={p}", True), [1200.0]) for p in (a1, a2))
+            for m in AP.METRICS:
+                cuts = [pa1["cuts"]["1200"][m], pa2["cuts"]["1200"][m]]
+                fulls = [pa1["full"][m], pa2["full"][m]]
+                self.assertAlmostEqual(rep["probe"][m], max(cuts) / min(cuts) - 1, places=12)
+                self.assertAlmostEqual(rep["full"][m], max(fulls) / min(fulls) - 1, places=12)
+            self.assertIn("| 384 | x | 2 |", done.stdout)
+            run = tmp / "job" / "run" / "agentic-c384"
+            run.mkdir(parents=True)
+            (run / "agentic-c384.json").write_text(a1.read_text())
+            (run / "result" / "aiperf_artifacts").mkdir(parents=True)
+            (run / "result" / "aiperf_artifacts" / "profile_export.jsonl").write_text(
+                (a1.parent / "aiperf" / "profile_export.jsonl").read_text())
+            self.assertEqual(AP.parse_point(str(run / "agentic-c384.json"), False)["name"], "job")
+            twin = tmp / "again" / "a1"
+            (twin / "aiperf").mkdir(parents=True)
+            (twin / "agentic-c384.json").write_text(a1.read_text())
+            (twin / "aiperf" / "profile_export.jsonl").write_text(
+                (a1.parent / "aiperf" / "profile_export.jsonl").read_text())
+            refused = self.run_tool("validate", f"x={a1}", f"y={twin / 'agentic-c384.json'}")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("two points are named 'a1'", refused.stderr)
 
     def test_candidate_estimators(self) -> None:
         """--estimator cut predicts the cut itself; steady keeps the ramp's records and weighs the later ones to fill
