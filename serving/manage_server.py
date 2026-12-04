@@ -1064,7 +1064,7 @@ NODE_ROOT = Path("/sys/devices/system/node")
 HOST_MEMORY_MARGIN_FRACTION = 0.05
 # TokenSpeed's other pinned host allocation per rank beside a host Engram table: the L2 executor's retraction
 # snapshot pool (cache/l2/executor.py "Host pinned memory budget: ... snapshot reservation="), 4.57 GB a rank in
-# night 1's DP2TP2 C=64 log (max_num_seqs 192), 4.36 GB at C=256, 4.02 GB at C=384 (slots256); rounded up.
+# a TokenSpeed DP2TP2 C=64 log (max_num_seqs 192), 4.36 GB at C=256, 4.02 GB at C=384 (slots256); rounded up.
 TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_000_000_000
 HOST_MEMORY_RULE = (
     "need: the bytes the server pins in host memory per rank (each leased GPU one rank), --host-memory-need-bytes N, "

@@ -1049,7 +1049,7 @@ def _attribute_importers(
 
     Such a process (the UMBP KV-offload server, once vLLM registers its KV cache with it for IPC; toolkit port
     fix of amd-tracking 312e8f30, whose verdicts called it foreign) has DRM fdinfo VRAM that counts the imported
-    memory while its KFD VRAM does not: DRM 129.8 GB, KFD 2-698 MB in night 1's vLLM C=256 window. An own process
+    memory while its KFD VRAM does not: DRM 129.8 GB, KFD 2-698 MB in a vLLM DP2 + UMBP C=256 window. An own process
     is an importer in this sample when it holds /dev/kfd, more than IMPORTER_MAX_KFD_VRAM_BYTES of DRM VRAM and
     no attributed KFD PID present keeps it (pairing within max(tolerance, slack) as the passes above). A
     candidate is a KFD PID of the sample no pass attributed, holding at most IMPORTER_MAX_KFD_VRAM_BYTES on every

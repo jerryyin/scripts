@@ -31,7 +31,7 @@
 #                      N generation tokens, iteration elapsed time: X ms, ...", the elapsed time timed with GPU events
 #                      on the output worker (vllm/v1/worker/iteration_timing.py) when one API server logs (the Rust
 #                      frontend, VLLM_USE_RUST_FRONTEND=1, keeps api_server_count 1) and the executor is mp/uni;
-#                      night 1's image (nightly-9c1d45c2) has the flag; deepseek-v41-flash-8a13616 is vLLM main
+#                      the nightly-9c1d45c2 image has the flag; deepseek-v41-flash-8a13616 is vLLM main
 #                      647a76866, which contains 9c1d45c2 (the flag there not yet read in an unpacked runtime). Composes with
 #                      RECIPE_LOG_STATS_INTERVAL: the variant's log_detail joins both with "+"
 
