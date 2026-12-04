@@ -1,0 +1,196 @@
+{
+ "_doc": "vLLM's column of the gap table for whole serving windows of InferenceX's DP2 recipe (vllm-dspark5-dp2.sh, override_dp2_umbp_c256/c384: --data-parallel-size 2 --tensor-parallel-size 1, no --monokernel, so every step runs the per-op path; image vllm/vllm-openai-rocm:nightly-9c1d45c21836370104d4eb51d3b46eda20719c47, vllm 0.34.0rc1.dev897+g9c1d45c21, DSpark 5 drafts, gfx950), read by kernel_components.py --trace. Steps open at the step's input preparation: _expand_idx_mapping_kernel (a step with decode rows), _prepare_prefill_inputs_kernel or _gather_replay_batch_kernel (a step with extend rows; a mixed step runs both, so an anchor within anchor_merge_us = 5 ms of the step's first opens none), so the few small kernels a prefill-only step's preparation runs before _gather_replay_batch_kernel are counted at the end of the step before it. Regions in order: prep, target (from _hash_ids_kernel, the Engram hash every target forward runs first: the 40 target layers, Engram, embedding all-gather), head (_hc_head_reduce_store_kernel: final mHC collapse + norm, LM head, logits), verify (_rejection_kernel or _gather_draft_sampled_kernel; a prefill-only step has none and opens verify at its first _prepare_dflash_inputs_kernel), draft (_prepare_dflash_inputs_kernel: DSpark context and 5-token draft, its 3 layers, head and Gumbel sampling), prep again from _zero_kv_blocks_kernel (the KV block bookkeeping that ends a step with decode rows). Parts: 'KV cache writes' are fusedDeepseekV4FullCacheKernel (MLA/SWA KV insert), the compressor's _fused_save_compress_norm_kernel (CSA compressed-KV write) and _rope_plain_insert_kernel; 'attention' is the sparse MLA (_sparse_mla_fp8_*, _sparse_mla_reduce_*) and the SWA index lists (_compute_swa_indices_*); the indexer's q/k quant + rope + cache write, MQA logits (_pa_mqa_logits_mxfp4_*), top-k (radix_topk_*, topk_per_row*, topKPerRow*), candidate and compaction kernels are 'indexer+topk' (its projections are GEMMs and stay in 'dense projections'); aiter MoE sorting, quantize+sort and the MXFP4 expert GEMMs (mfma_moe1/2_*, gemm2_a4w4_*) are 'routed experts'; the router is the gate GEMM (hipBLASLt Cijk_*_BSS_* with its split-K reduction Cijk_SS_BiasS_*PostGSU*, 3-4 launches before the shared expert's activation) and topkGatingSoftplusSqrt; the shared expert is told apart from the other MXFP8 GEMMs by position (rule key 'at'): the GEMM right before _silu_and_mul_mxfp8_kernel (gate/up), the one right after (down) and the _kernel quantize two before; every other GEMM of the target region (FlyDSL MXFP8 flydsl_*, aiter bmm_a8w8_mxscale_*, gemm_a8w8_*, hipBLASLt Cijk_*, hgemm_bf16_*, wvSplitK*) is 'dense projections' (q/kv/o projections, the indexer's projections, the LM head), Engram (_hash_ids, lookup, select, post-wkv) likewise; RCCL (ncclDevKernel_*: the MoE's all-gather / reduce-scatter across the DP ranks, vLLM's MoE being tensor-parallel over the DP ranks without --enable-expert-parallel, and the embedding all-gather) is 'all-reduce/communication', its launches split into transfer and 'peer wait (in collectives)' (collective_kernel); mHC and norms (mega_mhc_kernel, mhc_*, hc_prenorm_*, add_rmsnorm_quant, MeanOps) are 'norms+elementwise'. UMBP's KV offload moves pages with copy engines (hipMemcpy / SDMA), not kernels: a --kernel-trace shows none of it (add rocprofv3 --memory-copy-trace to see it). step_types: 'prefill-only' (_prepare_prefill_inputs_kernel, the extend rows' input preparation, or at least 512 query tokens beyond 6 per decode row (shape_min on the raw prefill_tokens: a prefill step that replays its batch with _gather_replay_batch_kernel runs no _prepare_prefill_inputs_kernel), and no _rejection_kernel), 'prefill-carrying' (the same with decode rows verified), else 'decode-only' (a decode step's CUDA-graph padding reaches 64 tokens (448 query rows for 64 requests), far under 512; _gather_replay_batch_kernel also opens decode steps, so it marks no prefill); step_type_scope 'dp': the two DP ranks run every step together (the MoE collectives), so a rank's decode step taken within dp_step_tol_us of a peer's prefill step is 'prefill-carrying' (it waits for the peer's prefill and runs the MoE over the peer's tokens); each type's own_type_steps keeps the ranks' own types. step_shape: decode_requests = _rejection_kernel's workgroups (one per request with verified drafts); query_tokens = _hash_ids_kernel's grid_x / 8 (256 threads per 32 tokens: the step's token rows rounded up to 32; a decode step's CUDA-graph padding included); step_shape_derived prefill_tokens = query_tokens - 6 x decode_requests (1 + 5 drafts verified per decode row) for steps whose own type carries prefill: the computed prefill tokens of the rank's step.",
+ "classifier": "symbol",
+ "anchor": "^_expand_idx_mapping_kernel$|^_prepare_prefill_inputs_kernel$|^_gather_replay_batch_kernel$",
+ "regions": [
+  {
+   "region": "prep",
+   "start": "^_expand_idx_mapping_kernel$|^_prepare_prefill_inputs_kernel$|^_gather_replay_batch_kernel$"
+  },
+  {
+   "region": "target",
+   "start": "^_hash_ids_kernel$"
+  },
+  {
+   "region": "head",
+   "start": "^_hc_head_reduce_store_kernel$"
+  },
+  {
+   "region": "verify",
+   "start": "^_rejection_kernel$|^_gather_draft_sampled_kernel$|^_prepare_dflash_inputs_kernel$"
+  },
+  {
+   "region": "draft",
+   "start": "^_prepare_dflash_inputs_kernel$"
+  },
+  {
+   "region": "prep",
+   "start": "^_zero_kv_blocks_kernel$"
+  }
+ ],
+ "step_types": [
+  {
+   "type": "prefill-only",
+   "kernel": "^_prepare_prefill_inputs_kernel$",
+   "shape_min": {
+    "prefill_tokens": 512
+   },
+   "absent": "^_rejection_kernel$"
+  },
+  {
+   "type": "prefill-carrying",
+   "kernel": "^_prepare_prefill_inputs_kernel$",
+   "shape_min": {
+    "prefill_tokens": 512
+   }
+  }
+ ],
+ "step_type_default": "decode-only",
+ "parts": [
+  {
+   "part": "DSpark draft",
+   "component": "^draft$"
+  },
+  {
+   "part": "glue",
+   "component": "^prep$"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^verify$"
+  },
+  {
+   "part": "all-reduce/communication",
+   "kernel": "ncclDevKernel|rccl|cross_device_reduce|quick_?reduce|all_?gather|all_?reduce|reduce_?scatter|lamport"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^head$",
+   "kernel": "_hc_head_reduce|rmsnorm|MeanOps|mhc"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^head$"
+  },
+  {
+   "part": "KV cache writes",
+   "kernel": "fusedDeepseekV4FullCacheKernel|_fused_save_compress_norm|_rope_plain_insert"
+  },
+  {
+   "part": "attention",
+   "kernel": "_sparse_mla|_compute_swa_indices|swa_attention|paged_attention"
+  },
+  {
+   "part": "indexer+topk",
+   "kernel": "_pa_mqa_logits|radix_topk|topk_per_row|topKPerRow|_k_norm_rope_mxfp4_cache|_q_rope_mxfp4_quant|_prepare_candidates|_remap_compact_topk|_prefill_topk_global_slots|_count_valid_row_entries|_compact_dense_row_to_ragged|_ring_slot_mapping|_gather_lookback"
+  },
+  {
+   "part": "router",
+   "kernel": "^Cijk_Alik_Bljk_BSS_|^Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU",
+   "at": {
+    "3": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "router",
+   "kernel": "^Cijk_Alik_Bljk_BSS_",
+   "at": {
+    "4": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "router",
+   "kernel": "topkGatingSoftplusSqrt|grouped_topk|moe_fused_gate"
+  },
+  {
+   "part": "routed experts",
+   "kernel": "mfma_moe|gemm2_a4w4|moe_sorting|MoeSorting|mxfp4_moe_sort|fused_mx_quant_moe_sort|fused_moe|moe_align"
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^flydsl_|^bmm_a8w8|^gemm_a8w8|^Cijk_",
+   "at": {
+    "1": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^flydsl_|^bmm_a8w8|^gemm_a8w8|^Cijk_",
+   "at": {
+    "-1": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^_kernel$",
+   "at": {
+    "2": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "_silu_and_mul_mxfp8_kernel"
+  },
+  {
+   "part": "norms+elementwise",
+   "kernel": "mhc|hc_prenorm|rmsnorm|MeanOps"
+  },
+  {
+   "part": "dense projections",
+   "kernel": "_hash_ids_kernel|_engram_|_fused_engram"
+  },
+  {
+   "part": "dense projections",
+   "kernel": "^flydsl_|bmm_a8w8|gemm_a8w8|^Cijk_|^hgemm_|wvSplitK|_gemm"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^target$"
+  }
+ ],
+ "rows": [
+  "attention",
+  "KV cache writes",
+  "indexer+topk",
+  "routed experts",
+  "router",
+  "shared expert",
+  "dense projections",
+  "all-reduce/communication",
+  "peer wait (in collectives)",
+  "norms+elementwise",
+  "sampling+verification",
+  "DSpark draft",
+  "glue",
+  "idle gaps",
+  "other"
+ ],
+ "default": "other",
+ "anchor_merge_us": 5000,
+ "collective_kernel": "ncclDevKernel|cross_device_reduce|quick_?reduce",
+ "step_shape": {
+  "decode_requests": {
+   "kernel": "^_rejection_kernel$",
+   "from": "grid_wg"
+  },
+  "query_tokens": {
+   "kernel": "^_hash_ids_kernel$",
+   "from": "grid_x",
+   "div": 8
+  }
+ },
+ "step_type_scope": "dp",
+ "dp_step_tol_us": 5000,
+ "dp_peer_type": "prefill-carrying",
+ "step_shape_derived": {
+  "prefill_tokens": {
+   "a": "query_tokens",
+   "minus": "decode_requests",
+   "times": 6,
+   "own_types": [
+    "prefill-only",
+    "prefill-carrying"
+   ]
+  }
+ }
+}
