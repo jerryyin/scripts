@@ -1,0 +1,180 @@
+{
+ "_doc": "The gap table's parts of whole serving windows of TokenSpeed's attention-DP layout with the MoE tensor-parallel over the DP ranks (amd-tracking agentic-dp2tp2-*: tokenspeed-dspark5-dp2tp2.sh, --data-parallel-size 2 --moe-tp-size 2, --enable-mixed-batch, TokenSpeed b85468084261697acbf23ceea705675b82c67283, gfx950), read by kernel_components.py --trace. A round opens at fused_decode_input_prep_kernel (its workgroups are the round's decode requests, step_shape decode_requests). 'classifier': 'hybrid': the round's decode graph step (region 'decode': target verify + DSpark draft of the decode rows) is classified by TokenSpeed's layer state machine (classify, as parts.json reads a decode step: 40 layers found per round), so its kernels take parts.json's parts; a Mix round then runs the eager extend forward of the new prompt tokens (region 'extend', from compute_position_kernel: its kernels go to the fixed parts by symbol, rules read off DP2TP2 AgentX traces at C=64: RCCL = the MoE all-gather / reduce-scatter (all-reduce/communication), gluon_mxfp4_moe_stage1/stage2(_reduce), sorting, scale gather, MXFP4 quantize, _silu_and_mul_fp8 = routed experts, the eager router's torch scoring, sort and gatherTopK = router, gluon_dsv4_prefill*, selected attention, slot/compressor metadata, SWA insert = attention, index query tiles / top-k / packing = indexer+topk, gluon_mm_mxfp8* and hipBLASLt Cijk = dense projections (the extend's shared expert runs the same FP8 GEMM symbol and stays there), mHC, norms, RoPE, FP8 quantize, ATen elementwise = norms+elementwise, copies, fills, sorts, metadata = glue) and its tail (region 'extend tail', from the extend's _apply_stop_conditions_kernel: the DSpark draft over the new tokens and the next round's metadata) is DSpark draft. step_types: a round with compute_position_kernel (an extend forward) is prefill-carrying, else decode-only; step_type_scope dp: the two ranks run every round together (the MoE collectives), so a rank's decode round beside a peer's Mix round is prefill-carrying; RCCL launches are split into transfer and peer wait (collective_kernel). Computed prefill tokens per window come from the server log (--rounds-log with RECIPE_DECODE_LOG_INTERVAL=1: #new-token of Prefill and Mix lines less 6 per decode row of a Mix line).",
+ "classifier": "hybrid",
+ "regions": [
+  {
+   "region": "decode",
+   "start": "^fused_decode_input_prep_kernel$"
+  },
+  {
+   "region": "extend",
+   "start": "^compute_position_kernel$"
+  },
+  {
+   "region": "extend tail",
+   "start": "^_apply_stop_conditions_kernel$"
+  }
+ ],
+ "position_regions": [
+  "decode"
+ ],
+ "anchor": "^fused_decode_input_prep_kernel$",
+ "step_types": [
+  {
+   "type": "prefill-carrying",
+   "kernel": "^compute_position_kernel$"
+  }
+ ],
+ "step_type_default": "decode-only",
+ "step_type_scope": "dp",
+ "dp_step_tol_us": 5000,
+ "collective_kernel": "ncclDevKernel|iris_pull|cross_device_reduce",
+ "step_shape": {
+  "decode_requests": {
+   "kernel": "^fused_decode_input_prep_kernel$",
+   "from": "grid_wg"
+  }
+ },
+ "parts": [
+  {
+   "part": "DSpark draft",
+   "component": "^extend tail$"
+  },
+  {
+   "part": "K1",
+   "component": "^K1 monokernel$"
+  },
+  {
+   "part": "K2",
+   "component": "^K2 monokernel$"
+  },
+  {
+   "part": "DSpark draft",
+   "component": "^DSpark draft"
+  },
+  {
+   "part": "all-reduce/communication",
+   "kernel": "iris_|nccl|rccl|all_?reduce|all_?gather|cross_device_reduce"
+  },
+  {
+   "part": "attention",
+   "component": "^sparse MLA$"
+  },
+  {
+   "part": "attention",
+   "kernel": "swa_attention|_dsv4_sparse_attention"
+  },
+  {
+   "part": "indexer+topk",
+   "component": "^aux: compressor \\+ indexer chain$"
+  },
+  {
+   "part": "expert dispatch",
+   "component": "^expert dispatch"
+  },
+  {
+   "part": "expert combine",
+   "component": "^expert combine"
+  },
+  {
+   "part": "routed experts",
+   "component": "^routed MoE$"
+  },
+  {
+   "part": "router",
+   "component": "^router / top-k$"
+  },
+  {
+   "part": "shared expert",
+   "component": "^shared expert$"
+  },
+  {
+   "part": "dense projections",
+   "component": "^(qkv_a|q proj|wo_a/wo_b|Engram)",
+   "kernel": "gemm|gemv|_mm_|mm_a16w16|mm_mxfp8|Cijk_|matmul|hipblaslt"
+  },
+  {
+   "part": "glue",
+   "component": "^step glue"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^head \\+ sampling",
+   "kernel": "mhc|norm|MeanOps"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^head \\+ sampling"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^(mHC seam|KV write|qkv_a|q proj|wo_a/wo_b|post-MoE add|Engram)"
+  },
+  {
+   "part": "all-reduce/communication",
+   "kernel": "nccl|rccl|all_?reduce|all_?gather|reduce_scatter|cross_device_reduce",
+   "component": "^extend$"
+  },
+  {
+   "part": "routed experts",
+   "kernel": "mxfp4_moe_stage|_moe_sorting_stage|_gather_package_cdna4_scale|_mxfp4_quantize_cdna4|_silu_and_mul_fp8",
+   "component": "^extend$"
+  },
+  {
+   "part": "router",
+   "kernel": "gatherTopK|bitonicSortKVInPlace|softplus|sqrt_kernel|_normalized_dot_gate|_sqrt_softplus_topk|router",
+   "component": "^extend$"
+  },
+  {
+   "part": "attention",
+   "kernel": "gluon_dsv4_prefill|selected_attention|_dsv4_sparse_attention|_prefill_indices_kernel|_global_slots_kernel|_compressor|_swa_rope_insert|_decode_window_kernel",
+   "component": "^extend$"
+  },
+  {
+   "part": "indexer+topk",
+   "kernel": "gluon_dsv41_index|_pack_index_queries|index_block_max",
+   "component": "^extend$"
+  },
+  {
+   "part": "dense projections",
+   "kernel": "gluon_mm_mxfp8|Cijk_|hipblaslt|gemm|_host_mxfp8_row_gather",
+   "component": "^extend$"
+  },
+  {
+   "part": "sampling+verification",
+   "kernel": "argmax|_apply_stop|_verify|softcap|_write_synthetic",
+   "component": "^extend$"
+  },
+  {
+   "part": "norms+elementwise",
+   "kernel": "mhc|rmsnorm|_rope_inplace|quantize_fp8|elementwise_kernel|CatArray|_scatter_gather|vectorized_gather|reduce_kernel|_engram|ngram",
+   "component": "^extend$"
+  },
+  {
+   "part": "glue",
+   "kernel": "rocclr|_prep_tape|compute_position|rocprim|searchsorted|radixSort|_gather_kernel|_group_slots|_copy_page_table|_embedding|compute_cuda_kernel|_dspark_|_block_|_expand_|_zero_page|_selection_table|^_pack_kernel$|_copy_duplicate_rows|fill_reverse_indices|warpMergeSort|distribution_elementwise|indexSelectSmallIndex|_index_select_all",
+   "component": "^extend$"
+  }
+ ],
+ "rows": [
+  "K1",
+  "K2",
+  "attention",
+  "indexer+topk",
+  "routed experts",
+  "expert dispatch",
+  "expert combine",
+  "router",
+  "shared expert",
+  "dense projections",
+  "all-reduce/communication",
+  "peer wait (in collectives)",
+  "norms+elementwise",
+  "sampling+verification",
+  "DSpark draft",
+  "glue",
+  "idle gaps",
+  "other"
+ ],
+ "default": "other"
+}
