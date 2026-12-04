@@ -191,7 +191,13 @@ model and fit.
   each interval fit's decode round at REF's median running batch, and the time part whose window share
   exceeds REF's most (`largest_excess`, in seconds per rank of X's window). Each side's `parts_source` says
   how its engine gives each part (`--parts-table`). One label tabulates one engine alone (vLLM: Prometheus
-  parts only, step records as approximate rounds).
+  parts only, step records as approximate rounds). Every pair also gets the rate parts all three engines give
+  (all rounds per rank per second, mean round, tokens per round, round ms per running request, computed prefill
+  and generation tokens per second per rank) with each one's excess over REF in seconds per serving hour per rank
+  (`3600 x (1 - X / REF)`, for a time `3600 x (1 - REF / X)`), ranked (`rate_excess`); a TokenSpeed side at
+  `--decode-log-interval` > 1 takes its generation tokens from `--gap-generation LABEL=AGGREGATE_JSON` (the
+  InferenceX aggregate's `server_metrics.tokens.generation_total`), since its Decode lines carry only the
+  decode-only rounds' tokens.
 - `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency
   gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median
   [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`,

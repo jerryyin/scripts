@@ -706,6 +706,69 @@ def test_gap_table_decode_rounds_are_decode_lines_times_the_interval() -> None:
             assert g["all"]["decode_rounds"] == sum(x["decode_rounds"] for x in g["ranks"].values())
 
 
+def test_gap_table_rate_parts_and_their_excess_per_serving_hour() -> None:
+    """The rate parts every engine gives (all rounds per rank per second, mean round, tokens per round, round per
+    running request, prefill and generation tokens per second per rank), X / REF, and each one's excess in seconds per
+    serving hour, ranked: 3600 x (1 - X / REF), for a time 3600 x (1 - REF / X). vLLM's rounds are its step records and
+    its generation tokens Prometheus'; TokenSpeed's rounds are Prefill/Mix + decode-only rounds and its generation
+    tokens come from --gap-generation (the aggregate's server total), missing without it."""
+    e2e = load("e2e_decompose.py")
+
+    def vrank(steps, ptok, dtok, running):
+        return {"prefill_tokens": ptok, "prefix_cached_share": 0.95, "decode_tokens": dtok, "step_records": steps,
+                "mean_step_record_s": 100.0 / steps, "running_avg": running, "max_running": 2 * running,
+                "acceptance_length": 3.5, "kv_cache_usage": {"p50": 0.5, "max": 0.6}}
+
+    ref = {"engine": "vllm", "label": "v", "server_span_s": 100.0,
+           "ranks": {"0": vrank(1000, 400000.0, 50000.0, 100.0), "1": vrank(1000, 600000.0, 50000.0, 100.0)}}
+    rank = {"prefill_time_s": 60.0, "decode_time_s": 20.0, "idle_s": 0.0, "unattributed_s": 20.0, "peer_wait_s": 0.0,
+            "interval_fit_residual_s": 0.0, "prefill_chunks": 200, "prefill_tokens": 400000, "decode_lines": 5,
+            "decode_tokens_logged": 10000.0, "avg_accept_len_line_mean": 3.5}
+    x = {"engine": "tokenspeed", "label": "t", "server_span_s": 100.0, "decode_log_interval": 40,
+         "ranks": {"0": dict(rank), "1": dict(rank)}}
+    pres = {"w": {"ranks": {"0": {"running": {"median": 80, "max": 90}}, "1": {"running": {"median": 120, "max": 130}}},
+                  "all": {"cached_share": 0.95}}}
+    agg = {"server_metrics": {"tokens": {"generation_total": 60000}}}
+    with tempfile.TemporaryDirectory() as d:
+        pr, px, pp, pa = (Path(d) / n for n in ("v.json", "t.json", "p.json", "agg.json"))
+        pr.write_text(json.dumps([ref])); px.write_text(json.dumps([x])); pp.write_text(json.dumps(pres))
+        pa.write_text(json.dumps(agg))
+        res = e2e.gap_table([("vllm", str(pr), None), ("ts", str(px), str(pp))], {"ts": 60000.0})
+        bare = e2e.gap_table([("vllm", str(pr), None), ("ts", str(px), str(pp))])
+        out = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--gap-table", f"vllm={pr}",
+                              "--gap-table", f"ts={px},{pp}", "--gap-generation", f"ts={pa}"],
+                             capture_output=True, text=True, check=True).stdout
+        try:
+            e2e.gap_table([("vllm", str(pr), None)], {"nope": 1.0})
+        except ValueError as err:
+            assert "nope" in str(err)
+        else:
+            raise AssertionError("an unknown --gap-generation label was not refused")
+    v, t = res["sides"][0]["all"], res["sides"][1]["all"]
+    # vLLM: 2000 step records over 2 ranks x 100 s; 1.1M tokens over them; generation from Prometheus
+    assert v["rounds_total"] == 2000 and v["rounds_per_s_per_rank"] == 10.0 and v["mean_round_ms"] == 100.0
+    assert v["generation_tokens"] == 100000.0 and v["generation_tokens_source"] == e2e.GENERATION_SOURCES["vllm"]
+    assert v["tokens_per_round"] == 1100000.0 / 2000 and v["round_ms_per_running"] == 1.0
+    assert v["prefill_tokens_per_s_per_rank"] == 5000.0 and v["generation_tokens_per_s_per_rank"] == 500.0
+    # TokenSpeed: 2 x 200 Prefill/Mix + 2 x 5 x 40 decode-only rounds = 800; running median (80 + 120) / 2 = 100
+    assert t["rounds_total"] == 800 and t["rounds_per_s_per_rank"] == 4.0 and t["mean_round_ms"] == 250.0
+    assert t["generation_tokens"] == 60000.0 and t["generation_tokens_source"] == e2e.GENERATION_SOURCES["given"]
+    assert t["tokens_per_round"] == (800000 + 60000) / 800 and t["round_ms_per_running"] == 2.5
+    assert bare["sides"][1]["all"]["generation_tokens"] is None and bare["sides"][1]["all"]["tokens_per_round"] is None
+    ex = {r["part"]: r for r in res["rate_excess"][0]["parts"]}
+    assert abs(ex["rounds_per_s_per_rank"]["excess_s_per_hour"] - 3600 * 0.6) < 1e-9
+    assert abs(ex["mean_round_ms"]["excess_s_per_hour"] - 3600 * (1 - 100 / 250)) < 1e-9
+    assert abs(ex["round_ms_per_running"]["excess_s_per_hour"] - 3600 * (1 - 1 / 2.5)) < 1e-9
+    assert abs(ex["prefill_tokens_per_s_per_rank"]["excess_s_per_hour"] - 3600 * (1 - 4000 / 5000)) < 1e-9
+    assert abs(ex["generation_tokens_per_s_per_rank"]["excess_s_per_hour"] - 3600 * (1 - 300 / 500)) < 1e-9
+    assert ex["tokens_per_round"]["excess_s_per_hour"] < 0  # TokenSpeed carries more tokens per round
+    order = [r["excess_s_per_hour"] for r in res["rate_excess"][0]["parts"]]
+    assert order == sorted(order, reverse=True)
+    assert "| 3 | round_ms_per_running | 2.5 | 1 | 2.500 | +2160.0 |" in out, out
+    row = {r["part"]: r for r in res["rows"]}
+    assert row["mean_round_ms"]["values"] == [100.0, 250.0] and row["generation_tokens"]["ratio_to_ref"] == [0.6]
+
+
 def _accept_bench(path, rows):
     """benchmark.json with one result per (phase, tok/s, TTFT ms, TPOT ms, EvalScope summary acceptance), O = 101."""
     results = [{"phase": ph, "concurrency": 1, "summary": {

@@ -338,10 +338,60 @@ def _bins_by_batch(step_ranks):
     return out
 
 
-def gap_parts(run, pressure=None):
+# The rate parts every engine's records give (gap_rates), each with whether a higher value is the faster engine. Their
+# excess (gap_table rate_excess) is in seconds per serving hour per DP rank: of X's hour, the time X would not need if
+# this one rate were REF's, all else equal: 3600 x (1 - X / REF) for a higher-is-better rate, 3600 x (1 - REF / X) for
+# a time. rounds_per_s_per_rank and mean_round_ms are one part (the same rounds and window) and give the same excess.
+RATE_PARTS = {"rounds_per_s_per_rank": True, "mean_round_ms": False, "tokens_per_round": True,
+              "prefill_tokens_per_round": True, "generation_tokens_per_round": True, "round_ms_per_running": False,
+              "prefill_tokens_per_s_per_rank": True, "generation_tokens_per_s_per_rank": True}
+GENERATION_SOURCES = {
+    "given": "exact: --gap-generation (the InferenceX aggregate's server_metrics.tokens.generation_total over the "
+             "profiling window)",
+    "vllm": "exact: Prometheus generation_tokens per engine, summed",
+    "sglang": "exact: Prometheus decode tokens per DP rank, summed",
+    "missing": "missing: TokenSpeed's Decode lines carry only the decode-only rounds' tokens; give --gap-generation"}
+
+
+def gap_rates(eng, window, nranks, allr):
+    """The rate parts of one side over its ranks (RATE_PARTS; mean_round_ms is gap_parts' own): every round of the
+    window (TokenSpeed: Prefill/Mix rounds + decode-only rounds, SGLang: prefill + decode rounds, vLLM: its step
+    records, which hold every step) per rank per second; tokens (computed prefill + generation) per round; the mean round per
+    running request at the side's running median; computed prefill and generation tokens per second per rank."""
+    pre, dec, gen = allr.get("prefill_rounds"), allr.get("decode_rounds"), allr.get("generation_tokens")
+    rounds = dec if eng == "vllm" else (pre + dec if pre is not None and dec is not None else None)
+    ptok = allr.get("prefill_tokens")
+    per = lambda a, b: a / b if a is not None and b else None
+    out = {"rounds_total": rounds, "rounds_source": ("vLLM step records (iteration_tokens_total records)" if eng == "vllm"
+                                                     else "Prefill/Mix rounds + decode-only rounds")}
+    out["rounds_per_s_per_rank"] = per(rounds, (nranks or 0) * (window or 0))
+    out["tokens_per_round"] = per((ptok or 0) + gen, rounds) if gen is not None and ptok is not None else None
+    out["prefill_tokens_per_round"] = per(ptok, rounds)
+    out["generation_tokens_per_round"] = per(gen, rounds)
+    out["round_ms_per_running"] = per(allr.get("mean_round_ms"), allr.get("running_median"))
+    out["prefill_tokens_per_s_per_rank"] = per(ptok, (nranks or 0) * (window or 0))
+    out["generation_tokens_per_s_per_rank"] = per(gen, (nranks or 0) * (window or 0))
+    return out
+
+
+def rate_excess(x, ref):
+    """RATE_PARTS excess of side X over REF (gap_table's sides' "all"), seconds per serving hour per rank, ranked
+    from the largest (X slowest against REF)."""
+    rows = []
+    for p, higher in RATE_PARTS.items():
+        a, r = x.get(p), ref.get(p)
+        if a and r:
+            rows.append({"part": p, "x": a, "ref": r, "ratio_to_ref": a / r,
+                         "excess_s_per_hour": 3600.0 * (1 - (a / r if higher else r / a))})
+    return sorted(rows, key=lambda e: -e["excess_s_per_hour"])
+
+
+def gap_parts(run, pressure=None, generation_tokens=None):
     """Per DP rank and over the ranks, the gap table's parts of one decomposition (this tool's JSON record for one
     run, any --engine) and optionally batch_log.py pressure --json of the same log and window (its one window).
-    Each part names its source: exact, approximate (how) or missing, per engine (engine_logs.parts_table)."""
+    Each part names its source: exact, approximate (how) or missing, per engine (engine_logs.parts_table).
+    generation_tokens: the run's output tokens over the window summed over the ranks from another record
+    (--gap-generation, e.g. the InferenceX aggregate's server generation total), for the rate parts (gap_rates)."""
     import engine_logs
     eng = run.get("engine", "tokenspeed")
     window = run.get("server_span_s")
@@ -465,6 +515,13 @@ def gap_parts(run, pressure=None):
         allr["prefix_cached_share"] = pall.get("cached_share")
     for k in GAP_TIME_PARTS:
         allr[_share(k)] = allr[k] / window if allr[k] is not None and window else None
+    if generation_tokens is not None:
+        allr["generation_tokens"], allr["generation_tokens_source"] = generation_tokens, GENERATION_SOURCES["given"]
+    elif eng in ("vllm", "sglang") and allr["decode_tokens"] is not None:
+        allr["generation_tokens"], allr["generation_tokens_source"] = allr["decode_tokens"], GENERATION_SOURCES[eng]
+    else:
+        allr["generation_tokens"], allr["generation_tokens_source"] = None, GENERATION_SOURCES["missing"]
+    allr.update(gap_rates(eng, window, len(ranks), allr))
     fit = run.get("interval_fit") or {}
     return {"label": run.get("label"), "engine": eng, "window_s": window, "decode_log_interval": interval,
             "ranks": ranks, "all": allr, "step_by_batch": _bins_by_batch((run.get("step_table") or {}).get("ranks")),
@@ -473,11 +530,17 @@ def gap_parts(run, pressure=None):
             "parts_source": {p["part"]: p[eng] for p in engine_logs.parts_table()}}
 
 
-def gap_table(specs):
+def gap_table(specs, generation=None):
     """specs: [(label, decomposition JSON path, pressure JSON path or None)], the first the reference (REF). Per
     part every label's value over the ranks, X / REF for every later label, decode rounds at matched running batch
     (clean Decode-line steps of the same batch in both, and each interval fit's decode round at REF's median
-    running batch), and per later label the time part whose window share exceeds REF's most (largest_excess)."""
+    running batch), per later label the time part whose window share exceeds REF's most (largest_excess), and the
+    rate parts every engine gives (RATE_PARTS) with their excess over REF in seconds per serving hour per rank,
+    ranked (rate_excess). generation: {label: output tokens over the window} (--gap-generation)."""
+    generation = generation or {}
+    unknown = sorted(set(generation) - {label for label, _, _ in specs})
+    if unknown:
+        raise ValueError(f"--gap-generation names labels {unknown} that no --gap-table gives")
     sides = []
     for label, path, ppath in specs:
         with open(path) as f:
@@ -488,7 +551,7 @@ def gap_table(specs):
         if ppath:
             with open(ppath) as f:
                 pressure = json.load(f)
-        g = gap_parts(runs[0], pressure)
+        g = gap_parts(runs[0], pressure, generation.get(label))
         g["label"], g["file"], g["sha256"] = label, path, sha256(path)
         sides.append(g)
     ref = sides[0]
@@ -498,7 +561,7 @@ def gap_table(specs):
              "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "mean_round_ms",
              "running_median",
              "running_max", "queue_time_mean_s", "queue_share_gt0", "queue_max", "kv_use_median", "kv_use_max",
-             "prefix_cached_share", "acceptance"])
+             "prefix_cached_share", "acceptance", "generation_tokens", "rounds_total"] + [p for p in RATE_PARTS if p != "mean_round_ms"])
     for k in keys:
         vals = [s["window_s"] if k == "window_s" else s["all"].get(k) for s in sides]
         ratio = [v / vals[0] if v is not None and vals[0] else None for v in vals[1:]]
@@ -520,10 +583,23 @@ def gap_table(specs):
              for p in GAP_TIME_PARTS if s["all"].get(_share(p)) is not None and ref["all"].get(_share(p)) is not None}
         top = max(d, key=d.get) if d else None
         excess.append({"label": s["label"], "excess_s_at_ref_share": d, "largest": top})
+    rates = [{"label": s["label"], "parts": rate_excess(s["all"], ref["all"])} for s in sides[1:]]
     return {"labels": [s["label"] for s in sides], "sides": sides, "rows": rows, "matched_batch_steps": matched,
             "fit_decode_round_ms_at_ref_running_median": {"running": at, "ms": fit_round,
                                                             "valid": [(s.get("interval_fit") or {}).get("valid") for s in sides]},
-            "largest_excess": excess}
+            "largest_excess": excess, "rate_excess": rates}
+
+
+def aggregate_generation_tokens(path):
+    """Output tokens over the profiling window of an InferenceX aggregate (agentic-cN.json): the server's generation
+    total (server_metrics.tokens.generation_total). Refused when absent. Note: a vLLM run scraped at the router and
+    the engine counts each engine twice there; its decomposition's Prometheus parts are exact instead."""
+    with open(path) as f:
+        agg = json.load(f)
+    v = ((agg.get("server_metrics") or {}).get("tokens") or {}).get("generation_total")
+    if v is None:
+        raise ValueError(f"{path}: no server_metrics.tokens.generation_total")
+    return float(v)
 
 
 def gap_table_markdown(res):
@@ -548,6 +624,13 @@ def gap_table_markdown(res):
         out.append(f"largest excess of {e['label']} over {L[0]} (share difference x {e['label']}'s window, s per rank): "
                    + ", ".join(f"{k} {v:+.1f}" for k, v in sorted(e["excess_s_at_ref_share"].items(), key=lambda kv: -kv[1]))
                    + f" -> {e['largest']}")
+    for e in res.get("rate_excess", []):
+        out += ["", f"rate parts of {e['label']} against {L[0]}, ranked by excess (seconds per serving hour per rank: "
+                "3600 x (1 - X / REF), a time 3600 x (1 - REF / X); rounds/s and mean round ms are one part)",
+                f"| rank | part | {e['label']} | {L[0]} | {e['label']} / {L[0]} | excess s per hour |", "|---|---|---|---|---|---|"]
+        for i, r in enumerate(e["parts"], 1):
+            out.append(f"| {i} | {r['part']} | {fmt(r['x'], '.4g')} | {fmt(r['ref'], '.4g')} | {r['ratio_to_ref']:.3f} | "
+                       f"{r['excess_s_per_hour']:+.1f} |")
     return "\n".join(out) + "\n"
 
 
@@ -1847,6 +1930,11 @@ def main():
                     "value and X / REF, decode step ms at matched running batch, each interval fit's decode round at "
                     "REF's median running batch, and the time part with the largest excess over REF; PRESSURE_JSON is "
                     "batch_log.py pressure --json of the same log and window (running batch, queue share, KV use)")
+    ap.add_argument("--gap-generation", action="append", default=[], metavar="LABEL=AGGREGATE_JSON",
+                    help="with --gap-table: LABEL's output tokens over the window from its InferenceX aggregate "
+                    "(agentic-cN.json server_metrics.tokens.generation_total) for the rate parts; needed for a "
+                    "TokenSpeed side at --decode-log-interval > 1, whose Decode lines carry only the decode-only "
+                    "rounds' tokens (a vLLM or SGLang side has them from Prometheus)")
     ap.add_argument("--point-table", action="extend", nargs="+", default=[], metavar="JSON",
                     help="instead of a decomposition: per run of this tool's JSON(s), busiest rank's chunks x median "
                     "chunk ms, full-batch decode round ms (Decode-line gap / --decode-log-interval, upper median over "
@@ -1880,7 +1968,11 @@ def main():
             label, paths = split_spec(x, "--gap-table")
             path, _, ppath = paths.partition(",")
             specs.append((label, path, ppath or None))
-        res = gap_table(specs)
+        gen = {}
+        for x in a.gap_generation:
+            label, path = split_spec(x, "--gap-generation")
+            gen[label] = aggregate_generation_tokens(path)
+        res = gap_table(specs, gen)
         if a.out_json:
             json.dump(res, open(a.out_json, "w"), indent=1)
         print(gap_table_markdown(res), end="")
