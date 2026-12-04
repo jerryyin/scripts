@@ -89,11 +89,29 @@ class ReferenceRecipeTest(unittest.TestCase):
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
                 self.assertNotIn("VLLM_LOG_STATS_INTERVAL", off["env"])
+                self.assertNotIn("--enable-logging-iteration-details", off["argv"])
                 on = record(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="1")
                 self.assertEqual(on["argv"], off["argv"])
                 self.assertEqual(on["env"], {**off["env"], "VLLM_LOG_STATS_INTERVAL": "1"})
                 self.assertEqual(on["variant"]["log_detail"], "log_stats_interval=1")
                 self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="x").returncode, 2)
+                # RECIPE_ITERATION_DETAILS=on: --enable-logging-iteration-details (one line per engine step with its
+                # GPU-timed elapsed time), before --host; composes with the stats interval
+                it = record(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="on")
+                i = it["argv"].index("--enable-logging-iteration-details")
+                self.assertEqual(it["argv"][:i] + it["argv"][i + 1:], off["argv"])
+                self.assertEqual(it["argv"][i + 1], "--host")
+                self.assertEqual(it["env"], off["env"])
+                self.assertEqual(it["variant"]["log_detail"], "iteration_details")
+                self.assertEqual(it["variant_id"], f"conc={conc},al=off,log=iteration_details")
+                both = record(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="on", RECIPE_LOG_STATS_INTERVAL="1")
+                self.assertEqual(both["argv"], it["argv"])
+                self.assertEqual(both["env"], on["env"])
+                self.assertEqual(both["variant"]["log_detail"], "log_stats_interval=1+iteration_details")
+                self.assertEqual(record(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="off"), off)
+                done = print_argv(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="1")
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("RECIPE_ITERATION_DETAILS must be off or on", done.stderr)
 
     def test_state_dir_is_opt_in_and_recorded(self) -> None:
         """RECIPE_STATE_DIR: off by default (no "state" in the record, which is the published recipe's); set to an

@@ -32,7 +32,8 @@
 # manage_server.py and the reference-engine recipes): every serving/recipes/<model>/{vllm,sglang}-*.sh layout's
 # --print-argv record over RECIPE_CONC (each override block and 3, which none has), RECIPE_SYNTHETIC_ACCEPTANCE
 # (off, 3.51, a refused value) and the engine's opt-in logging variant (RECIPE_DECODE_LOG_INTERVAL /
-# RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), RECIPE_STATE_DIR (an absolute directory at each RECIPE_CONC,
+# RECIPE_LOG_STATS_INTERVAL: off, 1, 40, a refused value), vLLM's RECIPE_ITERATION_DETAILS (on and a refused value at
+# each RECIPE_CONC, ref-<layout>-c<C>-iter-{on,bad}), RECIPE_STATE_DIR (an absolute directory at each RECIPE_CONC,
 # ref-<layout>-c<C>-state, and a refused relative one, ref-<layout>-state-relative), its default, its start-path
 # refusal without MODEL_PATH (OUT_DIR/argv/ref-<layout>-*.{txt,err,rc}), and `serving/manage_server.py run --config C --recipe-root
 # TK_TREE/serving/recipes --emit-job` of every serving/config/<model>/*.json (not the kv-capacity tables in
@@ -130,6 +131,13 @@ toolkit() {
             TMPDIR=/dummy/tmp RECIPE_CONC=$conc RECIPE_SYNTHETIC_ACCEPTANCE=$al $lv=$log
         done
       done
+      # vLLM's opt-in per-step log (--enable-logging-iteration-details) and its refusal
+      if [[ $l == vllm-* ]]; then
+        for log in on bad; do
+          refrec "ref-$l-c$conc-iter-$log" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
+            TMPDIR=/dummy/tmp RECIPE_CONC=$conc RECIPE_ITERATION_DETAILS=$log
+        done
+      fi
     done
     # the opt-in RECIPE_STATE_DIR (an absolute directory; a relative one is refused) at every concurrency
     for conc in 1 2 3 4 8 16 32 64 128 256 384 512 1024; do

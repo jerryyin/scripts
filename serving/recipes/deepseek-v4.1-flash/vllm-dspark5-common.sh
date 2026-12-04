@@ -25,6 +25,15 @@
 #                      VLLM_LOG_STATS_INTERVAL=N (seconds between the periodic stats lines that
 #                      tokenspeed/serving/e2e_decompose.py --engine vllm summarizes; InferenceX's GB200/GB300/B300
 #                      AgentX recipes set 1). It adds no per-step record: vLLM's prefill/decode time stays missing
+#   RECIPE_ITERATION_DETAILS off (default, as InferenceX serves) | on -> --enable-logging-iteration-details
+#                      (vLLM ObservabilityConfig.enable_logging_iteration_details): one INFO line per engine step,
+#                      "Engine NNN: Iteration(i): C context requests, T context tokens, G generation requests,
+#                      N generation tokens, iteration elapsed time: X ms, ...", the elapsed time timed with GPU events
+#                      on the output worker (vllm/v1/worker/iteration_timing.py) when one API server logs (the Rust
+#                      frontend, VLLM_USE_RUST_FRONTEND=1, keeps api_server_count 1) and the executor is mp/uni;
+#                      night 1's image (nightly-9c1d45c2) has the flag; deepseek-v41-flash-8a13616 is vLLM main
+#                      647a76866, which contains 9c1d45c2 (the flag there not yet read in an unpacked runtime). Composes with
+#                      RECIPE_LOG_STATS_INTERVAL: the variant's log_detail joins both with "+"
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
@@ -77,9 +86,17 @@ recipe_base_argv() {
 recipe_synthetic_acceptance() { :; }
 
 recipe_log_detail() {
-  local n=${RECIPE_LOG_STATS_INTERVAL:-off}
-  [[ $n == off ]] && return
-  recipe_check_count RECIPE_LOG_STATS_INTERVAL "$n"
-  recipe_env_set VLLM_LOG_STATS_INTERVAL="$n"
-  RECIPE_LOG_DETAIL_RESOLVED="log_stats_interval=$n"
+  local n=${RECIPE_LOG_STATS_INTERVAL:-off} it=${RECIPE_ITERATION_DETAILS:-off} parts=()
+  if [[ $n != off ]]; then
+    recipe_check_count RECIPE_LOG_STATS_INTERVAL "$n"
+    recipe_env_set VLLM_LOG_STATS_INTERVAL="$n"
+    parts+=("log_stats_interval=$n")
+  fi
+  case $it in
+    off) ;;
+    on) recipe_flag --enable-logging-iteration-details; parts+=(iteration_details) ;;
+    *) echo "RECIPE_ITERATION_DETAILS must be off or on: $it" >&2; exit 2 ;;
+  esac
+  ((${#parts[@]})) || return 0
+  RECIPE_LOG_DETAIL_RESOLVED=$(IFS=+; echo "${parts[*]}")
 }
