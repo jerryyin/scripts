@@ -312,6 +312,7 @@ class RejudgeTest(unittest.TestCase):
 
     EP_LAYOUTS = (  # layout, DP ranks, Cache profile parents, GiB per rank, all at TokenSpeed f6e1f5d2
         ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16", 8, 61113, 183.588),
+        ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c512-mixed-gate10-16", 8, 62438, 187.568),
         ("agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c512-mixed-gate10-16", 4, 49164, 147.692),
     )
 
@@ -323,9 +324,8 @@ class RejudgeTest(unittest.TestCase):
             got = g.kv_expected(table, layout, "unguarded", commit)
             self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
             self.assertEqual(g.kv_expected(table, layout, "unguarded", "b" * 40)["status"], "no-expected-value")
-        # Slot variants are separate layouts (the pool depends on the slots); none is measured yet.
-        for layout in ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c512-mixed-gate10-16",
-                       "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c256-mixed-gate10-16",
+        # Slot variants are separate layouts (the pool depends on the slots); these are not measured yet.
+        for layout in ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c256-mixed-gate10-16",
                        "agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c256-mixed-gate10-16",
                        "agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c128-mixed-gate10-16"):
             self.assertNotIn(layout, table["layouts"])
