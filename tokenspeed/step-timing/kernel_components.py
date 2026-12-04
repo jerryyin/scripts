@@ -15,7 +15,10 @@ the first layer are step glue (input prep, metadata, embedding).
 
 usage: kernel_components.py STEP_KERNELS.csv [--rank R] [--out DIR] [--json FILE] [--tax-us US]
                             [--list-layers I,J,...] [--list-outside]
-                            [--parts parts.json [--wall-us US] [--cus N] [--parts-csv FILE] [--parts-json FILE]]
+                            [--parts parts.json [--region-part REGION=PART] [--wall-us US] [--cus N]
+                             [--parts-csv FILE] [--parts-json FILE]]
+       kernel_components.py PARTS_JSON... --mean-parts OUT [--trim-wall F]
+       kernel_components.py --trace CSV... --parts FILE ... (below)
 Writes layers.csv / kernels.csv into DIR (--out), the component and fold totals to FILE (--json), and prints
 markdown tables: components (ms per step, kernels, summed idle gaps before them, us per target layer), kernels per
 layer type (plain; indexer layers by the checkpoint's compress ratios), and the K1/K2 monokernel fold (launches and
@@ -34,6 +37,15 @@ workgroups, workgroup size, workgroups / --cus, VGPRs, LDS, scratch, waves per C
 workgroups than CUs and their share of the step. --parts-json gets the part totals. --prefill-geometry FILE (an
 analyze_trace.py --symbol-geometry symbol_geometry.csv, e.g. of a phase whose prefill precedes its first step) adds
 each symbol's workgroups before the first step (prefill launches; min/median/max) to the table and the CSV.
+--region-part REGION=PART (a parts file with step regions) makes every kernel of that region one part, ahead of the
+file's rules and outside a hybrid file's position classification: parts-ts-dp2tp2.json with
+--region-part 'decode=decode rows (graph step)' parts a TokenSpeed Mix round's eager extend forward by symbol beside
+its decode rows' graph step as one row (the extend-round floor table of decode_floor.py --extend-tokens).
+--mean-parts OUT PARTS_JSON... (instead of STEP_KERNELS.csv) averages one-step --parts-json files part by part (a
+part missing from a step counts 0; each part's min/max, n_steps and the sources kept; --trim-wall F drops the steps
+whose wall is above F x the median wall), e.g. the decode steps of one running batch picked by batch_log.py
+trace-steps, into one --parts-json for decode_floor.py --ts-parts / --ref-parts. (--trace below sums whole trace
+windows by step type; --mean-parts averages steps chosen outside, by their logged batch or extend shape.)
 
 --trace CSV [CSV ...] (instead of STEP_KERNELS.csv) reads rocprofv3 kernel traces (prof.sh trace PROF_TRACE_OUT files,
 <pid>_kernel_trace.csv) of a busy server traced in --collection-period windows: per GPU agent (one DP rank each) it cuts
@@ -463,6 +475,69 @@ def parts_markdown(totals, summary, table, order, top=30):
                    f"{_fmt(t.get('prefill_launches'))} | {_fmt(t.get('prefill_wg_min'))}/{_fmt(t.get('prefill_wg_median'))}/"
                    f"{_fmt(t.get('prefill_wg_max'))} |")
     return out
+
+
+def mean_parts(paths, out, trim_wall=None):
+    """The part-by-part mean of several --parts-json files (one step each): kernels, traced_ms and net_ms per part
+    (net_ms None when any input has none), the mean of the numeric step summary fields, n_steps, the sources and each
+    part's traced_ms min/max. Parts missing from a step count 0 there. trim_wall F drops the steps whose wall is above
+    F x the median wall first (a step stretched by a peer's prefill or a host stall), listed in 'dropped'. Returns
+    the markdown table's lines."""
+    docs = [json.load(open(p)) for p in paths]
+    dropped = []
+    if trim_wall:
+        walls = sorted(d["step"]["wall_ms"] for d in docs)
+        cut = trim_wall * walls[len(walls) // 2]
+        keep = [(p, d) for p, d in zip(paths, docs) if d["step"]["wall_ms"] <= cut]
+        dropped = [os.path.basename(p) for p, d in zip(paths, docs) if d["step"]["wall_ms"] > cut]
+        paths, docs = [p for p, _ in keep], [d for _, d in keep]
+    n = len(docs)
+    order = list(docs[0].get("rows", []))
+    for d in docs:
+        order += [p for p in d["parts"] if p not in order]
+    parts = {}
+    for p in order:
+        vals = [d["parts"].get(p, dict(kernels=0, traced_ms=0.0, net_ms=0.0)) for d in docs]
+        nets = [v.get("net_ms") for v in vals]
+        tr = [v["traced_ms"] for v in vals]
+        parts[p] = dict(kernels=sum(v["kernels"] for v in vals) / n, traced_ms=sum(tr) / n,
+                        net_ms=None if any(x is None for x in nets) else sum(nets) / n,
+                        traced_ms_min=min(tr), traced_ms_max=max(tr))
+    keys = [k for k, v in docs[0]["step"].items() if isinstance(v, (int, float))]
+    step = {k: sum(d["step"].get(k, 0) for d in docs) / n for k in keys}
+    json.dump(dict(parts=parts, step=step, rows=docs[0].get("rows", order), holds=docs[0].get("holds", {}), n_steps=n,
+                   sources=[os.path.basename(p) for p in paths], dropped=dropped, trim_wall=trim_wall),
+              open(out, "w"), indent=1)
+    L = [f"mean of {n} step(s){f' ({len(dropped)} dropped above {trim_wall:g} x the median wall)' if trim_wall else ''}: wall {step.get('wall_ms', 0):.3f} ms, busy {step.get('busy_ms', 0):.3f} ms, "
+         f"kernels {step.get('kernels', 0):.1f}", "", "| part | kernels/step | traced ms (mean) | min | max |",
+         "|---|---|---|---|---|"]
+    for p in order:
+        v = parts[p]
+        if v["kernels"] or v["traced_ms"]:
+            L.append(f"| {p} | {v['kernels']:.1f} | {v['traced_ms']:.3f} | {v['traced_ms_min']:.3f} | "
+                     f"{v['traced_ms_max']:.3f} |")
+    return L
+
+def region_parts_spec(spec, region_parts):
+    """A copy of parts file spec (read_parts' dict) in which each step region of region_parts ({region: part}, e.g.
+    {"decode": "decode rows (graph step)"}) is one part: a rule ahead of the file's rules, the region left out of a
+    "hybrid" file's position classification (TokenSpeed's layer state machine) and the part first in the rows. A
+    TokenSpeed Mix round with parts-ts-dp2tp2.json and decode = "decode rows (graph step)" is its extend forward by
+    part beside the decode rows' graph step as one row (the extend-round floor table of decode_floor.py)."""
+    if not region_parts:
+        return spec
+    if parts_classifier(spec) not in ("symbol", "hybrid"):
+        raise ValueError("--region-part needs a parts file with step regions (classifier symbol or hybrid)")
+    names = [r["region"] for r in spec.get("regions", ())]
+    unknown = sorted(set(region_parts) - set(names))
+    if unknown:
+        raise ValueError(f"--region-part: no step region {unknown} in the parts file (regions {names})")
+    d = dict(spec)
+    d["parts"] = [{"part": p, "component": f"^{re.escape(r)}$"} for r, p in region_parts.items()] + list(spec["parts"])
+    d["position_regions"] = [r for r in spec.get("position_regions", ()) if r not in region_parts]
+    rows = list(spec.get("rows", []))
+    d["rows"] = [p for p in dict.fromkeys(region_parts.values()) if p not in rows] + rows
+    return d
 
 
 # --trace: whole collection-period windows of a busy server (large-batch decode and prefill-carrying steps)
@@ -1193,7 +1268,19 @@ def trace_markdown(res, top=12):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step_kernels", nargs="?")
+    ap.add_argument("step_kernels", nargs="*",
+                    help="one step_kernels.csv; with --mean-parts OUT, several --parts-json files to average")
+    ap.add_argument("--mean-parts", metavar="OUT",
+                    help="average the positional --parts-json files (one step each, e.g. every decode step of one "
+                    "batch) part by part into OUT, a --parts-json of the mean step with n_steps, the sources and "
+                    "each part's min/max; prints the table")
+    ap.add_argument("--trim-wall", type=float, metavar="F",
+                    help="--mean-parts: drop steps whose wall is above F x the median wall (listed in the output)")
+    ap.add_argument("--region-part", action="append", default=[], metavar="REGION=PART",
+                    help="with --parts (classifier symbol or hybrid): the kernels of step region REGION are one "
+                    "part PART, ahead of the file's rules and outside its position classification (e.g. "
+                    "parts-ts-dp2tp2.json with 'decode=decode rows (graph step)': a Mix round's extend forward "
+                    "by part beside its decode rows); repeatable")
     ap.add_argument("--trace", nargs="+", help="rocprofv3 kernel-trace CSVs of a busy server (windows; see the doc)")
     ap.add_argument("--anchor", help="--trace: regex of a step's first kernel (default: the parts file's 'anchor')")
     ap.add_argument("--window-gap", type=float, default=1.0, help="--trace: s without a kernel that separate windows")
@@ -1226,7 +1313,22 @@ def main():
     ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
+    if a.mean_parts:
+        if not a.step_kernels:
+            ap.error("--mean-parts needs one or more --parts-json files")
+        print("\n".join(mean_parts(a.step_kernels, a.mean_parts, a.trim_wall)))
+        return
+    if len(a.step_kernels) > 1:
+        ap.error("one step_kernels.csv (several files only with --mean-parts)")
+    a.step_kernels = a.step_kernels[0] if a.step_kernels else None
     spec = read_parts(a.parts) if a.parts else {}
+    if a.region_part:
+        if not a.parts:
+            ap.error("--region-part needs --parts")
+        try:
+            spec = region_parts_spec(spec, dict(x.split("=", 1) for x in a.region_part))
+        except ValueError as e:
+            ap.error(str(e))
     if a.trace:
         if not a.parts:
             ap.error("--trace needs --parts")
