@@ -31,6 +31,16 @@ all-reduce; the tokens travel instead in two new parts per layer, "expert dispat
 --dispatch-dtype-bytes, the share (M-1)/M off-rank, sent over M-1 links in parallel) and "expert combine"
 (rows x k x hidden x --combine-dtype-bytes back), each with a latency floor of --ar-hops x --hop-us; the draft's
 experts, dispatch and combine likewise go into "DSpark draft".
+--attn-dp M (M > 1, with --tp 1) is the attention-data-parallel layout with tensor-parallel MoE over the same M ranks
+(TokenSpeed DP2TP2: --attn-tp-size 1 --dense-tp-size 1 --data-parallel-size M --moe-tp-size M; vLLM --data-parallel-size
+M without --enable-expert-parallel): --batch is one rank's batch; attention, indexer, dense projections, router, LM
+head and Markov head are whole per rank (no shard, no head collectives); the routed and shared experts are split M
+ways by columns, and every rank runs its slice for the rows of all M ranks (distinct experts under M x rows routed
+rows, flops of M x rows x top-k routes / M); the MoE's tokens travel in one all-gather (in) and one reduce-scatter
+(out) of rows x hidden x --ar-dtype-bytes per rank per MoE layer, each (M-1)/M of a rank's M x rows block over M-1
+links in parallel plus --ar-hops x --hop-us; the draft's MoE likewise, in "DSpark draft". A prefill-carrying step's
+extend tokens cost the same weights and flops as verify rows: --batch 1 --rows-per-seq T --draft-rows T --context L
+is the floor of T extend tokens of one sequence at context L (compute-bound for T in the thousands).
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -76,7 +86,7 @@ def distinct_experts(n_experts: int, top_k: int, rows: int) -> float:
     return n_experts * (1.0 - (1.0 - top_k / n_experts) ** rows) if rows > 0 else 0.0
 
 
-def classify(name: str, tp: int) -> tuple[str, int, str] | None:
+def classify(name: str, tp: int, moe_tp: int | None = None) -> tuple[str, int, str] | None:
     """(part, shard divisor, kind) of a checkpoint tensor in TokenSpeed's TP layout; None = not in decode.
 
     kind: weight (streamed whole), expert (scaled by distinct experts), gather (rows looked up),
@@ -90,6 +100,7 @@ def classify(name: str, tp: int) -> tuple[str, int, str] | None:
     if name == "norm.weight":
         return ("norms+elementwise", 1, "weight")
     draft = name.startswith("mtp.")
+    moe = moe_tp or tp
     if not (draft or name.startswith("layers.")):
         return ("glue", 1, "weight")
     rules = [
@@ -100,9 +111,9 @@ def classify(name: str, tp: int) -> tuple[str, int, str] | None:
         (r"\.attn\.(wq_a|wkv)\.", "dense projections", 1, "weight"),
         (r"\.attn\.(wq_b|wo_a|wo_b)\.", "dense projections", tp, "weight"),
         (r"\.attn\.attn_sink", "attention", tp, "weight"),
-        (r"\.ffn\.experts\.", "routed experts", tp, "expert"),
+        (r"\.ffn\.experts\.", "routed experts", moe, "expert"),
         (r"\.ffn\.gate\.", "router", 1, "weight"),
-        (r"\.ffn\.shared_experts\.", "shared expert", tp, "weight"),
+        (r"\.ffn\.shared_experts\.", "shared expert", moe, "weight"),
         (r"\.markov_head\.embed\.", "DSpark draft", 1, "gather"),
         (r"\.markov_head\.head\.", "DSpark draft", tp, "weight"),
         (r"\.main_proj\.", "dense projections", 1, "weight"),
@@ -124,8 +135,12 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     ep = args.ep or 1
     if ep > 1 and tp != 1:
         raise ValueError("--ep > 1 is the data-parallel-attention layout: pass --tp 1")
+    adp = getattr(args, "attn_dp", 1) or 1
+    if adp > 1 and (tp != 1 or ep > 1):
+        raise ValueError("--attn-dp > 1 is the attention-DP layout with MoE TP over its ranks: pass --tp 1, no --ep")
     parts = parts_of(ep)
     split = ep if ep > 1 else 1  # ranks the routed experts are split over, whole (the TP layout: 1)
+    mrows = adp  # rows of how many ranks each rank's MoE slice serves (attention-DP + MoE TP: all M ranks')
     rows = B * args.rows_per_seq
     drows = B * args.draft_rows
     H, n_layers = tc["hidden_size"], tc["num_hidden_layers"]
@@ -153,7 +168,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     expert_elems = {"target": 0.0, "draft": 0.0}
     summary: dict[tuple[str, str], list[float]] = {}
     for name, (dt, shape) in tensors.items():
-        c = classify(name, tp)
+        c = classify(name, tp, adp if adp > 1 else None)
         if c is None:
             continue
         part, shard, kind = c
@@ -182,7 +197,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             summary.setdefault((part, "gathers"), [0, 0])[0] += b
             continue
         b = nb / shard
-        f = 2.0 * nrows * elems / shard
+        f = 2.0 * nrows * (mrows if part == "shared expert" else 1) * elems / shard
         add(part, b, f, fdt)
         s = summary.setdefault((part, "weights"), [0, 0])
         s[0] += b
@@ -193,22 +208,24 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
 
     per_layer_expert = expert_bytes["target"] / n_layers if n_layers else 0
     # a rank holds E/split whole experts; all split ranks' rows route into them
-    d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * split) / split
-    if ep > 1:
+    d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * split * mrows) / split
+    if adp > 1:
+        where = f"distinct of {E} experts, each a 1/{adp} slice (rows={rows} x {adp} ranks, top-{K})"
+    elif ep > 1:
         where = f"distinct of its {E // ep} local experts (rows={rows} x {ep} ranks, top-{K} of {E})"
     else:
         where = f"distinct of {E} experts (rows={rows}, top-{K})"
     b = per_layer_expert / E * d_t * n_layers
-    f = 2.0 * rows * K * (expert_elems["target"] / n_layers / E) * n_layers
+    f = 2.0 * rows * mrows * K * (expert_elems["target"] / n_layers / E) * n_layers
     add("routed experts", b, f, "fp4",
         f"{n_layers} layers x {d_t:.1f} {where} x "
-        f"{per_layer_expert / E / 1e6:.3f} MB/expert/GPU (MXFP4 + E8M0 scales, /{tp})")
+        f"{per_layer_expert / E / 1e6:.3f} MB/expert/GPU (MXFP4 + E8M0 scales, /{adp if adp > 1 else tp})")
     d_d = 0.0
     if n_draft:
         per_draft_expert = expert_bytes["draft"] / n_draft / ED
-        d_d = distinct_experts(ED, KD, drows * split) / split
+        d_d = distinct_experts(ED, KD, drows * split * mrows) / split
         add("DSpark draft", per_draft_expert * d_d * n_draft,
-            2.0 * drows * KD * expert_elems["draft"] / n_draft / ED * n_draft, "fp4",
+            2.0 * drows * mrows * KD * expert_elems["draft"] / n_draft / ED * n_draft, "fp4",
             f"draft experts: {n_draft} stages x {d_d:.1f} distinct of {ED // split} (rows={drows}"
             f"{f' x {ep} ranks' if ep > 1 else ''}, top-{KD}) x {per_draft_expert / 1e6:.3f} MB/expert/GPU")
     for (part, what), (bb, ff) in sorted(summary.items()):
@@ -258,6 +275,20 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         return min(nb / link * 1e3 + lat, 2 * (nb / tp) / link * 1e3 + 2 * lat)
     comm = {"all-reduce/communication": (n_target, ar_bytes), "DSpark draft": (n_dr, d_ar_bytes)}
     comm_ms = {}
+    if adp > 1:
+        comm = {}
+        for part, nrows, nl in (("all-reduce/communication", rows, n_layers), ("DSpark draft", drows, n_draft)):
+            for what in ("all-gather", "reduce-scatter"):
+                sent = nrows * H * args.ar_dtype_bytes * (adp - 1)  # a rank's rows to each of the M-1 peers
+                per_link = sent / (adp - 1)
+                ms = nl * (per_link / link * 1e3 + lat)
+                acc[part]["comm_bytes"] += nl * sent
+                acc[part]["comm_count"] += nl
+                comm_ms[part] = comm_ms.get(part, 0.0) + ms
+                acc[part]["terms"].append(
+                    f"MoE {what}: {nl} x {sent:.0f} B (rows {nrows} x {H} x {args.ar_dtype_bytes} B to each of "
+                    f"{adp - 1} peers) over {adp - 1} links of {args.link_gbps} GB/s + {args.ar_hops} hops x "
+                    f"{args.hop_us} us = {(per_link / link * 1e3 + lat) * 1e3:.2f} us each")
     if ep > 1:
         comm = {}
         for part, nrows, nl, dtb in (("expert dispatch", rows, n_layers, args.dispatch_dtype_bytes),
@@ -322,7 +353,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     total["ts_net_ms"] = sum(r["ts_net_ms"] or 0 for r in out) if ts else None
     total["persistent_launches"] = step_launches
     total["persistent_launch_floor_ms"] = step_launches * args.min_kernel_us * 1e-3
-    return {"phase": {"batch": B, "context": L, "tp": tp, "ep": ep, "rows": rows, "draft_rows": drows,
+    return {"phase": {"batch": B, "context": L, "tp": tp, "ep": ep, "attn_dp": adp, "rows": rows, "draft_rows": drows,
                       "distinct_experts_target": d_t, "distinct_experts_draft": d_d},
             "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
                                                        "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us",
@@ -397,6 +428,8 @@ def main(argv=None) -> int:
     p.add_argument("--context", type=int, required=True)
     p.add_argument("--tp", type=int, required=True, help="tensor-parallel degree of the layout")
     p.add_argument("--ep", type=int, default=1, help="expert-parallel degree with data-parallel attention "
+                   "(needs --tp 1; --batch is then per rank): see the module docstring")
+    p.add_argument("--attn-dp", type=int, default=1, help="attention-DP degree with tensor-parallel MoE over its ranks "
                    "(needs --tp 1; --batch is then per rank): see the module docstring")
     p.add_argument("--dispatch-dtype-bytes", type=float, default=2.0,
                    help="--ep: bytes per hidden element a dispatched token carries (2: BF16)")
