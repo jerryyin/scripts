@@ -280,6 +280,29 @@ def test_line_gaps_window_and_summary() -> None:
             assert p.returncode == 2 and "error:" in p.stderr, (bad, p.stderr)
 
 
+def test_line_gaps_warns_on_a_log_without_batch_lines() -> None:
+    """A log with no batch line (only Finish and other lines) gives an empty gap list and a stderr warning naming it,
+    exit 0; a log with batch lines beside it gets no warning and its stdout is unchanged."""
+    empty = [finish(T, "a", 4096, 0), "INFO server started\n", finish_acc(T + 5.0, "b", 3.5)]
+    full = [batch(T, "Prefill", 0, new_token=4096), batch(T + 1.5, "Decode", 0, running_req=1)]
+    with tempfile.TemporaryDirectory() as d:
+        log, ok = Path(d) / "no-batch.log", Path(d) / "server.stderr.log"
+        log.write_text("".join(empty))
+        ok.write_text("".join(full))
+        counts = {}
+        assert batch_log.line_gaps([str(log), str(ok)], 1.0, counts=counts) != []
+        assert counts == {str(log): 0, str(ok): 2}
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "line-gaps", "1.0"]
+        p = subprocess.run(cmd + [str(log)], capture_output=True, text=True)
+        assert (p.returncode, p.stdout) == (0, "\n")
+        assert "warning: no batch line" in p.stderr and str(log) in p.stderr, p.stderr
+        p = subprocess.run(cmd + [str(ok)], capture_output=True, text=True)
+        assert (p.returncode, p.stderr) == (0, "")
+        assert p.stdout == f"server.stderr.log rank 0 Prefill -> Decode {ts(T)} -> {ts(T + 1.5)} 1.50s\n"
+        p = subprocess.run(cmd + [str(log), str(ok)], capture_output=True, text=True)
+        assert p.stderr.count("warning:") == 1 and str(log) in p.stderr and str(ok) not in p.stderr
+
+
 def test_acceptance_by_rid_from_both_finish_line_forms() -> None:
     """One reader for both forms: Accept_num_tokens_avg (0 included: no verify step) and RequestStats acc_len (None
     without speculative decoding gives no value)."""
