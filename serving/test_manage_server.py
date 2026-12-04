@@ -533,7 +533,9 @@ class ManageServerPortTest(unittest.TestCase):
             done = subprocess.run(
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                  "apps/inference_engine_benchmark/tests/test_tools.py", "-k", ORIGINAL_TESTS],
-                cwd=tree, env=env, text=True, capture_output=True)
+                # its own session: amd-tracking's test_a_client_stops_when_its_server_dies signals its process group,
+                # which fails when pytest is not the group's leader (a background script's child, r5-tk-fast)
+                cwd=tree, env=env, text=True, capture_output=True, start_new_session=True)
             self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-2000:])
             print(f"amd-tracking test_tools.py -k '{ORIGINAL_TESTS}' with the port: {done.stdout.splitlines()[-1]}")
 
