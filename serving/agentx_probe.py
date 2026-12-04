@@ -53,6 +53,12 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    probe (calibrated-cut) or a candidate it was judged against: cut (no
                                    calibration), steady (steady(): the records after --ramp-s stand for the rest
                                    of the hour, no calibration) and calibrated-steady
+  points [--min-profile-s S] [--paths] ROOT...
+                                   the validation set: every AgentX aggregate (agentic-cN.json) under the ROOTs
+                                   with its export beside it and a profile (duration_seconds) of at least S
+                                   (default 3000: full points, not probes), one row per distinct export (SHA-256),
+                                   a kept copy (aiperf/) named over a run directory's (find_points()); --paths
+                                   prints only the aggregates, to label CONFIG= for calibrate and validate
 
 --inferencex DIR (default: $INFERENCEX_E2E, else the inferencex-e2e directory of $INFERENCEX_ROOT) is the InferenceX
 checkout's inferencex-e2e directory whose code computes every metric. --json OUT writes the mode's result.
@@ -60,9 +66,11 @@ checkout's inferencex-e2e directory whose code computes every metric. --json OUT
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -114,14 +122,24 @@ def parse_point(text: str, with_config: bool) -> dict:
     agg, _, export = text.partition(",")
     agg = Path(agg)
     if not export:
-        for candidate in (agg.parent / "aiperf" / "profile_export.jsonl",
-                          agg.parent / "result" / "aiperf_artifacts" / "profile_export.jsonl"):
-            if candidate.is_file():
-                export = str(candidate)
-                break
-        else:
+        found = export_beside(agg)
+        if found is None:
             raise SystemExit(f"{agg}: no profile_export.jsonl in aiperf/ or result/aiperf_artifacts/ beside it")
+        export = str(found)
     return {"config": config, "name": point_name(agg), "aggregate": str(agg), "export": export}
+
+
+EXPORT_LAYOUTS = (("aiperf",), ("result", "aiperf_artifacts"))  # a kept point, a run directory
+
+
+def export_beside(agg: Path) -> Path | None:
+    """The aggregate's profile_export.jsonl: aiperf/ beside it (a kept point) or result/aiperf_artifacts/ (a
+    manage_server.py run directory), in that order."""
+    for layout in EXPORT_LAYOUTS:
+        candidate = agg.parent.joinpath(*layout, "profile_export.jsonl")
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 GENERIC_DIRS = {"run", "result", "aiperf", "points", "kept", "runs", "jobs"}
@@ -145,6 +163,62 @@ def unique_names(points: list[dict]) -> None:
             raise SystemExit(f"two points are named {p['name']!r} ({seen[p['name']]}, {p['aggregate']}): "
                              "give each point its own directory name")
         seen[p["name"]] = p["aggregate"]
+
+
+AGGREGATE_NAME = re.compile(r"agentic-c[0-9]+\.json")
+FULL_PROFILE_S = 3000.0  # the shortest duration_seconds read as a full point (a 3600 s profile), not a probe
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def copy_rank(row: dict) -> tuple:
+    """Which of an export's copies find_points() names: a kept point (aiperf/) before a run directory, then the
+    shorter path."""
+    return (Path(row["export"]).parent.name != EXPORT_LAYOUTS[0][-1], len(row["aggregate"]), row["aggregate"])
+
+
+def find_points(roots: list[str], min_profile_s: float = FULL_PROFILE_S) -> list[dict]:
+    """points mode: every InferenceX AgentX aggregate (AGGREGATE_NAME) under ``roots`` (symbolic links to
+    directories not followed, .git skipped) whose export_beside() exists and whose profile, the aggregate's
+    request_metrics.throughput.duration_seconds, is at least ``min_profile_s``; one row per distinct export
+    (SHA-256): a kept copy (aiperf/) over a run directory's, then the shorter path, the others listed as
+    ``copies``. A file of that name that is not an aggregate is skipped. Sorted by concurrency, framework, name."""
+    found: dict[str, dict] = {}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d != ".git")
+            for fname in sorted(f for f in filenames if AGGREGATE_NAME.fullmatch(f)):
+                agg = Path(dirpath) / fname
+                export = export_beside(agg)
+                if export is None:
+                    continue
+                try:
+                    a = json.loads(agg.read_text())
+                    tput = a["request_metrics"]["throughput"]
+                    row = {"aggregate": str(agg), "export": str(export), "name": point_name(agg), "conc": a["conc"],
+                           "gpus": a["num_gpus"], "framework": a.get("framework"),
+                           **{k: a.get(k) for k in ("tp", "ep", "dp_attention", "kv_offloading")},
+                           "duration_s": float(tput["duration_seconds"]),
+                           "total": tput["per_gpu"]["total_tput_tps"], "output": tput["per_gpu"]["output_tput_tps"]}
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                if row["duration_s"] < min_profile_s:
+                    continue
+                sha = sha256_file(export)
+                prev = found.get(sha)
+                if prev is None:
+                    found[sha] = {**row, "export_sha256": sha, "copies": []}
+                elif copy_rank(row) < copy_rank(prev):
+                    found[sha] = {**row, "export_sha256": sha, "copies": sorted([*prev["copies"], prev["aggregate"]])}
+                else:
+                    prev["copies"] = sorted([*prev["copies"], row["aggregate"]])
+    return sorted(found.values(), key=lambda r: (r["conc"], r["framework"] or "", r["name"], r["aggregate"]))
 
 
 def t0_of(records: list[dict]) -> int:
@@ -526,9 +600,29 @@ def main(argv: list[str] | None = None) -> int:
     va.add_argument("--band", action="append", default=[], metavar="LO:HI",
                     help="also summarize the points with LO <= C <= HI (repeatable)")
     va.add_argument("points", nargs="+", metavar="CONFIG=POINT")
+    po = sub.add_parser("points")
+    po.add_argument("--min-profile-s", type=float, default=FULL_PROFILE_S,
+                    help="the shortest profile (duration_seconds) listed (default %(default)g: full points)")
+    po.add_argument("--paths", action="store_true", help="print only the aggregates, one per line")
+    po.add_argument("roots", nargs="+", metavar="ROOT")
     args = ap.parse_args(argv)
-    ix = import_infx(infx_path(args.inferencex))
     status = 0
+    if args.mode == "points":
+        result = find_points(args.roots, args.min_profile_s)
+        if args.paths:
+            print("".join(f"{r['aggregate']}\n" for r in result), end="")
+        else:
+            print("| C | GPUs | framework | TP | EP | DP attention | KV offload | profile s | total tok/s/GPU | "
+                  "output tok/s/GPU | copies | export SHA-256 | name | aggregate |")
+            print("|" + "---|" * 14)
+            for r in result:
+                print(f"| {r['conc']} | {r['gpus']} | {r['framework']} | {r['tp']} | {r['ep']} | {r['dp_attention']} | "
+                      f"{r['kv_offloading']} | {r['duration_s']:.0f} | {r['total']:,.1f} | {r['output']:,.2f} | "
+                      f"{1 + len(r['copies'])} | {r['export_sha256']} | {r['name']} | {r['aggregate']} |")
+        if args.json:
+            args.json.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+        return 0
+    ix = import_infx(infx_path(args.inferencex))
     if args.mode == "verify":
         result = [verify(ix, parse_point(p, False)) for p in args.points]
         for r in result:
