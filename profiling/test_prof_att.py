@@ -95,3 +95,55 @@ def test_all_decoded_writes_no_list(tmp_path: Path) -> None:
     proc = _att_proc(tmp_path, {}, decoded=(True, True))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (tmp_path / "out" / "undecoded_dispatches.txt").exists()
+
+
+def _wrap_proc(tmp_path: Path, mode: str | None, out_base: bool = True) -> subprocess.CompletedProcess:
+    """prof.sh as a launcher stand-in (PROF_WRAP_BIN=echo) with PROF_WRAP_MODE=mode, rocprofv3 stubbed to record its
+    argv and run the command after `--`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "rocprofv3"
+    stub.write_text(
+        "#!/usr/bin/env bash\nset -euo pipefail\n"
+        f'echo "$*" > {tmp_path}/rocprofv3.argv\n'
+        'while [[ $# -gt 0 ]]; do case "$1" in -d) mkdir -p "$2"; shift 2;; --) shift; break;; *) shift;; esac; done\n'
+        '"$@"\n'
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ATT_", "PROF_"))}
+    env.update({"PATH": f"{bin_dir}:{env['PATH']}", "PROF_TRACE_OUT": str(tmp_path / "ktrace"), "PROF_WRAP_BIN": "echo"})
+    if out_base:
+        env["ATT_OUT_BASE"] = str(tmp_path / "att")
+    if mode is not None:
+        env["PROF_WRAP_MODE"] = mode
+    proc = subprocess.run(["bash", str(PROF), "serve", "--x"], env=env, capture_output=True, text=True)
+    if "no ROCm found" in proc.stdout:
+        pytest.skip("no ROCm root on this host")
+    return proc
+
+
+def test_wrap_mode_att_runs_an_att_capture_of_the_launcher(tmp_path: Path) -> None:
+    proc = _wrap_proc(tmp_path, "att")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    argv = (tmp_path / "rocprofv3.argv").read_text()
+    assert "--att-serialize-all true" in argv and argv.rstrip().endswith("-- echo serve --x")
+    assert (tmp_path / "att" / "effective_att_environment.txt").is_file()
+    assert "serve --x" in proc.stdout
+
+
+def test_wrap_mode_defaults_to_trace(tmp_path: Path) -> None:
+    proc = _wrap_proc(tmp_path, None)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    argv = (tmp_path / "rocprofv3.argv").read_text()
+    assert argv.startswith("--kernel-trace") and argv.rstrip().endswith("-- echo serve --x")
+
+
+def test_wrap_mode_unknown_is_refused(tmp_path: Path) -> None:
+    proc = _wrap_proc(tmp_path, "nope")
+    assert proc.returncode == 2 and "PROF_WRAP_MODE" in proc.stderr
+
+
+def test_wrap_mode_att_needs_att_out_base(tmp_path: Path) -> None:
+    proc = _wrap_proc(tmp_path, "att", out_base=False)
+    assert proc.returncode == 2 and "ATT_OUT_BASE" in proc.stderr
+    assert not (tmp_path / "rocprofv3.argv").exists()
