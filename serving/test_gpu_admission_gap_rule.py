@@ -245,21 +245,22 @@ class RejudgeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 g.rejudge_point(point)
 
-    def kv_point(self, root: Path) -> Path:
+    def kv_point(self, root: Path, layout: str = "agentic-dp2tp2-fp8-c384-slots256", commit: str = "b" * 40,
+                 parents: int = 25580, ranks: int = 2) -> Path:
         """make_point with a load window whose only violation is one sampler gap (its samples kept), a stored KV
-        check without an expected value, the server's Cache profile and an emitted job naming its configuration."""
+        check without an expected value, the server's Cache profile (``parents`` on each of ``ranks`` DP ranks,
+        TokenSpeed ``commit``) and an emitted job naming its configuration ``layout``."""
         point = self.make_point(root, window(), keep_samples=True)
         load = window(count=400, gaps={100: 1.706})
         (point / "load-window" / "verdict.json").write_text(json.dumps(g.window_verdict({**META, "load": True}, load)))
         (point / "load-window" / "window.json").write_text(json.dumps({**META, "load": True}))
         (point / "load-window" / "samples.jsonl").write_text("".join(json.dumps(x) + "\n" for x in load))
-        commit = "b" * 40
         (point / "kv-capacity-check.json").write_text(json.dumps({
             "status": "no-expected-value", "reason": "layout None not in the kv-capacity table", "layout": None,
             "start_method": "unguarded", "tokenspeed_commit": commit, "kv_table": "amd-tracking table"}))
-        profile = {"parent_bytes": 3225600, "P": 256, "parents": 25580, "token_capacity": 84579840}
-        (point / "server-capacity.json").write_text(json.dumps({"cache_profiles": [profile, profile]}))
-        (point / "run.emit.json").write_text(json.dumps({"config": "/x/agentic-dp2tp2-fp8-c384-slots256.json"}))
+        profile = {"parent_bytes": 3225600, "P": 256, "parents": parents, "token_capacity": parents * 3306}
+        (point / "server-capacity.json").write_text(json.dumps({"cache_profiles": [profile] * ranks}))
+        (point / "run.emit.json").write_text(json.dumps({"config": f"/x/{layout}.json"}))
         return point
 
     def kv_table(self, root: Path, gib: float) -> Path:
@@ -308,6 +309,41 @@ class RejudgeTest(unittest.TestCase):
                             ("agentic-dp2tp2-fp8-c384-slots256-mixed-gate10-16", 76.844)):
             got = g.kv_expected(table, layout, "unguarded", "b85468084261697acbf23ceea705675b82c67283")
             self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
+
+    EP_LAYOUTS = (  # layout, DP ranks, Cache profile parents, GiB per rank, all at TokenSpeed f6e1f5d2
+        ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16", 8, 61113, 183.588),
+        ("agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c512-mixed-gate10-16", 4, 49164, 147.692),
+    )
+
+    def test_toolkit_kv_table_holds_the_measured_ep_layouts(self) -> None:
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        commit = "f6e1f5d2a72efbe67cdfe96c34462497f435ad74"
+        for layout, _ranks, parents, gib in self.EP_LAYOUTS:
+            self.assertEqual(round(parents * 3225600 / GIB, 3), gib)
+            got = g.kv_expected(table, layout, "unguarded", commit)
+            self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
+            self.assertEqual(g.kv_expected(table, layout, "unguarded", "b" * 40)["status"], "no-expected-value")
+        # Slot variants are separate layouts (the pool depends on the slots); none is measured yet.
+        for layout in ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c512-mixed-gate10-16",
+                       "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c256-mixed-gate10-16",
+                       "agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c256-mixed-gate10-16",
+                       "agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c128-mixed-gate10-16"):
+            self.assertNotIn(layout, table["layouts"])
+
+    def test_rejudge_toolkit_kv_table_matches_a_synthetic_ep_point(self) -> None:
+        table = SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json"
+        commit = "f6e1f5d2a72efbe67cdfe96c34462497f435ad74"
+        for layout, ranks, parents, gib in self.EP_LAYOUTS:
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                point = self.kv_point(Path(tmp), layout, commit, parents, ranks)
+                verdict = g.rejudge_point(point, kv_table=table)["points"]["agentic-c1"]
+                check = verdict["conditions"]["kv_capacity"]["check"]
+                self.assertEqual((check["status"], check["layout"], check["kv_pool_gib_min_rank"]),
+                                 ("match", layout, gib))
+                self.assertTrue(verdict["admissible"])
+                short = self.kv_point(Path(tmp) / "short", layout, commit, parents - 200, ranks)
+                self.assertEqual(g.rejudge_point(short, kv_table=table)["points"]["agentic-c1"]["conditions"]
+                                 ["kv_capacity"]["status"], "mismatch")
 
     def test_rejudge_cli_exit_3_when_void(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
