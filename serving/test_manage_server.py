@@ -71,8 +71,8 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"exec python3 {PORT} run", job)
 
     def test_an_emitted_job_refuses_to_start_when_a_tool_changed_since(self) -> None:
-        """The job runs manage_server.py, gpu_admission.py and the recipe by path in a worktree other workers
-        commit to (r2-ref-runs): it checks their SHA-256 against the emission's before anything else."""
+        """The job runs manage_server.py, gpu_admission.py and the recipe by path in a worktree others may
+        commit to: it checks their SHA-256 against the emission's before anything else."""
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
             done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke")
@@ -95,7 +95,7 @@ class ManageServerPortTest(unittest.TestCase):
         """The configurations of InferenceX's vLLM points 448424 (TP2 C=64), 448416 (DP2 C=128), 448419 (DP2 + UMBP
         C=256) and 448422 (DP2 + UMBP C=384) emit a job, all clients: the recipe record is the InferenceX block (agentic.yaml at d490919c),
         the AgentX clients run at the point's concurrency for 600 s and 3600 s with its matrix entry's env, and the
-        job passes the configuration's host-memory need: the Engram tables' larger per-rank share (night 1's vLLM
+        job passes the configuration's host-memory need: the Engram tables' larger per-rank share (vLLM's DP2
         log: 384,014,094 rows x 264 B) rounded up to 10 MB, plus half the UMBP pool at C=256 and C=384, scope host."""
         engram_rank = 384_014_094 * (256 + 256 // 32)
         engram_need = -(-engram_rank // 10_000_000) * 10_000_000
@@ -534,7 +534,7 @@ class ManageServerPortTest(unittest.TestCase):
                 [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                  "apps/inference_engine_benchmark/tests/test_tools.py", "-k", ORIGINAL_TESTS],
                 # its own session: amd-tracking's test_a_client_stops_when_its_server_dies signals its process group,
-                # which fails when pytest is not the group's leader (a background script's child, r5-tk-fast)
+                # which fails when pytest is not the group's leader (e.g. a background script's child)
                 cwd=tree, env=env, text=True, capture_output=True, start_new_session=True)
             self.assertEqual(done.returncode, 0, done.stdout[-4000:] + done.stderr[-2000:])
             print(f"amd-tracking test_tools.py -k '{ORIGINAL_TESTS}' with the port: {done.stdout.splitlines()[-1]}")
