@@ -669,6 +669,29 @@ def test_trace_attribution():
     assert idle["prefill_share_ms"] == pytest.approx(4.0)
 
 
+def test_vllm_dp2_parts_layer():
+    """parts-vllm-dp2.json on one target layer of vLLM's DP2 per-op path (symbols as traced, InferenceX image 9c1d45c2)."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-vllm-dp2.json"))
+    rules, default, _ = kc.load_parts(spec)
+    seq = ["_expand_idx_mapping_kernel", "_hash_ids_kernel",
+           "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT64x96x64_MI16x16x1_SN", "Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU16_VW4",
+           "_kernel", "flydsl_mxpsh_64x128x512_F8_F8_B16_w4_x4_sk1_slrr_wb32x32_pf2", "_silu_and_mul_mxfp8_kernel",
+           "flydsl_mxpsh_64x128x256_F8_F8_B16_w0_x4_sk1_slrr_wb32x32_pf3",
+           "void vllm::moe::topkGatingSoftplusSqrt<6, 384, 4, 8, 64, false, int, int, float>", "ncclDevKernel_Generic_1",
+           "mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x128x256_pm1", "gemm2_a4w4_port_hmax8192", "ncclDevKernel_Generic_1",
+           "flydsl_mxpsh_192x256x128_F8_F8_B16_w0_x4_sk1_slrr_wb32x32_pf2",
+           "void vllm::deepseek_v4_fused_ops::fusedDeepseekV4FullCacheKernel<c10::BFloat16, true, true>",
+           "_sparse_mla_fp8_BLOCK_H_64", "_pa_mqa_logits_mxfp4_kernel", "_hc_head_reduce_store_kernel", "_rejection_kernel",
+           "_prepare_dflash_inputs_kernel", "_silu_and_mul_mxfp8_kernel"]
+    rows = kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in seq], spec), rules, default)
+    got = [r["part"] for r in rows]
+    assert got == ["glue", "dense projections", "router", "router", "shared expert", "shared expert", "shared expert",
+                   "shared expert", "router", "all-reduce/communication", "routed experts", "routed experts",
+                   "all-reduce/communication", "dense projections", "KV cache writes", "attention", "indexer+topk",
+                   "norms+elementwise", "sampling+verification", "DSpark draft", "DSpark draft"]
+    assert spec["step_type_scope"] == "dp" and "KV cache writes" in spec["rows"]
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]
@@ -700,3 +723,20 @@ def test_trace_memory_copies(tmp_path):
     assert d["copies"] == 2 and d["bytes"] == 4_000_000 and d["sum_ms"] == pytest.approx(0.04)
     assert d["union_ms"] == pytest.approx(0.03) and d["gbps"] == pytest.approx(4e6 / 0.03 / 1e6)
 
+
+def test_hybrid_classifier_ts_mix_round():
+    """parts-ts-dp2tp2.json ("hybrid"): the decode graph step of a Mix round by TokenSpeed's layer state machine, the
+    extend forward by symbol, the extend tail as DSpark draft."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp2tp2.json"))
+    rules, default, _ = kc.load_parts(spec)
+    seq = ["fused_decode_input_prep_kernel", "_mhc_init_kernel", "selected_attention", "_apply_stop_conditions_kernel",
+           "compute_position_kernel", "gluon_mxfp4_moe_stage1_kernel", "ncclDevKernel_Generic_1",
+           "gluon_dsv4_prefill_sparse_k32_gfx950", "gluon_mm_mxfp8_gfx950", "_apply_stop_conditions_kernel",
+           "gluon_mxfp4_moe_stage1_kernel"]
+    rows = kc.assign_parts(kc.classify_by_parts([dict(kernel=k, dur_us=1.0) for k in seq], spec), rules, default)
+    comp = [r["component"] for r in rows]
+    assert comp[4:9] == ["extend"] * 5 and comp[9:] == ["extend tail"] * 2
+    assert comp[0] == "step glue (prep, metadata, embed)" and comp[2] == "sparse MLA"
+    parts = [r["part"] for r in rows]
+    assert parts[2] == "attention" and parts[5] == "routed experts" and parts[6] == "all-reduce/communication"
+    assert parts[7] == "attention" and parts[8] == "dense projections" and parts[10] == "DSpark draft"
