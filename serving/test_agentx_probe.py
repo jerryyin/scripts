@@ -6,6 +6,7 @@ skipped.
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -358,7 +359,30 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertEqual(result["difference"], {m: 0.0 for m in AP.METRICS})
             self.assertTrue(result["within"])
             self.assertEqual(result["probe"]["warmup"]["records"], 11)
+            records, _ = self.ix.load(TS384)
+            t0 = min(int(r["metadata"]["credit_issued_ns"]) for r in records)
+            window = result["probe"]["cut_window"]
+            self.assertEqual(window, result["full_point"]["cut_window"])
+            parse = lambda s: datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()  # noqa: E731
+            self.assertAlmostEqual(parse(window["t0_utc"]), t0 / 1e9, places=5)
+            self.assertAlmostEqual(parse(window["cut_end_utc"]) - parse(window["t0_utc"]), 1200.0, places=5)
             self.assertIn("output +0.0% (tolerance 1.7%: within)", done.stdout)
+            self.assertIn(f"window {window['t0_utc']} - {window['cut_end_utc']}", done.stdout)
+            # the window's t0 is the cut's (t0_of the records InferenceX loads): a profiling record that errored,
+            # issued a minute before the first one InferenceX keeps, moves neither the cut nor its window
+            errored = tmp / "errored.jsonl"
+            errored.write_text(json.dumps({"metadata": {"benchmark_phase": "profiling",
+                                                        "credit_issued_ns": t0 - 60 * 10**9,
+                                                        "request_start_ns": t0 - 60 * 10**9,
+                                                        "request_end_ns": t0 - 59 * 10**9},
+                                           "metrics": {}, "error": {"type": "ClientError", "message": "refused"}})
+                               + "\n" + TS384.read_text())
+            with_error = self.point(tmp, "with-error", errored, 384, warmup="fast")
+            done = self.run_tool("--json", str(out), "pair", str(full), str(with_error))
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+            result = json.loads(out.read_text())
+            self.assertEqual(result["difference"], {m: 0.0 for m in AP.METRICS})
+            self.assertEqual(result["probe"]["cut_window"], window)
             done = self.run_tool("--json", str(out), "pair", "--tolerance", "output=0.017", str(full), str(other))
             self.assertEqual(done.returncode, 1, done.stderr)
             result = json.loads(out.read_text())
