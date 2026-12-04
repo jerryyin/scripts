@@ -2358,6 +2358,23 @@ def kv_table_path_of(model: str) -> Path:
     return APP_DIR / "config" / "kv-capacity" / f"{model}.json"
 
 
+# The toolkit's own kv-capacity tables, which hold the layouts measured with the toolkit (serving/config/kv-capacity/).
+TOOLKIT_KV_DIR = Path(__file__).resolve().parent / "config" / "kv-capacity"
+
+
+def kv_table_and_layout(model: str, recipe: str, recipe_env: dict[str, str]) -> tuple[Path | None, str | None]:
+    """The kv-capacity table an emitted job's KV check reads, and the configuration's layout key in it: the
+    toolkit's table when it holds the layout, else amd-tracking's (with the layout when it holds one, else
+    None); (None, None) without either table."""
+    fallback = kv_table_path_of(model)
+    for path in (TOOLKIT_KV_DIR / f"{model}.json", fallback):
+        if path.is_file():
+            layout = GPU_ADMISSION.kv_layout(json.loads(path.read_text(encoding="utf-8")), recipe, recipe_env)
+            if layout is not None:
+                return path, layout
+    return (fallback, None) if fallback.is_file() else (None, None)
+
+
 def model_config_path(model: str) -> Path:
     return APP_DIR / "config" / "models" / f"{model}.json"
 
@@ -2997,11 +3014,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     # Every configuration run opens a load window at the spawn and records the server's KV capacity.
     attention_dp = int((resolved.get("variant") or {}).get("data_parallel_size") or 1)
     argv += ["--load-window", "--attention-dp", str(attention_dp)]
-    kv_table_path = kv_table_path_of(config["model"])
-    if kv_table_path.is_file():
+    kv_table_path, layout = kv_table_and_layout(config["model"], config["recipe"], config["recipe_env"])
+    if kv_table_path is not None:
         argv += ["--kv-table", str(kv_table_path)]
-        table = json.loads(kv_table_path.read_text(encoding="utf-8"))
-        layout = GPU_ADMISSION.kv_layout(table, config["recipe"], config["recipe_env"])
         if layout is not None:
             argv += ["--kv-layout", layout]
     argv += ["--start-method", getattr(args, "start_method", None) or "auto"]
