@@ -143,6 +143,12 @@ def test_wrap_mode_unknown_is_refused(tmp_path: Path) -> None:
     assert proc.returncode == 2 and "PROF_WRAP_MODE" in proc.stderr
 
 
+def test_att_needs_att_out_base(tmp_path: Path) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ATT_")}
+    proc = subprocess.run(["bash", str(PROF), "att", "true"], env=env, capture_output=True, text=True)
+    assert proc.returncode == 2 and "ATT_OUT_BASE" in proc.stderr, proc.stdout + proc.stderr
+
+
 def test_wrap_mode_att_needs_att_out_base(tmp_path: Path) -> None:
     proc = _wrap_proc(tmp_path, "att", out_base=False)
     assert proc.returncode == 2 and "ATT_OUT_BASE" in proc.stderr

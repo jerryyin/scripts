@@ -197,8 +197,8 @@ symmetric multi-rank kernel is enough for a stage split), or archive the capture
 
 **`prof.sh` refuses to start if its output directory already exists.** This is deliberate:
 trace data is never rotated or deleted implicitly. Archive the previous capture before
-taking the next one. Set `ATT_OUT_BASE` to write somewhere else (default
-`/zyin/rocprof_att`).
+taking the next one. `ATT_OUT_BASE` names the capture's directory and is required (exit 2
+without it).
 
 **Never pipe `llc` or `rocprofv3` output into `grep -q` under `set -o pipefail`.** `grep -q`
 exits at its first match, which kills the writer with SIGPIPE; the pipeline reports exit
@@ -216,7 +216,7 @@ grep -q -- "$FLAG" <<<"$out"
 
 | Variable | Effect |
 | --- | --- |
-| `ATT_OUT_BASE` | ATT output directory (default `/zyin/rocprof_att`) |
+| `ATT_OUT_BASE` | ATT output directory (required) |
 | `ATT_CONFIG_PATH` | which config to use (default `att.json` beside `prof.sh`) |
 | `ATT_KERNEL_REGEX` | only trace kernels matching this |
 | `ATT_KERNEL_ITERATION_RANGE` | pick the steady-state dispatch, not a cold warm-up one (counted per kernel, so `.*` with one range takes that dispatch of every kernel) |

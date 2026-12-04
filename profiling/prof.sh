@@ -94,9 +94,12 @@ trace() {
 }
 
 att() {
-  # Where the decoded capture lands. Overridable because /zyin is one machine's scratch
-  # mount; ATT output is large and belongs wherever that machine has room for it.
-  local OUTBASE="${ATT_OUT_BASE:-/zyin/rocprof_att}"
+  # Where the decoded capture lands: required, because ATT output is large and belongs wherever the
+  # host has room for it; no host's scratch mount is a default.
+  if [[ -z "${ATT_OUT_BASE:-}" ]]; then
+    echo "Error: prof.sh att needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
+  fi
+  local OUTBASE="$ATT_OUT_BASE"
 
   resolve_rocm_dir || exit 1
   setup_hip_env
@@ -276,7 +279,6 @@ if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
   case "$wrap_mode" in
     trace) trace "$wrap_bin" "$@" ;;
     att)
-      # As a stand-in there is no caller to name the output: refuse rather than fall back to /zyin.
       if [[ -z "${ATT_OUT_BASE:-}" ]]; then
         echo "Error: PROF_WRAP_MODE=att needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
       fi
