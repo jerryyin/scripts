@@ -57,7 +57,8 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    the probe's cut at T beside the full point's own cut at T, per metric probe / full
                                    - 1, with each point's warmup kind, warmup records and span: the check that a probe
                                    of another warmup kind (InferenceX's fast mode) sees what the full point's first T
-                                   seconds saw; exit 1 when a --tolerance (|probe / full - 1| <= FRACTION) fails
+                                   seconds saw; exit 1 when a --tolerance (|probe / full - 1| <= FRACTION) fails;
+                                   each side's cut window in UTC (cut_window: t0_utc, cut_end_utc) for its stalls
   points [--min-profile-s S] [--paths] ROOT...
                                    the validation set: every AgentX aggregate (agentic-cN.json) under the ROOTs
                                    with its export beside it and a profile (duration_seconds) of at least S
@@ -80,6 +81,7 @@ checkout's inferencex-e2e directory whose code computes every metric. --json OUT
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import hashlib
 import itertools
 import json
@@ -352,6 +354,14 @@ def steady(records: list[dict], gpus: int, seconds: float, ramp_s: float, horizo
     return {"total": tokens / duration / gpus, "output": out_tokens / duration / gpus, "p90": 1000.0 / p90}
 
 
+def cut_window(t0_ns: int, seconds: float) -> dict:
+    """A cut's window in UTC: t0 (CUT_RULE's, the earliest credit_issued_ns of the profiling records InferenceX
+    loads, t0_of) and t0 + seconds, as ISO 8601 strings, for checking server-log stalls and GPU samples over
+    exactly the window a cut measures (batch_log.py line-gaps --window, gpu_activity.py --window)."""
+    utc = lambda ns: dt.datetime.fromtimestamp(ns / 1e9, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # noqa: E731
+    return {"t0_utc": utc(t0_ns), "cut_end_utc": utc(t0_ns + round(seconds * 1e9))}
+
+
 def warmup_span(export: str) -> dict:
     """The AgentX warmup phase of an export (records whose benchmark_phase is set and not profiling): its
     records and its span, first request start to last request end, in seconds (part of a probe's cost)."""
@@ -379,6 +389,7 @@ def load_point(ix, point: dict, cuts: list[float], ramp_s: float | None = None) 
               "p90": ix.interactivity({"benchmark_type": "agentic_traces", "metrics": {
                   f"{s}_{m}": v for m, st in agg["request_metrics"]["latency"].items() for s, v in st.items()}}, "p90")}
     return {**point, "conc": conc, "gpus": gpus, "framework": agg.get("framework"), "full": full,
+            "t0_ns": t0_of(records),
             "aggregate_values": stored, "warmup_kind": warmup_kind(Path(point["aggregate"]), agg),
             "cuts": {f"{c:g}": metrics(ix, cut_records(records, c), gpus) for c in cuts},
             "steady": {f"{c:g}": steady(records, gpus, c, ramp_s) for c in cuts} if ramp_s is not None else {}}
@@ -589,14 +600,16 @@ def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int
 
 def pair(full: dict, probe: dict, key: str, tolerance: dict[str, float]) -> dict:
     """pair mode: the probe's cut at ``key`` seconds beside the full point's own cut there, per metric probe / full
-    - 1, and each tolerance's verdict (|difference| <= the fraction)."""
+    - 1, and each tolerance's verdict (|difference| <= the fraction). Each side carries its cut window in UTC
+    (``cut_window``: t0_utc, cut_end_utc), the window its stalls and evictions are judged over."""
     for field in ("conc", "gpus"):
         if full[field] != probe[field]:
             raise SystemExit(f"pair: the full point's {field} {full[field]} is not the probe's {probe[field]}")
     diff = {m: probe["cuts"][key][m] / full["cuts"][key][m] - 1 for m in METRICS}
     checks = {m: {"tolerance": t, "difference": diff[m], "within": abs(diff[m]) <= t} for m, t in tolerance.items()}
     side = lambda p: {"name": p["name"], "aggregate": p["aggregate"], "warmup_kind": p["warmup_kind"],  # noqa: E731
-                      "warmup": warmup_span(p["export"]), "cut": p["cuts"][key], "full": p["full"]}
+                      "warmup": warmup_span(p["export"]), "cut": p["cuts"][key], "full": p["full"],
+                      "cut_window": cut_window(p["t0_ns"], float(key))}
     return {"cut_s": float(key), "rule": CUT_RULE, "warmup_rule": WARMUP_RULE, "conc": full["conc"],
             "gpus": full["gpus"], "full_point": side(full), "probe": side(probe), "difference": diff,
             "checks": checks, "within": all(c["within"] for c in checks.values())}
@@ -797,7 +810,8 @@ def main(argv: list[str] | None = None) -> int:
         for label, side in (("full point", result["full_point"]), ("probe", result["probe"])):
             w, k = side["warmup"], side["warmup_kind"]
             print(f"  {label:>10} {side['name']}: warmup {k['kind']} ({k['source']}; {w['records']} records, "
-                  f"{w['span_s'] or 0:.0f} s) cut " + " ".join(f"{m} {side['cut'][m]:,.2f}" for m in METRICS))
+                  f"{w['span_s'] or 0:.0f} s) cut " + " ".join(f"{m} {side['cut'][m]:,.2f}" for m in METRICS)
+                  + f" window {side['cut_window']['t0_utc']} - {side['cut_window']['cut_end_utc']}")
         print("  probe / full point - 1: " + " ".join(
             f"{m} {pct(d)}" + (f" (tolerance {100 * result['checks'][m]['tolerance']:g}%: "
                               f"{'within' if result['checks'][m]['within'] else 'OUTSIDE'})" if m in result["checks"] else "")
