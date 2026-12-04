@@ -46,6 +46,11 @@
 #   GPU_IDS                                required to start (exported as HIP_VISIBLE_DEVICES)
 #   RECIPE_CONC        1 (default) | a concurrency of the layout's override blocks
 #   RECIPE_ENGINE_PORT the engine's own port behind a frontend (default SERVER_PORT + 1)
+#   <ENGINE>_ENGINE_WRAP  off (default) | a command prefix (words split on blanks) put before the engine's Python
+#                      for the engine process only, never the service or the frontend, e.g.
+#                      VLLM_ENGINE_WRAP="<toolkit>/profiling/prof.sh trace" with PROF_TRACE_OUT (and PROF_TRACE_EXTRA)
+#                      for a rocprofv3 kernel trace of the engine and its ranks behind a router; logged as
+#                      "recipe: engine wrap: ..." on stderr at start; absent from --print-argv and the record
 #   RECIPE_STATE_DIR   off (default: every engine state and cache where the runtime's env and the engines put
 #                      them; an image runtime's runtime.env exports HOME=<runtime>/rootfs/root, and aiter writes
 #                      its JIT modules and FlyDSL cache into its package directory when that is writable, so the
@@ -264,7 +269,7 @@ recipe_supervise() {
     done
     echo "recipe: service ready after ${waited} s" >&2
   fi
-  ( export "${RECIPE_ENV[@]}"; exec "$python" "${RECIPE_ARGV[@]}" ) &
+  ( export "${RECIPE_ENV[@]}"; exec "${RECIPE_ENGINE_WRAP_ARGV[@]}" "$python" "${RECIPE_ARGV[@]}" ) &
   engine_pid=$!
   pids+=("$engine_pid")
   if ((${#RECIPE_FRONTEND[@]})); then
@@ -330,6 +335,12 @@ recipe_main() {
   fi
   local python=${!python_var:-${RT_PYTHON:-}}
   [[ -n $python ]] || { echo "Set ${python_var} or ${env_file}" >&2; exit 2; }
+  local wrap_var=${RECIPE_ENGINE}_ENGINE_WRAP
+  RECIPE_ENGINE_WRAP_ARGV=()
+  if [[ -n ${!wrap_var:-} ]]; then
+    read -r -a RECIPE_ENGINE_WRAP_ARGV <<< "${!wrap_var}"
+    echo "recipe: engine wrap: ${RECIPE_ENGINE_WRAP_ARGV[*]}" >&2
+  fi
   if [[ -n ${RECIPE_STATE_DIR:-} ]]; then
     recipe_state_seed "$python"
   fi
@@ -341,5 +352,5 @@ recipe_main() {
     recipe_supervise "$python"
   fi
   export "${RECIPE_ENV[@]}"
-  exec "$python" "${RECIPE_ARGV[@]}"
+  exec "${RECIPE_ENGINE_WRAP_ARGV[@]}" "$python" "${RECIPE_ARGV[@]}"
 }

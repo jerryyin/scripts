@@ -434,6 +434,29 @@ class SupervisorTest(unittest.TestCase):
                 out = proc.communicate()[0] if proc.stdout else ""
             self.assertIn("recipe-resolved {", out)
 
+    def test_engine_wrap_prefixes_the_engine_only(self) -> None:
+        """VLLM_ENGINE_WRAP (e.g. the toolkit's profiling/prof.sh trace) runs before the engine's Python, never before
+        the UMBP service or the router."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            wrap = tmp / "wrap"
+            wrap.write_text('#!/usr/bin/env bash\necho "wrap $1 $3 $4" >> "$FAKE_LOG"\nshift\nexec "$@"\n')
+            wrap.chmod(0o755)
+            proc = self.start(tmp, VLLM_ENGINE_WRAP=f"{wrap} trace")
+            try:
+                self.wait_for(tmp / "log", "engine ")
+                self.wait_for(tmp / "log", "router PYTHONPATH=/opt/router")
+                lines = (tmp / "log").read_text().splitlines()
+                wraps = [l for l in lines if l.startswith("wrap ")]
+                self.assertEqual(wraps, [f"wrap trace -m vllm.entrypoints.cli.main"], lines)
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.wait(timeout=30)
+            finally:
+                if self.group_alive(proc.pid):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out = proc.communicate()[0] if proc.stdout else ""
+            self.assertIn(f"recipe: engine wrap: {wrap} trace", out)
+
     def test_a_child_that_exits_ends_the_recipe_with_its_status(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
