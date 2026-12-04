@@ -740,3 +740,92 @@ def test_hybrid_classifier_ts_mix_round():
     parts = [r["part"] for r in rows]
     assert parts[2] == "attention" and parts[5] == "routed experts" and parts[6] == "all-reduce/communication"
     assert parts[7] == "attention" and parts[8] == "dense projections" and parts[10] == "DSpark draft"
+
+
+# One TokenSpeed Mix round (agentic-dp2tp2, b8546808): the decode rows' graph step, then the eager extend forward of
+# the new tokens from compute_position_kernel, then its tail from the extend forward's stop conditions.
+TS_MIX_STEP = [
+    ("fused_decode_input_prep_kernel", "decode rows (graph step)"), ("_prep_tape_kernel", "decode rows (graph step)"),
+    ("gluon_mxfp4_moe_stage1_kernel", "decode rows (graph step)"),
+    ("_apply_stop_conditions_kernel", "decode rows (graph step)"),
+    ("compute_position_kernel", "glue"), ("_prep_tape_kernel", "glue"), ("_vocab_shard_embedding_kernel", "glue"),
+    ("_mhc_init_kernel", "norms+elementwise"), ("gluon_mm_mxfp8_gfx950", "dense projections"),
+    ("_rmsnorm_fp8_group32_ue8m0", "norms+elementwise"), ("gluon_dsv41_index_qtile_gfx950", "indexer+topk"),
+    ("gluon_dsv41_index_topk_select_gfx950", "indexer+topk"), ("_swa_rope_insert", "attention"),
+    ("gluon_dsv4_prefill_sparse_k32_gfx950", "attention"), ("gluon_dsv41_selected_attention_gfx950", "attention"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT352x224x64_MI16x16x1", "dense projections"),
+    ("void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::softplus_kernel", "router"),
+    ("void at::native::sbtopk::gatherTopK<float, unsigned int, 2, false>", "router"),
+    ("ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<5120ul>)", "all-reduce/communication"),
+    ("_moe_sorting_stage1_kernel", "routed experts"), ("gluon_mxfp4_moe_stage1_kernel", "routed experts"),
+    ("_silu_and_mul_fp8_group32_ue8m0", "routed experts"), ("gluon_mxfp4_moe_stage2_1x2_kernel", "routed experts"),
+    ("gluon_mhc_post_gfx950", "norms+elementwise"), ("__amd_rocclr_copyBuffer", "glue"),
+    ("gluon_argmax_split_fixed_block_gfx950", "sampling+verification"),
+    ("_apply_stop_conditions_kernel", "DSpark draft"), ("gluon_mxfp4_moe_stage1_kernel", "DSpark draft"),
+]
+
+
+def test_region_part_ts_mix_round_extend_forward(tmp_path):
+    """parts-ts-dp2tp2.json with --region-part 'decode=decode rows (graph step)': the decode rows' graph step is one
+    part (no layer state machine), the extend forward's kernels go to the fixed parts by symbol (the RCCL MoE
+    all-gather/reduce-scatter, the eager torch router, prefill sparse MLA, the indexer), and the tail after the extend
+    forward's stop conditions is the DSpark draft; the part leads the rows."""
+    path = os.path.join(HERE, "parts-ts-dp2tp2.json")
+    spec = kc.region_parts_spec(kc.read_parts(path), {"decode": "decode rows (graph step)"})
+    assert kc.parts_classifier(spec) == "hybrid" and spec["position_regions"] == []
+    rows, rules, default, order = _parts(_rows([n for n, _ in TS_MIX_STEP]), spec)
+    assert [r["component"] for r in rows] == ["decode"] * 4 + ["extend"] * 22 + ["extend tail"] * 2
+    assert [r["part"] for r in rows] == [p for _, p in TS_MIX_STEP]
+    assert order[0] == "decode rows (graph step)" and "idle gaps" in order
+    with pytest.raises(ValueError):
+        kc.region_parts_spec(kc.read_parts(path), {"prefill": "x"})
+    with pytest.raises(ValueError):
+        kc.region_parts_spec(kc.read_parts(os.path.join(HERE, "parts.json")), {"decode": "x"})
+    step = tmp_path / "step_kernels.csv"
+    _write_step(step, rows)
+    pj = tmp_path / "parts.json"
+    subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), str(step), "--parts", path,
+                    "--region-part", "decode=decode rows (graph step)", "--wall-us", str(5.0 * len(rows)),
+                    "--parts-json", str(pj)], check=True, capture_output=True)
+    doc = json.load(open(pj))
+    totals = doc["parts"]
+    assert totals["decode rows (graph step)"]["kernels"] == 4 and totals["routed experts"]["kernels"] == 4
+    assert doc["rows"][0] == "decode rows (graph step)"
+
+
+def test_mean_parts(tmp_path):
+    """--mean-parts averages one-step --parts-json files part by part (a part missing in a step counts 0) and
+    keeps min/max, n_steps and the sources."""
+    docs = [dict(parts={"attention": dict(kernels=2, traced_ms=1.0, net_ms=0.9), "idle gaps": dict(kernels=0,
+                 traced_ms=0.5, net_ms=None)}, step=dict(wall_ms=4.0, busy_ms=3.5, kernels=10), rows=["attention",
+                 "idle gaps"], holds={}),
+            dict(parts={"attention": dict(kernels=4, traced_ms=3.0, net_ms=2.7), "router": dict(kernels=1,
+                 traced_ms=0.2, net_ms=0.1), "idle gaps": dict(kernels=0, traced_ms=1.5, net_ms=None)},
+                 step=dict(wall_ms=6.0, busy_ms=4.5, kernels=20), rows=["attention", "idle gaps"], holds={})]
+    paths = []
+    for i, d in enumerate(docs):
+        p = tmp_path / f"p{i}.json"
+        p.write_text(json.dumps(d))
+        paths.append(str(p))
+    out = tmp_path / "mean.json"
+    r = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), *paths, "--mean-parts", str(out)],
+                       check=True, capture_output=True, text=True)
+    m = json.load(open(out))
+    assert m["n_steps"] == 2 and m["sources"] == ["p0.json", "p1.json"]
+    assert m["parts"]["attention"] == dict(kernels=3.0, traced_ms=2.0, net_ms=1.8, traced_ms_min=1.0, traced_ms_max=3.0)
+    assert m["parts"]["router"]["traced_ms"] == 0.1 and m["parts"]["router"]["traced_ms_min"] == 0.0
+    assert m["parts"]["idle gaps"]["net_ms"] is None
+    assert m["step"]["wall_ms"] == 5.0 and m["step"]["kernels"] == 15
+    assert "| attention | 3.0 | 2.000 | 1.000 | 3.000 |" in r.stdout
+    out2 = tmp_path / "trim.json"
+    subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), *paths, "--mean-parts", str(out2),
+                    "--trim-wall", "1.1"], check=True, capture_output=True, text=True)
+    t = json.load(open(out2))
+    # walls 4 and 6: the median (upper middle) is 6, so nothing lies above 6.6
+    assert t["n_steps"] == 2 and t["dropped"] == []
+    out3 = tmp_path / "trim3.json"
+    subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), *paths, paths[0], "--mean-parts",
+                    str(out3), "--trim-wall", "1.2"], check=True, capture_output=True, text=True)
+    t3 = json.load(open(out3))
+    # walls 4, 6, 4: median 4, cut 4.8 drops the 6 ms step
+    assert t3["n_steps"] == 2 and t3["dropped"] == ["p1.json"] and t3["parts"]["attention"]["traced_ms"] == 1.0
