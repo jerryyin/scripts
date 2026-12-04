@@ -2999,18 +2999,54 @@ def rejudge_window(directory: Path, samples_path: Path | None = None) -> dict:
     return {**verdict, "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
 
 
-def point_layout(point: Path) -> str | None:
-    """The kv-capacity layout key of a kept point: the stem of the serving configuration its emitted job names
-    (the first *.emit.json with "config"; a kv-capacity table names a configuration's layout by that stem), None
-    when the point holds no such record."""
-    for emit in sorted(Path(point).glob("*.emit.json")):
+JOB_CONFIG_HEADER = "# config: "  # manage_server.py JOB's header: "# config: <path> sha256 <hex>"
+
+
+def point_layout_source(point: Path) -> tuple[str | None, str | None]:
+    """(layout, source) of a kept point: the kv-capacity layout key is the stem of the serving configuration
+    its emitted job names (a kv-capacity table names a configuration's layout by that stem). Sources, first
+    found: the emit record's "config" (*.emit.json, then emit.json; manage_server.py run --emit-job's stdout
+    as keep_point.sh copies it), else the emitted job's own "# config: <path> sha256 <hex>" header line (*.job,
+    then a file named job). source is "<file name>" or "<file name> # config: header"; (None, None) when the
+    point holds no such record."""
+    point = Path(point)
+    records = sorted(point.glob("*.emit.json")) + [point / "emit.json"]
+    for emit in records:
+        if not emit.is_file():
+            continue
         try:
             config = json.loads(emit.read_text(encoding="utf-8")).get("config")
         except (OSError, ValueError, AttributeError):
             continue
         if config:
-            return Path(config).stem
-    return None
+            return Path(config).stem, emit.name
+    for job in sorted(point.glob("*.job")) + [point / "job"]:
+        if not job.is_file():
+            continue
+        try:
+            with job.open(encoding="utf-8", errors="replace") as handle:
+                head = [next(handle, "") for _ in range(10)]
+        except OSError:
+            continue
+        for line in head:
+            if line.startswith(JOB_CONFIG_HEADER):
+                config = line[len(JOB_CONFIG_HEADER):].rstrip("\n").rsplit(" sha256 ", 1)[0].strip()
+                if config:
+                    return Path(config).stem, f"{job.name} {JOB_CONFIG_HEADER.strip()} header"
+    return None, None
+
+
+def point_layout(point: Path, warn: bool = True) -> str | None:
+    """The kv-capacity layout key of a kept point (point_layout_source), None when the point holds no emit
+    record (*.emit.json, emit.json) and no emitted job with a "# config:" header; ``warn``: say so on stderr."""
+    import sys
+
+    layout, _source = point_layout_source(point)
+    if layout is None and warn:
+        print(f"gpu_admission: no layout source in {point} (no *.emit.json or emit.json with \"config\", no *.job "
+              f"with a '{JOB_CONFIG_HEADER.strip()}' header); the KV check falls back to the stored layout",
+              file=sys.stderr, flush=True)
+    return layout
 
 
 def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path | str,
@@ -3023,12 +3059,14 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     stored = stored or {}
     cap_path = Path(point) / "server-capacity.json"
     capacity = json.loads(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
-    layout = point_layout(point) or stored.get("layout")
+    found = point_layout(point)
+    layout = found or stored.get("layout")
     expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
     check = kv_capacity_check(capacity, expected)
     check["kv_table"] = str(table_path)
-    check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from": "emitted job's config stem"
-                          if point_layout(point) else "stored check", "stored_status": stored.get("status"),
+    check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from":
+                          f"emitted job's config stem ({point_layout_source(point)[1]})" if found
+                          else "stored check", "stored_status": stored.get("status"),
                           "stored_kv_table": stored.get("kv_table")}
     return check
 
