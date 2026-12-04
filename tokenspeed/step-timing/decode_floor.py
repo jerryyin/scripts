@@ -38,9 +38,21 @@ head and Markov head are whole per rank (no shard, no head collectives); the rou
 ways by columns, and every rank runs its slice for the rows of all M ranks (distinct experts under M x rows routed
 rows, flops of M x rows x top-k routes / M); the MoE's tokens travel in one all-gather (in) and one reduce-scatter
 (out) of rows x hidden x --ar-dtype-bytes per rank per MoE layer, each (M-1)/M of a rank's M x rows block over M-1
-links in parallel plus --ar-hops x --hop-us; the draft's MoE likewise, in "DSpark draft". A prefill-carrying step's
-extend tokens cost the same weights and flops as verify rows: --batch 1 --rows-per-seq T --draft-rows T --context L
-is the floor of T extend tokens of one sequence at context L (compute-bound for T in the thousands).
+links in parallel plus --ar-hops x --hop-us; the draft's MoE likewise, in "DSpark draft" (per MoE layer of the
+extend round below, its own rows: CED narrowing included).
+--extend-tokens N makes the phase an extend (prefill or mixed) round instead of a decode step: N new prompt tokens of
+--extend-seqs S sequences (N/S each), each after --prefix P cached tokens (default --context), with --batch decode
+requests riding in the same round (0: a pure prefill round; their verify rows and DSpark draft as in a decode step).
+Its rows are N + batch x rows-per-seq; weights are read once; the LM head computes S + batch x rows-per-seq rows;
+the CED decoder (the config's candidate_source_layer_id on: that layer's FFN and every later layer) runs only on
+S x --extend-decoder-rows + batch x rows-per-seq rows (TokenSpeed models/deepseek_v41.py: each prompt's last window
+plus every decode row), its routed experts on the distinct experts of those rows;
+a new token attends the SWA window and min(index_topk, (P + N/S/2)/ratio) compressed rows (its mean position), and
+the sparse-MLA KV bytes are each sequence's distinct rows, min(N/S x selected, (P + N/S)/ratio) compressed and
+window + N/S SWA rows, read once; the indexer scores (P + N/S/2)/ratio rows per new token on full-scan layers and
+min(candidates, that) on candidate layers, reading each sequence's index K rows once (the scores are not
+materialized: a fused top-k); the round writes its new tokens' SWA, compressed and index rows. With --attn-dp M,
+--batch and --extend-tokens are one rank's and every rank is taken to run the same round.
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -141,9 +153,21 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     parts = parts_of(ep)
     split = ep if ep > 1 else 1  # ranks the routed experts are split over, whole (the TP layout: 1)
     mrows = adp  # rows of how many ranks each rank's MoE slice serves (attention-DP + MoE TP: all M ranks')
-    rows = B * args.rows_per_seq
+    N, S = args.extend_tokens, max(args.extend_seqs, 1)
+    P = args.prefix if args.prefix is not None else L
+    n_seq = N / S if N else 0.0  # new tokens per extending sequence
+    rows = B * args.rows_per_seq + N
+    head_rows = (S + B * args.rows_per_seq) if N else rows
     drows = B * args.draft_rows
     H, n_layers = tc["hidden_size"], tc["num_hidden_layers"]
+    # CED: the layers from the candidate source on run only on the decoder view's rows (each extending sequence's
+    # last window, --extend-decoder-rows, and every decode row); the candidate source layer takes all rows into its
+    # attention and narrows before its FFN. A decode step keeps every row in every layer.
+    cs = tc.get("candidate_source_layer_id", n_layers) if N else n_layers
+    narrow = min(S * args.extend_decoder_rows, N) + B * args.rows_per_seq
+    rows_attn = [rows if l <= cs else narrow for l in range(n_layers)]
+    rows_ffn = [rows if l < cs else narrow for l in range(n_layers)]
+    q_ext = [N if l <= cs else min(S * args.extend_decoder_rows, N) for l in range(n_layers)]
     E, K = tc["n_routed_experts"], tc["num_experts_per_tok"]
     ED, KD = tc.get("dspark_n_routed_experts", E), tc.get("dspark_num_experts_per_tok", K)
     heads_local = tc["num_attention_heads"] // tp
@@ -177,6 +201,12 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         elems = 0 if is_scale or len(shape) < 2 else numel(shape) * (2 if dt in ("I8", "U8") else 1)
         fdt = {"F8_E4M3": "fp8", "I8": "fp4", "U8": "fp4", "F32": "fp32"}.get(dt, "bf16")
         nrows = drows if name.startswith("mtp.") else rows
+        m = re.match(r"layers\.(\d+)\.", name)
+        if m and int(m.group(1)) < n_layers:
+            li = int(m.group(1))
+            nrows = rows_ffn[li] if part in ("routed experts", "shared expert", "router") else rows_attn[li]
+        if kind == "head":
+            nrows = head_rows
         if kind == "expert":
             key = "draft" if name.startswith("mtp.") else "target"
             expert_bytes[key] += nb / shard
@@ -197,7 +227,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             summary.setdefault((part, "gathers"), [0, 0])[0] += b
             continue
         b = nb / shard
-        f = 2.0 * nrows * (mrows if part == "shared expert" else 1) * elems / shard
+        f = 2.0 * nrows * (mrows if ".shared_experts." in name else 1) * elems / shard  # target's and draft's
         add(part, b, f, fdt)
         s = summary.setdefault((part, "weights"), [0, 0])
         s[0] += b
@@ -208,15 +238,19 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
 
     per_layer_expert = expert_bytes["target"] / n_layers if n_layers else 0
     # a rank holds E/split whole experts; all split ranks' rows route into them
-    d_t = args.distinct_experts if args.distinct_experts is not None else distinct_experts(E, K, rows * split * mrows) / split
+    d_l = [args.distinct_experts if args.distinct_experts is not None
+           else distinct_experts(E, K, rows_ffn[l] * split * mrows) / split for l in range(n_layers)]
+    d_t = sum(d_l) / n_layers if n_layers else 0.0
     if adp > 1:
         where = f"distinct of {E} experts, each a 1/{adp} slice (rows={rows} x {adp} ranks, top-{K})"
     elif ep > 1:
         where = f"distinct of its {E // ep} local experts (rows={rows} x {ep} ranks, top-{K} of {E})"
     else:
         where = f"distinct of {E} experts (rows={rows}, top-{K})"
-    b = per_layer_expert / E * d_t * n_layers
-    f = 2.0 * rows * mrows * K * (expert_elems["target"] / n_layers / E) * n_layers
+    b = per_layer_expert / E * sum(d_l)
+    f = 2.0 * sum(rows_ffn) * mrows * K * (expert_elems["target"] / n_layers / E)
+    if N and cs < n_layers:
+        where += f"; CED: layers {cs}.. on {narrow} rows ({d_l[-1]:.1f} distinct), d_t is the layer mean"
     add("routed experts", b, f, "fp4",
         f"{n_layers} layers x {d_t:.1f} {where} x "
         f"{per_layer_expert / E / 1e6:.3f} MB/expert/GPU (MXFP4 + E8M0 scales, /{adp if adp > 1 else tp})")
@@ -236,28 +270,55 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     attn_dot = 2.0 * 2 * d_head  # QK and PV, 2 flops per MAC
     kv_b = kv_f = 0.0
     n_ratio = {0: 0, 1: 0, 2: 0}
+    drows_v = B * args.rows_per_seq  # the decode requests' verify rows (all rows in a decode step)
     for layer, r in enumerate(ratios):
         n_ratio[r] = n_ratio.get(r, 0) + 1
         sel = min(topk, L // r) if r else 0
-        kv_b += B * window * sr + rows * sel * gr
-        kv_f += rows * heads_local * (window + sel) * attn_dot
+        kv_b += B * window * sr + drows_v * sel * gr
+        kv_f += drows_v * heads_local * (window + sel) * attn_dot
+        if N:
+            q = q_ext[layer] if layer < len(q_ext) else N  # the layer's extend query rows (CED: narrowed)
+            esel = min(topk, (P + n_seq / 2) / r) if r else 0.0
+            kv_b += S * ((window + min(n_seq, q / S)) * sr
+                         + (min(q / S * esel, (P + n_seq) / r) * gr if r else 0.0))
+            kv_b += N * (sr + (gr / r if r else 0.0)) if layer <= cs else 0.0  # new SWA / compressed rows written
+            kv_f += q * heads_local * (window + esel) * attn_dot
+    ext = ""
+    if N:
+        ext = (f"; extend: {S} seq x {n_seq:.0f} new tokens after {P} cached: per layer S*({window}+N/S)*{sr} B (SWA) + "
+               f"S*min(N/S*sel, (P+N/S)/ratio)*{gr} B (distinct compressed rows, sel = min({topk}, (P+N/S/2)/ratio)) "
+               f"+ N*({sr}+{gr}/ratio) B written; flops N*{heads_local} heads*(window+sel)*2*2*{d_head}")
     add("attention", kv_b, kv_f, "bf16",
         f"KV: per layer B*{window}*{sr} B (SWA window) + rows*min({topk}, L/ratio)*{gr} B (selected compressed "
-        f"rows); layers by ratio {n_ratio}; flops rows*{heads_local} heads*(window+sel)*2*2*{d_head}")
+        f"rows); layers by ratio {n_ratio}; flops rows*{heads_local} heads*(window+sel)*2*2*{d_head}" + ext)
     ib = ifl = 0.0
     full = [l for l in sorted(idx_src) if l in kv_src and l < n_layers]
     cands = [l for l in sorted(idx_src) if l not in kv_src and l < n_layers]
     for l in full:
         n = L // ratios[l]
-        ib += B * n * ir + rows * n * 4 * 2
-        ifl += 2.0 * rows * ih * idim * n
+        ib += B * n * ir + drows_v * n * 4 * 2
+        ifl += 2.0 * drows_v * ih * idim * n
+        if N:
+            q = q_ext[l]
+            ib += S * (P + n_seq) / ratios[l] * ir + N * ir / ratios[l]
+            ifl += 2.0 * q * ih * idim * (P + n_seq / 2) / ratios[l]
     for l in cands:
         n = min(cand, L // ratios[l])
-        ib += B * n * ir + rows * n * 4 * 2
-        ifl += 2.0 * rows * ih * idim * n
+        ib += B * n * ir + drows_v * n * 4 * 2
+        ifl += 2.0 * drows_v * ih * idim * n
+        if N:
+            q = q_ext[l]
+            en = min(cand, (P + n_seq / 2) / ratios[l])
+            ib += S * min(q / S * en, (P + n_seq) / ratios[l]) * ir
+            ifl += 2.0 * q * ih * idim * en
+    ext = ""
+    if N:
+        ext = (f"; extend: full-scan layers S*(P+N/S)/ratio*{ir} B read once + N*{ir}/ratio written, flops "
+               f"2*N*{ih}*{idim}*(P+N/S/2)/ratio; candidate layers min({cand}, (P+N/S/2)/ratio) per token; scores "
+               f"not materialized")
     add("indexer+topk", ib, ifl, "fp8",
         f"index K: full-scan layers {full}: B*(L/ratio)*{ir} B + rows*(L/ratio)*8 B scores; candidate layers "
-        f"{cands}: B*{cand}*{ir} B + rows*{cand}*8 B; flops 2*rows*{ih}*{idim}*scanned")
+        f"{cands}: B*{cand}*{ir} B + rows*{cand}*8 B; flops 2*rows*{ih}*{idim}*scanned" + ext)
     if n_draft:
         db = n_draft * B * (window + args.draft_rows) * sr
         dfl = n_draft * drows * heads_local * (window + args.draft_rows) * attn_dot
@@ -277,18 +338,24 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     comm_ms = {}
     if adp > 1:
         comm = {}
-        for part, nrows, nl in (("all-reduce/communication", rows, n_layers), ("DSpark draft", drows, n_draft)):
+        for part, lrows in (("all-reduce/communication", rows_ffn), ("DSpark draft", [drows] * n_draft)):
+            nl = len(lrows)
+            if not nl:
+                continue
+            sizes = "/".join(map(str, sorted(set(lrows))))
             for what in ("all-gather", "reduce-scatter"):
-                sent = nrows * H * args.ar_dtype_bytes * (adp - 1)  # a rank's rows to each of the M-1 peers
-                per_link = sent / (adp - 1)
-                ms = nl * (per_link / link * 1e3 + lat)
-                acc[part]["comm_bytes"] += nl * sent
+                ms = 0.0
+                for nrows in lrows:  # each MoE layer's rows (an extend round's CED layers: the narrowed rows)
+                    sent = nrows * H * args.ar_dtype_bytes * (adp - 1)  # a rank's rows to each of the M-1 peers
+                    per_link = sent / (adp - 1)
+                    ms += per_link / link * 1e3 + lat
+                    acc[part]["comm_bytes"] += sent
                 acc[part]["comm_count"] += nl
                 comm_ms[part] = comm_ms.get(part, 0.0) + ms
                 acc[part]["terms"].append(
-                    f"MoE {what}: {nl} x {sent:.0f} B (rows {nrows} x {H} x {args.ar_dtype_bytes} B to each of "
-                    f"{adp - 1} peers) over {adp - 1} links of {args.link_gbps} GB/s + {args.ar_hops} hops x "
-                    f"{args.hop_us} us = {(per_link / link * 1e3 + lat) * 1e3:.2f} us each")
+                    f"MoE {what}: {nl} layers x (rows {sizes} x {H} x {args.ar_dtype_bytes} B to each of {adp - 1} "
+                    f"peers) over {adp - 1} links of {args.link_gbps} GB/s + {args.ar_hops} hops x {args.hop_us} us "
+                    f"= {ms:.3f} ms")
     if ep > 1:
         comm = {}
         for part, nrows, nl, dtb in (("expert dispatch", rows, n_layers, args.dispatch_dtype_bytes),
@@ -354,6 +421,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     total["persistent_launches"] = step_launches
     total["persistent_launch_floor_ms"] = step_launches * args.min_kernel_us * 1e-3
     return {"phase": {"batch": B, "context": L, "tp": tp, "ep": ep, "attn_dp": adp, "rows": rows, "draft_rows": drows,
+                      "extend_tokens": N, "extend_seqs": S if N else 0, "prefix": P if N else None,
                       "distinct_experts_target": d_t, "distinct_experts_draft": d_d},
             "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
                                                        "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us",
@@ -435,6 +503,14 @@ def main(argv=None) -> int:
                    help="--ep: bytes per hidden element a dispatched token carries (2: BF16)")
     p.add_argument("--combine-dtype-bytes", type=float, default=2.0,
                    help="--ep: bytes per hidden element of an expert output returned by the combine (2: BF16)")
+    p.add_argument("--extend-tokens", type=int, default=0, help="an extend round of N new prompt tokens instead of a "
+                   "decode step (--batch decode requests ride along; 0 allowed): see the module docstring")
+    p.add_argument("--extend-seqs", type=int, default=1, help="--extend-tokens: sequences the new tokens belong to")
+    p.add_argument("--prefix", type=int, help="--extend-tokens: cached tokens ahead of each extending sequence "
+                   "(default --context)")
+    p.add_argument("--extend-decoder-rows", type=int, default=128, help="--extend-tokens: rows per extending sequence "
+                   "the CED decoder layers (from the config's candidate_source_layer_id on) keep (default 128, the "
+                   "prompt's last window; 1 for a chunk that leaves its prompt open)")
     p.add_argument("--rows-per-seq", type=int, default=6, help="verify rows per sequence (1 + speculative)")
     p.add_argument("--draft-rows", type=int, default=5, help="DSpark draft rows per sequence (block size)")
     p.add_argument("--distinct-experts", type=float, help="override the uniform-routing expected distinct "
