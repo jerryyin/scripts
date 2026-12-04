@@ -1,0 +1,26 @@
+{
+ "_doc": "The extend-round parts of one kernel-traced SGLang DeepSeek V4.1 step that holds a prefill forward (InferenceX 448180 recipe: --tp 2 --dp 2 --enable-dp-attention, DSpark, sglang-rocm v0.5.23 image; the aiter path, eager prefill), SGLang's column beside TokenSpeed's Mix round (parts-ts-dp2tp2.json with kernel_components.py --region-part 'decode=decode rows (graph step)') and sibling of parts-sglang.json (its decode step): the input of kernel_components.py --parts for an analyze_trace.py step cut at assign_extend_cache_locs_uniform (--step-mode anchor --anchor '^assign_extend_cache_locs_uniform$') that holds _expand_prefill_causally_kernel. SGLang runs such a step as its DSpark decode round (regions draft and target, as in parts-sglang.json, here one part 'decode rows (graph step)') followed by the eager prefill forward of the new tokens (region extend, from compute_position_kernel: metadata, the 40 target layers with the CED decoder layers 21-39 on the narrowed rows, the final mHC collapse) and its tail (region extend tail, from the target head GEMM Cijk_..._MT256x16x128: the head, the sampler, the DSpark draft's KV projections of the new tokens and the request bookkeeping). The extend forward's kernels go to the fixed parts by symbol: the RCCL ncclDevKernel_Generic launches are the MoE all-gather / reduce-scatter of the attention-DP layout (all-reduce/communication); aiter's MoE (fused_mx_quant_moe_sort / dynamic_per_group_scaled_quant / mxfp4_moe_sort / opus moe_sorting, mfma_moe1 up/gate + SiLU, gemm2_a4w4 down, with the shared expert fused in by --enforce-shared-experts-fusion: the shared expert row stays empty) is routed experts; topk_gating / _router_g* the router; opus_mla_v4_prefill, the sparse MLA of the narrowed layers, K norm+RoPE+cache write and the prefill attention metadata are attention; pa_mqa_logits (the FP4 indexer), its query packing and top-k are indexer+topk; FlyDSL / opus / Triton FP8 GEMMs, bmm_a8w8, hgemm and hipBLASLt Cijk GEMMs are dense projections; mHC, RMSNorm, MXFP8 quantize, scale layout and Engram are norms+elementwise; ATen, ROCm blit and rocprim launches and the bookkeeping kernels are glue. Built from the trace of r2-prof-c64 (job sglang, 2026-12-03) and checked by r3-prof-c64.",
+ "classifier": "symbol",
+ "regions": [
+  {"region": "draft", "start": "^assign_extend_cache_locs_uniform$"},
+  {"region": "target", "start": "^_verify_meta_kernel$|^_engram_hash_kernel$|dsv41_mono_k1_(?!.*_w192)"},
+  {"region": "extend", "start": "^compute_position_kernel$"},
+  {"region": "extend tail", "start": "^Cijk_Alik_Bljk_.*_MT256x16x128_"}
+ ],
+ "parts": [
+  {"part": "decode rows (graph step)", "component": "^(draft|target)$"},
+  {"part": "sampling+verification", "component": "^extend tail$", "kernel": "Cijk_|_partial_max_sumexp|^_combine_kernel$|^_normalize_kernel$|ArgMax|distribution_elementwise|softcap"},
+  {"part": "DSpark draft", "component": "^extend tail$", "kernel": "_gemm_afp8wfp8|_mxfp8_quant|add_rmsnorm|fused_k_norm_rope"},
+  {"part": "glue", "component": "^extend tail$"},
+  {"part": "all-reduce/communication", "kernel": "nccl|rccl|allgather|reduce_scatter|cross_device_reduce|all_?reduce"},
+  {"part": "routed experts", "kernel": "mfma_moe[12]_|gemm2_a4w4|fused_mx_quant_moe_sort|moe_sorting|mxfp4_moe_sort|_fused_append_shared_experts|dynamic_per_group_scaled_quant"},
+  {"part": "router", "kernel": "topk_gating|_router_g"},
+  {"part": "indexer+topk", "kernel": "pa_mqa_logits|_index_q|topk_mode_1|_mask_indices|_map_compact|_gather_candidate|_candidate_|flash_index|_reindex|_walk_plan|_expand_index_page_table|flash_c[12]_decode"},
+  {"part": "attention", "kernel": "opus_mla_v4_prefill|_sparse_mla_|_gfx_sparse_decode_reduce|fused_k_norm_rope|apply_rotary_emb|inverse_rope_group_quant|_dequantize_k_cache|_prefill_schedule_prep|_prefill_cta_info|_prefill_row_plan|_expand_prefill|_causal_swa_page|_page_table_from_req|_init_compressed_attn|_low_ratio_compression|_sparse_buffers|_pad_page_table|_window_gather|_swa_page|compress|c2_prefill_store|_combined_to_csr|_combine_topk_swa|_build_swa_token"},
+  {"part": "dense projections", "kernel": "flydsl_mxfp8_gemm|gemm_a8w8_mxscale|_gemm_afp8wfp8|bmm_a8w8|hgemm_bf16|_batched_gemm|Cijk_"},
+  {"part": "norms+elementwise", "kernel": "mhc|_hc_|hc_boundary|rmsnorm|sinkhorn|_mxfp8_quant|_scale_layout|_engram|_post_combine|_post_gate"},
+  {"part": "glue", "kernel": "at::native|rocclr|rocprim|compute_position|_small_copy|alloc_extend|assign_req|get_and_clear|_get_last_loc|_vocab_parallel_embedding|elementwise_kernel_with_index|_block_meta|compute_cuda_kernel"}
+ ],
+ "rows": ["decode rows (graph step)", "attention", "indexer+topk", "routed experts", "router", "shared expert", "dense projections", "all-reduce/communication", "norms+elementwise", "sampling+verification", "DSpark draft", "glue", "idle gaps", "other"],
+ "default": "other"
+}

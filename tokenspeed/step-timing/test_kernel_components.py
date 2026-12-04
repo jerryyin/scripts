@@ -862,3 +862,39 @@ def test_sglang_parts_gemm2_path():
     earlier map left in 'other' get their parts, the draft region's ones DSpark draft."""
     rows = _parts(_rows([n for n, _ in SGLANG_GEMM2_STEP]), os.path.join(HERE, "parts-sglang.json"))[0]
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_GEMM2_STEP]
+
+
+# One SGLang step holding a prefill forward (448180 recipe, from r3-prof-c64's --parts-csv), shortened: the DSpark
+# decode round (draft, target), the eager prefill forward from compute_position_kernel, and its tail from the head GEMM
+SGLANG_EXTEND_STEP = [
+    ("assign_extend_cache_locs_uniform", "decode rows (graph step)"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_fp8_t32x64x256_pm1_fp8q_sort_async_kw2_gui_v2out_v33", "decode rows (graph step)"),
+    ("_verify_meta_kernel", "decode rows (graph step)"),
+    ("gemm2_a4w4_port_hmax8192_imax1152_bm32_bn256_bk128_nt_atomic_a8_bhoist_apf_spart4x2_bf16lds_v2_biasabi7",
+     "decode rows (graph step)"),
+    ("compute_position_kernel", "glue"), ("_prefill_schedule_prep_kernel", "attention"),
+    ("void aiter::add_rmsnorm_quant_kernel<std::bfloat16_t, std::bfloat16_t, 256, 24, false, false, true, 1, false>",
+     "norms+elementwise"),
+    ("flydsl_mxfp8_gemm_256x256_x4_k1280", "dense projections"), ("pa_mqa_logits_fp4_prefill_kernel_0", "indexer+topk"),
+    ("void opus_mla_v4_prefill_a16w16_16mx8_32nx1_kernel<opus_mla_v4_prefill_a16w16_16mx8_32nx1_traits<16, 32, 512>>",
+     "attention"),
+    ("ncclDevKernel_Generic_1(ncclDevKernelArgsStorage<4096ul>)", "all-reduce/communication"),
+    ("void aiter::topk_gating_kernel_opt<hip_bfloat16, hip_bfloat16, 384, true, 0>", "router"),
+    ("mfma_moe1_silu_mul_afp8_wfp4_fp8_t128x128x256_pm1_fp8q_sort_async_gui_v2out_v33", "routed experts"),
+    ("gemm2_a4w4_port_hmax8192_imax1152_bm128_bn256_bk128_nt_atomic_a8_bhoist_apf_spart4x2_bf16lds_v2_biasabi7",
+     "routed experts"),
+    ("void sglang::mhc_boundary_hip::hc_boundary_prefill_kernel<true>", "norms+elementwise"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x16x128_MI16x16x1", "sampling+verification"),
+    ("_partial_max_sumexp_kernel", "sampling+verification"),
+    ("_gemm_afp8wfp8_kernel_BLOCK_SIZE_M_64_BLOCK_SIZE_N_64_BLOCK_SIZE_K_256", "DSpark draft"),
+    ("alloc_extend_kernel", "glue"),
+]
+
+
+def test_sglang_extend_parts_by_region_and_symbol():
+    """parts-sglang-extend.json: the decode round is one part, the prefill forward's kernels go to the fixed parts by
+    symbol, and after the head GEMM the sampler, the draft's KV projections and the bookkeeping."""
+    path = os.path.join(HERE, "parts-sglang-extend.json")
+    rows = _parts(_rows([n for n, _ in SGLANG_EXTEND_STEP]), path)[0]
+    assert [r["component"] for r in rows] == ["draft", "draft", "target", "target"] + ["extend"] * 11 + ["extend tail"] * 4
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_EXTEND_STEP]
