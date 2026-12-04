@@ -196,7 +196,7 @@ def test_attn_dp_moe_tp(tmp_path):
 
 
 def test_attn_dp_routed_bytes_and_comm_floor(tmp_path):
-    """--attn-dp 2 --tp 1 (r4-prof-c64's --moe-tp 2): attention and dense replicated per rank on its own batch; routed experts read 1/2 of every
+    """--attn-dp 2 --tp 1 (TokenSpeed DP2TP2, MoE TP 2): attention and dense replicated per rank on its own batch; routed experts read 1/2 of every
     expert the 2 ranks' gathered rows touch, flops on the gathered rows; an all-gather and a reduce-scatter per
     layer, each receiving the peer's rows over one link."""
     write_ckpt(str(tmp_path), TENSORS)
