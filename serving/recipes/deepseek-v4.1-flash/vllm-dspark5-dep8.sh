@@ -11,7 +11,7 @@ set -euo pipefail
 # 0.1.14}, image vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616 (tag only in InferenceX; resolved 2026-12-03 to
 # @sha256:656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961: vLLM main 647a76866 plus the
 # dsv41f-amd-kernels branch 8a136163b6, amd-kernels 528ec21d5f, Python 3.14).
-# **This layout needs that image's runtime**: night 1's nightly-9c1d45c2 image has no --prefill-schedule-policy,
+# **This layout needs that image's runtime**: the nightly-9c1d45c2 image has no --prefill-schedule-policy,
 # --prefill-max-wait-ms or KernelConfig amd_kernels (extra fields forbidden), no expert_plan_S49.npz and no
 # /opt/dsv41f/lib/listen_backlog_shim.so, so its vLLM refuses this argv at start.
 # Environment and --print-argv: vllm-dspark5-common.sh and ../reference-recipe-common.sh, and
