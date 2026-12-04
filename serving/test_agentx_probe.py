@@ -6,6 +6,7 @@ skipped.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import statistics
@@ -192,6 +193,49 @@ class AgentxProbeTest(unittest.TestCase):
             refused = self.run_tool("validate", f"x={a1}", f"y={twin / 'agentic-c384.json'}")
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("two points are named 'a1'", refused.stderr)
+
+    def test_points_lists_full_points_once_per_export(self) -> None:
+        """points: every aggregate with its export beside it and a full-length profile, one row per distinct export
+        (the kept copy named over a run directory's copy of the same export), probes and non-aggregates left out."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            kept = self.point(tmp / "kept", "a1", TS384, 384)
+            other = self.point(tmp / "kept", "b", TS384, 384, osl_scale=2)
+            run = tmp / "jobs" / "job" / "run" / "agentic-c384"
+            (run / "result" / "aiperf_artifacts").mkdir(parents=True)
+            (run / "agentic-c384.json").write_text(kept.read_text())
+            (run / "result" / "aiperf_artifacts" / "profile_export.jsonl").write_bytes(
+                (kept.parent / "aiperf" / "profile_export.jsonl").read_bytes())
+            (run / "agentic-c384.acceptance.json").write_text("{}")
+            probe = self.point(tmp / "kept", "probe", TS384, 384, osl_scale=3)
+            data = json.loads(probe.read_text())
+            data["request_metrics"]["throughput"]["duration_seconds"] = 1260.0
+            probe.write_text(json.dumps(data))
+            notagg = tmp / "kept" / "c" / "agentic-c64.json"
+            (notagg.parent / "aiperf").mkdir(parents=True)
+            notagg.write_text("[]")
+            (notagg.parent / "aiperf" / "profile_export.jsonl").write_text("")
+            duration = json.loads(kept.read_text())["request_metrics"]["throughput"]["duration_seconds"]
+            out = tmp / "points.json"
+            done = self.run_tool("--json", str(out), "points", "--min-profile-s", str(duration - 1), str(tmp))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rows = json.loads(out.read_text())
+            self.assertEqual([r["name"] for r in rows], ["a1", "b"])
+            a1 = rows[0]
+            self.assertEqual((a1["aggregate"], a1["copies"]), (str(kept), [str(run / "agentic-c384.json")]))
+            export = kept.parent / "aiperf" / "profile_export.jsonl"
+            self.assertEqual(a1["export_sha256"], hashlib.sha256(export.read_bytes()).hexdigest())
+            self.assertEqual((a1["conc"], a1["gpus"], a1["duration_s"]), (384, 2, duration))
+            agg = json.loads(other.read_text())["request_metrics"]["throughput"]["per_gpu"]
+            self.assertEqual((rows[1]["total"], rows[1]["output"]), (agg["total_tput_tps"], agg["output_tput_tps"]))
+            self.assertIn("| 384 | 2 | tokenspeed |", done.stdout)
+            paths = self.run_tool("points", "--paths", "--min-profile-s", "1000", str(tmp / "kept"), str(tmp / "jobs"))
+            self.assertEqual(paths.returncode, 0, paths.stderr)
+            self.assertEqual(paths.stdout.splitlines(), [str(kept), str(other), str(probe)])
+            # the fixture spans the hour's profile, so the default threshold (a full point) keeps a1 and b
+            self.assertGreater(duration, AP.FULL_PROFILE_S)
+            full = self.run_tool("points", "--paths", str(tmp))
+            self.assertEqual(full.stdout, f"{kept}\n{other}\n")
 
     def test_candidate_estimators(self) -> None:
         """--estimator cut predicts the cut itself; steady keeps the ramp's records and weighs the later ones to fill
