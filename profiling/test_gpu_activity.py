@@ -112,6 +112,40 @@ def test_evicted_increase_sums_own_counter_growth_per_gpu() -> None:
     assert ga.evicted_increase(s, "0", own) == (400 + 300, 2)
 
 
+def test_vram_timeline_shows_the_climb_to_the_device_total() -> None:
+    """--vram-timeline: per GPU first/min/max/last device VRAM in use over the window, and one timeline row
+    per move of at least the step from the previous row, with every GPU's value; samples without
+    memory.vram_used are skipped."""
+    T = 1_800_000_000.0
+    used = [(256.3, 257.0), (256.3, 257.0), (256.36, 257.0), (258.0, 279.6), (287.7, 287.5), (287.7, 287.5), (241.0, 287.5)]
+    samples = []
+    for k, (a, b) in enumerate(used):
+        s = _sample(T + 0.5 * k, [100] * 4, [32] * 4)
+        s["memory"] = {"vram_used": {"2": int(a * (1 << 30)), "3": int(b * (1 << 30))}}
+        samples.append(s)
+    samples.append(_sample(T + 0.5 * len(used), [100] * 4, [32] * 4))  # no memory block
+    res = ga.vram_window(samples, T, T + 10)
+    assert res["vram"]["2"]["first_gib"] == 256.3 and res["vram"]["2"]["max_gib"] == 287.7
+    assert res["vram"]["2"]["last_gib"] == 241.0 and res["vram"]["3"]["min_gib"] == 257.0
+    assert res["vram"]["2"]["max_utc"] == ts(T + 2.0)
+    # 256.30 -> 256.36 moves less than the 0.1 GiB step (though it crosses a 0.1 rounding boundary): rows at k = 0, 3, 4, 6
+    assert [r["utc"] for r in res["vram_timeline"]] == [ts(T + 0.5 * k) for k in (0, 3, 4, 6)]
+    assert res["vram_timeline"][1]["gib"] == {"2": 258.0, "3": 279.6}
+    with tempfile.TemporaryDirectory() as d:
+        sj, out = Path(d) / "samples.jsonl", Path(d) / "out.json"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 4)}",
+                     "--vram-timeline"])
+        w = json.loads(out.read_text())["windows"][0]
+        assert w["vram"]["3"]["max_gib"] == 287.5 and len(w["vram_timeline"]) == 4
+        assert "vram g2: first 256.3 min 241.0 max 287.7" in buf.getvalue()
+        with redirect_stdout(io.StringIO()):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 4)}"])
+        assert "vram" not in json.loads(out.read_text())["windows"][0]
+
+
 def test_parse_iso() -> None:
     assert ga.parse_iso("2027-01-15T08:00:00Z") == 1_800_000_000.0
     assert ga.parse_iso(ts(1_800_000_000.25)) == 1_800_000_000.25
