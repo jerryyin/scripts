@@ -33,6 +33,7 @@ case "$*" in *--collect-only*)
   for i in $(seq "${WORLD_SIZE:-1}"); do echo "${@: -1}::test_x[ws${WORLD_SIZE:-1}-$i]"; done
   echo "${WORLD_SIZE:-1} tests collected in 0.05s"; exit 0;; esac
 case "$*" in *fail_*) echo "1 failed, 2 passed in 0.10s"; exit 1;; esac
+case "$*" in *subtests_*) echo "3 passed, 1 skipped, 34 subtests passed in 0.30s"; exit 0;; esac
 case "$*" in *slow_*) echo "...s [ 74%]"; echo $$ > "$SLOW_PID"; sleep "${SLOW_SECONDS:-30}";; esac
 echo "3 passed, 1 skipped in 0.20s"
 S
@@ -50,7 +51,7 @@ echo "[rank1]: 19 passed, 4 skipped in 9.10s"
 echo "torchrun: all ranks exited"
 S
 chmod +x "$t/bin/python3" "$t/bin/torchrun"
-for f in test_one fail_two test_dist slow_one slow_two orphan_ok fail_orphan orphan_stop orphan_hang; do : > "$t/ts/tokenspeed-kernel/test/$f.py"; done
+for f in test_one subtests_one fail_two test_dist slow_one slow_two orphan_ok fail_orphan orphan_stop orphan_hang; do : > "$t/ts/tokenspeed-kernel/test/$f.py"; done
 export PATH="$t/bin:$PATH"
 unset HIP_VISIBLE_DEVICES  # cases 1-7 run as under the default all-eight lease
 
@@ -66,6 +67,10 @@ grep -q '^python3 cwd=tokenspeed-kernel hip=0 args=-m pytest -q -p no:cacheprovi
 [ "$(wc -l < "$t/a/results.txt")" -eq 2 ] || fail "results lines: $(cat "$t/a/results.txt")"
 grep -Eq '^test/test_one.py rc=0 [0-9]+s 3 passed, 1 skipped in 0.20s \| imports: /fake/ts/tokenspeed/__init__.py /fake/ts/tokenspeed-kernel/tokenspeed_kernel/__init__.py hip=0 cwd=tokenspeed-kernel$' "$t/a/results.txt" || fail "line 1: $(cat "$t/a/results.txt")"
 grep -Eq '^test/fail_two.py rc=1 [0-9]+s 1 failed, 2 passed in 0.10s \| imports: /fake/ts/tokenspeed/__init__.py /fake/ts/tokenspeed-kernel/tokenspeed_kernel/__init__.py hip=0 cwd=tokenspeed-kernel$' "$t/a/results.txt" || fail "line 2: $(cat "$t/a/results.txt")"
+
+# 1b. pytest-subtests counts stay in the summary, with the duration after them
+"$here/tests-job.sh" "$t/sub" "$t/ts" test/subtests_one.py >/dev/null || fail "subtests exit non-zero"
+grep -Eq '^test/subtests_one.py rc=0 [0-9]+s 3 passed, 1 skipped, 34 subtests passed in 0.30s \| imports: ' "$t/sub/results.txt" || fail "subtests summary: $(cat "$t/sub/results.txt")"
 
 # 2. torchrun mode: GPUs 0..N-1, torchrun -m pytest on a loopback c10d rendezvous (a free 127.0.0.1 port,
 #    local address 127.0.0.1, so no host name is resolved; join and read timeouts 30 s), the last rank summary

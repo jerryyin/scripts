@@ -224,7 +224,7 @@ wait_child() { wrc=0; wait "$child" || wrc=$?; while kill -0 "$child" 2>/dev/nul
 # the last non-blank line of stdin, carriage returns read as line ends (progress bars)
 last_line() { tr '\r' '\n' | grep -av '^[[:space:]]*$' | tail -1; }
 # every pytest summary in a log, one per line, even when two ranks' summaries share a line
-outcome='[0-9]+ (passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)'
+outcome='[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)'
 summaries() { grep -aoE "($outcome(, $outcome)*|no tests ran)( in [0-9]+(\.[0-9]+)?s( \([0-9]+:[0-9]{2}:[0-9]{2}\))?)?" "$1"; }
 trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
