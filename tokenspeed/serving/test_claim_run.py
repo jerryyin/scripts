@@ -501,12 +501,6 @@ def test_signalled_claim_job_stops_its_job_session_and_server() -> None:
         assert [(r['name'], r['status']) for r in record['configs']] == [('fused', 'stopped')]
 
 
-if __name__ == '__main__':
-    for name, fn in list(globals().items()):
-        if name.startswith('test_'):
-            fn()
-    print('ok')
-
 
 def test_facts_is_gone_and_an_old_plan_with_it_loads() -> None:
     with tempfile.TemporaryDirectory() as d:
@@ -526,3 +520,10 @@ def test_facts_is_gone_and_an_old_plan_with_it_loads() -> None:
             assert exc.code == 2
         else:
             raise AssertionError('--facts is refused')
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_'):
+            fn()
+    print('ok')

@@ -885,12 +885,6 @@ def test_accept_split_pair_needs_one_acceptance_source() -> None:
     assert without["pairs"][0]["split_incomplete"].startswith("no per-request acceptance")
 
 
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-    print("ok")
-
 
 def _pctl(values, p):
     """InferenceX's linear-interpolation percentile (infx/results/agentic/common.py), p in 0-100."""
@@ -1135,3 +1129,10 @@ def test_a_reference_engines_log_read_as_tokenspeed_is_named_not_a_traceback() -
                               str(leap), "--log-year", "2027", "--out-json", str(Path(d) / "x.json")],
                              capture_output=True, text=True)
         assert cli.returncode == 1 and "Traceback" not in cli.stderr and "it looks like a vLLM log" in cli.stderr, cli.stderr
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")
