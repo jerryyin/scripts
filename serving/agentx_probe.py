@@ -53,12 +53,26 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    probe (calibrated-cut) or a candidate it was judged against: cut (no
                                    calibration), steady (steady(): the records after --ramp-s stand for the rest
                                    of the hour, no calibration) and calibrated-steady
+  pair [--cut-s T] [--tolerance METRIC=FRACTION...] FULL PROBE
+                                   the probe's cut at T beside the full point's own cut at T, per metric probe / full
+                                   - 1, with each point's warmup kind, warmup records and span: the check that a probe
+                                   of another warmup kind (InferenceX's fast mode) sees what the full point's first T
+                                   seconds saw; exit 1 when a --tolerance (|probe / full - 1| <= FRACTION) fails
   points [--min-profile-s S] [--paths] ROOT...
                                    the validation set: every AgentX aggregate (agentic-cN.json) under the ROOTs
                                    with its export beside it and a profile (duration_seconds) of at least S
                                    (default 3000: full points, not probes), one row per distinct export (SHA-256),
                                    a kept copy (aiperf/) named over a run directory's (find_points()); --paths
                                    prints only the aggregates, to label CONFIG= for calibrate and validate
+
+Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
+argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
+--warmup-requests-per-lane: the agentx preset's warmup, InferenceX's scenario), "fast" (--warmup-requests-per-lane 1:
+InferenceX's fast mode, manage_server.py --client-fast-warmup) or "per-lane-N"; without that file, from the
+aggregate's warmup records per lane (below FAST_PER_LANE_MAX: fast). calibrate and validate refuse points of more
+than one kind; calibrate records the kind (a calibration without one is "standard": no AgentX run before this rule
+had another warmup); predict refuses a probe of another kind than its calibration's unless --cross-warmup, which
+says so in its warning (use it only for a family whose `pair` check passed).
 
 --inferencex DIR (default: $INFERENCEX_E2E, else the inferencex-e2e directory of $INFERENCEX_ROOT) is the InferenceX
 checkout's inferencex-e2e directory whose code computes every metric. --json OUT writes the mode's result.
@@ -71,6 +85,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import statistics
 import sys
 from pathlib import Path
@@ -130,6 +145,50 @@ def parse_point(text: str, with_config: bool) -> dict:
 
 
 EXPORT_LAYOUTS = (("aiperf",), ("result", "aiperf_artifacts"))  # a kept point, a run directory
+
+
+BENCHMARK_COMMAND_LAYOUTS = (("aiperf",), ("result",))  # a kept point (keep_point.sh), a run directory
+WARMUP_OPTION = "--warmup-requests-per-lane"
+FAST_PER_LANE_MAX = 3.0  # warmup records per lane below which a point without its agentx argv reads as fast
+WARMUP_RULE = ("the agentx argv InferenceX ran (benchmark_command.txt): no --warmup-requests-per-lane = standard (the "
+               "agentx preset's warmup), 1 = fast (InferenceX's fast mode, AIPERF_EXPERIMENTAL_FAST=1), N = per-lane-N; "
+               f"without it, warmup records per lane < {FAST_PER_LANE_MAX:g} = fast, else standard")
+LEGACY_CALIBRATION_WARMUP = "standard"
+
+
+def warmup_kind(agg_path: Path, agg: dict) -> dict:
+    """WARMUP_RULE: the warmup kind of a point, the source it was read from, the per-lane count its argv declared
+    and the warmup records the aggregate counted (request_accounting.records_warmup_dropped) per lane."""
+    warm = (agg.get("request_accounting") or {}).get("records_warmup_dropped")
+    conc = agg.get("conc")
+    per_lane = warm / conc if isinstance(warm, int) and isinstance(conc, int) and conc > 0 else None
+    out = {"records": warm, "per_lane": per_lane, "declared_per_lane": None}
+    for layout in BENCHMARK_COMMAND_LAYOUTS:
+        command = agg_path.parent.joinpath(*layout, "benchmark_command.txt")
+        if not command.is_file():
+            continue
+        words = shlex.split(command.read_text())
+        for i, word in enumerate(words):
+            if word == WARMUP_OPTION and i + 1 < len(words):
+                out["declared_per_lane"] = words[i + 1]
+            elif word.startswith(WARMUP_OPTION + "="):
+                out["declared_per_lane"] = word.partition("=")[2]
+        declared = out["declared_per_lane"]
+        kind = "standard" if declared is None else "fast" if declared == "1" else f"per-lane-{declared}"
+        return {**out, "kind": kind, "source": str(Path(*layout, "benchmark_command.txt"))}
+    if per_lane is None:
+        return {**out, "kind": "unknown", "source": None}
+    return {**out, "kind": "fast" if per_lane < FAST_PER_LANE_MAX else "standard", "source": "warmup records"}
+
+
+def one_warmup_kind(points: list[dict], mode: str) -> str:
+    """The one warmup kind of ``points``; refused (SystemExit) when they mix kinds."""
+    kinds = sorted({p["warmup_kind"]["kind"] for p in points})
+    if len(kinds) > 1:
+        listed = ", ".join(f"{p['name']} {p['warmup_kind']['kind']}" for p in points)
+        raise SystemExit(f"{mode}: the points mix warmup kinds {kinds} ({listed}); a ratio or error over one kind "
+                         "does not hold for another (WARMUP_RULE): give points of one kind")
+    return kinds[0]
 
 
 def export_beside(agg: Path) -> Path | None:
@@ -320,7 +379,7 @@ def load_point(ix, point: dict, cuts: list[float], ramp_s: float | None = None) 
               "p90": ix.interactivity({"benchmark_type": "agentic_traces", "metrics": {
                   f"{s}_{m}": v for m, st in agg["request_metrics"]["latency"].items() for s, v in st.items()}}, "p90")}
     return {**point, "conc": conc, "gpus": gpus, "framework": agg.get("framework"), "full": full,
-            "aggregate_values": stored,
+            "aggregate_values": stored, "warmup_kind": warmup_kind(Path(point["aggregate"]), agg),
             "cuts": {f"{c:g}": metrics(ix, cut_records(records, c), gpus) for c in cuts},
             "steady": {f"{c:g}": steady(records, gpus, c, ramp_s) for c in cuts} if ramp_s is not None else {}}
 
@@ -509,6 +568,7 @@ def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int
     cut (the cut itself), steady (steady(), no calibration) or calibrated-steady (steady / their ratio)."""
     source = "steady" if estimator.endswith("steady") else "cuts"
     unique_names(points)
+    kind = one_warmup_kind(points, "validate")
     preds = {}
     for p in points:
         if not estimator.startswith("calibrated"):
@@ -519,11 +579,27 @@ def validate(points: list[dict], key: str, resolve: float, bands: list[tuple[int
             row = ratio_table(others, key, source)[str(p["conc"])]
             pred = {m: p[source][key][m] / row["ratio"][m] for m in METRICS}
             preds[p["name"]] = pred
-    return {"cut_s": float(key), "rule": CUT_RULE, "estimator": estimator, **errors(points, preds, bands),
+    return {"cut_s": float(key), "rule": CUT_RULE, "estimator": estimator, "warmup_kind": kind,
+            **errors(points, preds, bands),
             "ranking": ranking(points, key, resolve, source), "ranking_by_band": {
                 f"{lo}-{hi}": ranking([p for p in points if lo <= p["conc"] <= hi], key, resolve, source)
                 for lo, hi in bands or []},
             "resolve": resolve, "repeatability": repeatability(points, key, source)}
+
+
+def pair(full: dict, probe: dict, key: str, tolerance: dict[str, float]) -> dict:
+    """pair mode: the probe's cut at ``key`` seconds beside the full point's own cut there, per metric probe / full
+    - 1, and each tolerance's verdict (|difference| <= the fraction)."""
+    for field in ("conc", "gpus"):
+        if full[field] != probe[field]:
+            raise SystemExit(f"pair: the full point's {field} {full[field]} is not the probe's {probe[field]}")
+    diff = {m: probe["cuts"][key][m] / full["cuts"][key][m] - 1 for m in METRICS}
+    checks = {m: {"tolerance": t, "difference": diff[m], "within": abs(diff[m]) <= t} for m, t in tolerance.items()}
+    side = lambda p: {"name": p["name"], "aggregate": p["aggregate"], "warmup_kind": p["warmup_kind"],  # noqa: E731
+                      "warmup": warmup_span(p["export"]), "cut": p["cuts"][key], "full": p["full"]}
+    return {"cut_s": float(key), "rule": CUT_RULE, "warmup_rule": WARMUP_RULE, "conc": full["conc"],
+            "gpus": full["gpus"], "full_point": side(full), "probe": side(probe), "difference": diff,
+            "checks": checks, "within": all(c["within"] for c in checks.values())}
 
 
 def pct(x) -> str:
@@ -590,7 +666,17 @@ def main(argv: list[str] | None = None) -> int:
     bi.add_argument("points", nargs="+")
     pr = sub.add_parser("predict")
     pr.add_argument("--calibration", type=Path, required=True)
+    pr.add_argument("--cross-warmup", action="store_true",
+                    help="predict a probe whose warmup kind is not the calibration's (WARMUP_RULE), with a warning; "
+                    "only for a family whose pair check passed")
     pr.add_argument("points", nargs="+")
+    pa = sub.add_parser("pair")
+    pa.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
+    pa.add_argument("--tolerance", action="append", default=[], metavar="METRIC=FRACTION",
+                    help=f"|probe cut / full point's cut - 1| <= FRACTION for METRIC ({', '.join(METRICS)}); exit 1 "
+                    "when one fails (repeatable)")
+    pa.add_argument("full", metavar="FULL")
+    pa.add_argument("probe", metavar="PROBE")
     va = sub.add_parser("validate")
     va.add_argument("--cut-s", type=float, default=DEFAULT_CUT_S)
     va.add_argument("--resolve", type=float, default=DEFAULT_RESOLVE)
@@ -635,21 +721,23 @@ def main(argv: list[str] | None = None) -> int:
         result = [load_point(ix, parse_point(p, False), cuts) for p in args.points]
         for r in result:
             r["warmup"] = warmup_span(r["export"])
-            print(f"{r['name']} C={r['conc']} GPUs={r['gpus']} warmup {r['warmup']['records']} records "
+            print(f"{r['name']} C={r['conc']} GPUs={r['gpus']} warmup {r['warmup_kind']['kind']} "
+                  f"{r['warmup']['records']} records "
                   f"{r['warmup']['span_s'] or 0:.0f} s")
             for key, row in [("full", r["full"]), *[(f"cut {k} s", x) for k, x in r["cuts"].items()]]:
                 print(f"  {key:>10}: requests {row['requests']} duration {row['duration_s']:.1f} s total "
                       f"{row['total']:,.1f} output {row['output']:,.2f} P90 {row['p90']:.2f} median {row['median']:.2f}")
     elif args.mode == "calibrate":
         points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
-        result = {"schema_version": 1, "cut_s": args.cut_s, "rule": CUT_RULE,
-                  "by_concurrency": ratio_table(points, f"{args.cut_s:g}"),
-                  "points": [{k: p[k] for k in ("name", "config", "aggregate", "export", "conc", "gpus", "full")}
-                             for p in points]}
+        kind = one_warmup_kind(points, "calibrate")
+        result = {"schema_version": 1, "cut_s": args.cut_s, "rule": CUT_RULE, "warmup_kind": kind,
+                  "warmup_rule": WARMUP_RULE, "by_concurrency": ratio_table(points, f"{args.cut_s:g}"),
+                  "points": [{k: p[k] for k in ("name", "config", "aggregate", "export", "conc", "gpus", "full",
+                                                "warmup_kind")} for p in points]}
         args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
         for conc, row in sorted(result["by_concurrency"].items(), key=lambda kv: int(kv[0])):
             print(f"C={conc}: ratio " + " ".join(f"{m} {row['ratio'][m]:.4f}" for m in METRICS)
-                  + f" over {len(row['points'])} points")
+                  + f" over {len(row['points'])} points (warmup {kind})")
     elif args.mode == "bias":
         result = []
         print("| point | C | total ramp / steady / rest | output ramp / steady / rest | P90 intvty by start ramp / "
@@ -671,20 +759,50 @@ def main(argv: list[str] | None = None) -> int:
     elif args.mode == "predict":
         cal = json.loads(args.calibration.read_text())
         key = f"{cal['cut_s']:g}"
+        cal_kind = cal.get("warmup_kind", LEGACY_CALIBRATION_WARMUP)
         result = []
         for text in args.points:
             p = load_point(ix, parse_point(text, False), [cal["cut_s"]])
             row = cal["by_concurrency"].get(str(p["conc"]))
             if row is None:
                 raise SystemExit(f"{p['name']}: the calibration has no point at C={p['conc']}")
+            kind = p["warmup_kind"]["kind"]
+            if kind != cal_kind and not args.cross_warmup:
+                raise SystemExit(f"{p['name']}: a {kind}-warmup probe on a {cal_kind}-warmup calibration (WARMUP_RULE); "
+                                 "calibrate with points of its kind, or give --cross-warmup once its pair check passed")
             pred = predict_one(p["cuts"][key], row, p["gpus"])
+            if kind != cal_kind:
+                pred["warning"] = "; ".join(filter(None, [pred["warning"], (
+                    f"cross-warmup: a {kind}-warmup probe on a {cal_kind}-warmup calibration (--cross-warmup), valid "
+                    "only where the pair check of this family passed")]))
             result.append({**{k: p[k] for k in ("name", "aggregate", "export", "conc", "gpus")}, "cut": p["cuts"][key],
-                           "ratio": row["ratio"], **pred, "probe_aggregate": p["aggregate_values"]})
+                           "ratio": row["ratio"], **pred, "probe_aggregate": p["aggregate_values"],
+                           "warmup_kind": kind, "calibration_warmup_kind": cal_kind})
             print(f"{p['name']} C={p['conc']}: cut {cal['cut_s']:g} s " + " ".join(
                 f"{m} {p['cuts'][key][m]:,.2f}" for m in METRICS) + " -> predicted full " + " ".join(
                 f"{m} {pred['prediction'][m]:,.2f}" for m in METRICS) + f" (speed {pred['speed']:.2f})")
             if pred["warning"]:
                 print(f"  warning: {pred['warning']}")
+    elif args.mode == "pair":
+        key = f"{args.cut_s:g}"
+        tolerance = {}
+        for item in args.tolerance:
+            metric, sep, value = item.partition("=")
+            if not sep or metric not in METRICS:
+                raise SystemExit(f"--tolerance {item}: METRIC=FRACTION with METRIC one of {', '.join(METRICS)}")
+            tolerance[metric] = float(value)
+        full, probe = (load_point(ix, parse_point(t, False), [args.cut_s]) for t in (args.full, args.probe))
+        result = pair(full, probe, key, tolerance)
+        print(f"C={result['conc']} GPUs={result['gpus']} cut {key} s")
+        for label, side in (("full point", result["full_point"]), ("probe", result["probe"])):
+            w, k = side["warmup"], side["warmup_kind"]
+            print(f"  {label:>10} {side['name']}: warmup {k['kind']} ({k['source']}; {w['records']} records, "
+                  f"{w['span_s'] or 0:.0f} s) cut " + " ".join(f"{m} {side['cut'][m]:,.2f}" for m in METRICS))
+        print("  probe / full point - 1: " + " ".join(
+            f"{m} {pct(d)}" + (f" (tolerance {100 * result['checks'][m]['tolerance']:g}%: "
+                              f"{'within' if result['checks'][m]['within'] else 'OUTSIDE'})" if m in result["checks"] else "")
+            for m, d in result["difference"].items()))
+        status = 0 if result["within"] else 1
     else:
         key = f"{args.cut_s:g}"
         ramp = args.ramp_s if args.estimator.endswith("steady") else None
