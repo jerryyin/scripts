@@ -2,8 +2,11 @@
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
+
+import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -523,3 +526,177 @@ def test_petit_ep_layers(tmp_path):
     assert "MegaMoEStage1" in by["DSpark draft"]
     assert order.index("expert dispatch") == order.index("routed experts") + 1
     assert "all-reduce/communication" not in by and "other" not in by
+
+
+def _write_rocprof(path, kernels):
+    """kernels: (start_ns, end_ns, name, agent) as a rocprofv3 kernel_trace.csv."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id", "Kernel_Name",
+                    "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size", "Scratch_Size", "VGPR_Count",
+                    "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z",
+                    "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
+        for i, (s, e, n, a) in enumerate(kernels):
+            w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, 512, 1, 1])
+
+
+def test_trace_windows_step_types(tmp_path):
+    """--trace: windows cut at idle > 1 s, steps at the anchor, typed by step_types, busy/idle per type, parts."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "attn"}, {"part": "prefill attention", "kernel": "prefill"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "prefill attention", "glue"], "default": "other", "anchor": "^prep$",
+            "step_types": [{"type": "prefill-carrying", "kernel": "prefill"}], "step_type_default": "decode-only"}
+    ks = []
+    t = 0
+    for window in range(2):
+        t = window * 5_000_000_000
+        for step in range(5):
+            ks.append((t, t + 1000, "prep", "Agent 1"))             # 1 us
+            ks.append((t + 1000, t + 4000, "attn", "Agent 1"))      # 3 us
+            if step % 2:
+                ks.append((t + 4000, t + 8000, "prefill", "Agent 1"))  # 4 us
+            t += 10_000                                               # 10 us per step
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], spec, clock_offset=100.0)
+    assert len(res["windows"]) == 2
+    w = res["windows"][0]
+    # 5 anchors -> 4 closed steps: steps 1 and 3 carry prefill
+    d, f = w["by_type"]["decode-only"], w["by_type"]["prefill-carrying"]
+    assert d["steps"] == 2 and f["steps"] == 2
+    assert d["wall_ms"] == pytest.approx(0.020) and d["busy_ms"] == pytest.approx(0.008) and d["idle_ms"] == pytest.approx(0.012)
+    assert f["busy_ms"] == pytest.approx(0.016) and f["parts"]["prefill attention"] == pytest.approx(0.008)
+    assert f["parts"]["attention"] == pytest.approx(0.006) and f["step_ms_median"] == pytest.approx(0.010)
+    assert w["steps_start_utc_epoch"] == pytest.approx(100.0)
+    top = {(s["part"], s["kernel"]): s for s in w["symbols"]["prefill-carrying"]}
+    assert top[("prefill attention", "prefill")]["dispatches"] == 2
+    assert top[("prefill attention", "prefill")]["us_per_dispatch"] == pytest.approx(4.0)
+    assert "prefill-carrying" in "\n".join(kc.trace_markdown(res))
+
+
+def test_trace_busy_union_and_aiperf(tmp_path):
+    assert kc.busy_union_ns([dict(start=0, end=10), dict(start=5, end=20), dict(start=30, end=40)]) == 30
+    assert kc.busy_union_ns([dict(start=0, end=10), dict(start=5, end=20)], 8, 12) == 4
+    rec = {"metadata": {"request_start_ns": 0, "request_end_ns": 10_000_000_000, "benchmark_phase": "profiling"},
+           "metrics": {"time_to_first_token": {"value": 0.0}, "output_sequence_length": {"value": 11}}}
+    f = tmp_path / "p.jsonl"
+    f.write_text(json.dumps(rec) + "\n")
+    tok = kc.aiperf_window_tokens(str(f), 2.0, 4.0)
+    # 10 tokens over 10 s after the first token at t=0 (outside): 2 s -> 2 tokens
+    assert tok["output_tokens"] == pytest.approx(2.0) and tok["requests_active"] == 1
+
+
+def test_trace_collective_peer_wait(tmp_path):
+    """Two ranks' RCCL launches end together: the shorter is the transfer, the rest of the longer is peer wait."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "comm", "kernel": "nccl"}, {"part": "glue", "kernel": "prep"}], "rows": ["comm", "glue"],
+            "default": "other", "anchor": "^prep$", "collective_kernel": "nccl"}
+    ks = []
+    for step in range(4):
+        t = step * 100_000
+        ks += [(t, t + 1000, "prep", "Agent 1"), (t + 1000, t + 50_000, "ncclDevKernel", "Agent 1"),
+               (t, t + 1000, "prep", "Agent 2"), (t + 40_000, t + 50_000, "ncclDevKernel", "Agent 2")]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], spec)
+    a1 = next(w for w in res["windows"] if w["agent"] == "Agent 1")["by_type"]["decode-only"]
+    a2 = next(w for w in res["windows"] if w["agent"] == "Agent 2")["by_type"]["decode-only"]
+    # 3 closed steps: rank 1 49 us per launch = 10 transfer + 39 wait; rank 2 10 transfer, no wait
+    assert a1["parts"]["comm"] == pytest.approx(3 * 0.010) and a1["parts"][kc.PEER_WAIT] == pytest.approx(3 * 0.039)
+    assert a2["parts"]["comm"] == pytest.approx(3 * 0.010) and a2["parts"].get(kc.PEER_WAIT, 0.0) == pytest.approx(0.0)
+
+
+def test_trace_dp_joint_step_types_and_shapes(tmp_path):
+    """step_type_scope dp: a rank's decode step taken with a peer's prefill step is prefill-carrying (own type kept in
+    own_type_steps); step_shape_derived prefill tokens = query tokens - 6 x decode requests, only on own prefill steps."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "glue", "kernel": "^prep$"}], "rows": ["glue"], "default": "other", "anchor": "^prep$",
+            "step_types": [{"type": "prefill-carrying", "kernel": "^pf$"}], "step_type_default": "decode-only",
+            "step_type_scope": "dp", "dp_step_tol_us": 5,
+            "step_shape": {"query_tokens": {"kernel": "^hash$", "from": "grid_x", "div": 8},
+                           "decode_requests": {"kernel": "^rej$", "from": "grid_wg"}},
+            "step_shape_derived": {"prefill_tokens": {"a": "query_tokens", "minus": "decode_requests", "times": 6,
+                                                      "own_types": ["prefill-carrying"]}}}
+    ks = []
+    for step in range(4):
+        t = step * 100_000
+        for agent in ("Agent 1", "Agent 2"):
+            ks.append((t, t + 1000, "prep", agent))
+            ks.append((t + 1000, t + 2000, "hash", agent))   # grid_x 512 / 8 = 64 query tokens
+            ks.append((t + 2000, t + 3000, "rej", agent))    # 512 / 256 = 2 workgroups = 2 decode requests
+            if agent == "Agent 2" and step == 1:
+                ks.append((t + 3000, t + 4000, "pf", agent))
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], spec)
+    a1 = next(w for w in res["windows"] if w["agent"] == "Agent 1")["by_type"]
+    a2 = next(w for w in res["windows"] if w["agent"] == "Agent 2")["by_type"]
+    assert a1["prefill-carrying"]["steps"] == 1 and a1["prefill-carrying"]["own_type_steps"] == {"decode-only": 1}
+    assert a2["prefill-carrying"]["own_type_steps"] == {"prefill-carrying": 1} and a2["decode-only"]["steps"] == 2
+    assert a2["prefill-carrying"]["shape"]["prefill_tokens"]["sum"] == pytest.approx(64 - 6 * 2)
+    assert a1["prefill-carrying"]["shape"]["prefill_tokens"]["sum"] == 0
+    spec["step_type_scope"] = "rank"
+    a1 = next(w for w in kc.trace_windows([str(p)], spec)["windows"] if w["agent"] == "Agent 1")["by_type"]
+    assert set(a1) == {"decode-only"}
+
+
+def test_parts_at_neighbour_rule():
+    """A rule's "at" offsets: the GEMM right before / after the shared expert's activation is the shared expert, the
+    same symbol elsewhere stays a dense projection."""
+    spec = {"classifier": "symbol", "parts": [
+        {"part": "shared expert", "kernel": "^gemm$", "at": {"1": "^silu$"}},
+        {"part": "shared expert", "kernel": "^gemm$", "at": {"-1": "^silu$"}},
+        {"part": "shared expert", "kernel": "^silu$"},
+        {"part": "dense projections", "kernel": "^gemm$"}], "rows": [], "default": "other"}
+    rules, default, _ = kc.load_parts(spec)
+    rows = [dict(kernel=k, component="symbol only") for k in ("gemm", "gemm", "silu", "gemm", "gemm")]
+    assert [r["part"] for r in kc.assign_parts(rows, rules, default)] == [
+        "dense projections", "shared expert", "shared expert", "shared expert", "dense projections"]
+
+
+def test_trace_attribution():
+    """Decode share = decode-only + prefill-carrying steps x the mean decode-only step's part; prefill share the rest."""
+    ag = {"output_tokens": 1000.0, "prefill_tokens": 0.0, "trace_work": {"prefill_tokens": 2000.0},
+          "by_type": {"decode-only": {"steps": 4, "idle_ms": 4.0, "parts": {"moe": 40.0}},
+                      "prefill-carrying": {"steps": 2, "idle_ms": 6.0, "parts": {"moe": 50.0}}}}
+    at = kc.trace_attribution(ag, output_tokens=500.0)
+    moe = next(r for r in at["rows"] if r["part"] == "moe")
+    assert moe["decode_ms_per_step"] == pytest.approx(10.0) and moe["decode_share_ms"] == pytest.approx(60.0)
+    assert moe["prefill_share_ms"] == pytest.approx(30.0)
+    assert moe["decode_ms_per_1k_output"] == pytest.approx(120.0) and moe["prefill_ms_per_1k_prefill"] == pytest.approx(15.0)
+    idle = next(r for r in at["rows"] if r["part"] == "(idle)")
+    assert idle["prefill_share_ms"] == pytest.approx(4.0)
+
+
+def test_step_type_shape_min():
+    """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
+    types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]
+    rows = [dict(kernel="prep"), dict(kernel="hash")]
+    assert kc.step_type(rows, types, "decode-only", {"prefill_tokens": 16000.0}) == "prefill-carrying"
+    assert kc.step_type(rows, types, "decode-only", {"prefill_tokens": 14.0}) == "decode-only"
+    assert kc.step_type(rows + [dict(kernel="pf")], types, "decode-only", {}) == "prefill-carrying"
+
+
+def test_trace_memory_copies(tmp_path):
+    """--copies: a window's memory copies of its agent per direction (count, bytes, summed and union ms, GB/s)."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "glue", "kernel": "^prep$"}], "rows": ["glue"], "default": "other", "anchor": "^prep$"}
+    ks = [(s * 100_000, s * 100_000 + 1000, "prep", "Agent 1") for s in range(4)]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    c = tmp_path / "1_memory_copy_trace.csv"
+    with open(c, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Direction", "Stream_Id", "Source_Agent_Id", "Destination_Agent_Id", "Correlation_Id",
+                    "Start_Timestamp", "End_Timestamp", "Bytes"])
+        w.writerow(["MEMORY_COPY", "MEMORY_COPY_DEVICE_TO_HOST", 1, "Agent 1", "Agent 0", 1, 10_000, 30_000, 2_000_000])
+        w.writerow(["MEMORY_COPY", "MEMORY_COPY_DEVICE_TO_HOST", 1, "Agent 1", "Agent 0", 2, 20_000, 40_000, 2_000_000])
+        w.writerow(["MEMORY_COPY", "MEMORY_COPY_HOST_TO_DEVICE", 1, "Agent 0", "Agent 2", 3, 20_000, 40_000, 1])
+    res = kc.trace_windows([str(p)], spec, copies=kc.load_copies([str(c)]))
+    cp = res["windows"][0]["copies"]
+    assert list(cp) == ["MEMORY_COPY_DEVICE_TO_HOST"]
+    d = cp["MEMORY_COPY_DEVICE_TO_HOST"]
+    assert d["copies"] == 2 and d["bytes"] == 4_000_000 and d["sum_ms"] == pytest.approx(0.04)
+    assert d["union_ms"] == pytest.approx(0.03) and d["gbps"] == pytest.approx(4e6 / 0.03 / 1e6)
+
