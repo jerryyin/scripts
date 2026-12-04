@@ -137,7 +137,7 @@ def place_labels(fig, ax, items: list) -> None:
 
 def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path, y_max: float | None,
                    y_step: float | None, x_max: float | None, hardware: str = "MI355X",
-                   point_labels: bool = False) -> None:
+                   point_labels: bool = False, colors: dict[str, str] | None = None, legend: bool = False) -> None:
     """The InferenceX dashboard's "Optimal Only" view: one smooth curve per series through its frontier,
     small dots, one boxed name tag per curve, no per-point labels."""
     import matplotlib
@@ -149,6 +149,7 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
 
     fig, ax = plt.subplots(figsize=(10, 5.6))
     seen: dict[str, int] = {}
+    colors = colors or {}
     def order(kv):  # per engine, the newest publication first, so it takes the engine's own colour
         words = kv[0].split()
         return (words[0], "".join(chr(255 - ord(ch)) for ch in " ".join(words[1:])))
@@ -162,7 +163,8 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
         engine = name.split()[0].lower()
         n = seen.setdefault(engine, 0)
         seen[engine] += 1
-        c = DASHBOARD_COLORS.get(engine, "black") if n == 0 else ["#d4823a", "#b8860b", "#556b2f"][(n - 1) % 3]
+        c = colors.get(name) or (DASHBOARD_COLORS.get(engine, "black") if n == 0 else
+                                 ["#d4823a", "#b8860b", "#556b2f"][(n - 1) % 3])
         xs = np.array([r["x"] for r in front])
         ys = np.array([float(r["tput_per_gpu"]) for r in front])
         if len(front) >= 3:
@@ -179,12 +181,26 @@ def plot_dashboard(series: dict[str, list[dict]], x: str, title: str, out: Path,
         tag = front[len(front) // 2]
         pretty = {"tokenspeed": "TokenSpeed", "vllm": "vLLM", "sglang": "SGLang", "atom": "ATOM"}
         label = " ".join(pretty.get(w.lower(), w) for w in name.split())
-        tags.append((f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), c, True))
+        if legend:
+            ax.plot([], [], color=c, lw=1.8, marker="o", markersize=4, label=f"{hardware} ({label})")
+        else:
+            tags.append((f"{hardware} ({label})", (tag["x"], float(tag["tput_per_gpu"])), c, True))
     ax.set_xlabel("P90 Interactivity (tok/s/user)" if x == "intvty" else "P90 E2E Normalized Interactivity (tok/s/user)")
     ax.set_ylabel("Token Throughput per Chip (tok/s/chip)")
     ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
     ax.set_xlim(0, x_max) if x_max else ax.set_xlim(left=0)
     place_labels(fig, ax, tags + labels)
+    if legend:  # TokenSpeed first, then the other engines; within one engine by GPU count
+        handles, names = ax.get_legend_handles_labels()
+        rank = {"TokenSpeed": 0, "vLLM": 1, "SGLang": 2, "ATOM": 3}
+
+        def key(pair):
+            inner = pair[1][pair[1].find("(") + 1:-1].split()
+            gpus = next((int(w.split("-")[0]) for w in inner if w.endswith("-GPU")), 0)
+            return rank.get(inner[0], 9), gpus, pair[1]
+
+        pairs = sorted(zip(handles, names), key=key)
+        ax.legend([h for h, _ in pairs], [n for _, n in pairs], loc="upper right", frameon=True, fontsize=8.5)
     ax.set_title(title, loc="left", fontsize=11, fontweight="bold")
     ax.set_ylim(0, y_max) if y_max else ax.set_ylim(bottom=0)
     ax.set_xlim(0, x_max) if x_max else ax.set_xlim(left=0)
@@ -311,6 +327,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--point-labels", action="store_true",
                         help="with --style dashboard: label every drawn point with its layout and concurrency "
                              "(e.g. DEP8 C=1024)")
+    parser.add_argument("--legend", action="store_true",
+                        help="with --style dashboard: name the curves in a legend box instead of tags on the curves")
+    parser.add_argument("--color", action="append", default=[], metavar="SERIES=#RRGGBB",
+                        help="with --style dashboard: the colour of one curve, by its series name (repeatable)")
     parser.add_argument("--split-gpus", action="append", default=[], metavar="ENGINE",
                         help="with --style dashboard: one curve per GPU count for ENGINE (repeatable), e.g. vLLM's "
                              "2-GPU points beside its 8-GPU DEP8 points")
@@ -358,7 +378,8 @@ def main(argv: list[str] | None = None) -> int:
                     name += f" {r['date']}"
                 series.setdefault(name, []).append({**r, "intvty": r[key], "e2e_norm_intvty": r[key]})
         plot_dashboard(series, args.x, args.title, args.out, args.y_max, args.y_step, args.x_max,
-                       point_labels=args.point_labels)
+                       point_labels=args.point_labels, colors=dict(c.split("=", 1) for c in args.color),
+                       legend=args.legend)
     elif args.out:
         plot(measured, published, args.x, args.title, args.out, args.y_scale, args.y_max, args.y_step, args.x_max,
              args.best_of, args.by_date)
