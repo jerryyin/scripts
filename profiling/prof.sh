@@ -95,9 +95,9 @@ trace() {
 
 att() {
   # Where the decoded capture lands: required, because ATT output is large and belongs wherever the
-  # host has room for it; no host's scratch mount is a default.
+  # host has room for it; no host's scratch mount is a default. The message names the entry (att_caller).
   if [[ -z "${ATT_OUT_BASE:-}" ]]; then
-    echo "Error: prof.sh att needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
+    echo "Error: $att_caller needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
   fi
   local OUTBASE="$ATT_OUT_BASE"
 
@@ -272,17 +272,14 @@ PY
 # server's arguments only): PROF_WRAP_BIN=<real launcher> makes `prof.sh ARGS...` mean
 # `prof.sh trace <real launcher> ARGS...` (use it with PROF_TRACE_OUT); with PROF_WRAP_MODE=att it means
 # `prof.sh att <real launcher> ARGS...` (the ATT_* variables select the capture; ATT_OUT_BASE is required).
+att_caller="prof.sh att"
 if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
   wrap_bin=$PROF_WRAP_BIN
   wrap_mode=${PROF_WRAP_MODE:-trace}
   unset PROF_WRAP_BIN PROF_WRAP_MODE
   case "$wrap_mode" in
     trace) trace "$wrap_bin" "$@" ;;
-    att)
-      if [[ -z "${ATT_OUT_BASE:-}" ]]; then
-        echo "Error: PROF_WRAP_MODE=att needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
-      fi
-      att "$wrap_bin" "$@" ;;
+    att) att_caller="PROF_WRAP_MODE=att"; att "$wrap_bin" "$@" ;;
     *) echo "Error: PROF_WRAP_MODE must be trace or att, got '$wrap_mode'" >&2; exit 2 ;;
   esac
   exit $?
