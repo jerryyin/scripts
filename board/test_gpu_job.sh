@@ -10,6 +10,7 @@ echo "fake-smi $*"
 S
 chmod +x "$t/fake-smi"
 export GPU_JOB_AMD_SMI=$t/fake-smi GPU_JOB_ROCM_SMI=$t/fake-smi GPU_JOB_DF_PATH=$t GPU_LEASE_BIN=$t/fake-smi
+unset GPU_JOB_LEASE_STATUS_EVERY_S  # the default (off) unless a test sets it
 
 # 1. the command sees core dumps disabled and its exit status is passed through
 rc=0
@@ -52,4 +53,24 @@ kill "$(cat "$t/pid")" 2>/dev/null || true  # a command left running would hold 
 grep -q got-term "$t/term" 2>/dev/null || fail "the command did not receive TERM"
 for k in "signal TERM" end_utc "exit_status 143"; do grep -q "^$k" "$t/rec5/times.txt" || fail "times.txt after TERM lacks $k"; done
 for f in amd-smi-after rocm-smi-after df-after gpucore; do [ -e "$t/rec5/$f.txt" ] || fail "after TERM: missing $f.txt"; done
+# 5. GPU_JOB_LEASE_STATUS_EVERY_S: gpu-lease status snapshots while the command runs, none after it ends; off by default
+GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec8" sleep 2.5
+n=$(grep -c '^=== ' "$t/rec8/lease-status-during.txt")
+[ "$n" -ge 2 ] && [ "$n" -le 4 ] || fail "during snapshots: $n, expected 2-4"
+[ "$(grep -c '^fake-smi status$' "$t/rec8/lease-status-during.txt")" -eq "$n" ] || fail "a during snapshot lacks gpu-lease status"
+sleep 1.5; [ "$(grep -c '^=== ' "$t/rec8/lease-status-during.txt")" -eq "$n" ] || fail "snapshots went on after the command ended"
+[ ! -e "$t/rec3/lease-status-during.txt" ] || fail "during snapshots taken without GPU_JOB_LEASE_STATUS_EVERY_S"
+rc=0; GPU_JOB_LEASE_STATUS_EVERY_S=x "$here/gpu-job.sh" "$t/rec9" true 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "bad GPU_JOB_LEASE_STATUS_EVERY_S exit $rc, expected 2"
+[ ! -e "$t/rec9" ] || fail "bad GPU_JOB_LEASE_STATUS_EVERY_S created the record directory"
+# the sampler never outlives the command: a job whose output is piped ends with its command, not its next
+# snapshot, and the command's exit status still passes through
+s0=$(date +%s%N)
+set +e
+GPU_JOB_LEASE_STATUS_EVERY_S=30 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec10" sh -c 'sleep 1; exit 7' | cat > /dev/null
+rc=${PIPESTATUS[0]}; set -e; ms=$(( ($(date +%s%N) - s0) / 1000000 ))
+[ "$rc" -eq 7 ] || fail "with the sampler on: exit status $rc, expected 7"
+[ "$ms" -lt 10000 ] || fail "with the sampler on, the piped job took $ms ms: the sampler held its output after the command"
+[ "$(grep -c '^=== ' "$t/rec10/lease-status-during.txt")" -eq 1 ] || fail "rec10: expected one during snapshot"
+grep -q '^exit_status 7$' "$t/rec10/times.txt" || fail "rec10: times.txt lacks exit_status 7"
 echo "test_gpu_job.sh: all passed"

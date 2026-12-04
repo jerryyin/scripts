@@ -18,11 +18,15 @@
 #   lease-status-{before,after}.txt   `gpu-lease status` (GPU_LEASE_BIN, default /data/lock/gpu-lease):
 #                        every GPU's lease holder, note and processes, which amd-smi and rocm-smi cannot
 #                        name from inside this container's PID namespace
+#   lease-status-during.txt   with GPU_JOB_LEASE_STATUS_EVERY_S=N (default 0: off), a `=== <UTC>` line and
+#                        `gpu-lease status` every N s while the command runs: the other jobs on the host (ours
+#                        and other tenants') over the whole job, not only at its ends
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
 # command, and the after-step still runs once it exits: times.txt then also has `signal TERM|INT`.
-# Exits with the command's status (3 when the disk check refuses, 2 on usage).
+# Exits with the command's status (3 when the disk check refuses, 2 on usage, GPU_JOB_LEASE_STATUS_EVERY_S
+# not whole seconds included).
 set -euo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
@@ -32,6 +36,8 @@ if [ "$#" -lt 2 ]; then
     echo "usage: gpu-job.sh <record-dir> <command> [args...]" >&2
     exit 2
 fi
+status_every=${GPU_JOB_LEASE_STATUS_EVERY_S:-0}
+case "$status_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_LEASE_STATUS_EVERY_S must be whole seconds, got '$status_every'" >&2; exit 2 ;; esac
 rec=$1; shift
 mkdir -p "$rec"
 rec=$(cd "$rec" && pwd)
@@ -57,6 +63,22 @@ snapshot() {  # $1 = before|after
     fi
 }
 
+poll_lease_status() {  # in the background while $child runs; output to lease-status-during.txt
+    local out="$rec/lease-status-during.txt" step
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # every step this sampler started, even one just forked
+    while kill -0 "$child" 2>/dev/null; do
+        echo "=== $(stamp)" >> "$out"
+        if [ -x "$lease_bin" ]; then
+            "$lease_bin" status >> "$out" 2>&1 & step=$!
+            wait "$step" || echo "gpu-lease status exit $?" >> "$out"
+        else
+            echo "no gpu-lease at $lease_bin" >> "$out"
+        fi
+        sleep "$status_every" & step=$!
+        wait "$step" || true
+    done
+}
+
 snapshot before
 avail=$(df -B1 --output=avail "$df_path" | tail -n 1 | tr -d ' ')
 need=$((min_gb * 1024 * 1024 * 1024))
@@ -76,6 +98,15 @@ echo "start_utc $(stamp)" >> "$rec/times.txt"
 # trap passes it on, and the loop waits until the command has really exited.
 "$@" <&0 &
 child=$!
+poller=
+if [ "$status_every" -gt 0 ]; then
+    # Snapshots while the command runs. The sampler's every step (the status call, the sleep) runs in the
+    # background and is waited for, so the TERM that ends the sampler once the command has exited (below)
+    # stops that step too, and its stdio is not the job's: nothing of it outlives the command or holds the
+    # job's output open.
+    poll_lease_status </dev/null >/dev/null 2>>"$rec/lease-status-during.txt" &
+    poller=$!
+fi
 forward() { echo "signal $1" >> "$rec/times.txt"; kill -"$1" "$child" 2>/dev/null || true; }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
@@ -83,6 +114,7 @@ rc=0
 wait "$child" || rc=$?
 while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
 trap - TERM INT
+if [ -n "$poller" ]; then kill "$poller" 2>/dev/null || true; wait "$poller" 2>/dev/null || true; fi
 echo "end_utc $(stamp)" >> "$rec/times.txt"
 echo "exit_status $rc" >> "$rec/times.txt"
 snapshot after
