@@ -18,9 +18,12 @@
 #   lease-status-{before,after}.txt   `gpu-lease status` (GPU_LEASE_BIN, default /data/lock/gpu-lease):
 #                        every GPU's lease holder, note and processes, which amd-smi and rocm-smi cannot
 #                        name from inside this container's PID namespace
-#   lease-status-during.txt   with GPU_JOB_LEASE_STATUS_EVERY_S=N (default 0: off), a `=== <UTC>` line and
-#                        `gpu-lease status` every N s while the command runs: the other jobs on the host (ours
-#                        and other tenants') over the whole job, not only at its ends
+#   lease-status-during.txt   with GPU_JOB_LEASE_STATUS_EVERY_S=N (default 0: off), every N s while the command
+#                        runs a `=== <UTC>` line, a `numa_memfree_kb node0=<kB> node1=<kB> ...` line (MemFree of
+#                        each NUMA node, from GPU_JOB_NUMA_NODES, default /sys/devices/system/node, node*/meminfo;
+#                        `numa_memfree_kb none ...` when it has none) and `gpu-lease status`: the other jobs on the
+#                        host (ours and other tenants') and the host memory they leave, over the whole job, not
+#                        only at its ends
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
@@ -47,6 +50,7 @@ amd_smi=${GPU_JOB_AMD_SMI:-amd-smi}
 rocm_smi=${GPU_JOB_ROCM_SMI:-rocm-smi}
 lease_bin=${GPU_LEASE_BIN:-/data/lock/gpu-lease}
 meminfo=${GPU_JOB_MEMINFO:-/proc/meminfo}
+numa_dir=${GPU_JOB_NUMA_NODES:-/sys/devices/system/node}
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 echo "lock_acquired_utc $(stamp)" > "$rec/times.txt"
@@ -63,11 +67,20 @@ snapshot() {  # $1 = before|after
     fi
 }
 
+numa_memfree() {  # one line: MemFree (kB) of every NUMA node under $numa_dir, by node number
+    local files=("$numa_dir"/node[0-9]*/meminfo)
+    if [ ! -r "${files[0]}" ]; then echo "numa_memfree_kb none (no $numa_dir/node*/meminfo)"; return 0; fi
+    awk '$3 == "MemFree:" { kb[$2] = $4; if ($2 + 0 > max) max = $2 + 0 }
+         END { printf "numa_memfree_kb"; for (i = 0; i <= max; i++) if (i in kb) printf " node%d=%s", i, kb[i]; print "" }' "${files[@]}"
+}
+
 poll_lease_status() {  # in the background while $child runs; output to lease-status-during.txt
     local out="$rec/lease-status-during.txt" step
     trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # every step this sampler started, even one just forked
     while kill -0 "$child" 2>/dev/null; do
         echo "=== $(stamp)" >> "$out"
+        numa_memfree >> "$out" 2>&1 & step=$!
+        wait "$step" || echo "numa_memfree exit $?" >> "$out"
         if [ -x "$lease_bin" ]; then
             "$lease_bin" status >> "$out" 2>&1 & step=$!
             wait "$step" || echo "gpu-lease status exit $?" >> "$out"
