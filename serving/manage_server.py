@@ -2295,9 +2295,9 @@ INFX_AGENTIC_DEFAULT_ENV = {
 # d490919c996b5169a3e9345ae3c64e32ccfba357 and 47e883bb99d2aadd3be6239a3bfa4502adf71612): with
 # AIPERF_EXPERIMENTAL_FAST == "1" the replay runs `agentx profile --benchmark-duration 1200` whatever DURATION says
 # (FAST_DURATION_S) and adds `--warmup-requests-per-lane 1` (FAST_WARMUP_REQUESTS_PER_LANE); otherwise no warmup
-# option is passed and the agentx preset's warmup runs (about 11 requests per lane on this host's records). Nothing
-# else changes: dataset, lanes, request rate and metrics are the same. run --config --client-fast-warmup NAME turns
-# it on for one client, measured as NAME + FAST_WARMUP_SUFFIX.
+# option is passed and the agentx preset's own warmup runs. Nothing else changes: dataset, lanes, request rate and
+# metrics are the same. run --config --client-fast-warmup NAME turns it on for one client, measured as
+# NAME + FAST_WARMUP_SUFFIX.
 INFX_FAST_WARMUP = {
     "variable": "AIPERF_EXPERIMENTAL_FAST",
     "value": "1",
@@ -3294,7 +3294,7 @@ def emit_job(args: argparse.Namespace) -> dict:
     variant = " ".join(
         f"{k}={v}" for k, v in sorted(meta["server_env"].items()) if k.startswith("RECIPE_")
     )
-    # The tools the job runs, by path in a worktree other workers may commit to: the job refuses to start when
+    # The tools the job runs, by path in a worktree others may commit to: the job refuses to start when
     # one is no longer the file it was emitted with.
     tools = [str(Path(__file__).resolve()), str(GPU_ADMISSION_PATH), str(meta["recipe"])]
     tools += [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--measure-tool"]
