@@ -483,16 +483,15 @@ def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, count
     activity-window bounds. With a dict `counts`, sets counts[path] to the number of timestamped batch lines
     read from that log (0: no gap can be found in it, the result is empty, not "no gaps")."""
     iso = next(p for p, kind in TS_PATTERNS if kind == "iso")
+    counts = {} if counts is None else counts
     out = []
     for path in paths:
         prev = {}
-        if counts is not None:
-            counts[path] = 0
+        counts[path] = 0
         for e in parse_lines(open(path, errors="replace"), engine, utc_offset, interval):
             if e["kind"] == "Finish" or e["ts"] is None:
                 continue
-            if counts is not None:
-                counts[path] += 1
+            counts[path] += 1
             m = iso.search(e["line"]); r = e["dp_rank"]
             text = m.group(0) if m else dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).isoformat()
             if r in prev and e["ts"] - prev[r][0] > threshold:
