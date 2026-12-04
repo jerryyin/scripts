@@ -308,6 +308,9 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertEqual((meta["engine"], meta["attention_dp"], meta["server_port"]), ("tokenspeed", 2, 32600))
                 job = (tmp / "job.sh").read_text()
                 self.assertIn('TS_BIN:?', job)
+                # the KV check reads the toolkit's table, which holds the DP2TP2 layouts amd-tracking's lacks
+                self.assertIn(f"--kv-table {HERE / 'config/kv-capacity/deepseek-v4.1-flash.json'}", job)
+                self.assertIn(f"--kv-layout {Path(config).stem}", job)
                 subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
                 block = [line for line in job.splitlines() if "SMG_ZMQ_SOCKET_DIR" in line]
                 self.assertEqual(len(block), 4, block)
