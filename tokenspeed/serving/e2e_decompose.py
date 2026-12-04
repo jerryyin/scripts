@@ -396,6 +396,10 @@ def gap_parts(run, pressure=None, generation_tokens=None):
     eng = run.get("engine", "tokenspeed")
     window = run.get("server_span_s")
     interval = run.get("decode_log_interval")
+    # At an interval above 1 TokenSpeed's unlogged decode-only rounds' time is in unattributed_s, not decode_time_s:
+    # decode_round_ms is then a lower bound and decode_round_ms_upper (decode and unattributed time over the decode
+    # rounds, per rank and for all ranks) the upper.
+    bracket_decode = eng == "tokenspeed" and interval and interval > 1
     sm = ((run.get("server_metrics") or {}).get("ranks") or {}) if eng == "sglang" else {}
     pr, pall = {}, {}
     if pressure:
@@ -438,11 +442,8 @@ def gap_parts(run, pressure=None, generation_tokens=None):
         x["decode_round_ms"] = 1e3 * dt_ / dr if dr and dt_ is not None else None
         if eng == "vllm" and rk.get("mean_step_record_s") is not None:
             x["decode_round_ms"] = 1e3 * rk["mean_step_record_s"]
-        # At an interval above 1 the time of the unlogged decode-only rounds is in unattributed_s, not decode_time_s:
-        # decode_round_ms is then a lower bound, and this the upper (decode and unattributed time over the rounds).
         x["decode_round_ms_upper"] = (1e3 * (dt_ + (x["unattributed_s"] or 0.0)) / dr
-                                      if eng == "tokenspeed" and interval and interval > 1 and dr and dt_ is not None
-                                      else None)
+                                      if bracket_decode and dr and dt_ is not None else None)
         # The mean round over every round of the window, Prefill/Mix and decode-only (vLLM: its step records are
         # every step already); round / acceptance is comparable with the client's inter-token latency.
         rounds = (x["prefill_rounds"] + dr) if dr is not None and x["prefill_rounds"] is not None else None
@@ -503,8 +504,8 @@ def gap_parts(run, pressure=None, generation_tokens=None):
                                else mean("decode_round_ms"))
     usum = total("unattributed_s")
     allr["decode_round_ms_upper"] = (1e3 * (dsum + usum) / allr["decode_rounds"]
-                                     if eng == "tokenspeed" and interval and interval > 1 and dsum is not None
-                                     and usum is not None and allr["decode_rounds"] else None)
+                                     if bracket_decode and dsum is not None and usum is not None
+                                     and allr["decode_rounds"] else None)
     allr["mean_round_ms"] = (1e3 * window * len(ranks) / (allr["prefill_rounds"] + allr["decode_rounds"])
                              if eng != "vllm" and window and allr["prefill_rounds"] is not None
                              and allr["decode_rounds"] else mean("mean_round_ms"))
