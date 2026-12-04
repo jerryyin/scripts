@@ -70,6 +70,27 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
+    def test_an_emitted_job_refuses_to_start_when_a_tool_changed_since(self) -> None:
+        """The job runs manage_server.py, gpu_admission.py and the recipe by path in a worktree other workers
+        commit to (r2-ref-runs): it checks their SHA-256 against the emission's before anything else."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            sums = job.split("<<'TOOL_SUMS'\n", 1)[1].split("TOOL_SUMS\n", 1)[0]
+            listed = [line.split("  ", 1)[1] for line in sums.splitlines()]
+            self.assertEqual(listed[:2], [str(PORT), str(HERE / "gpu_admission.py")])
+            self.assertIn(str(HERE / "recipes" / "deepseek-v4.1-flash" / "vllm-dspark5-dp2.sh"), listed)
+            # as emitted the check passes; a changed tool (here: its recorded hash) stops the job, exit 2
+            check = subprocess.run(["sha256sum", "--quiet", "-c", "-"], input=sums, text=True, capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            (tmp / "job.sh").write_text(job.replace(sums.split("  ")[0], "0" * 64, 1))
+            run = subprocess.run(["bash", str(tmp / "job.sh")], env={"PATH": os.environ["PATH"], "HIP_VISIBLE_DEVICES": "0,1"},
+                                 text=True, capture_output=True, timeout=60)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn("a tool changed since this job was emitted", run.stderr)
+
     def test_vllm_target_configurations_emit_their_blocks_clients_and_host_need(self) -> None:
         """The configurations of InferenceX's vLLM points 448424 (TP2 C=64), 448416 (DP2 C=128), 448419 (DP2 + UMBP
         C=256) and 448422 (DP2 + UMBP C=384) emit a job, all clients: the recipe record is the InferenceX block (agentic.yaml at d490919c),

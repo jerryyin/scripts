@@ -3237,6 +3237,7 @@ GPUS="${GPU_QUEUE_HIP:-${HIP_VISIBLE_DEVICES:?run under gpu-queue, which sets HI
 read -r -a GPU_LIST <<<"${GPUS//,/ }"
 [ "${#GPU_LIST[@]}" -eq @GPU_COUNT@ ] || { echo "job: needs @GPU_COUNT@ GPUs, got $GPUS" >&2; exit 2; }
 log() { printf '%s job: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$OUT/job-events.log" >&2; }
+@TOOL_CHECK@
 @TS_BIN_CHECK@
 @ZMQ_SOCKET_DIR@@AMD_TRACKING_EXPORT@# Client prerequisites: EvalScope venv equal to the lock; the real-token corpus of token-corpus
 # matrix clients (built when missing; random-token clients need none).
@@ -3293,7 +3294,17 @@ def emit_job(args: argparse.Namespace) -> dict:
     variant = " ".join(
         f"{k}={v}" for k, v in sorted(meta["server_env"].items()) if k.startswith("RECIPE_")
     )
+    # The tools the job runs, by path in a worktree other workers may commit to: the job refuses to start when
+    # one is no longer the file it was emitted with.
+    tools = [str(Path(__file__).resolve()), str(GPU_ADMISSION_PATH), str(meta["recipe"])]
+    tools += [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--measure-tool"]
+    sums = "".join(f"{sha256_file(Path(tool))}  {tool}\n" for tool in dict.fromkeys(tools) if Path(tool).is_file())
     values = {
+        "TOOL_CHECK": (
+            "# The tools as emitted: refuse to start when one changed since (re-emit the job from a committed toolkit).\n"
+            "if ! sha256sum --quiet -c - >&2 <<'TOOL_SUMS'\n" + sums + "TOOL_SUMS\n"
+            "then log \"a tool changed since this job was emitted: re-emit it\"; exit 2; fi"
+        ),
         "CONFIG": meta["config"],
         "CONFIG_SHA256": meta["config_sha256"],
         "RECIPE": meta["recipe"],
