@@ -167,6 +167,61 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertIn(f"--host-memory-need-bytes {engram_need + 32_000_000_000} \\", job)
             self.assertNotIn("--host-memory-need-bytes 325880000000", job)
 
+    def test_vllm_dep8_configurations_emit_their_blocks_clients_and_placement(self) -> None:
+        """The configurations of InferenceX's vLLM DEP8 points 448801 (C=256), 448802 (C=512) and 448799 (C=1024)
+        emit an 8-GPU job, all clients: the recipe record is the override_dep8_c<C> block (agentic.yaml at
+        f848810587f6), the AgentX clients run at the point's concurrency for 600 s and 3600 s with its matrix entry
+        (tp 8, ep 8, dp-attn, vllm-router 0.1.14), the windows attribute GPUs by placement (the server holds every GPU
+        of the host), and no host-memory need is passed: the Engram tables stay in HBM (cpu_offload false), no UMBP."""
+        router = {"ROUTER_METADATA": '{"name":"vllm-router","version":"0.1.14"}'}
+        for conc, seqs in ((256, "128"), (512, "128"), (1024, "160")):
+            with self.subTest(conc=conc), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                done = self.emit(tmp, f"agentic-vllm-dep8-c{conc}.json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                meta = json.loads(done.stdout)
+                self.assertEqual((meta["engine"], meta["gpu_count"], meta["attention_dp"]), ("vllm", 8, 8))
+                self.assertEqual(Path(meta["recipe"]), HERE / "recipes" / "deepseek-v4.1-flash" / "vllm-dspark5-dep8.sh")
+                record = meta["recipe_argv"]
+                self.assertEqual(record["variant"], {"conc": str(conc), "synthetic_acceptance": "3.51",
+                                                     "data_parallel_size": 8})
+                argv = record["argv"]
+                value = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag.startswith("--")}
+                spec = json.loads(value["--speculative-config"])
+                self.assertEqual((spec["method"], spec["num_speculative_tokens"], spec["rejection_sample_method"],
+                                  spec["synthetic_acceptance_length"]), ("dspark", 5, "synthetic", 3.51))
+                self.assertEqual(json.loads(value["--engram-config"]), {"cpu_offload": False, "embedding_across_dp": True})
+                self.assertEqual((value["--tensor-parallel-size"], value["--data-parallel-size"], value["--max-num-seqs"],
+                                  value["--moe-backend"], value["--all2all-backend"], value["--prefill-schedule-policy"]),
+                                 ("1", "8", seqs, "aiter_mega_moe", "mori", "delayer"))
+                self.assertIn("--enable-expert-parallel", argv)
+                self.assertNotIn("--monokernel", argv)
+                self.assertNotIn("--kv-transfer-config", argv)
+                self.assertFalse(record["service"])
+                self.assertEqual(record["frontend"]["env"]["LISTEN_BACKLOG_MIN"], "4096")
+                self.assertEqual(record["metrics_url"], "http://127.0.0.1:32301/metrics")
+                self.assertEqual(meta["server_env"]["RECIPE_CONC"], str(conc))
+                names = [client["name"] for client in meta["clients"]]
+                self.assertEqual(names, ["smoke", "snapshot-first", f"smoke-agentic-c{conc}", f"agentic-c{conc}",
+                                         "snapshot-last"])
+                job = (tmp / "job.sh").read_text()
+                subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
+                self.assertIn('[ "${#GPU_LIST[@]}" -eq 8 ] ||', job)
+                for client, duration in ((f"smoke-agentic-c{conc}", "600"), (f"agentic-c{conc}", "3600")):
+                    env = next(c for c in meta["clients"] if c["name"] == client)["env"]
+                    expected = {"CONC": str(conc), "DURATION": duration, "TP": "8", "EP_SIZE": "8",
+                                "DP_ATTENTION": "true", "FRAMEWORK": "vllm", "SPEC_DECODING": "mtp", "GPU_COUNT": "8",
+                                "MODEL_PREFIX": "dsv41flash", "PRECISION": "fp4", "KV_OFFLOADING": "none",
+                                "AIPERF_REQUIRED_SERVER_METRIC_PREFIX": "vllm:",
+                                "AIPERF_SERVER_METRICS_URLS": record["metrics_url"], **router}
+                    self.assertEqual({k: env.get(k) for k in expected}, expected)
+                    self.assertNotIn("KV_OFFLOAD_BACKEND", env)
+                    self.assertIn(f"--measure '{client}=", job)
+                self.assertIn("--gpu-attribution placement \\", job)
+                self.assertNotIn("--host-memory-need-bytes", job)
+                self.assertIn("--health-url http://127.0.0.1:32300/health", job)
+                self.assertIn("--attention-dp 8 \\", job)
+
     def test_the_vllm_dp2_configuration_runs_end_to_end_on_a_stand_in_engine(self) -> None:
         """run --config --execute: the recipe's UMBP service, engine and router start (a stand-in Python answers
         HTTP), the smoke client goes through the router, and the stop leaves the server group empty."""

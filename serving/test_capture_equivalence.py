@@ -52,7 +52,7 @@ class ToolkitCaptureTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
             records = sorted((tmp / "a" / "argv").glob("*.txt"))
             # concurrencies x acceptance x logging, RECIPE_STATE_DIR at each concurrency and a relative one, default, nomodel
-            self.assertEqual(len(records), 11 * 3 * 4 + 11 + 1 + 2)
+            self.assertEqual(len(records), 13 * 3 * 4 + 13 + 1 + 2)
             rc, verdicts, counts = compare(tmp / "a", tmp / "b")
             self.assertEqual((rc, verdicts, counts), (0, {}, f"counts same={len(records)}"))
             # one flag of one override block (C=16) changed: exactly that block's accepted records differ (the
