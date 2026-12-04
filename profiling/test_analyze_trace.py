@@ -131,3 +131,73 @@ def test_anchor_run_select(tmp_path):
                            check=True, capture_output=True, text=True)
         assert len(list(csv.DictReader(open(out / "steps.csv")))) == n
         assert r.stderr.count("[anchor-run]") == 2
+
+
+def test_detail_steps_and_utc(tmp_path):
+    """--detail-steps writes one step_kernels CSV per selected step (match:REGEX, indices, all) with
+    detail/index.csv, and --clock-offset adds each step's UTC start to steps.csv and the index."""
+    trace = tmp_path / "t_kernel_trace.csv"
+    _write_trace(trace)
+    rows = list(csv.DictReader(open(trace)))
+    # step 1 also runs an extend kernel X_extend after its argmax
+    rows2 = list(rows)
+    second = [i for i, r in enumerate(rows) if r["Kernel_Name"] == "s_argmax"][1]
+    t = int(rows[second]["End_Timestamp"]) + 1000
+    rows2.insert(second + 1, {"Kernel_Name": "X_extend", "Start_Timestamp": t, "End_Timestamp": t + 2000,
+                              "Agent_Id": "1", "Queue_Id": "0"})
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows2)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    base = [sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--step-mode",
+            "anchor", "--anchor", "^A_", "--skip-steps", "0", "--clock-offset", "1700000000"]
+    out = tmp_path / "m"
+    subprocess.run(base + ["--out", str(out), "--detail-steps", "match:^X_", str(trace)], check=True,
+                   capture_output=True)
+    idx = list(csv.DictReader(open(out / "detail" / "index.csv")))
+    assert [int(r["step"]) for r in idx] == [1]
+    ks = list(csv.DictReader(open(out / "detail" / idx[0]["file"])))
+    assert [k["kernel"] for k in ks][-1] == "X_extend" and len(ks) == 7
+    steps = list(csv.DictReader(open(out / "steps.csv")))
+    # step 0 starts at 1,000,000 ns = 1,000 us after the clock's zero
+    assert steps[0]["start_utc"] == "2023-11-14T22:13:20.001000Z"
+    assert idx[0]["start_utc"] == steps[1]["start_utc"]
+    assert idx[0]["grid_match"] == ""
+    out4 = tmp_path / "g"
+    subprocess.run(base + ["--out", str(out4), "--detail-steps", "match:^X_", "--detail-grid", "^X_", str(trace)],
+                   check=True, capture_output=True)
+    assert list(csv.DictReader(open(out4 / "detail" / "index.csv")))[0]["grid_match"] == ""  # no geometry columns
+    out2 = tmp_path / "i"
+    subprocess.run(base + ["--out", str(out2), "--detail-steps", "0,2", str(trace)], check=True, capture_output=True)
+    assert [int(r["step"]) for r in csv.DictReader(open(out2 / "detail" / "index.csv"))] == [0, 2]
+    out3 = tmp_path / "a"
+    subprocess.run(base + ["--out", str(out3), "--detail-steps", "all", str(trace)], check=True, capture_output=True)
+    assert len(list(csv.DictReader(open(out3 / "detail" / "index.csv")))) == 3
+
+
+def test_detail_grid(tmp_path):
+    """--detail-grid: index.csv's grid_match is the largest workgroup count of the step's kernels matching the
+    regex (the same kernel at 128 rows, e.g. a narrowed layer, does not hide the 2,985-token launch)."""
+    rows, t = [], 1_000_000
+    for step, tokens in enumerate((0, 2985)):
+        names = [("A_anchor", 64)] + ([("X_per_token", 128), ("X_per_token", tokens)] if tokens else [])
+        for name, grid in names:
+            rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + 1000, "Agent_Id": "1",
+                         "Queue_Id": "0", "Workgroup_Size_X": 256, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1,
+                         "Grid_Size_X": grid * 256, "Grid_Size_Y": 1, "Grid_Size_Z": 1})
+            t += 2000
+    trace = tmp_path / "g_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    out = tmp_path / "o"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                    str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--detail-steps", "all",
+                    "--detail-grid", "^X_per_token$", str(trace)], check=True, capture_output=True)
+    idx = list(csv.DictReader(open(out / "detail" / "index.csv")))
+    assert [r["grid_match"] for r in idx] == ["", "2985"]

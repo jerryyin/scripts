@@ -51,7 +51,14 @@ profiling/
   workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_bytes`, `scratch_bytes`), and
   `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
   workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
-  kernel's decode grid with its prefill grid. Tested without a GPU in `test_analyze_trace.py`.
+  kernel's decode grid with its prefill grid. `--detail-steps all|match:REGEX|I,J,...` writes one
+  `detail/step_kernels-<rank>-<step>.csv` (the `--detail` columns) per selected step with `detail/index.csv`
+  (wall, kernels, start), e.g. every step that holds an extend forward (`match:^compute_position_kernel$`) for
+  `kernel_components.py --parts` per step; `--detail-grid REGEX` adds the largest workgroup count of the step's
+  kernels matching REGEX (`grid_match`: a kernel launched one workgroup per token gives the extend's tokens);
+  `--clock-offset S` (UNIX time minus the traced host's `CLOCK_BOOTTIME`, the rocprofv3 timestamp clock) adds each
+  step's `start_utc` to `steps.csv` and the index, which `tokenspeed/serving/batch_log.py trace-steps` joins with
+  the server log's batch lines. Tested without a GPU in `test_analyze_trace.py`.
   For a per-kernel-symbol summary without steps, amd-tracking has
   `skills/inference_engine/kernel-profile/scripts/summarize_trace.py`.
 - `graph_event_smoke.py OUT.json` — on one idle GPU, checks that `torch.cuda.Event(enable_timing=True,

@@ -282,6 +282,20 @@ def main():
     ap.add_argument("--anchor-run-min", type=int, default=3)
     ap.add_argument("--detail", action="store_true", help="write step_kernels.csv and layers.csv for one step")
     ap.add_argument("--detail-step", type=int, help="index of the analysed step to detail (default: median wall)")
+    ap.add_argument("--detail-steps",
+                    help="also write one DIR/detail/step_kernels-<rank>-<step>.csv (step_kernels.csv columns) per "
+                    "selected step: 'all', 'match:REGEX' (every analysed step with a kernel matching REGEX) or "
+                    "comma-separated step indices; DIR/detail/index.csv lists them (rank, step, file, wall, kernels, "
+                    "start_utc with --clock-offset)")
+    ap.add_argument("--detail-grid", metavar="REGEX",
+                    help="with --detail-steps: detail/index.csv's grid_match is the largest workgroup count of the "
+                    "step's kernels matching REGEX (a kernel launched one workgroup per token gives an extend round's "
+                    "token count where the server log cannot be matched to the step; the largest, as the same "
+                    "kernel may also run on the step's decode rows)")
+    ap.add_argument("--clock-offset", type=float,
+                    help="seconds to add to a rocprofv3 timestamp (ns of the host's CLOCK_BOOTTIME) for UNIX time "
+                    "(time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) on the traced host): adds start_utc "
+                    "to steps.csv, to match steps with a server log's timestamps")
     ap.add_argument("--symbol-geometry", action="store_true",
                     help="write symbol_geometry.csv: workgroups per kernel symbol inside the analysed steps and outside "
                          "them (kernels before the first step, e.g. the prefill of a phase)")
@@ -356,11 +370,14 @@ def main():
     ranks = sorted(per_rank)
     with open(os.path.join(a.out, "steps.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["rank", "step", "mode", "wall_us", "gpu_span_us", "busy_us", "idle_us", "n_kernels"] + cats)
+        utc = a.clock_offset is not None
+        w.writerow(["rank", "step", "mode", "wall_us", "gpu_span_us", "busy_us", "idle_us", "n_kernels"] + cats
+                   + (["start_utc"] if utc else []))
         for rk in ranks:
             for s in per_rank[rk]:
                 w.writerow([rk, s["step"], s["mode"], f"{s['wall_us']:.1f}", f"{s['gpu_span_us']:.1f}", f"{s['busy_us']:.1f}",
-                            f"{s['idle_us']:.1f}", s["n_kernels"]] + [f"{s['cat'].get(c, 0.0):.1f}" for c in cats])
+                            f"{s['idle_us']:.1f}", s["n_kernels"]] + [f"{s['cat'].get(c, 0.0):.1f}" for c in cats]
+                           + ([utc_iso(s["start_us"], a.clock_offset)] if utc else []))
     with open(os.path.join(a.out, "top_kernels.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["rank", "kernel", "category", "total_us", "count", "us_per_step"])
@@ -425,6 +442,8 @@ def main():
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
+    if a.detail_steps:
+        L += write_detail_steps(a, per_rank, ranks, pats, default, cache, layer_rx)
     open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
     print("\n".join(L[:40]))
 
@@ -443,6 +462,58 @@ def write_symbol_geometry(path, geo, ranks):
                     v = sorted(d[side])
                     row += [len(v), v[0], v[len(v) // 2], v[-1]] if v else [0, "", "", ""]
                 w.writerow(row)
+
+
+def utc_iso(t_us, offset_s):
+    """A rocprofv3 timestamp (us of the host's boot clock) as UTC ISO 8601 with microseconds, given the host's
+    UNIX-time minus boot-clock offset in seconds."""
+    import datetime
+    t = datetime.datetime.fromtimestamp(t_us / 1e6 + offset_s, tz=datetime.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def select_steps(spec, steps):
+    """The analysed steps --detail-steps selects: 'all', 'match:REGEX' (steps holding a kernel whose name matches)
+    or comma-separated step indices (as in steps.csv)."""
+    if spec == "all":
+        return list(steps)
+    if spec.startswith("match:"):
+        rx = re.compile(spec[len("match:"):])
+        return [s for s in steps if any(rx.search(k[2]) for k in s["kernels"])]
+    want = {int(x) for x in spec.split(",") if x.strip()}
+    return [s for s in steps if s["step"] in want]
+
+
+def safe_label(rk):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", rk)
+
+
+def write_detail_steps(a, per_rank, ranks, pats, default, cache, layer_rx):
+    """One step_kernels CSV (the --detail columns) per selected step and rank, and detail/index.csv."""
+    d = os.path.join(a.out, "detail")
+    os.makedirs(d, exist_ok=True)
+    n = 0
+    with open(os.path.join(d, "index.csv"), "w", newline="") as fi:
+        wi = csv.writer(fi)
+        wi.writerow(["rank", "step", "file", "wall_us", "busy_us", "n_kernels", "start_utc", "grid_match"])
+        grx = re.compile(a.detail_grid) if a.detail_grid else None
+        for rk in ranks:
+            for st in select_steps(a.detail_steps, per_rank[rk]):
+                name = f"step_kernels-{safe_label(rk)}-{st['step']}.csv"
+                with open(os.path.join(d, name), "w", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue",
+                                "category", "kernel"] + list(GEOM_FIELDS))
+                    for i, r in enumerate(kernel_rows(st["kernels"], pats, default, cache, layer_rx)):
+                        w.writerow([rk, st["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
+                                    f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]]
+                                   + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))])
+                wi.writerow([rk, st["step"], name, f"{st['wall_us']:.1f}", f"{st['busy_us']:.1f}", st["n_kernels"],
+                             utc_iso(st["start_us"], a.clock_offset) if a.clock_offset is not None else "",
+                             max((geom(k)[0] for k in st["kernels"] if grx.search(k[2]) and geom(k)), default="")
+                             if grx else ""])
+                n += 1
+    return ["", f"## Per-step detail: {n} step(s) written to detail/ ({a.detail_steps})"]
 
 
 def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
