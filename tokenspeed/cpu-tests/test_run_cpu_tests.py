@@ -198,6 +198,16 @@ def test_only_collect_lists_the_node_ids_and_a_normal_run_keeps_its_summary(tmp_
     assert r.stdout.startswith(f"[OFF] {KERNEL_FILE}: 3 passed") and r.stdout.count("\n") == 1, r.stdout
 
 
+def test_an_all_skipped_file_keeps_its_summary(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "test/runtime/test_all_skipped.py").write_text(
+        "import pytest\n\n\n@pytest.mark.skip(reason='needs a device')\ndef test_x():\n    pass\n")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ONLY="test/runtime/test_all_skipped.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.startswith("[OFF] test/runtime/test_all_skipped.py: 1 skipped"), r.stdout
+
+
 def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
     r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
     assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr
