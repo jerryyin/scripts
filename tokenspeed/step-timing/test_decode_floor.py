@@ -191,3 +191,95 @@ def test_attn_dp_moe_tp(tmp_path):
     assert p["all-reduce/communication"]["comm_bytes"] == 2 * 4 * rows * 64 * 2
     with pytest.raises(ValueError):
         df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "2", "--attn-dp", "2"])
+
+
+def test_attn_dp_routed_bytes_and_comm_floor(tmp_path):
+    """--attn-dp 2 --tp 1 (r4-prof-c64's --moe-tp 2): attention and dense replicated per rank on its own batch; routed experts read 1/2 of every
+    expert the 2 ranks' gathered rows touch, flops on the gathered rows; an all-gather and a reduce-scatter per
+    layer, each receiving the peer's rows over one link."""
+    write_ckpt(str(tmp_path), TENSORS)
+    out = tmp_path / "mtp.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1", "--attn-dp", "2",
+                    "--out-json", str(out)]) == 0
+    res = json.load(open(out))
+    p = {r["part"]: r for r in res["parts"]}
+    rows, M, K, E, H = 6, 2, 2, 8, 64
+    assert res["phase"]["attn_dp"] == 2
+    assert p["dense projections"]["bytes"] == 4 * (32 * 64 + 256 * 32)
+    d = df.distinct_experts(E, K, rows * M)
+    assert res["phase"]["distinct_experts_target"] == pytest.approx(d)
+    assert p["routed experts"]["bytes"] == round(4 * d * (16 * 32 + 16 * 2) / M)
+    assert p["routed experts"]["flops_by_dtype"]["fp4"] == 4 * 2 * rows * M * K * (16 * 32 * 2) / M
+    ar = p["all-reduce/communication"]
+    assert ar["comm_count"] == 2 * 4 and ar["comm_bytes"] == 2 * 4 * rows * H * 2 * (M - 1)
+    assert ar["floor_comm_ms"] == pytest.approx(2 * 4 * (rows * H * 2 / 76.8e9 * 1e3 + 2 * 2.0e-3))
+    with pytest.raises(ValueError):
+        df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "2", "--attn-dp", "2"])
+
+
+def test_extend_round(tmp_path):
+    """--extend-tokens 40 --extend-seqs 2 --prefix 60 with 1 decode request riding: rows 40 + 6; the head computes
+    2 + 6 rows; new tokens attend window + min(topk, (P + 10)/ratio) and read each sequence's distinct KV rows once;
+    the indexer scans (P + 10)/ratio rows per new token on full-scan layers, reading index K once per sequence."""
+    write_ckpt(str(tmp_path), TENSORS)
+    out = tmp_path / "ext.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1",
+                    "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60", "--out-json", str(out)]) == 0
+    res = json.load(open(out))
+    p = {r["part"]: r for r in res["parts"]}
+    N, S, P, n, dec = 40, 2, 60, 20, 6
+    rows = N + dec
+    assert res["phase"]["rows"] == rows and res["phase"]["extend_tokens"] == N and res["phase"]["prefix"] == P
+    assert p["dense projections"]["flops_by_dtype"]["fp8"] == 4 * 2 * rows * (32 * 64 + 256 * 32)
+    assert p["sampling+verification"]["flops"] == 2 * (S + dec) * 100 * 64
+    # attention: decode part as a step, plus per layer the extend's distinct rows and writes (ratios 0, 2, 1, 1)
+    dec_b = 4 * 16 * 528 + 3 * dec * 8 * 288
+    ext_b = 0.0
+    for r in (0, 2, 1, 1):
+        sel = min(8, (P + n / 2) / r) if r else 0
+        ext_b += S * ((16 + n) * 528 + (min(n * sel, (P + n) / r) * 288 if r else 0)) + N * (528 + (288 / r if r else 0))
+    assert p["attention"]["bytes"] == round(dec_b + ext_b)
+    ext_f = sum(N * 8 * (16 + (min(8, (P + n / 2) / r) if r else 0)) * 4 * 32 for r in (0, 2, 1, 1))
+    dec_f = sum(dec * 8 * (16 + s) * 4 * 32 for s in (0, 8, 8, 8))
+    assert p["attention"]["flops"] == round(dec_f + ext_f)
+    # indexer: full-scan layers 1 (ratio 2) and 2 (ratio 1), candidate layer 3 (8 candidates)
+    ifl = sum(2 * dec * 2 * 16 * m for m in (50, 100, 8))
+    ifl += 2 * N * 2 * 16 * (P + n / 2) / 2 + 2 * N * 2 * 16 * (P + n / 2) / 1 + 2 * N * 2 * 16 * min(8, P + n / 2)
+    assert p["indexer+topk"]["flops"] == round(ifl)
+    # every expert touched by 46 rows of top-2 of 8: nearly all 8
+    assert res["phase"]["distinct_experts_target"] == pytest.approx(df.distinct_experts(8, 2, rows))
+
+
+def test_extend_round_ced_narrowing(tmp_path, monkeypatch):
+    """With candidate_source_layer_id 2: layers 0-1 and layer 2's attention on all 46 rows, layer 2's FFN and
+    layer 3 on the decoder view's rows (2 sequences x --extend-decoder-rows 3 + 6 decode rows = 12)."""
+    cfg = json.loads(json.dumps(CFG))
+    cfg["text_config"]["candidate_source_layer_id"] = 2
+    monkeypatch.setattr(sys.modules[__name__], "CFG", cfg)
+    write_ckpt(str(tmp_path), TENSORS)
+    out = tmp_path / "ced.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1",
+                    "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60", "--extend-decoder-rows", "3",
+                    "--out-json", str(out)]) == 0
+    res = json.load(open(out))
+    p = {r["part"]: r for r in res["parts"]}
+    full, narrow = 46, 2 * 3 + 6
+    attn_rows = [full, full, full, narrow]
+    ffn_rows = [full, full, narrow, narrow]
+    assert p["dense projections"]["flops_by_dtype"]["fp8"] == sum(2 * r * (32 * 64 + 256 * 32) for r in attn_rows)
+    assert p["routed experts"]["flops_by_dtype"]["fp4"] == sum(2 * r * 2 * (16 * 32 * 2) for r in ffn_rows)
+    d = [df.distinct_experts(8, 2, r) for r in ffn_rows]
+    assert res["phase"]["distinct_experts_target"] == pytest.approx(sum(d) / 4)
+    assert p["routed experts"]["bytes"] == round(sum(d) * (16 * 32 + 16 * 2))
+    # with --attn-dp 2 the MoE serves both ranks' rows of each layer and its all-gather and reduce-scatter carry them
+    out2 = tmp_path / "ced-dp.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1", "--attn-dp", "2",
+                    "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60", "--extend-decoder-rows", "3",
+                    "--out-json", str(out2)]) == 0
+    res2 = json.load(open(out2))
+    p2 = {r["part"]: r for r in res2["parts"]}
+    assert p2["routed experts"]["flops_by_dtype"]["fp4"] == sum(2 * r * 2 * 2 * (16 * 32 * 2) / 2 for r in ffn_rows)
+    assert p2["dense projections"]["flops_by_dtype"]["fp8"] == p["dense projections"]["flops_by_dtype"]["fp8"]
+    ar = p2["all-reduce/communication"]
+    assert ar["comm_count"] == 2 * 4 and ar["comm_bytes"] == 2 * sum(ffn_rows) * 64 * 2
+    assert ar["floor_comm_ms"] == pytest.approx(sum(2 * (r * 64 * 2 / 76.8e9 * 1e3 + 2 * 2.0e-3) for r in ffn_rows))
