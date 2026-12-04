@@ -829,3 +829,36 @@ def test_mean_parts(tmp_path):
     t3 = json.load(open(out3))
     # walls 4, 6, 4: median 4, cut 4.8 drops the 6 ms step
     assert t3["n_steps"] == 2 and t3["dropped"] == ["p1.json"] and t3["parts"]["attention"]["traced_ms"] == 1.0
+
+
+# SGLang 448180 (sglang-rocm v0.5.23) at C=64, 17-23 requests per DP rank (above 48 rows): symbols of the aiter path
+# that parts-sglang.json took to 'other' before r3-prof-c64 (from its --parts-csv), each with its part, in a draft
+# region then a target region
+SGLANG_GEMM2_STEP = [
+    ("assign_extend_cache_locs_uniform", "glue"),
+    ("gemm2_a4w4_port_hmax8192_imax1152_bm32_bn256_bk128_nt_atomic_a8_bhoist_apf_spart4x2_bf16lds_v2_biasabi7",
+     "DSpark draft"),
+    ("bmm_a8w8_mxscale_t64x64x256_w2x2_nb3_sk1_b8_s32_32x32_xcd", "DSpark draft"),
+    ("_verify_meta_kernel", "sampling+verification"),
+    ("_index_q_rope_pack_kernel", "indexer+topk"),
+    ("_ZN5aiter31inverse_rope_group_quant_kernelIDF16bDF16bLi512ELi64ELi32ELi8ELi1E", "attention"),
+    ("bmm_a8w8_mxscale_t64x64x256_w2x2_nb3_sk1_b8_s32_32x32_xcd", "dense projections"),
+    ("void aiter::mxfp4_moe_sort_kernel<256, 32, 24, 32>", "routed experts"),
+    ("gemm2_a4w4_port_hmax8192_imax1152_bm32_bn256_bk128_nt_atomic_a8_bhoist_apf_spart4x2_bf16lds_v2_biasabi7",
+     "routed experts"),
+    ("moe_reduction_bf16_bf16_t4_n5120_m0e0_w0_s8_r5120_b1024", "routed experts"),
+    ("void aiter::reduce_scatter_split_first_dim<std::bfloat16_t, 2>", "all-reduce/communication"),
+    ("_batched_gemm_bf16_split_k_partial_kernel", "dense projections"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x112x64_MI16x16x1", "dense projections"),
+    ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x64x128_MI16x16x1", "sampling+verification"),
+    ("_softmax_temp_stats_kernel", "sampling+verification"), ("_simulated_bonus_row_select_kernel",
+                                                               "sampling+verification"),
+    ("_page_table_from_req_to_token_kernel", "glue"), ("_committed_swa_locations", "glue"),
+]
+
+
+def test_sglang_parts_gemm2_path():
+    """parts-sglang.json on the aiter build of the 448180 image above 48 rows: gemm2_a4w4 and the other symbols the
+    earlier map left in 'other' get their parts, the draft region's ones DSpark draft."""
+    rows = _parts(_rows([n for n, _ in SGLANG_GEMM2_STEP]), os.path.join(HERE, "parts-sglang.json"))[0]
+    assert [r["part"] for r in rows] == [p for _, p in SGLANG_GEMM2_STEP]
