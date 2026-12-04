@@ -26,7 +26,13 @@
 #                      recipe_frontend_endpoints appends the srt-slurm-owned router arguments (worker URL,
 #                      host, port). RECIPE_FRONTEND_PYTHONPATH is put first on the router's PYTHONPATH (a
 #                      router installed with pip --target, e.g. vllm-router), RECIPE_FRONTEND_WAIT=1 starts it
-#                      only once the engine answers <engine>/health (srt-slurm's wait_for_workers_before_start)
+#                      only once the engine answers <engine>/health (srt-slurm's wait_for_workers_before_start).
+#                      RECIPE_FRONTEND_ENV=(NAME=VALUE...) is the router's own environment (InferenceX `frontend.env`),
+#                      exported into the router only; the word @RT_ROOTFS@ in a value becomes the image runtime's
+#                      root at start (RT_ROOTFS from <ENGINE>_ENV_FILE; empty when unset, i.e. inside the image itself),
+#                      so a file the image ships (e.g. an LD_PRELOAD library under /opt) is found in an unpacked
+#                      runtime; an LD_PRELOAD that names a missing file is refused at start. Recorded as the
+#                      record's frontend.env, with @RT_ROOTFS@ unresolved (absent when empty)
 #   RECIPE_SERVICE=(argv...), RECIPE_SERVICE_ENV=(NAME=VALUE...), RECIPE_SERVICE_READY=REGEX,
 #   RECIPE_SERVICE_TIMEOUT=S, RECIPE_SERVICE_LOG=FILE, RECIPE_SERVICE_PREAMBLE=DIR
 #                      a sidecar (InferenceX `services: [{start: before_workers}]`) started first, with only
@@ -65,7 +71,7 @@
 #                      (the record): {"schema_version":1,"engine","layout","variant":{"conc",
 #                      "synthetic_acceptance","data_parallel_size"[,"log_detail"]},"variant_id","recipe",
 #                      "recipe_sha256","common","common_sha256","argv","env","engine_port","metrics_url",
-#                      "frontend":{"argv","pythonpath","wait_for_engine","port"}|null,"service":{"argv","env",
+#                      "frontend":{"argv","pythonpath","wait_for_engine","port"[,"env"]}|null,"service":{"argv","env",
 #                      "ready","log"}|null,"raise_memlock"[,"state":{"dir","env","seed"}]}; start nothing
 
 RECIPE_ARGV=()
@@ -73,6 +79,7 @@ RECIPE_ENV=()
 RECIPE_FRONTEND=()
 RECIPE_FRONTEND_PYTHONPATH=""
 RECIPE_FRONTEND_WAIT=0
+RECIPE_FRONTEND_ENV=()
 RECIPE_SERVICE=()
 RECIPE_SERVICE_ENV=()
 RECIPE_SERVICE_READY=""
@@ -206,7 +213,7 @@ recipe_record() {
     "${RECIPE_FRONTEND_WAIT}" "${RECIPE_SERVICE_READY}" "${RECIPE_SERVICE_LOG}" "${RECIPE_RAISE_MEMLOCK}" \
     "${#RECIPE_ARGV[@]}" "${RECIPE_ARGV[@]}" "${#RECIPE_ENV[@]}" "${RECIPE_ENV[@]}" \
     "${#RECIPE_FRONTEND[@]}" "${RECIPE_FRONTEND[@]}" "${#RECIPE_SERVICE[@]}" "${RECIPE_SERVICE[@]}" \
-    "${#RECIPE_SERVICE_ENV[@]}" "${RECIPE_SERVICE_ENV[@]}" <<'PY'
+    "${#RECIPE_SERVICE_ENV[@]}" "${RECIPE_SERVICE_ENV[@]}" "${#RECIPE_FRONTEND_ENV[@]}" "${RECIPE_FRONTEND_ENV[@]}" <<'PY'
 import hashlib, json, os, sys
 a = sys.argv[1:]
 (engine, layout, script, common, conc, acceptance, dp, engine_port, metrics_url, server_port, fpath, fwait,
@@ -215,7 +222,7 @@ rest = a[15:]
 def take():
     global rest
     n = int(rest[0]); out = rest[1:1 + n]; rest = rest[1 + n:]; return out
-argv, env, frontend, service, service_env = take(), take(), take(), take(), take()
+argv, env, frontend, service, service_env, frontend_env = take(), take(), take(), take(), take(), take()
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 pairs = lambda items: dict(item.split("=", 1) for item in items)
 variant = {"conc": conc, "synthetic_acceptance": acceptance, "data_parallel_size": int(dp)}
@@ -232,6 +239,8 @@ record = {
     "service": {"argv": service, "env": pairs(service_env), "ready": ready, "log": slog} if service else None,
     "raise_memlock": memlock == "1",
 }
+if frontend and frontend_env:  # the router's own environment (RECIPE_FRONTEND_ENV); absent when it has none
+    record["frontend"]["env"] = pairs(frontend_env)
 state = os.environ.get("RECIPE_STATE_RESOLVED")
 if state:  # the opt-in RECIPE_STATE_DIR (recipe_state_env); absent from the published recipe's record
     lines = state.splitlines()
@@ -255,6 +264,14 @@ recipe_supervise() {
     for p in "${pids[@]}"; do kill -TERM "$p" 2>/dev/null || true; done
   }
   trap 'echo "recipe: signal: SIGTERM to children ${pids[*]}" >&2; stop_children; wait; exit 143' INT TERM
+  # The router's own environment (RECIPE_FRONTEND_ENV), resolved and checked before anything starts.
+  local frontend_env=() kv root=${RT_ROOTFS:-}
+  for kv in "${RECIPE_FRONTEND_ENV[@]}"; do frontend_env+=("${kv//@RT_ROOTFS@/${root%/}}"); done
+  for kv in "${frontend_env[@]}"; do
+    if [[ ${kv%%=*} == LD_PRELOAD && ! -f ${kv#*=} ]]; then
+      echo "recipe: frontend LD_PRELOAD names no file: ${kv#*=}" >&2; exit 1
+    fi
+  done
   if ((${#RECIPE_SERVICE[@]})); then
     local service=() word
     for word in "${RECIPE_SERVICE[@]}"; do service+=("${word//@ENGINE_PYTHON@/$python}"); done
@@ -280,8 +297,9 @@ recipe_supervise() {
       done
       echo "recipe: engine healthy; starting the frontend" >&2
     fi
-    echo "recipe: frontend: $python -m ${RECIPE_FRONTEND[*]}" >&2
+    echo "recipe: frontend: ${frontend_env[*]:+${frontend_env[*]} }$python -m ${RECIPE_FRONTEND[*]}" >&2
     ( [[ -z ${RECIPE_FRONTEND_PYTHONPATH} ]] || export PYTHONPATH="${RECIPE_FRONTEND_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}"
+      ((${#frontend_env[@]} == 0)) || export "${frontend_env[@]}"
       exec "$python" -m "${RECIPE_FRONTEND[@]}" ) &
     pids+=($!)
   fi

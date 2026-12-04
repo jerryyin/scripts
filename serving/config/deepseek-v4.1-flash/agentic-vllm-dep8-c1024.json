@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "description": "vLLM with InferenceX's recipe of its published point 448799 (DeepSeek V4.1 Flash MI355X FP4 AgentX, vLLM DEP8: TP1 x DP8 attention with expert parallelism over the 8 ranks, behind vllm-router 0.1.14 consistent_hash, no KV offload, C=1024, 8 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8, search space {gpus-per-worker 8, tp 8, ep 8, dp-attn true, kv-offloading none, conc-list [256, 512, 1024], router vllm-router 0.1.14}, agentic.yaml block override_dep8_c1024 (lines 455-497 at InferenceX f848810587f66ca6c768aecfdfcff405bc1816f4, the head of the publishing sweep, actions run 45218564620), image vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616, resolved to @sha256:656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961): recipe vllm-dspark5-dep8.sh (serving/recipes, --recipe-root) at RECIPE_CONC=1024 (max-num-seqs 160 a rank) with InferenceX's forced acceptance 3.51 (golden AL, thinking on, 5 DSpark tokens). The server job needs VLLM_ENV_FILE, the runtime.env of that image's runtime (prepare_runtime.py --kind image; night 1's nightly-9c1d45c2 runtime refuses the DEP8 argv: no --prefill-schedule-policy, --prefill-max-wait-ms or KernelConfig amd_kernels), and VLLM_ROUTER_PATH (vllm-router==0.1.14 pip --target, an abi3 wheel) in its environment (an --env-file); the router preloads the image's /opt/dsv41f/lib/listen_backlog_shim.so from the runtime's rootfs. Host memory: --engram-config {\"cpu_offload\":false,\"embedding_across_dp\":true} keeps the checkpoint's two Engram tables (202.76 GB) in HBM sharded over the 8 ranks (25.35 GB a GPU), there is no UMBP pool, and the MoRI symmetric heap (MORI_SHMEM_HEAP_SIZE 64G a rank) is device memory, so the server pins no GB-scale host memory: the need is left to manage_server.py's derivation (0 for a reference-engine recipe, not checked). gpu_attribution placement: the server holds every GPU of the host, one engine-core process a GPU. Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client).",
+  "model": "deepseek-v4.1-flash",
+  "gpu_count": 8,
+  "recipe": "vllm-dspark5-dep8.sh",
+  "recipe_env": {
+    "RECIPE_CONC": "1024",
+    "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+  },
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "server": {
+    "port": 31980,
+    "health_path": "/health",
+    "timeout_seconds": 3600,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 10,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": 1073741824,
+    "keep_going": true,
+    "window_interval": 0.5,
+    "gpu_attribution": "placement"
+  },
+  "clients": [
+    {
+      "name": "smoke",
+      "kind": "smoke"
+    },
+    {
+      "name": "snapshot-first",
+      "kind": "snapshot",
+      "seconds": 2
+    },
+    {
+      "name": "smoke-agentic-c1024",
+      "kind": "infx-agentic",
+      "concurrency": 1024,
+      "duration": 600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 8,
+      "ep": 8,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.14\"}"
+      }
+    },
+    {
+      "name": "agentic-c1024",
+      "kind": "infx-agentic",
+      "concurrency": 1024,
+      "duration": 3600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 8,
+      "ep": 8,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.14\"}"
+      }
+    },
+    {
+      "name": "snapshot-last",
+      "kind": "snapshot",
+      "seconds": 2
+    }
+  ]
+}

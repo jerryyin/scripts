@@ -123,7 +123,7 @@ toolkit() {
     [[ $l != *-common ]] || continue
     case $l in vllm-*) lv=RECIPE_LOG_STATS_INTERVAL ;; *) lv=RECIPE_DECODE_LOG_INTERVAL ;; esac
     # every concurrency any layout has an override block for, and 3, which none has
-    for conc in 1 2 3 4 8 16 32 64 128 256 384; do
+    for conc in 1 2 3 4 8 16 32 64 128 256 384 512 1024; do
       for al in off 3.51 high; do
         for log in off 1 40 0; do
           refrec "ref-$l-c$conc-al$al-log$log" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
@@ -132,7 +132,7 @@ toolkit() {
       done
     done
     # the opt-in RECIPE_STATE_DIR (an absolute directory; a relative one is refused) at every concurrency
-    for conc in 1 2 3 4 8 16 32 64 128 256 384; do
+    for conc in 1 2 3 4 8 16 32 64 128 256 384 512 1024; do
       refrec "ref-$l-c$conc-state" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 \
         TMPDIR=/dummy/tmp RECIPE_CONC=$conc RECIPE_STATE_DIR=/dummy/state
     done
