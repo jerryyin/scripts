@@ -476,18 +476,23 @@ def dp_spread_main(argv):
     return 0
 
 
-def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40):
+def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, counts=None):
     """Per log and rank, every gap > threshold s between consecutive Prefill/Mix/Decode lines of that rank
     (batch_log.parse_line; no #dp-rank -> rank 0), with both lines' kinds and timestamps as written in the log.
     Gives timestamps to the prefill-chunk stalls e2e_decompose.py only counts (prefill_stalls), e.g. as
-    activity-window bounds."""
+    activity-window bounds. With a dict `counts`, sets counts[path] to the number of timestamped batch lines
+    read from that log (0: no gap can be found in it, the result is empty, not "no gaps")."""
     iso = next(p for p, kind in TS_PATTERNS if kind == "iso")
     out = []
     for path in paths:
         prev = {}
+        if counts is not None:
+            counts[path] = 0
         for e in parse_lines(open(path, errors="replace"), engine, utc_offset, interval):
             if e["kind"] == "Finish" or e["ts"] is None:
                 continue
+            if counts is not None:
+                counts[path] += 1
             m = iso.search(e["line"]); r = e["dp_rank"]
             text = m.group(0) if m else dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).isoformat()
             if r in prev and e["ts"] - prev[r][0] > threshold:
@@ -538,7 +543,13 @@ def line_gaps_main(argv):
     add_engine_args(ap)
     a = ap.parse_args(argv)
     apply_record_time_zone(a, a.log)
-    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval)
+    counts = {}
+    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval, counts)
+    for path, n in counts.items():
+        if n == 0:
+            print(f"batch_log.py line-gaps: warning: no batch line (timestamped Prefill/Mix/Decode) found in {path}; "
+                  f"its gap result is empty, not \"no gaps\" (wrong log, or the server's decode-log-interval hiding them?)",
+                  file=sys.stderr)
     if a.window:
         start, sep, end = a.window.partition(",")
         if not sep:
