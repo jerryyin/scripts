@@ -59,6 +59,13 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
   SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
   record names it (client_duration_overrides) and the job header's clients line says it.
+- run --config --client-fast-warmup NAME runs the configured infx-agentic client NAME in InferenceX's fast mode
+  (INFX_FAST_WARMUP: AIPERF_EXPERIMENTAL_FAST=1, which InferenceX turns into a 1200 s profile and one warmup request
+  per lane) as the measured client NAME-fast-warmup (FAST_WARMUP_SUFFIX), so its aggregate, measurement record and
+  point verdict never carry the name of a full InferenceX point; the emitted record names it (client_fast_warmup),
+  the job header's clients line says it, and run --fast-warmup-measure NAME-fast-warmup records it in run.json
+  (fast_warmup, and "warmup" in the point's entry of "points"). A configuration's client env may not set
+  AIPERF_EXPERIMENTAL_FAST: the fast mode is this option, so it is always labelled.
 - stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
   server's GPUs (vram_release in server.json and the stop result).
 """
@@ -197,6 +204,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="files of measured client NAME added to its record as results (glob, ** allowed)",
     )
     measure.add_argument("--measure-note", default="")
+    measure.add_argument(
+        "--fast-warmup-measure",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="measured client NAME runs InferenceX's fast mode (INFX_FAST_WARMUP; run --config "
+        "--client-fast-warmup passes it): run.json fast_warmup lists it and its entry of \"points\" says "
+        f"warmup {FAST_WARMUP_LABEL!r} (repeatable; NAME is a --measure name)",
+    )
     measure.add_argument("--window-interval", type=float, default=0.5)
     measure.add_argument(
         "--window-gpu-count", type=int, help="GPUs on the host (default --gpu-count)"
@@ -335,6 +351,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "e.g. a serving/agentx_probe.py probe of 1200 s); recorded in the emitted record's "
         "client_duration_overrides, its clients' commands and the job header",
     )
+    config.add_argument(
+        "--client-fast-warmup",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="run the configured infx-agentic client NAME in InferenceX's fast mode (AIPERF_EXPERIMENTAL_FAST=1: a "
+        "1200 s profile and one warmup request per lane; INFX_FAST_WARMUP) as the measured client NAME"
+        + FAST_WARMUP_SUFFIX
+        + " (repeatable; not with --client-duration NAME=...); a screen, never a full InferenceX point; recorded in "
+        "the emitted record's client_fast_warmup, the job header and run.json fast_warmup",
+    )
     run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
     run.add_argument(
         "--deadline-utc",
@@ -384,6 +411,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     acceptance.add_argument("--engine", default="tokenspeed", help="InferenceX spec_decode READERS key")
     acceptance.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.command == "run" and args.fast_warmup_measure:
+        measured = {step["name"] for step in args.steps if step["measure"]}
+        stray = sorted(set(args.fast_warmup_measure) - measured)
+        if stray and args.config is None:
+            parser.error(f"--fast-warmup-measure {stray}: not a --measure name")
     if args.command == "run" and args.config is None:
         missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
         if missing:
@@ -1979,6 +2011,13 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         "clients": [],
         "selected_clients": list(args.client) or None,
     }
+    if getattr(args, "fast_warmup_measure", None):
+        summary["fast_warmup"] = {
+            **INFX_FAST_WARMUP,
+            "label": FAST_WARMUP_LABEL,
+            "measures": list(args.fast_warmup_measure),
+            "rule": "these measured clients ran InferenceX's fast mode: a screen, never a full InferenceX point",
+        }
     load_window: dict[str, object] = {
         "enabled": bool(args.load_window),
         "rule": "spawn to readiness, server process group as own; a record of this server counts when "
@@ -2150,6 +2189,9 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                         client["point"]["admissible"] = False
                         client["point"]["after_stop"] = "KFD owners left after the stop"
                         client["point_admissible"] = False
+        for client in summary["clients"]:
+            if client.get("point") and client.get("measure") in (getattr(args, "fast_warmup_measure", None) or []):
+                client["point"]["warmup"] = FAST_WARMUP_LABEL
         summary["points"] = [c["point"] for c in summary["clients"] if c.get("point")]
         if args.gpu_processes_command:
             summary["gpu_processes_after"] = _shell_output(args.gpu_processes_command)
@@ -2249,6 +2291,22 @@ INFX_AGENTIC_DEFAULT_ENV = {
     # Warmup can leave bytes unacknowledged past AIPerf's 30 s default (InferenceX recipes set it).
     "AIPERF_HTTP_TCP_USER_TIMEOUT": "900000",
 }
+# InferenceX's fast mode (inferencex-e2e/infx/bench/agentic/replay.py ReplayConfig.from_env, the same at
+# d490919c996b5169a3e9345ae3c64e32ccfba357 and 47e883bb99d2aadd3be6239a3bfa4502adf71612): with
+# AIPERF_EXPERIMENTAL_FAST == "1" the replay runs `agentx profile --benchmark-duration 1200` whatever DURATION says
+# (FAST_DURATION_S) and adds `--warmup-requests-per-lane 1` (FAST_WARMUP_REQUESTS_PER_LANE); otherwise no warmup
+# option is passed and the agentx preset's warmup runs (about 11 requests per lane on this host's records). Nothing
+# else changes: dataset, lanes, request rate and metrics are the same. run --config --client-fast-warmup NAME turns
+# it on for one client, measured as NAME + FAST_WARMUP_SUFFIX.
+INFX_FAST_WARMUP = {
+    "variable": "AIPERF_EXPERIMENTAL_FAST",
+    "value": "1",
+    "profile_s": 1200,
+    "warmup_requests_per_lane": 1,
+    "source": "InferenceX inferencex-e2e/infx/bench/agentic/replay.py (FAST_DURATION_S, FAST_WARMUP_REQUESTS_PER_LANE)",
+}
+FAST_WARMUP_SUFFIX = "-fast-warmup"
+FAST_WARMUP_LABEL = "infx-fast"  # the "warmup" of a fast-warmup point in run.json
 INFX_AGENTIC_JOB_ENV = {
     "RESULT_DIR",
     "RESULT_FILENAME",
@@ -2489,6 +2547,9 @@ def infx_agentic_problem(client: dict) -> str | None:
     owned = sorted(set(env) & INFX_AGENTIC_JOB_ENV)
     if owned:
         return f"env sets {owned}, which the job sets"
+    if INFX_FAST_WARMUP["variable"] in env:
+        return (f"env sets {INFX_FAST_WARMUP['variable']}: InferenceX's fast mode is run --client-fast-warmup NAME, "
+                "which labels the point")
     return None
 
 
@@ -2765,6 +2826,40 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     if unknown:
         raise ValueError(f"--client {unknown} not in {config_path.name} (clients: {configured})")
     selected = [name for name in configured if not args.client or name in args.client]
+    fast: dict[str, str] = {}  # configured name -> the measured name of its fast-warmup run
+    for name in getattr(args, "client_fast_warmup", None) or []:
+        kind = next((c["kind"] for c in config["clients"] if c["name"] == name), None)
+        if kind != "infx-agentic":
+            raise ValueError(f"--client-fast-warmup {name}: not an infx-agentic client of {config_path.name}")
+        if name in durations:
+            raise ValueError(
+                f"--client-fast-warmup {name} with --client-duration {name}={durations[name]}: InferenceX's fast mode "
+                f"sets the profile itself ({INFX_FAST_WARMUP['profile_s']} s)"
+            )
+        if name not in selected:
+            raise ValueError(f"--client-fast-warmup {name}: not a selected client ({selected})")
+        if name + FAST_WARMUP_SUFFIX in configured:
+            raise ValueError(f"--client-fast-warmup {name}: {config_path.name} already has a client "
+                             f"{name + FAST_WARMUP_SUFFIX}")
+        fast[name] = name + FAST_WARMUP_SUFFIX
+    if fast:
+        # The fast-warmup run is its own measured client: InferenceX's DURATION is the profile it runs, and the
+        # name (aggregate, measurement record, point verdict) is never the full point's.
+        config = {
+            **config,
+            "clients": [
+                {
+                    **c,
+                    "name": fast[c["name"]],
+                    "duration": INFX_FAST_WARMUP["profile_s"],
+                    "env": {**c.get("env", {}), INFX_FAST_WARMUP["variable"]: INFX_FAST_WARMUP["value"]},
+                }
+                if c["name"] in fast
+                else c
+                for c in config["clients"]
+            ],
+        }
+        selected = [fast.get(name, name) for name in selected]
     kinds = {client["kind"] for client in config["clients"] if client["name"] in selected}
     need_venv = bool(kinds & VENV_CLIENT_KINDS)
     for name in (
@@ -3044,6 +3139,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 "--measure-result",
                 f"{name}={out}/{name}.acceptance.json",
             ]
+            if name in fast.values():
+                argv += ["--fast-warmup-measure", name]
             record = f"inferencex_head=git -C {shlex.quote(str(inferencex))} rev-parse HEAD"
             if record not in argv:
                 # InferenceX is a measured repository: its commit and clean state go into each record.
@@ -3100,6 +3197,10 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     }
     if durations:
         meta["client_duration_overrides"] = durations
+    if fast:
+        meta["client_fast_warmup"] = {
+            name: {**INFX_FAST_WARMUP, "measure": measure} for name, measure in fast.items()
+        }
     return argv, meta
 
 
@@ -3191,6 +3292,12 @@ def emit_job(args: argparse.Namespace) -> dict:
         + "".join(
             f"; {name} AgentX profile {seconds} s (--client-duration)"
             for name, seconds in (meta.get("client_duration_overrides") or {}).items()
+        )
+        + "".join(
+            f"; {name} InferenceX fast warmup as {fast['measure']} ({fast['variable']}={fast['value']}: "
+            f"{fast['profile_s']} s profile, {fast['warmup_requests_per_lane']} warmup request per lane; "
+            "--client-fast-warmup, a screen)"
+            for name, fast in (meta.get("client_fast_warmup") or {}).items()
         ),
         "ENV_FILES": " ".join(q(str(p.resolve())) for p in args.env_file),
         "RUN_DIR": q(str(args.run_dir.resolve())),
