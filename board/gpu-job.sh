@@ -75,20 +75,17 @@ numa_memfree() {  # one line: MemFree (kB) of every NUMA node under $numa_dir, b
 }
 
 poll_lease_status() {  # in the background while $child runs; output to lease-status-during.txt
-    local out="$rec/lease-status-during.txt" step
+    local out="$rec/lease-status-during.txt"
     trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # every step this sampler started, even one just forked
+    # step LABEL CMD...: CMD in the background, its output appended to $out, waited for (so the TERM above
+    # stops it); a nonzero exit appends "LABEL exit N"
+    step() { local label=$1; shift; "$@" >> "$out" 2>&1 & wait "$!" || echo "$label exit $?" >> "$out"; }
     while kill -0 "$child" 2>/dev/null; do
         echo "=== $(stamp)" >> "$out"
-        numa_memfree >> "$out" 2>&1 & step=$!
-        wait "$step" || echo "numa_memfree exit $?" >> "$out"
-        if [ -x "$lease_bin" ]; then
-            "$lease_bin" status >> "$out" 2>&1 & step=$!
-            wait "$step" || echo "gpu-lease status exit $?" >> "$out"
-        else
-            echo "no gpu-lease at $lease_bin" >> "$out"
-        fi
-        sleep "$status_every" & step=$!
-        wait "$step" || true
+        step numa_memfree numa_memfree
+        if [ -x "$lease_bin" ]; then step "gpu-lease status" "$lease_bin" status
+        else echo "no gpu-lease at $lease_bin" >> "$out"; fi
+        sleep "$status_every" & wait "$!" || true
     done
 }
 
