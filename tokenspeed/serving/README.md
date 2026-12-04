@@ -197,7 +197,9 @@ model and fit.
   one-run decompositions of this tool (any `--engine`, e.g. SGLang as REF and TokenSpeed as X), with
   `batch_log.py pressure --json` of the same log and window, side by side per part (time and window share
   per DP rank, prefill and decode rounds, tokens and round ms, the mean round over all rounds
-  (`mean_round_ms`, window / (Prefill/Mix + decode-only rounds)), running batch, queue, KV use, prefix-cache
+  (`mean_round_ms`, window / (Prefill/Mix + decode-only rounds)); for TokenSpeed at `--decode-log-interval`
+  above 1, `decode_round_ms` is a lower bound (the unlogged decode-only rounds' time is in `unattributed_s`) and
+  `decode_round_ms_upper` the upper, decode and unattributed time over the decode-only rounds; running batch, queue, KV use, prefix-cache
   share, acceptance), X / REF, the decode step ms at a running batch both have clean Decode-line steps for,
   each interval fit's decode round at REF's median running batch, and the time part whose window share
   exceeds REF's most (`largest_excess`, in seconds per rank of X's window). Each side's `parts_source` says

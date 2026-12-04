@@ -438,6 +438,11 @@ def gap_parts(run, pressure=None, generation_tokens=None):
         x["decode_round_ms"] = 1e3 * dt_ / dr if dr and dt_ is not None else None
         if eng == "vllm" and rk.get("mean_step_record_s") is not None:
             x["decode_round_ms"] = 1e3 * rk["mean_step_record_s"]
+        # At an interval above 1 the time of the unlogged decode-only rounds is in unattributed_s, not decode_time_s:
+        # decode_round_ms is then a lower bound, and this the upper (decode and unattributed time over the rounds).
+        x["decode_round_ms_upper"] = (1e3 * (dt_ + (x["unattributed_s"] or 0.0)) / dr
+                                      if eng == "tokenspeed" and interval and interval > 1 and dr and dt_ is not None
+                                      else None)
         # The mean round over every round of the window, Prefill/Mix and decode-only (vLLM: its step records are
         # every step already); round / acceptance is comparable with the client's inter-token latency.
         rounds = (x["prefill_rounds"] + dr) if dr is not None and x["prefill_rounds"] is not None else None
@@ -496,6 +501,10 @@ def gap_parts(run, pressure=None, generation_tokens=None):
     dsum = total("decode_time_s")
     allr["decode_round_ms"] = (1e3 * dsum / allr["decode_rounds"] if dsum is not None and allr["decode_rounds"]
                                else mean("decode_round_ms"))
+    usum = total("unattributed_s")
+    allr["decode_round_ms_upper"] = (1e3 * (dsum + usum) / allr["decode_rounds"]
+                                     if eng == "tokenspeed" and interval and interval > 1 and dsum is not None
+                                     and usum is not None and allr["decode_rounds"] else None)
     allr["mean_round_ms"] = (1e3 * window * len(ranks) / (allr["prefill_rounds"] + allr["decode_rounds"])
                              if eng != "vllm" and window and allr["prefill_rounds"] is not None
                              and allr["decode_rounds"] else mean("mean_round_ms"))
@@ -558,7 +567,7 @@ def gap_table(specs, generation=None):
     rows = []
     keys = (["window_s"] + [k for p in GAP_TIME_PARTS for k in (p, _share(p))] +
             ["interval_fit_residual_s", "prefill_rounds", "prefill_tokens", "prefill_round_ms", "prefill_ms_per_1k_tokens",
-             "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "mean_round_ms",
+             "decode_rounds", "decode_tokens", "decode_tokens_per_round", "decode_round_ms", "decode_round_ms_upper", "mean_round_ms",
              "running_median",
              "running_max", "queue_time_mean_s", "queue_share_gt0", "queue_max", "kv_use_median", "kv_use_max",
              "prefix_cached_share", "acceptance", "generation_tokens", "rounds_total"] + [p for p in RATE_PARTS if p != "mean_round_ms"])

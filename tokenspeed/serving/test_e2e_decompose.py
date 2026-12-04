@@ -703,7 +703,11 @@ def test_gap_table_decode_rounds_are_decode_lines_times_the_interval() -> None:
                 assert x["decode_rounds"] - x["prefill_rounds"] < 0.2 * t["rounds_decode_only"]  # the former formula
                 assert x["decode_rounds_source"].startswith("approximate: decode-only rounds = Decode lines x 40")
                 assert x["decode_round_ms"] == 1e3 * x["decode_time_s"] / x["decode_rounds"]
+                # the unlogged rounds' time is unattributed: decode_round_ms is the lower bound, this the upper
+                assert x["decode_round_ms_upper"] == (1e3 * (x["decode_time_s"] + x["unattributed_s"])
+                                                      / x["decode_rounds"])
             assert g["all"]["decode_rounds"] == sum(x["decode_rounds"] for x in g["ranks"].values())
+            assert (g["all"]["decode_round_ms_upper"] is None) == (interval == 1)
 
 
 def test_gap_table_rate_parts_and_their_excess_per_serving_hour() -> None:
