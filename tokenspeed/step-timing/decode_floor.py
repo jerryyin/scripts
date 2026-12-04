@@ -251,6 +251,11 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     f = 2.0 * sum(rows_ffn) * mrows * K * (expert_elems["target"] / n_layers / E)
     if N and cs < n_layers:
         where += f"; CED: layers {cs}.. on {narrow} rows ({d_l[-1]:.1f} distinct), d_t is the layer mean"
+    # Uniform routing touches the most distinct experts a row count can: a skewed router touches fewer, so its
+    # floor is an upper bound unless --distinct-experts gives a measured count.
+    d_source = ("given: --distinct-experts" if args.distinct_experts is not None
+                else "uniform routing: an upper bound (a skewed router touches fewer; give --distinct-experts)")
+    where += f"; {d_source}"
     add("routed experts", b, f, "fp4",
         f"{n_layers} layers x {d_t:.1f} {where} x "
         f"{per_layer_expert / E / 1e6:.3f} MB/expert/GPU (MXFP4 + E8M0 scales, /{adp if adp > 1 else tp})")
@@ -423,7 +428,8 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
     total["persistent_launch_floor_ms"] = step_launches * args.min_kernel_us * 1e-3
     return {"phase": {"batch": B, "context": L, "tp": tp, "ep": ep, "attn_dp": adp, "rows": rows, "draft_rows": drows,
                       "extend_tokens": N, "extend_seqs": S if N else 0, "prefix": P if N else None,
-                      "distinct_experts_target": d_t, "distinct_experts_draft": d_d},
+                      "distinct_experts_target": d_t, "distinct_experts_draft": d_d,
+                      "distinct_experts_source": d_source},
             "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
                                                        "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us",
                                                        "ar_hops", "min_kernel_us")},
