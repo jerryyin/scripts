@@ -1076,7 +1076,7 @@ HOST_MEMORY_RULE = (
     "SReclaimable of /sys/devices/system/node/nodeN/meminfo (what reclaim can give; other users' shared memory is "
     "not in it); of the host: /proc/meminfo MemAvailable. Before the spawn (scope gpu-node, the default: ranks are "
     "not CPU-bound on ROCm, TokenSpeed binds NUMA-local CPUs on NVIDIA only, and a rank's host table is faulted "
-    "where it runs, night 1 stalling on its GPUs' node): refused (host-memory-refused) when a leased GPU's NUMA "
+    "where it runs): refused (host-memory-refused) when a leased GPU's NUMA "
     "node (KFD topology io_link) cannot hold the need of the ranks on it plus the margin, or the host cannot hold "
     "every rank's need plus its margin (scope host: the host alone). During the load (spawn to readiness), with "
     "--host-memory-stall-seconds S > 0: stalled (host-memory-stalled; our server group stopped) when a leased "
