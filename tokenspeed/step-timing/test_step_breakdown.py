@@ -178,17 +178,6 @@ def test_fused_post_markers() -> None:
     assert {"petit.cwait", "petit.combr", "draft:petit.cwait", "draft:petit.combr"} <= markers
 
 
-if __name__ == "__main__":
-    test_table_correction_and_diff()
-    test_without_clean_step_there_is_no_correction()
-    test_overhead_row()
-    test_share_on_self_test_dumps()
-    test_draft_markers_counted_apart()
-    test_tp4ep4_petit_markers()
-    test_fused_post_markers()
-    print("ok")
-
-
 def test_stage_window_selected_forwards() -> None:
     import analyze_step_timing as ast
     with tempfile.TemporaryDirectory() as d:
@@ -289,3 +278,10 @@ def test_project_marker_closure() -> None:
     assert abs(rem["closing_marker_us_clean"] - us) < 1e-9 and abs(rem["closing_marker_us_graph"] - us) < 1e-9
     g = {r["group"]: r for r in sb.project_groups(rows)}
     assert g["attention"]["markers"] == 40 and abs(g["attention"]["projected_ms_marker"] - clean) < 1e-9
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+    print("ok")
