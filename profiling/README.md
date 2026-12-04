@@ -23,7 +23,7 @@ profiling/
 ├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes and KFD eviction per window (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window (pytest)
 ```
 
 ## Files
@@ -80,13 +80,16 @@ profiling/
   `board/gpu-wait.py`; `appeared` lists the PIDs (host PIDs) that showed up between two snapshots. Run alone it prints `gpu_context()`. Project wrappers supply the call and
   its correctness check, for example `tokenspeed/petit-layer/petit_layer.py`.
 - `gpu_activity.py --samples SAMPLES_JSONL --window LABEL=START_UTC,END_UTC [--margin S] [--cache-listing
-  LISTING] --out-json OUT` — what the GPUs did in a stated window, from amd-tracking `gpu_admission.py`
+  LISTING] [--vram-timeline [GIB]] --out-json OUT` — what the GPUs did in a stated window, from amd-tracking `gpu_admission.py`
   admission samples: per GPU device busy and, for the measured process's own KFD processes, `cu_occupancy`,
   queues, SDMA time and KFD queue eviction time (`evicted_ms_delta`, the growth of the own processes'
   `evicted_ms` counters, and `evicted_samples`, the sample intervals it grew in), each GPU busy, idle or
   unobserved (samples may be gzip-compressed, `*.gz`, as `keep_point.sh` keeps them); with `--cache-listing`
   (a Triton cache file listing) the cache files written in each window grouped per kernel, to tell a JIT
-  compile from a hang.
+  compile from a hang; with `--vram-timeline` each GPU's device VRAM in use (`memory.vram_used`, DRM
+  `mem_info_vram_used`: first, min, max and its time, last) and the samples where any GPU's value moved by
+  at least GIB GiB (default 0.1), to show a climb to the device total before an out-of-memory abort (which
+  process holds it is `serving/gpu_admission.py memory`'s job).
 - `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
   [--native | --nonblocking] --out STACKS.jsonl` — where a running program's host side is: every interval
   it runs `py-spy dump --json` on every process of the process groups (rescanned each sample, so ranks that

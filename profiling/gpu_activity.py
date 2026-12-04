@@ -22,6 +22,12 @@ cu_occupancy is one rank held up on the host while the others wait in a
 device-side exchange. --cache-listing LISTING (a `find DIR -type f -printf '%T@ %s %p\\n'` listing
 of a Triton cache, repeatable) adds cache_writes to each window: the files modified in it grouped per
 (hash directory, kernel) with the compile span (first to last write) and the .source size.
+--vram-timeline [GIB] adds to each window, over the untrimmed window, vram (per GPU the device VRAM in use,
+the samples' memory.vram_used, DRM mem_info_vram_used: every process's and the driver's, in GiB: first, min,
+max, last and the time of the max) and vram_timeline (the first sample and every sample where any GPU's
+value has moved by at least GIB GiB, default 0.1, from the previous row, with all GPUs' values in GiB), and
+prints them: a server that runs out of device memory shows its climb to the device total here. Which
+process holds the memory (server, holder, foreign KFD PIDs) is serving/gpu_admission.py memory's job.
 
   gpu_activity.py --samples load/samples.jsonl --samples measure/samples.jsonl \\
       --window stall=2026-01-01T00:00:05Z,2026-01-01T00:00:15Z --out-json activity.json
@@ -146,6 +152,32 @@ def window_timeline(samples, t0, t1, own):
     return out
 
 
+def vram_window(samples, t0, t1, step_gib=0.1):
+    """Device VRAM in use (memory.vram_used) per GPU over the samples with t0 <= t <= t1, in GiB: 'vram'
+    {gpu: first, min, max, max_utc, last} and 'vram_timeline', the first sample and every sample at which
+    a GPU appears or disappears or any GPU's value differs by at least step_gib from its value in the previous
+    row, with every GPU's value there (GiB, 3 decimals). Samples without memory.vram_used are skipped."""
+    gib = float(1 << 30)
+    xs = [s for s in samples if t0 <= s["t"] <= t1 and (s.get("memory") or {}).get("vram_used")]
+    out = {"vram": {}, "vram_timeline": []}
+    if not xs:
+        return out
+    gpus = sorted({g for s in xs for g in s["memory"]["vram_used"]}, key=int)
+    for g in gpus:
+        vals = [(s["memory"]["vram_used"][g] / gib, s["utc"]) for s in xs if g in s["memory"]["vram_used"]]
+        top = max(vals, key=lambda v: v[0])
+        out["vram"][g] = {"first_gib": round(vals[0][0], 3), "min_gib": round(min(v for v, _ in vals), 3),
+                          "max_gib": round(top[0], 3), "max_utc": top[1], "last_gib": round(vals[-1][0], 3)}
+    prev = None  # {gpu: bytes} of the last row
+    for s in xs:
+        used = s["memory"]["vram_used"]
+        cur = {g: used[g] for g in gpus if g in used}
+        if prev is None or cur.keys() != prev.keys() or any(abs(cur[g] - prev[g]) >= step_gib * gib for g in cur):
+            out["vram_timeline"].append({"utc": s["utc"], "gib": {g: round(v / gib, 3) for g, v in cur.items()}})
+            prev = cur
+    return out
+
+
 def window_state(act, busy_share=0.5):
     """'busy' / 'idle' per GPU (busy when device busy > 0 or own cu_occupancy > 0 in at least `busy_share` of
     the window's samples; 'unobserved' when no own KFD process was seen on it, e.g. the sampler could not
@@ -235,6 +267,11 @@ def activity_window_lines(res):
     for w in res["windows"]:
         out.append(f"{w['label']:<16} {w['duration_s']:6.1f}s n={w['n_samples']:<3} {w['state']:<9} "
                    f"idle={','.join(w['idle_gpus']) or '-'} {cells(w)}")
+        for g, v in w.get("vram", {}).items():
+            out.append(f"   vram g{g}: first {v['first_gib']:.1f} min {v['min_gib']:.1f} max {v['max_gib']:.1f} "
+                       f"(at {v['max_utc'][11:23]}) last {v['last_gib']:.1f} GiB")
+        for row in w.get("vram_timeline", []):
+            out.append(f"   vram {row['utc'][11:23]} " + " ".join(f"g{g}={x:.1f}" for g, x in row["gib"].items()))
         for c in w.get("cache_writes", []):
             out.append(f"   cache {c['hash_dir'][:8]} {c['kernel']:<34} {c['first_utc'][11:23]} -> {c['last_utc'][11:23]} "
                        f"({c['span_s']:.1f} s) source {c['source_bytes'] if c['source_bytes'] is not None else '-'} B")
@@ -249,15 +286,24 @@ def main(argv=None):
     ap.add_argument("--margin", type=float, default=1.0, help="seconds trimmed from each end of a window (default 1)")
     ap.add_argument("--cache-listing", action="append", default=[], metavar="LISTING",
                     help="Triton cache listing (find DIR -type f -printf '%%T@ %%s %%p\\n', repeatable)")
+    ap.add_argument("--vram-timeline", nargs="?", type=float, const=0.1, default=None, metavar="GIB",
+                    help="add each window's device VRAM in use per GPU (memory.vram_used) and the samples where it "
+                         "moved by at least GIB GiB (default 0.1)")
     ap.add_argument("--out-json", required=True)
     a = ap.parse_args(argv)
+    if a.vram_timeline is not None and a.vram_timeline <= 0:
+        ap.error("--vram-timeline GIB must be > 0")
     specs = []
     for w in a.window:
         label, sep, span = w.partition("=")
         if not sep or not label or span.count(",") != 1:
             ap.error(f"--window {w!r}: expected LABEL=START_UTC,END_UTC")
         specs.append((label, span))
-    res = activity_windows(load_samples(a.samples), specs, a.margin)
+    samples = load_samples(a.samples)
+    res = activity_windows(samples, specs, a.margin)
+    if a.vram_timeline is not None:
+        for w in res["windows"]:
+            w.update(vram_window(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), a.vram_timeline))
     if a.cache_listing:
         listing = load_cache_listing(a.cache_listing)
         for w in res["windows"]:
