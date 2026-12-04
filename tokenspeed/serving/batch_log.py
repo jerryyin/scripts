@@ -108,6 +108,22 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            bound). Left to their owners: prefilled/cached tokens per rank from batch lines (dp-spread --tokens),
            decode-only round time (e2e_decompose.py --step-table clean gaps), prefill round sizes and the
            Prefill->Prefill gap by size (round-sizes), the prefill / peer-wait / decode split (interval-fit).
+       batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
+           the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
+           written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
+           timestamped in [step start - lead, next step start - lead) belongs to that step (TokenSpeed writes a
+           round's line as it dispatches it, within ~1.5 ms after the round's first kernel; SGLang's sub-second
+           times are estimates, see engine_logs.refine_sglang_times, so check its matches against the trace).
+           Per step: rank, step, start_utc, wall_us, n_kernels, kinds (the lines' kinds joined, '-' none), lines,
+           running (#running-req), new_seq, new_token, cached_token (summed over the step's Prefill/Mix lines),
+           avg_seq_len, line_utc (the first line's time), lag_ms (line minus step start) and line_offsets_ms
+           (every line of the step as KIND@ms after its start: a Mix round's step also holds the next round's line,
+           written once the Mix round's decode rows are done, where the line rule ends the Mix round).
+           --grid-index INDEX_CSV (analyze_trace.py --detail-steps ... --detail-grid REGEX detail/index.csv, a kernel
+           launched one workgroup per new token): for each step with a grid_match G, the Prefill/Mix line of the rank
+           with #new-token == G nearest in time within --grid-tol-s (default 3) gives grid_new_token, grid_new_seq,
+           grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
+           times are too coarse for the window rule).
 """
 import collections, datetime as dt, os, re, statistics, sys, time
 
@@ -1224,7 +1240,103 @@ def pressure_main(argv):
     return 0
 
 
+def grid_lines(out, events, dp_rank, index_rows, tol_s=3.0):
+    """Adds grid_* fields to trace_steps rows: per step listed in index_rows (analyze_trace.py detail/index.csv) with
+    a grid_match G, the rank's Prefill/Mix line with new_token == G nearest to the step's start within tol_s."""
+    def utc(text):
+        return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    ext = [e for e in events if e.get("kind") in ("Prefill", "Mix") and e.get("ts") is not None
+           and e.get("dp_rank", 0) == dp_rank]
+    grid = {str(r["step"]): r.get("grid_match", "") for r in index_rows}
+    for o in out:
+        g = grid.get(str(o["step"]), "")
+        o.update(grid_new_token="", grid_new_seq="", grid_cached_token="", grid_running="", grid_line_utc="")
+        if g in ("", None):
+            continue
+        t = utc(o["start_utc"])
+        cands = [e for e in ext if e.get("new_token") == int(g) and abs(e["ts"] - t) <= tol_s]
+        if cands:
+            e = min(cands, key=lambda e: abs(e["ts"] - t))
+            o.update(grid_new_token=e.get("new_token", ""), grid_new_seq=e.get("new_seq", ""),
+                     grid_cached_token=e.get("cached_token", ""), grid_running=e.get("running", ""),
+                     grid_line_utc=_utc(e["ts"]))
+    return out
+
+
+def trace_steps(steps, events, dp_rank, rank=None, lead_s=0.005):
+    """The batch lines of DP rank dp_rank behind each analyze_trace.py step (rows of steps.csv with start_utc; rank
+    selects one trace rank's rows): a line belongs to the step whose window [start - lead_s, next start - lead_s)
+    holds its time. Returns one dict per step (trace_steps' fields in the usage)."""
+    rows = [r for r in steps if rank is None or r["rank"] == rank]
+    def utc(text):
+        return dt.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=dt.timezone.utc).timestamp()
+    starts = [utc(r["start_utc"]) for r in rows]
+    lines = sorted((e for e in events if e.get("kind") in ("Prefill", "Mix", "Decode") and e.get("ts") is not None
+                    and e.get("dp_rank", 0) == dp_rank), key=lambda e: e["ts"])
+    out, j = [], 0
+    for i, r in enumerate(rows):
+        lo = starts[i] - lead_s
+        hi = (starts[i + 1] - lead_s) if i + 1 < len(rows) else lo + float(r["wall_us"]) / 1e6
+        while j < len(lines) and lines[j]["ts"] < lo:
+            j += 1
+        mine = []
+        while j < len(lines) and lines[j]["ts"] < hi:
+            mine.append(lines[j])
+            j += 1
+        ext = [e for e in mine if e["kind"] in ("Prefill", "Mix")]
+        def total(k):
+            return sum(e.get(k, 0) or 0 for e in ext) if ext else ""
+        first = mine[0] if mine else None
+        out.append(dict(rank=r["rank"], step=r["step"], start_utc=r["start_utc"], wall_us=r["wall_us"],
+                        n_kernels=r["n_kernels"], kinds="+".join(e["kind"] for e in mine) or "-", lines=len(mine),
+                        running=first.get("running", "") if first else "", new_seq=total("new_seq"),
+                        new_token=total("new_token"), cached_token=total("cached_token"),
+                        avg_seq_len=next((e.get("avg_seq_len") for e in mine if e.get("avg_seq_len") is not None), ""),
+                        line_utc=_utc(first["ts"]) if first else "",
+                        lag_ms=f"{(first['ts'] - starts[i]) * 1e3:.2f}" if first else "",
+                        line_offsets_ms=";".join(f"{e['kind']}@{(e['ts'] - starts[i]) * 1e3:.1f}" for e in mine)))
+    return out
+
+
+TRACE_STEP_FIELDS = ["rank", "step", "start_utc", "wall_us", "n_kernels", "kinds", "lines", "running", "new_seq",
+                     "new_token", "cached_token", "avg_seq_len", "line_utc", "lag_ms", "line_offsets_ms"]
+GRID_FIELDS = ["grid_new_token", "grid_new_seq", "grid_cached_token", "grid_running", "grid_line_utc"]
+
+
+def trace_steps_main(argv):
+    import argparse, csv
+    ap = argparse.ArgumentParser(prog="batch_log.py trace-steps",
+                                 description="the batch lines of one attention-DP rank behind each step of a kernel "
+                                             "trace (analyze_trace.py steps.csv with --clock-offset)")
+    ap.add_argument("steps_csv")
+    ap.add_argument("log")
+    ap.add_argument("--dp-rank", type=int, required=True, help="the DP rank whose lines the traced rank wrote")
+    ap.add_argument("--rank", help="the steps.csv rank label to read (default: every row)")
+    ap.add_argument("--lead-ms", type=float, default=5.0, help="a line up to this long before a step's first kernel "
+                                                              "still belongs to it (default 5)")
+    ap.add_argument("--out", help="CSV to write (default stdout)")
+    ap.add_argument("--grid-index", help="analyze_trace.py detail/index.csv with grid_match (new tokens per step)")
+    ap.add_argument("--grid-tol-s", type=float, default=3.0, help="--grid-index: largest |line - step start| (s)")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, a.log)
+    steps = list(csv.DictReader(open(a.steps_csv)))
+    if steps and "start_utc" not in steps[0]:
+        raise SystemExit(f"{a.steps_csv}: no start_utc column (run analyze_trace.py with --clock-offset)")
+    events = engine_events(a, [a.log])
+    res = trace_steps(steps, events, a.dp_rank, a.rank, a.lead_ms / 1e3)
+    if a.grid_index:
+        res = grid_lines(res, events, a.dp_rank, list(csv.DictReader(open(a.grid_index))), a.grid_tol_s)
+    fh = open(a.out, "w", newline="") if a.out else sys.stdout
+    w = csv.DictWriter(fh, fieldnames=TRACE_STEP_FIELDS + (GRID_FIELDS if a.grid_index else []))
+    w.writeheader()
+    w.writerows(res)
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["trace-steps"]:
+        sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["interval-fit"]:
         sys.exit(interval_fit_main(sys.argv[2:]))
     if sys.argv[1:2] == ["round-sizes"]:
