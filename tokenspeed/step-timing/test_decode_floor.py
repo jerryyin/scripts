@@ -151,6 +151,8 @@ def test_ep_layout(tmp_path):
     # experts: whole experts, the distinct of a rank's E/4 under all ranks' rows
     d = df.distinct_experts(E, K, rows * ep) / ep
     assert res["phase"]["distinct_experts_target"] == pytest.approx(d)
+    assert res["phase"]["distinct_experts_source"].startswith("uniform routing: an upper bound")
+    assert "uniform routing: an upper bound" in p["routed experts"]["formula"]
     assert p["routed experts"]["bytes"] == round(4 * d * (16 * 32 + 16 * 2))
     assert p["routed experts"]["flops_by_dtype"]["fp4"] == 4 * 2 * rows * K * (16 * 32 * 2)
     # attention: all 8 heads on the rank
