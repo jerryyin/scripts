@@ -84,7 +84,8 @@ class ReferenceRecipeTest(unittest.TestCase):
                 self.assertEqual(on["variant"]["log_detail"], "decode_log_interval=1")
                 self.assertEqual(on["variant_id"], f"conc={conc},al=off,log=decode_log_interval=1")
                 self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_DECODE_LOG_INTERVAL="0").returncode, 2)
-        for name, conc in (("vllm-dspark5-dp2.sh", "256"), ("vllm-dspark5-tp2.sh", "64")):
+        for name, conc in (("vllm-dspark5-dp2.sh", "256"), ("vllm-dspark5-tp2.sh", "64"),
+                           ("vllm-dspark5-dep8.sh", "1024")):
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
                 self.assertNotIn("VLLM_LOG_STATS_INTERVAL", off["env"])
@@ -99,7 +100,8 @@ class ReferenceRecipeTest(unittest.TestCase):
         absolute directory, argv, env and variant unchanged and the record's "state" names every engine state and
         cache variable below it; a relative directory or / is refused."""
         for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh") if not p.name.endswith("-common.sh")):
-            conc = {"vllm-dspark5-dp2.sh": "256", "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
+            conc = {"vllm-dspark5-dp2.sh": "256", "vllm-dspark5-dep8.sh": "256",
+                    "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
                 self.assertNotIn("state", off)
@@ -202,6 +204,60 @@ class ReferenceRecipeTest(unittest.TestCase):
         )
         self.assertEqual(print_argv("vllm-dspark5-dp2.sh", RECIPE_CONC="64").returncode, 2)
 
+    def test_vllm_dep8_layout_is_infx_override_dep8(self) -> None:
+        """override_dep8_c256 / c512 / c1024 (InferenceX f848810587f6): TP1 x DP8 with expert parallelism, AITER MegaMoE
+        over MoRI, Engram in HBM across DP, the delayer prefill scheduler, amd_kernels with the static 49-slot expert
+        placement, no monokernel, fp8_e4m3 KV; vllm-router with the listen-backlog shim in its own environment."""
+        base = record("vllm-dspark5-tp2.sh", RECIPE_CONC="64", RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
+        for conc, seqs in (("256", "128"), ("512", "128"), ("1024", "160")):
+            with self.subTest(conc=conc):
+                rec = record("vllm-dspark5-dep8.sh", RECIPE_CONC=conc, RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
+                argv = flags(rec["argv"])
+                self.assertEqual((rec["engine"], rec["layout"]), ("vllm", "dep8"))
+                self.assertEqual(rec["variant"], {"conc": conc, "synthetic_acceptance": "3.51", "data_parallel_size": 8})
+                block = {
+                    "--tensor-parallel-size": "1", "--data-parallel-size": "8", "--enable-expert-parallel": None,
+                    "--all2all-backend": "mori", "--moe-backend": "aiter_mega_moe",
+                    "--engram-config": '{"cpu_offload":false,"embedding_across_dp":true}', "--max-num-seqs": seqs,
+                    "--max-num-batched-tokens": "32768", "--prefill-schedule-interval": "96",
+                    "--prefill-schedule-policy": "delayer", "--prefill-max-wait-ms": "5000",
+                    "--long-prefill-token-threshold": "8192", "--max-cudagraph-capture-size": "1024",
+                    "--kv-cache-dtype": "fp8_e4m3",
+                    "--kernel-config": '{"amd_kernels":{"enabled":true,"expert_perm":"expert_plan_S49.npz"}}',
+                }
+                self.assertEqual({flag: argv.get(flag, "absent") for flag in block}, block)
+                self.assertNotIn("--monokernel", rec["argv"])
+                # every other flag is the base role's (the TP2 block's own flags and --monokernel aside)
+                tp2 = flags(base["argv"])
+                for flag in ("--tensor-parallel-size", "--engram-config", "--max-cudagraph-capture-size",
+                             "--max-num-batched-tokens", "--monokernel", "--port", "--moe-backend"):
+                    tp2.pop(flag)
+                self.assertEqual({flag: argv[flag] for flag in tp2}, tp2)
+                self.assertEqual(set(argv) - set(tp2) - set(block), {"--port"})
+                self.assertEqual(rec["env"], {**base["env"], "MORI_SHMEM_HEAP_SIZE": "64G",
+                                              "VLLM_RPC_TIMEOUT": "600000", "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1"})
+                self.assertEqual(argv["--port"], "40872")             # the engine behind the router
+                self.assertEqual(rec["metrics_url"], "http://127.0.0.1:40872/metrics")
+                self.assertTrue(rec["raise_memlock"])
+                self.assertIsNone(rec["service"])
+                front = rec["frontend"]
+                self.assertEqual(front["argv"][0], "vllm_router.launch_router")
+                self.assertEqual(flags(front["argv"][1:]), {
+                    "--policy": "consistent_hash", "--prometheus-host": "127.0.0.1", "--prometheus-port": "40873",
+                    "--request-timeout-secs": "14400", "--disable-retries": None,
+                    "--intra-node-data-parallel-size": "8", "--worker-startup-timeout-secs": "3600",
+                    "--worker-urls": "http://127.0.0.1:40872", "--host": "127.0.0.1", "--port": "40871"})
+                self.assertEqual(front["env"], {"LD_PRELOAD": "@RT_ROOTFS@/opt/dsv41f/lib/listen_backlog_shim.so",
+                                                "LISTEN_BACKLOG_MIN": "4096"})
+                self.assertFalse(front["wait_for_engine"])
+        for conc in ("1", "128", "384", "2048"):
+            with self.subTest(conc=conc):
+                done = print_argv("vllm-dspark5-dep8.sh", RECIPE_CONC=conc)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("override_dep8_c256, override_dep8_c512, override_dep8_c1024", done.stderr)
+        # a layout without a frontend environment records none (the published DP2 record is unchanged)
+        self.assertNotIn("env", record("vllm-dspark5-dp2.sh", RECIPE_CONC="128")["frontend"])
+
     def test_sglang_dp2tp2_layout_is_infx_override_tp2_c64_dp(self) -> None:
         rec = record("sglang-dspark5-dp2tp2.sh", RECIPE_CONC="64", RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
         argv = flags(rec["argv"])
@@ -258,11 +314,14 @@ FAKE_PYTHON = textwrap.dedent(
     http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$port"
     }
     if [[ $2 == vllm.entrypoints.cli.main ]]; then
-      echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES" >> "$log"
+      echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES${LD_PRELOAD:+ LD_PRELOAD=$LD_PRELOAD}" >> "$log"
       [[ -n ${FAKE_ENGINE_EXIT:-} ]] && { sleep 1; exit "$FAKE_ENGINE_EXIT"; }
       serve
     fi
-    if [[ $2 == vllm_router.launch_router ]]; then echo "router PYTHONPATH=${PYTHONPATH:-}" >> "$log"; serve; fi
+    if [[ $2 == vllm_router.launch_router ]]; then
+      echo "router PYTHONPATH=${PYTHONPATH:-}${LD_PRELOAD:+ LD_PRELOAD=$LD_PRELOAD}${LISTEN_BACKLOG_MIN:+ LISTEN_BACKLOG_MIN=$LISTEN_BACKLOG_MIN}" >> "$log"
+      serve
+    fi
     echo "unknown $*" >> "$log"; exit 9
     """
 )
@@ -375,7 +434,7 @@ class StateDirStartTest(unittest.TestCase):
 
 
 class SupervisorTest(unittest.TestCase):
-    def start(self, tmp: Path, **extra: str) -> subprocess.Popen:
+    def start(self, tmp: Path, script: str = "vllm-dspark5-dp2.sh", **extra: str) -> subprocess.Popen:
         mori = tmp / "mori"
         mori.mkdir()
         server = mori / "umbp_standalone_server"
@@ -392,7 +451,9 @@ class SupervisorTest(unittest.TestCase):
                "RECIPE_ENGINE_PORT": str(free_port()), "GPU_IDS": "6,7", "RECIPE_CONC": "256",
                "RECIPE_UMBP_DIR": str(tmp / "u"), "RECIPE_UMBP_DRAM_BYTES": "4096", "VLLM_PYTHON": str(python),
                "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"), "FAKE_MORI": str(mori), **extra}
-        return subprocess.Popen(["bash", str(RECIPES / "vllm-dspark5-dp2.sh")], env=env, start_new_session=True,
+        if "RT_ROOTFS" not in extra:
+            env.pop("RT_ROOTFS", None)
+        return subprocess.Popen(["bash", str(RECIPES / script)], env=env, start_new_session=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
     def wait_for(self, path: Path, text: str, seconds: float = 30) -> None:
@@ -456,6 +517,45 @@ class SupervisorTest(unittest.TestCase):
                     os.killpg(proc.pid, signal.SIGKILL)
                 out = proc.communicate()[0] if proc.stdout else ""
             self.assertIn(f"recipe: engine wrap: {wrap} trace", out)
+
+    def test_frontend_env_reaches_the_router_only_with_the_runtime_root(self) -> None:
+        """DEP8's router environment (RECIPE_FRONTEND_ENV): @RT_ROOTFS@ becomes the runtime's root, the router gets
+        LD_PRELOAD and LISTEN_BACKLOG_MIN, the engine neither; an LD_PRELOAD naming no file ends the start before
+        anything starts."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            shim = tmp / "rootfs" / "opt" / "dsv41f" / "lib" / "listen_backlog_shim.so"
+            shim.parent.mkdir(parents=True)
+            shim.write_bytes(b"")
+            proc = self.start(tmp, "vllm-dspark5-dep8.sh", RT_ROOTFS=f"{tmp}/rootfs/")
+            try:
+                self.wait_for(tmp / "log", "router PYTHONPATH=/opt/router")
+                self.wait_for(tmp / "log", "engine ")
+                lines = (tmp / "log").read_text().splitlines()
+                self.assertIn(f"router PYTHONPATH=/opt/router LD_PRELOAD={shim} LISTEN_BACKLOG_MIN=4096", lines)
+                engine = [line for line in lines if line.startswith("engine ")]
+                self.assertEqual(len(engine), 1, lines)
+                self.assertNotIn("LD_PRELOAD", engine[0])
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.wait(timeout=30)
+            finally:
+                if self.group_alive(proc.pid):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out = proc.communicate()[0] if proc.stdout else ""
+            self.assertIn(f"recipe: frontend: LD_PRELOAD={shim} LISTEN_BACKLOG_MIN=4096 ", out)
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            proc = self.start(tmp, "vllm-dspark5-dep8.sh", RT_ROOTFS=f"{tmp}/none")
+            try:
+                proc.wait(timeout=30)
+            finally:
+                if self.group_alive(proc.pid):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out = proc.communicate()[0] if proc.stdout else ""
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f"recipe: frontend LD_PRELOAD names no file: {tmp}/none/opt/dsv41f/lib/listen_backlog_shim.so",
+                          out)
+            self.assertFalse((tmp / "log").exists())             # neither engine nor router started
 
     def test_a_child_that_exits_ends_the_recipe_with_its_status(self) -> None:
         with tempfile.TemporaryDirectory() as name:
