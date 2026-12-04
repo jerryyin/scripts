@@ -3039,14 +3039,19 @@ def point_layout_source(point: Path) -> tuple[str | None, str | None]:
 def point_layout(point: Path, warn: bool = True) -> str | None:
     """The kv-capacity layout key of a kept point (point_layout_source), None when the point holds no emit
     record (*.emit.json, emit.json) and no emitted job with a "# config:" header; ``warn``: say so on stderr."""
+    return _point_layout_warned(point, warn)[0]
+
+
+def _point_layout_warned(point: Path, warn: bool) -> tuple[str | None, str | None]:
+    """point_layout_source, with point_layout's stderr warning when there is no layout source."""
     import sys
 
-    layout, _source = point_layout_source(point)
+    layout, source = point_layout_source(point)
     if layout is None and warn:
         print(f"gpu_admission: no layout source in {point} (no *.emit.json or emit.json with \"config\", no *.job "
               f"with a '{JOB_CONFIG_HEADER.strip()}' header); the KV check falls back to the stored layout",
               file=sys.stderr, flush=True)
-    return layout
+    return layout, source
 
 
 def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path | str,
@@ -3059,13 +3064,13 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     stored = stored or {}
     cap_path = Path(point) / "server-capacity.json"
     capacity = json.loads(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
-    found = point_layout(point)
+    found, found_in = _point_layout_warned(point, True)
     layout = found or stored.get("layout")
     expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
     check = kv_capacity_check(capacity, expected)
     check["kv_table"] = str(table_path)
     check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from":
-                          f"emitted job's config stem ({point_layout_source(point)[1]})" if found
+                          f"emitted job's config stem ({found_in})" if found
                           else "stored check", "stored_status": stored.get("status"),
                           "stored_kv_table": stored.get("kv_table")}
     return check
