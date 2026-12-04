@@ -167,3 +167,27 @@ def test_ep_layout(tmp_path):
     assert p["DSpark draft"]["comm_count"] == 2 and p["DSpark draft"]["comm_bytes"] == round(2 * dsent)
     with pytest.raises(ValueError):
         df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "4", "--ep", "4"])
+
+
+def test_attn_dp_moe_tp(tmp_path):
+    """--attn-dp 2 --tp 1: attention and dense whole per rank, experts split 2 ways serving both ranks' rows, the MoE's
+    all-gather and reduce-scatter instead of the TP all-reduces."""
+    write_ckpt(str(tmp_path), TENSORS)
+    out = tmp_path / "f.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1", "--attn-dp", "2",
+                    "--out-json", str(out)]) == 0
+    res = json.load(open(out))
+    p = {r["part"]: r for r in res["parts"]}
+    rows = 6
+    assert res["phase"]["attn_dp"] == 2
+    # dense whole: wq_a 32*64 + wq_b 256*32 per layer
+    assert p["dense projections"]["bytes"] == 4 * (32 * 64 + 256 * 32)
+    assert df.classify("layers.0.ffn.experts.1.w1.weight", 1, 2) == ("routed experts", 2, "expert")
+    # experts: 2 x rows routed rows; flops 2 x (2 rows) x top-2 x 16*32*2 (I8 holds two FP4) elements / 2 slices
+    assert p["routed experts"]["flops_by_dtype"]["fp4"] == pytest.approx(4 * 2.0 * rows * 2 * 2 * (16 * 32 * 2) / 2)
+    assert res["phase"]["distinct_experts_target"] == pytest.approx(df.distinct_experts(8, 2, 2 * rows))
+    # comm: one all-gather and one reduce-scatter per layer of rows x 64 x 2 B to the one peer
+    assert p["all-reduce/communication"]["comm_count"] == 2 * 4
+    assert p["all-reduce/communication"]["comm_bytes"] == 2 * 4 * rows * 64 * 2
+    with pytest.raises(ValueError):
+        df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "2", "--attn-dp", "2"])
