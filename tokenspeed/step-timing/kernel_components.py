@@ -34,8 +34,36 @@ workgroups, workgroup size, workgroups / --cus, VGPRs, LDS, scratch, waves per C
 workgroups than CUs and their share of the step. --parts-json gets the part totals. --prefill-geometry FILE (an
 analyze_trace.py --symbol-geometry symbol_geometry.csv, e.g. of a phase whose prefill precedes its first step) adds
 each symbol's workgroups before the first step (prefill launches; min/median/max) to the table and the CSV.
+
+--trace CSV [CSV ...] (instead of STEP_KERNELS.csv) reads rocprofv3 kernel traces (prof.sh trace PROF_TRACE_OUT files,
+<pid>_kernel_trace.csv) of a busy server traced in --collection-period windows: per GPU agent (one DP rank each) it cuts
+the kernels into trace windows (stretches separated by more than --window-gap s without a kernel), each window into
+steps (a step opens at every kernel matching --anchor, else the parts file's "anchor", except within the file's
+"anchor_merge_us" of the previous step's opening), classifies and parts every
+step's kernels as above, and types each step by the parts file's "step_types" (ordered {"type", "kernel" regex}
+rules, optionally with an "absent" regex no kernel of the step may match: the first rule that holds;
+"step_type_default" for the rest, e.g. decode-only versus
+prefill-carrying). Per window, rank and step type it gives steps, wall (anchor to next anchor), GPU busy (kernel
+union), idle (host gaps), kernel time per part, step-time median, and per (step type, part, symbol) the dispatches,
+total and per-dispatch time (--trace-json, --trace-md). Launches of the parts file's "collective_kernel" symbols (e.g.
+RCCL's, the MoE all-gather / reduce-scatter of attention-DP ranks) are split into transfer and "peer wait (in
+collectives)": a collective ends
+together on every rank, so the shortest of the ranks' paired launches is the transfer and the rest is waiting for the
+slowest rank (split_collective_wait). --clock-offset S (CLOCK_REALTIME minus the trace clock,
+rocprofv3's boot-time ns) places each window in UTC; --aiperf PROFILE_EXPORT_JSONL adds the AgentX output tokens of
+each window (every record's output tokens spread evenly over its first-token-to-end span; its phase named) and
+--rounds-log TS_SERVER_LOG the TokenSpeed rounds logged inside it (batch_log.py: Prefill/Mix/Decode lines per rank,
+extend tokens, running requests); --vllm-log VLLM_SERVER_LOG (with --log-utc-offset H) vLLM's 1 s stats lines inside it
+(engine_logs.py: computed prompt and generation tokens, running, waiting, KV use, prefix-cache hits).
+--copies CSV [CSV ...] (rocprofv3 --memory-copy-trace) adds each window's copies of its GPU per direction (count,
+bytes, summed and union ms). Parts files may also give step_types a "shape_min" (a step whose raw derived shape
+reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
+that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols).
+With --aggregate-phase the output adds the decode / prefill shares (trace_attribution), per window the reconciliation
+of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
+and step type.
 """
-import argparse, csv, json, os, re, sys
+import argparse, bisect, csv, json, os, re, statistics, sys
 from collections import defaultdict
 
 # DeepSeek V4.1 Flash's layer types, the one block of model values: the target layers with an indexer, by
@@ -266,10 +294,20 @@ def parts_classifier(parts):
 
 
 def classify_by_parts(rows, parts):
-    """Classifies rows with the classifier the parts file names (its "regions" for "symbol")."""
+    """Classifies rows with the classifier the parts file names (its "regions" for "symbol"; "hybrid": the regions,
+    then TokenSpeed's layer state machine (classify) on the rows of each region named in "position_regions", e.g. the
+    decode graph step of a TokenSpeed Mix round, whose extend forward and tail stay their regions)."""
     d = read_parts(parts)
-    if parts_classifier(d) == "symbol":
+    kind = parts_classifier(d)
+    if kind == "symbol":
         return classify_symbols(rows, d.get("regions", ()))
+    if kind == "hybrid":
+        classify_symbols(rows, d.get("regions", ()))
+        for region in d.get("position_regions", ()):
+            sub = [r for r in rows if r["component"] == region]
+            if sub:
+                classify(sub)
+        return rows
     return classify(rows)
 
 
@@ -289,18 +327,38 @@ def classify_symbols(rows, regions=()):
 
 
 def load_parts(parts):
-    """(rules, default part, row order) of a parts file (a path or read_parts' dict)."""
+    """(rules, default part, row order) of a parts file (a path or read_parts' dict). A rule is (part, component regex,
+    kernel regex[, at]): at = ((offset, regex), ...) from the rule's optional "at" {"offset": regex}, the kernels at
+    those offsets in the step (e.g. "1": the next one, "-1": the one before) must match too (a GEMM symbol that serves
+    several parts, told apart by its neighbours)."""
     d = read_parts(parts)
-    rules = [(r["part"], re.compile(r["component"]) if "component" in r else None,
-              re.compile(r["kernel"]) if "kernel" in r else None) for r in d["parts"]]
+    rules = []
+    for r in d["parts"]:
+        rule = (r["part"], re.compile(r["component"]) if "component" in r else None,
+                re.compile(r["kernel"]) if "kernel" in r else None)
+        if r.get("at"):
+            rule += (tuple((int(o), re.compile(x)) for o, x in r["at"].items()),)
+        rules.append(rule)
     return rules, d.get("default", "other"), d.get("rows", [])
 
 
+def _rule_holds(rule, rows, i):
+    p, c, k = rule[:3]
+    r = rows[i]
+    if not ((c is None or c.search(r["component"])) and (k is None or k.search(r["kernel"]))):
+        return False
+    for o, rx in (rule[3] if len(rule) > 3 else ()):
+        j = i + o
+        if not (0 <= j < len(rows) and rx.search(rows[j]["kernel"])):
+            return False
+    return True
+
+
 def assign_parts(rows, rules, default):
-    """Adds 'part' to each classified row: the first rule matching both its component and its kernel symbol."""
-    for r in rows:
-        r["part"] = next((p for p, c, k in rules if (c is None or c.search(r["component"]))
-                          and (k is None or k.search(r["kernel"]))), default)
+    """Adds 'part' to each classified row: the first rule matching its component, its kernel symbol and (rules with
+    "at") its neighbours' symbols."""
+    for i, r in enumerate(rows):
+        r["part"] = next((rule[0] for rule in rules if _rule_holds(rule, rows, i)), default)
     return rows
 
 
@@ -407,9 +465,752 @@ def parts_markdown(totals, summary, table, order, top=30):
     return out
 
 
+# --trace: whole collection-period windows of a busy server (large-batch decode and prefill-carrying steps)
+def load_rocprof(paths):
+    """Kernels of rocprofv3 kernel-trace CSVs grouped by GPU agent: {agent: [dict(start, end, kernel, grid_wg,
+    wg_size, vgpr, accum_vgpr, lds_bytes, scratch_bytes)]} sorted by start (ns, the trace clock)."""
+    by = defaultdict(list)
+    for path in paths:
+        with open(path, newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("Kind", "KERNEL_DISPATCH") != "KERNEL_DISPATCH":
+                    continue
+                gx, gy, gz = (int(r.get(k) or 1) for k in ("Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"))
+                wx, wy, wz = (max(1, int(r.get(k) or 1)) for k in ("Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z"))
+                by[r["Agent_Id"]].append(dict(
+                    start=int(r["Start_Timestamp"]), end=int(r["End_Timestamp"]), kernel=r["Kernel_Name"], grid_x=gx,
+                    grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_size=wx * wy * wz,
+                    vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
+                    lds_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0)))
+    for k in by.values():
+        k.sort(key=lambda x: x["start"])
+    return dict(by)
+
+
+def load_copies(paths):
+    """Memory copies of rocprofv3 --memory-copy-trace CSVs (<pid>_memory_copy_trace.csv): [dict(start, end, direction,
+    src, dst, bytes)] sorted by start (ns, the kernel trace's clock). Bytes come from the first of the columns Bytes,
+    Size, Copy_Bytes the CSV has (None when it has none)."""
+    out = []
+    for path in paths:
+        with open(path, newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("Kind", "MEMORY_COPY") != "MEMORY_COPY":
+                    continue
+                b = next((r[k] for k in ("Bytes", "Size", "Copy_Bytes") if r.get(k) not in (None, "")), None)
+                out.append(dict(start=int(r["Start_Timestamp"]), end=int(r["End_Timestamp"]),
+                                direction=r.get("Direction", "?"), src=r.get("Source_Agent_Id"),
+                                dst=r.get("Destination_Agent_Id"), bytes=int(b) if b is not None else None))
+    out.sort(key=lambda c: c["start"])
+    return out
+
+
+def copies_in_window(copies, agent, lo, hi):
+    """Copies of one GPU agent (source or destination) that start in [lo, hi] ns, per direction: count, bytes, the
+    summed and the union time (ms) and, with bytes, the GB/s over the union."""
+    sel = [c for c in copies[bisect.bisect_left([x["start"] for x in copies], lo):] if c["start"] <= hi
+           and agent in (c["src"], c["dst"])]
+    out = {}
+    for d in sorted({c["direction"] for c in sel}):
+        cs = [c for c in sel if c["direction"] == d]
+        nb = [c["bytes"] for c in cs if c["bytes"] is not None]
+        union = busy_union_ns(cs) / 1e6
+        out[d] = dict(copies=len(cs), bytes=sum(nb) if nb else None, sum_ms=sum(c["end"] - c["start"] for c in cs) / 1e6,
+                      union_ms=union, gbps=(sum(nb) / union / 1e6) if nb and union else None)
+    return out
+
+
+def split_windows(kernels, gap_s=1.0):
+    """Stretches of kernels separated by more than gap_s s without a kernel start (rocprofv3 collection windows)."""
+    out, cur = [], []
+    for k in kernels:
+        if cur and k["start"] - cur[-1]["start"] > gap_s * 1e9:
+            out.append(cur)
+            cur = []
+        cur.append(k)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def split_steps(kernels, anchor, merge_us=0.0):
+    """Steps of one window: each opens at a kernel matching the anchor regex and runs to the next one (kernels before
+    the first anchor and the last, unclosed step are dropped); an anchor less than merge_us after the last accepted one
+    opens no step (one step's preparation matching the regex twice). Returns [(kernels, wall_ns)]."""
+    rx = re.compile(anchor)
+    idx = []
+    for i, k in enumerate(kernels):
+        if rx.search(k["kernel"]) and (not idx or k["start"] - kernels[idx[-1]]["start"] >= merge_us * 1e3):
+            idx.append(i)
+    return [(kernels[a:b], kernels[b]["start"] - kernels[a]["start"]) for a, b in zip(idx, idx[1:])]
+
+
+def step_rows(kernels):
+    """A step's kernels as kernel_components rows (offset from the step's first start, idle gap before each)."""
+    t0, last_end, rows = kernels[0]["start"], kernels[0]["start"], []
+    for k in kernels:
+        rows.append(dict(kernel=k["kernel"], dur_us=(k["end"] - k["start"]) / 1e3, offset_us=(k["start"] - t0) / 1e3,
+                         gap_us=max(0.0, (k["start"] - last_end) / 1e3), grid_wg=k["grid_wg"], wg_size=k["wg_size"],
+                         vgpr=k["vgpr"], accum_vgpr=k["accum_vgpr"], lds_bytes=k["lds_bytes"],
+                         scratch_bytes=k["scratch_bytes"]))
+        last_end = max(last_end, k["end"])
+    return rows
+
+
+def busy_union_ns(kernels, lo=None, hi=None):
+    """GPU busy time (ns) of kernels: the union of their [start, end], clipped to [lo, hi] when given."""
+    iv = sorted((max(k["start"], lo) if lo is not None else k["start"], min(k["end"], hi) if hi is not None else k["end"])
+                for k in kernels)
+    tot, cs, ce = 0, None, None
+    for s, e in iv:
+        if e <= s:
+            continue
+        if cs is None or s > ce:
+            if cs is not None:
+                tot += ce - cs
+            cs, ce = s, e
+        else:
+            ce = max(ce, e)
+    if cs is not None:
+        tot += ce - cs
+    return tot
+
+
+def step_type(rows, types, default, shape=None):
+    """The first of the parts file's step_types whose "kernel" regex one of the step's kernels matches (or, with
+    "shape_min" {name: value}, whose step shape reaches the value: a step's raw derived shape, e.g. its query tokens
+    beyond its decode rows) and whose optional "absent" regex none of them matches, else default."""
+    for rule in types:
+        t, rx, absent = rule[:3]
+        smin = rule[3] if len(rule) > 3 else None
+        hit = any(rx.search(r["kernel"]) for r in rows) or bool(
+            smin and shape and any((shape.get(n) or 0.0) >= v for n, v in smin.items()))
+        if hit and not (absent and any(absent.search(r["kernel"]) for r in rows)):
+            return t
+    return default
+
+
+def aiperf_window_tokens(path, lo_s, hi_s):
+    """AgentX output tokens inside [lo_s, hi_s] (epoch s): each record's output tokens (minus the first) spread
+    evenly over its first-token-to-end span, the first token at its first-token time; also the records active and
+    the phases seen. Records are AIPerf profile_export.jsonl lines."""
+    out = 0.0
+    active = 0
+    phases = defaultdict(float)
+    with open(path) as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            md, m = d.get("metadata", {}), d.get("metrics", {})
+            st, en = md.get("request_start_ns"), md.get("request_end_ns")
+            if st is None or en is None:
+                continue
+            st, en = st / 1e9, en / 1e9
+            if en < lo_s or st > hi_s:
+                continue
+            active += 1
+            ttft = (m.get("time_to_first_token") or {}).get("value")
+            osl = (m.get("output_sequence_length") or {}).get("value") or 0
+            ft = st + ttft / 1e3 if ttft is not None else st
+            tok = 0.0
+            if lo_s <= ft <= hi_s and osl:
+                tok += 1
+            if osl > 1 and en > ft:
+                ov = max(0.0, min(en, hi_s) - max(ft, lo_s))
+                tok += (osl - 1) * ov / (en - ft)
+            out += tok
+            phases[md.get("benchmark_phase", "?")] += tok
+    return dict(output_tokens=out, requests_active=active, output_tokens_by_phase=dict(phases))
+
+
+def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
+    """TokenSpeed rounds logged in [lo_s, hi_s] (epoch s) per DP rank, from batch_log.py's parser: lines per kind,
+    extend tokens (#new-token of Prefill and Mix lines), cached tokens, the median #running-req of the Decode lines
+    and of the Mix lines, and the mean avg_accept_len of the Decode lines."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    ranks = defaultdict(lambda: dict(Prefill=0, Mix=0, Decode=0, new_token=0, cached_token=0, mix_running=[],
+                                     decode_running=[], accept=[], prefill_new_token=0, mix_new_token=0,
+                                     mix_decode_tokens=0.0, mix_lines=[]))
+    with open(log, errors="replace") as f:
+        for line in f:
+            e = bl.parse_line(line)
+            if not e or e["kind"] not in ("Prefill", "Mix", "Decode") or e.get("ts") is None:
+                continue
+            if not lo_s <= e["ts"] <= hi_s:
+                continue
+            r = ranks[e.get("dp_rank", 0)]
+            r[e["kind"]] += 1
+            if e["kind"] in ("Prefill", "Mix"):
+                r["new_token"] += e.get("new_token") or 0
+                r["cached_token"] += e.get("cached_token") or 0
+                r["prefill_new_token" if e["kind"] == "Prefill" else "mix_new_token"] += e.get("new_token") or 0
+                if e["kind"] == "Mix":
+                    r["mix_lines"].append(e)
+                if e["kind"] == "Mix" and e.get("running") is not None:
+                    r["mix_running"].append(e["running"])
+            else:
+                if e.get("running") is not None:
+                    r["decode_running"].append(e["running"])
+                if e.get("avg_accept_len") is not None:
+                    r["accept"].append(e["avg_accept_len"])
+    out = {}
+    for q, r in sorted(ranks.items()):
+        med = lambda v: statistics.median(v) if v else None
+        # a Mix line's #new-token holds its decode rows' verify tokens too (1 + drafts each); its #running-req counts
+        # the round's requests, extend rows (#new-seq) included
+        for e in r["mix_lines"]:
+            dec = (e.get("running") if e.get("running") is not None else (med(r["decode_running"]) or 0)) - (e.get("new_seq") or 0)
+            r["mix_decode_tokens"] += max(0, dec) * verify_tokens_per_row
+        out[str(q)] = dict(prefill_lines=r["Prefill"], mix_lines=r["Mix"], decode_lines=r["Decode"],
+                           prefill_tokens_est=r["prefill_new_token"] + max(0.0, r["mix_new_token"] - r["mix_decode_tokens"]),
+                           extend_tokens=r["new_token"], cached_tokens=r["cached_token"],
+                           mix_running_median=med(r["mix_running"]), decode_running_median=med(r["decode_running"]),
+                           decode_accept_mean=(sum(r["accept"]) / len(r["accept"])) if r["accept"] else None)
+    return out
+
+
+def vllm_stats_in_window(log, lo_s, hi_s, offset_s=None, year=None):
+    """vLLM's periodic stats lines (engine_logs.py parse_vllm_lines / vllm_log_summary; the Rust frontend's lines sum
+    both engines) whose stamp lies in (lo_s, hi_s + 1] (a line covers the interval before its whole-second stamp):
+    computed prompt and generation tokens (mean throughput x the window span), running / waiting / KV use and the
+    prefix-cache hit rate."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import datetime as _dt
+    import engine_logs as el
+    year = year or _dt.datetime.fromtimestamp(lo_s, _dt.timezone.utc).year
+    with open(log, errors="replace") as f:
+        ev = el.parse_vllm_lines(f, year, offset_s)
+    summ = el.vllm_log_summary(ev, (lo_s, hi_s + 1.0))
+    span = hi_s - lo_s
+    out = {}
+    for key, o in summ.items():
+        o = dict(o)
+        o["prompt_tokens_computed"] = o["prompt_tput_mean"] * span if o.get("prompt_tput_mean") is not None else None
+        o["generation_tokens"] = o["gen_tput_mean"] * span if o.get("gen_tput_mean") is not None else None
+        out[key] = o
+    return out
+
+
+def _step_shape(ks, shapes):
+    """A step's shape values: for each step_shape {name: (regex, field, div)} the first matching kernel's field / div."""
+    out = {}
+    for name, (rx, field, div) in shapes.items():
+        k0 = next((k for k in ks if rx.search(k["kernel"])), None)
+        if k0 is not None:
+            out[name] = k0[field] / div
+    return out
+
+
+def _derived_shapes(vals, derived, own_type=None):
+    """step_shape_derived {name: {"a": shape, "minus": shape, "times": n[, "own_types": [types]]}}: a - n x minus (at
+    least 0) when a exists, e.g. a step's computed prefill tokens = its query tokens - (1 + drafts) x its decode
+    requests; with "own_types" 0 for a step whose own type is not listed (a decode-only step's query tokens are its
+    CUDA-graph padding, not prefill); own_type None: the raw value (what step_type's shape_min reads)."""
+    for name, d in derived.items():
+        if d["a"] in vals:
+            v = max(0.0, vals[d["a"]] - float(d.get("times", 1)) * vals.get(d.get("minus", ""), 0.0))
+            vals[name] = v if own_type is None or not d.get("own_types") or own_type in d["own_types"] else 0.0
+    return vals
+
+
+def joint_step_types(steps_by_agent, default, tol_us=5000.0, peer_type=None):
+    """Data-parallel ranks that run every step together (MoE collectives across the ranks): a rank's step whose own
+    type is the default (e.g. decode-only) takes a peer rank's non-default type (peer_type when given, e.g.
+    prefill-carrying for a peer's prefill-only step) when the peer's step opens within tol_us of it, since the rank
+    waits for the peer's prefill in the shared collectives and runs the MoE for the peer's tokens. steps_by_agent:
+    {agent: [dict(start, type)]} of one window; sets each step's "joint_type"."""
+    opens = {a: sorted((s["start"], s["type"]) for s in ss if s["type"] != default) for a, ss in steps_by_agent.items()}
+    for a, ss in steps_by_agent.items():
+        for s in ss:
+            s["joint_type"] = s["type"]
+            if s["type"] != default:
+                continue
+            for b, lst in opens.items():
+                if b == a or not lst:
+                    continue
+                j = bisect.bisect_left(lst, (s["start"] - tol_us * 1e3, ""))
+                if j < len(lst) and lst[j][0] <= s["start"] + tol_us * 1e3:
+                    s["joint_type"] = peer_type or lst[j][1]
+                    break
+    return steps_by_agent
+
+
+def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock_offset=None, aiperf=None,
+                  rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None):
+    """The --trace analysis (see the module doc): {"windows": [...]} with one entry per window and rank. With the parts
+    file's "step_type_scope": "dp" a step is typed jointly over the ranks (joint_step_types; "dp_step_tol_us",
+    "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type."""
+    agents = load_rocprof(paths)
+    rules, pdefault, order = load_parts(spec)
+    anchor = anchor or spec.get("anchor")
+    if not anchor:
+        raise SystemExit("--trace needs --anchor or a parts file 'anchor'")
+    types = [(t["type"], re.compile(t["kernel"]), re.compile(t["absent"]) if t.get("absent") else None,
+              t.get("shape_min")) for t in spec.get("step_types", ())]
+    coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
+    # step_shape: {name: {"kernel": regex, "from": "grid_x" | "grid_wg", "div": n}}: a step's shape (e.g. its tokens
+    # and requests) read off the launch geometry of the first matching kernel of the step
+    shapes = {n: (re.compile(v["kernel"]), v.get("from", "grid_x"), float(v.get("div", 1)))
+              for n, v in spec.get("step_shape", {}).items()}
+    derived = spec.get("step_shape_derived", {})
+    tdefault = spec.get("step_type_default", "decode-only")
+    joint = spec.get("step_type_scope", "rank") == "dp"
+    # pass 1: every rank's windows and steps, typed by the rank's own kernels
+    per = []
+    for agent, kernels in sorted(agents.items()):
+        for wi, win in enumerate(split_windows(kernels, window_gap_s)):
+            steps = split_steps(win, anchor, float(spec.get("anchor_merge_us", 0.0)))
+            if len(steps) < min_steps:
+                continue
+            ss = []
+            for ks, wall in steps:
+                rows = assign_parts(classify_by_parts(step_rows(ks), spec), rules, pdefault)
+                vals = _step_shape(ks, shapes)
+                own = step_type(rows, types, tdefault, _derived_shapes(dict(vals), derived))
+                ss.append(dict(ks=ks, wall=wall, rows=rows, start=ks[0]["start"], type=own,
+                               shape=_derived_shapes(vals, derived, own)))
+            per.append((agent, wi, win, steps, ss))
+    by_win = defaultdict(dict)
+    for agent, wi, win, steps, ss in per:
+        by_win[wi][agent] = ss
+    for wi, d in by_win.items():
+        if joint:
+            joint_step_types(d, tdefault, float(spec.get("dp_step_tol_us", 5000.0)), spec.get("dp_peer_type"))
+        else:
+            for ss in d.values():
+                for s in ss:
+                    s["joint_type"] = s["type"]
+    # pass 2: per window and rank, per (joint) step type
+    result = []
+    for agent, wi, win, steps, ss in per:
+        lo, hi = win[0]["start"], max(k["end"] for k in win)
+        s0, s1 = steps[0][0][0]["start"], steps[-1][0][0]["start"] + steps[-1][1]
+        entry = dict(agent=agent, window_index=wi, trace_start_ns=lo, trace_end_ns=hi, span_s=(hi - lo) / 1e9,
+                     steps_start_ns=s0, steps_end_ns=s1, steps_span_s=(s1 - s0) / 1e9, kernels=len(win),
+                     step_type_scope="dp" if joint else "rank", by_type={}, symbols={})
+        if clock_offset is not None:
+            entry["steps_start_utc_epoch"], entry["steps_end_utc_epoch"] = s0 / 1e9 + clock_offset, s1 / 1e9 + clock_offset
+        agg = {}
+        colls = []
+        sym = defaultdict(lambda: [0, 0.0])
+        for s in ss:
+            ks, wall, rows, t = s["ks"], s["wall"], s["rows"], s["joint_type"]
+            a = agg.setdefault(t, dict(steps=0, wall_ms=0.0, busy_ms=0.0, kernel_ms=0.0, kernels=0, step_ms=[],
+                                       parts=defaultdict(float), part_kernels=defaultdict(int), shape=defaultdict(list),
+                                       own_type_steps=defaultdict(int)))
+            a["own_type_steps"][s["type"]] += 1
+            for name, v in s["shape"].items():
+                a["shape"][name].append(v)
+            busy = busy_union_ns(ks, ks[0]["start"], ks[0]["start"] + wall) / 1e6
+            a["steps"] += 1
+            a["wall_ms"] += wall / 1e6
+            a["busy_ms"] += busy
+            a["step_ms"].append(wall / 1e6)
+            a["kernels"] += len(rows)
+            for r, k in zip(rows, ks):
+                if coll_rx is not None and coll_rx.search(r["kernel"]):
+                    colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t))
+                a["parts"][r["part"]] += r["dur_us"] / 1e3
+                a["part_kernels"][r["part"]] += 1
+                a["kernel_ms"] += r["dur_us"] / 1e3
+                e = sym[(t, r["part"], r["kernel"])]
+                e[0] += 1
+                e[1] += r["dur_us"] / 1e3
+        for t, a in agg.items():
+            sh = a.pop("shape")
+            a["shape"] = {n: dict(steps=len(v), sum=sum(v), median=statistics.median(v)) for n, v in sh.items() if v}
+            sm = sorted(a.pop("step_ms"))
+            a["step_ms_median"] = sm[len(sm) // 2]
+            a["step_ms_p10"], a["step_ms_p90"] = sm[int(0.1 * (len(sm) - 1))], sm[int(0.9 * (len(sm) - 1))]
+            a["idle_ms"] = a["wall_ms"] - a["busy_ms"]
+            a["overlap_ms"] = a["kernel_ms"] - a["busy_ms"]
+            a["parts"] = {p: a["parts"].get(p, 0.0) for p in order + sorted(set(a["parts"]) - set(order))
+                          if p != "idle gaps" and a["parts"].get(p)}
+            a["part_kernels"] = dict(a["part_kernels"])
+            a["own_type_steps"] = dict(a["own_type_steps"])
+            entry["by_type"][t] = a
+        tops = defaultdict(list)
+        for (t, p, k), (n, ms) in sym.items():
+            tops[t].append(dict(part=p, kernel=k, dispatches=n, total_ms=ms, us_per_dispatch=1e3 * ms / n))
+        entry["symbols"] = {t: sorted(v, key=lambda x: -x["total_ms"])[:max(top, 1) * 4] for t, v in tops.items()}
+        if clock_offset is not None and aiperf:
+            entry["aiperf"] = aiperf_window_tokens(aiperf, entry["steps_start_utc_epoch"], entry["steps_end_utc_epoch"])
+        if clock_offset is not None and rounds_log:
+            entry["rounds"] = rounds_in_window(rounds_log, entry["steps_start_utc_epoch"], entry["steps_end_utc_epoch"])
+        if clock_offset is not None and vllm_log:
+            entry["vllm_stats"] = vllm_stats_in_window(vllm_log, entry["steps_start_utc_epoch"],
+                                                       entry["steps_end_utc_epoch"], log_offset_s)
+        if copies:
+            entry["copies"] = copies_in_window(copies, agent, lo, hi)
+        entry["_colls"] = colls
+        result.append(entry)
+    split_collective_wait(result, peer_tol_us)
+    return dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
+
+
+PEER_WAIT = "peer wait (in collectives)"
+
+
+def split_collective_wait(entries, tol_us=1000.0):
+    """Splits the collective launches (the parts file's "collective_kernel" symbols) of windows traced on several ranks into the
+    transfer and the wait for the slowest peer: a collective ends together on every rank, so each rank's launch is
+    paired with the other ranks' launch of the same part whose end lies within tol_us of its own; the shortest
+    duration of the pair is the transfer and the rest of each rank's duration moves to the part PEER_WAIT (per step
+    type). A launch without a partner keeps its whole duration. Removes the entries' "_colls" lists."""
+    by_win = defaultdict(list)
+    for e in entries:
+        by_win[e["window_index"]].append(e)
+    for es in by_win.values():
+        if len(es) < 2:
+            for e in es:
+                e.pop("_colls", None)
+            continue
+        ends = {id(e): sorted((c["end"], i) for i, c in enumerate(e["_colls"])) for e in es}
+        for e in es:
+            waits = defaultdict(float)
+            for c in e["_colls"]:
+                durs = [c["end"] - c["start"]]
+                for f in es:
+                    if f is e:
+                        continue
+                    lst = ends[id(f)]
+                    j = bisect.bisect_left(lst, (c["end"] - tol_us * 1e3, -1))
+                    best = None
+                    while j < len(lst) and lst[j][0] <= c["end"] + tol_us * 1e3:
+                        g = f["_colls"][lst[j][1]]
+                        if g["part"] == c["part"] and (best is None or abs(g["end"] - c["end"]) < abs(best["end"] - c["end"])):
+                            best = g
+                        j += 1
+                    if best is not None:
+                        durs.append(best["end"] - best["start"])
+                if len(durs) > 1:
+                    waits[(c["type"], c["part"])] += (durs[0] - min(durs)) / 1e6
+            for (t, part), w in waits.items():
+                a = e["by_type"].get(t)
+                if a is None:
+                    continue
+                a["parts"][part] = a["parts"].get(part, 0.0) - w
+                a["parts"][PEER_WAIT] = a["parts"].get(PEER_WAIT, 0.0) + w
+        for e in es:
+            e.pop("_colls", None)
+
+
+def trace_aggregate(res, phase=None, windows=None):
+    """Sums trace_windows' result over its windows (all ranks), optionally only those whose AgentX tokens all belong
+    to `phase` (e.g. "profiling") or whose window_index is in `windows`: per step type and part the GPU time summed
+    over the ranks, the steps' wall / busy / idle, and the work of the windows, each counted once per window
+    (not per rank): AgentX output tokens (--aiperf) and computed prefill tokens (vLLM stats lines: prompt tokens
+    computed; TokenSpeed rounds: #new-token of Prefill lines plus #new-token of Mix lines less verify_tokens_per_row
+    for each decode row of the Mix line, approximated by the rank's median running requests on its Decode lines when
+    the Mix line gives none). Per part: GPU ms per 1k output tokens, and for prefill-carrying steps per 1k computed
+    prefill tokens; kernels: per step type, part and symbol the dispatches and time."""
+    sel = []
+    for w in res["windows"]:
+        if windows is not None and w["window_index"] not in windows:
+            continue
+        ph = (w.get("aiperf") or {}).get("output_tokens_by_phase") or {}
+        if phase and (set(ph) - {phase} or phase not in ph):
+            continue
+        sel.append(w)
+    tok, pre, seen = 0.0, 0.0, set()
+    log = dict(generation_tokens=0.0, prompt_tokens_computed=0.0, spec_accepted=0, spec_drafted=0, span_s=0.0)
+    for w in sel:
+        if w["window_index"] in seen:
+            continue
+        seen.add(w["window_index"])
+        tok += (w.get("aiperf") or {}).get("output_tokens") or 0.0
+        vs = (w.get("vllm_stats") or {}).get("all") or {}
+        if vs.get("prompt_tokens_computed") is not None:
+            pre += vs["prompt_tokens_computed"]
+            log["prompt_tokens_computed"] += vs["prompt_tokens_computed"]
+        if vs.get("generation_tokens") is not None:
+            log["generation_tokens"] += vs["generation_tokens"]
+        log["spec_accepted"] += (vs.get("spec") or {}).get("accepted") or 0
+        log["spec_drafted"] += (vs.get("spec") or {}).get("drafted") or 0
+        log["span_s"] += w["steps_span_s"]
+    for w in sel:  # TokenSpeed: each rank's rounds are its own (summed over ranks)
+        for q, r in (w.get("rounds") or {}).items():
+            if w["agent"] == sorted({x["agent"] for x in sel})[0]:
+                pre += r.get("prefill_tokens_est") or 0.0
+    by = {}
+    syms = defaultdict(lambda: [0, 0.0])
+    agents = sorted({w["agent"] for w in sel})
+    for w in sel:
+        for t, a in w["by_type"].items():
+            b = by.setdefault(t, dict(steps=0, wall_ms=0.0, busy_ms=0.0, idle_ms=0.0, kernel_ms=0.0, parts=defaultdict(float),
+                                      shape=defaultdict(lambda: dict(steps=0, sum=0.0, medians=[]))))
+            for k in ("steps", "wall_ms", "busy_ms", "idle_ms", "kernel_ms"):
+                b[k] += a[k]
+            ot = b.setdefault("own_type_steps", {})
+            for k, v in (a.get("own_type_steps") or {}).items():
+                ot[k] = ot.get(k, 0) + v
+            for n, v in (a.get("shape") or {}).items():
+                b["shape"][n]["steps"] += v["steps"]
+                b["shape"][n]["sum"] += v["sum"]
+                b["shape"][n]["medians"].append(v["median"])
+            for pp, v in a["parts"].items():
+                b["parts"][pp] += v
+        for t, ss in w["symbols"].items():
+            for x in ss:
+                e = syms[(t, x["part"], x["kernel"])]
+                e[0] += x["dispatches"]
+                e[1] += x["total_ms"]
+    for b in by.values():
+        b["parts"] = dict(b["parts"])
+        b["shape"] = {n: dict(steps=v["steps"], sum=v["sum"], mean=v["sum"] / v["steps"] if v["steps"] else None,
+                              window_medians=v["medians"]) for n, v in b["shape"].items()}
+    trace_work = {n: sum(b["shape"].get(n, {}).get("sum", 0.0) for b in by.values())
+                  for n in dict.fromkeys(n for b in by.values() for n in b["shape"])}
+    return dict(windows=sorted(seen), ranks=agents, output_tokens=tok, prefill_tokens=pre, by_type=by,
+                log_work=log, trace_work=trace_work,
+                symbols=[dict(step_type=t, part=pp, kernel=k, dispatches=n, total_ms=ms, us_per_dispatch=1e3 * ms / n)
+                         for (t, pp, k), (n, ms) in sorted(syms.items(), key=lambda kv: -kv[1][1])])
+
+
+def trace_attribution(ag, decode="decode-only", prefill="prefill-carrying", prefill_tokens=None, output_tokens=None):
+    """Splits trace_aggregate's part times into decode work and prefill work: a prefill-carrying step also verifies
+    its decode rows, so its decode share is taken as the mean decode-only step's part time (per rank-step, same
+    window set) and the rest of the step's part time (at least 0 per part) is the prefill's. Per part: decode ms
+    (decode-only steps + prefill-carrying steps x the decode-only mean), prefill ms (the excess), ms per 1k output
+    tokens of the decode share (output_tokens, default the AgentX tokens) and ms per 1k computed prefill tokens of the
+    prefill share (prefill_tokens, default the trace's step_shape_derived "prefill_tokens", else the log's)."""
+    d, p = ag["by_type"].get(decode), ag["by_type"].get(prefill)
+    if not d or not p or not d["steps"]:
+        return None
+    out_tok = output_tokens if output_tokens is not None else ag["output_tokens"]
+    pre_tok = prefill_tokens if prefill_tokens is not None else (ag.get("trace_work", {}).get("prefill_tokens")
+                                                                 or ag["prefill_tokens"])
+    rows = []
+    names = list(dict.fromkeys(list(d["parts"]) + list(p["parts"]))) + ["(idle)"]
+    for n in names:
+        dv = d["idle_ms"] if n == "(idle)" else d["parts"].get(n, 0.0)
+        pv = p["idle_ms"] if n == "(idle)" else p["parts"].get(n, 0.0)
+        base = dv / d["steps"]
+        dec = dv + p["steps"] * base
+        exc = pv - p["steps"] * base
+        rows.append(dict(part=n, decode_only_ms=dv, prefill_carrying_ms=pv, decode_ms_per_step=base, decode_share_ms=dec,
+                         prefill_share_ms=exc, decode_ms_per_1k_output=1e3 * dec / out_tok if out_tok else None,
+                         prefill_ms_per_1k_prefill=1e3 * exc / pre_tok if pre_tok else None))
+    return dict(decode_steps=d["steps"], prefill_steps=p["steps"], output_tokens=out_tok, prefill_tokens=pre_tok,
+                rows=rows)
+
+
+def aggregate_markdown(ag, top=20):
+    out = [f"windows {ag['windows']}, ranks {ag['ranks']}: AgentX output tokens {ag['output_tokens']:.0f}, computed "
+           f"prefill tokens {ag['prefill_tokens']:.0f} (log)", ""]
+    lw, tw = ag.get("log_work") or {}, ag.get("trace_work") or {}
+    if lw or tw:
+        out += ["| work in the windows | value |", "|---|---|"]
+        for k, v in list(lw.items()) + [("trace " + k, v) for k, v in tw.items()]:
+            out.append(f"| {k} | {v:.1f} |" if isinstance(v, float) else f"| {k} | {v} |")
+        out.append("")
+    out += ["| step type | steps (all ranks) | own types | wall ms | busy ms | idle ms | idle % |", "|---|---|---|---|---|---|---|"]
+    for t, b in ag["by_type"].items():
+        out.append(f"| {t} | {b['steps']} | {json.dumps(b.get('own_type_steps', {}))} | {b['wall_ms']:.0f} | {b['busy_ms']:.0f} | "
+                   f"{b['idle_ms']:.0f} | {100 * b['idle_ms'] / b['wall_ms']:.1f} |")
+    shp = [(t, n, v) for t, b in ag["by_type"].items() for n, v in b.get("shape", {}).items()]
+    if shp:
+        out += ["", "| step type | step shape | steps read | sum | mean per step |", "|---|---|---|---|---|"]
+        for t, n, v in shp:
+            mean = "-" if v["mean"] is None else f"{v['mean']:.1f}"
+            out.append(f"| {t} | {n} | {v['steps']} | {v['sum']:.0f} | {mean} |")
+    parts = list(dict.fromkeys(pp for b in ag["by_type"].values() for pp in b["parts"]))
+    ntok = ag.get("generated_tokens_trace") or ag["output_tokens"]
+    k = 1e3 / ntok if ntok else None
+    out += ["", f"GPU ms summed over the ranks; per 1k output tokens = per 1k of {ntok:.0f} "
+            f"{'generated tokens (trace verify rows x log acceptance)' if ag.get('generated_tokens_trace') else 'AgentX output tokens'}", "",
+            "| part | " + " | ".join(f"{t} GPU ms" for t in ag["by_type"]) + " | all GPU ms | ms per 1k output tokens |",
+            "|---|" + "---|" * (len(ag["by_type"]) + 2)]
+    for pp in parts + ["(idle)"]:
+        vals = [(b["idle_ms"] if pp == "(idle)" else b["parts"].get(pp, 0.0)) for b in ag["by_type"].values()]
+        tot = sum(vals)
+        out.append(f"| {pp} | " + " | ".join(f"{v:.0f}" for v in vals) + f" | {tot:.0f} | "
+                   f"{'-' if k is None else f'{tot * k:.2f}'} |")
+    at = ag.get("attribution")
+    if at:
+        f = lambda v: "-" if v is None else f"{v:.2f}"
+        out += ["", f"Decode and prefill shares ({at['decode_steps']} decode-only and {at['prefill_steps']} prefill-carrying "
+                f"rank-steps; decode share = decode-only + prefill-carrying steps x the mean decode-only step's part; "
+                f"prefill share = the rest; {at['output_tokens']:.0f} output tokens, {at['prefill_tokens']:.0f} computed "
+                f"prefill tokens)", "",
+                "| part | decode ms/rank-step | decode share GPU ms | prefill share GPU ms | decode ms per 1k output tokens | "
+                "prefill ms per 1k prefill tokens |", "|---|---|---|---|---|---|"]
+        for r in at["rows"]:
+            out.append(f"| {r['part']} | {r['decode_ms_per_step']:.3f} | {r['decode_share_ms']:.0f} | {r['prefill_share_ms']:.0f} | "
+                       f"{f(r['decode_ms_per_1k_output'])} | {f(r['prefill_ms_per_1k_prefill'])} |")
+    out += ["", f"| step type | part | kernel | dispatches | total ms | us/dispatch |", "|---|---|---|---|---|---|"]
+    for x in ag["symbols"][:top]:
+        name = re.sub(r"\(.*", "", x["kernel"])[:90]
+        out.append(f"| {x['step_type']} | {x['part']} | `{name}` | {x['dispatches']} | {x['total_ms']:.0f} | "
+                   f"{x['us_per_dispatch']:.1f} |")
+    return out
+
+
+def window_table(res, drafts=5):
+    """Per window and rank: steps by (joint) type, wall / busy / idle, step ms median per type, decode requests and
+    computed prefill tokens per step (step_shape), and per window the work three ways: the trace's verify rows x the
+    log's acceptance length (accepted / drafted x drafts + 1) = generated tokens, the vLLM stats lines' generation
+    tokens and SpecDecoding drafted / drafts = verify rows, and the AgentX output tokens; the log's mean step
+    (running / (verify rows per s), lockstep ranks) against the trace's (steps span / steps per rank)."""
+    rows, wins = [], defaultdict(list)
+    for w in res["windows"]:
+        wins[w["window_index"]].append(w)
+    for wi, ws in sorted(wins.items()):
+        vs = (ws[0].get("vllm_stats") or {}).get("all") or {}
+        sp = vs.get("spec") or {}
+        al = sp["accepted"] / sp["drafted"] * drafts + 1 if sp.get("drafted") else None
+        if al is None:  # TokenSpeed: the Decode lines' avg_accept_len (tokens per request per round), mean over ranks
+            acc = [r["decode_accept_mean"] for r in (ws[0].get("rounds") or {}).values() if r.get("decode_accept_mean")]
+            al = sum(acc) / len(acc) if acc else None
+        rl = ws[0].get("rounds") or {}
+        tot_rows = 0.0
+        ranks = []
+        for w in ws:
+            bt = w["by_type"]
+            steps = sum(a["steps"] for a in bt.values())
+            vr = sum(a["shape"].get("decode_requests", {}).get("sum", 0.0) for a in bt.values())
+            pt = sum(a["shape"].get("prefill_tokens", {}).get("sum", 0.0) for a in bt.values())
+            tot_rows += vr
+            ranks.append(dict(agent=w["agent"], steps=steps, by_type={t: a["steps"] for t, a in bt.items()},
+                              wall_ms=sum(a["wall_ms"] for a in bt.values()), busy_ms=sum(a["busy_ms"] for a in bt.values()),
+                              idle_ms=sum(a["idle_ms"] for a in bt.values()),
+                              step_ms_median={t: a["step_ms_median"] for t, a in bt.items()},
+                              decode_requests_per_step=vr / steps if steps else None, prefill_tokens=pt,
+                              mean_step_ms=1e3 * w["steps_span_s"] / steps if steps else None))
+        lines = vs.get("stats_lines") or 0
+        log_rows_per_s = sp["drafted"] / drafts / lines if lines and sp.get("drafted") else None
+        run = (vs.get("running") or {}).get("median")
+        rows.append(dict(window_index=wi, utc_start=ws[0].get("steps_start_utc_epoch"), span_s=ws[0]["steps_span_s"],
+                         phase=(ws[0].get("aiperf") or {}).get("output_tokens_by_phase"), ranks=ranks,
+                         agentx_output_tokens=(ws[0].get("aiperf") or {}).get("output_tokens"),
+                         log_generation_tokens=vs.get("generation_tokens"),
+                         log_prompt_tokens=vs.get("prompt_tokens_computed") if vs else (
+                             sum(r.get("prefill_tokens_est") or 0.0 for r in rl.values()) if rl else None),
+                         log_running_median=run, log_waiting_median=(vs.get("waiting") or {}).get("median"),
+                         log_acceptance_length=al, trace_verify_rows=tot_rows,
+                         trace_generated_tokens=tot_rows * al if al else None,
+                         trace_prefill_tokens=sum(r["prefill_tokens"] for r in ranks),
+                         log_mean_step_ms=1e3 * run / log_rows_per_s if run and log_rows_per_s else None))
+    return rows
+
+
+def window_table_markdown(rows):
+    import datetime as _dt
+    out = ["| window | UTC | rank | steps (decode-only / prefill-carrying / prefill-only) | wall ms | busy ms | idle ms | "
+           "step ms median decode / prefill-carrying | decode requests per step | computed prefill tokens |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    g1 = lambda v: "-" if v is None else f"{v:.1f}"
+    for r in rows:
+        utc = _dt.datetime.fromtimestamp(r["utc_start"], _dt.timezone.utc).strftime("%H:%M:%S") if r["utc_start"] else "-"
+        for k in r["ranks"]:
+            bt, sm = k["by_type"], k["step_ms_median"]
+            f = lambda t: f"{sm[t]:.1f}" if t in sm else "-"
+            out.append(f"| {r['window_index']} | {utc} | {k['agent']} | {bt.get('decode-only', 0)} / {bt.get('prefill-carrying', 0)}"
+                       f" / {bt.get('prefill-only', 0)} | {k['wall_ms']:.0f} | {k['busy_ms']:.0f} | {k['idle_ms']:.0f} | "
+                       f"{f('decode-only')} / {f('prefill-carrying')} | "
+                       f"{g1(k['decode_requests_per_step'])} | "
+                       f"{k['prefill_tokens']:.0f} |")
+    g = lambda v, nd=0: "-" if v is None else f"{v:.{nd}f}"
+    out += ["", "| window | span s | phase | running (log median) | waiting | AL (log) | verify rows (trace) | generated tokens: "
+            "trace rows x AL | log | AgentX | computed prefill tokens: trace | log prompt | mean step ms: trace | log "
+            "(running / rows per s) |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        ph = ",".join(sorted((r["phase"] or {}).keys()))
+        out.append(f"| {r['window_index']} | {r['span_s']:.2f} | {ph} | {g(r['log_running_median'])} | {g(r['log_waiting_median'])} | "
+                   f"{g(r['log_acceptance_length'], 3)} | {r['trace_verify_rows']:.0f} | {g(r['trace_generated_tokens'])} | "
+                   f"{g(r['log_generation_tokens'])} | {g(r['agentx_output_tokens'])} | {r['trace_prefill_tokens']:.0f} | "
+                   f"{g(r['log_prompt_tokens'])} | {g(r['ranks'][0]['mean_step_ms'], 1)} | {g(r['log_mean_step_ms'], 1)} |")
+    return out
+
+
+def window_parts_markdown(res, phase=None):
+    """One row per window, rank and (joint) step type (windows whose AgentX tokens are all of `phase` when given):
+    steps, step ms median, wall / busy / idle ms per step and every part's GPU ms per step."""
+    parts = list(dict.fromkeys(p for w in res["windows"] for a in w["by_type"].values() for p in a["parts"]))
+    out = ["| window | rank | step type | steps | step ms median | wall | busy | idle | " + " | ".join(parts) + " |",
+           "|---|---|---|---|---|---|---|---|" + "---|" * len(parts)]
+    for w in sorted(res["windows"], key=lambda x: (x["window_index"], x["agent"])):
+        ph = (w.get("aiperf") or {}).get("output_tokens_by_phase") or {}
+        if phase and (set(ph) - {phase} or phase not in ph):
+            continue
+        for t, a in w["by_type"].items():
+            n = a["steps"]
+            out.append(f"| {w['window_index']} | {w['agent']} | {t} | {n} | {a['step_ms_median']:.1f} | {a['wall_ms'] / n:.1f} | "
+                       f"{a['busy_ms'] / n:.1f} | {a['idle_ms'] / n:.2f} | "
+                       + " | ".join(f"{a['parts'].get(p, 0.0) / n:.2f}" for p in parts) + " |")
+    return out
+
+
+def trace_markdown(res, top=12):
+    """Markdown of trace_windows' result: per window and rank the step types, then per type the parts and kernels."""
+    out = []
+    for w in res["windows"]:
+        utc = ""
+        if "steps_start_utc_epoch" in w:
+            import datetime as _dt
+            f = lambda t: _dt.datetime.fromtimestamp(t, _dt.timezone.utc).strftime("%H:%M:%S.%f")[:-3]
+            utc = f", UTC {f(w['steps_start_utc_epoch'])}-{f(w['steps_end_utc_epoch'])}"
+        out += ["", f"### window {w['window_index']} agent {w['agent']}: steps span {w['steps_span_s']:.3f} s{utc}, "
+                f"kernels {w['kernels']}", "",
+                "| step type | steps | wall ms | busy ms | idle ms | idle % | kernel ms | overlap ms | step ms median (p10-p90) |",
+                "|---|---|---|---|---|---|---|---|---|"]
+        for t, a in w["by_type"].items():
+            out.append(f"| {t} | {a['steps']} | {a['wall_ms']:.1f} | {a['busy_ms']:.1f} | {a['idle_ms']:.1f} | "
+                       f"{100 * a['idle_ms'] / a['wall_ms']:.1f} | {a['kernel_ms']:.1f} | {a['overlap_ms']:.1f} | "
+                       f"{a['step_ms_median']:.2f} ({a['step_ms_p10']:.2f}-{a['step_ms_p90']:.2f}) |")
+        for t, a in w["by_type"].items():
+            sh = ", ".join(f"{n} median {v['median']:.0f} sum {v['sum']:.0f}" for n, v in (a.get("shape") or {}).items())
+            out.append(f"\n{t}: own types {json.dumps(a.get('own_type_steps', {}))}; {sh}")
+        parts = list(dict.fromkeys(p for a in w["by_type"].values() for p in a["parts"]))
+        out += ["", "| part | " + " | ".join(f"{t} ms/step" for t in w["by_type"]) + " |", "|---|" + "---|" * len(w["by_type"])]
+        for p in parts:
+            out.append(f"| {p} | " + " | ".join(f"{a['parts'].get(p, 0.0) / a['steps']:.3f}" for a in w["by_type"].values()) + " |")
+        if w.get("aiperf"):
+            out.append(f"\nAgentX output tokens in the window: {w['aiperf']['output_tokens']:.0f} "
+                       f"({w['aiperf']['output_tokens_by_phase']}), requests active {w['aiperf']['requests_active']}")
+        if w.get("rounds"):
+            out.append(f"\nlogged rounds: {json.dumps(w['rounds'])}")
+        for key, o in (w.get("vllm_stats") or {}).items():
+            pt, gt = o.get("prompt_tokens_computed"), o.get("generation_tokens")
+            out.append(f"\nvLLM stats lines ({key}, {o['stats_lines']} lines): computed prompt tokens "
+                       f"{'-' if pt is None else round(pt)}, generation tokens {'-' if gt is None else round(gt)}, running "
+                       f"{o['running']}, waiting {o['waiting']}, KV used % {o['kv_used_pct']}, prefix hit % "
+                       f"{o.get('prefix_hit_pct_mean')}")
+        for d, c in (w.get("copies") or {}).items():
+            out.append(f"\nmemory copies {d}: {c['copies']} copies, {c['bytes'] if c['bytes'] is not None else '-'} B, "
+                       f"{c['sum_ms']:.1f} ms summed, {c['union_ms']:.1f} ms union"
+                       + (f", {c['gbps']:.1f} GB/s" if c.get("gbps") else ""))
+        for t, syms in w["symbols"].items():
+            out += ["", f"top kernels, {t}:", "", "| part | kernel | dispatches | total ms | us/dispatch |", "|---|---|---|---|---|"]
+            for s in syms[:top]:
+                name = re.sub(r"\(.*", "", s["kernel"])[:90]
+                out.append(f"| {s['part']} | `{name}` | {s['dispatches']} | {s['total_ms']:.1f} | {s['us_per_dispatch']:.1f} |")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step_kernels")
+    ap.add_argument("step_kernels", nargs="?")
+    ap.add_argument("--trace", nargs="+", help="rocprofv3 kernel-trace CSVs of a busy server (windows; see the doc)")
+    ap.add_argument("--anchor", help="--trace: regex of a step's first kernel (default: the parts file's 'anchor')")
+    ap.add_argument("--window-gap", type=float, default=1.0, help="--trace: s without a kernel that separate windows")
+    ap.add_argument("--min-steps", type=int, default=3, help="--trace: windows with fewer steps are skipped")
+    ap.add_argument("--clock-offset", type=float, help="--trace: CLOCK_REALTIME minus the trace clock (s)")
+    ap.add_argument("--aiperf", help="--trace: AIPerf profile_export.jsonl (output tokens per window)")
+    ap.add_argument("--rounds-log", help="--trace: TokenSpeed server log (rounds per window, batch_log.py)")
+    ap.add_argument("--vllm-log", help="--trace: vLLM server log (stats lines per window, engine_logs.py)")
+    ap.add_argument("--copies", nargs="+", help="--trace: rocprofv3 --memory-copy-trace CSVs (<pid>_memory_copy_trace.csv): "
+                    "per window and GPU agent the copies by direction (e.g. UMBP's KV offload to host DRAM)")
+    ap.add_argument("--log-utc-offset", type=float, help="--trace: hours east of UTC of --vllm-log's naive stamps "
+                    "(e.g. -5; default this process's time zone)")
+    ap.add_argument("--aggregate-phase", help="--trace: also sum the windows whose AgentX tokens are all of this phase "
+                    "(e.g. profiling) into one table (trace_aggregate)")
+    ap.add_argument("--aggregate-windows", help="--trace: comma-separated window indices to sum instead")
+    ap.add_argument("--trace-json", help="--trace: result JSON")
+    ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
     ap.add_argument("--out")
     ap.add_argument("--json")
@@ -426,8 +1227,39 @@ def main():
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
     spec = read_parts(a.parts) if a.parts else {}
+    if a.trace:
+        if not a.parts:
+            ap.error("--trace needs --parts")
+        res = trace_windows(a.trace, spec, a.anchor, a.window_gap, a.min_steps, a.clock_offset, a.aiperf,
+                            a.rounds_log, a.top, a.vllm_log,
+                            None if a.log_utc_offset is None else a.log_utc_offset * 3600,
+                            copies=load_copies(a.copies) if a.copies else None)
+        md_lines = []
+        res["window_table"] = window_table(res)
+        if a.aggregate_phase or a.aggregate_windows:
+            wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+            ag = res["aggregate"] = trace_aggregate(res, a.aggregate_phase, wins)
+            gen = [r["trace_generated_tokens"] for r in res["window_table"] if r["window_index"] in ag["windows"]]
+            # the work the server did in the windows: verify rows x acceptance (the AgentX count misses requests still
+            # running when the profile ends and spreads each request's tokens evenly over its span)
+            ag["generated_tokens_trace"] = sum(gen) if gen and None not in gen else None
+            ag["attribution"] = trace_attribution(ag, output_tokens=ag["generated_tokens_trace"])
+            md_lines = ["## aggregate", ""] + aggregate_markdown(res["aggregate"], 3 * a.top) + ["", "## windows"]
+        if a.trace_json:
+            json.dump(res, open(a.trace_json, "w"), indent=1)
+        md = "\n".join(md_lines + ["", "## window table", ""] + window_table_markdown(res["window_table"]) + [""]
+                        + ["", "## parts per window, rank and step type (ms per step)", ""]
+                        + window_parts_markdown(res, a.aggregate_phase) + [""]
+                        + trace_markdown(res, a.top))
+        if a.trace_md:
+            open(a.trace_md, "w").write(md + "\n")
+        else:
+            print(md)
+        return
+    if not a.step_kernels:
+        ap.error("STEP_KERNELS.csv or --trace is required")
     rows = classify_by_parts(load(a.step_kernels, a.rank), spec)
-    if parts_classifier(spec) == "symbol":
+    if parts_classifier(spec) in ("symbol", "hybrid"):
         COMPONENTS.extend(c for c in dict.fromkeys(r["component"] for r in rows) if c not in COMPONENTS)
     if not rows:
         sys.exit("no kernels")
