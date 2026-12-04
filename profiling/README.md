@@ -12,7 +12,7 @@ profiling/
 ├── att-probe.json        # small-buffer ATT config — 256 MiB (0x10000000)
 ├── att_analyze.py        # reduce an ATT stats CSV to per-category latency/stall/idle
 ├── test_att_analyze.py   # non-GPU unit tests for the reducer (pytest)
-├── test_prof_att.py      # prof.sh att: env overrides reach the effective config, undecoded dispatches fail it (rocprofv3 stubbed; pytest)
+├── test_prof_att.py      # prof.sh att: env overrides reach the effective config, undecoded dispatches fail it, PROF_WRAP_MODE (rocprofv3 stubbed; pytest)
 ├── test_prof_rocm.py     # prof.sh resolve_rocm_dir: /opt/rocm-*, $ROCM_PATH of an unpacked runtime, venv layout, in that order (pytest)
 ├── analyze_trace.py      # per-step GPU time from PyTorch-profiler Chrome traces or rocprofv3 CSV
 ├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
@@ -121,7 +121,12 @@ profiling/
   `PROF_WRAP_BIN=<launcher>` makes `prof.sh ARGS...` mean `prof.sh trace <launcher> ARGS...`, so
   `prof.sh` can stand in for a launcher that a recipe execs without arguments of its own, for example
   an amd-tracking DeepSeek V4.1 recipe's `TS_BIN` (put `TS_BIN=<toolkit>/profiling/prof.sh`,
-  `PROF_WRAP_BIN=$(command -v ts)` and `PROF_TRACE_OUT` in the server job's `--env-file`). rocprofv3
+  `PROF_WRAP_BIN=$(command -v ts)` and `PROF_TRACE_OUT` in the server job's `--env-file`;
+  `PROF_WRAP_MODE=att` makes it `prof.sh att <launcher> ARGS...` instead, an ATT capture of a serving
+  process selected by the `ATT_*` variables below, into `ATT_OUT_BASE`, which this mode requires (exit 2
+  without it; any other `PROF_WRAP_MODE` exits 2 too). rocprofv3 decodes each process's trace as that
+  process exits, so the server's stop must leave it the time (amd-tracking `server-job.sh` sends SIGTERM
+  to the group and SIGKILL after `SERVER_JOB_KILL_WAIT`, 40 s by default). rocprofv3
   attach mode (`--attach PID`) does not work on a TokenSpeed rank: the scheduler process has no
   `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
   Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus

@@ -267,11 +267,22 @@ PY
 # --- Main entry point ---
 # As a launcher stand-in (for example an amd-tracking recipe's TS_BIN, which is exec'd with the
 # server's arguments only): PROF_WRAP_BIN=<real launcher> makes `prof.sh ARGS...` mean
-# `prof.sh trace <real launcher> ARGS...` (use it with PROF_TRACE_OUT).
+# `prof.sh trace <real launcher> ARGS...` (use it with PROF_TRACE_OUT); with PROF_WRAP_MODE=att it means
+# `prof.sh att <real launcher> ARGS...` (the ATT_* variables select the capture; ATT_OUT_BASE is required).
 if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
   wrap_bin=$PROF_WRAP_BIN
-  unset PROF_WRAP_BIN
-  trace "$wrap_bin" "$@"
+  wrap_mode=${PROF_WRAP_MODE:-trace}
+  unset PROF_WRAP_BIN PROF_WRAP_MODE
+  case "$wrap_mode" in
+    trace) trace "$wrap_bin" "$@" ;;
+    att)
+      # As a stand-in there is no caller to name the output: refuse rather than fall back to /zyin.
+      if [[ -z "${ATT_OUT_BASE:-}" ]]; then
+        echo "Error: PROF_WRAP_MODE=att needs ATT_OUT_BASE (the capture's output directory)" >&2; exit 2
+      fi
+      att "$wrap_bin" "$@" ;;
+    *) echo "Error: PROF_WRAP_MODE must be trace or att, got '$wrap_mode'" >&2; exit 2 ;;
+  esac
   exit $?
 fi
 if [[ $# -lt 2 ]]; then
