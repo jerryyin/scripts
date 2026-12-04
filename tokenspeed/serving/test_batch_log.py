@@ -504,6 +504,38 @@ def test_the_run_record_names_the_logs_time_zone():
     assert abs(offset_only - (utc + 5 * 3600)) < 1e-3, offset_only
 
 
+def test_trace_steps_matches_lines_to_trace_steps() -> None:
+    """trace-steps: each rank-1 line in [step start - lead, next start - lead) belongs to that step (a Mix line 1 ms
+    after its step's first kernel, a Decode line), a step without a line gets '-'; --grid-index matches an extend
+    step to the Prefill/Mix line with #new-token equal to its grid within the tolerance."""
+    t0 = 1_800_000_000.0
+    log = "".join([batch(t0 + 0.0001, "Decode", 1, running_req=7, seq=82745.3),
+                   batch(t0 + 0.0001, "Decode", 0, running_req=3),
+                   batch(t0 + 0.0351, "Mix", 1, new_seq=1, new_token=2888, cached_token=56704, running_req=7),
+                   batch(t0 + 0.3, "Prefill", 1, new_seq=1, new_token=1128, cached_token=72448, running_req=7)])
+    steps = [dict(rank="r", step=str(i), start_utc=ts(t0 + s), wall_us=str(w), n_kernels=str(n))
+             for i, (s, w, n) in enumerate([(0.0, 34000.0, 1921), (0.034, 160000.0, 5305), (0.194, 34000.0, 1921)])]
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / "server.stderr.log").write_text(log)
+        with open(p / "steps.csv", "w") as fh:
+            fh.write("rank,step,start_utc,wall_us,n_kernels\n" + "".join(
+                f"{r['rank']},{r['step']},{r['start_utc']},{r['wall_us']},{r['n_kernels']}\n" for r in steps))
+        (p / "index.csv").write_text("rank,step,file,wall_us,busy_us,n_kernels,start_utc,grid_match\n"
+                                     "r,1,f,160000.0,1,5305,x,2888\nr,2,f,34000.0,1,1921,x,1128\n")
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "trace-steps", str(p / "steps.csv"),
+                              str(p / "server.stderr.log"), "--dp-rank", "1", "--log-utc-offset", "+00:00",
+                              "--grid-index", str(p / "index.csv")], check=True, capture_output=True, text=True).stdout
+    import csv as _csv, io
+    rows = list(_csv.DictReader(io.StringIO(out)))
+    assert [r["kinds"] for r in rows] == ["Decode", "Mix", "-"]
+    assert rows[0]["running"] == "7" and rows[0]["avg_seq_len"] == "82745.3"
+    assert rows[1]["new_token"] == "2888" and rows[1]["cached_token"] == "56704" and float(rows[1]["lag_ms"]) > 0
+    assert rows[1]["grid_cached_token"] == "56704" and rows[1]["line_offsets_ms"] == "Mix@1.1"
+    # step 2 has no line in its window (the Prefill line is 106 ms later), but its grid finds it within 3 s
+    assert rows[2]["grid_new_token"] == "1128" and rows[2]["grid_cached_token"] == "72448"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
