@@ -157,6 +157,10 @@ model and fit.
   idle between waves (`finish_split_gaps` per rank: how many gaps, how many start at a Prefill/Mix line
   such as a turn shorter than one Decode-line interval, and the prefill, decode and idle seconds they
   were given).
+- `--window START,END` (one per `--log`, in place of `--window-from-aiperf`) decomposes only that window, ISO 8601
+  times, UTC without an offset (e.g. a probe's cut window from `agentx_probe.py pair`), under the same window
+  rules; the run records it as `window_given` (start, end, span). Over an AIPerf profile's own window it gives
+  `--window-from-aiperf`'s output.
 - `--step-table` (with `--decode-log-interval N`, rounds per Decode line) gives the decode round time
   from consecutive Decode lines of each rank (gap / N), for every batch size of variable-batch (agentic)
   runs, where the full-batch round time does not apply:

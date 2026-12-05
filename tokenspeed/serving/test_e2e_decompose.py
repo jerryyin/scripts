@@ -1136,3 +1136,47 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def test_explicit_window_equals_the_aiperf_window_it_names() -> None:
+    """--window START,END over the AIPerf profile's own window gives --window-from-aiperf's decomposition and step
+    table (stdout equal, JSON equal but for window_given); a narrower window cuts lines; malformed or crossed
+    windows and both flags together are refused."""
+    import datetime as dt
+    e2e = load("e2e_decompose.py")
+    iso = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")  # noqa: E731
+    with tempfile.TemporaryDirectory() as d:
+        write_agentic_c1(d)
+        log, pe = Path(d) / "server.log", Path(d) / "profile_export.jsonl"
+        t0, t1 = e2e.aiperf_window(str(pe))
+        cmd = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--step-table",
+               "--decode-log-interval", "40"]
+        ref = subprocess.run(cmd + ["--window-from-aiperf", str(pe), "--out-json", str(Path(d) / "a.json")],
+                             capture_output=True, text=True, check=True)
+        # naive times are UTC; an explicit offset is honoured
+        for spec in (f"{iso(t0)},{iso(t1)}", f"{iso(t0)}Z,{iso(t1)}Z",
+                     dt.datetime.fromtimestamp(t0, dt.timezone(dt.timedelta(hours=-5))).isoformat() + "," + iso(t1)):
+            got = subprocess.run(cmd + ["--window", spec, "--out-json", str(Path(d) / "b.json")],
+                                 capture_output=True, text=True, check=True)
+            assert got.stdout == ref.stdout
+            a, b = json.loads((Path(d) / "a.json").read_text()), json.loads((Path(d) / "b.json").read_text())
+            given = b[0].pop("window_given")
+            fa, fb = _flat(a[0]), _flat(b[0])  # the ISO times are whole microseconds, AIPerf's nanoseconds
+            assert fa.keys() == fb.keys()
+            near = lambda x, y: x == y or (isinstance(x, float) and math.isclose(x, y, abs_tol=1e-5)) or (  # noqa: E731
+                isinstance(x, list) and len(x) == len(y) and all(near(u, v) for u, v in zip(x, y)))
+            assert all(near(fa[k], fb[k]) for k in fa), [k for k in fa if not near(fa[k], fb[k])]
+            assert given["source"] == "--window" and math.isclose(given["start"], t0, abs_tol=1e-6)
+            assert math.isclose(given["span_s"], t1 - t0, abs_tol=1e-5)
+        half = subprocess.run(cmd + ["--window", f"{iso(t0)},{iso((t0 + t1) / 2)}", "--out-json",
+                                     str(Path(d) / "c.json")], capture_output=True, text=True, check=True)
+        c = json.loads((Path(d) / "c.json").read_text())[0]
+        assert math.isclose(c["server_span_s"], (t1 - t0) / 2, abs_tol=1e-5) and half.stdout != ref.stdout
+        for bad, msg in (([f"{iso(t1)},{iso(t0)}"], "START before END"), (["2027-01-15T08:00:00"], "expected START,END"),
+                         (["x,y"], "expected START,END")):
+            p = subprocess.run(cmd + ["--window", bad[0], "--out-json", str(Path(d) / "d.json")],
+                               capture_output=True, text=True)
+            assert p.returncode == 2 and msg in p.stderr, p.stderr
+        both = subprocess.run(cmd + ["--window", f"{iso(t0)},{iso(t1)}", "--window-from-aiperf", str(pe),
+                                     "--out-json", str(Path(d) / "e.json")], capture_output=True, text=True)
+        assert both.returncode == 2 and "not both" in both.stderr
