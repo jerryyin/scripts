@@ -252,7 +252,8 @@ def summary(path: Path, stats: Path | None) -> dict:
             last_end = end if last_end is None else max(last_end, end)
     spans = lines - malformed
     doc = {"file": str(path), "lines": lines, "malformed": malformed, "posts": len(posts), "spans": spans,
-           "distinct_rids": len(rids), "duplicate_rids": sum(n - 1 for n in rids.values() if n > 1),
+           "distinct_rids": sum(1 for rid in rids if rid is not None),
+           "duplicate_rids": sum(n - 1 for rid, n in rids.items() if rid is not None and n > 1),
            "spans_without_rid": rids.get(None, 0), "start_time_zero": start_zero, "error_status": errors,
            "events": dict(sorted(events.items())), "peers": len(peers), "spans_per_peer": dict(sorted(
                (str(k), v) for k, v in peers.items())), "first_end_ns": first_end, "last_end_ns": last_end}

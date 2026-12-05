@@ -131,6 +131,23 @@ class OtlpSinkTest(unittest.TestCase):
                                   capture_output=True, text=True, check=True).stdout
             self.assertIn("2 spans in 1 posts from 1 peers; 2 rids, 0 duplicates", text)
 
+    def test_summary_counts_spans_without_a_rid_apart_from_the_rids(self) -> None:
+        """Spans without gen_ai.response.id are spans_without_rid only: no distinct rid, no duplicate."""
+        def line(post: int, rid: str | None) -> str:
+            attributes = [] if rid is None else [{"key": "gen_ai.response.id", "value": {"stringValue": rid}}]
+            return json.dumps({"received_ns": 1, "post": post, "peer": "127.0.0.1:1", "resource": {}, "scope": {},
+                               "span": {"startTimeUnixNano": "5", "endTimeUnixNano": "9", "attributes": attributes,
+                                        "events": []}}) + "\n"
+
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name) / "spans.jsonl"
+            out.write_text(line(1, "a") + line(1, "a") + line(2, None) + line(2, None) + line(2, "b"))
+            done = subprocess.run([sys.executable, str(SINK), "summary", str(out), "--json"],
+                                  capture_output=True, text=True, check=True)
+            doc = json.loads(done.stdout)
+            self.assertEqual((doc["spans"], doc["posts"], doc["distinct_rids"], doc["duplicate_rids"],
+                              doc["spans_without_rid"]), (5, 2, 2, 1, 2))
+
     def test_a_bad_listen_address_fails(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
