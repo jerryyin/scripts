@@ -351,6 +351,11 @@ The step-kind proxy of a full serving run. A `step-proxy-spec/1` file (the chara
 the file's `SPEC_KEYS`/`KIND_KEYS`) lists the run's step kinds: per kind its type (`mixed`: decode rows beside a
 prompt chunk, `decode`, `prefill`), share of rank time, decode requests per attention-DP rank and their context,
 prompt tokens per round, prompt length and prefix-hit share of the prompts it prefills, and its measured step time.
+The ranks step in lockstep, so a round lasts as long as its busiest rank: a kind's optional `decode_requests_by_rank`
+(written by `e2e_decompose.py --step-kinds`: per position the median over the kind's rounds of the i-th busiest rank's
+decode requests) puts entry i on rank i (`kind_decode_by_rank`), and a mixed rank's prompt target is the round's
+token budget less its own verify rows; without it every rank gets `decode_requests_per_rank`. `scale` resamples the
+profile to another rank count (busiest and least busy kept).
 `fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024, from
 round 9's step table), the tests' input.
 
@@ -363,10 +368,13 @@ round 9's step table), the tests' input.
   - fill: every distinct prompt once with `max_tokens` 1, so the prefix cache holds it: each group's decode requests
     (one distinct prompt each: the sparse attention and the CSA2 indexer read every request's own KV pages, and shared
     pages could be cache-resident and faster than the full run) and each mixed/prefill kind's per-rank prefix of
-    hit x prompt tokens. Kinds whose decode context is within `--context-tol` (0.10) share a group, sized by its
-    largest decode count (`plan`);
+    hit x prompt tokens. Kinds whose decode context is within `--context-tol` (0.10) share a group, sized per rank by
+    its largest kind there (`plan`; `plan SPEC` also prints `time_estimate`: per kind establish and hold at the spec's
+    median step, `--min-rounds` 200, `--min-hold-seconds` 20, `--max-hold-seconds` 90, and the busiest rank's fill at
+    `--fill-tokens-per-s`, default the spec's prompt-only full-budget round);
   - per group, ramp: its decode requests streamed (`ignore_eos`, temperature 0) on the filled prompts (prefix hits);
-    per kind, largest decode count first: the extra requests cancelled (stream closed), the kind's prompt stream
+    per kind, largest decode count first: on each rank the extra requests cancelled (stream closed) or missing ones
+    added from the group's filled prompts, the kind's prompt stream
     started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
     establish (the last `--establish-rounds` rounds of every rank match) and hold (`--min-rounds` 200 matched rounds a
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
