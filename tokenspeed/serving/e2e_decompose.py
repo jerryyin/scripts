@@ -1978,10 +1978,27 @@ def _dist(v):
             "mean": statistics.mean(v) if v else None, "n": len(v)}
 
 
-def step_kind_summary(rounds, span_s, verify_rows=6, requests=None):
+def decode_rank_profile(rounds, nranks):
+    """The decode requests of a lockstep round's ranks, busiest first: per position i (0 = the busiest rank of each
+    round) the median over the rounds of the i-th largest rank's decode requests, a rank without a line counting 0.
+    The ranks step together, so a round lasts as long as its busiest rank and its MoE exchange carries all ranks' rows:
+    this is the composition a proxy puts on its ranks (rank i gets position i), keeping the busiest rank and the
+    total."""
+    if not rounds or not nranks:
+        return []
+    cols = [[] for _ in range(nranks)]
+    for r in rounds:
+        ds = sorted((x["decode"] for x in r["ranks"].values()), reverse=True)[:nranks]
+        ds += [0] * (nranks - len(ds))
+        for i, d in enumerate(ds):
+            cols[i].append(d)
+    return [statistics.median(c) for c in cols]
+
+
+def step_kind_summary(rounds, span_s, verify_rows=6, requests=None, nranks=None):
     """One kind's figures over its rounds: rounds, share of the window's rank time, step ms, and the per-rank shapes
-    (decode requests per rank and the most on one rank, their context, prompt tokens and prefill requests per rank-step,
-    verify rows, queue); requests (span records assigned to the kind's rounds) give the prefilled requests' prompt
+    (decode requests per rank, the most on one rank and, with nranks, per rank busiest first (decode_rank_profile),
+    their context, prompt tokens and prefill requests per rank-step, verify rows, queue); requests (span records assigned to the kind's rounds) give the prefilled requests' prompt
     length and prefix-cache share, the batch lines' #cached-token its lower bound."""
     ms = [r["ms"] for r in rounds]
     xs = [x for r in rounds for x in r["ranks"].values()]
@@ -1995,6 +2012,7 @@ def step_kind_summary(rounds, span_s, verify_rows=6, requests=None):
            "step_ms": _dist(ms),
            "decode_requests_per_rank": _dist(dec),
            "decode_requests_max_rank": _dist([max(x["decode"] for x in r["ranks"].values()) for r in rounds]),
+           "decode_requests_by_rank": decode_rank_profile(rounds, nranks),
            "decode_context_tokens": _dist(ctx),
            "verify_rows_per_rank": _dist([verify_rows * d for d in dec]),
            "prefill_tokens_per_step": _dist([x["prompt_tokens"] for x in pre]) if pre else _dist([0]),
@@ -2133,7 +2151,7 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
     by_kind = collections.defaultdict(list); req_kind = collections.defaultdict(list)
     for i, r in enumerate(rounds):
         by_kind[r["kind"]].append(r); req_kind[r["kind"]] += req_by_round.get(i, [])
-    kinds = {k: step_kind_summary(v, span_s, verify_rows, req_kind[k] if spans is not None else None)
+    kinds = {k: step_kind_summary(v, span_s, verify_rows, req_kind[k] if spans is not None else None, len(ranks))
              for k, v in by_kind.items()}
     for k, v in kinds.items():
         v["class"] = "stall" if k == "stall" else ("mixed" if k.startswith("mix-") else
@@ -2246,6 +2264,7 @@ def step_kinds_spec(res, meta, trace=None, cross=None):
              "decode_requests_per_rank_p10_p90": [_r(v["decode_requests_per_rank"]["p10"]),
                                                   _r(v["decode_requests_per_rank"]["p90"])],
              "decode_requests_max_rank": _r(v["decode_requests_max_rank"]["median"]),
+             "decode_requests_by_rank": [float(_r(x)) for x in v.get("decode_requests_by_rank") or []],
              "decode_context_tokens": _r(v["decode_context_tokens"]["median"], 0),
              "decode_context_tokens_p10_p90": [_r(v["decode_context_tokens"]["p10"], 0),
                                                _r(v["decode_context_tokens"]["p90"], 0)],
@@ -2289,6 +2308,11 @@ def step_kinds_spec(res, meta, trace=None, cross=None):
                          f"({100 * lk['time_share_all_lines_same_class']:.1f} % of the time): a kind is a round of all "
                          "ranks at once, its time set by the slowest rank"),
             "kinds": kinds,
+            "decode_composition_rule": ("a kind's decode_requests_by_rank is its rounds' decode requests per rank, "
+                                        "busiest first (per position the median over the kind's rounds of the i-th "
+                                        "largest rank's, a rank without a line 0): a lockstep round lasts as long as "
+                                        "its busiest rank, so a proxy puts entry i on rank i; decode_requests_per_rank "
+                                        "is the median over all rank-rounds"),
             "round_time_rule": (f"gap between the dispatches of rounds i+{res['lag']} and i+{res['lag'] + 1} (TokenSpeed "
                                 "logs a round at dispatch; its overlap scheduler dispatches round i+1 after round i-1's "
                                 "results, so this gap is round i's GPU time)"),

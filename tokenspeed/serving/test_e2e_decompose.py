@@ -1272,6 +1272,10 @@ def test_step_kinds_cut_rounds_lag_kinds_and_requests() -> None:
     assert mix["decode_requests_max_rank"]["median"] == 38 and mix["prefill_tokens_per_step"]["median"] == 2401
     assert 65_000 < mix["decode_context_tokens"]["median"] < 75_200
     assert dec["decode_requests_max_rank"]["median"] == 38 and dec["prefill_tokens_per_step"]["median"] == 0
+    # per rank, busiest first: mixed rounds (37, 12) (39, 12) (38, 15) (38, 16) (38, 16) -> medians 38 and 15
+    assert mix["decode_requests_by_rank"] == [38, 15] and dec["decode_requests_by_rank"][0] == 38
+    assert e2e.decode_rank_profile([{"ranks": {0: {"decode": 5}}}, {"ranks": {1: {"decode": 3}, 2: {"decode": 9}}}],
+                                   3) == [7.0, 1.5, 0.0]
     assert mix["prefilled_requests"]["n"] == 1 and dec["prefilled_requests"]["n"] == 0
     assert abs(mix["prefilled_requests"]["prefix_hit_share"] - 59648 / 62553) < 1e-12
     assert res["chosen"] == ["mix-d20-39-c64k-128k", "dec-g64-c64k-128k"] and res["coverage"] > 0.94
@@ -1343,6 +1347,7 @@ def test_step_kinds_trace_part_model_and_spec(tmp_path) -> None:
     assert mk["type"] == "mixed" and mk["rounds_per_rank"] == 5 and mk["prefill_prompt_tokens"] == 62553
     assert mk["decode_rows_share_of_step_source"].startswith("kernel trace")
     assert 0 < mk["decode_rows_share_of_step"] < 1 and kinds["dec-g64-c64k-128k"]["prefill_tokens_per_step"] == 0
+    assert mk["decode_requests_by_rank"] == [38, 15] and "busiest first" in s["decode_composition_rule"]
     assert set(mk["measured_step_ms"]) == {"p10", "median", "p90", "mean"}
     # a spec that recorded the split gives it back unchanged (the kernel traces are seldom kept), and so the same spec
     assert e2e.trace_mix_split(str(spec)) == s["trace_mix_split"] == json.loads(json.dumps(tr))
