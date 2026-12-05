@@ -260,25 +260,33 @@ def warmup_kind(agg_path: Path, agg: dict) -> dict:
     return {**out, "kind": "fast" if per_lane < FAST_PER_LANE_MAX else "standard", "source": "warmup records"}
 
 
-def run_json_warmup_label(agg_path: Path) -> tuple[str, str] | None:
-    """The warmup label manage_server.py wrote in run.json's entry of "points" whose measure is the aggregate's name
-    (its stem: the client's RESULT_FILENAME), with the run.json it was read from relative to the aggregate's
-    directory: the nearest run.json at or up to RUN_JSON_LEVELS directories above the aggregate that has an entry for
-    the measure; None when there is none or its label is no warmup label (the scenario's warmup, or unlabelled)."""
+def run_json_entry(agg_path: Path) -> tuple[int, dict] | None:
+    """The entry of "points" manage_server.py wrote in run.json for the aggregate's measure (its stem: the client's
+    RESULT_FILENAME), from the nearest run.json at or up to RUN_JSON_LEVELS directories above the aggregate that has
+    one, with how many directories up that run.json is; None when there is none."""
     for up, directory in enumerate([agg_path.parent, *agg_path.parent.parents][:RUN_JSON_LEVELS]):
-        run = directory / "run.json"
         try:
-            doc = json.loads(run.read_text())
+            doc = json.loads((directory / "run.json").read_text())
         except (OSError, ValueError):
             continue
         points = doc.get("points") if isinstance(doc, dict) else None
         entry = next((p for p in points or [] if isinstance(p, dict) and p.get("measure") == agg_path.stem), None)
-        if entry is None:
-            continue
-        label = str(entry.get("warmup") or "")
-        if label == RUN_FAST_WARMUP_LABEL or RUN_PER_LANE_LABEL.fullmatch(label):
-            return label, str(Path(*([".."] * up), "run.json"))
+        if entry is not None:
+            return up, entry
+    return None
+
+
+def run_json_warmup_label(agg_path: Path) -> tuple[str, str] | None:
+    """The warmup label in the aggregate's run.json entry (run_json_entry()), with the run.json it was read from
+    relative to the aggregate's directory; None when there is no entry or its label is no warmup label (the
+    scenario's warmup, or unlabelled)."""
+    found = run_json_entry(agg_path)
+    if found is None:
         return None
+    up, entry = found
+    label = str(entry.get("warmup") or "")
+    if label == RUN_FAST_WARMUP_LABEL or RUN_PER_LANE_LABEL.fullmatch(label):
+        return label, str(Path(*([".."] * up), "run.json"))
     return None
 
 
@@ -414,12 +422,7 @@ def steady(records: list[dict], gpus: int, seconds: float, ramp_s: float, horizo
     weighted percentile)."""
     kept = cut_records(records, seconds)
     t0 = t0_of(records)
-
-    def value(r, key):
-        v = (r.get("metrics") or {}).get(key)
-        v = v.get("value") if isinstance(v, dict) else v
-        return float(v) if isinstance(v, (int, float)) else None
-
+    value = _value
     weight = (horizon_s - ramp_s) / (seconds - ramp_s)
     start = min(int(r["metadata"]["request_start_ns"]) for r in kept)
     end = max(int(r["metadata"]["request_end_ns"]) for r in kept)
@@ -1363,16 +1366,9 @@ def declared_duration(agg_path: Path) -> float | None:
 
 def run_admission(agg_path: Path) -> dict | None:
     """The admission verdict manage_server.py wrote in run.json's entry of "points" for the aggregate's measure
-    (run.json beside or up to RUN_JSON_LEVELS above the aggregate): admissible and its basis; None without one."""
-    for directory in [agg_path.parent, *agg_path.parent.parents][:RUN_JSON_LEVELS]:
-        try:
-            doc = json.loads((directory / "run.json").read_text())
-        except (OSError, ValueError):
-            continue
-        for p in (doc.get("points") or []) if isinstance(doc, dict) else []:
-            if isinstance(p, dict) and p.get("measure") == agg_path.stem:
-                return {"admissible": p.get("admissible"), "basis": p.get("basis")}
-    return None
+    (run_json_entry()): admissible and its basis; None without one."""
+    found = run_json_entry(agg_path)
+    return None if found is None else {"admissible": found[1].get("admissible"), "basis": found[1].get("basis")}
 
 
 def recipe_point(ix, point: dict, keys: list[str]) -> dict:
