@@ -359,7 +359,7 @@ profile to another rank count (busiest and least busy kept).
 `fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024, from
 round 9's step table), the tests' input.
 
-- `drive --spec SPEC --out DIR --tokenizer CKPT --corpus PATH` runs as a measured client of `manage_server.py run`
+- `drive --spec SPEC --out DIR --tokenizer CKPT (--corpus PATH | --bank agentx)` runs as a measured client of `manage_server.py run`
   (`SERVER_BASE_URL`, `MANAGE_SERVER_STATE_FILE`'s `stderr_log`), against a server started with the full run's
   configuration and `RECIPE_DECODE_LOG_INTERVAL=1`, phases in `DIR/phases.json`, result in `DIR/proxy.json`:
   - route: TokenSpeed's recipes with `RECIPE_SESSION_AFFINITY=correlation-id` start SMG with `--grouped-dp-sticky
@@ -378,8 +378,13 @@ round 9's step table), the tests' input.
     started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
     establish (the last `--establish-rounds` rounds of every rank match) and hold (`--min-rounds` 200 matched rounds a
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
-  - Prompts: a bracketed key line (unique: every prompt's first page differs) and a slice of the token bank (the
-    `--corpus` files' text encoded once with the checkpoint's `tokenizer.json`) decoded to text.
+  - Prompts: a bracketed key line (unique: every prompt's first page differs) and tokens of the token bank decoded to
+    text. `--bank source` (default): one slice of the `--corpus` files' text encoded once with the checkpoint's
+    `tokenizer.json`. `--bank agentx`: what an AgentX load sends, since expert routing depends on content: the tool
+    pool of AIPerf's coding corpus (agentx-harness, InferenceX's AgentX client, whose cc-traces-weka loaders register
+    `default_prompt_corpus: coding`), built with the checkpoint's tokenizer (`--bank-seed` 0), composed as AIPerf
+    composes a trace prompt from its hash blocks: `--bank-block-tokens` 64 a block, each the block-separation token
+    (BOS) and pool tokens from a key-picked offset (`agentx_pool`, `compose_blocks`; needs agentx-harness importable).
 - `measure --spec SPEC --log LOG --phases PHASES [--run-json RUN_JSON] [--lease-record DIR] [--lag 1]`: per kind
   window, every rank's rounds (`batch_log.round_rows`, timed by `batch_log.dp_rounds` at `ROUND_LAG` 1 as
   `e2e_decompose.py --step-kinds` times the spec's kinds, so the first round of a kind is not given the previous
@@ -394,4 +399,5 @@ round 9's step table), the tests' input.
 
 Every TokenSpeed DEP round runs the Petit token exchange across all EP ranks in lockstep, so a kind's step time is the
 full layout's only on the full layout; `scale` gives a screen of per-rank work on fewer GPUs. Tests:
-`test_step_proxy.py` (the driver end to end against a fake attention-DP server) and `test_batch_log.py` (`rounds`).
+`test_step_proxy.py` (the driver end to end against a fake attention-DP server; the agentx bank's block composition
+with a stand-in pool) and `test_batch_log.py` (`rounds`).

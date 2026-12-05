@@ -24,7 +24,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            median step, at least --min-hold-seconds, at most --max-hold-seconds) and the fill at --fill-tokens-per-s
            a rank (default: the spec's prompt-only full-budget round, decode_rows_log_model); ramps, the bank and
            routing are not estimated
-       step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR --corpus PATH [--corpus PATH ...] [--model NAME]
+       step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
+                    [--model NAME]
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
            MANAGE_SERVER_STATE_FILE, whose stderr_log is the default --log; the server must log every round:
@@ -50,10 +51,17 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
                    establish  until each rank's last --establish-rounds rounds match the kind (round_matches)
                    hold       until each rank has --min-rounds matched rounds and --min-hold-seconds passed, or
                               --max-hold-seconds passed: the kind's window
-           and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then a slice of the
-           token bank (the --corpus files, *.md *.py *.rs *.txt below a directory, in sorted order, up to
-           --corpus-max-bytes, encoded once with the tokenizer.json of --tokenizer) decoded back to text, starting
-           at an offset the key's hash picks; the key makes every prompt's first page distinct.
+           and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then tokens of the
+           token bank decoded back to text; the key makes every prompt's first page distinct. --bank picks the bank:
+           source  (default) the --corpus files (*.md *.py *.rs *.txt below a directory, in sorted order, up to
+                   --corpus-max-bytes, encoded once with the tokenizer.json of --tokenizer), one contiguous slice
+                   starting at an offset the key's hash picks
+           agentx  the content an AgentX load sends (expert routing depends on content): AIPerf's coding corpus,
+                   the tool pool its CodingContentGenerator builds with the checkpoint's tokenizer (agentx-harness,
+                   InferenceX's AgentX client; RNG seed --bank-seed), composed as AIPerf composes a
+                   semianalysis_cc_traces_weka prompt from its hash blocks (default_block_size 64): blocks of
+                   --bank-block-tokens tokens, each the tokenizer's block-separation token (BOS) and tokens from a
+                   pool offset the key's and block's hash picks (agentx_pool, compose_blocks); --corpus is not read
        step_proxy.py measure --spec SPEC --log LOG --phases PHASES_JSON [--run-json RUN_JSON] [--lease-record DIR]
                     [--lag 1] [--out FILE]
            per kind window of PHASES_JSON, the server log's rounds (batch_log.round_rows, every round logged) of
@@ -528,15 +536,62 @@ def estimate_from_runs(spec, before, after, touches=None, stat="median"):
 
 # ------------------------------------------------------------------------------------------------- driving
 
-class Bank:
-    """Token bank of a text corpus and the prompt text of a key (a bracketed key line + a decoded bank slice)."""
+def agentx_pool(tokenizer_dir, seed=0):
+    """AgentX's prompt content: the token pool of AIPerf's coding corpus (agentx-harness, the client InferenceX's
+    AgentX scenario installs; its semianalysis_cc_traces_weka loaders register default_prompt_corpus coding), built
+    by aiperf's CodingContentGenerator with the checkpoint's tokenizer after aiperf's RNG is seeded with seed.
+    Returns (token ids, the tokenizer's block-separation token id, the agentx-harness version)."""
+    import importlib.metadata
+    from aiperf.common import random_generator as rng
+    from aiperf.common.tokenizer import Tokenizer
+    from aiperf.config.dataset.content import PromptConfig
+    from aiperf.dataset.generator.coding_content import CodingContentGenerator
+    rng.reset()
+    rng.init(seed)
+    tok = Tokenizer.from_pretrained(tokenizer_dir, trust_remote_code=True)
+    gen = CodingContentGenerator(config=PromptConfig(), tokenizer=tok)
+    try:
+        version = importlib.metadata.version("agentx-harness")
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    return list(gen._tool_pool), tok.block_separation_token_id, version
 
-    def __init__(self, tokenizer_dir, corpus, max_bytes):
+
+def compose_blocks(pool, sep, key, n, block):
+    """n tokens as AIPerf composes a trace prompt from hash blocks (aiperf sample_tokens_from_corpus with the
+    block-separation token): per block of `block` tokens, sep (when not None) and then the pool's tokens from an
+    offset the hash of key and the block index picks, wrapping at the pool's end."""
+    out, i, size = [], 0, len(pool)
+    while len(out) < n:
+        b = min(block, n - len(out))
+        if sep is not None:
+            out.append(sep)
+            b -= 1
+        off = int(hashlib.sha256(f"{key}#{i}".encode()).hexdigest()[:12], 16) % size
+        while b > 0:
+            take = pool[off:off + b]
+            out += take
+            b -= len(take)
+            off = 0
+        i += 1
+    return out
+
+
+class Bank:
+    """Token bank and the prompt text of a key (a bracketed key line + bank tokens decoded to text): kind source,
+    a contiguous slice of a text corpus; kind agentx, AgentX's coding-corpus blocks (agentx_pool, compose_blocks)."""
+
+    def __init__(self, tokenizer_dir, corpus, max_bytes, kind="source", seed=0, block_tokens=64, pool_fn=None):
         import tokenizers
         path = tokenizer_dir if tokenizer_dir.endswith(".json") else os.path.join(tokenizer_dir, "tokenizer.json")
         self.tok = tokenizers.Tokenizer.from_file(path)
+        self.kind, self.block, self.sep, self.version = kind, None, None, None
+        if kind == "agentx":
+            self.ids, self.sep, self.version = (pool_fn or agentx_pool)(os.path.dirname(path), seed)
+            self.block, self.files, self.seed = block_tokens, 0, seed
+            return
         files = []
-        for c in corpus:
+        for c in corpus or []:
             if os.path.isdir(c):
                 files += sorted(p for p in glob.glob(os.path.join(c, "**", "*"), recursive=True)
                                 if p.endswith((".md", ".py", ".rs", ".txt")) and os.path.isfile(p))
@@ -554,10 +609,21 @@ class Bank:
         self.ids = self.tok.encode(self.text, add_special_tokens=False).ids
         self.files = len(text)
 
+    def describe(self):
+        d = {"bank": self.kind, "files": self.files, "bank_tokens": len(self.ids)}
+        if self.kind == "agentx":
+            d.update(bank_seed=self.seed, block_tokens=self.block, block_separation_token=self.sep,
+                     agentx_harness=self.version)
+        return d
+
     def prompt(self, key, n_tokens):
+        n = max(n_tokens - 8, 1)
+        if self.block:
+            # the separation token is special: keep it in the text (AIPerf decodes with skip_special_tokens=False)
+            return f"[{key}]\n" + self.tok.decode(compose_blocks(self.ids, self.sep, key, n, self.block),
+                                                   skip_special_tokens=False)
         h = int(hashlib.sha256(key.encode()).hexdigest()[:12], 16)
         off = h % len(self.ids)
-        n = max(n_tokens - 8, 1)
         ids = (self.ids[off:off + n] if off + n <= len(self.ids)
                else self.ids[off:] + (self.ids * (1 + n // len(self.ids)))[:n - (len(self.ids) - off)])
         return f"[{key}]\n" + self.tok.decode(ids)
@@ -863,8 +929,8 @@ class Driver:
         fol = Follower(a.log)
         fol.start()
         t0 = time.time()
-        self.bank = Bank(a.tokenizer, a.corpus, a.corpus_max_bytes)
-        self.phase("bank", t0, type="setup", files=self.bank.files, bank_tokens=len(self.bank.ids))
+        self.bank = Bank(a.tokenizer, a.corpus, a.corpus_max_bytes, a.bank, a.bank_seed, a.bank_block_tokens)
+        self.phase("bank", t0, type="setup", **self.bank.describe())
         ids = self.route(fol)
         self.fill(ids)
         by_name = {k["name"]: k for k in self.spec["kinds"]}
@@ -1031,8 +1097,13 @@ def main(argv=None):
     dr.add_argument("--log", help="server log with the batch lines (default: MANAGE_SERVER_STATE_FILE's stderr_log)")
     dr.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash", help="served model name")
     dr.add_argument("--tokenizer", required=True, help="checkpoint directory (tokenizer.json) or the file")
-    dr.add_argument("--corpus", action="append", required=True, help="text file or directory (repeatable)")
+    dr.add_argument("--bank", choices=("source", "agentx"), default="source",
+                    help="prompt token bank: source, the --corpus files; agentx, AgentX's coding-corpus blocks")
+    dr.add_argument("--corpus", action="append", help="text file or directory (repeatable; --bank source)")
     dr.add_argument("--corpus-max-bytes", type=int, default=16_000_000)
+    dr.add_argument("--bank-seed", type=int, default=0, help="aiperf's RNG seed for the agentx pool")
+    dr.add_argument("--bank-block-tokens", type=int, default=64,
+                    help="tokens a block of an agentx prompt (AIPerf's weka default_block_size)")
     dr.add_argument("--context-tol", type=float, default=0.10)
     dr.add_argument("--peer-tol-ms", type=float, default=TOLERANCES["peer_tol_ms"])
     dr.add_argument("--max-probes", type=int, default=64)
@@ -1083,6 +1154,8 @@ def main(argv=None):
         a.log = a.log or state_log()
         if not a.base_url or not a.log:
             ap.error("drive needs --base-url and --log (or SERVER_BASE_URL and MANAGE_SERVER_STATE_FILE)")
+        if a.bank == "source" and not a.corpus:
+            ap.error("drive --bank source needs --corpus")
         d = Driver(a, spec)
         d.run()
         with open(os.path.join(a.out, "phases.json")) as fh:
