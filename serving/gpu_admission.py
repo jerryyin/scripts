@@ -1129,7 +1129,8 @@ PLACEMENT_RULE = (
     "server that exited or was stopped during the window), in every sample from their first to their last, "
     "from the first sample in a measurement window, and gone at the last); "
     "admissible iff no GPU has a KFD owner in a load window's pre-window sample (none before our start), every "
-    "sample has at most as many own KFD PIDs as our process groups have processes with /dev/kfd open, every "
+    "sample has at most as many own KFD PIDs as our process groups have processes with /dev/kfd open (in that "
+    "sample or the one before: a subprocess that just closed /dev/kfd keeps its KFD entry briefly), every "
     "GPU has exactly one own KFD PID (one per rank) in every sample of a measurement window and at the end of "
     "a load window, no other KFD PID appears on any GPU (no tolerance for small brief ones), and the sampler "
     "gaps and activity checks of the admissibility rule hold; owners after our stop are checked by "
@@ -1252,17 +1253,24 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             }
         )
     checked = [len(samples) - 1] if load else range(len(samples))
+    previous_open: set = set()
     for index, sample in enumerate(samples):
         present = [pid for pid in sample["kfd"] if pid in own]
         ranks = [pid for pid in present if own[pid].startswith("placement:gpu")]
-        kfd_open = sum(1 for info in sample["own"].values() if info["kfd_open"])
+        # our processes with /dev/kfd open in this sample or the one before: a subprocess that has just closed
+        # /dev/kfd (exiting) keeps its KFD entry until the driver reaps it, so it is counted once more (the
+        # newcomer rule's count above)
+        open_now = {pid for pid, info in sample["own"].items() if info["kfd_open"]}
+        kfd_open = len(open_now | previous_open)
+        previous_open = open_now
         if len(present) > kfd_open:
             violations.append(
                 {
                     "sample": index,
                     "utc": sample["utc"],
                     "kind": "placement-more-owners-than-own-processes",
-                    "detail": f"{len(present)} own KFD PIDs, {kfd_open} own processes with /dev/kfd open",
+                    "detail": f"{len(present)} own KFD PIDs, {kfd_open} own processes with /dev/kfd open "
+                    "(this sample or the one before)",
                 }
             )
         if index not in checked:
