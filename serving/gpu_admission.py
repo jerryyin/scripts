@@ -1150,6 +1150,25 @@ PLACEMENT_RULE = (
 PLACEMENT_PEER_MAX_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
 
 
+def own_counts(samples: list[dict], min_drm_vram: int | None = None) -> list[int]:
+    """Per sample, our processes with /dev/kfd open (and, with ``min_drm_vram``, at least that DRM VRAM) in that
+    sample or the one before: a sample reads KFD before /proc, and a process that has just closed /dev/kfd or
+    exited keeps its KFD entry until the driver reaps it, so it is counted once more. The count every "no more
+    own KFD PIDs than own processes" check of the attribution compares with (drm-vram's drop rule, placement's
+    newcomers and its more-owners check)."""
+    counts: list[int] = []
+    previous: set = set()
+    for sample in samples:
+        holders = {
+            pid
+            for pid, info in sample["own"].items()
+            if info["kfd_open"] and (min_drm_vram is None or info["drm_vram"] >= min_drm_vram)
+        }
+        counts.append(len(holders | previous))
+        previous = holders
+    return counts
+
+
 def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict]]:
     """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}, and in a load window the small newcomers of
     the peer-row amendment as "placement-newcomer:gpu<N>") and the placement violations."""
@@ -1186,15 +1205,13 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
 
     # Small newcomers of a load window that may be ours: no home GPU, absent before, and every sample they are in
     # has no more KFD PIDs than our processes with /dev/kfd open (of that sample and the one before).
+    kfd_open_counts = own_counts(samples)
     newcomers: set[int] = set()
     if load:
         crowded: set[int] = set()
-        previous_open: set[int] = set()
-        for sample in samples:
-            kfd_open = {pid for pid, info in sample["own"].items() if info["kfd_open"]}
-            if len(sample["kfd"]) > len(kfd_open | previous_open):
+        for sample, count in zip(samples, kfd_open_counts):
+            if len(sample["kfd"]) > count:
                 crowded.update(sample["kfd"])
-            previous_open = kfd_open
         newcomers = {
             pid
             for sample in judged
@@ -1253,16 +1270,9 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             }
         )
     checked = [len(samples) - 1] if load else range(len(samples))
-    previous_open: set = set()
-    for index, sample in enumerate(samples):
+    for index, (sample, kfd_open) in enumerate(zip(samples, kfd_open_counts)):
         present = [pid for pid in sample["kfd"] if pid in own]
         ranks = [pid for pid in present if own[pid].startswith("placement:gpu")]
-        # our processes with /dev/kfd open in this sample or the one before: a subprocess that has just closed
-        # /dev/kfd (exiting) keeps its KFD entry until the driver reaps it, so it is counted once more (the
-        # newcomer rule's count above)
-        open_now = {pid for pid, info in sample["own"].items() if info["kfd_open"]}
-        kfd_open = len(open_now | previous_open)
-        previous_open = open_now
         if len(present) > kfd_open:
             violations.append(
                 {
@@ -1376,17 +1386,11 @@ def window_verdict(
         # one sample could let another take it in the next. A sample with more own KFD PIDs than own processes
         # holding VRAM therefore holds a foreign one: no PID present there keeps a drm-vram-near attribution.
         # A sample reads KFD before /proc, so a rank exiting in between is in its KFD rows but not its own
-        # processes: the own processes counted are those of this sample and the one before.
-        previous: set[int] = set()
-        for sample in samples:
-            holders = {
-                pid
-                for pid, info in sample["own"].items()
-                if info["kfd_open"] and info["drm_vram"] >= OWN_MIN_DRM_VRAM_BYTES
-            }
+        # processes: the own processes counted are those of this sample and the one before (own_counts()).
+        counted = own_counts(samples, OWN_MIN_DRM_VRAM_BYTES)
+        for sample, count in zip(samples, counted):
             present = [pid for pid in sample["kfd"] if pid in own_kfd]
-            counted, previous = len(holders | previous), holders
-            if len(present) > counted:
+            if len(present) > count:
                 for pid in present:
                     if own_kfd[pid].startswith("drm-vram-near:"):
                         del own_kfd[pid]
@@ -1396,16 +1400,9 @@ def window_verdict(
         for sample in samples:
             if any(pid not in own_kfd for pid in sample["kfd"]):
                 _attribute_importers(sample, own_kfd, gpu_ids, tolerance, near_slack)
-        previous = set()
-        for sample in samples:
-            holders = {
-                pid
-                for pid, info in sample["own"].items()
-                if info["kfd_open"] and info["drm_vram"] >= OWN_MIN_DRM_VRAM_BYTES
-            }
+        for sample, count in zip(samples, counted):
             present = [pid for pid in sample["kfd"] if pid in own_kfd]
-            counted, previous = len(holders | previous), holders
-            if len(present) > counted:
+            if len(present) > count:
                 for pid in present:
                     if own_kfd[pid].startswith("drm-vram-importer:"):
                         del own_kfd[pid]
