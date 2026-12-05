@@ -42,7 +42,8 @@ for the scenario's duration: the --benchmark-duration of the argv InferenceX ran
 benchmark_command.txt) at least --min-benchmark-duration-s; the measured duration_seconds is listed
 beside it, not gated. Nor does a repetition whose agentx argv (the same file) sets --warmup-requests-per-lane (InferenceX's
 fast mode, AIPERF_EXPERIMENTAL_FAST=1, sets 1: the toolkit's manage_server.py --client-fast-warmup), or, without that
-argv, whose run.json point entry says "warmup": "infx-fast" (manage_server.py --fast-warmup-measure; read as 1): the
+argv, whose run.json point entry says "warmup": "infx-fast" (manage_server.py --fast-warmup-measure; read as 1) or
+"per-lane-N" (manage_server.py --warmup-requests-measure, from --client-warmup-requests; read as N): the
 scenario's warmup is the agentx preset's. Its configuration is labelled <config>+warmup<N>, so it never joins a group of
 standard-warmup repetitions (--position, --cells, --curve, --curve-config) whatever --min-duration-s admits, and it is
 never screen-eligible for --profile-cut-s (a ratio over mixed warmup kinds is what the toolkit's agentx_probe.py refuses;
@@ -151,6 +152,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -783,14 +785,21 @@ FAST_WARMUP_LABEL = "infx-fast"  # the toolkit's manage_server.py: run.json "poi
 FAST_WARMUP_PER_LANE = "1"  # InferenceX's fast mode (replay.py) passes --warmup-requests-per-lane 1
 
 
+# the toolkit's manage_server.py --warmup-requests-measure NAME=N: run.json "points"[]."warmup" "per-lane-N"
+PER_LANE_WARMUP_LABEL = re.compile(r"per-lane-([1-9][0-9]*)")
+
+
 def point_warmup_per_lane(directory: Path, run: dict | None, name: str) -> str | None:
     """The repetition's declared warmup per lane: configured_warmup_per_lane() of its agentx argv; without that argv
-    file, FAST_WARMUP_PER_LANE when run.json's point entry for ``name`` has "warmup" FAST_WARMUP_LABEL; else None
-    (the scenario's warmup)."""
+    file, FAST_WARMUP_PER_LANE when run.json's point entry for ``name`` has "warmup" FAST_WARMUP_LABEL, N when it has
+    "warmup" "per-lane-N" (PER_LANE_WARMUP_LABEL); else None (the scenario's warmup)."""
     if (directory / BENCHMARK_COMMAND).is_file():
         return configured_warmup_per_lane(directory)
     point = next((p for p in (run or {}).get("points") or [] if p.get("measure") == name), None) or {}
-    return FAST_WARMUP_PER_LANE if point.get("warmup") == FAST_WARMUP_LABEL else None
+    if point.get("warmup") == FAST_WARMUP_LABEL:
+        return FAST_WARMUP_PER_LANE
+    per_lane = PER_LANE_WARMUP_LABEL.fullmatch(str(point.get("warmup") or ""))
+    return per_lane.group(1) if per_lane else None
 
 
 def warmup_reasons(per_lane: str | None) -> list[str]:
