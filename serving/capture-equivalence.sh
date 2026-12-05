@@ -654,8 +654,11 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
         if not (ra and rb):
             return "differ:text", []
         ja, jb = json.loads(ra), json.loads(rb)
-        if ra != rb and {k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k)} <= PORT_ONLY:
-            return "same-port", []  # argv, env, variant and variant_id equal; the recipe's files elsewhere
+        fields = {k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k)}
+        if ra != rb and fields <= PORT_ONLY:
+            # argv, env, variant and variant_id equal: same-run when only the digests differ (as for an argv
+            # record), same-port when the recipe's files are elsewhere
+            return ("same-run" if fields <= HASH_ONLY else "same-port"), []
     if ra == rb:
         v = "same"
     elif sub == "decompose":

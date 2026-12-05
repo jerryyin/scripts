@@ -136,6 +136,15 @@ class PortCompareTest(unittest.TestCase):
             self.assertEqual(compare(tmp / "a", tmp / "c", "r", "out/m__x")[:2],
                              (1, {"argv/r.txt": "differ:argv,common,common_sha256,recipe",
                                   "out/m__x.out": "differ:argv,common,common_sha256,recipe"}))
+            # only a digest differs (the recipe edited in place): same-run, for an argv and an .out record alike
+            (tmp / "d" / "argv").mkdir(parents=True)
+            (tmp / "d" / "argv" / "r.txt").write_text(json.dumps({**rec, "recipe_sha256": "4" * 64}) + "\n")
+            (tmp / "d" / "argv" / "r.rc").write_text("0\n")
+            (tmp / "d" / "emit").mkdir()
+            (tmp / "d" / "emit" / "m__x.out").write_text(
+                json.dumps({"recipe_argv": {**rec, "recipe_sha256": "4" * 64}}, indent=1) + "\nrc=0\n")
+            self.assertEqual(compare(tmp / "a", tmp / "d", "r", "out/m__x")[:2],
+                             (0, {"argv/r.txt": "same-run", "out/m__x.out": "same-run"}))
             (tmp / "b" / "argv" / "r.rc").write_text("2\n")
             self.assertEqual(compare(tmp / "a", tmp / "b", "r")[1], {"argv/r.txt": "differ:rc"})
 
