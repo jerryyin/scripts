@@ -621,5 +621,162 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertEqual(p["cost"]["warmup_records"], 11)
             self.assertGreater(p["cost"]["profile_s"], 3000)
 
+    def probe_of(self, tmp: Path, name: str, source: Path, conc: int, duration: int, osl_scale: int = 1,
+                 warmup: str = "standard") -> Path:
+        """A probe: the point with the agentx argv of a --client-duration NAME=duration run (InferenceX's
+        --benchmark-duration; the records that end by t0 + duration are a full run's, CUT_RULE)."""
+        agg = self.point(tmp, name, source, conc, osl_scale=osl_scale, warmup=warmup)
+        command = agg.parent / "aiperf" / "benchmark_command.txt"
+        command.write_text(command.read_text().replace("--benchmark-duration 3600", f"--benchmark-duration {duration}")
+                           .replace("--benchmark-duration 1200", f"--benchmark-duration {duration}"))
+        return agg
+
+    def test_estimate_divides_the_probe_window_by_its_calibration_and_states_the_regime_band(self) -> None:
+        """estimate: the probe's window [0, D] (D its --benchmark-duration) divided by the median window / hour ratio
+        of the full points at its concurrency, the band recipe_bands() gives its regime and calibration, the speed
+        warnings; a point across the collapsing line does not calibrate; no partner leaves it uncalibrated; a fast
+        warmup and a window beyond the profile are refused; --evidence replaces RECIPE_EVIDENCE."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a = self.point(tmp, "a", TS384, 384)
+            b = self.point(tmp, "b", TS384, 384, osl_scale=2)
+            probe = self.probe_of(tmp, "probe", TS384, 384, 2400, osl_scale=3)
+            out = tmp / "e.json"
+            ran = self.run_tool("--json", str(out), "estimate", "--probe", str(probe), "--probe-regime", "2gpu-queueing",
+                                f"x={a}", f"y={b}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            r = json.loads(out.read_text())
+            self.assertEqual((r["key"], r["calibration_used"]), ("0:2400", "concurrency"))
+            pts = {n: AP.recipe_point(self.ix, AP.parse_point(str(p), False), ["0:2400"])
+                   for n, p in (("a", a), ("b", b), ("probe", probe))}
+            for m in AP.METRICS:
+                ratio = statistics.median(pts[n]["windows"]["0:2400"][m] / pts[n]["hour"][m] for n in ("a", "b"))
+                self.assertAlmostEqual(r["window"][m], pts["probe"]["windows"]["0:2400"][m], places=9)
+                self.assertAlmostEqual(r["estimate"][m], r["window"][m] / ratio, places=6)
+            band = AP.recipe_bands(AP.RECIPE_EVIDENCE)["2gpu-queueing"]["0:2400"]["concurrency"]
+            self.assertEqual(r["band"], json.loads(json.dumps(band)))
+            self.assertTrue(any("extrapolated" in w for w in r["warnings"]))  # 3x the output of a, 1.5x b's
+            self.assertEqual(set(r["calibration"]["speeds"]), {"a", "b"})
+            self.assertIsNone(r["full_point_check"])  # a 2400 s probe has no hour of its own
+            self.assertIn("| output tok/s/GPU |", ran.stdout)
+            ran = self.run_tool("--json", str(out), "estimate", "--probe", str(probe), "--probe-regime", "2gpu-queueing",
+                                "--regime", "8gpu-collapsing=b", f"x={a}", f"y={b}")
+            r = json.loads(out.read_text())
+            self.assertEqual(r["calibration"]["points"], ["a"])
+            self.assertEqual(r["excluded"][0]["reason"], "the other side of the collapsing line")
+            ran = self.run_tool("--json", str(out), "estimate", "--probe", str(probe), "--probe-regime", "ep-healthy")
+            r = json.loads(out.read_text())
+            self.assertEqual(r["calibration_used"], "none")
+            self.assertEqual(r["estimate"], {m: r["window"][m] for m in AP.METRICS})
+            self.assertEqual(r["band"]["total"], json.loads(json.dumps(
+                AP.recipe_bands(AP.RECIPE_EVIDENCE)["ep-healthy"]["0:2400"]["none"]["total"])))
+            short = self.run_tool("estimate", "--probe", str(probe), "--window", "0:3000", f"x={a}")
+            self.assertNotEqual(short.returncode, 0)
+            self.assertIn("does not cover the window [0, 3000]", short.stderr)
+            fast = self.probe_of(tmp, "fast", TS384, 384, 1200, warmup="fast")
+            refused = self.run_tool("estimate", "--probe", str(fast), f"x={a}")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("standard warmup only", refused.stderr)
+            ev = tmp / "ev.json"
+            made = self.run_tool("--json", str(ev), "evidence", "--keys", "0:1200,0:2400", "--regime", "one=a,b",
+                                 "--provenance", "two fixture points", f"x={a}", f"y={b}")
+            self.assertEqual(made.returncode, 0, made.stderr)
+            doc = json.loads(ev.read_text())
+            self.assertEqual((doc["schema"], doc["provenance"], [p["regime"] for p in doc["points"]]),
+                             ("agentx_probe.evidence/1", "two fixture points", ["one", "one"]))
+            self.assertEqual(set(doc["points"][0]["windows"]), {"0:1200", "0:2400"})
+            ran = self.run_tool("--json", str(out), "estimate", "--evidence", str(ev), "--probe", str(probe),
+                                "--probe-regime", "one", f"x={a}", f"y={b}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            r = json.loads(out.read_text())
+            self.assertEqual(r["band"], json.loads(json.dumps(AP.recipe_bands(doc)["one"]["0:2400"]["concurrency"])))
+            self.assertEqual(r["evidence"], "two fixture points")
+
+    def test_ab_compares_one_window_against_the_regime_resolution_limit(self) -> None:
+        """ab: B / A - 1 per metric over one window, each against recipe_ab_limits()' limit of the regime: resolved
+        (better / worse, lower TTFT and ITL better) or not; another concurrency and a fast warmup are refused."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a = self.probe_of(tmp, "a", TS384, 384, 2400)
+            b = self.probe_of(tmp, "b", TS384, 384, 2400, osl_scale=2)
+            out = tmp / "ab.json"
+            ran = self.run_tool("--json", str(out), "ab", "--regime", "2gpu-queueing", str(a), str(b))
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            r = json.loads(out.read_text())
+            self.assertEqual(r["key"], "0:2400")
+            limits = AP.recipe_ab_limits(AP.RECIPE_EVIDENCE)["2gpu-queueing"]["0:2400"]
+            pa, pb = (AP.recipe_point(self.ix, AP.parse_point(str(p), False), ["0:2400"]) for p in (a, b))
+            for m in AP.RECIPE_METRICS:
+                x = r["metrics"][m]
+                self.assertAlmostEqual(x["difference"], pb["windows"]["0:2400"][m] / pa["windows"]["0:2400"][m] - 1,
+                                       places=9)
+                self.assertEqual(x["limit"], limits[m]["limit"])
+            self.assertAlmostEqual(r["metrics"]["output"]["difference"], 1.0, places=6)  # twice the output tokens
+            self.assertEqual(r["metrics"]["output"]["verdict"], "B better")
+            self.assertEqual(r["metrics"]["p90"]["verdict"], "not resolved")  # same ITLs
+            other = self.probe_of(tmp, "v", VLLM256, 256, 2400)
+            bad = self.run_tool("ab", str(a), str(other))
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("one concurrency", bad.stderr)
+            fast = self.probe_of(tmp, "fast", TS384, 384, 2400, warmup="fast")
+            bad = self.run_tool("ab", str(a), str(fast))
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("standard warmup only", bad.stderr)
+
+
+class RecipeEvidenceTest(unittest.TestCase):
+    """recipe_bands() and recipe_ab_limits() on a small evidence, and RECIPE_EVIDENCE's stated numbers. No InferenceX."""
+
+    @staticmethod
+    def pt(name, config, regime, conc, ratios, hour=100.0):
+        """A point whose window at 0:2400 is hour x ratio for every metric (ratios: total, output, p90, ttft, itl)."""
+        return {"name": name, "config": config, "regime": regime, "conc": conc, "gpus": 2, "lease_s": 6000.0,
+                "profile_s": 3630.0, "hour": {m: hour for m in AP.RECIPE_METRICS},
+                "windows": {"0:2400": {m: hour * x for m, x in zip(AP.RECIPE_METRICS, ratios)}}}
+
+    def test_bands_calibrate_leave_one_configuration_out_and_not_across_the_collapsing_line(self) -> None:
+        ev = {"schema": "agentx_probe.evidence/1", "provenance": "t", "points": [
+            self.pt("a", "x", "healthy", 64, [0.90] * 5), self.pt("b", "y", "healthy", 64, [0.95] * 5),
+            self.pt("c", "y", "healthy", 64, [0.99] * 5, hour=110.0), self.pt("d", "z", "collapsing", 64, [0.80] * 5)]}
+        bands = AP.recipe_bands(ev)
+        self.assertEqual(list(bands), ["healthy", "collapsing", "all"])
+        h = bands["healthy"]["0:2400"]
+        self.assertAlmostEqual(h["none"]["total"]["mean_abs"], (0.10 + 0.05 + 0.01) / 3)
+        # a is calibrated by b and c (median 0.97), b and c by a alone (their own configuration left out); d by none
+        self.assertAlmostEqual(h["concurrency"]["total"]["worst"], 0.99 / 0.90 - 1)
+        errs = sorted([0.90 / 0.97 - 1, 0.95 / 0.90 - 1, 0.99 / 0.90 - 1])
+        self.assertAlmostEqual(h["concurrency"]["output"]["bias"], statistics.mean(errs))
+        self.assertEqual(bands["collapsing"]["0:2400"]["concurrency"]["total"]["n"], 0)
+        self.assertEqual(bands["collapsing"]["0:2400"]["none"]["total"]["n"], 1)
+        self.assertEqual(h["regime"]["total"]["n"], 3)
+        self.assertAlmostEqual(h["gpu_h"], (6000 - 3630 + 2400) * 2 / 3600)
+        limits = AP.recipe_ab_limits(ev)
+        self.assertEqual(limits["repetitions"], [["b", "c"]])
+        lim = limits["healthy"]["0:2400"]["total"]
+        self.assertEqual(lim["pairs"], 5)  # a-b, a-c, a-d, b-d, c-d: each with a healthy point
+        self.assertAlmostEqual(lim["pair_worst"], 0.99 / 0.80 - 1)  # c against d, symmetric
+        self.assertAlmostEqual(lim["repetition_window"], (110 * 0.99) / (100 * 0.95) - 1)
+        self.assertEqual(lim["limit"], max(lim["pair_worst"], lim["repetition_window"]))
+        self.assertEqual(limits["collapsing"]["0:2400"]["total"]["pairs"], 3)
+
+    def test_recipe_evidence_holds_the_records_17_points_and_their_stated_errors(self) -> None:
+        ev = AP.RECIPE_EVIDENCE
+        self.assertEqual(len(ev["points"]), 17)
+        self.assertEqual(len({p["sha256sums"] for p in ev["points"]}), 17)
+        for p in ev["points"]:
+            self.assertEqual(set(p["windows"]), set(AP.RECIPE_KEYS))
+        bands = AP.recipe_bands(ev)
+        self.assertEqual(set(bands), {"2gpu-healthy", "2gpu-queueing", "ep-healthy", "8gpu-collapsing", "reference",
+                                      "all"})
+        # r9-b-records' fixed-window table, [0, 2400] calibrated by concurrency over all 17 points: 3.3 % / -8.2 %
+        # total, 3.0 % / -7.1 % output, 2.1 % / -5.1 % P90 (15 points here: no partner of C=1024 on one side of the
+        # collapsing line, r9-b-records paired them)
+        c = bands["all"]["0:2400"]["concurrency"]
+        self.assertEqual([round(100 * c[m]["worst"], 1) for m in AP.METRICS], [-8.2, -7.1, -5.1])
+        self.assertEqual([c[m]["n"] for m in AP.METRICS], [15, 15, 15])
+        u = bands["2gpu-healthy"]["0:2400"]["none"]
+        self.assertEqual([round(100 * u[m]["mean_abs"], 1) for m in AP.METRICS], [2.9, 2.9, 2.7])
+        self.assertEqual(AP.recipe_ab_limits(ev)["repetitions"], [["r1-m-c64-r1", "r2-c64-diag-r2"]])
+
 if __name__ == "__main__":
     unittest.main()
