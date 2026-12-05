@@ -18,7 +18,7 @@ profiling/
 ├── test_analyze_trace.py # non-GPU unit tests for its anchor step split and per-kernel detail (pytest)
 ├── graph_event_smoke.py  # does a timing event recorded in CUDA-graph capture become a timed node?
 ├── test_graph_event_smoke.py  # non-GPU unit tests for its second-replay verdict (pytest)
-├── dist_timing.py        # per-call event timing of a call every torch.distributed rank makes together
+├── dist_timing.py        # per-call event timing of a call every torch.distributed rank makes together (or one kernel alone)
 ├── test_dist_timing.py   # non-GPU unit tests for its statistics and argument helpers (pytest)
 ├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
@@ -77,6 +77,9 @@ profiling/
   `graph.replay`): `time_calls` puts timing events around each call after a device sync and a
   barrier; `reduce_repetition` takes the per-rank median and, per call, the max over ranks (the
   step waits for the slowest rank); `aggregate` gives median/min/max over repetitions;
+  `time_calls(..., before=l2_flush())` flushes L2 before every timed call outside its events, `graph_capture`
+  captures a call as a graph to time `graph.replay`, and `samples_us` gives p50 (the sample at rank n // 2),
+  min, max and every sample in us: one kernel alone on one GPU (no barrier), as the `vllm/amd-kernels/` benches do.
   `first_call` reports the host time of the first call and the files it added to
   `TRITON_CACHE_DIR` (a JIT compile, to be excluded by warmup); `gpu_context` records
   `HIP_VISIBLE_DEVICES`, the matching amd-smi indices and the GPU processes there, through

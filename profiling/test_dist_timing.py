@@ -25,6 +25,15 @@ def test_summarize() -> None:
         dist_timing.summarize([])
 
 
+def test_samples_us_takes_the_rank_n_div_2_sample_and_keeps_every_sample() -> None:
+    s = dist_timing.samples_us([0.0645, 0.0628, 0.0660, 0.0650])
+    assert s["p50_us"] == pytest.approx(65.0) and s["min_us"] == pytest.approx(62.8)
+    assert s["max_us"] == pytest.approx(66.0) and len(s["samples_us"]) == 4
+    assert s["samples_us"][0] == pytest.approx(64.5)
+    with pytest.raises(ValueError):
+        dist_timing.samples_us([])
+
+
 def test_reduce_repetition_takes_max_over_ranks_per_call() -> None:
     # rank 0 is slow on call 0, rank 1 on call 2: per-call max is [5, 2, 6]
     r = dist_timing.reduce_repetition([[5.0, 1.0, 1.0], [1.0, 2.0, 6.0]])
