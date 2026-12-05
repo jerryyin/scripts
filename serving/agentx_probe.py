@@ -66,6 +66,39 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    a kept copy (aiperf/) named over a run directory's (find_points()); --paths
                                    prints only the aggregates, to label CONFIG= for calibrate and validate
 
+  settle [--bin-s 300] [--band 0.03] [--horizon-s 3600] [--windows-out FILE] POINT...
+                                   when a full point's metrics settle (SETTLE_RULE): bins over the warmup (ending
+                                   at t0) and the profile, each with the server's completed-token rate (records of
+                                   both phases ended in the bin / bin, input tok/s/GPU beside) and InferenceX's
+                                   metrics of the requests issued in it (P90 and median interactivity, TTFT and ITL
+                                   p50/p90, mean ISL and OSL, prefix-cached share from usage_prompt_cache_read_tokens,
+                                   requests in flight); the cuts at every bin edge; per metric the hour value, the
+                                   T after which every cut stays within the band, the bin from which every bin does,
+                                   and the bins' spread after the first; the warmup's cold burst (cold_burst(): the
+                                   first request of every lane, prompts nobody has cached) and its share of the
+                                   warmup; the point's cost (run_cost(): load, warmup, profile, client, lease); a
+                                   summary row per point when given several. --windows-out writes each bin as
+                                   NAME=START,END (UTC) for batch_log.py pressure / dp-spread --window, the server
+                                   state per bin. AgentX warmup requests ask for one output token (prefill only):
+                                   they measure no output rate or interactivity
+  window [--start-s S] [--t-s T] [--rule issued|completed] POINT...
+                                   InferenceX's metrics over one window [t0 + S, t0 + S + T] (WINDOW_RULE: issued,
+                                   the profile a run started S s later and T s long would count, S = 0 the cut;
+                                   completed, the records of both phases ended in it, throughput = tokens / T)
+  windows [--t-s T,...] [--step-s 300] [--horizon-s 3600] [--min-start-s 0] [--rule issued|completed]
+          [--calibrate-by concurrency|regime] [--regime LABEL=NAME,...] [--within F,...] [--starts-table S,...]
+          CONFIG=POINT...
+                                   every window [s, s + T] (T default 300 600 900 1200 1800 2400 s, s on the step
+                                   grid, s + T <= horizon) of every point against its hour: error per metric
+                                   (METRICS and, uncalibrated, P90 TTFT and median ITL), calibrated leave one
+                                   configuration out by the other configurations' window / hour ratio at the same
+                                   concurrency (or regime); per regime and T mean |error|, bias and worst over every
+                                   start, the best start, the shortest window whose worst |error| over the regime's
+                                   points stays within each band (over the three metrics and per metric; an in-sample
+                                   choice among many windows); ranking of configurations per T with the misordered
+                                   pairs; --starts-table the fixed windows (s chosen beforehand) per regime with the
+                                   GPU hours of a run to s + T beside the full point's (run_cost())
+
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
 --warmup-requests-per-lane: the agentx preset's warmup, InferenceX's scenario), "fast" (--warmup-requests-per-lane 1:
@@ -85,6 +118,7 @@ import datetime as dt
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import shlex
@@ -615,6 +649,572 @@ def pair(full: dict, probe: dict, key: str, tolerance: dict[str, float]) -> dict
             "checks": checks, "within": all(c["within"] for c in checks.values())}
 
 
+# ---- settle, window and windows: when a full point's metrics settle and how short a window reproduces its hour ----
+
+STATE_FIELDS = ("median", "ttft_p50", "ttft_p90", "itl_p50", "itl_p90", "isl", "osl", "cached", "in_flight")
+STATE_LABELS = {"median": "median interactivity", "ttft_p50": "median TTFT s", "ttft_p90": "P90 TTFT s",
+                "itl_p50": "median ITL ms", "itl_p90": "P90 ITL ms", "isl": "mean ISL", "osl": "mean OSL",
+                "cached": "cached share", "in_flight": "requests in flight"}
+SIDE_METRICS = ("ttft_p90", "itl_p50")  # compared beside the three METRICS, never calibrated
+DEFAULT_BIN_S = 300.0
+DEFAULT_BAND = 0.03
+DEFAULT_HORIZON_S = 3600.0
+DEFAULT_WINDOW_T = (300.0, 600.0, 900.0, 1200.0, 1800.0, 2400.0)
+WINDOW_RULES = ("issued", "completed")
+WINDOW_RULE = {
+    "issued": ("InferenceX's metrics (as CUT_RULE) over the records issued (credit_issued_ns) at or after t0 + s that "
+               "ended (request_end_ns) by t0 + s + T: what a profile that began s seconds later and lasted T seconds "
+               "would count; s = 0 is the cut at T. s < 0 reaches into the warmup phase's records (a profile begun "
+               "inside the warmup)"),
+    "completed": ("the records (both phases) that ended in (t0 + s, t0 + s + T]: throughput is their tokens / T per "
+                  "GPU (the rate the server completed work in the window, requests started before it included), "
+                  "latency, interactivity and lengths InferenceX's over those records"),
+}
+SETTLE_RULE = ("per metric the hour value is InferenceX's over the whole profile (the aggregate's); cut: the smallest "
+               "T on the bin grid from which every cut t0 + T' (CUT_RULE, T <= T' <= horizon) is within the band; "
+               "bins: the start of the first profile bin from which every bin that ends by the horizon is within the "
+               "band (throughput by completion: tokens of the records, both phases, ended in the bin / bin; the "
+               "other metrics over the records issued in the bin), None when the last such bin is outside; bin CV: "
+               "the spread (population standard deviation / mean) of those bins after the first (the ramp at t0)")
+
+
+def _value(r: dict, key: str) -> float | None:
+    v = (r.get("metrics") or {}).get(key)
+    v = v.get("value") if isinstance(v, dict) else v
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def _ns(r: dict, key: str) -> int | None:
+    v = (r.get("metadata") or {}).get(key)
+    return int(v) if v is not None else None
+
+
+def warmup_records(export: str) -> list[dict]:
+    """The warmup phase's records InferenceX's loader drops for being warmup (benchmark_phase set and not
+    profiling), without an error, in file order: the warmup's own measurements (AgentX warmup requests ask for
+    one output token: prefill only)."""
+    out = []
+    with open(export) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if (r.get("metadata") or {}).get("benchmark_phase") not in (None, "profiling") and not r.get("error"):
+                out.append(r)
+    return out
+
+
+def describe(ix, records: list[dict], gpus: int, rate_s: float | None = None,
+             span: tuple[int, int] | None = None, everything: list[dict] | None = None) -> dict | None:
+    """metrics() (InferenceX's) and beside it TTFT and ITL (InferenceX's p50/p90, ITL in ms), mean input and
+    output length, the prefix-cached share of the input tokens (usage_prompt_cache_read_tokens / input tokens,
+    None when no record has it) and, given ``span`` (ns) and ``everything`` (the records of both phases), the
+    time-averaged requests in flight over the span. ``rate_s``: throughput is the records' tokens / rate_s instead
+    of InferenceX's duration (the completed rule). None for no records."""
+    if not records:
+        return None
+    out = metrics(ix, records, gpus) if any(_value(r, "output_sequence_length") for r in records) else {
+        "total": None, "output": None, "p90": None, "median": None, "requests": len(records), "duration_s": None}
+    flat, _ = ix.latency(records)
+    isl = [_value(r, "input_sequence_length") or 0.0 for r in records]
+    osl = [_value(r, "output_sequence_length") or 0.0 for r in records]
+    cached = [_value(r, "usage_prompt_cache_read_tokens") for r in records]
+    if rate_s is not None:
+        out["total"] = (sum(isl) + sum(osl)) / rate_s / gpus
+        out["output"] = sum(osl) / rate_s / gpus
+        out["duration_s"] = rate_s
+    elif out["total"] is None:
+        tput, _ = ix.throughput(records)
+        out["total"] = tput["total_tput_tps"] / gpus if tput else None
+        out["output"] = tput["output_tput_tps"] / gpus if tput else None
+        out["duration_s"] = tput.get("duration_seconds") if tput else None
+    sec = lambda k: flat.get(k)  # noqa: E731
+    ms = lambda k: None if flat.get(k) is None else 1000.0 * flat[k]  # noqa: E731
+    out.update({"ttft_p50": sec("p50_ttft"), "ttft_p90": sec("p90_ttft"), "itl_p50": ms("p50_itl"),
+                "itl_p90": ms("p90_itl"), "isl": statistics.mean(isl), "osl": statistics.mean(osl),
+                "input": sum(isl) / (rate_s or out["duration_s"] or 1.0) / gpus,
+                "cached": (sum(c for c in cached if c is not None) / sum(isl)
+                           if any(c is not None for c in cached) and sum(isl) else None),
+                "in_flight": in_flight(everything, *span) if span and everything else None})
+    return out
+
+
+def in_flight(records: list[dict], lo_ns: int, hi_ns: int) -> float:
+    """Time-averaged number of requests in flight (request_start_ns to request_end_ns) over [lo_ns, hi_ns)."""
+    busy = 0
+    for r in records:
+        s, e = _ns(r, "request_start_ns"), _ns(r, "request_end_ns")
+        if s is None or e is None:
+            continue
+        busy += max(0, min(e, hi_ns) - max(s, lo_ns))
+    return busy / (hi_ns - lo_ns)
+
+
+def select_window(profile: list[dict], warm: list[dict], t0: int, start_s: float, seconds: float,
+                  rule: str) -> list[dict]:
+    """WINDOW_RULE[rule]'s records of the window [t0 + start_s, t0 + start_s + seconds]."""
+    lo, hi = t0 + round(start_s * 1e9), t0 + round((start_s + seconds) * 1e9)
+    pool = profile + warm if (rule == "completed" or start_s < 0) else profile
+    if rule == "issued":
+        return [r for r in pool if (_ns(r, "credit_issued_ns") or 0) >= lo and _ns(r, "request_end_ns") is not None
+                and _ns(r, "request_end_ns") <= hi]
+    return [r for r in pool if _ns(r, "request_end_ns") is not None and lo < _ns(r, "request_end_ns") <= hi]
+
+
+def window_metrics(ix, profile: list[dict], warm: list[dict], gpus: int, t0: int, start_s: float, seconds: float,
+                   rule: str) -> dict | None:
+    recs = select_window(profile, warm, t0, start_s, seconds, rule)
+    return describe(ix, recs, gpus, rate_s=seconds if rule == "completed" else None)
+
+
+def run_cost(agg_path: Path, t0_ns: int, warm: list[dict], profile: list[dict]) -> dict:
+    """What the full point cost, from the files keep_point.sh keeps beside the aggregate: the server load
+    (run.json load_window, spawn to ready), the measured client (its run.json entry, start to finish), the
+    lease (lease/times.txt, start to end), and from the records the warmup (first warmup request start to t0),
+    the profile (t0 to the last profiling request's end) and records per lane (warmup records / C)."""
+    out: dict = {}
+    parse = lambda s: dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()  # noqa: E731
+    run = agg_path.parent / "run.json"
+    if run.is_file():
+        r = json.loads(run.read_text())
+        lw = r.get("load_window") or {}
+        if lw.get("started_at") and lw.get("stopped_at"):
+            out["load_s"] = parse(lw["stopped_at"]) - parse(lw["started_at"])
+        for c in r.get("clients") or []:
+            if c.get("measure") and c.get("started_at") and c.get("finished_at"):
+                out["client_s"] = parse(c["finished_at"]) - parse(c["started_at"])
+    times = agg_path.parent / "lease" / "times.txt"
+    if times.is_file():
+        kv = dict(line.split(None, 1) for line in times.read_text().splitlines() if " " in line)
+        try:
+            out["lease_s"] = parse(kv["end_utc"].strip()) - parse(kv["start_utc"].strip())
+        except (KeyError, ValueError):
+            pass
+    if warm:
+        out["warmup_s"] = (t0_ns - min(_ns(r, "request_start_ns") for r in warm)) / 1e9
+        out["warmup_records"] = len(warm)
+    out["profile_s"] = (max(_ns(r, "request_end_ns") for r in profile) - t0_ns) / 1e9
+    return out
+
+
+def load_full(ix, point: dict) -> dict:
+    """A point's profiling records (InferenceX's loader), its warmup records, t0 and the aggregate's fields."""
+    agg_path = Path(point["aggregate"])
+    agg = json.loads(agg_path.read_text())
+    records, _ = ix.load(Path(point["export"]))
+    warm = warmup_records(point["export"])
+    t0 = t0_of(records)
+    return {**point, "conc": agg["conc"], "gpus": agg["num_gpus"], "framework": agg.get("framework"),
+            "records": records, "warm": warm, "t0_ns": t0, "warmup_kind": warmup_kind(agg_path, agg),
+            "hour": describe(ix, records, agg["num_gpus"]), "cost": run_cost(agg_path, t0, warm, records)}
+
+
+COLD_BURST_S = 60.0
+
+
+def cold_burst(warm: list[dict], t0_ns: int, burst_s: float = COLD_BURST_S) -> dict | None:
+    """The warmup's opening burst: every lane issues its first warmup request at once, a prompt whose prefix no
+    request has cached yet. Its records (issued within ``burst_s`` of the first warmup issue), their mean input
+    length and cached share, and how long until the last of them ended (cold_s, from the first warmup request's
+    start) beside the warmup's whole span (to t0): the share of the warmup the cold prefill takes."""
+    if not warm:
+        return None
+    first = min(_ns(r, "credit_issued_ns") for r in warm)
+    start = min(_ns(r, "request_start_ns") for r in warm)
+    burst = [r for r in warm if _ns(r, "credit_issued_ns") <= first + burst_s * 1e9]
+    isl = [_value(r, "input_sequence_length") or 0.0 for r in burst]
+    cached = [_value(r, "usage_prompt_cache_read_tokens") for r in burst]
+    cold_s = (max(_ns(r, "request_end_ns") for r in burst) - start) / 1e9
+    rest = [r for r in warm if _ns(r, "credit_issued_ns") > first + burst_s * 1e9]
+    rest_isl = [_value(r, "input_sequence_length") or 0.0 for r in rest]
+    rest_cached = [_value(r, "usage_prompt_cache_read_tokens") for r in rest]
+    share = lambda c, i: (sum(x for x in c if x is not None) / sum(i)  # noqa: E731
+                          if any(x is not None for x in c) and sum(i) else None)
+    return {"burst_s": burst_s, "records": len(burst), "isl": statistics.mean(isl), "cached": share(cached, isl),
+            "cold_s": cold_s, "warmup_s": (t0_ns - start) / 1e9, "rest_records": len(rest),
+            "rest_isl": statistics.mean(rest_isl) if rest_isl else None, "rest_cached": share(rest_cached, rest_isl)}
+
+
+def _within(x: float | None, ref: float | None, band: float) -> bool | None:
+    if x is None or ref is None or ref == 0:
+        return None
+    return abs(x / ref - 1) <= band
+
+
+def settle(ix, p: dict, bin_s: float, band: float, horizon_s: float) -> dict:
+    """settle mode (SETTLE_RULE): bins of ``bin_s`` seconds over the warmup (aligned to end at t0) and the profile,
+    each with the rate the server completed tokens (completed rule, records of both phases ended in the bin) and
+    InferenceX's metrics of the records issued in it (requests in flight time-averaged over the bin); the cuts at
+    every bin edge; per metric the settle times and the hour value."""
+    t0, gpus = p["t0_ns"], p["gpus"]
+    everything = p["records"] + p["warm"]
+    first = min((_ns(r, "credit_issued_ns") for r in everything if _ns(r, "credit_issued_ns") is not None))
+    last = max(_ns(r, "request_end_ns") for r in p["records"])
+    k_lo = math.ceil((t0 - first) / 1e9 / bin_s - 1e-9) if first < t0 else 0
+    edges = [t0 + round(k * bin_s * 1e9) for k in range(-k_lo, int((last - t0) / 1e9 // bin_s) + 2)]
+    bins = []
+    for lo, hi in zip(edges, edges[1:]):
+        rel = (lo - t0) / 1e9
+        done = [r for r in everything if _ns(r, "request_end_ns") is not None and lo < _ns(r, "request_end_ns") <= hi]
+        issued = [r for r in everything if _ns(r, "credit_issued_ns") is not None and lo <= _ns(r, "credit_issued_ns") < hi]
+        span = (lo, min(hi, last))
+        rate = describe(ix, done, gpus, rate_s=(span[1] - lo) / 1e9) if done and span[1] > lo else None
+        by_issue = describe(ix, issued, gpus, span=span, everything=everything) if issued else None
+        bins.append({"start_s": rel, "end_s": (hi - t0) / 1e9, "phase": "warmup" if rel < 0 else "profile",
+                     "full": hi <= t0 + round(horizon_s * 1e9) and rel >= 0 and hi <= last,
+                     "in_flight": in_flight(everything, *span) if span[1] > lo else None,
+                     "completed": rate, "issued": by_issue,
+                     "window": cut_window(lo, (hi - lo) / 1e9)})
+    hour = p["hour"]
+    cuts = []
+    k = 1
+    while k * bin_s <= horizon_s + 1e-9:
+        cuts.append({"cut_s": k * bin_s, **(describe(ix, cut_records(p["records"], k * bin_s), gpus) or {})})
+        k += 1
+    settle_s: dict = {}
+    for m in (*METRICS, *STATE_FIELDS):
+        if m == "in_flight":
+            continue
+        src = "completed" if m in ("total", "output") else "issued"
+        cut_t = None
+        for c in reversed(cuts):
+            if _within(c.get(m), hour.get(m), band):
+                cut_t = c["cut_s"]
+            else:
+                break
+        prof = [b for b in bins if b["full"]]
+        bin_t = None
+        for b in reversed(prof):
+            if b[src] is not None and _within(b[src].get(m), hour.get(m), band):
+                bin_t = b["start_s"]
+            else:
+                break
+        inside = [b for b in prof if b[src] is not None and _within(b[src].get(m), hour.get(m), band)]
+        vals = [b[src][m] for b in prof[1:] if b[src] is not None and b[src].get(m) is not None]
+        settle_s[m] = {"hour": hour.get(m), "cut_s": cut_t, "bin_s": bin_t, "bins_within": len(inside),
+                       "bins": len(prof), "bin_cv": (statistics.pstdev(vals) / statistics.mean(vals)
+                                                     if len(vals) > 1 and statistics.mean(vals) else None)}
+    return {"name": p["name"], "conc": p["conc"], "gpus": gpus, "framework": p["framework"],
+            "warmup_kind": p["warmup_kind"]["kind"], "bin_s": bin_s, "band": band, "horizon_s": horizon_s,
+            "rule": SETTLE_RULE, "t0_utc": cut_window(t0, 0)["t0_utc"], "hour": hour, "cost": p["cost"],
+            "warmup_per_lane": len(p["warm"]) / p["conc"], "cold_burst": cold_burst(p["warm"], t0),
+            "bins": bins, "cuts": cuts, "settle": settle_s}
+
+
+def markdown_settle(s: dict) -> str:
+    h, c = s["hour"], s["cost"]
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    lines = [f"### {s['name']} C={s['conc']} GPUs={s['gpus']} {s['framework']} warmup {s['warmup_kind']} "
+             f"({s['warmup_per_lane']:.1f} records per lane)", "",
+             f"cost: load {f(c.get('load_s'), 0)} s, warmup {f(c.get('warmup_s'), 0)} s, profile "
+             f"{f(c.get('profile_s'), 0)} s, client {f(c.get('client_s'), 0)} s, lease {f(c.get('lease_s'), 0)} s; "
+             f"t0 {s['t0_utc']}", "",
+             *([] if not s.get("cold_burst") else [
+                 f"warmup cold burst (issued within {s['cold_burst']['burst_s']:g} s of the first): "
+                 f"{s['cold_burst']['records']} requests, mean ISL {f(s['cold_burst']['isl'], 0)}, cached "
+                 f"{f(s['cold_burst']['cached'], 3)}, all ended {f(s['cold_burst']['cold_s'], 0)} s after the warmup "
+                 f"began ({f(100 * s['cold_burst']['cold_s'] / s['cold_burst']['warmup_s'], 0)}% of its "
+                 f"{f(s['cold_burst']['warmup_s'], 0)} s); the other {s['cold_burst']['rest_records']} warmup "
+                 f"requests mean ISL {f(s['cold_burst']['rest_isl'], 0)}, cached {f(s['cold_burst']['rest_cached'], 3)}",
+                 ""]),
+             f"hour: total {f(h['total'])} output {f(h['output'], 2)} P90 {f(h['p90'], 2)} median {f(h['median'], 2)} "
+             f"TTFT p50/p90 {f(h['ttft_p50'], 2)}/{f(h['ttft_p90'], 2)} s ITL p50/p90 {f(h['itl_p50'], 2)}/"
+             f"{f(h['itl_p90'], 2)} ms ISL {f(h['isl'], 0)} OSL {f(h['osl'], 0)} cached {f(h['cached'], 3)}", "",
+             f"bins of {s['bin_s']:g} s from t0 (completed: rate by completion, both phases; issued: InferenceX's "
+             "metrics of the requests issued in the bin; deviation from the hour in parentheses)", "",
+             "| start s | phase | in flight | done total (dev) | done output (dev) | input tok/s/GPU | issued n | "
+             "P90 (dev) | median | TTFT p50/p90 s | ITL p50/p90 ms | ISL | OSL | cached |",
+             "|" + "---|" * 14]
+    dev = lambda x, ref: "" if x is None or not ref else f" ({100 * (x / ref - 1):+.1f}%)"  # noqa: E731
+    for b in s["bins"]:
+        d, i = b["completed"] or {}, b["issued"] or {}
+        lines.append(f"| {b['start_s']:+.0f} | {b['phase']}{'' if b['full'] or b['phase'] == 'warmup' else ' (tail)'} | "
+                     f"{f(b['in_flight'])} | {f(d.get('total'))}{dev(d.get('total'), h['total'])} | "
+                     f"{f(d.get('output'), 2)}{dev(d.get('output'), h['output'])} | {f(d.get('input'))} | "
+                     f"{i.get('requests', 0)} | {f(i.get('p90'), 2)}{dev(i.get('p90'), h['p90'])} | "
+                     f"{f(i.get('median'), 2)} | {f(i.get('ttft_p50'), 2)}/{f(i.get('ttft_p90'), 2)} | "
+                     f"{f(i.get('itl_p50'), 2)}/{f(i.get('itl_p90'), 2)} | {f(i.get('isl'), 0)} | {f(i.get('osl'), 0)} | "
+                     f"{f(i.get('cached'), 3)} |")
+    lines += ["", f"settle within ±{100 * s['band']:g}% of the hour (SETTLE_RULE; cut T, bin start, bins within / "
+              "bins, bin CV after the first bin)", "", "| metric | hour | cut settles at T s | bins settle from s | bins within | "
+              "bin CV |",
+              "|---|---|---|---|---|---|"]
+    for m, v in s["settle"].items():
+        lines.append(f"| {LABELS.get(m, STATE_LABELS.get(m, m))} | {f(v['hour'], 3)} | {f(v['cut_s'], 0)} | "
+                     f"{f(v['bin_s'], 0)} | {v['bins_within']}/{v['bins']} | "
+                     f"{'-' if v['bin_cv'] is None else format(100 * v['bin_cv'], '.1f') + '%'} |")
+    return "\n".join(lines) + "\n"
+
+
+def markdown_settle_summary(results: list[dict]) -> str:
+    """One row per point: its cost, the warmup's records per lane, the first profile bin's deviation from the hour
+    (the ramp at t0), the bins' spread (CV) and the cut settle time per metric of METRICS, and the server's
+    completed-token rate over the warmup's last bin beside the hour's (rates by completion)."""
+    f = lambda x, d=0: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    dv = lambda x, ref: "-" if x is None or not ref else f"{100 * (x / ref - 1):+.0f}%"  # noqa: E731
+    lines = ["| point | C | GPUs | load s | warmup s | per lane | profile s | lease s | first bin total / output / P90 | "
+             "bin CV (after the first) total / output / P90 | cut settles (±band) total / output / P90 s | last warmup bin in flight, "
+             "input tok/s/GPU / hour's | cold burst: requests, ISL, cached, ended at s (share of the warmup) |",
+             "|" + "---|" * 13]
+    for s in results:
+        c, h = s["cost"], s["hour"]
+        prof = [b for b in s["bins"] if b["phase"] == "profile"]
+        first = prof[0] if prof else None
+        fd, fi = (first or {}).get("completed") or {}, (first or {}).get("issued") or {}
+        warm = [b for b in s["bins"] if b["phase"] == "warmup"]
+        lw = warm[-1] if warm else None
+        st = s["settle"]
+        cv = lambda m: "-" if st[m]["bin_cv"] is None else f"{100 * st[m]['bin_cv']:.0f}%"  # noqa: E731
+        lines.append(
+            f"| {s['name']} | {s['conc']} | {s['gpus']} | {f(c.get('load_s'))} | {f(c.get('warmup_s'))} | "
+            f"{s['warmup_per_lane']:.1f} | {f(c.get('profile_s'))} | {f(c.get('lease_s'))} | "
+            f"{dv(fd.get('total'), h['total'])} / {dv(fd.get('output'), h['output'])} / {dv(fi.get('p90'), h['p90'])} | "
+            f"{cv('total')} / {cv('output')} / {cv('p90')} | "
+            + " / ".join(f(st[m]["cut_s"]) for m in METRICS) + " | "
+            + ("-" if lw is None else f"{f(lw['in_flight'], 1)}, {f((lw['completed'] or {}).get('input'))} / "
+               f"{f(h.get('input'))}") + " | "
+            + ("-" if not s.get("cold_burst") else (
+                f"{s['cold_burst']['records']}, {f(s['cold_burst']['isl'])}, {f(s['cold_burst']['cached'], 3)}, "
+                f"{f(s['cold_burst']['cold_s'])} ({100 * s['cold_burst']['cold_s'] / s['cold_burst']['warmup_s']:.0f}%)"))
+            + " |")
+    return "\n".join(lines) + "\n"
+
+
+def window_starts(t_s: float, step_s: float, horizon_s: float, min_start_s: float) -> list[float]:
+    """Starts s on the step grid from min_start_s (0, or < 0 into the warmup) with s + T <= horizon_s."""
+    out, k = [], 0
+    while min_start_s + k * step_s + t_s <= horizon_s + 1e-9:
+        out.append(min_start_s + k * step_s)
+        k += 1
+    return out
+
+
+def window_grid(ix, p: dict, t_list: list[float], step_s: float, horizon_s: float, min_start_s: float,
+                rule: str) -> dict:
+    """Every window [s, s + T] of a point (WINDOW_RULE[rule]) keyed "s:T", with its error per metric against the
+    hour (window / hour - 1; METRICS and SIDE_METRICS)."""
+    out = {}
+    for t in t_list:
+        for s in window_starts(t, step_s, horizon_s, min_start_s):
+            w = window_metrics(ix, p["records"], p["warm"], p["gpus"], p["t0_ns"], s, t, rule)
+            if w is None:
+                continue
+            err = {m: (w[m] / p["hour"][m] - 1 if w.get(m) is not None and p["hour"].get(m) else None)
+                   for m in (*METRICS, *SIDE_METRICS)}
+            out[f"{s:g}:{t:g}"] = {"start_s": s, "t_s": t, "window": {k: w.get(k) for k in (
+                *METRICS, *STATE_FIELDS, "requests")}, "error": err}
+    return out
+
+
+def _summary(values: list[float]) -> dict:
+    return {"n": len(values), "mean_abs": statistics.mean(abs(x) for x in values) if values else None,
+            "bias": statistics.mean(values) if values else None, "worst": max(values, key=abs) if values else None}
+
+
+CALIBRATE_BY = ("concurrency", "regime")
+
+
+def windows_validate(points: list[dict], grids: dict[str, dict], regimes: dict[str, list[str]], bands: list[float],
+                     resolve: float, rule: str, calibrate_by: str = "concurrency") -> dict:
+    """windows mode: per point and window the uncalibrated error and the calibrated one (the window divided by the
+    median window / hour ratio of the other configurations' points at its concurrency, leave one configuration
+    out as validate; ``calibrate_by`` "regime": of the other configurations' points of its regime, any
+    concurrency); per regime and T the summary over every start and point (n, mean |error|, bias, worst);
+    per regime, T and start the worst |error| over the regime's points and METRICS (the adequacy of that window)
+    and per metric, the shortest adequate window per band (smallest s + T, the profile a run needs, then smallest T)
+    over the three metrics and per metric; the ranking of points of different configurations at one concurrency by
+    the window's values per T, with the misordered pairs; and the GPU time a run to s + T costs beside the full
+    point's lease (the lease less the full profile plus s + T, x GPUs)."""
+    unique_names(points)
+    kind = one_warmup_kind(points, "windows")
+    names = {p["name"] for p in points}
+    for label, members in regimes.items():
+        missing = sorted(set(members) - names)
+        if missing:
+            raise SystemExit(f"--regime {label}: no point named {', '.join(missing)}")
+    regime_of = {n: label for label, members in regimes.items() for n in members}
+    rows = []
+    for p in points:
+        cost = p["cost"]
+        for key, w in grids[p["name"]].items():
+            same = ((lambda q: regime_of.get(q["name"], "unassigned") == regime_of.get(p["name"], "unassigned"))
+                    if calibrate_by == "regime" else (lambda q: q["conc"] == p["conc"]))
+            others = [q for q in points if same(q) and q["config"] != p["config"] and key in grids[q["name"]]]
+            cal = None
+            if others:
+                ratio = {m: statistics.median(grids[q["name"]][key]["error"][m] + 1 for q in others
+                                              if grids[q["name"]][key]["error"][m] is not None) for m in METRICS}
+                cal = {m: (w["window"][m] / ratio[m] / p["hour"][m] - 1) for m in METRICS}
+            short = (cost["lease_s"] - cost["profile_s"] + w["start_s"] + w["t_s"]
+                     if cost.get("lease_s") and cost.get("profile_s") else None)
+            rows.append({"name": p["name"], "config": p["config"], "conc": p["conc"], "gpus": p["gpus"],
+                         "regime": regime_of.get(p["name"], "unassigned"), "key": key, "start_s": w["start_s"],
+                         "t_s": w["t_s"], "window": w["window"], "error": w["error"], "calibrated": cal,
+                         "run_s": short, "full_run_s": cost.get("lease_s"),
+                         "gpu_h": None if short is None else short * p["gpus"] / 3600.0,
+                         "full_gpu_h": None if not cost.get("lease_s") else cost["lease_s"] * p["gpus"] / 3600.0})
+    labels = [*regimes, *(["unassigned"] if any(r["regime"] == "unassigned" for r in rows) else []), "all"]
+    t_values = sorted({r["t_s"] for r in rows})
+    by_t, by_window, shortest = {}, {}, {}
+    for label in labels:
+        rs = [r for r in rows if label == "all" or r["regime"] == label]
+        by_t[label] = {}
+        by_window[label] = {}
+        for t in t_values:
+            rt = [r for r in rs if r["t_s"] == t]
+            by_t[label][f"{t:g}"] = {
+                "uncalibrated": {m: _summary([r["error"][m] for r in rt if r["error"][m] is not None])
+                                 for m in (*METRICS, *SIDE_METRICS)},
+                "calibrated": {m: _summary([r["calibrated"][m] for r in rt if r["calibrated"]]) for m in METRICS}}
+            for s in sorted({r["start_s"] for r in rt}):
+                rw = [r for r in rt if r["start_s"] == s]
+                unc = [abs(r["error"][m]) for r in rw for m in METRICS if r["error"][m] is not None]
+                cal = [abs(r["calibrated"][m]) for r in rw if r["calibrated"] for m in METRICS]
+                complete = len({r["name"] for r in rw}) == len({r["name"] for r in rs})
+                by_window[label][f"{s:g}:{t:g}"] = {
+                    "start_s": s, "t_s": t, "points": len(rw), "complete": complete,
+                    "worst_uncalibrated": max(unc) if unc else None,
+                    "worst_calibrated": max(cal) if cal and all(r["calibrated"] for r in rw) else None,
+                    "per_metric_worst": {m: max((abs(r["error"][m]) for r in rw if r["error"][m] is not None),
+                                                default=None) for m in METRICS},
+                    "per_metric_worst_calibrated": {m: (max(abs(r["calibrated"][m]) for r in rw)
+                                                        if rw and all(r["calibrated"] for r in rw) else None)
+                                                    for m in METRICS}}
+        shortest[label] = {}
+        for band in bands:
+            for kind_ in ("uncalibrated", "calibrated"):
+                ok = [w for w in by_window[label].values() if w["complete"]
+                      and w[f"worst_{kind_}"] is not None and w[f"worst_{kind_}"] <= band]
+                best = min(ok, key=lambda w: (w["start_s"] + w["t_s"], w["t_s"]), default=None)
+                shortest[label][f"{band:g}:{kind_}"] = None if best is None else {
+                    "start_s": best["start_s"], "t_s": best["t_s"], "end_s": best["start_s"] + best["t_s"],
+                    "worst": best[f"worst_{kind_}"]}
+                field = "per_metric_worst" + ("" if kind_ == "uncalibrated" else "_calibrated")
+                for m in METRICS:
+                    ok = [w for w in by_window[label].values() if w["complete"]
+                          and w[field][m] is not None and w[field][m] <= band]
+                    best = min(ok, key=lambda w: (w["start_s"] + w["t_s"], w["t_s"]), default=None)
+                    shortest[label][f"{band:g}:{kind_}:{m}"] = None if best is None else {
+                        "start_s": best["start_s"], "t_s": best["t_s"], "end_s": best["start_s"] + best["t_s"],
+                        "worst": best[field][m]}
+    rank = {}
+    for t in t_values:
+        res = {"all": [0, 0], "resolved": [0, 0], "misordered": []}
+        for key in sorted({r["key"] for r in rows if r["t_s"] == t}):
+            at = {r["name"]: r for r in rows if r["key"] == key}
+            for a, b in itertools.combinations([p for p in points if p["name"] in at], 2):
+                if a["conc"] != b["conc"] or a["config"] == b["config"]:
+                    continue
+                for m in METRICS:
+                    d = a["hour"][m] / b["hour"][m] - 1
+                    same = (d > 0) == (at[a["name"]]["window"][m] > at[b["name"]]["window"][m]) and d != 0
+                    res["all"][0] += same
+                    res["all"][1] += 1
+                    if abs(d) > resolve:
+                        res["resolved"][0] += same
+                        res["resolved"][1] += 1
+                        if not same:
+                            res["misordered"].append({"key": key, "metric": m, "a": a["name"], "b": b["name"],
+                                                      "hour_a_over_b": 1 + d, "window_a_over_b":
+                                                      at[a["name"]]["window"][m] / at[b["name"]]["window"][m]})
+        rank[f"{t:g}"] = res
+    return {"rule": WINDOW_RULE[rule], "window_rule": rule, "calibrate_by": calibrate_by, "warmup_kind": kind,
+            "bands": bands, "resolve": resolve,
+            "regimes": regimes, "rows": rows, "by_t": by_t, "by_window": by_window, "shortest": shortest,
+            "ranking_by_t": rank}
+
+
+def starts_table(v: dict, starts: list[float]) -> dict:
+    """Per regime, start s (of ``starts``), T and metric: the summary (n, mean |error|, bias, worst) over the regime's
+    points, uncalibrated and calibrated, and the mean GPU hours of a run to s + T beside the full points' (each
+    point's lease less its full profile plus s + T, x GPUs): fixed windows, chosen before looking, as estimators."""
+    out: dict = {}
+    for label in v["by_t"]:
+        rs = [r for r in v["rows"] if label == "all" or r["regime"] == label]
+        out[label] = {}
+        for s in starts:
+            for t in sorted({r["t_s"] for r in rs}):
+                rw = [r for r in rs if r["start_s"] == s and r["t_s"] == t]
+                if not rw:
+                    continue
+                gh = [r["gpu_h"] for r in rw if r["gpu_h"] is not None]
+                fh = [r["full_gpu_h"] for r in rw if r["full_gpu_h"] is not None]
+                out[label][f"{s:g}:{t:g}"] = {
+                    "start_s": s, "t_s": t, "points": len(rw),
+                    "uncalibrated": {m: _summary([r["error"][m] for r in rw if r["error"][m] is not None])
+                                     for m in (*METRICS, *SIDE_METRICS)},
+                    "calibrated": {m: _summary([r["calibrated"][m] for r in rw if r["calibrated"]]) for m in METRICS},
+                    "gpu_h": statistics.mean(gh) if gh else None, "full_gpu_h": statistics.mean(fh) if fh else None}
+    return out
+
+
+def markdown_starts(table: dict) -> str:
+    f = lambda x: "-" if x is None else f"{100 * x:+.1f}%"  # noqa: E731
+    a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
+    lines = []
+    for label, rows in table.items():
+        lines += [f"#### fixed windows: {label}", "", "| s | T | points | GPU-h run / full | " + " | ".join(
+            f"{LABELS[m]} mean abs / bias / worst (cal: mean abs / worst)" for m in METRICS) + " | P90 TTFT worst | "
+            "median ITL worst |", "|" + "---|" * (6 + len(METRICS))]
+        for row in rows.values():
+            u, c = row["uncalibrated"], row["calibrated"]
+            gh = ("-" if row["gpu_h"] is None or row["full_gpu_h"] is None
+                  else f"{row['gpu_h']:.2f} / {row['full_gpu_h']:.2f}")
+            lines.append(f"| {row['start_s']:g} | {row['t_s']:g} | {row['points']} | {gh} | " + " | ".join(
+                f"{a(u[m]['mean_abs'])} / {f(u[m]['bias'])} / {f(u[m]['worst'])} (cal "
+                f"{a(c[m]['mean_abs'])} / {f(c[m]['worst'])})" for m in METRICS)
+                + f" | {f(u['ttft_p90']['worst'])} | {f(u['itl_p50']['worst'])} |")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def markdown_windows(v: dict) -> str:
+    f = lambda x: "-" if x is None else f"{100 * x:+.1f}%"  # noqa: E731
+    a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
+    lines = [f"window rule {v['window_rule']}: {v['rule']}; calibrated: leave one configuration out, ratios of the "
+             f"same {v['calibrate_by']}", ""]
+    for label, per_t in v["by_t"].items():
+        lines += [f"#### {label}", "", "| T s | metric | n | mean abs | bias | worst | cal n | cal mean abs | cal bias | "
+                  "cal worst |", "|" + "---|" * 10]
+        for t, row in per_t.items():
+            for m in (*METRICS, *SIDE_METRICS):
+                u, c = row["uncalibrated"][m], row["calibrated"].get(m)
+                lines.append(f"| {t} | {LABELS.get(m, STATE_LABELS.get(m, m))} | {u['n']} | {a(u['mean_abs'])} | "
+                             f"{f(u['bias'])} | {f(u['worst'])} | " + (
+                                 f"{c['n']} | {a(c['mean_abs'])} | {f(c['bias'])} | {f(c['worst'])} |" if c
+                                 else "- | - | - | - |"))
+        lines += ["", "| T s | best start s (uncalibrated) | worst there | best start s (calibrated) | worst there |",
+                  "|---|---|---|---|---|"]
+        for t in per_t:
+            ws = [w for w in v["by_window"][label].values() if f"{w['t_s']:g}" == t and w["complete"]]
+            bu = min((w for w in ws if w["worst_uncalibrated"] is not None), key=lambda w: w["worst_uncalibrated"],
+                     default=None)
+            bc = min((w for w in ws if w["worst_calibrated"] is not None), key=lambda w: w["worst_calibrated"],
+                     default=None)
+            lines.append(f"| {t} | {'-' if bu is None else format(bu['start_s'], 'g')} | "
+                         f"{'-' if bu is None else a(bu['worst_uncalibrated'])} | "
+                         f"{'-' if bc is None else format(bc['start_s'], 'g')} | "
+                         f"{'-' if bc is None else a(bc['worst_calibrated'])} |")
+        lines += ["", "shortest window whose worst |error| over the regime's points and the three metrics is within "
+                  "the band (smallest s + T):", ""]
+        for key, best in v["shortest"][label].items():
+            band, kind, *metric = key.split(":")
+            lines.append(f"- ±{100 * float(band):g}% {kind}{' ' + LABELS[metric[0]] if metric else ''}: " + (
+                "none" if best is None else f"[{best['start_s']:g}, {best['end_s']:g}] s (T {best['t_s']:g} s, worst "
+                f"{a(best['worst'])})"))
+        lines.append("")
+    lines += ["ranking (pairs of different configurations at one concurrency, over every start; resolved: full values "
+              f"differ by more than {100 * v['resolve']:g}%)", "", "| T s | ordered as the hour | resolved |",
+              "|---|---|---|"]
+    for t, r in v["ranking_by_t"].items():
+        lines.append(f"| {t} | {r['all'][0]}/{r['all'][1]} | {r['resolved'][0]}/{r['resolved'][1]} |")
+    for t, r in v["ranking_by_t"].items():
+        for x in r["misordered"]:
+            lines.append(f"- misordered T={t} [s:T]={x['key']} {LABELS[x['metric']]}: {x['a']} / {x['b']} hour "
+                         f"{x['hour_a_over_b']:.3f}, window {x['window_a_over_b']:.3f}")
+    return "\n".join(lines) + "\n"
+
+
 def pct(x) -> str:
     return "-" if x is None else f"{100 * x:+.1f}%"
 
@@ -699,6 +1299,35 @@ def main(argv: list[str] | None = None) -> int:
     va.add_argument("--band", action="append", default=[], metavar="LO:HI",
                     help="also summarize the points with LO <= C <= HI (repeatable)")
     va.add_argument("points", nargs="+", metavar="CONFIG=POINT")
+    se = sub.add_parser("settle")
+    se.add_argument("--bin-s", type=float, default=DEFAULT_BIN_S)
+    se.add_argument("--band", type=float, default=DEFAULT_BAND, help="settled = within this fraction of the hour")
+    se.add_argument("--horizon-s", type=float, default=DEFAULT_HORIZON_S)
+    se.add_argument("--windows-out", type=Path, help="write each bin as NAME=START,END (UTC), one per line, for "
+                    "batch_log.py pressure / dp-spread --window (TokenSpeed and SGLang server state per bin)")
+    se.add_argument("points", nargs="+")
+    wi = sub.add_parser("window")
+    wi.add_argument("--start-s", type=float, default=0.0)
+    wi.add_argument("--t-s", type=float, default=DEFAULT_CUT_S)
+    wi.add_argument("--rule", choices=WINDOW_RULES, default="issued")
+    wi.add_argument("points", nargs="+")
+    ws = sub.add_parser("windows")
+    ws.add_argument("--t-s", default=",".join(f"{t:g}" for t in DEFAULT_WINDOW_T), metavar="T[,T...]")
+    ws.add_argument("--step-s", type=float, default=DEFAULT_BIN_S)
+    ws.add_argument("--horizon-s", type=float, default=DEFAULT_HORIZON_S)
+    ws.add_argument("--min-start-s", type=float, default=0.0, help="first start (< 0: inside the warmup)")
+    ws.add_argument("--rule", choices=WINDOW_RULES, default="issued")
+    ws.add_argument("--within", default="0.03,0.05", metavar="F[,F...]",
+                    help="bands of the shortest adequate window (worst |error| <= F)")
+    ws.add_argument("--resolve", type=float, default=DEFAULT_RESOLVE)
+    ws.add_argument("--starts-table", metavar="S[,S...]",
+                    help="also tabulate the fixed windows starting at these s per regime, T and metric (starts_table)")
+    ws.add_argument("--calibrate-by", choices=CALIBRATE_BY, default="concurrency",
+                    help="the calibrated error's ratios: the other configurations' points at the same concurrency "
+                    "(default, as validate) or of the same --regime")
+    ws.add_argument("--regime", action="append", default=[], metavar="LABEL=NAME[,NAME...]",
+                    help="summarize these points (by point name) as one regime (repeatable)")
+    ws.add_argument("points", nargs="+", metavar="CONFIG=POINT")
     po = sub.add_parser("points")
     po.add_argument("--min-profile-s", type=float, default=FULL_PROFILE_S,
                     help="the shortest profile (duration_seconds) listed (default %(default)g: full points)")
@@ -740,6 +1369,52 @@ def main(argv: list[str] | None = None) -> int:
             for key, row in [("full", r["full"]), *[(f"cut {k} s", x) for k, x in r["cuts"].items()]]:
                 print(f"  {key:>10}: requests {row['requests']} duration {row['duration_s']:.1f} s total "
                       f"{row['total']:,.1f} output {row['output']:,.2f} P90 {row['p90']:.2f} median {row['median']:.2f}")
+    elif args.mode == "settle":
+        result = []
+        names = []
+        for text in args.points:
+            p = load_full(ix, parse_point(text, False))
+            s = settle(ix, p, args.bin_s, args.band, args.horizon_s)
+            result.append(s)
+            print(markdown_settle(s))
+            for b in s["bins"]:
+                names.append(f"{p['name']}:{'w' if b['start_s'] < 0 else 'p'}{b['start_s']:+.0f}="
+                             f"{b['window']['t0_utc']},{b['window']['cut_end_utc']}")
+        if args.windows_out:
+            args.windows_out.write_text("".join(n + "\n" for n in names))
+        if len(result) > 1:
+            print(markdown_settle_summary(result), end="")
+    elif args.mode == "window":
+        result = []
+        for text in args.points:
+            p = load_full(ix, parse_point(text, False))
+            w = window_metrics(ix, p["records"], p["warm"], p["gpus"], p["t0_ns"], args.start_s, args.t_s, args.rule)
+            result.append({"name": p["name"], "conc": p["conc"], "gpus": p["gpus"], "start_s": args.start_s,
+                           "t_s": args.t_s, "rule": WINDOW_RULE[args.rule], "window": w, "hour": p["hour"],
+                           "window_utc": cut_window(p["t0_ns"] + round(args.start_s * 1e9), args.t_s)})
+            print(f"{p['name']} C={p['conc']} GPUs={p['gpus']} window [{args.start_s:g}, {args.start_s + args.t_s:g}] s "
+                  f"({args.rule}): " + ("no records" if w is None else " ".join(
+                      f"{m} {w[m]:,.2f} ({pct(w[m] / p['hour'][m] - 1)})" for m in METRICS if w.get(m) is not None)))
+    elif args.mode == "windows":
+        t_list = [float(x) for x in args.t_s.split(",")]
+        regimes = {}
+        for item in args.regime:
+            label, sep, members = item.partition("=")
+            if not sep or not label or not members:
+                raise SystemExit(f"--regime {item}: LABEL=NAME[,NAME...]")
+            regimes[label] = members.split(",")
+        points, grids = [], {}
+        for text in args.points:
+            p = load_full(ix, parse_point(text, True))
+            grids[p["name"]] = window_grid(ix, p, t_list, args.step_s, args.horizon_s, args.min_start_s, args.rule)
+            p.pop("records"), p.pop("warm")
+            points.append(p)
+        result = windows_validate(points, grids, regimes, [float(x) for x in args.within.split(",")], args.resolve,
+                                  args.rule, args.calibrate_by)
+        print(markdown_windows(result), end="")
+        if args.starts_table:
+            result["starts_table"] = starts_table(result, [float(x) for x in args.starts_table.split(",")])
+            print("\n" + markdown_starts(result["starts_table"]), end="")
     elif args.mode == "calibrate":
         points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
         kind = one_warmup_kind(points, "calibrate")
