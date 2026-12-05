@@ -1063,9 +1063,12 @@ NODE_ROOT = Path("/sys/devices/system/node")
 # --host-memory-margin-bytes gives one value for every node.
 HOST_MEMORY_MARGIN_FRACTION = 0.05
 # TokenSpeed's other pinned host allocation per rank beside a host Engram table: the L2 executor's retraction
-# snapshot pool (cache/l2/executor.py "Host pinned memory budget: ... snapshot reservation="), 4.57 GB a rank in
-# a TokenSpeed DP2TP2 C=64 log (max_num_seqs 192), 4.36 GB at C=256, 4.02 GB at C=384 (slots256); rounded up.
-TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_000_000_000
+# snapshot pool (cache/l2/executor.py "Host pinned memory budget: ... snapshot reservation=", decimal GB). It
+# follows the KV pool, so it is largest at the fewest slots: DP2TP2 4.57 GB a rank at C=64 (max_num_seqs 192),
+# 4.36 GB at C=256, 4.02 GB at C=384 (slots 256); upstream main plus the DSV4.1 enablement commits at 2 GPUs,
+# 5.04 GB on TP2 at C=64, 4.51, 4.22 and 3.88 GB on attention DP2 at C=128, 256 and 384 (384 slots a rank);
+# rounded up above the largest.
+TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_500_000_000
 HOST_MEMORY_RULE = (
     "need: the bytes the server pins in host memory per rank (each leased GPU one rank), --host-memory-need-bytes N, "
     "or derived (auto) from the recipe's --print-argv record: with --engram-host-table, the checkpoint's Engram "
