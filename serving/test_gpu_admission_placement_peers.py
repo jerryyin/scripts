@@ -7,9 +7,10 @@ newcomers (vLLM's 224 short-lived 2 MiB subprocesses) are ours by count.
 Fixtures, from r9-c-vllm's kept point r9-c-vllm-c1024 (campaign dsv41-mi355-c64-384 round 0009, vLLM DEP8 C=1024,
 recorded with drm-vram attribution; the kept SHA256SUMS 3675cfdb37f30e0afa69385cc7b10877162fc225c732ee32114fcf6c289de5a9):
 vllm-dep8-c1024-r9-c-vllm-measure, the measurement window's first 4 samples (8 workers, KFD PIDs 2942880...); and
-vllm-dep8-c1024-r9-c-vllm-load, 22 samples of its load window (the pre-window sample 0, samples 42-48 where the
-ranks appear and grow, 128-139 where up to 108 newcomers come and go with as many of our processes holding /dev/kfd,
-and the last two, at readiness), so its sampler gaps are the cut's.
+vllm-dep8-c1024-r9-c-vllm-load, 5 samples of its load window (the pre-window sample 0, sample 44 where the eight
+ranks have appeared, 133 where 108 newcomers are present with as many of our processes holding /dev/kfd, and the
+last two, at readiness), so its sampler gaps are the cut's; every attribution judges the cut as it judged the
+recorded window (tolerable, sampler gaps only).
 """
 
 from __future__ import annotations
@@ -26,9 +27,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WINDOWS = HERE / "fixtures/gpu-admission/admission-windows"
 MEASURE, LOAD = WINDOWS / "vllm-dep8-c1024-r9-c-vllm-measure", WINDOWS / "vllm-dep8-c1024-r9-c-vllm-load"
-# r9-c-trace's traced vLLM DEP8 load (round 0009, placement attribution, rocprofv3 kernel trace): 15 samples, the
-# pre-window sample 0, 48-49 where the ranks appear, 171-175 and 196-200 where JIT subprocesses exit (sample 173: 113
-# KFD PIDs, 112 of our processes with /dev/kfd open; 198: 20 and 19) and the last two, at readiness
+# r9-c-trace's traced vLLM DEP8 load (round 0009, placement attribution, rocprofv3 kernel trace): 7 samples, the
+# pre-window sample 0, 172-173 and 197-198 where JIT subprocesses exit (sample 173: 113 KFD PIDs, 112 of our
+# processes with /dev/kfd open; 198: 20 and 19; each with the sample before) and the last two, at readiness
 TRACE_LOAD = WINDOWS / "vllm-dep8-c1024-r9-c-trace-load"
 RANKS = {"2942899": 0, "2942897": 1, "2942886": 2, "2942880": 3, "2942898": 4, "2942894": 5, "2942883": 6, "2942887": 7}
 GiB = 1 << 30
@@ -133,7 +134,7 @@ class PlacementPeerRowsTest(unittest.TestCase):
     def test_newcomers_beyond_our_kfd_processes_are_foreign(self) -> None:
         meta, samples = self.window(LOAD)
         samples = copy.deepcopy(samples)
-        crowded = samples[13]  # 116 KFD PIDs, 116 of our processes with /dev/kfd open
+        crowded = samples[2]  # 116 KFD PIDs, 116 of our processes with /dev/kfd open
         self.assertEqual(len(crowded["kfd"]), sum(1 for i in crowded["own"].values() if i["kfd_open"]))
         crowded["kfd"]["7777"] = {"3": {"cu_occupancy": 0, "queues": 0, "sdma_us": 0, "vram": 2 * 1024 * 1024}}
         verdict = self.g.window_verdict(meta, samples)
@@ -157,8 +158,8 @@ class PlacementPeerRowsTest(unittest.TestCase):
         self.assertIsNone(self.g.replay_abort(meta, samples))
         # a KFD PID beyond our processes of both samples is still one too many
         samples = copy.deepcopy(samples)
-        samples[4]["kfd"]["7777"] = {"3": {"cu_occupancy": 0, "queues": 0, "sdma_us": 0, "vram": 2 * 1024 * 1024}}
-        samples[5]["kfd"]["7777"] = samples[4]["kfd"]["7777"]
+        samples[1]["kfd"]["7777"] = {"3": {"cu_occupancy": 0, "queues": 0, "sdma_us": 0, "vram": 2 * 1024 * 1024}}
+        samples[2]["kfd"]["7777"] = samples[1]["kfd"]["7777"]
         verdict = self.g.window_verdict(meta, samples)
         self.assertNotEqual(self.g.load_window_judgement(verdict, samples)["status"], "tolerable")
 
