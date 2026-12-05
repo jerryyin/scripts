@@ -18,8 +18,9 @@ the server and stops it after, in its own process group.
       (400), a protobuf or other content type (415: TokenSpeed sends JSON only), a body over --max-body-bytes (413), a
       method or path other than POST /v1/traces (404/405). --stats (default FILE + ".stats.json") holds the counters,
       rewritten (atomically) at the start ("listening": true), after every request and at the stop ("stopped": true):
-      posts, spans, bytes (request bodies received) and written (bytes appended), drops by reason, first and last
-      receive times. SIGTERM or SIGINT: finish the request in hand, flush, write the stats, exit 0.
+      posts, spans, bytes (request bodies received) and written (bytes appended), drops by reason, connection errors
+      by reason (CONNECTION_RULE), first and last receive times. SIGTERM or SIGINT: finish the request in hand,
+      flush, write the stats, exit 0.
   otlp_sink.py summary FILE [--stats FILE] [--json]
       The spans FILE holds: lines, malformed lines, POSTs, spans, distinct and duplicate gen_ai.response.id, spans
       whose startTimeUnixNano is 0 (the request's created time unset), spans per event set
@@ -46,6 +47,15 @@ SINK_RULE = ("POST /v1/traces with a JSON content type and an OTLP ExportTraceSe
 TRACES_PATH = "/v1/traces"
 MAX_BODY_BYTES = 64 * 1024 * 1024  # one TokenSpeed batch is at most 128 spans of about 2 KB
 DROP_REASONS = ("not-json", "not-otlp", "content-type", "too-large", "path", "method")
+# A peer that resets or drops its connection is counted, not traced back: TokenSpeed's exporter (ureq) resets its
+# kept-alive connection between POSTs, and the stdlib server would print one traceback per reset (1,750 in one
+# 53-minute run, r9-b-traced). "idle": the error came while waiting for the next request line, after every earlier
+# request on the connection was answered (nothing lost); "in-request": while reading a request's body or writing its
+# reply (a request whose spans were not appended is lost to the sink; the exporter counts it as a failed POST).
+CONNECTION_REASONS = ("idle", "in-request")
+CONNECTION_RULE = ("a ConnectionError (reset, broken pipe, aborted) on a connection is counted by reason, idle "
+                   "(between requests: nothing lost) or in-request (reading a body or writing a reply), and not "
+                   "printed; any other exception in a handler is printed as the server would")
 
 
 def flat_attributes(attributes: object) -> dict:
@@ -87,14 +97,16 @@ class Sink:
         out.parent.mkdir(parents=True, exist_ok=True)
         self.handle = open(out, "a", encoding="utf-8")
         self.counters = {"posts": 0, "spans": 0, "bytes": 0, "written": 0,
-                         "drops": {reason: 0 for reason in DROP_REASONS}, "first_received_ns": None,
+                         "drops": {reason: 0 for reason in DROP_REASONS},
+                         "connection_errors": {reason: 0 for reason in CONNECTION_REASONS}, "first_received_ns": None,
                          "last_received_ns": None}
         self.started_ns = time.time_ns()
 
     def snapshot(self, **state: object) -> dict:
         return {"schema_version": 1, "listen": self.listen, "endpoint": f"http://{self.listen}{TRACES_PATH}",
                 "out": str(self.out), "pid": os.getpid(), "started_ns": self.started_ns, "rule": SINK_RULE,
-                **self.counters, "drops": dict(self.counters["drops"]), **state}
+                "connection_rule": CONNECTION_RULE, **self.counters, "drops": dict(self.counters["drops"]),
+                "connection_errors": dict(self.counters["connection_errors"]), **state}
 
     def write_stats(self, **state: object) -> None:
         tmp = self.stats.with_name(self.stats.name + ".tmp")
@@ -105,6 +117,11 @@ class Sink:
         with self.lock:
             self.counters["drops"][reason] += 1
             self.counters["bytes"] += size
+            self.write_stats(listening=True)
+
+    def connection_error(self, reason: str) -> None:
+        with self.lock:
+            self.counters["connection_errors"][reason] += 1
             self.write_stats(listening=True)
 
     def accept(self, spans: list[tuple[dict, dict, dict]], size: int, peer: str) -> None:
@@ -135,6 +152,18 @@ class Sink:
 def handler_for(sink: Sink, max_body: int) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # keep-alive, as ureq's agent reuses its connection
+        in_request = False  # set while a request's body is read and its reply written (CONNECTION_RULE)
+
+        def handle(self) -> None:
+            try:
+                super().handle()
+            except ConnectionError:
+                sink.connection_error("in-request" if self.in_request else "idle")
+                self.close_connection = True
+
+        def handle_one_request(self) -> None:
+            self.in_request = False
+            super().handle_one_request()
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002 - BaseHTTPRequestHandler's name
             pass
@@ -152,6 +181,7 @@ def handler_for(sink: Sink, max_body: int) -> type[BaseHTTPRequestHandler]:
             self.reply(status, {"error": reason})
 
         def do_GET(self) -> None:  # noqa: N802 - http.server's name
+            self.in_request = True
             length = int(self.headers.get("Content-Length") or 0)
             self.rfile.read(length)
             self.refuse(405 if self.path.split("?")[0] == TRACES_PATH else 404,
@@ -160,6 +190,7 @@ def handler_for(sink: Sink, max_body: int) -> type[BaseHTTPRequestHandler]:
         do_PUT = do_GET
 
         def do_POST(self) -> None:  # noqa: N802 - http.server's name
+            self.in_request = True
             length = int(self.headers.get("Content-Length") or 0)
             if length > max_body:
                 self.close_connection = True
@@ -218,7 +249,8 @@ def run(args: argparse.Namespace) -> int:
         sink.close()
     counters = sink.counters
     print(f"otlp_sink: stopped: {counters['posts']} posts, {counters['spans']} spans, {counters['bytes']} bytes, "
-          f"drops {sum(counters['drops'].values())}", file=sys.stderr, flush=True)
+          f"drops {sum(counters['drops'].values())}, connection errors "
+          + ", ".join(f"{k} {v}" for k, v in counters["connection_errors"].items()), file=sys.stderr, flush=True)
     return 0
 
 
@@ -289,7 +321,9 @@ def main(argv: list[str] | None = None) -> int:
         print("events: " + ", ".join(f"{k} {v}" for k, v in doc["events"].items()))
         if sink:
             print(f"sink: {sink.get('posts')} posts, {sink.get('spans')} spans, {sink.get('bytes')} bytes, drops "
-                  + ", ".join(f"{k} {v}" for k, v in (sink.get("drops") or {}).items()))
+                  + ", ".join(f"{k} {v}" for k, v in (sink.get("drops") or {}).items())
+                  + ("; connection errors " + ", ".join(f"{k} {v}" for k, v in sink["connection_errors"].items())
+                     if "connection_errors" in sink else ""))
     return 0
 
 
