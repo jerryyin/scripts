@@ -692,6 +692,102 @@ def test_vllm_dp2_parts_layer():
     assert spec["step_type_scope"] == "dp" and "KV cache writes" in spec["rows"]
 
 
+def test_vllm_dep8_parts_decode_and_prefill_layers():
+    """parts-vllm-dep8.json on vLLM DEP8's decode and prefill target layers and its draft MoE (symbols as traced by r9-c-trace,
+    image deepseek-v41-flash-8a13616): the amd_kernels fused EP MoE is its own row holding dispatch, experts and combine; the
+    prefill MegaMoE is split into dispatch (prepare), routed experts (stage1/2) and combine (MoRI); the router GEMM is told apart
+    from the shared expert's GEMMs by its neighbours."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-vllm-dep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    decode = ["_expand_idx_mapping_kernel", "_compute_swa_indices_and_lens_kernel", "_hash_ids_kernel",
+              "_engram_lookup_kernel", "hc_prenorm_gemm_tilelang_kernel", "flydsl_mxpsh_64x64x256_F8_F8_B16_w0_x4_sk1_slrr_wb32x32_pf3",
+              "rmsnorm_dual_mxfp8_q1280_kv512", "flydsl_mxpsh_192x128x128_F8_F8_B16_w0_x4_sk1_slrr_wb32x32",
+              "rope_fp8_kv_insert_h64_d512_rot64_p32", "sparse_mla_decode_hg64_p2_mxfp8",
+              "grouped_mxfp8_g8_n1024_k4096_t96x128x128_w1x2_nb4_sk1_bd2_xcd_q",
+              "bmm_a8w8_mxscale_t96x128x128_w1x4_nb5_sk1_bd2_xcd_b1_s32_32x32", "mhc_seam_h5120_rt1_ks5_w8_post_mx",
+              "router_gemm_bf16_h5120_e384_t48x48_s8_w1_c5_x81_ws", "router_sqrtsoftplus_top6_e384_s8_padding", "_remap_kernel",
+              "moe_fused_ep8x49_a8w4_h5120_i2304_bm128_g1_tn256_kw1_pf2_r3_g2_tn256_pf3_r3_nd128_nw256_w8_fp8in",
+              "flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_slrr_wb32x32_pf3", "_silu_and_mul_mxfp8_kernel",
+              "flydsl_mxpsh_96x128x128_F8_F8_B16_w2_x4_sk1_slrr_wb32x32_pf3",
+              "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>",
+              "compressor_insert_d512_idx128_rot64_cr2_r8_m64_e64", "indexer_mxfp4_block_scores_h32_d128_nn6_p64",
+              "radix_topk_one_block_decode_mixed_k512_b1024_w64_v0_s0",
+              "_hc_head_reduce_store_kernel", "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT128x464x64",
+              "_gather_draft_sampled_kernel", "_rejection_kernel", "_prepare_dflash_inputs_kernel",
+              "megamoe_prepare_compact_m64_dcu32_pcu8_pc1536_qcu64qcap256_fov_runtime_dyn_tss24652_v13",
+              "ep_combine_intranode_0", "markov_chain_v129280_r256_s5_nrf6", "_zero_kv_blocks_kernel"]
+    rows = kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in decode], spec), rules, default)
+    assert [r["part"] for r in rows] == [
+        "glue", "glue", "dense projections", "dense projections", "norms+elementwise", "dense projections",
+        "norms+elementwise", "dense projections", "KV cache writes", "attention", "dense projections", "dense projections",
+        "norms+elementwise", "router", "router", "router", "MoE fused (dispatch+experts+combine)", "shared expert",
+        "shared expert", "shared expert", "norms+elementwise", "KV cache writes", "indexer+topk", "indexer+topk",
+        "norms+elementwise", "sampling+verification", "sampling+verification", "sampling+verification", "DSpark draft",
+        "DSpark draft", "DSpark draft", "DSpark draft", "glue"]
+    prefill = ["_gather_replay_batch_kernel", "_hash_ids_kernel",
+               "flydsl_bpreshuffle_mxfp8_8w_256x256x128_F8_F8_B16_3x4_row_wb32x32_k5120",
+               "void vllm::deepseek_v4_fused_ops::fusedDeepseekV4FullCacheKernel<c10::BFloat16, true, true, false>",
+               "_sparse_mla_fp8_BLOCK_H_64_ROPE_TAIL_0_LAZY_LOG2_8_ADDR64_1_HEAD_BLOCKS_1",
+               "_Z42gemm_a8w8_mxscale_bpreshuffle_wave8_kernelI56opus_gemm_a8w8_mxscale",
+               "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT192x256x64",
+               "void vllm::moe::topkGatingSoftplusSqrt<6, 384, 4, 8, 64, false, int, int, float>", "_remap_kernel",
+               "megamoe_prepare_compact_m128_dcu32_pcu32_pc1536_qcu192qcap256_fov_runtime_dyn_tss49356_v13",
+               "megamoe_stage1_compact_t128x512x256_afp8ofp8_w8_gm1", "megamoe_stage2_compact_t64x256x256_sbm128_fp8",
+               "ep_combine_intranode_0", "flydsl_bpreshuffle_mxfp8_8w_256x256x128_F8_F8_B16_1x8_row_wb32x32_k5120",
+               "_silu_and_mul_mxfp8_kernel", "flydsl_bpreshuffle_mxfp8_8w_256x256x128_F8_F8_B16_4x4_row_wb32x32_k2304",
+               "_pa_mqa_logits_mxfp4_kernel_NUM_HEADS_32", "_k_norm_rope_mxfp4_cache_kernel_HEAD_SIZE_128",
+               "_hc_head_reduce_store_kernel"]
+    rows = kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in prefill], spec), rules, default)
+    assert [r["part"] for r in rows] == [
+        "glue", "dense projections", "dense projections", "KV cache writes", "attention", "dense projections", "router",
+        "router", "router", "expert dispatch", "routed experts", "routed experts", "expert combine", "shared expert",
+        "shared expert", "shared expert", "indexer+topk", "KV cache writes", "norms+elementwise"]
+    assert spec["holds"]["MoE fused (dispatch+experts+combine)"] == ["routed experts", "expert dispatch", "expert combine"]
+    assert set(spec["holds"]) <= set(spec["rows"]) and spec["step_type_scope"] == "dp"
+    assert re.search(spec["collective_kernel"], "moe_fused_ep8x49_a8w4") and re.search(spec["collective_kernel"], "ep_combine_intranode_0")
+
+
+def test_ts_dp8ep8_parts_mix_round():
+    """parts-ts-dp8ep8.json (hybrid): a TokenSpeed DP8EP8 Mix round (one eager forward of prompt and decode rows, symbols as
+    traced by r9-c-trace at 8ff75853) opens at compute_position_kernel (its _prep_tape_kernel merges into it), its target
+    layers are read by the layer state machine with Petit's three launches; a layer that attends only through the prefill
+    sparse attention stays a layer (not the head); the extend's router GEMM, Engram and window kernels get their parts by
+    symbol; the draft's Petit MoE stays in the draft."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    layer = ["gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "_rmsnorm_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
+             "_rope_inplace_kernel", "_swa_rope_insert", "gluon_dsv4_prefill_sparse_k32_gfx950", "_decode_window_kernel",
+             "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x320x64", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+             "gluon_mm_mxfp8_gfx950", "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
+             "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT192x96x64", "Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU4_VW4",
+             "_sqrt_softplus_topk_kernel", "MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", "MegaMoEStage1",
+             "MegaMoEStage2", "MegaMoECombine", "gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+             "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
+             "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>"]
+    names = (["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"] + layer
+             + ["gluon_mhc_post_gfx950", "_host_mxfp8_row_gather_kernel", "gluon_mm_mxfp8_gfx950", "_normalized_dot_gate_kernel"]
+             + layer + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "Cijk_Alik_Bljk_BBS_lm_head", "gluon_argmax_gfx950",
+                        "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", "MegaMoEStage1", "gluon_dsv4_prefill_gfx950"])
+    rows = kc.assign_parts(kc.classify_by_parts(_rows(names), spec), rules, default)
+    parts = [r["part"] for r in rows]
+    assert parts[:4] == ["glue", "glue", "glue", "norms+elementwise"]
+    n = len(layer)
+    for first in (4, 4 + n + 4):
+        got = parts[first:first + n]
+        assert got[6:8] == ["attention", "attention"]  # prefill sparse attention and the SWA window
+        assert got[5] == "KV cache writes"
+        assert got[14:17] == ["router", "router", "router"]
+        assert got[17:22] == ["expert dispatch"] * 3 + ["routed experts", "expert combine"]
+        assert got[22:26] == ["shared expert"] * 4
+        assert "sampling+verification" not in got
+    assert parts[4 + n + 1:4 + n + 4] == ["dense projections"] * 3  # Engram
+    assert parts[-8:] == ["norms+elementwise", "norms+elementwise", "sampling+verification", "sampling+verification",
+                          "sampling+verification", "DSpark draft", "DSpark draft", "DSpark draft"]
+    assert "other" not in parts
+    assert re.search(spec["collective_kernel"], "MegaMoEStage1") and re.search(spec["collective_kernel"], "MegaMoECombine")
+    assert spec["anchor_merge_us"] == 1000 and "KV cache writes" in spec["rows"]
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]

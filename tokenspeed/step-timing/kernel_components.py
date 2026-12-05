@@ -136,7 +136,10 @@ K2_SERVED = ["sparse MLA", "wo_a/wo_b + attn all-reduce", "mHC seam pre-FFN"]
 RX = {k: re.compile(v) for k, v in {
     "k1": r"^(k1_kernel|front_kernel)\b",
     "k2": r"^attn_wo_kernel\b",
-    "mla": r"selected_attention|_dsv4_sparse_attention_kernel",
+    # gluon_dsv4_prefill*: the prefill sparse attention of an eager Mix round's forward (TokenSpeed DP8EP8, where a Mix
+    # round's layers attend only through it on some layers; without it those layers held no attention and were taken
+    # for the head)
+    "mla": r"selected_attention|_dsv4_sparse_attention_kernel|gluon_dsv4_prefill",
     "index": r"_compressor_|_pack_index_queries|index_topk|index_block_max|_global_slots|_group_slots|^_pack_kernel"
              r"|gemv_a16w16|_rope_inplace_kernel",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
