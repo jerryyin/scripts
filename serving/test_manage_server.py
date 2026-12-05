@@ -320,6 +320,23 @@ class ManageServerPortTest(unittest.TestCase):
             recipe = json.loads(summary["records"]["recipe_argv"]["output"].splitlines()[-1])
             self.assertEqual(recipe["service"]["env"]["UMBP_DRAM_CAPACITY"], "4096")
 
+    def test_the_vllm_dep8_c1024_job_checks_its_kv_pool_against_the_toolkits_table(self) -> None:
+        """agentic-vllm-dep8-c1024 has its measured vLLM pool in the toolkit's kv-capacity table (an engine entry),
+        so its emitted job's KV check reads that table and layout instead of amd-tracking's, which has none."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--config",
+                 str(HERE / "config/deepseek-v4.1-flash/agentic-vllm-dep8-c1024.json"), "--recipe-root",
+                 str(HERE / "recipes"), "--model-path", "/m", "--tokenspeed-source", str(AMD), "--inferencex",
+                 str(tmp / "infx"), "--run-dir", str(tmp / "run"), "--emit-job", str(tmp / "job.sh"),
+                 "--server-port", "32600", "--client", "smoke"], env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertIn(f"--kv-table {HERE / 'config/kv-capacity/deepseek-v4.1-flash.json'}", job)
+            self.assertIn("--kv-layout agentic-vllm-dep8-c1024", job)
+
     def test_amd_trackings_tokenspeed_dp2tp2_configurations_emit_jobs(self) -> None:
         """The port emits a TokenSpeed job for amd-tracking's DP2TP2 configurations (default recipe root), whose
         SMG_ZMQ_SOCKET_DIR is below the job's TMPDIR unless the environment sets one."""
