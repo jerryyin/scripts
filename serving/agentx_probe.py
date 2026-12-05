@@ -1327,13 +1327,14 @@ RECIPE_WINDOW_RULE = "completed"
 RECIPE_METRICS = (*METRICS, *SIDE_METRICS)
 LOWER_IS_BETTER = ("ttft_p90", "itl_p50")
 CALIBRATIONS = ("concurrency", "regime", "none")
-COLLAPSE_TTFT_P90_S = 600.0  # a window's P90 TTFT above which the server looks collapsing (b7: 1,258-1,607 s; others <= 203 s)
+COLLAPSE_TTFT_P90_S = 600.0  # a window's P90 TTFT above which the server looks collapsing (most requests queued)
 FULL_POINT_PROFILE_S = 3630.0  # a full point's profile: 3600 s and InferenceX's 30 s grace (published duration_s 3,625.9-3,630.0)
 
 
 def is_collapsing(regime: str | None) -> bool:
-    """A regime label names a collapsing server (most requests queued, a few running: b7's DEP8 C=1024) when it
-    contains "collapsing"; calibrating across that line fails (r9-b-records: orders of magnitude at C=1024)."""
+    """A regime label names a collapsing server (most requests queued, a few running) when it contains
+    "collapsing"; calibrating across that line fails (a collapsing and a healthy point's window / hour ratios differ
+    by orders of magnitude)."""
     return bool(regime) and "collapsing" in regime
 
 

@@ -1266,9 +1266,9 @@ def pressure(events, windows, extra=(), budget=None):
 def pressure_running_notes(res, events, windows, interval):
     """One note per window and rank whose request slots ("running", read from Decode lines) do not describe the
     steady state: a prefill-bound rank, whose Decode lines x interval (the decode-only rounds they stand for) are
-    fewer than its Prefill + Mix lines (r9-c384: 244 Decode lines against 8,981 Prefill/Mix lines at interval 1, so
-    "running" 60 / 81 came from the ramp and drain while the steady state held 138). The note gives the Prefill/Mix
-    lines' #running-req median/max (every round logs its resident requests) beside the Decode lines'."""
+    fewer than its Prefill + Mix lines (its Decode lines, and so "running", come from the ramp and drain, not the
+    steady state). The note gives the Prefill/Mix lines' #running-req median/max (every round logs its resident
+    requests) beside the Decode lines'."""
     pm = {}
     for name, e in in_windows(events, windows, ("Prefill", "Mix")):
         if "running" in e:
