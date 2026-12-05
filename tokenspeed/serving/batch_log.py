@@ -133,15 +133,17 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with #new-token == G nearest in time within --grid-tol-s (default 3) gives grid_new_token, grid_new_seq,
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
-       batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--out-json PATH]
-           one row per batch line in [START, END) (round_rows): rank, kind, utc, step_ms (the gap to the rank's next
-           batch line: the round's time when every round is logged, i.e. at --decode-log-interval 1; None for the
-           rank's last line in the window), running, new_seq, new_token, cached_token, avg_seq_len, queue,
-           decode_rows (#running-req - #new-seq on a Prefill/Mix line, #running-req on a Decode line), prompt_tokens
-           (a Prefill/Mix line's #new-token less N verify rows per decode row, with --verify-rows N: the prompt
-           tokens the round computed; 0 on a Decode line) and peer_kinds (per kind, how many other ranks logged a
-           line of that kind within --peer-tol-ms of this one: whether the ranks ran the same kind of round in
-           lockstep). step_proxy.py measure reads its step kinds from these rows.
+       batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
+           one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
+           dp_rounds: every rank's line within --peer-tol-ms of the round's first line), step_ms (the round's time,
+           dp_rounds: the gap between the dispatches of rounds i+LAG and i+LAG+1, --lag 1 by default, ROUND_LAG; the
+           round's time when every round is logged, i.e. at --decode-log-interval 1; None when the log ends first),
+           running, new_seq, new_token, cached_token, avg_seq_len, queue, decode_rows (#running-req - #new-seq on a
+           Prefill/Mix line, #running-req on a Decode line), prompt_tokens (a Prefill/Mix line's #new-token less N
+           verify rows per decode row, with --verify-rows N: the prompt tokens the round computed; 0 on a Decode line)
+           and peer_kinds (per kind, how many other ranks' lines of that kind the round holds: whether the ranks ran
+           the same kind of round in lockstep). step_proxy.py measure reads its step kinds from these rows, and
+           e2e_decompose.py --step-kinds its rounds from dp_rounds.
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -336,45 +338,61 @@ def batch_lines(events, start, end):
                    and start <= e["ts"] < end), key=lambda e: e["ts"])
 
 
-def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02):
+# TokenSpeed writes a round's batch line when it dispatches the round, and its overlap scheduler dispatches round i+1
+# once round i-1's results are in: the gap after round i+1's line is round i's GPU time (at DP8 C=1024 the gap after
+# the first Mix line that follows decode rounds is decode-sized, 92.2 ms, the gap after the next one Mix-sized,
+# 151.0 ms, over 602 transitions). Every reader of a round's time takes this lag (dp_rounds).
+ROUND_LAG = 1
+ROUND_LINE_KINDS = ("Prefill", "Mix", "Decode")
+
+
+def dp_rounds(events, tol_s=0.02, lag=ROUND_LAG):
+    """The attention-DP rounds of a log, the one pairing and timing of rounds: every rank's Prefill/Mix/Decode lines in
+    time order (log order on ties) paired into rounds by prefill_round_clusters (a rank's line within tol_s of the
+    round's first line; the ranks dispatch a round within a millisecond of each other), each round timed by the gap
+    between the dispatches of rounds i+lag and i+lag+1 (ROUND_LAG; lag 0: the gap after the round's own lines, which
+    under TokenSpeed's overlap scheduler is the previous round's time). Returns [{"ts": the round's first line,
+    "lines": {rank: line}, "ms": its time, None when the log ends first}]. Every round is seen only when every round
+    is logged (--decode-log-interval 1); above 1 a logged round's gap can hold unlogged decode-only rounds."""
+    lines = sorted((e for e in events if e.get("kind") in ROUND_LINE_KINDS and e.get("ts") is not None),
+                   key=lambda e: e["ts"])
+    clusters = prefill_round_clusters(lines, tol_s)
+    starts = [c[0] for c in clusters]
+    out = []
+    for i, (t, by, _) in enumerate(clusters):
+        j = i + lag
+        out.append({"ts": t, "lines": by, "ms": (starts[j + 1] - starts[j]) * 1e3 if j + 1 < len(starts) else None})
+    return out
+
+
+def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_LAG):
     """One row per Prefill/Mix/Decode line in [start, end), in time order (the `rounds` mode): the line's fields,
-    step_ms = the gap to the same rank's next batch line in the window (None for its last), decode_rows,
-    prompt_tokens (with verify_rows: #new-token - verify_rows x decode_rows on a Prefill/Mix line, 0 on a Decode
-    line; None without verify_rows) and peer_kinds {kind: other ranks with a line of that kind within peer_tol_s}."""
-    lines = batch_lines(events, start, end)
-    by_rank = collections.defaultdict(list)
-    for e in lines:
-        by_rank[e["dp_rank"]].append(e)
-    nxt = {}
-    for rank_lines in by_rank.values():
-        for a, b in zip(rank_lines, rank_lines[1:]):
-            nxt[id(a)] = b["ts"]
-    times = {}
-    for kind in ("Prefill", "Mix", "Decode"):
-        pts = [(e["ts"], e["dp_rank"]) for e in lines if e["kind"] == kind]
-        times[kind] = ([t for t, _ in pts], [r for _, r in pts])
-    import bisect
+    round (the index of its dp_rounds round over all of events, paired within peer_tol_s), step_ms = that round's
+    time (dp_rounds at lag; lines after `end` time the window's last rounds), decode_rows, prompt_tokens (with
+    verify_rows: #new-token - verify_rows x decode_rows on a Prefill/Mix line, 0 on a Decode line; None without
+    verify_rows) and peer_kinds {kind: the other ranks' lines of that kind in the same round}."""
     rows = []
-    for e in lines:
-        rank, kind = e["dp_rank"], e["kind"]
-        running, new_seq = e.get("running", 0), e.get("new_seq", 0)
-        decode_rows = running if kind == "Decode" else max(running - new_seq, 0)
-        if verify_rows is None:
-            prompt = None
-        else:
-            prompt = 0 if kind == "Decode" else max(e.get("new_token", 0) - verify_rows * decode_rows, 0)
-        peers = {}
-        for k, (ts, rs) in times.items():
-            lo, hi = bisect.bisect_left(ts, e["ts"] - peer_tol_s), bisect.bisect_right(ts, e["ts"] + peer_tol_s)
-            peers[k] = len({r for r in rs[lo:hi] if r != rank})
-        t_next = nxt.get(id(e))
-        rows.append({"rank": rank, "kind": kind, "ts": e["ts"],
-                     "utc": dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                     "step_ms": None if t_next is None else (t_next - e["ts"]) * 1e3,
-                     "running": running, "new_seq": new_seq, "new_token": e.get("new_token"),
-                     "cached_token": e.get("cached_token"), "avg_seq_len": e.get("avg_seq_len"),
-                     "queue": e.get("queue"), "decode_rows": decode_rows, "prompt_tokens": prompt,
-                     "peer_kinds": peers})
+    for k, rnd in enumerate(dp_rounds(events, peer_tol_s, lag)):
+        for e in rnd["lines"].values():
+            if not (start <= e["ts"] < end):
+                continue
+            rank, kind = e["dp_rank"], e["kind"]
+            running, new_seq = e.get("running", 0), e.get("new_seq", 0)
+            decode_rows = running if kind == "Decode" else max(running - new_seq, 0)
+            if verify_rows is None:
+                prompt = None
+            else:
+                prompt = 0 if kind == "Decode" else max(e.get("new_token", 0) - verify_rows * decode_rows, 0)
+            peers = {x: sum(1 for r, o in rnd["lines"].items() if r != rank and o["kind"] == x)
+                     for x in ROUND_LINE_KINDS}
+            rows.append({"rank": rank, "kind": kind, "ts": e["ts"],
+                         "utc": dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                         "round": k, "step_ms": rnd["ms"],
+                         "running": running, "new_seq": new_seq, "new_token": e.get("new_token"),
+                         "cached_token": e.get("cached_token"), "avg_seq_len": e.get("avg_seq_len"),
+                         "queue": e.get("queue"), "decode_rows": decode_rows, "prompt_tokens": prompt,
+                         "peer_kinds": peers})
+    rows.sort(key=lambda r: r["ts"])
     return rows
 
 
@@ -385,13 +403,17 @@ def rounds_main(argv):
     ap.add_argument("log")
     ap.add_argument("--window", required=True, help="START,END (ISO 8601; UTC without an offset)")
     ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (speculative verify rows)")
-    ap.add_argument("--peer-tol-ms", type=float, default=20.0)
+    ap.add_argument("--peer-tol-ms", type=float, default=20.0,
+                    help="a rank's line within this of a round's first line is in that round (dp_rounds)")
+    ap.add_argument("--lag", type=int, default=ROUND_LAG, choices=(0, 1),
+                    help="1 (default, ROUND_LAG): a round's time is the gap after the next round's dispatch "
+                         "(TokenSpeed's overlap scheduler); 0: the gap after its own lines")
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
     apply_record_time_zone(a, [a.log])
     _, start, end = closed_window(ap, "rounds=" + a.window)
-    rows = round_rows(engine_events(a, [a.log]), start, end, a.verify_rows, a.peer_tol_ms / 1e3)
+    rows = round_rows(engine_events(a, [a.log]), start, end, a.verify_rows, a.peer_tol_ms / 1e3, a.lag)
     text = json.dumps(rows, indent=1)
     if a.out_json:
         with open(a.out_json, "w") as fh:

@@ -659,22 +659,28 @@ if __name__ == "__main__":
 
 
 def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_peers() -> None:
-    """Two ranks in lockstep: a Mix round (87 decode rows beside a 2,038-token chunk, 150 ms), then a decode-only
-    round on rank 0 while rank 1 prefills (40 ms), then a Decode round of both."""
+    """Two ranks in lockstep: a Mix round (87 decode rows beside a 2,038-token chunk), then a decode-only round on rank
+    0 while rank 1 prefills, then a Decode round of both, dispatched 150 and 40 ms apart. Each line's round and the
+    round's time come from dp_rounds: at --lag 0 the gap after the round's own lines, at the default lag 1 (ROUND_LAG,
+    TokenSpeed's overlap scheduler) the gap after the next round's lines, so the Mix round's time is the 40 ms gap."""
     lines = [batch(T, "Mix", 0, new_seq=1, new_token=2560, running_req=88, cached_token=109000),
              batch(T + 0.002, "Mix", 1, new_seq=2, new_token=2560, running_req=89),
              batch(T + 0.150, "Decode", 0, running_req=87, seq=128000.5),
              batch(T + 0.151, "Prefill", 1, new_seq=1, new_token=900, running_req=88),
              batch(T + 0.190, "Decode", 0, running_req=87, seq=128004.0),
              batch(T + 0.191, "Decode", 1, running_req=87, seq=127000.0)]
+    runs = {}
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
         log.write_text("".join(lines))
-        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rounds", str(log), "--window",
-                              f"{ts(T)},{ts(T + 1)}", "--verify-rows", "6"], capture_output=True, text=True, check=True)
-    rows = json.loads(out.stdout)
-    assert [(r["rank"], r["kind"]) for r in rows] == [(0, "Mix"), (1, "Mix"), (0, "Decode"), (1, "Prefill"),
-                                                      (0, "Decode"), (1, "Decode")]
+        for lag in (None, "0"):
+            out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rounds", str(log), "--window",
+                                  f"{ts(T)},{ts(T + 1)}", "--verify-rows", "6"] + (["--lag", lag] if lag else []),
+                                 capture_output=True, text=True, check=True)
+            runs[lag] = json.loads(out.stdout)
+    rows = runs["0"]
+    assert [(r["rank"], r["kind"], r["round"]) for r in rows] == [(0, "Mix", 0), (1, "Mix", 0), (0, "Decode", 1),
+                                                                  (1, "Prefill", 1), (0, "Decode", 2), (1, "Decode", 2)]
     m0, m1, d0, p1, e0, e1 = rows
     assert abs(m0["step_ms"] - 150.0) < 1e-3 and m0["decode_rows"] == 87 and m0["prompt_tokens"] == 2560 - 6 * 87
     assert m1["decode_rows"] == 87 and m1["prompt_tokens"] == 2038 and m0["cached_token"] == 109000
@@ -682,3 +688,12 @@ def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_pee
     assert d0["decode_rows"] == 87 and d0["prompt_tokens"] == 0 and d0["peer_kinds"]["Prefill"] == 1
     assert abs(d0["step_ms"] - 40.0) < 1e-3 and e0["step_ms"] is None and e0["avg_seq_len"] == 128004.0
     assert p1["prompt_tokens"] == 900 - 6 * 87
+    lag1 = runs[None]
+    assert [r["round"] for r in lag1] == [r["round"] for r in rows]
+    assert abs(lag1[0]["step_ms"] - 40.0) < 1e-3 and abs(lag1[1]["step_ms"] - 40.0) < 1e-3
+    assert lag1[2]["step_ms"] is None and lag1[4]["step_ms"] is None
+    # the rows of a window take their time from rounds after it: the Mix round alone in the window, lag 1
+    ev = batch_log.parse_lines(lines)
+    only = batch_log.round_rows(ev, T, T + 0.1, 6)
+    assert len(only) == 2 and abs(only[0]["step_ms"] - 40.0) < 1e-3
+    assert batch_log.ROUND_LAG == 1 and [r["ms"] is None for r in batch_log.dp_rounds(ev, lag=0)] == [False, False, True]
