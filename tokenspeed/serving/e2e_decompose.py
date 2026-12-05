@@ -90,6 +90,12 @@ bins with too few rounds or on one side only.
 table and the achieved acceptance over the requests of the AIPerf export (--intvty-export, default the
 --window-from-aiperf file), with a batch-2 term for overlapping requests; see predict_intvty.
 
+--step-kinds (instead of a decomposition; per --log a window, every round logged): the window as a few kinds of
+attention-DP round (prefill / mixed / decode, binned by decode requests, padded graph batch and context) with their
+share of rank time, step ms, per-rank shapes, prefilled requests (--step-kinds-spans), lockstep, stability over thirds,
+a mixed kind's decode-row share (log model; with --step-kinds-trace a kernel trace's part model) and, with
+--step-kinds-spec, the step-proxy-spec/1 JSON a step proxy reads; see step_kinds and step_kinds_spec.
+
 --samples SAMPLES_JSONL (repeatable; amd-tracking apps/shared/gpu_admission.py samples, e.g. the load window's
 and the measurement window's) adds gpu_activity to every stall record: the per-GPU activity, state and timeline
 of profiling/gpu_activity.py for three windows, before_prefill (--samples-window s before the last Prefill/Mix
@@ -1854,6 +1860,559 @@ def step_compare_markdown(res):
     return "\n".join(out) + "\n"
 
 
+# --step-kinds: one serving window as a few kinds of attention-DP round, with their share of rank time (the weights of a
+# step proxy's estimate of a change's full-run effect) and the shapes a proxy must reproduce
+STEP_KIND_DECODE_EDGES = (16, 32, 64, 128, 168)  # decode-only bins: the padded graph batch (--cudagraph-capture-sizes)
+STEP_KIND_MIX_EDGES = (20, 40, 70, 100)          # mixed bins: decode requests per rank (median over the ranks)
+STEP_KIND_CLASS = {"Prefill": "prefill", "Mix": "mixed", "Decode": "decode"}
+STEP_KIND_DECODE_ROW_KERNELS = r"^gluon_dsv41_selected_attention_gfx950$"
+STEP_KIND_PROMPT_KERNELS = r"^gluon_dsv4_prefill|^_prefill_indices_kernel$"
+# parts whose work is per decoding request (its context): in a mixed round its decode rows cost what they cost in a
+# decode-only step; the other parts run every row of the round alike (MoE, dense, norms, peer wait)
+STEP_KIND_REQUEST_PARTS = ("attention", "indexer+topk", "KV cache writes", "sampling+verification", "DSpark draft")
+
+
+def _graph_bin(n, edges):
+    """'gE': the smallest edge E >= n (the graph a decode-only round of n requests per rank replays); '>LAST' above."""
+    for e in edges:
+        if n <= e:
+            return f"g{e}"
+    return f"g>{edges[-1]}"
+
+
+def _mix_bin(n, edges):
+    lo = 0
+    for e in edges:
+        if n < e:
+            return f"d{lo}-{e - 1}"
+        lo = e
+    return f"d{lo}+"
+
+
+def _ctx_label(n):
+    return "cnone" if n is None else "c" + ctx_bucket(n)
+
+
+def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_age_s=30.0):
+    """The attention-DP rounds dispatched in window=(t0, t1): every rank's Prefill/Mix/Decode lines paired into rounds
+    (batch_log.prefill_round_clusters: a rank's line within tol_s of the round's first line; the ranks dispatch a round
+    within a millisecond of each other). A round's time is the gap between two round dispatches: TokenSpeed writes a
+    round's line when it dispatches the round, and its overlap scheduler dispatches round i+1 once round i-1's results
+    are in, so the gap after round i+lag's dispatch is round i's GPU time at lag=1 (lag=0: the gap after its own line,
+    e2e_decompose --step-table's convention). Per rank and round: class (prefill: every row extends; mixed: decode rows
+    ride along; decode: a decode-only round), decode requests (#running-req, less #new-seq on a Prefill/Mix line),
+    their context (a Decode line's avg_seq_len, the mean tokens per running request; on a Prefill/Mix line the rank's
+    Decode lines' avg_seq_len interpolated in time, None when its nearest Decode line is over max_context_age_s away),
+    prompt tokens computed (#new-token less verify_rows per decode
+    request), prefill requests (#new-seq), #cached-token and #queue-req. Only every round's line gives every round
+    (--decode-log-interval 1); above 1 the decode-only rounds between Decode lines are not seen."""
+    lines = sorted((e for e in events if e.get("kind") in STEP_KIND_CLASS and e.get("ts") is not None),
+                   key=lambda e: e["ts"])
+    from batch_log import prefill_round_clusters
+    clusters = prefill_round_clusters(lines, tol_s)
+    dec = collections.defaultdict(lambda: ([], []))
+    for e in lines:
+        if e["kind"] == "Decode" and e.get("avg_seq_len") is not None:
+            dec[e["dp_rank"]][0].append(e["ts"]); dec[e["dp_rank"]][1].append(e["avg_seq_len"])
+
+    def context(rank, t):
+        ts, vs = dec.get(rank, ([], []))
+        if not ts:
+            return None
+        k = bisect.bisect_left(ts, t)
+        near = min(abs(t - ts[k - 1]) if k else math.inf, abs(ts[k] - t) if k < len(ts) else math.inf)
+        if near > max_context_age_s:
+            return None
+        if k == 0:
+            return vs[0]
+        if k == len(ts) or ts[k] == ts[k - 1]:
+            return vs[k - 1]
+        return vs[k - 1] + (vs[k] - vs[k - 1]) * (t - ts[k - 1]) / (ts[k] - ts[k - 1])
+
+    starts = [c[0] for c in clusters]
+    out = []
+    for i, (t, by, _) in enumerate(clusters):
+        if not (window[0] <= t < window[1]):
+            continue
+        j = i + lag
+        ms = (starts[j + 1] - starts[j]) * 1e3 if j + 1 < len(starts) else None
+        ranks = {}
+        for r, e in by.items():
+            cls = STEP_KIND_CLASS[e["kind"]]
+            if cls == "decode":
+                d, p, ns, c, cached = e.get("running", 0), 0, 0, e.get("avg_seq_len"), 0
+            else:
+                ns = e.get("new_seq", 0); d = max(e.get("running", 0) - ns, 0)
+                p = max(e.get("new_token", 0) - verify_rows * d, 0)
+                c = context(r, e["ts"]) if d else None; cached = e.get("cached_token", 0)
+            ranks[r] = {"class": cls, "decode": d, "context": c, "prompt_tokens": p, "new_seq": ns,
+                        "new_token": e.get("new_token", 0) if cls != "decode" else 0, "cached_token": cached,
+                        "queue": e.get("queue"), "running": e.get("running", 0)}
+        out.append({"ts": t, "ms": ms, "ranks": ranks, "spread_ms": (max(e["ts"] for e in by.values()) - t) * 1e3})
+    return out
+
+
+def joint_class(ranks):
+    """A round's class over its ranks: mixed when any rank's line is a Mix line or prefill and decode-only lines meet
+    (the round carries prompt tokens and decode rows), prefill when every line extends only, else decode."""
+    cls = {x["class"] for x in ranks.values()}
+    if "mixed" in cls or ("prefill" in cls and "decode" in cls):
+        return "mixed"
+    return "prefill" if "prefill" in cls else "decode"
+
+
+def round_kind(rnd, decode_edges=STEP_KIND_DECODE_EDGES, mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0):
+    """The kind name of one round: 'stall' when its time is above stall_ms (not a step: host or collective stalls);
+    decode rounds 'dec-gE-cCTX' by the padded graph batch of the rank with the most requests (DP ranks step together, so
+    the round lasts as long as its slowest rank) and that context bucket; mixed rounds 'mix-dLO-HI-cCTX' by the median
+    decode requests over the ranks and the largest context; 'prefill' for a round in which every row extends."""
+    if rnd["ms"] is not None and rnd["ms"] > stall_ms:
+        return "stall"
+    j = joint_class(rnd["ranks"]); xs = list(rnd["ranks"].values())
+    ctx = max((x["context"] for x in xs if x["decode"] and x["context"] is not None), default=None)
+    if j == "decode":
+        return f"dec-{_graph_bin(max(x['decode'] for x in xs), decode_edges)}-{_ctx_label(ctx)}"
+    if j == "mixed":
+        return f"mix-{_mix_bin(statistics.median(x['decode'] for x in xs), mix_edges)}-{_ctx_label(ctx)}"
+    return "prefill"
+
+
+def _dist(v):
+    return {"p10": percentile(v, .1), "median": percentile(v, .5), "p90": percentile(v, .9),
+            "mean": statistics.mean(v) if v else None, "n": len(v)}
+
+
+def step_kind_summary(rounds, span_s, verify_rows=6, requests=None):
+    """One kind's figures over its rounds: rounds, share of the window's rank time, step ms, and the per-rank shapes
+    (decode requests per rank and the most on one rank, their context, prompt tokens and prefill requests per rank-step,
+    verify rows, queue); requests (span records assigned to the kind's rounds) give the prefilled requests' prompt
+    length and prefix-cache share, the batch lines' #cached-token its lower bound."""
+    ms = [r["ms"] for r in rounds]
+    xs = [x for r in rounds for x in r["ranks"].values()]
+    dec = [x["decode"] for x in xs]
+    ctx = [x["context"] for x in xs if x["decode"] and x["context"] is not None]
+    pre = [x for x in xs if x["class"] != "decode"]
+    cached = sum(x["cached_token"] for x in pre); computed = sum(x["prompt_tokens"] for x in pre)
+    out = {"rounds": len(rounds), "time_s": sum(ms) / 1e3, "share_of_rank_time": sum(ms) / 1e3 / span_s,
+           # rounds x median step: the share where a logged round's gap may hold unlogged rounds (interval > 1)
+           "share_rounds_x_median": len(ms) * statistics.median(ms) / 1e3 / span_s if ms else 0.0,
+           "step_ms": _dist(ms),
+           "decode_requests_per_rank": _dist(dec),
+           "decode_requests_max_rank": _dist([max(x["decode"] for x in r["ranks"].values()) for r in rounds]),
+           "decode_context_tokens": _dist(ctx),
+           "verify_rows_per_rank": _dist([verify_rows * d for d in dec]),
+           "prefill_tokens_per_step": _dist([x["prompt_tokens"] for x in pre]) if pre else _dist([0]),
+           "prefill_requests_per_step": _dist([x["new_seq"] for x in pre]) if pre else _dist([0]),
+           "prefill_tokens_sum_over_ranks": _dist([sum(x["prompt_tokens"] for x in r["ranks"].values()) for r in rounds]),
+           "prefill_cached_share_batch_lines": cached / (cached + computed) if cached + computed else None,
+           "queue_per_rank": _dist([x["queue"] for x in xs if x["queue"] is not None]),
+           "running_per_rank": _dist([x["running"] for x in xs]),
+           "ranks_with_line": _dist([len(r["ranks"]) for r in rounds])}
+    if requests is not None:
+        prompt = [q["prompt_tokens"] for q in requests]; hit = sum(q["cached_tokens"] for q in requests)
+        out["prefilled_requests"] = {"n": len(requests), "prompt_tokens": _dist(prompt),
+                                     "prefix_hit_share": hit / sum(prompt) if sum(prompt) else None}
+    return out
+
+
+def _span_requests(spans_path, window):
+    """(scheduled epoch s, prompt tokens, cached tokens) of each OTLP request span (serving/otlp_sink.py span_records)
+    scheduled in window."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "serving"))
+    from pathlib import Path
+    from otlp_sink import span_records
+    out = []
+    for s in span_records(Path(spans_path))[0]:
+        t = s["events"].get("scheduled"); a = s["attributes"]
+        if t is None or a.get("gen_ai.usage.input_tokens") is None:
+            continue
+        t = t / 1e9
+        if window[0] <= t < window[1]:
+            out.append((t, int(a["gen_ai.usage.input_tokens"]), int(a.get("tokenspeed.prompt_cached_tokens") or 0)))
+    return sorted(out)
+
+
+def trace_mix_split(trace_json, decode_row_kernels=STEP_KIND_DECODE_ROW_KERNELS, prompt_kernels=STEP_KIND_PROMPT_KERNELS,
+                    request_parts=STEP_KIND_REQUEST_PARTS):
+    """A kernel trace's split of the prefill-carrying (Mix) step: kernel_components.py --trace's aggregate (its
+    prefill-carrying and decode-only steps and per-symbol totals). Per prefill-carrying step: wall ms, the ms of the
+    kernels that only decode rows run (decode_row_kernels, e.g. the decode sparse attention), of those only prompt
+    tokens run (prompt_kernels) and the rest (every row: MoE, dense, norms, peer wait); the decode-only step's wall
+    and parts; and kernel_components' attribution model (a Mix round's decode rows cost a decode-only step's parts:
+    the upper end). Shares are of the prefill-carrying step's wall."""
+    import re
+    agg = json.load(open(trace_json))["aggregate"]
+    pc, do = agg["by_type"].get("prefill-carrying"), agg["by_type"].get("decode-only")
+    if not pc or not pc.get("steps"):
+        return None
+    n = pc["steps"]; wall = pc["wall_ms"] / n
+    dr, pr, rest, dr_do = 0.0, 0.0, 0.0, 0.0
+    for s in agg.get("symbols", []):
+        if s["step_type"] == "decode-only" and re.search(decode_row_kernels, s["kernel"]):
+            dr_do += s["total_ms"]
+        if s["step_type"] != "prefill-carrying":
+            continue
+        if re.search(decode_row_kernels, s["kernel"]):
+            dr += s["total_ms"]
+        elif re.search(prompt_kernels, s["kernel"]):
+            pr += s["total_ms"]
+        else:
+            rest += s["total_ms"]
+    dstep = do["wall_ms"] / do["steps"] if do and do.get("steps") else None
+    dshape = ((do or {}).get("shape") or {}).get("decode_requests") or {}
+    return {"source": os.path.basename(trace_json), "prefill_carrying_steps": n, "step_wall_ms": wall,
+            "mix_parts_ms_per_step": {k: v / n for k, v in pc.get("parts", {}).items()},
+            "decode_only_parts_ms_per_step": {k: v / do["steps"] for k, v in (do or {}).get("parts", {}).items()}
+            if dstep else {},
+            "decode_only_requests_mean": dshape.get("mean"), "request_parts": list(request_parts),
+            "decode_row_kernel_ms_per_decode_only_step": dr_do / do["steps"] if dstep else None,
+            "decode_row_kernels": decode_row_kernels, "prompt_kernels": prompt_kernels,
+            "decode_row_kernel_ms_per_step": dr / n, "prompt_kernel_ms_per_step": pr / n,
+            "shared_kernel_ms_per_step": rest / n, "idle_ms_per_step": pc.get("idle_ms", 0.0) / n,
+            "decode_row_kernel_share": dr / n / wall, "prompt_kernel_share": pr / n / wall,
+            "decode_only_steps": do["steps"] if do else 0, "decode_only_step_wall_ms": dstep,
+            "decode_requests_per_decode_only_step": (do.get("shape") or {}).get("decode_requests") if do else None,
+            "attribution_upper_share": min(dstep / wall, 1.0) if dstep else None}
+
+
+def trace_decode_share(trace, decode, prompt, verify_rows=6):
+    """A mixed step's decode-row share under the trace's part model (share, the decode rows' ms per part, and the
+    decode-row-only kernels' share at this decode count): per-request parts (trace["request_parts"]) at the
+    traced decode-only step's ms scaled by decode / its mean decode requests (at most the mixed step's own ms of the
+    part), every other part at the mixed step's ms times the decode rows' share of the round's rows
+    (verify_rows x decode / (verify_rows x decode + prompt)); over the traced mixed step's wall."""
+    if not trace or not trace.get("decode_only_requests_mean") or not trace.get("mix_parts_ms_per_step"):
+        return None
+    scale = decode / trace["decode_only_requests_mean"]
+    rows = verify_rows * decode / max(verify_rows * decode + prompt, 1)
+    parts = {}
+    for part, mix_ms in trace["mix_parts_ms_per_step"].items():
+        if part in trace["request_parts"]:
+            parts[part] = min(trace["decode_only_parts_ms_per_step"].get(part, 0.0) * scale, mix_ms)
+        else:
+            parts[part] = mix_ms * rows
+    kern = trace.get("decode_row_kernel_ms_per_decode_only_step")
+    return {"share": min(sum(parts.values()) / trace["step_wall_ms"], 1.0), "parts_ms": parts,
+            "decode_row_kernels_share": None if kern is None else
+            min(kern * scale, trace["decode_row_kernel_ms_per_step"]) / trace["step_wall_ms"],
+            "rows_share": rows, "request_scale": scale}
+
+
+def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
+               mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
+               interval=1, kinds_from=None):
+    """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
+    jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
+    covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
+    dispatch spread, rounds whose ranks' own classes differ), stability (each third of the window), the lag check (the
+    gap after the first mixed round following a decode round, at lag 0 and 1: a decode-sized gap at lag 0 shows the
+    one-round lag), and per mixed kind its decode rows' share of the step under the log model (the prompt tokens at the
+    window's prompt-only full-budget round cost per token; the rest of the step is the decode rows'). spans: OTLP span
+    records (scheduled, prompt, cached) to assign each prefilled request to the round that took its first chunk (the
+    last round dispatched at or before its `scheduled` event, or the next non-decode round); finished: request_lines finished events (prompt and cached tokens of the window, by class
+    only). kinds_from: another result's kind names, to give this window's shares of them (a cross-check)."""
+    rounds = [r for r in step_rounds(events, window, tol_s, lag, verify_rows) if r["ms"] is not None]
+    span_s = window[1] - window[0]
+    ranks = sorted({k for r in rounds for k in r["ranks"]})
+    for r in rounds:
+        r["joint"] = joint_class(r["ranks"]); r["kind"] = round_kind(r, decode_edges, mix_edges, stall_ms)
+    req_by_round = collections.defaultdict(list)
+    if spans is not None:
+        starts = [r["ts"] for r in rounds]
+        for t, p, c in spans:
+            # a span's `scheduled` follows the dispatch of the round that takes its first chunk (by under a
+            # millisecond at DP8 C=1024): the last round dispatched at or before it, else the next non-decode one
+            k = max(bisect.bisect_right(starts, t) - 1, 0)
+            while k < len(rounds) and rounds[k]["joint"] == "decode":
+                k += 1
+            if k < len(rounds):
+                req_by_round[k].append({"prompt_tokens": p, "cached_tokens": c})
+    by_kind = collections.defaultdict(list); req_kind = collections.defaultdict(list)
+    for i, r in enumerate(rounds):
+        by_kind[r["kind"]].append(r); req_kind[r["kind"]] += req_by_round.get(i, [])
+    kinds = {k: step_kind_summary(v, span_s, verify_rows, req_kind[k] if spans is not None else None)
+             for k, v in by_kind.items()}
+    for k, v in kinds.items():
+        v["class"] = "stall" if k == "stall" else ("mixed" if k.startswith("mix-") else
+                                                    "decode" if k.startswith("dec-") else "prefill")
+    # classes, jointly and per rank by the rank's own line
+    classes = {}
+    for c in ("prefill", "mixed", "decode", "stall"):
+        idx = [i for i, r in enumerate(rounds) if (r["kind"] == "stall") == (c == "stall")
+               and (c == "stall" or r["joint"] == c)]
+        classes[c] = step_kind_summary([rounds[i] for i in idx], span_s, verify_rows,
+                                       [q for i in idx for q in req_by_round.get(i, [])]
+                                       if spans is not None else None) if idx else {"rounds": 0, "share_of_rank_time": 0.0}
+    per_rank = {}
+    for rk in ranks:
+        t = collections.Counter(); n = collections.Counter()
+        for r in rounds:
+            x = r["ranks"].get(rk); c = "stall" if r["kind"] == "stall" else (x["class"] if x else "no line")
+            t[c] += r["ms"] / 1e3; n[c] += 1
+        per_rank[str(rk)] = {c: {"rounds": n[c], "share_of_rank_time": t[c] / span_s} for c in sorted(t)}
+    # the smallest set of kinds covering the rank time
+    order = sorted((k for k in kinds if k != "stall"), key=lambda k: -kinds[k]["share_of_rank_time"])
+    chosen, cov = [], 0.0
+    for k in order:
+        if cov >= coverage:
+            break
+        chosen.append(k); cov += kinds[k]["share_of_rank_time"]
+    # lockstep
+    same = [r for r in rounds if len({x["class"] for x in r["ranks"].values()}) == 1]
+    lockstep = {"ranks": len(ranks), "rounds": len(rounds),
+                "ranks_with_line": dict(sorted(collections.Counter(len(r["ranks"]) for r in rounds).items())),
+                "rounds_all_lines_same_class": len(same),
+                "time_share_all_lines_same_class": sum(r["ms"] for r in same) / max(sum(r["ms"] for r in rounds), 1e-9),
+                "rank_rounds_class_differs_from_joint": sum(1 for r in rounds for x in r["ranks"].values()
+                                                            if x["class"] != r["joint"]),
+                "dispatch_spread_ms": _dist([r["spread_ms"] for r in rounds if len(r["ranks"]) > 1]),
+                "compositions": dict(collections.Counter(
+                    "".join(sorted(x["class"][0].upper() for x in r["ranks"].values())) for r in rounds).most_common(12))}
+    # stability over thirds of the window
+    thirds = []
+    for q in range(3):
+        a, b = window[0] + q * span_s / 3, window[0] + (q + 1) * span_s / 3
+        rs = [r for r in rounds if a <= r["ts"] < b]; s3 = span_s / 3
+        thirds.append({"start": a, "end": b, "rounds": len(rs),
+                       "class_share": {c: sum(r["ms"] for r in rs if (r["kind"] == "stall" if c == "stall" else
+                                                                   r["kind"] != "stall" and r["joint"] == c)) / 1e3 / s3
+                                       for c in ("prefill", "mixed", "decode", "stall")},
+                       "kind_share": {k: sum(r["ms"] for r in rs if r["kind"] == k) / 1e3 / s3 for k in chosen},
+                       "kind_step_ms_median": {k: percentile([r["ms"] for r in rs if r["kind"] == k], .5) for k in chosen}})
+    # the one-round lag: the gap after the first mixed round that follows a decode round
+    allr = step_rounds(events, window, tol_s, 0, verify_rows)
+    g0, g1 = [], []
+    for i in range(1, len(allr) - 2):
+        if joint_class(allr[i]["ranks"]) == "mixed" and joint_class(allr[i - 1]["ranks"]) == "decode" \
+                and joint_class(allr[i + 1]["ranks"]) == "mixed" and allr[i]["ms"] and allr[i + 1]["ms"]:
+            g0.append(allr[i]["ms"]); g1.append(allr[i + 1]["ms"])
+    lag_check = {"first_mixed_after_decode_n": len(g0), "gap_after_own_line_ms_median": percentile(g0, .5),
+                 "gap_after_next_line_ms_median": percentile(g1, .5),
+                 "decode_class_share_at_lag0": sum(r["ms"] for r in allr if r["ms"] and r["ms"] <= stall_ms
+                                                   and joint_class(r["ranks"]) == "decode") / 1e3 / span_s,
+                 "mixed_class_share_at_lag0": sum(r["ms"] for r in allr if r["ms"] and r["ms"] <= stall_ms
+                                                  and joint_class(r["ranks"]) == "mixed") / 1e3 / span_s}
+    # log model of a mixed round's decode-row part: the prompt tokens cost what a prompt-only full-budget round costs
+    budget = max((x["new_token"] for r in rounds for x in r["ranks"].values()), default=0)
+    po = [r["ms"] for r in rounds if r["kind"] != "stall" and all(x["decode"] == 0 and x["class"] != "decode"
+                                                                  for x in r["ranks"].values())
+          and max(x["new_token"] for x in r["ranks"].values()) == budget]
+    po_ms = percentile(po, .5) if len(po) >= 3 else None
+    model = {"budget_tokens": budget, "prompt_only_full_budget_rounds": len(po), "prompt_only_round_ms_median": po_ms,
+             "prompt_us_per_token": po_ms * 1e3 / budget if po_ms and budget else None}
+    for k, v in kinds.items():
+        if v["class"] == "mixed" and model["prompt_us_per_token"]:
+            prompt_ms = v["prefill_tokens_per_step"]["median"] * model["prompt_us_per_token"] / 1e3
+            v["decode_rows_share_of_step_log_model"] = max(0.0, 1.0 - prompt_ms / v["step_ms"]["median"])
+    out = {"window": list(window), "window_utc": [dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat()
+                                                  .replace("+00:00", "Z") for t in window],
+           "span_s": span_s, "decode_log_interval": interval, "rounds_complete": interval == 1, "lag": lag,
+           "tol_s": tol_s, "verify_rows": verify_rows, "stall_ms": stall_ms, "decode_edges": list(decode_edges),
+           "mix_edges": list(mix_edges), "accounted_share": sum(r["ms"] for r in rounds) / 1e3 / span_s,
+           "classes": classes, "per_rank": per_rank, "kinds": kinds, "chosen": chosen, "coverage": cov,
+           "coverage_target": coverage, "lockstep": lockstep, "thirds": thirds, "lag_check": lag_check,
+           "decode_rows_log_model": model}
+    if finished is not None:
+        fin = [e for e in finished if e.get("kind") == "finished" and e.get("ts") is not None
+               and window[0] <= e["ts"] < window[1] and e.get("prompt_tokens")]
+        p = sum(e["prompt_tokens"] for e in fin); c = sum(e.get("cached_tokens", 0) for e in fin)
+        out["finished_requests"] = {"n": len(fin), "prompt_tokens": _dist([e["prompt_tokens"] for e in fin]),
+                                    "prefix_hit_share": c / p if p else None}
+    if kinds_from:
+        out["shares_of_given_kinds"] = {k: kinds[k]["share_of_rank_time"] if k in kinds else 0.0 for k in kinds_from}
+        out["step_ms_median_of_given_kinds"] = {k: kinds[k]["step_ms"]["median"] if k in kinds else None
+                                                for k in kinds_from}
+    return out
+
+
+def _r(x, nd=1):
+    return None if x is None else round(x, nd)
+
+
+def step_kinds_spec(res, meta, trace=None, cross=None):
+    """The step-proxy-spec/1 document (the interface a step proxy reads) from one step_kinds result: the chosen kinds
+    with their shares and median shapes; meta gives engine, commit, configuration (name and SHA-256), layout, chunk,
+    acceptance, verify rows and the sources; trace (trace_mix_split) and cross ({label: step_kinds result}) are added as
+    extra keys (the kernel-traced split of a mixed step, other runs' shares of the same kinds)."""
+    kinds = []
+    for k in res["chosen"]:
+        v = res["kinds"][k]; pre = v.get("prefilled_requests") or {}
+        d = {"name": k, "type": v["class"],
+             "share_of_rank_time": round(v["share_of_rank_time"], 4), "rounds_per_rank": v["rounds"],
+             "decode_requests_per_rank": _r(v["decode_requests_per_rank"]["median"]),
+             "decode_requests_per_rank_p10_p90": [_r(v["decode_requests_per_rank"]["p10"]),
+                                                  _r(v["decode_requests_per_rank"]["p90"])],
+             "decode_requests_max_rank": _r(v["decode_requests_max_rank"]["median"]),
+             "decode_context_tokens": _r(v["decode_context_tokens"]["median"], 0),
+             "decode_context_tokens_p10_p90": [_r(v["decode_context_tokens"]["p10"], 0),
+                                               _r(v["decode_context_tokens"]["p90"], 0)],
+             "verify_rows_per_rank": _r(v["verify_rows_per_rank"]["median"]),
+             "prefill_tokens_per_step": _r(v["prefill_tokens_per_step"]["median"], 0) if v["class"] != "decode" else 0,
+             "prefill_requests_per_step": _r(v["prefill_requests_per_step"]["median"]) if v["class"] != "decode" else 0,
+             "prefill_prompt_tokens": _r((pre.get("prompt_tokens") or {}).get("median"), 0)
+             if v["class"] != "decode" else 0,
+             "prefill_prefix_hit_share": _r(pre.get("prefix_hit_share"), 4) if v["class"] != "decode" else None,
+             "prefill_prefix_hit_share_batch_lines": _r(v["prefill_cached_share_batch_lines"], 4),
+             "prefilled_requests": pre.get("n", 0),
+             "measured_step_ms": {q: _r(v["step_ms"][q], 2) for q in ("p10", "median", "p90", "mean")}}
+        if v["class"] == "mixed":
+            tm = trace_decode_share(trace, v["decode_requests_per_rank"]["median"],
+                                    v["prefill_tokens_per_step"]["median"], res["verify_rows"])
+            part = tm["share"] if tm else None
+            log_model = v.get("decode_rows_share_of_step_log_model")
+            d["decode_rows_share_of_step"] = _r(part if part is not None else log_model, 3)
+            d["decode_rows_share_of_step_source"] = ("kernel trace, part model (trace_decode_share)" if part is not None
+                                                     else "server log model (prompt at the prompt-only round's cost)")
+            d["decode_rows_share_of_step_range"] = {
+                "decode_row_kernels_only": _r(tm["decode_row_kernels_share"], 3) if tm else None,
+                "trace_part_model": _r(part, 3), "log_model": _r(log_model, 3),
+                "trace_attribution_upper": _r(trace["attribution_upper_share"], 3) if trace else None}
+            if tm:
+                d["decode_rows_part_ms_traced"] = {p: _r(x, 2) for p, x in tm["parts_ms"].items()}
+        if cross:
+            d["cross_check_share"] = {lb: _r(c["shares_of_given_kinds"].get(k), 4) for lb, c in cross.items()}
+            d["cross_check_step_ms_median"] = {lb: _r(c["step_ms_median_of_given_kinds"].get(k), 2)
+                                               for lb, c in cross.items()}
+        kinds.append(d)
+    lk = res["lockstep"]
+    spec = {"schema": "step-proxy-spec/1", **{k: meta[k] for k in ("engine", "commit", "configuration",
+                                                                   "configuration_sha256", "layout")},
+            "chunk_tokens": meta["chunk_tokens"], "acceptance_forced": meta["acceptance_forced"],
+            "verify_rows_per_request": res["verify_rows"], "sources": meta["sources"],
+            "coverage": round(res["coverage"], 4),
+            "lockstep": (f"all {lk['ranks']} ranks dispatch every round together (median spread "
+                         f"{lk['dispatch_spread_ms']['median']:.2f} ms) and are in the same class in "
+                         f"{lk['rounds_all_lines_same_class']} of {lk['rounds']} rounds "
+                         f"({100 * lk['time_share_all_lines_same_class']:.1f} % of the time): a kind is a round of all "
+                         "ranks at once, its time set by the slowest rank"),
+            "kinds": kinds,
+            "round_time_rule": (f"gap between the dispatches of rounds i+{res['lag']} and i+{res['lag'] + 1} (TokenSpeed "
+                                "logs a round at dispatch; its overlap scheduler dispatches round i+1 after round i-1's "
+                                "results, so this gap is round i's GPU time)"),
+            "stall_share": round(res["classes"]["stall"]["share_of_rank_time"], 4),
+            "class_share": {c: round(res["classes"][c]["share_of_rank_time"], 4) for c in res["classes"]},
+            "decode_rows_log_model": res["decode_rows_log_model"]}
+    if trace:
+        spec["trace_mix_split"] = trace
+    return spec
+
+
+def step_kinds_markdown(label, res):
+    out = [f"### {label}: window {res['window_utc'][0]} - {res['window_utc'][1]} ({res['span_s']:.2f} s), "
+           f"decode log interval {res['decode_log_interval']}, lag {res['lag']}, accounted {res['accounted_share']:.4f}",
+           "", "| class | rounds | share | step ms p10 / median / p90 / mean | decode req per rank med [p10, p90] | "
+           "context med | prompt tok per rank-step med | prefill req per step med | prefill prompt med | hit share | "
+           "running / queue per rank med |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    def row(name, v):
+        if not v.get("rounds"):
+            return f"| {name} | 0 | 0 | | | | | | | | |"
+        s = v["step_ms"]; d = v["decode_requests_per_rank"]; pr = v.get("prefilled_requests") or {}
+        return (f"| {name} | {v['rounds']} | {v['share_of_rank_time']:.4f} | {s['p10']:.1f} / {s['median']:.1f} / "
+                f"{s['p90']:.1f} / {s['mean']:.1f} | {d['median']:.0f} [{d['p10']:.0f}, {d['p90']:.0f}] | "
+                f"{fmt(v['decode_context_tokens']['median'], '.0f')} | {fmt(v['prefill_tokens_per_step']['median'], '.0f')} | "
+                f"{fmt(v['prefill_requests_per_step']['median'], '.0f')} | "
+                f"{fmt((pr.get('prompt_tokens') or {}).get('median'), '.0f')} | {fmt(pr.get('prefix_hit_share'), '.4f')} | "
+                f"{fmt(v['running_per_rank']['median'], '.0f')} / {fmt(v['queue_per_rank']['median'], '.0f')} |")
+    for c, v in res["classes"].items():
+        out.append(row(c, v))
+    out += ["", f"Kinds (chosen: {len(res['chosen'])}, coverage {res['coverage']:.4f}):", "",
+            out[2].replace("| class |", "| kind |") + " decode-row share (log model) |", out[3] + "---|"]
+    for k in sorted(res["kinds"], key=lambda k: -res["kinds"][k]["share_of_rank_time"]):
+        v = res["kinds"][k]
+        out.append(row(("**" + k + "**") if k in res["chosen"] else k, v)
+                   + f" {fmt(v.get('decode_rows_share_of_step_log_model'), '.3f')} |")
+    if not res["rounds_complete"]:
+        out += ["", "Decode log interval above 1: a logged round's gap can hold unlogged decode-only rounds; rounds x "
+                "median step per class: " + ", ".join(f"{c} {v.get('share_rounds_x_median', 0.0):.4f}"
+                                                      for c, v in res["classes"].items())]
+    lk = res["lockstep"]
+    out += ["", f"Lockstep: {lk['rounds_all_lines_same_class']} of {lk['rounds']} rounds have every line in one class "
+            f"({lk['time_share_all_lines_same_class']:.4f} of the time); ranks with a line {lk['ranks_with_line']}; "
+            f"dispatch spread ms median {fmt(lk['dispatch_spread_ms']['median'], '.2f')} p90 "
+            f"{fmt(lk['dispatch_spread_ms']['p90'], '.2f')}; compositions {lk['compositions']}",
+            f"Lag check: {json.dumps(res['lag_check'])}",
+            f"Decode-row log model: {json.dumps(res['decode_rows_log_model'])}", "",
+            "| third | rounds | " + " | ".join(c for c in ("prefill", "mixed", "decode", "stall")) + " | "
+            + " | ".join(res["chosen"]) + " |", "|---" * (6 + len(res["chosen"])) + "|"]
+    for i, t in enumerate(res["thirds"]):
+        out.append(f"| {i + 1} | {t['rounds']} | " + " | ".join(f"{t['class_share'][c]:.4f}" for c in
+                                                                ("prefill", "mixed", "decode", "stall"))
+                   + " | " + " | ".join(f"{t['kind_share'][k]:.4f} ({fmt(t['kind_step_ms_median'][k], '.1f')} ms)"
+                                        for k in res["chosen"]) + " |")
+    out += ["", "| rank | " + " | ".join(("prefill", "mixed", "decode", "no line", "stall")) + " |", "|---" * 6 + "|"]
+    for rk, v in res["per_rank"].items():
+        out.append(f"| {rk} | " + " | ".join(f"{v[c]['share_of_rank_time']:.4f} ({v[c]['rounds']})" if c in v else "0"
+                                             for c in ("prefill", "mixed", "decode", "no line", "stall")) + " |")
+    if res.get("finished_requests"):
+        f = res["finished_requests"]
+        out.append(f"\nFinished requests in the window: {f['n']}, prompt median {fmt(f['prompt_tokens']['median'], '.0f')}, "
+                   f"prefix hit share {fmt(f['prefix_hit_share'], '.4f')}")
+    return "\n".join(out) + "\n"
+
+
+def main_step_kinds(a, ap):
+    """--step-kinds: step_kinds per --log over its window; the first --log's kinds, the others' shares of them, and
+    with --step-kinds-spec the step-proxy-spec/1 document."""
+    if not a.log or len(a.window_from_aiperf or a.window) < len(a.log):
+        ap.error("--step-kinds needs, per --log, --window-from-aiperf or --window")
+    if a.window and a.window_from_aiperf:
+        ap.error("give --window or --window-from-aiperf, not both")
+    if a.step_kinds_spec and not (a.spec_commit and a.spec_configuration and a.spec_chunk_tokens
+                                  and a.spec_acceptance and len(a.spec_point) >= 1):
+        ap.error("--step-kinds-spec needs --spec-commit, --spec-configuration, --spec-chunk-tokens, --spec-acceptance "
+                 "and --spec-point (one per --log)")
+    from batch_log import request_lines
+    interval = a.decode_log_interval or 1
+    edges = lambda s: tuple(int(x) for x in s.split(","))
+    results, labels = [], []
+    for i, lg in enumerate(a.log):
+        win = (aiperf_window(a.window_from_aiperf[i]) if a.window_from_aiperf else explicit_window(a.window[i], ap))
+        with open(lg, errors="replace") as fh:
+            events = parse_lines(fh)
+        with open(lg, errors="replace") as fh:
+            finished = request_lines(fh)
+        spans = _span_requests(a.step_kinds_spans[i], win) if i < len(a.step_kinds_spans) else None
+        res = step_kinds(events, win, a.step_kinds_tol_s, a.step_kinds_lag, a.verify_rows,
+                         edges(a.step_kinds_decode_edges), edges(a.step_kinds_mix_edges), a.step_kinds_stall_ms,
+                         a.step_kinds_coverage, spans, finished, interval,
+                         kinds_from=results[0]["chosen"] if results else None)
+        res["log"] = lg; res["log_sha256"] = sha256(lg)
+        if interval > 1:
+            print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
+                  "Decode lines are not logged, so a logged round's gap can hold them (mixed time is an upper bound, "
+                  "decode-only rounds are undercounted)", file=sys.stderr)
+        results.append(res); labels.append(a.label[i] if i < len(a.label) else os.path.basename(os.path.dirname(lg)))
+    trace = trace_mix_split(a.step_kinds_trace) if a.step_kinds_trace else None
+    for lb, res in zip(labels, results):
+        print(step_kinds_markdown(lb, res), end="")
+        if res.get("shares_of_given_kinds"):
+            print(f"{lb}: shares of {labels[0]}'s kinds {json.dumps({k: round(v, 4) for k, v in res['shares_of_given_kinds'].items()})}")
+            print(f"{lb}: step ms median of {labels[0]}'s kinds "
+                  f"{json.dumps({k: _r(v, 1) for k, v in res['step_ms_median_of_given_kinds'].items()})}")
+    if trace:
+        print("Trace split of the prefill-carrying step:", json.dumps(trace))
+    if a.out_json:
+        json.dump({"labels": labels, "runs": results, "trace_mix_split": trace}, open(a.out_json, "w"), indent=1)
+    if a.step_kinds_spec:
+        sources = []
+        for i, x in enumerate(a.spec_point):
+            name, path = split_spec(x, "--spec-point")
+            res = results[i]
+            sources.append({"point": name, "sha256sums_sha256": sha256(path), "window_utc": res["window_utc"],
+                            "decode_log_interval": res["decode_log_interval"], "log_sha256": res["log_sha256"],
+                            "role": "kinds" if i == 0 else "cross-check"})
+        layout = {k: int(v) for k, v in (p.split("=") for p in a.spec_layout.split(","))}
+        meta = {"engine": a.spec_engine, "commit": a.spec_commit,
+                "configuration": os.path.basename(a.spec_configuration),
+                "configuration_sha256": sha256(a.spec_configuration), "layout": layout,
+                "chunk_tokens": a.spec_chunk_tokens, "acceptance_forced": a.spec_acceptance, "sources": sources}
+        spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None)
+        with open(a.step_kinds_spec, "w") as fh:
+            json.dump(spec, fh, indent=1)
+            fh.write("\n")
+        print(f"wrote {a.step_kinds_spec} sha256 {sha256(a.step_kinds_spec)}")
+
+
 def explicit_window(text, ap):
     """--window START,END as (t0, t1) epoch seconds (ISO 8601, UTC without an offset); START < END."""
     from batch_log import parse_iso_utc
@@ -2107,12 +2666,48 @@ def main():
     pr.add_argument("--requests", type=int)
     pr.add_argument("--output-tokens", type=int)
     pr.add_argument("--concurrency", type=int)
+    sk = ap.add_argument_group("step kinds (--step-kinds)")
+    sk.add_argument("--step-kinds", action="store_true",
+                    help="classify every round of each --log's window (--window-from-aiperf / --window) into kinds of "
+                         "attention-DP round with their share of rank time; the first --log's kinds are chosen, the "
+                         "others give their shares of them (step_kinds)")
+    sk.add_argument("--step-kinds-spans", action="append", default=[], metavar="OTLP_JSONL",
+                    help="per --log: the run's OTLP request spans (otlp-traces.jsonl), for the prompt length and "
+                         "prefix-cache share of the requests each kind prefilled")
+    sk.add_argument("--step-kinds-lag", type=int, default=1, choices=(0, 1),
+                    help="1 (default): a round's time is the gap after the next round's dispatch (the overlap "
+                         "scheduler's one-round lag); 0: the gap after its own line (--step-table's convention)")
+    sk.add_argument("--step-kinds-tol-s", type=float, default=0.02, help="ranks' lines of one round lie within this")
+    sk.add_argument("--verify-rows", type=int, default=6,
+                    help="rows per decoding request in a round (1 + speculative tokens; DSpark 5 -> 6)")
+    sk.add_argument("--step-kinds-decode-edges", default=",".join(map(str, STEP_KIND_DECODE_EDGES)),
+                    help="decode-only bins: padded graph batches (the server's --cudagraph-capture-sizes)")
+    sk.add_argument("--step-kinds-mix-edges", default=",".join(map(str, STEP_KIND_MIX_EDGES)),
+                    help="mixed bins: edges of the median decode requests per rank")
+    sk.add_argument("--step-kinds-stall-ms", type=float, default=1000.0,
+                    help="a round longer than this is a stall, not a step (no kind)")
+    sk.add_argument("--step-kinds-coverage", type=float, default=0.95, help="share of rank time the kinds cover")
+    sk.add_argument("--step-kinds-trace", metavar="TRACE_JSON",
+                    help="kernel_components.py --trace JSON of a traced run of the same build and load: the split "
+                         "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split)")
+    sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
+    sk.add_argument("--spec-engine", default="tokenspeed")
+    sk.add_argument("--spec-commit", help="40-hex commit of the build the runs served")
+    sk.add_argument("--spec-configuration", metavar="FILE", help="the serving configuration file (name and SHA-256)")
+    sk.add_argument("--spec-layout", default="dp=8,ep=8,gpus=8", metavar="dp=N,ep=N,gpus=N")
+    sk.add_argument("--spec-chunk-tokens", type=int)
+    sk.add_argument("--spec-acceptance", type=float, help="the forced acceptance length")
+    sk.add_argument("--spec-point", action="append", default=[], metavar="NAME=SHA256SUMS",
+                    help="per --log: the kept point's name and its SHA256SUMS file (its SHA-256 is recorded)")
     a = ap.parse_args()
     from batch_log import apply_record_time_zone
     apply_record_time_zone(a, a.log or a.server_log)
     if a.parts_table:
         import engine_logs
         print(engine_logs.parts_markdown(), end="")
+        return
+    if a.step_kinds:
+        main_step_kinds(a, ap)
         return
     if a.gap_table:
         specs = []
