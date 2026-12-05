@@ -88,6 +88,75 @@ def test_scale_keeps_per_rank_values(tmp_path) -> None:
     assert s["kinds"] == step_proxy.load_spec(SPEC)["kinds"]
 
 
+PROFILE_MIX = [105, 96, 91, 86, 81, 75, 68, 56]   # DEP8 C=1024 mix-d70-99's ranks, busiest first
+PROFILE_DEC = [96, 88, 82, 77, 72, 68, 60, 51]    # and dec-g128's
+
+
+def per_rank_spec():
+    spec = step_proxy.load_spec(SPEC)
+    spec["kinds"][0]["decode_requests_by_rank"] = PROFILE_MIX
+    spec["kinds"][1]["decode_requests_by_rank"] = PROFILE_DEC
+    return step_proxy.check_spec(spec)
+
+
+def test_per_rank_composition_plan_target_and_time() -> None:
+    """A lockstep round lasts as long as its busiest rank: decode_requests_by_rank puts entry i on rank i, a group holds
+    per rank its largest kind's requests, the fill is bounded by the busiest rank, and a mixed rank's prompt target is
+    the round's budget less its own verify rows."""
+    spec = per_rank_spec()
+    p = step_proxy.plan(spec, fill_tokens_per_s=25000.0)
+    g0, g1 = p["groups"]
+    assert g0["decode_requests_by_rank"] == PROFILE_MIX and g0["decode_requests_per_rank"] == 105
+    assert g1["decode_requests_by_rank"] == [9] * 8
+    assert p["fill_prompt_tokens_per_rank"] == 105 * 128000 + 9 * 96000 + 109250
+    assert p["fill_prompt_tokens_total"] == sum(PROFILE_MIX) * 128000 + 8 * (9 * 96000 + 109250)
+    assert [o["decode_requests_by_rank"] for o in p["order"]][:2] == [PROFILE_MIX, PROFILE_DEC]
+    te = p["time_estimate"]
+    # mix: 200 x 156.5 ms = 31.3 s hold + 5 x 156.5 ms; the decode kinds hold the 20 s minimum
+    assert math.isclose(te["kinds"]["mix-d87-c128k"]["hold_s"], 31.3) and te["kinds"]["decode-b9-c96k"]["hold_s"] == 20.0
+    assert math.isclose(te["kinds_s"], 31.3 + 20 + 20 + 5 * (0.1565 + 0.0938 + 0.0646))
+    assert math.isclose(te["fill_s"], p["fill_prompt_tokens_per_rank"] / 25000.0)
+    assert step_proxy.plan(step_proxy.load_spec(SPEC))["time_estimate"]["fill_s"] is None  # no rate in that spec
+    t = step_proxy.kind_target(spec["kinds"][0], 8, 6)
+    assert t["decode_rows_by_rank"] == PROFILE_MIX
+    assert t["prompt_tokens_by_rank"][0] == 2038 + 6 * 87 - 6 * 105 and t["prompt_tokens_by_rank"][7] == 2560 - 6 * 56
+    row = {"rank": 0, "kind": "Mix", "step_ms": 150.0, "decode_rows": 105, "prompt_tokens": 1930,
+           "peer_kinds": {"Mix": 7}}
+    assert step_proxy.round_matches(row, t, 8) == (True, "matched")
+    assert step_proxy.round_matches(dict(row, rank=7), t, 8) == (False, "decode-rows")
+    assert step_proxy.round_matches(dict(row, rank=7, decode_rows=56, prompt_tokens=2224), t, 8) == (True, "matched")
+    # without nranks (or without a profile) every rank gets decode_requests_per_rank
+    assert step_proxy.kind_target(spec["kinds"][2], 8)["decode_rows_by_rank"] == [9] * 8
+
+
+def test_scale_resamples_the_rank_profile_and_check_spec_refuses_a_bad_one(tmp_path) -> None:
+    src, out = tmp_path / "dep8.json", tmp_path / "dp4.json"
+    src.write_text(json.dumps(per_rank_spec()))
+    subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "scale", str(src), "--dp", "4", "--ep", "4",
+                    "--gpus", "4", "--out", str(out)], check=True)
+    s = step_proxy.load_spec(out)
+    # positions 0, 7/3, 14/3, 7 of the DEP8 profile
+    assert s["kinds"][0]["decode_requests_by_rank"] == [105, 89.3, 77.0, 56]
+    assert step_proxy.plan(s)["groups"][0]["decode_requests_by_rank"] == [105, 89, 77, 56]
+    for bad in (PROFILE_MIX[:4], list(reversed(PROFILE_MIX)), PROFILE_MIX[:7] + [0]):
+        spec = step_proxy.load_spec(SPEC)
+        spec["kinds"][0]["decode_requests_by_rank"] = bad
+        try:
+            step_proxy.check_spec(spec)
+        except SystemExit as e:
+            assert "decode_requests_by_rank" in str(e) or "at least 1" in str(e)
+        else:
+            raise AssertionError(f"profile {bad} accepted")
+    spec = per_rank_spec()
+    spec["layout"] = {"dp": 4, "ep": 4, "gpus": 4}
+    try:
+        step_proxy.kind_target(spec["kinds"][0], 4)
+    except SystemExit as e:
+        assert "scale" in str(e)
+    else:
+        raise AssertionError("an 8-rank profile accepted on 4 ranks")
+
+
 def test_check_spec_refuses_missing_keys() -> None:
     spec = step_proxy.load_spec(SPEC)
     del spec["kinds"][0]["prefill_prefix_hit_share"]
@@ -276,10 +345,14 @@ def word_tokenizer(path):
 def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
     spec = json.loads(SPEC.read_text())
     spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    # per rank, busiest first: mix holds 6 and 3 (its rank 1 prompt target 100 - 6 x 3 = 82 tokens), dec-big 4 and
+    # 4, so rank 1 gains a request between the two kinds
     spec["kinds"] = [
-        dict(spec["kinds"][0], name="mix", decode_requests_per_rank=6, decode_context_tokens=300,
-             prefill_tokens_per_step=64, prefill_prompt_tokens=400, prefill_prefix_hit_share=0.75),
-        dict(spec["kinds"][1], name="dec-big", decode_requests_per_rank=4, decode_context_tokens=300),
+        dict(spec["kinds"][0], name="mix", decode_requests_per_rank=4.5, decode_requests_by_rank=[6, 3],
+             decode_context_tokens=300, prefill_tokens_per_step=73, prefill_prompt_tokens=400,
+             prefill_prefix_hit_share=0.75),
+        dict(spec["kinds"][1], name="dec-big", decode_requests_per_rank=4, decode_requests_by_rank=[4, 4],
+             decode_context_tokens=300),
         dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=1, decode_context_tokens=120)]
     sp = tmp_path / "spec.json"
     sp.write_text(json.dumps(spec))
@@ -308,14 +381,18 @@ def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
         "bank", "route", "fill", "ramp:g0", "establish:mix", "kind:mix", "establish:dec-big", "kind:dec-big",
         "ramp:g1", "establish:dec-small", "kind:dec-small"]
     fill = phases["phases"][2]
-    assert fill["requests"] == 2 * (6 + 1 + 1) and fill["failed"] == 0 and fill["cached_tokens_total"] == 0
+    # group g0 holds 6 and 4 (its kinds' largest per rank), g1 1 and 1, and one stream prefix a rank
+    assert fill["requests"] == (6 + 4) + (1 + 1) + 2 and fill["failed"] == 0 and fill["cached_tokens_total"] == 0
+    assert phases["phases"][3]["decode_requests_by_rank"] == [6, 4]
     # the stream's requests in flight end before the next kind is established: no Mix round in a decode window
     assert "line-Mix" not in res["kinds"]["dec-big"]["reasons"], res["kinds"]["dec-big"]["reasons"]
-    for name, d in (("mix", 6), ("dec-big", 4), ("dec-small", 1)):
+    for name, d in (("mix", [6, 3]), ("dec-big", [4, 4]), ("dec-small", [1, 1])):
         k = res["kinds"][name]
+        # a round matches only with the rank's own decode requests (and prompt tokens)
         assert k["min_matched_rounds_per_rank"] >= 30, (name, k)
-        assert k["composition"]["decode_rows"]["median"] == d
-    assert res["kinds"]["mix"]["composition"]["prompt_tokens"]["median"] == 64
+        assert k["target"]["decode_rows_by_rank"] == d
+    assert res["kinds"]["dec-big"]["composition"]["decode_rows"]["median"] == 4
+    assert res["kinds"]["mix"]["target"]["prompt_tokens_by_rank"] == [64, 82]
     assert res["kinds"]["mix"]["stream_cached_share"] > 0.7
 
 
