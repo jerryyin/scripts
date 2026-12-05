@@ -70,6 +70,16 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
+    def test_stall_seconds_reaches_the_emitted_job_only_when_given(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke", "--stall-seconds", "300")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(" --stall-seconds 300.0 ", (tmp / "job.sh").read_text())
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("--stall-seconds", (tmp / "job.sh").read_text())
+
     def test_an_emitted_job_refuses_to_start_when_a_tool_changed_since(self) -> None:
         """The job runs manage_server.py, gpu_admission.py and the recipe by path in a worktree others may
         commit to: it checks their SHA-256 against the emission's before anything else."""

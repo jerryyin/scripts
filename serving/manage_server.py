@@ -7,7 +7,8 @@ the process identity in the state file. stop signals only that recorded group an
 why. guard blocks until a deadline and then stops the server if it is still the one started; run
 it in the background as a safety net for unattended work. run = start, then each --client-command
 in order (own session, logs in --run-dir), then stop on every exit path (success, client failure,
---deadline-utc, SIGINT/SIGTERM, the server's death: status server-died), check the server group is empty
+--deadline-utc, SIGINT/SIGTERM, the server's death: status server-died; with --stall-seconds S, no server log
+growth for S s while a client runs: status server-stalled), check the server group is empty
 and write --run-dir/run.json.
 run --measure NAME=CMD is a measured client: measurement_record begin, gpu_admission window start
 (the server's process group as own), CMD, window stop, measurement_record finish --admission; its
@@ -369,6 +370,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--emit-job it is written into the job (SERVING_DEADLINE_UTC in the job's environment overrides it)",
     )
     run.add_argument("--stop-grace-seconds", type=float, default=180.0)
+    run.add_argument(
+        "--stall-seconds",
+        type=float,
+        help="stop a running client and then the server, status server-stalled, when neither server log "
+        "(--stdout-log, --stderr-log) has grown for this many seconds while the client ran: a server spinning on "
+        "the GPU passes the lease's idle check and would hold the GPUs to the deadline (off by default; a "
+        "configuration's server.stall_seconds sets it for --config)",
+    )
     run.add_argument(
         "--record",
         action="append",
@@ -1459,6 +1468,14 @@ class ServerDied(Exception):
     """The server's process group was gone while a client ran."""
 
 
+class ServerStalled(Exception):
+    """No server log grew for --stall-seconds while a client ran."""
+
+
+def _log_sizes(paths: list[Path]) -> tuple[int, ...]:
+    return tuple(path.stat().st_size if path.is_file() else -1 for path in paths)
+
+
 def _run_client(
     command: str,
     index: int,
@@ -1466,10 +1483,13 @@ def _run_client(
     environment: dict[str, str],
     deadline: float | None,
     server_group: int | None = None,
+    stall: tuple[list[Path], float] | None = None,
 ) -> dict[str, object]:
     """Run one client in its own session; on timeout or interruption stop exactly its group. With
     server_group, a client whose server's process group is gone (the server died) is stopped too, recorded
-    as stopped "server-died" with server_died_at, instead of running on to the deadline."""
+    as stopped "server-died" with server_died_at, instead of running on to the deadline. With stall (the
+    server's logs and --stall-seconds), a client during which no log grew for that long is stopped, recorded
+    as stopped "server-stalled" with server_stalled_at and the logs' last growth."""
     record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
     stdout_path = run_dir / f"client-{index}.stdout.log"
     stderr_path = run_dir / f"client-{index}.stderr.log"
@@ -1483,10 +1503,11 @@ def _run_client(
             env=environment,
             start_new_session=True,
         )
+        sizes, grew_at = (_log_sizes(stall[0]), time.monotonic()) if stall else ((), 0.0)
         try:
             while True:
                 timeout = None if deadline is None else max(0.0, deadline - time.time())
-                if server_group is not None:
+                if server_group is not None or stall:
                     timeout = SERVER_POLL_SECONDS if timeout is None else min(timeout, SERVER_POLL_SECONDS)
                 try:
                     record["rc"] = process.wait(timeout=timeout)
@@ -1501,7 +1522,17 @@ def _run_client(
                     if server_group is not None and not process_group_exists(server_group):
                         record["server_died_at"] = utc_now()
                         raise ServerDied() from None
-        except (subprocess.TimeoutExpired, RunInterrupted, ServerDied) as error:
+                    if stall:
+                        now_sizes = _log_sizes(stall[0])
+                        if now_sizes != sizes:
+                            sizes, grew_at = now_sizes, time.monotonic()
+                        elif time.monotonic() - grew_at >= stall[1]:
+                            record["server_stalled_at"] = utc_now()
+                            record["server_stall"] = {"logs": [str(path) for path in stall[0]],
+                                                      "stall_seconds": stall[1],
+                                                      "silent_seconds": round(time.monotonic() - grew_at, 1)}
+                            raise ServerStalled() from None
+        except (subprocess.TimeoutExpired, RunInterrupted, ServerDied, ServerStalled) as error:
             _stop_client_group(process)
             record["rc"] = process.returncode
             record["stopped"] = (
@@ -1509,6 +1540,8 @@ def _run_client(
                 if isinstance(error, subprocess.TimeoutExpired)
                 else "server-died"
                 if isinstance(error, ServerDied)
+                else "server-stalled"
+                if isinstance(error, ServerStalled)
                 else str(error)
             )
             record["finished_at"] = utc_now()
@@ -1565,6 +1598,7 @@ def _run_measured(
     environment: dict[str, str],
     deadline: float | None,
     server_group: int,
+    stall: tuple[list[Path], float] | None = None,
 ) -> dict[str, object]:
     """measurement_record begin, window start (server group = own), client, window stop, finish."""
     name, command = step["name"], step["command"]
@@ -1618,7 +1652,7 @@ def _run_measured(
     )
     client: dict[str, object] = {"index": index, "command": command}
     try:
-        client = _run_client(command, index, args.run_dir, environment, deadline, server_group)
+        client = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
     except RunInterrupted as interrupted:
         if len(interrupted.args) > 1:
             client = interrupted.args[1]
@@ -2087,6 +2121,8 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         server_group = int(json.loads(args.state_file.read_text(encoding="utf-8"))["process_group"])
         environment["MANAGE_SERVER_PGID"] = str(server_group)
         environment["MANAGE_SERVER_GPUS"] = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
+        stall_logs = [path for path in (args.stdout_log, args.stderr_log) if path is not None]
+        stall = (stall_logs, args.stall_seconds) if getattr(args, "stall_seconds", None) and stall_logs else None
         for index, step in enumerate(args.steps):
             command = step["command"]
             if deadline is not None and time.time() >= deadline:
@@ -2101,12 +2137,12 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                 status = "deadline"
                 continue
             if step["measure"]:
-                record = _run_measured(args, step, index, environment, deadline, server_group)
+                record = _run_measured(args, step, index, environment, deadline, server_group, stall)
             else:
-                record = _run_client(command, index, args.run_dir, environment, deadline, server_group)
+                record = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
             summary["clients"].append(record)
-            if record.get("stopped") == "server-died":
-                status = "server-died"
+            if record.get("stopped") in ("server-died", "server-stalled"):
+                status = str(record["stopped"])
                 break
             if record.get("stopped") == "deadline":
                 status = "deadline"
@@ -2265,6 +2301,8 @@ SERVER_DEFAULTS = {
     "host_memory_margin_bytes": None,
     "host_memory_scope": None,
     "host_memory_stall_seconds": None,
+    # run --stall-seconds (null: off)
+    "stall_seconds": None,
 }
 # server fields -> the run option (and its default) they set when not null
 HOST_MEMORY_OPTIONS = {
@@ -3043,6 +3081,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         argv += ["--ignore-owner-max-vram-bytes", str(server["ignore_owner_max_vram_bytes"])]
     if server["keep_going"]:
         argv.append("--keep-going")
+    stall_seconds = args.stall_seconds if getattr(args, "stall_seconds", None) is not None else server["stall_seconds"]
+    if stall_seconds is not None:
+        argv += ["--stall-seconds", str(stall_seconds)]
     if server["gpu_processes_command"]:
         argv += ["--gpu-processes-command", server["gpu_processes_command"]]
     if args.drm_root is not None:
