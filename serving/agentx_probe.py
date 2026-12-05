@@ -103,8 +103,10 @@ configuration for the leave-one-configuration-out rule and the ranking):
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
 --warmup-requests-per-lane: the agentx preset's warmup, InferenceX's scenario), "fast" (--warmup-requests-per-lane 1:
-InferenceX's fast mode, manage_server.py --client-fast-warmup) or "per-lane-N"; without that file, from the
-aggregate's warmup records per lane (below FAST_PER_LANE_MAX: fast). calibrate and validate refuse points of more
+InferenceX's fast mode, manage_server.py --client-fast-warmup) or "per-lane-N"; without that file, from the label
+manage_server.py wrote in run.json's entry of "points" for the aggregate's measure ("infx-fast" = fast, from
+--client-fast-warmup; "per-lane-N" = per-lane-N, from --client-warmup-requests NAME=N, N 1 = fast as in the argv);
+without a label, from the aggregate's warmup records per lane (below FAST_PER_LANE_MAX: fast). calibrate and validate refuse points of more
 than one kind; calibrate records the kind (a calibration without one is "standard": no AgentX run before this rule
 had another warmup); predict refuses a probe of another kind than its calibration's unless --cross-warmup, which
 says so in its warning (use it only for a family whose `pair` check passed).
@@ -187,9 +189,16 @@ EXPORT_LAYOUTS = (("aiperf",), ("result", "aiperf_artifacts"))  # a kept point, 
 BENCHMARK_COMMAND_LAYOUTS = (("aiperf",), ("result",))  # a kept point (keep_point.sh), a run directory
 WARMUP_OPTION = "--warmup-requests-per-lane"
 FAST_PER_LANE_MAX = 3.0  # warmup records per lane below which a point without its agentx argv reads as fast
+# manage_server.py's run.json "points"[]."warmup" of a measure that did not run the scenario's warmup (its
+# FAST_WARMUP_LABEL, from --client-fast-warmup, and WARMUP_REQUESTS["label"] per-lane-N, from --client-warmup-requests)
+RUN_FAST_WARMUP_LABEL = "infx-fast"
+RUN_PER_LANE_LABEL = re.compile(r"per-lane-([1-9][0-9]*)")
+RUN_JSON_LEVELS = 3  # run.json beside the aggregate (a kept point) or above it (a run directory <run>/<measure>/...)
 WARMUP_RULE = ("the agentx argv InferenceX ran (benchmark_command.txt): no --warmup-requests-per-lane = standard (the "
                "agentx preset's warmup), 1 = fast (InferenceX's fast mode, AIPERF_EXPERIMENTAL_FAST=1), N = per-lane-N; "
-               f"without it, warmup records per lane < {FAST_PER_LANE_MAX:g} = fast, else standard")
+               "without it, the run.json point entry's warmup label (manage_server.py: infx-fast = fast, per-lane-N = "
+               "per-lane-N, per-lane-1 = fast); without a label, warmup records per lane < "
+               f"{FAST_PER_LANE_MAX:g} = fast, else standard")
 LEGACY_CALIBRATION_WARMUP = "standard"
 
 
@@ -213,9 +222,40 @@ def warmup_kind(agg_path: Path, agg: dict) -> dict:
         declared = out["declared_per_lane"]
         kind = "standard" if declared is None else "fast" if declared == "1" else f"per-lane-{declared}"
         return {**out, "kind": kind, "source": str(Path(*layout, "benchmark_command.txt"))}
+    labelled = run_json_warmup_label(agg_path)
+    if labelled is not None:
+        label, source = labelled
+        if label == RUN_FAST_WARMUP_LABEL:
+            declared = "1"
+        else:
+            declared = RUN_PER_LANE_LABEL.fullmatch(label).group(1)
+        kind = "fast" if declared == "1" else f"per-lane-{declared}"
+        return {**out, "declared_per_lane": declared, "kind": kind, "source": source}
     if per_lane is None:
         return {**out, "kind": "unknown", "source": None}
     return {**out, "kind": "fast" if per_lane < FAST_PER_LANE_MAX else "standard", "source": "warmup records"}
+
+
+def run_json_warmup_label(agg_path: Path) -> tuple[str, str] | None:
+    """The warmup label manage_server.py wrote in run.json's entry of "points" whose measure is the aggregate's name
+    (its stem: the client's RESULT_FILENAME), with the run.json it was read from relative to the aggregate's
+    directory: the nearest run.json at or up to RUN_JSON_LEVELS directories above the aggregate that has an entry for
+    the measure; None when there is none or its label is no warmup label (the scenario's warmup, or unlabelled)."""
+    for up, directory in enumerate([agg_path.parent, *agg_path.parent.parents][:RUN_JSON_LEVELS]):
+        run = directory / "run.json"
+        try:
+            doc = json.loads(run.read_text())
+        except (OSError, ValueError):
+            continue
+        points = doc.get("points") if isinstance(doc, dict) else None
+        entry = next((p for p in points or [] if isinstance(p, dict) and p.get("measure") == agg_path.stem), None)
+        if entry is None:
+            continue
+        label = str(entry.get("warmup") or "")
+        if label == RUN_FAST_WARMUP_LABEL or RUN_PER_LANE_LABEL.fullmatch(label):
+            return label, str(Path(*([".."] * up), "run.json"))
+        return None
+    return None
 
 
 def one_warmup_kind(points: list[dict], mode: str) -> str:

@@ -301,6 +301,55 @@ class AgentxProbeTest(unittest.TestCase):
                 self.assertEqual((got["kind"], got["source"], got["per_lane"]), (kind, "warmup records", warm / 384))
             self.assertEqual(AP.warmup_kind(bare, {"conc": 384})["kind"], "unknown")
 
+    def test_warmup_kind_without_the_argv_reads_run_json_s_warmup_label(self) -> None:
+        """WARMUP_RULE: a point without benchmark_command.txt takes its kind from manage_server.py's run.json label of
+        its measure (per-lane-N from --client-warmup-requests, infx-fast from --client-fast-warmup), beside the
+        aggregate (a kept point) or above it (a run directory), before the warmup records per lane; an unlabelled or
+        absent entry leaves the records to decide; the argv, when present, still decides."""
+        def run_json(directory: Path, *points: dict) -> None:
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "run.json").write_text(json.dumps({"points": list(points)}))
+
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            # warmup records 3 per lane: the records alone read standard, the label says per-lane-3
+            kept = tmp / "kept" / "agentic-c64-warmup-3.json"
+            run_json(kept.parent, {"measure": "agentic-c64", "admissible": True},
+                     {"measure": "agentic-c64-warmup-3", "warmup": "per-lane-3"})
+            agg = {"conc": 64, "request_accounting": {"records_warmup_dropped": 192}}
+            got = AP.warmup_kind(kept, agg)
+            self.assertEqual((got["kind"], got["declared_per_lane"], got["source"], got["per_lane"]),
+                             ("per-lane-3", "3", "run.json", 3.0))
+            # a run directory <run>/<measure>/<measure>.json, run.json two levels up; 2 per lane read fast alone
+            run = tmp / "job" / "run"
+            run_json(run, {"measure": "agentic-c64-warmup-2", "warmup": "per-lane-2"},
+                     {"measure": "agentic-c64-warmup-1", "warmup": "per-lane-1"},
+                     {"measure": "agentic-c64-fast-warmup", "warmup": "infx-fast"},
+                     {"measure": "agentic-c64"})
+            cases = (("agentic-c64-warmup-2", 128, "per-lane-2", "2"), ("agentic-c64-warmup-1", 64, "fast", "1"),
+                     ("agentic-c64-fast-warmup", 64, "fast", "1"))
+            for measure, warm, kind, declared in cases:
+                with self.subTest(measure=measure):
+                    got = AP.warmup_kind(run / measure / f"{measure}.json",
+                                         {"conc": 64, "request_accounting": {"records_warmup_dropped": warm}})
+                    self.assertEqual((got["kind"], got["declared_per_lane"], got["source"]),
+                                     (kind, declared, "../run.json"))
+            # unlabelled entry, or no entry for the measure: the warmup records decide, as before
+            for measure in ("agentic-c64", "agentic-c64-other"):
+                with self.subTest(measure=measure):
+                    got = AP.warmup_kind(run / measure / f"{measure}.json",
+                                         {"conc": 64, "request_accounting": {"records_warmup_dropped": 640}})
+                    self.assertEqual((got["kind"], got["source"]), ("standard", "warmup records"))
+            # the argv still decides when it is there
+            (kept.parent / "aiperf").mkdir()
+            (kept.parent / "aiperf" / "benchmark_command.txt").write_text(command_line(64, "--warmup-requests-per-lane=5"))
+            got = AP.warmup_kind(kept, agg)
+            self.assertEqual((got["kind"], got["source"]), ("per-lane-5", "aiperf/benchmark_command.txt"))
+            # a run.json that is not JSON is skipped
+            (kept.parent / "aiperf" / "benchmark_command.txt").unlink()
+            (kept.parent / "run.json").write_text("{")
+            self.assertEqual(AP.warmup_kind(kept, agg)["source"], "warmup records")
+
     def test_calibrate_and_validate_refuse_mixed_warmup_and_predict_refuses_another_kind(self) -> None:
         """calibrate and validate refuse points of two warmup kinds; calibrate records its kind; predict refuses a
         probe of another kind unless --cross-warmup, which warns; a calibration without a kind is standard."""
