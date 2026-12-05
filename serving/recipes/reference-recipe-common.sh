@@ -67,6 +67,14 @@
 #                      VLLM_CACHE_ROOT, VLLM_CONFIG_ROOT), so the runtime is only read; the first start seeds
 #                      it from the runtime (recipe_state_seed) and later starts reuse it. Recorded as the
 #                      record's "state" (absent when off); TMPDIR stays the caller's (UMBP's socket path)
+#   (include shim)     on the start path, when the image runtime's rootfs (RT_ROOTFS) has multiarch Python headers
+#                      (usr/include/<multiarch>/python3.X/pyconfig.h, which its usr/include/python3.X/pyconfig.h
+#                      includes as <multiarch/python3.X/pyconfig.h>) that no CPATH entry provides, the recipe links
+#                      each into an include shim (RECIPE_STATE_DIR/include-shim, else a new directory below
+#                      ${TMPDIR:-/tmp}) and puts it first on CPATH, so the image's gcc, which searches the host's
+#                      /usr/include, compiles a Python extension (Triton's launcher, hip_utils.c) for the image's
+#                      Python; the runtime is only read. Logged as "recipe: include shim: ..." on stderr; absent
+#                      from --print-argv and the record
 #   --print-argv       print the server argv (one per line) and the recipe environment, then one JSON line
 #                      (the record): {"schema_version":1,"engine","layout","variant":{"conc",
 #                      "synthetic_acceptance","data_parallel_size"[,"log_detail"]},"variant_id","recipe",
@@ -189,6 +197,32 @@ print(os.path.join(os.path.dirname(s.origin), "jit") if s and s.origin else "")'
   fi
   export "${RECIPE_STATE_ENV[@]}"
   echo "recipe: state: ${RECIPE_STATE_ENV[*]}${RUSTUP_HOME:+ RUSTUP_HOME=$RUSTUP_HOME}" >&2
+}
+
+# recipe_include_shim DIR: the include shim (header): link RT_ROOTFS's usr/include/<multiarch>/python3.X directories that
+# no CPATH entry provides into DIR and put DIR first on CPATH; nothing without RT_ROOTFS or such a directory.
+recipe_include_shim() {
+  local dir=$1 root inc rel entry found need=() entries=()
+  [[ -n ${RT_ROOTFS:-} ]] || return 0
+  root=${RT_ROOTFS%/}
+  IFS=: read -r -a entries <<< "${CPATH:-}"
+  for inc in "$root"/usr/include/*/python3*/pyconfig.h; do
+    [[ -f $inc ]] || continue
+    rel=${inc#"$root/usr/include/"}
+    rel=${rel%/pyconfig.h}
+    found=0
+    for entry in "${entries[@]}"; do
+      if [[ -n $entry && -f $entry/$rel/pyconfig.h ]]; then found=1; fi
+    done
+    ((found)) || need+=("$rel")
+  done
+  ((${#need[@]})) || return 0
+  for rel in "${need[@]}"; do
+    mkdir -p "$dir/${rel%/*}"
+    ln -sfn "$root/usr/include/$rel" "$dir/$rel"
+  done
+  export CPATH="$dir${CPATH:+:$CPATH}"
+  echo "recipe: include shim: CPATH=$CPATH (${need[*]} -> $root/usr/include)" >&2
 }
 
 # recipe_frontend_endpoints: the router arguments srt-slurm owns (StaticRouterFrontend.build_router_command):
@@ -361,6 +395,9 @@ recipe_main() {
   fi
   if [[ -n ${RECIPE_STATE_DIR:-} ]]; then
     recipe_state_seed "$python"
+    recipe_include_shim "${RECIPE_STATE_DIR%/}/include-shim"
+  elif [[ -n ${RT_ROOTFS:-} ]] && compgen -G "${RT_ROOTFS%/}/usr/include/*/python3*/pyconfig.h" > /dev/null; then
+    recipe_include_shim "$(mktemp -d "${TMPDIR:-/tmp}/recipe-include-shim.XXXXXX")"
   fi
   export HIP_VISIBLE_DEVICES="${GPU_IDS}"
   if [[ ${RECIPE_RAISE_MEMLOCK} == 1 ]]; then
