@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,7 @@ class OtlpSinkTest(unittest.TestCase):
                                  (1, 2, len(out.read_bytes())))
                 self.assertEqual(state["drops"], {"not-json": 1, "not-otlp": 1, "content-type": 1, "too-large": 1,
                                                   "path": 1, "method": 1})
+                self.assertEqual(state["connection_errors"], {"idle": 0, "in-request": 0})
                 self.assertEqual(state["bytes"], 2 * len(body) + len(b'{"resourceSpans": [') + len(b'{"spans": []}') + 2)
             finally:
                 proc.send_signal(signal.SIGTERM)
@@ -130,6 +133,58 @@ class OtlpSinkTest(unittest.TestCase):
             text = subprocess.run([sys.executable, str(SINK), "summary", str(out), "--stats", str(stats)],
                                   capture_output=True, text=True, check=True).stdout
             self.assertIn("2 spans in 1 posts from 1 peers; 2 rids, 0 duplicates", text)
+
+    def test_a_reset_connection_is_counted_by_reason_and_not_traced_back(self) -> None:
+        """The exporter's reset of its kept-alive connection after an answered POST is counted "idle" and its spans are
+        kept; a reset in the middle of a body is counted "in-request" and writes nothing; neither prints a traceback."""
+        def reset(sock: socket.socket) -> None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # close sends RST
+            sock.close()
+
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            out, stats = tmp / "otlp-traces.jsonl", tmp / "otlp-sink.json"
+            proc = subprocess.Popen([sys.executable, str(SINK), "run", "--listen", "127.0.0.1:0", "--out", str(out),
+                                     "--stats", str(stats)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                for _ in range(100):
+                    if stats.is_file():
+                        break
+                    time.sleep(0.05)
+                port = int(json.loads(stats.read_text())["listen"].rsplit(":", 1)[1])
+                body = json.dumps(trace_rs_body([trace_rs_span(RID, "0", ("scheduled",))])).encode()
+                head = (f"POST /v1/traces HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n\r\n").encode()
+                for _ in range(3):  # answered, then reset while the server waits for the next request line
+                    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+                    sock.sendall(head + body)
+                    reply = b""
+                    while b"partialSuccess" not in reply:
+                        reply += sock.recv(4096)
+                    self.assertTrue(reply.startswith(b"HTTP/1.1 200"))
+                    reset(sock)
+                sock = socket.create_connection(("127.0.0.1", port), timeout=10)  # reset half way through a body
+                sock.sendall(head + body[:10])
+                time.sleep(0.2)
+                reset(sock)
+                for _ in range(100):
+                    state = json.loads(stats.read_text())
+                    if sum(state["connection_errors"].values()) == 4:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(state["connection_errors"], {"idle": 3, "in-request": 1})
+                self.assertEqual((state["posts"], state["spans"]), (3, 3))
+                self.assertEqual(len(out.read_text().splitlines()), 3)
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                _, err = proc.communicate(timeout=30)
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertNotIn("Traceback", err)
+            self.assertNotIn("ConnectionResetError", err)
+            self.assertIn("connection errors idle 3, in-request 1", err)
+            text = subprocess.run([sys.executable, str(SINK), "summary", str(out), "--stats", str(stats)],
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn("; connection errors idle 3, in-request 1", text)
 
     def test_summary_counts_spans_without_a_rid_apart_from_the_rids(self) -> None:
         """Spans without gen_ai.response.id are spans_without_rid only: no distinct rid, no duplicate."""
