@@ -884,7 +884,9 @@ def main(argv=None):
     dr.add_argument("--max-probes", type=int, default=64)
     dr.add_argument("--fill-parallel", type=int, default=4, help="fill requests in flight per rank")
     dr.add_argument("--max-tokens", type=int, default=65536, help="max_tokens of a held decode request")
-    dr.add_argument("--stream-inflight", type=int, default=2, help="stream requests in flight per rank")
+    dr.add_argument("--stream-inflight", type=int, default=4,
+                    help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
+                         "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
     dr.add_argument("--establish-rounds", type=int, default=5)
     dr.add_argument("--establish-timeout", type=float, default=300.0)
     dr.add_argument("--ramp-timeout", type=float, default=900.0)

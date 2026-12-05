@@ -332,7 +332,7 @@ round 9's step table), the tests' input.
     largest decode count (`plan`);
   - per group, ramp: its decode requests streamed (`ignore_eos`, temperature 0) on the filled prompts (prefix hits);
     per kind, largest decode count first: the extra requests cancelled (stream closed), the kind's prompt stream
-    started (`--stream-inflight` a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
+    started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
     establish (the last `--establish-rounds` rounds of every rank match) and hold (`--min-rounds` 200 matched rounds a
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
   - Prompts: a bracketed key line (unique: every prompt's first page differs) and a slice of the token bank (the
