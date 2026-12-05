@@ -478,6 +478,25 @@ def test_pressure_cli() -> None:
         assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
 
 
+def test_pressure_engine_vllm_summarizes_the_stats_lines_per_window() -> None:
+    """pressure --engine vllm: vLLM's periodic stats lines (fixtures/engine-logs, the Rust frontend's sum over engines,
+    local time -05:00) per window; the year comes from the first window; other modes keep refusing --engine vllm."""
+    log = HERE / "fixtures" / "engine-logs" / "vllm-dp2-stats-lines.log"
+    argv = [sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--engine", "vllm", "--log-utc-offset=-05:00",
+            "--window", "a=2026-12-03T05:54:00Z,2026-12-03T05:54:20Z", "--window", "b=2026-12-03T05:54:20Z,2026-12-03T05:54:40Z"]
+    res = json.loads(subprocess.run(argv + ["--json"], capture_output=True, text=True, check=True).stdout)
+    a, b = res["a"]["all"], res["b"]["all"]
+    assert (a["stats_lines"], a["running"], a["waiting"], a["kv_used_pct"]) == (
+        1, {"median": 65, "max": 65}, {"median": 3, "max": 3}, {"median": 9.4, "max": 9.4})
+    assert (b["stats_lines"], b["running"], b["waiting"]) == (2, {"median": 111.5, "max": 158}, {"median": 45.5, "max": 91})
+    assert abs(b["kv_used_pct"]["median"] - 17.25) < 1e-9 and b["spec"]["lines"] == 2
+    table = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
+    assert "| b | all | 2 | 112/158 | 46/91 | 17.2/24.5 |" in table, table
+    refused = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-spread", str(log), "--engine", "vllm",
+                              "--window", "a=2026-12-03T05:54:00Z"], capture_output=True, text=True)
+    assert refused.returncode != 0 and "invalid choice" in refused.stderr
+
+
 def test_dp_transitions_pairs_ranks_and_counts_what_follows_an_all_prefill_round() -> None:
     # Rounds 0.5 s apart; the ranks' lines of a round 1 ms apart. Kinds: PP, PM, PP, P-, MM, PP, PP; a Decode line of
     # rank 1 does not make a round; the last line falls outside the window.
