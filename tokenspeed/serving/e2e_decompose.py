@@ -72,6 +72,10 @@ chunk and its first decode round (e.g. the first decode after a 50,000-token pre
 in different slices is in neither; a gap split at Finish lines (finish_split_gaps above) ends requests and
 waits for arrivals, so it is not a boundary. The per-rank stdout line prints it as p2d=n/median/max s, stalls N.
 
+--window START,END (per --log, in place of --window-from-aiperf): decompose (and --step-table) only [START, END],
+ISO 8601 times, UTC when they carry no offset (batch_log.parse_iso_utc), e.g. a probe's cut window or a window a
+trace or a tool printed; the run records it as window_given. It follows the same window rules as --window-from-aiperf.
+
 --predict-intvty (with --step-table): the median and P90 interactivity of an AgentX run predicted from the step
 table and the achieved acceptance over the requests of the AIPerf export (--intvty-export, default the
 --window-from-aiperf file), with a batch-2 term for overlapping requests; see predict_intvty.
@@ -1736,6 +1740,19 @@ def chunk_model_markdown(res):
     return "\n".join(out) + "\n"
 
 
+def explicit_window(text, ap):
+    """--window START,END as (t0, t1) epoch seconds (ISO 8601, UTC without an offset); START < END."""
+    from batch_log import parse_iso_utc
+    start, sep, end = text.partition(",")
+    try:
+        t0, t1 = parse_iso_utc(start.strip()), parse_iso_utc(end.strip())
+    except ValueError:
+        t0 = t1 = None
+    if not sep or t0 is None or not t0 < t1:
+        ap.error(f"--window {text!r}: expected START,END, two ISO 8601 times with START before END")
+    return t0, t1
+
+
 def split_spec(spec, flag):
     name, sep, value = spec.partition("=")
     if not sep or not name or not value:
@@ -1887,6 +1904,9 @@ def main():
     ap.add_argument("--window-from-aiperf", action="append", default=[],
                     help="AIPerf profile_export.jsonl per --log: decompose only its profiling phase (first request start "
                          "to last request end) instead of the start/end rules (variable-length agentic runs)")
+    ap.add_argument("--window", action="append", default=[], metavar="START,END",
+                    help="per --log, in place of --window-from-aiperf: decompose only [START, END] (ISO 8601, UTC "
+                         "without an offset), recorded as window_given")
     ap.add_argument("--step-table", action="store_true",
                     help="also give decode round time by running batch and context (needs --decode-log-interval)")
     ap.add_argument("--out-json")
@@ -2049,8 +2069,13 @@ def main():
         ap.error("--engine sglang needs --decode-log-interval (the server's --decode-log-interval; SGLang's default 40)")
     if a.engine == "vllm" and (a.step_table or a.predict_intvty):
         ap.error("--engine vllm: no per-round lines for --step-table / --predict-intvty")
+    if a.window and a.window_from_aiperf:
+        ap.error("give --window or --window-from-aiperf, not both")
+    given = [explicit_window(w, ap) for w in a.window]
     for i, lg in enumerate(a.log):
         win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
+        if i < len(given):
+            win = given[i]
         if a.engine != "tokenspeed":
             r = engine_run(a, i, lg, win)
             if r["engine"] == "vllm":
@@ -2068,6 +2093,9 @@ def main():
         if a.predict_intvty:
             r["intvty_prediction"] = predict_intvty(r["step_table"], (a.intvty_export or a.window_from_aiperf)[i])
         r["label"] = a.label[i] if i < len(a.label) else os.path.basename(lg)
+        if i < len(given):
+            r["window_given"] = {"start_utc": a.window[i].split(",")[0], "end_utc": a.window[i].split(",")[1],
+                                 "start": win[0], "end": win[1], "span_s": win[1] - win[0], "source": "--window"}
         if i < len(a.evalscope):
             es = evalscope(a.evalscope[i]); r["evalscope"] = es
             if es:
