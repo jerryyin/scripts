@@ -45,7 +45,9 @@ export TS_KERNEL_TEST=$TREE/tokenspeed-kernel/test
 export CPU_TESTS_PLATFORM_STANDIN=1  # sitecustomize.py: the stand-in in child processes too
 T=${CPU_TESTS_TIMEOUT:-900}
 status=0
-summary() { grep -E "^FAILED|^ERROR|[0-9]+ (passed|failed|errors?|skipped|deselected)|no tests ran" | sed 's/ - .*//' | tr '\n' ' '; }
+# a pytest summary line holds one of tests-job.sh's outcomes (xfailed or xpassed alone included); a count of
+# warnings never stands alone in one, so it is not an alternative here
+summary() { grep -E "^FAILED|^ERROR|[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|rerun)|no tests ran" | sed 's/ - .*//' | tr '\n' ' '; }
 # --collect-only: one collected node ID a line (pytest -q prints them), then its count or errors
 collected() { grep -E '^[^ ]+::[^ ]|[0-9]+ tests? collected|^ERROR|[0-9]+ errors?' | awk '!seen[$0]++'; }
 run() {  # DIR SWITCHES PYTEST-ARGS...
