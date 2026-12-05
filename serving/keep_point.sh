@@ -21,6 +21,8 @@
 #                                                    benchmark_command.txt, aiperf.log (AIPerf's log)
 #   DEST/run.json server-capacity.json kv-capacity-check.json server.json job-events.log
 #   DEST/server.stdout.log server.stderr.log client-<i>.stdout.log client-<i>.stderr.log
+#   DEST/otlp-traces.jsonl otlp-sink.json otlp-sink.log  the job's OTLP spans, the sink's counters and log
+#                                                    (manage_server.py run --otlp-sink), when the run has them
 #   DEST/load-window/{verdict,window}.json           load-window admission verdict, and its samples
 #                                                    as samples.jsonl.gz (gzip -n)
 #   DEST/measure/<MEASURE>/                          measurement record and admission verdict files; the
@@ -113,6 +115,10 @@ for f in run.json server-capacity.json kv-capacity-check.json server.json job-ev
 done
 for f in "$run"/client-*.stdout.log "$run"/client-*.stderr.log; do
   [ -f "$f" ] && cp -p "$f" "$dest/"
+done
+# the OTLP sink's files (manage_server.py run --otlp-sink, OTLP_SINK_FILES): only a traced run has them
+for f in otlp-traces.jsonl otlp-sink.json otlp-sink.log; do
+  [ ! -f "$run/$f" ] || cp -p "$run/$f" "$dest/"
 done
 for f in verdict.json window.json; do copy "$run/load-window/$f" "$dest/load-window"; done
 keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gzipped, when present
