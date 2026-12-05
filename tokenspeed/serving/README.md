@@ -238,7 +238,10 @@ before that field) leaves this process's TZ.
   `Decode batch, ` lines become the same events (DP rank from the `DPn` prefix; `accept len` is `avg_accept_len`,
   `#full token / #running-req` the context) and run through `decompose`, `--step-table` and the `batch_log.py` modes
   (`--engine sglang`: `dp-spread`, `line-gaps`, `round-sizes`, `interval-fit`, `dp-transitions`, `pressure`, which adds
-  `kv_token_usage` from `full token usage`). SGLang stamps whole seconds: a Prefill line's `input throughput` is its
+  `kv_token_usage` from `full token usage`). `batch_log.py pressure --engine vllm [--log-year Y]` reads vLLM's periodic
+  stats lines instead (`vllm_pressure`: per window and engine, running and waiting requests, GPU KV cache use, mean
+  prefix-cache hit rate and throughputs, `engine_logs.vllm_log_summary`), the reference engines' server state over the
+  bins of `serving/agentx_probe.py settle --windows-out`. SGLang stamps whole seconds: a Prefill line's `input throughput` is its
   `#new-token` over the time since the rank's previous Prefill line, so Prefill-line times are chained and anchored to
   the stamps to about a millisecond (`time_refinement`: chains and the widest offset interval per rank); a Decode
   line's time is the previous one's plus `N x mean #running-req of the two lines x accept len / gen throughput`
