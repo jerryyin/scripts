@@ -686,6 +686,18 @@ class PositionEndToEnd(unittest.TestCase):
             self.assertEqual([g["config"] for g in cell["others"]], ["agentic-tp4-fp8+warmup1"])
             curve = json.loads((out / "curve.json").read_text())
             self.assertEqual([p["config"] for p in curve["points"]], ["agentic-tp4-fp8"])
+            # manage_server.py --client-warmup-requests NAME=3: run.json's point entry "warmup": "per-lane-3" labels
+            # a point without its agentx argv <config>+warmup3, not admissible for its warmup
+            per_lane = kept_point(root, None, measured=1230.0, name="warmup3-bare")
+            run = json.loads((per_lane / "run.json").read_text())
+            run["points"][0]["warmup"] = "per-lane-3"
+            (per_lane / "run.json").write_text(json.dumps(run))
+            doc3, _ = self.position(root, [full, per_lane], "--min-repetitions", "1")
+            reps3 = {Path(r["dir"]).name: r for r in doc3["repetitions"]}
+            self.assertEqual(reps3["warmup3-bare"]["config"], "agentic-tp4-fp8+warmup3")
+            self.assertFalse(reps3["warmup3-bare"]["admissible"])
+            self.assertIn("warmup --warmup-requests-per-lane 3, not the scenario's (the agentx preset's) warmup",
+                          reps3["warmup3-bare"]["reasons"])
             # curve.json records the positioning rule (admission tree, KV table) beside the curve rule
             self.assertEqual(curve["positioning_rule"], doc["rule"])
             self.assertNotEqual(curve["rule"], doc["rule"])
