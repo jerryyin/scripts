@@ -30,6 +30,10 @@ symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps
 --window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
+--kernel-stats writes kernel_stats.csv: per kernel symbol over the analysed steps of every rank, the ranks, dispatches,
+dispatches per rank-step, total us, the duration distribution per dispatch (mean, p10, p50, p90, max us) and the launch
+geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape), sorted by total time
+(two engines' kernels side by side, e.g. the kernels that differ most between them).
 Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
 collective_wait.csv, report.md
 """
@@ -299,6 +303,9 @@ def main():
     ap.add_argument("--symbol-geometry", action="store_true",
                     help="write symbol_geometry.csv: workgroups per kernel symbol inside the analysed steps and outside "
                          "them (kernels before the first step, e.g. the prefill of a phase)")
+    ap.add_argument("--kernel-stats", action="store_true",
+                    help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
+                         "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
     ap.add_argument("--gap-us", type=float, default=300.0)
     ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
     ap.add_argument("--top", type=int, default=30)
@@ -314,6 +321,7 @@ def main():
     per_rank = {}  # rank -> list of step dicts
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
+    kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set()})  # --kernel-stats: symbol -> dispatches
     for i, p in enumerate(a.traces):
         data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
         for sub, (kernels, launches) in data.items():
@@ -354,6 +362,12 @@ def main():
                     cat_t[c] += k[1]
                     kern_tot[rk][k[2]][0] += k[1]
                     kern_tot[rk][k[2]][1] += 1
+                    if a.kernel_stats:
+                        e = kstats[k[2]]
+                        e["dur"].append(k[1])
+                        e["ranks"].add(rk)
+                        if geom(k):
+                            e["geo"].append(geom(k))
                     if c in ("collective_comm", "moe_dispatch", "moe_combine"):
                         coll.append((c, k[2], k[1]))
                 out.append(dict(step=idx, start_us=t0, gpu_span_us=ge - gs, busy_us=busy,
@@ -440,12 +454,44 @@ def main():
         L.append("")
     if a.symbol_geometry:
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
+    if a.kernel_stats:
+        write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks))
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     if a.detail_steps:
         L += write_detail_steps(a, per_rank, ranks, pats, default, cache, layer_rx)
     open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
     print("\n".join(L[:40]))
+
+
+def pct(sorted_vals, q):
+    """The q-quantile (0..1) of an ascending list, nearest rank (the lower of two at a tie)."""
+    return sorted_vals[min(len(sorted_vals) - 1, max(0, int(q * (len(sorted_vals) - 1))))]
+
+
+KERNEL_STATS_FIELDS = ["kernel", "ranks", "dispatches", "dispatches_per_rank_step", "total_us", "mean_us", "p10_us",
+                       "p50_us", "p90_us", "max_us", "grid_wg_min", "grid_wg_median", "grid_wg_max", "wg_size", "vgpr",
+                       "lds_bytes"]
+
+
+def write_kernel_stats(path, kstats, rank_steps):
+    """--kernel-stats: per kernel symbol over the analysed steps of every rank (rank_steps = their number): dispatches,
+    total and per-dispatch duration distribution, and the launch geometry (workgroups min/median/max; workgroup size,
+    VGPRs and LDS of the most frequent geometry), sorted by total time."""
+    rows = []
+    for name, e in kstats.items():
+        d = sorted(e["dur"])
+        wg = sorted(g[0] for g in e["geo"])
+        top = max(set(e["geo"]), key=e["geo"].count) if e["geo"] else ()
+        rows.append([name, len(e["ranks"]), len(d), f"{len(d) / max(1, rank_steps):.3f}", f"{sum(d):.1f}",
+                     f"{sum(d) / len(d):.2f}", f"{pct(d, 0.1):.2f}", f"{pct(d, 0.5):.2f}", f"{pct(d, 0.9):.2f}",
+                     f"{d[-1]:.2f}", wg[0] if wg else "", pct(wg, 0.5) if wg else "", wg[-1] if wg else "",
+                     top[1] if top else "", top[2] if top else "", top[5] if top else ""])
+    rows.sort(key=lambda r: -float(r[4]))
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(KERNEL_STATS_FIELDS)
+        w.writerows(rows)
 
 
 def write_symbol_geometry(path, geo, ranks):

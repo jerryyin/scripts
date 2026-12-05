@@ -51,7 +51,10 @@ profiling/
   workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_bytes`, `scratch_bytes`), and
   `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
   workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
-  kernel's decode grid with its prefill grid. `--detail-steps all|match:REGEX|I,J,...` writes one
+  kernel's decode grid with its prefill grid. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
+  every rank's analysed steps, its dispatches (and per rank-step), total time, per-dispatch duration
+  distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
+  VGPRs, LDS), sorted by total time: two engines' kernels side by side. `--detail-steps all|match:REGEX|I,J,...` writes one
   `detail/step_kernels-<rank>-<step>.csv` (the `--detail` columns) per selected step with `detail/index.csv`
   (wall, kernels, start), e.g. every step that holds an extend forward (`match:^compute_position_kernel$`) for
   `kernel_components.py --parts` per step; `--detail-grid REGEX` adds the largest workgroup count of the step's

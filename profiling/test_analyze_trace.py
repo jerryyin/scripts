@@ -201,3 +201,36 @@ def test_detail_grid(tmp_path):
                     "--detail-grid", "^X_per_token$", str(trace)], check=True, capture_output=True)
     idx = list(csv.DictReader(open(out / "detail" / "index.csv")))
     assert [r["grid_match"] for r in idx] == ["", "2985"]
+
+
+def test_kernel_stats(tmp_path):
+    """--kernel-stats: per symbol over every rank's analysed steps, dispatches, duration distribution and geometry."""
+    rows, t = [], 1_000_000
+    geo = {"Workgroup_Size_X": 256, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 1,
+           "Arch_VGPR_Count": 128, "Accum_VGPR_Count": 0, "SGPR_Count": 96, "LDS_Block_Size": 65536, "Scratch_Size": 0}
+    for agent in ("1", "2"):
+        t = 1_000_000
+        for step in range(4):
+            for name, dur, wg in [("A_embed", 1000, 1), ("g_gemm", 1000 * (step + 1), 10 * (step + 1)), ("s_argmax", 500, 1)]:
+                rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + dur, Agent_Id=agent,
+                                 Queue_Id="0", Grid_Size_X=256 * wg))
+                t += dur + 100
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--kernel-stats", str(trace)],
+                   check=True, capture_output=True)
+    ks = {r["kernel"]: r for r in csv.DictReader(open(out / "kernel_stats.csv"))}
+    g = ks["g_gemm"]
+    # 2 ranks x 4 steps; durations 1, 2, 3, 4 us on each rank
+    assert (g["ranks"], g["dispatches"], g["dispatches_per_rank_step"], g["total_us"]) == ("2", "8", "1.000", "20.0")
+    assert (g["mean_us"], g["p10_us"], g["p50_us"], g["p90_us"], g["max_us"]) == ("2.50", "1.00", "2.00", "4.00", "4.00")
+    assert (g["grid_wg_min"], g["grid_wg_median"], g["grid_wg_max"], g["wg_size"], g["vgpr"], g["lds_bytes"]) == \
+        ("10", "20", "40", "256", "128", "65536")
+    assert list(ks)[0] == "g_gemm"  # sorted by total time
