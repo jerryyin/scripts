@@ -1,0 +1,212 @@
+{
+ "_doc": "vLLM's column of the gap table for whole serving windows of InferenceX's DEP8 recipe (vllm-dspark5-dep8.sh, override_dep8_c1024: --data-parallel-size 8 --tensor-parallel-size 1 --enable-expert-parallel --all2all-backend mori --moe-backend aiter_mega_moe --kernel-config amd_kernels enabled, image vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616@sha256:656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961, vllm 0.34.0rc1.dev1133+g647a76866, DSpark 5 drafts, gfx950), read by kernel_components.py --trace; symbols as traced by r9-c-trace (rocprofv3 kernel trace at AgentX C=1024). Steps, regions, step types and shapes are parts-vllm-dp2.json's (anchor _expand_idx_mapping_kernel / _prepare_prefill_inputs_kernel / _gather_replay_batch_kernel; regions prep, target from _hash_ids_kernel, head from _hc_head_reduce_store_kernel, verify, draft from _prepare_dflash_inputs_kernel, prep from _zero_kv_blocks_kernel; types prefill-only / prefill-carrying / decode-only jointly over the 8 DP ranks, decode_requests = _rejection_kernel's workgroups, query_tokens = _hash_ids_kernel grid_x / 8, computed prefill tokens = query tokens - 6 x decode requests of a step carrying prefill). The MoE is expert-parallel over the 8 ranks: a decode step's target MoE is one amd_kernels launch per layer, moe_fused_ep8x49_* (MoRI dispatch, the MXFP4 expert GEMMs and the combine fused in one persistent kernel), its own row 'MoE fused (dispatch+experts+combine)' holding routed experts, expert dispatch and expert combine; a step with prefill (and the DSpark draft's MoE) runs aiter's MegaMoE instead: megamoe_prepare_compact_* = expert dispatch (route, pack and send the rows to the experts' ranks), megamoe_stage1/stage2_compact_* = routed experts, ep_combine_intranode_* (MoRI) = expert combine. Router: router_gemm_bf16_* / router_sqrtsoftplus_* (decode), the hipBLASLt gate GEMM right before topkGatingSoftplusSqrt (prefill), _remap_kernel (expert_plan permutation). Shared expert: the GEMMs right before and after _silu_and_mul_mxfp8_kernel and the activation. KV cache writes: fusedDeepseekV4FullCacheKernel, rope_fp8_kv_insert_*, compressor_insert_*, _fused_save_compress_norm, _rope_plain_insert, _k_norm_rope_mxfp4_cache. Attention: sparse_mla_decode_*, _sparse_mla_fp8_*, SWA index lists. Indexer+topk: indexer_mxfp4_*, _pa_mqa_logits_*, radix_topk_*, the indexer q quantize and its candidate / compaction kernels (its projections are GEMMs, dense projections). Every other GEMM of the target region (flydsl_*, bmm_a8w8_mxscale_*, gemm_a8w8_*, grouped_mxfp8_*, bf16_gemm_*, hipBLASLt Cijk_*) and Engram are dense projections; mHC and norms norms+elementwise. collective_kernel: the cross-rank MoE launches (moe_fused_ep*, megamoe_prepare_*, ep_combine_intranode_*), split into transfer and 'peer wait (in collectives)' by their paired ends on the 8 ranks.",
+ "classifier": "symbol",
+ "anchor": "^_expand_idx_mapping_kernel$|^_prepare_prefill_inputs_kernel$|^_gather_replay_batch_kernel$",
+ "regions": [
+  {
+   "region": "prep",
+   "start": "^_expand_idx_mapping_kernel$|^_prepare_prefill_inputs_kernel$|^_gather_replay_batch_kernel$"
+  },
+  {
+   "region": "target",
+   "start": "^_hash_ids_kernel$"
+  },
+  {
+   "region": "head",
+   "start": "^_hc_head_reduce_store_kernel$"
+  },
+  {
+   "region": "verify",
+   "start": "^_rejection_kernel$|^_gather_draft_sampled_kernel$|^_prepare_dflash_inputs_kernel$"
+  },
+  {
+   "region": "draft",
+   "start": "^_prepare_dflash_inputs_kernel$"
+  },
+  {
+   "region": "prep",
+   "start": "^_zero_kv_blocks_kernel$"
+  }
+ ],
+ "step_types": [
+  {
+   "type": "prefill-only",
+   "kernel": "^_prepare_prefill_inputs_kernel$",
+   "shape_min": {
+    "prefill_tokens": 512
+   },
+   "absent": "^_rejection_kernel$"
+  },
+  {
+   "type": "prefill-carrying",
+   "kernel": "^_prepare_prefill_inputs_kernel$",
+   "shape_min": {
+    "prefill_tokens": 512
+   }
+  }
+ ],
+ "step_type_default": "decode-only",
+ "parts": [
+  {
+   "part": "DSpark draft",
+   "component": "^draft$"
+  },
+  {
+   "part": "glue",
+   "component": "^prep$"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^verify$"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^head$",
+   "kernel": "_hc_head_reduce|rmsnorm|MeanOps|mhc"
+  },
+  {
+   "part": "sampling+verification",
+   "component": "^head$"
+  },
+  {
+   "part": "all-reduce/communication",
+   "kernel": "ncclDevKernel|rccl|cross_device_reduce|quick_?reduce|all_?gather|all_?reduce|reduce_?scatter|lamport"
+  },
+  {
+   "part": "MoE fused (dispatch+experts+combine)",
+   "kernel": "^moe_fused_ep"
+  },
+  {
+   "part": "expert dispatch",
+   "kernel": "^megamoe_prepare|^ep_dispatch|dispatch_intranode"
+  },
+  {
+   "part": "expert combine",
+   "kernel": "^ep_combine|combine_intranode"
+  },
+  {
+   "part": "routed experts",
+   "kernel": "^megamoe_stage|mfma_moe|gemm2_a4w4|moe_sorting|MoeSorting|mxfp4_moe_sort|fused_mx_quant_moe_sort|fused_moe|moe_align"
+  },
+  {
+   "part": "KV cache writes",
+   "kernel": "fusedDeepseekV4FullCacheKernel|_fused_save_compress_norm|_rope_plain_insert|rope_fp8_kv_insert|compressor_insert|_k_norm_rope_mxfp4_cache"
+  },
+  {
+   "part": "attention",
+   "kernel": "sparse_mla|_compute_swa_indices|swa_attention|paged_attention"
+  },
+  {
+   "part": "indexer+topk",
+   "kernel": "indexer_mxfp4|_pa_mqa_logits|radix_topk|topk_per_row|topKPerRow|_q_rope_mxfp4_quant|_prepare_candidates|_remap_compact_topk|_prefill_topk_global_slots|_count_valid_row_entries|_compact_dense_row_to_ragged|_ring_slot_mapping|_gather_lookback"
+  },
+  {
+   "part": "router",
+   "kernel": "^router_gemm|^router_sqrtsoftplus|topkGatingSoftplusSqrt|grouped_topk|moe_fused_gate|^_remap_kernel$"
+  },
+  {
+   "part": "router",
+   "kernel": "^Cijk_|^bf16_gemm",
+   "at": {
+    "1": "topkGatingSoftplusSqrt|^router_sqrtsoftplus"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^flydsl_|^bmm_a8w8|^gemm_a8w8|^Cijk_|^_Z42gemm_a8w8",
+   "at": {
+    "1": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^flydsl_|^bmm_a8w8|^gemm_a8w8|^Cijk_|^_Z42gemm_a8w8",
+   "at": {
+    "-1": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "^_kernel$",
+   "at": {
+    "2": "^_silu_and_mul_mxfp8_kernel$"
+   }
+  },
+  {
+   "part": "shared expert",
+   "kernel": "_silu_and_mul_mxfp8_kernel"
+  },
+  {
+   "part": "norms+elementwise",
+   "kernel": "mhc|hc_prenorm|rmsnorm|MeanOps"
+  },
+  {
+   "part": "dense projections",
+   "kernel": "_hash_ids_kernel|_engram_|_fused_engram"
+  },
+  {
+   "part": "dense projections",
+   "kernel": "^flydsl_|bmm_a8w8|gemm_a8w8|^Cijk_|^hgemm_|wvSplitK|_gemm|^grouped_mxfp8|^bf16_gemm"
+  },
+  {
+   "part": "norms+elementwise",
+   "component": "^target$"
+  }
+ ],
+ "rows": [
+  "attention",
+  "KV cache writes",
+  "indexer+topk",
+  "MoE fused (dispatch+experts+combine)",
+  "routed experts",
+  "expert dispatch",
+  "expert combine",
+  "router",
+  "shared expert",
+  "dense projections",
+  "all-reduce/communication",
+  "peer wait (in collectives)",
+  "norms+elementwise",
+  "sampling+verification",
+  "DSpark draft",
+  "glue",
+  "idle gaps",
+  "other"
+ ],
+ "holds": {
+  "MoE fused (dispatch+experts+combine)": [
+   "routed experts",
+   "expert dispatch",
+   "expert combine"
+  ]
+ },
+ "_holds_doc": "moe_fused_ep8x49_* (amd_kernels' decode MoE) dispatches the rows to the experts' ranks over MoRI, runs the MXFP4 expert GEMMs and combines them back in one launch",
+ "default": "other",
+ "anchor_merge_us": 5000,
+ "step_shape": {
+  "decode_requests": {
+   "kernel": "^_rejection_kernel$",
+   "from": "grid_wg"
+  },
+  "query_tokens": {
+   "kernel": "^_hash_ids_kernel$",
+   "from": "grid_x",
+   "div": 8
+  }
+ },
+ "step_type_scope": "dp",
+ "dp_step_tol_us": 5000,
+ "dp_peer_type": "prefill-carrying",
+ "step_shape_derived": {
+  "prefill_tokens": {
+   "a": "query_tokens",
+   "minus": "decode_requests",
+   "times": 6,
+   "own_types": [
+    "prefill-only",
+    "prefill-carrying"
+   ]
+  }
+ },
+ "collective_kernel": "^moe_fused_ep|^megamoe_prepare|^ep_combine_intranode"
+}
