@@ -208,6 +208,17 @@ def test_an_all_skipped_file_keeps_its_summary(tmp_path):
     assert r.stdout.startswith("[OFF] test/runtime/test_all_skipped.py: 1 skipped"), r.stdout
 
 
+def test_an_all_xfailed_file_keeps_its_summary(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "test/runtime/test_all_xfailed.py").write_text(
+        "import pytest\n\n\n@pytest.mark.xfail(reason='known')\ndef test_x():\n    assert False\n\n\n"
+        "@pytest.mark.xfail(reason='known')\ndef test_y():\n    assert False\n")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ONLY="test/runtime/test_all_xfailed.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.startswith("[OFF] test/runtime/test_all_xfailed.py: 2 xfailed"), r.stdout
+
+
 def test_child_processes_get_the_platform_and_triton_stand_in(tmp_path):
     r = run(tmp_path, "OFF", only="test/runtime/test_child_process.py")
     assert r.returncode == 0 and "[OFF] test/runtime/test_child_process.py: 1 passed" in r.stdout, r.stdout + r.stderr
