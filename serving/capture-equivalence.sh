@@ -77,8 +77,10 @@
 # same-run record whose argv/NAME.rc exit status differs) or `only-a`/`only-b`; a job
 # is `same`, `same-run` (the jobs differ only in the sha256 of their `# recipe: PATH sha256 HEX ...`
 # and `# config: PATH sha256 HEX` header lines, the digests of the recipe script and the serving
-# configuration, so every command the job runs is equal: a configuration edit that changes no command,
-# such as its description, is same-run), `differ` (any
+# configuration, and in the digests of its TOOL_SUMS lines, the SHA-256 the job checks each tool and table
+# it runs against (their paths compared), so every command the job runs is equal: a configuration edit that
+# changes no command, such as its description, or an edit of manage_server.py or gpu_admission.py, is same-run),
+# `differ` (any
 # other byte; followed by every differing line of the two jobs, headers' digests masked, `-` A's and `+` B's, at most
 # 80) or `only-a`/`only-b`; a NAME in neither capture is `missing`. A NAME out/<model>__<config>
 # compares the `recipe_argv` record of emit/<model>__<config>.out (the --print-argv record
@@ -312,9 +314,13 @@ HASH_ONLY = {"recipe_sha256", "common_sha256"}  # file digests: argv/env/variant
 # an emitted job's recipe and config headers: the digests of the recipe script and the serving configuration
 # are comments, the job body decides the run; only the leading comment block (the header) is masked
 HEADER_DIGEST = re.compile(rb"^(# (?:recipe|config): .* sha256 )[0-9a-f]{64}(?= |$)", re.M)
-def job_body(raw):
+TOOL_SUMS_BLOCK = re.compile(rb"(<<'TOOL_SUMS'\n)(.*?)(^TOOL_SUMS$)", re.M | re.S)
+TOOL_SUM_DIGEST = re.compile(rb"^[0-9a-f]{64}(?=  \S)", re.M)
+def job_body(raw):  # the job with its digests masked: the header's, and each TOOL_SUMS line's (its path kept)
     head = re.match(rb"(?:#[^\n]*\n)*", raw).group(0)
-    return HEADER_DIGEST.sub(rb"\1<sha256>", head) + raw[len(head):]
+    body = TOOL_SUMS_BLOCK.sub(lambda m: m.group(1) + TOOL_SUM_DIGEST.sub(b"<sha256>", m.group(2)) + m.group(3),
+                               raw[len(head):])
+    return HEADER_DIGEST.sub(rb"\1<sha256>", head) + body
 def load(path):
     with open(path, "rb") as f:
         return f.read()

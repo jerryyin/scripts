@@ -36,6 +36,40 @@ def compare(a: Path, b: Path, *names: str) -> tuple[int, dict[str, str], str]:
     return done.returncode, verdicts, lines[-1]
 
 
+JOB = """# config: /c/x.json sha256 {config}
+# recipe: /r/x.sh sha256 {recipe} common /r/c.sh
+set -euo pipefail
+if ! sha256sum --quiet -c - >&2 <<'TOOL_SUMS'
+{manage}  {manage_path}
+{table}  /t/kv-capacity.json
+TOOL_SUMS
+then exit 2; fi
+exec python3 /s/manage_server.py run --config /c/x.json
+"""
+
+
+class JobCompareTest(unittest.TestCase):
+    """An emitted job that differs only in digests (its header's and its TOOL_SUMS lines') is same-run; a TOOL_SUMS
+    path or any command line still differs."""
+
+    def job(self, out: Path, **fields: str) -> None:
+        values = {"config": "1" * 64, "recipe": "2" * 64, "manage": "3" * 64, "manage_path": "/s/manage_server.py",
+                  "table": "4" * 64, **fields}
+        (out / "emit").mkdir(parents=True, exist_ok=True)
+        (out / "emit" / "m__x.job").write_text(JOB.format(**values))
+
+    def test_tool_sums_digests_are_same_run_and_paths_differ(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.job(tmp / "a")
+            self.job(tmp / "b", config="5" * 64, manage="6" * 64, table="7" * 64)
+            rc, verdicts, _ = compare(tmp / "a", tmp / "b", "emit/m__x")
+            self.assertEqual((rc, verdicts), (0, {"emit/m__x.job": "same-run"}))
+            self.job(tmp / "c", manage_path="/elsewhere/manage_server.py")
+            rc, verdicts, _ = compare(tmp / "a", tmp / "c", "emit/m__x")
+            self.assertEqual((rc, verdicts), (1, {"emit/m__x.job": "differ"}))
+
+
 class ToolkitCaptureTest(unittest.TestCase):
     def test_same_tree_same_and_one_flag_differs(self) -> None:
         with tempfile.TemporaryDirectory() as name:
