@@ -97,7 +97,8 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    points stays within each band (over the three metrics and per metric; an in-sample
                                    choice among many windows); ranking of configurations per T with the misordered
                                    pairs; --starts-table the fixed windows (s chosen beforehand) per regime with the
-                                   GPU hours of a run to s + T beside the full point's (run_cost())
+                                   GPU hours of a run to s + T beside the full point's (run_cost()); --point-rows
+                                   S:T,... each point's errors for those windows
 
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
@@ -1168,6 +1169,26 @@ def markdown_starts(table: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def markdown_point_rows(v: dict, keys: list[str]) -> str:
+    """Per point (by regime, concurrency) the hour and, for each window S:T of ``keys``, the window's three metrics'
+    errors against the hour, uncalibrated and calibrated: the rows behind the regime summaries."""
+    f = lambda x: "-" if x is None else f"{100 * x:+.1f}%"  # noqa: E731
+    lines = ["| regime | point | configuration | C | GPUs | window s | total / output / P90 error | calibrated | "
+             "full-run GPU-h | run to s + T GPU-h |", "|" + "---|" * 10]
+    rows = sorted((r for r in v["rows"] if r["key"] in keys),
+                  key=lambda r: (list(v["by_t"]).index(r["regime"]) if r["regime"] in v["by_t"] else 99, r["conc"],
+                                 r["name"], keys.index(r["key"])))
+    for r in rows:
+        e, c = r["error"], r["calibrated"]
+        lines.append(f"| {r['regime']} | {r['name']} | {r['config']} | {r['conc']} | {r['gpus']} | "
+                     f"[{r['start_s']:g}, {r['start_s'] + r['t_s']:g}] | "
+                     + " / ".join(f(e[m]) for m in METRICS) + " | "
+                     + ("-" if not c else " / ".join(f(c[m]) for m in METRICS)) + " | "
+                     + ("-" if r["full_gpu_h"] is None else f"{r['full_gpu_h']:.2f}") + " | "
+                     + ("-" if r["gpu_h"] is None else f"{r['gpu_h']:.2f}") + " |")
+    return "\n".join(lines) + "\n"
+
+
 def markdown_windows(v: dict) -> str:
     f = lambda x: "-" if x is None else f"{100 * x:+.1f}%"  # noqa: E731
     a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
@@ -1322,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
     ws.add_argument("--resolve", type=float, default=DEFAULT_RESOLVE)
     ws.add_argument("--starts-table", metavar="S[,S...]",
                     help="also tabulate the fixed windows starting at these s per regime, T and metric (starts_table)")
+    ws.add_argument("--point-rows", metavar="S:T[,S:T...]",
+                    help="also print each point's errors for these windows (markdown_point_rows)")
     ws.add_argument("--calibrate-by", choices=CALIBRATE_BY, default="concurrency",
                     help="the calibrated error's ratios: the other configurations' points at the same concurrency "
                     "(default, as validate) or of the same --regime")
@@ -1415,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.starts_table:
             result["starts_table"] = starts_table(result, [float(x) for x in args.starts_table.split(",")])
             print("\n" + markdown_starts(result["starts_table"]), end="")
+        if args.point_rows:
+            print("\n" + markdown_point_rows(result, args.point_rows.split(",")), end="")
     elif args.mode == "calibrate":
         points = [load_point(ix, parse_point(p, True), [args.cut_s]) for p in args.points]
         kind = one_warmup_kind(points, "calibrate")

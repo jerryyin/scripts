@@ -527,6 +527,12 @@ class AgentxProbeTest(unittest.TestCase):
                              3 * 3 * len(AP.window_starts(1200, 300, 3600, 0)))
             self.assertIn("0:600", v["starts_table"]["one"])
             self.assertIn("#### fixed windows: one", ran.stdout)
+            ran = self.run_tool("windows", "--t-s", "1200", "--point-rows", "0:1200,600:1200", "--regime", "one=a,b",
+                                "--regime", "two=c", f"x={a}", f"y={b}", f"z={c}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            point_lines = [line for line in ran.stdout.splitlines() if line.startswith("| one | a | x | 384 |")]
+            self.assertEqual(len(point_lines), 2)
+            self.assertIn("[600, 1800]", point_lines[1])
             self.assertEqual({"0.03:uncalibrated", "0.05:calibrated:p90"} - set(v["shortest"]["one"]), set())
             ran = self.run_tool("--json", str(out), "windows", "--t-s", "1200", "--calibrate-by", "regime",
                                 "--regime", "one=a,b", "--regime", "two=c", f"x={a}", f"y={b}", f"z={c}")
