@@ -225,7 +225,10 @@ model and fit.
     by decode requests, the other parts by the decode rows' share of the round's rows), the decode-row-only kernels'
     share and kernel_components' attribution (a decode-only step's parts, the upper end);
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`
-    FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`).
+    FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`);
+    `--step-kinds-finished-fallback` gives a kind without request spans the window's finished requests' prompt length
+    and prefix hit share, and one without a decode context (no Decode line) their median prompt, each with its source
+    named (a run without spans or Decode lines, such as the collapsed DEP8 baseline, whose kinds a proxy can then drive).
   Above interval 1 a logged round's gap can hold unlogged decode-only rounds (rounds x median step per class is printed).
   Tests `test_step_kinds_*` on `fixtures/step-kinds/` (a cut of two ranks' lines and one span).
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity

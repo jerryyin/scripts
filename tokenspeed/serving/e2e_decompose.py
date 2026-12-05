@@ -2250,11 +2250,16 @@ def _r(x, nd=1):
     return None if x is None else round(x, nd)
 
 
-def step_kinds_spec(res, meta, trace=None, cross=None):
+def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False):
     """The step-proxy-spec/1 document (the interface a step proxy reads) from one step_kinds result: the chosen kinds
     with their shares and median shapes; meta gives engine, commit, configuration (name and SHA-256), layout, chunk,
     acceptance, verify rows and the sources; trace (trace_mix_split) and cross ({label: step_kinds result}) are added as
-    extra keys (the kernel-traced split of a mixed step, other runs' shares of the same kinds)."""
+    extra keys (the kernel-traced split of a mixed step, other runs' shares of the same kinds). finished_fallback: a
+    kind that lacks a value a proxy needs to drive it takes the window's finished requests' (res finished_requests,
+    the log's request lines): a mixed or prefill kind without request spans its prompt length (median) and prefix hit
+    share, a kind with decode requests but no Decode line to read a context from its decode context (their median
+    prompt); each such kind names the source (prefill_prompt_source, decode_context_source)."""
+    fin = res.get("finished_requests") if finished_fallback else None
     kinds = []
     for k in res["chosen"]:
         v = res["kinds"][k]; pre = v.get("prefilled_requests") or {}
@@ -2277,6 +2282,17 @@ def step_kinds_spec(res, meta, trace=None, cross=None):
              "prefill_prefix_hit_share_batch_lines": _r(v["prefill_cached_share_batch_lines"], 4),
              "prefilled_requests": pre.get("n", 0),
              "measured_step_ms": {q: _r(v["step_ms"][q], 2) for q in ("p10", "median", "p90", "mean")}}
+        if fin and fin.get("n"):
+            med = _r(fin["prompt_tokens"]["median"], 0)
+            if v["class"] != "decode" and d["prefill_prompt_tokens"] is None:
+                d["prefill_prompt_tokens"] = med
+                d["prefill_prefix_hit_share"] = _r(fin["prefix_hit_share"], 4)
+                d["prefill_prompt_source"] = (f"the window's {fin['n']} finished requests (request lines; no request "
+                                              "span assigned to the kind's rounds)")
+            if d["decode_context_tokens"] is None and d["decode_requests_per_rank"]:
+                d["decode_context_tokens"] = med
+                d["decode_context_source"] = (f"the window's {fin['n']} finished requests' median prompt (no Decode "
+                                              "line gives the kind's decode context)")
         if v["class"] == "mixed":
             tm = trace_decode_share(trace, v["decode_requests_per_rank"]["median"],
                                     v["prefill_tokens_per_step"]["median"], res["verify_rows"])
@@ -2434,7 +2450,8 @@ def main_step_kinds(a, ap):
                 "configuration": os.path.basename(a.spec_configuration),
                 "configuration_sha256": sha256(a.spec_configuration), "layout": layout,
                 "chunk_tokens": a.spec_chunk_tokens, "acceptance_forced": a.spec_acceptance, "sources": sources}
-        spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None)
+        spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None,
+                               a.step_kinds_finished_fallback)
         with open(a.step_kinds_spec, "w") as fh:
             json.dump(spec, fh, indent=1)
             fh.write("\n")
@@ -2722,6 +2739,10 @@ def main():
                          "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split); "
                          "or a step-proxy spec whose trace_mix_split is reused as recorded")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
+    sk.add_argument("--step-kinds-finished-fallback", action="store_true",
+                    help="a spec kind without request spans takes its prompt length and prefix hit share, and one "
+                         "without a decode context its context, from the window's finished requests (a run whose "
+                         "Decode lines or spans are missing, such as a collapsed one that never decodes alone)")
     sk.add_argument("--spec-engine", default="tokenspeed")
     sk.add_argument("--spec-commit", help="40-hex commit of the build the runs served")
     sk.add_argument("--spec-configuration", metavar="FILE", help="the serving configuration file (name and SHA-256)")
