@@ -178,8 +178,11 @@ pending r9-b-traced** (this section takes its numbers when they are admitted).
   repetitions that separate an estimator's error from the hour's own noise. Every band is against one hour per point.
 - A warmup of 2-9 requests per lane (`--client-warmup-requests`): untested; only N = 1 (fast) and 10 (standard) were
   measured.
-- Every band is in-sample over 1-5 points per regime; a regime or layout not in the evidence (EP8 at C=256, vLLM
-  DEP8) gets the pooled band, which no point of it checked.
+- Every band is in-sample over 1-5 points per regime, so it is a floor, not a bound: r5-ep8-full-c1024 given as a
+  probe and calibrated by both C=512 EP points (`--calibrate-by regime`; the band leaves its own configuration's
+  r5-ep8b out, `estimate` does not) is -4.7 / -5.8 / +2.2 % against its hour, outside the band's -5.2 / -4.8 / +3.5 %
+  worst on output. A regime or layout not in the evidence (EP8 at C=256, vLLM DEP8) gets the pooled band, which no
+  point of it checked.
 
 **The evidence** (`RECIPE_EVIDENCE`; each point a kept directory named by the SHA-256 of its `SHA256SUMS`, produced by
 the listed campaign worker; CONFIG labels for leave one configuration out):
