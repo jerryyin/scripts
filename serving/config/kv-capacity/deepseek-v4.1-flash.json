@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "model": "deepseek-v4.1-flash",
-  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` (manage_server.py still reads amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible.",
+  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` (manage_server.py still reads amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE).",
   "tolerance_gib": 0.5,
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
@@ -179,6 +179,25 @@
             "tokenspeed_from": "f6e1f5d2a72efbe67cdfe96c34462497f435ad74",
             "tokenspeed_through": "f6e1f5d2a72efbe67cdfe96c34462497f435ad74",
             "source": "measured deepseek-v4.1-flash agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c512-mixed-gate10-16 (campaign tools serving-config at fc611ba861518ce5e4fb02308c75dbbaf7b3092a, sha256 7187c8223be9235a4a6faf601d98178068046dc478cf64980a0b358d87d94836): Cache profile parents=49164 x parent_bytes=3225600 B on all 4 DP ranks, unguarded start, TokenSpeed f6e1f5d2a72efbe67cdfe96c34462497f435ad74 (campaign dsv41-mi355-c64-384 run 20261204T025939Z-7a03da8c5f request r5-ep4 point ep4-c512 (client agentic-c512, GPUs 4-7), load window admissible (1375 samples, max gap 0.509 s))"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-vllm-dep8-c1024": {
+      "recipe": "vllm-dspark5-dep8.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "1024",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "vllm",
+            "image": "vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616@sha256:656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961",
+            "kv_pool_gib_per_rank": 163.76,
+            "kv_cache_tokens_per_rank": 32511672,
+            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-c1024 (vLLM 0.34.0rc1.dev1133+g647a76866 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128): 'Available KV cache memory: 163.76 GiB' (Worker_DP0_EP0, the only rank that logs it) and 'GPU KV cache size: 32,511,672 tokens' on all 8 engine cores (EngineCore_DP0-7), unguarded start (campaign dsv41-mi355-c64-384 round 0009 point r9-c-vllm-c1024, client agentic-c1024; load window tolerable, sampler gaps only, under drm-vram and under placement attribution)"
           }
         ],
         "guarded": []

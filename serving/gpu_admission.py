@@ -1738,8 +1738,17 @@ CAPACITY_TOTAL_RULE = (
 )
 
 
+VLLM_CAPACITY_RULE = (
+    "vLLM (toolkit port addition): a log without TokenSpeed's Cache profile lines takes each engine core's "
+    "'GPU KV cache size: N tokens' line as a rank's token capacity and each worker's 'Available KV cache memory: "
+    "X GiB' line as a rank's KV pool (vllm_kv_cache_tokens, vllm_available_kv_gib; DeepSeek V4.1 Flash DEP8 logs "
+    "the memory line on DP rank 0 only); the keys are absent when the log has no such line"
+)
+
+
 def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
-    """KV token capacity per rank and in total, KV cache GB and load-time free memory, from server logs."""
+    """KV token capacity per rank and in total, KV cache GB and load-time free memory, from server logs; for vLLM
+    (no Cache profile line) its KV cache size and available KV memory lines (VLLM_CAPACITY_RULE)."""
     import re
 
     profile = re.compile(
@@ -1748,6 +1757,10 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
     kv_row = re.compile(r"\|\s*KV cache\s*\|\s*([0-9.]+)\s*\|")
     begin = re.compile(r"Load weight begin\. avail mem=([0-9.]+) GB")
     end = re.compile(r"Load weight end\..*avail mem=([0-9.]+) GB")
+    vllm_tokens = re.compile(r"(?:\((\S+) pid=\d+\).*)?GPU KV cache size: ([0-9,]+) tokens")
+    vllm_memory = re.compile(r"(?:\((\S+) pid=\d+\).*)?Available KV cache memory: ([0-9.]+) GiB")
+    tokens: list[dict] = []
+    memory: list[dict] = []
     out: dict = {
         "logs": [],
         "cache_profiles": [],
@@ -1778,11 +1791,21 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
                 out["load_weight_begin_avail_gb"].append(float(m[1]))
             elif m := end.search(line):
                 out["load_weight_end_avail_gb"].append(float(m[1]))
+            elif m := vllm_tokens.search(line):
+                tokens.append({"tokens": int(m[2].replace(",", "")), "rank": m[1], "log": log.name})
+            elif m := vllm_memory.search(line):
+                memory.append({"gib": float(m[2]), "rank": m[1], "log": log.name})
     per_rank = [p["token_capacity"] for p in out["cache_profiles"]]
     out["token_capacity_per_rank"] = per_rank
     out["kv_pool_gib_per_rank"] = [
         round(p["parents"] * p["parent_bytes"] / 2**30, 3) for p in out["cache_profiles"]
     ]
+    if not out["cache_profiles"] and (tokens or memory):  # vLLM (VLLM_CAPACITY_RULE)
+        per_rank = [entry["tokens"] for entry in tokens]
+        out["token_capacity_per_rank"] = per_rank
+        out["kv_pool_gib_per_rank"] = [entry["gib"] for entry in memory]
+        out["vllm_kv_cache_tokens"], out["vllm_available_kv_gib"] = tokens, memory
+        out["vllm_capacity_rule"] = VLLM_CAPACITY_RULE
     out["kv_pool_gib_min_rank"] = kv_pool_gib(out)
     out["ranks"] = len(per_rank)
     out["total_rule"] = CAPACITY_TOTAL_RULE
@@ -2677,13 +2700,18 @@ KV_CAPACITY_RULE = (
     "(unguarded: no memgate; guarded: started under board/memgate, GPU_HOLD_GATE set) and TokenSpeed commit "
     "(an entry applies from its tokenspeed_from commit through its tokenspeed_through commit, both included, by "
     "git ancestry). A layout or start method without a measured value, or a commit outside every measured range, "
-    "gives no-expected-value: the point does not count until a value is measured (never pass by default)."
+    "gives no-expected-value: the point does not count until a value is measured (never pass by default). "
+    "A reference engine's entry (toolkit port addition) names its engine and image instead of a TokenSpeed commit "
+    "range and applies at any TokenSpeed commit; for vLLM the pool is its 'Available KV cache memory' (GiB)."
 )
 
 
 def kv_pool_gib(capacity: dict) -> float | None:
-    """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line)."""
+    """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its
+    'Available KV cache memory' lines, VLLM_CAPACITY_RULE)."""
     pools = [p["parents"] * p["parent_bytes"] for p in capacity.get("cache_profiles") or []]
+    if not pools and capacity.get("vllm_available_kv_gib"):
+        return round(min(float(entry["gib"]) for entry in capacity["vllm_available_kv_gib"]), 3)
     return round(min(pools) / 2**30, 3) if pools else None
 
 
@@ -2738,9 +2766,23 @@ def kv_expected(
             **none(f"no measured value for {layout} started {start_method}"),
             "predicted": predicted,
         }
+    for entry in entries:
+        # a reference engine's entry (KV_CAPACITY_RULE's engine entries): no TokenSpeed commit range, any commit
+        if entry.get("engine", "tokenspeed") != "tokenspeed" and "tokenspeed_from" not in entry:
+            return {
+                "status": "expected",
+                "layout": layout,
+                "start_method": start_method,
+                "tokenspeed_commit": commit,
+                "kv_pool_gib_per_rank": entry["kv_pool_gib_per_rank"],
+                "tolerance_gib": float(entry.get("tolerance_gib", table.get("tolerance_gib", 0.0))),
+                "entry": entry,
+            }
     if not commit:
         return none("TokenSpeed commit unknown")
     for entry in entries:
+        if "tokenspeed_from" not in entry:
+            continue
         if _commit_in_range(commit, entry["tokenspeed_from"], entry["tokenspeed_through"], source):
             return {
                 "status": "expected",
@@ -3126,6 +3168,12 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     stored = stored or {}
     cap_path = Path(point) / "server-capacity.json"
     capacity = json.loads(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
+    capacity_from = "server-capacity.json"
+    logs = [Path(point) / name for name in ("server.stdout.log", "server.stderr.log")]
+    if kv_pool_gib(capacity or {}) is None and any(log.is_file() for log in logs):
+        # a point kept before its engine's lines were parsed (VLLM_CAPACITY_RULE): its kept server logs, re-parsed
+        capacity = server_capacity(logs, int((capacity or {}).get("attention_dp") or 1))
+        capacity_from = "the point's server logs, re-parsed (server-capacity.json names no KV pool)"
     found, found_in = _point_layout_warned(point, True)
     layout = found or stored.get("layout")
     expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
@@ -3133,7 +3181,7 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     check["kv_table"] = str(table_path)
     check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from":
                           f"emitted job's config stem ({found_in})" if found
-                          else "stored check", "stored_status": stored.get("status"),
+                          else "stored check", "stored_status": stored.get("status"), "capacity_from": capacity_from,
                           "stored_kv_table": stored.get("kv_table")}
     return check
 
