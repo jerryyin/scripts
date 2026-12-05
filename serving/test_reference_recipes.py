@@ -461,6 +461,131 @@ class StateDirStartTest(unittest.TestCase):
             self.assertEqual(self.snapshot(tmp / "rt"), before)
 
 
+class IncludeShimStartTest(unittest.TestCase):
+    """An image runtime whose Python is multiarch (rootfs usr/include/python3.X/pyconfig.h includes
+    <x86_64-linux-gnu/python3.X/pyconfig.h>, which the image's gcc looks for in the host's /usr/include): the start
+    path links rootfs's multiarch header directory into an include shim (RECIPE_STATE_DIR/include-shim, else below
+    TMPDIR) and puts it first on CPATH, reading the runtime only; nothing when no CPATH entry lacks it, and nothing in
+    the --print-argv record. RECIPE_TEST_VLLM_RUNTIME=<an unpacked vLLM image runtime> also compiles `#include
+    <Python.h>` with that runtime's gcc under the shim, as Triton's launcher build does (CPU only)."""
+
+    def runtime(self, tmp: Path, version: str = "3.14") -> Path:
+        rootfs = tmp / "rt" / "rootfs"
+        include = rootfs / "usr" / "include"
+        (include / f"python{version}").mkdir(parents=True)
+        (include / f"python{version}" / "pyconfig.h").write_text(f"#include <x86_64-linux-gnu/python{version}/pyconfig.h>\n")
+        (include / "x86_64-linux-gnu" / f"python{version}").mkdir(parents=True)
+        (include / "x86_64-linux-gnu" / f"python{version}" / "pyconfig.h").write_text("#define PY_MULTIARCH 1\n")
+        python = tmp / "rt" / "python"
+        python.write_text(FAKE_RUNTIME_PYTHON)
+        python.chmod(0o755)
+        (tmp / "rt" / "runtime.env").write_text(f"export RT_ROOTFS='{rootfs}'\nexport HOME='{rootfs}/root'\n"
+                                                f"export RT_PYTHON='{python}'\n")
+        (tmp / "pkg").mkdir()
+        return rootfs
+
+    def start(self, tmp: Path, **extra: str) -> dict[str, str]:
+        env = {**os.environ, "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "1", "GPU_IDS": "0",
+               "RECIPE_CONC": "1", "VLLM_ENV_FILE": str(tmp / "rt" / "runtime.env"), "TMPDIR": str(tmp / "tmp"),
+               "FAKE_PKG": str(tmp / "pkg"), "FAKE_ENV_OUT": str(tmp / "env.out"), **extra}
+        (tmp / "tmp").mkdir(exist_ok=True)
+        for name in ("RECIPE_STATE_DIR", "CPATH", "RT_ROOTFS"):
+            if name not in extra:
+                env.pop(name, None)
+        done = subprocess.run(["bash", str(RECIPES / "vllm-dspark5-tp2.sh")], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.stderr = done.stderr
+        return dict(line.split("=", 1) for line in (tmp / "env.out").read_text().splitlines() if "=" in line)
+
+    def snapshot(self, root: Path) -> dict[str, tuple[int, int]]:
+        return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.stat().st_size) for p in sorted(root.rglob("*"))}
+
+    def test_state_dir_holds_the_shim_and_cpath_names_it_first(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rootfs = self.runtime(tmp)
+            before = self.snapshot(tmp / "rt")
+            state = tmp / "state"
+            env = self.start(tmp, RECIPE_STATE_DIR=str(state), CPATH="/opt/other")
+            self.assertEqual(env["CPATH"], f"{state}/include-shim:/opt/other")
+            link = state / "include-shim" / "x86_64-linux-gnu" / "python3.14"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(os.readlink(link), f"{rootfs}/usr/include/x86_64-linux-gnu/python3.14")
+            self.assertTrue((link / "pyconfig.h").is_file())
+            self.assertIn(f"recipe: include shim: CPATH={state}/include-shim:/opt/other (x86_64-linux-gnu/python3.14 -> "
+                          f"{rootfs}/usr/include)", self.stderr)
+            self.assertEqual(self.snapshot(tmp / "rt"), before)  # the runtime is only read
+            env = self.start(tmp, RECIPE_STATE_DIR=str(state))  # a later start reuses the link
+            self.assertEqual(env["CPATH"], f"{state}/include-shim")
+
+    def test_without_state_dir_the_shim_is_below_tmpdir(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.runtime(tmp)
+            env = self.start(tmp)
+            shim = Path(env["CPATH"])
+            self.assertEqual(shim.parent, tmp / "tmp")
+            self.assertTrue(shim.name.startswith("recipe-include-shim."))
+            self.assertTrue((shim / "x86_64-linux-gnu" / "python3.14" / "pyconfig.h").is_file())
+
+    def test_a_cpath_that_already_provides_the_headers_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rootfs = self.runtime(tmp)
+            env = self.start(tmp, RECIPE_STATE_DIR=str(tmp / "state"), CPATH=f"{rootfs}/usr/include")
+            self.assertEqual(env["CPATH"], f"{rootfs}/usr/include")
+            self.assertNotIn("include shim", self.stderr)
+            self.assertFalse((tmp / "state" / "include-shim").exists())
+
+    def test_a_runtime_without_multiarch_headers_gets_no_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rootfs = self.runtime(tmp)
+            import shutil
+            shutil.rmtree(rootfs / "usr" / "include" / "x86_64-linux-gnu")
+            env = self.start(tmp)
+            self.assertNotIn("CPATH", env)
+            self.assertNotIn("include shim", self.stderr)
+            self.assertEqual(list((tmp / "tmp").iterdir()), [])
+
+    def test_the_record_does_not_name_the_shim(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.runtime(tmp)
+            done = print_argv("vllm-dspark5-dep8.sh", RECIPE_CONC="1024", VLLM_ENV_FILE=str(tmp / "rt" / "runtime.env"),
+                              RECIPE_STATE_DIR=str(tmp / "state"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("include-shim", done.stdout)
+            self.assertNotIn("CPATH", done.stdout)
+            self.assertFalse((tmp / "state").exists())
+
+    @unittest.skipUnless(os.environ.get("RECIPE_TEST_VLLM_RUNTIME"), "set RECIPE_TEST_VLLM_RUNTIME to an unpacked image runtime")
+    def test_the_image_gcc_compiles_python_h_under_the_shim(self) -> None:
+        runtime = Path(os.environ["RECIPE_TEST_VLLM_RUNTIME"])
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            (tmp / "pkg").mkdir()
+            (tmp / "tmp").mkdir()
+            python = tmp / "python"
+            python.write_text(FAKE_RUNTIME_PYTHON)
+            python.chmod(0o755)
+            env = self.start(tmp, VLLM_ENV_FILE=str(runtime / "runtime.env"), VLLM_PYTHON=str(python),
+                             RECIPE_STATE_DIR=str(tmp / "state"))
+            rootfs = env["RT_ROOTFS"].rstrip("/")
+            version = env.get("PYTHON_VERSION") or next(p.name for p in (Path(rootfs) / "usr" / "include").glob("python3*"))
+            version = version if version.startswith("python") else f"python{version}"
+            source = tmp / "probe.c"
+            source.write_text("#include <Python.h>\nint probe(void) { return PY_MAJOR_VERSION; }\n")
+            gcc = f"{rootfs}/usr/bin/gcc"
+            argv = [gcc, str(source), "-shared", "-fPIC", f"-I{rootfs}/usr/include/{version}", "-o", str(tmp / "probe.so")]
+            base = {k: v for k, v in env.items() if k != "CPATH"}  # the engine's environment, as Triton's build sees it
+            without = subprocess.run(argv, env=base, text=True, capture_output=True)
+            self.assertNotEqual(without.returncode, 0)
+            self.assertIn("pyconfig.h", without.stderr)
+            shimmed = subprocess.run(argv, env={**base, "CPATH": env["CPATH"]}, text=True, capture_output=True)
+            self.assertEqual(shimmed.returncode, 0, shimmed.stderr)
+
+
 class SupervisorTest(unittest.TestCase):
     def start(self, tmp: Path, script: str = "vllm-dspark5-dp2.sh", **extra: str) -> subprocess.Popen:
         mori = tmp / "mori"
