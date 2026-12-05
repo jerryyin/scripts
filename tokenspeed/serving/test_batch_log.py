@@ -492,6 +492,9 @@ def test_pressure_engine_vllm_summarizes_the_stats_lines_per_window() -> None:
     assert abs(b["kv_used_pct"]["median"] - 17.25) < 1e-9 and b["spec"]["lines"] == 2
     table = subprocess.run(argv, capture_output=True, text=True, check=True).stdout
     assert "| b | all | 2 | 112/158 | 46/91 | 17.2/24.5 |" in table, table
+    sglang = HERE / "fixtures" / "engine-logs" / "sglang-dp2tp2-batch-lines.log"
+    empty = subprocess.run(argv[:3] + [str(sglang)] + argv[4:], capture_output=True, text=True)
+    assert empty.returncode != 0 and "no vLLM stats" in empty.stderr
     refused = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-spread", str(log), "--engine", "vllm",
                               "--window", "a=2026-12-03T05:54:00Z"], capture_output=True, text=True)
     assert refused.returncode != 0 and "invalid choice" in refused.stderr

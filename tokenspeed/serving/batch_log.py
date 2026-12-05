@@ -1276,6 +1276,8 @@ def vllm_pressure(lines, windows, utc_offset=None, year=None):
     if year is None:
         year = dt.datetime.fromtimestamp(starts[0], dt.timezone.utc).year if starts else dt.datetime.now().year
     events = engine_logs.parse_vllm_lines(lines, year, engine_logs.utc_offset_s(utc_offset))
+    if not events:
+        raise SystemExit("--engine vllm: the log holds no vLLM stats or SpecDecoding line (is it a vLLM server's log?)")
     return {name: engine_logs.vllm_log_summary(events, (-math.inf if start is None else start,
                                                          math.inf if end is None else end))
             for name, start, end in windows}
