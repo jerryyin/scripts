@@ -100,6 +100,30 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    GPU hours of a run to s + T beside the full point's (run_cost()); --point-rows
                                    S:T,... each point's errors for those windows
 
+  The recipe (RECIPE_RULE, AB_RULE; serving/README.md "The AgentX recipe"): a probe is a run with the standard warmup
+  and a D-second profile (--client-duration NAME=D, D 2400 by default); its estimate of the hour states the error its
+  regime had in full points (RECIPE_EVIDENCE: r9-b-records' 17 full points, or --evidence FILE from evidence mode).
+  estimate --probe [CONFIG=]PROBE [--probe-regime LABEL] [--window S:T] [--calibrate-by concurrency|regime|none]
+           [--regime LABEL=NAME,...] [--evidence FILE] [CONFIG=FULL_POINT...]
+                                   the probe's window (WINDOW_RULE completed, [0, D] by default) per metric divided
+                                   by the median window / hour ratio of the full points that calibrate it
+                                   (calibration_partners(): its concurrency, not across the collapsing line; or its
+                                   regime), the band (recipe_bands(): mean |error|, bias, worst of the same estimator
+                                   over the evidence's points of the regime, leave one configuration out) and the hour
+                                   within the worst, P90 TTFT and median ITL beside, the speed check (predict_one(), and
+                                   each calibration point's speed), the collapse indicator (P90 TTFT above
+                                   COLLAPSE_TTFT_P90_S), the run.json admission verdict and the GPU time against a full
+                                   point; a probe that is a full point also gets estimate / its own hour - 1. A fast or
+                                   per-lane-N warmup is refused
+  ab [--window S:T] [--regime LABEL] [--evidence FILE] A B
+                                   two configurations at one concurrency and GPU count over one window: B / A - 1 per
+                                   metric against the regime's resolution limit (recipe_ab_limits(): the worst |window
+                                   ratio / hour ratio - 1| of the evidence's pairs of different configurations, and the
+                                   repetitions' window difference); a smaller difference is "not resolved"
+  evidence [--keys S:T,...] [--regime LABEL=NAME,...] [--provenance TEXT] [CONFIG=FULL_POINT...]
+                                   full points as evidence (--json FILE, for --evidence), its bands and A/B limits as
+                                   tables; without points, RECIPE_EVIDENCE's
+
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
 --warmup-requests-per-lane: the agentx preset's warmup, InferenceX's scenario), "fast" (--warmup-requests-per-lane 1:
@@ -1276,6 +1300,671 @@ def markdown_windows(v: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---- evidence, estimate and ab: the recipe (a short probe with the standard warmup, its window [s, s + T] divided ----
+# ---- by the same window's ratio in full points, with the error band its regime had in the recorded full points) ----
+
+RECIPE_RULE = (
+    "estimate: a probe is an AgentX run of the configuration with InferenceX's standard warmup (the agentx preset's: "
+    "every lane's cold primer, then 10 requests per lane) and a profile of D seconds (manage_server.py run --config C "
+    "--client agentic-cN --client-duration agentic-cN=D, D 2400 by default, 1800 at a wider band); its window [s, s + "
+    "T] (WINDOW_RULE completed, [0, D] by default) per metric (total and output tok/s/GPU, P90 interactivity) divided "
+    "by the median window / hour ratio of the full points (3600 s profiles, standard warmup) given for calibration: "
+    "--calibrate-by concurrency (default) those at the probe's concurrency, leaving out a point whose regime is "
+    "collapsing when the probe's is not and the reverse (is_collapsing()); regime: those of the probe's --probe-regime at "
+    "any concurrency; none: the window itself. The stated error band is recipe_bands()'s for the probe's regime, window "
+    "and the calibration used: estimate / hour - 1 over the evidence's full points with the same rule, leave one "
+    "configuration out. P90 TTFT and median ITL are the window's own, beside, with their uncalibrated band. A fast or "
+    "per-lane-N warmup is refused: its state at t0 is not the standard one (r5-fastpair, r9-b-warm-n0, r9-b-warm-n1)")
+AB_RULE = (
+    "ab: two probes (or full points) of two configurations at one concurrency and GPU count, both with the standard "
+    "warmup, over the same window [s, s + T] (WINDOW_RULE completed): B / A - 1 per metric, no calibration (a common "
+    "ratio cancels). A difference is resolved when |B / A - 1| exceeds the regime's resolution limit (recipe_ab_limits()): "
+    "the larger of the worst |window ratio / hour ratio - 1| over the evidence's pairs of different configurations at one "
+    "concurrency with a point in the regime, and the largest window difference between repetitions of one configuration "
+    "(the window's own repetition noise); a smaller difference is not resolved")
+RECIPE_KEYS = ("0:1200", "0:1800", "0:2400", "600:1200", "600:1800")
+RECIPE_WINDOW_RULE = "completed"
+RECIPE_METRICS = (*METRICS, *SIDE_METRICS)
+LOWER_IS_BETTER = ("ttft_p90", "itl_p50")
+CALIBRATIONS = ("concurrency", "regime", "none")
+COLLAPSE_TTFT_P90_S = 600.0  # a window's P90 TTFT above which the server looks collapsing (b7: 1,258-1,607 s; others <= 203 s)
+FULL_POINT_PROFILE_S = 3630.0  # a full point's profile: 3600 s and InferenceX's 30 s grace (published duration_s 3,625.9-3,630.0)
+
+
+def is_collapsing(regime: str | None) -> bool:
+    """A regime label names a collapsing server (most requests queued, a few running: b7's DEP8 C=1024) when it
+    contains "collapsing"; calibrating across that line fails (r9-b-records: orders of magnitude at C=1024)."""
+    return bool(regime) and "collapsing" in regime
+
+
+def parse_key(key: str) -> tuple[float, float]:
+    start, sep, length = key.partition(":")
+    if not sep:
+        raise SystemExit(f"--window {key}: give S:T (seconds from t0, window length)")
+    return float(start), float(length)
+
+
+def declared_duration(agg_path: Path) -> float | None:
+    """The profile length the AgentX run was given: --benchmark-duration of the agentx argv InferenceX ran
+    (benchmark_command.txt beside the aggregate, BENCHMARK_COMMAND_LAYOUTS), None without it."""
+    for layout in BENCHMARK_COMMAND_LAYOUTS:
+        command = agg_path.parent.joinpath(*layout, "benchmark_command.txt")
+        if not command.is_file():
+            continue
+        words = shlex.split(command.read_text())
+        for i, word in enumerate(words):
+            if word == "--benchmark-duration" and i + 1 < len(words):
+                return float(words[i + 1])
+            if word.startswith("--benchmark-duration="):
+                return float(word.partition("=")[2])
+    return None
+
+
+def run_admission(agg_path: Path) -> dict | None:
+    """The admission verdict manage_server.py wrote in run.json's entry of "points" for the aggregate's measure
+    (run.json beside or up to RUN_JSON_LEVELS above the aggregate): admissible and its basis; None without one."""
+    for directory in [agg_path.parent, *agg_path.parent.parents][:RUN_JSON_LEVELS]:
+        try:
+            doc = json.loads((directory / "run.json").read_text())
+        except (OSError, ValueError):
+            continue
+        for p in (doc.get("points") or []) if isinstance(doc, dict) else []:
+            if isinstance(p, dict) and p.get("measure") == agg_path.stem:
+                return {"admissible": p.get("admissible"), "basis": p.get("basis")}
+    return None
+
+
+def recipe_point(ix, point: dict, keys: list[str]) -> dict:
+    """A point's hour (its whole profile), its windows (WINDOW_RULE completed) at ``keys`` and its cost, in the
+    evidence's shape (RECIPE_METRICS per window), with its warmup kind and profile length."""
+    p = load_full(ix, point)
+    agg_path = Path(point["aggregate"])
+    sums = agg_path.parent / "SHA256SUMS"
+    out = {"name": p["name"], "aggregate": point["aggregate"], "config": point.get("config"), "conc": p["conc"],
+           "gpus": p["gpus"],
+           "framework": p["framework"], "warmup": p["warmup_kind"]["kind"],
+           "sha256sums": sha256_file(sums) if sums.is_file() else None,
+           "lease_s": p["cost"].get("lease_s"), "profile_s": p["cost"]["profile_s"],
+           "declared_s": declared_duration(agg_path), "load_s": p["cost"].get("load_s"),
+           "warmup_s": p["cost"].get("warmup_s"), "admission": run_admission(agg_path),
+           "hour": {m: p["hour"].get(m) for m in RECIPE_METRICS}, "windows": {}, "state": {}}
+    length = out["declared_s"] or out["profile_s"]
+    for key in keys:
+        s, t = parse_key(key)
+        if s + t > length + 1e-6:
+            continue
+        w = window_metrics(ix, p["records"], p["warm"], p["gpus"], p["t0_ns"], s, t, RECIPE_WINDOW_RULE)
+        if w is not None:
+            out["windows"][key] = {m: w.get(m) for m in RECIPE_METRICS}
+            out["state"][key] = {k: w.get(k) for k in ("requests", "ttft_p50", "itl_p90", "median", "isl", "cached")}
+    return out
+
+
+def calibration_partners(target: dict, candidates: list[dict], by: str, leave_out_config: bool) -> list[dict]:
+    """The full points that calibrate ``target`` (RECIPE_RULE): by concurrency, those at its concurrency on its side
+    of the collapsing line; by regime, those of its regime; none, no point. ``leave_out_config``: not its own
+    configuration (the evidence's leave-one-configuration-out)."""
+    out = []
+    for q in candidates:
+        if q is target or q["name"] == target.get("name"):
+            continue
+        if leave_out_config and target.get("config") is not None and q.get("config") == target["config"]:
+            continue
+        if by == "concurrency":
+            ok = q["conc"] == target["conc"] and is_collapsing(q.get("regime")) == is_collapsing(target.get("regime"))
+        elif by == "regime":
+            ok = target.get("regime") is not None and q.get("regime") == target["regime"]
+        else:
+            ok = False
+        if ok:
+            out.append(q)
+    return out
+
+
+def calibration_row(target: dict, partners: list[dict], key: str) -> dict:
+    """predict_one()'s row from ``partners``' window at ``key``: the median window / hour ratio per metric, the
+    median window output per GPU and per server, scaled per lane to the target's concurrency (equal to per server at
+    one concurrency), and the GPU counts."""
+    ratio = {m: statistics.median(q["windows"][key][m] / q["hour"][m] for q in partners) for m in METRICS}
+    return {"ratio": ratio, "cut_output_median": statistics.median(q["windows"][key]["output"] for q in partners),
+            "cut_output_server_median": statistics.median(
+                q["windows"][key]["output"] * q["gpus"] * target["conc"] / q["conc"] for q in partners),
+            "gpus": sorted({q["gpus"] for q in partners}), "points": [q["name"] for q in partners]}
+
+
+def recipe_bands(evidence: dict) -> dict:
+    """Per regime of the evidence (and "all"), window and calibration (none, concurrency, regime): the summary (n,
+    mean |error|, bias, worst) of estimate / hour - 1 over the evidence's points, each calibrated leave one
+    configuration out by calibration_partners() (a point without partners does not count); METRICS calibrated, and
+    uncalibrated also SIDE_METRICS; and the mean GPU hours of a run to s + T beside the full points'."""
+    points = evidence["points"]
+    labels = [*dict.fromkeys(p["regime"] for p in points), "all"]
+    keys = [k for k in RECIPE_KEYS if any(k in p["windows"] for p in points)] + sorted(
+        {k for p in points for k in p["windows"]} - set(RECIPE_KEYS), key=lambda k: parse_key(k))
+    out: dict = {}
+    for label in labels:
+        members = [p for p in points if label == "all" or p["regime"] == label]
+        out[label] = {}
+        for key in keys:
+            rows = [p for p in members if key in p["windows"]]
+            if not rows:
+                continue
+            s, t = parse_key(key)
+            entry = {"points": [p["name"] for p in rows], "none": {
+                m: _summary([p["windows"][key][m] / p["hour"][m] - 1 for p in rows
+                             if p["windows"][key].get(m) is not None and p["hour"].get(m)]) for m in RECIPE_METRICS}}
+            for by in ("concurrency", "regime"):
+                errs: dict[str, list[float]] = {m: [] for m in METRICS}
+                for p in rows:
+                    partners = [q for q in calibration_partners(p, points, by, True) if key in q["windows"]]
+                    if not partners:
+                        continue
+                    row = calibration_row(p, partners, key)
+                    for m in METRICS:
+                        errs[m].append(p["windows"][key][m] / row["ratio"][m] / p["hour"][m] - 1)
+                entry[by] = {m: _summary(errs[m]) for m in METRICS}
+            gh = [(p["lease_s"] - p["profile_s"] + s + t) * p["gpus"] / 3600.0 for p in rows
+                  if p.get("lease_s") and p.get("profile_s")]
+            fh = [p["lease_s"] * p["gpus"] / 3600.0 for p in rows if p.get("lease_s")]
+            entry["gpu_h"] = statistics.mean(gh) if gh else None
+            entry["full_gpu_h"] = statistics.mean(fh) if fh else None
+            out[label][key] = entry
+    return out
+
+
+def _sym(x: float) -> float:
+    """|x - 1| or |1 / x - 1|, whichever is larger: a ratio's distance from 1 whichever side is A."""
+    return max(abs(x - 1), abs(1 / x - 1)) if x > 0 else math.inf
+
+
+def recipe_ab_limits(evidence: dict) -> dict:
+    """Per regime (and "all"), window and metric (RECIPE_METRICS) the resolution limit of ab (AB_RULE): over the
+    evidence's pairs of points of different configurations at one concurrency with a point in the regime, the worst and
+    mean |window ratio / hour ratio - 1| (symmetric, _sym()); over the repetitions (pairs of one configuration at one
+    concurrency, any regime) the largest |window ratio - 1| and |hour ratio - 1|; the limit is the larger of the
+    pairs' worst and the repetitions' window difference."""
+    points = evidence["points"]
+    labels = [*dict.fromkeys(p["regime"] for p in points), "all"]
+    keys = sorted({k for p in points for k in p["windows"]}, key=lambda k: (k not in RECIPE_KEYS, parse_key(k)))
+    pairs = [(a, b) for a, b in itertools.combinations(points, 2) if a["conc"] == b["conc"]]
+    out: dict = {"repetitions": [[a["name"], b["name"]] for a, b in pairs if a.get("config") == b.get("config")]}
+    for label in labels:
+        out[label] = {}
+        for key in keys:
+            entry = {}
+            for m in RECIPE_METRICS:
+                diff, rep, rep_hour, names = [], [], [], []
+                for a, b in pairs:
+                    if key not in a["windows"] or key not in b["windows"]:
+                        continue
+                    wa, wb, ha, hb = a["windows"][key].get(m), b["windows"][key].get(m), a["hour"].get(m), b["hour"].get(m)
+                    if None in (wa, wb, ha, hb) or not (wb and hb and ha):
+                        continue
+                    if a.get("config") == b.get("config"):
+                        rep.append(_sym(wa / wb))
+                        rep_hour.append(_sym(ha / hb))
+                    elif label == "all" or label in (a["regime"], b["regime"]):
+                        diff.append(_sym((wa / wb) / (ha / hb)))
+                        names.append(f"{a['name']}/{b['name']}")
+                entry[m] = {"pairs": len(diff), "pair_worst": max(diff) if diff else None,
+                            "pair_mean": statistics.mean(diff) if diff else None, "pair_names": names,
+                            "repetition_window": max(rep) if rep else None, "repetition_hour": max(rep_hour) if rep_hour else None,
+                            "limit": max([x for x in (max(diff) if diff else None, max(rep) if rep else None)
+                                          if x is not None], default=None)}
+            out[label][key] = entry
+    return out
+
+
+def load_evidence(path: Path | None) -> dict:
+    """The evidence estimate and ab state their errors from: RECIPE_EVIDENCE, or an evidence mode's JSON."""
+    if path is None:
+        return RECIPE_EVIDENCE
+    doc = json.loads(path.read_text())
+    if doc.get("schema") != "agentx_probe.evidence/1":
+        raise SystemExit(f"{path}: not an evidence file of agentx_probe.py evidence (schema agentx_probe.evidence/1)")
+    return doc
+
+
+def default_key(evidence: dict, length: float) -> str | None:
+    """The window a probe of ``length`` seconds of profile is read at by default: [0, T] with the longest T of the
+    evidence's windows from s = 0 that fits."""
+    keys = {k for p in evidence["points"] for k in p["windows"]}
+    fits = [k for k in keys if parse_key(k)[0] == 0 and parse_key(k)[1] <= length + 1e-6]
+    return max(fits, key=lambda k: parse_key(k)[1], default=None)
+
+
+def probe_checks(p: dict, key: str, what: str) -> list[str]:
+    """Refusals (SystemExit) and warnings for a probe at ``key``: the standard warmup only, a profile at least s + T
+    long (the agentx argv's --benchmark-duration, else the last record's end), the collapse indicator."""
+    if p["warmup"] != "standard":
+        raise SystemExit(f"{what} {p['name']}: warmup {p['warmup']}; the recipe takes the standard warmup only (a fast or "
+                         "per-lane-N warmup leaves another server state at t0: r5-fastpair, r9-b-warm-n0, r9-b-warm-n1)")
+    s, t = parse_key(key)
+    length = p["declared_s"] or p["profile_s"]
+    if key not in p["windows"]:
+        raise SystemExit(f"{what} {p['name']}: its profile ({length:g} s) does not cover the window [{s:g}, {s + t:g}] s")
+    warnings = []
+    if p["admission"] is not None and p["admission"].get("admissible") is False:
+        warnings.append(f"{what} {p['name']}: run.json judged its measurement inadmissible ({p['admission'].get('basis')})")
+    return warnings
+
+
+def looks_collapsing(window: dict) -> bool:
+    return (window.get("ttft_p90") or 0.0) > COLLAPSE_TTFT_P90_S
+
+
+def estimate(probe: dict, fulls: list[dict], key: str, by: str, regime: str | None, evidence: dict) -> dict:
+    """estimate mode (RECIPE_RULE): the probe's window at ``key`` divided by its calibration's ratio, the band its
+    regime had in the evidence, the speed check (predict_one()), the collapse indicator and the GPU time."""
+    warnings = probe_checks(probe, key, "probe")
+    s, t = parse_key(key)
+    window = probe["windows"][key]
+    target = {"name": probe["name"], "config": probe.get("config"), "conc": probe["conc"], "gpus": probe["gpus"],
+              "regime": regime}
+    excluded = []
+    for q in fulls:
+        if q["warmup"] != "standard":
+            raise SystemExit(f"full point {q['name']}: warmup {q['warmup']}; calibrate with standard-warmup full points")
+        if q["profile_s"] < FULL_PROFILE_S:
+            raise SystemExit(f"full point {q['name']}: profile {q['profile_s']:.0f} s, not a full point "
+                             f"(>= {FULL_PROFILE_S:g} s)")
+    partners = calibration_partners(target, fulls, by, False) if by != "none" else []
+    for q in fulls:
+        if any(q is x for x in partners):
+            continue
+        reason = ("another concurrency" if by == "concurrency" and q["conc"] != probe["conc"] else
+                  "the other side of the collapsing line" if by == "concurrency" else
+                  "another regime" if by == "regime" else "no calibration")
+        excluded.append({"name": q["name"], "regime": q.get("regime"), "conc": q["conc"], "reason": reason})
+    used = by if partners else "none"
+    if by != "none" and not partners:
+        warnings.append(f"no full point calibrates the probe by {by}: the estimate is the window itself "
+                        "(uncalibrated band)")
+    if partners:
+        row = calibration_row(target, partners, key)
+        pred = predict_one(window, row, probe["gpus"])
+        server = window["output"] * probe["gpus"]
+        row["speeds"] = {q["name"]: server / (q["windows"][key]["output"] * q["gpus"] * probe["conc"] / q["conc"])
+                         for q in partners}
+        far = {n: x for n, x in row["speeds"].items() if abs(x - 1) > SPEED_TOLERANCE}
+        if far:
+            warnings.append("the probe's speed against " + ", ".join(f"{n} {x:.2f}x" for n, x in far.items())
+                            + f" is outside {1 - SPEED_TOLERANCE:g}-{1 + SPEED_TOLERANCE:g}: those points' ratios are "
+                            "extrapolated for it (r9-b-records: r9-c384 against r2-base-c384-r1, 0.36x, -25 % at "
+                            "[0, 1200]); calibrate with points of its speed, or drop them")
+        if by == "regime":
+            pred["speed_basis"] = "output tok/s per server and lane, the calibration points scaled to the probe's C"
+        else:
+            pred["speed_basis"] = "output tok/s per server at the probe's concurrency"
+    else:
+        row = None
+        pred = {"prediction": {m: window[m] for m in METRICS}, "speed": None, "warning": None, "speed_basis": None}
+    if pred["warning"]:
+        warnings.append(pred["warning"])
+    collapse = looks_collapsing(window)
+    if collapse and not is_collapsing(regime):
+        warnings.append(f"the window's P90 TTFT {window['ttft_p90']:,.0f} s is above {COLLAPSE_TTFT_P90_S:g} s: the server "
+                        "looks collapsing (b7), not the declared regime; its band does not apply")
+    if is_collapsing(regime) and not collapse:
+        warnings.append(f"declared collapsing, but the window's P90 TTFT is {window['ttft_p90']:,.0f} s (<= "
+                        f"{COLLAPSE_TTFT_P90_S:g} s)")
+    bands = recipe_bands(evidence)
+    label = regime if regime in bands else "all"
+    if regime is not None and regime not in bands:
+        warnings.append(f"regime {regime!r} is not in the evidence ({', '.join(b for b in bands if b != 'all')}): "
+                        "the pooled band of all its points is stated")
+    entry = (bands.get(label) or {}).get(key)
+    if entry is None:
+        raise SystemExit(f"the evidence has no window {key} (its windows: "
+                         f"{', '.join(sorted({k for p in evidence['points'] for k in p['windows']}))})")
+    band_from, band = label, entry[used]
+    if not any(band[m]["n"] for m in METRICS):
+        warnings.append(f"the evidence has no {used}-calibrated point in {label} at {key} (no leave-one-configuration-out "
+                        "partner): the pooled band of all its points is stated")
+        band_from, band = "all", bands["all"][key][used]
+    rng = {}
+    for m in METRICS:
+        w = band[m]["worst"]
+        est = pred["prediction"][m]
+        rng[m] = None if w is None or abs(w) >= 1 else [est / (1 + abs(w)), est / (1 - abs(w))]
+    lease = probe.get("lease_s")
+    cost = {"probe_lease_s": lease, "probe_gpu_h": None if lease is None else lease * probe["gpus"] / 3600.0,
+            "load_s": probe.get("load_s"), "warmup_s": probe.get("warmup_s"), "profile_s": probe["profile_s"]}
+    if lease is not None:
+        full_s = lease - probe["profile_s"] + FULL_POINT_PROFILE_S
+        cost.update({"full_lease_s": full_s, "full_gpu_h": full_s * probe["gpus"] / 3600.0,
+                     "saving": 1 - lease / full_s})
+    cost["regime_gpu_h"], cost["regime_full_gpu_h"] = entry["gpu_h"], entry["full_gpu_h"]
+    check = None
+    if (probe["declared_s"] or probe["profile_s"]) >= FULL_PROFILE_S:
+        check = {m: pred["prediction"][m] / probe["hour"][m] - 1 for m in METRICS}
+    return {"rule": RECIPE_RULE, "window_rule": WINDOW_RULE[RECIPE_WINDOW_RULE], "key": key, "start_s": s, "t_s": t,
+            "probe": {k: probe[k] for k in ("name", "config", "conc", "gpus", "framework", "warmup", "sha256sums",
+                                            "declared_s", "profile_s", "admission")},
+            "regime": regime, "band_regime": band_from, "calibrate_by": by, "calibration_used": used,
+            "calibration": row, "excluded": excluded, "window": window, "state": probe["state"].get(key),
+            "estimate": pred["prediction"], "speed": pred["speed"], "speed_basis": pred["speed_basis"],
+            "band": band, "side_band": {m: entry["none"][m] for m in SIDE_METRICS}, "hour_range": rng,
+            "looks_collapsing": collapse, "cost": cost, "full_point_check": check,
+            "evidence": evidence.get("provenance"), "warnings": warnings}
+
+
+def markdown_estimate(r: dict) -> str:
+    p, c = r["probe"], r["cost"]
+    f = lambda x, d=2: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
+    lines = [f"estimate of the hour: {p['name']} C={p['conc']} GPUs={p['gpus']} {p['framework']} warmup {p['warmup']}, "
+             f"profile {f(p['declared_s'] or p['profile_s'], 0)} s, window [{r['start_s']:g}, {r['start_s'] + r['t_s']:g}] s "
+             f"({RECIPE_WINDOW_RULE} rule), regime {r['regime'] or '-'} (band from {r['band_regime']})",
+             f"admission: {'-' if not p['admission'] else ('admissible' if p['admission']['admissible'] else 'NOT admissible') + ' (' + str(p['admission']['basis']) + ')'}",
+             f"calibration: {r['calibration_used']}" + (
+                 "" if r["calibration"] is None else
+                 f" over {', '.join(r['calibration']['points'])}: ratio " + " ".join(
+                     f"{m} {r['calibration']['ratio'][m]:.4f}" for m in METRICS)
+                 + f"; speed {r['speed']:.2f} ({r['speed_basis']}; warned outside "
+                 f"{1 - SPEED_TOLERANCE:g}-{1 + SPEED_TOLERANCE:g}; per point " + ", ".join(
+                     f"{n} {x:.2f}" for n, x in r["calibration"]["speeds"].items()) + ")"),
+             *[f"  not used: {x['name']} (C={x['conc']}, {x['regime'] or 'no regime'}): {x['reason']}" for x in r["excluded"]],
+             "", "| metric | window | estimate of the hour | band: mean abs / bias / worst (n) | hour within the worst |"
+             + (" full point's own hour, estimate / hour - 1 |" if r["full_point_check"] else ""),
+             "|---|---|---|---|---|" + ("---|" if r["full_point_check"] else "")]
+    for m in METRICS:
+        b, rg = r["band"][m], r["hour_range"][m]
+        lines.append(f"| {LABELS[m]} | {f(r['window'][m])} | **{f(r['estimate'][m])}** | {a(b['mean_abs'])} / "
+                     f"{pct(b['bias'])} / {pct(b['worst'])} ({b['n']}) | "
+                     + ("-" if rg is None else f"{f(rg[0])} - {f(rg[1])}") + " |"
+                     + (f" {pct(r['full_point_check'][m])} |" if r["full_point_check"] else ""))
+    for m in SIDE_METRICS:
+        b = r["side_band"][m]
+        lines.append(f"| {STATE_LABELS[m]} (beside, uncalibrated) | {f(r['window'][m])} | {f(r['window'][m])} | "
+                     f"{a(b['mean_abs'])} / {pct(b['bias'])} / {pct(b['worst'])} ({b['n']}) | - |"
+                     + (" - |" if r["full_point_check"] else ""))
+    st = r["state"] or {}
+    lines += ["", f"window state: requests {st.get('requests', '-')}, median TTFT {f(st.get('ttft_p50'), 1)} s, P90 TTFT "
+              f"{f(r['window'].get('ttft_p90'), 1)} s ({'looks collapsing' if r['looks_collapsing'] else 'not collapsing'}: "
+              f"threshold {COLLAPSE_TTFT_P90_S:g} s), mean ISL {f(st.get('isl'), 0)}, cached share {f(st.get('cached'), 3)}",
+              "GPU time: " + ("probe lease unknown (no lease/times.txt)" if c["probe_lease_s"] is None else
+                              f"probe {f(c['probe_gpu_h'])} GPU-h (lease {f(c['probe_lease_s'], 0)} s: load "
+                              f"{f(c['load_s'], 0)}, warmup {f(c['warmup_s'], 0)}, profile {f(c['profile_s'], 0)}) against "
+                              f"a full point's {f(c['full_gpu_h'])} GPU-h (the same lease with a {FULL_POINT_PROFILE_S:g} s "
+                              f"profile): {100 * c['saving']:.0f}% saved")
+              + f"; the evidence's {r['band_regime']} points: {f(c['regime_gpu_h'])} against {f(c['regime_full_gpu_h'])} GPU-h",
+              f"evidence: {r['evidence']}"]
+    lines += [f"warning: {w}" for w in r["warnings"]]
+    return "\n".join(lines) + "\n"
+
+
+def ab(a: dict, b: dict, key: str, regime: str | None, evidence: dict) -> dict:
+    """ab mode (AB_RULE): B / A - 1 per metric over one window, each against its regime's resolution limit."""
+    for field in ("conc", "gpus"):
+        if a[field] != b[field]:
+            raise SystemExit(f"ab: A's {field} {a[field]} is not B's {b[field]}: compare at one concurrency and GPU count")
+    warnings = probe_checks(a, key, "A") + probe_checks(b, key, "B")
+    limits = recipe_ab_limits(evidence)
+    label = regime if regime in limits else "all"
+    if regime is not None and regime not in limits:
+        warnings.append(f"regime {regime!r} is not in the evidence: the pooled limit of all its pairs is stated")
+    entry = (limits.get(label) or {}).get(key)
+    if entry is None:
+        raise SystemExit(f"the evidence has no window {key}")
+    collapse = {"A": looks_collapsing(a["windows"][key]), "B": looks_collapsing(b["windows"][key])}
+    if collapse["A"] != collapse["B"]:
+        warnings.append("one side looks collapsing (P90 TTFT above "
+                        f"{COLLAPSE_TTFT_P90_S:g} s) and the other not: the window orders them, its ratio is not the hour's")
+    rows = {}
+    for m in RECIPE_METRICS:
+        wa, wb = a["windows"][key][m], b["windows"][key][m]
+        d = wb / wa - 1 if wa else None
+        lim = entry[m]["limit"]
+        if d is None or lim is None:
+            verdict = "no limit stated"
+        elif abs(d) <= lim:
+            verdict = "not resolved"
+        else:
+            better = (d > 0) != (m in LOWER_IS_BETTER)
+            verdict = f"B {'better' if better else 'worse'}"
+        rows[m] = {"a": wa, "b": wb, "difference": d, "limit": lim, "pairs": entry[m]["pairs"],
+                   "pair_worst": entry[m]["pair_worst"], "repetition_window": entry[m]["repetition_window"],
+                   "verdict": verdict}
+    s, t = parse_key(key)
+    side = lambda p: {k: p[k] for k in ("name", "config", "conc", "gpus", "framework", "warmup", "sha256sums",  # noqa: E731
+                                        "declared_s", "profile_s", "admission")}
+    return {"rule": AB_RULE, "window_rule": WINDOW_RULE[RECIPE_WINDOW_RULE], "key": key, "start_s": s, "t_s": t,
+            "regime": regime, "limit_regime": label, "a": side(a), "b": side(b), "metrics": rows,
+            "looks_collapsing": collapse, "evidence": evidence.get("provenance"),
+            "repetitions": limits["repetitions"], "warnings": warnings}
+
+
+def markdown_ab(r: dict) -> str:
+    f = lambda x: "-" if x is None else f"{x:,.2f}"  # noqa: E731
+    a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
+    lines = [f"A/B C={r['a']['conc']} GPUs={r['a']['gpus']} window [{r['start_s']:g}, {r['start_s'] + r['t_s']:g}] s "
+             f"({RECIPE_WINDOW_RULE} rule), regime {r['regime'] or '-'} (limit from {r['limit_regime']})",
+             f"A {r['a']['name']} ({r['a']['framework']}, profile {r['a']['declared_s'] or r['a']['profile_s']:.0f} s); "
+             f"B {r['b']['name']} ({r['b']['framework']}, profile {r['b']['declared_s'] or r['b']['profile_s']:.0f} s)", "",
+             "| metric | A | B | B / A - 1 | resolution limit (pairs' worst, n; repetition) | verdict |",
+             "|---|---|---|---|---|---|"]
+    for m, x in r["metrics"].items():
+        lines.append(f"| {LABELS.get(m, STATE_LABELS.get(m, m))} | {f(x['a'])} | {f(x['b'])} | {pct(x['difference'])} | "
+                     f"{a(x['limit'])} ({a(x['pair_worst'])}, {x['pairs']}; {a(x['repetition_window'])}) | "
+                     f"{x['verdict']} |")
+    lines.append(f"evidence: {r['evidence']}; repetitions: "
+                 + (", ".join("/".join(p) for p in r["repetitions"]) or "none"))
+    lines += [f"warning: {w}" for w in r["warnings"]]
+    return "\n".join(lines) + "\n"
+
+
+def evidence_doc(points: list[dict], provenance: str) -> dict:
+    """evidence mode: the full points' hours, windows and costs in the shape recipe_bands() and recipe_ab_limits()
+    read (RECIPE_EVIDENCE is one)."""
+    for p in points:
+        if p["warmup"] != "standard" or p["profile_s"] < FULL_PROFILE_S:
+            raise SystemExit(f"{p['name']}: evidence takes full standard-warmup points (warmup {p['warmup']}, profile "
+                             f"{p['profile_s']:.0f} s)")
+    keep = ("name", "config", "regime", "conc", "gpus", "framework", "sha256sums", "lease_s", "profile_s", "hour",
+            "windows")
+    return {"schema": "agentx_probe.evidence/1", "provenance": provenance, "window_rule": RECIPE_WINDOW_RULE,
+            "metrics": list(RECIPE_METRICS), "points": [{k: p.get(k) for k in keep} for p in points]}
+
+
+def markdown_bands(evidence: dict) -> str:
+    """The evidence's bands (recipe_bands) and A/B limits (recipe_ab_limits) as tables, per regime and window."""
+    bands, limits = recipe_bands(evidence), recipe_ab_limits(evidence)
+    a = lambda x: "-" if x is None else f"{100 * x:.1f}%"  # noqa: E731
+    cell = lambda s: f"{a(s['mean_abs'])} / {pct(s['worst'])} ({s['n']})"  # noqa: E731
+    lines = [f"evidence: {evidence.get('provenance')}", "",
+             "estimate / hour - 1, mean abs / worst (n points), by the calibration used:", "",
+             "| regime | window s | " + " | ".join(f"{LABELS[m]} none / concurrency / regime" for m in METRICS)
+             + " | P90 TTFT none | median ITL none | GPU-h run / full |", "|" + "---|" * (5 + len(METRICS))]
+    for label, per_key in bands.items():
+        for key, e in per_key.items():
+            s, t = parse_key(key)
+            gh = "-" if e["gpu_h"] is None else f"{e['gpu_h']:.2f} / {e['full_gpu_h']:.2f}"
+            lines.append(f"| {label} | [{s:g}, {s + t:g}] | " + " | ".join(
+                f"{cell(e['none'][m])}; {cell(e['concurrency'][m])}; {cell(e['regime'][m])}" for m in METRICS)
+                + f" | {cell(e['none']['ttft_p90'])} | {cell(e['none']['itl_p50'])} | {gh} |")
+    lines += ["", "ab resolution limit (AB_RULE): limit = max(pairs' worst |window ratio / hour ratio - 1|, repetition "
+              "window difference); pairs n", "",
+              "| regime | window s | " + " | ".join(LABELS.get(m, STATE_LABELS.get(m, m)) for m in RECIPE_METRICS) + " |",
+              "|" + "---|" * (2 + len(RECIPE_METRICS))]
+    for label in bands:
+        for key, e in limits[label].items():
+            s, t = parse_key(key)
+            lines.append(f"| {label} | [{s:g}, {s + t:g}] | " + " | ".join(
+                f"{a(e[m]['limit'])} ({a(e[m]['pair_worst'])}, {e[m]['pairs']}; {a(e[m]['repetition_window'])})"
+                for m in RECIPE_METRICS) + " |")
+    lines.append("repetitions (one configuration at one concurrency): "
+                 + (", ".join("/".join(p) for p in limits["repetitions"]) or "none"))
+    return "\n".join(lines) + "\n"
+
+
+RECIPE_EVIDENCE: dict = {  # agentx_probe.py evidence of the 17 points; serving/README.md "The AgentX recipe" lists them
+    "schema": "agentx_probe.evidence/1",
+    "provenance": (
+        "r9-b-records' 17 full points (campaign dsv41-mi355-c64-384, runs of 2026-12-03 to 2026-12-05: TokenSpeed"
+        ' 7a4ac505, b8546808 and f6e1f5d2, vLLM and SGLang references; DeepSeek V4.1 Flash 1017 on MI355X; AgentX'
+        ' on semianalysisai/cc-traces-weka-062126 23f152f6, standard warmup, 3600 s profile, acceptance 3.51), '
+        'each named by the SHA-256 of its SHA256SUMS; regimes as r9-b-records labelled them from the server logs;'
+        ' agentx_probe.py evidence (WINDOW_RULE completed, the window code of 2b3f21de) on InferenceX d490919c'),
+    "window_rule": "completed", "metrics": ["total", "output", "p90", "ttft_p90", "itl_p50"],
+    "points": [
+        {"name": "a8-c64-k8", "config": "ts-base-tp2", "regime": "2gpu-healthy", "conc": 64, "gpus": 2, "framework": "tokenspeed", "sha256sums": "099f69792dacc03ddd2a7c0019eb9ec1d632a2e7f79ed428101ca9d3d7d22ed8", "lease_s": 4549.978999853134, "profile_s": 3629.489710903,
+         "hour": {"total": 108560.21490125786, "output": 874.0156107428769, "p90": 31.804194522454463, "ttft_p90": 1.3897580369, "itl_p50": 26.212575226063827},
+         "windows": {
+             "0:1200": {"total": 102014.93375, "output": 739.2416666666667, "p90": 30.820112068843844, "ttft_p90": 1.0041503828999994, "itl_p50": 25.598654227831403},
+             "0:1800": {"total": 105010.105, "output": 750.2863888888888, "p90": 31.68893875275999, "ttft_p90": 1.03514628, "itl_p50": 25.423392449718502},
+             "0:2400": {"total": 104048.14583333333, "output": 818.0639583333333, "p90": 31.096685118112827, "ttft_p90": 1.2133432339999999, "itl_p50": 25.59731249068323},
+             "600:1200": {"total": 111092.16875, "output": 813.3729166666667, "p90": 31.98334908264518, "ttft_p90": 0.9669264715000001, "itl_p50": 25.45499673959818},
+             "600:1800": {"total": 107782.20194444444, "output": 882.7141666666666, "p90": 31.017465531772405, "ttft_p90": 1.2228559462000002, "itl_p50": 25.698493054166665},
+         }},
+        {"name": "r1-m-c64-r1", "config": "ts-camp-dp2tp2", "regime": "2gpu-healthy", "conc": 64, "gpus": 2, "framework": "tokenspeed", "sha256sums": "8a7d65d3c5f72ff17435691726fca43122af0a75b4b24cbc9c078ad65e4afef8", "lease_s": 4338.756000041962, "profile_s": 3629.377013442,
+         "hour": {"total": 120531.70316584979, "output": 937.9533058569009, "p90": 40.36052561636103, "ttft_p90": 5.912050604, "itl_p50": 19.558713696629216},
+         "windows": {
+             "0:1200": {"total": 114985.52958333334, "output": 795.4216666666666, "p90": 43.09507514871266, "ttft_p90": 4.837702434000003, "itl_p50": 18.78854079570927},
+             "0:1800": {"total": 117080.65027777778, "output": 879.2383333333333, "p90": 42.06049798411521, "ttft_p90": 6.401761439900001, "itl_p50": 19.34464155648264},
+             "0:2400": {"total": 116688.90791666666, "output": 915.7808333333334, "p90": 42.0671519788598, "ttft_p90": 5.909349503200002, "itl_p50": 19.272679166604618},
+             "600:1200": {"total": 126760.6375, "output": 987.985, "p90": 42.434311733741815, "ttft_p90": 6.3998035178, "itl_p50": 19.22677003192702},
+             "600:1800": {"total": 123011.65194444444, "output": 1000.4594444444444, "p90": 42.39505992919597, "ttft_p90": 5.876837550000003, "itl_p50": 19.217964579787235},
+         }},
+        {"name": "r2-c64-diag-r2", "config": "ts-camp-dp2tp2", "regime": "2gpu-healthy", "conc": 64, "gpus": 2, "framework": "tokenspeed", "sha256sums": "9560711c55f8cc2d72348ecc994cdb29216f429fc0a905df2ee40b1d990699e5", "lease_s": 4356.959000110626, "profile_s": 3629.227750012,
+         "hour": {"total": 126043.05992568067, "output": 979.2942902233568, "p90": 46.99918039274165, "ttft_p90": 6.37505499, "itl_p50": 18.778976905829598},
+         "windows": {
+             "0:1200": {"total": 117557.02375, "output": 826.8404166666667, "p90": 45.682281363155205, "ttft_p90": 4.3626684565000025, "itl_p50": 18.297434938019116},
+             "0:1800": {"total": 120179.41027777777, "output": 917.4827777777778, "p90": 45.89644650528313, "ttft_p90": 6.053155605399999, "itl_p50": 18.69162313678546},
+             "0:2400": {"total": 119841.63583333333, "output": 946.9452083333333, "p90": 46.43515930847409, "ttft_p90": 6.084876357600015, "itl_p50": 18.70903102088773},
+             "600:1200": {"total": 129261.65833333334, "output": 1030.7825, "p90": 47.38613094766666, "ttft_p90": 6.714035824999995, "itl_p50": 18.65057016456693},
+             "600:1800": {"total": 125783.8763888889, "output": 1032.2991666666667, "p90": 47.37883373105679, "ttft_p90": 6.478835059499997, "itl_p50": 18.69318200776029},
+         }},
+        {"name": "r2-ref-sglang-c64", "config": "sglang-dp2tp2", "regime": "reference", "conc": 64, "gpus": 2, "framework": "sglang", "sha256sums": "5f6fc389d0eb5a5dad135bbe1300197ba6529f1b1ff90740d14daad93fe0a2a6", "lease_s": 4672.102999925613, "profile_s": 3629.486412969,
+         "hour": {"total": 180872.85435831884, "output": 1317.8624516904094, "p90": 71.56883926105435, "ttft_p90": 2.3874943644, "itl_p50": 10.276357026764934},
+         "windows": {
+             "0:1200": {"total": 152524.41166666665, "output": 1149.05625, "p90": 70.07788780472613, "ttft_p90": 2.3106379833000013, "itl_p50": 10.079693145525415},
+             "0:1800": {"total": 154676.10305555555, "output": 1172.5805555555555, "p90": 72.32959424796404, "ttft_p90": 2.4567990464000005, "itl_p50": 9.818887412650602},
+             "0:2400": {"total": 159107.984375, "output": 1247.186875, "p90": 73.72232860356598, "ttft_p90": 2.3235562240000007, "itl_p50": 9.946981293103448},
+             "600:1200": {"total": 167743.42791666667, "output": 1323.9779166666667, "p90": 79.25943824200726, "ttft_p90": 2.2323563945, "itl_p50": 9.550372110778913},
+             "600:1800": {"total": 169296.82805555555, "output": 1372.9872222222223, "p90": 78.04233005358853, "ttft_p90": 2.1641504325, "itl_p50": 9.82011484072302},
+         }},
+        {"name": "a8-c128-k8", "config": "ts-base-dp2tp2", "regime": "2gpu-healthy", "conc": 128, "gpus": 2, "framework": "tokenspeed", "sha256sums": "6877fadfef8bc16bd67b2a1cd0db8b5932275b2f44c2e9a8e118f8d4320d87a9", "lease_s": 5209.179000139236, "profile_s": 3629.851894052,
+         "hour": {"total": 137168.14989186896, "output": 1194.4392858372614, "p90": 16.79448091741877, "ttft_p90": 13.061664254, "itl_p50": 45.37641373476415},
+         "windows": {
+             "0:1200": {"total": 115562.49333333333, "output": 995.4795833333334, "p90": 14.795557070384966, "ttft_p90": 15.943860035600022, "itl_p50": 52.04114085135135},
+             "0:1800": {"total": 128085.16388888888, "output": 1155.78, "p90": 15.675902375447036, "ttft_p90": 14.394258112400008, "itl_p50": 50.47504428084554},
+             "0:2400": {"total": 135198.03625, "output": 1183.5560416666667, "p90": 16.212040953639093, "ttft_p90": 13.754289451300004, "itl_p50": 48.58723114728682},
+             "600:1200": {"total": 147336.37208333332, "output": 1371.8133333333333, "p90": 16.384139687987833, "ttft_p90": 12.967602924300001, "itl_p50": 51.11766287418097},
+             "600:1800": {"total": 150403.1325, "output": 1336.8369444444445, "p90": 16.899387860272864, "ttft_p90": 12.5899766154, "itl_p50": 49.02098570080321},
+         }},
+        {"name": "r2-base-c128-r1", "config": "ts-camp-dp2tp2", "regime": "2gpu-healthy", "conc": 128, "gpus": 2, "framework": "tokenspeed", "sha256sums": "22cfe726bac7fce717702556e87dcb9e7dc255a178aeef9d4515be70558ad6bc", "lease_s": 4705.286000013351, "profile_s": 3629.312450924,
+         "hour": {"total": 177457.7229858957, "output": 1511.6968354941023, "p90": 27.480895850230464, "ttft_p90": 10.796227526200004, "itl_p50": 28.444109504761904},
+         "windows": {
+             "0:1200": {"total": 164124.28833333333, "output": 1477.5554166666666, "p90": 25.41920389632022, "ttft_p90": 9.364263992999998, "itl_p50": 32.433117493506494},
+             "0:1800": {"total": 176494.67277777777, "output": 1567.1391666666666, "p90": 26.410922239709397, "ttft_p90": 8.897790877, "itl_p50": 30.76500627293065},
+             "0:2400": {"total": 176409.723125, "output": 1533.3022916666666, "p90": 26.775915161572744, "ttft_p90": 9.222689007199996, "itl_p50": 29.902288177852345},
+             "600:1200": {"total": 196994.78625, "output": 1793.4575, "p90": 26.66762931837707, "ttft_p90": 8.755842641500015, "itl_p50": 30.938107681496135},
+             "600:1800": {"total": 190048.14888888889, "output": 1672.9022222222222, "p90": 27.25592960330508, "ttft_p90": 9.336641893, "itl_p50": 29.907321577572166},
+         }},
+        {"name": "r3-vllm-ref-c128", "config": "vllm-dp2", "regime": "reference", "conc": 128, "gpus": 2, "framework": "vllm", "sha256sums": "21c823262ede469442207b1f471f85b1be0d90805d85ada890a6a58bd04c2bc0", "lease_s": 4794.679000139236, "profile_s": 3628.213621239,
+         "hour": {"total": 265387.4783028819, "output": 2194.2918579793995, "p90": 42.86939780067192, "ttft_p90": 1.6879233774000002, "itl_p50": 14.5704395546875},
+         "windows": {
+             "0:1200": {"total": 228404.0525, "output": 2132.7770833333334, "p90": 37.581819121537634, "ttft_p90": 1.860769045000003, "itl_p50": 17.757430476232532},
+             "0:1800": {"total": 244609.01416666666, "output": 2189.8525, "p90": 39.54431883511214, "ttft_p90": 1.7924924428, "itl_p50": 16.39011469280758},
+             "0:2400": {"total": 250832.25333333333, "output": 2157.39, "p90": 40.73898731363085, "ttft_p90": 1.7929857344000002, "itl_p50": 15.387246643442623},
+             "600:1200": {"total": 272428.04541666666, "output": 2457.7629166666666, "p90": 42.81824615410114, "ttft_p90": 1.6375434663000008, "itl_p50": 15.926078099190285},
+             "600:1800": {"total": 271452.6872222222, "output": 2325.176111111111, "p90": 44.678700452194875, "ttft_p90": 1.6701868169000011, "itl_p50": 14.890728124327342},
+         }},
+        {"name": "a8-c256-k8", "config": "ts-base-dp2tp2", "regime": "2gpu-queueing", "conc": 256, "gpus": 2, "framework": "tokenspeed", "sha256sums": "9e6678323711c2f0d06af0f980887912247460fedd4579d10bb4faa871003f36", "lease_s": 6440.569999933243, "profile_s": 3629.30874824,
+         "hour": {"total": 171504.12871768232, "output": 1238.5266852111251, "p90": 9.330546194298632, "ttft_p90": 38.923973918999984, "itl_p50": 88.26912858715596},
+         "windows": {
+             "0:1200": {"total": 130628.05083333333, "output": 842.2033333333334, "p90": 8.694509771839847, "ttft_p90": 73.60945760360002, "itl_p50": 93.70814030122652},
+             "0:1800": {"total": 146581.51388888888, "output": 1021.9658333333333, "p90": 8.956097528218661, "ttft_p90": 56.852130701199975, "itl_p50": 93.53245977772585},
+             "0:2400": {"total": 156824.87354166666, "output": 1122.7652083333332, "p90": 9.125362815244069, "ttft_p90": 48.3965835717, "itl_p50": 91.38189535923118},
+             "600:1200": {"total": 175469.40208333332, "output": 1271.6420833333334, "p90": 9.281045877637839, "ttft_p90": 57.773029586499995, "itl_p50": 94.16277782716926},
+             "600:1800": {"total": 179497.91888888887, "output": 1322.8158333333333, "p90": 9.392895017769392, "ttft_p90": 48.376116604200014, "itl_p50": 91.83792796887828},
+         }},
+        {"name": "r2-base-c256-r1", "config": "ts-camp-dp2tp2", "regime": "2gpu-queueing", "conc": 256, "gpus": 2, "framework": "tokenspeed", "sha256sums": "d95eb708089269ddab260f6d1c64e983a03eab169a32ebc52cc3bd213c8f59c6", "lease_s": 5439.7190001010895, "profile_s": 3629.77258619,
+         "hour": {"total": 260223.0480260338, "output": 1932.710718118985, "p90": 15.28377807576681, "ttft_p90": 22.413300626199998, "itl_p50": 49.12011077261014},
+         "windows": {
+             "0:1200": {"total": 232089.64541666667, "output": 1617.9775, "p90": 14.353170474564267, "ttft_p90": 21.460785352500004, "itl_p50": 51.86497784634761},
+             "0:1800": {"total": 247653.16916666666, "output": 1821.983888888889, "p90": 14.463067355862407, "ttft_p90": 17.3673181873, "itl_p50": 52.764933503786835},
+             "0:2400": {"total": 252518.20875, "output": 1892.0452083333332, "p90": 14.827244946126827, "ttft_p90": 22.059069947, "itl_p50": 50.69248213720344},
+             "600:1200": {"total": 275334.7370833333, "output": 2115.0983333333334, "p90": 14.836133326847287, "ttft_p90": 17.648823996599994, "itl_p50": 53.25359567457797},
+             "600:1800": {"total": 272594.26722222223, "output": 2110.808611111111, "p90": 15.337651627579296, "ttft_p90": 23.179878702699998, "itl_p50": 51.026123875660865},
+         }},
+        {"name": "r2-ref-vllm-c256", "config": "vllm-dp2-umbp", "regime": "reference", "conc": 256, "gpus": 2, "framework": "vllm", "sha256sums": "397f357c4bea27504c8680bc2d155b4447145021605170a6262a63a2f079a826", "lease_s": 5230.5199999809265, "profile_s": 3629.005950334,
+         "hour": {"total": 391413.5661650264, "output": 2873.4953299150857, "p90": 23.230558481775287, "ttft_p90": 2.7120722825000003, "itl_p50": 30.259421035349853},
+         "windows": {
+             "0:1200": {"total": 336627.2054166667, "output": 2504.642083333333, "p90": 20.75002304845229, "ttft_p90": 3.0853064374000008, "itl_p50": 32.37151708376963},
+             "0:1800": {"total": 364735.0183333333, "output": 2708.3475, "p90": 21.89297790424551, "ttft_p90": 2.8443093580000007, "itl_p50": 31.84110446243444},
+             "0:2400": {"total": 370589.85875, "output": 2797.1685416666664, "p90": 22.287264080073086, "ttft_p90": 2.786376583, "itl_p50": 31.43965585680389},
+             "600:1200": {"total": 407233.67083333334, "output": 3111.38, "p90": 24.528839188617045, "ttft_p90": 2.6096117632999993, "itl_p50": 31.676705963709523},
+             "600:1800": {"total": 400873.90722222225, "output": 3095.463888888889, "p90": 24.39561501339977, "ttft_p90": 2.604259243, "itl_p50": 31.30272968938258},
+         }},
+        {"name": "r9-c384", "config": "ts-base-dp2tp2", "regime": "2gpu-queueing", "conc": 384, "gpus": 2, "framework": "tokenspeed", "sha256sums": "8e557da36a14e5cf643819fd178035b8b80b101de1f01a5d4e3ca0a997fa4425", "lease_s": 7382.984999895096, "profile_s": 3629.850878363,
+         "hour": {"total": 131750.97744866225, "output": 963.8111601382213, "p90": 7.707512503464658, "ttft_p90": 162.657840206, "itl_p50": 114.2044066191248},
+         "windows": {
+             "0:1200": {"total": 89560.72166666666, "output": 606.8475, "p90": 7.9005130749872885, "ttft_p90": 248.88222192280008, "itl_p50": 100.15161067916398},
+             "0:1800": {"total": 107869.0725, "output": 749.0088888888889, "p90": 7.9930334440151505, "ttft_p90": 203.0472509732, "itl_p50": 109.69274848148147},
+             "0:2400": {"total": 123116.529375, "output": 872.8904166666666, "p90": 8.021469406004123, "ttft_p90": 173.0723763476, "itl_p50": 112.7863833428317},
+             "600:1200": {"total": 120848.34125, "output": 847.5945833333334, "p90": 7.735688834846096, "ttft_p90": 283.3979242686008, "itl_p50": 113.74254539674952},
+             "600:1800": {"total": 136851.86083333334, "output": 979.9080555555555, "p90": 7.904529486389662, "ttft_p90": 194.7285340676, "itl_p50": 114.6238317036638},
+         }},
+        {"name": "r2-base-c384-r1", "config": "ts-camp-dp2tp2", "regime": "2gpu-queueing", "conc": 384, "gpus": 2, "framework": "tokenspeed", "sha256sums": "91b7492235f63997b9b19f1860def0083e5e9049eb1cff29b52b5952ebf0f2cb", "lease_s": 6079.517999887466, "profile_s": 3629.790174991,
+         "hour": {"total": 277041.6733281781, "output": 2095.34420066293, "p90": 10.044688198873086, "ttft_p90": 29.7107145742, "itl_p50": 80.45652178982887},
+         "windows": {
+             "0:1200": {"total": 253633.44, "output": 1702.2704166666667, "p90": 9.638424859025637, "ttft_p90": 24.190792371200004, "itl_p50": 83.01478038186158},
+             "0:1800": {"total": 267475.2033333333, "output": 1908.7722222222221, "p90": 9.64617585185519, "ttft_p90": 24.259068899000003, "itl_p50": 83.65758195433789},
+             "0:2400": {"total": 273035.135, "output": 1987.6033333333332, "p90": 9.826775515440868, "ttft_p90": 25.576566736, "itl_p50": 83.22934459745763},
+             "600:1200": {"total": 298240.34958333336, "output": 2225.50125, "p90": 9.84077223648489, "ttft_p90": 24.1058983104, "itl_p50": 84.94817897700268},
+             "600:1800": {"total": 295398.54305555555, "output": 2225.0330555555556, "p90": 9.987629806261696, "ttft_p90": 25.727967580799994, "itl_p50": 83.95099860316587},
+         }},
+        {"name": "r3-vllm-ref-c384", "config": "vllm-dp2-umbp", "regime": "reference", "conc": 384, "gpus": 2, "framework": "vllm", "sha256sums": "37103dc5d09101f20f2a3d4c177054b428dd513da4b830b86a6943881136f15d", "lease_s": 5759.87299990654, "profile_s": 3629.84653879,
+         "hour": {"total": 408296.64390285406, "output": 3195.8360837986397, "p90": 14.606828377218203, "ttft_p90": 3.9859141904000013, "itl_p50": 52.54371417241379},
+         "windows": {
+             "0:1200": {"total": 371441.20958333334, "output": 2662.0204166666667, "p90": 14.020292088881307, "ttft_p90": 4.533999462299999, "itl_p50": 54.694661661253214},
+             "0:1800": {"total": 389756.6725, "output": 2921.8219444444444, "p90": 14.428641920978663, "ttft_p90": 4.2620610342, "itl_p50": 53.76235005188026},
+             "0:2400": {"total": 403204.5339583333, "output": 3043.9727083333332, "p90": 14.821554463835652, "ttft_p90": 3.9933701562000015, "itl_p50": 52.033683677345536},
+             "600:1200": {"total": 430791.13166666665, "output": 3353.485416666667, "p90": 15.103851937673403, "ttft_p90": 3.8897117745999994, "itl_p50": 54.13638593435312},
+             "600:1800": {"total": 435043.46055555553, "output": 3372.465277777778, "p90": 15.451674051966275, "ttft_p90": 3.6617395246, "itl_p50": 52.17273679787234},
+         }},
+        {"name": "ep4-c512", "config": "ts-tuned-ep4", "regime": "ep-healthy", "conc": 512, "gpus": 4, "framework": "tokenspeed", "sha256sums": "f22ff4f83b28a93b7750979c06dc7616d936ebb0e0043918f53c42c9e5b7def3", "lease_s": 6253.84099984169, "profile_s": 3629.951451501,
+         "hour": {"total": 227007.50901284174, "output": 1734.2200274126717, "p90": 18.694526362794992, "ttft_p90": 72.51742534280001, "itl_p50": 41.51536180519594},
+         "windows": {
+             "0:1200": {"total": 199082.5625, "output": 1512.9085416666667, "p90": 18.444808185748624, "ttft_p90": 76.38622196670002, "itl_p50": 42.02460522479339},
+             "0:1800": {"total": 219653.1313888889, "output": 1662.4888888888888, "p90": 17.875998768056338, "ttft_p90": 60.15027430200001, "itl_p50": 42.99644416129342},
+             "0:2400": {"total": 229712.2065625, "output": 1737.4641666666666, "p90": 18.156042757475774, "ttft_p90": 59.48357103859999, "itl_p50": 42.69775408428796},
+             "600:1200": {"total": 248033.33583333335, "output": 1899.6270833333333, "p90": 17.494236658435828, "ttft_p90": 64.20183175049999, "itl_p50": 44.26446353336458},
+             "600:1800": {"total": 251985.36791666667, "output": 1920.5480555555555, "p90": 17.97083163797529, "ttft_p90": 62.002531861899996, "itl_p50": 43.435877854241575},
+         }},
+        {"name": "r5-ep8b-dp8ep8-c512-r1", "config": "ts-tuned-ep8", "regime": "ep-healthy", "conc": 512, "gpus": 8, "framework": "tokenspeed", "sha256sums": "03f427c9c0d4388550623699d02e5fc7d4ddb71f0c28d59096b0f6479bc0b9b7", "lease_s": 5635.475000143051, "profile_s": 3629.900949902,
+         "hour": {"total": 143614.87716480836, "output": 1105.9187358277961, "p90": 36.811696689819954, "ttft_p90": 74.2927556966, "itl_p50": 21.90134276020891},
+         "windows": {
+             "0:1200": {"total": 132791.746875, "output": 1042.4048958333333, "p90": 35.013864439613585, "ttft_p90": 58.71077336020001, "itl_p50": 22.97083892371722},
+             "0:1800": {"total": 141115.46694444446, "output": 1130.629375, "p90": 36.07364076530822, "ttft_p90": 63.08638405560001, "itl_p50": 22.35466974779908},
+             "0:2400": {"total": 143892.81916666665, "output": 1131.04328125, "p90": 36.602446575689875, "ttft_p90": 64.35325600520001, "itl_p50": 21.978711501976285},
+             "600:1200": {"total": 161526.52322916666, "output": 1297.006875, "p90": 36.40841356287993, "ttft_p90": 64.894947051, "itl_p50": 22.528011174664105},
+             "600:1800": {"total": 158425.97409722224, "output": 1242.0995833333334, "p90": 36.94999206374292, "ttft_p90": 65.7202813225, "itl_p50": 22.02300844604642},
+         }},
+        {"name": "r5-ep8-full-c1024", "config": "ts-tuned-ep8", "regime": "ep-healthy", "conc": 1024, "gpus": 8, "framework": "tokenspeed", "sha256sums": "8f6cf7695428b10a6da5f10e41c4585110c7c50cb67fc3e0b75086e55e8edf11", "lease_s": 6746.108999967575, "profile_s": 3629.965910211,
+         "hour": {"total": 231793.2076327133, "output": 1733.4947429266085, "p90": 21.055868324206013, "ttft_p90": 61.6810366528, "itl_p50": 42.10562147528512},
+         "windows": {
+             "0:1200": {"total": 196863.03364583335, "output": 1423.1147916666666, "p90": 20.829017188553905, "ttft_p90": 65.12665909639999, "itl_p50": 42.39184364772727},
+             "0:1800": {"total": 211348.453125, "output": 1556.3011111111111, "p90": 21.140164307580868, "ttft_p90": 67.7057666676, "itl_p50": 42.64569611611156},
+             "0:2400": {"total": 222436.14885416668, "output": 1652.9975, "p90": 21.15559966698953, "ttft_p90": 63.9127001644, "itl_p50": 42.469710854781795},
+             "600:1200": {"total": 240339.75989583333, "output": 1796.9725, "p90": 21.572441924138538, "ttft_p90": 69.82073475199999, "itl_p50": 42.704309503608656},
+             "600:1800": {"total": 245459.58527777778, "output": 1845.6772222222223, "p90": 21.475225760746067, "ttft_p90": 65.12726642999999, "itl_p50": 42.493351894179895},
+         }},
+        {"name": "b7-dep8-baseline-c1024", "config": "ts-base-dep8", "regime": "8gpu-collapsing", "conc": 1024, "gpus": 8, "framework": "tokenspeed", "sha256sums": "9d84984f0b2140420cc8ff14adda0d4c62ddc2b8e50ec47b3c274269dbd23cab", "lease_s": 12116.848999977112, "profile_s": 3629.719090256,
+         "hour": {"total": 16505.065934411992, "output": 136.2445007481429, "p90": 31.063778494796043, "ttft_p90": 1558.9667430283, "itl_p50": 30.77608241248487},
+         "windows": {
+             "0:1200": {"total": 15505.4853125, "output": 133.64697916666665, "p90": 31.636768505511426, "ttft_p90": 598.599869337, "itl_p50": 30.387484420667224},
+             "0:1800": {"total": 15155.27451388889, "output": 130.778125, "p90": 31.190629671110194, "ttft_p90": 1258.5222405738, "itl_p50": 30.60592184294033},
+             "0:2400": {"total": 15245.684947916667, "output": 133.01901041666667, "p90": 31.219991348992245, "ttft_p90": 1566.4554051484997, "itl_p50": 30.679899874794067},
+             "600:1200": {"total": 15771.2175, "output": 129.12770833333335, "p90": 30.762322232310336, "ttft_p90": 1320.9593674342002, "itl_p50": 31.044503369668245},
+             "600:1800": {"total": 15686.450416666667, "output": 132.66569444444445, "p90": 30.94372414208087, "ttft_p90": 1607.047733372, "itl_p50": 30.936615606681723},
+         }},
+    ],
+}
+
+
 def pct(x) -> str:
     return "-" if x is None else f"{100 * x:+.1f}%"
 
@@ -1396,6 +2085,28 @@ def main(argv: list[str] | None = None) -> int:
                     help="the shortest profile (duration_seconds) listed (default %(default)g: full points)")
     po.add_argument("--paths", action="store_true", help="print only the aggregates, one per line")
     po.add_argument("roots", nargs="+", metavar="ROOT")
+    es = sub.add_parser("estimate", help="the recipe: a short probe's estimate of the hour with its regime's band")
+    es.add_argument("--probe", required=True, metavar="[CONFIG=]PROBE",
+                    help="the probe: standard warmup, profile D s (--client-duration NAME=D)")
+    es.add_argument("--probe-regime", metavar="LABEL", help="the probe's regime, the band's (default: all points pooled)")
+    es.add_argument("--window", metavar="S:T", help="the window [S, S + T] (default [0, T], the longest T of the "
+                    "evidence that the probe's profile covers)")
+    es.add_argument("--calibrate-by", choices=CALIBRATIONS, default="concurrency")
+    es.add_argument("--regime", action="append", default=[], metavar="LABEL=NAME[,NAME...]",
+                    help="the full points' regimes, by point name (repeatable)")
+    es.add_argument("--evidence", type=Path, help="an evidence mode's JSON instead of RECIPE_EVIDENCE")
+    es.add_argument("points", nargs="*", metavar="CONFIG=FULL_POINT", help="full points that calibrate the probe")
+    ab_ = sub.add_parser("ab", help="two configurations over one window, against the regime's resolution limit")
+    ab_.add_argument("--window", metavar="S:T")
+    ab_.add_argument("--regime", metavar="LABEL", help="the regime of the comparison (default: all points pooled)")
+    ab_.add_argument("--evidence", type=Path)
+    ab_.add_argument("a", metavar="[CONFIG=]A")
+    ab_.add_argument("b", metavar="[CONFIG=]B")
+    ev = sub.add_parser("evidence", help="full points as the recipe's evidence (no point: RECIPE_EVIDENCE's tables)")
+    ev.add_argument("--keys", default=",".join(RECIPE_KEYS), metavar="S:T[,S:T...]")
+    ev.add_argument("--regime", action="append", default=[], metavar="LABEL=NAME[,NAME...]")
+    ev.add_argument("--provenance", default="", help="where the points come from, kept in the evidence")
+    ev.add_argument("points", nargs="*", metavar="CONFIG=FULL_POINT")
     args = ap.parse_args(argv)
     status = 0
     if args.mode == "points":
@@ -1557,6 +2268,47 @@ def main(argv: list[str] | None = None) -> int:
                               f"{'within' if result['checks'][m]['within'] else 'OUTSIDE'})" if m in result["checks"] else "")
             for m, d in result["difference"].items()))
         status = 0 if result["within"] else 1
+    elif args.mode in ("estimate", "ab", "evidence"):
+        evidence = load_evidence(args.evidence) if args.mode != "evidence" else None
+        regime_of = {}
+        for item in args.regime if args.mode != "ab" else []:
+            label, sep, members = item.partition("=")
+            if not sep or not label or not members:
+                raise SystemExit(f"--regime {item}: LABEL=NAME[,NAME...]")
+            regime_of.update({n: label for n in members.split(",")})
+        if args.mode == "evidence":
+            keys = args.keys.split(",")
+            points = []
+            for text in args.points:
+                p = recipe_point(ix, parse_point(text, True), keys)
+                p["regime"] = regime_of.get(p["name"], "unassigned")
+                points.append(p)
+            unique_names(points)
+            result = evidence_doc(points, args.provenance) if points else RECIPE_EVIDENCE
+            print(markdown_bands(result), end="")
+        elif args.mode == "estimate":
+            keys = [args.window] if args.window else sorted({k for q in evidence["points"] for k in q["windows"]})
+            probe = recipe_point(ix, parse_point(args.probe, "=" in args.probe.split("/")[0]), keys)
+            key = args.window or default_key(evidence, probe["declared_s"] or probe["profile_s"])
+            if key is None:
+                raise SystemExit(f"probe {probe['name']}: its profile ({probe['declared_s'] or probe['profile_s']:g} s) "
+                                 "is shorter than every window of the evidence")
+            fulls = []
+            for text in args.points:
+                q = recipe_point(ix, parse_point(text, True), [key])
+                q["regime"] = regime_of.get(q["name"])
+                fulls.append(q)
+            unique_names([probe, *fulls])
+            result = estimate(probe, fulls, key, args.calibrate_by, args.probe_regime, evidence)
+            print(markdown_estimate(result), end="")
+        else:
+            keys = [args.window] if args.window else sorted({k for q in evidence["points"] for k in q["windows"]})
+            sides = [recipe_point(ix, parse_point(t, "=" in t.split("/")[0]), keys) for t in (args.a, args.b)]
+            key = args.window or default_key(evidence, min(q["declared_s"] or q["profile_s"] for q in sides))
+            if key is None:
+                raise SystemExit("ab: a profile is shorter than every window of the evidence")
+            result = ab(sides[0], sides[1], key, args.regime, evidence)
+            print(markdown_ab(result), end="")
     else:
         key = f"{args.cut_s:g}"
         ramp = args.ramp_s if args.estimator.endswith("steady") else None
