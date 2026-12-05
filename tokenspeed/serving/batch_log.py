@@ -133,6 +133,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with #new-token == G nearest in time within --grid-tol-s (default 3) gives grid_new_token, grid_new_seq,
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
+       batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--out-json PATH]
+           one row per batch line in [START, END) (round_rows): rank, kind, utc, step_ms (the gap to the rank's next
+           batch line: the round's time when every round is logged, i.e. at --decode-log-interval 1; None for the
+           rank's last line in the window), running, new_seq, new_token, cached_token, avg_seq_len, queue,
+           decode_rows (#running-req - #new-seq on a Prefill/Mix line, #running-req on a Decode line), prompt_tokens
+           (a Prefill/Mix line's #new-token less N verify rows per decode row, with --verify-rows N: the prompt
+           tokens the round computed; 0 on a Decode line) and peer_kinds (per kind, how many other ranks logged a
+           line of that kind within --peer-tol-ms of this one: whether the ranks ran the same kind of round in
+           lockstep). step_proxy.py measure reads its step kinds from these rows.
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -325,6 +334,71 @@ def batch_lines(events, start, end):
     rounds prefill_rounds and interval_fit read."""
     return sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None
                    and start <= e["ts"] < end), key=lambda e: e["ts"])
+
+
+def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02):
+    """One row per Prefill/Mix/Decode line in [start, end), in time order (the `rounds` mode): the line's fields,
+    step_ms = the gap to the same rank's next batch line in the window (None for its last), decode_rows,
+    prompt_tokens (with verify_rows: #new-token - verify_rows x decode_rows on a Prefill/Mix line, 0 on a Decode
+    line; None without verify_rows) and peer_kinds {kind: other ranks with a line of that kind within peer_tol_s}."""
+    lines = batch_lines(events, start, end)
+    by_rank = collections.defaultdict(list)
+    for e in lines:
+        by_rank[e["dp_rank"]].append(e)
+    nxt = {}
+    for rank_lines in by_rank.values():
+        for a, b in zip(rank_lines, rank_lines[1:]):
+            nxt[id(a)] = b["ts"]
+    times = {}
+    for kind in ("Prefill", "Mix", "Decode"):
+        pts = [(e["ts"], e["dp_rank"]) for e in lines if e["kind"] == kind]
+        times[kind] = ([t for t, _ in pts], [r for _, r in pts])
+    import bisect
+    rows = []
+    for e in lines:
+        rank, kind = e["dp_rank"], e["kind"]
+        running, new_seq = e.get("running", 0), e.get("new_seq", 0)
+        decode_rows = running if kind == "Decode" else max(running - new_seq, 0)
+        if verify_rows is None:
+            prompt = None
+        else:
+            prompt = 0 if kind == "Decode" else max(e.get("new_token", 0) - verify_rows * decode_rows, 0)
+        peers = {}
+        for k, (ts, rs) in times.items():
+            lo, hi = bisect.bisect_left(ts, e["ts"] - peer_tol_s), bisect.bisect_right(ts, e["ts"] + peer_tol_s)
+            peers[k] = len({r for r in rs[lo:hi] if r != rank})
+        t_next = nxt.get(id(e))
+        rows.append({"rank": rank, "kind": kind, "ts": e["ts"],
+                     "utc": dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                     "step_ms": None if t_next is None else (t_next - e["ts"]) * 1e3,
+                     "running": running, "new_seq": new_seq, "new_token": e.get("new_token"),
+                     "cached_token": e.get("cached_token"), "avg_seq_len": e.get("avg_seq_len"),
+                     "queue": e.get("queue"), "decode_rows": decode_rows, "prompt_tokens": prompt,
+                     "peer_kinds": peers})
+    return rows
+
+
+def rounds_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py rounds", description="one row per batch line in a window "
+                                 "(round_rows): its round time, decode rows, prompt tokens and lockstep peers")
+    ap.add_argument("log")
+    ap.add_argument("--window", required=True, help="START,END (ISO 8601; UTC without an offset)")
+    ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (speculative verify rows)")
+    ap.add_argument("--peer-tol-ms", type=float, default=20.0)
+    ap.add_argument("--out-json")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, [a.log])
+    _, start, end = closed_window(ap, "rounds=" + a.window)
+    rows = round_rows(engine_events(a, [a.log]), start, end, a.verify_rows, a.peer_tol_ms / 1e3)
+    text = json.dumps(rows, indent=1)
+    if a.out_json:
+        with open(a.out_json, "w") as fh:
+            fh.write(text + "\n")
+    else:
+        print(text)
+    return 0
 
 
 def acceptance_by_rid(paths):
@@ -1474,6 +1548,8 @@ def trace_steps_main(argv):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["trace-steps"]:
         sys.exit(trace_steps_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["rounds"]:
+        sys.exit(rounds_main(sys.argv[2:]))
     if sys.argv[1:2] == ["interval-fit"]:
         sys.exit(interval_fit_main(sys.argv[2:]))
     if sys.argv[1:2] == ["round-sizes"]:
