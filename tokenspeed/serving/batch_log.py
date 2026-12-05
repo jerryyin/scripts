@@ -1115,8 +1115,6 @@ def dp_transitions_main(argv):
 PAGES_RE = re.compile(r"#pages\(active/cached/total\): (\d+)/(\d+)/(\d+)")
 RETRACT_RE = re.compile(r"\[Scheduler\] (retract: suspended request|forced retraction of request \S+ refused)")
 REQ_FINISHED_RE = re.compile(r"\bevent=ts_request_finished\b")
-REQ_FIELD_RES = {k: re.compile(r"(?<![\w.'\"])" + k + r"=(\d+)") for k in ("prompt_tokens", "completion_tokens",
-                                                                            "cached_tokens")}
 
 
 def pressure_events(lines):
@@ -1150,6 +1148,7 @@ REQ_RANK_RE = re.compile(r"(?<![\w.])(?:attn_dp_rank|dp_rank|dp-rank)=(\d+)")
 REQ_REASON_RE = re.compile(r'(?<![\w.])finish_reason="?([^"\s]+)"?')
 REQ_INT_KEYS = ("input_tokens", "max_new_tokens", "prompt_tokens", "completion_tokens", "cached_tokens")
 REQ_INT_RES = {k: re.compile(r"(?<![\w.'\"])" + k + r"=(\d+)") for k in REQ_INT_KEYS}
+REQ_FIELD_RES = {k: REQ_INT_RES[k] for k in ("prompt_tokens", "completion_tokens", "cached_tokens")}  # pressure_events'
 
 
 def request_lines(lines):
