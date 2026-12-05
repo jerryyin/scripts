@@ -75,6 +75,11 @@ owner of server start/stop and of the serving job. Its differences from that fil
   clients line says it, and run --warmup-requests-measure NAME-warmup-N=N records it in run.json (warmup_requests,
   and "warmup" "per-lane-N" in the point's entry of "points"). A configuration's client env may not put an agentx
   option (a "--" word) in AIPERF_EXTRA_INPUTS: a warmup change is this option, so it is always labelled.
+- run --otlp-sink HOST:PORT (OTLP_SINK_RULE) runs the job's trace receiver, serving/otlp_sink.py, in its own
+  process group from before the server's start to after its stop, its spans in the run directory's
+  otlp-traces.jsonl (OTLP_SINK_FILES); run --config --otlp-sink puts it on 127.0.0.1:<server port + 4> and gives the
+  recipe RECIPE_OTLP_TRACES_ENDPOINT (the toolkit's TokenSpeed recipes; a recipe whose record does not name the
+  endpoint is refused).
 - stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
   server's GPUs (vram_release in server.json and the stop result).
 """
@@ -142,6 +147,16 @@ GPU_ADMISSION_PATH = (
 )
 APP_DIR = REPOSITORY_ROOT / "apps/inference_engine_benchmark"
 MATRIX_PATH = AMD_SCRIPTS_DIR / "run_evalscope_matrix.py"
+# The job's OTLP/HTTP trace receiver (run --otlp-sink, OTLP_SINK_RULE): the toolkit's serving/otlp_sink.py beside this
+# file, on 127.0.0.1:<server port + OTLP_SINK_PORT_OFFSET> with --config (the recipes' block: +1 metrics or engine, +2
+# router metrics, +3 SGLang NCCL), its spans in the run directory's OTLP_SINK_FILES.
+OTLP_SINK_PATH = Path(__file__).resolve().parent / "otlp_sink.py"
+OTLP_SINK_PORT_OFFSET = 4
+OTLP_SINK_FILES = {"spans": "otlp-traces.jsonl", "stats": "otlp-sink.json", "log": "otlp-sink.log"}
+OTLP_SINK_RULE = ("run --otlp-sink HOST:PORT starts serving/otlp_sink.py in its own process group before the server "
+                  "(run.json otlp_sink: its group, endpoint and files) and stops it (SIGTERM, then SIGKILL after "
+                  "10 s) after the server's stop on every exit path; with --config it is 127.0.0.1:<server port + "
+                  f"{OTLP_SINK_PORT_OFFSET}> and the recipe gets RECIPE_OTLP_TRACES_ENDPOINT=http://HOST:PORT/v1/traces")
 MEASUREMENT_RECORD = REPOSITORY_ROOT / "apps/shared/measurement_record.py"
 # `uv pip freeze` of the EvalScope client venv (EvalScope 1.11.1) that serving jobs check or build.
 EVALSCOPE_LOCK_PATH = AMD_SCRIPTS_DIR / "evalscope-requirements.lock.txt"
@@ -392,6 +407,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "with --client-fast-warmup NAME); a screen, never a full InferenceX point; recorded in the emitted record's "
         "client_warmup_requests, the job header and run.json warmup_requests",
     )
+    run.add_argument(
+        "--otlp-sink",
+        nargs="?",
+        const="auto",
+        metavar="HOST:PORT",
+        help="run serving/otlp_sink.py, the job's OTLP/HTTP trace receiver, on HOST:PORT in its own process group "
+        "from before the server's start to after its stop (OTLP_SINK_RULE; run.json otlp_sink, spans in "
+        "RUN_DIR/otlp-traces.jsonl); with --config the address may be left out (127.0.0.1:<server port + "
+        f"{OTLP_SINK_PORT_OFFSET}>) and the recipe gets RECIPE_OTLP_TRACES_ENDPOINT=http://HOST:PORT/v1/traces",
+    )
     run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
     run.add_argument(
         "--deadline-utc",
@@ -464,6 +489,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 parser.error(f"--warmup-requests-measure {item}: N is an integer in 1-9")
             if name in args.fast_warmup_measure:
                 parser.error(f"--warmup-requests-measure {item}: {name} is also a --fast-warmup-measure")
+    if args.command == "run" and args.otlp_sink is not None:
+        if args.otlp_sink == "auto" and args.config is None:
+            parser.error("--otlp-sink without HOST:PORT needs --config (127.0.0.1:<server port + "
+                         f"{OTLP_SINK_PORT_OFFSET}>)")
+        if args.otlp_sink != "auto" and not re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]{1,5}", args.otlp_sink):
+            parser.error(f"--otlp-sink {args.otlp_sink}: expected HOST:PORT")
     if args.command == "run" and args.config is None:
         missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
         if missing:
@@ -2071,6 +2102,57 @@ def pythonpath_entries(pythonpath: str) -> list[dict]:
     return entries
 
 
+def start_otlp_sink(listen: str, run_dir: Path, timeout_seconds: float = 15.0) -> dict:
+    """OTLP_SINK_RULE: start serving/otlp_sink.py on LISTEN in its own process group (session), its spans, counters
+    and log in RUN_DIR (OTLP_SINK_FILES), and wait until its counters say it listens; a sink that does not is
+    stopped and refused (RuntimeError). The record holds the Popen object ("process") for stop_otlp_sink."""
+    if not OTLP_SINK_PATH.is_file():
+        raise RuntimeError(f"--otlp-sink: no {OTLP_SINK_PATH} beside this manage_server.py (the toolkit's serving/)")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    files = {name: run_dir / file for name, file in OTLP_SINK_FILES.items()}
+    files["stats"].unlink(missing_ok=True)
+    command = [sys.executable, str(OTLP_SINK_PATH), "run", "--listen", listen, "--out", str(files["spans"]),
+               "--stats", str(files["stats"])]
+    with open(files["log"], "ab") as log:
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+    record = {"listen": listen, "endpoint": f"http://{listen}/v1/traces", "pid": process.pid,
+              "process_group": process.pid, "command": command, "started_at": utc_now(), "rule": OTLP_SINK_RULE,
+              **{name: str(path) for name, path in files.items()}, "process": process}
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline and process.poll() is None:
+        try:
+            if json.loads(files["stats"].read_text(encoding="utf-8")).get("listening"):
+                return record
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+    stopped = stop_otlp_sink(record)
+    raise RuntimeError(f"--otlp-sink {listen}: the sink did not listen within {timeout_seconds:g} s (exit "
+                       f"{stopped['returncode']}; {files['log']})")
+
+
+def stop_otlp_sink(record: dict, grace_seconds: float = 10.0) -> dict:
+    """Stop a sink start_otlp_sink started: SIGTERM to its group, SIGKILL after GRACE_SECONDS; the record with its
+    stop, exit status, whether the group is gone, and the sink's final counters."""
+    process = record["process"]
+    group = int(record["process_group"])
+    if process.poll() is None and process_group_exists(group):
+        os.killpg(group, signal.SIGTERM)
+    try:
+        process.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+        process.wait(timeout=grace_seconds)
+    wait_for_process_group_exit(group, grace_seconds)
+    out = {k: v for k, v in record.items() if k != "process"}
+    out.update(stopped_at=utc_now(), returncode=process.returncode, process_group_empty=not process_group_exists(group))
+    with contextlib.suppress(OSError, ValueError):
+        out["counters"] = json.loads(Path(record["stats"]).read_text(encoding="utf-8"))
+    return out
+
+
 def label_warmup_points(clients: list[dict], args: argparse.Namespace) -> None:
     """Name the warmup of each measured client's point that did not run the scenario's (the agentx preset's) warmup:
     "warmup" FAST_WARMUP_LABEL for a --fast-warmup-measure, WARMUP_REQUESTS["label"] (per-lane-N) for a
@@ -2166,7 +2248,11 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         sig: signal.signal(sig, _raise_interrupted) for sig in (signal.SIGINT, signal.SIGTERM)
     }
     status, error = "ok", None
+    sink = None
     try:
+        if getattr(args, "otlp_sink", None):
+            sink = start_otlp_sink(args.otlp_sink, args.run_dir)
+            summary["otlp_sink"] = {k: v for k, v in sink.items() if k != "process"}
         capacity = _start_with_retries(args, summary, load_window)
         if load_window.get("aborted"):
             raise LoadRefused("load-aborted", load_window["aborted"])
@@ -2267,6 +2353,8 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
             stop_record["process_group"] = process_group
             stop_record["process_group_empty"] = not process_group_exists(int(process_group))
         summary["stop"] = stop_record
+        if sink is not None:  # after the server: its exporters' last batches arrive while it drains
+            summary["otlp_sink"] = stop_otlp_sink(sink)
         # HOST_MEMORY_RULE's record of the last start attempt (need, NUMA nodes, GPUs' nodes, check, stall) and the
         # server's time zone, which its log timestamps use
         last = getattr(args, "host_memory_last", None) or {}
@@ -3093,6 +3181,15 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     server = config["server"]
     port = args.server_port or server["port"]
     recipe = recipe_path(config, getattr(args, "recipe_root", None))
+    sink_listen = None
+    if getattr(args, "otlp_sink", None):
+        # OTLP_SINK_RULE: the job's receiver in its port block, its endpoint the recipe's trace knob
+        sink_listen = f"127.0.0.1:{port + OTLP_SINK_PORT_OFFSET}" if args.otlp_sink == "auto" else args.otlp_sink
+        if "RECIPE_OTLP_TRACES_ENDPOINT" in config["recipe_env"]:
+            raise ValueError("--otlp-sink sets RECIPE_OTLP_TRACES_ENDPOINT itself: the configuration or --recipe-env "
+                             f"sets it ({config['recipe_env']['RECIPE_OTLP_TRACES_ENDPOINT']})")
+        overrides["RECIPE_OTLP_TRACES_ENDPOINT"] = f"http://{sink_listen}/v1/traces"
+        config = {**config, "recipe_env": {**config["recipe_env"], **overrides}}
     run_dir = args.run_dir.resolve()
     absolute = lambda path: Path(os.path.abspath(path))  # noqa: E731 - keep the given names
     model_path, source = absolute(args.model_path), absolute(args.tokenspeed_source)
@@ -3118,6 +3215,10 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         **{name: host_env[name] for name in config["host_server_env"]},
     }
     resolved = recipe_print_argv(recipe, server_env)
+    if sink_listen is not None and (resolved.get("variant") or {}).get("otlp_traces_endpoint") != \
+            overrides["RECIPE_OTLP_TRACES_ENDPOINT"]:
+        raise ValueError(f"--otlp-sink: recipe {recipe} does not name RECIPE_OTLP_TRACES_ENDPOINT in its record (no "
+                         "trace knob: the toolkit's TokenSpeed recipes have it, --recipe-root <toolkit>/serving/recipes)")
     engine = resolved.get("engine") or "tokenspeed"
     for client in config["clients"]:
         framework = client.get("framework", "tokenspeed")
@@ -3216,6 +3317,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             argv += ["--kv-layout", layout]
     argv += ["--start-method", getattr(args, "start_method", None) or "auto"]
     argv += ["--tokenspeed-source", str(source)]
+    if sink_listen is not None:
+        argv += ["--otlp-sink", sink_listen, "--measure-tool", str(OTLP_SINK_PATH)]
     if getattr(args, "tokenspeed_commit", None):
         argv += ["--tokenspeed-commit", args.tokenspeed_commit]
     if getattr(args, "require_tokenspeed_commit", None):
@@ -3419,6 +3522,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         }
     if warm:
         meta["client_warmup_requests"] = warm
+    if sink_listen is not None:
+        meta["otlp_sink"] = {"listen": sink_listen, "endpoint": overrides["RECIPE_OTLP_TRACES_ENDPOINT"],
+                             "spans": str(run_dir / OTLP_SINK_FILES["spans"]), "rule": OTLP_SINK_RULE}
     return argv, meta
 
 

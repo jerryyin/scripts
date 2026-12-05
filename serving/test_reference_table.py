@@ -406,6 +406,24 @@ class KeepPointEmitRecord(unittest.TestCase):
             self.keep("--failed", "crash", "--emit", str(other), str(run), str(rec), "agentic-c64", str(root / "p4"))
             self.assertTrue((root / "p4" / "c512.emit.json").is_file() and (root / "p4" / "failed.json").is_file())
 
+    def test_the_otlp_sink_files_are_kept_when_the_run_has_them(self):
+        """manage_server.py run --otlp-sink's spans, counters and log (OTLP_SINK_FILES) are kept and summed; a run
+        without them keeps what it kept before, with no warning about them."""
+        with scratch() as root:
+            run, rec = self.complete_run(root)
+            plain = self.keep(str(run), str(rec), "agentic-c64", str(root / "plain"))
+            self.assertNotIn("otlp", plain.stderr)
+            self.assertFalse(any("otlp" in p.name for p in (root / "plain").iterdir()))
+            files = {"otlp-traces.jsonl": '{"span": {}}\n', "otlp-sink.json": '{"spans": 1}\n',
+                     "otlp-sink.log": "otlp_sink: stopped\n"}
+            for file, text in files.items():
+                (run / file).write_text(text)
+            self.keep(str(run), str(rec), "agentic-c64", str(root / "traced"))
+            sums = (root / "traced" / "SHA256SUMS").read_text()
+            for file, text in files.items():
+                self.assertEqual((root / "traced" / file).read_text(), text)
+                self.assertIn(f"./{file}", sums)
+
     def test_named_emit_json_kept_as_named_and_no_record_warns(self):
         with scratch() as root:
             run, rec = self.complete_run(root)
