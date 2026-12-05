@@ -519,6 +519,35 @@ def test_pressure_cli() -> None:
         assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
 
 
+def test_pressure_notes_a_prefill_bound_rank_whose_running_comes_from_ramp_decode_lines() -> None:
+    """r9-c384: in a prefill-bound window "running" (Decode lines) came from the ramp and drain. A rank whose Decode
+    lines x --decode-log-interval are fewer than its Prefill/Mix lines gets a stderr note with the Prefill/Mix lines'
+    #running-req; a decode-bound rank gets none, and stdout and --json are what they were."""
+    lines = [_decode_pages(T + 0.1, 0, 5, 10, 30), _decode_pages(T + 0.2, 0, 7, 10, 30)]  # rank 0: ramp, then Mix
+    lines += [batch(T + 1 + 0.3 * i, "Mix", 0, new_seq=1, new_token=8192, running_req=50 + i) for i in range(10)]
+    lines += [batch(T + 1, "Mix", 1, new_seq=1, new_token=8192, running_req=9),  # rank 1: mostly decode-only rounds
+              batch(T + 1.3, "Mix", 1, new_seq=1, new_token=8192, running_req=9)]
+    lines += [_decode_pages(T + 2 + 0.1 * i, 1, 8, 10, 30) for i in range(10)]
+    w = f"w={ts(T)},{ts(T + 10)}"
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window", w, "--decode-log-interval", "1"]
+        p = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        assert p.stderr.splitlines() == [
+            "batch_log.py pressure: note: window w rank 0 is prefill-bound (2 Decode lines x interval 1 < 10 Prefill/Mix "
+            "lines): its running med/max 6/7 is read from Decode lines (ramp and drain); the Prefill/Mix lines' "
+            "#running-req med/max is 54.5/59 (10 lines)"], p.stderr
+        assert "| w | 0 | 0/10/2 | 6/7 |" in p.stdout and "| w | 1 | 0/2/10 | 8/8 |" in p.stdout, p.stdout
+        res = batch_log.pressure(batch_log.parse_lines(lines), [batch_log.parse_window(w)])
+        assert batch_log.render_pressure(res) + "\n" == p.stdout
+        j = subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True)
+        assert j.stderr == p.stderr and json.loads(j.stdout)["w"]["ranks"]["0"]["running"] == {"median": 6.0, "max": 7}
+        # at --decode-log-interval 40 two Decode lines stand for 80 decode rounds: not prefill-bound
+        p = subprocess.run(cmd[:-2] + ["--decode-log-interval", "40"], capture_output=True, text=True, check=True)
+        assert p.stderr == ""
+
+
 def test_pressure_engine_vllm_summarizes_the_stats_lines_per_window() -> None:
     """pressure --engine vllm: vLLM's periodic stats lines (fixtures/engine-logs, the Rust frontend's sum over engines,
     local time -05:00) per window; the year comes from the first window; other modes keep refusing --engine vllm."""
