@@ -295,7 +295,9 @@ def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
         "bank", "route", "fill", "ramp:g0", "establish:mix", "kind:mix", "establish:dec-big", "kind:dec-big",
         "ramp:g1", "establish:dec-small", "kind:dec-small"]
     fill = phases["phases"][2]
-    assert fill["requests"] == 2 * (6 + 1 + 1) and fill["failed"] == 0
+    assert fill["requests"] == 2 * (6 + 1 + 1) and fill["failed"] == 0 and fill["cached_tokens_total"] == 0
+    # the stream's requests in flight end before the next kind is established: no Mix round in a decode window
+    assert "line-Mix" not in res["kinds"]["dec-big"]["reasons"], res["kinds"]["dec-big"]["reasons"]
     for name, d in (("mix", 6), ("dec-big", 4), ("dec-small", 1)):
         k = res["kinds"][name]
         assert k["min_matched_rounds_per_rank"] >= 30, (name, k)

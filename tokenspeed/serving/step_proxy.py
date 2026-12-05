@@ -665,7 +665,8 @@ class Driver:
                        failures=failures[:10], prompt_tokens_total=sum(prompt),
                        prompt_tokens_per_rank=sum(prompt) / self.nranks if prompt else None,
                        prompt_tokens_median=statistics.median(prompt) if prompt else None,
-                       cached_tokens_total=sum(c for c in cached if c) if any(cached) else None)
+                       cached_tokens_total=sum(c for c in cached if c is not None)
+                       if any(c is not None for c in cached) else None)
         if failures:
             raise SystemExit(f"fill: {len(failures)} of {len(tasks)} requests failed: {failures[:3]}")
         return p
@@ -729,6 +730,13 @@ class Driver:
                 threads.append(t)
         return stop, threads
 
+    def stop_stream(self, stream, timeout=120.0):
+        """Stop a kind's stream and wait for its requests in flight, so none lands in the next kind's window."""
+        stream[1].set()
+        deadline = time.time() + timeout
+        for t in stream[2]:
+            t.join(max(deadline - time.time(), 0.0))
+
     def run(self):
         a = self.a
         fol = Follower(a.log)
@@ -774,7 +782,7 @@ class Driver:
                         while len(holders[r]) > d:
                             holders[r].pop().cancel()
                     if stream is not None and stream[0] != name:
-                        stream[1].set()
+                        self.stop_stream(stream)
                         stream = None
                     if name in self.plan["streams"]:
                         stop, threads = self.start_stream(name, ids)
@@ -803,7 +811,7 @@ class Driver:
                                stream=dict(s, inflight_per_rank=a.stream_inflight) if s else None,
                                holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
                 if stream is not None:
-                    stream[1].set()
+                    self.stop_stream(stream)
                     stream = None
                 for hs in holders.values():
                     for h in hs:
