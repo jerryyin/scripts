@@ -26,6 +26,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WINDOWS = HERE / "fixtures/gpu-admission/admission-windows"
 MEASURE, LOAD = WINDOWS / "vllm-dep8-c1024-r9-c-vllm-measure", WINDOWS / "vllm-dep8-c1024-r9-c-vllm-load"
+# r9-c-trace's traced vLLM DEP8 load (round 0009, placement attribution, rocprofv3 kernel trace): 15 samples, the
+# pre-window sample 0, 48-49 where the ranks appear, 171-175 and 196-200 where JIT subprocesses exit (sample 173: 113
+# KFD PIDs, 112 of our processes with /dev/kfd open; 198: 20 and 19) and the last two, at readiness
+TRACE_LOAD = WINDOWS / "vllm-dep8-c1024-r9-c-trace-load"
 RANKS = {"2942899": 0, "2942897": 1, "2942886": 2, "2942880": 3, "2942898": 4, "2942894": 5, "2942883": 6, "2942887": 7}
 GiB = 1 << 30
 
@@ -139,6 +143,24 @@ class PlacementPeerRowsTest(unittest.TestCase):
         # every PID of that sample lost the count; the GPU-3 rank shares with them and is not placed either
         self.assertGreater(len(foreign), 100)
         self.assertEqual(self.g.load_window_judgement(verdict, samples)["status"], "not-admissible")
+
+    def test_a_subprocess_that_just_closed_kfd_is_still_counted(self) -> None:
+        # an exiting subprocess has closed /dev/kfd while its KFD entry lingers one sample: counted by the sample
+        # before, the load is tolerable (sampler gaps only) and kept, not retried
+        meta, samples = self.window(TRACE_LOAD)
+        crowded = [len(s["kfd"]) - sum(1 for i in s["own"].values() if i["kfd_open"]) for s in samples]
+        self.assertEqual(sorted(c for c in crowded if c > 0), [1, 1])
+        verdict = self.g.window_verdict(meta, samples)
+        self.assertEqual(self.kinds(verdict), {"sampler-gap"})
+        self.assertEqual(self.g.window_foreign_pids(verdict), [])
+        self.assertEqual(self.g.load_window_judgement(verdict, samples)["status"], "tolerable")
+        self.assertIsNone(self.g.replay_abort(meta, samples))
+        # a KFD PID beyond our processes of both samples is still one too many
+        samples = copy.deepcopy(samples)
+        samples[4]["kfd"]["7777"] = {"3": {"cu_occupancy": 0, "queues": 0, "sdma_us": 0, "vram": 2 * 1024 * 1024}}
+        samples[5]["kfd"]["7777"] = samples[4]["kfd"]["7777"]
+        verdict = self.g.window_verdict(meta, samples)
+        self.assertNotEqual(self.g.load_window_judgement(verdict, samples)["status"], "tolerable")
 
     def test_rejudge_with_an_attribution_rederives_every_window(self) -> None:
         with tempfile.TemporaryDirectory() as name:
