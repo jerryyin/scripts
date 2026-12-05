@@ -217,7 +217,8 @@ model and fit.
     third of the window's class and kind shares (stability); the other `--log`s give their shares of the first's kinds;
   - a mixed kind's decode-row share of its step: the log model (prompt tokens at the window's prompt-only full-budget
     round cost per token); with `--step-kinds-trace` (`kernel_components.py --trace` JSON of a traced run of the same
-    build and load) the trace's part model (`trace_decode_share`: per-request parts at the decode-only step's ms scaled
+    build and load, or a `step-proxy-spec/1` file whose recorded `trace_mix_split` is reused as is, for a spec
+    regenerated after the kernel traces are gone) the trace's part model (`trace_decode_share`: per-request parts at the decode-only step's ms scaled
     by decode requests, the other parts by the decode rows' share of the round's rows), the decode-row-only kernels'
     share and kernel_components' attribution (a decode-only step's parts, the upper end);
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`

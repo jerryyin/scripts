@@ -2039,9 +2039,16 @@ def trace_mix_split(trace_json, decode_row_kernels=STEP_KIND_DECODE_ROW_KERNELS,
     kernels that only decode rows run (decode_row_kernels, e.g. the decode sparse attention), of those only prompt
     tokens run (prompt_kernels) and the rest (every row: MoE, dense, norms, peer wait); the decode-only step's wall
     and parts; and kernel_components' attribution model (a Mix round's decode rows cost a decode-only step's parts:
-    the upper end). Shares are of the prefill-carrying step's wall."""
+    the upper end). Shares are of the prefill-carrying step's wall. trace_json may also be a step-proxy-spec/1 file
+    that recorded such a split (its trace_mix_split, unchanged): the kernel traces themselves are seldom kept, so a
+    spec regenerated from the same logs reuses the split its first writer reduced."""
     import re
-    agg = json.load(open(trace_json))["aggregate"]
+    doc = json.load(open(trace_json))
+    if doc.get("schema") == "step-proxy-spec/1":
+        if not doc.get("trace_mix_split"):
+            raise SystemExit(f"{trace_json}: a step-proxy spec without trace_mix_split")
+        return doc["trace_mix_split"]
+    agg = doc["aggregate"]
     pc, do = agg["by_type"].get("prefill-carrying"), agg["by_type"].get("decode-only")
     if not pc or not pc.get("steps"):
         return None
@@ -2692,7 +2699,8 @@ def main():
     sk.add_argument("--step-kinds-coverage", type=float, default=0.95, help="share of rank time the kinds cover")
     sk.add_argument("--step-kinds-trace", metavar="TRACE_JSON",
                     help="kernel_components.py --trace JSON of a traced run of the same build and load: the split "
-                         "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split)")
+                         "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split); "
+                         "or a step-proxy spec whose trace_mix_split is reused as recorded")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
     sk.add_argument("--spec-engine", default="tokenspeed")
     sk.add_argument("--spec-commit", help="40-hex commit of the build the runs served")
