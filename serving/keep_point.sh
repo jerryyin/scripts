@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# keep_point.sh [--failed REASON] [--emit FILE] RUN_DIR REC_DIR MEASURE DEST [EXTRA_FILE ...]
+#
+# Keep one measured point for later rounds: copy what a manage_server.py run directory (RUN_DIR)
+# and its locked-job.sh record directory (REC_DIR) hold for client MEASURE (e.g. agentic-c1) into
+# DEST, in the layout `reference_table.py --position --point DEST` reads, and write DEST/SHA256SUMS.
+# EXTRA_FILEs (the emitted job and its .emit.json) are copied to DEST as they are named.
+#
+# The emit record (the JSON `manage_server.py run --emit-job` prints) must be kept as DEST/*.emit.json:
+# the toolkit's `gpu_admission.py rejudge --kv-table` reads the point's layout only from a *.emit.json
+# with "config" (point_layout()). The emit record is --emit FILE, else, when no EXTRA_FILE is named
+# *.emit.json, the one EXTRA_FILE named emit.json. When its name does not end in .emit.json it is kept
+# as DEST/<job>.emit.json (and not under its own name), <job> = its "emitted_job" file name without .sh,
+# else RUN_DIR's name: a rename rather than a refusal, because the content is the record and only the
+# name hid it. Refused (exit 2, nothing written): an emit record that is not a JSON object with a
+# non-empty "config", two EXTRA_FILEs named emit.json without --emit, a kept name another EXTRA_FILE
+# has. Without any emit record keep_point warns that rejudge will find no layout.
+#
+#   DEST/<MEASURE>.json, <MEASURE>.acceptance.json   InferenceX aggregate and acceptance
+#   DEST/aiperf/                                     profile_export.jsonl, server_metrics_export.json,
+#                                                    benchmark_command.txt, aiperf.log (AIPerf's log)
+#   DEST/run.json server-capacity.json kv-capacity-check.json server.json job-events.log
+#   DEST/server.stdout.log server.stderr.log client-<i>.stdout.log client-<i>.stderr.log
+#   DEST/load-window/{verdict,window}.json           load-window admission verdict, and its samples
+#                                                    as samples.jsonl.gz (gzip -n)
+#   DEST/measure/<MEASURE>/                          measurement record and admission verdict files; the
+#                                                    window's admission/samples.jsonl as samples.jsonl.gz
+#                                                    (gzip -n), so `gpu_admission.py rejudge` can check
+#                                                    the sampler-gap rule's across-gap conditions
+#   DEST/lease/                                      record *-before/after.txt, times.txt, settings.txt,
+#                                                    lock-requested-utc and the gpu-lease job files
+# A missing required file (aggregate, run.json, measure record) fails; optional ones are reported.
+#
+# --failed REASON keeps a point whose client wrote no aggregate (a server crash, an aborted client, a job
+# stopped before manage_server.py wrote run.json): nothing is required; the aggregate, measure record and
+# run.json are kept when present, and the record directory's files always. It writes
+# DEST/failed.json {"schema_version", "measure", "reason", "run_status", "missing"} (REASON as given,
+# run.json's status, or "not-started" without run.json, the normally required files that were absent),
+# which marks the point failed:
+# reference_table.py --position lists it as a repetition that is not admissible, with the reason.
+set -euo pipefail
+failed=
+if [ "${1:-}" = --failed ]; then
+  [ $# -ge 2 ] && [ -n "$2" ] || { echo "keep_point: --failed needs a REASON" >&2; exit 2; }
+  failed=$2; shift 2
+fi
+emit=
+if [ "${1:-}" = --emit ]; then
+  [ $# -ge 2 ] && [ -f "$2" ] || { echo "keep_point: --emit needs an existing FILE" >&2; exit 2; }
+  emit=$2; shift 2
+fi
+[ $# -ge 4 ] || { sed -n '2,/^[^#]/{/^#/p}' "$0" >&2; exit 2; }  # the usage: this header
+run=$1 rec=$2 measure=$3 dest=$(realpath -m -- "$4"); shift 4
+[ ! -e "$dest" ] || { echo "keep_point: $dest exists" >&2; exit 2; }
+# the emit record: --emit, else (no extra named *.emit.json) the one extra named emit.json
+if [ -z "$emit" ]; then
+  named=() plain=()
+  for f in "$@"; do
+    case $(basename -- "$f") in *.emit.json) named+=("$f") ;; emit.json) plain+=("$f") ;; esac
+  done
+  if [ ${#named[@]} -eq 0 ] && [ ${#plain[@]} -gt 1 ]; then
+    echo "keep_point: ${#plain[@]} extra files are named emit.json (${plain[*]}); name the emit record with --emit FILE" >&2
+    exit 2
+  fi
+  [ ${#named[@]} -gt 0 ] || [ ${#plain[@]} -eq 0 ] || emit=${plain[0]}
+fi
+emit_as=
+if [ -n "$emit" ]; then
+  emit_as=$(python3 - "$emit" "$(basename -- "$run")" <<'PY'
+import json, os, sys
+path, run_name = sys.argv[1], sys.argv[2]
+try:
+    doc = json.load(open(path))
+except (OSError, ValueError) as exc:
+    sys.exit(f"keep_point: emit record {path} is not JSON ({exc}); rejudge reads the layout from its \"config\"")
+if not isinstance(doc, dict) or not isinstance(doc.get("config"), str) or not doc["config"]:
+    sys.exit(f"keep_point: emit record {path} has no \"config\"; it is not the JSON manage_server.py --emit-job prints")
+base = os.path.basename(path)
+if base.endswith(".emit.json"):
+    print(base)
+else:
+    job = os.path.basename(doc.get("emitted_job") or "") if isinstance(doc.get("emitted_job"), str) else ""
+    job = job[:-3] if job.endswith(".sh") else job
+    print(f"{job or run_name}.emit.json")
+PY
+) || exit 2
+  for f in "$@"; do
+    [ "$f" = "$emit" ] || [ "$(basename -- "$f")" != "$emit_as" ] || {
+      echo "keep_point: the emit record would be kept as $emit_as, which extra file $f is named too" >&2; exit 2; }
+  done
+  [ "$(basename -- "$emit")" = "$emit_as" ] || echo "keep_point: keeping emit record $emit as $emit_as (gpu_admission.py point_layout() reads only *.emit.json)" >&2
+else
+  has_emit=
+  for f in "$@"; do case $(basename -- "$f") in *.emit.json) has_emit=1 ;; esac; done
+  [ -n "$has_emit" ] || echo "keep_point: warning: no emit record (*.emit.json, emit.json or --emit) kept; gpu_admission.py rejudge --kv-table will find no layout for $dest" >&2
+fi
+missing=()
+for f in "$run/$measure/$measure.json" "$run/run.json" "$run/measure/$measure/record.json"; do
+  [ -f "$f" ] && continue
+  if [ -z "$failed" ]; then echo "keep_point: missing $f" >&2; exit 1; fi
+  missing+=("${f#"$run"/}")
+done
+mkdir -p "$dest/aiperf" "$dest/load-window" "$dest/measure" "$dest/lease"
+copy() {  # copy() SRC DESTDIR: optional file
+  if [ -f "$1" ]; then cp -p "$1" "$2/"; else echo "keep_point: absent (optional) $1" >&2; fi
+}
+copy "$run/$measure/$measure.json" "$dest"
+copy "$run/$measure/$measure.acceptance.json" "$dest"
+for f in profile_export.jsonl server_metrics_export.json logs/aiperf.log; do copy "$run/$measure/result/aiperf_artifacts/$f" "$dest/aiperf"; done
+copy "$run/$measure/result/benchmark_command.txt" "$dest/aiperf"
+for f in run.json server-capacity.json kv-capacity-check.json server.json job-events.log server.stdout.log server.stderr.log; do
+  copy "$run/$f" "$dest"
+done
+for f in "$run"/client-*.stdout.log "$run"/client-*.stderr.log; do
+  [ -f "$f" ] && cp -p "$f" "$dest/"
+done
+for f in verdict.json window.json; do copy "$run/load-window/$f" "$dest/load-window"; done
+keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gzipped, when present
+  if [ -f "$1/samples.jsonl" ]; then
+    mkdir -p "$2" && gzip -n -c "$1/samples.jsonl" > "$2/samples.jsonl.gz"
+  else echo "keep_point: absent (optional) $1/samples.jsonl" >&2; fi
+}
+keep_samples "$run/load-window" "$dest/load-window"
+if [ -d "$run/measure/$measure" ]; then
+  (cd "$run/measure" && find "$measure" -type f ! -path "$measure/admission/samples.jsonl" -print0 \
+    | xargs -0 -r cp -p --parents -t "$dest/measure") || { echo "keep_point: copying measure/$measure failed" >&2; exit 1; }
+  [ ! -d "$run/measure/$measure/admission" ] || keep_samples "$run/measure/$measure/admission" "$dest/measure/$measure/admission"
+fi
+for f in "$rec"/*-before.txt "$rec"/*-after.txt "$rec"/times.txt "$rec"/settings.txt "$rec"/lock-requested-utc; do
+  [ -f "$f" ] && cp -p "$f" "$dest/lease/"
+done
+for d in "$rec"/lease-*/; do
+  [ -d "$d" ] && { mkdir -p "$dest/lease/$(basename "$d")"; cp -p "$d"/* "$dest/lease/$(basename "$d")/"; }
+done
+for f in "$@"; do [ -n "$emit" ] && [ "$f" = "$emit" ] || cp -p "$f" "$dest/"; done
+[ -z "$emit" ] || cp -p "$emit" "$dest/$emit_as"
+if [ -n "$failed" ]; then
+  python3 - "$dest/failed.json" "$measure" "$failed" "$dest/run.json" "${missing[@]}" <<'PY'
+import json, sys
+out, measure, reason, run, missing = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]
+try:
+    status = json.load(open(run)).get("status")
+except FileNotFoundError:
+    status = "not-started"  # stopped before manage_server.py wrote run.json
+except (OSError, ValueError, AttributeError):
+    status = None
+doc = {"schema_version": 1, "measure": measure, "reason": reason, "run_status": status, "missing": missing}
+open(out, "w").write(json.dumps(doc, indent=1) + "\n")
+PY
+  echo "keep_point: kept as failed ($failed); absent: ${missing[*]:-none}" >&2
+fi
+(cd "$dest" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+echo "keep_point: $(($(wc -l < "$dest/SHA256SUMS"))) files in $dest"
