@@ -6,13 +6,15 @@ exchange, a collective): each call is bracketed by its own CUDA/HIP events, rank
 barrier before every timed block, and the per-call times of all ranks are reduced to a per-rank
 median and a max-over-ranks median per repetition (the step waits for the slowest rank), then to
 median/min/max over repetitions. Works for eager calls and for CUDA-graph replay (pass
-`graph.replay` as the callable). Also records whether the first call compiled kernels (files added
+`graph.replay` as the callable; `graph_capture` captures one). One GPU without torch.distributed is the
+same with no barrier: a kernel alone, each call preceded by an untimed L2 flush (`time_calls(...,
+before=l2_flush())`), summarized per sample by `samples_us`. Also records whether the first call compiled kernels (files added
 to the Triton cache) and which GPUs (HIP and amd-smi indices) and GPU processes were present,
 through board/gpu-wait.py.
 
-Pure functions (`parse_int_list`, `summarize`, `reduce_repetition`, `aggregate`) need no GPU;
-tests in test_dist_timing.py. Project wrappers import this module (for example
-tokenspeed/petit-layer/petit_layer.py).
+Pure functions (`parse_int_list`, `summarize`, `reduce_repetition`, `aggregate`, `samples_us`) need no
+GPU; tests in test_dist_timing.py. Project wrappers import this module (for example
+tokenspeed/petit-layer/petit_layer.py, vllm/amd-kernels/).
 """
 from __future__ import annotations
 
@@ -74,6 +76,16 @@ def aggregate(repetitions: list[dict]) -> dict:
     }
 
 
+def samples_us(samples_ms: list[float]) -> dict:
+    """Per-call device times (ms, time_calls) of one kernel alone -> p50 (the sample at rank n // 2 of the sorted
+    samples: the upper median for an even count), min and max, and every sample, all in us."""
+    if not samples_ms:
+        raise ValueError("no samples")
+    us = [x * 1000.0 for x in samples_ms]
+    srt = sorted(us)
+    return {"p50_us": srt[len(srt) // 2], "min_us": srt[0], "max_us": srt[-1], "samples_us": us}
+
+
 def file_sha256(path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -87,10 +99,12 @@ def count_files(root) -> int:
 
 # --- GPU part (imports torch lazily so the pure functions run anywhere) ----------------------
 
-def time_calls(fn, iters: int, barrier=None) -> list[float]:
+def time_calls(fn, iters: int, barrier=None, before=None) -> list[float]:
     """Run fn() iters times, each between its own timing events; returns per-call device ms.
 
     barrier() (e.g. torch.distributed.barrier) runs once before the block, after a device sync.
+    before() runs before every call, outside its events (e.g. l2_flush(): the call then reads its inputs from
+    memory, not from a cache the previous call warmed).
     """
     import torch
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
@@ -99,11 +113,37 @@ def time_calls(fn, iters: int, barrier=None) -> list[float]:
     if barrier is not None:
         barrier()
     for i in range(iters):
+        if before is not None:
+            before()
         starts[i].record()
         fn()
         ends[i].record()
     torch.cuda.synchronize()
     return [s.elapsed_time(e) for s, e in zip(starts, ends)]
+
+
+def l2_flush(nbytes: int = 512 << 20):
+    """A callable that zeroes an nbytes device buffer (default 512 MiB, above MI355X's L2 and MALL): run before a
+    timed call it evicts the call's inputs."""
+    import torch
+    buf = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+    return buf.zero_
+
+
+def graph_capture(fn, warmup: int = 1):
+    """fn captured as a CUDA/HIP graph on a side stream after `warmup` eager calls there; time graph.replay."""
+    import torch
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        with torch.cuda.graph(graph, stream=stream):
+            fn()
+    torch.cuda.synchronize()
+    return graph
 
 
 def first_call(fn, cache_dir=None) -> tuple[object, dict]:
