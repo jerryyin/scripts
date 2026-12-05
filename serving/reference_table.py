@@ -83,9 +83,10 @@ deleted or renamed, so nothing a repetition at A ran has changed.
 --engine-point lets --position read a reference engine's run (the toolkit's serving/manage_server.py serving SGLang or
 vLLM by an InferenceX recipe): a repetition whose aggregate's framework is sglang or vllm (ENGINE_POINT_FRAMEWORKS) and
 whose run.json has no tokenspeed_source_check is not refused for that check (a present check that is not "ok" still is),
-and each repetition records its "framework". positioning.json's "repetition_ratios" and a positioning.md section list
+and each repetition records its "framework" and, from the aggregate's server_metrics, "requests" (completed in the
+profile) and "server_gpu_cache_hit_rate". positioning.json's "repetition_ratios" and a positioning.md section list
 every repetition, admissible or not, beside each reference row at its GPU count and concurrency with run / row ratios
-(one run each: no range, no verdict). The groups, summaries and verdicts do not depend on it; without it neither
+of POSITION_METRICS and ENGINE_POINT_METRICS (requests, server prefix-cache hit) (one run each: no range, no verdict). The groups, summaries and verdicts do not depend on it; without it neither
 "framework", "repetition_ratios" nor that section is written.
 
 --profile-cut-s S [S ...] (repeatable) is a screen, never admissible and never a verdict: per repetition with an
@@ -304,6 +305,12 @@ POSITION_METRICS = [
 GROUP_KEY = ["config", "gpus", "conc", "tokenspeed_commit", "amd_tracking_commit"]
 # --engine-point: the InferenceX aggregate frameworks of the reference engines the toolkit's serving/ serves
 ENGINE_POINT_FRAMEWORKS = ("sglang", "vllm")
+# --engine-point's ratios beyond POSITION_METRICS (key, label, digits), from the aggregate's server_metrics as InferenceX
+# publishes them (infx/results/agentic/server_metrics.py: total_requests_completed, server_gpu_cache_hit_rate)
+ENGINE_POINT_METRICS = [
+    ("requests", "requests (completed, profile)", 0),
+    ("server_gpu_cache_hit_rate", "server prefix-cache hit (GPU)", 4),
+]
 
 
 def rows_at(reference: dict, gpus, conc) -> list[dict]:
@@ -320,9 +327,10 @@ def row_versus(rc, stat: tuple | None, row: dict, metric: str) -> dict | None:
 
 def repetition_ratios(rc, reference: dict, reps: list[dict]) -> list[dict]:
     """--engine-point: every repetition (admissible or not) beside each reference row at its GPU count and
-    concurrency (rows_at), value / row value per POSITION_METRICS metric through row_versus() (one run each, so no
-    range and no verdict): what a reference engine served by the caller gives against its own published point."""
-    metrics = [m for m, _, _ in POSITION_METRICS]
+    concurrency (rows_at), value / row value per POSITION_METRICS and ENGINE_POINT_METRICS metric through
+    row_versus() (one run each, so no range and no verdict): what a reference engine served by the caller gives
+    against its own published point."""
+    metrics = [m for m, _, _ in POSITION_METRICS + ENGINE_POINT_METRICS]
     out = []
     for r in reps:
         for row in rows_at(reference, r.get("gpus"), r.get("conc")):
@@ -345,7 +353,7 @@ def repetition_ratios_markdown(rows: list[dict]) -> str:
              "one run each; ratios are this run / the row)", "",
              "| point | framework | admissible | row | metric | this run | row | run / row |", "|" + "---|" * 8]
     for x in rows:
-        for m, label, digits in POSITION_METRICS:
+        for m, label, digits in POSITION_METRICS + ENGINE_POINT_METRICS:
             lines.append(f"| {point_cell(x)} | {x['framework'] or '-'} | {'yes' if x['admissible'] else 'no'} | "
                          f"{x['engine']} {x['layout']} #{x['id']} | {label} | "
                          f"{num(x['values'][m], digits)} | {num(x['row_values'][m], digits)} | {num(x['ratios'][m], 4)} |")
@@ -837,7 +845,7 @@ def repetition(directory: Path, aggregate: Path, min_benchmark_duration_s: float
     request writes request_metrics.throughput = {}), has every POSITION_METRICS value absent (None), the missing
     throughput a reason of its own. ``samples`` ({measure: file}, --samples) goes to rejudge; ``cuts`` (--profile-cut-s) adds "profile_cut";
     ``engine_point`` (--engine-point) waives the absent TokenSpeed source check of an ENGINE_POINT_FRAMEWORKS
-    aggregate and adds "framework"."""
+    aggregate and adds "framework", "requests" and "server_gpu_cache_hit_rate" (ENGINE_POINT_METRICS)."""
     from infx.bench_serving.benchmark_outcome import MAX_FAILURE_RATE
     from infx.klaud.reporting import request_counts, request_error_rate, values
     from infx.results.published_metrics import interactivity
@@ -921,6 +929,9 @@ def repetition(directory: Path, aggregate: Path, min_benchmark_duration_s: float
                                  **profile_cut(directory, agg.get("num_gpus"), cuts)}
     if engine_point:
         record["framework"] = agg.get("framework")
+        server = agg.get("server_metrics") or {}
+        record["requests"] = (server.get("tokens") or {}).get("requests_completed")
+        record["server_gpu_cache_hit_rate"] = (server.get("cache") or {}).get("gpu_cache_hit_rate")
     return record
 
 

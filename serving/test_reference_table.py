@@ -768,6 +768,40 @@ class PositionEndToEnd(unittest.TestCase):
             self.assertIn("| vllm-smoke (no SHA256SUMS) | vllm | no | vllm TP4 #448426 | total tput/GPU (tok/s) | "
                           "5556.8 | 8085.9 | 0.6872 |", md)
 
+    def test_engine_point_ratios_requests_and_server_prefix_cache_hit(self):
+        """--engine-point also sets the run's completed requests and server GPU prefix-cache hit rate (the aggregate's
+        server_metrics, as InferenceX publishes total_requests_completed and server_gpu_cache_hit_rate) beside the
+        row's requests and server_gpu_cache_hit_rate (r9-c-vllm's 111,807 / 112,412 and 0.959210 / 0.958910)."""
+        with scratch() as root:
+            point = kept_point(root, 3600, name="vllm-dep8")
+            agg = json.loads((point / "agentic-c1.json").read_text())
+            agg.update(framework="vllm", server_metrics={"tokens": {"requests_completed": 111807},
+                                                         "cache": {"gpu_cache_hit_rate": 0.95921}})
+            (point / "agentic-c1.json").write_text(json.dumps(agg))
+            run = json.loads((point / "run.json").read_text())
+            del run["tokenspeed_source_check"]
+            (point / "run.json").write_text(json.dumps(run))
+            ref = {**REF, "requests": 112412, "server_gpu_cache_hit_rate": 0.95891}
+            out = root / "out"
+            quiet_main(position_argv(INFERENCEX, table_json(root, ref), out, [point], "--min-repetitions", "1",
+                                     "--engine-point"))
+            doc = json.loads((out / "positioning.json").read_text())
+            md = (out / "positioning.md").read_text()
+            (r,) = doc["repetitions"]
+            self.assertEqual((r["requests"], r["server_gpu_cache_hit_rate"]), (111807, 0.95921))
+            (x,) = doc["repetition_ratios"]
+            self.assertAlmostEqual(x["ratios"]["requests"], 111807 / 112412)
+            self.assertAlmostEqual(x["ratios"]["server_gpu_cache_hit_rate"], 0.95921 / 0.95891)
+            self.assertEqual(x["row_values"]["requests"], 112412)
+            self.assertIn("| requests (completed, profile) | 111807 | 112412 | 0.9946 |", md)
+            self.assertIn("| server prefix-cache hit (GPU) | 0.9592 | 0.9589 | 1.0003 |", md)
+            # without --engine-point neither value is recorded
+            out2 = root / "out2"
+            quiet_main(position_argv(INFERENCEX, table_json(root, ref), out2, [point], "--min-repetitions", "1"))
+            (r2,) = json.loads((out2 / "positioning.json").read_text())["repetitions"]
+            self.assertNotIn("requests", r2)
+            self.assertNotIn("server_gpu_cache_hit_rate", r2)
+
     def test_failed_point_with_an_empty_aggregate_is_listed_not_admissible(self):
         """The defect (a8-c256, a8-c128): a point keep_point.sh --failed kept beside the aggregate an AgentX
         client wrote after profiling no request (request_metrics.throughput = {}) raised KeyError 'per_gpu' in
