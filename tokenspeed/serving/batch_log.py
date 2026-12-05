@@ -49,7 +49,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            prefill-chunk stalls, e.g. as bounds of a GPU-activity window). --window keeps the gaps whose
            two lines both lie in [START, END] (ISO 8601, e.g. an AIPerf profiling window); --summary adds,
            per log and rank and for each threshold S (>= THRESHOLD_S), the count and summed seconds of the
-           kept gaps of at least S s ("summary" in --out-json, which then holds {"gaps", "summary"}).
+           kept gaps of at least S s ("summary" in --out-json, which then holds {"gaps", "summary"}); a rank with
+           batch lines in the window and no kept gap gets its row with n=0 (after the ranks with gaps).
        batch_log.py prefill LOG [LOG ...] (--benchmark-json BJ | --window NAME=START,END ...
                     --prompt-tokens L --requests B) [--chunk-cost] [--tail] [--out-json PATH]
            prefill points (one wave of B simultaneous requests of L prompt tokens, one output token)
@@ -487,12 +488,13 @@ def dp_spread_main(argv):
     return 0
 
 
-def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, counts=None):
+def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, counts=None, seen=None):
     """Per log and rank, every gap > threshold s between consecutive Prefill/Mix/Decode lines of that rank
     (batch_log.parse_line; no #dp-rank -> rank 0), with both lines' kinds and timestamps as written in the log.
     Gives timestamps to the prefill-chunk stalls e2e_decompose.py only counts (prefill_stalls), e.g. as
     activity-window bounds. With a dict `counts`, sets counts[path] to the number of timestamped batch lines
-    read from that log (0: no gap can be found in it, the result is empty, not "no gaps")."""
+    read from that log (0: no gap can be found in it, the result is empty, not "no gaps"). With a dict `seen`, sets
+    seen["LOG rank R"] to the epoch times of that rank's timestamped batch lines (the ranks a summary covers)."""
     iso = next(p for p, kind in TS_PATTERNS if kind == "iso")
     counts = {} if counts is None else counts
     out = []
@@ -504,6 +506,8 @@ def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, count
                 continue
             counts[path] += 1
             m = iso.search(e["line"]); r = e["dp_rank"]
+            if seen is not None:
+                seen.setdefault(f"{os.path.basename(path)} rank {r}", []).append(e["ts"])
             text = m.group(0) if m else dt.datetime.fromtimestamp(e["ts"], dt.timezone.utc).isoformat()
             if r in prev and e["ts"] - prev[r][0] > threshold:
                 out.append({"log": os.path.basename(path), "rank": r, "from_kind": prev[r][1], "to_kind": e["kind"],
@@ -523,9 +527,11 @@ def line_gaps_in_window(gaps, start, end):
     return [g for g in gaps if start <= parse_iso_utc(g["from_utc"]) and parse_iso_utc(g["to_utc"]) <= end]
 
 
-def line_gaps_summary(gaps, thresholds):
-    """Per "LOG rank R" and threshold S: the count and summed seconds of the gaps of at least S s."""
-    keys = list(dict.fromkeys(f"{g['log']} rank {g['rank']}" for g in gaps))
+def line_gaps_summary(gaps, thresholds, ranks=()):
+    """Per "LOG rank R" and threshold S: the count and summed seconds of the gaps of at least S s. The ranks with a
+    gap come first, in gap order; every other "LOG rank R" of `ranks` (e.g. those with batch lines in the window)
+    follows with n=0, so a rank without a gap is a row, not an absence."""
+    keys = list(dict.fromkeys([f"{g['log']} rank {g['rank']}" for g in gaps] + list(ranks)))
     out = {}
     for key in keys:
         sel = [g for g in gaps if f"{g['log']} rank {g['rank']}" == key]
@@ -553,8 +559,8 @@ def line_gaps_main(argv):
     add_engine_args(ap)
     a = ap.parse_args(argv)
     apply_record_time_zone(a, a.log)
-    counts = {}
-    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval, counts)
+    counts, seen = {}, {}
+    gaps = line_gaps(a.log, a.threshold, a.engine, a.log_utc_offset, a.decode_log_interval, counts, seen)
     for path, n in counts.items():
         if n == 0:
             print(f"batch_log.py line-gaps: warning: no batch line (timestamped Prefill/Mix/Decode) found in {path}; "
@@ -565,12 +571,17 @@ def line_gaps_main(argv):
         if not sep:
             ap.error("--window needs START,END")
         gaps = line_gaps_in_window(gaps, parse_iso_utc(start), parse_iso_utc(end))
+        lo, hi = parse_iso_utc(start), parse_iso_utc(end)
+        seen = {k: [t for t in v if lo <= t <= hi] for k, v in seen.items()}
     summary = None
     if a.summary:
         thresholds = [float(x) for x in a.summary.split(",")]
         if min(thresholds) < a.threshold:
             ap.error("--summary thresholds must be at least THRESHOLD_S")
-        summary = line_gaps_summary(gaps, thresholds)
+        logs = list(dict.fromkeys(os.path.basename(x) for x in a.log))
+        summary = line_gaps_summary(gaps, thresholds, sorted(
+            (k for k, v in seen.items() if v),
+            key=lambda k: (logs.index(k.rsplit(" rank ", 1)[0]), int(k.rsplit(" ", 1)[1]))))
     if a.out_json:
         json.dump(gaps if summary is None else {"gaps": gaps, "summary": summary}, open(a.out_json, "w"), indent=1)
     print("\n".join(line_gap_lines(gaps)))

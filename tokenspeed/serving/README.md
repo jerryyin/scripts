@@ -47,7 +47,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
 - `line-gaps THRESHOLD_S LOG... [--window START,END] [--summary S[,S...]]` lists per log and rank every gap
   above THRESHOLD_S s between consecutive batch lines, with both lines' kinds and log timestamps (the times of
   prefill-chunk stalls); `--window` keeps the gaps whose two lines lie in it (e.g. the AIPerf profiling
-  window) and `--summary` adds per log and rank the count and summed seconds of the gaps of at least each S.
+  window) and `--summary` adds per log and rank the count and summed seconds of the gaps of at least each S
+  (a rank with batch lines in the window and no gap is a row with n=0, after the ranks with gaps).
 - `prefill LOG --benchmark-json BJ [--chunk-cost] [--tail]` reads prefill points (one wave, one output
   token, e.g. amd-tracking's matrix with `--output-tokens 1 --prefill-summary`) from the log: per-rank
   chunks, chunk times and request split; validity (prefill tokens = B x L and no prefix-cache hit:
