@@ -47,12 +47,14 @@ is admissible; the tolerated gaps are listed. A measurement window whose only vi
 is admissible when they pass SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window
 rule reads); its verdict lists every gap and each condition's outcome (gap_rule).
 
-  gpu_admission.py rejudge --point DIR [--measure NAME ...]
+  gpu_admission.py rejudge --point DIR [--measure NAME ...] [--attribution drm-vram|placement]
 
 re-judges a kept point (keep_point.sh layout) without writing anything: each measure/NAME/admission window
 from its window.json and samples (samples.jsonl or .gz; else its stored verdict.json, where the conditions that
 need samples fail as unchecked) by window_verdict and SAMPLER_GAP_RULE, then the point by point_verdict with
 the stored load-window verdict and kv-capacity-check.json; prints JSON; exit 0 every point admissible, 3 not.
+--attribution MODE re-derives every window, the load window too, from its samples under MODE instead of the
+recorded one (toolkit port addition).
 
   gpu_admission.py quiet --gpus 0,1,2,3 --seconds 120 --give-up-utc ISO [--own-pgid PGID ...]
       [--poll-seconds 3] [--stop-on-foreign] [--out F]
@@ -65,7 +67,9 @@ QUIET_RULE); exit 0 quiet, 3 foreign (with --stop-on-foreign, at the first sight
 Toolkit port (jerryyin/scripts serving/gpu_admission.py) of lightseekorg/amd-tracking apps/shared/gpu_admission.py
 at 312e8f3099daeebd3105280acee3369d1f104b16, the owner of GPU admission for the toolkit's serving/manage_server.py.
 "Beside this file" means amd-tracking's apps/shared/ for measurement_record.py, which the toolkit takes from the
-AMD_TRACKING_ROOT checkout. Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
+AMD_TRACKING_ROOT checkout. PLACEMENT_RULE's peer-row amendment (a PID placed by its home GPUs, where it holds more
+than 1 GiB; small load-window newcomers ours by count) is the port's, for vLLM DEP8 workers that hold 2 MiB on every
+peer GPU. Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
 """
 
 from __future__ import annotations
@@ -1129,12 +1133,25 @@ PLACEMENT_RULE = (
     "GPU has exactly one own KFD PID (one per rank) in every sample of a measurement window and at the end of "
     "a load window, no other KFD PID appears on any GPU (no tolerance for small brief ones), and the sampler "
     "gaps and activity checks of the admissibility rule hold; owners after our stop are checked by "
-    "owners_after_stop (manage_server.py run records them in run.json after_stop)"
+    "owners_after_stop (manage_server.py run records them in run.json after_stop). "
+    "Peer rows (toolkit port amendment): a PID's home GPUs are those on which it holds more "
+    "than placement_peer_max_vram_bytes (default 1 GiB) in some judged sample; a PID with a home GPU is placed by "
+    "its home GPUs alone, its rows on other GPUs (never above that bound) are peer rows, ignored for being on "
+    "exactly one GPU and alone on it, as a vLLM DEP8 worker's 2 MiB rows on its seven peers' GPUs (MoRI/IPC); a "
+    "PID without a home GPU is placed by all its rows, as before. In a load window, a PID without a home GPU that "
+    "is absent from the pre-window sample and appears only in samples whose KFD PIDs are no more than our "
+    "processes with /dev/kfd open (of that sample and the one before) is ours by count (every KFD PID of those "
+    "samples can be one of our processes: a short-lived subprocess of the server, such as vLLM's 224 of 2 MiB in "
+    "a DEP8 load): it is attributed own as placement-newcomer:gpu<N> (placement-newcomer when on several GPUs), "
+    "does not make a PID with a home GPU share its GPU and is not a rank (it counts for no GPU's one own KFD PID); "
+    "any other PID without a home GPU is placed as before"
 )
+PLACEMENT_PEER_MAX_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
 
 
 def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict]]:
-    """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}) and the placement violations."""
+    """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}, and in a load window the small newcomers of
+    the peer-row amendment as "placement-newcomer:gpu<N>") and the placement violations."""
     gpu_ids = list(meta["gpu_ids"])
     gpu_count = int(meta.get("gpu_count", 8))
     violations: list[dict] = []
@@ -1154,20 +1171,51 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
     # an unbroken run of samples that ends before it instead (they still fail the window).
     ended = not any(info["kfd_open"] for info in samples[-1]["own"].values())
     final = set(samples[-1]["kfd"]) if load and not ended else None
+    # Peer rows: a PID is placed by its home GPUs (more than the bound in some judged sample) when it has one.
+    peer_max = int(meta.get("placement_peer_max_vram_bytes", PLACEMENT_PEER_MAX_VRAM_BYTES))
+    home: dict[int, set[int]] = {}
+    for sample in judged:
+        for pid, row in sample["kfd"].items():
+            for gpu, g in row.items():
+                if g["vram"] > peer_max:
+                    home.setdefault(pid, set()).add(gpu)
+
+    def placed(pid: int, row: dict) -> list[int]:
+        return [gpu for gpu in row if gpu in home[pid]] if pid in home else list(row)
+
+    # Small newcomers of a load window that may be ours: no home GPU, absent before, and every sample they are in
+    # has no more KFD PIDs than our processes with /dev/kfd open (of that sample and the one before).
+    newcomers: set[int] = set()
+    if load:
+        crowded: set[int] = set()
+        previous_open: set[int] = set()
+        for sample in samples:
+            kfd_open = {pid for pid, info in sample["own"].items() if info["kfd_open"]}
+            if len(sample["kfd"]) > len(kfd_open | previous_open):
+                crowded.update(sample["kfd"])
+            previous_open = kfd_open
+        newcomers = {
+            pid
+            for sample in judged
+            for pid in sample["kfd"]
+            if pid not in home and pid not in before and pid not in crowded
+        }
     gpus_of: dict[int, set[int]] = {}
     shared: set[int] = set()
     for sample in judged:
         on_gpu: dict[int, list[int]] = {}
         for pid, row in sample["kfd"].items():
-            gpus_of.setdefault(pid, set()).update(row)
-            for gpu in row:
+            gpus = placed(pid, row)
+            gpus_of.setdefault(pid, set()).update(gpus)
+            for gpu in gpus:
                 on_gpu.setdefault(gpu, []).append(pid)
         for pids in on_gpu.values():
-            if len(pids) > 1:
-                shared.update(pids)
+            for pid in pids:
+                if any(other != pid and not (pid in home and other in newcomers) for other in pids):
+                    shared.add(pid)
     own: dict[int, str] = {}
     for pid, gpus in sorted(gpus_of.items()):
-        if pid in before or pid in shared or len(gpus) != 1:
+        if pid in before or pid in shared or pid in newcomers or len(gpus) != 1:
             continue
         if final is not None and pid not in final:
             continue
@@ -1178,6 +1226,9 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
         elif final is None and any(pid not in sample["kfd"] for sample in judged):
             continue  # a measurement window: an own rank is in every sample (no rank replaced between two)
         own[pid] = f"placement:gpu{next(iter(gpus))}"
+    for pid in sorted(newcomers):
+        gpus = gpus_of[pid]
+        own[pid] = f"placement-newcomer:gpu{next(iter(gpus))}" if len(gpus) == 1 else "placement-newcomer"
     if load:
         for pid, row in sorted(samples[0]["kfd"].items()):
             violations.append(
@@ -1203,6 +1254,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
     checked = [len(samples) - 1] if load else range(len(samples))
     for index, sample in enumerate(samples):
         present = [pid for pid in sample["kfd"] if pid in own]
+        ranks = [pid for pid in present if own[pid].startswith("placement:gpu")]
         kfd_open = sum(1 for info in sample["own"].values() if info["kfd_open"])
         if len(present) > kfd_open:
             violations.append(
@@ -1215,7 +1267,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             )
         if index not in checked:
             continue
-        held = {next(iter(sample["kfd"][pid])) for pid in present}
+        held = {int(own[pid].removeprefix("placement:gpu")) for pid in ranks}
         for gpu in gpu_ids:
             if gpu not in held:
                 violations.append(
@@ -2949,14 +3001,18 @@ def _point_main(argv: list[str]) -> int:
     return 0 if point["admissible"] else 3
 
 
-def rejudge_window(directory: Path, samples_path: Path | None = None) -> dict:
+def rejudge_window(directory: Path, samples_path: Path | None = None, attribution: str | None = None) -> dict:
     """A recorded window's verdict re-derived by this file's rules, writing nothing: by window_verdict from
     window.json and its samples, the window's samples.jsonl or samples.jsonl.gz (the uncompressed bytes checked
     against the stored verdict's samples_file.sha256 when it has one) or ``samples_path``, its samples.jsonl kept
     elsewhere (used only when its SHA-256 equals that stored digest); ValueError on a mismatch. Without samples,
     from the stored verdict.json by judge_gaps (the across-gap conditions fail as unchecked). The result is the
-    window verdict with "rejudged" naming its source and the stored verdict's admissibility."""
+    window verdict with "rejudged" naming its source and the stored verdict's admissibility. ``attribution`` (one
+    of ATTRIBUTION_MODES) re-derives it under that attribution in place of window.json's, recorded as
+    rejudged.attribution beside the recorded one; it needs the samples."""
     directory = Path(directory)
+    if attribution is not None and attribution not in ATTRIBUTION_MODES:
+        raise ValueError(f"attribution {attribution!r} not in {ATTRIBUTION_MODES}")
     stored_path = directory / "verdict.json"
     stored = json.loads(stored_path.read_text(encoding="utf-8")) if stored_path.is_file() else None
     sampler = directory / "sampler.json"
@@ -2991,7 +3047,13 @@ def rejudge_window(directory: Path, samples_path: Path | None = None) -> dict:
         rejudged = {**source, "from": found, "samples": len(samples)}
         if samples_path is None:
             rejudged.update(samples_sha256=actual, samples_sha256_checked=expected is not None)
+        if attribution is not None:
+            rejudged.update(attribution=attribution, recorded_attribution=meta.get("attribution", "drm-vram"))
+            meta = {**meta, "attribution": attribution}
         return {**window_verdict(meta, samples), "rejudged": rejudged}
+    if attribution is not None:
+        return {"admissible": False, "violations": [{"kind": "no-samples", "detail": "--attribution needs samples"}],
+                "rejudged": {**source, "from": "nothing (no samples for --attribution)", "attribution": attribution}}
     if stored is None:
         return {"admissible": False, "violations": [{"kind": "no-verdict"}],
                 "rejudged": {**source, "from": "nothing (no samples, no verdict.json)"}}
@@ -3078,14 +3140,15 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
 
 def rejudge_point(
     point: Path, measures: Iterable[str] | None = None, samples: Mapping[str, Path] | None = None,
-    kv_table: Path | None = None, tokenspeed_source: Path | None = None,
+    kv_table: Path | None = None, tokenspeed_source: Path | None = None, attribution: str | None = None,
 ) -> dict:
     """A kept point (keep_point.sh: measure/NAME/admission/, load-window/, kv-capacity-check.json) re-judged
     without writing: each measurement window by rejudge_window (``samples``: NAME -> its samples.jsonl kept
     elsewhere, checked against the stored verdict's SHA-256), the point by point_verdict with the stored load
     window (its samples when kept) and KV check, or with ``kv_table`` the KV check recheck_kv derives against
-    that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges).
-    {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
+    that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges). ``attribution``
+    re-derives every window under it, the load window too (from its samples, in place of its stored verdict;
+    "load_window" names its source). {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
     point = Path(point)
     names = list(measures or sorted(p.name for p in (point / "measure").glob("*") if (p / "admission").is_dir()))
     load_dir = point / "load-window"
@@ -3097,19 +3160,28 @@ def rejudge_point(
     load_samples = None
     if (load_dir / "samples.jsonl").is_file() or (load_dir / "samples.jsonl.gz").is_file():
         load_samples = read_window(load_dir)[1]
+    load_source = "stored verdict.json"
+    if attribution is not None:
+        load_verdict = rejudge_window(load_dir, None, attribution)
+        load_source = (load_verdict.get("rejudged") or {}).get("from")
     kv_path = point / "kv-capacity-check.json"
     kv = json.loads(kv_path.read_text(encoding="utf-8")) if kv_path.is_file() else None
     if kv_table is not None:
         kv = recheck_kv(point, kv, json.loads(Path(kv_table).read_text(encoding="utf-8")), kv_table,
                         tokenspeed_source)
     windows = {
-        name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name))
+        name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name), attribution)
         for name in names
     }
     points = {name: point_verdict(load_verdict, {name: windows[name]}, kv, load_samples) for name in names}
-    return {"point": str(point), "judged_by": {"file": os.path.abspath(__file__),
-                                               "sha256": _sha256(Path(os.path.abspath(__file__)))},
-            "windows": windows, "points": points}
+    result = {"point": str(point), "judged_by": {"file": os.path.abspath(__file__),
+                                                 "sha256": _sha256(Path(os.path.abspath(__file__)))},
+              "windows": windows, "points": points}
+    if attribution is not None:
+        result["attribution"] = attribution
+        result["load_window"] = {"from": load_source, "admissible": (load_verdict or {}).get("admissible"),
+                                 "violation_kinds": _violation_kinds(load_verdict or {})}
+    return result
 
 
 def window_summary(directory: Path) -> dict:
@@ -3166,6 +3238,11 @@ def _rejudge_main(argv: list[str]) -> int:
                         "layout amd-tracking's table lacks)")
     parser.add_argument("--tokenspeed-source", type=Path,
                         help="with --kv-table: TokenSpeed checkout for the table's commit-range ancestry")
+    parser.add_argument("--attribution", choices=ATTRIBUTION_MODES,
+                        help="re-derive every window of each point, its load window included (from the samples, "
+                        "in place of the stored load verdict), under this attribution instead of the recorded one "
+                        "(e.g. placement for a point recorded with drm-vram whose own workers DRM VRAM cannot "
+                        "match); recorded as rejudged.attribution and the result's attribution and load_window")
     args = parser.parse_args(argv)
     if args.tokenspeed_source is not None and args.kv_table is None:
         parser.error("--tokenspeed-source needs --kv-table")
@@ -3180,7 +3257,8 @@ def _rejudge_main(argv: list[str]) -> int:
         print(json.dumps(summary, sort_keys=True))
         ok = ok and summary["admissible"] is True
     for directory in args.point:
-        result = rejudge_point(directory, args.measure, samples, args.kv_table, args.tokenspeed_source)
+        result = rejudge_point(directory, args.measure, samples, args.kv_table, args.tokenspeed_source,
+                               args.attribution)
         if args.rule_only:
             keep = ("admissible", "window", "violations", "gap_rule", "rejudged", "foreign_at_start")
             result["windows"] = {

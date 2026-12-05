@@ -1,0 +1,171 @@
+{
+ "gpu_ids": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7
+ ],
+ "own_pgids": [
+  991612
+ ],
+ "interval_s": 0.5,
+ "max_gap_s": 1.0,
+ "gpu_count": 8,
+ "roots": {
+  "topology": "/sys/class/kfd/kfd/topology/nodes",
+  "process": "/sys/class/kfd/kfd/proc",
+  "proc": "/proc",
+  "drm": "/sys/class/drm"
+ },
+ "rule": "admissible iff, for every sample in the window and every measured GPU: (a) no foreign PID holds VRAM except resident owners (PIDs present in the pre-window sample with VRAM <= 1 GiB on every measured GPU, unchanged during the window; each named with its VRAM); (b) no foreign PID appears, disappears or changes VRAM; (c) foreign activity is zero (per-process KFD cu_occupancy == 0 and no SDMA-time increase); when no per-process activity source exists, device gpu_busy_percent is 0 in the idle samples taken immediately before and after the window; and the gap between consecutive samples never exceeds max_gap_s. Own = processes of the given process groups and their descendants; their KFD host PIDs are those whose VRAM matches the DRM fdinfo VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM (within the match tolerance, in a one-to-one maximum matching of the sample's KFD PIDs with own processes, KFD PIDs already own placed first; new KFD PIDs fill at most the own processes not kept by own KFD PIDs present); a KFD PID matched to no own process is foreign, also when an own process is unmatched (no attribution by count); a second pass over the window attributes the KFD PIDs the first left unmatched in the same way within the larger of the match tolerance and 1 GiB (drm-vram-near: small own processes whose KFD and DRM VRAM differ by a fixed few hundred MiB), and drops that attribution from every KFD PID present in a sample that has more own KFD PIDs than own processes (of that sample and the one before); a third pass (drm-vram-importer) gives an own process that maps memory our own GPU processes exported (its DRM VRAM above 1 GiB, more than the KFD VRAM of its candidate by no more than the VRAM our attributed KFD PIDs hold on the measured GPUs, as the UMBP KV-offload server once vLLM registers its KV cache with it) the KFD PID left unmatched in that sample that holds at most 1 GiB on every measured GPU (within the near bound of its DRM VRAM less its drm-shared-vram where the sample records it), only when such KFD PIDs are no more than such processes, and the same drop rule applies to it; attribution is made over the whole window before the checks (a KFD PID attributed own in any sample is own in every sample, so own ranks that appear while a load window is open are not foreign, and a PID of the pre-window sample is foreign there only when no sample matches it); every other KFD PID on a measured GPU is foreign. In a load window (server spawn to readiness) a foreign PID that appears during the window, never holds more than 1 GiB on a measured GPU and is gone by its end is tolerated and listed under tolerated: it cannot have shrunk the server's KV pool, which is checked separately against its minimum.",
+ "attribution": "drm-vram",
+ "idle_checks": {
+  "before": {
+   "reads": [
+    {
+     "utc": "2026-12-05T10:38:36.043357Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T10:38:36.147602Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T10:38:36.252189Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T10:38:36.356196Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T10:38:36.460200Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  },
+  "after": {
+   "reads": [
+    {
+     "utc": "2026-12-05T11:57:10.922123Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T11:57:11.025913Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T11:57:11.129527Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T11:57:11.233280Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    },
+    {
+     "utc": "2026-12-05T11:57:11.336914Z",
+     "busy": {
+      "0": 0,
+      "1": 0,
+      "2": 0,
+      "3": 0,
+      "4": 0,
+      "5": 0,
+      "6": 0,
+      "7": 0
+     }
+    }
+   ],
+   "max_busy": 0
+  }
+ },
+ "load": false,
+ "holder_state_at_start": null,
+ "sampler_pid": 998363
+}
