@@ -689,8 +689,8 @@ ABORT_MATCH_SLACK_BYTES = RESIDENT_MAX_VRAM_BYTES
 # pairings and labels are unchanged). The second, for KFD PIDs no sample attributed, pairs within
 # max(relative, this absolute bound) (label drm-vram-near). A process that stays small for its whole life never
 # comes within 2 %: the Gluon Petit layer alone under torchrun (4.0-5.9 GiB KFD) has KFD VRAM 0.17-0.47 GiB above
-# DRM fdinfo VRAM, and a single torch process (graph_event_smoke.py, r0002-g4) 0.51-0.68 GiB above. `window
-# offsets` over the 98 recorded windows of round 0002 (smoke 3, Petit layer 12 + 18, regression 65; 631 own KFD
+# DRM fdinfo VRAM, and a single torch process (graph_event_smoke.py) 0.51-0.68 GiB above. `window
+# offsets` over 98 recorded windows of one investigation (smoke 3, Petit layer 12 + 18, regression 65; 631 own KFD
 # PIDs, 115 of them beyond 2 % in every sample) needs at most 0.508 GiB (the smoke process); 0.5 GiB rejected it.
 # The bound is the abort's 1 GiB, so the verdict never calls foreign a process the abort pairs as own. It adds no
 # own process: the pairing stays one-to-one (a KFD PID is own only by taking an own process that no own KFD PID

@@ -61,10 +61,10 @@ TRACES_PATH = "/v1/traces"
 MAX_BODY_BYTES = 64 * 1024 * 1024  # one TokenSpeed batch is at most 128 spans of about 2 KB
 DROP_REASONS = ("not-json", "not-otlp", "content-type", "too-large", "path", "method")
 # A peer that resets or drops its connection is counted, not traced back: TokenSpeed's exporter (ureq) resets its
-# kept-alive connection between POSTs, and the stdlib server would print one traceback per reset (1,750 in one
-# 53-minute run, r9-b-traced). "idle": the error came while waiting for the next request line, after every earlier
-# request on the connection was answered (nothing lost); "in-request": while reading a request's body or writing its
-# reply (a request whose spans were not appended is lost to the sink; the exporter counts it as a failed POST).
+# kept-alive connection between POSTs, and the stdlib server would print one traceback per reset. "idle": the
+# error came while waiting for the next request line, after every earlier request on the connection was answered
+# (nothing lost); "in-request": while reading a request's body or writing its reply (a request whose spans were not
+# appended is lost to the sink; the exporter counts it as a failed POST).
 CONNECTION_REASONS = ("idle", "in-request")
 CONNECTION_RULE = ("a ConnectionError (reset, broken pipe, aborted) on a connection is counted by reason, idle "
                    "(between requests: nothing lost) or in-request (reading a body or writing a reply), and not "
