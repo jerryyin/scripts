@@ -1894,26 +1894,24 @@ def _ctx_label(n):
 
 
 def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_age_s=300.0):
-    """The attention-DP rounds dispatched in window=(t0, t1): every rank's Prefill/Mix/Decode lines paired into rounds
-    (batch_log.prefill_round_clusters: a rank's line within tol_s of the round's first line; the ranks dispatch a round
-    within a millisecond of each other). A round's time is the gap between two round dispatches: TokenSpeed writes a
-    round's line when it dispatches the round, and its overlap scheduler dispatches round i+1 once round i-1's results
-    are in, so the gap after round i+lag's dispatch is round i's GPU time at lag=1 (lag=0: the gap after its own line,
-    e2e_decompose --step-table's convention). Per rank and round: class (prefill: every row extends; mixed: decode rows
+    """The attention-DP rounds dispatched in window=(t0, t1), paired and timed by batch_log.dp_rounds (the one owner
+    of both: every rank's Prefill/Mix/Decode lines within tol_s of the round's first line; a round's time is the gap
+    between the dispatches of rounds i+lag and i+lag+1: TokenSpeed writes a round's line when it dispatches the round,
+    and its overlap scheduler dispatches round i+1 once round i-1's results are in, so at lag=1, batch_log.ROUND_LAG,
+    that gap is round i's GPU time; lag=0: the gap after its own line, e2e_decompose --step-table's convention). Per
+    rank and round: class (prefill: every row extends; mixed: decode rows
     ride along; decode: a decode-only round), decode requests (#running-req, less #new-seq on a Prefill/Mix line),
     their context (a Decode line's avg_seq_len, the mean tokens per running request; on a Prefill/Mix line the rank's
     Decode lines' avg_seq_len interpolated in time, None when its nearest Decode line is over max_context_age_s away),
     prompt tokens computed (#new-token less verify_rows per decode
     request), prefill requests (#new-seq), #cached-token and #queue-req. Only every round's line gives every round
     (--decode-log-interval 1); above 1 the decode-only rounds between Decode lines are not seen."""
-    lines = sorted((e for e in events if e.get("kind") in STEP_KIND_CLASS and e.get("ts") is not None),
-                   key=lambda e: e["ts"])
-    from batch_log import prefill_round_clusters
-    clusters = prefill_round_clusters(lines, tol_s)
+    from batch_log import dp_rounds
+    rounds = dp_rounds(events, tol_s, lag)
     dec = collections.defaultdict(lambda: ([], []))
-    for e in lines:
-        if e["kind"] == "Decode" and e.get("avg_seq_len") is not None:
-            dec[e["dp_rank"]][0].append(e["ts"]); dec[e["dp_rank"]][1].append(e["avg_seq_len"])
+    for e in sorted((e for e in events if e.get("kind") == "Decode" and e.get("ts") is not None
+                     and e.get("avg_seq_len") is not None), key=lambda e: e["ts"]):
+        dec[e["dp_rank"]][0].append(e["ts"]); dec[e["dp_rank"]][1].append(e["avg_seq_len"])
 
     def context(rank, t):
         ts, vs = dec.get(rank, ([], []))
@@ -1929,13 +1927,11 @@ def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_ag
             return vs[k - 1]
         return vs[k - 1] + (vs[k] - vs[k - 1]) * (t - ts[k - 1]) / (ts[k] - ts[k - 1])
 
-    starts = [c[0] for c in clusters]
     out = []
-    for i, (t, by, _) in enumerate(clusters):
+    for rnd in rounds:
+        t, by, ms = rnd["ts"], rnd["lines"], rnd["ms"]
         if not (window[0] <= t < window[1]):
             continue
-        j = i + lag
-        ms = (starts[j + 1] - starts[j]) * 1e3 if j + 1 < len(starts) else None
         ranks = {}
         for r, e in by.items():
             cls = STEP_KIND_CLASS[e["kind"]]
