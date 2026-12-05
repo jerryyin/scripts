@@ -66,6 +66,9 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"# {engine} recipe: it starts no ts", job)
                 self.assertIn(f"export AMD_TRACKING_ROOT={Path(AMD).resolve()}", job)
                 self.assertIn(f"--measure-repo serving-tools={HERE}", job)
+                # the TokenSpeed port's common script beside it is not a reference recipe's tool
+                self.assertIn(f"--measure-tool {HERE / 'recipes/deepseek-v4.1-flash'}/{engine}-dspark5-common.sh", job)
+                self.assertNotIn("tokenspeed-dspark5-common.sh", job)
                 self.assertIn(f"--health-url http://127.0.0.1:32300{health}", job)
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)

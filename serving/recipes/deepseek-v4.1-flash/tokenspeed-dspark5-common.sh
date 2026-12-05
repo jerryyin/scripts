@@ -1,0 +1,959 @@
+# shellcheck shell=bash
+# TokenSpeed `ts serve` for DeepSeek V4.1 Flash with DSpark (five drafts) on 2, 4 or 8 GPUs.
+# Sourced by the layout recipes tokenspeed-dspark5-<layout>.sh; never run directly.
+#
+# Toolkit port (jerryyin/scripts serving/recipes/deepseek-v4.1-flash/) of lightseekorg/amd-tracking
+# apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
+# variants (recipe_apply_observability_variant, the header's last group, and their two items in recipe_json),
+# each off by default and adding no flag, env or variant_id item when off: every existing configuration's
+# --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
+# and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
+# (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged.
+#
+# The TP4 baseline (attention TP4 / MoE TP4 / all-reduce) is written once, in
+# recipe_baseline_argv. A layout recipe sets RECIPE_LAYOUT, edits only the flags that
+# differ from TP4 with recipe_set / recipe_insert_after or a shared layout step
+# (recipe_engram_host_table, recipe_attention_dp), and calls recipe_main "$@".
+#
+# Environment (all recipes):
+#   MODEL_PATH, SERVER_HOST, SERVER_PORT   required
+#   TS_BIN, GPU_IDS                        required to start; not needed for --print-argv
+#   RECIPE_KV_CACHE_DTYPE  fp8 (default) | bf16   -> --kv-cache-dtype fp8 | bfloat16
+#   RECIPE_PREFILL_CHUNK   default (the layout's own) | positive integer N
+#                          -> --chunked-prefill-size N --max-prefill-tokens N, in every layout (under
+#                          attention DP, dp2ep2 and dp2tp2, each rank's chunk); only the Gluon Petit
+#                          layouts bound it (RECIPE_LAYOUT_MAX_PREFILL_CHUNK)
+#   Retained-KV decode variants (the decode harness run_nightly_tiered.py needs them; every
+#   layout applies them identically, after its layout flags):
+#   RECIPE_PREFIX_CACHING  off (default) | on  -> --enable-prefix-caching replaces
+#                          --disable-prefix-caching (server_args.py; the harness re-sends
+#                          each prefilled conversation and decodes from its cached prefix)
+#   RECIPE_NAN_DETECTION   off (default) | on  -> adds --enable-nan-detection (server_args.py)
+#   RECIPE_MAX_NUM_SEQS    default | N  -> --max-num-seqs N, the server-wide request slots; under
+#                          attention DP each rank gets N // dp (engine/rust_host.py), so N
+#                          must be a multiple of the layout's --data-parallel-size
+#   RECIPE_CUDAGRAPH_MAX_BS default | N -> --max-cudagraph-capture-size N and
+#                          --cudagraph-capture-sizes 1 2 4 .. (powers of two < N) N; N <= the
+#                          server's --max-num-seqs. The engine captures per rank up to the per-rank
+#                          capture cap min(N, max_num_seqs // dp) (execution/forward_step.py
+#                          get_batch_sizes_to_capture), variant cudagraph_max_bs_per_rank
+#   RECIPE_CUDAGRAPH_DENSE_BS default | N | max -> every batch size 1..N added to
+#                          --cudagraph-capture-sizes (the list RECIPE_CUDAGRAPH_MAX_BS or the layout
+#                          resolved, sorted, sizes above N kept), so a decode batch of 3, 5, 6 or 7 runs
+#                          its own graph instead of padding up to the next captured size (the engine
+#                          bisects the ladder, execution/forward_step.py get_batch_sizes_to_capture);
+#                          max is the per-rank capture cap (RECIPE_CUDAGRAPH_MAX_BS above). N above
+#                          that cap is refused (the engine would drop the sizes); named as
+#                          cudagraph_dense_bs=N (N resolved) at the end of variant and variant_id
+#   Agentic serving variants (InferenceX AgentX traffic: OpenAI chat with tools, thinking text and
+#   Prometheus counters; every layout applies them identically, after its layout flags):
+#   RECIPE_PARSERS         passthrough (default) | deepseek_v41 -> --reasoning-parser and
+#                          --tool-call-parser deepseek_v41 (the gateway splits reasoning_content and
+#                          tool_calls out of the DeepSeek V4.1 text; the engine defers JSON grammars past
+#                          the reasoning channel: cli/_argsplit.py fans --reasoning-parser out to both,
+#                          runtime/grammar/reasoning_structural_tag.py)
+#   RECIPE_METRICS         off (default) | on -> --enable-metrics --metrics-host SERVER_HOST
+#                          --metrics-port SERVER_PORT+1 (server_args.py --enable-metrics/--metrics-port:
+#                          the engine's Prometheus /metrics, whose tokenspeed:spec_decode_* counters
+#                          InferenceX's infx/results/agentic/spec_decode.py reads for acceptance)
+#   RECIPE_IDLE_CONNECTION_TIMEOUT default | N -> --idle-connection-timeout-secs N for the SMG gateway
+#                          (`ts serve` passes it through; SMG's default closes a keep-alive connection
+#                          idle 90 s, under the gaps between turns of one AgentX session, where
+#                          InferenceX's SGLang recipes raise Uvicorn's keep-alive to 900 s,
+#                          SGLANG_TIMEOUT_KEEP_ALIVE)
+#   RECIPE_SYNTHETIC_ACCEPTANCE off (default) | AL -> InferenceX's synthetic DSpark acceptance: the flags
+#                          its AgentX planner emits for a TokenSpeed role (InferenceX
+#                          inferencex-e2e/infx/srt_slurm/synthetic_acceptance.py, worker_engine ==
+#                          "tokenspeed"): --synthetic-acceptance-length AL and --sampling-backend greedy
+#                          (greedy verifies by exact match; a synthetic length is itself the rejection
+#                          method). The planner also drops --enable-speculative-sampling and
+#                          --speculative-rejection-sample-method, which no recipe here sets. AL is the
+#                          mean accepted length including the target token, in
+#                          [1, num_speculative_tokens + 1] = [1, 6] (server_args.py
+#                          --synthetic-acceptance-length, sampling/backends/base.py). Benchmark only:
+#                          the generated text is not valid output.
+#   RECIPE_SESSION_AFFINITY off (default) | correlation-id -> adds --grouped-dp-sticky hash
+#                          --routing-key-headers x-correlation-id after --policy: the SMG gateway pins
+#                          every request carrying the same X-Correlation-ID to one attention-DP engine
+#                          (the engine its hash picks), so later turns of one AgentX session reach the
+#                          rank that holds their prefix. `ts serve` registers the DP ranks as one
+#                          grouped worker (cli/_proc.py spawn_gateway, --zmq-engine-count N), so the
+#                          --policy, which chooses among workers, never picks a rank; with
+#                          --grouped-dp-sticky off (SMG's default) each request goes to the least-loaded
+#                          engine. AIPerf sends X-Correlation-ID, the stable conversation-instance id, on
+#                          every request (aiperf transports/base_transports.py), with no client setting;
+#                          the flags reach SMG through cli/_argsplit.py's gateway fall-through (`smg
+#                          launch --help`). Refused without attention DP (--data-parallel-size > 1): one
+#                          engine has nothing to pin.
+#   Scheduler variants (how a prompt's prefill rounds share the engine with running decodes; every
+#   layout applies them identically, after its layout flags, inserted after --chunked-prefill-size's
+#   value). Each is an engine ServerArgs flag (server_args.py add_cli_args), so `ts serve` routes it to
+#   the engine only (cli/_argsplit.py: a flag prepare_server_args accepts). Unset (the default) adds no
+#   flag, so the server's own default holds and the argv is unchanged; a set value is named in variant
+#   and variant_id (key=value, earlier ids unchanged). 0, the server's "off", is refused (leave the
+#   variable unset); every recipe here runs --disaggregation-mode null, which the interval flags need
+#   (ServerArgs.validate, validate_prefill_delay):
+#   RECIPE_MIXED_BATCH     off (default) | on -> --enable-mixed-batch (store_true, default False):
+#                          prefill and decode requests in one round. The server refuses it only with
+#                          query-context parallelism, V4.1 KVP and draft trees (server_args.py
+#                          validate_qcp, _validate_tree_speculation;
+#                          layers/attention/configs/deepseek_v41.py), which no recipe here sets
+#                          (--speculative-eagle-topk 1)
+#   RECIPE_PREFILL_DECODE_MIN_INTERVAL default | N -> --prefill-decode-min-interval N (int, default
+#                          0 = off): at least N decode rounds after every round that runs a prefill
+#                          chunk, so a long prompt's chunks alternate with decode rounds instead of
+#                          holding every decode back to back
+#   RECIPE_PREFILL_DECODE_INTERVAL default | N -> --prefill-decode-interval N (int, default 0 = off):
+#                          N decode rounds owed after each prefill round, no prompt held back more than
+#                          N decode rounds in total
+#   RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS default | M -> --max-consecutive-prefill-rounds M (int,
+#                          default 0 = unbounded): the most back-to-back prefill rounds an overdue prompt
+#                          may suspend the interval for; refused without RECIPE_PREFILL_DECODE_INTERVAL
+#                          (ServerArgs.validate)
+#   RECIPE_PREFILL_ATTEMPT_INTERVAL default | R, RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL default | R2 ->
+#                          --prefill-attempt-interval R --prefill-any-attempt-interval R2 (int, default
+#                          None = prefill planned every round): the attention-DP prefill-delay gate
+#                          (docs/design/prefill-delay.md), ALL point every R rounds, ANY point every R2.
+#                          Set together, R2 >= R; refused with either RECIPE_PREFILL_DECODE_* interval
+#                          (ServerArgs.validate_prefill_delay, prefill_delay)
+#   RECIPE_PREFILL_SINGLE_ROUND off (default) | on -> --prefill-single-round (store_true, default
+#                          False): one prefill round per gate window; needs the two attempt intervals
+#                          (ServerArgs.prefill_delay). These three gate variables are refused without
+#                          attention DP (--data-parallel-size > 1): without a DP group only the gate's
+#                          batching effect remains (prefill-delay.md section 3)
+#   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
+#                          default False): new prompts with less uncached work first, with
+#                          oldest-request starvation protection
+#   RECIPE_DECODE_LOG_INTERVAL default | N -> --decode-log-interval N (int, default 40): a decode
+#                          batch line every N decode rounds (diagnostic; the engine reads it as u64,
+#                          tokenspeed-engine/crates/ts-host BatchLogConfig decode_log_interval)
+#   Prefill-graph variants (how a prefill round launches its forward; every layout applies them
+#   identically, after its layout flags). Unset (the default) keeps the baseline's
+#   --disable-prefill-graph, so the argv is unchanged; a set value is named in variant and variant_id
+#   (key=value, after the scheduler variants, earlier ids unchanged):
+#   RECIPE_PREFILL_GRAPH   off (default) | on -> drops --disable-prefill-graph: an extend forward of at
+#                          most the largest token bucket replays TokenSpeed's breakable prefill CUDA graph,
+#                          padded up to the next captured bucket, and larger forwards run eager
+#                          (execution/prefill_graph.py get_prefill_token_buckets). Under attention DP
+#                          (--data-parallel-size > 1) the recipe only drops the flag and refuses it without
+#                          RECIPE_LANGUAGE_MODEL_ONLY=on (TokenSpeed keeps the graph off for a multimodal
+#                          model under DP, execution/prefill_graph.py PrefillGraph.__init__, and V4.1 Flash
+#                          is one); whether a DP prefill round then replays the graph, runs eager or the
+#                          server refuses to start is decided by the TokenSpeed commit served (its
+#                          PrefillGraph.__init__ and DeepseekV41Model.__init__), not by the recipe
+#   RECIPE_LANGUAGE_MODEL_ONLY off (default) | on -> --language-model-only (store_true, default False):
+#                          the vision encoder is not built and requests with image inputs are refused
+#                          (configs/model_config.py); text-only serving (AgentX) is unchanged
+#   RECIPE_PREFILL_GRAPH_MAX_TOKENS default | N -> --prefill-graph-max-tokens N, the largest captured token
+#                          bucket (server default min(8192, chunked-prefill size),
+#                          execution/model_executor.py _resolve_prefill_graph_max_tokens); N <= the
+#                          prefill chunk; needs RECIPE_PREFILL_GRAPH=on
+#   RECIPE_PREFILL_GRAPH_SIZES default | N1,N2,... -> --prefill-graph-capture-token-sizes N1 N2 ...: an
+#                          explicit ladder of total new-token capacities per forward (server default: a
+#                          ~12.5%-stride ladder from 16, about 56 buckets up to 8192); ascending, each <= the
+#                          largest bucket, which the server always adds; needs RECIPE_PREFILL_GRAPH=on
+#   Server-environment variants (no flag changes; the variable reaches every rank through the
+#   server's environment, and --print-argv reports it under "env"):
+#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default) | on -> on exports
+#                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1: DeepSeek V4/V4.1 MoE layers
+#                          fork their shared expert onto the auxiliary stream under graph capture
+#                          with the Gluon Petit backend, as every other MoE backend already does
+#                          (TokenSpeed python/tokenspeed/runtime/models/deepseek_v41_moe.py
+#                          shared_expert_stream; TokenSpeed 2062980e3c35304535b9c69a2c95bccf174ddbd1
+#                          "perf(dsv4): opt-in shared expert on the aux stream under Gluon Petit").
+#                          Refused unless the recipe's --moe-backend is gluon_petit (no other
+#                          backend reads it); off unsets the variable so the server never inherits it.
+#   Gluon Petit fusion switches (server-environment variants like the one above; each is an opt-in
+#   TokenSpeed switch read once at import, off by default, and each is refused unless the recipe's
+#   --moe-backend is gluon_petit, so TP4, TP8 and every non-Petit layout cannot change; off unsets
+#   the variable, so the server never inherits it). TokenSpeed commits "gluon petit: opt-in C1, read
+#   the router's top-k ids/weights in place" (f303f72112982fc6cc4d24d1f368dc29da557c40), "... C5, a
+#   32x128 stage-1 tile at decode counts" (cb364b2bdf756ccc0a19b8b2577e33bdce5563de, with the
+#   selector), "... C5b, a 32x128 stage-2 tile" (0aea591c8cb91a1452b3a99c102d4cb30334f26a) and
+#   "... C3, the post add folded into Combine" (e6eb21f0adc0a58483336e1cd4ddfbb7206d2264); on a
+#   TokenSpeed without the switch the variable is ignored by the server:
+#   RECIPE_PETIT_FUSE_PREP off | on -> TOKENSPEED_PETIT_FUSE_PREP=1 (C1: Petit reads the router's
+#                          top-k ids and weights in place; tokenspeed-kernel ops/moe/gluon.py)
+#   RECIPE_PETIT_STAGE1_N128 off | on -> TOKENSPEED_PETIT_STAGE1_N128=1 (C5: 32x128 Stage1 tile at
+#                          small per-rank row counts; gluon_petit lib/moe/rocm/mega_moe.py)
+#   RECIPE_PETIT_STAGE1_N128_SELECT rows (default) | experts -> experts exports
+#                          TOKENSPEED_PETIT_STAGE1_N128_SELECT=experts (C5's tile chosen by the
+#                          expected received experts, not the row count); needs
+#                          RECIPE_PETIT_STAGE1_N128=on (TokenSpeed reads it only then)
+#   RECIPE_PETIT_STAGE2_N128 off | on -> TOKENSPEED_PETIT_STAGE2_N128=1 (C5b: 32x128 Stage2 tile)
+#   RECIPE_PETIT_FUSE_POST off | on -> TOKENSPEED_PETIT_FUSE_POST=1 (C3: the MoE post add folded into
+#                          Petit's combine; models/deepseek_v41_moe.py; not bit-exact, gate on GSM8K)
+#   RECIPE_PETIT_FUSION    none (default) | fused -> fused turns on every switch of
+#                          RECIPE_PETIT_FUSED_SET below (C1 + C5 + selector + C5b + C3; the one place
+#                          to drop a switch whose gate fails); a switch of the set given explicitly
+#                          with another value is refused. --print-argv names the set and every
+#                          switch it resolved to (variant petit_fusion and petit_* keys).
+#   RECIPE_PETIT_TRACE, RECIPE_PETIT_DROP_ADMIT, RECIPE_PETIT_COMBINE_NOBARRIER (Petit's per-hop
+#                          trace, C6 and C7) are refused: the TokenSpeed these recipes serve has no
+#                          code for them. Their TokenSpeed variables are still unset at start.
+#   Fixed server environment of the Gluon Petit backend (not a variant): a recipe whose
+#   --moe-backend is gluon_petit exports TOKENSPEED_JIT_COMPILE_CHECK=off. TokenSpeed's
+#   scheduler installs its JIT compile monitor unless the variable is off (default warn:
+#   python/tokenspeed/runtime/utils/env.py:341, utils/jit_compile_check.py:54-67, called at
+#   engine/rust_host.py:1295; TokenSpeed 4b76ebcc), and Petit's MegaMoE kernel object is not
+#   JSON-serialisable by the monitor's jit cache hook, so every rank dies at the first cold
+#   compile of MegaMoEStage1. Every other recipe leaves the variable as inherited
+#   (its argv, env and --print-argv record are unchanged).
+#   Decode monokernel variants (TokenSpeed c503fd1781bd0ced6978781699557557f44dafde and later; an earlier
+#   TokenSpeed's server refuses --decode-monokernel for DeepSeek V4.1 ("no decode monokernel for ...") or
+#   lacks its TP2 layout or a stage switch: serve them with a TokenSpeed that has them, its python,
+#   tokenspeed-kernel/python and tokenspeed-kernel-amd/python first on PYTHONPATH). Every layout applies them
+#   identically, after its layout flags; off (the default) adds no flag and exports nothing, so the argv,
+#   env and variant_id are unchanged; on is named at the end of variant and variant_id (key=on, after the
+#   dense-capture key). Citations: python/tokenspeed/runtime/utils/server_args.py and
+#   python/tokenspeed/runtime/models/deepseek_v41_monokernel.py at that commit:
+#   RECIPE_DECODE_MONOKERNEL off (default) | on -> --decode-monokernel after --draft-moe-backend's value:
+#                          each decoder layer's decode or DSpark verify step of at most SERVED_MAX_ROWS = 12
+#                          token rows a rank runs as the K1 + K2 persistent launches (inside the decode
+#                          CUDA graph of its batch size; every other forward, prefill, mixed rounds and larger
+#                          steps, keeps the regular path, forward_chain). A verify step carries 1 + 5 drafts
+#                          = 6 rows a request, so the monokernel serves decode batches of 1 and 2 requests;
+#                          a captured batch of 3 or more pads to 18+ rows and runs the regular graph. The
+#                          draft keeps its regular layers (DRAFT_MONOKERNEL_TARGETS has no DSpark draft).
+#                          The server refuses any layout but attention TP4 or TP2 over MoE TP of the same
+#                          ranks with EP 1, no attention DP and no context or pipeline parallelism
+#                          (server_args.py _deepseek_v41_monokernel_layout); the recipe refuses the same:
+#                          --attn-tp-size 2 or 4, --moe-tp-size equal to it, --ep-size 1, no
+#                          --data-parallel-size > 1 (tp2 and tp4 only)
+#   RECIPE_MONOKERNEL_MOE  off (default) | on -> TOKENSPEED_DSV41_MONOKERNEL_MOE=1: the MoE (router, shared
+#                          expert, routed MXFP4 experts, MoE all-reduce) chained into K2 (CHAINED_MOE, TP4
+#                          and TP2)
+#   RECIPE_MONOKERNEL_K2I  off (default) | on -> TOKENSPEED_DSV41_MONOKERNEL_K2I=1: the index sources' score
+#                          and selection as one K2i launch (K2I)
+#   RECIPE_MONOKERNEL_FUSED_ATTN off (default) | on -> TOKENSPEED_DSV41_MONOKERNEL_FUSED_ATTN=1: K2's
+#                          decode-shaped attention variant (FUSED_ATTN; held to a stated tolerance, not to
+#                          the regular attention's bits: gate on GSM8K)
+#                          The three stage switches are read once at import by the monokernel layers only, so
+#                          each is refused without RECIPE_DECODE_MONOKERNEL=on (the server would ignore it);
+#                          exported in this order after every other server variable, named
+#                          monokernel_moe / monokernel_k2i / monokernel_fused_attn. Off unsets the variable on
+#                          start, so the server never inherits one from the caller.
+#   Observability and serving-limit variants (toolkit port only; every layout applies them identically, last, after
+#   its layout flags; off or default, the default, adds no flag, so the argv, env and variant_id are unchanged; a set
+#   value is named at the end of variant and variant_id, after the monokernel items, except a per-run address, named
+#   in variant only). Engine flags (server_args.py add_cli_args) reach the engine through `ts serve`'s argument split
+#   (cli/_argsplit.py rule 7, a flag prepare_server_args accepts); gateway flags fall through to the SMG gateway
+#   (rule 8). Citations: TokenSpeed 7a4ac5058ec817770c60c446fbb844bb7de45dbd (users/jerryyin/dsv41-baseline) and
+#   8ff7585305fe7639c60b1eda2fa4ac7ad7623c43 (the campaign build), python/tokenspeed/runtime/utils/server_args.py
+#   (lines of 7a4ac505, then 8ff75853); SMG tokenspeed-smg 1.16.0.post20261204 / 1.16.0.post20261121, smg/router_args.py:
+#   RECIPE_OTLP_TRACES_ENDPOINT off (default) | http(s)://HOST:PORT/PATH -> --otlp-traces-endpoint URL
+#                          --trace-sample-ratio R after --sampling-backend's value (engine; server_args.py:4983/4960,
+#                          4994/4971): each finished request exported as one OTLP/HTTP JSON span by the attention-TP
+#                          rank 0 of each DP rank (ts-host lib.rs TraceConfig, ts-control trace.rs), e.g. to the
+#                          toolkit's serving/otlp_sink.py. Named otlp_traces=on and trace_sample_ratio=R in variant
+#                          and variant_id, the URL (a per-run port) as otlp_traces_endpoint in variant only
+#   RECIPE_TRACE_SAMPLE_RATIO default (1 with an endpoint) | R in (0, 1] -> the ratio above (a share of requests by a
+#                          hash of the rid, trace.rs). Refused without RECIPE_OTLP_TRACES_ENDPOINT, and 0 (the
+#                          host builds no publisher at 0 and traces nothing, ts-host lib.rs)
+#   RECIPE_LOG_REQUEST_STATS off (default) | on -> --enable-log-request-stats after --sampling-backend's value
+#                          (engine; server_args.py:4914/4891): one per-request summary line at each finish or abort,
+#                          measured on the host. Named log_request_stats=on
+#   RECIPE_KVSTORE         off (default: the baseline's --disable-kvstore --kvstore-ratio 0) | R > 0 -> drops
+#                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
+#                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
+#                          node's available host memory). Named kvstore=R
+#   RECIPE_REQUEST_TIMEOUT_SECS default (SMG's 1800 s, router_args.py:686/664) | N -> --request-timeout-secs N after
+#                          --policy's value (gateway; router_args.py:2378/2267: the body read and each attempt at a
+#                          worker, 504 past it). Named request_timeout_secs=N
+#   RECIPE_DISABLE_RETRIES off (default) | on -> --disable-retries after --policy's value (gateway;
+#                          router_args.py:2655/2544, SMG's own default False, :436/425). Named disable_retries=on.
+#                          `ts serve` already appends --disable-retries to the gateway's argv when it is absent
+#                          (cli/serve_smg.py _DEFAULT_SMG_DISABLE_FLAGS, _gateway_args_with_smg_disable_defaults,
+#                          lines 114-118 and 239-261 in both builds), so on these builds on only states it in the argv
+#                          and the record; retries are off either way
+#   RECIPE_DIST_INIT_ADDR  default | HOST:PORT -> --dist-init-addr HOST:PORT (engine; server_args.py:5206/5170): its
+#                          PORT is the torch.distributed TCP store (execution/distributed_initializer.py:203-204,
+#                          tcp://dist_init_addr) and the engine's control ports derive from it (PortArgs.init_new,
+#                          server_args.py:6854-6944/6810-6900: the cluster PORT .. PORT + max(6, DP + 4), DP the
+#                          attention-DP size; a busy cluster moves up by 10), so a job can keep them in its own port
+#                          block. An attention-DP layout's --dist-init-addr takes it in place of
+#                          DIST_INIT_ADDR; a layout without attention DP gets it after --attn-tp-size's value (without
+#                          it the engine derives them from its own random --port, PortArgs.init_new). The NCCL port
+#                          (--port + rand(100, 1000)) stays the engine's. Named dist_init_addr in variant only
+#   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
+#     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
+#     on stdout and exit 0 without starting anything.
+#   RECIPE_FORCE_REJECTED=1  start a layout that e8fd096e code is known to reject
+#                            (only to record the verbatim error on a GPU).
+# On start the same JSON line is written to stderr (the server log) before exec.
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  echo "tokenspeed-dspark5-common.sh is sourced by a layout recipe; run one of tokenspeed-dspark5-*.sh" >&2
+  exit 2
+fi
+
+recipe_die() {
+  echo "recipe ${RECIPE_LAYOUT:-?}: $*" >&2
+  exit 2
+}
+
+recipe_baseline_argv() {
+  # TP4 = team recipe tokenspeed-dspark5-tp4ep1.sh at amd-tracking 0fbff9bb with the
+  # e8fd096e start fix: --disable-prefix-caching (server_args.py:4242) replaces the
+  # gateway-rejected --no-enable-prefix-caching, and --control-port is dropped
+  # ("[smg] __main__.py: error: unrecognized arguments: --no-enable-prefix-caching
+  # --control-port 31861").
+  : "${MODEL_PATH:?set MODEL_PATH}"
+  : "${SERVER_HOST:?set SERVER_HOST}"
+  : "${SERVER_PORT:?set SERVER_PORT}"
+  # DSpark weights are bundled with the base model; five drafts give six verify rows.
+  TS_ARGV=(
+    serve
+    --model "${MODEL_PATH}"
+    --tokenizer "${MODEL_PATH}"
+    --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
+    --attn-tp-size 4
+    --dense-tp-size 4
+    --moe-tp-size 4
+    --ep-size 1
+    --max-model-len 65536
+    --max-num-seqs 16
+    --max-prefill-tokens 8192
+    --chunked-prefill-size 8192
+    --gpu-memory-utilization 0.9
+    --disable-prefill-graph
+    --max-cudagraph-capture-size 16
+    --cudagraph-capture-sizes 1 2 4 8 16
+    --trust-remote-code
+    --attention-use-fp4-indexer-cache
+    --moe-backend auto
+    --draft-moe-backend auto
+    --kv-cache-dtype fp8
+    --speculative-config '{"method":"dspark","num_speculative_tokens":5}'
+    --speculative-eagle-topk 1
+    --sampling-backend greedy
+    --disable-prefix-caching
+    --disable-kvstore
+    --kvstore-ratio 0
+    --reasoning-parser passthrough
+    --tool-call-parser passthrough
+    --disable-health-check
+    --host "${SERVER_HOST}"
+    --port "${SERVER_PORT}"
+    --policy round_robin
+    --engine-startup-timeout 7200
+    --gateway-startup-timeout 600
+  )
+}
+
+# recipe_set FLAG [VALUE...]: replace the value(s) of FLAG, which must be in TS_ARGV.
+recipe_set() {
+  local flag="$1" found=0 i=0 out=()
+  shift
+  while ((i < ${#TS_ARGV[@]})); do
+    if [[ "${TS_ARGV[i]}" == "${flag}" ]]; then
+      found=1
+      out+=("${flag}" "$@")
+      i=$((i + 1))
+      while ((i < ${#TS_ARGV[@]})) && [[ "${TS_ARGV[i]}" != --* ]]; do i=$((i + 1)); done
+    else
+      out+=("${TS_ARGV[i]}")
+      i=$((i + 1))
+    fi
+  done
+  ((found)) || recipe_die "recipe_set: ${flag} is not in the TP4 baseline"
+  TS_ARGV=("${out[@]}")
+}
+
+# recipe_insert_after ANCHOR TOKEN...: insert TOKENs after ANCHOR's value(s).
+recipe_insert_after() {
+  local anchor="$1" found=0 i=0 out=() flag
+  shift
+  for flag in "$@"; do
+    [[ "${flag}" == --* ]] || continue
+    local t
+    for t in "${TS_ARGV[@]}"; do
+      [[ "${t}" == "${flag}" ]] && recipe_die "recipe_insert_after: ${flag} already set"
+    done
+  done
+  while ((i < ${#TS_ARGV[@]})); do
+    out+=("${TS_ARGV[i]}")
+    if [[ "${TS_ARGV[i]}" == "${anchor}" ]]; then
+      found=1
+      i=$((i + 1))
+      while ((i < ${#TS_ARGV[@]})) && [[ "${TS_ARGV[i]}" != --* ]]; do
+        out+=("${TS_ARGV[i]}")
+        i=$((i + 1))
+      done
+      out+=("$@")
+    else
+      i=$((i + 1))
+    fi
+  done
+  ((found)) || recipe_die "recipe_insert_after: ${anchor} is not in the argv"
+  TS_ARGV=("${out[@]}")
+}
+
+recipe_get() { # recipe_get FLAG -> first value of FLAG in TS_ARGV
+  local values
+  values="$(recipe_get_all "$1")" || return 1
+  printf '%s' "${values%%$'\n'*}"
+}
+
+recipe_get_all() { # recipe_get_all FLAG -> every value of FLAG in TS_ARGV, one a line
+  local i found=0
+  for ((i = 0; i < ${#TS_ARGV[@]}; i++)); do
+    if ((found)); then
+      [[ "${TS_ARGV[i]}" == --* ]] && break
+      printf '%s\n' "${TS_ARGV[i]}"
+    elif [[ "${TS_ARGV[i]}" == "$1" ]]; then
+      found=1
+    fi
+  done
+  ((found))
+}
+
+recipe_dp_size() { # recipe_dp_size -> the layout's attention-DP size (--data-parallel-size, 1 without it)
+  recipe_get --data-parallel-size || echo 1
+}
+
+# Layout steps shared by the two-GPU recipes.
+#
+# recipe_engram_host_table: the two Engram tables (layers 1 and 14: 2 x [384M, 256] FP8 codes +
+# E8M0 scales, 202.7 GB) in host memory. On the GPU they are row-sharded across attention TP: at
+# TP2 101.4 GB a rank, which with the 144 GB of routed experts a rank leaves no KV cache under
+# --gpu-memory-utilization 0.9 of 288 GB; at attention TP1 the whole table a rank.
+# --engram-host-table gathers them through UVA; --engram-host-table-layout sharded
+# (models/deepseek_v41_engram.py resolve_engram_host_layout) gives each attention-TP rank its own
+# anonymous host shard and needs no shared file in /dev/shm.
+recipe_engram_host_table() {
+  recipe_insert_after --trust-remote-code --engram-host-table --engram-host-table-layout sharded
+}
+
+# recipe_attention_dp N: ordinary attention DP over N ranks (each request on one GPU) with the MoE
+# between an all-gather of every DP rank's rows and a reduce-scatter of the partial sums
+# (distributed/comm_manager.py pre_moe_comm, post_moe_comm), no all2all backend. Attention and
+# dense TP1 (models/deepseek_v41.py DeepseekV41Model.__init__); --data-parallel-size N with the
+# --dist-init-addr DP>1 needs (server_args.py PortArgs.init_new); the Engram tables in host memory
+# (recipe_engram_host_table); --force-deterministic-rsag keeps every collective on NCCL, off the
+# default route's AMD Triton RSAG kernels, whose symmetric-memory rendezvous (tokenspeed_kernel
+# ops/communication/triton.py _alloc_symm, torch symm_mem.rendezvous) crashes every rank in the
+# first startup warmup. The baseline's --disable-prefill-graph stays unless RECIPE_PREFILL_GRAPH=on
+# (see the header).
+# The layout recipe then sets the MoE split (--moe-tp-size, --ep-size). --max-num-seqs is per
+# server: each DP rank runs max_num_seqs // N (engine/rust_host.py).
+recipe_attention_dp() {
+  recipe_set --attn-tp-size 1
+  recipe_insert_after --attn-tp-size \
+    --data-parallel-size "$1" \
+    --dist-init-addr "${DIST_INIT_ADDR:-127.0.0.1:31890}"
+  recipe_set --dense-tp-size 1
+  recipe_engram_host_table
+  recipe_insert_after --engram-host-table-layout --force-deterministic-rsag
+}
+
+# Defaults a layout recipe may override before recipe_main.
+RECIPE_LAYOUT_PREFILL_CHUNK="${RECIPE_LAYOUT_PREFILL_CHUNK:-}"   # empty: TP4's 8192
+RECIPE_LAYOUT_MAX_PREFILL_CHUNK=""     # upper bound on the chunk; empty: none
+RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY=""
+RECIPE_LAYOUT_REJECTED=""              # verbatim reason when e8fd096e rejects the layout
+
+recipe_apply_variant() {
+  local kv="${RECIPE_KV_CACHE_DTYPE:-fp8}" chunk="${RECIPE_PREFILL_CHUNK:-default}" refusal
+  case "${kv}" in
+    fp8) RECIPE_KV_FLAG=fp8 ;;
+    bf16) RECIPE_KV_FLAG=bfloat16 ;; # --kv-cache-dtype choices, server_args.py:2993
+    *) recipe_die "RECIPE_KV_CACHE_DTYPE=${kv}: expected fp8 or bf16" ;;
+  esac
+  recipe_set --kv-cache-dtype "${RECIPE_KV_FLAG}"
+  if [[ "${chunk}" == default ]]; then
+    chunk="${RECIPE_LAYOUT_PREFILL_CHUNK:-$(recipe_get --chunked-prefill-size)}"
+  fi
+  refusal="$(recipe_prefill_chunk_refusal "${chunk}" "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}" \
+    "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY}")"
+  [[ -z "${refusal}" ]] || recipe_die "${refusal}"
+  recipe_set --max-prefill-tokens "${chunk}"
+  recipe_set --chunked-prefill-size "${chunk}"
+  RECIPE_VARIANT_KV="${kv}"
+  RECIPE_VARIANT_CHUNK="${chunk}"
+  recipe_apply_decode_variant
+  recipe_apply_agentic_variant
+  recipe_apply_scheduler_variant
+  recipe_apply_prefill_graph_variant
+  recipe_apply_env_variant
+  recipe_apply_monokernel_variant
+  recipe_apply_observability_variant
+}
+
+# Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
+# names last in variant and variant_id; the stage switches' variables are appended to RECIPE_SERVER_ENV, and
+# RECIPE_UNSET_ENV (below) unsets every one of them on start.
+RECIPE_MONOKERNEL_STAGES=(MOE K2I FUSED_ATTN) # RECIPE_MONOKERNEL_<S> -> TOKENSPEED_DSV41_MONOKERNEL_<S>=1
+recipe_apply_monokernel_variant() {
+  local mono="${RECIPE_DECODE_MONOKERNEL:-off}" stage name value attn moe ep dp
+  RECIPE_VARIANT_MONO=()
+  case "${mono}" in off | on) ;; *) recipe_die "RECIPE_DECODE_MONOKERNEL=${mono}: expected off or on" ;; esac
+  for stage in "${RECIPE_MONOKERNEL_STAGES[@]}"; do
+    name="RECIPE_MONOKERNEL_${stage}"
+    value="${!name:-off}"
+    case "${value}" in off | on) ;; *) recipe_die "${name}=${value}: expected off or on" ;; esac
+    [[ "${value}" == off || "${mono}" == on ]] ||
+      recipe_die "${name}=on: TOKENSPEED_DSV41_MONOKERNEL_${stage} is read only by the decode monokernel layers; it needs RECIPE_DECODE_MONOKERNEL=on"
+  done
+  [[ "${mono}" == on ]] || return 0
+  attn="$(recipe_get --attn-tp-size)"
+  moe="$(recipe_get --moe-tp-size)"
+  ep="$(recipe_get --ep-size)"
+  dp="$(recipe_dp_size)"
+  ((dp == 1)) ||
+    recipe_die "RECIPE_DECODE_MONOKERNEL=on: the DeepSeek V4.1 monokernel serves attention TP, not attention DP (--data-parallel-size ${dp}; server_args.py _deepseek_v41_monokernel_layout)"
+  [[ "${attn}" == 2 || "${attn}" == 4 ]] ||
+    recipe_die "RECIPE_DECODE_MONOKERNEL=on: the DeepSeek V4.1 monokernel serves attention TP4 or TP2, not TP${attn} (server_args.py _deepseek_v41_monokernel_layout)"
+  [[ "${ep}" == 1 && "${moe}" == "${attn}" ]] ||
+    recipe_die "RECIPE_DECODE_MONOKERNEL=on: the DeepSeek V4.1 monokernel serves MoE TP${attn} over the attention ranks, not MoE TP${moe} x EP${ep} (expert parallelism keeps the regular path; server_args.py _deepseek_v41_monokernel_layout)"
+  recipe_insert_after --draft-moe-backend --decode-monokernel
+  RECIPE_VARIANT_MONO+=("decode_monokernel=on")
+  for stage in "${RECIPE_MONOKERNEL_STAGES[@]}"; do
+    name="RECIPE_MONOKERNEL_${stage}"
+    [[ "${!name:-off}" == on ]] || continue
+    RECIPE_SERVER_ENV+=("TOKENSPEED_DSV41_MONOKERNEL_${stage}=1")
+    RECIPE_VARIANT_MONO+=("monokernel_${stage,,}=on")
+  done
+}
+
+# Scheduler variants (see the header): RECIPE_VARIANT_SCHED holds the key=value items not at their
+# default, which recipe_json names in variant and variant_id (earlier ids unchanged).
+recipe_apply_scheduler_variant() {
+  local mixed="${RECIPE_MIXED_BATCH:-off}" short="${RECIPE_SHORT_PREFILL_FIRST:-off}"
+  local single="${RECIPE_PREFILL_SINGLE_ROUND:-off}" flags=() name gate=0
+  RECIPE_VARIANT_SCHED=()
+  for name in RECIPE_PREFILL_DECODE_MIN_INTERVAL RECIPE_PREFILL_DECODE_INTERVAL \
+    RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS RECIPE_PREFILL_ATTEMPT_INTERVAL \
+    RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL RECIPE_DECODE_LOG_INTERVAL; do
+    recipe_positive_or_default "${name}" "${!name:-default}"
+  done
+  local min="${RECIPE_PREFILL_DECODE_MIN_INTERVAL:-default}"
+  local interval="${RECIPE_PREFILL_DECODE_INTERVAL:-default}"
+  local rounds="${RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS:-default}"
+  local attempt="${RECIPE_PREFILL_ATTEMPT_INTERVAL:-default}"
+  local any="${RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL:-default}"
+  local logn="${RECIPE_DECODE_LOG_INTERVAL:-default}"
+  case "${mixed}" in
+    off) ;;
+    on) flags+=(--enable-mixed-batch); RECIPE_VARIANT_SCHED+=("mixed_batch=on") ;;
+    *) recipe_die "RECIPE_MIXED_BATCH=${mixed}: expected off or on" ;;
+  esac
+  case "${single}" in off | on) ;; *) recipe_die "RECIPE_PREFILL_SINGLE_ROUND=${single}: expected off or on" ;; esac
+  case "${short}" in off | on) ;; *) recipe_die "RECIPE_SHORT_PREFILL_FIRST=${short}: expected off or on" ;; esac
+  if [[ "${min}" != default ]]; then
+    flags+=(--prefill-decode-min-interval "${min}")
+    RECIPE_VARIANT_SCHED+=("prefill_decode_min_interval=${min}")
+  fi
+  if [[ "${interval}" != default ]]; then
+    flags+=(--prefill-decode-interval "${interval}")
+    RECIPE_VARIANT_SCHED+=("prefill_decode_interval=${interval}")
+  fi
+  if [[ "${rounds}" != default ]]; then
+    [[ "${interval}" != default ]] ||
+      recipe_die "RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS=${rounds}: needs RECIPE_PREFILL_DECODE_INTERVAL (the server refuses --max-consecutive-prefill-rounds without --prefill-decode-interval, server_args.py:3331)"
+    flags+=(--max-consecutive-prefill-rounds "${rounds}")
+    RECIPE_VARIANT_SCHED+=("max_consecutive_prefill_rounds=${rounds}")
+  fi
+  [[ "${attempt}" == default && "${any}" == default && "${single}" == off ]] || gate=1
+  if ((gate)); then
+    (($(recipe_dp_size) > 1)) ||
+      recipe_die "RECIPE_PREFILL_ATTEMPT_INTERVAL, RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL and RECIPE_PREFILL_SINGLE_ROUND set the attention-DP prefill gate; this layout has no --data-parallel-size > 1"
+    [[ "${attempt}" != default && "${any}" != default ]] ||
+      recipe_die "RECIPE_PREFILL_ATTEMPT_INTERVAL=${attempt} RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=${any}: set both (the server refuses one without the other, and --prefill-single-round without both, server_args.py:3467-3484)"
+    ((any >= attempt)) ||
+      recipe_die "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=${any} < RECIPE_PREFILL_ATTEMPT_INTERVAL=${attempt}: the server needs any >= attempt (server_args.py:3444)"
+    [[ "${min}" == default && "${interval}" == default ]] ||
+      recipe_die "the prefill gate (RECIPE_PREFILL_ATTEMPT_INTERVAL) cannot be combined with RECIPE_PREFILL_DECODE_INTERVAL or RECIPE_PREFILL_DECODE_MIN_INTERVAL (server_args.py:3454-3463)"
+    flags+=(--prefill-attempt-interval "${attempt}" --prefill-any-attempt-interval "${any}")
+    RECIPE_VARIANT_SCHED+=("prefill_attempt_interval=${attempt}" "prefill_any_attempt_interval=${any}")
+    if [[ "${single}" == on ]]; then
+      flags+=(--prefill-single-round)
+      RECIPE_VARIANT_SCHED+=("prefill_single_round=on")
+    fi
+  fi
+  if [[ "${short}" == on ]]; then
+    flags+=(--enable-short-prefill-first)
+    RECIPE_VARIANT_SCHED+=("short_prefill_first=on")
+  fi
+  if [[ "${logn}" != default ]]; then
+    flags+=(--decode-log-interval "${logn}")
+    RECIPE_VARIANT_SCHED+=("decode_log_interval=${logn}")
+  fi
+  ((${#flags[@]} == 0)) || recipe_insert_after --chunked-prefill-size "${flags[@]}"
+}
+
+# Prefill-graph variants (see the header): RECIPE_VARIANT_PGRAPH holds the key=value items not at their
+# default, which recipe_json names in variant and variant_id after the scheduler variants.
+recipe_apply_prefill_graph_variant() {
+  local graph="${RECIPE_PREFILL_GRAPH:-off}" max="${RECIPE_PREFILL_GRAPH_MAX_TOKENS:-default}"
+  local list="${RECIPE_PREFILL_GRAPH_SIZES:-default}" chunk top sizes=() s prev=0 i out=()
+  local lmonly="${RECIPE_LANGUAGE_MODEL_ONLY:-off}"
+  RECIPE_VARIANT_PGRAPH=()
+  case "${graph}" in off | on) ;; *) recipe_die "RECIPE_PREFILL_GRAPH=${graph}: expected off or on" ;; esac
+  case "${lmonly}" in
+    off) ;;
+    on)
+      recipe_insert_after --gpu-memory-utilization --language-model-only
+      RECIPE_VARIANT_PGRAPH+=("language_model_only=on")
+      ;;
+    *) recipe_die "RECIPE_LANGUAGE_MODEL_ONLY=${lmonly}: expected off or on" ;;
+  esac
+  recipe_positive_or_default RECIPE_PREFILL_GRAPH_MAX_TOKENS "${max}"
+  if [[ "${graph}" == off ]]; then
+    [[ "${max}" == default && "${list}" == default ]] ||
+      recipe_die "RECIPE_PREFILL_GRAPH_MAX_TOKENS and RECIPE_PREFILL_GRAPH_SIZES shape the prefill graph; they need RECIPE_PREFILL_GRAPH=on"
+    return 0
+  fi
+  (($(recipe_dp_size) == 1)) || [[ "${lmonly}" == on ]] ||
+    recipe_die "RECIPE_PREFILL_GRAPH=on: attention DP (--data-parallel-size $(recipe_dp_size)) keeps the prefill graph off for a multimodal model (execution/prefill_graph.py PrefillGraph.__init__); set RECIPE_LANGUAGE_MODEL_ONLY=on"
+  chunk="$(recipe_get --chunked-prefill-size)"
+  top=$((chunk < 8192 ? chunk : 8192))
+  if [[ "${max}" != default ]]; then
+    ((max <= chunk)) ||
+      recipe_die "RECIPE_PREFILL_GRAPH_MAX_TOKENS=${max} > the prefill chunk ${chunk}: the server clamps the largest bucket to the chunk (execution/prefill_graph.py get_prefill_token_buckets)"
+    top="${max}"
+  fi
+  if [[ "${list}" != default ]]; then
+    [[ "${list}" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] ||
+      recipe_die "RECIPE_PREFILL_GRAPH_SIZES=${list}: expected 'default' or a comma-separated list of positive integers"
+    IFS=, read -r -a sizes <<<"${list}"
+    for s in "${sizes[@]}"; do
+      ((s > prev)) || recipe_die "RECIPE_PREFILL_GRAPH_SIZES=${list}: expected ascending sizes"
+      ((s <= top)) ||
+        recipe_die "RECIPE_PREFILL_GRAPH_SIZES=${list}: ${s} > the largest bucket ${top} (the server drops it, execution/prefill_graph.py get_prefill_token_buckets)"
+      prev="${s}"
+    done
+  fi
+  for ((i = 0; i < ${#TS_ARGV[@]}; i++)); do
+    [[ "${TS_ARGV[i]}" == --disable-prefill-graph ]] || out+=("${TS_ARGV[i]}")
+  done
+  ((${#out[@]} < ${#TS_ARGV[@]})) || recipe_die "RECIPE_PREFILL_GRAPH=on: --disable-prefill-graph is not in the argv"
+  TS_ARGV=("${out[@]}")
+  RECIPE_VARIANT_PGRAPH+=("prefill_graph=on")
+  local flags=()
+  if [[ "${max}" != default ]]; then
+    flags+=(--prefill-graph-max-tokens "${max}")
+    RECIPE_VARIANT_PGRAPH+=("prefill_graph_max_tokens=${max}")
+  fi
+  if [[ "${list}" != default ]]; then
+    flags+=(--prefill-graph-capture-token-sizes "${sizes[@]}")
+    RECIPE_VARIANT_PGRAPH+=("prefill_graph_sizes=${list//,/-}")
+  fi
+  ((${#flags[@]} == 0)) || recipe_insert_after --gpu-memory-utilization "${flags[@]}"
+}
+
+# Agentic serving variants (see the header): RECIPE_VARIANT_AGENTIC holds the key=value items not at
+# their default, which recipe_json names in variant and variant_id (earlier ids unchanged).
+recipe_apply_agentic_variant() {
+  local parsers="${RECIPE_PARSERS:-passthrough}" metrics="${RECIPE_METRICS:-off}"
+  local idle="${RECIPE_IDLE_CONNECTION_TIMEOUT:-default}"
+  RECIPE_VARIANT_AGENTIC=()
+  case "${parsers}" in
+    passthrough) ;;
+    deepseek_v41)
+      recipe_set --reasoning-parser deepseek_v41
+      recipe_set --tool-call-parser deepseek_v41
+      RECIPE_VARIANT_AGENTIC+=("parsers=deepseek_v41")
+      ;;
+    *) recipe_die "RECIPE_PARSERS=${parsers}: expected passthrough or deepseek_v41" ;;
+  esac
+  case "${metrics}" in
+    off) ;;
+    on)
+      recipe_insert_after --sampling-backend --enable-metrics \
+        --metrics-host "${SERVER_HOST}" --metrics-port "$((SERVER_PORT + 1))"
+      RECIPE_VARIANT_AGENTIC+=("metrics=on")
+      ;;
+    *) recipe_die "RECIPE_METRICS=${metrics}: expected off or on" ;;
+  esac
+  recipe_positive_or_default RECIPE_IDLE_CONNECTION_TIMEOUT "${idle}"
+  if [[ "${idle}" != default ]]; then
+    recipe_insert_after --policy --idle-connection-timeout-secs "${idle}"
+    RECIPE_VARIANT_AGENTIC+=("idle_connection_timeout=${idle}")
+  fi
+  local synthetic="${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" width
+  if [[ "${synthetic}" != off ]]; then
+    width=$(($(recipe_get --speculative-config | sed -n 's/.*"num_speculative_tokens":\([0-9][0-9]*\).*/\1/p') + 1))
+    [[ "${synthetic}" =~ ^[0-9]+(\.[0-9]+)?$ ]] &&
+      awk -v a="${synthetic}" -v w="${width}" 'BEGIN { exit !(a >= 1 && a <= w) }' ||
+      recipe_die "RECIPE_SYNTHETIC_ACCEPTANCE=${synthetic}: expected off or a mean accepted length in [1, ${width}]"
+    recipe_set --sampling-backend greedy
+    recipe_insert_after --sampling-backend --synthetic-acceptance-length "${synthetic}"
+    RECIPE_VARIANT_AGENTIC+=("synthetic_acceptance=${synthetic}")
+  fi
+  local affinity="${RECIPE_SESSION_AFFINITY:-off}"
+  case "${affinity}" in
+    off) ;;
+    correlation-id)
+      (($(recipe_dp_size) > 1)) ||
+        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: pins a session to one attention-DP engine; this layout has no --data-parallel-size > 1"
+      recipe_insert_after --policy --grouped-dp-sticky hash --routing-key-headers x-correlation-id
+      RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
+      ;;
+    *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off or correlation-id" ;;
+  esac
+}
+
+# Variables recipe_main removes from the inherited environment before it exports RECIPE_SERVER_ENV,
+# so the server never inherits them from the caller.
+RECIPE_UNSET_ENV=(TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM
+  "${RECIPE_MONOKERNEL_STAGES[@]/#/TOKENSPEED_DSV41_MONOKERNEL_}")
+
+# Gluon Petit fusion switches: RECIPE_PETIT_SWITCHES, RECIPE_PETIT_UNPORTED, RECIPE_PETIT_UNSET_ENV
+# and recipe_apply_petit_switches, and the prefill chunk check recipe_prefill_chunk_refusal
+# (recipe_apply_variant), are the shared TokenSpeed recipe machinery (../tokenspeed-recipe-common.sh,
+# its Petit part only); this recipe defines its fused set.
+# shellcheck source=../tokenspeed-recipe-common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../tokenspeed-recipe-common.sh" --petit-switches
+# RECIPE_PETIT_FUSION=fused: the switches it turns on (suffix=value). Edit only here to change the set.
+RECIPE_PETIT_FUSED_SET=(FUSE_PREP=on STAGE1_N128=on STAGE1_N128_SELECT=experts STAGE2_N128=on FUSE_POST=on)
+RECIPE_UNSET_ENV+=("${RECIPE_PETIT_UNSET_ENV[@]}")
+
+# Server-environment variants: RECIPE_SERVER_ENV holds the NAME=VALUE pairs recipe_main exports.
+recipe_apply_env_variant() {
+  local aux="${RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM:-off}" backend
+  backend="$(recipe_get --moe-backend || true)"
+  RECIPE_SERVER_ENV=()
+  # Petit cannot run under TokenSpeed's JIT compile monitor (see the header): fixed, not a variant.
+  if [[ "${backend}" == gluon_petit ]]; then
+    RECIPE_SERVER_ENV+=(TOKENSPEED_JIT_COMPILE_CHECK=off)
+  fi
+  case "${aux}" in
+    off) ;;
+    on)
+      [[ "${backend}" == gluon_petit ]] ||
+        recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
+      RECIPE_SERVER_ENV+=(TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1)
+      ;;
+    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off or on" ;;
+  esac
+  RECIPE_VARIANT_AUX="${aux}"
+  recipe_apply_petit_switches "${backend}"
+}
+
+recipe_positive_or_default() { # NAME VALUE: VALUE is 'default' or a positive integer
+  [[ "$2" == default || "$2" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "$1=$2: expected 'default' or a positive integer"
+}
+
+recipe_apply_decode_variant() {
+  local pc="${RECIPE_PREFIX_CACHING:-off}" nan="${RECIPE_NAN_DETECTION:-off}"
+  local seqs="${RECIPE_MAX_NUM_SEQS:-default}" graph="${RECIPE_CUDAGRAPH_MAX_BS:-default}"
+  local len="${RECIPE_MAX_MODEL_LEN:-default}" dp sizes=() b cap
+  dp="$(recipe_dp_size)"
+  case "${pc}" in
+    off) ;;
+    on) recipe_rename --disable-prefix-caching --enable-prefix-caching ;;
+    *) recipe_die "RECIPE_PREFIX_CACHING=${pc}: expected off or on" ;;
+  esac
+  case "${nan}" in
+    off) ;;
+    on) recipe_insert_after --sampling-backend --enable-nan-detection ;;
+    *) recipe_die "RECIPE_NAN_DETECTION=${nan}: expected off or on" ;;
+  esac
+  recipe_positive_or_default RECIPE_MAX_NUM_SEQS "${seqs}"
+  recipe_positive_or_default RECIPE_CUDAGRAPH_MAX_BS "${graph}"
+  recipe_positive_or_default RECIPE_MAX_MODEL_LEN "${len}"
+  [[ "${seqs}" == default ]] && seqs="$(recipe_get --max-num-seqs)"
+  ((seqs % dp == 0)) ||
+    recipe_die "max-num-seqs ${seqs} is not a multiple of data-parallel-size ${dp}: each rank gets max_num_seqs // dp slots (engine/rust_host.py:1224)"
+  recipe_set --max-num-seqs "${seqs}"
+  if [[ "${graph}" == default ]]; then
+    graph="$(recipe_get --max-cudagraph-capture-size)"
+  else
+    for ((b = 1; b < graph; b *= 2)); do sizes+=("${b}"); done
+    sizes+=("${graph}")
+    recipe_set --max-cudagraph-capture-size "${graph}"
+    recipe_set --cudagraph-capture-sizes "${sizes[@]}"
+  fi
+  ((graph <= seqs)) ||
+    recipe_die "cudagraph max batch ${graph} > max-num-seqs ${seqs}: no decode batch can exceed the server's slots"
+  [[ "${len}" == default ]] && len="$(recipe_get --max-model-len)"
+  recipe_set --max-model-len "${len}"
+  cap=$((graph < seqs / dp ? graph : seqs / dp)) # the per-rank capture cap (see the header)
+  RECIPE_VARIANT_DECODE="${pc} ${nan} ${seqs} ${graph} ${len} ${dp} ${cap}"
+  recipe_apply_dense_capture "${graph}" "$((seqs / dp))" "${cap}"
+}
+
+# recipe_apply_dense_capture GRAPH PER_RANK_SEQS CAP: RECIPE_CUDAGRAPH_DENSE_BS (see the header) adds every
+# batch size 1..N to --cudagraph-capture-sizes; RECIPE_VARIANT_GRAPH names it in variant and variant_id.
+recipe_apply_dense_capture() {
+  local dense="${RECIPE_CUDAGRAPH_DENSE_BS:-default}" cap="$3" sizes
+  RECIPE_VARIANT_GRAPH=()
+  [[ "${dense}" == default ]] && return 0
+  [[ "${dense}" == max ]] && dense="${cap}"
+  [[ "${dense}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_CUDAGRAPH_DENSE_BS=${dense}: expected 'default', 'max' or a positive integer"
+  ((dense <= cap)) ||
+    recipe_die "RECIPE_CUDAGRAPH_DENSE_BS=${dense} > ${cap}, the per-rank capture cap min(cudagraph max batch $1, max-num-seqs // data-parallel-size = $2): the engine drops every capture size above it (execution/forward_step.py get_batch_sizes_to_capture)"
+  mapfile -t sizes < <({ recipe_get_all --cudagraph-capture-sizes; seq 1 "${dense}"; } | sort -n -u)
+  recipe_set --cudagraph-capture-sizes "${sizes[@]}"
+  RECIPE_VARIANT_GRAPH+=("cudagraph_dense_bs=${dense}")
+}
+
+# Observability and serving-limit variants (see the header; toolkit port only): RECIPE_VARIANT_OBS holds the key=value
+# items recipe_json names last in variant and variant_id, RECIPE_VARIANT_OBS_RECORD those it names in variant only (a
+# per-run endpoint or address). Off or default adds nothing, so every earlier record is unchanged.
+recipe_apply_observability_variant() {
+  local endpoint="${RECIPE_OTLP_TRACES_ENDPOINT:-off}" ratio="${RECIPE_TRACE_SAMPLE_RATIO:-default}"
+  local stats="${RECIPE_LOG_REQUEST_STATS:-off}" kvstore="${RECIPE_KVSTORE:-off}"
+  local timeout="${RECIPE_REQUEST_TIMEOUT_SECS:-default}" retries="${RECIPE_DISABLE_RETRIES:-off}"
+  local dist="${RECIPE_DIST_INIT_ADDR:-default}" engine=() gateway=() out=() i
+  RECIPE_VARIANT_OBS=()
+  RECIPE_VARIANT_OBS_RECORD=()
+  if [[ "${endpoint}" == off ]]; then
+    [[ "${ratio}" == default ]] ||
+      recipe_die "RECIPE_TRACE_SAMPLE_RATIO=${ratio}: needs RECIPE_OTLP_TRACES_ENDPOINT (without an endpoint the engine exports no span)"
+  else
+    local url='^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$'
+    [[ "${endpoint}" =~ ${url} ]] ||
+      recipe_die "RECIPE_OTLP_TRACES_ENDPOINT=${endpoint}: expected off or an http(s)://HOST:PORT/PATH URL (the engine POSTs OTLP/HTTP JSON to it, ts-control trace.rs)"
+    [[ "${ratio}" == default ]] && ratio=1
+    [[ "${ratio}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v r="${ratio}" 'BEGIN { exit !(r > 0 && r <= 1) }' ||
+      recipe_die "RECIPE_TRACE_SAMPLE_RATIO=${ratio}: expected 'default' (1) or a share in (0, 1]; at 0 the engine builds no exporter and traces nothing (ts-host lib.rs)"
+    engine+=(--otlp-traces-endpoint "${endpoint}" --trace-sample-ratio "${ratio}")
+    RECIPE_VARIANT_OBS+=("otlp_traces=on" "trace_sample_ratio=${ratio}")
+    RECIPE_VARIANT_OBS_RECORD+=("otlp_traces_endpoint=${endpoint}")
+  fi
+  case "${stats}" in
+    off) ;;
+    on) engine+=(--enable-log-request-stats); RECIPE_VARIANT_OBS+=("log_request_stats=on") ;;
+    *) recipe_die "RECIPE_LOG_REQUEST_STATS=${stats}: expected off or on" ;;
+  esac
+  ((${#engine[@]} == 0)) || recipe_insert_after --sampling-backend "${engine[@]}"
+  if [[ "${kvstore}" != off ]]; then
+    [[ "${kvstore}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v k="${kvstore}" 'BEGIN { exit !(k > 0) }' ||
+      recipe_die "RECIPE_KVSTORE=${kvstore}: expected off or a KVStore ratio > 0 (--kvstore-ratio: host L2 blocks per device block)"
+    for ((i = 0; i < ${#TS_ARGV[@]}; i++)); do
+      [[ "${TS_ARGV[i]}" == --disable-kvstore ]] || out+=("${TS_ARGV[i]}")
+    done
+    ((${#out[@]} < ${#TS_ARGV[@]})) || recipe_die "RECIPE_KVSTORE=${kvstore}: --disable-kvstore is not in the argv"
+    TS_ARGV=("${out[@]}")
+    recipe_set --kvstore-ratio "${kvstore}"
+    RECIPE_VARIANT_OBS+=("kvstore=${kvstore}")
+  fi
+  recipe_positive_or_default RECIPE_REQUEST_TIMEOUT_SECS "${timeout}"
+  if [[ "${timeout}" != default ]]; then
+    gateway+=(--request-timeout-secs "${timeout}")
+    RECIPE_VARIANT_OBS+=("request_timeout_secs=${timeout}")
+  fi
+  case "${retries}" in
+    off) ;;
+    on) gateway+=(--disable-retries); RECIPE_VARIANT_OBS+=("disable_retries=on") ;;
+    *) recipe_die "RECIPE_DISABLE_RETRIES=${retries}: expected off or on" ;;
+  esac
+  ((${#gateway[@]} == 0)) || recipe_insert_after --policy "${gateway[@]}"
+  if [[ "${dist}" != default ]]; then
+    local hostport='^[A-Za-z0-9.-]+:([0-9]{4,5})$'
+    [[ "${dist}" =~ ${hostport} ]] && ((10#${BASH_REMATCH[1]} >= 1024 && 10#${BASH_REMATCH[1]} <= 65535)) ||
+      recipe_die "RECIPE_DIST_INIT_ADDR=${dist}: expected 'default' or HOST:PORT with PORT in 1024-65535"
+    if recipe_get --dist-init-addr >/dev/null; then
+      recipe_set --dist-init-addr "${dist}"
+    else
+      recipe_insert_after --attn-tp-size --dist-init-addr "${dist}"
+    fi
+    RECIPE_VARIANT_OBS_RECORD+=("dist_init_addr=${dist}")
+  fi
+}
+
+# recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
+recipe_rename() {
+  local i
+  for ((i = 0; i < ${#TS_ARGV[@]}; i++)); do
+    [[ "${TS_ARGV[i]}" == "$1" ]] && { TS_ARGV[i]="$2"; return 0; }
+  done
+  recipe_die "recipe_rename: $1 is not in the argv"
+}
+
+recipe_json() {
+  local self="$1"
+  python3 - "${RECIPE_LAYOUT}" "${RECIPE_VARIANT_KV}" "${RECIPE_VARIANT_CHUNK}" \
+    "${self}" "${BASH_SOURCE[0]}" "${GPU_IDS-}" "${RECIPE_LAYOUT_REJECTED}" \
+    "${RECIPE_VARIANT_DECODE}" "${RECIPE_PREFIX_CACHING:-off}" "${RECIPE_NAN_DETECTION:-off}" \
+    "${RECIPE_MAX_NUM_SEQS:-default}" "${RECIPE_CUDAGRAPH_MAX_BS:-default}" \
+    "${RECIPE_MAX_MODEL_LEN:-default}" "${RECIPE_VARIANT_AUX}" \
+    "$(printf '%s\n' "${RECIPE_SERVER_ENV[@]}")" "${RECIPE_VARIANT_FUSION}" \
+    "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
+      "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
+      "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}")" \
+    "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
+    "${TS_ARGV[@]}" <<'PY'
+import hashlib, json, os, sys
+layout, kv, chunk, recipe, common, gpu_ids, rejected, decode, *rest = sys.argv[1:]
+requested, aux, server_env, fusion, petit, record_only, argv = (
+    rest[:5], rest[5], rest[6], rest[7], rest[8], rest[9], rest[10:])
+digest = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+pc, nan, seqs, graph, length, dp, cap = decode.split()
+names = ("prefix_caching", "nan_detection", "max_num_seqs", "cudagraph_max_bs", "max_model_len")
+# variant_id names only what differs from the recipe's defaults, so earlier ids are unchanged.
+extra = "".join(f",{n}={v}" for n, v, r in zip(names, (pc, nan, seqs, graph, length), requested)
+                if r not in ("off", "default"))
+variant = {"kv_cache_dtype": kv, "prefill_chunk": int(chunk), "prefix_caching": pc,
+           "nan_detection": nan, "max_num_seqs": int(seqs), "cudagraph_max_bs": int(graph),
+           "max_model_len": int(length), "data_parallel_size": int(dp),
+           "max_num_seqs_per_rank": int(seqs) // int(dp),
+           "cudagraph_max_bs_per_rank": int(cap)}
+# env: every variable recipe_main exports (RECIPE_SERVER_ENV), in export order. Variants among
+# them are named in variant and variant_id only when on; the Gluon Petit backend's fixed
+# TOKENSPEED_JIT_COMPILE_CHECK=off is not a variant, so it appears in env only.
+env = {"HIP_VISIBLE_DEVICES": gpu_ids or None}
+env.update(item.split("=", 1) for item in server_env.splitlines() if item)
+if aux == "on":
+    variant["petit_shared_expert_aux_stream"] = "on"
+    extra += ",petit_shared_expert_aux_stream=on"
+# Petit fusion switches: named only when not at their default (earlier ids unchanged); a named set
+# first, then every switch it resolved to, in the recipe's export order.
+if fusion != "none":
+    variant["petit_fusion"] = fusion
+    extra += f",petit_fusion={fusion}"
+for item in petit.splitlines():
+    if item:
+        key, value = item.split("=", 1)
+        variant[key] = value
+        extra += f",{key}={value}"
+# the observability variants' per-run endpoint and address: in variant only (toolkit port; none when off)
+for item in record_only.splitlines():
+    if item:
+        key, value = item.split("=", 1)
+        variant[key] = value
+print(json.dumps({
+    "schema_version": 1,
+    "layout": layout,
+    "variant": variant,
+    "variant_id": f"kv={kv},chunk={chunk}{extra}",
+    "recipe": os.path.abspath(recipe), "recipe_sha256": digest(recipe),
+    "common": os.path.abspath(common), "common_sha256": digest(common),
+    "env": env,
+    "rejected_at_e8fd096e": rejected or None,
+    "argv": argv,
+}, separators=(",", ":")))
+PY
+}
+
+# recipe_main SELF [--print-argv]
+recipe_main() {
+  local self="$1"
+  shift
+  local print="${RECIPE_PRINT_ARGV:-0}"
+  if (($# > 0)); then
+    [[ "$1" == --print-argv && $# -eq 1 ]] || recipe_die "usage: $(basename "${self}") [--print-argv]"
+    print=1
+  fi
+  : "${RECIPE_LAYOUT:?layout recipe must set RECIPE_LAYOUT}"
+  recipe_apply_variant
+  if [[ "${print}" == 1 ]]; then
+    recipe_json "${self}"
+    exit 0
+  fi
+  : "${TS_BIN:?set TS_BIN to the ts executable in the pinned runtime}"
+  : "${GPU_IDS:?set GPU_IDS to the admitted physical GPU IDs}"
+  if [[ -n "${RECIPE_LAYOUT_REJECTED}" && "${RECIPE_FORCE_REJECTED:-0}" != 1 ]]; then
+    recipe_die "layout rejected at TokenSpeed e8fd096e: ${RECIPE_LAYOUT_REJECTED} (set RECIPE_FORCE_REJECTED=1 to start anyway)"
+  fi
+  export HIP_VISIBLE_DEVICES="${GPU_IDS}"
+  unset "${RECIPE_UNSET_ENV[@]}"
+  ((${#RECIPE_SERVER_ENV[@]} == 0)) || export "${RECIPE_SERVER_ENV[@]}"
+  echo "recipe-resolved $(recipe_json "${self}")" >&2
+  exec "${TS_BIN}" "${TS_ARGV[@]}"
+}

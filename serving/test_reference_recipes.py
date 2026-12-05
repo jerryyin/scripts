@@ -19,6 +19,8 @@ import unittest
 from pathlib import Path
 
 RECIPES = Path(__file__).resolve().parent / "recipes" / "deepseek-v4.1-flash"
+# the reference engines' recipes; TokenSpeed's port beside them is test_tokenspeed_recipes.py's
+REFERENCE_ENGINES = ("vllm-", "sglang-")
 CONCS = {
     "sglang-dspark5-tp2.sh": (1, 2, 4, 8, 16, 32, 64),
     "sglang-dspark5-tp4.sh": (1, 2, 4, 8, 16),
@@ -124,7 +126,8 @@ class ReferenceRecipeTest(unittest.TestCase):
         """RECIPE_STATE_DIR: off by default (no "state" in the record, which is the published recipe's); set to an
         absolute directory, argv, env and variant unchanged and the record's "state" names every engine state and
         cache variable below it; a relative directory or / is refused."""
-        for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh") if not p.name.endswith("-common.sh")):
+        for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh")
+                           if not p.name.endswith("-common.sh") and p.name.startswith(REFERENCE_ENGINES)):
             conc = {"vllm-dspark5-dp2.sh": "256", "vllm-dspark5-dep8.sh": "256",
                     "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
             with self.subTest(name=name):
@@ -356,7 +359,7 @@ class StartRuleTest(unittest.TestCase):
     def test_every_layout_consumes_gpu_ids_and_parses(self) -> None:
         """manage_server.py start's rules for a command file: bash -n, names GPU_IDS, no fixed HIP_VISIBLE_DEVICES."""
         for path in sorted(RECIPES.glob("*-dspark5-*.sh")):
-            if path.name.endswith("-common.sh"):
+            if path.name.endswith("-common.sh") or not path.name.startswith(REFERENCE_ENGINES):
                 continue
             with self.subTest(recipe=path.name):
                 self.assertEqual(subprocess.run(["bash", "-n", str(path)]).returncode, 0)
