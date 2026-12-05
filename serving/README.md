@@ -121,12 +121,12 @@ in %; n = points with a calibration partner; P90 TTFT and median ITL uncalibrate
 Regimes (r9-b-records, from the server logs): **2gpu-healthy** TokenSpeed on 2 GPUs at C=64-128, queues short or
 none; **2gpu-queueing** C=256-384, KV pool filling through the hour, r9-c384 saturated (prefill-bound, Mix rounds only);
 **ep-healthy** DP4EP4 / DP8EP8 at C=512-1024, queueing but not collapsing (44-112 decode rows per Mix round);
-**8gpu-collapsing** DEP8 C=1024 baseline, 2-9 decode rows per round while ~195 requests per rank wait; **reference**
+**8gpu-collapsing** DEP8 C=1024 baseline, 1-9 decode rows per Mix round while ~195 requests per rank wait; **reference**
 vLLM and SGLang at C=64-384. Low against high concurrency: on two GPUs the 2,400 s window's worst rises from 5.3 %
 (C <= 128) to 7.1 % (C >= 256) and the 1,800 s window's from 8.4 % to 14.8 %: the queueing servers keep filling
 their KV pool and prefix cache until 1,800-2,100 s. Healthy against collapsing: the collapsing point's throughput is
-7.6 % low uncalibrated and has no partner to calibrate it; its P90 interactivity is right within 0.5 % from the first
-minutes (its few running requests decode at full speed).
+7.6 % low uncalibrated and has no partner to calibrate it; its P90 interactivity is within 3 % of the hour from the
+first 300 s (r9-b-records) and within 0.5 % at 1,800-2,400 s (its few running requests decode at full speed).
 
 **GPU time per regime** (mean over the evidence's points; a probe is its full point's lease less the profile not run):
 
