@@ -342,6 +342,38 @@ def word_tokenizer(path):
     return path
 
 
+def test_agentx_bank_composes_separated_blocks(tmp_path, monkeypatch) -> None:
+    pool = list(range(1, 201))
+    toks = step_proxy.compose_blocks(pool, 0, "k", 130, 64)
+    # blocks of 64: the separation token, then 63 contiguous pool tokens (wrapping at the pool's end)
+    assert len(toks) == 130 and [i for i, t in enumerate(toks) if t == 0] == [0, 64, 128]
+    for start, end in ((1, 64), (65, 128), (129, 130)):
+        run = toks[start:end]
+        assert all((b - a) % 200 == 1 for a, b in zip(run, run[1:])), run
+    assert toks == step_proxy.compose_blocks(pool, 0, "k", 130, 64)
+    assert toks != step_proxy.compose_blocks(pool, 0, "k2", 130, 64)
+    assert step_proxy.compose_blocks(pool, None, "k", 70, 64)[:64] == toks[1:64] + [toks[63] % 200 + 1]
+    calls = []
+
+    def pool_fn(tokenizer_dir, seed):
+        calls.append((tokenizer_dir, seed))
+        return pool, 0, "test"
+    tok = word_tokenizer(tmp_path / "tokenizer.json")
+    bank = step_proxy.Bank(str(tok), None, 0, "agentx", 7, 64, pool_fn=pool_fn)
+    assert calls == [(str(tmp_path), 7)]
+    assert bank.describe() == {"bank": "agentx", "files": 0, "bank_tokens": 200, "bank_seed": 7, "block_tokens": 64,
+                               "block_separation_token": 0, "agentx_harness": "test"}
+    text = bank.prompt("k", 138)
+    assert text.startswith("[k]\n") and text == bank.prompt("k", 138)
+    # the separation token stays in the text (decoded with skip_special_tokens=False)
+    assert text.split("\n", 1)[1].split()[0] == "[UNK]"
+    # drive's source bank needs a corpus
+    import pytest
+    with pytest.raises(SystemExit):
+        step_proxy.main(["drive", "--spec", str(SPEC), "--out", str(tmp_path / "o"), "--base-url", "http://x:1",
+                         "--log", str(tmp_path / "log"), "--tokenizer", str(tok)])
+
+
 def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
     spec = json.loads(SPEC.read_text())
     spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
