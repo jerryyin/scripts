@@ -1360,3 +1360,26 @@ def test_step_kinds_trace_part_model_and_spec(tmp_path) -> None:
                           "--spec-point", f"cut={sums}"], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     assert spec2.read_bytes() == spec.read_bytes()
+
+
+def test_step_kinds_spec_finished_fallback() -> None:
+    """Without spans a mixed kind has no prompt length or hit share; --step-kinds-finished-fallback takes them (and a
+    missing decode context) from the window's finished requests and names the source; with spans nothing changes."""
+    e2e = load("e2e_decompose.py")
+    res, _ = _step_kinds_fixture(e2e, spans=False)
+    meta = {"engine": "tokenspeed", "commit": "a" * 40, "configuration": "c.json", "configuration_sha256": "0" * 64,
+            "layout": {"dp": 2, "ep": 2, "gpus": 2}, "chunk_tokens": 2560, "acceptance_forced": 3.51, "sources": []}
+    plain = {k["name"]: k for k in e2e.step_kinds_spec(res, meta)["kinds"]}
+    assert plain["mix-d20-39-c64k-128k"]["prefill_prompt_tokens"] is None
+    res["kinds"]["mix-d20-39-c64k-128k"]["decode_context_tokens"] = e2e._dist([])  # as a run without Decode lines
+    fb = {k["name"]: k for k in e2e.step_kinds_spec(res, meta, finished_fallback=True)["kinds"]}
+    mk = fb["mix-d20-39-c64k-128k"]
+    f = res["finished_requests"]
+    assert mk["prefill_prompt_tokens"] == round((50744 + 9639) / 2) and mk["prefill_prefix_hit_share"] == round(
+        f["prefix_hit_share"], 4)
+    assert "2 finished requests" in mk["prefill_prompt_source"]
+    assert mk["decode_context_tokens"] == round((50744 + 9639) / 2) and "decode_context_source" in mk
+    dk = fb["dec-g64-c64k-128k"]
+    assert dk["prefill_prompt_tokens"] == 0 and "prefill_prompt_source" not in dk and "decode_context_source" not in dk
+    with_spans, _ = _step_kinds_fixture(e2e)
+    assert e2e.step_kinds_spec(with_spans, meta, finished_fallback=True) == e2e.step_kinds_spec(with_spans, meta)
