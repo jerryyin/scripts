@@ -82,6 +82,9 @@ owner of server start/stop and of the serving job. Its differences from that fil
   endpoint is refused).
 - stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
   server's GPUs (vram_release in server.json and the stop result).
+- Lease grace (LEASE_GRACE_RULE): under gpu-lease (GPU_LEASE_GRACE_FILE), a client of run with a deadline or a stall
+  watchdog touches the grace file every LEASE_GRACE_REFRESH_SECONDS while it runs, so a client post-processing after
+  its profile with the server idle is not stopped by the lease's idle watchdog (the client's lease_grace record).
 """
 
 from __future__ import annotations
@@ -1532,6 +1535,17 @@ def _stop_client_group(process: subprocess.Popen) -> None:
 
 
 SERVER_POLL_SECONDS = 5.0  # how often a running client checks that the server's process group lives
+LEASE_GRACE_ENV = "GPU_LEASE_GRACE_FILE"  # gpu-lease's grace file: touching it restarts the lease's idle grace
+LEASE_GRACE_REFRESH_SECONDS = 30.0  # how often a running client touches it (the lease stops a job idle for 120 s)
+LEASE_GRACE_RULE = (
+    "Under gpu-lease (GPU_LEASE_GRACE_FILE in manage_server's environment), every client of run, measured or not, "
+    "touches the grace file when it starts and every LEASE_GRACE_REFRESH_SECONDS while it runs (clients run only "
+    "after the server answered its readiness URL), so the lease's idle watchdog (0 % busy for 120 s) does not stop "
+    "a job whose server is idle while its client post-processes (AIPerf's export and InferenceX's aggregate after "
+    "a full profile take minutes at C=1024). It is bounded: only a client with a deadline (--deadline-utc, which "
+    "stops it) or a stall watchdog (--stall-seconds, which stops it when no server log grows) refreshes, never past "
+    "the deadline; a client with neither is left to the idle watchdog. The client's record says so (lease_grace)."
+)
 
 
 class ServerDied(Exception):
@@ -1561,6 +1575,7 @@ def _run_client(
     server's logs and --stall-seconds), a client during which no log grew for that long is stopped, recorded
     as stopped "server-stalled" with server_stalled_at and the logs' last growth."""
     record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
+    grace = _LeaseGrace(os.environ.get(LEASE_GRACE_ENV) or None, deadline, stall is not None)
     stdout_path = run_dir / f"client-{index}.stdout.log"
     stderr_path = run_dir / f"client-{index}.stderr.log"
     record.update({"stdout_log": str(stdout_path), "stderr_log": str(stderr_path)})
@@ -1574,10 +1589,11 @@ def _run_client(
             start_new_session=True,
         )
         sizes, grew_at = (_log_sizes(stall[0]), time.monotonic()) if stall else ((), 0.0)
+        grace.refresh()
         try:
             while True:
                 timeout = None if deadline is None else max(0.0, deadline - time.time())
-                if server_group is not None or stall:
+                if server_group is not None or stall or grace.refreshing:
                     timeout = SERVER_POLL_SECONDS if timeout is None else min(timeout, SERVER_POLL_SECONDS)
                 try:
                     record["rc"] = process.wait(timeout=timeout)
@@ -1585,6 +1601,7 @@ def _run_client(
                 except subprocess.TimeoutExpired:
                     if deadline is not None and time.time() >= deadline:
                         raise
+                    grace.refresh()
                     if server_group is not None:
                         # the server leads its own group (start_new_session) as this process's child: reap
                         # it if it exited, or the zombie keeps its group alive
@@ -1615,12 +1632,53 @@ def _run_client(
                 else str(error)
             )
             record["finished_at"] = utc_now()
+            grace.note(record)
             if isinstance(error, RunInterrupted):
                 record["interrupted"] = True
                 raise RunInterrupted(str(error), record) from error
             return record
     record["finished_at"] = utc_now()
+    grace.note(record)
     return record
+
+
+class _LeaseGrace:
+    """LEASE_GRACE_RULE for one client: touch FILE (None: not under gpu-lease, nothing done or recorded) at most every
+    LEASE_GRACE_REFRESH_SECONDS while a client bounded by DEADLINE (epoch seconds) or a stall watchdog runs."""
+
+    def __init__(self, path: str | None, deadline: float | None, stalled: bool) -> None:
+        self.path, self.deadline = path, deadline
+        self.refreshing = path is not None and (deadline is not None or stalled)
+        self.refreshes, self.first_at, self.last_at, self.last, self.error = 0, None, None, None, None
+
+    def refresh(self) -> None:
+        if not self.refreshing or (self.deadline is not None and time.time() >= self.deadline):
+            return
+        if self.last is not None and time.monotonic() - self.last < LEASE_GRACE_REFRESH_SECONDS:
+            return
+        self.last = time.monotonic()
+        try:
+            Path(self.path).touch(exist_ok=True)
+        except OSError as error:
+            self.error = f"{type(error).__name__}: {error}"
+            return
+        self.refreshes += 1
+        self.last_at = utc_now()
+        self.first_at = self.first_at or self.last_at
+
+    def note(self, record: dict) -> None:
+        if self.path is None:
+            return
+        record["lease_grace"] = {
+            "file": self.path,
+            "refreshing": self.refreshing,
+            "refresh_seconds": LEASE_GRACE_REFRESH_SECONDS,
+            "refreshes": self.refreshes,
+            "first_refresh_at": self.first_at,
+            "last_refresh_at": self.last_at,
+            **({"error": self.error} if self.error else {}),
+            **({} if self.refreshing else {"reason": "no deadline and no stall watchdog: left to the lease's idle watchdog"}),
+        }
 
 
 def _measure_results(args: argparse.Namespace, name: str) -> list[Path]:
