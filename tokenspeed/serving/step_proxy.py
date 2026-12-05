@@ -1,0 +1,986 @@
+#!/usr/bin/env python3
+"""The step-kind proxy: a TokenSpeed server driven through the step kinds of a step-proxy spec, without a serving
+load's warm-up, its time per step kind read from the server log, and a fix's full-run throughput change estimated
+from the kinds' shares.
+
+A step-proxy spec (`step-proxy-spec/1`, SPEC_KEYS / KIND_KEYS) describes a full run's step kinds: per kind its type
+(mixed: decode rows beside a prompt chunk; decode: decode rows only; prefill: a prompt chunk only), its share of rank
+time, the decode requests per attention-DP rank and their KV context, the prompt tokens a round computes, the prompt
+length and prefix-cache hit share of the prompts it prefills, and its measured step time.
+
+usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
+           the spec on another layout: per-rank values are kept (a kind is per rank), the layout is replaced and
+           the source named (scaled_from); e.g. a DEP8 spec as a DP4EP4 screen
+       step_proxy.py plan SPEC [--context-tol 0.10]
+           the run plan (plan()) as JSON: the decode-request groups (kinds whose decode context is within
+           --context-tol share one group of distinct requests, sized by its largest kind), the order of the kinds,
+           the stream of each kind with prompt tokens, and the prompt tokens filled per rank
+       step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR --corpus PATH [--corpus PATH ...] [--model NAME]
+                    [--base-url URL] [--log SERVER_STDERR_LOG] [options]
+           runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
+           MANAGE_SERVER_STATE_FILE, whose stderr_log is the default --log; the server must log every round:
+           --decode-log-interval 1, amd-tracking RECIPE_DECODE_LOG_INTERVAL=1), in phases written to DIR/phases.json:
+           route   one probe request at a time with X-Correlation-ID candidates until every attention-DP rank has
+                   one (the rank is the one whose batch line the probe made); TokenSpeed's recipes with
+                   RECIPE_SESSION_AFFINITY=correlation-id start SMG with --grouped-dp-sticky hash
+                   --routing-key-headers x-correlation-id, which pins every request carrying one ID to the rank its
+                   hash picks, so every later request of a rank carries that rank's ID
+           fill    every distinct prompt of the plan, sent once with max_tokens 1 (prefill only), so the prefix
+                   cache holds its pages: each group's decode requests (one distinct prompt each: the sparse
+                   attention and the CSA2 indexer read each request's own KV pages, so requests that shared pages
+                   could run cache-resident and faster than a full run) and each mixed or prefill kind's shared
+                   prefix of hit x prompt tokens (one per rank)
+           per group: ramp  the group's decode requests (streamed, ignore_eos, temperature 0, max_tokens
+                   --max-tokens) re-sent with the filled prompts (prefix-cache hits: only the last partial page is
+                   prefilled), until every rank's Decode lines hold them
+           per kind, largest decode count first: the decode requests beyond the kind's are cancelled (the client
+                   closes the stream; the server aborts the request), a mixed or prefill kind's stream starts (per
+                   rank --stream-inflight requests in flight, each the rank's cached prefix plus a distinct suffix of
+                   (1 - hit) x prompt tokens, max_tokens 1, so every round of every rank has a prompt chunk); then
+                   establish  until each rank's last --establish-rounds rounds match the kind (round_matches)
+                   hold       until each rank has --min-rounds matched rounds and --min-hold-seconds passed, or
+                              --max-hold-seconds passed: the kind's window
+           and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then a slice of the
+           token bank (the --corpus files, *.md *.py *.rs *.txt below a directory, in sorted order, up to
+           --corpus-max-bytes, encoded once with the tokenizer.json of --tokenizer) decoded back to text, starting
+           at an offset the key's hash picks; the key makes every prompt's first page distinct.
+       step_proxy.py measure --spec SPEC --log LOG --phases PHASES_JSON [--run-json RUN_JSON] [--lease-record DIR]
+                    [--out FILE]
+           per kind window of PHASES_JSON, the server log's rounds (batch_log.round_rows, every round logged) of
+           every rank, each checked against the kind (round_matches: line kind, decode rows, prompt tokens, decode
+           context and lockstep peers, within TOLERANCES), and over the matched rounds of all ranks the step time
+           p10 / median / p90 / mean (ms), with the matched fraction per rank, the composition achieved and the
+           wall time of every phase; --run-json (manage_server.py run.json: server start to its first client = load)
+           and --lease-record (board/leased-job.sh's record: lock-requested-utc to times.txt lock_acquired_utc =
+           lease wait) add the job's own phases
+       step_proxy.py estimate --spec SPEC (--before PROXY_JSON ... --after PROXY_JSON ... | --speedup KIND=S ...)
+                    [--touches KIND ...] [--stat median] [--json]
+           a fix's estimated full-run throughput change, estimate(): 1 / (1 - sum over the kinds k it touches of
+           share_of_rank_time_k x (1 - 1 / s_k)), s_k = kind k's proxy step time before / after (median over a
+           side's runs of each run's --stat); the kinds touched are --touches, else every kind with a speedup;
+           with two or more runs on a side, the range from the runs' spread (s_k from the slowest before over the
+           fastest after, and the reverse)
+
+The proxy's step times are screens, never a serving point. Every attention-DP round of TokenSpeed with expert
+parallelism runs the MoE token exchange across all EP ranks in lockstep, so a kind's step time is the full layout's
+only on the full layout; a scaled spec (scale) gives a screen of per-rank work.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import datetime as dt
+import glob
+import hashlib
+import http.client
+import json
+import os
+import socket
+import statistics
+import sys
+import threading
+import time
+import urllib.parse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import batch_log  # noqa: E402
+from batch_log import percentile  # noqa: E402
+
+SPEC_SCHEMA = "step-proxy-spec/1"
+SPEC_KEYS = ("schema", "engine", "commit", "configuration", "configuration_sha256", "layout", "chunk_tokens",
+             "acceptance_forced", "verify_rows_per_request", "sources", "coverage", "lockstep", "kinds")
+KIND_KEYS = ("name", "type", "share_of_rank_time", "rounds_per_rank", "decode_requests_per_rank",
+             "decode_requests_per_rank_p10_p90", "decode_context_tokens", "decode_context_tokens_p10_p90",
+             "prefill_tokens_per_step", "prefill_requests_per_step", "prefill_prompt_tokens",
+             "prefill_prefix_hit_share", "measured_step_ms")
+KIND_TYPES = ("mixed", "decode", "prefill")
+LINE_KIND = {"mixed": "Mix", "decode": "Decode", "prefill": "Prefill"}
+
+# Composition a round must have to count as its kind (round_matches). decode rows: |rows - D| <= max(abs, rel x D);
+# prompt tokens (mixed, prefill): |tokens - spec| <= rel x spec; decode context (Decode lines' avg_seq_len):
+# |context - L| <= rel x L; lockstep: every other rank logged a line of the same kind within peer_tol_ms (mixed,
+# prefill) or no other rank logged a Prefill/Mix line (decode).
+TOLERANCES = {"decode_rows_rel": 0.10, "decode_rows_abs": 2, "prompt_tokens_rel": 0.25, "context_rel": 0.15,
+              "peer_tol_ms": 20.0}
+RESULT_SCHEMA = "step-proxy-result/1"
+PHASES_SCHEMA = "step-proxy-phases/1"
+
+
+# ------------------------------------------------------------------------------------------------ spec and plan
+
+def load_spec(path):
+    with open(path) as fh:
+        spec = json.load(fh)
+    check_spec(spec, path)
+    return spec
+
+
+def check_spec(spec, where="spec"):
+    if spec.get("schema") != SPEC_SCHEMA:
+        raise SystemExit(f"{where}: schema {spec.get('schema')!r}, expected {SPEC_SCHEMA!r}")
+    missing = [k for k in SPEC_KEYS if k not in spec]
+    if missing:
+        raise SystemExit(f"{where}: missing {missing}")
+    names = set()
+    for k in spec["kinds"]:
+        km = [x for x in KIND_KEYS if x not in k]
+        if km:
+            raise SystemExit(f"{where}: kind {k.get('name')!r} misses {km}")
+        if k["type"] not in KIND_TYPES:
+            raise SystemExit(f"{where}: kind {k['name']}: type {k['type']!r} not in {KIND_TYPES}")
+        if k["name"] in names:
+            raise SystemExit(f"{where}: kind {k['name']} given twice")
+        names.add(k["name"])
+        if k["type"] != "decode" and not k["prefill_tokens_per_step"]:
+            raise SystemExit(f"{where}: kind {k['name']} ({k['type']}) has no prefill_tokens_per_step")
+        if k["type"] == "prefill" and k["decode_requests_per_rank"]:
+            raise SystemExit(f"{where}: prefill kind {k['name']} has decode requests (a mixed kind)")
+    shares = sum(k["share_of_rank_time"] for k in spec["kinds"])
+    if shares > 1.0 + 1e-6:
+        raise SystemExit(f"{where}: kind shares sum to {shares} > 1")
+    return spec
+
+
+def scale_spec(spec, dp, ep, gpus, source=None):
+    out = json.loads(json.dumps(spec))
+    out["scaled_from"] = {"layout": spec["layout"], "source": source,
+                          "rule": "per-rank values kept; layout replaced (a screen of per-rank work)"}
+    out["layout"] = {"dp": dp, "ep": ep, "gpus": gpus}
+    return out
+
+
+def plan(spec, context_tol=0.10):
+    """Groups of distinct decode requests per rank, the kinds' order and streams, and the prompt tokens filled."""
+    kinds = sorted(spec["kinds"], key=lambda k: -k["decode_requests_per_rank"])
+    groups = []
+    for k in kinds:
+        d, ctx = int(round(k["decode_requests_per_rank"])), int(round(k["decode_context_tokens"] or 0))
+        if d == 0:
+            g = next((g for g in groups if g["decode_requests_per_rank"] == 0), None)
+            if g is None:
+                g = {"decode_requests_per_rank": 0, "context_tokens": 0, "kinds": []}
+                groups.append(g)
+        else:
+            g = next((g for g in groups if g["decode_requests_per_rank"] and
+                      abs(g["context_tokens"] - ctx) <= context_tol * ctx), None)
+            if g is None:
+                g = {"decode_requests_per_rank": d, "context_tokens": ctx, "kinds": []}
+                groups.append(g)
+        g["kinds"].append(k["name"])
+    for i, g in enumerate(groups):
+        g["name"] = f"g{i}"
+    streams = {}
+    for k in spec["kinds"]:
+        if k["type"] == "decode":
+            continue
+        p = int(round(k["prefill_prompt_tokens"]))
+        prefix = int(round(k["prefill_prefix_hit_share"] * p))
+        streams[k["name"]] = {"prompt_tokens": p, "prefix_tokens": prefix, "suffix_tokens": max(p - prefix, 1),
+                              "chunk_prompt_tokens": k["prefill_tokens_per_step"]}
+    by_name = {k["name"]: k for k in spec["kinds"]}
+    order = []
+    for g in groups:
+        for name in g["kinds"]:
+            k = by_name[name]
+            order.append({"kind": name, "type": k["type"], "group": g["name"],
+                          "decode_requests_per_rank": int(round(k["decode_requests_per_rank"])),
+                          "context_tokens": g["context_tokens"], "stream": streams.get(name)})
+    fill = sum(g["decode_requests_per_rank"] * g["context_tokens"] for g in groups) + \
+        sum(s["prefix_tokens"] for s in streams.values())
+    return {"context_tol": context_tol, "groups": groups, "order": order, "streams": streams,
+            "fill_prompt_tokens_per_rank": fill,
+            "fill_requests_per_rank": sum(g["decode_requests_per_rank"] for g in groups) + len(streams)}
+
+
+# ------------------------------------------------------------------------------------------- composition rule
+
+def kind_target(spec_kind):
+    """What a round of the kind holds on one rank: the spec's decode requests, prompt tokens and decode context."""
+    return {"line": LINE_KIND[spec_kind["type"]], "type": spec_kind["type"],
+            "decode_rows": int(round(spec_kind["decode_requests_per_rank"])),
+            "prompt_tokens": spec_kind["prefill_tokens_per_step"] if spec_kind["type"] != "decode" else 0,
+            "context_tokens": spec_kind["decode_context_tokens"] or 0}
+
+
+def round_matches(row, target, nranks, tol=TOLERANCES):
+    """(matched, reason) of one batch_log.round_rows row against a kind target (kind_target)."""
+    if row["step_ms"] is None:
+        return False, "no-next-line"
+    if row["kind"] != target["line"]:
+        return False, f"line-{row['kind']}"
+    d = target["decode_rows"]
+    if abs(row["decode_rows"] - d) > max(tol["decode_rows_abs"], tol["decode_rows_rel"] * d):
+        return False, "decode-rows"
+    if target["type"] != "decode":
+        p = target["prompt_tokens"]
+        if row["prompt_tokens"] is None or abs(row["prompt_tokens"] - p) > tol["prompt_tokens_rel"] * p:
+            return False, "prompt-tokens"
+        if row["peer_kinds"].get(target["line"], 0) < nranks - 1:
+            return False, "peers-not-lockstep"
+    else:
+        ctx = target["context_tokens"]
+        if ctx and row.get("avg_seq_len") is not None and abs(row["avg_seq_len"] - ctx) > tol["context_rel"] * ctx:
+            return False, "context"
+        if row["peer_kinds"].get("Prefill", 0) + row["peer_kinds"].get("Mix", 0) > 0:
+            return False, "peer-extend"
+    return True, "matched"
+
+
+def summary(values):
+    if not values:
+        return {"n": 0}
+    return {"n": len(values), "p10": percentile(values, 0.1), "median": statistics.median(values),
+            "p90": percentile(values, 0.9), "mean": statistics.fmean(values)}
+
+
+def iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_iso(text):
+    d = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------------------------------------- measure
+
+def measure_kind(rows, target, ranks, tol=TOLERANCES):
+    nranks = len(ranks)
+    per_rank = {r: {"rounds": 0, "matched": 0} for r in ranks}
+    reasons = collections.Counter()
+    steps, rank_steps = [], collections.defaultdict(list)
+    comp = collections.defaultdict(list)
+    for row in rows:
+        if row["rank"] not in per_rank or row["step_ms"] is None:
+            continue
+        per_rank[row["rank"]]["rounds"] += 1
+        ok, why = round_matches(row, target, nranks, tol)
+        reasons[why] += 1
+        if row["kind"] == target["line"]:
+            comp["decode_rows"].append(row["decode_rows"])
+            if target["type"] != "decode":
+                comp["prompt_tokens"].append(row["prompt_tokens"])
+                if row.get("cached_token"):
+                    comp["cached_tokens_first_chunk"].append(row["cached_token"])
+            elif row.get("avg_seq_len") is not None:
+                comp["context_tokens"].append(row["avg_seq_len"])
+        if ok:
+            per_rank[row["rank"]]["matched"] += 1
+            steps.append(row["step_ms"])
+            rank_steps[row["rank"]].append(row["step_ms"])
+    total = sum(v["rounds"] for v in per_rank.values())
+    matched = sum(v["matched"] for v in per_rank.values())
+    return {"step_ms": summary(steps),
+            "matched_rounds": matched, "rounds": total, "matched_fraction": matched / total if total else None,
+            "per_rank": {str(r): {**v, "matched_fraction": v["matched"] / v["rounds"] if v["rounds"] else None,
+                                  "step_ms_median": statistics.median(rank_steps[r]) if rank_steps[r] else None}
+                         for r, v in per_rank.items()},
+            "min_matched_rounds_per_rank": min((v["matched"] for v in per_rank.values()), default=0),
+            "reasons": dict(reasons),
+            "composition": {k: {"median": statistics.median(v), "p10": percentile(v, .1), "p90": percentile(v, .9)}
+                            for k, v in comp.items() if v}}
+
+
+def lease_wait(record_dir):
+    """Seconds from the lease request to the lock (board/leased-job.sh's record), with both times."""
+    try:
+        req = open(os.path.join(record_dir, "lock-requested-utc")).read().strip()
+        times = dict(line.split(None, 1) for line in open(os.path.join(record_dir, "times.txt")) if " " in line)
+        got = times["lock_acquired_utc"].strip()
+    except (OSError, KeyError, ValueError):
+        return None
+    req_t = parse_iso(req[:26] + "Z" if "." in req else req)
+    return {"requested_utc": req, "acquired_utc": got, "seconds": parse_iso(got) - req_t}
+
+
+def server_load(run_json):
+    """Seconds from manage_server.py run's start to its first client (the server's load to readiness)."""
+    with open(run_json) as fh:
+        run = json.load(fh)
+    clients = run.get("clients") or []
+    if not run.get("started_at") or not clients or not clients[0].get("started_at"):
+        return None
+    return {"started_utc": run["started_at"], "ready_utc": clients[0]["started_at"],
+            "seconds": parse_iso(clients[0]["started_at"]) - parse_iso(run["started_at"])}
+
+
+def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, events=None):
+    tol = dict(TOLERANCES, **(tol or phases.get("tolerances") or {}))
+    if events is None:
+        events = batch_log.load_events([log])
+    by_name = {k["name"]: k for k in spec["kinds"]}
+    ranks = [int(r) for r in phases["ranks"]]
+    verify = spec["verify_rows_per_request"]
+    kinds = {}
+    for ph in phases["phases"]:
+        if ph.get("type") != "kind":
+            continue
+        k = by_name[ph["kind"]]
+        start, end = parse_iso(ph["start_utc"]), parse_iso(ph["end_utc"])
+        rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3)
+        target = kind_target(k)
+        res = measure_kind(rows, target, ranks, tol)
+        ramp = next((p for p in phases["phases"] if p["name"] == f"ramp:{ph.get('group')}"), {})
+        kinds[k["name"]] = {"type": k["type"], "share_of_rank_time": k["share_of_rank_time"],
+                            "window_utc": [ph["start_utc"], ph["end_utc"]], "seconds": end - start,
+                            "target": target, "spec_measured_step_ms": k.get("measured_step_ms"),
+                            "group_context_tokens": ph.get("group_context_tokens"),
+                            "ramp_context_tokens_median": ramp.get("context_tokens_median"),
+                            "stream": ph.get("stream"),
+                            **{x: ph[x] for x in ("stream_requests_finished", "stream_prompt_tokens_median",
+                                                  "stream_cached_share") if x in ph}, **res}
+    wall = collections.OrderedDict()
+    if lease_record:
+        lw = lease_wait(lease_record)
+        if lw:
+            wall["lease_wait"] = lw
+    if run_json:
+        ld = server_load(run_json)
+        if ld:
+            wall["load"] = ld
+    for ph in phases["phases"]:
+        wall[ph["name"]] = {"start_utc": ph["start_utc"], "end_utc": ph["end_utc"],
+                            "seconds": parse_iso(ph["end_utc"]) - parse_iso(ph["start_utc"])}
+    if phases["phases"]:
+        wall["proxy_total"] = {"seconds": parse_iso(phases["phases"][-1]["end_utc"]) -
+                               parse_iso(phases["phases"][0]["start_utc"])}
+    return {"schema": RESULT_SCHEMA, "label": "screen: step-kind proxy (not a serving point)",
+            "spec": {"configuration": spec["configuration"], "commit": spec["commit"], "layout": spec["layout"],
+                     "scaled_from": spec.get("scaled_from"), "provisional": spec.get("provisional")},
+            "log": os.path.abspath(log) if log else None, "ranks": ranks, "tolerances": tol,
+            "routing": phases.get("routing"), "kinds": kinds, "wall": wall,
+            "fill": next((p for p in phases["phases"] if p["name"] == "fill"), None)}
+
+
+# ------------------------------------------------------------------------------------------------ estimate
+
+def estimate(spec, speedups, touches=None):
+    """1 / (1 - sum_k share_k x (1 - 1 / s_k)) over the kinds touched (default: every kind in speedups)."""
+    shares = {k["name"]: k["share_of_rank_time"] for k in spec["kinds"]}
+    touched = list(touches) if touches else list(speedups)
+    unknown = [k for k in touched if k not in shares]
+    if unknown:
+        raise SystemExit(f"kinds {unknown} are not in the spec ({sorted(shares)})")
+    missing = [k for k in touched if k not in speedups]
+    if missing:
+        raise SystemExit(f"no speedup for touched kinds {missing}")
+    terms = {k: shares[k] * (1.0 - 1.0 / speedups[k]) for k in touched}
+    saved = sum(terms.values())
+    if saved >= 1.0:
+        raise SystemExit(f"saved share {saved} >= 1: no finite estimate")
+    return {"throughput_ratio": 1.0 / (1.0 - saved), "saved_share": saved, "terms": terms,
+            "speedups": {k: speedups[k] for k in touched}, "shares": {k: shares[k] for k in touched}}
+
+
+def run_steps(paths, stat="median"):
+    """{kind: [the kind's step-time stat of each proxy run]} over proxy.json files."""
+    out = collections.defaultdict(list)
+    for p in paths:
+        with open(p) as fh:
+            res = json.load(fh)
+        for name, k in res["kinds"].items():
+            v = k["step_ms"].get(stat)
+            if v is not None:
+                out[name].append(v)
+    return out
+
+
+def estimate_from_runs(spec, before, after, touches=None, stat="median"):
+    b, a = run_steps(before, stat), run_steps(after, stat)
+    common = [k for k in b if k in a]
+    touched = list(touches) if touches else common
+    sp = {k: statistics.median(b[k]) / statistics.median(a[k]) for k in touched}
+    res = estimate(spec, sp, touched)
+    res["runs"] = {"before": list(before), "after": list(after), "stat": stat,
+                   "before_ms": {k: b[k] for k in touched}, "after_ms": {k: a[k] for k in touched}}
+    if any(len(b[k]) > 1 or len(a[k]) > 1 for k in touched):
+        lo = estimate(spec, {k: min(b[k]) / max(a[k]) for k in touched}, touched)["throughput_ratio"]
+        hi = estimate(spec, {k: max(b[k]) / min(a[k]) for k in touched}, touched)["throughput_ratio"]
+        res["range"] = [lo, hi]
+    return res
+
+
+# ------------------------------------------------------------------------------------------------- driving
+
+class Bank:
+    """Token bank of a text corpus and the prompt text of a key (a bracketed key line + a decoded bank slice)."""
+
+    def __init__(self, tokenizer_dir, corpus, max_bytes):
+        import tokenizers
+        path = tokenizer_dir if tokenizer_dir.endswith(".json") else os.path.join(tokenizer_dir, "tokenizer.json")
+        self.tok = tokenizers.Tokenizer.from_file(path)
+        files = []
+        for c in corpus:
+            if os.path.isdir(c):
+                files += sorted(p for p in glob.glob(os.path.join(c, "**", "*"), recursive=True)
+                                if p.endswith((".md", ".py", ".rs", ".txt")) and os.path.isfile(p))
+            else:
+                files.append(c)
+        text, used = [], 0
+        for p in files:
+            with open(p, errors="replace") as fh:
+                s = fh.read()
+            text.append(s)
+            used += len(s.encode())
+            if used >= max_bytes:
+                break
+        self.text = "".join(text)
+        self.ids = self.tok.encode(self.text, add_special_tokens=False).ids
+        self.files = len(text)
+
+    def prompt(self, key, n_tokens):
+        h = int(hashlib.sha256(key.encode()).hexdigest()[:12], 16)
+        off = h % len(self.ids)
+        n = max(n_tokens - 8, 1)
+        ids = (self.ids[off:off + n] if off + n <= len(self.ids)
+               else self.ids[off:] + (self.ids * (1 + n // len(self.ids)))[:n - (len(self.ids) - off)])
+        return f"[{key}]\n" + self.tok.decode(ids)
+
+
+class Server:
+    def __init__(self, base_url, model, timeout=3600.0):
+        u = urllib.parse.urlparse(base_url)
+        self.host, self.port, self.model, self.timeout = u.hostname, u.port or 80, model, timeout
+
+    def conn(self):
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+
+    def complete(self, prompt, cid, max_tokens=1):
+        """A non-streamed completion; returns (status, usage or error text, seconds)."""
+        body = json.dumps({"model": self.model, "prompt": prompt, "max_tokens": max_tokens, "temperature": 0,
+                           "ignore_eos": True})
+        t0 = time.time()
+        c = self.conn()
+        try:
+            c.request("POST", "/v1/completions", body, {"Content-Type": "application/json", "X-Correlation-ID": cid})
+            r = c.getresponse()
+            data = r.read()
+        finally:
+            c.close()
+        if r.status != 200:
+            return r.status, data[:500].decode(errors="replace"), time.time() - t0
+        return 200, json.loads(data).get("usage") or {}, time.time() - t0
+
+
+class Holder(threading.Thread):
+    """One decoding request held open: streamed, ignore_eos; cancel() closes the stream (the server aborts it)."""
+
+    def __init__(self, server, prompt_fn, cid, max_tokens):
+        super().__init__(daemon=True)
+        self.server, self.prompt_fn, self.cid, self.max_tokens = server, prompt_fn, cid, max_tokens
+        self.stop, self.conn = threading.Event(), None
+        self.status, self.chunks, self.error, self.done, self.first_chunk = None, 0, None, False, None
+
+    def run(self):
+        try:
+            body = json.dumps({"model": self.server.model, "prompt": self.prompt_fn(), "max_tokens": self.max_tokens,
+                               "temperature": 0, "ignore_eos": True, "stream": True})
+            self.conn = self.server.conn()
+            self.conn.request("POST", "/v1/completions", body,
+                              {"Content-Type": "application/json", "X-Correlation-ID": self.cid})
+            r = self.conn.getresponse()
+            self.status = r.status
+            if r.status != 200:
+                self.error = r.read()[:500].decode(errors="replace")
+                return
+            while not self.stop.is_set():
+                line = r.fp.readline()
+                if not line:
+                    break
+                if line.startswith(b"data:"):
+                    if b"[DONE]" in line:
+                        self.done = True
+                        break
+                    self.chunks += 1
+                    if self.first_chunk is None:
+                        self.first_chunk = time.time()
+        except Exception as exc:  # noqa: BLE001 (a cancelled stream ends in a socket error)
+            if not self.stop.is_set():
+                self.error = repr(exc)
+        finally:
+            if self.conn is not None:
+                self.conn.close()
+
+    def cancel(self):
+        self.stop.set()
+        try:
+            if self.conn is not None and self.conn.sock is not None:
+                self.conn.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+class Follower(threading.Thread):
+    """Batch events appended to the server log, parsed as they come (batch_log.LogTail, parse_line); touches the
+    lease's grace file (GPU_LEASE_GRACE_FILE) every 30 s while it runs."""
+
+    def __init__(self, log):
+        super().__init__(daemon=True)
+        self.tail, self.events, self.lock, self.stop, self.seen = batch_log.LogTail(log), [], threading.Lock(), \
+            threading.Event(), 0
+        self.grace = os.environ.get("GPU_LEASE_GRACE_FILE")
+        self.last_touch = 0.0
+
+    def run(self):
+        while not self.stop.is_set():
+            self.poll()
+            time.sleep(0.2)
+
+    def poll(self):
+        lines = self.tail.poll()
+        new = lines[self.seen:]
+        self.seen = len(lines)
+        evs = [e for e in (batch_log.parse_line(x) for x in new)
+               if e and e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"]]
+        with self.lock:
+            self.events.extend(evs)
+        if self.grace and time.time() - self.last_touch > 30:
+            try:
+                os.utime(self.grace, None)
+            except OSError:
+                pass
+            self.last_touch = time.time()
+
+    def since(self, t0):
+        with self.lock:
+            return [e for e in self.events if e["ts"] >= t0]
+
+
+class Driver:
+    def __init__(self, a, spec):
+        self.a, self.spec = a, spec
+        self.plan = plan(spec, a.context_tol)
+        self.tol = dict(TOLERANCES, peer_tol_ms=a.peer_tol_ms)
+        self.server = Server(a.base_url, a.model)
+        self.nranks = int(spec["layout"]["dp"])
+        self.phases, self.routing = [], None
+        self.nonce = a.nonce or dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S")
+        self.out = a.out
+        os.makedirs(self.out, exist_ok=True)
+        self.prefix_cache = {}
+        self.stream_count = collections.Counter()
+        self.stream_lock = threading.Lock()
+        self.stream_usage = collections.defaultdict(list)
+        self.errors = []
+
+    def note(self, msg):
+        print(f"[step_proxy {iso(time.time())}] {msg}", flush=True)
+
+    def phase(self, name, start, **extra):
+        p = {"name": name, "start_utc": iso(start), "end_utc": iso(time.time()), **extra}
+        self.phases.append(p)
+        self.save()
+        self.note(f"phase {name}: {time.time() - start:.1f} s")
+        return p
+
+    def save(self):
+        doc = {"schema": PHASES_SCHEMA, "spec_file": os.path.abspath(self.a.spec),
+               "spec_sha256": sha256_file(self.a.spec), "ranks": list(range(self.nranks)), "nonce": self.nonce,
+               "plan": self.plan, "tolerances": self.tol, "routing": self.routing, "phases": self.phases,
+               "errors": self.errors[:50], "argv": sys.argv}
+        tmp = os.path.join(self.out, "phases.json.tmp")
+        with open(tmp, "w") as fh:
+            json.dump(doc, fh, indent=1)
+        os.replace(tmp, os.path.join(self.out, "phases.json"))
+
+    # -- route
+    def route(self, fol):
+        t0 = time.time()
+        ids, probes = {}, []
+        for i in range(self.a.max_probes):
+            cid = f"step-proxy-{self.nonce}-{i}"
+            fol.poll()
+            mark = time.time()
+            status, usage, secs = self.server.complete(f"Probe {cid}: say one word.", cid, 1)
+            time.sleep(0.5)
+            fol.poll()
+            ranks = sorted({e["dp_rank"] for e in fol.since(mark - 0.05) if e["kind"] in ("Prefill", "Mix")})
+            probes.append({"cid": cid, "status": status, "ranks": ranks})
+            if status == 200 and len(ranks) == 1 and ranks[0] not in ids:
+                ids[ranks[0]] = cid
+            if len(ids) == self.nranks:
+                break
+        self.routing = {"mechanism": "X-Correlation-ID header; SMG --grouped-dp-sticky hash --routing-key-headers "
+                                     "x-correlation-id pins one ID to one attention-DP rank",
+                        "ids": {str(r): c for r, c in sorted(ids.items())}, "probes": len(probes),
+                        "probe_log": probes}
+        self.phase("route", t0, type="setup")
+        if len(ids) != self.nranks:
+            raise SystemExit(f"routing: found IDs for ranks {sorted(ids)} of {self.nranks} in {len(probes)} probes")
+        return ids
+
+    # -- prompts
+    def decode_key(self, g, r, j):
+        return f"{self.nonce} {g} rank{r} request{j}"
+
+    def prefix_text(self, kind, r):
+        key = (kind, r)
+        if key not in self.prefix_cache:
+            s = self.plan["streams"][kind]
+            self.prefix_cache[key] = self.bank.prompt(f"{self.nonce} {kind} rank{r} prefix", s["prefix_tokens"])
+        return self.prefix_cache[key]
+
+    def stream_text(self, kind, r, n):
+        s = self.plan["streams"][kind]
+        return self.prefix_text(kind, r) + "\n" + self.bank.prompt(f"{self.nonce} {kind} rank{r} turn{n}",
+                                                                    s["suffix_tokens"])
+
+    # -- fill
+    def fill(self, ids):
+        t0 = time.time()
+        tasks = []
+        for g in self.plan["groups"]:
+            for j in range(g["decode_requests_per_rank"]):
+                for r in range(self.nranks):
+                    tasks.append((r, lambda g=g, r=r, j=j: self.bank.prompt(self.decode_key(g["name"], r, j),
+                                                                           g["context_tokens"])))
+        for kind in self.plan["streams"]:
+            for r in range(self.nranks):
+                tasks.append((r, lambda kind=kind, r=r: self.prefix_text(kind, r)))
+        usage, failures = [], []
+
+        def one(task):
+            r, fn = task
+            status, u, secs = self.server.complete(fn(), ids[r], 1)
+            return r, status, u, secs
+        with concurrent.futures.ThreadPoolExecutor(self.a.fill_parallel * self.nranks) as ex:
+            for r, status, u, secs in ex.map(one, tasks):
+                if status == 200:
+                    usage.append(u)
+                else:
+                    failures.append({"rank": r, "status": status, "error": u})
+        prompt = [u.get("prompt_tokens") for u in usage if u.get("prompt_tokens") is not None]
+        cached = [((u.get("prompt_tokens_details") or {}).get("cached_tokens")) for u in usage]
+        p = self.phase("fill", t0, type="setup", requests=len(tasks), failed=len(failures),
+                       failures=failures[:10], prompt_tokens_total=sum(prompt),
+                       prompt_tokens_per_rank=sum(prompt) / self.nranks if prompt else None,
+                       prompt_tokens_median=statistics.median(prompt) if prompt else None,
+                       cached_tokens_total=sum(c for c in cached if c is not None)
+                       if any(c is not None for c in cached) else None)
+        if failures:
+            raise SystemExit(f"fill: {len(failures)} of {len(tasks)} requests failed: {failures[:3]}")
+        return p
+
+    # -- live composition
+    def wait_kind(self, fol, target, t_from, until_fn, timeout):
+        """Poll the log until until_fn(rows_by_rank) holds; returns rows_by_rank or None at timeout."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            fol.poll()
+            rows = batch_log.round_rows(fol.since(t_from), t_from, time.time() + 10,
+                                        self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3)
+            by_rank = collections.defaultdict(list)
+            for row in rows:
+                if row["step_ms"] is not None:
+                    by_rank[row["rank"]].append((row, round_matches(row, target, self.nranks, self.tol)[0]))
+            if until_fn(by_rank):
+                return by_rank
+            time.sleep(1.0)
+        return None
+
+    def last_reasons(self, fol, target, t_from, n=10):
+        """Per rank, why its last n rounds since t_from did or did not match (the record of a kind that did not form)."""
+        rows = batch_log.round_rows(fol.since(t_from), t_from, time.time() + 10,
+                                    self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3)
+        out = collections.defaultdict(list)
+        for row in rows:
+            out[str(row["rank"])].append(
+                [row["kind"], row["decode_rows"], row["prompt_tokens"], row.get("avg_seq_len"),
+                 round_matches(row, target, self.nranks, self.tol)[1]])
+        return {r: v[-n:] for r, v in out.items()}
+
+    def established(self, by_rank):
+        n = self.a.establish_rounds
+        return all(len(by_rank.get(r, [])) >= n and all(ok for _, ok in by_rank[r][-n:])
+                   for r in range(self.nranks))
+
+    # -- streams
+    def start_stream(self, kind, ids):
+        stop = threading.Event()
+        threads = []
+
+        def feed(r):
+            while not stop.is_set():
+                with self.stream_lock:
+                    n = self.stream_count[(kind, r)]
+                    self.stream_count[(kind, r)] += 1
+                try:
+                    status, u, secs = self.server.complete(self.stream_text(kind, r, n), ids[r], 1)
+                except Exception as exc:  # noqa: BLE001
+                    status, u = None, repr(exc)
+                if status == 200:
+                    self.stream_usage[kind].append(u)
+                else:
+                    self.errors.append({"stream": kind, "rank": r, "status": status, "error": str(u)[:300]})
+                    time.sleep(1.0)
+        for r in range(self.nranks):
+            for _ in range(self.a.stream_inflight):
+                t = threading.Thread(target=feed, args=(r,), daemon=True)
+                t.start()
+                threads.append(t)
+        return stop, threads
+
+    def stop_stream(self, stream, timeout=120.0):
+        """Stop a kind's stream and wait for its requests in flight, so none lands in the next kind's window."""
+        stream[1].set()
+        deadline = time.time() + timeout
+        for t in stream[2]:
+            t.join(max(deadline - time.time(), 0.0))
+
+    def run(self):
+        a = self.a
+        fol = Follower(a.log)
+        fol.start()
+        t0 = time.time()
+        self.bank = Bank(a.tokenizer, a.corpus, a.corpus_max_bytes)
+        self.phase("bank", t0, type="setup", files=self.bank.files, bank_tokens=len(self.bank.ids))
+        ids = self.route(fol)
+        self.fill(ids)
+        by_name = {k["name"]: k for k in self.spec["kinds"]}
+        stream = None
+        try:
+            for g in self.plan["groups"]:
+                holders = {r: [] for r in range(self.nranks)}
+                self.holders = holders
+                t0 = time.time()
+                n = g["decode_requests_per_rank"]
+                for j in range(n):
+                    for r in range(self.nranks):
+                        h = Holder(self.server, lambda g=g, r=r, j=j: self.bank.prompt(
+                            self.decode_key(g["name"], r, j), g["context_tokens"]), ids[r], a.max_tokens)
+                        h.start()
+                        holders[r].append(h)
+                ramp_ctx = None
+                if n:
+                    target = {"line": "Decode", "type": "decode", "decode_rows": n, "prompt_tokens": 0,
+                              "context_tokens": 0}
+                    got = self.wait_kind(fol, target, t0, self.established, a.ramp_timeout)
+                    if got is None:
+                        self.phase(f"ramp:{g['name']}", t0, type="setup", group=g["name"], established=False,
+                                   last_rounds=self.last_reasons(fol, target, t0))
+                        raise SystemExit(f"ramp {g['name']}: ranks did not reach {n} decoding requests in "
+                                         f"{a.ramp_timeout} s")
+                    ctx = [row["avg_seq_len"] for r in got for row, ok in got[r][-a.establish_rounds:] if ok]
+                    ramp_ctx = statistics.median(ctx) if ctx else None
+                self.phase(f"ramp:{g['name']}", t0, type="setup", group=g["name"], decode_requests_per_rank=n,
+                           context_tokens_median=ramp_ctx,
+                           holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
+                for name in g["kinds"]:
+                    k = by_name[name]
+                    d = int(round(k["decode_requests_per_rank"]))
+                    t0 = time.time()
+                    for r in range(self.nranks):
+                        while len(holders[r]) > d:
+                            holders[r].pop().cancel()
+                    if stream is not None and stream[0] != name:
+                        self.stop_stream(stream)
+                        stream = None
+                    if name in self.plan["streams"]:
+                        stop, threads = self.start_stream(name, ids)
+                        stream = (name, stop, threads)
+                    target = kind_target(k)
+                    got = self.wait_kind(fol, target, t0, self.established, a.establish_timeout)
+                    if got is None:
+                        self.phase(f"establish:{name}", t0, type="setup", established=False,
+                                   last_rounds=self.last_reasons(fol, target, t0))
+                        self.errors.append({"kind": name, "error": "not established"})
+                        self.note(f"kind {name} did not form within {a.establish_timeout} s; skipped")
+                        continue
+                    self.phase(f"establish:{name}", t0, type="setup", established=True)
+                    t1 = time.time()
+
+                    def held(by_rank, t1=t1):
+                        el = time.time() - t1
+                        if el >= a.max_hold_seconds:
+                            return True
+                        return el >= a.min_hold_seconds and all(
+                            sum(ok for _, ok in by_rank.get(r, [])) >= a.min_rounds for r in range(self.nranks))
+                    self.wait_kind(fol, target, t1, held, a.max_hold_seconds + 30)
+                    s = self.plan["streams"].get(name)
+                    self.phase(f"kind:{name}", t1, type="kind", kind=name, group=g["name"],
+                               decode_requests_per_rank=d, group_context_tokens=g["context_tokens"],
+                               stream=dict(s, inflight_per_rank=a.stream_inflight) if s else None,
+                               holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
+                if stream is not None:
+                    self.stop_stream(stream)
+                    stream = None
+                for hs in holders.values():
+                    for h in hs:
+                        h.cancel()
+        finally:
+            if stream is not None:
+                stream[1].set()
+            # on every exit, a failed ramp or kind included, cancel the held decode requests: a request left open
+            # when the process exits can stay queued in the server and decode on (ignore_eos, max_tokens) into the
+            # next client's windows
+            for hs in (getattr(self, "holders", None) or {}).values():
+                for h in hs:
+                    h.cancel()
+            fol.stop.set()
+        self.stream_summary()
+        self.save()
+
+    def stream_summary(self):
+        for kind, us in self.stream_usage.items():
+            p = [u.get("prompt_tokens") for u in us if u.get("prompt_tokens")]
+            c = [(u.get("prompt_tokens_details") or {}).get("cached_tokens") for u in us]
+            c = [x for x in c if x is not None]
+            for ph in self.phases:
+                if ph.get("kind") == kind:
+                    ph["stream_requests_finished"] = len(us)
+                    ph["stream_prompt_tokens_median"] = statistics.median(p) if p else None
+                    ph["stream_cached_share"] = (sum(c) / sum(p)) if c and p else None
+
+
+def state_log():
+    path = os.environ.get("MANAGE_SERVER_STATE_FILE")
+    if not path:
+        return None
+    with open(path) as fh:
+        return json.load(fh).get("stderr_log")
+
+
+# ------------------------------------------------------------------------------------------------- CLI
+
+def render_result(res):
+    lines = ["| kind | type | share | window s | matched / rounds | min matched a rank | step ms p10 | median | p90 "
+             "| mean | spec median | decode rows | prompt tokens | context |", "|" + "---|" * 14]
+    for name, k in res["kinds"].items():
+        s, c = k["step_ms"], k["composition"]
+        f = lambda v, d=1: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+        lines.append(
+            f"| {name} | {k['type']} | {k['share_of_rank_time']:.3f} | {k['seconds']:.1f} | {k['matched_rounds']} / "
+            f"{k['rounds']} ({f(k['matched_fraction'], 3)}) | {k['min_matched_rounds_per_rank']} | {f(s.get('p10'))} | "
+            f"{f(s.get('median'))} | {f(s.get('p90'))} | {f(s.get('mean'))} | "
+            f"{f((k.get('spec_measured_step_ms') or {}).get('median'))} | "
+            f"{f(c.get('decode_rows', {}).get('median'), 0)} | {f(c.get('prompt_tokens', {}).get('median'), 0)} | "
+            f"{f(c.get('context_tokens', {}).get('median'), 0)} |")
+    lines.append("")
+    lines.append("| phase | seconds |")
+    lines.append("|---|---|")
+    for name, w in res["wall"].items():
+        lines.append(f"| {name} | {w['seconds']:.1f} |")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    sc = sub.add_parser("scale")
+    sc.add_argument("spec")
+    sc.add_argument("--dp", type=int, required=True)
+    sc.add_argument("--ep", type=int, required=True)
+    sc.add_argument("--gpus", type=int, required=True)
+    sc.add_argument("--out", required=True)
+    pl = sub.add_parser("plan")
+    pl.add_argument("spec")
+    pl.add_argument("--context-tol", type=float, default=0.10)
+    dr = sub.add_parser("drive")
+    dr.add_argument("--spec", required=True)
+    dr.add_argument("--out", required=True, help="directory for phases.json and proxy.json")
+    dr.add_argument("--base-url", default=os.environ.get("SERVER_BASE_URL"))
+    dr.add_argument("--log", help="server log with the batch lines (default: MANAGE_SERVER_STATE_FILE's stderr_log)")
+    dr.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash", help="served model name")
+    dr.add_argument("--tokenizer", required=True, help="checkpoint directory (tokenizer.json) or the file")
+    dr.add_argument("--corpus", action="append", required=True, help="text file or directory (repeatable)")
+    dr.add_argument("--corpus-max-bytes", type=int, default=16_000_000)
+    dr.add_argument("--context-tol", type=float, default=0.10)
+    dr.add_argument("--peer-tol-ms", type=float, default=TOLERANCES["peer_tol_ms"])
+    dr.add_argument("--max-probes", type=int, default=64)
+    dr.add_argument("--fill-parallel", type=int, default=4, help="fill requests in flight per rank")
+    dr.add_argument("--max-tokens", type=int, default=65536, help="max_tokens of a held decode request")
+    dr.add_argument("--stream-inflight", type=int, default=4,
+                    help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
+                         "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--establish-rounds", type=int, default=5)
+    dr.add_argument("--establish-timeout", type=float, default=300.0)
+    dr.add_argument("--ramp-timeout", type=float, default=900.0)
+    dr.add_argument("--min-rounds", type=int, default=200)
+    dr.add_argument("--min-hold-seconds", type=float, default=20.0)
+    dr.add_argument("--max-hold-seconds", type=float, default=90.0)
+    dr.add_argument("--nonce", help="prompt key prefix (default: the start time)")
+    me = sub.add_parser("measure")
+    me.add_argument("--spec", required=True)
+    me.add_argument("--log", required=True)
+    me.add_argument("--phases", required=True)
+    me.add_argument("--run-json")
+    me.add_argument("--lease-record")
+    me.add_argument("--out")
+    es = sub.add_parser("estimate")
+    es.add_argument("--spec", required=True)
+    es.add_argument("--before", action="append", default=[])
+    es.add_argument("--after", action="append", default=[])
+    es.add_argument("--speedup", action="append", default=[], metavar="KIND=S")
+    es.add_argument("--touches", action="append", default=[], metavar="KIND")
+    es.add_argument("--stat", default="median", choices=("median", "mean", "p10", "p90"))
+    es.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.mode == "scale":
+        spec = load_spec(a.spec)
+        out = scale_spec(spec, a.dp, a.ep, a.gpus, {"file": os.path.basename(a.spec), "sha256": sha256_file(a.spec)})
+        with open(a.out, "w") as fh:
+            json.dump(out, fh, indent=1)
+            fh.write("\n")
+        return 0
+    if a.mode == "plan":
+        print(json.dumps(plan(load_spec(a.spec), a.context_tol), indent=1))
+        return 0
+    if a.mode == "drive":
+        spec = load_spec(a.spec)
+        a.log = a.log or state_log()
+        if not a.base_url or not a.log:
+            ap.error("drive needs --base-url and --log (or SERVER_BASE_URL and MANAGE_SERVER_STATE_FILE)")
+        d = Driver(a, spec)
+        d.run()
+        with open(os.path.join(a.out, "phases.json")) as fh:
+            phases = json.load(fh)
+        res = measure(spec, a.log, phases)
+        with open(os.path.join(a.out, "proxy.json"), "w") as fh:
+            json.dump(res, fh, indent=1)
+        print(render_result(res))
+        return 0 if res["kinds"] and not d.errors else 1
+    if a.mode == "measure":
+        spec = load_spec(a.spec)
+        with open(a.phases) as fh:
+            phases = json.load(fh)
+        res = measure(spec, a.log, phases, a.run_json, a.lease_record)
+        if a.out:
+            with open(a.out, "w") as fh:
+                json.dump(res, fh, indent=1)
+        print(render_result(res))
+        return 0
+    if a.mode == "estimate":
+        spec = load_spec(a.spec)
+        if a.speedup:
+            sp = {}
+            for x in a.speedup:
+                k, _, v = x.partition("=")
+                sp[k] = float(v)
+            res = estimate(spec, sp, a.touches or None)
+        elif a.before and a.after:
+            res = estimate_from_runs(spec, a.before, a.after, a.touches or None, a.stat)
+        else:
+            ap.error("estimate needs --speedup KIND=S, or --before and --after proxy runs")
+        if a.json:
+            print(json.dumps(res, indent=1))
+        else:
+            for k in res["terms"]:
+                print(f"{k}: share {res['shares'][k]:.4f} x (1 - 1/{res['speedups'][k]:.4f}) = {res['terms'][k]:.5f}")
+            rng = f" (range {res['range'][0]:.4f} - {res['range'][1]:.4f})" if "range" in res else ""
+            print(f"estimated full-run throughput change: x{res['throughput_ratio']:.4f}{rng}")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
