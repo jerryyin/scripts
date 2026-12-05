@@ -206,7 +206,8 @@ model and fit.
     whose lines are all one class); decode-only kinds `dec-gE-cCTX` by the padded graph batch of the rank with the most
     requests (`--step-kinds-decode-edges`, the server's `--cudagraph-capture-sizes`) and its context bucket; mixed kinds
     `mix-dLO-HI-cCTX` by the ranks' median decode requests (`--step-kinds-mix-edges`) and the largest context (a Mix
-    line's context is the rank's Decode lines' `avg_seq_len` interpolated in time);
+    line's context is the rank's Decode lines' `avg_seq_len` interpolated in time, from Decode lines within
+    `--step-kinds-context-age-s`, default 300 s);
   - per class and kind: rounds, share of rank time, step ms p10/median/p90/mean, decode requests per rank (and on the
     busiest rank), their context, verify rows (`--verify-rows`, 6 for DSpark 5), prompt tokens computed per rank-step
     (`#new-token` less the verify rows) and prefill requests (`#new-seq`), running and queue; with

@@ -1893,7 +1893,7 @@ def _ctx_label(n):
     return "cnone" if n is None else "c" + ctx_bucket(n)
 
 
-def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_age_s=30.0):
+def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_age_s=300.0):
     """The attention-DP rounds dispatched in window=(t0, t1): every rank's Prefill/Mix/Decode lines paired into rounds
     (batch_log.prefill_round_clusters: a rank's line within tol_s of the round's first line; the ranks dispatch a round
     within a millisecond of each other). A round's time is the gap between two round dispatches: TokenSpeed writes a
@@ -2100,7 +2100,7 @@ def trace_decode_share(trace, decode, prompt, verify_rows=6):
 
 def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
                mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
-               interval=1, kinds_from=None):
+               interval=1, kinds_from=None, max_context_age_s=300.0):
     """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
     jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
     covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
@@ -2111,7 +2111,7 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
     records (scheduled, prompt, cached) to assign each prefilled request to the round that took its first chunk (the
     last round dispatched at or before its `scheduled` event, or the next non-decode round); finished: request_lines finished events (prompt and cached tokens of the window, by class
     only). kinds_from: another result's kind names, to give this window's shares of them (a cross-check)."""
-    rounds = [r for r in step_rounds(events, window, tol_s, lag, verify_rows) if r["ms"] is not None]
+    rounds = [r for r in step_rounds(events, window, tol_s, lag, verify_rows, max_context_age_s) if r["ms"] is not None]
     span_s = window[1] - window[0]
     ranks = sorted({k for r in rounds for k in r["ranks"]})
     for r in rounds:
@@ -2180,7 +2180,7 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
                        "kind_share": {k: sum(r["ms"] for r in rs if r["kind"] == k) / 1e3 / s3 for k in chosen},
                        "kind_step_ms_median": {k: percentile([r["ms"] for r in rs if r["kind"] == k], .5) for k in chosen}})
     # the one-round lag: the gap after the first mixed round that follows a decode round
-    allr = step_rounds(events, window, tol_s, 0, verify_rows)
+    allr = step_rounds(events, window, tol_s, 0, verify_rows, max_context_age_s)
     g0, g1 = [], []
     for i in range(1, len(allr) - 2):
         if joint_class(allr[i]["ranks"]) == "mixed" and joint_class(allr[i - 1]["ranks"]) == "decode" \
@@ -2375,7 +2375,8 @@ def main_step_kinds(a, ap):
         res = step_kinds(events, win, a.step_kinds_tol_s, a.step_kinds_lag, a.verify_rows,
                          edges(a.step_kinds_decode_edges), edges(a.step_kinds_mix_edges), a.step_kinds_stall_ms,
                          a.step_kinds_coverage, spans, finished, interval,
-                         kinds_from=results[0]["chosen"] if results else None)
+                         kinds_from=results[0]["chosen"] if results else None,
+                         max_context_age_s=a.step_kinds_context_age_s)
         res["log"] = lg; res["log_sha256"] = sha256(lg)
         if interval > 1:
             print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
@@ -2686,6 +2687,8 @@ def main():
                     help="mixed bins: edges of the median decode requests per rank")
     sk.add_argument("--step-kinds-stall-ms", type=float, default=1000.0,
                     help="a round longer than this is a stall, not a step (no kind)")
+    sk.add_argument("--step-kinds-context-age-s", type=float, default=300.0,
+                    help="a Mix line's context comes from the rank's Decode lines no further than this away (else none)")
     sk.add_argument("--step-kinds-coverage", type=float, default=0.95, help="share of rank time the kinds cover")
     sk.add_argument("--step-kinds-trace", metavar="TRACE_JSON",
                     help="kernel_components.py --trace JSON of a traced run of the same build and load: the split "
