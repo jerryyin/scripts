@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""CPU tests for step_proxy.py: the estimate formula on a worked example, the plan, the composition rule and the
+measurement on synthetic batch lines, and the driver end to end against a fake attention-DP server that writes
+batch lines (run with pytest or directly)."""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import math
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import batch_log  # noqa: E402
+import step_proxy  # noqa: E402
+from log_fixtures import batch, ts  # noqa: E402
+
+SPEC = HERE / "fixtures" / "step-proxy" / "provisional-dep8-spec.json"
+T = 1_800_000_000.0
+
+
+def test_estimate_worked_example() -> None:
+    """Mix (share 0.806) 1.25x faster, decode-b73 (0.139) 1.10x faster, decode-b9 untouched:
+    saved = 0.806 x (1 - 1/1.25) + 0.139 x (1 - 1/1.1) = 0.1612 + 0.0126364 = 0.1738364; x = 1 / (1 - saved)."""
+    spec = step_proxy.load_spec(SPEC)
+    res = step_proxy.estimate(spec, {"mix-d87-c128k": 1.25, "decode-b73-c132k": 1.10})
+    assert math.isclose(res["terms"]["mix-d87-c128k"], 0.1612)
+    assert math.isclose(res["terms"]["decode-b73-c132k"], 0.139 * (1 - 1 / 1.1))
+    assert math.isclose(res["saved_share"], 0.17383636363636364)
+    assert math.isclose(res["throughput_ratio"], 1.2104140, rel_tol=1e-7)
+    # touching only the decode kind: 1 / (1 - 0.0126364)
+    only = step_proxy.estimate(spec, {"mix-d87-c128k": 1.25, "decode-b73-c132k": 1.10}, ["decode-b73-c132k"])
+    assert math.isclose(only["throughput_ratio"], 1 / (1 - 0.139 * (1 - 1 / 1.1)))
+    # a kind made 2x slower counts against the fix
+    slow = step_proxy.estimate(spec, {"decode-b9-c96k": 0.5})
+    assert math.isclose(slow["throughput_ratio"], 1 / (1 + 0.039))
+
+
+def write_result(path, steps):
+    path.write_text(json.dumps({"kinds": {k: {"step_ms": {"median": v}} for k, v in steps.items()}}))
+    return str(path)
+
+
+def test_estimate_from_runs_and_range(tmp_path) -> None:
+    spec = step_proxy.load_spec(SPEC)
+    before = [write_result(tmp_path / "b1.json", {"mix-d87-c128k": 150.0, "decode-b73-c132k": 90.0}),
+              write_result(tmp_path / "b2.json", {"mix-d87-c128k": 160.0, "decode-b73-c132k": 94.0})]
+    after = [write_result(tmp_path / "a1.json", {"mix-d87-c128k": 120.0, "decode-b73-c132k": 90.0}),
+             write_result(tmp_path / "a2.json", {"mix-d87-c128k": 124.0, "decode-b73-c132k": 94.0})]
+    res = step_proxy.estimate_from_runs(spec, before, after, ["mix-d87-c128k"])
+    s = 155.0 / 122.0
+    assert math.isclose(res["speedups"]["mix-d87-c128k"], s)
+    assert math.isclose(res["throughput_ratio"], 1 / (1 - 0.806 * (1 - 1 / s)))
+    lo, hi = res["range"]
+    assert math.isclose(lo, 1 / (1 - 0.806 * (1 - 124.0 / 150.0)))
+    assert math.isclose(hi, 1 / (1 - 0.806 * (1 - 120.0 / 160.0)))
+    out = subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "estimate", "--spec", str(SPEC),
+                          "--speedup", "mix-d87-c128k=1.25", "--speedup", "decode-b73-c132k=1.10"],
+                         capture_output=True, text=True, check=True).stdout
+    assert "x1.2104" in out
+
+
+def test_plan_groups_kinds_by_context_and_counts_the_fill() -> None:
+    p = step_proxy.plan(step_proxy.load_spec(SPEC))
+    assert [(g["decode_requests_per_rank"], g["context_tokens"], g["kinds"]) for g in p["groups"]] == [
+        (87, 128000, ["mix-d87-c128k", "decode-b73-c132k"]), (9, 96000, ["decode-b9-c96k"])]
+    assert p["streams"]["mix-d87-c128k"] == {"prompt_tokens": 115000, "prefix_tokens": 109250,
+                                             "suffix_tokens": 5750, "chunk_prompt_tokens": 2038}
+    assert p["fill_prompt_tokens_per_rank"] == 87 * 128000 + 9 * 96000 + 109250
+    # a tighter context tolerance splits the decode-b73 kind into its own group
+    assert len(step_proxy.plan(step_proxy.load_spec(SPEC), context_tol=0.02)["groups"]) == 3
+
+
+def test_scale_keeps_per_rank_values(tmp_path) -> None:
+    out = tmp_path / "dp4.json"
+    subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "scale", str(SPEC), "--dp", "4", "--ep", "4",
+                    "--gpus", "4", "--out", str(out)], check=True)
+    s = step_proxy.load_spec(out)
+    assert s["layout"] == {"dp": 4, "ep": 4, "gpus": 4}
+    assert s["scaled_from"]["layout"] == {"dp": 8, "ep": 8, "gpus": 8}
+    assert s["kinds"] == step_proxy.load_spec(SPEC)["kinds"]
+
+
+def test_check_spec_refuses_missing_keys() -> None:
+    spec = step_proxy.load_spec(SPEC)
+    del spec["kinds"][0]["prefill_prefix_hit_share"]
+    try:
+        step_proxy.check_spec(spec)
+    except SystemExit as e:
+        assert "prefill_prefix_hit_share" in str(e)
+    else:
+        raise AssertionError("missing kind key accepted")
+
+
+def lockstep_lines():
+    """Two ranks: 30 Mix rounds (87 decode rows + a 2,038-token chunk, 150 ms; round 10 has only 60 decode rows on
+    rank 1, round 20 a Mix line on rank 0 only), then 40 decode-only rounds (73 rows, 130k context, 90 ms; rank 1
+    prefills in round 15 of them)."""
+    lines, t = [], T
+    for i in range(30):
+        for r in range(2):
+            if i == 20 and r == 1:
+                lines.append(batch(t + 0.001, "Decode", r, running_req=87, seq=128000.0))
+                continue
+            rows = 60 if (i == 10 and r == 1) else 87
+            lines.append(batch(t + 0.001 * r, "Mix", r, new_seq=1, new_token=2038 + 6 * rows, running_req=rows + 1,
+                               cached_token=109000 if i % 3 == 0 else 0))
+        t += 0.150
+    mix_end = t
+    for i in range(40):
+        for r in range(2):
+            if i == 15 and r == 1:
+                lines.append(batch(t + 0.001, "Prefill", r, new_seq=1, new_token=500, running_req=74))
+                continue
+            lines.append(batch(t + 0.001 * r, "Decode", r, running_req=73, seq=130000.0 + i))
+        t += 0.090
+    return lines, mix_end, t
+
+
+def test_round_rows_and_measure_attribute_rounds_to_kinds(tmp_path) -> None:
+    lines, mix_end, end = lockstep_lines()
+    events = batch_log.parse_lines(lines)
+    rows = batch_log.round_rows(events, T, mix_end, verify_rows=6)
+    r0 = [r for r in rows if r["rank"] == 0]
+    assert r0[0]["kind"] == "Mix" and r0[0]["decode_rows"] == 87 and r0[0]["prompt_tokens"] == 2038
+    assert math.isclose(r0[0]["step_ms"], 150.0, abs_tol=1e-3) and r0[-1]["step_ms"] is None
+    assert r0[0]["peer_kinds"] == {"Prefill": 0, "Mix": 1, "Decode": 0}
+    spec = step_proxy.load_spec(SPEC)
+    phases = {"ranks": [0, 1], "phases": [
+        {"name": "kind:mix-d87-c128k", "type": "kind", "kind": "mix-d87-c128k", "group": "g0",
+         "start_utc": ts(T), "end_utc": ts(mix_end)},
+        {"name": "kind:decode-b73-c132k", "type": "kind", "kind": "decode-b73-c132k", "group": "g0",
+         "start_utc": ts(mix_end), "end_utc": ts(end)}]}
+    res = step_proxy.measure(spec, None, phases, events=events)
+    mix = res["kinds"]["mix-d87-c128k"]
+    # 29 rounds a rank with a next line; rank 1's round 10 (60 rows) and round 20 (a Decode line on rank 1, so rank
+    # 0's Mix line has no lockstep peer) fail
+    assert mix["rounds"] == 58 and mix["matched_rounds"] == 55 and mix["min_matched_rounds_per_rank"] == 27
+    assert mix["reasons"] == {"matched": 55, "decode-rows": 1, "peers-not-lockstep": 1, "line-Decode": 1}
+    assert math.isclose(mix["step_ms"]["median"], 150.0, abs_tol=0.01)
+    dec = res["kinds"]["decode-b73-c132k"]
+    # rank 0's decode round 15 runs beside rank 1's Prefill line (peer-extend); rank 1's is a Prefill line
+    assert dec["reasons"]["peer-extend"] == 1 and dec["reasons"]["line-Prefill"] == 1
+    assert math.isclose(dec["step_ms"]["median"], 90.0, abs_tol=0.01)
+    assert dec["composition"]["context_tokens"]["median"] > 130000
+    assert res["wall"]["proxy_total"]["seconds"] == end - T or math.isclose(res["wall"]["proxy_total"]["seconds"],
+                                                                            end - T, abs_tol=1e-5)
+    assert "| mix-d87-c128k | mixed |" in step_proxy.render_result(res)
+
+
+# ------------------------------------------------------------------------- the driver against a fake server
+
+class FakeEngine:
+    """An attention-DP server as the driver sees it: /v1/completions routed by a hash of X-Correlation-ID, a
+    per-rank prefix cache of whole prompts, chunked prefill of CHUNK tokens a round less VERIFY per decoding
+    request, lockstep rounds, and a batch line per rank per round written to the log."""
+    CHUNK, VERIFY = 100, 6
+
+    def __init__(self, log, ranks=2):
+        self.log, self.ranks, self.lock, self.stop = open(log, "a"), ranks, threading.Lock(), threading.Event()
+        self.pending = {r: [] for r in range(ranks)}   # [tokens left, done event, usage, decode-after]
+        self.decoding = {r: {} for r in range(ranks)}  # id -> context
+        self.cache = {r: [] for r in range(ranks)}
+        self.loop = threading.Thread(target=self.rounds, daemon=True)
+        self.loop.start()
+
+    def rank(self, cid):
+        return int(hashlib.sha256(cid.encode()).hexdigest(), 16) % self.ranks
+
+    def admit(self, cid, prompt, stream):
+        r, n = self.rank(cid), len(prompt.split())
+        with self.lock:
+            cached = max((len(p.split()) for p in self.cache[r] if prompt.startswith(p)), default=0)
+            cached = min(cached, n - 1)
+            job = [n - cached, threading.Event(), {"prompt_tokens": n, "prompt_tokens_details": {"cached_tokens": cached}},
+                   stream, cached, prompt, r]
+            self.pending[r].append(job)
+        return job
+
+    def rounds(self):
+        while not self.stop.is_set():
+            t, dur = time.time(), 0.004
+            with self.lock:
+                for r in range(self.ranks):
+                    rows = len(self.decoding[r])
+                    budget, new_seq, new_tok, cached = self.CHUNK - self.VERIFY * rows, 0, 0, 0
+                    while self.pending[r] and budget > 0:
+                        job = self.pending[r][0]
+                        take = min(job[0], budget)
+                        cached += job[4]; job[4] = 0
+                        job[0] -= take; budget -= take; new_seq += 1; new_tok += take
+                        if job[0] == 0:
+                            self.pending[r].pop(0)
+                            self.cache[r].append(job[5])
+                            if job[3] is not None:
+                                self.decoding[r][id(job)] = job[2]["prompt_tokens"]
+                            job[1].set()
+                        else:
+                            break
+                    ctx = sum(self.decoding[r].values()) / rows if rows else 0.0
+                    if new_seq:
+                        kind = "Mix" if rows else "Prefill"
+                        self.log.write(batch(t, kind, r, new_seq=new_seq, new_token=new_tok + self.VERIFY * rows,
+                                             cached_token=cached, running_req=rows + new_seq))
+                        dur = max(dur, 0.012)
+                    elif rows:
+                        self.log.write(batch(t, "Decode", r, running_req=rows, seq=round(ctx, 1)))
+                        dur = max(dur, 0.006)
+                self.log.flush()
+            time.sleep(dur)
+
+    def end_decode(self, job):
+        with self.lock:
+            self.decoding[job[6]].pop(id(job), None)
+
+
+def fake_server(engine):
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            job = engine.admit(self.headers["X-Correlation-ID"], body["prompt"], True if body.get("stream") else None)
+            job[1].wait()
+            if not body.get("stream"):
+                out = json.dumps({"choices": [{"text": "x"}], "usage": job[2]}).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers()
+                self.wfile.write(out)
+                return
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            try:
+                while not engine.stop.is_set():
+                    self.wfile.write(b'data: {"choices":[{"text":"x"}]}\n\n'); self.wfile.flush()
+                    time.sleep(0.01)
+            except OSError:
+                pass
+            finally:
+                engine.end_decode(job)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def word_tokenizer(path):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    vocab = {"[UNK]": 0, **{f"w{i}": i + 1 for i in range(200)}}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.decoder = decoders.WordPiece(prefix="##")
+    tok.save(str(path))
+    return path
+
+
+def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [
+        dict(spec["kinds"][0], name="mix", decode_requests_per_rank=6, decode_context_tokens=300,
+             prefill_tokens_per_step=64, prefill_prompt_tokens=400, prefill_prefix_hit_share=0.75),
+        dict(spec["kinds"][1], name="dec-big", decode_requests_per_rank=4, decode_context_tokens=300),
+        dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=1, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    try:
+        out = tmp_path / "out"
+        rc = step_proxy.main(["drive", "--spec", str(sp), "--out", str(out), "--base-url",
+                              f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+                              "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
+                              "--corpus", str(corpus), "--min-rounds", "30", "--min-hold-seconds", "1",
+                              "--max-hold-seconds", "8", "--establish-timeout", "30", "--ramp-timeout", "30",
+                              "--context-tol", "0.1"])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    res = json.loads((out / "proxy.json").read_text())
+    phases = json.loads((out / "phases.json").read_text())
+    assert rc == 0, phases["errors"]
+    assert set(phases["routing"]["ids"]) == {"0", "1"}
+    assert [p["name"] for p in phases["phases"]] == [
+        "bank", "route", "fill", "ramp:g0", "establish:mix", "kind:mix", "establish:dec-big", "kind:dec-big",
+        "ramp:g1", "establish:dec-small", "kind:dec-small"]
+    fill = phases["phases"][2]
+    assert fill["requests"] == 2 * (6 + 1 + 1) and fill["failed"] == 0 and fill["cached_tokens_total"] == 0
+    # the stream's requests in flight end before the next kind is established: no Mix round in a decode window
+    assert "line-Mix" not in res["kinds"]["dec-big"]["reasons"], res["kinds"]["dec-big"]["reasons"]
+    for name, d in (("mix", 6), ("dec-big", 4), ("dec-small", 1)):
+        k = res["kinds"][name]
+        assert k["min_matched_rounds_per_rank"] >= 30, (name, k)
+        assert k["composition"]["decode_rows"]["median"] == d
+    assert res["kinds"]["mix"]["composition"]["prompt_tokens"]["median"] == 64
+    assert res["kinds"]["mix"]["stream_cached_share"] > 0.7
+
+
+def test_a_failed_ramp_cancels_the_held_requests(tmp_path) -> None:
+    """A ramp that cannot reach its composition (here a timeout of 0 s) ends the drive, and every decode request it
+    held is cancelled (its stream closed), so none stays open in the server for the next client."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=2, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    import pytest
+    try:
+        a = ["drive", "--spec", str(sp), "--out", str(tmp_path / "out"), "--base-url",
+             f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+             "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")), "--corpus", str(corpus),
+             "--no-fill", "--ramp-timeout", "0"]
+        with pytest.raises(SystemExit):
+            step_proxy.main(a)
+        deadline = time.time() + 5
+        while time.time() < deadline and any(engine.decoding[r] for r in range(2)):
+            time.sleep(0.05)
+        assert not any(engine.decoding[r] for r in range(2)), engine.decoding
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+
+if __name__ == "__main__":
+    import pytest
+    sys.exit(pytest.main([__file__, "-q"]))

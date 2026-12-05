@@ -17,6 +17,7 @@ recipes in `apps/inference_engine_benchmark/recipes/`, `skills/inference_engine/
 | `e2e_decompose.py` | Split one serving run's server log into per-rank prefill, decode and idle time, per phase of an amd-tracking matrix run or over an AIPerf profiling window; the decode round time by batch and context (`--step-table`) and the interactivity it predicts (`--predict-intvty`); a closed-loop prediction from prefill and decode measurements (`--predict`), chunk-time what-ifs (`--chunk-model`) and the split of a latency gap into TTFT, decode-step and acceptance parts (`--accept-split`). [Details](#e2e_decomposepy) |
 | `claim_run.py` | Runs several serving configurations on ONE GPU claim. `run` has amd-tracking `manage_server.py run --config FILE [--client ...] --emit-job` write one job per `--config NAME=FILE` (run dir `OUT/NAME`), records every input in `OUT/plan.json` and queues one `board/gpu-queue add --count N --idle-by --confirm [--hold-busy-free-cap --hold-gate-ranks]` job, `claim_run.py job OUT/plan.json`, which on the claimed GPUs, with core files off, per configuration in order: skips it when `OUT/STOP` exists or fewer than its `--min-seconds` remain before `--deadline-utc`, refuses a `--forbid-env` match in the job environment, waits until the GPUs have had no other user's KFD process for `--quiet-seconds` (amd-tracking `gpu_admission.py quiet`, giving up `--min-seconds` before the deadline, own = the job's group and `GPU_ADMISSION_OWN_PGIDS`, verdict in `OUT/quiet-NAME.json`), runs the emitted job in its own session (killed at the deadline), whose `manage_server.py run` refuses to start unless the TokenSpeed worktree is at `--tokenspeed-commit` without changes (emitted with `--require-tokenspeed-commit` and `--require-clean-tokenspeed`), and stops what it left: the session and, if `manage_server.py status` says it is up or fails, the server (`manage_server.py stop`); SIGTERM, SIGINT or SIGHUP (gpu-queue's process group stopped) stops both the same way, records the configuration as stopped and exits 128+signal. `OUT/STOP` is written on a foreign process during the wait of a `--stop-on-foreign NAME` configuration (guard needed; `quiet --stop-on-foreign` ends the wait at that sighting), a tree manage_server refused (run.json status `tokenspeed-source-refused`), a forbidden variable or an out-of-memory line in the server log; per configuration results in `OUT/claim-run.json`. `--start-method guarded` needs the hold options, puts `board/memgate` first on `PYTHONPATH` and names TokenSpeed's gate table `tokenspeed/memgate-gates.json` in `GPU_HOLD_GATE_TABLE`. After the queue job (or `claim_run.py post OUT/plan.json`), into `OUT/post/`: `--decompose CLIENT` (`e2e_decompose.py --benchmark-json`, with `--prompt-tokens`, `--decode-log-interval`), `--summarize CLIENT` (`range_compare.py summarize --summary-key --summary-metric --summary-where`) and `--post-command CMD` (with `CLAIM_RUN_DIR_<NAME>` set, for comparisons across runs: `range_compare.py compare`, `decide.py`). Every campaign value is a required input; `--dry-run` prints every command, the in-claim steps included, and writes nothing |
 | `correctness/` | Greedy-output consistency: `greedy_prompts.py` builds a seeded prompt set from a text corpus, `greedy_client.py` records outputs for it, `compare_outputs.py` compares runs token by token (`--pair` for several, `--cache-free` for prompts without prefix-cache hits, `--key prompt_sha256 --where concurrency=1` to pair amd-tracking `evalscope_degeneracy.py --requests` records of two serving runs by prompt, with each side's acceptance and loop period, `--rows` for every row, `--accept-test` for acceptance distributions, paired tests and looping per prompt with a Wilson interval, `--accept-server-log LABEL=LOG` for the server's per-request acceptance), `probe.py` asks the server for its own top-1 token where two outputs first diverge (`--mode decode-path`, `--mode teacher-forced`, `--summarize`); `eval_agreement.py` asks whether configurations agree on an EvalScope accuracy benchmark (per-repetition scores from a `manage_server.py` run, then a binomial agreement verdict per pair; `compare --counts-from-summary` from the summaries' counts alone, `--admissible-only` without repetitions whose window was not admissible) |
+| `step_proxy.py` | The step-kind proxy: a running TokenSpeed server (`manage_server.py run --measure`, every round logged) driven through the step kinds of a `step-proxy-spec/1` file with synthetic requests, no serving warm-up (`drive`: X-Correlation-ID routing to each attention-DP rank, prefix-cache fill of distinct decode contexts, per kind its decode requests held and, for mixed and prefill kinds, a stream of prompts on a cached prefix), the time per step kind from the log's rounds that match the kind (`measure`, over `batch_log.round_rows`), and a fix's estimated full-run throughput change 1 / (1 - sum share x (1 - 1/s)) from two proxy runs or per-kind speedups (`estimate`); `scale` puts a spec on another layout, `plan` prints the run plan. A screen, never a serving point. [Details](#step_proxypy) |
 | `decide.py` | Whether configuration X beat a reference REF at each point: from per-repetition benchmark tables, the ratio of medians with a percentile bootstrap interval (`../../numerics/range_compare.py`; at least `--min-repetitions` 5 per side, else `incomplete`), `won` / `lost` / `no verdict`, and three flags read from the owners' outputs: the acceptance share of `e2e_decompose.py --accept-split`, disjoint looping intervals of `correctness/compare_outputs.py --accept-test`, and a canonical-table range verdict opposite to the decision; a flagged point takes a re-run's word (`--rerun-*`) |
 
 ### `batch_log.py`
@@ -105,6 +106,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   their owners the batch-line prefilled and cached tokens per rank (`dp-spread --tokens`), the decode-only
   round time (`e2e_decompose.py --step-table` clean gaps), prefill round sizes and the gap by size
   (`round-sizes`) and the prefill / peer-wait / decode split (`interval-fit`).
+- `rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20]` gives one row per batch line in the window
+  (`round_rows`): its round time (the gap to the rank's next batch line; exact at `--decode-log-interval 1`), decode
+  rows (`#running-req - #new-seq` on a Prefill/Mix line), prompt tokens (`#new-token` less N verify rows per decode
+  row) and, per kind, how many other ranks logged a line of that kind within the tolerance (lockstep).
+  `step_proxy.py measure` reads its step kinds from these rows.
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP
@@ -303,3 +309,44 @@ Prefill points from the server log of an amd-tracking matrix run (one wave per p
 python3 batch_log.py prefill server.stderr.log --benchmark-json RUN/tokenspeed/benchmark.json \
   --chunk-cost --tail --out-json prefill-log.json
 ```
+
+### `step_proxy.py`
+
+The step-kind proxy of a full serving run. A `step-proxy-spec/1` file (the characterization of a full run; schema in
+the file's `SPEC_KEYS`/`KIND_KEYS`) lists the run's step kinds: per kind its type (`mixed`: decode rows beside a
+prompt chunk, `decode`, `prefill`), share of rank time, decode requests per attention-DP rank and their context,
+prompt tokens per round, prompt length and prefix-hit share of the prompts it prefills, and its measured step time.
+`fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024, from
+round 9's step table), the tests' input.
+
+- `drive --spec SPEC --out DIR --tokenizer CKPT --corpus PATH` runs as a measured client of `manage_server.py run`
+  (`SERVER_BASE_URL`, `MANAGE_SERVER_STATE_FILE`'s `stderr_log`), against a server started with the full run's
+  configuration and `RECIPE_DECODE_LOG_INTERVAL=1`, phases in `DIR/phases.json`, result in `DIR/proxy.json`:
+  - route: TokenSpeed's recipes with `RECIPE_SESSION_AFFINITY=correlation-id` start SMG with `--grouped-dp-sticky
+    hash --routing-key-headers x-correlation-id` (one ID, one rank); probe requests find one ID per rank by the rank
+    whose batch line each probe made;
+  - fill: every distinct prompt once with `max_tokens` 1, so the prefix cache holds it: each group's decode requests
+    (one distinct prompt each: the sparse attention and the CSA2 indexer read every request's own KV pages, and shared
+    pages could be cache-resident and faster than the full run) and each mixed/prefill kind's per-rank prefix of
+    hit x prompt tokens. Kinds whose decode context is within `--context-tol` (0.10) share a group, sized by its
+    largest decode count (`plan`);
+  - per group, ramp: its decode requests streamed (`ignore_eos`, temperature 0) on the filled prompts (prefix hits);
+    per kind, largest decode count first: the extra requests cancelled (stream closed), the kind's prompt stream
+    started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
+    establish (the last `--establish-rounds` rounds of every rank match) and hold (`--min-rounds` 200 matched rounds a
+    rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
+  - Prompts: a bracketed key line (unique: every prompt's first page differs) and a slice of the token bank (the
+    `--corpus` files' text encoded once with the checkpoint's `tokenizer.json`) decoded to text.
+- `measure --spec SPEC --log LOG --phases PHASES [--run-json RUN_JSON] [--lease-record DIR]`: per kind window, every
+  rank's rounds (`batch_log.round_rows`) checked against the kind (`round_matches`, `TOLERANCES`: line kind; decode
+  rows within max(2, 10 %); prompt tokens within 25 % on mixed/prefill rounds; the Decode lines' context within 15 %;
+  every other rank in a Mix (Prefill) round with it, or no other rank prefilling beside a decode round), the step time
+  p10/median/p90/mean over the matched rounds of all ranks, the matched fraction per rank, the composition achieved and
+  each phase's wall time (with the lease wait and the server load from the job's records).
+- `estimate --spec SPEC (--before P.json ... --after P.json ... | --speedup KIND=S ...) [--touches KIND ...]`:
+  1 / (1 - sum over touched kinds of share x (1 - 1/s)), s = before / after step time (median over a side's runs);
+  with repetitions a range from the slowest-before/fastest-after combinations. Test `test_estimate_worked_example`.
+
+Every TokenSpeed DEP round runs the Petit token exchange across all EP ranks in lockstep, so a kind's step time is the
+full layout's only on the full layout; `scale` gives a screen of per-rank work on fewer GPUs. Tests:
+`test_step_proxy.py` (the driver end to end against a fake attention-DP server) and `test_batch_log.py` (`rounds`).
