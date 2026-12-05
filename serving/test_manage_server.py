@@ -302,7 +302,8 @@ class ManageServerPortTest(unittest.TestCase):
             log = (tmp / "log").read_text().splitlines()
             self.assertTrue(log[0].startswith(f"umbp unix://{tmp}/umbp-{port}/standalone.grpc.sock capacity=4096"), log)
             self.assertIn(f"engine {env['RECIPE_ENGINE_PORT']} HIP_VISIBLE_DEVICES=6,7", log)
-            self.assertIn("router PYTHONPATH=/opt/router", log)
+            caller = os.environ.get("PYTHONPATH")  # the recipe puts the caller's after the router's own
+            self.assertIn(f"router PYTHONPATH=/opt/router{':' + caller if caller else ''}", log)
             recipe = json.loads(summary["records"]["recipe_argv"]["output"].splitlines()[-1])
             self.assertEqual(recipe["service"]["env"]["UMBP_DRAM_CAPACITY"], "4096")
 

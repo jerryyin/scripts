@@ -27,6 +27,13 @@ CONCS = {
 }
 
 
+def router_pythonpath(first: str = "/opt/router") -> str:
+    """The router's PYTHONPATH as reference-recipe-common.sh builds it: RECIPE_FRONTEND_PYTHONPATH first, then the
+    caller's (a test run under testing/fixture_audit.sh has its hook directory there)."""
+    caller = os.environ.get("PYTHONPATH")
+    return f"{first}:{caller}" if caller else first
+
+
 def print_argv(name: str, **extra: str) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "40871", **extra}
     return subprocess.run(["bash", str(RECIPES / name), "--print-argv"], env=env, text=True, capture_output=True)
@@ -550,7 +557,7 @@ class SupervisorTest(unittest.TestCase):
                 self.wait_for(tmp / "log", "router PYTHONPATH=/opt/router")
                 self.wait_for(tmp / "log", "engine ")
                 lines = (tmp / "log").read_text().splitlines()
-                self.assertIn(f"router PYTHONPATH=/opt/router LD_PRELOAD={shim} LISTEN_BACKLOG_MIN=4096", lines)
+                self.assertIn(f"router PYTHONPATH={router_pythonpath()} LD_PRELOAD={shim} LISTEN_BACKLOG_MIN=4096", lines)
                 engine = [line for line in lines if line.startswith("engine ")]
                 self.assertEqual(len(engine), 1, lines)
                 self.assertNotIn("LD_PRELOAD", engine[0])
