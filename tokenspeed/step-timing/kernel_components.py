@@ -71,7 +71,8 @@ extend tokens, running requests); --vllm-log VLLM_SERVER_LOG (with --log-utc-off
 bytes, summed and union ms). Parts files may also give step_types a "shape_min" (a step whose raw derived shape
 reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
 that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols).
-With --aggregate-phase the output adds the decode / prefill shares (trace_attribution), per window the reconciliation
+With --aggregate-phase the output adds the decode / prefill shares (trace_attribution; --work-source client-log divides by
+the AgentX output tokens and the server log's computed prefill tokens, the same work for every engine), per window the reconciliation
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
 and step type.
 """
@@ -1299,6 +1300,13 @@ def main():
     ap.add_argument("--aggregate-phase", help="--trace: also sum the windows whose AgentX tokens are all of this phase "
                     "(e.g. profiling) into one table (trace_aggregate)")
     ap.add_argument("--aggregate-windows", help="--trace: comma-separated window indices to sum instead")
+    ap.add_argument("--work-source", choices=("trace", "client-log"), default="trace",
+                    help="--trace aggregate: the work the per-1k figures divide by. trace (default): generated tokens = "
+                    "the trace's verify rows x the log's acceptance when every window has them (else the AgentX output "
+                    "tokens) and computed prefill tokens = the parts file's step_shape_derived prefill_tokens when the "
+                    "trace gives them (else the server log's); client-log: the AgentX output tokens and the server log's "
+                    "computed prefill tokens, for every engine alike (two engines' tables on one footing: a TokenSpeed "
+                    "Mix round's decode rows are not in its trace shapes)")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -1348,7 +1356,14 @@ def main():
             # the work the server did in the windows: verify rows x acceptance (the AgentX count misses requests still
             # running when the profile ends and spreads each request's tokens evenly over its span)
             ag["generated_tokens_trace"] = sum(gen) if gen and None not in gen else None
-            ag["attribution"] = trace_attribution(ag, output_tokens=ag["generated_tokens_trace"])
+            ag["work_source"] = a.work_source
+            if a.work_source == "client-log":
+                # AgentX output tokens and the log's computed prefill tokens (aggregate_markdown and trace_attribution
+                # fall back to them when the trace's figures are absent)
+                ag["generated_tokens_trace_not_used"] = ag.pop("generated_tokens_trace")
+                ag["attribution"] = trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+            else:
+                ag["attribution"] = trace_attribution(ag, output_tokens=ag["generated_tokens_trace"])
             md_lines = ["## aggregate", ""] + aggregate_markdown(res["aggregate"], 3 * a.top) + ["", "## windows"]
         if a.trace_json:
             json.dump(res, open(a.trace_json, "w"), indent=1)

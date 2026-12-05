@@ -669,6 +669,44 @@ def test_trace_attribution():
     assert idle["prefill_share_ms"] == pytest.approx(4.0)
 
 
+def test_trace_work_source_client_log(tmp_path):
+    """--work-source client-log: the aggregate's per-1k figures divide by the AgentX output tokens (and the server log's
+    computed prefill tokens) instead of the trace's verify rows x acceptance; the trace's count is kept beside it."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "attn"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "glue"], "default": "other", "anchor": "^prep$",
+            "step_types": [{"type": "prefill-carrying", "kernel": "prefill"}], "step_type_default": "decode-only"}
+    ks, t = [], 0
+    for step in range(6):
+        ks += [(t, t + 1000, "prep", "Agent 1"), (t + 1000, t + 4000, "attn", "Agent 1")]
+        if step % 2:
+            ks.append((t + 4000, t + 8000, "prefill", "Agent 1"))
+        t += 10_000
+    trace = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(trace, ks)
+    rec = {"metadata": {"request_start_ns": 0, "request_end_ns": 10_000_000_000, "benchmark_phase": "profiling"},
+           "metrics": {"time_to_first_token": {"value": 0.0}, "output_sequence_length": {"value": 1001}}}
+    aiperf = tmp_path / "p.jsonl"
+    aiperf.write_text(json.dumps(rec) + "\n")
+    out = {}
+    for source in ("trace", "client-log"):
+        out[source] = tmp_path / f"{source}.json"
+        subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(trace), "--parts",
+                        _spec_file(tmp_path, spec), "--clock-offset", "0", "--aiperf", str(aiperf), "--aggregate-phase",
+                        "profiling", "--work-source", source, "--trace-json", str(out[source]),
+                        "--trace-md", str(tmp_path / f"{source}.md")], check=True, capture_output=True)
+    ag = json.load(open(out["client-log"]))["aggregate"]
+    assert ag["work_source"] == "client-log" and "generated_tokens_trace" not in ag
+    assert ag["attribution"]["output_tokens"] == pytest.approx(ag["output_tokens"]) and ag["output_tokens"] > 0
+    assert json.load(open(out["trace"]))["aggregate"]["work_source"] == "trace"
+
+
+def _spec_file(tmp_path, spec):
+    p = tmp_path / "parts.json"
+    p.write_text(json.dumps(spec))
+    return str(p)
+
+
 def test_vllm_dp2_parts_layer():
     """parts-vllm-dp2.json on one target layer of vLLM's DP2 per-op path (symbols as traced, InferenceX image 9c1d45c2)."""
     spec = kc.read_parts(os.path.join(HERE, "parts-vllm-dp2.json"))
