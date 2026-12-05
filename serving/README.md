@@ -166,8 +166,57 @@ The 8-10 % total pair errors at [0, 2400] are the three TokenSpeed C=64 points a
 request: the in-engine split (`scheduled`, `prefill_done`, `first_token`), cached prompt tokens and preemptions, joined
 to AIPerf's records by request id; behind `ts serve`'s gateway a span's start time is 0 and no span carries the DP rank
 (r9-b-trace). Expected cost, from code: about 1 µs per scheduler round and 1.4-1.6 KB per request (124-310 MB an hour at
-DEP8 C=1024). **Measured cost and the first live check of `estimate` on a 2,400 s probe against its full point:
-pending r9-b-traced** (this section takes its numbers when they are admitted).
+DEP8 C=1024).
+
+**Tracing, measured** (r9-b-traced: two 1,800 s probes of TokenSpeed `7a4ac505` at C=128 on 2 GPUs, standard warmup,
+configuration `agentic-baseline-vllm-mimic-dp2tp2-c128.json` with `RECIPE_PREFILL_CHUNK=8192`, run at once on GPUs 0,1
+(traced) and 4,5 (control); both screens, every window admissible, 0 ms KFD evictions in warmup and profile; kept points
+r9-b-traced-t, `SHA256SUMS` SHA-256 `e32f0f6acc50c7edef3dab3696154bc82d1e349d3cde4ca10512fb15e2b1afb0`, and
+r9-b-traced-u, `610307ba42d27deeda6e34d41a9c211252371a294c34a1d1fcfb8c2af407d50c`; full point a8-c128-k8,
+`6877fadfef8bc16bd67b2a1cd0db8b5932275b2f44c2e9a8e118f8d4320d87a9`):
+
+- **Nothing dropped.** The sink received 6,597 spans in 5,153 POSTs, 0 drops of every reason, 0 duplicate or missing
+  rids; 6,597 = the log's `event=ts_request_finished` lines (and `ts_request_accepted`), the rid sets equal. Every
+  AIPerf record joins to a span on `x_request_id` = rid[:36]: 6,540 of 6,540 (1,422 warmup, 5,118 profile); the other
+  57 spans are 1 smoke request and 56 requests aborted at the profile end. `otlp-sink.log` holds `ConnectionResetError`
+  tracebacks (1,750; the exporter resets its connection after a POST); no span is lost to them.
+- **Volume.** 1,643 B per span on the wire (10,836,718 B / 6,597); over the profile 2.83 spans/s, 2.40 POST/s,
+  4,668 B/s; a span reaches the sink 100.7 ms median after its end (max 112.2 ms).
+- **Behind the SMG gateway** (`ts serve`): `startTimeUnixNano` is 0 in 6,597 of 6,597 spans and `tokenspeed.queue_ms`,
+  `ttft_ms` and `total_ms` are absent; the events `scheduled` <= `prefill_done` <= `first_token` are in order in every
+  span. Joined to AIPerf's `request_start_ns`, span `first_token` - start reproduces AIPerf's TTFT within -0.75 ms
+  median [p10 -1.09, p90 -0.51] over 5,118 records, span `tpot_ms` equals AIPerf's ITL (0.00 ms), and input, output and
+  cached tokens are equal in 5,118 of 5,118; client start to `scheduled` (gateway plus queue) is 2.08 s median
+  [p10 0.44, p90 14.53]. No span carries the DP rank. `tokenspeed.preempt_count` is above 0 in 98.6 % of profile spans
+  while the batch lines show `retract=0`: it counts something other than KV retraction; read `trace.rs` before using it.
+- **Cost: not visible against run-to-run noise.** Per round, traced / control: rounds/s 0.997, full-budget (8,192-token)
+  Mix round median 0.998-1.000, decode-only rounds in 16 matched (rank, batch, context) bins 0.989 median. InferenceX
+  metrics over [0, 1800] (`agentx_probe.py window --rule completed`), total / output / P90 interactivity: traced /
+  control 0.977 / 0.965 / 0.994, against control / a8-c128-k8 (run-to-run) 0.988 / 0.985 / 0.988 (rounds/s 0.977).
+  The traced run completed fewer requests (5,035 against 5,161) at the same ISL. With a run-to-run spread of about
+  1.5-3 % between probes, a 1 % cost needs about 2-9 pairs, so one pair bounds the throughput cost only to the noise
+  (about 3 %); the per-round measures bound the engine cost to under about 1 %.
+
+**The short probe, live** (r9-b-traced; the first live check, on two 1,800 s probes; no 2,400 s probe has been checked
+live). [0, 1800] calibrated by concurrency (the median window / hour ratio of the other configurations' C=128 points,
+r2-base-c128-r1 and r3-vllm-ref-c128: 0.9585 / 1.0175 / 0.9415), against a8-c128-k8's hour 137,168.15 / 1,194.439 /
+16.7945 (total / output / P90 interactivity):
+
+| probe | window [0, 1800] | estimated hour | estimate / hour - 1 | probe / full point's own [0, 1800] - 1 | lease (2 GPUs) |
+|---|---|---|---|---|---|
+| control (r9-b-traced-u) | 126,496.20 / 1,138.44 / 15.49 | 131,973 / 1,118.9 / 16.45 | **-3.8 / -6.3 / -2.0 %** | -1.2 / -1.5 / -1.2 % | 56.7 min (113.4 GPU-min), -34.7 % |
+| traced (r9-b-traced-t) | 123,614.97 / 1,098.90 / 15.40 | 128,967 / 1,080.0 / 16.36 | **-6.0 / -9.6 / -2.6 %** | -3.4 / -4.9 / -1.8 % | 55.9 min (111.9 GPU-min), -35.6 % |
+| a8-c128-k8 itself (full point) | 128,085.16 / 1,155.78 / 15.68 | | -2.6 / -4.9 / -0.9 % | 0 | 86.8 min (173.7 GPU-min) |
+
+Both are inside the pooled band of this estimator (all (17), [0, 1800] concurrency: worst -14.7 / -14.8 / +6.5 %); the
+traced probe's output error, -9.6 %, is outside the 2gpu-healthy row's worst (-8.4 %). The error is the calibration's
+error on this configuration (a8-c128-k8's own window, -2.6 / -4.9 / -0.9 %) plus the probe's run-to-run difference from
+the full point's same window. Other windows, control / traced: [0, 1200] by concurrency -7.1 / -16.4 / -5.2 % and
+-9.2 / -18.6 / -2.0 %; [600, 1800] by concurrency +1.1 / -0.6 / -0.6 % and -2.6 / -5.1 / -4.4 % (one live pair cannot
+rank [600, 1800] against [0, 1800]). Warmup was 1,186 s (traced) and 1,233 s (control), unchanged from the full point's
+1,233 s and 35-36 % of a probe's lease. The calibration ratios were applied by division to `window`'s values, not by
+`estimate` (the two C=128 calibration points were not in r9-b-traced's read roots; their ratios are r9-b-records'
+`windows --point-rows` values).
 
 **Still unproven.**
 
