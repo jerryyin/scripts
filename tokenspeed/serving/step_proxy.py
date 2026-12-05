@@ -6,15 +6,24 @@ from the kinds' shares.
 A step-proxy spec (`step-proxy-spec/1`, SPEC_KEYS / KIND_KEYS) describes a full run's step kinds: per kind its type
 (mixed: decode rows beside a prompt chunk; decode: decode rows only; prefill: a prompt chunk only), its share of rank
 time, the decode requests per attention-DP rank and their KV context, the prompt tokens a round computes, the prompt
-length and prefix-cache hit share of the prompts it prefills, and its measured step time.
+length and prefix-cache hit share of the prompts it prefills, and its measured step time. The ranks step in lockstep,
+so a round lasts as long as its busiest rank: a kind's decode_requests_by_rank (optional; e2e_decompose.py
+--step-kinds writes it) gives the decode requests of each rank, busiest first, and the proxy puts entry i on rank i
+(kind_decode_by_rank); without it every rank gets decode_requests_per_rank.
 
 usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
-           the spec on another layout: per-rank values are kept (a kind is per rank), the layout is replaced and
-           the source named (scaled_from); e.g. a DEP8 spec as a DP4EP4 screen
-       step_proxy.py plan SPEC [--context-tol 0.10]
+           the spec on another layout: per-rank values are kept (a kind is per rank), decode_requests_by_rank is
+           resampled to the new rank count (resample_profile: the busiest and least busy rank kept, linear between),
+           the layout is replaced and the source named (scaled_from); e.g. a DEP8 spec as a DP4EP4 screen
+       step_proxy.py plan SPEC [--context-tol 0.10] [--min-rounds 200] [--min-hold-seconds 20]
+                    [--max-hold-seconds 90] [--establish-rounds 5] [--fill-tokens-per-s N]
            the run plan (plan()) as JSON: the decode-request groups (kinds whose decode context is within
-           --context-tol share one group of distinct requests, sized by its largest kind), the order of the kinds,
-           the stream of each kind with prompt tokens, and the prompt tokens filled per rank
+           --context-tol share one group of distinct requests, sized per rank by its largest kind), the order of the
+           kinds, the stream of each kind with prompt tokens, the prompt tokens filled on the busiest rank, and
+           time_estimate: per kind establish (--establish-rounds) and hold (--min-rounds at the spec's measured
+           median step, at least --min-hold-seconds, at most --max-hold-seconds) and the fill at --fill-tokens-per-s
+           a rank (default: the spec's prompt-only full-budget round, decode_rows_log_model); ramps, the bank and
+           routing are not estimated
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR --corpus PATH [--corpus PATH ...] [--model NAME]
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
@@ -33,8 +42,9 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            per group: ramp  the group's decode requests (streamed, ignore_eos, temperature 0, max_tokens
                    --max-tokens) re-sent with the filled prompts (prefix-cache hits: only the last partial page is
                    prefilled), until every rank's Decode lines hold them
-           per kind, largest decode count first: the decode requests beyond the kind's are cancelled (the client
-                   closes the stream; the server aborts the request), a mixed or prefill kind's stream starts (per
+           per kind, largest decode count first: on each rank the decode requests beyond the kind's are cancelled
+                   (the client closes the stream; the server aborts the request) or the missing ones added from the
+                   group's filled prompts (kind_decode_by_rank), a mixed or prefill kind's stream starts (per
                    rank --stream-inflight requests in flight, each the rank's cached prefix plus a distinct suffix of
                    (1 - hit) x prompt tokens, max_tokens 1, so every round of every rank has a prompt chunk); then
                    establish  until each rank's last --establish-rounds rounds match the kind (round_matches)
@@ -99,10 +109,10 @@ KIND_KEYS = ("name", "type", "share_of_rank_time", "rounds_per_rank", "decode_re
 KIND_TYPES = ("mixed", "decode", "prefill")
 LINE_KIND = {"mixed": "Mix", "decode": "Decode", "prefill": "Prefill"}
 
-# Composition a round must have to count as its kind (round_matches). decode rows: |rows - D| <= max(abs, rel x D);
-# prompt tokens (mixed, prefill): |tokens - spec| <= rel x spec; decode context (Decode lines' avg_seq_len):
-# |context - L| <= rel x L; lockstep: every other rank logged a line of the same kind within peer_tol_ms (mixed,
-# prefill) or no other rank logged a Prefill/Mix line (decode).
+# Composition a round must have to count as its kind (round_matches). decode rows: |rows - D| <= max(abs, rel x D),
+# D the rank's (kind_target); prompt tokens (mixed, prefill): |tokens - P| <= rel x P, P the rank's; decode context
+# (Decode lines' avg_seq_len): |context - L| <= rel x L; lockstep: every other rank has a line of the same kind in the
+# round (mixed, prefill) or no other rank a Prefill/Mix line (decode).
 TOLERANCES = {"decode_rows_rel": 0.10, "decode_rows_abs": 2, "prompt_tokens_rel": 0.25, "context_rel": 0.15,
               "peer_tol_ms": 20.0}
 RESULT_SCHEMA = "step-proxy-result/1"
@@ -138,37 +148,90 @@ def check_spec(spec, where="spec"):
             raise SystemExit(f"{where}: kind {k['name']} ({k['type']}) has no prefill_tokens_per_step")
         if k["type"] == "prefill" and k["decode_requests_per_rank"]:
             raise SystemExit(f"{where}: prefill kind {k['name']} has decode requests (a mixed kind)")
+        prof = k.get("decode_requests_by_rank")
+        if prof is not None:
+            if len(prof) != int(spec["layout"]["dp"]) or any(x < 0 for x in prof) or list(prof) != sorted(prof, reverse=True):
+                raise SystemExit(f"{where}: kind {k['name']}: decode_requests_by_rank {prof} is not one non-negative "
+                                 f"count per rank of layout dp={spec['layout']['dp']}, busiest first")
+            if k["type"] == "prefill" and any(prof):
+                raise SystemExit(f"{where}: prefill kind {k['name']} has decode requests on a rank")
+            if k["type"] != "prefill" and int(round(prof[-1])) < 1:
+                raise SystemExit(f"{where}: kind {k['name']}: a rank without decode requests logs no Decode/Mix line "
+                                 "the proxy can match; give every rank at least 1")
     shares = sum(k["share_of_rank_time"] for k in spec["kinds"])
     if shares > 1.0 + 1e-6:
         raise SystemExit(f"{where}: kind shares sum to {shares} > 1")
     return spec
 
 
-def scale_spec(spec, dp, ep, gpus, source=None):
-    out = json.loads(json.dumps(spec))
-    out["scaled_from"] = {"layout": spec["layout"], "source": source,
-                          "rule": "per-rank values kept; layout replaced (a screen of per-rank work)"}
-    out["layout"] = {"dp": dp, "ep": ep, "gpus": gpus}
+def resample_profile(prof, n):
+    """A busiest-first per-rank profile of m ranks on n ranks: position i takes the profile at i x (m-1)/(n-1),
+    linear between neighbours (the busiest and the least busy rank are kept)."""
+    m = len(prof)
+    if m == n:
+        return list(prof)
+    if n == 1:
+        return [prof[0]]
+    out = []
+    for i in range(n):
+        x = i * (m - 1) / (n - 1)
+        lo = int(x)
+        hi = min(lo + 1, m - 1)
+        out.append(round(prof[lo] + (prof[hi] - prof[lo]) * (x - lo), 1))
     return out
 
 
-def plan(spec, context_tol=0.10):
-    """Groups of distinct decode requests per rank, the kinds' order and streams, and the prompt tokens filled."""
-    kinds = sorted(spec["kinds"], key=lambda k: -k["decode_requests_per_rank"])
+def scale_spec(spec, dp, ep, gpus, source=None):
+    out = json.loads(json.dumps(spec))
+    out["scaled_from"] = {"layout": spec["layout"], "source": source,
+                          "rule": "per-rank values kept; decode_requests_by_rank resampled to the new rank count "
+                                  "(busiest and least busy kept); layout replaced (a screen of per-rank work)"}
+    out["layout"] = {"dp": dp, "ep": ep, "gpus": gpus}
+    for k in out["kinds"]:
+        if k.get("decode_requests_by_rank"):
+            k["decode_requests_by_rank"] = resample_profile(k["decode_requests_by_rank"], dp)
+    return out
+
+
+def kind_decode_by_rank(spec_kind, nranks):
+    """The decode requests a kind puts on each of nranks attention-DP ranks (rank i gets entry i): the spec's
+    decode_requests_by_rank (busiest first: a lockstep round lasts as long as its busiest rank), else
+    decode_requests_per_rank on every rank."""
+    prof = spec_kind.get("decode_requests_by_rank")
+    if prof:
+        if len(prof) != nranks:
+            raise SystemExit(f"kind {spec_kind['name']}: decode_requests_by_rank has {len(prof)} ranks, the layout "
+                             f"{nranks} (step_proxy.py scale puts a spec on another layout)")
+        return [int(round(x)) for x in prof]
+    return [int(round(spec_kind["decode_requests_per_rank"]))] * nranks
+
+
+def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
+         fill_tokens_per_s=None):
+    """Groups of distinct decode requests per rank, the kinds' order and streams, the prompt tokens filled, and the
+    run's time estimate (time_estimate)."""
+    n = int(spec["layout"]["dp"])
+    by = {k["name"]: kind_decode_by_rank(k, n) for k in spec["kinds"]}
+    kinds = sorted(spec["kinds"], key=lambda k: -sum(by[k["name"]]))
     groups = []
     for k in kinds:
-        d, ctx = int(round(k["decode_requests_per_rank"])), int(round(k["decode_context_tokens"] or 0))
-        if d == 0:
+        d, ctx = by[k["name"]], int(round(k["decode_context_tokens"] or 0))
+        if not any(d):
             g = next((g for g in groups if g["decode_requests_per_rank"] == 0), None)
             if g is None:
-                g = {"decode_requests_per_rank": 0, "context_tokens": 0, "kinds": []}
+                g = {"decode_requests_per_rank": 0, "decode_requests_by_rank": [0] * n, "context_tokens": 0,
+                     "kinds": []}
                 groups.append(g)
         else:
             g = next((g for g in groups if g["decode_requests_per_rank"] and
                       abs(g["context_tokens"] - ctx) <= context_tol * ctx), None)
             if g is None:
-                g = {"decode_requests_per_rank": d, "context_tokens": ctx, "kinds": []}
+                g = {"decode_requests_per_rank": 0, "decode_requests_by_rank": [0] * n, "context_tokens": ctx,
+                     "kinds": []}
                 groups.append(g)
+            # a group holds, on each rank, as many distinct requests as its largest kind there
+            g["decode_requests_by_rank"] = [max(a, b) for a, b in zip(g["decode_requests_by_rank"], d)]
+            g["decode_requests_per_rank"] = max(g["decode_requests_by_rank"])
         g["kinds"].append(k["name"])
     for i, g in enumerate(groups):
         g["name"] = f"g{i}"
@@ -187,20 +250,66 @@ def plan(spec, context_tol=0.10):
             k = by_name[name]
             order.append({"kind": name, "type": k["type"], "group": g["name"],
                           "decode_requests_per_rank": int(round(k["decode_requests_per_rank"])),
+                          "decode_requests_by_rank": by[name],
                           "context_tokens": g["context_tokens"], "stream": streams.get(name)})
-    fill = sum(g["decode_requests_per_rank"] * g["context_tokens"] for g in groups) + \
-        sum(s["prefix_tokens"] for s in streams.values())
-    return {"context_tol": context_tol, "groups": groups, "order": order, "streams": streams,
-            "fill_prompt_tokens_per_rank": fill,
-            "fill_requests_per_rank": sum(g["decode_requests_per_rank"] for g in groups) + len(streams)}
+    prefixes = sum(s["prefix_tokens"] for s in streams.values())
+    rank_fill = [sum(g["decode_requests_by_rank"][r] * g["context_tokens"] for g in groups) + prefixes
+                 for r in range(n)]
+    rank_req = [sum(g["decode_requests_by_rank"][r] for g in groups) + len(streams) for r in range(n)]
+    out = {"context_tol": context_tol, "groups": groups, "order": order, "streams": streams,
+           # the ranks prefill in lockstep: the busiest rank's fill bounds the fill phase
+           "fill_prompt_tokens_per_rank": max(rank_fill), "fill_prompt_tokens_by_rank": rank_fill,
+           "fill_prompt_tokens_total": sum(rank_fill),
+           "fill_requests_per_rank": max(rank_req), "fill_requests_total": sum(rank_req)}
+    out["time_estimate"] = time_estimate(spec, out, min_rounds, min_hold_s, max_hold_s, establish_rounds,
+                                         fill_tokens_per_s)
+    return out
+
+
+def time_estimate(spec, p, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
+                  fill_tokens_per_s=None):
+    """Seconds the drive phases take, from the spec's measured median step per kind (every round matched): per kind
+    establish (establish_rounds steps) and hold (min_rounds steps, at least min_hold_s, at most max_hold_s); the fill of
+    the busiest rank's prompt tokens at fill_tokens_per_s a rank (default: the spec's prompt-only full-budget round,
+    decode_rows_log_model budget_tokens / prompt_only_round_ms_median). Ramps, the token bank and routing are not
+    estimated (DP4EP4 smokes: ramps 1.4-8.4 s a group, bank about 6.5 s, routing 2.5-4.2 s)."""
+    by_name = {k["name"]: k for k in spec["kinds"]}
+    kinds = {}
+    for o in p["order"]:
+        ms = (by_name[o["kind"]].get("measured_step_ms") or {}).get("median")
+        if ms is None:
+            kinds[o["kind"]] = None
+            continue
+        hold = min(max(min_rounds * ms / 1e3, min_hold_s), max_hold_s)
+        kinds[o["kind"]] = {"step_ms": ms, "establish_s": establish_rounds * ms / 1e3, "hold_s": hold}
+    model = spec.get("decode_rows_log_model") or {}
+    if fill_tokens_per_s is None and model.get("prompt_only_round_ms_median") and model.get("budget_tokens"):
+        fill_tokens_per_s = model["budget_tokens"] / model["prompt_only_round_ms_median"] * 1e3
+    fill = p["fill_prompt_tokens_per_rank"] / fill_tokens_per_s if fill_tokens_per_s else None
+    timed = [v for v in kinds.values() if v]
+    kinds_s = sum(v["establish_s"] + v["hold_s"] for v in timed)
+    return {"min_rounds": min_rounds, "min_hold_s": min_hold_s, "max_hold_s": max_hold_s,
+            "establish_rounds": establish_rounds, "kinds": kinds, "kinds_s": kinds_s,
+            "kinds_without_step_ms": [k for k, v in kinds.items() if v is None],
+            "fill_tokens_per_s_per_rank": fill_tokens_per_s, "fill_s": fill,
+            "total_s": kinds_s + fill if fill is not None else None}
 
 
 # ------------------------------------------------------------------------------------------- composition rule
 
-def kind_target(spec_kind):
-    """What a round of the kind holds on one rank: the spec's decode requests, prompt tokens and decode context."""
+def kind_target(spec_kind, nranks=None, verify_rows=6):
+    """What a round of the kind holds on one rank: the spec's decode requests, prompt tokens and decode context. With
+    nranks, per rank: its decode requests (kind_decode_by_rank) and, on a mixed round, the prompt tokens left in the
+    round's token budget (prefill_tokens_per_step + verify_rows x decode_requests_per_rank, the spec's median rank's
+    round) beside its verify rows."""
+    by = kind_decode_by_rank(spec_kind, nranks) if nranks else None
+    prompt_by = None
+    if by and spec_kind["type"] == "mixed":
+        budget = spec_kind["prefill_tokens_per_step"] + verify_rows * spec_kind["decode_requests_per_rank"]
+        prompt_by = [max(budget - verify_rows * d, 0) for d in by]
     return {"line": LINE_KIND[spec_kind["type"]], "type": spec_kind["type"],
             "decode_rows": int(round(spec_kind["decode_requests_per_rank"])),
+            "decode_rows_by_rank": by, "prompt_tokens_by_rank": prompt_by,
             "prompt_tokens": spec_kind["prefill_tokens_per_step"] if spec_kind["type"] != "decode" else 0,
             "context_tokens": spec_kind["decode_context_tokens"] or 0}
 
@@ -212,10 +321,16 @@ def round_matches(row, target, nranks, tol=TOLERANCES):
     if row["kind"] != target["line"]:
         return False, f"line-{row['kind']}"
     d = target["decode_rows"]
+    by = target.get("decode_rows_by_rank")
+    if by and 0 <= row["rank"] < len(by):
+        d = by[row["rank"]]
     if abs(row["decode_rows"] - d) > max(tol["decode_rows_abs"], tol["decode_rows_rel"] * d):
         return False, "decode-rows"
     if target["type"] != "decode":
         p = target["prompt_tokens"]
+        pb = target.get("prompt_tokens_by_rank")
+        if pb and 0 <= row["rank"] < len(pb):
+            p = pb[row["rank"]]
         if row["prompt_tokens"] is None or abs(row["prompt_tokens"] - p) > tol["prompt_tokens_rel"] * p:
             return False, "prompt-tokens"
         if row["peer_kinds"].get(target["line"], 0) < nranks - 1:
@@ -329,7 +444,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
         k = by_name[ph["kind"]]
         start, end = parse_iso(ph["start_utc"]), parse_iso(ph["end_utc"])
         rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3, lag)
-        target = kind_target(k)
+        target = kind_target(k, len(ranks), verify)
         res = measure_kind(rows, target, ranks, tol)
         ramp = next((p for p in phases["phases"] if p["name"] == f"ramp:{ph.get('group')}"), {})
         kinds[k["name"]] = {"type": k["type"], "share_of_rank_time": k["share_of_rank_time"],
@@ -560,7 +675,8 @@ class Follower(threading.Thread):
 class Driver:
     def __init__(self, a, spec):
         self.a, self.spec = a, spec
-        self.plan = plan(spec, a.context_tol)
+        self.plan = plan(spec, a.context_tol, a.min_rounds, a.min_hold_seconds, a.max_hold_seconds,
+                         a.establish_rounds)
         self.tol = dict(TOLERANCES, peer_tol_ms=a.peer_tol_ms)
         self.server = Server(a.base_url, a.model)
         self.nranks = int(spec["layout"]["dp"])
@@ -643,6 +759,8 @@ class Driver:
         for g in self.plan["groups"]:
             for j in range(g["decode_requests_per_rank"]):
                 for r in range(self.nranks):
+                    if j >= g["decode_requests_by_rank"][r]:
+                        continue
                     tasks.append((r, lambda g=g, r=r, j=j: self.bank.prompt(self.decode_key(g["name"], r, j),
                                                                            g["context_tokens"])))
         for kind in self.plan["streams"]:
@@ -755,42 +873,52 @@ class Driver:
             for g in self.plan["groups"]:
                 holders = {r: [] for r in range(self.nranks)}
                 t0 = time.time()
-                n = g["decode_requests_per_rank"]
+                n, nr = g["decode_requests_per_rank"], g["decode_requests_by_rank"]
+
+                def hold(g, r):
+                    # the rank's next distinct request of the group (its prompt was filled; a cancelled one's
+                    # index is taken again, a prefix-cache hit)
+                    j = len(holders[r])
+                    h = Holder(self.server, lambda g=g, r=r, j=j: self.bank.prompt(
+                        self.decode_key(g["name"], r, j), g["context_tokens"]), ids[r], a.max_tokens)
+                    h.start()
+                    holders[r].append(h)
                 for j in range(n):
                     for r in range(self.nranks):
-                        h = Holder(self.server, lambda g=g, r=r, j=j: self.bank.prompt(
-                            self.decode_key(g["name"], r, j), g["context_tokens"]), ids[r], a.max_tokens)
-                        h.start()
-                        holders[r].append(h)
+                        if j < nr[r]:
+                            hold(g, r)
                 ramp_ctx = None
                 if n:
-                    target = {"line": "Decode", "type": "decode", "decode_rows": n, "prompt_tokens": 0,
-                              "context_tokens": 0}
+                    target = {"line": "Decode", "type": "decode", "decode_rows": n, "decode_rows_by_rank": nr,
+                              "prompt_tokens": 0, "context_tokens": 0}
                     got = self.wait_kind(fol, target, t0, self.established, a.ramp_timeout)
                     if got is None:
                         self.phase(f"ramp:{g['name']}", t0, type="setup", group=g["name"], established=False,
                                    last_rounds=self.last_reasons(fol, target, t0))
-                        raise SystemExit(f"ramp {g['name']}: ranks did not reach {n} decoding requests in "
+                        raise SystemExit(f"ramp {g['name']}: ranks did not reach {nr} decoding requests in "
                                          f"{a.ramp_timeout} s")
                     ctx = [row["avg_seq_len"] for r in got for row, ok in got[r][-a.establish_rounds:] if ok]
                     ramp_ctx = statistics.median(ctx) if ctx else None
                 self.phase(f"ramp:{g['name']}", t0, type="setup", group=g["name"], decode_requests_per_rank=n,
-                           context_tokens_median=ramp_ctx,
+                           decode_requests_by_rank=nr, context_tokens_median=ramp_ctx,
                            holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
                 for name in g["kinds"]:
                     k = by_name[name]
                     d = int(round(k["decode_requests_per_rank"]))
+                    dr = kind_decode_by_rank(k, self.nranks)
                     t0 = time.time()
                     for r in range(self.nranks):
-                        while len(holders[r]) > d:
+                        while len(holders[r]) > dr[r]:
                             holders[r].pop().cancel()
+                        while len(holders[r]) < dr[r]:
+                            hold(g, r)
                     if stream is not None and stream[0] != name:
                         self.stop_stream(stream)
                         stream = None
                     if name in self.plan["streams"]:
                         stop, threads = self.start_stream(name, ids)
                         stream = (name, stop, threads)
-                    target = kind_target(k)
+                    target = kind_target(k, self.nranks, self.spec["verify_rows_per_request"])
                     got = self.wait_kind(fol, target, t0, self.established, a.establish_timeout)
                     if got is None:
                         self.phase(f"establish:{name}", t0, type="setup", established=False,
@@ -810,7 +938,8 @@ class Driver:
                     self.wait_kind(fol, target, t1, held, a.max_hold_seconds + 30)
                     s = self.plan["streams"].get(name)
                     self.phase(f"kind:{name}", t1, type="kind", kind=name, group=g["name"],
-                               decode_requests_per_rank=d, group_context_tokens=g["context_tokens"],
+                               decode_requests_per_rank=d, decode_requests_by_rank=dr,
+                               group_context_tokens=g["context_tokens"],
                                stream=dict(s, inflight_per_rank=a.stream_inflight) if s else None,
                                holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
                 if stream is not None:
@@ -881,6 +1010,13 @@ def main(argv=None):
     pl = sub.add_parser("plan")
     pl.add_argument("spec")
     pl.add_argument("--context-tol", type=float, default=0.10)
+    pl.add_argument("--min-rounds", type=int, default=200)
+    pl.add_argument("--min-hold-seconds", type=float, default=20.0)
+    pl.add_argument("--max-hold-seconds", type=float, default=90.0)
+    pl.add_argument("--establish-rounds", type=int, default=5)
+    pl.add_argument("--fill-tokens-per-s", type=float,
+                    help="prompt tokens a rank prefills per second in the fill (default: the spec's prompt-only "
+                         "full-budget round, decode_rows_log_model)")
     dr = sub.add_parser("drive")
     dr.add_argument("--spec", required=True)
     dr.add_argument("--out", required=True, help="directory for phases.json and proxy.json")
@@ -932,7 +1068,8 @@ def main(argv=None):
             fh.write("\n")
         return 0
     if a.mode == "plan":
-        print(json.dumps(plan(load_spec(a.spec), a.context_tol), indent=1))
+        print(json.dumps(plan(load_spec(a.spec), a.context_tol, a.min_rounds, a.min_hold_seconds,
+                              a.max_hold_seconds, a.establish_rounds, a.fill_tokens_per_s), indent=1))
         return 0
     if a.mode == "drive":
         spec = load_spec(a.spec)
