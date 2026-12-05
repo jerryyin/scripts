@@ -503,6 +503,187 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertEqual(stray.returncode, 2)
             self.assertIn("--fast-warmup-measure ['nosuch']: not a --measure name", stray.stderr)
 
+    def test_client_warmup_requests_runs_n_warmup_requests_per_lane_as_its_own_measure(self) -> None:
+        """--client-warmup-requests NAME=N runs that infx-agentic client with N AgentX warmup requests per lane through
+        InferenceX's own client: AIPERF_EXTRA_INPUTS '<its words, else ignore_eos:true> --warmup-requests-per-lane N'
+        and AIPERF_EXPERIMENTAL_FAST=0, as the measured client NAME-warmup-N, with and without --client-duration;
+        InferenceX's replay turns that env into `agentx profile ... --extra-inputs ignore_eos:true
+        --warmup-requests-per-lane 3` (INFERENCEX_E2E); recorded in the emitted record, the job header and the run argv
+        (--warmup-requests-measure, which the job's run parses); refusals: N outside 1-9, a non-agentic, unknown,
+        unselected or repeated client, the same client with --client-fast-warmup, and a configuration env whose
+        AIPERF_EXTRA_INPUTS holds an agentx option."""
+        config = "agentic-sglang-dp2tp2-c64.json"
+        sys.path.insert(0, str(HERE))
+        os.environ.setdefault("AMD_TRACKING_ROOT", str(AMD))
+        try:
+            import manage_server as MS
+        finally:
+            sys.path.pop(0)
+        infx = os.environ.get("INFERENCEX_E2E")
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            for extra, duration in (((), "3600"), (("--client-duration", "agentic-c64=1200"), "1200")):
+                with self.subTest(extra=extra):
+                    done = self.emit(tmp, config, "--client-warmup-requests", "agentic-c64=3", *extra)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    meta = json.loads(done.stdout)
+                    warm = meta["client_warmup_requests"]["agentic-c64"]
+                    self.assertEqual(
+                        (warm["measure"], warm["warmup_requests_per_lane"], warm["label"], warm["variable"],
+                         warm["value"], warm["preset_requests_per_lane"]),
+                        ("agentic-c64-warmup-3", 3, "per-lane-3", "AIPERF_EXTRA_INPUTS",
+                         "ignore_eos:true --warmup-requests-per-lane 3", 10))
+                    agentic = {c["name"]: c["env"] for c in meta["clients"] if c["kind"] == "infx-agentic"}
+                    self.assertEqual(sorted(agentic), ["agentic-c64-warmup-3", "smoke-agentic-c64"])
+                    env = agentic["agentic-c64-warmup-3"]
+                    self.assertEqual((env["AIPERF_EXTRA_INPUTS"], env["AIPERF_EXPERIMENTAL_FAST"], env["DURATION"],
+                                      env["RESULT_FILENAME"]),
+                                     ("ignore_eos:true --warmup-requests-per-lane 3", "0", duration,
+                                      "agentic-c64-warmup-3"))
+                    self.assertNotIn("AIPERF_EXTRA_INPUTS", agentic["smoke-agentic-c64"])
+                    job = (tmp / "job.sh").read_text()
+                    self.assertIn("; agentic-c64 AgentX warmup 3 requests per lane as agentic-c64-warmup-3 "
+                                  "(AIPERF_EXTRA_INPUTS='ignore_eos:true --warmup-requests-per-lane 3', the preset's 10; "
+                                  "--client-warmup-requests, a screen)", job)
+                    self.assertEqual("; agentic-c64 AgentX profile 1200 s (--client-duration)" in job, bool(extra))
+                    self.assertIn("--warmup-requests-measure agentic-c64-warmup-3=3", job)
+                    self.assertIn("--measure 'agentic-c64-warmup-3=", job)
+                    self.assertIn("AIPERF_EXTRA_INPUTS='ignore_eos:true --warmup-requests-per-lane 3'", job)
+                    self.assertNotIn("--measure 'agentic-c64=", job)
+                    subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
+                    run_line = job[job.index("exec python3 "):]
+                    words = shlex.split(run_line.replace("\\\n", " "))
+                    parsed = MS.parse_args(words[words.index("run"):words.index("--gpu-ids")] + ["--gpu-ids", "6", "7"])
+                    self.assertEqual(parsed.warmup_requests_measure, ["agentic-c64-warmup-3=3"])
+                    self.assertIn("agentic-c64-warmup-3", [s["name"] for s in parsed.steps if s["measure"]])
+                    if infx:  # InferenceX's own replay builds the agentx argv from that env
+                        sys.path.insert(0, infx)
+                        try:
+                            from infx.bench.agentic import replay
+                        finally:
+                            sys.path.pop(0)
+                        cfg = replay.ReplayConfig.from_env({**env, "AIPERF_SERVER_URL": "http://127.0.0.1:1"}, tmp)
+                        argv = replay.replay_argv(cfg, "agentx")
+                        at = argv.index("--extra-inputs")
+                        self.assertEqual(argv[at:at + 4],
+                                         ["--extra-inputs", "ignore_eos:true", "--warmup-requests-per-lane", "3"])
+                        self.assertEqual(argv[argv.index("--benchmark-duration") + 1], duration)
+                        self.assertEqual(argv.count("--warmup-requests-per-lane"), 1)
+            plain = self.emit(tmp, config)
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertNotIn("client_warmup_requests", json.loads(plain.stdout))
+            plain_job = (tmp / "job.sh").read_text()
+            self.assertNotIn("warmup-requests", plain_job)
+            for bad, says in ((("--client-warmup-requests", "agentic-c64=0"), "N is an integer in 1-9"),
+                              (("--client-warmup-requests", "agentic-c64=10"), "N is an integer in 1-9"),
+                              (("--client-warmup-requests", "agentic-c64=x"), "N is an integer in 1-9"),
+                              (("--client-warmup-requests", "smoke=3"), "is not an infx-agentic client"),
+                              (("--client-warmup-requests", "nosuch=3"), "is not an infx-agentic client"),
+                              (("--client-warmup-requests", "agentic-c64=3", "--client", "smoke"),
+                               "is not a selected client"),
+                              (("--client-warmup-requests", "agentic-c64=3", "--client-warmup-requests",
+                                "agentic-c64=4"), "is given twice"),
+                              (("--client-warmup-requests", "agentic-c64=3", "--client-fast-warmup", "agentic-c64"),
+                               "with --client-fast-warmup agentic-c64")):
+                with self.subTest(bad=bad):
+                    refused = self.emit(tmp, config, *bad)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("--client-warmup-requests", refused.stderr)
+                    self.assertIn(says, refused.stderr)
+            # a client env's own words are kept, the placeholder is not added; an agentx option there is refused
+            own = json.loads((CONFIGS / config).read_text())
+            words = '{"chat_template_kwargs":{"thinking":true},"temperature":1}'
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            for value, refusal in ((words, None), (words + " --warmup-requests-per-lane 2", "passes agentx options")):
+                for client in own["clients"]:
+                    if client["name"] == "agentic-c64":
+                        client["env"] = {**client.get("env", {}), "AIPERF_EXTRA_INPUTS": value}
+                path = tmp / "deepseek-v4.1-flash" / config
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(json.dumps(own))
+                done = subprocess.run(
+                    [sys.executable, str(PORT), "run", "--config", str(path), "--model-path", "/m",
+                     "--tokenspeed-source", str(AMD), "--inferencex", str(tmp / "infx"), "--run-dir", str(tmp / "run"),
+                     "--emit-job", str(tmp / "job2.sh"), "--recipe-root", str(HERE / "recipes"),
+                     *(["--client-warmup-requests", "agentic-c64=3"] if refusal is None else [])],
+                    env=env, text=True, capture_output=True)
+                if refusal is None:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    meta = json.loads(done.stdout)
+                    self.assertEqual(meta["client_warmup_requests"]["agentic-c64"]["value"],
+                                     words + " --warmup-requests-per-lane 3")
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("env AIPERF_EXTRA_INPUTS passes agentx options ['--warmup-requests-per-lane']",
+                                  done.stderr)
+
+    def test_warmup_requests_measure_is_recorded_in_run_json(self) -> None:
+        """run --warmup-requests-measure NAME=N records the warmup in run.json (warmup_requests, written on every exit
+        path, here a server command that fails its start) and labels the client's point "per-lane-N"
+        (label_warmup_points, beside a fast-warmup and a standard point); a NAME that is no --measure, an N outside
+        1-9 and a NAME that is also a --fast-warmup-measure are refused."""
+        sys.path.insert(0, str(HERE))
+        os.environ.setdefault("AMD_TRACKING_ROOT", str(AMD))
+        try:
+            import manage_server as MS
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            for path in (topology, processes, proc):
+                path.mkdir()
+            for ordinal in range(2):
+                node = topology / str(ordinal + 2)
+                node.mkdir()
+                (node / "gpu_id").write_text(f"{1000 + ordinal}\n")
+                (node / "properties").write_text(f"location_id {ordinal * 4096}\n")
+            command = tmp / "server.sh"
+            command.write_text("#!/usr/bin/env bash\nexit 3\n")
+            command.chmod(0o755)
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp)}
+            base = [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file",
+                    str(tmp / "state.json"), "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"),
+                    "--health-url", "http://127.0.0.1:1/health", "--timeout-seconds", "5", "--poll-seconds", "0.1",
+                    "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root",
+                    str(proc), "--gpu-count", "2", "--gpu-ids", "0", "1", "--gpu-poll-seconds", "0.1",
+                    "--gpu-timeout-seconds", "2", "--host-memory-need-bytes", "0",
+                    "--measure", "agentic-c64-warmup-3=true"]
+            done = subprocess.run([*base, "--run-dir", str(tmp / "run"), "--warmup-requests-measure",
+                                   "agentic-c64-warmup-3=3", "--execute"], env=env, text=True, capture_output=True,
+                                  timeout=120)
+            self.assertNotEqual(done.returncode, 0)
+            summary = json.loads((tmp / "run" / "run.json").read_text())
+            self.assertEqual(summary["status"], "failed")
+            warm = summary["warmup_requests"]
+            self.assertEqual((warm["measures"], warm["labels"], warm["variable"], warm["option"],
+                              warm["preset_requests_per_lane"]),
+                             ({"agentic-c64-warmup-3": 3}, {"agentic-c64-warmup-3": "per-lane-3"},
+                              "AIPERF_EXTRA_INPUTS", "--warmup-requests-per-lane", 10))
+            self.assertNotIn("fast_warmup", summary)
+            plain = subprocess.run([*base, "--run-dir", str(tmp / "plain"), "--execute"], env=env, text=True,
+                                   capture_output=True, timeout=120)
+            self.assertNotEqual(plain.returncode, 0)
+            self.assertNotIn("warmup_requests", json.loads((tmp / "plain" / "run.json").read_text()))
+            for bad, says in ((("--warmup-requests-measure", "nosuch=3"), "'nosuch' is not a --measure name"),
+                              (("--warmup-requests-measure", "agentic-c64-warmup-3=10"), "N is an integer in 1-9"),
+                              (("--warmup-requests-measure", "agentic-c64-warmup-3=3", "--fast-warmup-measure",
+                                "agentic-c64-warmup-3"), "is also a --fast-warmup-measure")):
+                with self.subTest(bad=bad):
+                    stray = subprocess.run([*base, "--run-dir", str(tmp / "stray"), *bad], env=env, text=True,
+                                           capture_output=True)
+                    self.assertEqual(stray.returncode, 2)
+                    self.assertIn(says, stray.stderr)
+            args = MS.parse_args(base[2:] + ["--measure", "agentic-c64-fast-warmup=true", "--measure",
+                                             "agentic-c64=true", "--run-dir", str(tmp / "x"),
+                                             "--warmup-requests-measure", "agentic-c64-warmup-3=3",
+                                             "--fast-warmup-measure", "agentic-c64-fast-warmup"])
+            clients = [{"measure": m, "point": {"admissible": True}} for m in
+                       ("agentic-c64-warmup-3", "agentic-c64-fast-warmup", "agentic-c64")] + [{"measure": "x"}]
+            MS.label_warmup_points(clients, args)
+            self.assertEqual([c.get("point", {}).get("warmup") for c in clients],
+                             ["per-lane-3", "infx-fast", None, None])
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
