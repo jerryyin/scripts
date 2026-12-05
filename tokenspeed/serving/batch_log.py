@@ -108,6 +108,11 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            bound). Left to their owners: prefilled/cached tokens per rank from batch lines (dp-spread --tokens),
            decode-only round time (e2e_decompose.py --step-table clean gaps), prefill round sizes and the
            Prefill->Prefill gap by size (round-sizes), the prefill / peer-wait / decode split (interval-fit).
+           --engine vllm [--log-year Y] (vLLM logs no per-round line; vllm_pressure): per window and engine ("all":
+           the Rust frontend's sum over engines) the periodic stats lines' running and waiting requests and GPU KV
+           cache use (median/max), mean prefix-cache hit rate and prompt / generation throughput, and the
+           SpecDecoding lines' tokens (engine_logs.vllm_log_summary), e.g. over agentx_probe.py settle --windows-out
+           bins.
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -125,7 +130,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
 """
-import collections, datetime as dt, os, re, statistics, sys, time
+import collections, datetime as dt, math, os, re, statistics, sys, time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "numerics"))
 from range_compare import percentile  # noqa: E402
@@ -285,11 +290,17 @@ def apply_record_time_zone(a, logs):
     return None
 
 
-def add_engine_args(ap, interval=True):
-    """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode."""
-    ap.add_argument("--engine", choices=("tokenspeed", "sglang"), default="tokenspeed",
+def add_engine_args(ap, interval=True, vllm=False):
+    """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode; vllm
+    (pressure only) adds --engine vllm and --log-year."""
+    ap.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm") if vllm else ("tokenspeed", "sglang"),
+                    default="tokenspeed",
                     help="the server whose log this is (default tokenspeed; sglang: scheduler 'Prefill batch, ' / "
-                         "'Decode batch, ' lines, DP rank from the line prefix)")
+                         "'Decode batch, ' lines, DP rank from the line prefix)" + (
+                             "; vllm: its periodic stats lines (no per-round line), summarized per window by "
+                             "engine_logs.vllm_log_summary" if vllm else ""))
+    if vllm:
+        ap.add_argument("--log-year", type=int, help="year of vLLM's MM-DD stamps (default: the first window's)")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM",
                     help="UTC offset of the log's naive local timestamps (SGLang's; default the run record's time zone, "
                          "else this process's TZ)")
@@ -1234,12 +1245,16 @@ def pressure_main(argv):
     ap.add_argument("--budget", type=int, help="round token budget for the full-budget round times (default: the "
                                                "rank's largest #new-token in the window)")
     ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
-    add_engine_args(ap)
+    add_engine_args(ap, vllm=True)
     a = ap.parse_args(argv)
     apply_record_time_zone(a, a.log)
     windows = [parse_window(w) for w in a.window]
     with open(a.log, errors="replace") as fh:
         lines = fh.readlines()
+    if a.engine == "vllm":
+        res = vllm_pressure(lines, windows, a.log_utc_offset, a.log_year)
+        print(json.dumps(res, indent=1) if a.json else render_vllm_pressure(res))
+        return 0
     res = pressure(parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval), windows,
                    pressure_events(lines), a.budget)
     if a.json:
@@ -1248,6 +1263,38 @@ def pressure_main(argv):
     else:
         print(render_pressure(res))
     return 0
+
+
+def vllm_pressure(lines, windows, utc_offset=None, year=None):
+    """pressure --engine vllm: vLLM logs no per-round line, only periodic stats lines (every VLLM_LOG_STATS_INTERVAL s,
+    default 10; per engine core, or the Rust frontend's sum over engines as "all"). Per window (NAME, START, END epoch;
+    a missing START or END is open): engine_logs.vllm_log_summary of those lines: running and waiting requests and GPU
+    KV cache use (median, max), mean prompt and generation throughput and prefix-cache hit rates, and the SpecDecoding
+    lines' accepted / drafted tokens. ``year`` completes the MM-DD stamps (default the first window's year in UTC)."""
+    import engine_logs
+    starts = [s for _, s, _ in windows if s is not None]
+    if year is None:
+        year = dt.datetime.fromtimestamp(starts[0], dt.timezone.utc).year if starts else dt.datetime.now().year
+    events = engine_logs.parse_vllm_lines(lines, year, engine_logs.utc_offset_s(utc_offset))
+    if not events:
+        raise SystemExit("--engine vllm: the log holds no vLLM stats or SpecDecoding line (is it a vLLM server's log?)")
+    return {name: engine_logs.vllm_log_summary(events, (-math.inf if start is None else start,
+                                                         math.inf if end is None else end))
+            for name, start, end in windows}
+
+
+def render_vllm_pressure(res):
+    """vllm_pressure as a markdown table, one row per window and engine ("all": the frontend's sum over engines)."""
+    f = lambda x, d=0: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    out = ["| window | engine | stats lines | running med/max | waiting med/max | GPU KV cache used % med/max | "
+           "prefix-cache hit % mean | prompt tok/s mean | generation tok/s mean |", "|" + "---|" * 9]
+    for name, per in res.items():
+        for eng, s in sorted(per.items()):
+            out.append(f"| {name} | {eng} | {s['stats_lines']} | {f(s['running']['median'])}/{f(s['running']['max'])} | "
+                       f"{f(s['waiting']['median'])}/{f(s['waiting']['max'])} | {f(s['kv_used_pct']['median'], 1)}/"
+                       f"{f(s['kv_used_pct']['max'], 1)} | {f(s['prefix_hit_pct_mean'], 1)} | {f(s['prompt_tput_mean'])} | "
+                       f"{f(s['gen_tput_mean'])} |")
+    return "\n".join(out)
 
 
 def grid_lines(out, events, dp_rank, index_rows, tol_s=3.0):
