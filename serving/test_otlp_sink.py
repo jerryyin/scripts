@@ -203,6 +203,105 @@ class OtlpSinkTest(unittest.TestCase):
             self.assertEqual((doc["spans"], doc["posts"], doc["distinct_rids"], doc["duplicate_rids"],
                               doc["spans_without_rid"]), (5, 2, 2, 1, 2))
 
+    def test_join_against_the_log_and_aiperf_records(self) -> None:
+        """join on spans of trace.rs's shape, a server log of ts-control's request lines (ANSI-coloured as the server
+        writes them) and an AIPerf export: rid sets, fields, the unjoined spans by reason, the unjoined record, the
+        event order, TTFT/ITL/end against AIPerf per phase and the DP rank a log line names."""
+        uid = lambda n: f"{n:08x}-1111-4222-8333-444455556666"  # noqa: E731 - an AIPerf x_request_id
+        suffix = "-01a24417-7cd6-70f8-b74c-2bfc090f0c25"  # the gateway's uuidv7
+        events = ("scheduled", "prefill_done", "first_token")
+        prof, warm, cancel, late = uid(1) + suffix, uid(2) + suffix, uid(3) + suffix, uid(4) + suffix
+        smoke = "cmpl-fPRj7zw63IByHeBkZU7vzq0v" + suffix
+        spans = [trace_rs_span(prof, "0", events, "length"), trace_rs_span(warm, "0", events, "length"),
+                 trace_rs_span(smoke, "0", events, "length"), trace_rs_span(cancel, "0", events, "abort"),
+                 trace_rs_span(late, "0", events, "length")]
+        spans[4]["events"][0]["timeUnixNano"] = "1800000001050000000"  # scheduled after prefill_done
+        c = lambda code, text: f"\x1b[{code}m{text}\x1b[0m"  # noqa: E731
+
+        def request_line(event: str, rid: str, rank: int | None = None, cached: int = 107520) -> str:
+            fields = (f" {c(3, 'rid')}{c(2, '=')}\"{rid}\" {c(3, 'role')}{c(2, '=')}Plain"
+                      + (f" {c(3, 'dp_rank')}{c(2, '=')}{rank}" if rank is not None else ""))
+            fields += (f" {c(3, 'input_tokens')}{c(2, '=')}113222 {c(3, 'max_new_tokens')}{c(2, '=')}512"
+                       if event == "accepted" else
+                       f" {c(3, 'prompt_tokens')}{c(2, '=')}113222 {c(3, 'completion_tokens')}{c(2, '=')}512 "
+                       f"{c(3, 'finish_reason')}{c(2, '=')}\"length\" {c(3, 'cached_tokens')}{c(2, '=')}{cached}")
+            return (f"[ts] {c(2, '2027-01-15T08:00:02.500000Z')} {c(32, ' INFO')} {c(2, 'ts_control::output')}: "
+                    f"event=ts_request_{event}{fields}\n")
+
+        log = "".join(request_line("accepted", r) for r in (prof, warm, smoke, cancel, late))
+        log += request_line("finished", prof, rank=1) + request_line("finished", warm, cached=0)
+        log += "".join(request_line("finished", r) for r in (smoke, cancel, late))
+        log += request_line("finished", uid(9) + suffix)  # a request the sink never received
+        log += "[ts] 2027-01-15T08:00:02.6Z  INFO ts_control::batch_log: Decode batch. #dp-rank: 1, #running-req: 1\n"
+        first_token_ns, end_ns = 1800000001100000000, 1800000002500000000
+
+        def record(rid: str, phase: str, start_ns: int, ttft_ms: float, itl_ms: float | None) -> str:
+            metrics = {"time_to_first_token": {"value": ttft_ms, "unit": "ms"},
+                       "input_sequence_length": {"value": 113222, "unit": "tokens"},
+                       "output_sequence_length": {"value": 512, "unit": "tokens"},
+                       "usage_prompt_cache_read_tokens": {"value": 107520, "unit": "tokens"}}
+            if itl_ms is not None:
+                metrics["inter_token_latency"] = {"value": itl_ms, "unit": "ms"}
+            return json.dumps({"metadata": {"x_request_id": rid, "benchmark_phase": phase,
+                                            "request_start_ns": start_ns, "request_end_ns": end_ns + 1_000_000},
+                               "metrics": metrics}) + "\n"
+
+        export = (record(prof[:36], "profiling", first_token_ns - 2_000_000_000, 2000.75, 1400.0 / 511 - 0.25)
+                  + record(warm[:36], "warmup", first_token_ns - 1_000_000_000, 1000.5, None)
+                  + record(late[:36], "profiling", first_token_ns - 1_500_000_000, 1500.25, 1400.0 / 511 + 0.25)
+                  + record(uid(7), "profiling", first_token_ns - 2_000_000_000, 2000.0, 1.0))  # no span
+        with tempfile.TemporaryDirectory() as name:
+            point = Path(name)
+            (point / "aiperf").mkdir()
+            (point / "otlp-traces.jsonl").write_text("".join(
+                json.dumps({"received_ns": end_ns + 100_000_000, "post": i + 1, "peer": "127.0.0.1:1",
+                            "resource": {}, "scope": {"name": "tokenspeed"}, "span": sp}) + "\n"
+                for i, sp in enumerate(spans)))
+            (point / "server.stderr.log").write_text(log)
+            (point / "aiperf" / "profile_export.jsonl").write_text(export)
+            done = subprocess.run([sys.executable, str(SINK), "join", "--point", str(point), "--json"],
+                                  capture_output=True, text=True, check=True)
+            doc = json.loads(done.stdout)
+            self.assertEqual((doc["spans"]["n"], doc["spans"]["finish_reasons"]), (5, {"abort": 1, "length": 4}))
+            self.assertEqual((doc["event_order"]["violations"], doc["event_order"]["examples"]), (1, [late]))
+            lg = doc["log"]
+            self.assertEqual((lg["sets_equal"], lg["both"], lg["spans_only"], lg["log_only"], lg["accepted_rids"],
+                              lg["accepted_not_finished"], lg["examples"]["log_only"]),
+                             (False, 5, 0, 1, 5, 0, [uid(9) + suffix]))
+            self.assertEqual(lg["fields_equal"], {"prompt_tokens": {"equal": 5, "compared": 5},
+                                                  "completion_tokens": {"equal": 5, "compared": 5},
+                                                  "cached_tokens": {"equal": 4, "compared": 5},
+                                                  "finish_reason": {"equal": 4, "compared": 5}})
+            self.assertEqual(doc["rank"], {"source": "log", "spans_with_rank": 1, "by_rank": {"1": 1}})
+            ap = doc["aiperf"]
+            self.assertEqual((ap["records"], ap["joined"], ap["unjoined_records"], ap["unjoined_record_examples"]),
+                             ({"profiling": 3, "warmup": 1}, {"profiling": 2, "warmup": 1},
+                              {"profiling": 1, "warmup": 0}, {"profiling": [uid(7)]}))
+            self.assertEqual(ap["unjoined_spans"], {"smoke": 1, "cancelled": 1, "other": 0})
+            self.assertEqual(ap["unjoined_span_examples"], {"cancelled": [cancel], "smoke": [smoke]})
+            t = ap["timing_ms"]["profiling"]
+            self.assertAlmostEqual(t["ttft_ms"]["median"], -0.5, places=6)  # -0.75 and -0.25
+            self.assertAlmostEqual(t["ttft_ms"]["p10"], -0.7, places=6)
+            self.assertAlmostEqual(t["itl_ms"]["median"], 0.0, places=6)  # +0.25 and -0.25
+            self.assertAlmostEqual(t["end_ms"]["median"], 1.0, places=6)
+            self.assertAlmostEqual(t["scheduled_after_start_ms"]["median"], 1425.0, places=3)  # 1,400 and 1,450 (late)
+            self.assertEqual(ap["timing_ms"]["warmup"]["ttft_ms"]["n"], 1)
+            self.assertNotIn("itl_ms", {k for k, v in ap["timing_ms"]["warmup"].items() if v["n"]})
+            self.assertEqual(ap["tokens_equal"]["profiling"]["cached"], {"equal": 2, "compared": 2})
+            text = subprocess.run([sys.executable, str(SINK), "join", "--point", str(point)],
+                                  capture_output=True, text=True, check=True).stdout
+            self.assertIn("| span rids = log ts_request_finished rids | NOT equal: 5 both, 0 spans only, 1 log only", text)
+            self.assertIn("| attention-DP rank of each request | from the log for 1 spans: rank 1 1 |", text)
+            self.assertIn("| spans no AIPerf record joins | smoke 1, cancelled 1, other 0;", text)
+            self.assertIn("| profiling: span first_token - AIPerf start - AIPerf TTFT (ms) | median -0.50 [p10 -0.70, "
+                          "p90 -0.30] (n 2) |", text)
+            (point / "server.stderr.log").write_text(log.replace(f" {c(3, 'dp_rank')}{c(2, '=')}1", ""))
+            norank = json.loads(subprocess.run([sys.executable, str(SINK), "join", str(point / "otlp-traces.jsonl"),
+                                                "--log", str(point / "server.stderr.log"), "--json"],
+                                               capture_output=True, text=True, check=True).stdout)
+            self.assertIsNone(norank["rank"]["source"])
+            self.assertNotIn("aiperf", norank)
+
     def test_a_bad_listen_address_fails(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)

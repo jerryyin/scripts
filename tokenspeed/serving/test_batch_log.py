@@ -460,6 +460,20 @@ def test_pressure_retractions_and_request_prefix_cache_tokens_per_window() -> No
     assert res["v"]["ranks"] == {}
 
 
+def test_request_lines_reads_accepted_and_finished_lines_with_their_rank_when_named() -> None:
+    """ts-control's request lines (output.rs): rid, fields, finish reason; the DP rank only where a line names it."""
+    acc = (f"[ts] \x1b[2m{ts(T)}\x1b[0m  INFO ts_control::output: event=ts_request_accepted \x1b[3mrid\x1b[0m=\"a-1\" "
+           "role=Plain session_id=\"s\" input_tokens=900 max_new_tokens=16\n")
+    fin = (f"[ts] {ts(T + 1)}  INFO ts_control::output: event=ts_request_finished rid=\"a-1\" role=Plain dp_rank=3 "
+           "prompt_tokens=900 completion_tokens=16 finish_reason=\"abort\" abort_reason=\"x\" cached_tokens=512\n")
+    other = f"[ts] {ts(T + 2)}  INFO ts_control::output: Req: a-1 Finish! Accept_num_tokens_avg: 3.0\n"
+    got = batch_log.request_lines([acc, other, fin, batch(T + 3, "Decode", 1, running_req=1)])
+    assert got == [{"ts": T, "kind": "accepted", "rid": "a-1", "dp_rank": None, "input_tokens": 900,
+                    "max_new_tokens": 16},
+                   {"ts": T + 1, "kind": "finished", "rid": "a-1", "dp_rank": 3, "finish_reason": "abort",
+                    "prompt_tokens": 900, "completion_tokens": 16, "cached_tokens": 512}]
+
+
 def test_pressure_cli() -> None:
     lines = [batch(T + 1, "Mix", 0, new_seq=1, new_token=8192, running_req=4, queue_req=1),
              batch(T + 1.1, "Mix", 0, new_seq=1, new_token=8192, running_req=4), _decode_pages(T + 2, 0, 3, 40, 10),
