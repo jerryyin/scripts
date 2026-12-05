@@ -1,0 +1,255 @@
+"""The toolkit port of amd-tracking's TokenSpeed DeepSeek V4.1 Flash recipes (recipes/deepseek-v4.1-flash/
+tokenspeed-dspark5-{common,dp2tp2,tp2ep1,dp4ep4-petit,dp8ep8-petit}.sh and recipes/tokenspeed-recipe-common.sh). No GPU,
+no server, no TokenSpeed import.
+
+- Every serving configuration on a ported layout gets amd-tracking's --print-argv record byte for byte but for the
+  recipe and common paths and digests (argv, env, variant, variant_id, layout, rejected_at_e8fd096e): the toolkit's
+  configurations (serving/config/<model>/), amd-tracking's (apps/inference_engine_benchmark/config/serving/) and
+  those of every directory in TOKENSPEED_SERVING_CONFIGS (colon-separated, e.g. the campaign tools'
+  investigations/dsv41-mi355-c64-384/tools/serving-config); so does a matrix of each layout's variants.
+- The same configurations' start path (an env-printing TS_BIN stub) gives the stub the same argv and environment.
+- Each observability knob, off by default, adds exactly its flags at its anchor and its variant and variant_id items
+  when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
+AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
+the port's original); without it every test is skipped.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORT = HERE / "recipes" / "deepseek-v4.1-flash"
+AMD = os.environ.get("AMD_TRACKING_ROOT")
+ORIGINAL = Path(AMD or "/nonexistent") / "apps" / "inference_engine_benchmark" / "recipes" / "deepseek-v4.1-flash"
+LAYOUTS = ("dp2tp2", "tp2ep1", "dp4ep4-petit", "dp8ep8-petit")
+HOST = {"MODEL_PATH": "/dummy/model", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "30000"}
+PATHS = {"recipe", "recipe_sha256", "common", "common_sha256"}  # differ by construction: the files' places and digests
+KNOBS = ("RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO", "RECIPE_LOG_REQUEST_STATS", "RECIPE_KVSTORE",
+         "RECIPE_REQUEST_TIMEOUT_SECS", "RECIPE_DISABLE_RETRIES", "RECIPE_DIST_INIT_ADDR")
+# variants each layout is compared under (beside every configuration's own): defaults, decode, agentic, scheduler,
+# Petit and monokernel variables, accepted and refused
+MATRIX = [
+    {},
+    {"RECIPE_KV_CACHE_DTYPE": "bf16", "RECIPE_PREFILL_CHUNK": "2048"},
+    {"RECIPE_PREFIX_CACHING": "on", "RECIPE_MAX_NUM_SEQS": "128", "RECIPE_CUDAGRAPH_MAX_BS": "128",
+     "RECIPE_MAX_MODEL_LEN": "1048576", "RECIPE_CUDAGRAPH_DENSE_BS": "max"},
+    {"RECIPE_PARSERS": "deepseek_v41", "RECIPE_METRICS": "on", "RECIPE_IDLE_CONNECTION_TIMEOUT": "900",
+     "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51", "RECIPE_SESSION_AFFINITY": "correlation-id"},
+    {"RECIPE_MIXED_BATCH": "on", "RECIPE_PREFILL_ATTEMPT_INTERVAL": "10", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
+     "RECIPE_DECODE_LOG_INTERVAL": "1"},
+    {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_PETIT_FUSION": "fused"},
+    {"RECIPE_DECODE_MONOKERNEL": "on", "RECIPE_MONOKERNEL_MOE": "on"},
+    {"RECIPE_PREFILL_GRAPH": "on", "RECIPE_LANGUAGE_MODEL_ONLY": "on"},
+    {"RECIPE_KV_CACHE_DTYPE": "fp4"},
+    {"RECIPE_FORCE_REJECTED": "1", "GPU_IDS": "0,1"},
+]
+
+
+def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("RECIPE_", "DIST_INIT_ADDR", "GPU_IDS"))}
+    return subprocess.run(["bash", str(recipe), "--print-argv"], env={**clean, **HOST, **env}, text=True,
+                          capture_output=True)
+
+
+def record(done: subprocess.CompletedProcess[str]) -> dict:
+    return json.loads(done.stdout.splitlines()[-1])
+
+
+def configurations() -> list[tuple[str, Path]]:
+    """(label, path) of every serving configuration whose recipe is a ported layout: the toolkit's, amd-tracking's and
+    those of TOKENSPEED_SERVING_CONFIGS's directories."""
+    dirs = [("toolkit", d) for d in sorted((HERE / "config").glob("*")) if d.name != "kv-capacity"]
+    dirs += [("amd-tracking", d) for d in sorted((Path(AMD or "/nonexistent") / "apps/inference_engine_benchmark/config/"
+                                                  "serving").glob("deepseek-v4.1-flash"))]
+    dirs += [("given", Path(d)) for d in os.environ.get("TOKENSPEED_SERVING_CONFIGS", "").split(":") if d]
+    found = []
+    for label, directory in dirs:
+        for path in sorted(directory.glob("*.json")):
+            config = json.loads(path.read_text())
+            if config.get("recipe", "").removeprefix("tokenspeed-dspark5-").removesuffix(".sh") in LAYOUTS:
+                found.append((label, path))
+    return found
+
+
+def config_env(path: Path) -> dict[str, str]:
+    """The recipe environment manage_server.py run --config gives the recipe (recipe_env, then server_env, then the
+    host values; host_server_env as dummies)."""
+    config = json.loads(path.read_text())
+    return {**config.get("recipe_env", {}), **config.get("server_env", {}),
+            **{name: f"/dummy/{name.lower()}" for name in config.get("host_server_env", [])}}
+
+
+@unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
+class TokenSpeedRecipePortTest(unittest.TestCase):
+    def assert_same_record(self, port: subprocess.CompletedProcess[str], original: subprocess.CompletedProcess[str],
+                           label: str) -> None:
+        self.assertEqual(port.returncode, original.returncode, f"{label}: {port.stderr} / {original.stderr}")
+        if original.returncode != 0:
+            self.assertEqual(port.stderr, original.stderr, label)
+            return
+        a, b = record(port), record(original)
+        self.assertEqual(sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k) and k not in PATHS), [], label)
+        for key in ("argv", "env", "variant", "variant_id", "layout", "rejected_at_e8fd096e"):
+            self.assertEqual(json.dumps(a[key]), json.dumps(b[key]), f"{label}: {key}")
+        self.assertEqual(Path(a["common"]), PORT / "tokenspeed-dspark5-common.sh")
+
+    def test_the_layouts_are_amd_trackings_unchanged(self) -> None:
+        """Every ported layout recipe and the shared tokenspeed-recipe-common.sh are amd-tracking's files byte for
+        byte (so their recipe_sha256 is amd-tracking's); only the DeepSeek common script differs."""
+        for layout in LAYOUTS:
+            name = f"tokenspeed-dspark5-{layout}.sh"
+            self.assertEqual((PORT / name).read_bytes(), (ORIGINAL / name).read_bytes(), name)
+        self.assertEqual((PORT.parent / "tokenspeed-recipe-common.sh").read_bytes(),
+                         (ORIGINAL.parent / "tokenspeed-recipe-common.sh").read_bytes())
+
+    def test_every_configuration_prints_amd_trackings_record(self) -> None:
+        """Each serving configuration on a ported layout: the port's --print-argv record equals amd-tracking's in argv,
+        env, variant, variant_id, layout and rejection (and the exit status)."""
+        found = configurations()
+        self.assertTrue(any(label == "amd-tracking" for label, _ in found), found)
+        for label, path in found:
+            recipe = json.loads(path.read_text())["recipe"]
+            with self.subTest(config=f"{label}:{path.name}"):
+                env = config_env(path)
+                self.assert_same_record(print_argv(PORT / recipe, env), print_argv(ORIGINAL / recipe, env), path.name)
+
+    def test_every_layout_prints_amd_trackings_record_under_its_variants(self) -> None:
+        for layout in LAYOUTS:
+            name = f"tokenspeed-dspark5-{layout}.sh"
+            for env in MATRIX:
+                with self.subTest(layout=layout, env=env):
+                    self.assert_same_record(print_argv(PORT / name, env), print_argv(ORIGINAL / name, env),
+                                            f"{name} {env}")
+
+    def test_the_start_path_passes_amd_trackings_argv_and_environment(self) -> None:
+        """Each configuration's recipe on the server's start path with TS_BIN an env-printing stub: the stub receives
+        the same argv and environment from the port as from amd-tracking (the recipe-resolved line on stderr names
+        each side's own paths, so it is not compared)."""
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\necho "argv: $*"\nenv | LC_ALL=C sort\n')
+            stub.chmod(0o755)
+            for label, path in configurations():
+                recipe = json.loads(path.read_text())["recipe"]
+                with self.subTest(config=f"{label}:{path.name}"):
+                    start = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                             **config_env(path)}
+                    port, original = (subprocess.run(["bash", str(root / recipe)], env=start, text=True,
+                                                     capture_output=True) for root in (PORT, ORIGINAL))
+                    self.assertEqual((port.returncode, port.stdout), (original.returncode, original.stdout))
+                    self.assertIn("argv: serve ", port.stdout)
+
+    def test_each_knob_adds_its_flags_at_its_anchor_only_when_set(self) -> None:
+        """Off (unset or the default word) adds nothing; set, each knob adds exactly its flags at its anchor, named in
+        variant and variant_id (the endpoint URL and the dist-init address in variant only)."""
+        for layout in LAYOUTS:
+            name = f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(PORT / name, {}))
+            off = record(print_argv(PORT / name, {"RECIPE_OTLP_TRACES_ENDPOINT": "off", "RECIPE_LOG_REQUEST_STATS": "off",
+                                                  "RECIPE_KVSTORE": "off", "RECIPE_REQUEST_TIMEOUT_SECS": "default",
+                                                  "RECIPE_DISABLE_RETRIES": "off", "RECIPE_DIST_INIT_ADDR": "default",
+                                                  "RECIPE_TRACE_SAMPLE_RATIO": "default"}))
+            self.assertEqual({k: v for k, v in off.items() if k not in PATHS},
+                             {k: v for k, v in base.items() if k not in PATHS}, layout)
+            argv = base["argv"]
+
+            def after(words: list[str], anchor: str, inserted: list[str]) -> list[str]:
+                at = words.index(anchor) + 1
+                while at < len(words) and not words[at].startswith("--"):
+                    at += 1
+                return words[:at] + inserted + words[at:]
+
+            url = "http://127.0.0.1:30003/v1/traces"
+            dp = "--data-parallel-size" in argv
+            dist = (argv[:argv.index("--dist-init-addr") + 1] + ["127.0.0.1:29910"] + argv[argv.index("--dist-init-addr") + 2:]
+                    if dp else after(argv, "--attn-tp-size", ["--dist-init-addr", "127.0.0.1:29910"]))
+            kv = [w for w in argv if w != "--disable-kvstore"]
+            kv[kv.index("--kvstore-ratio") + 1] = "2.5"
+            cases = [
+                ({"RECIPE_OTLP_TRACES_ENDPOINT": url},
+                 after(argv, "--sampling-backend", ["--otlp-traces-endpoint", url, "--trace-sample-ratio", "1"]),
+                 ",otlp_traces=on,trace_sample_ratio=1", {"otlp_traces": "on", "trace_sample_ratio": "1",
+                                                          "otlp_traces_endpoint": url}),
+                ({"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "0.25"},
+                 after(argv, "--sampling-backend", ["--otlp-traces-endpoint", url, "--trace-sample-ratio", "0.25"]),
+                 ",otlp_traces=on,trace_sample_ratio=0.25", {"otlp_traces": "on", "trace_sample_ratio": "0.25",
+                                                             "otlp_traces_endpoint": url}),
+                ({"RECIPE_LOG_REQUEST_STATS": "on"}, after(argv, "--sampling-backend", ["--enable-log-request-stats"]),
+                 ",log_request_stats=on", {"log_request_stats": "on"}),
+                ({"RECIPE_KVSTORE": "2.5"}, kv, ",kvstore=2.5", {"kvstore": "2.5"}),
+                ({"RECIPE_REQUEST_TIMEOUT_SECS": "3600"}, after(argv, "--policy", ["--request-timeout-secs", "3600"]),
+                 ",request_timeout_secs=3600", {"request_timeout_secs": "3600"}),
+                ({"RECIPE_DISABLE_RETRIES": "on"}, after(argv, "--policy", ["--disable-retries"]),
+                 ",disable_retries=on", {"disable_retries": "on"}),
+                ({"RECIPE_DIST_INIT_ADDR": "127.0.0.1:29910"}, dist, "", {"dist_init_addr": "127.0.0.1:29910"}),
+            ]
+            for env, expected, id_suffix, variant in cases:
+                with self.subTest(layout=layout, env=env):
+                    got = record(print_argv(PORT / name, env))
+                    self.assertEqual(got["argv"], expected)
+                    self.assertEqual(got["variant_id"], base["variant_id"] + id_suffix)
+                    self.assertEqual(got["variant"], {**base["variant"], **variant})
+                    self.assertEqual(got["env"], base["env"])
+            # all together: every flag once, the variant_id items in the header's order
+            every = {"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "0.5",
+                     "RECIPE_LOG_REQUEST_STATS": "on", "RECIPE_KVSTORE": "2", "RECIPE_REQUEST_TIMEOUT_SECS": "3600",
+                     "RECIPE_DISABLE_RETRIES": "on", "RECIPE_DIST_INIT_ADDR": "127.0.0.1:29910"}
+            got = record(print_argv(PORT / name, every))
+            self.assertTrue(got["variant_id"].endswith(",otlp_traces=on,trace_sample_ratio=0.5,log_request_stats=on,"
+                                                       "kvstore=2,request_timeout_secs=3600,disable_retries=on"))
+            for flag in ("--otlp-traces-endpoint", "--trace-sample-ratio", "--enable-log-request-stats",
+                         "--kvstore-ratio", "--request-timeout-secs", "--disable-retries", "--dist-init-addr"):
+                self.assertEqual(got["argv"].count(flag), 1, flag)
+            self.assertNotIn("--disable-kvstore", got["argv"])
+
+    def test_the_knobs_reach_the_server_on_the_start_path(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\necho "argv: $*"\n')
+            stub.chmod(0o755)
+            env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1", "TS_BIN": str(stub),
+                   "RECIPE_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:30003/v1/traces", "RECIPE_LOG_REQUEST_STATS": "on",
+                   "RECIPE_REQUEST_TIMEOUT_SECS": "3600", "RECIPE_DISABLE_RETRIES": "on"}
+            done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp2tp2.sh")], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("--sampling-backend greedy --otlp-traces-endpoint http://127.0.0.1:30003/v1/traces "
+                          "--trace-sample-ratio 1 --enable-log-request-stats ", done.stdout)
+            self.assertIn("--policy round_robin --request-timeout-secs 3600 --disable-retries ", done.stdout)
+            resolved = json.loads(done.stderr.split("recipe-resolved ", 1)[1].splitlines()[0])
+            self.assertEqual(resolved["variant"]["otlp_traces_endpoint"], "http://127.0.0.1:30003/v1/traces")
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        url = "http://127.0.0.1:30003/v1/traces"
+        cases = [
+            ({"RECIPE_TRACE_SAMPLE_RATIO": "0.5"}, "RECIPE_TRACE_SAMPLE_RATIO=0.5: needs RECIPE_OTLP_TRACES_ENDPOINT"),
+            ({"RECIPE_OTLP_TRACES_ENDPOINT": "127.0.0.1:4317"}, "expected off or an http(s)://HOST:PORT/PATH URL"),
+            ({"RECIPE_OTLP_TRACES_ENDPOINT": "on"}, "expected off or an http(s)://HOST:PORT/PATH URL"),
+            ({"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "0"}, "a share in (0, 1]"),
+            ({"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "1.5"}, "a share in (0, 1]"),
+            ({"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "half"}, "a share in (0, 1]"),
+            ({"RECIPE_LOG_REQUEST_STATS": "1"}, "RECIPE_LOG_REQUEST_STATS=1: expected off or on"),
+            ({"RECIPE_KVSTORE": "0"}, "RECIPE_KVSTORE=0: expected off or a KVStore ratio > 0"),
+            ({"RECIPE_KVSTORE": "on"}, "RECIPE_KVSTORE=on: expected off or a KVStore ratio > 0"),
+            ({"RECIPE_REQUEST_TIMEOUT_SECS": "0"}, "RECIPE_REQUEST_TIMEOUT_SECS=0: expected 'default' or a positive"),
+            ({"RECIPE_DISABLE_RETRIES": "yes"}, "RECIPE_DISABLE_RETRIES=yes: expected off or on"),
+            ({"RECIPE_DIST_INIT_ADDR": "127.0.0.1:80"}, "expected 'default' or HOST:PORT with PORT in 1024-65535"),
+            ({"RECIPE_DIST_INIT_ADDR": "127.0.0.1"}, "expected 'default' or HOST:PORT with PORT in 1024-65535"),
+        ]
+        for layout in ("dp2tp2", "tp2ep1"):
+            for env, says in cases:
+                with self.subTest(layout=layout, env=env):
+                    done = print_argv(PORT / f"tokenspeed-dspark5-{layout}.sh", env)
+                    self.assertEqual(done.returncode, 2, done.stdout)
+                    self.assertIn(says, done.stderr)
+                    self.assertEqual(done.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

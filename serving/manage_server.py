@@ -42,8 +42,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
   amd-tracking's apps/shared/gpu_admission.py.
 - run --config --recipe-root DIR: the configuration's recipe is DIR/<model>/<recipe> (default amd-tracking's
   apps/inference_engine_benchmark/recipes), e.g. this directory's recipes/ for the reference engines'
-  (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh and a
-  DIR/*-common.sh the recipe itself sources (`/../NAME`).
+  (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh (a reference-engine
+  recipe's without TokenSpeed's tokenspeed-*-common.sh) and a DIR/*-common.sh the recipe itself sources (`/../NAME`).
 - Reference-engine recipes: a recipe whose --print-argv record names an "engine" other than tokenspeed
   (recipes/reference-recipe-common.sh) starts no `ts`, so its emitted job does not require TS_BIN; its
   "metrics_url" is the engine's Prometheus endpoint of the infx-agentic clients (AIPERF_SERVER_METRICS_URLS)
@@ -3195,6 +3195,10 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         # The toolkit port and the recipes beside it are measured tools: their checkout's head and changes.
         argv += ["--measure-repo", f"serving-tools={SERVING_TOOLS_ROOT}"]
     for sibling in sorted(recipe.parent.glob("*-common.sh")):
+        # A reference-engine recipe never sources TokenSpeed's common script (the toolkit's TokenSpeed port beside
+        # its own in recipes/<model>/): not one of its tools, so its jobs measure what they measured before the port.
+        if engine != "tokenspeed" and sibling.name.startswith("tokenspeed-"):
+            continue
         argv += ["--measure-tool", str(sibling)]
     recipe_text = recipe.read_text(encoding="utf-8")
     for shared in sorted(recipe.parent.parent.glob("*-common.sh")):  # recipes/<shared>-common.sh
