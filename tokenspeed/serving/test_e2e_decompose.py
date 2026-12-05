@@ -1235,3 +1235,112 @@ def test_step_compare_matches_bins_per_kind_and_rank_with_counts() -> None:
         none = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-compare", f"ctl={pa}",
                                "--step-compare", f"x={Path(d) / 'n.json'}"], capture_output=True, text=True)
         assert none.returncode == 2 and "no step_table" in none.stderr
+
+
+STEP_KINDS_FX = HERE / "fixtures" / "step-kinds"
+
+
+def _step_kinds_fixture(e2e, spans=True):
+    import batch_log
+    log = STEP_KINDS_FX / "dp8-c1024-cut.log"
+    events = batch_log.parse_lines(open(log))
+    finished = batch_log.request_lines(open(log))
+    win = (batch_log.parse_ts("2026-12-05T13:14:58.121558Z")[0], batch_log.parse_ts("2026-12-05T13:14:59.216172Z")[0])
+    sp = e2e._span_requests(str(STEP_KINDS_FX / "dp8-c1024-cut-spans.jsonl"), win) if spans else None
+    return e2e.step_kinds(events, win, spans=sp, finished=finished, coverage=0.95), win
+
+
+def test_step_kinds_cut_rounds_lag_kinds_and_requests() -> None:
+    """A cut of two DP ranks' lines (3 decode-only, 5 mixed, 6 decode-only rounds): rounds pair the ranks' lines, a
+    round's time is the gap after the next round's dispatch (lag 1: the last mixed round's time is the Mix-sized gap
+    after the first decode line), mixed rounds bin by the ranks' median decode requests and largest context, decode
+    rounds by the padded graph batch of the busiest rank, and the span's request lands on the round it was scheduled in."""
+    e2e = load("e2e_decompose.py")
+    res, win = _step_kinds_fixture(e2e)
+    assert res["lockstep"]["rounds"] == 12  # 14 rounds; the last two have no following dispatch pair
+    assert res["lockstep"]["rounds_all_lines_same_class"] == 12
+    assert res["lockstep"]["ranks_with_line"] == {2: 12}
+    mix, dec = res["kinds"]["mix-d20-39-c64k-128k"], res["kinds"]["dec-g64-c64k-128k"]
+    assert set(res["kinds"]) == {"mix-d20-39-c64k-128k", "dec-g64-c64k-128k"}
+    assert mix["rounds"] == 5 and dec["rounds"] == 7
+    # mixed round times: dispatch gaps .360->.495, .495->.626, .626->.744, .744->.862, .862->.981 s
+    assert abs(mix["step_ms"]["median"] - 118.56) < 0.01 and abs(mix["step_ms"]["p90"] - 133.4) < 0.5
+    assert abs(mix["time_s"] - 0.6210) < 0.001 and abs(dec["time_s"] - 0.4128) < 0.001
+    assert abs(mix["share_of_rank_time"] - mix["time_s"] / (win[1] - win[0])) < 1e-9
+    # rank 0's first Mix line: 40 running, 3 new -> 37 decode requests, 2560 - 6 x 37 = 2338 prompt tokens; the median
+    # over both ranks' 10 Mix lines lies between rank 0's largest (2338) and rank 1's smallest (2464)
+    assert mix["decode_requests_max_rank"]["median"] == 38 and mix["prefill_tokens_per_step"]["median"] == 2401
+    assert 65_000 < mix["decode_context_tokens"]["median"] < 75_200
+    assert dec["decode_requests_max_rank"]["median"] == 38 and dec["prefill_tokens_per_step"]["median"] == 0
+    assert mix["prefilled_requests"]["n"] == 1 and dec["prefilled_requests"]["n"] == 0
+    assert abs(mix["prefilled_requests"]["prefix_hit_share"] - 59648 / 62553) < 1e-12
+    assert res["chosen"] == ["mix-d20-39-c64k-128k", "dec-g64-c64k-128k"] and res["coverage"] > 0.94
+    # the lag check: the first mixed round's own gap is decode-sized, the next one Mix-sized
+    lc = res["lag_check"]
+    assert lc["first_mixed_after_decode_n"] == 1
+    assert abs(lc["gap_after_own_line_ms_median"] - 58.34) < 0.01 and abs(lc["gap_after_next_line_ms_median"] - 135.27) < 0.01
+    assert res["finished_requests"]["n"] == 2 and res["finished_requests"]["prompt_tokens"]["median"] == (50744 + 9639) / 2
+    assert sum(t["rounds"] for t in res["thirds"]) == 12 and res["thirds"][0]["class_share"]["decode"] > 0
+
+
+def test_step_kinds_lag0_is_step_table_convention_and_stall() -> None:
+    e2e = load("e2e_decompose.py")
+    import batch_log
+    events = batch_log.parse_lines(open(STEP_KINDS_FX / "dp8-c1024-cut.log"))
+    win = (batch_log.parse_ts("2026-12-05T13:14:58.121558Z")[0], batch_log.parse_ts("2026-12-05T13:14:59.216172Z")[0])
+    r0 = e2e.step_kinds(events, win, lag=0)
+    assert r0["kinds"]["mix-d20-39-c64k-128k"]["rounds"] == 5 and r0["lockstep"]["rounds"] == 13
+    # its first mixed round takes the decode-sized gap after its own line: p10 of (58.34, 117.98, 118.55, 130.63, 135.27)
+    assert abs(r0["kinds"]["mix-d20-39-c64k-128k"]["step_ms"]["p10"] - 82.20) < 0.02
+    rs = e2e.step_kinds(events, win, stall_ms=125.0)
+    assert rs["kinds"]["stall"]["rounds"] == 2 and "stall" not in rs["chosen"]
+
+
+def test_step_kinds_trace_part_model_and_spec(tmp_path) -> None:
+    """trace_mix_split / trace_decode_share on a kernel_components --trace aggregate, and the step-proxy-spec/1
+    document the CLI writes (schema keys, sources with the SHA-256 of SHA256SUMS, mixed kinds' decode-row share)."""
+    e2e = load("e2e_decompose.py")
+    agg = {"aggregate": {"by_type": {
+        "prefill-carrying": {"steps": 10, "wall_ms": 1600.0, "idle_ms": 10.0,
+                             "parts": {"attention": 200.0, "routed experts": 600.0, "peer wait (in collectives)": 400.0}},
+        "decode-only": {"steps": 4, "wall_ms": 360.0, "shape": {"decode_requests": {"mean": 80.0}},
+                        "parts": {"attention": 60.0, "routed experts": 160.0}}},
+        "symbols": [
+            {"step_type": "prefill-carrying", "part": "attention", "kernel": "gluon_dsv41_selected_attention_gfx950",
+             "total_ms": 140.0},
+            {"step_type": "prefill-carrying", "part": "attention", "kernel": "gluon_dsv4_prefill_sparse_k32_gfx950",
+             "total_ms": 60.0},
+            {"step_type": "prefill-carrying", "part": "routed experts", "kernel": "MegaMoEStage2", "total_ms": 600.0},
+            {"step_type": "decode-only", "part": "attention", "kernel": "gluon_dsv41_selected_attention_gfx950",
+             "total_ms": 56.0}]}}
+    tj = tmp_path / "trace.json"; tj.write_text(json.dumps(agg))
+    tr = e2e.trace_mix_split(str(tj))
+    assert tr["step_wall_ms"] == 160.0 and tr["decode_row_kernel_ms_per_step"] == 14.0
+    assert tr["prompt_kernel_ms_per_step"] == 6.0 and tr["attribution_upper_share"] == 90.0 / 160.0
+    m = e2e.trace_decode_share(tr, decode=40, prompt=2320)  # rows share 240 / 2560
+    # attention: min(15 x 40/80, 20) = 7.5; experts 60 x 0.09375; peer wait 40 x 0.09375
+    assert abs(m["share"] - (7.5 + 100 * 240 / 2560) / 160.0) < 1e-12
+    assert abs(m["decode_row_kernels_share"] - 14.0 * 0.5 / 160.0) < 1e-12
+    cfg = tmp_path / "config.json"; cfg.write_text("{}\n")
+    sums = tmp_path / "SHA256SUMS"; sums.write_text("x  y\n")
+    spec = tmp_path / "spec.json"
+    log = STEP_KINDS_FX / "dp8-c1024-cut.log"
+    out = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--log", str(log),
+                          "--window", "2026-12-05T13:14:58.121558,2026-12-05T13:14:59.216172",
+                          "--step-kinds-spans", str(STEP_KINDS_FX / "dp8-c1024-cut-spans.jsonl"),
+                          "--step-kinds-trace", str(tj), "--step-kinds-spec", str(spec), "--spec-commit", "a" * 40,
+                          "--spec-configuration", str(cfg), "--spec-chunk-tokens", "2560", "--spec-acceptance", "3.51",
+                          "--spec-point", f"cut={sums}"], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    s = json.loads(spec.read_text())
+    for k in ("schema", "engine", "commit", "configuration", "configuration_sha256", "layout", "chunk_tokens",
+              "acceptance_forced", "verify_rows_per_request", "sources", "coverage", "lockstep", "kinds"):
+        assert k in s
+    assert s["schema"] == "step-proxy-spec/1" and s["layout"] == {"dp": 8, "ep": 8, "gpus": 8}
+    assert s["sources"][0]["sha256sums_sha256"] == e2e.sha256(str(sums)) and s["configuration"] == "config.json"
+    kinds = {k["name"]: k for k in s["kinds"]}
+    mk = kinds["mix-d20-39-c64k-128k"]
+    assert mk["type"] == "mixed" and mk["rounds_per_rank"] == 5 and mk["prefill_prompt_tokens"] == 62553
+    assert mk["decode_rows_share_of_step_source"].startswith("kernel trace")
+    assert 0 < mk["decode_rows_share_of_step"] < 1 and kinds["dec-g64-c64k-128k"]["prefill_tokens_per_step"] == 0
+    assert set(mk["measured_step_ms"]) == {"p10", "median", "p90", "mean"}
