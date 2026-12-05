@@ -656,3 +656,29 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("PASS", name)
+
+
+def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_peers() -> None:
+    """Two ranks in lockstep: a Mix round (87 decode rows beside a 2,038-token chunk, 150 ms), then a decode-only
+    round on rank 0 while rank 1 prefills (40 ms), then a Decode round of both."""
+    lines = [batch(T, "Mix", 0, new_seq=1, new_token=2560, running_req=88, cached_token=109000),
+             batch(T + 0.002, "Mix", 1, new_seq=2, new_token=2560, running_req=89),
+             batch(T + 0.150, "Decode", 0, running_req=87, seq=128000.5),
+             batch(T + 0.151, "Prefill", 1, new_seq=1, new_token=900, running_req=88),
+             batch(T + 0.190, "Decode", 0, running_req=87, seq=128004.0),
+             batch(T + 0.191, "Decode", 1, running_req=87, seq=127000.0)]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rounds", str(log), "--window",
+                              f"{ts(T)},{ts(T + 1)}", "--verify-rows", "6"], capture_output=True, text=True, check=True)
+    rows = json.loads(out.stdout)
+    assert [(r["rank"], r["kind"]) for r in rows] == [(0, "Mix"), (1, "Mix"), (0, "Decode"), (1, "Prefill"),
+                                                      (0, "Decode"), (1, "Decode")]
+    m0, m1, d0, p1, e0, e1 = rows
+    assert abs(m0["step_ms"] - 150.0) < 1e-3 and m0["decode_rows"] == 87 and m0["prompt_tokens"] == 2560 - 6 * 87
+    assert m1["decode_rows"] == 87 and m1["prompt_tokens"] == 2038 and m0["cached_token"] == 109000
+    assert m0["peer_kinds"] == {"Prefill": 0, "Mix": 1, "Decode": 0}
+    assert d0["decode_rows"] == 87 and d0["prompt_tokens"] == 0 and d0["peer_kinds"]["Prefill"] == 1
+    assert abs(d0["step_ms"] - 40.0) < 1e-3 and e0["step_ms"] is None and e0["avg_seq_len"] == 128004.0
+    assert p1["prompt_tokens"] == 900 - 6 * 87
