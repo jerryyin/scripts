@@ -332,6 +332,10 @@ class ManageServerPortTest(unittest.TestCase):
                 # the KV check reads the toolkit's table, which holds the DP2TP2 layouts amd-tracking's lacks
                 self.assertIn(f"--kv-table {HERE / 'config/kv-capacity/deepseek-v4.1-flash.json'}", job)
                 self.assertIn(f"--kv-layout {Path(config).stem}", job)
+                # the table is checked with the tools: an edit after emission stops the job like a tool's
+                sums = job.split("<<'TOOL_SUMS'\n", 1)[1].split("TOOL_SUMS\n", 1)[0]
+                self.assertIn(str(HERE / "config/kv-capacity/deepseek-v4.1-flash.json"),
+                              [line.split("  ", 1)[1] for line in sums.splitlines()])
                 subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
                 block = [line for line in job.splitlines() if "SMG_ZMQ_SOCKET_DIR" in line]
                 self.assertEqual(len(block), 4, block)
