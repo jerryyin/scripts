@@ -98,8 +98,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   local time) and the finished requests' prompt, prefix-cached and new tokens from
   `event=ts_request_finished` lines, whose `cached_share` is exact (dp-spread's is a lower bound). With a
   decode log interval above 1 the Decode-line figures are samples (peaks are lower bounds). In a prefill-bound
-  window (a rank's Decode lines x `--decode-log-interval` fewer than its Prefill + Mix lines, e.g. r9-c384's
-  C=384 point: 244 Decode against 8,981 Prefill/Mix lines) the Decode lines come from the ramp and drain, so
+  window (a rank's Decode lines x `--decode-log-interval` fewer than its Prefill + Mix lines) the Decode lines
+  come from the ramp and drain, so
   `running` and the KV active peak are not the steady state: stderr then notes, per rank, the Prefill/Mix lines'
   `#running-req` median and max (`pressure_running_notes`; stdout and `--json` unchanged). It leaves to
   their owners the batch-line prefilled and cached tokens per rank (`dp-spread --tokens`), the decode-only
@@ -186,8 +186,7 @@ model and fit.
   `mix-full-budget`: the full-budget Mix rounds) and DP rank, A's and B's median round ms with counts and B / A for
   the bins with at least `--step-compare-min-n` rounds (default 20) on both sides, and per kind the matched bins,
   their rounds, the median ratio [p10, p90] and the bins left out; `--step-compare-pool-ranks` pools each bin over
-  ranks (n-weighted median of the ranks' medians); `--out-json` writes it. On r9-b-traced's two C=128 probes
-  (control A, traced B, min n 60) it gives that report's 16 decode bins and median 0.989.
+  ranks (n-weighted median of the ranks' medians); `--out-json` writes it.
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity
   (InferenceX's: 1 / the percentile of per-request ITL) from the step table and the achieved acceptance A
   (`clean_all` accepted tokens per round), over the requests of `--intvty-export` (default the run's
