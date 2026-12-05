@@ -102,7 +102,9 @@ def test_check_spec_refuses_missing_keys() -> None:
 def lockstep_lines():
     """Two ranks: 30 Mix rounds (87 decode rows + a 2,038-token chunk, 150 ms; round 10 has only 60 decode rows on
     rank 1, round 20 a Mix line on rank 0 only), then 40 decode-only rounds (73 rows, 130k context, 90 ms; rank 1
-    prefills in round 15 of them)."""
+    prefills in round 15 of them). Lines are written at dispatch, one round ahead as TokenSpeed's overlap scheduler
+    runs (batch_log.ROUND_LAG): the gap after a round's line is the previous round's time, so the gap after the first
+    Decode line is the last Mix round's 150 ms."""
     lines, t = [], T
     for i in range(30):
         for r in range(2):
@@ -120,7 +122,7 @@ def lockstep_lines():
                 lines.append(batch(t + 0.001, "Prefill", r, new_seq=1, new_token=500, running_req=74))
                 continue
             lines.append(batch(t + 0.001 * r, "Decode", r, running_req=73, seq=130000.0 + i))
-        t += 0.090
+        t += 0.150 if i == 0 else 0.090
     return lines, mix_end, t
 
 
@@ -130,8 +132,12 @@ def test_round_rows_and_measure_attribute_rounds_to_kinds(tmp_path) -> None:
     rows = batch_log.round_rows(events, T, mix_end, verify_rows=6)
     r0 = [r for r in rows if r["rank"] == 0]
     assert r0[0]["kind"] == "Mix" and r0[0]["decode_rows"] == 87 and r0[0]["prompt_tokens"] == 2038
-    assert math.isclose(r0[0]["step_ms"], 150.0, abs_tol=1e-3) and r0[-1]["step_ms"] is None
+    # lag 1: every Mix round is 150 ms, the last one too (timed by the Decode lines after the window)
+    assert math.isclose(r0[0]["step_ms"], 150.0, abs_tol=1e-3) and math.isclose(r0[-1]["step_ms"], 150.0, abs_tol=1e-3)
     assert r0[0]["peer_kinds"] == {"Prefill": 0, "Mix": 1, "Decode": 0}
+    # lag 0 gives the first Decode round the last Mix round's time
+    d0 = [r for r in batch_log.round_rows(events, mix_end, mix_end + 1, 6, lag=0) if r["rank"] == 0]
+    assert math.isclose(d0[0]["step_ms"], 150.0, abs_tol=1e-3) and math.isclose(d0[1]["step_ms"], 90.0, abs_tol=1e-3)
     spec = step_proxy.load_spec(SPEC)
     phases = {"ranks": [0, 1], "phases": [
         {"name": "kind:mix-d87-c128k", "type": "kind", "kind": "mix-d87-c128k", "group": "g0",
@@ -140,15 +146,22 @@ def test_round_rows_and_measure_attribute_rounds_to_kinds(tmp_path) -> None:
          "start_utc": ts(mix_end), "end_utc": ts(end)}]}
     res = step_proxy.measure(spec, None, phases, events=events)
     mix = res["kinds"]["mix-d87-c128k"]
-    # 29 rounds a rank with a next line; rank 1's round 10 (60 rows) and round 20 (a Decode line on rank 1, so rank
+    # 30 timed rounds a rank (lag 1); rank 1's round 10 (60 rows) and round 20 (a Decode line on rank 1, so rank
     # 0's Mix line has no lockstep peer) fail
-    assert mix["rounds"] == 58 and mix["matched_rounds"] == 55 and mix["min_matched_rounds_per_rank"] == 27
-    assert mix["reasons"] == {"matched": 55, "decode-rows": 1, "peers-not-lockstep": 1, "line-Decode": 1}
+    assert res["round_lag"] == 1
+    assert mix["rounds"] == 60 and mix["matched_rounds"] == 57 and mix["min_matched_rounds_per_rank"] == 28
+    assert mix["reasons"] == {"matched": 57, "decode-rows": 1, "peers-not-lockstep": 1, "line-Decode": 1}
     assert math.isclose(mix["step_ms"]["median"], 150.0, abs_tol=0.01)
     dec = res["kinds"]["decode-b73-c132k"]
-    # rank 0's decode round 15 runs beside rank 1's Prefill line (peer-extend); rank 1's is a Prefill line
-    assert dec["reasons"]["peer-extend"] == 1 and dec["reasons"]["line-Prefill"] == 1
+    # 38 timed rounds a rank (the log's last two have no round after the next); rank 0's decode round 15 runs beside
+    # rank 1's Prefill line (peer-extend); rank 1's is a Prefill line; every matched round is 90 ms
+    assert dec["rounds"] == 76 and dec["reasons"] == {"matched": 74, "peer-extend": 1, "line-Prefill": 1}
     assert math.isclose(dec["step_ms"]["median"], 90.0, abs_tol=0.01)
+    assert math.isclose(dec["step_ms"]["p90"], 90.0, abs_tol=0.01) and math.isclose(dec["step_ms"]["mean"], 90.0, abs_tol=0.01)
+    # at lag 0 the first decode round carries the last Mix round's 150 ms
+    lag0 = step_proxy.measure(spec, None, phases, events=events, lag=0)
+    assert lag0["round_lag"] == 0 and lag0["kinds"]["decode-b73-c132k"]["rounds"] == 78
+    assert max(r["step_ms"] for r in batch_log.round_rows(events, mix_end, end, 6, lag=0) if r["step_ms"]) > 149.9
     assert dec["composition"]["context_tokens"]["median"] > 130000
     assert res["wall"]["proxy_total"]["seconds"] == end - T or math.isclose(res["wall"]["proxy_total"]["seconds"],
                                                                             end - T, abs_tol=1e-5)

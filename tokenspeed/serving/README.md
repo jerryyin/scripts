@@ -106,11 +106,14 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   their owners the batch-line prefilled and cached tokens per rank (`dp-spread --tokens`), the decode-only
   round time (`e2e_decompose.py --step-table` clean gaps), prefill round sizes and the gap by size
   (`round-sizes`) and the prefill / peer-wait / decode split (`interval-fit`).
-- `rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20]` gives one row per batch line in the window
-  (`round_rows`): its round time (the gap to the rank's next batch line; exact at `--decode-log-interval 1`), decode
-  rows (`#running-req - #new-seq` on a Prefill/Mix line), prompt tokens (`#new-token` less N verify rows per decode
-  row) and, per kind, how many other ranks logged a line of that kind within the tolerance (lockstep).
-  `step_proxy.py measure` reads its step kinds from these rows.
+- `rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1]` gives one row per batch line in the
+  window (`round_rows`): its attention-DP round and the round's time from `dp_rounds`, the one pairing and timing of
+  rounds (every rank's line within `--peer-tol-ms` of the round's first line; the gap between the dispatches of rounds
+  i+LAG and i+LAG+1, `ROUND_LAG` = 1: TokenSpeed logs a round at dispatch and its overlap scheduler dispatches round
+  i+1 once round i-1's results are in, so the gap after a round's own line is the previous round's time; exact at
+  `--decode-log-interval 1`), decode rows (`#running-req - #new-seq` on a Prefill/Mix line), prompt tokens
+  (`#new-token` less N verify rows per decode row) and, per kind, how many other ranks' lines of that kind the round
+  holds (lockstep). `step_proxy.py measure` and `e2e_decompose.py --step-kinds` read their rounds from it.
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP
@@ -196,9 +199,9 @@ model and fit.
 - `--step-kinds` (with `--decode-log-interval 1`, every round logged, and per `--log` `--window-from-aiperf` or
   `--window`) describes the window as a few kinds of attention-DP round with their share of rank time, the weights of a
   step proxy's estimate of a change's full-run effect (`1 / (1 - sum share_k x (1 - 1/s_k))`):
-  - rounds pair every rank's Prefill/Mix/Decode lines (`batch_log.prefill_round_clusters`, `--step-kinds-tol-s`); a
-    round's time is the gap between two round dispatches, with `--step-kinds-lag 1` (default) the gap after the next
-    round's dispatch: TokenSpeed logs a round at dispatch and its overlap scheduler dispatches round i+1 once round
+  - rounds pair every rank's Prefill/Mix/Decode lines and are timed by `batch_log.dp_rounds` (`--step-kinds-tol-s`),
+    the one pairing `batch_log.py rounds` and `step_proxy.py measure` also read; a round's time is the gap between two
+    round dispatches, with `--step-kinds-lag 1` (default, `batch_log.ROUND_LAG`) the gap after the next round's dispatch: TokenSpeed logs a round at dispatch and its overlap scheduler dispatches round i+1 once round
     i-1's results are in (`lag_check`: the gap after the first mixed round's own line is decode-sized); `--step-kinds-lag 0`
     is `--step-table`'s gap after the round's own line. A round above `--step-kinds-stall-ms` (default 1000) is a stall;
   - a round's class over its ranks (mixed: any Mix line, or prefill-only and decode-only lines together; prefill:
@@ -369,8 +372,10 @@ round 9's step table), the tests' input.
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
   - Prompts: a bracketed key line (unique: every prompt's first page differs) and a slice of the token bank (the
     `--corpus` files' text encoded once with the checkpoint's `tokenizer.json`) decoded to text.
-- `measure --spec SPEC --log LOG --phases PHASES [--run-json RUN_JSON] [--lease-record DIR]`: per kind window, every
-  rank's rounds (`batch_log.round_rows`) checked against the kind (`round_matches`, `TOLERANCES`: line kind; decode
+- `measure --spec SPEC --log LOG --phases PHASES [--run-json RUN_JSON] [--lease-record DIR] [--lag 1]`: per kind
+  window, every rank's rounds (`batch_log.round_rows`, timed by `batch_log.dp_rounds` at `ROUND_LAG` 1 as
+  `e2e_decompose.py --step-kinds` times the spec's kinds, so the first round of a kind is not given the previous
+  kind's time) checked against the kind (`round_matches`, `TOLERANCES`: line kind; decode
   rows within max(2, 10 %); prompt tokens within 25 % on mixed/prefill rounds; the Decode lines' context within 15 %;
   every other rank in a Mix (Prefill) round with it, or no other rank prefilling beside a decode round), the step time
   p10/median/p90/mean over the matched rounds of all ranks, the matched fraction per rank, the composition achieved and

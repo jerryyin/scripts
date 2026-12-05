@@ -45,9 +45,10 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            --corpus-max-bytes, encoded once with the tokenizer.json of --tokenizer) decoded back to text, starting
            at an offset the key's hash picks; the key makes every prompt's first page distinct.
        step_proxy.py measure --spec SPEC --log LOG --phases PHASES_JSON [--run-json RUN_JSON] [--lease-record DIR]
-                    [--out FILE]
+                    [--lag 1] [--out FILE]
            per kind window of PHASES_JSON, the server log's rounds (batch_log.round_rows, every round logged) of
-           every rank, each checked against the kind (round_matches: line kind, decode rows, prompt tokens, decode
+           every rank, timed as batch_log.dp_rounds times them (--lag 1, batch_log.ROUND_LAG: a round's time is the gap
+           after the next round's dispatch, as e2e_decompose.py --step-kinds times the spec's), each checked against the kind (round_matches: line kind, decode rows, prompt tokens, decode
            context and lockstep peers, within TOLERANCES), and over the matched rounds of all ranks the step time
            p10 / median / p90 / mean (ms), with the matched fraction per rank, the composition achieved and the
            wall time of every phase; --run-json (manage_server.py run.json: server start to its first client = load)
@@ -314,7 +315,7 @@ def server_load(run_json):
             "seconds": parse_iso(clients[0]["started_at"]) - parse_iso(run["started_at"])}
 
 
-def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, events=None):
+def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, events=None, lag=batch_log.ROUND_LAG):
     tol = dict(TOLERANCES, **(tol or phases.get("tolerances") or {}))
     if events is None:
         events = batch_log.load_events([log])
@@ -327,7 +328,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
             continue
         k = by_name[ph["kind"]]
         start, end = parse_iso(ph["start_utc"]), parse_iso(ph["end_utc"])
-        rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3)
+        rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3, lag)
         target = kind_target(k)
         res = measure_kind(rows, target, ranks, tol)
         ramp = next((p for p in phases["phases"] if p["name"] == f"ramp:{ph.get('group')}"), {})
@@ -357,7 +358,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
     return {"schema": RESULT_SCHEMA, "label": "screen: step-kind proxy (not a serving point)",
             "spec": {"configuration": spec["configuration"], "commit": spec["commit"], "layout": spec["layout"],
                      "scaled_from": spec.get("scaled_from"), "provisional": spec.get("provisional")},
-            "log": os.path.abspath(log) if log else None, "ranks": ranks, "tolerances": tol,
+            "log": os.path.abspath(log) if log else None, "ranks": ranks, "tolerances": tol, "round_lag": lag,
             "routing": phases.get("routing"), "kinds": kinds, "wall": wall,
             "fill": next((p for p in phases["phases"] if p["name"] == "fill"), None)}
 
@@ -678,7 +679,8 @@ class Driver:
         while time.time() < deadline:
             fol.poll()
             rows = batch_log.round_rows(fol.since(t_from), t_from, time.time() + 10,
-                                        self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3)
+                                        self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3,
+                                        batch_log.ROUND_LAG)
             by_rank = collections.defaultdict(list)
             for row in rows:
                 if row["step_ms"] is not None:
@@ -691,7 +693,8 @@ class Driver:
     def last_reasons(self, fol, target, t_from, n=10):
         """Per rank, why its last n rounds since t_from did or did not match (the record of a kind that did not form)."""
         rows = batch_log.round_rows(fol.since(t_from), t_from, time.time() + 10,
-                                    self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3)
+                                    self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3,
+                                    batch_log.ROUND_LAG)
         out = collections.defaultdict(list)
         for row in rows:
             out[str(row["rank"])].append(
@@ -908,6 +911,9 @@ def main(argv=None):
     me.add_argument("--phases", required=True)
     me.add_argument("--run-json")
     me.add_argument("--lease-record")
+    me.add_argument("--lag", type=int, default=batch_log.ROUND_LAG, choices=(0, 1),
+                    help="round time convention (batch_log.dp_rounds): 1 (default, ROUND_LAG) the gap after the next "
+                         "round's dispatch; 0 the gap after the round's own lines (results written before it)")
     me.add_argument("--out")
     es = sub.add_parser("estimate")
     es.add_argument("--spec", required=True)
@@ -946,7 +952,7 @@ def main(argv=None):
         spec = load_spec(a.spec)
         with open(a.phases) as fh:
             phases = json.load(fh)
-        res = measure(spec, a.log, phases, a.run_json, a.lease_record)
+        res = measure(spec, a.log, phases, a.run_json, a.lease_record, lag=a.lag)
         if a.out:
             with open(a.out, "w") as fh:
                 json.dump(res, fh, indent=1)
