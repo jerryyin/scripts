@@ -97,7 +97,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   retractions (`[Scheduler] retract: suspended request` and `forced retraction ... refused`, spdlog lines in
   local time) and the finished requests' prompt, prefix-cached and new tokens from
   `event=ts_request_finished` lines, whose `cached_share` is exact (dp-spread's is a lower bound). With a
-  decode log interval above 1 the Decode-line figures are samples (peaks are lower bounds). It leaves to
+  decode log interval above 1 the Decode-line figures are samples (peaks are lower bounds). In a prefill-bound
+  window (a rank's Decode lines x `--decode-log-interval` fewer than its Prefill + Mix lines, e.g. r9-c384's
+  C=384 point: 244 Decode against 8,981 Prefill/Mix lines) the Decode lines come from the ramp and drain, so
+  `running` and the KV active peak are not the steady state: stderr then notes, per rank, the Prefill/Mix lines'
+  `#running-req` median and max (`pressure_running_notes`; stdout and `--json` unchanged). It leaves to
   their owners the batch-line prefilled and cached tokens per rank (`dp-spread --tokens`), the decode-only
   round time (`e2e_decompose.py --step-table` clean gaps), prefill round sizes and the gap by size
   (`round-sizes`) and the prefill / peer-wait / decode split (`interval-fit`).

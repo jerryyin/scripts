@@ -96,7 +96,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            Prefill/Mix line), and the kind of the round after each all-Prefill round (dp_transitions), as JSON.
        batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
            per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
-           Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held) and queue
+           Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held; in a
+           prefill-bound window, Decode lines x --decode-log-interval < Prefill + Mix lines, the Decode lines sample
+           the ramp and drain, not the steady state, and stderr says so with the Prefill/Mix lines' #running-req,
+           pressure_running_notes) and queue
            (#queue-req median/max and the share of lines with a queue); decode rows per Mix line (#running-req -
            #new-seq, median/max); the KV pool from the Decode lines' #pages(active/cached/total) (peak pages held by
            running requests and with the prefix cache's own pages, as pages, shares of the pool and log times,
@@ -1260,6 +1263,32 @@ def pressure(events, windows, extra=(), budget=None):
     return out
 
 
+def pressure_running_notes(res, events, windows, interval):
+    """One note per window and rank whose request slots ("running", read from Decode lines) do not describe the
+    steady state: a prefill-bound rank, whose Decode lines x interval (the decode-only rounds they stand for) are
+    fewer than its Prefill + Mix lines (r9-c384: 244 Decode lines against 8,981 Prefill/Mix lines at interval 1, so
+    "running" 60 / 81 came from the ramp and drain while the steady state held 138). The note gives the Prefill/Mix
+    lines' #running-req median/max (every round logs its resident requests) beside the Decode lines'."""
+    pm = {}
+    for name, e in in_windows(events, windows, ("Prefill", "Mix")):
+        if "running" in e:
+            pm.setdefault((name, e["dp_rank"]), []).append(e["running"])
+    notes = []
+    for name, w in res.items():
+        for rank, r in w["ranks"].items():
+            L = r["lines"]
+            if L["Decode"] * interval >= L["Prefill"] + L["Mix"]:
+                continue
+            run = pm.get((name, rank), [])
+            fm = lambda x: "-" if x is None else f"{x:g}"  # noqa: E731
+            notes.append(f"batch_log.py pressure: note: window {name} rank {rank} is prefill-bound ({L['Decode']} Decode "
+                         f"lines x interval {interval} < {L['Prefill'] + L['Mix']} Prefill/Mix lines): its running "
+                         f"med/max {fm(r['running']['median'])}/{fm(r['running']['max'])} is read from Decode lines "
+                         f"(ramp and drain); the Prefill/Mix lines' #running-req med/max is "
+                         f"{fm(percentile(run, .5))}/{fm(max(run, default=None))} ({len(run)} lines)")
+    return notes
+
+
 def render_pressure(res):
     f = lambda x, p=".3f": "-" if x is None else (f"{x:{p}}" if isinstance(x, float) else str(x))  # noqa: E731
     g = lambda s: f"{f(s['p10_ms'], '.1f')}/{f(s['median_ms'], '.1f')}/{f(s['p90_ms'], '.1f')} ({s['n']})"  # noqa: E731
@@ -1305,8 +1334,10 @@ def pressure_main(argv):
         res = vllm_pressure(lines, windows, a.log_utc_offset, a.log_year)
         print(json.dumps(res, indent=1) if a.json else render_vllm_pressure(res))
         return 0
-    res = pressure(parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval), windows,
-                   pressure_events(lines), a.budget)
+    events = parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval)
+    res = pressure(events, windows, pressure_events(lines), a.budget)
+    for note in pressure_running_notes(res, events, windows, a.decode_log_interval):
+        print(note, file=sys.stderr)
     if a.json:
         print(json.dumps({n: {"ranks": {str(k): v for k, v in w["ranks"].items()}, "all": w["all"]}
                           for n, w in res.items()}, indent=1))
