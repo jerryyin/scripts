@@ -76,6 +76,16 @@ waits for arrivals, so it is not a boundary. The per-rank stdout line prints it 
 ISO 8601 times, UTC when they carry no offset (batch_log.parse_iso_utc), e.g. a probe's cut window or a window a
 trace or a tool printed; the run records it as window_given. It follows the same window rules as --window-from-aiperf.
 
+--step-compare A=JSON --step-compare B=JSON (instead of a decomposition): two one-run decompositions of this tool
+with --step-table (e.g. traced against control, or one TokenSpeed build against another at the same load) bin by
+bin (step_compare): per round kind and bin, the median round ms of A and B with their counts and B / A where both
+have at least --step-compare-min-n (default 20) rounds: "decode" the clean decode-only rounds (clean_steps, bin
+bsN/CONTEXT, gap / interval), "mix" the Mix -> Mix rounds (mix_rounds, bin dN/CONTEXT; upper bounds above
+--decode-log-interval 1), "mix-full-budget" the full-budget Mix rounds (one bin per budget). Bins are per DP rank,
+or with --step-compare-pool-ranks pooled over ranks (the n-weighted median of the ranks' bin medians, as the gap
+table's matched batch). Per kind: matched bins, their summed rounds, the median ratio and its p10 / p90, and the
+bins with too few rounds or on one side only.
+
 --predict-intvty (with --step-table): the median and P90 interactivity of an AgentX run predicted from the step
 table and the achieved acceptance over the requests of the AIPerf export (--intvty-export, default the
 --window-from-aiperf file), with a batch-2 term for overlapping requests; see predict_intvty.
@@ -1740,6 +1750,110 @@ def chunk_model_markdown(res):
     return "\n".join(out) + "\n"
 
 
+STEP_COMPARE_KINDS = ("decode", "mix", "mix-full-budget")
+
+
+def step_bins(run, pool_ranks=False):
+    """{(kind, rank, bin): (median round ms, n)} of one decomposition's step_table (STEP_COMPARE_KINDS); with
+    pool_ranks rank is "all" and a bin's median the n-weighted median of the ranks' medians."""
+    st = run.get("step_table")
+    if not st:
+        raise ValueError(f"{run.get('label')}: no step_table (decompose with --step-table)")
+    raw = collections.defaultdict(list)
+    for r, x in st["ranks"].items():
+        for b, v in (x.get("clean_steps") or {}).items():
+            raw[("decode", r, b)].append((v["step_ms_median"], v["n"]))
+        m = x.get("mix_rounds") or {}
+        for b, v in (m.get("bins") or {}).items():
+            if v.get("n"):
+                raw[("mix", r, b)].append((v["round_ms_median"], v["n"]))
+        if (m.get("full_budget") or {}).get("n"):
+            raw[("mix-full-budget", r, f"{m['budget_tokens']} tokens")].append(
+                (m["full_budget"]["round_ms_median"], m["full_budget"]["n"]))
+    if not pool_ranks:
+        return {k: v[0] for k, v in raw.items()}
+    pooled = collections.defaultdict(list)
+    for (kind, _, b), v in raw.items():
+        pooled[(kind, "all", b)] += v
+    out = {}
+    for k, rows in pooled.items():
+        flat = sorted(ms for ms, n in rows for _ in range(n))
+        out[k] = (flat[len(flat) // 2], sum(n for _, n in rows))
+    return out
+
+
+def step_compare(specs, min_n=20, pool_ranks=False):
+    """specs: [(label, decomposition JSON path)] x 2, A then B. Per (kind, rank, bin) in both with >= min_n rounds
+    each: A and B median round ms, n, and B / A; per kind the matched bins' count, summed rounds and the median, p10
+    and p90 of the ratios, and the bins left out (too few rounds, one side only)."""
+    if len(specs) != 2:
+        raise ValueError(f"--step-compare takes two LABEL=JSON, got {len(specs)}")
+    sides = []
+    for label, path in specs:
+        with open(path) as f:
+            runs = json.load(f)
+        if len(runs) != 1:
+            raise ValueError(f"--step-compare {label}: {path} holds {len(runs)} runs; give a one-run decomposition")
+        sides.append({"label": label, "file": path, "sha256": sha256(path),
+                      "decode_log_interval": runs[0].get("decode_log_interval"),
+                      "window": (runs[0].get("step_table") or {}).get("window"), "bins": step_bins(runs[0], pool_ranks)})
+    a, b = sides[0]["bins"], sides[1]["bins"]
+    order = {k: i for i, k in enumerate(STEP_COMPARE_KINDS)}
+    def key(k):
+        kind, rank, name = k
+        head, _, ctx = name.partition("/")
+        digits = "".join(ch for ch in head if ch.isdigit())
+        return (order[kind], str(rank), int(digits) if digits else -1, ctx, name)
+    rows, kinds = [], {}
+    for kind in STEP_COMPARE_KINDS:
+        kinds[kind] = {"matched": 0, "rounds_a": 0, "rounds_b": 0, "ratio_median": None, "ratio_p10": None,
+                       "ratio_p90": None, "below_min_n": 0, "only_a": 0, "only_b": 0}
+    for k in sorted(set(a) | set(b), key=key):
+        s = kinds[k[0]]
+        if k not in b:
+            s["only_a"] += 1
+            continue
+        if k not in a:
+            s["only_b"] += 1
+            continue
+        (ma, na), (mb, nb) = a[k], b[k]
+        if na < min_n or nb < min_n:
+            s["below_min_n"] += 1
+            continue
+        rows.append({"kind": k[0], "rank": k[1], "bin": k[2], "a_ms": ma, "a_n": na, "b_ms": mb, "b_n": nb,
+                     "ratio": mb / ma if ma else None})
+        s["matched"] += 1; s["rounds_a"] += na; s["rounds_b"] += nb
+    for kind, s in kinds.items():
+        ratios = [r["ratio"] for r in rows if r["kind"] == kind and r["ratio"] is not None]
+        if ratios:
+            s.update(ratio_median=statistics.median(ratios), ratio_p10=percentile(ratios, .1),
+                     ratio_p90=percentile(ratios, .9))
+    return {"labels": [x["label"] for x in sides], "min_n": min_n, "pool_ranks": pool_ranks,
+            "sides": [{k: v for k, v in x.items() if k != "bins"} for x in sides], "rows": rows, "kinds": kinds}
+
+
+def step_compare_markdown(res):
+    A, B = res["labels"]
+    out = [f"step tables {B} / {A}: bins with at least {res['min_n']} rounds on both sides"
+           + (", ranks pooled" if res["pool_ranks"] else ""),
+           "", f"| kind | rank | bin | {A} ms (n) | {B} ms (n) | {B} / {A} |", "|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        out.append(f"| {r['kind']} | {r['rank']} | {r['bin']} | {r['a_ms']:.2f} ({r['a_n']}) | {r['b_ms']:.2f} "
+                   f"({r['b_n']}) | {fmt(r['ratio'], '.3f')} |")
+    out += ["", f"| kind | matched bins | rounds {A} / {B} | median {B} / {A} [p10, p90] | bins below min n | "
+            f"only {A} | only {B} |", "|---|---|---|---|---|---|---|"]
+    for kind, s in res["kinds"].items():
+        out.append(f"| {kind} | {s['matched']} | {s['rounds_a']} / {s['rounds_b']} | {fmt(s['ratio_median'], '.3f')} "
+                   f"[{fmt(s['ratio_p10'], '.3f')}, {fmt(s['ratio_p90'], '.3f')}] | {s['below_min_n']} | "
+                   f"{s['only_a']} | {s['only_b']} |")
+    iv = [x["decode_log_interval"] for x in res["sides"]]
+    if iv[0] != iv[1]:
+        out += ["", f"note: decode log intervals differ ({A} {iv[0]}, {B} {iv[1]})"]
+    if any((x or 0) > 1 for x in iv):
+        out += ["", "note: Mix rounds are upper bounds above --decode-log-interval 1"]
+    return "\n".join(out) + "\n"
+
+
 def explicit_window(text, ap):
     """--window START,END as (t0, t1) epoch seconds (ISO 8601, UTC without an offset); START < END."""
     from batch_log import parse_iso_utc
@@ -1965,6 +2079,14 @@ def main():
                     "(agentic-cN.json server_metrics.tokens.generation_total) for the rate parts; needed for a "
                     "TokenSpeed side at --decode-log-interval > 1, whose Decode lines carry only the decode-only "
                     "rounds' tokens (a vLLM or SGLang side has them from Prometheus)")
+    ap.add_argument("--step-compare", action="append", default=[], metavar="LABEL=JSON",
+                    help="instead of a decomposition, twice (A then B): two one-run decompositions of this tool with "
+                    "--step-table compared bin by bin per round kind (decode, mix, mix-full-budget): median round ms "
+                    "with counts and B / A, and per kind the median ratio over the matched bins")
+    ap.add_argument("--step-compare-min-n", type=int, default=20, metavar="N",
+                    help="rounds a bin needs on both sides to be matched (default 20)")
+    ap.add_argument("--step-compare-pool-ranks", action="store_true",
+                    help="pool each bin over DP ranks (n-weighted median of the ranks' medians) instead of per rank")
     ap.add_argument("--point-table", action="extend", nargs="+", default=[], metavar="JSON",
                     help="instead of a decomposition: per run of this tool's JSON(s), busiest rank's chunks x median "
                     "chunk ms, full-batch decode round ms (Decode-line gap / --decode-log-interval, upper median over "
@@ -2006,6 +2128,16 @@ def main():
         if a.out_json:
             json.dump(res, open(a.out_json, "w"), indent=1)
         print(gap_table_markdown(res), end="")
+        return
+    if a.step_compare:
+        try:
+            res = step_compare([split_spec(x, "--step-compare") for x in a.step_compare], a.step_compare_min_n,
+                               a.step_compare_pool_ranks)
+        except ValueError as error:
+            ap.error(str(error))
+        if a.out_json:
+            json.dump(res, open(a.out_json, "w"), indent=1)
+        print(step_compare_markdown(res), end="")
         return
     if a.point_table:
         if not a.decode_log_interval:

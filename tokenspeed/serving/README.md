@@ -175,6 +175,14 @@ model and fit.
     Mix -> Mix round time by decode rows and context, and over the full-budget rounds (`mix_rounds`, a
     second table; an upper bound above `--decode-log-interval 1`), and `no_clean_reason` on a rank with
     no clean gap (rerun at decode log interval 1, amd-tracking `RECIPE_DECODE_LOG_INTERVAL=1`).
+- `--step-compare A=JSON --step-compare B=JSON` (instead of a decomposition) compares two one-run decompositions
+  with `--step-table` bin by bin (traced against control, or one TokenSpeed build against another at the same load):
+  per round kind (`decode`: clean decode-only rounds by `bsN/CONTEXT`; `mix`: Mix -> Mix rounds by `dN/CONTEXT`;
+  `mix-full-budget`: the full-budget Mix rounds) and DP rank, A's and B's median round ms with counts and B / A for
+  the bins with at least `--step-compare-min-n` rounds (default 20) on both sides, and per kind the matched bins,
+  their rounds, the median ratio [p10, p90] and the bins left out; `--step-compare-pool-ranks` pools each bin over
+  ranks (n-weighted median of the ranks' medians); `--out-json` writes it. On r9-b-traced's two C=128 probes
+  (control A, traced B, min n 60) it gives that report's 16 decode bins and median 0.989.
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity
   (InferenceX's: 1 / the percentile of per-request ITL) from the step table and the achieved acceptance A
   (`clean_all` accepted tokens per round), over the requests of `--intvty-export` (default the run's
