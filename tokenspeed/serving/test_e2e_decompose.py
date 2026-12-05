@@ -1180,3 +1180,58 @@ def test_explicit_window_equals_the_aiperf_window_it_names() -> None:
         both = subprocess.run(cmd + ["--window", f"{iso(t0)},{iso(t1)}", "--window-from-aiperf", str(pe),
                                      "--out-json", str(Path(d) / "e.json")], capture_output=True, text=True)
         assert both.returncode == 2 and "not both" in both.stderr
+
+
+def _step_run(label, clean, mix, full, interval=1):
+    """A one-run decomposition holding only a step_table: clean {rank: {bin: (ms, n)}}, mix likewise (dN/ctx bins),
+    full {rank: (budget, ms, n)}."""
+    ranks = {}
+    for r in sorted(set(clean) | set(mix) | set(full)):
+        budget, fms, fn = full.get(r, (8192, None, 0))
+        ranks[r] = {"clean_steps": {b: {"n": n, "step_ms_median": ms} for b, (ms, n) in clean.get(r, {}).items()},
+                    "mix_rounds": {"budget_tokens": budget, "upper_bound": interval > 1,
+                                   "bins": {b: {"n": n, "round_ms_median": ms} for b, (ms, n) in mix.get(r, {}).items()},
+                                   "full_budget": {"n": fn, "round_ms_median": fms} if fn else {"n": 0}}}
+    return [{"label": label, "decode_log_interval": interval, "step_table": {"window": [0, 1], "ranks": ranks}}]
+
+
+def test_step_compare_matches_bins_per_kind_and_rank_with_counts() -> None:
+    """--step-compare: per kind and (rank, bin) present in both with >= min n rounds, B / A of the medians; per kind
+    the median ratio [p10, p90] and the bins left out; --step-compare-pool-ranks pools a bin over ranks."""
+    e2e = load("e2e_decompose.py")
+    a = _step_run("ctl", {"0": {"bs4/32k-64k": (20.0, 100), "bs8/32k-64k": (40.0, 50), "bs9/32k-64k": (45.0, 5)},
+                          "1": {"bs4/32k-64k": (22.0, 30), "bs16/64k-128k": (60.0, 40)}},
+                  {"0": {"d3/0k-32k": (250.0, 80)}}, {"0": (8192, 300.0, 500), "1": (8192, 302.0, 400)})
+    b = _step_run("trc", {"0": {"bs4/32k-64k": (19.0, 90), "bs8/32k-64k": (44.0, 60), "bs9/32k-64k": (45.0, 50)},
+                          "1": {"bs4/32k-64k": (22.0, 10), "bs12/64k-128k": (50.0, 70)}},
+                  {"0": {"d3/0k-32k": (255.0, 25)}}, {"0": (8192, 303.0, 450), "1": (8192, 302.0, 410)})
+    with tempfile.TemporaryDirectory() as d:
+        pa, pb = Path(d) / "a.json", Path(d) / "b.json"
+        pa.write_text(json.dumps(a)); pb.write_text(json.dumps(b))
+        res = e2e.step_compare([("ctl", str(pa)), ("trc", str(pb))], min_n=20)
+        got = [(r["kind"], r["rank"], r["bin"], r["a_n"], r["b_n"], round(r["ratio"], 4)) for r in res["rows"]]
+        assert got == [("decode", "0", "bs4/32k-64k", 100, 90, 0.95), ("decode", "0", "bs8/32k-64k", 50, 60, 1.1),
+                       ("mix", "0", "d3/0k-32k", 80, 25, 1.02),
+                       ("mix-full-budget", "0", "8192 tokens", 500, 450, 1.01),
+                       ("mix-full-budget", "1", "8192 tokens", 400, 410, 1.0)]
+        dk = res["kinds"]["decode"]
+        assert (dk["matched"], dk["rounds_a"], dk["rounds_b"], dk["below_min_n"], dk["only_a"], dk["only_b"]) == \
+            (2, 150, 150, 2, 1, 1)  # bs9 (5 rounds) and rank 1 bs4 (10) below 20; bs16 only ctl, bs12 only trc
+        assert math.isclose(dk["ratio_median"], 1.025) and math.isclose(dk["ratio_p10"], 0.965)
+        assert res["kinds"]["mix-full-budget"]["matched"] == 2
+        pooled = e2e.step_compare([("ctl", str(pa)), ("trc", str(pb))], min_n=20, pool_ranks=True)
+        row = next(r for r in pooled["rows"] if r["bin"] == "bs4/32k-64k")
+        assert (row["rank"], row["a_n"], row["b_n"], row["a_ms"], row["b_ms"]) == ("all", 130, 100, 20.0, 19.0)
+        out = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-compare", f"ctl={pa}",
+                              "--step-compare", f"trc={pb}", "--out-json", str(Path(d) / "c.json")],
+                             capture_output=True, text=True, check=True).stdout
+        assert "| decode | 0 | bs4/32k-64k | 20.00 (100) | 19.00 (90) | 0.950 |" in out, out
+        assert "| decode | 2 | 150 / 150 | 1.025 [0.965, 1.085] | 2 | 1 | 1 |" in out, out
+        assert json.loads((Path(d) / "c.json").read_text())["kinds"]["mix"]["matched"] == 1
+        one = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-compare", f"ctl={pa}"],
+                             capture_output=True, text=True)
+        assert one.returncode == 2 and "takes two LABEL=JSON" in one.stderr
+        (Path(d) / "n.json").write_text(json.dumps([{"label": "x"}]))
+        none = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-compare", f"ctl={pa}",
+                               "--step-compare", f"x={Path(d) / 'n.json'}"], capture_output=True, text=True)
+        assert none.returncode == 2 and "no step_table" in none.stderr
