@@ -71,6 +71,118 @@ class JobCompareTest(unittest.TestCase):
             self.assertEqual((rc, verdicts), (1, {"emit/m__x.job": "differ"}))
 
 
+PORT_JOB = """# config: /c/x.json sha256 {config}
+# recipe: {root}/m/tokenspeed-x-dp2.sh sha256 {recipe} variant plain
+set -euo pipefail
+if ! sha256sum --quiet -c - >&2 <<'TOOL_SUMS'
+{manage}  /s/manage_server.py
+{recipe}  {root}/m/tokenspeed-x-dp2.sh
+{siblings}TOOL_SUMS
+then exit 2; fi
+exec python3 /s/manage_server.py run \\
+  --command-file {root}/m/tokenspeed-x-dp2.sh \\
+{measured}  --record 'recipe_argv=bash {root}/m/tokenspeed-x-dp2.sh --print-argv' \\
+  --server-env {env}
+"""
+
+
+class PortCompareTest(unittest.TestCase):
+    """same-port: an emitted job whose recipe is a port of the other's (another recipe root) and whose only other
+    difference is the measured sibling *-common.sh scripts of other engines; a --print-argv record or an .out record
+    that differs only in the recipe and common paths and digests. Any other difference still differs."""
+
+    def job(self, out: Path, root: str, engines: tuple[str, ...], env: str = "RECIPE_X=1") -> None:
+        siblings = "".join(f"{'8' * 64}  {root}/m/{e}-x-common.sh\n" for e in engines)
+        measured = "".join(f"  --measure-tool {root}/m/{e}-x-common.sh \\\n" for e in engines)
+        (out / "emit").mkdir(parents=True, exist_ok=True)
+        (out / "emit" / "m__x.job").write_text(PORT_JOB.format(
+            config="1" * 64, recipe="2" * 64, manage="3" * 64, root=root, siblings=siblings, measured=measured, env=env))
+
+    def test_a_ported_recipe_root_is_same_port(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.job(tmp / "a", "/at/recipes", ("atom", "sglang", "tokenspeed", "vllm"))
+            self.job(tmp / "b", "/tk/serving/recipes", ("sglang", "tokenspeed", "vllm"))
+            done = run("--compare", str(tmp / "a"), str(tmp / "b"), "emit/m__x")
+            self.assertEqual(done.returncode, 0, done.stdout)
+            lines = done.stdout.splitlines()
+            self.assertEqual(lines[0], "same-port emit/m__x.job")
+            self.assertEqual(lines[1].strip(), "other engines' sibling lines left out: a 6, b 4")
+            self.assertIn("-<sha256>  <recipe-root>/m/atom-x-common.sh", [x.strip() for x in lines])
+            self.assertIn("---measure-tool <recipe-root>/m/atom-x-common.sh \\", [x.strip() for x in lines])
+            # the TokenSpeed sibling itself is compared: one side without it differs
+            self.job(tmp / "c", "/tk/serving/recipes", ("sglang", "vllm"))
+            self.assertEqual(compare(tmp / "a", tmp / "c", "emit/m__x")[:2], (1, {"emit/m__x.job": "differ"}))
+            # so does a server variable
+            self.job(tmp / "d", "/tk/serving/recipes", ("sglang", "tokenspeed", "vllm"), env="RECIPE_X=2")
+            self.assertEqual(compare(tmp / "a", tmp / "d", "emit/m__x")[:2], (1, {"emit/m__x.job": "differ"}))
+
+    def test_a_record_that_differs_only_in_its_files_places_is_same_port(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            rec = {"schema_version": 1, "layout": "dp2tp2", "variant": {"kv_cache_dtype": "fp8"},
+                   "variant_id": "kv=fp8,chunk=8192", "recipe": "/at/m/r.sh", "recipe_sha256": "1" * 64,
+                   "common": "/at/m/c.sh", "common_sha256": "2" * 64, "env": {}, "argv": ["serve", "--x"]}
+            port = {**rec, "recipe": "/tk/m/r.sh", "common": "/tk/m/c.sh", "common_sha256": "3" * 64}
+            other = {**port, "argv": ["serve", "--y"]}
+            for side, doc in (("a", rec), ("b", port), ("c", other)):
+                (tmp / side / "argv").mkdir(parents=True)
+                (tmp / side / "argv" / "r.txt").write_text(json.dumps(doc) + "\n")
+                (tmp / side / "argv" / "r.rc").write_text("0\n")
+                (tmp / side / "emit").mkdir()
+                (tmp / side / "emit" / "m__x.out").write_text(json.dumps({"recipe_argv": doc}, indent=1) + "\nrc=0\n")
+            self.assertEqual(compare(tmp / "a", tmp / "b", "r", "out/m__x")[:2],
+                             (0, {"argv/r.txt": "same-port", "out/m__x.out": "same-port"}))
+            self.assertEqual(compare(tmp / "a", tmp / "c", "r", "out/m__x")[:2],
+                             (1, {"argv/r.txt": "differ:argv,common,common_sha256,recipe",
+                                  "out/m__x.out": "differ:argv,common,common_sha256,recipe"}))
+            (tmp / "b" / "argv" / "r.rc").write_text("2\n")
+            self.assertEqual(compare(tmp / "a", tmp / "b", "r")[1], {"argv/r.txt": "differ:rc"})
+
+
+@unittest.skipUnless(os.environ.get("AMD_TRACKING_ROOT"), "set AMD_TRACKING_ROOT (the port's original recipes)")
+class TokenSpeedPortCaptureTest(unittest.TestCase):
+    def test_the_port_s_ds_records_are_amd_trackings(self) -> None:
+        """--toolkit's ds-<layout>-* records (ds_records, the amd-tracking-tree mode's list and host dummies) of
+        amd-tracking's TokenSpeed recipes and of this checkout's port (trimmed trees: the recipes only, no
+        configuration): every record of a ported layout is same-port with its exit status, and the port alone has its
+        ds-<layout>-obs-* records."""
+        original = Path(os.environ["AMD_TRACKING_ROOT"]) / "apps" / "inference_engine_benchmark" / "recipes"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            at = tmp / "at" / "serving" / "recipes"
+            tk = tmp / "tk" / "serving" / "recipes"
+            for root, source in ((at, original), (tk, HERE / "recipes")):
+                (root / "deepseek-v4.1-flash").mkdir(parents=True)
+                shutil.copy2(source / "tokenspeed-recipe-common.sh", root)
+                for f in (source / "deepseek-v4.1-flash").glob("tokenspeed-dspark5-*.sh"):
+                    shutil.copy2(f, root / "deepseek-v4.1-flash")
+            env = {"AMD_TRACKING_ROOT": "/dummy/amd-tracking", "TS_SRC": "/dummy/tokenspeed", "TS_COMMIT": "0" * 40}
+            done = run("--toolkit", str(tmp / "at"), str(tmp / "a"), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            done = run("--toolkit", str(tmp / "tk"), str(tmp / "b"), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            ported = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*.txt") if "-obs-" not in p.name)
+            layouts = {"dp2tp2", "tp2ep1", "dp4ep4-petit", "dp8ep8-petit"}
+            self.assertEqual({n.split("-kv")[0].removeprefix("ds-") for n in ported if "-kv" in n}, layouts)
+            self.assertEqual(ported, sorted(p.stem for p in (tmp / "a" / "argv").glob("ds-*.txt")
+                                            if any(p.name.startswith(f"ds-{l}-") for l in layouts)))
+            rc, verdicts, counts = compare(tmp / "a", tmp / "b", *ported)
+            self.assertEqual(rc, 0, counts)
+            self.assertEqual(len(verdicts), len(ported))
+            # an accepted record is same-port; a refused one prints nothing and is same, with the same reason
+            self.assertEqual(set(verdicts.values()), {"same", "same-port"}, counts)
+            for record, verdict in verdicts.items():
+                stem = record.removeprefix("argv/").removesuffix(".txt")
+                text, err = ((tmp / side / "argv" / f"{stem}.{ext}").read_text() for side in ("a",) for ext in ("txt", "err"))
+                self.assertEqual(verdict == "same", text == "", record)
+                if verdict == "same":
+                    self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
+            obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
+            self.assertEqual(len(obs), 4 * 21)
+            self.assertEqual(set(compare(tmp / "a", tmp / "b", *obs)[1].values()), {"only-b"})
+
+
 class ToolkitCaptureTest(unittest.TestCase):
     def test_same_tree_same_and_one_flag_differs(self) -> None:
         with tempfile.TemporaryDirectory() as name:

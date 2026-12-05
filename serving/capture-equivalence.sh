@@ -40,7 +40,12 @@
 # serving/config/kv-capacity/), all clients and each client alone
 # (OUT_DIR/emit/<model>__<config>[__<client>].{job,out}; jobs are written first to TK_TREE.jobs). Needs
 # AMD_TRACKING_ROOT (the amd-tracking checkout the port uses) and TS_SRC (recorded as --tokenspeed-source). No
-# start record: a reference recipe's start path is its supervisor's (serving/test_reference_recipes.py).
+# start record: a reference recipe's start path is its supervisor's (serving/test_reference_recipes.py). A tree with
+# the port of amd-tracking's TokenSpeed DeepSeek V4.1 Flash recipes (serving/recipes/deepseek-v4.1-flash/
+# tokenspeed-dspark5-*.sh) also gets the amd-tracking-tree mode's ds-<layout>-* records of each ported layout
+# (ds_records, with that mode's host dummies), which --compare against an amd-tracking-tree capture calls same-port,
+# and the port's observability variants off, on and refused (obs_records, ds-<layout>-obs-*, only-b there); their
+# start path is serving/test_tokenspeed_recipes.py's.
 #
 # capture-equivalence.sh --decompose TK_TREE OUT_DIR: the server-log decomposition of a jerryyin/scripts tree,
 # tokenspeed/serving/e2e_decompose.py and every batch_log.py mode (dp-spread --tokens --json, line-gaps,
@@ -74,7 +79,9 @@
 # decompose/FILE is that file. An argv record is
 # `same` (bytes equal), `same-run` (the JSON records differ only in recipe_sha256/common_sha256, the
 # digests of the recipe's scripts, so argv, env and variant are equal; for a record after argv and env lines,
-# the --toolkit reference recipes', those lines are equal too), `differ:<fields>` (the
+# the --toolkit reference recipes', those lines are equal too), `same-port` (they differ only in recipe and
+# common, the scripts' paths, and their digests: a recipe's port elsewhere, e.g. the toolkit's TokenSpeed recipes
+# against amd-tracking's, with argv, env, variant and variant_id equal), `differ:<fields>` (the
 # differing JSON keys; `differ:text` when either side is not a JSON object, or a reference recipe's argv or
 # env lines differ), `differ:rc` (a same or
 # same-run record whose argv/NAME.rc exit status differs) or `only-a`/`only-b`; a job
@@ -83,13 +90,19 @@
 # configuration, and in the digests of its TOOL_SUMS lines, the SHA-256 the job checks each tool and table
 # it runs against (their paths compared), so every command the job runs is equal: a configuration edit that
 # changes no command, such as its description, or an edit of manage_server.py or gpu_admission.py, is same-run),
+# `same-port` (the jobs are equal once, beyond same-run's masks, each side's recipe root, the directory holding
+# <model>/<recipe> by its `# recipe:` header, is one token and the `--measure-tool` and TOOL_SUMS lines of sibling
+# *-common.sh scripts of another engine than the recipe's are left out, those lines listed after the verdict:
+# manage_server.py measures every sibling, and amd-tracking's recipe directory has ATOM's beside TokenSpeed's; the
+# proof that `run --config C --recipe-root <toolkit>/serving/recipes` runs what amd-tracking's recipe root runs),
 # `differ` (any
 # other byte; followed by every differing line of the two jobs, headers' digests masked, `-` A's and `+` B's, at most
 # 80) or `only-a`/`only-b`; a NAME in neither capture is `missing`. A NAME out/<model>__<config>
 # compares the `recipe_argv` record of emit/<model>__<config>.out (the --print-argv record
 # manage_server.py resolved for that configuration: its argv, env, variant and variant_id) with the
 # argv records' verdicts (`differ:text` when a side has no such record: an .out that is not UTF-8, holds no
-# JSON object, or whose recipe_argv is not an object); it is compared only when named, or with --all-records
+# JSON object, or whose recipe_argv is not an object; `same-port` when the two records differ only in recipe,
+# common and their digests); it is compared only when named, or with --all-records
 # (in place of NAMEs), which compares every argv, emit, start, out and decompose record. A NAME
 # start/<model>__<config> compares start/<model>__<config>.txt (`same` or `differ`). A decompose/ file is `same`
 # (bytes equal), `same-text` (equal once the engine_logs SETTINGS values and PARTS cells that differ between the
@@ -101,7 +114,8 @@
 # masked tokens are listed on a `masked texts:` line. It prints
 # `<verdict> argv/<name>.txt` or `<verdict> emit/<name>.job` per job and per named record, and per
 # unnamed argv, start or decompose record unless it is `same`; the last line is `counts <verdict>=<n>...`. Exit 0
-# when every compared record is same, same-run, same-text, subset or subset-text, 1 otherwise, 2 on a usage error.
+# when every compared record is same, same-run, same-port, same-text, subset or subset-text, 1 otherwise, 2 on a
+# usage error.
 # `diff -r` of two OUT_DIRs is enough only when no recipe or common script changed between the trees: after
 # such a change it flags every record of that recipe family, where --compare tells digest-only (same-run) apart.
 set -euo pipefail
@@ -154,6 +168,15 @@ toolkit() {
     refrec "ref-$l-default" "$f" MODEL_PATH=/dummy/model SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
     refrec "ref-$l-nomodel" "$f" -u MODEL_PATH SERVER_HOST=127.0.0.1 SERVER_PORT=30000 TMPDIR=/dummy/tmp
   done
+  # the toolkit's port of amd-tracking's TokenSpeed DeepSeek V4.1 Flash recipes (serving/recipes/deepseek-v4.1-flash/
+  # tokenspeed-dspark5-*.sh; none in an older tree): amd-tracking's ds-* list (ds_records, with the amd-tracking-tree
+  # mode's host dummies, compared same-port against that mode's capture) and the port's own variants (obs_records)
+  (
+    export MODEL_PATH=/dummy/model DRAFT_MODEL_PATH=/dummy/draft SERVER_HOST=127.0.0.1 SERVER_PORT=30000
+    export GPU_IDS=0,1,2,3,4,5,6,7 TS_BIN=/dummy/ts
+    ds_records
+    obs_records
+  )
   # jobs are emitted at one path per tree (TK.jobs) so the emitted JSON's emitted_job is comparable
   local JOBS="$TK.jobs"; rm -rf "$JOBS"; mkdir -p "$JOBS"
   for cfg in "$TK"/serving/config/*/*.json; do
@@ -314,188 +337,9 @@ PY
   cap e2e-help python3 e2e_decompose.py --help
   for m in dp-spread line-gaps prefill round-sizes interval-fit dp-transitions pressure; do cap "help-$m" python3 batch_log.py "$m" --help; done
 )
-# The body is one function that the last line runs, so bash has read the whole file before any of it
-# runs: a checkout or commit that rewrites this file while a job runs does not change that job.
-main() {
-if [[ "${1:-}" == --compare ]]; then
-  shift
-  exec python3 - "$@" <<'PY'
-import difflib, json, os, re, sys
-if len(sys.argv) < 3 or not all(os.path.isdir(d) for d in sys.argv[1:3]):
-    print("usage: capture-equivalence.sh --compare OUT_A OUT_B [NAME...] (two capture directories)",
-          file=sys.stderr)
-    sys.exit(2)
-a, b, names = sys.argv[1], sys.argv[2], sys.argv[3:]
-all_records = "--all-records" in names  # every record of every kind, out/ included, none named
-if all_records:
-    if names != ["--all-records"]:
-        print("capture-equivalence.sh --compare: --all-records takes no NAME", file=sys.stderr)
-        sys.exit(2)
-    names = []
-HASH_ONLY = {"recipe_sha256", "common_sha256"}  # file digests: argv/env/variant decide the run
-# an emitted job's recipe and config headers: the digests of the recipe script and the serving configuration
-# are comments, the job body decides the run; only the leading comment block (the header) is masked
-HEADER_DIGEST = re.compile(rb"^(# (?:recipe|config): .* sha256 )[0-9a-f]{64}(?= |$)", re.M)
-TOOL_SUMS_BLOCK = re.compile(rb"(<<'TOOL_SUMS'\n)(.*?)(^TOOL_SUMS$)", re.M | re.S)
-TOOL_SUM_DIGEST = re.compile(rb"^[0-9a-f]{64}(?=  \S)", re.M)
-def job_body(raw):  # the job with its digests masked: the header's, and each TOOL_SUMS line's (its path kept)
-    head = re.match(rb"(?:#[^\n]*\n)*", raw).group(0)
-    body = TOOL_SUMS_BLOCK.sub(lambda m: m.group(1) + TOOL_SUM_DIGEST.sub(b"<sha256>", m.group(2)) + m.group(3),
-                               raw[len(head):])
-    return HEADER_DIGEST.sub(rb"\1<sha256>", head) + body
-def load(path):
-    with open(path, "rb") as f:
-        return f.read()
-def record(raw):
-    try:
-        return json.loads(raw.decode().strip())
-    except ValueError:
-        return None
-def rel(sub):
-    files = set()
-    for side in (a, b):
-        d = os.path.join(side, sub)
-        if os.path.isdir(d):
-            files |= set(os.listdir(d))
-    return files
-named_jobs = [n[len("emit/"):] + ".job" for n in names if n.startswith("emit/")]
-named_out = [n[len("out/"):] + ".out" for n in names if n.startswith("out/")]
-if all_records:
-    named_out = sorted(f for f in rel("emit") if f.endswith(".out"))
-named_start = [n[len("start/"):] + ".txt" for n in names if n.startswith("start/")]
-named_dec = [n[len("decompose/"):] for n in names if n.startswith("decompose/")]
-named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/", "decompose/"))]
-starts = named_start if names else sorted(f for f in rel("start") if f.endswith(".txt"))
-argv = named_argv if names else sorted(f for f in rel("argv") if f.endswith(".txt"))
-jobs = named_jobs if names else sorted(f for f in rel("emit") if f.endswith(".job"))
-decs = named_dec if names else sorted(rel("decompose"))
-def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job stdout (.out)
-    try:  # not UTF-8, no JSON value, or a last value that is not an object: no record
-        text = raw.decode()
-        doc = json.loads(text[: text.rindex("}") + 1])
-    except ValueError:
-        return None
-    record = doc.get("recipe_argv") if isinstance(doc, dict) else None
-    return json.dumps(record, sort_keys=True).encode() if isinstance(record, dict) else None
-# decompose/: each capture's decompose-meta.json (its tree's engine_logs SETTINGS and PARTS, its fixtures' SHA-256)
-def meta(side):
-    try:
-        with open(os.path.join(side, "decompose-meta.json")) as f:
-            doc = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return doc if isinstance(doc, dict) else {}
-ma, mb = meta(a), meta(b)
-sa, sb = ma.get("settings") or {}, mb.get("settings") or {}
-texts = [(sa[k], sb.get(k), f"<SETTINGS:{k}>") for k in sa if sa[k] != sb.get(k)]
-texts += [(ca, cb, f"<PARTS:{i}:{j}>") for i, (ra, rb) in enumerate(zip(ma.get("parts") or [], mb.get("parts") or []))
-          for j, (ca, cb) in enumerate(zip(ra, rb)) if ca != cb]
-fixtures_changed = ma.get("fixtures") != mb.get("fixtures")
-LINE = re.compile(r'((?:File "[^"]+", line |\.sh: line ))\d+')
-def mask(text, side):  # side 0 is A, 1 is B
-    for t in texts:
-        if isinstance(t[side], str) and t[side]:
-            text = text.replace(json.dumps(t[side])[1:-1], t[2]).replace(t[side], t[2])
-    return LINE.sub(r"\1N", text)
-def flat(x, p=""):
-    if isinstance(x, dict):
-        return {k2: v2 for k, v in x.items() for k2, v2 in flat(v, f"{p}/{k}").items()}
-    if isinstance(x, list):
-        return {k2: v2 for i, v in enumerate(x) for k2, v2 in flat(v, f"{p}[{i}]").items()}
-    return {p: x}
-def lines_differ(ta, tb):
-    return list(difflib.unified_diff(mask(ta, 0).splitlines(), mask(tb, 1).splitlines(), lineterm="", n=0))[2:12]
-def decompose_verdict(f, ra, rb):  # (verdict, detail lines) of two differing decompose/ files
-    ta, tb = ra.decode(errors="replace"), rb.decode(errors="replace")
-    if ta == tb:
-        return "same", []
-    if mask(ta, 0) == mask(tb, 1):
-        return "same-text", []
-    on_fixtures = fixtures_changed and f.startswith(("fx-", "e2e-fx-"))
-    if on_fixtures and f.endswith(".json"):
-        try:
-            fa, fb = flat(json.loads(mask(ta, 0))), flat(json.loads(mask(tb, 1)))
-        except ValueError:
-            return "differ", lines_differ(ta, tb)
-        off = [k for k, x in fb.items() if x is not None and fa.get(k, "<absent>") != x]
-        return ("subset" if not off else "differ"), [
-            f"non-null fields of B {sum(x is not None for x in fb.values())} of {len(fb)}, A has {len(fa)}"
-            + (f"; unequal {off[:10]}" if off else "")]
-    if on_fixtures and f.endswith(".out") and verdict("decompose", f[: -len(".out")] + ".json")[0] == "subset":
-        return "subset-text", lines_differ(ta, tb)  # the summary of a JSON output that is a subset
-    return "differ", lines_differ(ta, tb)
-def verdict(sub, f):  # (verdict, detail lines) of one record
-    pa, pb = (os.path.join(side, "emit" if sub == "out" else sub, f) for side in (a, b))
-    if not os.path.exists(pa) and not os.path.exists(pb):
-        return "missing", []  # a NAME in neither capture
-    if not os.path.exists(pa) or not os.path.exists(pb):
-        return ("only-a" if os.path.exists(pa) else "only-b"), []
-    ra, rb = load(pa), load(pb)
-    if sub == "out":
-        ra, rb = out_record(ra) or b"", out_record(rb) or b""
-        if not (ra and rb):
-            return "differ:text", []
-    if ra == rb:
-        v = "same"
-    elif sub == "decompose":
-        return decompose_verdict(f, ra, rb)
-    elif sub == "emit":
-        if job_body(ra) == job_body(rb):
-            v = "same-run"
-        else:  # every differing line of the two jobs (headers' digests masked), A's "-", B's "+"
-            diff = list(difflib.unified_diff(job_body(ra).decode(errors="replace").splitlines(),
-                                             job_body(rb).decode(errors="replace").splitlines(), lineterm="", n=0))
-            lines = [d for d in diff[2:] if not d.startswith("@@")]
-            return "differ", lines[:80] + ([f"... {len(lines) - 80} more"] if len(lines) > 80 else [])
-    elif sub == "start":
-        v = "differ"
-    else:
-        ja, jb = record(ra), record(rb)
-        if not isinstance(ja, dict) or not isinstance(jb, dict):
-            # a reference recipe's --print-argv: argv and env lines, then the record as the last line
-            la, lb = ra.rstrip(b"\n").rsplit(b"\n", 1), rb.rstrip(b"\n").rsplit(b"\n", 1)
-            if len(la) == len(lb) == 2 and la[0] == lb[0]:
-                ja, jb = record(la[1]), record(lb[1])
-        if not isinstance(ja, dict) or not isinstance(jb, dict):
-            v = "differ:text"
-        else:
-            fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
-            v = "same-run" if set(fields) <= HASH_ONLY else "differ:" + ",".join(fields)
-    if sub == "argv" and v in ("same", "same-run"):
-        # the exit status beside the record (argv/NAME.rc), where both captures have one
-        rca, rcb = (os.path.join(side, "argv", f[: -len(".txt")] + ".rc") for side in (a, b))
-        if os.path.exists(rca) and os.path.exists(rcb) and load(rca) != load(rcb):
-            v = "differ:rc"
-    return v, []
-counts, bad = {}, False
-for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts), ("decompose", decs)):
-    for f in files:
-        v, detail = verdict(sub, f)
-        if names or sub == "emit" or v != "same":
-            print(f"{v} {sub}/{f}")
-            for line in detail:
-                print("    " + (line if sub == "emit" else line[:300]))
-        key = v.split(":")[0]
-        counts[key] = counts.get(key, 0) + 1
-        bad |= key not in ("same", "same-run", "same-text", "subset", "subset-text")
-if decs:
-    print("masked texts: " + " ".join(t[2] for t in texts))
-print("counts " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-sys.exit(1 if bad else 0)
-PY
-fi
-case "${1:-}" in
-  --toolkit) [[ $# -eq 3 ]] || usage; toolkit "$2" "$3"; return ;;
-  --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
-  --emit) [[ $# -ge 4 ]] || usage; shift; emit "$@"; return ;;
-  -*|"") usage ;;
-esac
-AT="$(realpath "$1")"; OUT="$2"; TS_SRC="${TS_SRC:?TS_SRC: TokenSpeed source checkout}"
-TS_COMMIT="${TS_COMMIT:?TS_COMMIT: the TokenSpeed commit to require}"
-mkdir -p "$OUT/argv" "$OUT/emit"
-R="$AT/apps/inference_engine_benchmark/recipes"
-export MODEL_PATH=/dummy/model DRAFT_MODEL_PATH=/dummy/draft SERVER_HOST=127.0.0.1 SERVER_PORT=30000
-export GPU_IDS=0,1,2,3,4,5,6,7 TS_BIN=/dummy/ts
+# rec NAME RECIPE [VAR=VAL...]: RECIPE's --print-argv record under the caller's R (a recipe root) in the caller's
+# OUT/argv/NAME.{txt,err,rc}, with the caller's exported host dummies; a recipe the tree does not have gets no
+# record. The amd-tracking-tree mode and --toolkit (ds_records, obs_records) share it.
 rec() { # rec NAME RECIPE [VAR=VAL...]; a recipe the tree does not have gets no record
   local name="$1" recipe="$2"; shift 2
   local rc=0
@@ -514,7 +358,12 @@ if type(cap) is int and cap > 0:
     print(cap)
 PY
 }
-DS=deepseek-v4.1-flash
+# ds_records: every DeepSeek V4.1 Flash TokenSpeed layout's records under the caller's R (ds-<layout>-*: kv x chunk x
+# aux x fusion x Petit switch, -default, -decode1..3, -forced, -envprint, -nogpu, the CASES list and the dense-capture
+# records), the amd-tracking-tree mode's list; --toolkit runs it on the toolkit's port (serving/recipes), whose
+# layouts are a subset, so --compare tells each port record from amd-tracking's (same-port)
+ds_records() {
+  local DS=deepseek-v4.1-flash l f kv chunk aux fusion sw n vars seqs base cap dense d
 for l in tp4ep1 tp4ep4 tp8ep1 dp4ep4-petit dp8ep8-petit tp2ep1 dp2ep2 dp2tp2; do
   f="$DS/tokenspeed-dspark5-$l.sh"
   for kv in fp8 bf16; do
@@ -625,6 +474,256 @@ CASES
     done
   done
 done
+}
+# obs_records: the toolkit port's observability and serving-limit variants (tokenspeed-dspark5-common.sh
+# recipe_apply_observability_variant) on each ported layout under the caller's R, every knob off, on and refused
+# (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking)
+obs_records() {
+  local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
+  for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
+    f="$DS/tokenspeed-dspark5-$l.sh"
+    [[ -f "$R/$f" ]] && grep -q recipe_apply_observability_variant "$R/$DS/tokenspeed-dspark5-common.sh" || continue
+    while read -r n vars; do
+      # shellcheck disable=SC2086 # vars is a list of VAR=VAL words
+      rec "ds-$l-obs-$n" "$f" $vars
+    done <<CASES
+off RECIPE_OTLP_TRACES_ENDPOINT=off RECIPE_TRACE_SAMPLE_RATIO=default RECIPE_LOG_REQUEST_STATS=off RECIPE_KVSTORE=off RECIPE_REQUEST_TIMEOUT_SECS=default RECIPE_DISABLE_RETRIES=off RECIPE_DIST_INIT_ADDR=default
+otlp RECIPE_OTLP_TRACES_ENDPOINT=$url
+otlp-ratio RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_TRACE_SAMPLE_RATIO=0.25
+otlp-ratio-0 RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_TRACE_SAMPLE_RATIO=0
+otlp-ratio-over RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_TRACE_SAMPLE_RATIO=1.5
+otlp-bad RECIPE_OTLP_TRACES_ENDPOINT=127.0.0.1:4317
+ratio-alone RECIPE_TRACE_SAMPLE_RATIO=0.5
+stats RECIPE_LOG_REQUEST_STATS=on
+stats-bad RECIPE_LOG_REQUEST_STATS=1
+kvstore RECIPE_KVSTORE=2
+kvstore-0 RECIPE_KVSTORE=0
+kvstore-bad RECIPE_KVSTORE=on
+timeout RECIPE_REQUEST_TIMEOUT_SECS=3600
+timeout-0 RECIPE_REQUEST_TIMEOUT_SECS=0
+retries RECIPE_DISABLE_RETRIES=on
+retries-bad RECIPE_DISABLE_RETRIES=yes
+dist RECIPE_DIST_INIT_ADDR=127.0.0.1:29910
+dist-env RECIPE_DIST_INIT_ADDR=127.0.0.1:29910 DIST_INIT_ADDR=127.0.0.1:31000
+dist-bad RECIPE_DIST_INIT_ADDR=127.0.0.1:80
+all RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_TRACE_SAMPLE_RATIO=0.5 RECIPE_LOG_REQUEST_STATS=on RECIPE_KVSTORE=2 RECIPE_REQUEST_TIMEOUT_SECS=3600 RECIPE_DISABLE_RETRIES=on RECIPE_DIST_INIT_ADDR=127.0.0.1:29910
+all-agentic RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_LOG_REQUEST_STATS=on RECIPE_METRICS=on RECIPE_SYNTHETIC_ACCEPTANCE=3.51 RECIPE_IDLE_CONNECTION_TIMEOUT=900 RECIPE_REQUEST_TIMEOUT_SECS=3600
+CASES
+  done
+}
+# The body is one function that the last line runs, so bash has read the whole file before any of it
+# runs: a checkout or commit that rewrites this file while a job runs does not change that job.
+main() {
+if [[ "${1:-}" == --compare ]]; then
+  shift
+  exec python3 - "$@" <<'PY'
+import difflib, json, os, re, sys
+if len(sys.argv) < 3 or not all(os.path.isdir(d) for d in sys.argv[1:3]):
+    print("usage: capture-equivalence.sh --compare OUT_A OUT_B [NAME...] (two capture directories)",
+          file=sys.stderr)
+    sys.exit(2)
+a, b, names = sys.argv[1], sys.argv[2], sys.argv[3:]
+all_records = "--all-records" in names  # every record of every kind, out/ included, none named
+if all_records:
+    if names != ["--all-records"]:
+        print("capture-equivalence.sh --compare: --all-records takes no NAME", file=sys.stderr)
+        sys.exit(2)
+    names = []
+HASH_ONLY = {"recipe_sha256", "common_sha256"}  # file digests: argv/env/variant decide the run
+PORT_ONLY = HASH_ONLY | {"recipe", "common"}  # a recipe's port elsewhere: its files' places and digests
+# an emitted job's recipe and config headers: the digests of the recipe script and the serving configuration
+# are comments, the job body decides the run; only the leading comment block (the header) is masked
+HEADER_DIGEST = re.compile(rb"^(# (?:recipe|config): .* sha256 )[0-9a-f]{64}(?= |$)", re.M)
+TOOL_SUMS_BLOCK = re.compile(rb"(<<'TOOL_SUMS'\n)(.*?)(^TOOL_SUMS$)", re.M | re.S)
+TOOL_SUM_DIGEST = re.compile(rb"^[0-9a-f]{64}(?=  \S)", re.M)
+def job_body(raw):  # the job with its digests masked: the header's, and each TOOL_SUMS line's (its path kept)
+    head = re.match(rb"(?:#[^\n]*\n)*", raw).group(0)
+    body = TOOL_SUMS_BLOCK.sub(lambda m: m.group(1) + TOOL_SUM_DIGEST.sub(b"<sha256>", m.group(2)) + m.group(3),
+                               raw[len(head):])
+    return HEADER_DIGEST.sub(rb"\1<sha256>", head) + body
+# same-port (an emitted job): the same job once each side's recipe root (the directory holding <model>/<recipe>, from
+# its "# recipe:" header) is one token and the --measure-tool and TOOL_SUMS lines of sibling *-common.sh scripts of
+# other engines than the recipe's (manage_server.py measures every sibling; amd-tracking's directory has ATOM's, the
+# toolkit's has none) are left out, those lines listed
+RECIPE_HEADER = re.compile(rb"^# recipe: (\S+) sha256 ", re.M)
+def port_body(raw):  # (the job with its digests and recipe root masked, the other engines' sibling lines dropped)
+    body = job_body(raw)
+    found = RECIPE_HEADER.search(raw)
+    if not found:
+        return body, []
+    recipe = found.group(1)
+    root = os.path.dirname(os.path.dirname(recipe))
+    engine = os.path.basename(recipe).split(b"-", 1)[0]
+    body = body.replace(root + b"/", b"<recipe-root>/")
+    sibling = re.compile(rb"<recipe-root>/[^/\s']+/([A-Za-z0-9_]+)-[^/\s']*-common\.sh")
+    kept, dropped = [], []
+    for line in body.split(b"\n"):
+        other = sibling.search(line)
+        (dropped if other and other.group(1) != engine else kept).append(line)
+    return b"\n".join(kept), [line.decode(errors="replace").strip() for line in dropped]
+def load(path):
+    with open(path, "rb") as f:
+        return f.read()
+def record(raw):
+    try:
+        return json.loads(raw.decode().strip())
+    except ValueError:
+        return None
+def rel(sub):
+    files = set()
+    for side in (a, b):
+        d = os.path.join(side, sub)
+        if os.path.isdir(d):
+            files |= set(os.listdir(d))
+    return files
+named_jobs = [n[len("emit/"):] + ".job" for n in names if n.startswith("emit/")]
+named_out = [n[len("out/"):] + ".out" for n in names if n.startswith("out/")]
+if all_records:
+    named_out = sorted(f for f in rel("emit") if f.endswith(".out"))
+named_start = [n[len("start/"):] + ".txt" for n in names if n.startswith("start/")]
+named_dec = [n[len("decompose/"):] for n in names if n.startswith("decompose/")]
+named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/", "decompose/"))]
+starts = named_start if names else sorted(f for f in rel("start") if f.endswith(".txt"))
+argv = named_argv if names else sorted(f for f in rel("argv") if f.endswith(".txt"))
+jobs = named_jobs if names else sorted(f for f in rel("emit") if f.endswith(".job"))
+decs = named_dec if names else sorted(rel("decompose"))
+def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job stdout (.out)
+    try:  # not UTF-8, no JSON value, or a last value that is not an object: no record
+        text = raw.decode()
+        doc = json.loads(text[: text.rindex("}") + 1])
+    except ValueError:
+        return None
+    record = doc.get("recipe_argv") if isinstance(doc, dict) else None
+    return json.dumps(record, sort_keys=True).encode() if isinstance(record, dict) else None
+# decompose/: each capture's decompose-meta.json (its tree's engine_logs SETTINGS and PARTS, its fixtures' SHA-256)
+def meta(side):
+    try:
+        with open(os.path.join(side, "decompose-meta.json")) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+ma, mb = meta(a), meta(b)
+sa, sb = ma.get("settings") or {}, mb.get("settings") or {}
+texts = [(sa[k], sb.get(k), f"<SETTINGS:{k}>") for k in sa if sa[k] != sb.get(k)]
+texts += [(ca, cb, f"<PARTS:{i}:{j}>") for i, (ra, rb) in enumerate(zip(ma.get("parts") or [], mb.get("parts") or []))
+          for j, (ca, cb) in enumerate(zip(ra, rb)) if ca != cb]
+fixtures_changed = ma.get("fixtures") != mb.get("fixtures")
+LINE = re.compile(r'((?:File "[^"]+", line |\.sh: line ))\d+')
+def mask(text, side):  # side 0 is A, 1 is B
+    for t in texts:
+        if isinstance(t[side], str) and t[side]:
+            text = text.replace(json.dumps(t[side])[1:-1], t[2]).replace(t[side], t[2])
+    return LINE.sub(r"\1N", text)
+def flat(x, p=""):
+    if isinstance(x, dict):
+        return {k2: v2 for k, v in x.items() for k2, v2 in flat(v, f"{p}/{k}").items()}
+    if isinstance(x, list):
+        return {k2: v2 for i, v in enumerate(x) for k2, v2 in flat(v, f"{p}[{i}]").items()}
+    return {p: x}
+def lines_differ(ta, tb):
+    return list(difflib.unified_diff(mask(ta, 0).splitlines(), mask(tb, 1).splitlines(), lineterm="", n=0))[2:12]
+def decompose_verdict(f, ra, rb):  # (verdict, detail lines) of two differing decompose/ files
+    ta, tb = ra.decode(errors="replace"), rb.decode(errors="replace")
+    if ta == tb:
+        return "same", []
+    if mask(ta, 0) == mask(tb, 1):
+        return "same-text", []
+    on_fixtures = fixtures_changed and f.startswith(("fx-", "e2e-fx-"))
+    if on_fixtures and f.endswith(".json"):
+        try:
+            fa, fb = flat(json.loads(mask(ta, 0))), flat(json.loads(mask(tb, 1)))
+        except ValueError:
+            return "differ", lines_differ(ta, tb)
+        off = [k for k, x in fb.items() if x is not None and fa.get(k, "<absent>") != x]
+        return ("subset" if not off else "differ"), [
+            f"non-null fields of B {sum(x is not None for x in fb.values())} of {len(fb)}, A has {len(fa)}"
+            + (f"; unequal {off[:10]}" if off else "")]
+    if on_fixtures and f.endswith(".out") and verdict("decompose", f[: -len(".out")] + ".json")[0] == "subset":
+        return "subset-text", lines_differ(ta, tb)  # the summary of a JSON output that is a subset
+    return "differ", lines_differ(ta, tb)
+def verdict(sub, f):  # (verdict, detail lines) of one record
+    pa, pb = (os.path.join(side, "emit" if sub == "out" else sub, f) for side in (a, b))
+    if not os.path.exists(pa) and not os.path.exists(pb):
+        return "missing", []  # a NAME in neither capture
+    if not os.path.exists(pa) or not os.path.exists(pb):
+        return ("only-a" if os.path.exists(pa) else "only-b"), []
+    ra, rb = load(pa), load(pb)
+    if sub == "out":
+        ra, rb = out_record(ra) or b"", out_record(rb) or b""
+        if not (ra and rb):
+            return "differ:text", []
+        ja, jb = json.loads(ra), json.loads(rb)
+        if ra != rb and {k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k)} <= PORT_ONLY:
+            return "same-port", []  # argv, env, variant and variant_id equal; the recipe's files elsewhere
+    if ra == rb:
+        v = "same"
+    elif sub == "decompose":
+        return decompose_verdict(f, ra, rb)
+    elif sub == "emit":
+        if job_body(ra) == job_body(rb):
+            v = "same-run"
+        elif port_body(ra)[0] == port_body(rb)[0]:
+            v = "same-port"
+            da, db = port_body(ra)[1], port_body(rb)[1]
+            return v, ([f"other engines' sibling lines left out: a {len(da)}, b {len(db)}"]
+                       + [f"-{d}" for d in da] + [f"+{d}" for d in db])
+        else:  # every differing line of the two jobs (headers' digests masked), A's "-", B's "+"
+            diff = list(difflib.unified_diff(job_body(ra).decode(errors="replace").splitlines(),
+                                             job_body(rb).decode(errors="replace").splitlines(), lineterm="", n=0))
+            lines = [d for d in diff[2:] if not d.startswith("@@")]
+            return "differ", lines[:80] + ([f"... {len(lines) - 80} more"] if len(lines) > 80 else [])
+    elif sub == "start":
+        v = "differ"
+    else:
+        ja, jb = record(ra), record(rb)
+        if not isinstance(ja, dict) or not isinstance(jb, dict):
+            # a reference recipe's --print-argv: argv and env lines, then the record as the last line
+            la, lb = ra.rstrip(b"\n").rsplit(b"\n", 1), rb.rstrip(b"\n").rsplit(b"\n", 1)
+            if len(la) == len(lb) == 2 and la[0] == lb[0]:
+                ja, jb = record(la[1]), record(lb[1])
+        if not isinstance(ja, dict) or not isinstance(jb, dict):
+            v = "differ:text"
+        else:
+            fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
+            v = ("same-run" if set(fields) <= HASH_ONLY else "same-port" if set(fields) <= PORT_ONLY
+                 else "differ:" + ",".join(fields))
+    if sub == "argv" and v in ("same", "same-run", "same-port"):
+        # the exit status beside the record (argv/NAME.rc), where both captures have one
+        rca, rcb = (os.path.join(side, "argv", f[: -len(".txt")] + ".rc") for side in (a, b))
+        if os.path.exists(rca) and os.path.exists(rcb) and load(rca) != load(rcb):
+            v = "differ:rc"
+    return v, []
+counts, bad = {}, False
+for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts), ("decompose", decs)):
+    for f in files:
+        v, detail = verdict(sub, f)
+        if names or sub == "emit" or v != "same":
+            print(f"{v} {sub}/{f}")
+            for line in detail:
+                print("    " + (line if sub == "emit" else line[:300]))
+        key = v.split(":")[0]
+        counts[key] = counts.get(key, 0) + 1
+        bad |= key not in ("same", "same-run", "same-port", "same-text", "subset", "subset-text")
+if decs:
+    print("masked texts: " + " ".join(t[2] for t in texts))
+print("counts " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+sys.exit(1 if bad else 0)
+PY
+fi
+case "${1:-}" in
+  --toolkit) [[ $# -eq 3 ]] || usage; toolkit "$2" "$3"; return ;;
+  --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
+  --emit) [[ $# -ge 4 ]] || usage; shift; emit "$@"; return ;;
+  -*|"") usage ;;
+esac
+AT="$(realpath "$1")"; OUT="$2"; TS_SRC="${TS_SRC:?TS_SRC: TokenSpeed source checkout}"
+TS_COMMIT="${TS_COMMIT:?TS_COMMIT: the TokenSpeed commit to require}"
+mkdir -p "$OUT/argv" "$OUT/emit"
+R="$AT/apps/inference_engine_benchmark/recipes"
+export MODEL_PATH=/dummy/model DRAFT_MODEL_PATH=/dummy/draft SERVER_HOST=127.0.0.1 SERVER_PORT=30000
+export GPU_IDS=0,1,2,3,4,5,6,7 TS_BIN=/dummy/ts
+ds_records
 for f in glm-5.3-flash/tokenspeed-mtp4-tp4ep1.sh glm-5.3-flash/tokenspeed-mtp4-tp8ep1.sh \
          glm-5.3-flash/tokenspeed-mtp4-tp8ep8.sh muse-spark-open/tokenspeed-mxfp4-moetp8ep1.sh \
          muse-spark-open/tokenspeed-mxfp4-tp8ep8.sh muse-spark-open/tokenspeed-mxfp4-dp8ep8-petit.sh \
