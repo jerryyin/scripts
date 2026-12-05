@@ -326,8 +326,11 @@ def image_config_env(config: dict[str, object]) -> dict[str, str]:
     return env
 
 
-def image_env(rootfs: Path, config: dict[str, object], runtime_dir: Path, python: str) -> list[str]:
-    """Lines of runtime.env: the image's Env rewritten into ROOTFS plus the host-run plumbing."""
+def image_env(
+    rootfs: Path, config: dict[str, object], runtime_dir: Path, python: str, include_shim: Path | None = None
+) -> list[str]:
+    """Lines of runtime.env: the image's Env rewritten into ROOTFS plus the host-run plumbing; with INCLUDE_SHIM
+    (build_include_shim's directory) first on CPATH."""
     env = image_config_env(config)
     path_keys = {"PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "LIBRARY_PATH", "CPATH", "MANPATH", "PKG_CONFIG_PATH"}
     root = str(rootfs)
@@ -366,6 +369,9 @@ def image_env(rootfs: Path, config: dict[str, object], runtime_dir: Path, python
     home.mkdir(parents=True, exist_ok=True)
     lines.append(f"export HOME={shell_quote(str(home))}")
     lines.append(f"export RT_PYTHON={shell_quote(python)}")
+    if include_shim is not None:
+        # the image's gcc searches the host's /usr/include: its multiarch Python headers come from the shim
+        lines.append(f'export CPATH={shell_quote(str(include_shim))}"${{CPATH:+:$CPATH}}"')
     # the host's tools stay reachable after the image's own (compilers, git, ...)
     lines.append('export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"')
     return lines
@@ -373,6 +379,28 @@ def image_env(rootfs: Path, config: dict[str, object], runtime_dir: Path, python
 
 def shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
+
+
+def build_include_shim(rootfs: Path, runtime_dir: Path) -> list[str]:
+    """RUNTIME_DIR/include-shim/<multiarch>/python3.X -> ROOTFS/usr/include/<multiarch>/python3.X for each multiarch
+    Python header directory of the image (its usr/include/python3.X/pyconfig.h includes
+    <multiarch/python3.X/pyconfig.h>, which the image's gcc, run from the host, looks for in the host's /usr/include):
+    with the shim on CPATH the image's gcc builds a Python extension (Triton's launcher) for the image's Python. The
+    linked directories, relative to usr/include; none (and no shim) when the image has none."""
+    include = rootfs / "usr" / "include"
+    found = sorted(
+        str(header.parent.relative_to(include))
+        for header in include.glob("*/python3*/pyconfig.h")
+        if header.is_file()
+    )
+    shim = runtime_dir / "include-shim"
+    for relative in found:
+        link = shim / relative
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(link):
+            link.unlink()
+        os.symlink(include / relative, link)
+    return found
 
 
 def build_libshadow(rootfs: Path, runtime_dir: Path) -> int:
@@ -603,8 +631,13 @@ def prepare_image(args: argparse.Namespace) -> dict[str, object]:
     python = find_image_python(rootfs, config)
     relocated = relocate_python(rootfs)
     shadowed = build_libshadow(rootfs, runtime_dir)
+    include_shim = build_include_shim(rootfs, runtime_dir)
     (runtime_dir / "runtime.env").write_text(
-        "\n".join(image_env(rootfs, config, runtime_dir, python)) + "\n", encoding="utf-8"
+        "\n".join(
+            image_env(rootfs, config, runtime_dir, python, runtime_dir / "include-shim" if include_shim else None)
+        )
+        + "\n",
+        encoding="utf-8",
     )
     write_python_shim(runtime_dir)
     plan.update(resolved)
@@ -618,6 +651,7 @@ def prepare_image(args: argparse.Namespace) -> dict[str, object]:
             "python": str(runtime_dir / "bin" / "python"),
             "env_file": str(runtime_dir / "runtime.env"),
             "libshadow_links": shadowed,
+            "include_shim": include_shim,
             "relocated": relocated,
             "download_seconds": round(download_seconds, 1),
             "unpack_seconds": round(unpack_seconds, 1),
