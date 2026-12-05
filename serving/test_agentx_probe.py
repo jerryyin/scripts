@@ -416,5 +416,161 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertIn("| p | 384 |", done.stdout)
 
 
+    def test_window_at_start_zero_is_the_cut_and_the_rules_select_their_records(self) -> None:
+        """WINDOW_RULE: issued [0, T] is the cut at T; issued [s, s + T] keeps the profiling records issued at or
+        after t0 + s that ended by t0 + s + T (warmup records only for s < 0); completed keeps every record ended in
+        (t0 + s, t0 + s + T] and divides its tokens by T."""
+        records, _ = self.ix.load(TS384)
+        warm = AP.warmup_records(str(TS384))
+        self.assertEqual(len(warm), 11)
+        self.assertTrue(all(r["metadata"]["benchmark_phase"] != "profiling" for r in warm))
+        t0 = AP.t0_of(records)
+        cut = AP.metrics(self.ix, AP.cut_records(records, 1200), 2)
+        win = AP.window_metrics(self.ix, records, warm, 2, t0, 0, 1200, "issued")
+        for m in AP.METRICS:
+            self.assertAlmostEqual(win[m], cut[m], places=9)
+        ns = lambda r, k: int(r["metadata"][k])  # noqa: E731
+        later = AP.select_window(records, warm, t0, 600, 1200, "issued")
+        self.assertEqual(sorted(id(r) for r in later), sorted(
+            id(r) for r in records if ns(r, "credit_issued_ns") >= t0 + 600e9 and ns(r, "request_end_ns") <= t0 + 1800e9))
+        early = AP.select_window(records, warm, t0, -3000, 3600, "issued")
+        self.assertTrue(any(r["metadata"]["benchmark_phase"] == "warmup" for r in early))
+        done = AP.select_window(records, warm, t0, 600, 1200, "completed")
+        self.assertEqual(len(done), sum(1 for r in records + warm if t0 + 600e9 < ns(r, "request_end_ns") <= t0 + 1800e9))
+        rate = AP.window_metrics(self.ix, records, warm, 2, t0, 600, 1200, "completed")
+        tokens = sum((AP._value(r, "input_sequence_length") or 0) + (AP._value(r, "output_sequence_length") or 0)
+                     for r in done)
+        self.assertAlmostEqual(rate["total"], tokens / 1200 / 2, places=6)
+        self.assertEqual(rate["duration_s"], 1200)
+        self.assertEqual(rate["requests"], len(done))
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name) / "w.json"
+            ran = self.run_tool("--json", str(out), "window", "--start-s", "0", "--t-s", "1200",
+                                str(self.point(Path(name), "p", TS384, 384)))
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            (row,) = json.loads(out.read_text())
+            for m in AP.METRICS:
+                self.assertAlmostEqual(row["window"][m], cut[m], places=9)
+
+    def test_settle_bins_the_warmup_and_the_profile_from_t0(self) -> None:
+        """settle: bins end at t0 on the warmup side and start at t0 on the profile side; every record (both
+        phases) ends in exactly one bin, so the bins' completed tokens add up; the hour is InferenceX's full value;
+        the cut settle time is the first grid T after which every cut stays within the band; --windows-out writes
+        NAME=START,END per bin."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            agg = self.point(tmp, "p", TS384, 384)
+            p = AP.load_full(self.ix, AP.parse_point(str(agg), False))
+            s = AP.settle(self.ix, p, 300.0, 0.03, 3600.0)
+            starts = [b["start_s"] for b in s["bins"]]
+            self.assertEqual(starts, sorted(starts))
+            self.assertIn(0.0, starts)
+            self.assertTrue(all(abs(x / 300 - round(x / 300)) < 1e-9 for x in starts))
+            self.assertTrue(any(b["phase"] == "warmup" for b in s["bins"]))
+            tokens = sum(b["completed"]["total"] * (b["completed"]["duration_s"]) * 2 for b in s["bins"]
+                         if b["completed"])
+            everything = p["records"] + p["warm"]
+            self.assertAlmostEqual(tokens, sum((AP._value(r, "input_sequence_length") or 0)
+                                               + (AP._value(r, "output_sequence_length") or 0) for r in everything),
+                                   delta=1e-6 * tokens)
+            full = AP.metrics(self.ix, p["records"], 2)
+            for m in AP.METRICS:
+                self.assertAlmostEqual(s["hour"][m], full[m], places=9)
+            for m in AP.METRICS:
+                t = s["settle"][m]["cut_s"]
+                later = [c for c in s["cuts"] if t is not None and c["cut_s"] >= t]
+                self.assertTrue(all(abs(c[m] / s["hour"][m] - 1) <= 0.03 for c in later))
+                before = [c for c in s["cuts"] if t is None or c["cut_s"] < t]
+                if before:
+                    self.assertGreater(abs(before[-1][m] / s["hour"][m] - 1), 0.03)
+            self.assertEqual(s["cold_burst"]["records"] + s["cold_burst"]["rest_records"], len(p["warm"]))
+            windows = tmp / "bins.txt"
+            ran = self.run_tool("settle", "--windows-out", str(windows), str(agg))
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            lines = windows.read_text().splitlines()
+            self.assertEqual(len(lines), len(s["bins"]))
+            self.assertTrue(lines[0].startswith("p:w-"))
+            name0, _, span = lines[0].partition("=")
+            self.assertEqual(len(span.split(",")), 2)
+            self.assertIn("| metric | hour | cut settles at T s |", ran.stdout)
+
+    def test_windows_calibrates_leave_one_configuration_out_per_window_and_regime(self) -> None:
+        """windows: each window's calibrated error divides it by the median window / hour ratio of the other
+        configurations' points at its concurrency (or of its --regime); per regime and T the summary; ranking pairs
+        across configurations; an unknown regime member is refused; a mixed warmup kind is refused."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            a = self.point(tmp, "a", TS384, 384)
+            b = self.point(tmp, "b", TS384, 384, osl_scale=2)
+            c = self.point(tmp, "c", TS384, 384, osl_scale=3)
+            out = tmp / "w.json"
+            ran = self.run_tool("--json", str(out), "windows", "--t-s", "600,1200", "--starts-table", "0,600",
+                                "--regime", "one=a,b", "--regime", "two=c", f"x={a}", f"y={b}", f"z={c}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            v = json.loads(out.read_text())
+            rows = {(r["name"], r["key"]): r for r in v["rows"]}
+            self.assertIn(("a", "600:1200"), rows)
+            self.assertNotIn(("a", "2700:1200"), rows)  # s + T beyond the 3600 s horizon
+            ra = rows[("a", "600:1200")]
+            peers = [rows[(n, "600:1200")] for n in ("b", "c")]
+            for m in AP.METRICS:
+                ratio = statistics.median(1 + q["error"][m] for q in peers)
+                self.assertAlmostEqual(ra["calibrated"][m], (1 + ra["error"][m]) / ratio - 1, places=9)
+            pa = AP.load_full(self.ix, AP.parse_point(f"x={a}", True))
+            w = AP.window_metrics(self.ix, pa["records"], pa["warm"], 2, pa["t0_ns"], 600, 1200, "issued")
+            for m in AP.METRICS:
+                self.assertAlmostEqual(ra["error"][m], w[m] / pa["hour"][m] - 1, places=9)
+            self.assertEqual(set(v["by_t"]), {"one", "two", "all"})
+            self.assertEqual(v["by_t"]["one"]["1200"]["uncalibrated"]["total"]["n"],
+                             sum(1 for r in v["rows"] if r["regime"] == "one" and r["t_s"] == 1200))
+            self.assertEqual(v["ranking_by_t"]["1200"]["all"][1],
+                             3 * 3 * len(AP.window_starts(1200, 300, 3600, 0)))
+            self.assertIn("0:600", v["starts_table"]["one"])
+            self.assertIn("#### fixed windows: one", ran.stdout)
+            ran = self.run_tool("windows", "--t-s", "1200", "--point-rows", "0:1200,600:1200", "--regime", "one=a,b",
+                                "--regime", "two=c", f"x={a}", f"y={b}", f"z={c}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            point_lines = [line for line in ran.stdout.splitlines() if line.startswith("| one | a | x | 384 |")]
+            self.assertEqual(len(point_lines), 2)
+            self.assertIn("[600, 1800]", point_lines[1])
+            self.assertEqual({"0.03:uncalibrated", "0.05:calibrated:p90"} - set(v["shortest"]["one"]), set())
+            ran = self.run_tool("--json", str(out), "windows", "--t-s", "1200", "--calibrate-by", "regime",
+                                "--regime", "one=a,b", "--regime", "two=c", f"x={a}", f"y={b}", f"z={c}")
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            v = json.loads(out.read_text())
+            rows = {(r["name"], r["key"]): r for r in v["rows"]}
+            self.assertIsNone(rows[("c", "0:1200")]["calibrated"])  # alone in its regime
+            rb = rows[("b", "0:1200")]
+            for m in AP.METRICS:  # calibrated from a alone, its regime's other configuration
+                self.assertAlmostEqual(rb["calibrated"][m], (1 + rb["error"][m]) / (1 + rows[("a", "0:1200")]["error"][m])
+                                       - 1, places=9)
+            bad = self.run_tool("windows", "--regime", "one=a,nope", f"x={a}", f"y={b}")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("no point named nope", bad.stderr)
+            fast = self.point(tmp, "fast", TS384, 384, warmup="fast")
+            bad = self.run_tool("windows", f"x={a}", f"f={fast}")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("mix warmup kinds", bad.stderr)
+
+    def test_run_cost_reads_the_kept_points_run_record_and_lease_times(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            agg = self.point(tmp, "p", TS384, 384)
+            (agg.parent / "run.json").write_text(json.dumps({
+                "load_window": {"started_at": "2026-12-05T02:40:37Z", "stopped_at": "2026-12-05T02:43:03Z"},
+                "clients": [{"started_at": "2026-12-05T02:43:03Z", "finished_at": "2026-12-05T02:43:06Z"},
+                            {"measure": "agentic-c384", "started_at": "2026-12-05T02:43:07Z",
+                             "finished_at": "2026-12-05T04:43:24Z"}]}))
+            (agg.parent / "lease").mkdir()
+            (agg.parent / "lease" / "times.txt").write_text(
+                "lock_acquired_utc 2026-12-05T02:40:36.841Z\nstart_utc 2026-12-05T02:40:37.150Z\n"
+                "end_utc 2026-12-05T04:43:40.135Z\nexit_status 0\n")
+            p = AP.load_full(self.ix, AP.parse_point(str(agg), False))
+            self.assertEqual(p["cost"]["load_s"], 146.0)
+            self.assertEqual(p["cost"]["client_s"], 7217.0)
+            self.assertAlmostEqual(p["cost"]["lease_s"], 7382.985, places=6)
+            self.assertEqual(p["cost"]["warmup_records"], 11)
+            self.assertGreater(p["cost"]["profile_s"], 3000)
+
 if __name__ == "__main__":
     unittest.main()
