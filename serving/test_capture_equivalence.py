@@ -177,9 +177,10 @@ class DecomposeCaptureTest(unittest.TestCase):
             done = run("--decompose", str(tmp / "tree"), str(tmp / "c"))
             self.assertEqual(done.returncode, 0, done.stderr)
             rc, verdicts, counts = compare(tmp / "a", tmp / "c")
-            # e2e_decompose.py's vLLM breakdown counts one stats line fewer (batch_log.py has no vLLM mode here;
-            # the gap table's rounded window means do not move)
+            # e2e_decompose.py's vLLM breakdown and batch_log.py pressure --engine vllm count one stats line fewer
+            # (the gap table's rounded window means do not move)
             changed = {f"decompose/e2e-fx-vll{k}.{s}" for k in ("", "-router") for s in ("json", "out")}
+            changed |= {f"decompose/fx-vll-vllm-pressure{k}.out" for k in ("", "-json")}
             self.assertEqual((rc, verdicts), (1, dict.fromkeys(changed, "differ")))
             self.assertEqual(counts, f"counts differ={len(changed)} same={len(outputs) - len(changed)}")
 
