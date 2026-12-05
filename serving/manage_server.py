@@ -3294,10 +3294,10 @@ def emit_job(args: argparse.Namespace) -> dict:
     variant = " ".join(
         f"{k}={v}" for k, v in sorted(meta["server_env"].items()) if k.startswith("RECIPE_")
     )
-    # The tools the job runs, by path in a worktree others may commit to: the job refuses to start when
-    # one is no longer the file it was emitted with.
+    # The tools the job runs and the KV-capacity table its check reads, by path in a worktree others may
+    # commit to: the job refuses to start when one is no longer the file it was emitted with.
     tools = [str(Path(__file__).resolve()), str(GPU_ADMISSION_PATH), str(meta["recipe"])]
-    tools += [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--measure-tool"]
+    tools += [argv[i + 1] for i, word in enumerate(argv[:-1]) if word in ("--measure-tool", "--kv-table")]
     sums = "".join(f"{sha256_file(Path(tool))}  {tool}\n" for tool in dict.fromkeys(tools) if Path(tool).is_file())
     values = {
         "TOOL_CHECK": (
