@@ -280,6 +280,33 @@ def test_line_gaps_window_and_summary() -> None:
             assert p.returncode == 2 and "error:" in p.stderr, (bad, p.stderr)
 
 
+def test_line_gaps_summary_names_every_rank_of_the_window_with_no_gap_as_zero() -> None:
+    """r9-c384's profile had no gap above 1 s on any rank and line-gaps --window --summary printed no summary at all:
+    each rank with batch lines in the window now has its row (n=0) after the ranks with gaps, in log then rank order;
+    a rank with no line in the window has none."""
+    lines = [batch(T + 0.1 * i, "Mix", r, new_token=4096) for i in range(20) for r in (0, 1, 2)]
+    lines += [batch(T + 5.0, "Mix", 1, new_token=4096),  # rank 1: 3.1 s
+              batch(T + 30.0, "Mix", 3, new_token=4096)]  # rank 3: after the window
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        out = Path(d) / "gaps.json"
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "line-gaps", "1.0", str(log), "--window",
+               f"{ts(T)},{ts(T + 10.0)}", "--summary", "1,3", "--out-json", str(out)]
+        cli = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.splitlines()
+        assert cli[1:] == ["summary server.stderr.log rank 1 >=1s: n=1 sum=3.1s >=3s: n=1 sum=3.1s",
+                           "summary server.stderr.log rank 0 >=1s: n=0 sum=0.0s >=3s: n=0 sum=0.0s",
+                           "summary server.stderr.log rank 2 >=1s: n=0 sum=0.0s >=3s: n=0 sum=0.0s"], cli
+        assert list(json.loads(out.read_text())["summary"]) == [
+            "server.stderr.log rank 1", "server.stderr.log rank 0", "server.stderr.log rank 2"]
+        cmd[3] = "4.0"  # no gap passes: every rank of the window is still a row
+        cmd[cmd.index("1,3")] = "4"
+        cli = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.splitlines()
+        assert cli == ["", "summary server.stderr.log rank 0 >=4s: n=0 sum=0.0s",
+                       "summary server.stderr.log rank 1 >=4s: n=0 sum=0.0s",
+                       "summary server.stderr.log rank 2 >=4s: n=0 sum=0.0s"], cli
+
+
 def test_line_gaps_warns_on_a_log_without_batch_lines() -> None:
     """A log with no batch line (only Finish and other lines) gives an empty gap list and a stderr warning naming it,
     exit 0; a log with batch lines beside it gets no warning and its stdout is unchanged."""
