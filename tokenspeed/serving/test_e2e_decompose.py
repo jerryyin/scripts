@@ -1344,3 +1344,14 @@ def test_step_kinds_trace_part_model_and_spec(tmp_path) -> None:
     assert mk["decode_rows_share_of_step_source"].startswith("kernel trace")
     assert 0 < mk["decode_rows_share_of_step"] < 1 and kinds["dec-g64-c64k-128k"]["prefill_tokens_per_step"] == 0
     assert set(mk["measured_step_ms"]) == {"p10", "median", "p90", "mean"}
+    # a spec that recorded the split gives it back unchanged (the kernel traces are seldom kept), and so the same spec
+    assert e2e.trace_mix_split(str(spec)) == s["trace_mix_split"] == json.loads(json.dumps(tr))
+    spec2 = tmp_path / "spec2.json"
+    out = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--log", str(log),
+                          "--window", "2026-12-05T13:14:58.121558,2026-12-05T13:14:59.216172",
+                          "--step-kinds-spans", str(STEP_KINDS_FX / "dp8-c1024-cut-spans.jsonl"),
+                          "--step-kinds-trace", str(spec), "--step-kinds-spec", str(spec2), "--spec-commit", "a" * 40,
+                          "--spec-configuration", str(cfg), "--spec-chunk-tokens", "2560", "--spec-acceptance", "3.51",
+                          "--spec-point", f"cut={sums}"], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert spec2.read_bytes() == spec.read_bytes()
