@@ -34,9 +34,9 @@ environment's `TZ`, else `/etc/localtime`: name, abbreviation, UTC offset), whic
   (default): derived from the recipe's `--print-argv` record. For a TokenSpeed recipe with `--engram-host-table`,
   the checkpoint's Engram tables read from `model.safetensors.index.json` and the shard headers (rows x (dim +
   dim/32) bytes; rows / attention TP per rank for `--engram-host-table-layout sharded`, the table once per host for
-  `shared`), plus 5 GB a rank for TokenSpeed's retraction-snapshot pool. The two-GPU DP2TP2 configurations
+  `shared`), plus 5.5 GB a rank for TokenSpeed's retraction-snapshot pool. The two-GPU DP2TP2 configurations
   (attention TP 1, sharded) pin the whole table on each rank: DeepSeek V4.1 Flash 1017's two tables
-  (384,006,168 and 384,016,682 rows x 264 B) are 202.76 GB, so 207.76 GB a rank, 415.5 GB for the server. A
+  (384,006,168 and 384,016,682 rows x 264 B) are 202.76 GB, so 208.26 GB a rank, 416.5 GB for the server. A
   reference-engine recipe needs 0 unless given (recorded, not checked); the vLLM configurations of 448424, 448416,
   448419 and 448422 give theirs (the configuration table above).
 - **Before the spawn** the start is refused, status `host-memory-refused`, when a leased GPU's NUMA node cannot

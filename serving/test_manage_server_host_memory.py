@@ -103,6 +103,12 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(need["per_rank_bytes"], engram + self.m.TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES)
         self.assertEqual(need["parts"]["engram_layout"], "sharded")
 
+    def test_other_pinned_covers_every_recorded_snapshot_reservation(self) -> None:
+        """The constant is an upper bound of the "snapshot reservation=" TokenSpeed servers logged, in decimal GB
+        (campaign DP2TP2 at C=64/256/384; the baseline build's TP2 C=64 and DP2 C=128/256/384 at 2 GPUs)."""
+        logged_gb = (4.57, 4.36, 4.02, 5.04, 4.51, 4.22, 3.88)
+        self.assertGreater(self.m.TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES, max(logged_gb) * 1e9)
+
     def test_need_shards_by_attention_tp_and_shared_counts_the_table_once(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             model = Path(name) / "ckpt"
