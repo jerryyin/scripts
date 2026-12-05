@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -176,10 +177,45 @@ class DecomposeCaptureTest(unittest.TestCase):
             done = run("--decompose", str(tmp / "tree"), str(tmp / "c"))
             self.assertEqual(done.returncode, 0, done.stderr)
             rc, verdicts, counts = compare(tmp / "a", tmp / "c")
-            # e2e_decompose.py's vLLM breakdown counts one stats line fewer (batch_log.py has no vLLM mode here)
+            # e2e_decompose.py's vLLM breakdown counts one stats line fewer (batch_log.py has no vLLM mode here;
+            # the gap table's rounded window means do not move)
             changed = {f"decompose/e2e-fx-vll{k}.{s}" for k in ("", "-router") for s in ("json", "out")}
             self.assertEqual((rc, verdicts), (1, dict.fromkeys(changed, "differ")))
             self.assertEqual(counts, f"counts differ={len(changed)} same={len(outputs) - len(changed)}")
+
+    def test_a_tokenspeed_run_gap_tables_and_windowed_line_gaps_are_captured(self) -> None:
+        """TS_RUN (here a kept point: server.stderr.log and aiperf/profile_export.jsonl) is decomposed like the
+        reference runs, and every input gets line-gaps --window --summary and the gap tables."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            serving = tmp / "tree" / "tokenspeed" / "serving"
+            shutil.copytree(ROOT / "tokenspeed" / "serving", serving, ignore=shutil.ignore_patterns("__pycache__"))
+            for sub, f in (("numerics", "range_compare.py"), ("profiling", "gpu_activity.py")):
+                (tmp / "tree" / sub).mkdir()
+                shutil.copy2(ROOT / sub / f, tmp / "tree" / sub)
+            point = tmp / "point"
+            subprocess.run([sys.executable, "-c", "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                            "from log_fixtures import write_agentic_c1; write_agentic_c1(Path(sys.argv[2]))",
+                            str(serving), str(tmp / "synthetic")], check=True)
+            (point / "aiperf").mkdir(parents=True)
+            shutil.copy2(tmp / "synthetic" / "server.log", point / "server.stderr.log")
+            shutil.copy2(tmp / "synthetic" / "profile_export.jsonl", point / "aiperf" / "profile_export.jsonl")
+            done = run("--decompose", str(tmp / "tree"), str(tmp / "a"), env={"TS_RUN": str(point)})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            out = tmp / "a" / "decompose"
+            for record in ("e2e-run-ts", "gap-run-ts", "gap-table", "gap-table-nopressure", "run-ts-tokenspeed-pressure-json",
+                           "run-ts-tokenspeed-line-gaps-window", "ts-agentic-tokenspeed-line-gaps-window",
+                           "fx-sgl-sglang-line-gaps-window"):
+                self.assertEqual((out / f"{record}.rc").read_text(), "rc=0\n", (out / f"{record}.err").read_text())
+            header = (out / "gap-table.out").read_text().splitlines()[0]
+            self.assertTrue(header.startswith("| part") and "| ts-agentic |" in header and "| run-ts |" in header, header)
+            self.assertIn("run-ts / ts-agentic", header)
+            # the synthetic run is the ts-agentic input itself: every ratio of its column to that one is 1 (or "-")
+            cells = lambda row: [cell.strip() for cell in row.strip("|").split("|")]
+            column = cells(header).index("run-ts / ts-agentic")
+            parts = (out / "gap-table.out").read_text().split("\n\n")[0].splitlines()[2:]  # the first table's rows
+            ratios = {cells(row)[column] for row in parts if row.startswith("| ")}
+            self.assertLessEqual(ratios, {"1.000", "-"}, ratios)
 
 
 if __name__ == "__main__":

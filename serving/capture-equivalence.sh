@@ -49,7 +49,10 @@
 # (tokenspeed/serving/fixtures/engine-logs/, fx-*), synthetic TokenSpeed logs the tree's log_fixtures.py writes
 # to TK_TREE.logs (ts-*) and, when set, two reference-engine runs of serving/manage_server.py: SGLANG_RUN /
 # VLLM_RUN (run directories) with SGLANG_CLIENT / VLLM_CLIENT (the infx-agentic client whose AIPerf artifacts give
-# the window and the Prometheus export), run-*. e2e_decompose.py runs on each (--engine sglang / vllm with and
+# the window and the Prometheus export), and a TokenSpeed run, TS_RUN (a run directory with TS_CLIENT, or a kept
+# point: server.stderr.log and aiperf/profile_export.jsonl) at TS_DECODE_LOG_INTERVAL (default 40), run-*.
+# Each input also gets line-gaps over its window with --summary 0.5,1,5, and e2e_decompose.py --gap-table puts the
+# decompositions side by side, the TokenSpeed ones first, with and without their pressure records (gap-*). e2e_decompose.py runs on each (--engine sglang / vllm with and
 # without --server-metrics, --metrics-endpoint, tokenspeed), and its --parts-table, refusals and --help. Each
 # output is OUT_DIR/decompose/NAME.{out,err,rc} (and NAME.json for --out-json); OUT_DIR/decompose-meta.json holds
 # the tree's engine_logs SETTINGS and PARTS and the SHA-256 of each fixture, for --compare. TZ=America/New_York
@@ -250,12 +253,19 @@ PY
     VLA="$VLLM_RUN/${VLLM_CLIENT:?VLLM_CLIENT: the infx-agentic client of VLLM_RUN}/result/aiperf_artifacts"
     INPUTS+=("run-vll|$VLLM_RUN/server.stderr.log|$(win "$VLA/profile_export.jsonl")")
   fi
+  if [[ -n ${TS_RUN:-} ]]; then  # a run directory with TS_CLIENT, else a kept point (aiperf/ beside the log)
+    TSA="$TS_RUN/aiperf"; [[ -z ${TS_CLIENT:-} ]] || TSA="$TS_RUN/$TS_CLIENT/result/aiperf_artifacts"
+    TSI=${TS_DECODE_LOG_INTERVAL:-40}
+    INPUTS+=("run-ts|$TS_RUN/server.stderr.log|$(win "$TSA/profile_export.jsonl")")
+  fi
   for spec in "${INPUTS[@]}"; do
     IFS='|' read -r n lg w <<<"$spec"
     for eng in tokenspeed sglang vllm; do
       E=(--engine "$eng" --log-utc-offset=-05:00)
       cap "$n-$eng-dp-spread" python3 batch_log.py dp-spread "$lg" --window "$w" --tokens --requests "${w%%=*}=100" --json "${E[@]}"
       cap "$n-$eng-line-gaps" python3 batch_log.py line-gaps 0.05 "$lg" "${E[@]}" --out-json "$O/$n-$eng-line-gaps.json"
+      cap "$n-$eng-line-gaps-window" python3 batch_log.py line-gaps 0.05 "$lg" "${E[@]}" --window "${w#*=}" \
+        --summary 0.5,1,5 --out-json "$O/$n-$eng-line-gaps-window.json"
       cap "$n-$eng-round-sizes" python3 batch_log.py round-sizes "$lg" --window "$w" "${E[@]}" --out-json "$O/$n-$eng-round-sizes.json"
       cap "$n-$eng-interval-fit" python3 batch_log.py interval-fit "$lg" --window "$w" "${E[@]}" --decode-log-interval 40 --out-json "$O/$n-$eng-interval-fit.json"
       cap "$n-$eng-dp-transitions" python3 batch_log.py dp-transitions "$lg" --window "$w" "${E[@]}"
@@ -287,6 +297,18 @@ PY
     cap e2e-run-vll-nometrics python3 e2e_decompose.py --engine vllm --log "$VLLM_RUN/server.stderr.log" --log-utc-offset=-05:00 --window-from-aiperf "$VLA/profile_export.jsonl" --out-json "$O/e2e-run-vll-nometrics.json"
     cap e2e-err-vll-step python3 e2e_decompose.py --engine vllm --log "$VLLM_RUN/server.stderr.log" --decode-log-interval 40 --step-table
   fi
+  if [[ -n ${TS_RUN:-} ]]; then
+    cap e2e-run-ts python3 e2e_decompose.py --engine tokenspeed --log "$TS_RUN/server.stderr.log" --decode-log-interval "$TSI" --window-from-aiperf "$TSA/profile_export.jsonl" --step-table --markdown --out-json "$O/e2e-run-ts.json"
+    cap gap-run-ts python3 e2e_decompose.py --gap-table "run-ts=$O/e2e-run-ts.json,$O/run-ts-tokenspeed-pressure-json.out"
+  fi
+  # the gap table: every engine's decomposition beside the TokenSpeed one, with and without its pressure record
+  G=(--gap-table "ts-agentic=$O/e2e-ts-agentic.json,$O/ts-agentic-tokenspeed-pressure-json.out"
+     --gap-table "fx-sgl=$O/e2e-fx-sgl.json,$O/fx-sgl-sglang-pressure-json.out" --gap-table "fx-vll=$O/e2e-fx-vll.json")
+  [[ -z ${SGLANG_RUN:-} ]] || G+=(--gap-table "run-sgl=$O/e2e-run-sgl.json")
+  [[ -z ${VLLM_RUN:-} ]] || G+=(--gap-table "run-vll=$O/e2e-run-vll.json")
+  [[ -z ${TS_RUN:-} ]] || G+=(--gap-table "run-ts=$O/e2e-run-ts.json")
+  cap gap-table python3 e2e_decompose.py "${G[@]}"
+  cap gap-table-nopressure python3 e2e_decompose.py --gap-table "ts-agentic=$O/e2e-ts-agentic.json" --gap-table "fx-sgl=$O/e2e-fx-sgl.json"
   cap e2e-parts python3 e2e_decompose.py --parts-table
   cap e2e-err-ts-metrics python3 e2e_decompose.py --log "$L/lockstep.log" --server-metrics x.json
   cap e2e-help python3 e2e_decompose.py --help
