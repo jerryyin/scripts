@@ -26,6 +26,19 @@ the server and stops it after, in its own process group.
       whose startTimeUnixNano is 0 (the request's created time unset), spans per event set
       (scheduled/prefill_done/first_token), error-status spans, peers, first and last span end; beside the sink's
       counters when its stats file exists.
+  otlp_sink.py join [SPANS] [--point DIR] [--log SERVER_LOG] [--aiperf PROFILE_EXPORT] [--json]
+      The spans against the server log and AIPerf's records (JOIN_RULE), as a table or JSON: span rids against the
+      log's `event=ts_request_finished` rids (sets equal, rids on one side only, prompt/completion/cached tokens and
+      finish reason equal) and its `event=ts_request_accepted` lines; AIPerf's records (profile_export.jsonl) joined
+      on x_request_id = rid[:36] per phase (warmup, profiling), the records left unjoined and the spans left unjoined
+      by reason (smoke, cancelled, other); the event order scheduled <= prefill_done <= first_token <= end; per
+      phase the span against AIPerf in ms (p10, median, p90): first_token - request_start - AIPerf TTFT,
+      tokenspeed.tpot_ms - AIPerf ITL, AIPerf end - span end and scheduled - request_start (gateway, tokenization
+      and queue), with input/output/cached tokens equal; and each request's attention-DP rank where a log line
+      names it (the span has no rank attribute; ts-control's request lines name none at 7a4ac505 and 8ff75853,
+      so the table says so). --point DIR reads a kept point (keep_point.sh): DIR/otlp-traces.jsonl,
+      DIR/server.stderr.log and DIR/aiperf/profile_export.jsonl, each unless given. The log is parsed by
+      tokenspeed/serving/batch_log.py request_lines, percentiles are numerics/range_compare.py's.
 """
 
 from __future__ import annotations
@@ -295,6 +308,268 @@ def summary(path: Path, stats: Path | None) -> dict:
     return doc
 
 
+JOIN_RULE = ("spans join the log's request lines on the whole rid and AIPerf's records on x_request_id = rid[:36] "
+             "(the gateway appends -<uuidv7> to the client's id); an AIPerf record's phase is metadata.benchmark_phase "
+             "(profiling when absent); a span no record joins is smoke when its rid[:36] is not a UUID (the job's "
+             "cmpl-... smoke request) or it ended before the first record started, cancelled when its finish reason "
+             "is abort, else other; percentiles are linear (numerics/range_compare.py percentile)")
+UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+EVENT_ORDER = ("scheduled", "prefill_done", "first_token")
+EXAMPLES = 5
+
+
+def _toolkit_imports():
+    """batch_log (the one TokenSpeed log parser) and range_compare.percentile, from this toolkit checkout."""
+    root = Path(__file__).resolve().parent.parent
+    for sub in ("tokenspeed/serving", "numerics"):
+        if str(root / sub) not in sys.path:
+            sys.path.insert(0, str(root / sub))
+    import batch_log
+    from range_compare import percentile
+    return batch_log, percentile
+
+
+def span_records(path: Path) -> tuple[list[dict], int]:
+    """Each well-formed span line as {rid, finish_reason, events {short name: ns}, end_ns, received_ns, attributes};
+    and the count of malformed lines."""
+    out, malformed = [], 0
+    handle = open(path, encoding="utf-8")
+    for line in handle:  # streamed: a span is ~1.6 KB, an hour at C=1024 (~112k spans) ~180 MB
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            span = row["span"]
+            attributes = flat_attributes(span.get("attributes"))
+            events = {str(e.get("name", "")).rsplit(".", 1)[-1]: int(e["timeUnixNano"])
+                      for e in span.get("events") or [] if isinstance(e, dict)}
+            end = int(span.get("endTimeUnixNano") or 0) or None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            malformed += 1
+            continue
+        reasons = attributes.get("gen_ai.response.finish_reasons")
+        if isinstance(reasons, dict):  # flat_attributes leaves an arrayValue as {"values": [...]}
+            reasons = reasons.get("arrayValue", reasons)
+        values = reasons.get("values", []) if isinstance(reasons, dict) else []
+        reason = next(iter(values[0].values()), None) if values and isinstance(values[0], dict) else None
+        out.append({"rid": attributes.get("gen_ai.response.id"), "finish_reason": reason, "events": events,
+                    "end_ns": end, "received_ns": row.get("received_ns"), "attributes": attributes})
+    handle.close()
+    return out, malformed
+
+
+def _stats(values: list[float], percentile) -> dict:
+    return {"n": len(values), "p10": percentile(values, 0.1), "median": percentile(values, 0.5),
+            "p90": percentile(values, 0.9)}
+
+
+def _num(value: object) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None) -> dict:
+    """JOIN_RULE: the spans of spans_path against the server log's request lines and AIPerf's records (module doc)."""
+    import re
+    batch_log, percentile = _toolkit_imports()
+    spans, malformed = span_records(spans_path)
+    by_rid: dict[str, dict] = {}
+    rids = Counter(s["rid"] for s in spans)
+    for s in spans:
+        if s["rid"] is not None:
+            by_rid.setdefault(s["rid"], s)
+    doc: dict = {"rule": JOIN_RULE, "files": {"spans": str(spans_path), "log": str(log) if log else None,
+                                              "aiperf": str(aiperf) if aiperf else None},
+                 "spans": {"n": len(spans), "malformed": malformed, "distinct_rids": len(by_rid),
+                           "duplicate_rids": sum(n - 1 for r, n in rids.items() if r is not None and n > 1),
+                           "without_rid": rids.get(None, 0),
+                           "finish_reasons": dict(sorted(Counter(str(s["finish_reason"]) for s in spans).items()))}}
+    # event order
+    order = {"complete": 0, "violations": 0, "missing": Counter(), "examples": []}
+    for s in spans:
+        ev = s["events"]
+        missing = [e for e in EVENT_ORDER if e not in ev]
+        if missing:
+            order["missing"]["+".join(missing)] += 1
+        times = [ev[e] for e in EVENT_ORDER if e in ev] + ([s["end_ns"]] if s["end_ns"] else [])
+        order["complete"] += not missing
+        if any(a > b for a, b in zip(times, times[1:])):
+            order["violations"] += 1
+            if len(order["examples"]) < EXAMPLES:
+                order["examples"].append(s["rid"])
+    order["missing"] = dict(sorted(order["missing"].items()))
+    doc["event_order"] = order
+    # the server log's request lines
+    if log is not None:
+        with open(log, errors="replace") as handle:
+            lines = batch_log.request_lines(handle)
+        finished = {e["rid"]: e for e in lines if e["kind"] == "finished"}
+        accepted = {e["rid"] for e in lines if e["kind"] == "accepted"}
+        only_spans = sorted(set(by_rid) - set(finished))
+        only_log = sorted(set(finished) - set(by_rid))
+        fields = {}
+        for key, attr in (("prompt_tokens", "gen_ai.usage.input_tokens"), ("completion_tokens",
+                          "gen_ai.usage.output_tokens"), ("cached_tokens", "tokenspeed.prompt_cached_tokens"),
+                          ("finish_reason", None)):
+            pairs = [(finished[r].get(key), by_rid[r]["finish_reason"] if attr is None else _num(
+                by_rid[r]["attributes"].get(attr))) for r in set(finished) & set(by_rid)]
+            pairs = [(a, b) for a, b in pairs if a is not None and b is not None]
+            fields[key] = {"equal": sum(1 for a, b in pairs if (a == b if attr is None else float(a) == b)),
+                           "compared": len(pairs)}
+        doc["log"] = {"finished_lines": sum(1 for e in lines if e["kind"] == "finished"),
+                      "finished_rids": len(finished), "accepted_rids": len(accepted),
+                      "accepted_not_finished": len(accepted - set(finished)), "both": len(set(finished) & set(by_rid)),
+                      "spans_only": len(only_spans), "log_only": len(only_log),
+                      "sets_equal": not only_spans and not only_log,
+                      "examples": {"spans_only": only_spans[:EXAMPLES], "log_only": only_log[:EXAMPLES]},
+                      "fields_equal": fields}
+        ranks = {e["rid"]: e["dp_rank"] for e in lines if e["dp_rank"] is not None}
+        joined = [ranks[r] for r in by_rid if r in ranks]
+        doc["rank"] = ({"source": "log", "spans_with_rank": len(joined),
+                        "by_rank": {str(k): v for k, v in sorted(Counter(joined).items())}} if ranks else
+                       {"source": None, "spans_with_rank": 0, "by_rank": {},
+                        "reason": "no ts_request_accepted/finished line of the log names a DP rank and the span has "
+                                  "no rank attribute"})
+    # AIPerf's records
+    if aiperf is not None:
+        prefix: dict[str, list[dict]] = {}
+        for s in spans:
+            if s["rid"]:
+                prefix.setdefault(s["rid"][:36], []).append(s)
+        records = Counter(); joined_n = Counter(); errors = Counter(); unjoined: dict[str, list[str]] = {}
+        joined_rids: set[str] = set()
+        diffs: dict[str, dict[str, list[float]]] = {}
+        tokens: dict[str, dict[str, list[int]]] = {}
+        first_start = None
+        handle = open(aiperf, encoding="utf-8")
+        for line in handle:  # streamed: an hour's export at C=1024 is ~0.6 GB
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            md = rec.get("metadata") or {}
+            phase = md.get("benchmark_phase") or "profiling"
+            records[phase] += 1
+            errors[phase] += bool(rec.get("error"))
+            start = md.get("request_start_ns")
+            if start:
+                first_start = start if first_start is None else min(first_start, start)
+            found = prefix.get(str(md.get("x_request_id")), [])
+            if not found:
+                unjoined.setdefault(phase, []).append(str(md.get("x_request_id")))
+                continue
+            joined_n[phase] += 1
+            span = found[0]
+            joined_rids.add(span["rid"])
+            metrics = rec.get("metrics") or {}
+            value = lambda k: _num((metrics.get(k) or {}).get("value"))  # noqa: E731
+            d = diffs.setdefault(phase, {"ttft_ms": [], "itl_ms": [], "end_ms": [], "scheduled_after_start_ms": []})
+            ev, attrs = span["events"], span["attributes"]
+            ttft = value("time_to_first_token")
+            if start and "first_token" in ev and ttft is not None:
+                d["ttft_ms"].append((ev["first_token"] - start) / 1e6 - ttft)
+            itl, tpot = value("inter_token_latency"), _num(attrs.get("tokenspeed.tpot_ms"))
+            if itl is not None and tpot is not None:
+                d["itl_ms"].append(tpot - itl)
+            if md.get("request_end_ns") and span["end_ns"]:
+                d["end_ms"].append((md["request_end_ns"] - span["end_ns"]) / 1e6)
+            if start and "scheduled" in ev:
+                d["scheduled_after_start_ms"].append((ev["scheduled"] - start) / 1e6)
+            t = tokens.setdefault(phase, {"input": [0, 0], "output": [0, 0], "cached": [0, 0]})
+            for key, metric, attr in (("input", "input_sequence_length", "gen_ai.usage.input_tokens"),
+                                      ("output", "output_sequence_length", "gen_ai.usage.output_tokens"),
+                                      ("cached", "usage_prompt_cache_read_tokens", "tokenspeed.prompt_cached_tokens")):
+                a, b = value(metric), _num(attrs.get(attr))
+                if a is not None and b is not None:
+                    t[key][0] += a == b
+                    t[key][1] += 1
+        handle.close()
+        left = Counter(); left_examples: dict[str, list[str]] = {}
+        for s in spans:
+            if s["rid"] in joined_rids:
+                continue
+            rid = s["rid"] or ""
+            if not re.fullmatch(UUID_RE, rid[:36]) or (first_start and s["end_ns"] and s["end_ns"] < first_start):
+                why = "smoke"
+            elif s["finish_reason"] == "abort":
+                why = "cancelled"
+            else:
+                why = "other"
+            left[why] += 1
+            if len(left_examples.setdefault(why, [])) < EXAMPLES:
+                left_examples[why].append(rid)
+        phases = sorted(records)
+        doc["aiperf"] = {"records": {p: records[p] for p in phases}, "error_records": {p: errors[p] for p in phases},
+                         "joined": {p: joined_n[p] for p in phases},
+                         "unjoined_records": {p: len(unjoined.get(p, [])) for p in phases},
+                         "unjoined_record_examples": {p: v[:EXAMPLES] for p, v in sorted(unjoined.items())},
+                         "spans_joined": len(joined_rids),
+                         "unjoined_spans": {k: left.get(k, 0) for k in ("smoke", "cancelled", "other")},
+                         "unjoined_span_examples": dict(sorted(left_examples.items())),
+                         "prefix_shared_by_spans": sum(1 for v in prefix.values() if len(v) > 1),
+                         "timing_ms": {p: {k: _stats(v, percentile) for k, v in diffs.get(p, {}).items()}
+                                       for p in phases},
+                         "tokens_equal": {p: {k: {"equal": v[0], "compared": v[1]} for k, v in tokens.get(p, {}).items()}
+                                          for p in phases}}
+    return doc
+
+
+def _fmt(value: object, spec: str = ".2f") -> str:
+    return "-" if value is None else format(value, spec)
+
+
+def join_lines(doc: dict) -> list[str]:
+    """The join as a markdown table, one row per check."""
+    sp = doc["spans"]
+    rows = [("spans", f"{sp['n']} ({sp['distinct_rids']} rids, {sp['duplicate_rids']} duplicates, {sp['without_rid']} "
+                      f"without, {sp['malformed']} malformed); finish reasons "
+                      + ", ".join(f"{k} {v}" for k, v in sp["finish_reasons"].items()))]
+    eo = doc["event_order"]
+    rows.append(("event order scheduled <= prefill_done <= first_token <= end",
+                 f"{eo['violations']} violations of {sp['n']}; {eo['complete']} with all three events"
+                 + ("; missing " + ", ".join(f"{k} {v}" for k, v in eo["missing"].items()) if eo["missing"] else "")
+                 + (f"; e.g. {', '.join(map(str, eo['examples']))}" if eo["examples"] else "")))
+    lg = doc.get("log")
+    if lg:
+        rows.append(("span rids = log ts_request_finished rids",
+                     f"{'equal' if lg['sets_equal'] else 'NOT equal'}: {lg['both']} both, {lg['spans_only']} spans only, "
+                     f"{lg['log_only']} log only ({lg['finished_lines']} finished lines, {lg['finished_rids']} rids; "
+                     f"{lg['accepted_rids']} accepted, {lg['accepted_not_finished']} accepted not finished)"
+                     + "".join(f"; {k} e.g. {', '.join(v)}" for k, v in lg["examples"].items() if v)))
+        rows.append(("span = log fields (prompt, completion, cached tokens; finish reason)",
+                     ", ".join(f"{k} {v['equal']}/{v['compared']}" for k, v in lg["fields_equal"].items())))
+        rk = doc["rank"]
+        rows.append(("attention-DP rank of each request",
+                     f"from the log for {rk['spans_with_rank']} spans: "
+                     + ", ".join(f"rank {k} {v}" for k, v in rk["by_rank"].items()) if rk["source"] else
+                     f"not given: {rk['reason']}"))
+    ap = doc.get("aiperf")
+    if ap:
+        for p, n in ap["records"].items():
+            rows.append((f"AIPerf {p} records joined on rid[:36]",
+                         f"{ap['joined'][p]} of {n} ({ap['error_records'][p]} with an error); {ap['unjoined_records'][p]} "
+                         "unjoined" + (f", e.g. {', '.join(ap['unjoined_record_examples'][p])}"
+                                       if ap["unjoined_record_examples"].get(p) else "")))
+        rows.append(("spans no AIPerf record joins",
+                     ", ".join(f"{k} {v}" for k, v in ap["unjoined_spans"].items())
+                     + "".join(f"; {k} e.g. {', '.join(v)}" for k, v in ap["unjoined_span_examples"].items())
+                     + f"; rid[:36] shared by several spans: {ap['prefix_shared_by_spans']}"))
+        labels = {"ttft_ms": "span first_token - AIPerf start - AIPerf TTFT", "itl_ms": "span tpot_ms - AIPerf ITL",
+                  "end_ms": "AIPerf end - span end", "scheduled_after_start_ms": "span scheduled - AIPerf start"}
+        for p, parts in ap["timing_ms"].items():
+            for k, label in labels.items():
+                st = parts.get(k)
+                if st and st["n"]:
+                    rows.append((f"{p}: {label} (ms)", f"median {_fmt(st['median'])} [p10 {_fmt(st['p10'])}, p90 "
+                                 f"{_fmt(st['p90'])}] (n {st['n']})"))
+            eq = ap["tokens_equal"].get(p)
+            if eq:
+                rows.append((f"{p}: input / output / cached tokens equal",
+                             " / ".join(f"{v['equal']} of {v['compared']}" for v in eq.values())))
+    return ["| join | result |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -307,9 +582,27 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument("file", type=Path)
     report.add_argument("--stats", type=Path)
     report.add_argument("--json", action="store_true")
+    joiner = sub.add_parser("join", help="spans against the server log's request lines and AIPerf's records")
+    joiner.add_argument("spans", type=Path, nargs="?", help="span file (default DIR/otlp-traces.jsonl of --point)")
+    joiner.add_argument("--point", type=Path, help="a kept point (keep_point.sh): its span file, server log and "
+                        "aiperf/profile_export.jsonl, each unless given")
+    joiner.add_argument("--log", type=Path, help="the server log (event=ts_request_finished / accepted lines)")
+    joiner.add_argument("--aiperf", type=Path, help="AIPerf's profile_export.jsonl")
+    joiner.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "run":
         return run(args)
+    if args.command == "join":
+        point = args.point
+        spans = args.spans or (point / "otlp-traces.jsonl" if point else None)
+        if spans is None:
+            parser.error("join needs SPANS or --point DIR")
+        log = args.log or (point / "server.stderr.log" if point and (point / "server.stderr.log").is_file() else None)
+        aiperf = args.aiperf or (point / "aiperf" / "profile_export.jsonl"
+                                 if point and (point / "aiperf" / "profile_export.jsonl").is_file() else None)
+        doc = join(spans, log, aiperf)
+        print(json.dumps(doc, indent=1, sort_keys=True) if args.json else "\n".join(join_lines(doc)))
+        return 0
     doc = summary(args.file, args.stats)
     if args.json:
         print(json.dumps(doc, indent=1, sort_keys=True))

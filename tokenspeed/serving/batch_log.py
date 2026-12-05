@@ -1127,6 +1127,45 @@ def pressure_events(lines):
     return out
 
 
+# request_lines: ts-control's per-request lines (tokenspeed-engine/crates/ts-control/src/output.rs, tracing fields
+# key=value after the message; quoted strings for rid and finish_reason). Neither names a DP rank at 7a4ac505 or
+# 8ff75853; a line that does (dp_rank=N, dp-rank=N or attn_dp_rank=N) gives it.
+REQ_EVENT_RE = re.compile(r"\bevent=(ts_request_accepted|ts_request_finished)\b")
+REQ_RID_RE = re.compile(r'(?<![\w.])rid="([^"]*)"')
+REQ_RANK_RE = re.compile(r"(?<![\w.])(?:attn_dp_rank|dp_rank|dp-rank)=(\d+)")
+REQ_REASON_RE = re.compile(r'(?<![\w.])finish_reason="?([^"\s]+)"?')
+REQ_INT_KEYS = ("input_tokens", "max_new_tokens", "prompt_tokens", "completion_tokens", "cached_tokens")
+REQ_INT_RES = {k: re.compile(r"(?<![\w.'\"])" + k + r"=(\d+)") for k in REQ_INT_KEYS}
+
+
+def request_lines(lines):
+    """One event per `event=ts_request_accepted` / `event=ts_request_finished` line: {"ts", "kind" ("accepted" |
+    "finished"), "rid", "dp_rank" (None when the line names none), "finish_reason" (finished lines) and the integer
+    fields of REQ_INT_KEYS the line has (accepted: input_tokens, max_new_tokens; finished: prompt_tokens,
+    completion_tokens, cached_tokens)}. A line without a rid is skipped."""
+    out = []
+    for raw in lines:
+        if "event=ts_request_" not in raw:
+            continue
+        line = ANSI.sub("", raw.rstrip("\n"))
+        m = REQ_EVENT_RE.search(line)
+        rid = REQ_RID_RE.search(line)
+        if not m or not rid:
+            continue
+        rank = REQ_RANK_RE.search(line)
+        ev = {"ts": parse_ts(line)[0], "kind": m.group(1)[len("ts_request_"):], "rid": rid.group(1),
+              "dp_rank": int(rank.group(1)) if rank else None}
+        if ev["kind"] == "finished":
+            reason = REQ_REASON_RE.search(line)
+            ev["finish_reason"] = reason.group(1) if reason else None
+        for k, r in REQ_INT_RES.items():
+            v = r.search(line)
+            if v:
+                ev[k] = int(v.group(1))
+        out.append(ev)
+    return out
+
+
 def _summ_ms(xs):
     return {"n": len(xs), "p10_ms": None if not xs else 1e3 * percentile(xs, .1),
             "median_ms": None if not xs else 1e3 * percentile(xs, .5),
