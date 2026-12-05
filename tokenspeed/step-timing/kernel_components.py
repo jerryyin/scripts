@@ -47,6 +47,12 @@ whose wall is above F x the median wall), e.g. the decode steps of one running b
 trace-steps, into one --parts-json for decode_floor.py --ts-parts / --ref-parts. (--trace below sums whole trace
 windows by step type; --mean-parts averages steps chosen outside, by their logged batch or extend shape.)
 
+--compare-traces LABEL=TRACE_JSON ... (instead of a trace; the first the reference) sets two engines' --trace aggregates
+side by side per part: decode GPU ms per 1k output tokens, prefill GPU ms per 1k computed prefill tokens, GPU ms and share
+of the traced rank-time, and the last engine's excess over the reference at its own work (GPU ms and share), ranked;
+--group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
+FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--compare-json the result).
+
 --trace CSV [CSV ...] (instead of STEP_KERNELS.csv) reads rocprofv3 kernel traces (prof.sh trace PROF_TRACE_OUT files,
 <pid>_kernel_trace.csv) of a busy server traced in --collection-period windows: per GPU agent (one DP rank each) it cuts
 the kernels into trace windows (stretches separated by more than --window-gap s without a kernel), each window into
@@ -1270,6 +1276,87 @@ def trace_markdown(res, top=12):
     return out
 
 
+# --compare-traces: two engines' --trace aggregates (--trace-json) side by side per part, ranked by X's excess over REF
+def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None):
+    """sides: [(label, --trace-json result with "aggregate")], the first the reference REF, the last the engine X ranked
+    against it. Per part (parts merged by groups {row: [parts]}, e.g. a fused MoE launch with the parts it holds): each
+    side's decode GPU ms per 1k output tokens and prefill GPU ms per 1k computed prefill tokens (trace_attribution's
+    shares over its own work), its GPU ms summed over both step types and its share of the side's traced rank-time (the
+    steps' wall summed over the ranks); X's excess = (X - REF) per-1k figures x X's own work, in GPU ms and as a share of
+    X's traced rank-time (the time X would not spend at its own work if the part cost REF's per token); floors
+    ({part: floor ms per 1k tokens}, decode and prefill) beside them. Rows sorted by X's excess."""
+    groups = groups or {}
+    member = {p: g for g, ps in groups.items() for p in ps}
+    data = []
+    for label, res in sides:
+        ag = res["aggregate"]
+        at = ag.get("attribution")
+        if not at:
+            raise ValueError(f"{label}: the --trace-json has no decode / prefill attribution (--aggregate-phase)")
+        wall = sum(b["wall_ms"] for b in ag["by_type"].values())
+        rows = defaultdict(lambda: dict(dec=0.0, pre=0.0, gpu=0.0))
+        for r in at["rows"]:
+            k = member.get(r["part"], r["part"])
+            rows[k]["dec"] += r["decode_share_ms"]
+            rows[k]["pre"] += r["prefill_share_ms"]
+            rows[k]["gpu"] += r["decode_share_ms"] + r["prefill_share_ms"]
+        data.append(dict(label=label, out=at["output_tokens"], pre_tok=at["prefill_tokens"], wall=wall, rows=rows,
+                         work_source=ag.get("work_source", "trace"), windows=ag["windows"]))
+    ref, x = data[0], data[-1]
+    fl = lambda f, k: sum(v for p, v in (f or {}).items() if member.get(p, p) == k) if f else None
+    out = []
+    for k in dict.fromkeys(list(x["rows"]) + list(ref["rows"])):
+        row = dict(part=k)
+        for d in data:
+            v = d["rows"].get(k, dict(dec=0.0, pre=0.0, gpu=0.0))
+            row[d["label"]] = dict(decode_ms_per_1k_output=1e3 * v["dec"] / d["out"] if d["out"] else None,
+                                   prefill_ms_per_1k_prefill=1e3 * v["pre"] / d["pre_tok"] if d["pre_tok"] else None,
+                                   gpu_ms=v["gpu"], share_of_rank_time=v["gpu"] / d["wall"] if d["wall"] else None)
+        a, b = row[ref["label"]], row[x["label"]]
+        exc = 0.0
+        if a["decode_ms_per_1k_output"] is not None and b["decode_ms_per_1k_output"] is not None:
+            exc += (b["decode_ms_per_1k_output"] - a["decode_ms_per_1k_output"]) * x["out"] / 1e3
+        if a["prefill_ms_per_1k_prefill"] is not None and b["prefill_ms_per_1k_prefill"] is not None:
+            exc += (b["prefill_ms_per_1k_prefill"] - a["prefill_ms_per_1k_prefill"]) * x["pre_tok"] / 1e3
+        row["excess_gpu_ms"] = exc
+        row["excess_share"] = exc / x["wall"] if x["wall"] else None
+        row["floor_decode_ms_per_1k_output"] = fl(floor_decode, k)
+        row["floor_prefill_ms_per_1k_prefill"] = fl(floor_prefill, k)
+        out.append(row)
+    out.sort(key=lambda r: -r["excess_gpu_ms"])
+    return dict(reference=ref["label"], engine=x["label"], rows=out,
+                sides=[{k: v for k, v in d.items() if k != "rows"} for d in data])
+
+
+def compare_markdown(cmp):
+    labels = [s["label"] for s in cmp["sides"]]
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    L = ["| rank | part | " + " | ".join(f"{l} decode ms/1k out" for l in labels) + " | floor decode ms/1k out | "
+         + " | ".join(f"{l} prefill ms/1k prefill" for l in labels) + " | floor prefill ms/1k prefill | "
+         + " | ".join(f"{l} share of rank-time" for l in labels) + f" | {cmp['engine']} excess GPU ms | excess share |",
+         "|---|---|" + "---|" * (3 * len(labels) + 4)]
+    for i, r in enumerate(cmp["rows"]):
+        L.append(f"| {i + 1} | {r['part']} | " + " | ".join(f(r[l]['decode_ms_per_1k_output']) for l in labels)
+                 + f" | {f(r['floor_decode_ms_per_1k_output'])} | "
+                 + " | ".join(f(r[l]['prefill_ms_per_1k_prefill']) for l in labels)
+                 + f" | {f(r['floor_prefill_ms_per_1k_prefill'])} | "
+                 + " | ".join(f"{100 * r[l]['share_of_rank_time']:.1f} %" if r[l]['share_of_rank_time'] is not None else "-"
+                              for l in labels)
+                 + f" | {r['excess_gpu_ms']:.0f} | {f(None if r['excess_share'] is None else 100 * r['excess_share'], 1)} % |")
+    L.append("")
+    for s in cmp["sides"]:
+        L.append(f"{s['label']}: windows {s['windows']}, work source {s['work_source']}, {s['out']:.0f} output tokens, "
+                 f"{s['pre_tok']:.0f} computed prefill tokens, traced rank-time {s['wall']:.0f} ms")
+    return L
+
+
+def floor_per_1k(path, tokens):
+    """decode_floor.py --out-json parts as {part: floor ms per 1k tokens}, tokens = the tokens one rank's step serves
+    (a decode step: batch x acceptance length; an extend round: its new tokens)."""
+    d = json.load(open(path))
+    return {p["part"]: 1e3 * p["floor_ms"] / tokens for p in d["parts"]}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step_kernels", nargs="*",
@@ -1300,6 +1387,19 @@ def main():
     ap.add_argument("--aggregate-phase", help="--trace: also sum the windows whose AgentX tokens are all of this phase "
                     "(e.g. profiling) into one table (trace_aggregate)")
     ap.add_argument("--aggregate-windows", help="--trace: comma-separated window indices to sum instead")
+    ap.add_argument("--compare-traces", action="append", default=[], metavar="LABEL=TRACE_JSON",
+                    help="instead of a trace: two or more --trace-json results (with --aggregate-phase) side by side per "
+                    "part, the first the reference, ranked by the last one's excess over it (compare_traces)")
+    ap.add_argument("--group", action="append", default=[], metavar="ROW=PART,PART,...",
+                    help="--compare-traces: merge parts into one row on every side (e.g. a fused MoE launch and the "
+                    "parts it holds)")
+    ap.add_argument("--floor-decode", metavar="FLOOR_JSON:TOKENS",
+                    help="--compare-traces: decode_floor.py --out-json of a decode step and the tokens it generates "
+                    "per rank (batch x acceptance length): floor ms per 1k output tokens per part")
+    ap.add_argument("--floor-prefill", metavar="FLOOR_JSON:TOKENS",
+                    help="--compare-traces: decode_floor.py --extend-tokens --out-json and its new tokens per rank: "
+                    "floor ms per 1k computed prefill tokens per part")
+    ap.add_argument("--compare-json", help="--compare-traces: result JSON")
     ap.add_argument("--work-source", choices=("trace", "client-log"), default="trace",
                     help="--trace aggregate: the work the per-1k figures divide by. trace (default): generated tokens = "
                     "the trace's verify rows x the log's acceptance when every window has them (else the AgentX output "
@@ -1324,6 +1424,16 @@ def main():
     ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
+    if a.compare_traces:
+        sides = [(x.split("=", 1)[0], json.load(open(x.split("=", 1)[1]))) for x in a.compare_traces]
+        groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
+        fd = floor_per_1k(*a.floor_decode.rsplit(":", 1)[:1], float(a.floor_decode.rsplit(":", 1)[1])) if a.floor_decode else None
+        fp = floor_per_1k(*a.floor_prefill.rsplit(":", 1)[:1], float(a.floor_prefill.rsplit(":", 1)[1])) if a.floor_prefill else None
+        cmp = compare_traces(sides, groups, fd, fp)
+        if a.compare_json:
+            json.dump(cmp, open(a.compare_json, "w"), indent=1)
+        print("\n".join(compare_markdown(cmp)))
+        return
     if a.mean_parts:
         if not a.step_kernels:
             ap.error("--mean-parts needs one or more --parts-json files")

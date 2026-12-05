@@ -701,6 +701,36 @@ def test_trace_work_source_client_log(tmp_path):
     assert json.load(open(out["trace"]))["aggregate"]["work_source"] == "trace"
 
 
+def test_compare_traces_ranked_excess(tmp_path):
+    """--compare-traces: per part each side's decode ms per 1k output and prefill ms per 1k prefill tokens, merged groups,
+    floors per 1k tokens, and the last side's excess over the first at its own work, ranked."""
+    def side(out, pre, wall, rows):
+        return {"aggregate": {"windows": [0], "work_source": "client-log",
+                              "by_type": {"decode-only": {"wall_ms": wall}},
+                              "attribution": {"output_tokens": out, "prefill_tokens": pre,
+                                              "rows": [dict(part=p, decode_share_ms=d, prefill_share_ms=f) for p, d, f in rows]}}}
+    ref = side(1000.0, 2000.0, 100.0, [("attention", 10.0, 4.0), ("MoE fused", 30.0, 0.0), ("routed experts", 0.0, 8.0)])
+    x = side(500.0, 1000.0, 100.0, [("attention", 20.0, 2.0), ("routed experts", 10.0, 3.0), ("expert dispatch", 5.0, 1.0)])
+    floor = tmp_path / "floor.json"
+    floor.write_text(json.dumps({"parts": [{"part": "attention", "floor_ms": 1.0}, {"part": "routed experts", "floor_ms": 2.0},
+                                           {"part": "expert dispatch", "floor_ms": 1.0}]}))
+    groups = {"MoE": ["MoE fused", "routed experts", "expert dispatch"]}
+    cmp = kc.compare_traces([("ref", ref), ("x", x)], groups, kc.floor_per_1k(str(floor), 100.0), None)
+    by = {r["part"]: r for r in cmp["rows"]}
+    a = by["attention"]
+    assert a["ref"]["decode_ms_per_1k_output"] == pytest.approx(10.0) and a["x"]["decode_ms_per_1k_output"] == pytest.approx(40.0)
+    assert a["ref"]["prefill_ms_per_1k_prefill"] == pytest.approx(2.0) and a["x"]["prefill_ms_per_1k_prefill"] == pytest.approx(2.0)
+    # (40 - 10) x 0.5k output + (2 - 2) x 1k prefill
+    assert a["excess_gpu_ms"] == pytest.approx(15.0) and a["excess_share"] == pytest.approx(0.15)
+    m = by["MoE"]
+    assert m["ref"]["decode_ms_per_1k_output"] == pytest.approx(30.0) and m["x"]["decode_ms_per_1k_output"] == pytest.approx(30.0)
+    assert m["ref"]["prefill_ms_per_1k_prefill"] == pytest.approx(4.0) and m["x"]["prefill_ms_per_1k_prefill"] == pytest.approx(4.0)
+    assert m["floor_decode_ms_per_1k_output"] == pytest.approx(30.0)  # (2 + 1) ms per 100 tokens
+    assert a["floor_decode_ms_per_1k_output"] == pytest.approx(10.0) and a["floor_prefill_ms_per_1k_prefill"] is None
+    assert [r["part"] for r in cmp["rows"]][0] == "attention"
+    assert "| 1 | attention |" in "\n".join(kc.compare_markdown(cmp))
+
+
 def _spec_file(tmp_path, spec):
     p = tmp_path / "parts.json"
     p.write_text(json.dumps(spec))
