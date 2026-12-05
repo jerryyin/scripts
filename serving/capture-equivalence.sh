@@ -531,6 +531,10 @@ if all_records:
     names = []
 HASH_ONLY = {"recipe_sha256", "common_sha256"}  # file digests: argv/env/variant decide the run
 PORT_ONLY = HASH_ONLY | {"recipe", "common"}  # a recipe's port elsewhere: its files' places and digests
+def record_verdict(ja, jb):  # two differing JSON records (a recipe's --print-argv or an --emit-job stdout's recipe_argv)
+    fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
+    return ("same-run" if set(fields) <= HASH_ONLY else "same-port" if set(fields) <= PORT_ONLY
+            else "differ:" + ",".join(fields))
 # an emitted job's recipe and config headers: the digests of the recipe script and the serving configuration
 # are comments, the job body decides the run; only the leading comment block (the header) is masked
 HEADER_DIGEST = re.compile(rb"^(# (?:recipe|config): .* sha256 )[0-9a-f]{64}(?= |$)", re.M)
@@ -653,12 +657,11 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
         ra, rb = out_record(ra) or b"", out_record(rb) or b""
         if not (ra and rb):
             return "differ:text", []
-        ja, jb = json.loads(ra), json.loads(rb)
-        fields = {k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k)}
-        if ra != rb and fields <= PORT_ONLY:
-            # argv, env, variant and variant_id equal: same-run when only the digests differ (as for an argv
-            # record), same-port when the recipe's files are elsewhere
-            return ("same-run" if fields <= HASH_ONLY else "same-port"), []
+        # argv, env, variant and variant_id equal: same-run when only the digests differ (as for an argv
+        # record), same-port when the recipe's files are elsewhere
+        v = record_verdict(json.loads(ra), json.loads(rb)) if ra != rb else "same"
+        if v in ("same-run", "same-port"):
+            return v, []
     if ra == rb:
         v = "same"
     elif sub == "decompose":
@@ -685,12 +688,7 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
             la, lb = ra.rstrip(b"\n").rsplit(b"\n", 1), rb.rstrip(b"\n").rsplit(b"\n", 1)
             if len(la) == len(lb) == 2 and la[0] == lb[0]:
                 ja, jb = record(la[1]), record(lb[1])
-        if not isinstance(ja, dict) or not isinstance(jb, dict):
-            v = "differ:text"
-        else:
-            fields = sorted(k for k in set(ja) | set(jb) if ja.get(k) != jb.get(k))
-            v = ("same-run" if set(fields) <= HASH_ONLY else "same-port" if set(fields) <= PORT_ONLY
-                 else "differ:" + ",".join(fields))
+        v = record_verdict(ja, jb) if isinstance(ja, dict) and isinstance(jb, dict) else "differ:text"
     if sub == "argv" and v in ("same", "same-run", "same-port"):
         # the exit status beside the record (argv/NAME.rc), where both captures have one
         rca, rcb = (os.path.join(side, "argv", f[: -len(".txt")] + ".rc") for side in (a, b))
