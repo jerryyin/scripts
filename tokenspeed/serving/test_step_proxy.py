@@ -480,6 +480,12 @@ def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
         assert k["min_matched_rounds_per_rank"] >= 30, (name, k)
         assert k["target"]["decode_rows_by_rank"] == d
     assert res["kinds"]["dec-big"]["composition"]["decode_rows"]["median"] == 4
+    # per rank: its own decode rows (busiest first) and, on mixed rounds, prompt tokens; the median against the spec's
+    assert [res["kinds"]["mix"]["per_rank"][r]["decode_rows_median"] for r in ("0", "1")] == [6, 3]
+    assert res["kinds"]["mix"]["per_rank"]["1"]["prompt_tokens_median"] == 82
+    sm = spec["kinds"][0]["measured_step_ms"]["median"]
+    assert abs(res["kinds"]["mix"]["median_vs_spec"] - (res["kinds"]["mix"]["step_ms"]["median"] / sm - 1)) < 1e-12
+    assert "| vs spec |" in step_proxy.render_result(res)
     assert res["kinds"]["mix"]["target"]["prompt_tokens_by_rank"] == [64, 82]
     assert res["kinds"]["mix"]["stream_cached_share"] > 0.7
 
