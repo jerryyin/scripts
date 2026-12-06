@@ -440,6 +440,60 @@ class HostVariantTest(unittest.TestCase):
             assert_refused(self, recipe, env, says)
 
 
+class SelectedWavesVariantTest(unittest.TestCase):
+    """RECIPE_SELECTED_WAVES (the port's own variant; no amd-tracking needed): on exports
+    TOKENSPEED_DSV41_SELECTED_WAVES=1 on every layout with the argv unchanged, named last in variant and variant_id
+    (after the host variants); off adds nothing; other values are refused; the server never inherits the variable
+    from the caller."""
+
+    def test_on_exports_its_variable_and_is_named_last(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_SELECTED_WAVES": "off"})), base, layout)
+            got = record(print_argv(recipe, {"RECIPE_SELECTED_WAVES": "on"}))
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], base["argv"])
+                self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_SELECTED_WAVES": "1"})
+                self.assertEqual(list(got["env"])[-1], "TOKENSPEED_DSV41_SELECTED_WAVES")
+                self.assertEqual(got["variant"], {**base["variant"], "selected_waves": "on"})
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",selected_waves=on")
+
+    def test_after_the_host_variants(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_MIXED_BATCH": "on", "RECIPE_NVTX": "on",
+               "RECIPE_NUMA_AFFINITY": "on", "RECIPE_GC_YOUNG_INTERVAL": "1"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_SELECTED_WAVES": "on"}))
+        self.assertEqual(got["argv"], base["argv"])
+        self.assertTrue(base["variant_id"].endswith(",numa_affinity=on,gc_young_interval=1"), base["variant_id"])
+        self.assertEqual(got["variant_id"], base["variant_id"] + ",selected_waves=on")
+        self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_SELECTED_WAVES": "1"})
+        self.assertEqual(list(got["env"])[-1], "TOKENSPEED_DSV41_SELECTED_WAVES")
+
+    def test_the_server_inherits_the_variable_only_when_on(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
+            stub.chmod(0o755)
+            for value, exported in (("off", False), ("on", True), (None, False)):
+                env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                       "TOKENSPEED_DSV41_SELECTED_WAVES": "1"}
+                if value is not None:
+                    env["RECIPE_SELECTED_WAVES"] = value
+                done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")], env=env,
+                                      text=True, capture_output=True)
+                with self.subTest(value=value):
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual("TOKENSPEED_DSV41_SELECTED_WAVES=1\n" in done.stdout, exported)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        for layout in ("dp2tp2", "dp8ep8-petit"):
+            for value in ("1", "eight", "ON"):
+                assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", {"RECIPE_SELECTED_WAVES": value},
+                               f"RECIPE_SELECTED_WAVES={value}: expected off or on")
+
+
 class PetitSubBatchVariantTest(unittest.TestCase):
     """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
     layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
