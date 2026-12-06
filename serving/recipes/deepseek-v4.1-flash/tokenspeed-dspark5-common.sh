@@ -7,9 +7,11 @@
 # 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
 # variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json),
 # the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
-# in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, the header's last group, and
+# in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, its own header group, and
 # its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
-# capture-only, recipe_apply_env_variant) and the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant),
+# capture-only, recipe_apply_env_variant), the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant)
+# and the rank host variants (RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL, RECIPE_GC_GEN0_THRESHOLD;
+# recipe_apply_host_variant, its own header group, and its item in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -312,7 +314,7 @@
 #                          recipe's --moe-backend is gluon_petit
 #   Petit sub-batch variant (toolkit port only; the Gluon Petit layouts: TokenSpeed "feat(moe): Gluon Petit splits a
 #   call into sub-batches every rank agrees on" and "feat(dsv41): --gluon-petit-sub-batch-tokens serves prefill chunks
-#   above Petit's capacity"; a TokenSpeed without them refuses the flag as unknown). Applied last; off (the default)
+#   above Petit's capacity"; a TokenSpeed without them refuses the flag as unknown). The last flag variant; off (the default)
 #   adds no flag and keeps the layout's chunk bound, so the argv, env and variant_id are unchanged; a set value is
 #   named at the end of variant and variant_id:
 #   RECIPE_PETIT_SUB_BATCH off (default) | N -> --gluon-petit-sub-batch-tokens N after --all2all-backend's value: each
@@ -325,6 +327,22 @@
 #                          petit_sub_batch=N. Not pool-neutral: the chunk it admits moves the V4.1 attention reserve
 #                          out of the KV pool, so serving/config/kv-capacity's pool_neutral_recipe_env leaves it in
 #                          the layout match and a job with it reads its own layout's entry (none until one is measured)
+#   Rank host variants (toolkit port only; server-environment variants: no flag changes, the variable reaches every
+#   rank through the server's environment, --print-argv reports it under "env", and off unsets it, so the server
+#   never inherits it from the caller). On a TokenSpeed without the switch the variable is ignored by the server:
+#   RECIPE_NUMA_AFFINITY   off (default) | on -> TOKENSPEED_ROCM_NUMA_AFFINITY=1: each AMD rank pins every thread to
+#                          its GPU's NUMA-local CPUs (sysfs PCI numa_node / local_cpulist) at distributed init, before
+#                          the model and its Engram host tables are built, so the tables are faulted in on the GPU's
+#                          node (TokenSpeed utils/common.py _set_rocm_numa_cpu_affinity, "feat(amd): opt-in NUMA-local
+#                          CPU affinity for ROCm ranks", Campaign-Request r11-numa). Named numa_affinity=on
+#   RECIPE_GC_YOUNG_INTERVAL off (default) | N -> TOKENSPEED_GC_YOUNG_INTERVAL=N: every rank collects Python's young
+#                          garbage generations every N forwarded rounds, in the same round, and CPython's own young
+#                          collections are held off by a generation-0 threshold of 100,000 (TokenSpeed
+#                          engine/gc_hooks.py, "perf(engine): opt-in young-generation collections in the same round on
+#                          every rank", Campaign-Request r11-numa). Named gc_young_interval=N
+#   RECIPE_GC_GEN0_THRESHOLD default | N -> TOKENSPEED_GC_GEN0_THRESHOLD=N: the generation-0 threshold while serving
+#                          (default: CPython's 700, or 100,000 with RECIPE_GC_YOUNG_INTERVAL); alone it raises the
+#                          threshold and leaves the collections automatic. Named gc_gen0_threshold=N
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -532,6 +550,7 @@ recipe_apply_variant() {
   recipe_apply_observability_variant
   recipe_apply_expert_placement_variant
   recipe_apply_petit_sub_batch_variant
+  recipe_apply_host_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -962,6 +981,34 @@ recipe_apply_petit_sub_batch_variant() {
   RECIPE_VARIANT_SUBBATCH+=("petit_sub_batch=${sub}")
 }
 
+# Rank host variants (see the header): RECIPE_VARIANT_HOST holds their items, named last; their variables are
+# appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets every one of them on start.
+RECIPE_UNSET_ENV+=(TOKENSPEED_ROCM_NUMA_AFFINITY TOKENSPEED_GC_YOUNG_INTERVAL TOKENSPEED_GC_GEN0_THRESHOLD)
+recipe_apply_host_variant() {
+  local numa="${RECIPE_NUMA_AFFINITY:-off}" young="${RECIPE_GC_YOUNG_INTERVAL:-off}"
+  local gen0="${RECIPE_GC_GEN0_THRESHOLD:-default}"
+  RECIPE_VARIANT_HOST=()
+  case "${numa}" in
+    off) ;;
+    on)
+      RECIPE_SERVER_ENV+=(TOKENSPEED_ROCM_NUMA_AFFINITY=1)
+      RECIPE_VARIANT_HOST+=("numa_affinity=on")
+      ;;
+    *) recipe_die "RECIPE_NUMA_AFFINITY=${numa}: expected off or on" ;;
+  esac
+  if [[ "${young}" != off ]]; then
+    [[ "${young}" =~ ^[1-9][0-9]*$ ]] ||
+      recipe_die "RECIPE_GC_YOUNG_INTERVAL=${young}: expected off or a positive integer (forwarded rounds)"
+    RECIPE_SERVER_ENV+=("TOKENSPEED_GC_YOUNG_INTERVAL=${young}")
+    RECIPE_VARIANT_HOST+=("gc_young_interval=${young}")
+  fi
+  recipe_positive_or_default RECIPE_GC_GEN0_THRESHOLD "${gen0}"
+  if [[ "${gen0}" != default ]]; then
+    RECIPE_SERVER_ENV+=("TOKENSPEED_GC_GEN0_THRESHOLD=${gen0}")
+    RECIPE_VARIANT_HOST+=("gc_gen0_threshold=${gen0}")
+  fi
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -982,7 +1029,7 @@ recipe_json() {
     "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
-      "${RECIPE_VARIANT_SUBBATCH[@]}")" \
+      "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
