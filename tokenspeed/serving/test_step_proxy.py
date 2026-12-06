@@ -83,6 +83,23 @@ def test_estimate_against_the_spec_side(tmp_path) -> None:
     assert abs(got - 1 / (1 - cov * (1 - 1 / 1.1))) < 1e-9
 
 
+def test_estimate_merge_gives_a_small_kind_its_parents_speedup(tmp_path) -> None:
+    spec = json.loads(SPEC.read_text())
+    big, small = spec["kinds"][0]["name"], spec["kinds"][2]["name"]
+    for side, ms in (("b", 150.0), ("a", 100.0)):
+        (tmp_path / f"{side}.json").write_text(json.dumps({"kinds": {big: {"step_ms": {"median": ms}}}}))
+    res = step_proxy.estimate_from_runs(spec, [str(tmp_path / "b.json")], [str(tmp_path / "a.json")],
+                                        merge={small: big})
+    shares = {k["name"]: k["share_of_rank_time"] for k in spec["kinds"]}
+    want = 1 / (1 - (shares[big] + shares[small]) * (1 - 1 / 1.5))
+    assert abs(res["throughput_ratio"] - want) < 1e-12 and res["merged"] == {small: big}
+    assert res["speedups"][small] == 1.5
+    import pytest
+    with pytest.raises(SystemExit):
+        step_proxy.estimate_from_runs(spec, [str(tmp_path / "b.json")], [str(tmp_path / "a.json")],
+                                      merge={big: "nope"})
+
+
 def test_plan_groups_kinds_by_context_and_counts_the_fill() -> None:
     p = step_proxy.plan(step_proxy.load_spec(SPEC))
     assert [(g["decode_requests_per_rank"], g["context_tokens"], g["kinds"]) for g in p["groups"]] == [

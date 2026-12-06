@@ -88,7 +88,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            share_of_rank_time_k x (1 - 1 / s_k)), s_k = kind k's proxy step time before / after (median over a
            side's runs of each run's --stat); the kinds touched are --touches, else every kind with a speedup;
            with two or more runs on a side, the range from the runs' spread (s_k from the slowest before over the
-           fastest after, and the reverse); a side given as `spec` is the spec's own measured_step_ms (--before spec
+           fastest after, and the reverse); --merge SMALL=PARENT counts a kind the runs did not drive at its own
+           share with PARENT's speedup; a side given as `spec` is the spec's own measured_step_ms (--before spec
            --after RUN: how far a proxy run's kinds land from the full run, weighed as one throughput ratio)
 
 The proxy's step times are screens, never a serving point. Every attention-DP round of TokenSpeed with expert
@@ -587,12 +588,23 @@ def run_steps(paths, stat="median", spec=None):
     return out
 
 
-def estimate_from_runs(spec, before, after, touches=None, stat="median"):
+def merge_kinds(merge, before_ms, after_ms):
+    """Each SMALL kind of merge ({small: parent}) takes its parent's step times on both sides (so s_small =
+    s_parent): a kind the runs did not drive counts at its own share with its parent's speedup."""
+    for small, parent in (merge or {}).items():
+        if parent not in before_ms or parent not in after_ms:
+            raise SystemExit(f"--merge {small}={parent}: {parent} is not in both sides' runs")
+        before_ms[small], after_ms[small] = list(before_ms[parent]), list(after_ms[parent])
+
+
+def estimate_from_runs(spec, before, after, touches=None, stat="median", merge=None):
     b, a = run_steps(before, stat, spec), run_steps(after, stat, spec)
+    merge_kinds(merge, b, a)
     common = [k for k in b if k in a]
     touched = list(touches) if touches else common
     sp = {k: statistics.median(b[k]) / statistics.median(a[k]) for k in touched}
     res = estimate(spec, sp, touched)
+    res["merged"] = dict(merge or {})
     res["runs"] = {"before": list(before), "after": list(after), "stat": stat,
                    "before_ms": {k: b[k] for k in touched}, "after_ms": {k: a[k] for k in touched}}
     if any(len(b[k]) > 1 or len(a[k]) > 1 for k in touched):
@@ -1246,6 +1258,8 @@ def main(argv=None):
     es.add_argument("--after", action="append", default=[])
     es.add_argument("--speedup", action="append", default=[], metavar="KIND=S")
     es.add_argument("--touches", action="append", default=[], metavar="KIND")
+    es.add_argument("--merge", action="append", default=[], metavar="SMALL=PARENT",
+                    help="kind SMALL (not driven) takes PARENT's speedup at its own share (repeatable)")
     es.add_argument("--stat", default="median", choices=("median", "mean", "p10", "p90"))
     es.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -1301,9 +1315,15 @@ def main(argv=None):
             for x in a.speedup:
                 k, _, v = x.partition("=")
                 sp[k] = float(v)
+            for x in a.merge:
+                k, _, v = x.partition("=")
+                if v not in sp:
+                    ap.error(f"--merge {x}: no --speedup for {v}")
+                sp[k] = sp[v]
             res = estimate(spec, sp, a.touches or None)
         elif a.before and a.after:
-            res = estimate_from_runs(spec, a.before, a.after, a.touches or None, a.stat)
+            res = estimate_from_runs(spec, a.before, a.after, a.touches or None, a.stat,
+                                     dict(x.partition("=")[::2] for x in a.merge))
         else:
             ap.error("estimate needs --speedup KIND=S, or --before and --after proxy runs")
         if a.json:
