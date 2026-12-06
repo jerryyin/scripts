@@ -540,6 +540,36 @@ def _write_rocprof(path, kernels):
             w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, 512, 1, 1])
 
 
+
+def test_part_overlap_shared_expert_beside_moe(tmp_path):
+    """--part-overlap: the part's kernel time that intersects the union of the other kernels on the same GPU, per step
+    type, with the streams of both (a shared expert forked onto stream 2 half beside the MoE launch on stream 1)."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "shared expert", "kernel": "^shared$"}, {"part": "routed experts", "kernel": "^MegaMoE"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["shared expert", "routed experts", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    rows = []
+    for step in range(4):
+        t = 1_000_000_000 + step * 100_000
+        # prep 0-1 us; MegaMoEStage1 10-30 us and MegaMoEStage2 40-50 us on stream 1; shared 20-40 us on stream 2
+        rows += [(t, t + 1000, "prep", 1), (t + 10_000, t + 30_000, "MegaMoEStage1", 1),
+                 (t + 20_000, t + 40_000, "shared", 2), (t + 40_000, t + 50_000, "MegaMoEStage2", 1)]
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        for s_, e, n, st in rows:
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", st, n, s_, e, 256, 512])
+    po = kc.part_overlap([str(p)], spec, "shared expert", "^MegaMoE")
+    v = po["types"]["decode-only"]
+    assert v["steps"] == 3  # the last, unclosed step is dropped
+    assert v["part_ms_per_step"] == pytest.approx(0.020) and v["overlap_ms_per_step"] == pytest.approx(0.010)
+    assert v["overlap_share"] == pytest.approx(0.5) and v["other_ms_per_step"] == pytest.approx(0.030)
+    assert v["part_streams"] == {"2": 3} and v["other_streams"] == {"1": 6}
+    assert "| decode-only | 3 |" in "\n".join(kc.part_overlap_markdown(po))
+
+
 def test_trace_windows_step_types(tmp_path):
     """--trace: windows cut at idle > 1 s, steps at the anchor, typed by step_types, busy/idle per type, parts."""
     spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
@@ -729,6 +759,92 @@ def test_compare_traces_ranked_excess(tmp_path):
     assert a["floor_decode_ms_per_1k_output"] == pytest.approx(10.0) and a["floor_prefill_ms_per_1k_prefill"] is None
     assert [r["part"] for r in cmp["rows"]][0] == "attention"
     assert "| 1 | attention |" in "\n".join(kc.compare_markdown(cmp))
+
+
+
+def test_compare_steps_per_step_excess_at_own_work():
+    """--compare-steps: per rank-step and step type each side's part ms, the reference's cost at the side's own work
+    per step (decode ms per decode request x requests + prefill ms per token x tokens), the excess weighted by the
+    step-type shares, the floors and the last side's change against the one before."""
+    def side(dec, pre, dreq, pre_tok, rounds=None, prefill_share=None):
+        # dec / pre: (steps, wall_ms, idle_ms, {part: ms summed over the steps}); dreq: traced decode requests per type
+        by = {}
+        for t, (n, wall, idle, parts) in (("decode-only", dec), ("prefill-carrying", pre)):
+            shape = {"decode_requests": {"steps": n, "sum": dreq[t] * n}} if dreq.get(t) else {}
+            by[t] = dict(steps=n, wall_ms=wall * n, idle_ms=idle * n, parts={p: v for p, v in parts.items()}, shape=shape,
+                         kernel_ms=sum(parts.values()), busy_ms=sum(parts.values()) - (n if t == "prefill-carrying" else 0))
+        rows = [dict(part=p, prefill_share_ms=v) for p, v in (prefill_share or {}).items()]
+        wins = [{"window_index": 0, "agent": "Agent 2", "rounds": rounds}] if rounds else []
+        return {"windows": wins, "aggregate": {"windows": [0], "by_type": by,
+                                               "attribution": {"prefill_tokens": pre_tok, "rows": rows}}}
+    # reference: decode-only steps of 50 requests, attention 5 ms and MoE 10 ms each (0.1 / 0.2 ms per request);
+    # prefill share 2,000 ms attention over 100,000 tokens (0.02 ms per token)
+    ref = side((10, 20.0, 0.5, {"attention": 50.0, "MoE fused": 100.0}), (2, 100.0, 1.0, {"attention": 2100.0}),
+               {"decode-only": 50, "prefill-carrying": 60}, 100000.0, prefill_share={"attention": 2000.0})
+    # older side: 40-request decode steps; Mix rounds of 30 decode rows (log: (2,000 - 1,820) / 6 per line) and
+    # 1,820 prefill tokens per step (3,640 log tokens over 2 steps)
+    old = side((4, 50.0, 1.0, {"attention": 40.0, "routed experts": 60.0}),
+               (2, 100.0, 2.0, {"attention": 100.0, "routed experts": 40.0}), {"decode-only": 40}, 3640.0,
+               rounds={"0": {"mix_lines": 2, "extend_tokens": 4000, "prefill_tokens_est": 3640}})
+    new = side((4, 40.0, 1.0, {"attention": 32.0, "routed experts": 48.0}),
+               (2, 80.0, 2.0, {"attention": 80.0, "routed experts": 40.0}), {"decode-only": 40}, 3640.0,
+               rounds={"0": {"mix_lines": 2, "extend_tokens": 4000, "prefill_tokens_est": 3640}})
+    floor = {"decode-only": {"attention": 1.0, "routed experts": 2.0, "expert dispatch": 0.5}}
+    cs = kc.compare_steps([("ref", ref), ("old", old), ("new", new)], {"decode-only": 0.25, "prefill-carrying": 0.75},
+                          {"MoE": ["MoE fused", "routed experts", "expert dispatch"]}, floor)
+    w = cs["work"]["new"]["prefill-carrying"]
+    assert w["decode_requests"] == pytest.approx(30.0) and w["decode_requests_source"] == "log Mix lines"
+    assert w["prefill_tokens"] == pytest.approx(1820.0) and w["wall_ms"] == pytest.approx(80.0)
+    by = {r["part"]: r for r in cs["rows"]}
+    a = by["attention"]["sides"]["new"]
+    assert a["decode-only"]["ms"] == pytest.approx(8.0)
+    assert a["decode-only"]["ref_equiv_ms"] == pytest.approx(4.0)  # 0.1 x 40
+    assert a["prefill-carrying"]["ref_equiv_ms"] == pytest.approx(0.1 * 30 + 0.02 * 1820)  # 39.4
+    assert a["prefill-carrying"]["excess_ms"] == pytest.approx(40.0 - 39.4)
+    assert a["weighted_excess_share"] == pytest.approx(0.25 * 4.0 / 40.0 + 0.75 * 0.6 / 80.0)
+    m = by["MoE"]
+    assert m["sides"]["new"]["decode-only"]["ref_equiv_ms"] == pytest.approx(8.0)  # 0.2 x 40
+    assert m["floor_ms"]["decode-only"] == pytest.approx(2.5) and m["floor_ms"]["prefill-carrying"] is None
+    assert by["attention"]["change_ms"]["decode-only"] == pytest.approx(8.0 - 10.0)
+    assert by["(idle)"]["sides"]["new"]["prefill-carrying"]["ms"] == pytest.approx(2.0)
+    assert cs["rows"][0]["sides"]["new"]["weighted_excess_share"] >= cs["rows"][-1]["sides"]["new"]["weighted_excess_share"]
+    md = "\n".join(kc.compare_steps_markdown(cs))
+    # 1 ms of concurrent kernels per prefill-carrying step (kernel time - busy time), a negative row
+    assert w["overlap_ms"] == pytest.approx(1.0)
+    assert by[kc.OVERLAP_ROW]["sides"]["new"]["prefill-carrying"]["ms"] == pytest.approx(-1.0)
+    assert "| new | prefill-carrying | 2 | 80.00 |" in md and "new - old D ms" in md
+
+
+
+def test_skew_cause_split_a_to_d():
+    """--skew-shares: collective_skew's cause table split into A (Combine on the late rank's Stage2 and Stage1 end,
+    Stage1 after-arrival excess), B (ratio-2 full-scan indexer of prefill-carrying steps), C (the rest of the late
+    rank's pre-Stage1 work, less B), D (host gaps) and other, weighted by step-type shares."""
+    rows = lambda t: [dict(collective=c, cause=k, ms_per_step=v) for c, k, v in t]
+    res = {"causes": {
+        "decode-only": dict(steps=10, wall_ms_per_step=100.0, peer_wait_ms_per_step=20.0, rows=rows([
+            ("MegaMoECombine", "routed experts", 8.0), ("MegaMoECombine", "previous collective ends later", 3.0),
+            ("MegaMoEStage1", "after-arrival excess (peer wait minus arrival wait)", 1.0),
+            ("MegaMoEStage1", "attention", 5.0), ("MegaMoEStage1", "indexer+topk", 2.0),
+            ("MegaMoEStage1", "idle (no kernel: host launch gaps)", 0.5), ("MegaMoEStage1", "DSpark draft", 0.5)])),
+        "prefill-carrying": dict(steps=10, wall_ms_per_step=200.0, peer_wait_ms_per_step=40.0, rows=rows([
+            ("MegaMoECombine", "routed experts", 12.0), ("MegaMoECombine", "DSpark draft", 1.0),
+            ("MegaMoEStage1", "indexer+topk", 14.0), ("MegaMoEStage1", "norms+elementwise", 1.0),
+            ("MegaMoEStage1", "attention", 2.0), ("MegaMoEStage1", "idle (no kernel: host launch gaps)", 5.0)]))},
+        "groups": [dict(step_type="prefill-carrying", collective="MegaMoEStage1", layer_group="index full scan, ratio 2 (2/8/14)",
+                        steps=10, decomposed_instances=30,
+                        late_decomposition_us_per_instance={"indexer+topk": 3500.0, "norms+elementwise": 500.0, "attention": 50.0}),
+                   dict(step_type="decode-only", collective="MegaMoEStage1", layer_group="index full scan, ratio 2 (2/8/14)",
+                        steps=10, decomposed_instances=30, late_decomposition_us_per_instance={"indexer+topk": 400.0})]}
+    sp = kc.skew_cause_split(res, {"decode-only": 0.25, "prefill-carrying": 0.75})
+    d, m = sp["types"]["decode-only"], sp["types"]["prefill-carrying"]
+    assert d["A"] == pytest.approx(12.0) and d["B"] == 0.0 and d["C"] == pytest.approx(7.0) and d["D"] == pytest.approx(0.5)
+    assert d["other"] == pytest.approx(0.5)
+    assert m["A"] == pytest.approx(13.0) and m["B"] == pytest.approx(12.0)  # 4,000 us x 3 instances per step
+    assert m["C"] == pytest.approx(17.0 - 12.0) and m["D"] == pytest.approx(5.0) and m["other"] == pytest.approx(5.0)
+    assert sp["hour_share"]["A"] == pytest.approx(0.25 * 12.0 / 100.0 + 0.75 * 13.0 / 200.0)
+    assert sp["hour_share"]["peer_wait"] == pytest.approx(0.25 * 0.2 + 0.75 * 0.2)
+    assert "| B prefill indexer" in "\n".join(kc.skew_cause_markdown(sp))
 
 
 def _spec_file(tmp_path, spec):
