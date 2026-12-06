@@ -8,7 +8,9 @@
 # variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json),
 # the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
 # in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, the header's last group, and
-# its item in recipe_json), each off by default and adding no flag, env or variant_id item when off: every existing configuration's
+# its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
+# capture-only, recipe_apply_env_variant) and the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant),
+# each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
 # (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged.
@@ -157,7 +159,7 @@
 #                          largest bucket, which the server always adds; needs RECIPE_PREFILL_GRAPH=on
 #   Server-environment variants (no flag changes; the variable reaches every rank through the
 #   server's environment, and --print-argv reports it under "env"):
-#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default) | on -> on exports
+#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default) | on | capture-only -> on exports
 #                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1: DeepSeek V4/V4.1 MoE layers
 #                          fork their shared expert onto the auxiliary stream under graph capture
 #                          with the Gluon Petit backend, as every other MoE backend already does
@@ -166,6 +168,12 @@
 #                          "perf(dsv4): opt-in shared expert on the aux stream under Gluon Petit").
 #                          Refused unless the recipe's --moe-backend is gluon_petit (no other
 #                          backend reads it); off unsets the variable so the server never inherits it.
+#                          capture-only (toolkit port only) exports it and
+#                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1: the fork in captured forwards (the
+#                          decode graphs) only, an eager forward's shared expert on the main stream after Petit
+#                          (TokenSpeed "perf(dsv4): opt-in capture-only Petit shared-expert fork"; a TokenSpeed
+#                          without it ignores the second variable and forks eagerly too). Named
+#                          petit_shared_expert_aux_stream=capture-only; off and on unset the second variable.
 #   Gluon Petit fusion switches (server-environment variants like the one above; each is an opt-in
 #   TokenSpeed switch read once at import, off by default, and each is refused unless the recipe's
 #   --moe-backend is gluon_petit, so TP4, TP8 and every non-Petit layout cannot change; off unsets
@@ -256,6 +264,13 @@
 #   RECIPE_LOG_REQUEST_STATS off (default) | on -> --enable-log-request-stats after --sampling-backend's value
 #                          (engine; server_args.py:4914/4891): one per-request summary line at each finish or abort,
 #                          measured on the host. Named log_request_stats=on
+#   RECIPE_NVTX            off (default) | on -> --enable-nvtx after --sampling-backend's value (engine;
+#                          server_args.py --enable-nvtx, execution/factory.py set_nvtx_enabled): TokenSpeed's
+#                          nvtx_range host ranges (round_execute, execute_forward_op, forward_step, target_forward,
+#                          drafter:dspark, ...), on ROCm as ROCTx ranges that `rocprofv3 --marker-trace` records
+#                          (TokenSpeed "feat(profiling): nvtx_range emits ROCTx ranges on ROCm"; before it the
+#                          flag is a no-op on ROCm). The server never inherits TOKENSPEED_NVTX from the caller,
+#                          on or off. Named nvtx=on
 #   RECIPE_KVSTORE         off (default: the baseline's --disable-kvstore --kvstore-ratio 0) | R > 0 -> drops
 #                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
 #                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
@@ -736,6 +751,7 @@ recipe_apply_agentic_variant() {
 # Variables recipe_main removes from the inherited environment before it exports RECIPE_SERVER_ENV,
 # so the server never inherits them from the caller.
 RECIPE_UNSET_ENV=(TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM
+  TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY TOKENSPEED_NVTX
   "${RECIPE_MONOKERNEL_STAGES[@]/#/TOKENSPEED_DSV41_MONOKERNEL_}")
 
 # Gluon Petit fusion switches: RECIPE_PETIT_SWITCHES, RECIPE_PETIT_UNPORTED, RECIPE_PETIT_UNSET_ENV
@@ -764,7 +780,12 @@ recipe_apply_env_variant() {
         recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
       RECIPE_SERVER_ENV+=(TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1)
       ;;
-    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off or on" ;;
+    capture-only)
+      [[ "${backend}" == gluon_petit ]] ||
+        recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
+      RECIPE_SERVER_ENV+=(TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1 TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1)
+      ;;
+    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off, on or capture-only" ;;
   esac
   RECIPE_VARIANT_AUX="${aux}"
   recipe_apply_petit_switches "${backend}"
@@ -835,7 +856,7 @@ recipe_apply_dense_capture() {
 # per-run endpoint or address). Off or default adds nothing, so every earlier record is unchanged.
 recipe_apply_observability_variant() {
   local endpoint="${RECIPE_OTLP_TRACES_ENDPOINT:-off}" ratio="${RECIPE_TRACE_SAMPLE_RATIO:-default}"
-  local stats="${RECIPE_LOG_REQUEST_STATS:-off}" kvstore="${RECIPE_KVSTORE:-off}"
+  local stats="${RECIPE_LOG_REQUEST_STATS:-off}" kvstore="${RECIPE_KVSTORE:-off}" nvtx="${RECIPE_NVTX:-off}"
   local timeout="${RECIPE_REQUEST_TIMEOUT_SECS:-default}" retries="${RECIPE_DISABLE_RETRIES:-off}"
   local dist="${RECIPE_DIST_INIT_ADDR:-default}" engine=() gateway=() out=() i
   RECIPE_VARIANT_OBS=()
@@ -858,6 +879,11 @@ recipe_apply_observability_variant() {
     off) ;;
     on) engine+=(--enable-log-request-stats); RECIPE_VARIANT_OBS+=("log_request_stats=on") ;;
     *) recipe_die "RECIPE_LOG_REQUEST_STATS=${stats}: expected off or on" ;;
+  esac
+  case "${nvtx}" in
+    off) ;;
+    on) engine+=(--enable-nvtx); RECIPE_VARIANT_OBS+=("nvtx=on") ;;
+    *) recipe_die "RECIPE_NVTX=${nvtx}: expected off or on" ;;
   esac
   ((${#engine[@]} == 0)) || recipe_insert_after --sampling-backend "${engine[@]}"
   if [[ "${kvstore}" != off ]]; then
@@ -979,9 +1005,9 @@ variant = {"kv_cache_dtype": kv, "prefill_chunk": int(chunk), "prefix_caching": 
 # TOKENSPEED_JIT_COMPILE_CHECK=off is not a variant, so it appears in env only.
 env = {"HIP_VISIBLE_DEVICES": gpu_ids or None}
 env.update(item.split("=", 1) for item in server_env.splitlines() if item)
-if aux == "on":
-    variant["petit_shared_expert_aux_stream"] = "on"
-    extra += ",petit_shared_expert_aux_stream=on"
+if aux in ("on", "capture-only"):
+    variant["petit_shared_expert_aux_stream"] = aux
+    extra += f",petit_shared_expert_aux_stream={aux}"
 # Petit fusion switches: named only when not at their default (earlier ids unchanged); a named set
 # first, then every switch it resolved to, in the recipe's export order.
 if fusion != "none":
