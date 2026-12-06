@@ -45,6 +45,13 @@ case "${FAKE_TORCHRUN:-}" in  # glue: two ranks' summaries on one line; disagree
         printf '12 passed, 3 skipped, 46 deselected in 188.07s (0:03:08)12 passed, 3 skipped, 46 deselected in 188.10s (0:03:08)\n'
         echo "torchrun: all ranks exited"; exit 0;;
   disagree) echo "6 passed, 1 skipped in 5.00s"; printf 'FAILED test_x - assert 2 passed\n5 passed, 1 failed, 1 skipped in 5.20s\n'; exit 1;;
+  # r10-eplb-gpu's t2 log: one rank's warning location (plugin.py:104) and another rank's summary on one line
+  interleave) cat <<'L'
+2 passed, 33 deselected, 1 warning in 41.20s
+  /usr/local/lib/python3.12/dist-packages/dash/testing/plugin.py:1042 passed, 33 deselected, 1 warning in 41.31s
+: PytestRemovedIn10Warning: The hookimpl pytest_addhooks uses old-style configuration options (marks or attributes).
+L
+     exit 0;;
 esac
 echo "[rank0]: 19 passed, 4 skipped in 9.00s"
 echo "[rank1]: 19 passed, 4 skipped in 9.10s"
@@ -95,6 +102,12 @@ grep -Eq '^test/test_dist.py np=8 rc=0 [0-9]+s 12 passed, 3 skipped, 46 deselect
 rc=0; FAKE_TORCHRUN=disagree "$here/tests-job.sh" --torchrun 2 "$t/dis" "$t/ts" test/test_dist.py >/dev/null || rc=$?
 [ "$rc" -eq 1 ] || fail "disagreeing ranks exit $rc, expected 1"
 grep -Eq '^test/test_dist.py np=2 rc=1 [0-9]+s 5 passed, 1 failed, 1 skipped in 5.20s \(rank summaries differ: 5 passed, 1 failed, 1 skipped; 6 passed, 1 skipped\) \| imports: ' "$t/dis/results.txt" || fail "disagreeing ranks: $(cat "$t/dis/results.txt")"
+
+# 2c. a rank's summary glued after other text with no separator (plugin.py:104 + 2 passed = plugin.py:1042 passed) is
+#     not read as "1042 passed": the readable ranks' summary is the line's, and the unreadable one is counted
+FAKE_TORCHRUN=interleave "$here/tests-job.sh" --torchrun 2 "$t/il" "$t/ts" test/test_dist.py >/dev/null
+grep -Eq '^test/test_dist.py np=2 rc=0 [0-9]+s 2 passed, 33 deselected, 1 warning in 41.20s \(1 rank summary unreadable: glued to other output\) \| imports: ' "$t/il/results.txt" || fail "interleaved summaries: $(cat "$t/il/results.txt")"
+! grep -q '1042' "$t/il/results.txt" || fail "interleaved summary misread: $(cat "$t/il/results.txt")"
 
 # 3. a relative log dir is the caller's
 (cd "$t" && "$here/tests-job.sh" rel "$t/ts" test/test_one.py >/dev/null)
