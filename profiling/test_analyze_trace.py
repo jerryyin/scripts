@@ -95,8 +95,9 @@ def test_geometry(tmp_path):
     ks = list(csv.DictReader(open(out / "step_kernels.csv")))
     # Z = 2 doubles the workgroups; 30 full + 1 partial workgroup in x
     assert [(k["kernel"], int(k["grid_wg"]), int(k["wg_size"])) for k in ks] == [("A_embed", 2, 256), ("g_gemm", 62, 256)]
-    assert (ks[1]["vgpr"], ks[1]["accum_vgpr"], ks[1]["sgpr"], ks[1]["lds_bytes"], ks[1]["scratch_bytes"]) == \
+    assert (ks[1]["vgpr"], ks[1]["accum_vgpr"], ks[1]["sgpr"], ks[1]["lds_static_bytes"], ks[1]["scratch_bytes"]) == \
         ("128", "0", "96", "65536", "0")
+    assert ks[1]["lds_bytes"] == ""  # the trace's LDS is the static size only (LDS_RULE): no total without --kernel-lds
     g = {r["kernel"]: r for r in csv.DictReader(open(out / "symbol_geometry.csv"))}
     assert (g["g_gemm"]["in_launches"], g["g_gemm"]["in_wg_max"], g["g_gemm"]["out_launches"], g["g_gemm"]["out_wg_max"]) \
         == ("2", "62", "1", "2000")
@@ -231,6 +232,51 @@ def test_kernel_stats(tmp_path):
     # 2 ranks x 4 steps; durations 1, 2, 3, 4 us on each rank
     assert (g["ranks"], g["dispatches"], g["dispatches_per_rank_step"], g["total_us"]) == ("2", "8", "1.000", "20.0")
     assert (g["mean_us"], g["p10_us"], g["p50_us"], g["p90_us"], g["max_us"]) == ("2.50", "1.00", "2.00", "4.00", "4.00")
-    assert (g["grid_wg_min"], g["grid_wg_median"], g["grid_wg_max"], g["wg_size"], g["vgpr"], g["lds_bytes"]) == \
-        ("10", "20", "40", "256", "128", "65536")
+    assert (g["grid_wg_min"], g["grid_wg_median"], g["grid_wg_max"], g["wg_size"], g["vgpr"], g["lds_static_bytes"],
+            g["lds_bytes"]) == ("10", "20", "40", "256", "128", "65536", "")
     assert list(ks)[0] == "g_gemm"  # sorted by total time
+
+
+LDS_FIXTURES = os.path.join(HERE, "fixtures", "lds")
+
+
+def test_traced_lds_is_static_and_the_total_comes_from_kernel_lds(tmp_path):
+    """r9-c-trace's rocprofv3 rows (TokenSpeed ef2d47b2's ancestor 8ff75853, DEP8 C=1024): LDS_Block_Size is the
+    descriptor's static size, 0 for the Gluon selected attention whose Triton metadata says shared 100352 (dynamic,
+    given at launch; its .amdgcn's .group_segment_fixed_size is 0) and 43008 / 147456 for hipBLASLt's static LDS.
+    The reduction labels the traced value lds_static_bytes and fills lds_bytes only from --kernel-lds."""
+    trace = os.path.join(LDS_FIXTURES, "r9-c-trace-ts-dep8-c1024_kernel_trace.csv")
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    lds_map = tmp_path / "lds.json"
+    lds_map.write_text(json.dumps({"gluon_mm_mxfp8_gfx950": 32768}))
+    base = [sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--step-mode", "gap",
+            "--gap-us", "100000", "--skip-steps", "0", "--detail", "--kernel-stats"]
+    for name, extra in (("plain", []), ("joined", ["--kernel-lds", os.path.join(LDS_FIXTURES, "triton-cache"),
+                                                   "--kernel-lds", str(lds_map)])):
+        out = tmp_path / name
+        subprocess.run(base + ["--out", str(out)] + extra + [trace], check=True, capture_output=True)
+        rows = {r["kernel"][:40]: r for r in csv.DictReader(open(out / "step_kernels.csv"))}
+        stats = {r["kernel"][:40]: r for r in csv.DictReader(open(out / "kernel_stats.csv"))}
+        attn, gemm = "gluon_dsv41_selected_attention_gfx950", "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_Us"
+        assert (rows[attn]["lds_static_bytes"], rows[gemm]["lds_static_bytes"]) == ("0", "43008")
+        assert stats[attn]["lds_static_bytes"] == "0"
+        want = ("100352", "32768") if name == "joined" else ("", "")
+        assert (rows[attn]["lds_bytes"], rows["gluon_mm_mxfp8_gfx950"]["lds_bytes"]) == want
+        assert (stats[attn]["lds_bytes"], stats["gluon_mm_mxfp8_gfx950"]["lds_bytes"]) == want
+        assert rows[gemm]["lds_bytes"] == ""  # not named by any --kernel-lds source: unknown, never 0
+
+
+def test_kernel_lds_leaves_a_symbol_cached_with_two_sizes_unknown(tmp_path):
+    sys.path.insert(0, HERE)
+    try:
+        import analyze_trace
+    finally:
+        sys.path.pop(0)
+    for d, shared in (("A", 1024), ("B", 2048), ("C", 512)):
+        (tmp_path / d).mkdir()
+        name = "k_two" if d != "C" else "k_one"
+        (tmp_path / d / f"{name}.json").write_text(json.dumps({"name": name, "shared": shared}))
+    (tmp_path / "C" / "k_one.amdgcn").write_text("    .group_segment_fixed_size: 256\n")
+    assert analyze_trace.kernel_lds([str(tmp_path)]) == {"k_two": None, "k_one": 768}
+    assert analyze_trace.lds_of("k_one(int, float)", {"k_one": 768}) == 768

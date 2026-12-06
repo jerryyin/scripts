@@ -34,7 +34,11 @@ the step's wall time, minus the kernel-busy union; without it the gaps inside th
 kernels on concurrent queues, so parts - overlap + idle = wall. With the launch geometry columns of analyze_trace.py
 --detail it also writes --parts-csv: one row per part, symbol and launch shape (calls per step, traced and net ms,
 workgroups, workgroup size, workgroups / --cus, VGPRs, LDS, scratch, waves per CU), and lists the launches with fewer
-workgroups than CUs and their share of the step. --parts-json gets the part totals. --prefill-geometry FILE (an
+workgroups than CUs and their share of the step. LDS follows analyze_trace.py's LDS_RULE: the trace's value is the kernel
+descriptor's static size (lds_static_bytes; a Triton or Gluon kernel's LDS is dynamic and reads 0 there), the total per
+workgroup (lds_bytes) comes from analyze_trace.py --kernel-lds or this tool's --kernel-lds PATH (a JSON object
+{symbol: bytes} or a Triton cache directory), and the table's LDS cell is the total, else the static size marked
+"s (static only)"; a step_kernels.csv of an older analyze_trace.py (lds_bytes, no lds_static_bytes) is read as static. --parts-json gets the part totals. --prefill-geometry FILE (an
 analyze_trace.py --symbol-geometry symbol_geometry.csv, e.g. of a phase whose prefill precedes its first step) adds
 each symbol's workgroups before the first step (prefill launches; min/median/max) to the table and the CSV.
 --region-part REGION=PART (a parts file with step regions) makes every kernel of that region one part, ahead of the
@@ -395,8 +399,35 @@ def _geo(r, key):
     return int(v) if v not in (None, "") else None
 
 
-def part_tables(rows, order, tax, cus, wall_us=None):
-    """Part totals and per-(part, symbol, launch shape) rows of one step. Busy = union of [offset, offset + dur]."""
+def _lds(r, lds=None):
+    """(static, total) LDS bytes of a row (LDS_RULE): the trace's static size and the joined total; a row of an older
+    analyze_trace.py, whose lds_bytes was the static size, has no total unless --kernel-lds names its kernel."""
+    if "lds_static_bytes" in r:
+        static, total = _geo(r, "lds_static_bytes"), _geo(r, "lds_bytes")
+    else:
+        static, total = _geo(r, "lds_bytes"), None
+    if lds:
+        joined = ANALYZE_TRACE.lds_of(r["kernel"], lds)
+        total = joined if joined != "" else total
+    return static, total
+
+
+def _load_analyze_trace():
+    """profiling/analyze_trace.py (the owner of rocprofv3 rows and of LDS_RULE), loaded by path."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "profiling", "analyze_trace.py")
+    spec = importlib.util.spec_from_file_location("analyze_trace", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ANALYZE_TRACE = _load_analyze_trace()
+
+
+def part_tables(rows, order, tax, cus, wall_us=None, lds=None):
+    """Part totals and per-(part, symbol, launch shape) rows of one step. Busy = union of [offset, offset + dur]; lds:
+    the --kernel-lds map (LDS_RULE)."""
     span = max(r["offset_us"] + r["dur_us"] for r in rows)
     gaps = sum(r["gap_us"] for r in rows)
     busy = span - gaps
@@ -408,7 +439,7 @@ def part_tables(rows, order, tax, cus, wall_us=None):
         d = parts.setdefault(r["part"], dict(n=0, dur=0.0))
         d["n"] += 1
         d["dur"] += r["dur_us"]
-        key = (r["part"], r["kernel"], _geo(r, "grid_wg"), _geo(r, "wg_size"), _geo(r, "vgpr"), _geo(r, "lds_bytes"),
+        key = (r["part"], r["kernel"], _geo(r, "grid_wg"), _geo(r, "wg_size"), _geo(r, "vgpr"), _lds(r, lds),
                _geo(r, "scratch_bytes"), _geo(r, "accum_vgpr"))
         e = shapes.setdefault(key, dict(n=0, dur=0.0))
         e["n"] += 1
@@ -425,14 +456,15 @@ def part_tables(rows, order, tax, cus, wall_us=None):
         waves = None if wg is None or wgs is None else wg * -(-wgs // 64) / cus
         table.append(dict(part=part, kernel=name, calls_per_step=e["n"], traced_ms=e["dur"] / 1e3,
                           net_ms=max(0.0, e["dur"] - tax * e["n"]) / 1e3, grid_wg=wg, wg_size=wgs,
-                          wg_over_cus=None if wg is None else wg / cus, vgpr=vgpr, lds_bytes=lds,
+                          wg_over_cus=None if wg is None else wg / cus, vgpr=vgpr, lds_static_bytes=lds[0],
+                          lds_bytes=lds[1],
                           scratch_bytes=scr, accum_vgpr=acc, waves_per_cu=waves))
     table.sort(key=lambda t: -t["traced_ms"])
     return totals, summary, table
 
 
 PART_CSV_FIELDS = ["part", "kernel", "calls_per_step", "traced_ms", "net_ms", "grid_wg", "wg_size", "wg_over_cus", "vgpr",
-                   "lds_bytes", "scratch_bytes", "accum_vgpr", "waves_per_cu", "prefill_launches", "prefill_wg_min",
+                   "lds_static_bytes", "lds_bytes", "scratch_bytes", "accum_vgpr", "waves_per_cu", "prefill_launches", "prefill_wg_min",
                    "prefill_wg_median", "prefill_wg_max"]
 PREFILL_FIELDS = PART_CSV_FIELDS[-4:]
 
@@ -487,10 +519,19 @@ def parts_markdown(totals, summary, table, order, top=30):
         name = ("hipBLASLt " + t["kernel"][:40]) if t["kernel"].startswith("Cijk_") else re.sub(r"\(.*", "", t["kernel"])[:70]
         out.append(f"| {i + 1} | {t['part']} | `{name}` | {t['calls_per_step']} | {t['traced_ms']:.3f} | {t['net_ms']:.3f} | "
                    f"{_fmt(t['grid_wg'])} | {_fmt(t['wg_size'])} | {_fmt(t['wg_over_cus'], 2)} | {_fmt(t['waves_per_cu'], 2)} | "
-                   f"{_fmt(t['vgpr'])} ({_fmt(t['accum_vgpr'])}) | {_fmt(t['lds_bytes'])} | {_fmt(t['scratch_bytes'])} | "
+                   f"{_fmt(t['vgpr'])} ({_fmt(t['accum_vgpr'])}) | {_lds_cell(t)} | {_fmt(t['scratch_bytes'])} | "
                    f"{_fmt(t.get('prefill_launches'))} | {_fmt(t.get('prefill_wg_min'))}/{_fmt(t.get('prefill_wg_median'))}/"
                    f"{_fmt(t.get('prefill_wg_max'))} |")
+    if any(t.get("lds_bytes") is None and t.get("lds_static_bytes") is not None for t in table[:top]):
+        out += ["", "LDS B: Ns is the trace's static LDS only (dynamic not traced; " + ANALYZE_TRACE.LDS_RULE + ")."]
     return out
+
+
+def _lds_cell(t):
+    """The table's LDS: the total per workgroup when known, else the trace's static size marked 's' (LDS_RULE)."""
+    if t.get("lds_bytes") is not None:
+        return _fmt(t["lds_bytes"])
+    return "" if t.get("lds_static_bytes") is None else f"{t['lds_static_bytes']}s"
 
 
 def mean_parts(paths, out, trim_wall=None):
@@ -559,7 +600,8 @@ def region_parts_spec(spec, region_parts):
 # --trace: whole collection-period windows of a busy server (large-batch decode and prefill-carrying steps)
 def load_rocprof(paths):
     """Kernels of rocprofv3 kernel-trace CSVs grouped by GPU agent: {agent: [dict(start, end, kernel, grid_wg,
-    wg_size, vgpr, accum_vgpr, lds_bytes, scratch_bytes, stream)]} sorted by start (ns, the trace clock)."""
+    wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream)]} sorted by start (ns, the trace clock); the
+    LDS is the trace's static size (analyze_trace.py LDS_RULE)."""
     by = defaultdict(list)
     for path in paths:
         with open(path, newline="") as f:
@@ -572,7 +614,7 @@ def load_rocprof(paths):
                     start=int(r["Start_Timestamp"]), end=int(r["End_Timestamp"]), kernel=r["Kernel_Name"], grid_x=gx,
                     grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_size=wx * wy * wz,
                     vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
-                    lds_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
+                    lds_static_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
                     stream=r.get("Stream_Id", "")))
     for k in by.values():
         k.sort(key=lambda x: x["start"])
@@ -643,7 +685,7 @@ def step_rows(kernels):
     for k in kernels:
         rows.append(dict(kernel=k["kernel"], dur_us=(k["end"] - k["start"]) / 1e3, offset_us=(k["start"] - t0) / 1e3,
                          gap_us=max(0.0, (k["start"] - last_end) / 1e3), grid_wg=k["grid_wg"], wg_size=k["wg_size"],
-                         vgpr=k["vgpr"], accum_vgpr=k["accum_vgpr"], lds_bytes=k["lds_bytes"],
+                         vgpr=k["vgpr"], accum_vgpr=k["accum_vgpr"], lds_static_bytes=k["lds_static_bytes"],
                          scratch_bytes=k["scratch_bytes"]))
         last_end = max(last_end, k["end"])
     return rows
@@ -1938,6 +1980,9 @@ def main():
     ap.add_argument("--parts-csv", help="per part, symbol and launch shape CSV (with --parts)")
     ap.add_argument("--parts-json", help="part totals JSON (with --parts)")
     ap.add_argument("--prefill-geometry", help="analyze_trace.py --symbol-geometry CSV: symbols' prefill workgroups")
+    ap.add_argument("--kernel-lds", action="append", default=[], metavar="PATH",
+                    help="LDS bytes per workgroup (static + dynamic) by kernel symbol, a JSON object or a Triton cache "
+                         "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
     if a.compare_traces:
@@ -2068,7 +2113,7 @@ def main():
     if a.parts:
         rules, pdefault, order = load_parts(spec)
         assign_parts(rows, rules, pdefault)
-        totals, summary, table = part_tables(rows, order, tax, a.cus, a.wall_us)
+        totals, summary, table = part_tables(rows, order, tax, a.cus, a.wall_us, ANALYZE_TRACE.kernel_lds(a.kernel_lds))
         if a.prefill_geometry:
             add_prefill_geometry(table, a.prefill_geometry)
         out += parts_markdown(totals, summary, table, order, a.top)
