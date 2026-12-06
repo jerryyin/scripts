@@ -26,6 +26,7 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            routing are not estimated
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
                     [--model NAME] [--kinds NAME,NAME] (only these kinds of the spec are filled and held)
+                    [--no-fill] (no fill phase: a build whose prefix cache keeps none of the filled prompts)
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
            MANAGE_SERVER_STATE_FILE, whose stderr_log is the default --log; the server must log every round:
@@ -1002,7 +1003,10 @@ class Driver:
         self.bank = Bank(a.tokenizer, a.corpus, a.corpus_max_bytes, a.bank, a.bank_seed, a.bank_block_tokens)
         self.phase("bank", t0, type="setup", **self.bank.describe())
         ids = self.route(fol)
-        self.fill(ids)
+        if a.no_fill:
+            self.phase("fill", time.time(), type="setup", skipped=True, requests=0, failed=0, prompt_tokens_total=0)
+        else:
+            self.fill(ids)
         by_name = {k["name"]: k for k in self.spec["kinds"]}
         stream = None
         try:
@@ -1188,6 +1192,9 @@ def main(argv=None):
     dr.add_argument("--stream-inflight", type=int, default=4,
                     help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
                          "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--no-fill", action="store_true",
+                    help="skip the fill: for a build whose prefix cache does not keep the filled prompts (the ramp "
+                         "then prefills every decode prompt itself; give a --ramp-timeout long enough for it)")
     dr.add_argument("--kinds", metavar="NAME,NAME",
                     help="drive only these kinds of the spec (its other kinds are neither filled nor held), e.g. one "
                          "kind held long under a kernel trace")

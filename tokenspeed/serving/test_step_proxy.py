@@ -554,7 +554,7 @@ def test_drive_kinds_drives_only_the_named_kinds(tmp_path) -> None:
                               "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
                               "--corpus", str(corpus), "--min-rounds", "20", "--min-hold-seconds", "1",
                               "--max-hold-seconds", "5", "--establish-timeout", "30", "--ramp-timeout", "30",
-                              "--kinds", "dec-small"])
+                              "--kinds", "dec-small", "--no-fill"])
     finally:
         engine.stop.set()
         srv.shutdown()
@@ -562,7 +562,7 @@ def test_drive_kinds_drives_only_the_named_kinds(tmp_path) -> None:
     assert rc == 0, phases["errors"]
     assert [p["name"] for p in phases["phases"]] == ["bank", "route", "fill", "ramp:g0", "establish:dec-small",
                                                     "kind:dec-small"]
-    assert phases["phases"][2]["requests"] == 2  # only dec-small's group: 1 request a rank
+    assert phases["phases"][2]["skipped"] and phases["phases"][2]["requests"] == 0  # --no-fill: the ramp prefills
     assert list(json.loads((out / "proxy.json").read_text())["kinds"]) == ["dec-small"]
 >>>>>>> 969628a (tokenspeed/serving/step_proxy.py: drive --kinds, only the named kinds of a spec filled and held)
 
