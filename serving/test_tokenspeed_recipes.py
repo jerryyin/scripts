@@ -368,6 +368,78 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
             assert_refused(self, recipe, env, says)
 
 
+class HostVariantTest(unittest.TestCase):
+    """RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL and RECIPE_GC_GEN0_THRESHOLD (the port's own variants; no
+    amd-tracking needed): each exports its TokenSpeed variable on every layout with the argv unchanged, named last in
+    variant and variant_id; off or default adds nothing; other values are refused; the server never inherits one of
+    the variables from the caller."""
+
+    VARIANTS = (
+        ({"RECIPE_NUMA_AFFINITY": "on"}, {"TOKENSPEED_ROCM_NUMA_AFFINITY": "1"}, {"numa_affinity": "on"}),
+        ({"RECIPE_GC_YOUNG_INTERVAL": "1"}, {"TOKENSPEED_GC_YOUNG_INTERVAL": "1"}, {"gc_young_interval": "1"}),
+        ({"RECIPE_GC_GEN0_THRESHOLD": "50000"}, {"TOKENSPEED_GC_GEN0_THRESHOLD": "50000"},
+         {"gc_gen0_threshold": "50000"}),
+        ({"RECIPE_NUMA_AFFINITY": "on", "RECIPE_GC_YOUNG_INTERVAL": "4", "RECIPE_GC_GEN0_THRESHOLD": "100000"},
+         {"TOKENSPEED_ROCM_NUMA_AFFINITY": "1", "TOKENSPEED_GC_YOUNG_INTERVAL": "4",
+          "TOKENSPEED_GC_GEN0_THRESHOLD": "100000"},
+         {"numa_affinity": "on", "gc_young_interval": "4", "gc_gen0_threshold": "100000"}),
+    )
+
+    def test_each_variant_exports_its_variable_and_is_named_last(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            off = {"RECIPE_NUMA_AFFINITY": "off", "RECIPE_GC_YOUNG_INTERVAL": "off",
+                   "RECIPE_GC_GEN0_THRESHOLD": "default"}
+            self.assertEqual(record(print_argv(recipe, off)), base, layout)
+            for env, exported, named in self.VARIANTS:
+                got = record(print_argv(recipe, env))
+                with self.subTest(layout=layout, env=env):
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], **exported})
+                    self.assertEqual(list(got["env"])[-len(exported):], list(exported))
+                    self.assertEqual(got["variant"], {**base["variant"], **named})
+                    self.assertEqual(got["variant_id"],
+                                     base["variant_id"] + "".join(f",{k}={v}" for k, v in named.items()))
+
+    def test_after_the_other_variants(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_NVTX": "on", "RECIPE_PREFIX_CACHING": "on"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_NUMA_AFFINITY": "on", "RECIPE_GC_YOUNG_INTERVAL": "1"}))
+        self.assertEqual(got["argv"], base["argv"])
+        self.assertEqual(got["variant_id"], base["variant_id"] + ",numa_affinity=on,gc_young_interval=1")
+        self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_ROCM_NUMA_AFFINITY": "1",
+                                      "TOKENSPEED_GC_YOUNG_INTERVAL": "1"})
+
+    def test_the_server_inherits_none_of_the_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
+            stub.chmod(0o755)
+            env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                   "TOKENSPEED_ROCM_NUMA_AFFINITY": "1", "TOKENSPEED_GC_YOUNG_INTERVAL": "7",
+                   "TOKENSPEED_GC_GEN0_THRESHOLD": "9", "RECIPE_GC_YOUNG_INTERVAL": "2"}
+            done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("TOKENSPEED_GC_YOUNG_INTERVAL=2\n", done.stdout)
+            self.assertNotIn("TOKENSPEED_ROCM_NUMA_AFFINITY", done.stdout)
+            self.assertNotIn("TOKENSPEED_GC_GEN0_THRESHOLD", done.stdout)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp2tp2.sh"
+        cases = [
+            ({"RECIPE_NUMA_AFFINITY": "1"}, "RECIPE_NUMA_AFFINITY=1: expected off or on"),
+            ({"RECIPE_GC_YOUNG_INTERVAL": "0"}, "RECIPE_GC_YOUNG_INTERVAL=0: expected off or a positive integer"),
+            ({"RECIPE_GC_YOUNG_INTERVAL": "on"}, "RECIPE_GC_YOUNG_INTERVAL=on: expected off or a positive integer"),
+            ({"RECIPE_GC_GEN0_THRESHOLD": "-1"},
+             "RECIPE_GC_GEN0_THRESHOLD=-1: expected 'default' or a positive integer"),
+        ]
+        for env, says in cases:
+            assert_refused(self, recipe, env, says)
+
+
 class PetitSubBatchVariantTest(unittest.TestCase):
     """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
     layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
