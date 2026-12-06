@@ -227,7 +227,12 @@ model and fit.
     requests (`--step-kinds-decode-edges`, the server's `--cudagraph-capture-sizes`) and its context bucket; mixed kinds
     `mix-dLO-HI-cCTX` by the ranks' median decode requests (`--step-kinds-mix-edges`) and the largest context (a Mix
     line's context is the rank's Decode lines' `avg_seq_len` interpolated in time, from Decode lines within
-    `--step-kinds-context-age-s`, default 300 s);
+    `--step-kinds-context-age-s`, default 300 s); with `--step-kinds-split-extend` a mixed kind's name also ends in
+    `-xall` (every rank extends) or `-xpart` (some rank only decodes: a prefill policy that lets each rank extend when
+    it has a prompt, such as the prefill-delay gate off, leaves the light ranks decoding beside the others' chunks), and
+    each mixed kind gives the count of extending ranks, per busiest-first position the share of its rounds in which that
+    position extends, and in the spec `extend_ranks` (the median count) and `extend_by_rank` (the positions that extend
+    most often, 1, beside the decode-only ones, 0), which `step_proxy.py` drives;
   - per class and kind: rounds, share of rank time, step ms p10/median/p90/mean, decode requests per rank (and on the
     busiest rank), their context, verify rows (`--verify-rows`, 6 for DSpark 5), prompt tokens computed per rank-step
     (`#new-token` less the verify rows) and prefill requests (`#new-seq`), running and queue; with
@@ -249,7 +254,7 @@ model and fit.
     and prefix hit share, and one without a decode context (no Decode line) their median prompt, each with its source
     named (a run without spans or Decode lines, such as the collapsed DEP8 baseline, whose kinds a proxy can then drive).
   Above interval 1 a logged round's gap can hold unlogged decode-only rounds (rounds x median step per class is printed).
-  Tests `test_step_kinds_*` on `fixtures/step-kinds/` (a cut of two ranks' lines and one span).
+  Tests `test_step_kinds_*` on `fixtures/step-kinds/` (a cut of two ranks' lines and one span) and synthetic lines.
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity
   (InferenceX's: 1 / the percentile of per-request ITL) from the step table and the achieved acceptance A
   (`clean_all` accepted tokens per round), over the requests of `--intvty-export` (default the run's
@@ -377,7 +382,10 @@ The ranks step in lockstep, so a round lasts as long as its busiest rank: a kind
 (written by `e2e_decompose.py --step-kinds`: per position the median over the kind's rounds of the i-th busiest rank's
 decode requests) puts entry i on rank i (`kind_decode_by_rank`), and a mixed rank's prompt target is the round's
 token budget less its own verify rows; without it every rank gets `decode_requests_per_rank`. `scale` resamples the
-profile to another rank count (busiest and least busy kept).
+profile to another rank count (busiest and least busy kept). A mixed kind's optional `extend_by_rank` (written by
+`e2e_decompose.py --step-kinds-split-extend`, in the same busiest-first order) marks the ranks that carry a prompt chunk
+(1) and those that only decode (0) (`kind_extend_by_rank`): drive starts the kind's stream on the extending ranks only,
+and a round matches when its rank writes its own line (Mix or Decode) and exactly `extend_ranks` ranks extend.
 `fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024, from
 round 9's step table), the tests' input.
 
@@ -422,7 +430,8 @@ round 9's step table), the tests' input.
   `e2e_decompose.py --step-kinds` times the spec's kinds, so the first round of a kind is not given the previous
   kind's time) checked against the kind (`round_matches`, `TOLERANCES`: line kind; decode
   rows within max(2, 10 %); prompt tokens within 25 % on mixed/prefill rounds; the Decode lines' context within 15 %;
-  every other rank in a Mix (Prefill) round with it, or no other rank prefilling beside a decode round), the step time
+  every other rank in a Mix (Prefill) round with it, or no other rank prefilling beside a decode round; a kind with
+  `extend_by_rank`: the rank's own line and exactly its extending ranks in the round), the step time
   p10/median/p90/mean over the matched rounds of all ranks, the matched fraction per rank, the composition achieved and
   each phase's wall time (with the lease wait and the server load from the job's records).
 - `estimate --spec SPEC (--before P.json ... --after P.json ... | --speedup KIND=S ...) [--touches KIND ...]`:

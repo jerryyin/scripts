@@ -1957,11 +1957,15 @@ def joint_class(ranks):
     return "prefill" if "prefill" in cls else "decode"
 
 
-def round_kind(rnd, decode_edges=STEP_KIND_DECODE_EDGES, mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0):
+def round_kind(rnd, decode_edges=STEP_KIND_DECODE_EDGES, mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0,
+               split_extend=None):
     """The kind name of one round: 'stall' when its time is above stall_ms (not a step: host or collective stalls);
     decode rounds 'dec-gE-cCTX' by the padded graph batch of the rank with the most requests (DP ranks step together, so
     the round lasts as long as its slowest rank) and that context bucket; mixed rounds 'mix-dLO-HI-cCTX' by the median
-    decode requests over the ranks and the largest context; 'prefill' for a round in which every row extends."""
+    decode requests over the ranks and the largest context; 'prefill' for a round in which every row extends.
+    split_extend (the window's rank count): a mixed kind's name ends in '-xall' when every one of those ranks extends
+    (a Prefill/Mix line) and '-xpart' when some rank only decodes or has no line (a prefill gate that lets each rank
+    extend when it has a prompt: the light ranks run out of prompts)."""
     if rnd["ms"] is not None and rnd["ms"] > stall_ms:
         return "stall"
     j = joint_class(rnd["ranks"]); xs = list(rnd["ranks"].values())
@@ -1969,8 +1973,38 @@ def round_kind(rnd, decode_edges=STEP_KIND_DECODE_EDGES, mix_edges=STEP_KIND_MIX
     if j == "decode":
         return f"dec-{_graph_bin(max(x['decode'] for x in xs), decode_edges)}-{_ctx_label(ctx)}"
     if j == "mixed":
-        return f"mix-{_mix_bin(statistics.median(x['decode'] for x in xs), mix_edges)}-{_ctx_label(ctx)}"
+        name = f"mix-{_mix_bin(statistics.median(x['decode'] for x in xs), mix_edges)}-{_ctx_label(ctx)}"
+        if split_extend:
+            name += "-xall" if _extending(xs) >= split_extend else "-xpart"
+        return name
     return "prefill"
+
+
+def _extending(xs):
+    return sum(1 for x in xs if x["class"] != "decode")
+
+
+def extend_rank_profile(rounds, nranks):
+    """Which ranks of a round extend (carry prompt tokens), in the decode_rank_profile order: per position i (0 = the
+    busiest rank by decode requests; ties in rank order; a rank without a line is a non-extending 0) the share of the
+    rounds in which that position extends, and the rounds per count of extending ranks."""
+    if not rounds or not nranks:
+        return [], {}
+    hits = [0] * nranks; counts = collections.Counter()
+    for r in rounds:
+        xs = [r["ranks"][k] for k in sorted(r["ranks"])]
+        xs = sorted(xs, key=lambda x: -x["decode"])[:nranks]
+        counts[_extending(xs)] += 1
+        for i, x in enumerate(xs):
+            hits[i] += x["class"] != "decode"
+    return [h / len(rounds) for h in hits], dict(sorted(counts.items()))
+
+
+def extend_by_rank(shares, n_extend):
+    """The positions a proxy lets extend: the n_extend positions that extend most often in the kind's rounds (ties to
+    the busier position), as 1 (a prompt stream on that rank) or 0 (decode rows only)."""
+    top = sorted(range(len(shares)), key=lambda i: (-shares[i], i))[:n_extend]
+    return [1 if i in top else 0 for i in range(len(shares))]
 
 
 def _dist(v):
@@ -2006,6 +2040,7 @@ def step_kind_summary(rounds, span_s, verify_rows=6, requests=None, nranks=None)
     ctx = [x["context"] for x in xs if x["decode"] and x["context"] is not None]
     pre = [x for x in xs if x["class"] != "decode"]
     cached = sum(x["cached_token"] for x in pre); computed = sum(x["prompt_tokens"] for x in pre)
+    ext_share, ext_rounds = extend_rank_profile(rounds, nranks)
     out = {"rounds": len(rounds), "time_s": sum(ms) / 1e3, "share_of_rank_time": sum(ms) / 1e3 / span_s,
            # rounds x median step: the share where a logged round's gap may hold unlogged rounds (interval > 1)
            "share_rounds_x_median": len(ms) * statistics.median(ms) / 1e3 / span_s if ms else 0.0,
@@ -2013,6 +2048,8 @@ def step_kind_summary(rounds, span_s, verify_rows=6, requests=None, nranks=None)
            "decode_requests_per_rank": _dist(dec),
            "decode_requests_max_rank": _dist([max(x["decode"] for x in r["ranks"].values()) for r in rounds]),
            "decode_requests_by_rank": decode_rank_profile(rounds, nranks),
+           "extend_ranks": _dist([_extending(r["ranks"].values()) for r in rounds]),
+           "extend_share_by_rank": ext_share, "extend_ranks_rounds": ext_rounds,
            "decode_context_tokens": _dist(ctx),
            "verify_rows_per_rank": _dist([verify_rows * d for d in dec]),
            "prefill_tokens_per_step": _dist([x["prompt_tokens"] for x in pre]) if pre else _dist([0]),
@@ -2134,14 +2171,15 @@ def trace_decode_share(trace, decode, prompt, verify_rows=6):
 
 def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
                mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
-               interval=1, kinds_from=None, max_context_age_s=300.0):
+               interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False):
     """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
     jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
     covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
     dispatch spread, rounds whose ranks' own classes differ), stability (each third of the window), the lag check (the
     gap after the first mixed round following a decode round, at lag 0 and 1: a decode-sized gap at lag 0 shows the
     one-round lag), and per mixed kind its decode rows' share of the step under the log model (the prompt tokens at the
-    window's prompt-only full-budget round cost per token; the rest of the step is the decode rows'). spans: OTLP span
+    window's prompt-only full-budget round cost per token; the rest of the step is the decode rows'). split_extend:
+    mixed kinds are also split by whether every rank extends (round_kind '-xall' / '-xpart'). spans: OTLP span
     records (scheduled, prompt, cached) to assign each prefilled request to the round that took its first chunk (the
     last round dispatched at or before its `scheduled` event, or the next non-decode round); finished: request_lines finished events (prompt and cached tokens of the window, by class
     only). kinds_from: another result's kind names, to give this window's shares of them (a cross-check)."""
@@ -2149,7 +2187,8 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
     span_s = window[1] - window[0]
     ranks = sorted({k for r in rounds for k in r["ranks"]})
     for r in rounds:
-        r["joint"] = joint_class(r["ranks"]); r["kind"] = round_kind(r, decode_edges, mix_edges, stall_ms)
+        r["joint"] = joint_class(r["ranks"])
+        r["kind"] = round_kind(r, decode_edges, mix_edges, stall_ms, len(ranks) if split_extend else None)
     req_by_round = collections.defaultdict(list)
     if spans is not None:
         starts = [r["ts"] for r in rounds]
@@ -2242,7 +2281,7 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
                                                   .replace("+00:00", "Z") for t in window],
            "span_s": span_s, "decode_log_interval": interval, "rounds_complete": interval == 1, "lag": lag,
            "tol_s": tol_s, "verify_rows": verify_rows, "stall_ms": stall_ms, "decode_edges": list(decode_edges),
-           "mix_edges": list(mix_edges), "accounted_share": sum(r["ms"] for r in rounds) / 1e3 / span_s,
+           "mix_edges": list(mix_edges), "split_extend": bool(split_extend), "accounted_share": sum(r["ms"] for r in rounds) / 1e3 / span_s,
            "classes": classes, "per_rank": per_rank, "kinds": kinds, "chosen": chosen, "coverage": cov,
            "coverage_target": coverage, "lockstep": lockstep, "thirds": thirds, "lag_check": lag_check,
            "decode_rows_log_model": model}
@@ -2273,7 +2312,10 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False, 
     share, a kind with decode requests but no Decode line to read a context from its decode context (their median
     prompt); each such kind names the source (prefill_prompt_source, decode_context_source). request_sample N: a mixed
     or prefill kind with request spans also lists prefill_request_sample, at most N of its prefilled requests' [prompt,
-    cached] pairs in scheduling order (request_sample), which a proxy's stream draws from."""
+    cached] pairs in scheduling order (request_sample), which a proxy's stream draws from. A result split by extension
+    (step_kinds split_extend) gives each mixed kind extend_ranks (the median count of extending ranks over its rounds),
+    extend_ranks_rounds, extend_share_by_rank (per busiest-first position) and extend_by_rank (extend_by_rank: the
+    extend_ranks positions that extend most often), which a proxy reads to put a prompt stream on those ranks only."""
     fin = res.get("finished_requests") if finished_fallback else None
     kinds = []
     for k in res["chosen"]:
@@ -2326,6 +2368,14 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False, 
                 "trace_attribution_upper": _r(trace["attribution_upper_share"], 3) if trace else None}
             if tm:
                 d["decode_rows_part_ms_traced"] = {p: _r(x, 2) for p, x in tm["parts_ms"].items()}
+            if res.get("split_extend") and v.get("extend_share_by_rank"):
+                n = len(v["extend_share_by_rank"])
+                e = int(round(v["extend_ranks"]["median"]))
+                e = min(max(e, 1), n - 1) if k.endswith("-xpart") else min(max(e, 1), n)
+                d["extend_ranks"] = e
+                d["extend_ranks_rounds"] = {str(c): x for c, x in v["extend_ranks_rounds"].items()}
+                d["extend_share_by_rank"] = [_r(x, 4) for x in v["extend_share_by_rank"]]
+                d["extend_by_rank"] = extend_by_rank(v["extend_share_by_rank"], e)
         if cross:
             d["cross_check_share"] = {lb: _r(c["shares_of_given_kinds"].get(k), 4) for lb, c in cross.items()}
             d["cross_check_step_ms_median"] = {lb: _r(c["step_ms_median_of_given_kinds"].get(k), 2)
@@ -2354,6 +2404,12 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False, 
             "stall_share": round(res["classes"]["stall"]["share_of_rank_time"], 4),
             "class_share": {c: round(res["classes"][c]["share_of_rank_time"], 4) for c in res["classes"]},
             "decode_rows_log_model": res["decode_rows_log_model"]}
+    if res.get("split_extend"):
+        spec["extend_rule"] = ("a mixed kind's extend_by_rank marks, busiest first as decode_requests_by_rank, the "
+                               "ranks that carry prompt tokens (1) and those that only decode (0): the extend_ranks "
+                               "positions that extended most often in the kind's rounds (extend_share_by_rank), "
+                               "extend_ranks the median count of extending ranks; '-xall' kinds extend on every rank, "
+                               "'-xpart' kinds on fewer")
     if trace:
         spec["trace_mix_split"] = trace
     return spec
@@ -2383,6 +2439,14 @@ def step_kinds_markdown(label, res):
         v = res["kinds"][k]
         out.append(row(("**" + k + "**") if k in res["chosen"] else k, v)
                    + f" {fmt(v.get('decode_rows_share_of_step_log_model'), '.3f')} |")
+    if res.get("split_extend"):
+        out += ["", "Extending ranks per chosen mixed kind (median count; rounds per count; share of rounds each "
+                "busiest-first position extends):", ""]
+        for k in res["chosen"]:
+            v = res["kinds"][k]
+            if v["class"] == "mixed":
+                out.append(f"- {k}: {fmt(v['extend_ranks']['median'], '.0f')}; {v['extend_ranks_rounds']}; "
+                           + ", ".join(f"{x:.3f}" for x in v["extend_share_by_rank"]))
     if not res["rounds_complete"]:
         out += ["", "Decode log interval above 1: a logged round's gap can hold unlogged decode-only rounds; rounds x "
                 "median step per class: " + ", ".join(f"{c} {v.get('share_rounds_x_median', 0.0):.4f}"
@@ -2438,7 +2502,7 @@ def main_step_kinds(a, ap):
                          edges(a.step_kinds_decode_edges), edges(a.step_kinds_mix_edges), a.step_kinds_stall_ms,
                          a.step_kinds_coverage, spans, finished, interval,
                          kinds_from=results[0]["chosen"] if results else None,
-                         max_context_age_s=a.step_kinds_context_age_s)
+                         max_context_age_s=a.step_kinds_context_age_s, split_extend=a.step_kinds_split_extend)
         res["log"] = lg; res["log_sha256"] = sha256(lg)
         if interval > 1:
             print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
@@ -2753,6 +2817,9 @@ def main():
     sk.add_argument("--step-kinds-context-age-s", type=float, default=300.0,
                     help="a Mix line's context comes from the rank's Decode lines no further than this away (else none)")
     sk.add_argument("--step-kinds-coverage", type=float, default=0.95, help="share of rank time the kinds cover")
+    sk.add_argument("--step-kinds-split-extend", action="store_true",
+                    help="also split mixed kinds by whether every rank extends ('-xall') or some only decode "
+                         "('-xpart'); the spec's mixed kinds then carry extend_by_rank (step_kinds_spec)")
     sk.add_argument("--step-kinds-trace", metavar="TRACE_JSON",
                     help="kernel_components.py --trace JSON of a traced run of the same build and load: the split "
                          "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split); "
