@@ -6,6 +6,7 @@ engine (recipes, configurations, the server job) is `serving/`'s; generic timing
 | Path | Contents |
 | --- | --- |
 | `amd-kernels/amd_kernels_bench.py` | Time vLLM's ROCm DeepSeek V4.1 kernels alone on one GPU, from the `amd_kernels` package the vLLM image ships without its benchmark scripts: `sparse-mla` (`amd_kernels.attention.sparse_mla_decode` at R requests x Q decode rows, 64 heads x 512, per-tensor E4M3 q and KV, a 128-row sliding window and 512 compressed rows spread over each row's history at a compression ratio; the shape of TokenSpeed's `dep8_decode` suite) and `indexer --mode dense\|source\|consumer` (`indexer_mxfp4_h32_d128_top512`'s `indexer_topk` / with candidates / `indexer_candidate_topk` on the package's `random_inputs`, `--entries` per request, `--max-ctx` the launch bound). Graph replay with an untimed L2 flush before each, CUDA/HIP events, through `profiling/dist_timing.py`; JSON with p50 (the sample at rank n // 2), min, max, every sample (us), the shape (`mla_layout` / `indexer_layout`) and the runtime. `--cache-dir DIR` puts `HOME`, `XDG_CACHE_HOME`, `FLYDSL_AUTOTUNE_CACHE_DIR` and `TRITON_CACHE_DIR` below DIR. Runs with the image runtime's Python (`serving/prepare_runtime.py --kind image --engine vllm`, then `source runtime.env`, `$RT_PYTHON`) on a leased GPU; also the program under `profiling/prof.sh trace` / `att`. Test: `test_amd_kernels_bench.py` (CPU: parsing, `--help` without torch, the shape arithmetic) |
+| `eplb/expert_plan.py` | Read a vLLM DeepSeek V4.1 expert placement plan (EPLB), the `.npz` with `phys2log` [layers, slots] vLLM's image ships (e.g. `vllm/models/deepseek_v41/amd/configs/expert_plan_S49.npz`): `replicas PLAN.npz [--json OUT]` prints the plan's layers, experts and slots and, per distinct histogram (most layers first), how many layers have it as `{replicas: experts}`; `read_plan` and `replica_histograms` are importable for other jobs on the format. numpy only, no GPU, no vLLM. Test: `test_expert_plan.py` |
 
 Example (DEP8 C=1024 decode: 83 requests x 6 rows, context 196,608; the indexer's dense layer at ratio 2 of a
 1,048,576-token model length):
@@ -19,3 +20,11 @@ source "$RT/runtime.env"
 ```
 
 Tests: `cd vllm/amd-kernels && python3 -m pytest -q test_amd_kernels_bench.py` (no GPU).
+
+Replicas per expert of vLLM's shipped plan (copied out of the image the plan belongs to):
+
+```bash
+python3 vllm/eplb/expert_plan.py replicas expert_plan_S49.npz --json replicas.json
+```
+
+Tests: `cd vllm/eplb && python3 -m pytest -q test_expert_plan.py` (no GPU).
