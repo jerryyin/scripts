@@ -110,7 +110,11 @@ CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and 
 decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue
 (`--swa-only`: no global reader; `--no-rope`: plain); its JIT launches become `warmup()` and its CUDA-device
 check sees CPU tensors as device tensors, and it prints the grid, VGPRs, AGPRs, SGPRs, spills, scratch, LDS,
-occupancy and MFMA count.
+occupancy and MFMA count. `--waves` compiles the opt-in eight-wave kernel instead (`selected_waves.py`,
+`gluon_dsv41_selected_attention_waves_gfx950`, the launch with `waves=True`; a tree without it says so and exits),
+and the printed `name=` says which kernel was compiled (the eight-wave one also when TokenSpeed's
+`TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
+does not admit the shape).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config` (46671ec2c and later on `users/jerryyin/ep4-beats-tp4`; upstream main has none,
 and the tool says so and exits). `compile_check.py compare A.s B.s` is generic: it compares the
@@ -127,6 +131,8 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel mxfp8_decode --mnk 6,5120,4096
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel dsv41_selected --rows 768 --heads 64 --asm-out selected.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel dsv41_selected --rows 768 --heads 64 --waves --asm-out selected-waves.s
 ```
 
 `compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic

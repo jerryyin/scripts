@@ -5,7 +5,7 @@ resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
-                           [--rows R] [--heads H] [--no-rope] [--swa-only]   (dsv41_selected only)
+                           [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves]   (dsv41_selected only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
@@ -32,7 +32,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                (default 64) with 128 SWA and 512 global slots a row (--swa-only: no global reader) and
                                the RoPE epilogue (64 dims; --no-rope: none); the launcher's device checks are skipped
                                (CPU tensors). Prints the grid, VGPRs, AGPRs, SGPRs, spills, scratch, LDS, occupancy
-                               and the MFMA instruction count
+                               and the MFMA instruction count. --waves: the opt-in eight-wave DMA-ring kernel
+                               (selected_waves.py, gluon_dsv41_selected_attention_waves_gfx950) the launcher runs with
+                               waves=True, where the tree has it (the tool says so and exits where it does not)
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4; upstream main has none; compile says so and exits), the opt-in kernels the
 commits that add them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
@@ -227,13 +229,24 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
                  "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
 
 
-def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True, has_global: bool = True):
+def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True, has_global: bool = True,
+                            waves: bool = False):
     """The selected attention as its launcher launches it, with every JIT launch replaced by warmup() (compile
     only) and the launcher's CUDA-device check bypassed: CPU tensors of the decode shape (128 SWA + 512 global
     slots a row, page-planar caches of 16 pages). Reports the main kernel (the split reduce, when the shape
-    launches one, is compiled too but not reported)."""
+    launches one, is compiled too but not reported). ``waves``: launch with waves=True, i.e. the eight-wave kernel of
+    selected_waves.py where the launcher's plan admits the shape. The eight-wave kernel is compile-only wherever the
+    tree has it, so a launch TokenSpeed's switch (TOKENSPEED_DSV41_SELECTED_WAVES=1) sends there compiles too; the
+    reported name says which kernel ran."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
+    modules = [sel]
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected_waves as selw
+        modules.append(selw)
+    except ImportError as e:
+        if waves:
+            raise SystemExit(f"compile_check.py --waves needs a TokenSpeed with selected_waves.py: {e}")
     compiled = {}
 
     class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
@@ -263,23 +276,28 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     sink = cpu(torch.zeros((heads,), dtype=torch.float32))
     positions = cpu(torch.zeros((rows,), dtype=torch.int64)) if rope else None
     cos_sin = cpu(torch.zeros((4096, 64), dtype=torch.float32)) if rope else None
-    names = ["gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950"]
-    saved = {n: getattr(sel, n) for n in names}
-    for n in names:
-        setattr(sel, n, _Warmup(saved[n], n))
+    names = ["gluon_dsv41_selected_attention_waves_gfx950", "gluon_dsv41_selected_attention_gfx950",
+             "gluon_dsv41_selected_attention_reduce_gfx950"]
+    saved = {}
+    for m in modules:
+        for n in names:
+            if hasattr(m, n):
+                saved[(m, n)] = getattr(m, n)
+                setattr(m, n, _Warmup(saved[(m, n)], n))
     t0 = time.time()
     try:
         sel.launch_gluon_dsv41_selected_attention_gfx950(
             q, swa, swa_slots, swa_lens, glob, g_slots, g_lens, sink, 512 ** -0.5, None, 256, None, None, None,
-            rope_positions=positions, rope_cos_sin=cos_sin)
+            rope_positions=positions, rope_cos_sin=cos_sin, **({"waves": True} if waves else {}))
     finally:
-        for n, k in saved.items():
-            setattr(sel, n, k)
-    k_, grid = compiled[names[0]]
+        for (m, n), k in saved.items():
+            setattr(m, n, k)
+    main = next(n for n in names if n in compiled and "reduce" not in n)
+    k_, grid = compiled[main]
     asm = k_.asm["amdgcn"]
     res = _resources(asm)
-    return asm, {"kernel": "dsv41_selected", "rows": rows, "heads": heads, "rope": rope, "global": has_global,
-                 "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1),
+    return asm, {"kernel": "dsv41_selected", "name": main, "rows": rows, "heads": heads, "rope": rope,
+                 "global": has_global, "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1),
                  **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
                                         "scratch_bytes", "occupancy_waves_per_simd")},
                  "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm)),
@@ -405,6 +423,7 @@ def main(argv=None) -> int:
     c.add_argument("--heads", type=int, default=None, help="dsv41_selected: query heads (default 64)")
     c.add_argument("--no-rope", action="store_true", help="dsv41_selected: no RoPE epilogue")
     c.add_argument("--swa-only", action="store_true", help="dsv41_selected: no global reader")
+    c.add_argument("--waves", action="store_true", help="dsv41_selected: the opt-in eight-wave kernel")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -456,13 +475,15 @@ def main(argv=None) -> int:
         ap.error(f"--mnk and --config apply to --kernel mxfp8_decode only, not {a.kernel}")
     if a.config is not None and len(a.config) != 8:
         ap.error("--config takes 8 ints")
-    if a.kernel != "dsv41_selected" and (a.rows is not None or a.heads is not None or a.no_rope or a.swa_only):
-        ap.error(f"--rows, --heads, --no-rope and --swa-only apply to --kernel dsv41_selected only, not {a.kernel}")
+    if a.kernel != "dsv41_selected" and (a.rows is not None or a.heads is not None or a.no_rope or a.swa_only
+                                         or a.waves):
+        ap.error(f"--rows, --heads, --no-rope, --swa-only and --waves apply to --kernel dsv41_selected only, "
+                 f"not {a.kernel}")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-    selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only}
-                if a.kernel == "dsv41_selected" else None)
+    selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
+                 "waves": a.waves} if a.kernel == "dsv41_selected" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
