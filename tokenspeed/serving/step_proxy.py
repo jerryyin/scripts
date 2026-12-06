@@ -25,7 +25,7 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            a rank (default: the spec's prompt-only full-budget round, decode_rows_log_model); ramps, the bank and
            routing are not estimated
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
-                    [--model NAME]
+                    [--model NAME] [--kinds NAME,NAME] (only these kinds of the spec are filled and held)
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
            MANAGE_SERVER_STATE_FILE, whose stderr_log is the default --log; the server must log every round:
@@ -1154,6 +1154,9 @@ def main(argv=None):
     dr.add_argument("--stream-inflight", type=int, default=4,
                     help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
                          "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--kinds", metavar="NAME,NAME",
+                    help="drive only these kinds of the spec (its other kinds are neither filled nor held), e.g. one "
+                         "kind held long under a kernel trace")
     dr.add_argument("--stream-median", action="store_true",
                     help="every stream request at the kind's median prompt and prefix-hit share, even when the spec "
                          "has a prefill_request_sample (default: draw from the sample)")
@@ -1207,6 +1210,12 @@ def main(argv=None):
             ap.error("drive needs --base-url and --log (or SERVER_BASE_URL and MANAGE_SERVER_STATE_FILE)")
         if a.bank == "source" and not a.corpus:
             ap.error("drive --bank source needs --corpus")
+        if a.kinds:
+            want = [x for x in a.kinds.split(",") if x]
+            unknown = sorted(set(want) - {k["name"] for k in spec["kinds"]})
+            if unknown:
+                ap.error(f"--kinds: {unknown} not in the spec")
+            spec = dict(spec, kinds=[k for k in spec["kinds"] if k["name"] in want])
         d = Driver(a, spec)
         d.run()
         with open(os.path.join(a.out, "phases.json")) as fh:

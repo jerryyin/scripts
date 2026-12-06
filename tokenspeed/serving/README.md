@@ -366,7 +366,8 @@ round 9's step table), the tests' input.
 
 - `drive --spec SPEC --out DIR --tokenizer CKPT (--corpus PATH | --bank agentx)` runs as a measured client of `manage_server.py run`
   (`SERVER_BASE_URL`, `MANAGE_SERVER_STATE_FILE`'s `stderr_log`), against a server started with the full run's
-  configuration and `RECIPE_DECODE_LOG_INTERVAL=1`, phases in `DIR/phases.json`, result in `DIR/proxy.json`:
+  configuration and `RECIPE_DECODE_LOG_INTERVAL=1`, phases in `DIR/phases.json`, result in `DIR/proxy.json`
+  (`--kinds NAME,NAME` drives only those kinds, e.g. one held long under a kernel trace):
   - route: TokenSpeed's recipes with `RECIPE_SESSION_AFFINITY=correlation-id` start SMG with `--grouped-dp-sticky
     hash --routing-key-headers x-correlation-id` (one ID, one rank); probe requests find one ID per rank by the rank
     whose batch line each probe made;
