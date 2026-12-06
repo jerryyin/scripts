@@ -11,7 +11,7 @@ so a round lasts as long as its busiest rank: a kind's decode_requests_by_rank (
 --step-kinds writes it) gives the decode requests of each rank, busiest first, and the proxy puts entry i on rank i
 (kind_decode_by_rank); without it every rank gets decode_requests_per_rank.
 
-usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
+usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [--kinds NAME,NAME]
            the spec on another layout: per-rank values are kept (a kind is per rank), decode_requests_by_rank is
            resampled to the new rank count (resample_profile: the busiest and least busy rank kept, linear between),
            the layout is replaced and the source named (scaled_from); e.g. a DEP8 spec as a DP4EP4 screen
@@ -200,14 +200,27 @@ def resample_profile(prof, n):
     return out
 
 
-def scale_spec(spec, dp, ep, gpus, source=None):
+def scale_spec(spec, dp, ep, gpus, source=None, uniform=False, kinds=None):
+    """The spec on another layout (per-rank values kept, rank profiles resampled); uniform drops every kind's
+    decode_requests_by_rank, so each rank gets the kind's decode_requests_per_rank (the median rank's): the
+    composition a build that does not pin a request to a rank (its requests spread evenly over the ranks) can hold;
+    kinds keeps only the named kinds (their shares unchanged)."""
     out = json.loads(json.dumps(spec))
     out["scaled_from"] = {"layout": spec["layout"], "source": source,
                           "rule": "per-rank values kept; decode_requests_by_rank resampled to the new rank count "
-                                  "(busiest and least busy kept); layout replaced (a screen of per-rank work)"}
+                                  "(busiest and least busy kept); layout replaced (a screen of per-rank work)"
+                                  + ("; uniform: every rank at the kind's decode_requests_per_rank" if uniform else "")
+                                  + (f"; kinds kept: {','.join(kinds)}" if kinds else "")}
     out["layout"] = {"dp": dp, "ep": ep, "gpus": gpus}
+    if kinds:
+        unknown = sorted(set(kinds) - {k["name"] for k in out["kinds"]})
+        if unknown:
+            raise SystemExit(f"scale --kinds: {unknown} not in the spec")
+        out["kinds"] = [k for k in out["kinds"] if k["name"] in kinds]
     for k in out["kinds"]:
-        if k.get("decode_requests_by_rank"):
+        if uniform:
+            k.pop("decode_requests_by_rank", None)
+        elif k.get("decode_requests_by_rank"):
             k["decode_requests_by_rank"] = resample_profile(k["decode_requests_by_rank"], dp)
     return out
 
@@ -1158,6 +1171,10 @@ def main(argv=None):
     sc.add_argument("--ep", type=int, required=True)
     sc.add_argument("--gpus", type=int, required=True)
     sc.add_argument("--out", required=True)
+    sc.add_argument("--uniform", action="store_true",
+                    help="every rank at the kind's decode_requests_per_rank (no busiest-first profile): for a build "
+                         "that spreads requests evenly over its ranks instead of pinning them")
+    sc.add_argument("--kinds", metavar="NAME,NAME", help="keep only these kinds")
     pl = sub.add_parser("plan")
     pl.add_argument("spec")
     pl.add_argument("--context-tol", type=float, default=0.10)
@@ -1234,7 +1251,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.mode == "scale":
         spec = load_spec(a.spec)
-        out = scale_spec(spec, a.dp, a.ep, a.gpus, {"file": os.path.basename(a.spec), "sha256": sha256_file(a.spec)})
+        out = scale_spec(spec, a.dp, a.ep, a.gpus, {"file": os.path.basename(a.spec), "sha256": sha256_file(a.spec)},
+                         a.uniform, [x for x in (a.kinds or "").split(",") if x] or None)
         with open(a.out, "w") as fh:
             json.dump(out, fh, indent=1)
             fh.write("\n")
