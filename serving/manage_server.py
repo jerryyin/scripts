@@ -85,6 +85,13 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - Lease grace (LEASE_GRACE_RULE): under gpu-lease (GPU_LEASE_GRACE_FILE), a client of run with a deadline or a stall
   watchdog touches the grace file every LEASE_GRACE_REFRESH_SECONDS while it runs, so a client post-processing after
   its profile with the server idle is not stopped by the lease's idle watchdog (the client's lease_grace record).
+- run --server-profile A,B [--server-profile-dir DIR] (SERVER_PROFILE_RULE) frames each measured client's admission
+  window with a server profile: POST /start_profile {"activities": [A, B], "output_dir": DIR/<measure name>} once the
+  window is open, before the client, and POST /stop_profile after the client on every exit (success, failure,
+  deadline, signal, the server's death), before the window stops; e.g. EXPERT_LOAD on a TokenSpeed server started
+  with RECIPE_EXPERT_LOAD_RECORD=on records the expert load over a real AgentX hour. The calls are
+  serving/server_profile.py's (step_proxy.py drive --profile-activities posts the same); both calls and their times are
+  in the client's server_profile record and run.json server_profile; with --config they reach the emitted job.
 """
 
 from __future__ import annotations
@@ -154,6 +161,16 @@ MATRIX_PATH = AMD_SCRIPTS_DIR / "run_evalscope_matrix.py"
 # file, on 127.0.0.1:<server port + OTLP_SINK_PORT_OFFSET> with --config (the recipes' block: +1 metrics or engine, +2
 # router metrics, +3 SGLang NCCL), its spans in the run directory's OTLP_SINK_FILES.
 OTLP_SINK_PATH = Path(__file__).resolve().parent / "otlp_sink.py"
+# run --server-profile (SERVER_PROFILE_RULE): the control calls' one owner beside this file, loaded when the option is
+# given (a copy of this file in amd-tracking's place has none and never needs it).
+SERVER_PROFILE_PATH = Path(__file__).resolve().parent / "server_profile.py"
+SERVER_PROFILE_DIR = "server-profile"  # the default --server-profile-dir, below --run-dir
+SERVER_PROFILE_RULE = (
+    "run --server-profile A,B: for each measured client, POST /start_profile {activities, output_dir: "
+    "<server-profile-dir>/<measure>} after its admission window opens and before the client starts (a start other "
+    "than HTTP 200 skips the client: rc None, skipped server-profile-start-failed), POST /stop_profile after the "
+    "client on every exit path, before the window stops (a stop other than HTTP 200 is recorded as not ok)"
+)
 OTLP_SINK_PORT_OFFSET = 4
 OTLP_SINK_FILES = {"spans": "otlp-traces.jsonl", "stats": "otlp-sink.json", "log": "otlp-sink.log"}
 OTLP_SINK_RULE = ("run --otlp-sink HOST:PORT starts serving/otlp_sink.py in its own process group before the server "
@@ -420,6 +437,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "RUN_DIR/otlp-traces.jsonl); with --config the address may be left out (127.0.0.1:<server port + "
         f"{OTLP_SINK_PORT_OFFSET}>) and the recipe gets RECIPE_OTLP_TRACES_ENDPOINT=http://HOST:PORT/v1/traces",
     )
+    run.add_argument(
+        "--server-profile",
+        metavar="A,B",
+        help="frame each measured client's admission window with a server profile of these activities (e.g. "
+        "EXPERT_LOAD): POST /start_profile once the window opens, /stop_profile when the client ends, on every exit "
+        "(SERVER_PROFILE_RULE; serving/server_profile.py); both calls in run.json server_profile and the client's "
+        "record; with --config written into the emitted job",
+    )
+    run.add_argument(
+        "--server-profile-dir",
+        type=Path,
+        help=f"with --server-profile: the profiles' directory, one subdirectory per measured client (default "
+        f"RUN_DIR/{SERVER_PROFILE_DIR})",
+    )
     run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
     run.add_argument(
         "--deadline-utc",
@@ -498,6 +529,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          f"{OTLP_SINK_PORT_OFFSET}>)")
         if args.otlp_sink != "auto" and not re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]{1,5}", args.otlp_sink):
             parser.error(f"--otlp-sink {args.otlp_sink}: expected HOST:PORT")
+    if args.command == "run" and args.server_profile_dir is not None and not args.server_profile:
+        parser.error("--server-profile-dir needs --server-profile")
+    if args.command == "run" and args.server_profile is not None and not [
+        x for x in args.server_profile.split(",") if x.strip()
+    ]:
+        parser.error("--server-profile needs at least one activity, e.g. EXPERT_LOAD")
     if args.command == "run" and args.config is None:
         missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
         if missing:
@@ -1779,13 +1816,23 @@ def _run_measured(
         ],
     )
     client: dict[str, object] = {"index": index, "command": command}
+    profile = None
     try:
-        client = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
+        profile = _server_profile_start(args, name, environment)
+        if profile is not None:
+            measured["server_profile"] = profile
+        if profile is not None and not profile["start"]["ok"]:
+            client = {"index": index, "command": command, "rc": None, "skipped": "server-profile-start-failed",
+                      "started_at": utc_now(), "finished_at": utc_now()}
+        else:
+            client = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
     except RunInterrupted as interrupted:
         if len(interrupted.args) > 1:
             client = interrupted.args[1]
         raise
     finally:
+        if profile is not None and profile["start"]["ok"]:
+            profile["stop"] = _server_profile().stop(environment["SERVER_BASE_URL"], profile["start"]["output_dir"])
         if measured["window_start_rc"] == 0:
             measured["window_stop_rc"] = logged(
                 "window-stop", [*window, "stop", "--out", str(window_dir)]
@@ -1858,6 +1905,36 @@ def _run_measured(
             )
         client.update(measured)
     return client
+
+
+def _server_profile():
+    """serving/server_profile.py, loaded on first use (run --server-profile)."""
+    global SERVER_PROFILE
+    if SERVER_PROFILE is None:
+        spec = importlib.util.spec_from_file_location("server_profile", SERVER_PROFILE_PATH)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load the server profile calls: {SERVER_PROFILE_PATH}")
+        SERVER_PROFILE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(SERVER_PROFILE)
+    return SERVER_PROFILE
+
+
+SERVER_PROFILE = None
+
+
+def _server_profile_dir(args: argparse.Namespace) -> Path:
+    given = getattr(args, "server_profile_dir", None)
+    return (given if given is not None else args.run_dir / SERVER_PROFILE_DIR).resolve()
+
+
+def _server_profile_start(args: argparse.Namespace, name: str, environment: dict[str, str]) -> dict | None:
+    """--server-profile: POST /start_profile into <dir>/<measure name>; None without the option."""
+    if not getattr(args, "server_profile", None):
+        return None
+    start = _server_profile().start(
+        environment["SERVER_BASE_URL"], args.server_profile, str(_server_profile_dir(args) / name)
+    )
+    return {"activities": start["activities"], "output_dir": start["output_dir"], "start": start}
 
 
 def _window_roots(args: argparse.Namespace) -> list[str]:
@@ -2439,6 +2516,13 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                         client["point"]["after_stop"] = "KFD owners left after the stop"
                         client["point_admissible"] = False
         label_warmup_points(summary["clients"], args)
+        if getattr(args, "server_profile", None):
+            summary["server_profile"] = {
+                "activities": [x.strip() for x in args.server_profile.split(",") if x.strip()],
+                "dir": str(_server_profile_dir(args)),
+                "rule": SERVER_PROFILE_RULE,
+                "measures": {c["measure"]: c["server_profile"] for c in summary["clients"] if c.get("server_profile")},
+            }
         summary["points"] = [c["point"] for c in summary["clients"] if c.get("point")]
         if args.gpu_processes_command:
             summary["gpu_processes_after"] = _shell_output(args.gpu_processes_command)
@@ -3377,6 +3461,10 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     argv += ["--tokenspeed-source", str(source)]
     if sink_listen is not None:
         argv += ["--otlp-sink", sink_listen, "--measure-tool", str(OTLP_SINK_PATH)]
+    if getattr(args, "server_profile", None):
+        profile_dir = absolute(args.server_profile_dir) if args.server_profile_dir else run_dir / SERVER_PROFILE_DIR
+        argv += ["--server-profile", args.server_profile, "--server-profile-dir", str(profile_dir),
+                 "--measure-tool", str(SERVER_PROFILE_PATH)]
     if getattr(args, "tokenspeed_commit", None):
         argv += ["--tokenspeed-commit", args.tokenspeed_commit]
     if getattr(args, "require_tokenspeed_commit", None):
@@ -3580,6 +3668,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         }
     if warm:
         meta["client_warmup_requests"] = warm
+    if getattr(args, "server_profile", None):
+        meta["server_profile"] = {"activities": args.server_profile, "dir": argv[argv.index("--server-profile-dir") + 1],
+                                  "rule": SERVER_PROFILE_RULE}
     if sink_listen is not None:
         meta["otlp_sink"] = {"listen": sink_listen, "endpoint": overrides["RECIPE_OTLP_TRACES_ENDPOINT"],
                              "spans": str(run_dir / OTLP_SINK_FILES["spans"]), "rule": OTLP_SINK_RULE}

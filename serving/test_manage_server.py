@@ -704,6 +704,144 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertEqual([c.get("point", {}).get("warmup") for c in clients],
                              ["per-lane-3", "infx-fast", None, None])
 
+    def profile_server_run(self, tmp: Path, *extra: str, start_status: int = 200) -> tuple[subprocess.CompletedProcess, dict, list]:
+        """run (no --config) against a stand-in server answering /health, /start_profile and /stop_profile: it logs
+        each control call with its payload and, on a stop, writes one record a rank into the profile's output_dir."""
+        sys.path.insert(0, str(HERE))
+        try:
+            from test_reference_recipes import free_port
+        finally:
+            sys.path.pop(0)
+        topology, processes, proc, drm = tmp / "topology", tmp / "processes", tmp / "proc", tmp / "drm"
+        for path in (topology, processes, proc, drm):
+            path.mkdir()
+        for ordinal in range(2):
+            node = topology / str(ordinal + 2)
+            node.mkdir()
+            (node / "gpu_id").write_text(f"{1000 + ordinal}\n")
+            (node / "properties").write_text(f"location_id {ordinal * 4096}\n")
+        port, calls = free_port(), tmp / "calls.jsonl"
+        (tmp / "fake_server.py").write_text(
+            "import http.server, json, os, sys, time\n"
+            "port, calls, start_status = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])\n"
+            "state = {}\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def reply(self, status):\n"
+            "        self.send_response(status); self.end_headers(); self.wfile.write(b'{}')\n"
+            "    def do_GET(self):\n"
+            "        self.reply(200)\n"
+            "    def do_POST(self):\n"
+            "        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length') or 0)) or b'{}')\n"
+            "        with open(calls, 'a') as f:\n"
+            "            f.write(json.dumps({'path': self.path, 'body': body, 't': time.time()}) + '\\n')\n"
+            "        if self.path == '/start_profile':\n"
+            "            state['dir'] = body['output_dir']\n"
+            "            return self.reply(start_status)\n"
+            "        if self.path == '/stop_profile':\n"
+            "            for r in range(2):\n"
+            "                open(os.path.join(state['dir'], f'p-DP{r}.expert-load.pt'), 'wb').write(b'x')\n"
+            "        self.reply(200)\n"
+            "    def log_message(self, *a): pass\n"
+            "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n")
+        command = tmp / "server.sh"
+        command.write_text(f"#!/usr/bin/env bash\n: \"$GPU_IDS\"\nexec {shlex.quote(sys.executable)} {shlex.quote(str(tmp / 'fake_server.py'))} "
+                           f"{port} {shlex.quote(str(calls))} {start_status}\n")
+        command.chmod(0o755)
+        # measurement_record.py's begin and finish list the GPU processes with `amd-smi process --json`: a stub first
+        # on PATH answers it (no process), so the test queries no GPU; its calls are logged
+        stubs = tmp / "bin"
+        stubs.mkdir()
+        (stubs / "amd-smi").write_text(f"#!/usr/bin/env bash\necho \"$*\" >> {shlex.quote(str(tmp / 'smi.log'))}\n"
+                                       "echo '[]'\n")
+        (stubs / "amd-smi").chmod(0o755)
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp),
+               "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"}
+        done = subprocess.run(
+            [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file", str(tmp / "state.json"),
+             "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"),
+             "--health-url", f"http://127.0.0.1:{port}/health", "--timeout-seconds", "60", "--poll-seconds", "0.1",
+             "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root", str(proc),
+             "--drm-root", str(drm), "--gpu-count", "2", "--gpu-ids", "0", "1", "--gpu-poll-seconds", "0.1",
+             "--gpu-timeout-seconds", "2", "--host-memory-need-bytes", "0", "--run-dir", str(tmp / "run"),
+             "--stop-grace-seconds", "10", *extra, "--execute"],
+            env=env, text=True, capture_output=True, timeout=300)
+        summary = json.loads((tmp / "run" / "run.json").read_text())
+        logged = [json.loads(line) for line in calls.read_text().splitlines()] if calls.is_file() else []
+        return done, summary, logged
+
+    def test_server_profile_frames_each_measured_clients_window_on_every_exit(self) -> None:
+        """run --server-profile EXPERT_LOAD: /start_profile once a measured client's window is open (output_dir
+        DIR/<measure>), /stop_profile when the client ends, also when it fails; an unmeasured client gets none; both
+        calls and their times are in the client's record and run.json server_profile."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            prof = tmp / "prof"
+            done, summary, calls = self.profile_server_run(
+                tmp, "--keep-going", "--client-command", "true", "--measure", "hour=sleep 1",
+                "--measure", "broken=exit 3", "--server-profile", "EXPERT_LOAD", "--server-profile-dir", str(prof))
+            self.assertEqual(summary["status"], "client-failed", done.stderr[-3000:])
+            self.assertTrue(summary["stop"]["process_group_empty"])
+            self.assertEqual([(c["path"], c["body"]) for c in calls], [
+                ("/start_profile", {"activities": ["EXPERT_LOAD"], "output_dir": str(prof / "hour")}),
+                ("/stop_profile", {}),
+                ("/start_profile", {"activities": ["EXPERT_LOAD"], "output_dir": str(prof / "broken")}),
+                ("/stop_profile", {})])
+            clients = summary["clients"]
+            self.assertNotIn("server_profile", clients[0])
+            for client, rc in zip(clients[1:], (0, 3)):
+                record = client["server_profile"]
+                self.assertEqual(client["rc"], rc)
+                self.assertEqual((record["start"]["status"], record["stop"]["status"]), (200, 200))
+                self.assertEqual(record["stop"]["files"], ["p-DP0.expert-load.pt", "p-DP1.expert-load.pt"])
+                # the profile frames the client: start before it, stop after it (run.json's times are whole seconds)
+                self.assertLessEqual(record["start"]["answered_at"][:19], client["started_at"][:19])
+                self.assertGreaterEqual(record["stop"]["requested_at"][:19], client["finished_at"][:19])
+            top = summary["server_profile"]
+            self.assertEqual((top["activities"], top["dir"], sorted(top["measures"])),
+                             (["EXPERT_LOAD"], str(prof), ["broken", "hour"]))
+            self.assertEqual(top["measures"]["hour"], clients[1]["server_profile"])
+
+    def test_a_refused_server_profile_skips_its_client_and_no_option_posts_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            done, summary, calls = self.profile_server_run(
+                tmp, "--measure", "hour=sleep 30", "--server-profile", "EXPERT_LOAD", start_status=400)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual(summary["status"], "client-failed")
+            self.assertEqual([c["path"] for c in calls], ["/start_profile"])
+            client = summary["clients"][0]
+            self.assertEqual((client["rc"], client["skipped"]), (None, "server-profile-start-failed"))
+            self.assertEqual(client["server_profile"]["start"]["status"], 400)
+            self.assertNotIn("stop", client["server_profile"])
+            self.assertEqual(summary["server_profile"]["dir"], str(tmp / "run" / "server-profile"))
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            done, summary, calls = self.profile_server_run(tmp, "--measure", "hour=true")
+            self.assertEqual(summary["status"], "ok", done.stderr[-3000:])
+            self.assertEqual(calls, [])
+            self.assertNotIn("server_profile", summary)
+            self.assertNotIn("server_profile", summary["clients"][0])
+
+    def test_server_profile_reaches_the_emitted_job_only_when_given(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke-agentic-c256",
+                             "--server-profile", "EXPERT_LOAD")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertIn(f" --server-profile EXPERT_LOAD \\\n  --server-profile-dir {(tmp / 'run' / 'server-profile').resolve()} "
+                          f"\\\n  --measure-tool {HERE / 'server_profile.py'} ", job)
+            self.assertIn(f"  {HERE / 'server_profile.py'}\n", job)  # its hash is checked when the job starts
+            self.assertEqual(json.loads(done.stdout)["server_profile"]["activities"], "EXPERT_LOAD")
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke-agentic-c256")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("server-profile", (tmp / "job.sh").read_text())
+            self.assertNotIn("server_profile", json.loads(done.stdout))
+            refused = subprocess.run([sys.executable, str(PORT), "run", "--server-profile-dir", str(tmp)],
+                                     env={**os.environ, "AMD_TRACKING_ROOT": str(AMD)}, text=True, capture_output=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("--server-profile-dir needs --server-profile", refused.stderr)
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
