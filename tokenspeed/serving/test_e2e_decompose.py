@@ -1383,3 +1383,20 @@ def test_step_kinds_spec_finished_fallback() -> None:
     assert dk["prefill_prompt_tokens"] == 0 and "prefill_prompt_source" not in dk and "decode_context_source" not in dk
     with_spans, _ = _step_kinds_fixture(e2e)
     assert e2e.step_kinds_spec(with_spans, meta, finished_fallback=True) == e2e.step_kinds_spec(with_spans, meta)
+
+
+def test_step_kinds_request_sample() -> None:
+    """request_sample keeps every len/n-th request's own [prompt, cached] in scheduling order; the spec lists a
+    mixed kind's sample only with request_sample N > 0."""
+    e2e = load("e2e_decompose.py")
+    reqs = [{"prompt_tokens": 1000 + i, "cached_tokens": i} for i in range(1000)]
+    smp = e2e.request_sample(reqs, 256)
+    assert len(smp) == 256 and smp[0] == [1000, 0] and smp[1] == [1003, 3] and smp[-1] == [1996, 996]
+    assert e2e.request_sample(reqs[:3], 256) == [[1000, 0], [1001, 1], [1002, 2]] and e2e.request_sample([]) == []
+    res, _ = _step_kinds_fixture(e2e)
+    meta = {"engine": "tokenspeed", "commit": "a" * 40, "configuration": "c.json", "configuration_sha256": "0" * 64,
+            "layout": {"dp": 2, "ep": 2, "gpus": 2}, "chunk_tokens": 2560, "acceptance_forced": 3.51, "sources": []}
+    k = {x["name"]: x for x in e2e.step_kinds_spec(res, meta, request_sample=8)["kinds"]}
+    assert k["mix-d20-39-c64k-128k"]["prefill_request_sample"] == [[62553, 59648]]
+    assert "prefill_request_sample" not in k["dec-g64-c64k-128k"]
+    assert all("prefill_request_sample" not in x for x in e2e.step_kinds_spec(res, meta)["kinds"])
