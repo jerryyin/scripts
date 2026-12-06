@@ -22,10 +22,19 @@ switch set, while other users hold the GPUs:
   `sitecustomize` it shadows (the next one on `sys.path`);
 - a switch set is one argument of space-separated `VAR=VALUE` pairs (`OFF` = none), at least one
   set; `run_cpu_tests.sh TREE OFF` is the minimal run;
+- the stand-in also answers two device queries with no device, each falling through to the real query when
+  a device is visible: TokenSpeed's `ServerArgs` memory resolution
+  (`tokenspeed.runtime.utils.common.get_amdgpu_memory_capacity`, which raises `No AMD GPU available`) gets
+  MI355X's 288 GiB (294,912 MiB; `CPU_TESTS_GPU_MEMORY_MIB` overrides it; `ServerArgs` only compares it with
+  25,000 MiB), and `torch.cuda.is_current_stream_capturing` (which ROCm torch makes raise `hipErrorNoDevice`)
+  answers `False`, as no capture can be underway without a device. So `test_deepseek_v4_config.py`'s
+  `ServerArgs` cases and `test_cuda_stream.py`'s staged-branch cases run here instead of failing;
 - per set: `tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py` and
   `test_gluon_petit_variants.py` (extra arguments in `CPU_TESTS_KERNEL_ARGS`), then
   `test/runtime/test_gluon_petit_backend.py`; once, switches off,
-  `test/runtime/test_deepseek_v4_config.py`. One summary line each; exit 1 if any failed.
+  `test/runtime/test_deepseek_v4_config.py`. One summary line each; exit 1 if any failed. A file of this
+  default set that `TREE` lacks (an older or other tree) is skipped and named on its line,
+  `(absent, skipped: FILE)`, instead of failing the pytest.
 
 ```bash
 tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF "TOKENSPEED_PETIT_TRACE=1"
@@ -43,11 +52,10 @@ when a named file is not in `TREE`. With `--collect-only` among the options, the
 each collected node ID on its own line, then pytest's count; give no extra `-q` (the runner already
 passes one, and a second makes pytest print per-file counts instead of IDs). The stand-in covers the platform and Triton target probes in
 child processes too, and nothing else about the device. A test that needs more still fails here and
-runs as a GPU job (`tokenspeed/tests-job.sh`) instead. One example is a test that builds TokenSpeed's
-`ServerArgs`, whose memory resolution asks `torch.cuda` for the GPU's memory capacity
-(`No AMD GPU available`), as launcher tests and cases of `test_deepseek_v4_config.py` can. So the
-fixed sets above can report failures that come from a missing device rather than from the change
-being tested. Read the failing case's error before taking it as a regression.
+runs as a GPU job (`tokenspeed/tests-job.sh`) instead (the two device queries above are answered; anything
+else, such as device properties or a launch, still fails). So a run can still report failures that come
+from a missing device rather than from the change being tested. Read the failing case's error before
+taking it as a regression.
 
 ```bash
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
