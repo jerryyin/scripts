@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import io
 import json
@@ -149,6 +150,107 @@ def test_vram_timeline_shows_the_climb_to_the_device_total() -> None:
 def test_parse_iso() -> None:
     assert ga.parse_iso("2027-01-15T08:00:00Z") == 1_800_000_000.0
     assert ga.parse_iso(ts(1_800_000_000.25)) == 1_800_000_000.25
+
+
+def _ev_sample(t, counters, vram_gib, gtt_gib=5.0):
+    """A sample of 8 GPUs with own KFD process 100+g on GPU g: evicted_ms counters and device VRAM / GTT in use."""
+    s = {"t": t, "utc": ts(t), "busy": {str(g): 100 for g in range(8)},
+         "kfd": {str(100 + g): {str(g): {"cu_occupancy": 32, "queues": 7, "sdma_us": 0, "vram": 280 << 30}}
+                 for g in range(8)},
+         "own": {str(200 + g): {"comm": "tokenspeed::sch", "drm_vram": 280 << 30, "kfd_open": True, "pgid": 1}
+                 for g in range(8)}}
+    s["memory"] = {"evicted_ms": {str(100 + g): {str(g): counters[g]} for g in range(8)},
+                   "vram_used": {str(g): int(vram_gib[g] * (1 << 30)) for g in range(8)},
+                   "gtt_used": {str(g): int(gtt_gib * (1 << 30)) for g in range(8)}}
+    return s
+
+
+def test_eviction_timeline_classes_episodes_and_stalls() -> None:
+    """--eviction-timeline: GPU 6 evicted alone at a full VRAM is 'vram-full'; GPUs 4-7 evicted together with VRAM
+    below full are one 'co-evicted' episode of set 4,5,6,7; GPU 1 alone below full is 'single'. A stall from
+    batch_log.py line-gaps (two ranks' gaps joined) gets the eviction inside it and in its lead, and the summary splits
+    every GPU's evicted ms into inside stalls, leads and elsewhere; bins carry evicted s, VRAM, full samples, GTT."""
+    T = 1_800_000_000.0
+    c = [0] * 8
+    vram = [270.0] * 8
+    samples = [_ev_sample(T, c, vram)]
+    script = {2: ({6: 300}, {6: 288.0}),                       # GPU 6 at full VRAM
+              10: ({4: 400, 5: 450, 6: 300, 7: 200}, {}),       # node-wide co-eviction, VRAM 270
+              11: ({4: 450, 5: 400, 6: 350, 7: 250}, {}),       # same episode (adjacent interval)
+              30: ({1: 120}, {})}                               # one GPU alone, below full
+    for k in range(1, 40):
+        ms, v = script.get(k, ({}, {}))
+        c = [c[g] + ms.get(g, 0) for g in range(8)]
+        vv = [v.get(g, 270.0) for g in range(8)]
+        samples.append(_ev_sample(T + 0.5 * k, c, vv))
+    with tempfile.TemporaryDirectory() as d:
+        sj, out, gaps = Path(d) / "samples.jsonl", Path(d) / "out.json", Path(d) / "gaps.json"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        gaps.write_text(json.dumps({"gaps": [
+            {"log": "server.stderr.log", "rank": 0, "from_kind": "Decode", "to_kind": "Decode",
+             "from_utc": ts(T + 4.6).replace("Z", ""), "to_utc": ts(T + 6.0).replace("Z", ""), "gap_s": 1.4},
+            {"log": "server.stderr.log", "rank": 5, "from_kind": "Decode", "to_kind": "Decode",
+             "from_utc": ts(T + 4.7).replace("Z", "") + "+00:00", "to_utc": ts(T + 6.1).replace("Z", "") + "+00:00",
+             "gap_s": 1.4}], "summary": {}}))
+        pressure = Path(d) / "pressure.json"
+        pressure.write_text(json.dumps({"p00": {"ranks": {"0": {"lines": {"Prefill": 0, "Mix": 6, "Decode": 4},
+                                                              "running": {"median": 70.0}, "queue": {"median": 50.0},
+                                                              "kv": {"active_share_median": 0.08}}}, "all": {}}}))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 19.5)}",
+                     "--eviction-timeline", "60", "--vram-full-gib", "287.5", "--stalls", str(gaps),
+                     "--stall-lead", "2", "--log-pressure", f"w={pressure}"])
+        ev = json.loads(out.read_text())["windows"][0]["evictions"]
+    eps = ev["episodes"]
+    assert [e["gpus"] for e in eps] == [["6"], ["4", "5", "6", "7"], ["1"]]
+    assert eps[0]["class"] == {"6": "vram-full"} and eps[2]["class"] == {"1": "single"}
+    assert eps[1]["ms"] == {"4": 850, "5": 850, "6": 650, "7": 450} and set(eps[1]["class"].values()) == {"co-evicted"}
+    assert ev["summary"]["ms_by_class"]["6"] == {"vram-full": 300, "co-evicted": 650, "single": 0}
+    assert ev["summary"]["gpu_sets"]["4,5,6,7"] == {"episodes": 1, "ms": 2800}
+    st = ev["stall_table"]
+    assert len(st["stalls"]) == 1 and st["stalls"][0]["ranks"] == 2 and abs(st["stalls"][0]["span_s"] - 1.5) < 1e-6
+    # intervals (4.5, 5.0] and (5.0, 5.5]: the first overlaps the stall [4.6, 6.1] for 0.4 of 0.5 s, its lead for 0.1
+    assert st["stalls"][0]["evicted_ms"]["4"] == round(400 * 0.8 + 450) and st["stalls"][0]["lead_evicted_ms"]["4"] == 80
+    assert st["stalls"][0]["classes"] == ["co-evicted"] and st["stalls"][0]["first_eviction_vs_start_s"] == -0.1
+    s = st["summary"]
+    assert s["stalls_with_eviction"] == 1 and s["evicted_ms"]["6"] == 950
+    assert s["first_eviction_vs_start_s"] == {"before_start": 1, "at_or_after_start": 0, "none": 0, "median": -0.1,
+                                              "min": -0.1, "max": -0.1}
+    assert s["inside_stalls_ms"]["6"] + s["in_leads_ms"]["6"] + s["elsewhere_ms"]["6"] == 950
+    b = ev["bins"][0]
+    assert b["evicted_ms"]["4"] == 850 and b["full_samples"]["6"] == 1 and b["vram_max_gib"]["6"] == 288.0
+    assert b["gtt_max_gib"]["0"] == 5.0 and b["stalls"] == 1 and b["log"]["decode_line_share"] == 0.4
+    assert "set 4,5,6,7: 1 episodes 2.8 GPU-s" in buf.getvalue()
+    assert ev["summary"]["full_samples"]["6"] == 1 and ev["summary"]["vram_max_gib"]["6"] == 288.0
+    assert ev["summary"]["gtt_max_gib"]["7"] == 5.0
+
+
+def test_eviction_timeline_options_need_the_mode_and_a_window_label() -> None:
+    """--stalls, --vram-full-gib and --log-pressure are refused without --eviction-timeline, a --log-pressure LABEL
+    that names no --window is refused, and parse_iso (which reads line-gaps times) refuses a non-UTC offset."""
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        sj, out = Path(d) / "samples.jsonl", Path(d) / "out.json"
+        sj.write_text(json.dumps(_ev_sample(T, [0] * 8, [270.0] * 8)) + "\n")
+        (Path(d) / "p.json").write_text("{}")
+        base = ["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 1)}"]
+        for extra in (["--log-pressure", f"w={d}/p.json"], ["--vram-full-gib", "287"],
+                      ["--eviction-timeline", "60", "--log-pressure", f"x={d}/p.json"]):
+            try:
+                with redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    ga.main(base + extra)
+            except SystemExit as e:
+                assert e.code == 2, extra
+            else:
+                raise AssertionError(f"{extra} accepted")
+    assert ga.parse_iso("2026-12-06T13:55:44.5+00:00") == ga.parse_iso("2026-12-06T13:55:44.5Z")
+    try:
+        ga.parse_iso("2026-12-06T08:55:44-05:00")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a -05:00 time was read as UTC")
 
 
 if __name__ == "__main__":
