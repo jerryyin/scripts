@@ -48,7 +48,10 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
                    group's filled prompts (kind_decode_by_rank), a mixed or prefill kind's stream starts (per
                    rank --stream-inflight requests in flight, each the rank's cached prefix plus a distinct suffix of
                    (1 - hit) x prompt tokens, max_tokens 1, so every round of every rank has a prompt chunk); then
-                   establish  until each rank's last --establish-rounds rounds match the kind (round_matches)
+                   establish  until each rank's last --establish-rounds rounds match the kind (round_matches; a
+                              build serving another chunk than the spec's gives it as --round-budget, so a mixed
+                              rank's prompt target is that budget less its verify rows; recorded in phases.json and
+                              read by measure)
                    hold       until each rank has --min-rounds matched rounds and --min-hold-seconds passed, or
                               --max-hold-seconds passed: the kind's window
            and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then tokens of the
@@ -305,21 +308,27 @@ def time_estimate(spec, p, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, est
 
 # ------------------------------------------------------------------------------------------- composition rule
 
-def kind_target(spec_kind, nranks=None, verify_rows=6):
+def kind_target(spec_kind, nranks=None, verify_rows=6, round_budget=None):
     """What a round of the kind holds on one rank: the spec's decode requests, prompt tokens and decode context. With
     nranks, per rank: its decode requests (kind_decode_by_rank) and, on a mixed round, the prompt tokens left in the
     round's token budget (prefill_tokens_per_step + verify_rows x decode_requests_per_rank, the spec's median rank's
-    round) beside its verify rows."""
+    round) beside its verify rows. round_budget (drive --round-budget: the served configuration's chunk, when it differs
+    from the spec's) replaces that budget, so a mixed round of a build serving another chunk matches with the prompt
+    tokens its own budget leaves (prompt_tokens too, at the median rank)."""
     by = kind_decode_by_rank(spec_kind, nranks) if nranks else None
     prompt_by = None
+    budget = spec_kind["prefill_tokens_per_step"] + verify_rows * spec_kind["decode_requests_per_rank"]
+    prompt = spec_kind["prefill_tokens_per_step"] if spec_kind["type"] != "decode" else 0
+    if round_budget and spec_kind["type"] != "decode":
+        budget = round_budget
+        prompt = max(budget - verify_rows * spec_kind["decode_requests_per_rank"], 0) if spec_kind["type"] == "mixed" \
+            else min(prompt, budget)
     if by and spec_kind["type"] == "mixed":
-        budget = spec_kind["prefill_tokens_per_step"] + verify_rows * spec_kind["decode_requests_per_rank"]
         prompt_by = [max(budget - verify_rows * d, 0) for d in by]
     return {"line": LINE_KIND[spec_kind["type"]], "type": spec_kind["type"],
             "decode_rows": int(round(spec_kind["decode_requests_per_rank"])),
-            "decode_rows_by_rank": by, "prompt_tokens_by_rank": prompt_by,
-            "prompt_tokens": spec_kind["prefill_tokens_per_step"] if spec_kind["type"] != "decode" else 0,
-            "context_tokens": spec_kind["decode_context_tokens"] or 0}
+            "decode_rows_by_rank": by, "prompt_tokens_by_rank": prompt_by, "prompt_tokens": prompt,
+            "round_budget": round_budget, "context_tokens": spec_kind["decode_context_tokens"] or 0}
 
 
 def round_matches(row, target, nranks, tol=TOLERANCES):
@@ -452,7 +461,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
         k = by_name[ph["kind"]]
         start, end = parse_iso(ph["start_utc"]), parse_iso(ph["end_utc"])
         rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3, lag)
-        target = kind_target(k, len(ranks), verify)
+        target = kind_target(k, len(ranks), verify, phases.get("round_budget"))
         res = measure_kind(rows, target, ranks, tol)
         ramp = next((p for p in phases["phases"] if p["name"] == f"ramp:{ph.get('group')}"), {})
         kinds[k["name"]] = {"type": k["type"], "share_of_rank_time": k["share_of_rank_time"],
@@ -769,7 +778,8 @@ class Driver:
     def save(self):
         doc = {"schema": PHASES_SCHEMA, "spec_file": os.path.abspath(self.a.spec),
                "spec_sha256": sha256_file(self.a.spec), "ranks": list(range(self.nranks)), "nonce": self.nonce,
-               "plan": self.plan, "tolerances": self.tol, "routing": self.routing, "phases": self.phases,
+               "plan": self.plan, "tolerances": self.tol, "round_budget": self.a.round_budget,
+               "routing": self.routing, "phases": self.phases,
                "errors": self.errors[:50], "argv": sys.argv}
         tmp = os.path.join(self.out, "phases.json.tmp")
         with open(tmp, "w") as fh:
@@ -985,7 +995,7 @@ class Driver:
                     if name in self.plan["streams"]:
                         stop, threads = self.start_stream(name, ids)
                         stream = (name, stop, threads)
-                    target = kind_target(k, self.nranks, self.spec["verify_rows_per_request"])
+                    target = kind_target(k, self.nranks, self.spec["verify_rows_per_request"], a.round_budget)
                     got = self.wait_kind(fol, target, t0, self.established, a.establish_timeout)
                     if got is None:
                         self.phase(f"establish:{name}", t0, type="setup", established=False,
@@ -1112,6 +1122,9 @@ def main(argv=None):
     dr.add_argument("--stream-inflight", type=int, default=4,
                     help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
                          "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--round-budget", type=int,
+                    help="tokens a round of the served configuration holds (its chunk), when it differs from the "
+                         "spec's: a mixed rank's prompt target is this less its verify rows (default the spec's)")
     dr.add_argument("--establish-rounds", type=int, default=5)
     dr.add_argument("--establish-timeout", type=float, default=300.0)
     dr.add_argument("--ramp-timeout", type=float, default=900.0)
