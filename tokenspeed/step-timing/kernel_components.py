@@ -151,8 +151,10 @@ RX = {k: re.compile(v) for k, v in {
     # round's layers attend only through it on some layers; without it those layers held no attention and were taken
     # for the head)
     "mla": r"selected_attention|_dsv4_sparse_attention_kernel|gluon_dsv4_prefill",
-    "index": r"_compressor_|_pack_index_queries|index_topk|index_block_max|_global_slots|_group_slots|^_pack_kernel"
-             r"|gemv_a16w16|_rope_inplace_kernel",
+    # gluon_dsv41_index_*: every TokenSpeed DeepSeek V4.1 indexer kernel (query tile, top-k, top-k select, block max,
+    # block select); the query tile and block select ran in the q-projection phase and were counted as its norms
+    "index": r"_compressor_|_pack_index_queries|gluon_dsv41_index_|index_topk|index_block_max|_global_slots"
+             r"|_group_slots|^_pack_kernel|gemv_a16w16|_rope_inplace_kernel",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
     "moe": r"_mxfp4_quantize|_stage1_mxfp4|_stage2_mxfp4|_pipelined_moe|moe",
     # the sorted MoE path TokenSpeed 8245acc9 runs at batch 16 (moe_sorting stages, then these two between the

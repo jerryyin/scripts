@@ -815,6 +815,20 @@ def test_vllm_dep8_parts_decode_and_prefill_layers():
     assert re.search(spec["collective_kernel"], "moe_fused_ep8x49_a8w4") and re.search(spec["collective_kernel"], "ep_combine_intranode_0")
 
 
+# One target layer of a TokenSpeed DP8EP8 Mix round (8ff75853, gfx950) without its indexer kernels
+TS_DP8EP8_LAYER = [
+    "gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "_rmsnorm_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
+    "_rope_inplace_kernel", "_swa_rope_insert", "gluon_dsv4_prefill_sparse_k32_gfx950", "_decode_window_kernel",
+    "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x320x64", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+    "gluon_mm_mxfp8_gfx950", "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
+    "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT192x96x64", "Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU4_VW4",
+    "_sqrt_softplus_topk_kernel", "MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", "MegaMoEStage1",
+    "MegaMoEStage2", "MegaMoECombine", "gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+    "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
+    "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>",
+]
+
+
 def test_ts_dp8ep8_parts_mix_round():
     """parts-ts-dp8ep8.json (hybrid): a TokenSpeed DP8EP8 Mix round (one eager forward of prompt and decode rows, symbols as
     traced by r9-c-trace at 8ff75853) opens at compute_position_kernel (its _prep_tape_kernel merges into it), its target
@@ -823,15 +837,7 @@ def test_ts_dp8ep8_parts_mix_round():
     symbol; the draft's Petit MoE stays in the draft."""
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
     rules, default, _ = kc.load_parts(spec)
-    layer = ["gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "_rmsnorm_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
-             "_rope_inplace_kernel", "_swa_rope_insert", "gluon_dsv4_prefill_sparse_k32_gfx950", "_decode_window_kernel",
-             "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x320x64", "gluon_quantize_fp8_group32_ue8m0_gfx950",
-             "gluon_mm_mxfp8_gfx950", "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
-             "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT192x96x64", "Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU4_VW4",
-             "_sqrt_softplus_topk_kernel", "MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", "MegaMoEStage1",
-             "MegaMoEStage2", "MegaMoECombine", "gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
-             "_silu_and_mul_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
-             "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>"]
+    layer = TS_DP8EP8_LAYER
     names = (["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"] + layer
              + ["gluon_mhc_post_gfx950", "_host_mxfp8_row_gather_kernel", "gluon_mm_mxfp8_gfx950", "_normalized_dot_gate_kernel"]
              + layer + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "Cijk_Alik_Bljk_BBS_lm_head", "gluon_argmax_gfx950",
@@ -854,6 +860,27 @@ def test_ts_dp8ep8_parts_mix_round():
     assert "other" not in parts
     assert re.search(spec["collective_kernel"], "MegaMoEStage1") and re.search(spec["collective_kernel"], "MegaMoECombine")
     assert spec["anchor_merge_us"] == 1000 and "KV cache writes" in spec["rows"]
+
+
+def test_ts_dp8ep8_parts_indexer_kernels():
+    """parts-ts-dp8ep8.json: TokenSpeed's DeepSeek V4.1 indexer kernels (gluon_dsv41_index_*: the query tile, top-k
+    select, block select) between the q projection and the SWA insert are indexer+topk, not norms+elementwise (the
+    layer state machine's q-projection phase), and the layer's other kernels keep their parts."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    index = ["gluon_dsv41_index_qtile_gfx950", "gluon_dsv41_index_topk_select_gfx950",
+             "gluon_dsv41_index_block_select_gfx950"]
+    at = TS_DP8EP8_LAYER.index("_swa_rope_insert")
+    head = ["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"]
+
+    def parts(layer):
+        return [r["part"] for r in kc.assign_parts(kc.classify_by_parts(_rows(head + layer), spec), rules, default)]
+
+    plain = parts(TS_DP8EP8_LAYER)
+    with_index = parts(TS_DP8EP8_LAYER[:at] + index + TS_DP8EP8_LAYER[at:])
+    n = len(head) + at
+    assert with_index[n:n + 3] == ["indexer+topk"] * 3
+    assert with_index[:n] + with_index[n + 3:] == plain
 
 
 def test_step_type_shape_min():
