@@ -781,7 +781,15 @@ class ManageServerPortTest(unittest.TestCase):
         command.write_text(f"#!/usr/bin/env bash\n: \"$GPU_IDS\"\nexec {shlex.quote(sys.executable)} {shlex.quote(str(tmp / 'fake_server.py'))} "
                            f"{port} {shlex.quote(str(calls))} {start_status}\n")
         command.chmod(0o755)
-        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp)}
+        # measurement_record.py's begin and finish list the GPU processes with `amd-smi process --json`: a stub first
+        # on PATH answers it (no process), so the test queries no GPU; its calls are logged
+        stubs = tmp / "bin"
+        stubs.mkdir()
+        (stubs / "amd-smi").write_text(f"#!/usr/bin/env bash\necho \"$*\" >> {shlex.quote(str(tmp / 'smi.log'))}\n"
+                                       "echo '[]'\n")
+        (stubs / "amd-smi").chmod(0o755)
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp),
+               "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"}
         done = subprocess.run(
             [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file", str(tmp / "state.json"),
              "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"),
