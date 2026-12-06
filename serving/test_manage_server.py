@@ -842,6 +842,34 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertEqual(refused.returncode, 2)
             self.assertIn("--server-profile-dir needs --server-profile", refused.stderr)
 
+    def test_an_emitted_config_job_keeps_the_callers_measure_tools_and_results(self) -> None:
+        """run --config --measure NAME=CMD --measure-tool T --measure-result NAME=GLOB: the caller's tools and results
+        reach the job beside the configuration's (its record hashes the measured client's tool, the job checks it
+        before it starts); a tool the configuration measures already is not repeated."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            proxy, log_tool = HERE.parent / "tokenspeed/serving/step_proxy.py", HERE.parent / "tokenspeed/serving/batch_log.py"
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke",
+                             "--measure", f"step-proxy=python3 {proxy} drive --out {tmp / 'proxy'}",
+                             "--measure-tool", str(proxy), "--measure-tool", str(log_tool),
+                             "--measure-tool", str(PORT.parent / "recipes/deepseek-v4.1-flash/vllm-dspark5-dp2.sh"),
+                             "--measure-result", f"step-proxy={tmp / 'proxy'}/*.json")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            run_argv = job.split(" run \\\n", 1)[1]
+            self.assertIn(f"  --measure-tool {proxy} \\\n  --measure-tool {log_tool} \\\n  "
+                          f"--measure-result 'step-proxy={tmp / 'proxy'}/*.json' \\\n  --measure ", run_argv)
+            self.assertEqual(run_argv.count("vllm-dspark5-dp2.sh \\\n"), 2)  # --command-file and its one --measure-tool
+            sums = job.split("<<'TOOL_SUMS'\n", 1)[1].split("TOOL_SUMS\n", 1)[0]
+            self.assertIn(f"  {proxy}\n", sums)
+            self.assertIn(f"  {log_tool}\n", sums)
+            self.assertEqual(json.loads(done.stdout)["caller_measure"],
+                             {"tools": [str(proxy), str(log_tool)], "results": [f"step-proxy={tmp / 'proxy'}/*.json"]})
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("step_proxy.py", (tmp / "job.sh").read_text())
+            self.assertNotIn("caller_measure", json.loads(done.stdout))
+
     def test_recipe_root_is_needed_for_a_toolkit_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.emit(Path(name), "agentic-vllm-dp2-umbp-c256.json", root=None)
