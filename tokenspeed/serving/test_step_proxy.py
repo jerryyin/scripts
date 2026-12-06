@@ -360,6 +360,40 @@ def test_round_budget_sets_a_mixed_ranks_prompt_target() -> None:
         row, step_proxy.kind_target(mix, 8, 6), 8)[0]
 
 
+def test_sampled_stream_plan_and_prompts(tmp_path) -> None:
+    """A kind with a prefill_request_sample: its stream draws [prompt, cached] per request (rank r's n-th request
+    entry r + n x ranks), each a prefix of the rank's stream base (one per rank, as long as the largest cached prefix)
+    plus a distinct rest, a cold entry (cached < 64) no base at all; --stream-median and --stream-max-prompt."""
+    from types import SimpleNamespace
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    name = spec["kinds"][0]["name"]
+    spec["kinds"][0]["prefill_request_sample"] = [[400, 380], [300, 0], [500, 450]]
+    p = step_proxy.plan(spec)
+    st = p["streams"][name]
+    assert st["sample"] == [[400, 380], [300, 0], [500, 450]] and st["prefix_tokens"] == 0
+    assert p["stream_base_tokens"] == 450 and abs(st["sample_prefix_hit_share"] - 830 / 1200) < 1e-12
+    assert abs(st["sample_computed_position_mean"] - (20 * 390 + 300 * 150 + 50 * 475) / 370) < 1e-9
+    med = step_proxy.plan(spec, stream_sample=False)
+    assert "sample" not in med["streams"][name] and med["stream_base_tokens"] == 0
+    assert p["fill_prompt_tokens_per_rank"] - med["fill_prompt_tokens_per_rank"] == 450 - med["streams"][name][
+        "prefix_tokens"]
+    assert step_proxy.plan(spec, stream_max_prompt=450)["streams"][name]["sample"] == [[400, 380], [300, 0]]
+    a = SimpleNamespace(context_tol=0.1, min_rounds=200, min_hold_seconds=20.0, max_hold_seconds=90.0,
+                        establish_rounds=5, stream_median=False, stream_max_prompt=None, peer_tol_ms=20.0,
+                        base_url="http://127.0.0.1:1", model="m", nonce="n", out=str(tmp_path / "out"))
+    d = step_proxy.Driver(a, spec)
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    d.bank = step_proxy.Bank(str(word_tokenizer(tmp_path / "tokenizer.json")), [str(corpus)], 10 ** 6)
+    base = d.base_text(0, 450)
+    t00 = d.stream_text(name, 0, 0)            # entry 0: 380 cached of 400
+    assert t00.startswith(d.base_text(0, 380) + "\n") and base.startswith(d.base_text(0, 380))
+    assert d.stream_text(name, 1, 0) == d.bank.prompt("n " + name + " rank1 turn0", 300)  # entry 1: cold, no base
+    assert d.stream_text(name, 0, 1).startswith(d.base_text(0, 450) + "\n")         # entry (0 + 1 x 2) % 3 = 2
+    assert not d.stream_text(name, 1, 0).startswith(d.base_text(1, 64)[:20])
+
+
 def test_agentx_bank_composes_separated_blocks(tmp_path, monkeypatch) -> None:
     pool = list(range(1, 201))
     toks = step_proxy.compose_blocks(pool, 0, "k", 130, 64)

@@ -2025,8 +2025,21 @@ def step_kind_summary(rounds, span_s, verify_rows=6, requests=None, nranks=None)
     if requests is not None:
         prompt = [q["prompt_tokens"] for q in requests]; hit = sum(q["cached_tokens"] for q in requests)
         out["prefilled_requests"] = {"n": len(requests), "prompt_tokens": _dist(prompt),
-                                     "prefix_hit_share": hit / sum(prompt) if sum(prompt) else None}
+                                     "prefix_hit_share": hit / sum(prompt) if sum(prompt) else None,
+                                     "sample": request_sample(requests)}
     return out
+
+
+def request_sample(requests, n=256):
+    """At most n [prompt tokens, cached tokens] pairs of a kind's prefilled requests, every len/n-th in the order they
+    were scheduled (a systematic sample that keeps each request's own prompt and cached share): the prompts a proxy's
+    stream draws so its prompt chunks run at the full run's spread of positions (a cold prompt computes from position
+    0, a warm one from its cached prefix on) rather than at one median shape."""
+    if not requests:
+        return []
+    step = max(len(requests) / n, 1.0)
+    return [[requests[int(i * step)]["prompt_tokens"], requests[int(i * step)]["cached_tokens"]]
+            for i in range(min(n, len(requests)))]
 
 
 def _span_requests(spans_path, window):
@@ -2250,7 +2263,7 @@ def _r(x, nd=1):
     return None if x is None else round(x, nd)
 
 
-def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False):
+def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False, request_sample=0):
     """The step-proxy-spec/1 document (the interface a step proxy reads) from one step_kinds result: the chosen kinds
     with their shares and median shapes; meta gives engine, commit, configuration (name and SHA-256), layout, chunk,
     acceptance, verify rows and the sources; trace (trace_mix_split) and cross ({label: step_kinds result}) are added as
@@ -2258,7 +2271,9 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False):
     kind that lacks a value a proxy needs to drive it takes the window's finished requests' (res finished_requests,
     the log's request lines): a mixed or prefill kind without request spans its prompt length (median) and prefix hit
     share, a kind with decode requests but no Decode line to read a context from its decode context (their median
-    prompt); each such kind names the source (prefill_prompt_source, decode_context_source)."""
+    prompt); each such kind names the source (prefill_prompt_source, decode_context_source). request_sample N: a mixed
+    or prefill kind with request spans also lists prefill_request_sample, at most N of its prefilled requests' [prompt,
+    cached] pairs in scheduling order (request_sample), which a proxy's stream draws from."""
     fin = res.get("finished_requests") if finished_fallback else None
     kinds = []
     for k in res["chosen"]:
@@ -2293,6 +2308,10 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False):
                 d["decode_context_tokens"] = med
                 d["decode_context_source"] = (f"the window's {fin['n']} finished requests' median prompt (no Decode "
                                               "line gives the kind's decode context)")
+        if request_sample and v["class"] != "decode" and pre.get("sample"):
+            smp = pre["sample"]
+            stride = max(len(smp) / request_sample, 1.0)
+            d["prefill_request_sample"] = [smp[int(i * stride)] for i in range(min(request_sample, len(smp)))]
         if v["class"] == "mixed":
             tm = trace_decode_share(trace, v["decode_requests_per_rank"]["median"],
                                     v["prefill_tokens_per_step"]["median"], res["verify_rows"])
@@ -2451,7 +2470,7 @@ def main_step_kinds(a, ap):
                 "configuration_sha256": sha256(a.spec_configuration), "layout": layout,
                 "chunk_tokens": a.spec_chunk_tokens, "acceptance_forced": a.spec_acceptance, "sources": sources}
         spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None,
-                               a.step_kinds_finished_fallback)
+                               a.step_kinds_finished_fallback, a.step_kinds_request_sample)
         with open(a.step_kinds_spec, "w") as fh:
             json.dump(spec, fh, indent=1)
             fh.write("\n")
@@ -2739,6 +2758,10 @@ def main():
                          "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split); "
                          "or a step-proxy spec whose trace_mix_split is reused as recorded")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
+    sk.add_argument("--step-kinds-request-sample", type=int, default=0, metavar="N",
+                    help="each spec kind with request spans lists up to N of its prefilled requests' [prompt, cached] "
+                         "pairs in scheduling order (prefill_request_sample; at most 256), which step_proxy.py's stream "
+                         "draws so prompt chunks run at the run's spread of positions (default 0: none)")
     sk.add_argument("--step-kinds-finished-fallback", action="store_true",
                     help="a spec kind without request spans takes its prompt length and prefix hit share, and one "
                          "without a decode context its context, from the window's finished requests (a run whose "

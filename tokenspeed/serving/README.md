@@ -226,6 +226,8 @@ model and fit.
     share and kernel_components' attribution (a decode-only step's parts, the upper end);
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`
     FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`);
+    `--step-kinds-request-sample N` lists in each kind with request spans up to N of its prefilled requests' [prompt,
+    cached] pairs in scheduling order (`prefill_request_sample`), which `step_proxy.py`'s stream draws;
     `--step-kinds-finished-fallback` gives a kind without request spans the window's finished requests' prompt length
     and prefix hit share, and one without a decode context (no Decode line) their median prompt, each with its source
     named (a run without spans or Decode lines, such as the collapsed DEP8 baseline, whose kinds a proxy can then drive).
@@ -378,7 +380,10 @@ round 9's step table), the tests' input.
   - per group, ramp: its decode requests streamed (`ignore_eos`, temperature 0) on the filled prompts (prefix hits);
     per kind, largest decode count first: on each rank the extra requests cancelled (stream closed) or missing ones
     added from the group's filled prompts, the kind's prompt stream
-    started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
+    started (`--stream-inflight` 4 a rank, `max_tokens` 1; with the kind's `prefill_request_sample`, unless
+    `--stream-median`, each request draws a [prompt, cached] entry: the first `cached` tokens of its rank's stream base,
+    filled once, and a distinct rest, so prompt chunks run at the full run's spread of positions, cold prompts from 0;
+    else each is the rank's cached prefix of hit x the median prompt plus a distinct suffix),
     establish (the last `--establish-rounds` rounds of every rank match; `--round-budget N` when the served chunk
     differs from the spec's: a mixed rank's prompt target is N less its verify rows, recorded for `measure`) and hold (`--min-rounds` 200 matched rounds a
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.

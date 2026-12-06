@@ -39,15 +39,21 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
                    cache holds its pages: each group's decode requests (one distinct prompt each: the sparse
                    attention and the CSA2 indexer read each request's own KV pages, so requests that shared pages
                    could run cache-resident and faster than a full run) and each mixed or prefill kind's shared
-                   prefix of hit x prompt tokens (one per rank)
+                   prefix of hit x prompt tokens (one per rank), or, for kinds whose spec lists a
+                   prefill_request_sample (e2e_decompose.py --step-kinds-request-sample), one stream base per rank
+                   as long as the largest cached prefix drawn
            per group: ramp  the group's decode requests (streamed, ignore_eos, temperature 0, max_tokens
                    --max-tokens) re-sent with the filled prompts (prefix-cache hits: only the last partial page is
                    prefilled), until every rank's Decode lines hold them
            per kind, largest decode count first: on each rank the decode requests beyond the kind's are cancelled
                    (the client closes the stream; the server aborts the request) or the missing ones added from the
                    group's filled prompts (kind_decode_by_rank), a mixed or prefill kind's stream starts (per
-                   rank --stream-inflight requests in flight, each the rank's cached prefix plus a distinct suffix of
-                   (1 - hit) x prompt tokens, max_tokens 1, so every round of every rank has a prompt chunk); then
+                   rank --stream-inflight requests in flight, max_tokens 1, so every round of every rank has a prompt
+                   chunk): with a prefill_request_sample (unless --stream-median), rank r's n-th request takes entry
+                   r + n x ranks's [prompt, cached] (entries above --stream-max-prompt dropped): the first `cached`
+                   tokens of the rank's stream base (none below 64) and a distinct rest, so its chunks run at the
+                   positions the full run's did (a cold prompt from 0, a warm one from its cached prefix); else
+                   each request is the rank's cached prefix plus a distinct suffix of (1 - hit) x prompt tokens; then
                    establish  until each rank's last --establish-rounds rounds match the kind (round_matches; a
                               build serving another chunk than the spec's gives it as --round-budget, so a mixed
                               rank's prompt target is that budget less its verify rows; recorded in phases.json and
@@ -218,9 +224,12 @@ def kind_decode_by_rank(spec_kind, nranks):
 
 
 def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
-         fill_tokens_per_s=None):
+         fill_tokens_per_s=None, stream_sample=True, stream_max_prompt=None):
     """Groups of distinct decode requests per rank, the kinds' order and streams, the prompt tokens filled, and the
-    run's time estimate (time_estimate)."""
+    run's time estimate (time_estimate). A kind's stream draws its requests' [prompt, cached] from the kind's
+    prefill_request_sample when the spec has one and stream_sample is set (entries above stream_max_prompt dropped):
+    each request is a prefix of its rank's stream base (one per rank, filled once, as long as the largest cached
+    prefix drawn) and a distinct suffix; otherwise every request has the kind's median prompt and prefix-hit share."""
     n = int(spec["layout"]["dp"])
     by = {k["name"]: kind_decode_by_rank(k, n) for k in spec["kinds"]}
     kinds = sorted(spec["kinds"], key=lambda k: -sum(by[k["name"]]))
@@ -254,6 +263,14 @@ def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.
         prefix = int(round(k["prefill_prefix_hit_share"] * p))
         streams[k["name"]] = {"prompt_tokens": p, "prefix_tokens": prefix, "suffix_tokens": max(p - prefix, 1),
                               "chunk_prompt_tokens": k["prefill_tokens_per_step"]}
+        smp = [[int(a), int(b)] for a, b in (k.get("prefill_request_sample") or [])
+               if not stream_max_prompt or a <= stream_max_prompt] if stream_sample else []
+        if smp:
+            computed = sum(a - b for a, b in smp)
+            streams[k["name"]].update(sample=smp, prefix_tokens=0, suffix_tokens=None,
+                                      sample_prefix_hit_share=sum(b for _, b in smp) / sum(a for a, _ in smp),
+                                      sample_computed_position_mean=sum((a - b) * (a + b) / 2 for a, b in smp)
+                                      / computed if computed else None)
     by_name = {k["name"]: k for k in spec["kinds"]}
     order = []
     for g in groups:
@@ -263,11 +280,16 @@ def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.
                           "decode_requests_per_rank": int(round(k["decode_requests_per_rank"])),
                           "decode_requests_by_rank": by[name],
                           "context_tokens": g["context_tokens"], "stream": streams.get(name)})
-    prefixes = sum(s["prefix_tokens"] for s in streams.values())
+    # the sampled streams' shared base per rank: as long as the largest cached prefix any of them draws
+    base = max((b for s in streams.values() for _, b in s.get("sample", [])), default=0)
+    prefixes = sum(s["prefix_tokens"] for s in streams.values() if "sample" not in s) + base
     rank_fill = [sum(g["decode_requests_by_rank"][r] * g["context_tokens"] for g in groups) + prefixes
                  for r in range(n)]
-    rank_req = [sum(g["decode_requests_by_rank"][r] for g in groups) + len(streams) for r in range(n)]
+    rank_req = [sum(g["decode_requests_by_rank"][r] for g in groups) + len([s for s in streams.values()
+                                                                            if "sample" not in s]) + (1 if base else 0)
+                for r in range(n)]
     out = {"context_tol": context_tol, "groups": groups, "order": order, "streams": streams,
+           "stream_base_tokens": base,
            # the ranks prefill in lockstep: the busiest rank's fill bounds the fill phase
            "fill_prompt_tokens_per_rank": max(rank_fill), "fill_prompt_tokens_by_rank": rank_fill,
            "fill_prompt_tokens_total": sum(rank_fill),
@@ -751,7 +773,7 @@ class Driver:
     def __init__(self, a, spec):
         self.a, self.spec = a, spec
         self.plan = plan(spec, a.context_tol, a.min_rounds, a.min_hold_seconds, a.max_hold_seconds,
-                         a.establish_rounds)
+                         a.establish_rounds, stream_sample=not a.stream_median, stream_max_prompt=a.stream_max_prompt)
         self.tol = dict(TOLERANCES, peer_tol_ms=a.peer_tol_ms)
         self.server = Server(a.base_url, a.model)
         self.nranks = int(spec["layout"]["dp"])
@@ -823,8 +845,18 @@ class Driver:
             self.prefix_cache[key] = self.bank.prompt(f"{self.nonce} {kind} rank{r} prefix", s["prefix_tokens"])
         return self.prefix_cache[key]
 
+    def base_text(self, r, n_tokens):
+        """The first n_tokens of rank r's stream base (one bank key per rank: every length is a prefix of the
+        longest, so a drawn request's cached prefix hits the filled base's pages)."""
+        return self.bank.prompt(f"{self.nonce} stream rank{r} base", n_tokens)
+
     def stream_text(self, kind, r, n):
         s = self.plan["streams"][kind]
+        if s.get("sample"):
+            # rank r's n-th request draws sample entry r + n x ranks (the ranks walk the sample interleaved)
+            p, c = s["sample"][(r + n * self.nranks) % len(s["sample"])]
+            suffix = self.bank.prompt(f"{self.nonce} {kind} rank{r} turn{n}", max(p - c, 16) if c >= 64 else p)
+            return self.base_text(r, c) + "\n" + suffix if c >= 64 else suffix
         return self.prefix_text(kind, r) + "\n" + self.bank.prompt(f"{self.nonce} {kind} rank{r} turn{n}",
                                                                     s["suffix_tokens"])
 
@@ -839,9 +871,14 @@ class Driver:
                         continue
                     tasks.append((r, lambda g=g, r=r, j=j: self.bank.prompt(self.decode_key(g["name"], r, j),
                                                                            g["context_tokens"])))
-        for kind in self.plan["streams"]:
+        for kind, s in self.plan["streams"].items():
+            if "sample" in s:
+                continue
             for r in range(self.nranks):
                 tasks.append((r, lambda kind=kind, r=r: self.prefix_text(kind, r)))
+        if self.plan.get("stream_base_tokens"):
+            for r in range(self.nranks):
+                tasks.append((r, lambda r=r: self.base_text(r, self.plan["stream_base_tokens"])))
         usage, failures = [], []
 
         def one(task):
@@ -1090,6 +1127,8 @@ def main(argv=None):
     pl.add_argument("--min-hold-seconds", type=float, default=20.0)
     pl.add_argument("--max-hold-seconds", type=float, default=90.0)
     pl.add_argument("--establish-rounds", type=int, default=5)
+    pl.add_argument("--stream-median", action="store_true")
+    pl.add_argument("--stream-max-prompt", type=int)
     pl.add_argument("--fill-tokens-per-s", type=float,
                     help="prompt tokens a rank prefills per second in the fill (default: the spec's prompt-only "
                          "full-budget round, decode_rows_log_model)")
@@ -1115,6 +1154,11 @@ def main(argv=None):
     dr.add_argument("--stream-inflight", type=int, default=4,
                     help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
                          "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--stream-median", action="store_true",
+                    help="every stream request at the kind's median prompt and prefix-hit share, even when the spec "
+                         "has a prefill_request_sample (default: draw from the sample)")
+    dr.add_argument("--stream-max-prompt", type=int,
+                    help="drop sample entries whose prompt exceeds this many tokens")
     dr.add_argument("--round-budget", type=int,
                     help="tokens a round of the served configuration holds (its chunk), when it differs from the "
                          "spec's: a mixed rank's prompt target is this less its verify rows (default the spec's)")
@@ -1153,7 +1197,8 @@ def main(argv=None):
         return 0
     if a.mode == "plan":
         print(json.dumps(plan(load_spec(a.spec), a.context_tol, a.min_rounds, a.min_hold_seconds,
-                              a.max_hold_seconds, a.establish_rounds, a.fill_tokens_per_s), indent=1))
+                              a.max_hold_seconds, a.establish_rounds, a.fill_tokens_per_s, not a.stream_median,
+                              a.stream_max_prompt), indent=1))
         return 0
     if a.mode == "drive":
         spec = load_spec(a.spec)
