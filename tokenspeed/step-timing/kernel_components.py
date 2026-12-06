@@ -77,6 +77,10 @@ extend tokens, running requests); --vllm-log VLLM_SERVER_LOG (with --log-utc-off
 bytes, summed and union ms). Parts files may also give step_types a "shape_min" (a step whose raw derived shape
 reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
 that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols).
+--collective-skew (with --trace) replaces the parts tables by the collectives' arrival skew across the ranks (collective_skew,
+skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
+--chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
+wait for it, and what the last arriver did longer since its previous collective (by part, kernel and GPU idle).
 With --aggregate-phase the output adds the decode / prefill shares (trace_attribution; --work-source client-log divides by
 the AgentX output tokens and the server log's computed prefill tokens, the same work for every engine), per window the reconciliation
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
@@ -553,7 +557,7 @@ def region_parts_spec(spec, region_parts):
 # --trace: whole collection-period windows of a busy server (large-batch decode and prefill-carrying steps)
 def load_rocprof(paths):
     """Kernels of rocprofv3 kernel-trace CSVs grouped by GPU agent: {agent: [dict(start, end, kernel, grid_wg,
-    wg_size, vgpr, accum_vgpr, lds_bytes, scratch_bytes)]} sorted by start (ns, the trace clock)."""
+    wg_size, vgpr, accum_vgpr, lds_bytes, scratch_bytes, stream)]} sorted by start (ns, the trace clock)."""
     by = defaultdict(list)
     for path in paths:
         with open(path, newline="") as f:
@@ -566,7 +570,8 @@ def load_rocprof(paths):
                     start=int(r["Start_Timestamp"]), end=int(r["End_Timestamp"]), kernel=r["Kernel_Name"], grid_x=gx,
                     grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_size=wx * wy * wz,
                     vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
-                    lds_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0)))
+                    lds_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
+                    stream=r.get("Stream_Id", "")))
     for k in by.values():
         k.sort(key=lambda x: x["start"])
     return dict(by)
@@ -981,6 +986,496 @@ def split_collective_wait(entries, tol_us=1000.0):
                 a["parts"][PEER_WAIT] = a["parts"].get(PEER_WAIT, 0.0) + w
         for e in es:
             e.pop("_colls", None)
+
+
+SKEW_DEFAULT = ("MegaMoEStage1=^MegaMoEStage1\\b", "MegaMoECombine=^MegaMoECombine")
+SKEW_FIRST = "first of the step (after the step boundary)"
+
+
+def _skew_layer_group(layer, occ, positional):
+    """The table row of a collective launch: its step's first launch (whose pre-segment crosses the step boundary:
+    head, sampling, draft, host prep) apart, else the target layer's type (positional classifier) or 'other'."""
+    if occ == 0:
+        return SKEW_FIRST
+    if not positional:
+        return "other"
+    return layer_type(layer) if layer is not None and layer >= 0 else "outside the target layers (DSpark draft)"
+
+
+def _skew_log_lines(log, chunk=None):
+    """TokenSpeed's Prefill/Mix/Decode lines per DP rank (batch_log.py's parser), sorted by time: {rank: [event]}."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    out = defaultdict(list)
+    with open(log, errors="replace") as f:
+        for line in f:
+            e = bl.parse_line(line)
+            if e and e["kind"] in ("Prefill", "Mix", "Decode") and e.get("ts") is not None:
+                out[int(e.get("dp_rank", 0))].append(e)
+    for v in out.values():
+        v.sort(key=lambda e: e["ts"])
+        # the extend chunk's start position in its request (a line carries no request id): a line with cached tokens
+        # opens a request at them, a line that did not fill the chunk ends it; Decode lines leave it
+        cur = 0
+        for e in v:
+            if e["kind"] == "Decode":
+                continue
+            if (e.get("cached_token") or 0) > 0:
+                cur = e["cached_token"]
+            e["prefill_pos"] = cur
+            w = _skew_line_work(e)
+            cur += w["prompt"]
+            if chunk and (e.get("new_token") or 0) < chunk:
+                cur = 0
+    return dict(out)
+
+
+def _skew_line_work(e, verify_rows=6):
+    """A batch line's work on its rank: decode requests and prompt tokens computed (#new-token minus the decode
+    rows' verify tokens on a Mix line)."""
+    if e is None:
+        return None
+    if e["kind"] == "Decode":
+        return dict(kind="Decode", decode=e.get("running") or 0, prompt=0)
+    dec = max(0, (e.get("running") or 0) - (e.get("new_seq") or 0)) if e["kind"] == "Mix" else 0
+    return dict(kind=e["kind"], decode=dec, prompt=max(0, (e.get("new_token") or 0) - verify_rows * dec),
+                prefill_pos=e.get("prefill_pos"), cached=e.get("cached_token") or 0)
+
+
+def _pearson(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return None, None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if not sxx or not syy:
+        return None, None
+    return sxy / (sxx * syy) ** 0.5, sxy / sxx
+
+
+def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
+                    clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
+                    verify_rows=6, chunk=None):
+    """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
+    collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
+    collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
+    error), then per instance: arrival skew (last start - first start), each rank's wait for the last arriver (last
+    start - own start), its time after the last arrival (own end - last start), split_collective_wait's peer wait
+    (own duration - shortest duration) = arrival wait + (time after last arrival - shortest duration), and the last
+    arriver's pre-segment (its time since its previous collective ended) against the ranks' mean, by part, idle (no
+    kernel: host launch gaps) and overlap, which add up to the mean arrival wait exactly. Sums them per (step type,
+    collective, layer group) as ms per rank-step. With rounds_log (TokenSpeed) each rank's step is joined to its
+    batch line (log_lag lines before the one written last before the step's GPU start; agent_ranks maps agents to DP
+    ranks, default sorted order) and the late rank's lateness is set against its decode requests, prompt tokens and
+    the extend chunk's position in its request (_skew_log_lines; chunk: the chunked-prefill size)."""
+    agents = load_rocprof(paths)
+    rules, pdefault, _ = load_parts(spec)
+    anchor = anchor or spec.get("anchor")
+    if not anchor:
+        raise SystemExit("--collective-skew needs --anchor or a parts file 'anchor'")
+    positional = parts_classifier(spec) in ("position", "hybrid")
+    types = [(t["type"], re.compile(t["kernel"]), re.compile(t["absent"]) if t.get("absent") else None,
+              t.get("shape_min")) for t in spec.get("step_types", ())]
+    shapes = {n: (re.compile(v["kernel"]), v.get("from", "grid_x"), float(v.get("div", 1)))
+              for n, v in spec.get("step_shape", {}).items()}
+    derived = spec.get("step_shape_derived", {})
+    tdefault = spec.get("step_type_default", "decode-only")
+    joint = spec.get("step_type_scope", "rank") == "dp"
+    colls = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in collectives]
+    tol = tol_us * 1e3
+    names = sorted(agents)
+    ranks = agent_ranks or {a: i for i, a in enumerate(names)}
+    lines = _skew_log_lines(rounds_log, chunk) if rounds_log else None
+    line_ts = {r: [e["ts"] for e in v] for r, v in lines.items()} if lines else None
+    per = defaultdict(dict)
+    for agent, kernels in sorted(agents.items()):
+        for wi, win in enumerate(split_windows(kernels, window_gap_s)):
+            if windows is not None and wi not in windows:
+                continue
+            steps = split_steps(win, anchor, float(spec.get("anchor_merge_us", 0.0)))
+            if len(steps) < min_steps:
+                continue
+            ss, flat = [], []
+            for si, (ks, wall) in enumerate(steps):
+                rows = assign_parts(classify_by_parts(step_rows(ks), spec), rules, pdefault)
+                vals = _step_shape(ks, shapes)
+                own = step_type(rows, types, tdefault, _derived_shapes(dict(vals), derived))
+                st = dict(start=ks[0]["start"], wall=wall, type=own, shape=_derived_shapes(vals, derived, own))
+                if lines is not None and clock_offset is not None:
+                    q = ranks.get(agent)
+                    ts = line_ts.get(q, [])
+                    j = bisect.bisect_right(ts, st["start"] / 1e9 + clock_offset) - 1 - log_lag
+                    st["line"] = _skew_line_work(lines[q][j], verify_rows) if 0 <= j < len(ts) else None
+                ss.append(st)
+                occ = defaultdict(int)
+                for r, k in zip(rows, ks):
+                    c = next((n for n, rx in colls if rx.search(k["kernel"])), None)
+                    flat.append(dict(start=k["start"], end=k["end"], part=r["part"], layer=r.get("layer", -1), step=si,
+                                     kernel=k["kernel"],
+                                     coll=c, occ=occ[c] if c else None, stream=k.get("stream", "")))
+                    if c:
+                        occ[c] += 1
+            per[wi][agent] = dict(steps=ss, ks=flat)
+    for wi, d in per.items():
+        if joint:
+            joint_step_types({a: x["steps"] for a, x in d.items()}, tdefault, float(spec.get("dp_step_tol_us", 5000.0)),
+                             spec.get("dp_peer_type"))
+        else:
+            for x in d.values():
+                for s in x["steps"]:
+                    s["joint_type"] = s["type"]
+    groups, by_launch = {}, {}
+    step_wall = defaultdict(dict)   # step type -> (window, reference step) -> wall ns
+    chain = defaultdict(dict)   # (window, step, launch) -> {collective: (first start, last start, last end, ...)}
+    steps_seen = defaultdict(set)
+    lateness = defaultdict(lambda: defaultdict(list))   # (type, coll) -> (wi, ref step) -> [(agent, S - mean S)]
+    log_check, kind_check = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
+    for wi, d in sorted(per.items()):
+        ags = sorted(d)
+        if len(ags) < 2:
+            continue
+        ref = ags[0]
+        prev_coll = {}
+        for a in ags:
+            last, pc = None, []
+            for i, k in enumerate(d[a]["ks"]):
+                pc.append(last)
+                if k["coll"]:
+                    last = i
+            prev_coll[a] = pc
+        if lines is not None:
+            for a in ags:
+                for s in d[a]["steps"]:
+                    ln = s.get("line")
+                    kind_check[a][0] += 1
+                    kind_check[a][1] += int(bool(ln) and (ln["kind"] == "Decode") == (s["type"] == tdefault))
+                    dr = s["shape"].get("decode_requests")
+                    if ln and s["type"] == tdefault and dr is not None and ln["kind"] == "Decode":
+                        log_check[a][0] += 1
+                        log_check[a][1] += int(abs(ln["decode"] - dr) < 0.5)
+        for name, _ in colls:
+            idx = {a: [i for i, k in enumerate(d[a]["ks"]) if k["coll"] == name] for a in ags}
+            starts = {a: [d[a]["ks"][i]["start"] for i in idx[a]] for a in ags}
+            used = {a: set() for a in ags}
+            for i in idx[ref]:
+                c = d[ref]["ks"][i]
+                mem = {ref: i}
+                for b in ags[1:]:
+                    j = bisect.bisect_right(starts[b], c["end"] + tol) - 1
+                    best, bov = None, 0
+                    while j >= 0:
+                        g = d[b]["ks"][idx[b][j]]
+                        if g["end"] < c["start"] - tol:
+                            break
+                        ov = min(g["end"], c["end"]) + tol - max(g["start"], c["start"])
+                        if ov > bov and idx[b][j] not in used[b]:
+                            best, bov = idx[b][j], ov
+                        j -= 1
+                    if best is None:
+                        break
+                    mem[b] = best
+                if len(mem) < len(ags):
+                    continue
+                for b, x in mem.items():
+                    used[b].add(x)
+                K = {a: d[a]["ks"][x] for a, x in mem.items()}
+                S = {a: k["start"] for a, k in K.items()}
+                E = {a: k["end"] for a, k in K.items()}
+                late, early = max(ags, key=lambda a: S[a]), min(ags, key=lambda a: S[a])
+                sL = S[late]
+                dur = {a: E[a] - S[a] for a in ags}
+                mind = min(dur.values())
+                n = len(ags)
+                mean = lambda f: sum(f(a) for a in ags) / n
+                step = d[ref]["steps"][c["step"]]
+                t = step.get("joint_type", step["type"])
+                grp = _skew_layer_group(c["layer"], c["occ"], positional)
+                steps_seen[(t, name)].add((wi, c["step"]))
+                step_wall[t][(wi, c["step"])] = step["wall"]
+                # the pre-segment of every rank since its previous collective ended
+                seg = {}
+                for a in ags:
+                    x = mem[a]
+                    p = prev_coll[a][x]
+                    P = d[a]["ks"][p]["end"] if p is not None else None
+                    if P is None or P > S[a]:
+                        seg = None
+                        break
+                    parts, syms, iv = defaultdict(float), defaultdict(float), []
+                    main = K[a]["stream"]
+                    last_end = P
+                    for y in range(p + 1, x):
+                        k = d[a]["ks"][y]
+                        lo, hi = max(k["start"], P), min(k["end"], S[a])
+                        if hi <= lo:
+                            continue
+                        if lo > last_end:   # the GPU idle before this kernel (its launch came late)
+                            syms[("idle before", k["part"] + ": " + re.sub(r"\(.*", "", k["kernel"])[:60]
+                                  + (" (step anchor)" if y and d[a]["ks"][y - 1]["step"] != k["step"] else ""))] += lo - last_end
+                        last_end = max(last_end, hi)
+                        parts[k["part"] if k["stream"] == main else k["part"] + " (other stream)"] += hi - lo
+                        syms[(k["part"], re.sub(r"\(.*", "", k["kernel"])[:60])] += hi - lo
+                        iv.append(dict(start=lo, end=hi))
+                    if S[a] > last_end:
+                        syms[("idle before", name)] += S[a] - last_end
+                    busy = busy_union_ns(iv)
+                    seg[a] = dict(P=P, parts=parts, syms=syms, idle=(S[a] - P) - busy, overlap=sum(parts.values()) - busy)
+                g = groups.setdefault((t, name, grp), dict(
+                    instances=0, dur=0.0, peer_wait=0.0, arrival_wait=0.0, tail=0.0, late_dur=0.0, span_aligned=0.0,
+                    skew=[], sync_gap=[],
+                    late=defaultdict(int), decomp=defaultdict(float), decomp_n=0, decomp_syms=defaultdict(float)))
+                g["instances"] += 1
+                g["dur"] += mean(lambda a: dur[a])
+                g["peer_wait"] += mean(lambda a: dur[a] - mind)
+                aw = mean(lambda a: sL - S[a])
+                g["arrival_wait"] += aw
+                g["tail"] += mean(lambda a: E[a] - sL)
+                g["late_dur"] += dur[late]
+                g["span_aligned"] += max(E.values()) - sL
+                chain[(wi, c["step"], c["occ"])][name] = (S[early], sL, max(E.values()), t, grp, n * aw)
+                g["skew"].append(sL - S[early])
+                g["sync_gap"].append(min(E.values()) - sL)
+                g["late"][late] += 1
+                b = by_launch.setdefault((t, name, c["occ"]), dict(instances=0, arrival_wait=0.0, peer_wait=0.0,
+                                                                     late=defaultdict(int), layer=c["layer"]))
+                b["instances"] += 1
+                b["arrival_wait"] += mean(lambda a: sL - S[a])
+                b["peer_wait"] += mean(lambda a: dur[a] - mind)
+                b["late"][late] += 1
+                if seg:
+                    g["decomp_n"] += 1
+                    dd = g["decomp"]
+                    dd["previous collective ends later"] += seg[late]["P"] - mean(lambda a: seg[a]["P"])
+                    dd["idle (no kernel: host launch gaps)"] += seg[late]["idle"] - mean(lambda a: seg[a]["idle"])
+                    dd["overlap of concurrent kernels (minus)"] -= seg[late]["overlap"] - mean(lambda a: seg[a]["overlap"])
+                    for part in set().union(*(seg[a]["parts"] for a in ags)):
+                        dd[part] += seg[late]["parts"].get(part, 0.0) - mean(lambda a: seg[a]["parts"].get(part, 0.0))
+                    dd["(sum = mean arrival wait)"] += aw
+                    for key in set().union(*(seg[a]["syms"] for a in ags)):
+                        g["decomp_syms"][key] += seg[late]["syms"].get(key, 0.0) - mean(lambda a: seg[a]["syms"].get(key, 0.0))
+                ms = mean(lambda a: S[a])
+                lateness[(t, name, grp)][(wi, c["step"])].append({a: S[a] - ms for a in ags})
+    # per step: each rank's mean lateness against its work (trace decode requests; log decode requests, prompt tokens)
+    work_rel = {}
+    for (t, name, grp), bystep in sorted(lateness.items()):
+        xs = defaultdict(list)
+        late_is_max = defaultdict(lambda: [0, 0])
+        spread = defaultdict(list)
+        for (wi, si), insts in bystep.items():
+            d = per[wi]
+            ags = sorted(d)
+            ref_start = d[ags[0]]["steps"][si]["start"]
+            lat = {a: sum(x[a] for x in insts) / len(insts) for a in ags}
+            # each rank's own step that opens with the reference's
+            st = {}
+            for a in ags:
+                cand = min(d[a]["steps"], key=lambda s: abs(s["start"] - ref_start))
+                if abs(cand["start"] - ref_start) <= 5e6:
+                    st[a] = cand
+            if len(st) < len(ags):
+                continue
+            for key, get in (("trace decode requests", lambda s: s["shape"].get("decode_requests")),
+                             ("log decode requests", lambda s: (s.get("line") or {}).get("decode")),
+                             ("log prompt tokens", lambda s: (s.get("line") or {}).get("prompt")),
+                             ("log prefill position (k tokens)",
+                              lambda s: None if (s.get("line") or {}).get("prefill_pos") is None
+                              else s["line"]["prefill_pos"] / 1e3),
+                             ("log cached tokens of a new request (k tokens)",
+                              lambda s: None if (s.get("line") or {}).get("cached") is None or s["line"]["kind"] == "Decode"
+                              else s["line"]["cached"] / 1e3)):
+                w = {a: get(st[a]) for a in ags}
+                if any(v is None for v in w.values()):
+                    continue
+                mw = sum(w.values()) / len(ags)
+                for a in ags:
+                    xs[key].append((w[a] - mw, lat[a] / 1e3))
+                spread[key].append(max(w.values()) - min(w.values()))
+                top = max(ags, key=lambda a: w[a])
+                lt = max(ags, key=lambda a: lat[a])
+                late_is_max[key][0] += 1
+                late_is_max[key][1] += int(w[lt] == w[top])
+        rel = {}
+        for key, v in xs.items():
+            r, slope = _pearson([x for x, _ in v], [y for _, y in v])
+            sp = sorted(spread[key])
+            rel[key] = dict(points=len(v), pearson=r, us_lateness_per_unit=slope, steps=late_is_max[key][0],
+                            latest_rank_has_most=late_is_max[key][1],
+                            max_minus_min_mean=sum(sp) / len(sp) if sp else None,
+                            max_minus_min_p50=sp[len(sp) // 2] if sp else None)
+        work_rel[f"{t} | {name} | {grp}"] = rel
+    out = []
+    for (t, name, grp), g in sorted(groups.items()):
+        nsteps = len(steps_seen[(t, name)])
+        sk = sorted(g["skew"])
+        sg = sorted(g["sync_gap"])
+        pct = lambda v, q: v[min(len(v) - 1, int(q * (len(v) - 1)))] / 1e3 if v else None
+        per_step = lambda v: v / 1e6 / nsteps if nsteps else None
+        dn = g["decomp_n"] or 1
+        out.append(dict(step_type=t, collective=name, layer_group=grp, instances=g["instances"], steps=nsteps,
+                        per_step_instances=g["instances"] / nsteps if nsteps else None,
+                        ms_per_rank_step=dict(duration=per_step(g["dur"]), peer_wait_min_duration=per_step(g["peer_wait"]),
+                                              arrival_wait=per_step(g["arrival_wait"]),
+                                              after_last_arrival=per_step(g["tail"]),
+                                              peer_wait_after_arrival=per_step(g["peer_wait"] - g["arrival_wait"])),
+                        us_per_instance=dict(duration=g["dur"] / g["instances"] / 1e3,
+                                             arrival_wait=g["arrival_wait"] / g["instances"] / 1e3,
+                                             peer_wait_min_duration=g["peer_wait"] / g["instances"] / 1e3,
+                                             after_last_arrival=g["tail"] / g["instances"] / 1e3,
+                                             last_arriver_duration=g["late_dur"] / g["instances"] / 1e3,
+                                             last_arrival_to_last_end=g["span_aligned"] / g["instances"] / 1e3),
+                        skew_us=dict(p10=pct(sk, 0.1), p50=pct(sk, 0.5), p90=pct(sk, 0.9), max=pct(sk, 1.0),
+                                     mean=sum(sk) / len(sk) / 1e3),
+                        sync_gap_us=dict(p1=pct(sg, 0.01), p50=pct(sg, 0.5), negative_share=sum(x < 0 for x in sg) / len(sg)),
+                        late_rank=dict(sorted(g["late"].items())),
+                        late_decomposition_us_per_instance={k: v / dn / 1e3 for k, v in
+                                                            sorted(g["decomp"].items(), key=lambda kv: -abs(kv[1]))},
+                        late_symbols_us_per_instance=[dict(part=k[0], kernel=k[1], us=v / dn / 1e3) for k, v in
+                                                      sorted(g["decomp_syms"].items(), key=lambda kv: -abs(kv[1]))[:8]],
+                        decomposed_instances=g["decomp_n"]))
+    # the chain from the first collective's last arrival to the last collective's last end, per layer launch (e.g.
+    # Petit's Stage1 .. Combine: the whole MoE exchange of the layer once every rank has arrived)
+    first, last = colls[0][0], colls[-1][0]
+    ch = {}
+    for key, v in chain.items():
+        if first in v and last in v:
+            s0, sl, _, t, grp, _ = v[first]
+            e1 = v[last][2]
+            c = ch.setdefault((t, grp), dict(instances=0, aligned=0.0, whole=0.0))
+            c["instances"] += 1
+            c["aligned"] += e1 - sl
+            c["whole"] += e1 - s0
+    chains = [dict(step_type=t, layer_group=grp, first=first, last=last, instances=c["instances"],
+                   last_arrival_to_last_end_us=c["aligned"] / c["instances"] / 1e3,
+                   first_arrival_to_last_end_us=c["whole"] / c["instances"] / 1e3) for (t, grp), c in sorted(ch.items())]
+    # causes: per step type, the peer wait (min-duration split) of every collective as ms per rank-step, split into the
+    # last arriver's pre-segment rows (scaled from the decomposed instances to all) and the after-arrival excess
+    causes = {}
+    for t, walls in sorted(step_wall.items()):
+        nst = len(walls)
+        rows = defaultdict(float)
+        for (tt, name, grp), g in groups.items():
+            if tt != t:
+                continue
+            k = g["instances"] / g["decomp_n"] if g["decomp_n"] else 0.0
+            for row, v in g["decomp"].items():
+                if row != "(sum = mean arrival wait)":
+                    rows[(name, row)] += v * k / 1e6 / nst
+            if not g["decomp_n"]:
+                rows[(name, "arrival wait (no pre-segment)")] += g["arrival_wait"] / 1e6 / nst
+            rows[(name, "after-arrival excess (peer wait minus arrival wait)")] += (g["peer_wait"] - g["arrival_wait"]) / 1e6 / nst
+        per_coll = {}
+        for (tt, name, grp), g in groups.items():
+            if tt == t:
+                x = per_coll.setdefault(name, dict(duration=0.0, peer_wait=0.0, arrival_wait=0.0, last_arriver_duration=0.0,
+                                                   last_arrival_to_last_end=0.0, launches=0.0))
+                for k, v in (("duration", g["dur"]), ("peer_wait", g["peer_wait"]), ("arrival_wait", g["arrival_wait"]),
+                             ("last_arriver_duration", g["late_dur"]), ("last_arrival_to_last_end", g["span_aligned"])):
+                    x[k] += v / 1e6 / nst
+                x["launches"] += g["instances"] / nst
+        causes[t] = dict(steps=nst, wall_ms_per_step=sum(walls.values()) / nst / 1e6, collectives_ms_per_step=per_coll,
+                         peer_wait_ms_per_step=sum(g["peer_wait"] for (tt, _, _), g in groups.items() if tt == t) / 1e6 / nst,
+                         rows=[dict(collective=n, cause=r, ms_per_step=v) for (n, r), v in
+                               sorted(rows.items(), key=lambda kv: -abs(kv[1]))])
+    launches = []
+    for (t, name, occ), b in sorted(by_launch.items()):
+        top = max(b["late"].items(), key=lambda kv: kv[1])
+        launches.append(dict(step_type=t, collective=name, launch=occ, layer=b["layer"], instances=b["instances"],
+                             arrival_wait_us=b["arrival_wait"] / b["instances"] / 1e3,
+                             peer_wait_min_duration_us=b["peer_wait"] / b["instances"] / 1e3,
+                             most_often_late=top[0], most_often_late_share=top[1] / b["instances"],
+                             late_rank=dict(sorted(b["late"].items()))))
+    return dict(groups=out, causes=causes, chains=chains, launches=launches, work_vs_lateness=work_rel, agents={a: ranks.get(a) for a in names},
+                log_lag=log_lag if lines is not None else None,
+                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
+                                   steps=v[0], line_kind_matches_step_type=v[1]) for a, v in sorted(kind_check.items())},
+                collectives=list(collectives), tol_us=tol_us)
+
+
+def skew_markdown(res):
+    """Markdown tables of collective_skew's result."""
+    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
+    out = ["| step type | collective | layer group | instances | per step | duration ms/rank-step | peer wait (min-duration "
+           "split) ms | arrival wait ms | after-arrival excess ms | skew us p10/p50/p90/max | sync gap us p1/p50 (neg share) "
+           "| late rank (count) |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for g in res["groups"]:
+        m, s, y = g["ms_per_rank_step"], g["skew_us"], g["sync_gap_us"]
+        late = ", ".join(f"{a.replace('Agent ', 'A')}:{n}" for a, n in g["late_rank"].items())
+        out.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {g['instances']} | "
+                   f"{f(g['per_step_instances'], 1)} | {f(m['duration'])} | {f(m['peer_wait_min_duration'])} | "
+                   f"{f(m['arrival_wait'])} | {f(m['peer_wait_after_arrival'])} | {f(s['p10'], 0)}/{f(s['p50'], 0)}/"
+                   f"{f(s['p90'], 0)}/{f(s['max'], 0)} | {f(y['p1'], 1)}/{f(y['p50'], 1)} ({f(y['negative_share'], 3)}) | {late} |")
+    if res.get("causes"):
+        tot_wall = sum(c["steps"] * c["wall_ms_per_step"] for c in res["causes"].values())
+        out += ["", "Peer wait (min-duration split) by cause, ms per rank-step and share of the traced steps' rank time "
+                f"(steps x wall over the step types: {tot_wall:,.1f} ms per rank):", "",
+                "| step type (steps, wall ms) | collective | cause | ms per step | share of rank time |", "|---|---|---|---|---|"]
+        for t, c in res["causes"].items():
+            lab = f"{t} ({c['steps']}, {c['wall_ms_per_step']:.2f})"
+            out.append(f"| {lab} | all | **peer wait** | **{c['peer_wait_ms_per_step']:.3f}** | "
+                       f"**{c['steps'] * c['peer_wait_ms_per_step'] / tot_wall:.4f}** |")
+            for r in c["rows"]:
+                if abs(r["ms_per_step"]) >= 0.0005:
+                    out.append(f"| {lab} | {r['collective']} | {r['cause']} | {r['ms_per_step']:.3f} | "
+                               f"{c['steps'] * r['ms_per_step'] / tot_wall:.4f} |")
+    if res.get("causes"):
+        out += ["", "Per collective, ms per rank-step (launches per step): duration, peer wait, arrival wait, the last "
+                "arriver's duration (the collective with aligned arrivals) and last arrival to last end:", "",
+                "| step type | collective | launches | duration | peer wait | arrival wait | last arriver's duration | "
+                "last arrival to last end |", "|---|---|---|---|---|---|---|---|"]
+        for t, c in res["causes"].items():
+            for n, x in sorted(c["collectives_ms_per_step"].items()):
+                out.append(f"| {t} | {n} | {x['launches']:.1f} | {x['duration']:.3f} | {x['peer_wait']:.3f} | "
+                           f"{x['arrival_wait']:.3f} | {x['last_arriver_duration']:.3f} | {x['last_arrival_to_last_end']:.3f} |")
+    out += ["", "Per instance (us, mean over the ranks): duration, arrival wait, peer wait (min-duration split), time after "
+            "the last arrival, and the last arriver's own duration (the collective with aligned arrivals):", "",
+            "| step type | collective | layer group | duration | arrival wait | peer wait | after last arrival | last arriver's duration "
+            "| last arrival to last end |", "|---|---|---|---|---|---|---|---|---|"]
+    for g in res["groups"]:
+        u = g["us_per_instance"]
+        out.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {u['duration']:.1f} | "
+                   f"{u['arrival_wait']:.1f} | {u['peer_wait_min_duration']:.1f} | {u['after_last_arrival']:.1f} | "
+                   f"{u['last_arriver_duration']:.1f} | {u['last_arrival_to_last_end']:.1f} |")
+    if res.get("chains"):
+        out += ["", "Per layer launch, from the first collective's arrivals to the last collective's last end (us):", "",
+                "| step type | layer group | chain | instances | last arrival to last end | first arrival to last end |",
+                "|---|---|---|---|---|---|"]
+        for c in res["chains"]:
+            out.append(f"| {c['step_type']} | {c['layer_group']} | {c['first']} .. {c['last']} | {c['instances']} | "
+                       f"{c['last_arrival_to_last_end_us']:.1f} | {c['first_arrival_to_last_end_us']:.1f} |")
+    out += ["", "Late rank's pre-segment minus the ranks' mean (us per instance; the rows add up to the mean arrival wait):", ""]
+    for g in res["groups"]:
+        top = list(g["late_decomposition_us_per_instance"].items())[:10]
+        out.append(f"- {g['step_type']} / {g['collective']} / {g['layer_group']} ({g['decomposed_instances']} instances): "
+                   + "; ".join(f"{k} {v:+.1f}" for k, v in top))
+        out.append("  - by kernel: " + "; ".join(f"`{x['kernel']}` ({x['part']}) {x['us']:+.1f}"
+                                                for x in g.get("late_symbols_us_per_instance", [])[:5]))
+    out += ["", "Each rank's mean lateness at the collective (own start minus the ranks' mean start, per step and layer group) "
+            "against its work in the step (minus the ranks' mean):", "",
+            "| step type, collective, layer group | work | points | Pearson r | us lateness per unit | steps | latest rank has the most "
+            "| work max - min over the ranks, mean / p50 |", "|---|---|---|---|---|---|---|---|"]
+    for k, rel in res["work_vs_lateness"].items():
+        for w, v in rel.items():
+            out.append(f"| {k} | {w} | {v['points']} | {f(v['pearson'])} | {f(v['us_lateness_per_unit'], 2)} | "
+                       f"{v['steps']} | {v['latest_rank_has_most']} | {f(v.get('max_minus_min_mean'), 1)} / "
+                       f"{f(v.get('max_minus_min_p50'), 1)} |")
+    if res.get("launches"):
+        out += ["", "Per launch of the step (launch i = the step's i-th launch of the collective; layer = target layer, -1 "
+                "outside): mean wait per rank (us) and the rank most often last", "",
+                "| step type | collective | launch | layer | instances | arrival wait us | peer wait us | most often late (share) |",
+                "|---|---|---|---|---|---|---|---|"]
+        for b in res["launches"]:
+            out.append(f"| {b['step_type']} | {b['collective']} | {b['launch']} | {b['layer']} | {b['instances']} | "
+                       f"{b['arrival_wait_us']:.1f} | {b['peer_wait_min_duration_us']:.1f} | "
+                       f"{b['most_often_late'].replace('Agent ', 'A')} ({b['most_often_late_share']:.2f}) |")
+    if res.get("log_check"):
+        out += ["", "Log join check (decode-only steps whose joined line is a Decode line with #running-req equal to the "
+                f"trace's batch, log lag {res['log_lag']}): "
+                + ", ".join(f"{a}: {v['log_running_equals_trace_batch']}/{v['decode_steps']}" for a, v in sorted(res["log_check"].items()))
+                + "; steps whose line is a Decode line exactly when the step is the default type: "
+                + ", ".join(f"{a}: {v['line_kind_matches_step_type']}/{v['steps']}" for a, v in sorted(res["log_check"].items()))]
+    return out
 
 
 def trace_aggregate(res, phase=None, windows=None):
@@ -1407,6 +1902,25 @@ def main():
                     "trace gives them (else the server log's); client-log: the AgentX output tokens and the server log's "
                     "computed prefill tokens, for every engine alike (two engines' tables on one footing: a TokenSpeed "
                     "Mix round's decode rows are not in its trace shapes)")
+    ap.add_argument("--collective-skew", action="store_true",
+                    help="--trace: instead of the parts tables, the arrival skew of the collectives across the ranks' "
+                    "traces (collective_skew): per step type, collective and layer group the arrival skew, each rank's "
+                    "wait for the last arriver and the last arriver's pre-segment by part, idle and overlap; with "
+                    "--rounds-log the late rank against its logged work (--aggregate-windows picks windows)")
+    ap.add_argument("--skew-collective", action="append", default=[], metavar="NAME=REGEX",
+                    help="--collective-skew: a collective's launches (repeatable; default Gluon Petit's MegaMoEStage1 and "
+                    "MegaMoECombine)")
+    ap.add_argument("--skew-tol-us", type=float, default=50.0,
+                    help="--collective-skew: widens each launch for pairing across ranks (GPU clock error), us")
+    ap.add_argument("--log-lag", type=int, default=0,
+                    help="--collective-skew --rounds-log: the step's batch line is this many lines before the last line "
+                    "its rank wrote before the step's GPU start (0: that line; the output's log join check counts the "
+                    "decode-only steps whose line's #running-req equals the trace's batch)")
+    ap.add_argument("--chunk", type=int, help="--collective-skew --rounds-log: the server's chunked-prefill size; a "
+                    "Prefill/Mix line with fewer #new-token ends its request's prefill (the log prefill position)")
+    ap.add_argument("--agent-ranks", help="--collective-skew --rounds-log: AGENT=DP_RANK,... (default: agents in sorted "
+                    "order are DP ranks 0, 1, ...)")
+    ap.add_argument("--skew-json", help="--collective-skew: result JSON")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -1450,6 +1964,19 @@ def main():
             spec = region_parts_spec(spec, dict(x.split("=", 1) for x in a.region_part))
         except ValueError as e:
             ap.error(str(e))
+    if a.trace and a.collective_skew:
+        if not a.parts:
+            ap.error("--collective-skew needs --parts")
+        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        ar = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")} if a.agent_ranks else None
+        res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
+                              a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
+                              chunk=a.chunk)
+        if a.skew_json:
+            with open(a.skew_json, "w") as f:
+                json.dump(res, f, indent=1)
+        print("\n".join(skew_markdown(res)))
+        return
     if a.trace:
         if not a.parts:
             ap.error("--trace needs --parts")
