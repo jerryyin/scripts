@@ -379,7 +379,8 @@ round 9's step table), the tests' input.
     per kind, largest decode count first: on each rank the extra requests cancelled (stream closed) or missing ones
     added from the group's filled prompts, the kind's prompt stream
     started (`--stream-inflight` 4 a rank, each the rank's cached prefix plus a distinct suffix, `max_tokens` 1),
-    establish (the last `--establish-rounds` rounds of every rank match) and hold (`--min-rounds` 200 matched rounds a
+    establish (the last `--establish-rounds` rounds of every rank match; `--round-budget N` when the served chunk
+    differs from the spec's: a mixed rank's prompt target is N less its verify rows, recorded for `measure`) and hold (`--min-rounds` 200 matched rounds a
     rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
   - Prompts: a bracketed key line (unique: every prompt's first page differs) and tokens of the token bank decoded to
     text. `--bank source` (default): one slice of the `--corpus` files' text encoded once with the checkpoint's
