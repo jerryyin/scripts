@@ -5,9 +5,17 @@ Two subcommands over keyed tables (CSV, a JSON list of objects, or a JSON object
 list under --rows-field):
 
   summarize  group rows by --key (comma list; "" = all rows one group) and write
-             <metric>_median/_min/_max/_n per group; --product NAME=A*B (repeatable) adds a
-             metric NAME, the per-row product of fields A and B (None, so not counted, when either
-             is missing or not a number), summarized after the --metric columns
+             <metric>_median/_min/_max/_n per group (a metric field holding a list of numbers, such
+             as a run's samples, counts each element as one value); --product NAME=A*B (repeatable)
+             adds a metric NAME, the per-row product of fields A and B (None, so not counted, when
+             either is missing or not a number), summarized after the --metric columns;
+             --list-sum NAME=LIST:VALUE[:FIELD~REGEX] (repeatable) adds a metric NAME, per row the
+             sum of VALUE over the elements of the row's list LIST whose FIELD matches REGEX (None
+             when none does), e.g. one kernel's device time among a case's profiled kernels;
+             --weighted-sum NAME=KEY_REGEX*COUNT (repeatable, terms of one NAME add up; one-column
+             --key) appends a group NAME whose every metric is the sum of COUNT x the metric of the
+             one group whose key KEY_REGEX matches (median of medians times counts, min of mins,
+             max of maxes; n the smallest n), e.g. a step's calls of several cases
   compare    join labelled summary tables on --key; for each --ratio A/B print the ratio of
              medians, its conservative bounds [A_min/B_max, A_max/B_min] and a verdict:
              'higher' or 'lower' only when the [min,max] ranges are disjoint, else 'overlap'.
@@ -34,6 +42,11 @@ Standard library only.
       --product "step=summary.TPOT*summary.Avg Decoded Tok/Iter"
   range_compare.py compare --key L,B --metric system_tok_s \\
       --table EP4=ep4/summary.csv --table TP4=tp4/summary.csv --ratio EP4/TP4 [--scale EP8=0.5]
+  range_compare.py summarize base.json --rows-field cases --key id --metric result.samples_us \\
+      --list-sum "attn=profile.kernels:device_time_us.p50:name~^gluon_dsv41_selected_attention" \\
+      --weighted-sum 'step=rope_0$*2' --weighted-sum 'step=rope_2$*18' --weighted-sum 'step=rope_1$*20'
+      (a tokenspeed_kernel.benchmark.ci result: per case its samples and one kernel's Proton p50,
+      and a decode step's 40 calls; compare two such summaries with --ratio head/base)
 
 LABEL=A.csv+B.csv pools two summaries of the same points (median of medians, outer min/max); a
 table with two rows for one key is refused unless --pool pools them the same way. --alias
@@ -156,6 +169,110 @@ def add_products(rows: list[dict], products: list[tuple[str, str, str]]) -> list
     return out
 
 
+def parse_list_sums(specs: list[str], taken=()) -> list[tuple[str, str, str, str | None, str | None]]:
+    """Parse --list-sum NAME=LIST:VALUE[:FIELD~REGEX] into (NAME, LIST, VALUE, FIELD, REGEX); a NAME in taken (the
+    --key, --metric and --product names) or given twice is refused, as is a bad regular expression."""
+    out, taken = [], set(taken)
+    for spec in specs:
+        name, sep, expr = spec.partition("=")
+        parts = expr.split(":", 2)
+        if not sep or not name or len(parts) < 2 or not parts[0] or not parts[1]:
+            raise ValueError(f"--list-sum {spec!r}: expected NAME=LIST:VALUE[:FIELD~REGEX]")
+        fld = rx = None
+        if len(parts) == 3:
+            fld, tilde, rx = parts[2].partition("~")
+            if not tilde or not fld:
+                raise ValueError(f"--list-sum {spec!r}: the filter is FIELD~REGEX")
+            try:
+                re.compile(rx)
+            except re.error as exc:
+                raise ValueError(f"--list-sum {spec!r}: bad regular expression: {exc}") from None
+        if name in taken:
+            raise ValueError(f"--list-sum {spec!r}: {name!r} is already a --key, --metric, --product or --list-sum name")
+        taken.add(name)
+        out.append((name, parts[0], parts[1], fld, rx))
+    return out
+
+
+def add_list_sums(rows: list[dict], sums: list[tuple[str, str, str, str | None, str | None]]) -> list[dict]:
+    """Copy each row with every --list-sum metric set: the sum of VALUE over the elements of the row's LIST whose
+    FIELD matches REGEX (every element without a filter); None (not counted) when the row has no such list or no
+    element matches with a number. A name that is already a field of a row is refused (ValueError)."""
+    if not sums:
+        return rows
+    out = []
+    for row in rows:
+        row = dict(row)
+        for name, lst, value, fld, rx in sums:
+            if field(row, name) is not None:
+                raise ValueError(f"--list-sum {name}: the input already has a field {name!r}")
+            items = field(row, lst)
+            vals = [] if not isinstance(items, list) else [
+                v for v in (number(field(e, value)) for e in items
+                            if isinstance(e, dict) and (rx is None or re.search(rx, str(field(e, fld)))))
+                if v is not None]
+            row[name] = sum(vals) if vals else None
+        out.append(row)
+    return out
+
+
+def values(row: dict, metric: str) -> list[float]:
+    """The numbers of a metric in a row: its value, or each number of a list it holds (a run's samples)."""
+    v = field(row, metric)
+    if isinstance(v, list):
+        return [x for x in (number(e) for e in v) if x is not None]
+    n = number(v)
+    return [] if n is None else [n]
+
+
+def parse_weighted(specs: list[str]) -> dict[str, list[tuple[str, float]]]:
+    """Parse --weighted-sum NAME=KEY_REGEX*COUNT (repeatable) into {NAME: [(KEY_REGEX, COUNT), ...]}, in order."""
+    out: dict[str, list[tuple[str, float]]] = {}
+    for spec in specs:
+        name, sep, expr = spec.partition("=")
+        rx, star, count = expr.rpartition("*")
+        c = number(count)
+        if not sep or not name or not star or not rx or c is None:
+            raise ValueError(f"--weighted-sum {spec!r}: expected NAME=KEY_REGEX*COUNT")
+        try:
+            re.compile(rx)
+        except re.error as exc:
+            raise ValueError(f"--weighted-sum {spec!r}: bad regular expression: {exc}") from None
+        out.setdefault(name, []).append((rx, c))
+    return out
+
+
+def weighted_rows(summary: list[dict], key: list[str], metrics: list[str],
+                  weighted: dict[str, list[tuple[str, float]]]) -> list[dict]:
+    """One summary row per --weighted-sum NAME: per metric the sum of COUNT x the median (min, max) of the one group
+    whose key matches each KEY_REGEX, n the smallest n of its terms; None when a term has no value. Refuses a key of
+    several columns, a NAME that is already a group, and a KEY_REGEX matching no group or several."""
+    if not weighted:
+        return []
+    if len(key) != 1:
+        raise ValueError("--weighted-sum needs a one-column --key")
+    names = {str(r[key[0]]): r for r in summary}
+    out = []
+    for name, terms in weighted.items():
+        if name in names:
+            raise ValueError(f"--weighted-sum {name}: a group of that key already exists")
+        rows = []
+        for rx, c in terms:
+            hits = [k for k in names if re.search(rx, k)]
+            if len(hits) != 1:
+                raise ValueError(f"--weighted-sum {name}={rx}*{c:g}: {len(hits)} groups match, need 1: {hits[:5]}")
+            rows.append((names[hits[0]], c))
+        rec = {key[0]: name}
+        for m in metrics:
+            ns = [r[f"{m}_n"] for r, _ in rows]
+            rec[f"{m}_n"] = min(ns)
+            for q in ("median", "min", "max"):
+                vs = [r[f"{m}_{q}"] for r, _ in rows]
+                rec[f"{m}_{q}"] = None if any(v is None for v in vs) else sum(c * v for (_, c), v in zip(rows, vs))
+        out.append(rec)
+    return out
+
+
 def summarize(rows: list[dict], key: list[str], metrics: list[str]) -> list[dict]:
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
@@ -164,7 +281,7 @@ def summarize(rows: list[dict], key: list[str], metrics: list[str]) -> list[dict
     for k in sorted(groups, key=lambda t: tuple((0, x) if isinstance(x, (int, float)) else (1, str(x)) for x in t)):
         rec = dict(zip(key, k))
         for m in metrics:
-            vals = [v for v in (number(field(r, m)) for r in groups[k]) if v is not None]
+            vals = [v for r in groups[k] for v in values(r, m)]
             rec[f"{m}_n"] = len(vals)
             rec[f"{m}_median"] = statistics.median(vals) if vals else None
             rec[f"{m}_min"] = min(vals) if vals else None
@@ -488,6 +605,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--product", action="append", default=[],
                    help="NAME=A*B: add metric NAME, the per-row product of fields A and B, before grouping "
                         "(e.g. TPOT times decoded tokens per iteration = time per decode step; repeatable)")
+    s.add_argument("--list-sum", action="append", default=[],
+                   help="NAME=LIST:VALUE[:FIELD~REGEX]: add metric NAME, per row the sum of VALUE over the elements "
+                        "of its list LIST whose FIELD matches REGEX (e.g. one kernel's p50 among a case's profiled "
+                        "kernels; repeatable)")
+    s.add_argument("--weighted-sum", action="append", default=[],
+                   help="NAME=KEY_REGEX*COUNT: append group NAME, COUNT x the one group whose key matches KEY_REGEX "
+                        "(repeatable; terms of one NAME add up, e.g. a step's calls of several cases)")
     s.add_argument("--format", choices=["csv", "json"], default="csv")
     c = sub.add_parser("compare")
     c.add_argument("--table", action="append", required=True, help="LABEL=PATH")
@@ -518,14 +642,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "summarize":
         try:
             products = parse_products(a.product, set(key) | set(a.metric))
+            sums = parse_list_sums(a.list_sum, set(key) | set(a.metric) | {n for n, _, _ in products})
+            weighted = parse_weighted(a.weighted_sum)
         except ValueError as exc:
             ap.error(str(exc))
         rows = [r for p in a.inputs for r in read_rows(p, a.rows_field) if keep(r, where)]
+        metrics = a.metric + [n for n, _, _ in products] + [s_[0] for s_ in sums]
         try:
-            rows = add_products(rows, products)
+            rows = add_list_sums(add_products(rows, products), sums)
+            out = summarize(rows, key, metrics)
+            out += weighted_rows(out, key, metrics, weighted)
         except ValueError as exc:
             ap.error(str(exc))
-        write_rows(summarize(rows, key, a.metric + [n for n, _, _ in products]), a.format, sys.stdout)
+        write_rows(out, a.format, sys.stdout)
         return 0
     dup = sorted({m for m in a.metric if a.metric.count(m) > 1})
     if dup:

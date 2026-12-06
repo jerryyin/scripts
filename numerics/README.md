@@ -41,7 +41,16 @@ several configurations and the question is which is faster.
   the per-row product of fields `A` and `B` (for example TPOT x Avg Decoded Tok/Iter = time per
   decode step), summarized after the `--metric` columns, not counted in a row where a factor is
   missing or not a number, and refused when `NAME` is already a key, metric, other `--product` or
-  input field. `compare` joins such summary tables on their keys and, for each
+  input field. A metric field holding a list of numbers (a run's samples) counts each element as one value.
+  `--list-sum NAME=LIST:VALUE[:FIELD~REGEX]` (repeatable) adds a metric `NAME`, per row the sum of `VALUE` over
+  the elements of the row's list `LIST` whose `FIELD` matches `REGEX` (none counted when no element does), and
+  `--weighted-sum NAME=KEY_REGEX*COUNT` (repeatable; the terms of one `NAME` add up; a one-column `--key`) appends
+  a group `NAME` whose every metric is the sum of `COUNT` x that metric of the one group `KEY_REGEX` matches
+  (medians, mins and maxes each summed; `_n` the smallest), refusing a regex that matches no group or several.
+  Together they read a `tokenspeed_kernel.benchmark.ci` result (TokenSpeed's kernel benchmark harness, `cases`
+  with `id`, `result.samples_us` and the Proton `profile.kernels` with `name` and `device_time_us.p50`): per case
+  the harness samples and one kernel's device p50, and a decode step's calls of several cases as one row; two
+  such summaries are compared case by case and per step with `compare --ratio head/base`. `compare` joins such summary tables on their keys and, for each
   `--ratio A/B`, prints the ratio of medians, its conservative bounds `[A_min/B_max, A_max/B_min]`
   (`--bounds`) and `higher`/`lower` only when the two [min,max] ranges are disjoint, else
   `overlap`. `LABEL=a.csv+b.csv` (or `--pool` for one table) pools several rows of a key; otherwise a table with
@@ -75,6 +84,13 @@ several configurations and the question is which is faster.
       --metric summary.TPOT --product "step=summary.TPOT*summary.Avg Decoded Tok/Iter"
   python3 range_compare.py compare --key L,B --metric system_tok_s --bounds \
       --table EP4=ep4/summary.csv --table TP4=tp4/summary.csv --ratio EP4/TP4
+  for s in base head; do   # tokenspeed_kernel.benchmark.ci results; a step of 2 + 18 + 20 attention calls
+    python3 range_compare.py summarize $s.json --rows-field cases --key id --metric result.samples_us \
+        --list-sum 'attn=profile.kernels:device_time_us.p50:name~^gluon_dsv41_selected_attention' \
+        --weighted-sum 'step=rope_0$*2' --weighted-sum 'step=rope_2$*18' --weighted-sum 'step=rope_1$*20' > $s.csv
+  done
+  python3 range_compare.py compare --key id --metric attn --metric result.samples_us \
+      --table base=base.csv --table head=head.csv --ratio head/base --ratio-digits 3 --bounds
   python3 range_compare.py compare --key L,B --metric system_tok_s --bounds \
       --table EP4=ep4/pooled.csv --table TP4=tp4/pooled.csv \
       --table EP4s1=ep4/s1.csv --table TP4s1=tp4/s1.csv --table TP4s2=tp4/s2.csv \
