@@ -154,6 +154,54 @@ def test_parse_candidates_layers_weights_and_skew() -> None:
             petit_layer.parse_args(base + bad)
 
 
+def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+    base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
+    for rank, hot in ((0, 2), (1, 5)):
+        count = torch.ones((2, 8), dtype=torch.int64)
+        count[1, hot] = 100
+        torch.save({"logical_count": count, "ep_rank": rank}, tmp_path / f"r-DP{rank}.expert-load.pt")
+    plan = torch.arange(8).flip(0).repeat(2, 1)
+    torch.save({"physical_to_logical_map": plan}, tmp_path / "plan.pt")
+    a = petit_layer.parse_args(base + ["--routing", "counts", "--counts", str(tmp_path), "--count-layer", "1",
+                                       "--placement", str(tmp_path / "plan.pt")])
+    assert a.routing == "counts" and a.count_layer == 1
+    counts = petit_layer.load_counts(a.counts)
+    assert counts[1].tolist() == [2, 2, 101, 2, 2, 101, 2, 2] and counts[0].tolist() == [2] * 8
+    weight = petit_layer.count_weight(counts, 1, 8)
+    assert weight.tolist() == [2.0, 2.0, 101.0, 2.0, 2.0, 101.0, 2.0, 2.0]
+    # Reversed placement: expert e sits in slot 7 - e.
+    assert petit_layer.placement_slots(a.placement, 1, 8).tolist() == [7, 6, 5, 4, 3, 2, 1, 0]
+    torch.save({"physical_to_logical_map": torch.zeros((2, 8), dtype=torch.int64)}, tmp_path / "bad.pt")
+    with pytest.raises(ValueError, match="not a permutation"):
+        petit_layer.placement_slots(str(tmp_path / "bad.pt"), 0, 8)
+    with pytest.raises(ValueError, match="route 8 experts, the profile 16"):
+        petit_layer.count_weight(counts, 1, 16)
+    with pytest.raises(ValueError, match="outside the records' 2 layers"):
+        petit_layer.count_weight(counts, 2, 8)
+    for bad in (["--routing", "counts"], ["--counts", str(tmp_path), "--count-layer", "0"],
+                ["--placement", "plan.pt"], ["--routing", "counts", "--counts", "x"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(base + bad)
+    assert [p.name for p in petit_layer.count_files([str(tmp_path)])] == ["r-DP0.expert-load.pt", "r-DP1.expert-load.pt"]
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="holds no"):
+        petit_layer.count_files([str(tmp_path / "empty")])
+    # the draws: distinct experts per token, the recorded hot experts most often, then their slots
+    gen = torch.Generator().manual_seed(0)
+    ids = petit_layer.draw_counts(weight, None, 4096, 2, gen)
+    assert ids.shape == (4096, 2) and bool((ids[:, 0] != ids[:, 1]).all())
+    hits = torch.bincount(ids.flatten(), minlength=8)
+    assert set(hits.topk(2).indices.tolist()) == {2, 5} and hits.sum() == 8192
+    slots = petit_layer.placement_slots(a.placement, 1, 8)
+    placed = petit_layer.draw_counts(weight, slots, 4096, 2, torch.Generator().manual_seed(0))
+    assert torch.equal(placed, slots[ids])
+    # rows of a trivial and a planned run of one recorded layer are separate keys
+    assert petit_layer.routing_label(vars(a)) == "counts-L1-placed"
+    assert petit_layer.routing_label({"routing": "counts", "count_layer": 1, "placement": None}) == "counts-L1"
+    assert petit_layer.routing_label({"routing": "skew"}) == "skew" and petit_layer.routing_label({}) == "test"
+
+
 def test_candidate_names_and_expected_launch() -> None:
     assert petit_layer.candidate_names(None, 384) is None
     flash = petit_layer.candidate_names("all", 384)

@@ -67,8 +67,16 @@ compared within one process (absolute times differ by up to a few percent betwee
 replay on N layers, as a decode step replays consecutive layers (reported time = replay / N);
 `--weights random` gives those layers distinct random MXFP4 weights (the test's check still runs on the
 test's weights, and the timed inputs then have no reference). `--routing skew --skew S` draws expert i
-of a fixed permutation with weight (i+1)^-S, the same hot experts on every rank. A stage-1 tile sweep
-(Gluon Petit EP4 thresholds, triton-investigations
+of a fixed permutation with weight (i+1)^-S, the same hot experts on every rank. `--routing counts
+--counts RECORDS --count-layer L` draws each token's experts with weight their recorded routes in layer L
+of TokenSpeed expert load records (`*.expert-load.pt` of an `EXPERT_LOAD` profile under
+`--expert-distribution-recorder-mode stat`, every rank's summed), and `--placement PLAN.pt` (a permutation
+`physical_to_logical_map`, `tokenspeed expert-placement --out`) routes each drawn expert to the slot
+holding it, as the served router does: the same recorded load timed under the trivial and the planned
+placement (rows `routing` `counts-L<L>` and `counts-L<L>-placed`; the output's `routing_inputs` holds the
+SHA-256 of every record and of the plan). The records and the plan come from a TokenSpeed with expert-load
+recording and `tokenspeed expert-placement` (not every build has them); the timed layer itself is the
+`--ts-src` tree's. A stage-1 tile sweep (Gluon Petit EP4 thresholds, triton-investigations
 `investigations/tokenspeed-dsv41-four-gpu-layouts/review-3317/`) uses:
 
 ```bash
