@@ -1400,3 +1400,53 @@ def test_step_kinds_request_sample() -> None:
     assert k["mix-d20-39-c64k-128k"]["prefill_request_sample"] == [[62553, 59648]]
     assert "prefill_request_sample" not in k["dec-g64-c64k-128k"]
     assert all("prefill_request_sample" not in x for x in e2e.step_kinds_spec(res, meta)["kinds"])
+
+
+def _extend_lines():
+    """Three ranks, 32 rounds 100 ms apart after one decode round (each rank's context, 150k): 20 with every rank
+    extending (Mix: 90 decode rows, 100 on rank 0, beside a chunk), then 12 in which rank 0 (the busiest) only decodes
+    beside the others' chunks (a gate-off hour's light rank)."""
+    import batch_log
+    t0, lines = 1_800_000_000.0, []
+    for r in range(3):
+        lines.append(batch(t0 - 0.1, "Decode", r, running_req=100 if r == 0 else 90, seq=150000.0))
+    for i in range(32):
+        t = t0 + 0.1 * i
+        for r in range(3):
+            if i >= 20 and r == 0:
+                lines.append(batch(t, "Decode", r, running_req=100, seq=150000.0))
+            else:
+                d = 100 if r == 0 else 90
+                lines.append(batch(t + 0.001 * r, "Mix", r, new_seq=1, new_token=2560, running_req=d + 1))
+    return batch_log.parse_lines(lines), (t0, t0 + 3.2)
+
+
+def test_step_kinds_split_extend_marks_the_ranks_that_extend() -> None:
+    """--step-kinds-split-extend: a mixed round in which every rank extends is '-xall', one in which a rank only
+    decodes '-xpart'; the spec's mixed kinds carry extend_ranks, the rounds per count, each busiest-first position's
+    extend share and extend_by_rank (the positions that extend most often); without the split names and spec are
+    unchanged."""
+    e2e = load("e2e_decompose.py")
+    events, win = _extend_lines()
+    edges = (20, 40, 70, 90, 110)
+    plain = e2e.step_kinds(events, win, mix_edges=edges)
+    assert set(plain["kinds"]) == {"mix-d90-109-c128k-256k"} and not plain["split_extend"]
+    res = e2e.step_kinds(events, win, mix_edges=edges, split_extend=True)
+    xall, xpart = res["kinds"]["mix-d90-109-c128k-256k-xall"], res["kinds"]["mix-d90-109-c128k-256k-xpart"]
+    assert xall["rounds"] == 20 and xpart["rounds"] == 12 - 2  # the last two rounds have no following pair
+    assert xall["extend_ranks_rounds"] == {3: 20} and xpart["extend_ranks_rounds"] == {2: 10}
+    # busiest first: rank 0 (100 decode rows) is position 0 and decodes only in every -xpart round
+    assert xpart["decode_requests_by_rank"] == [100, 90, 90] and xpart["extend_share_by_rank"] == [0.0, 1.0, 1.0]
+    assert e2e.extend_by_rank([0.8, 0.9, 0.9, 0.7], 3) == [1, 1, 1, 0]
+    assert e2e.extend_by_rank([0.5, 0.5, 0.9], 2) == [1, 0, 1]
+    meta = {"engine": "tokenspeed", "commit": "a" * 40, "configuration": "c.json", "configuration_sha256": "0" * 64,
+            "layout": {"dp": 3, "ep": 3, "gpus": 3}, "chunk_tokens": 2560, "acceptance_forced": 3.51, "sources": []}
+    spec = e2e.step_kinds_spec(res, meta)
+    k = {x["name"]: x for x in spec["kinds"]}
+    assert k["mix-d90-109-c128k-256k-xpart"]["extend_ranks"] == 2
+    assert k["mix-d90-109-c128k-256k-xpart"]["extend_by_rank"] == [0, 1, 1]
+    assert k["mix-d90-109-c128k-256k-xpart"]["extend_ranks_rounds"] == {"2": 10}
+    assert k["mix-d90-109-c128k-256k-xall"]["extend_by_rank"] == [1, 1, 1] and "extend_rule" in spec
+    assert "extend_by_rank" not in e2e.step_kinds_spec(plain, meta)["kinds"][0]
+    assert "extend_rule" not in e2e.step_kinds_spec(plain, meta)
+    assert "Extending ranks per chosen mixed kind" in e2e.step_kinds_markdown("x", res)

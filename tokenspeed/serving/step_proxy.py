@@ -9,7 +9,11 @@ time, the decode requests per attention-DP rank and their KV context, the prompt
 length and prefix-cache hit share of the prompts it prefills, and its measured step time. The ranks step in lockstep,
 so a round lasts as long as its busiest rank: a kind's decode_requests_by_rank (optional; e2e_decompose.py
 --step-kinds writes it) gives the decode requests of each rank, busiest first, and the proxy puts entry i on rank i
-(kind_decode_by_rank); without it every rank gets decode_requests_per_rank.
+(kind_decode_by_rank); without it every rank gets decode_requests_per_rank. A mixed kind's extend_by_rank (optional;
+e2e_decompose.py --step-kinds-split-extend writes it) marks, in the same busiest-first order, the ranks that carry a
+prompt chunk (1) and those that only decode (0): a prefill policy that lets each rank extend when it has a prompt (the
+prefill-delay gate off) runs rounds in which the light ranks decode beside the others' chunks (kind_extend_by_rank);
+without it every rank of a mixed kind extends.
 
 usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [--kinds NAME,NAME]
            the spec on another layout: per-rank values are kept (a kind is per rank), decode_requests_by_rank is
@@ -50,8 +54,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            per kind, largest decode count first: on each rank the decode requests beyond the kind's are cancelled
                    (the client closes the stream; the server aborts the request) or the missing ones added from the
                    group's filled prompts (kind_decode_by_rank), a mixed or prefill kind's stream starts (per
-                   rank --stream-inflight requests in flight, max_tokens 1, so every round of every rank has a prompt
-                   chunk): with a prefill_request_sample (unless --stream-median), rank r's n-th request takes entry
+                   extending rank, kind_extend_by_rank, --stream-inflight requests in flight, max_tokens 1, so every
+                   round of every extending rank has a prompt chunk and the others only decode): with a prefill_request_sample (unless --stream-median), rank r's n-th request takes entry
                    r + n x ranks's [prompt, cached] (entries above --stream-max-prompt dropped): the first `cached`
                    tokens of the rank's stream base (none below 64) and a distinct rest, so its chunks run at the
                    positions the full run's did (a cold prompt from 0, a warm one from its cached prefix); else
@@ -194,6 +198,15 @@ def check_spec(spec, where="spec"):
             if k["type"] != "prefill" and int(round(prof[-1])) < 1:
                 raise SystemExit(f"{where}: kind {k['name']}: a rank without decode requests logs no Decode/Mix line "
                                  "the proxy can match; give every rank at least 1")
+        ext = k.get("extend_by_rank")
+        if ext is not None:
+            if k["type"] != "mixed" or len(ext) != int(spec["layout"]["dp"]) or any(x not in (0, 1) for x in ext) \
+                    or not any(ext):
+                raise SystemExit(f"{where}: kind {k['name']}: extend_by_rank {ext} is not one 0/1 per rank of layout "
+                                 f"dp={spec['layout']['dp']} with at least one 1, on a mixed kind")
+            if k.get("extend_ranks") is not None and k["extend_ranks"] != sum(ext):
+                raise SystemExit(f"{where}: kind {k['name']}: extend_ranks {k['extend_ranks']} is not the "
+                                 f"{sum(ext)} ranks extend_by_rank marks")
     shares = sum(k["share_of_rank_time"] for k in spec["kinds"])
     if shares > 1.0 + 1e-6:
         raise SystemExit(f"{where}: kind shares sum to {shares} > 1")
@@ -239,6 +252,14 @@ def scale_spec(spec, dp, ep, gpus, source=None, uniform=False, kinds=None):
             k.pop("decode_requests_by_rank", None)
         elif k.get("decode_requests_by_rank"):
             k["decode_requests_by_rank"] = resample_profile(k["decode_requests_by_rank"], dp)
+        if k.get("extend_by_rank") and len(k["extend_by_rank"]) != dp:
+            # the same share of extending ranks, at the positions the profile resamples to (at least one)
+            ext = k["extend_by_rank"]; n = max(1, min(dp, int(round(sum(ext) * dp / len(ext)))))
+            pos = resample_profile([float(x) for x in ext], dp)
+            top = sorted(range(dp), key=lambda i: (-pos[i], i))[:n]
+            k["extend_by_rank"] = [1 if i in top else 0 for i in range(dp)]
+            if "extend_ranks" in k:
+                k["extend_ranks"] = n
     return out
 
 
@@ -253,6 +274,18 @@ def kind_decode_by_rank(spec_kind, nranks):
                              f"{nranks} (step_proxy.py scale puts a spec on another layout)")
         return [int(round(x)) for x in prof]
     return [int(round(spec_kind["decode_requests_per_rank"]))] * nranks
+
+
+def kind_extend_by_rank(spec_kind, nranks):
+    """Which of nranks ranks carry a prompt chunk in the kind's rounds (rank i gets entry i, the order of
+    decode_requests_by_rank): a mixed kind's extend_by_rank, else every rank of a mixed or prefill kind and none of a
+    decode kind."""
+    ext = spec_kind.get("extend_by_rank")
+    if ext and spec_kind["type"] == "mixed":
+        if len(ext) != nranks:
+            raise SystemExit(f"kind {spec_kind['name']}: extend_by_rank has {len(ext)} ranks, the layout {nranks}")
+        return [bool(x) for x in ext]
+    return [spec_kind["type"] != "decode"] * nranks
 
 
 def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
@@ -311,6 +344,7 @@ def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.
             order.append({"kind": name, "type": k["type"], "group": g["name"],
                           "decode_requests_per_rank": int(round(k["decode_requests_per_rank"])),
                           "decode_requests_by_rank": by[name],
+                          "extend_by_rank": [int(x) for x in kind_extend_by_rank(k, n)],
                           "context_tokens": g["context_tokens"], "stream": streams.get(name)})
     # the sampled streams' shared base per rank: as long as the largest cached prefix any of them draws
     base = max((b for s in streams.values() for _, b in s.get("sample", [])), default=0)
@@ -368,7 +402,9 @@ def kind_target(spec_kind, nranks=None, verify_rows=6, round_budget=None):
     round's token budget (prefill_tokens_per_step + verify_rows x decode_requests_per_rank, the spec's median rank's
     round) beside its verify rows. round_budget (drive --round-budget: the served configuration's chunk, when it differs
     from the spec's) replaces that budget, so a mixed round of a build serving another chunk matches with the prompt
-    tokens its own budget leaves (prompt_tokens too, at the median rank)."""
+    tokens its own budget leaves (prompt_tokens too, at the median rank). A mixed kind with extend_by_rank
+    (kind_extend_by_rank) gives each rank its line (line_by_rank: Mix where it extends, Decode where it only decodes,
+    with no prompt target) and the count of extending ranks a round must have (extend_ranks)."""
     by = kind_decode_by_rank(spec_kind, nranks) if nranks else None
     prompt_by = None
     budget = spec_kind["prefill_tokens_per_step"] + verify_rows * spec_kind["decode_requests_per_rank"]
@@ -377,19 +413,30 @@ def kind_target(spec_kind, nranks=None, verify_rows=6, round_budget=None):
         budget = round_budget
         prompt = max(budget - verify_rows * spec_kind["decode_requests_per_rank"], 0) if spec_kind["type"] == "mixed" \
             else min(prompt, budget)
+    ext = kind_extend_by_rank(spec_kind, nranks) if nranks and spec_kind.get("extend_by_rank") else None
     if by and spec_kind["type"] == "mixed":
-        prompt_by = [max(budget - verify_rows * d, 0) for d in by]
-    return {"line": LINE_KIND[spec_kind["type"]], "type": spec_kind["type"],
-            "decode_rows": int(round(spec_kind["decode_requests_per_rank"])),
-            "decode_rows_by_rank": by, "prompt_tokens_by_rank": prompt_by, "prompt_tokens": prompt,
-            "round_budget": round_budget, "context_tokens": spec_kind["decode_context_tokens"] or 0}
+        prompt_by = [max(budget - verify_rows * d, 0) if (ext is None or ext[i]) else 0 for i, d in enumerate(by)]
+    out = {"line": LINE_KIND[spec_kind["type"]], "type": spec_kind["type"],
+           "decode_rows": int(round(spec_kind["decode_requests_per_rank"])),
+           "decode_rows_by_rank": by, "prompt_tokens_by_rank": prompt_by, "prompt_tokens": prompt,
+           "round_budget": round_budget, "context_tokens": spec_kind["decode_context_tokens"] or 0}
+    if ext is not None:
+        out.update(line_by_rank=["Mix" if x else "Decode" for x in ext], extend_ranks=sum(ext))
+    return out
+
+
+def target_line(target, rank):
+    """The line a rank writes in a round of the target: its line_by_rank entry, else the kind's line."""
+    lb = target.get("line_by_rank")
+    return lb[rank] if lb and 0 <= rank < len(lb) else target["line"]
 
 
 def round_matches(row, target, nranks, tol=TOLERANCES):
     """(matched, reason) of one batch_log.round_rows row against a kind target (kind_target)."""
     if row["step_ms"] is None:
         return False, "no-next-line"
-    if row["kind"] != target["line"]:
+    line = target_line(target, row["rank"])
+    if row["kind"] != line:
         return False, f"line-{row['kind']}"
     d = target["decode_rows"]
     by = target.get("decode_rows_by_rank")
@@ -397,6 +444,13 @@ def round_matches(row, target, nranks, tol=TOLERANCES):
         d = by[row["rank"]]
     if abs(row["decode_rows"] - d) > max(tol["decode_rows_abs"], tol["decode_rows_rel"] * d):
         return False, "decode-rows"
+    if target.get("line_by_rank"):
+        # a mixed kind in which some ranks only decode: exactly extend_ranks ranks extend in the round
+        extend = row["peer_kinds"].get("Mix", 0) + row["peer_kinds"].get("Prefill", 0) + (line == "Mix")
+        if extend != target["extend_ranks"] or extend + row["peer_kinds"].get("Decode", 0) + (line == "Decode") < nranks:
+            return False, "peers-not-lockstep"
+        if line == "Decode":
+            return True, "matched"
     if target["type"] != "decode":
         p = target["prompt_tokens"]
         pb = target.get("prompt_tokens_by_rank")
@@ -404,7 +458,7 @@ def round_matches(row, target, nranks, tol=TOLERANCES):
             p = pb[row["rank"]]
         if row["prompt_tokens"] is None or abs(row["prompt_tokens"] - p) > tol["prompt_tokens_rel"] * p:
             return False, "prompt-tokens"
-        if row["peer_kinds"].get(target["line"], 0) < nranks - 1:
+        if not target.get("line_by_rank") and row["peer_kinds"].get(target["line"], 0) < nranks - 1:
             return False, "peers-not-lockstep"
     else:
         ctx = target["context_tokens"]
@@ -454,12 +508,13 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
         per_rank[row["rank"]]["rounds"] += 1
         ok, why = round_matches(row, target, nranks, tol)
         reasons[why] += 1
-        if row["kind"] == target["line"]:
+        line = target_line(target, row["rank"])
+        if row["kind"] == line:
             comp["decode_rows"].append(row["decode_rows"])
             rank_comp[row["rank"]]["decode_rows"].append(row["decode_rows"])
-            if target["type"] != "decode" and row["prompt_tokens"] is not None:
+            if line != "Decode" and row["prompt_tokens"] is not None:
                 rank_comp[row["rank"]]["prompt_tokens"].append(row["prompt_tokens"])
-            if target["type"] != "decode":
+            if line != "Decode":
                 comp["prompt_tokens"].append(row["prompt_tokens"])
                 if row.get("cached_token"):
                     comp["cached_tokens_first_chunk"].append(row["cached_token"])
@@ -1026,7 +1081,8 @@ class Driver:
                    for r in range(self.nranks))
 
     # -- streams
-    def start_stream(self, kind, ids):
+    def start_stream(self, kind, ids, ranks=None):
+        """Feed the kind's stream on ranks (default every rank): --stream-inflight requests in flight a rank."""
         stop = threading.Event()
         threads = []
 
@@ -1044,7 +1100,7 @@ class Driver:
                 else:
                     self.errors.append({"stream": kind, "rank": r, "status": status, "error": str(u)[:300]})
                     time.sleep(1.0)
-        for r in range(self.nranks):
+        for r in (range(self.nranks) if ranks is None else ranks):
             for _ in range(self.a.stream_inflight):
                 t = threading.Thread(target=feed, args=(r,), daemon=True)
                 t.start()
@@ -1120,8 +1176,9 @@ class Driver:
                     if stream is not None and stream[0] != name:
                         self.stop_stream(stream)
                         stream = None
+                    ext = kind_extend_by_rank(k, self.nranks)
                     if name in self.plan["streams"]:
-                        stop, threads = self.start_stream(name, ids)
+                        stop, threads = self.start_stream(name, ids, [r for r in range(self.nranks) if ext[r]])
                         stream = (name, stop, threads)
                     target = kind_target(k, self.nranks, self.spec["verify_rows_per_request"], a.round_budget)
                     got = self.wait_kind(fol, target, t0, self.established, a.establish_timeout)
@@ -1144,7 +1201,7 @@ class Driver:
                     s = self.plan["streams"].get(name)
                     self.phase(f"kind:{name}", t1, type="kind", kind=name, group=g["name"],
                                decode_requests_per_rank=d, decode_requests_by_rank=dr,
-                               group_context_tokens=g["context_tokens"],
+                               extend_by_rank=[int(x) for x in ext], group_context_tokens=g["context_tokens"],
                                stream=dict(s, inflight_per_rank=a.stream_inflight) if s else None,
                                holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
                 if stream is not None:
