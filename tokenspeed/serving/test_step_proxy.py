@@ -288,6 +288,9 @@ def test_round_rows_and_measure_attribute_rounds_to_kinds(tmp_path) -> None:
     assert lag0["round_lag"] == 0 and lag0["kinds"]["decode-b73-c132k"]["rounds"] == 78
     assert max(r["step_ms"] for r in batch_log.round_rows(events, mix_end, end, 6, lag=0) if r["step_ms"]) > 149.9
     assert dec["composition"]["context_tokens"]["median"] > 130000
+    # measure --window: the same Mix window given explicitly times the same rounds
+    wp = step_proxy.window_phases(dict(spec, layout={"dp": 2, "ep": 2, "gpus": 2}), [f"mix-d87-c128k={ts(T)},{ts(mix_end)}"])
+    assert step_proxy.measure(spec, None, wp, events=events)["kinds"]["mix-d87-c128k"]["matched_rounds"] == 57
     assert res["wall"]["proxy_total"]["seconds"] == end - T or math.isclose(res["wall"]["proxy_total"]["seconds"],
                                                                             end - T, abs_tol=1e-5)
     assert "| mix-d87-c128k | mixed |" in step_proxy.render_result(res)
@@ -448,6 +451,19 @@ def test_sampled_stream_plan_and_prompts(tmp_path) -> None:
     assert d.stream_text(name, 1, 0) == d.bank.prompt("n " + name + " rank1 turn0", 300)  # entry 1: cold, no base
     assert d.stream_text(name, 0, 1).startswith(d.base_text(0, 450) + "\n")         # entry (0 + 1 x 2) % 3 = 2
     assert not d.stream_text(name, 1, 0).startswith(d.base_text(1, 64)[:20])
+
+
+def test_measure_window_times_a_kind_in_an_explicit_window() -> None:
+    ph = step_proxy.window_phases(json.loads(SPEC.read_text()) | {"layout": {"dp": 2, "ep": 2, "gpus": 2}},
+                                  [json.loads(SPEC.read_text())["kinds"][0]["name"]
+                                   + "=2026-12-05T10:00:00Z,2026-12-05T10:01:00Z"], 1024)
+    assert ph["ranks"] == [0, 1] and ph["round_budget"] == 1024 and ph["phases"][0]["type"] == "kind"
+    import pytest
+    with pytest.raises(SystemExit):
+        step_proxy.window_phases(json.loads(SPEC.read_text()), ["nope=2026-12-05T10:00:00Z,2026-12-05T10:01:00Z"])
+    with pytest.raises(SystemExit):
+        step_proxy.window_phases(json.loads(SPEC.read_text()), [json.loads(SPEC.read_text())["kinds"][0]["name"]
+                                                                 + "=2026-12-05T10:01:00Z,2026-12-05T10:00:00Z"])
 
 
 def test_agentx_bank_composes_separated_blocks(tmp_path, monkeypatch) -> None:
