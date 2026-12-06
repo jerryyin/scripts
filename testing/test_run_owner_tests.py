@@ -37,6 +37,8 @@ def tree(tmp_path: Path) -> Path:
     (t / "serving" / "helper.py").write_text("")  # not a test file: not run
     (t / "tokenspeed" / "serving" / "correctness").mkdir(parents=True)
     (t / "tokenspeed" / "serving" / "correctness" / "test_b.py").write_text(TEST_B)
+    (t / "tokenspeed" / "step-timing").mkdir(parents=True)
+    (t / "tokenspeed" / "step-timing" / "test_c.py").write_text("def test_ok():\n    pass\n")  # not a serving owner
     return t
 
 
@@ -61,6 +63,21 @@ def test_one_line_per_file_in_order_with_logs_and_stub_calls(tmp_path):
     assert (out / "tokenspeed_serving_correctness_test_b.py.log").is_file()
     assert (out / "smi-calls.log").read_text() == "amd-smi process --json\n"
     assert not list(t.rglob("__pycache__"))  # PYTHONDONTWRITEBYTECODE
+
+
+def test_globs_replace_the_serving_list(tmp_path):
+    """GLOB arguments, expanded in TREE, are run instead of the serving owners' list, in the given order."""
+    t, out = tree(tmp_path), tmp_path / "out"
+    r = subprocess.run(
+        ["bash", str(RUN), str(t), str(out), "tokenspeed/step-timing/test_*.py", "tokenspeed/serving/*/test_*.py",
+         "numerics/test_*.py"], capture_output=True, text=True, check=True,
+        env=env(tmp_path, AMD_TRACKING_ROOT=str(tmp_path / "amd-tracking"),
+                INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
+    lines = r.stdout.splitlines()
+    assert [line.split(": ", 1)[0] for line in lines] == [
+        "tokenspeed/step-timing/test_c.py", "tokenspeed/serving/correctness/test_b.py"]
+    assert lines[0].split(": ", 1)[1].startswith("1 passed")
+    assert (out / "tokenspeed_step-timing_test_c.py.log").is_file() and not (out / "serving_test_a.py.log").exists()
 
 
 @pytest.mark.parametrize("missing", ["AMD_TRACKING_ROOT", "INFERENCEX_E2E"])
