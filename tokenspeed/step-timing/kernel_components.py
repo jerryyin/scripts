@@ -56,6 +56,12 @@ side by side per part: decode GPU ms per 1k output tokens, prefill GPU ms per 1k
 of the traced rank-time, and the last engine's excess over the reference at its own work (GPU ms and share), ranked;
 --group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
 FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--compare-json the result).
+--compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
+decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
+own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
+per computed prefill token x the step's prefill tokens; a Mix round's decode rows from its logged Mix lines), weighted
+by the step types' shares of the side's rank time into one excess share per part, --step-floor TYPE=FLOOR_JSON
+(decode_floor.py --out-json) floors per step, and the last side's change against the one before it.
 
 --trace CSV [CSV ...] (instead of STEP_KERNELS.csv) reads rocprofv3 kernel traces (prof.sh trace PROF_TRACE_OUT files,
 <pid>_kernel_trace.csv) of a busy server traced in --collection-period windows: per GPU agent (one DP rank each) it cuts
@@ -85,6 +91,14 @@ that step together), "step_shape_derived" (e.g. computed prefill tokens) and rul
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
 wait for it, and what the last arriver did longer since its previous collective (by part, kernel and GPU idle).
+--part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
+kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
+expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
+--skew-shares TYPE=SHARE,... (with --collective-skew, or --skew-in SKEW_JSON for a saved result) splits Gluon Petit's
+peer wait into causes A-D (skew_cause_split): A expert-load imbalance (Combine waiting on the late rank's Stage2 and
+Stage1 end, Stage1's after-arrival excess), B the prefill indexer's position cost (ratio-2 full-scan layers of
+prefill-carrying steps), C uneven decode rows (the late rank's other pre-Stage1 work), D host gaps, per step type and
+as an hour share weighted by the step types' shares.
 With --aggregate-phase the output adds the decode / prefill shares (trace_attribution; --work-source client-log divides by
 the AgentX output tokens and the server log's computed prefill tokens, the same work for every engine), per window the reconciliation
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
@@ -691,23 +705,24 @@ def step_rows(kernels):
     return rows
 
 
-def busy_union_ns(kernels, lo=None, hi=None):
-    """GPU busy time (ns) of kernels: the union of their [start, end], clipped to [lo, hi] when given."""
-    iv = sorted((max(k["start"], lo) if lo is not None else k["start"], min(k["end"], hi) if hi is not None else k["end"])
-                for k in kernels)
-    tot, cs, ce = 0, None, None
-    for s, e in iv:
+def union_intervals(iv):
+    """The union of [start, end] intervals as sorted disjoint [(start, end)] (empty intervals dropped)."""
+    out = []
+    for s, e in sorted(iv):
         if e <= s:
             continue
-        if cs is None or s > ce:
-            if cs is not None:
-                tot += ce - cs
-            cs, ce = s, e
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
         else:
-            ce = max(ce, e)
-    if cs is not None:
-        tot += ce - cs
-    return tot
+            out.append((s, e))
+    return out
+
+
+def busy_union_ns(kernels, lo=None, hi=None):
+    """GPU busy time (ns) of kernels: the union of their [start, end], clipped to [lo, hi] when given."""
+    return sum(e - s for s, e in union_intervals(
+        (max(k["start"], lo) if lo is not None else k["start"], min(k["end"], hi) if hi is not None else k["end"])
+        for k in kernels))
 
 
 def step_type(rows, types, default, shape=None):
@@ -872,30 +887,30 @@ def joint_step_types(steps_by_agent, default, tol_us=5000.0, peer_type=None):
     return steps_by_agent
 
 
-def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock_offset=None, aiperf=None,
-                  rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None):
-    """The --trace analysis (see the module doc): {"windows": [...]} with one entry per window and rank. With the parts
-    file's "step_type_scope": "dp" a step is typed jointly over the ranks (joint_step_types; "dp_step_tol_us",
-    "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type."""
-    agents = load_rocprof(paths)
-    rules, pdefault, order = load_parts(spec)
+def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="--trace", windows=None):
+    """Pass 1 of a --trace reduction: every rank's windows (split_windows; only window indices in `windows` when given)
+    and steps (split_steps, windows with fewer than min_steps dropped), each step's kernels parted (classify_by_parts,
+    assign_parts) and typed by the rank's own kernels and shape ("type"), then per window jointly over the ranks with
+    the parts file's "step_type_scope": "dp" (joint_step_types), else its own type ("joint_type"). Returns
+    ([(agent, window_index, window kernels, steps, [dict(ks, wall, rows, start, type, shape, joint_type)])], the
+    anchor, the step-type rules)."""
+    rules, pdefault, _ = load_parts(spec)
     anchor = anchor or spec.get("anchor")
     if not anchor:
-        raise SystemExit("--trace needs --anchor or a parts file 'anchor'")
+        raise SystemExit(f"{mode} needs --anchor or a parts file 'anchor'")
     types = [(t["type"], re.compile(t["kernel"]), re.compile(t["absent"]) if t.get("absent") else None,
               t.get("shape_min")) for t in spec.get("step_types", ())]
-    coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
     # step_shape: {name: {"kernel": regex, "from": "grid_x" | "grid_wg", "div": n}}: a step's shape (e.g. its tokens
     # and requests) read off the launch geometry of the first matching kernel of the step
     shapes = {n: (re.compile(v["kernel"]), v.get("from", "grid_x"), float(v.get("div", 1)))
               for n, v in spec.get("step_shape", {}).items()}
     derived = spec.get("step_shape_derived", {})
     tdefault = spec.get("step_type_default", "decode-only")
-    joint = spec.get("step_type_scope", "rank") == "dp"
-    # pass 1: every rank's windows and steps, typed by the rank's own kernels
     per = []
     for agent, kernels in sorted(agents.items()):
         for wi, win in enumerate(split_windows(kernels, window_gap_s)):
+            if windows is not None and wi not in windows:
+                continue
             steps = split_steps(win, anchor, float(spec.get("anchor_merge_us", 0.0)))
             if len(steps) < min_steps:
                 continue
@@ -911,12 +926,25 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
     for agent, wi, win, steps, ss in per:
         by_win[wi][agent] = ss
     for wi, d in by_win.items():
-        if joint:
+        if spec.get("step_type_scope", "rank") == "dp":
             joint_step_types(d, tdefault, float(spec.get("dp_step_tol_us", 5000.0)), spec.get("dp_peer_type"))
         else:
             for ss in d.values():
-                for s in ss:
-                    s["joint_type"] = s["type"]
+                for st in ss:
+                    st["joint_type"] = st["type"]
+    return per, anchor, types
+
+
+def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock_offset=None, aiperf=None,
+                  rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None):
+    """The --trace analysis (see the module doc): {"windows": [...]} with one entry per window and rank. With the parts
+    file's "step_type_scope": "dp" a step is typed jointly over the ranks (joint_step_types; "dp_step_tol_us",
+    "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type."""
+    _, _, order = load_parts(spec)
+    per, anchor, types = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--trace")
+    coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
+    tdefault = spec.get("step_type_default", "decode-only")
+    joint = spec.get("step_type_scope", "rank") == "dp"
     # pass 2: per window and rank, per (joint) step type
     result = []
     for agent, wi, win, steps, ss in per:
@@ -1896,6 +1924,273 @@ def floor_per_1k(path, tokens):
     return {p["part"]: 1e3 * p["floor_ms"] / tokens for p in d["parts"]}
 
 
+# --compare-steps: the same sides per rank-step of each step type, the reference's cost at each engine's own work per step
+OVERLAP_ROW = "concurrent kernels' overlap (minus)"
+
+
+def step_work(res, verify_rows=6):
+    """Per step type of a --trace-json result's aggregate: rank-steps, wall ms per rank-step and the work of a rank-step:
+    decode requests (the step's traced decode_requests shape; for a TokenSpeed Mix round, whose decode rows are not in
+    its trace shapes, the logged Mix lines' decode rows = (extend tokens - prefill tokens) / verify_rows over the Mix
+    lines of the aggregated windows) and computed prefill tokens (the attribution's prefill tokens, the server log's
+    under --work-source client-log, spread over the prefill-carrying rank-steps); overlap_ms = kernel time - GPU busy
+    time per rank-step (kernels on concurrent streams), so parts - overlap + idle = wall."""
+    ag = res["aggregate"]
+    at = ag.get("attribution") or {}
+    mix_rows = mix_lines = 0.0
+    seen = set()
+    for w in res.get("windows", []):
+        if w["window_index"] not in ag["windows"] or w["window_index"] in seen or not w.get("rounds"):
+            continue
+        seen.add(w["window_index"])
+        for r in w["rounds"].values():
+            mix_lines += r.get("mix_lines") or 0
+            mix_rows += max(0.0, (r.get("extend_tokens") or 0) - (r.get("prefill_tokens_est") or 0)) / verify_rows
+    out = {}
+    pre_steps = sum(b["steps"] for t, b in ag["by_type"].items() if t != "decode-only")
+    for t, b in ag["by_type"].items():
+        n = b["steps"]
+        if not n:
+            continue
+        sh = (b.get("shape") or {}).get("decode_requests") or {}
+        if sh.get("steps") and sh.get("sum"):
+            dec, src = sh["sum"] / sh["steps"], "trace"
+        elif t != "decode-only" and mix_lines:
+            dec, src = mix_rows / mix_lines, "log Mix lines"
+        else:
+            dec, src = 0.0, "none"
+        pre = 0.0 if t == "decode-only" else (at.get("prefill_tokens") or 0.0) / pre_steps if pre_steps else 0.0
+        out[t] = dict(steps=n, wall_ms=b["wall_ms"] / n, idle_ms=b["idle_ms"] / n,
+                      overlap_ms=(b["kernel_ms"] - b["busy_ms"]) / n if "kernel_ms" in b and "busy_ms" in b else 0.0,
+                      decode_requests=dec,
+                      decode_requests_source=src, prefill_tokens=pre,
+                      parts={p: v / n for p, v in b["parts"].items()})
+    return out
+
+
+def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only", "prefill-carrying")):
+    """sides: [(label, --trace-json result)], the first the reference REF. Per part (merged by groups; "(idle)" is the
+    steps' host gaps; OVERLAP_ROW minus the kernels' overlap on concurrent streams, so the rows add up to the wall) and
+    step type of each side: GPU ms per rank-step. For every later side X and its step type t:
+    REF-equivalent ms = REF's decode-only ms per decode request x X's decode requests per t step + REF's prefill share
+    ms per computed prefill token (trace_attribution) x X's prefill tokens per t step; excess_t = X - REF-equivalent;
+    weighted excess share = sum over t of shares[t] x excess_t / X's wall per t step (shares: the step kinds' shares of
+    X's rank time, e.g. from e2e_decompose.py --step-kinds of an untraced hour). floors: {type: {part: floor ms per
+    rank-step}} (decode_floor.py --out-json). Rows ranked by the last side's weighted excess share; the last side's
+    change against the one before it per type."""
+    groups = groups or {}
+    member = {p: g for g, ps in groups.items() for p in ps}
+
+    def grouped(d):
+        g = defaultdict(float)
+        for p, v in d.items():
+            g[member.get(p, p)] += v
+        return g
+    data = []
+    for label, res in sides:
+        w = step_work(res)
+        per = {t: grouped(dict(v["parts"], **{"(idle)": v["idle_ms"], OVERLAP_ROW: -v["overlap_ms"]})) for t, v in w.items()}
+        at = res["aggregate"].get("attribution") or {}
+        pre_cost = grouped({r["part"]: r["prefill_share_ms"] for r in at.get("rows", [])})
+        pre_tok = at.get("prefill_tokens") or 0.0
+        data.append(dict(label=label, work=w, per=per, pre_cost={p: v / pre_tok for p, v in pre_cost.items()} if pre_tok else {}))
+    ref = data[0]
+    rd = ref["work"].get("decode-only")
+    dec_cost = {p: v / rd["decode_requests"] for p, v in ref["per"]["decode-only"].items()} if rd and rd["decode_requests"] else {}
+    names = list(dict.fromkeys(p for d in data for t in d["per"] for p in d["per"][t]))
+    fl = {t: grouped(f) for t, f in (floors or {}).items()}
+    rows = []
+    for p in names:
+        row = dict(part=p, sides={})
+        for d in data:
+            s = row["sides"][d["label"]] = {t: dict(ms=d["per"][t].get(p, 0.0)) for t in types if t in d["per"]}
+            if d is ref:
+                continue
+            for t, e in s.items():
+                wk = d["work"][t]
+                e["ref_equiv_ms"] = dec_cost.get(p, 0.0) * wk["decode_requests"] + ref["pre_cost"].get(p, 0.0) * wk["prefill_tokens"]
+                e["excess_ms"] = e["ms"] - e["ref_equiv_ms"]
+            s["weighted_excess_share"] = type_weighted_share(shares, {t: (e["excess_ms"], d["work"][t]["wall_ms"])
+                                                                      for t, e in s.items()})
+        for t in types:
+            row.setdefault("floor_ms", {})[t] = fl[t].get(p) if t in fl else None
+        if len(data) > 2:
+            a, b = row["sides"][data[-2]["label"]], row["sides"][data[-1]["label"]]
+            row["change_ms"] = {t: b[t]["ms"] - a[t]["ms"] for t in types if t in a and t in b}
+            row["change_weighted_excess_share"] = b["weighted_excess_share"] - a["weighted_excess_share"]
+        rows.append(row)
+    last = data[-1]["label"]
+    rows.sort(key=lambda r: -r["sides"][last]["weighted_excess_share"])
+    return dict(reference=ref["label"], engine=last, shares=shares, types=list(types), rows=rows,
+                work={d["label"]: d["work"] for d in data},
+                ref_decode_ms_per_request=dec_cost, ref_prefill_ms_per_token=ref["pre_cost"])
+
+
+def compare_steps_markdown(cs):
+    labels = list(cs["work"])
+    ref, others, types = labels[0], labels[1:], cs["types"]
+    short = {"decode-only": "D", "prefill-carrying": "P"}
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    L = ["| side | step type | rank-steps | wall ms/step | host gaps ms/step | concurrent overlap ms/step | decode requests/step "
+         "(source) | computed prefill tokens/step |", "|---|---|---|---|---|---|---|---|"]
+    for lab, w in cs["work"].items():
+        for t, v in w.items():
+            L.append(f"| {lab} | {t} | {v['steps']} | {v['wall_ms']:.2f} | {v['idle_ms']:.2f} | {v['overlap_ms']:.2f} | "
+                     f"{v['decode_requests']:.1f} "
+                     f"({v['decode_requests_source']}) | {v['prefill_tokens']:.0f} |")
+    L += ["", f"ms per rank-step (D decode-only, P prefill-carrying: a TokenSpeed Mix round); excess = side - {ref}'s cost at "
+          f"the side's work per step ({ref}'s decode-only ms per decode request x decode requests + its prefill share "
+          f"per computed prefill token x prefill tokens); weighted share = sum over types of share x excess / wall per "
+          f"step, shares {json.dumps(cs['shares'])}", ""]
+    hdr = ["rank", "part"] + [f"{l} {short.get(t, t)} ms" for l in labels for t in types] \
+        + [f"floor {short.get(t, t)} ms" for t in types] \
+        + [f"{l} excess {short.get(t, t)} ms" for l in others for t in types] + [f"{l} weighted excess share" for l in others]
+    if len(labels) > 2:
+        hdr += [f"{labels[-1]} - {labels[-2]} {short.get(t, t)} ms" for t in types] + ["change in weighted share"]
+    L += ["| " + " | ".join(hdr) + " |", "|" + "---|" * len(hdr)]
+    for i, r in enumerate(cs["rows"]):
+        c = [str(i + 1), r["part"]]
+        c += [f(r["sides"][l].get(t, {}).get("ms")) for l in labels for t in types]
+        c += [f(r["floor_ms"].get(t)) for t in types]
+        c += [f(r["sides"][l].get(t, {}).get("excess_ms")) for l in others for t in types]
+        c += [f"{100 * r['sides'][l]['weighted_excess_share']:.1f} %" for l in others]
+        if len(labels) > 2:
+            c += [f(r["change_ms"].get(t)) for t in types] + [f"{100 * r['change_weighted_excess_share']:+.1f} pt"]
+        L.append("| " + " | ".join(c) + " |")
+    tot = lambda l: sum(r["sides"][l]["weighted_excess_share"] for r in cs["rows"])
+    L += ["", "sum of weighted excess shares: " + ", ".join(f"{l} {100 * tot(l):.1f} %" for l in others)]
+    return L
+
+
+def type_shares(text):
+    """TYPE=SHARE,... (--compare-steps, --skew-shares) as {type: share}."""
+    return {x.split("=", 1)[0]: float(x.split("=", 1)[1]) for x in text.split(",")}
+
+
+def type_weighted_share(shares, per_type):
+    """per_type {type: (ms per rank-step, wall ms per rank-step)} as one share of rank time: sum over the types of
+    shares[type] x ms / wall (types without a share or a wall count 0)."""
+    return sum(shares.get(t, 0.0) * ms / wall for t, (ms, wall) in per_type.items() if wall)
+
+
+def step_floor(path):
+    """decode_floor.py --out-json parts as {part: floor ms per rank-step}."""
+    return {p["part"]: p["floor_ms"] for p in json.load(open(path))["parts"]}
+
+
+# --skew-shares: collective_skew's peer wait of Gluon Petit's MegaMoE split into its causes A-D, weighted by step-type shares
+SKEW_CAUSE_A = (("MegaMoECombine", "routed experts"), ("MegaMoECombine", "previous collective ends later"),
+                ("MegaMoECombine", "DSpark draft"), ("MegaMoEStage1", "after-arrival excess (peer wait minus arrival wait)"))
+SKEW_CAUSE_C = ("attention", "indexer+topk", "dense projections", "norms+elementwise", "shared expert", "router",
+                "expert dispatch", "KV cache writes")
+SKEW_CAUSE_B_GROUP = "index full scan, ratio 2"
+SKEW_CAUSE_B_PARTS = ("indexer+topk", "norms+elementwise")
+
+
+def skew_cause_split(res, shares, default_type="decode-only"):
+    """Splits collective_skew's peer wait (its cause table, ms per rank-step per step type) of Gluon Petit's
+    MegaMoEStage1 / MegaMoECombine into four causes:
+      A expert-load imbalance: at Combine the late rank's longer routed experts (Stage2), its later Stage1 end and its
+        draft Stage2, plus Stage1's after-arrival excess;
+      B the prefill indexer's position cost: in prefill-carrying steps, the late rank's extra indexer+topk and
+        norms+elementwise before Stage1 of the ratio-2 full-scan layers (late decomposition x instances per step);
+      C uneven decode rows: the late rank's other extra pre-Stage1 work (attention, indexer, dense, norms, shared
+        expert, router, dispatch, KV writes) less B;
+      D host gaps: GPU idle before Stage1 on the late rank (named by the kernel launched after the gap);
+      other: the rest (draft, sampling, glue, overlap).
+    Each cause per step type in ms per rank-step and as hour share = sum over types of shares[type] x ms / the type's
+    traced wall per step."""
+    out = dict(shares=shares, types={}, hour_share={})
+    for t, c in res["causes"].items():
+        rows = defaultdict(float)
+        for r in c["rows"]:
+            rows[(r["collective"], r["cause"])] += r["ms_per_step"]
+        a = sum(rows.get(k, 0.0) for k in SKEW_CAUSE_A)
+        b = 0.0
+        if t != default_type:
+            for g in res["groups"]:
+                if g["step_type"] == t and g["collective"] == "MegaMoEStage1" and g["layer_group"].startswith(SKEW_CAUSE_B_GROUP):
+                    d = g["late_decomposition_us_per_instance"]
+                    b += sum(d.get(p, 0.0) for p in SKEW_CAUSE_B_PARTS) * g["decomposed_instances"] / g["steps"] / 1e3
+        cc = sum(rows.get(("MegaMoEStage1", p), 0.0) for p in SKEW_CAUSE_C) - b
+        d = rows.get(("MegaMoEStage1", "idle (no kernel: host launch gaps)"), 0.0)
+        tot = c["peer_wait_ms_per_step"]
+        out["types"][t] = dict(steps=c["steps"], wall_ms_per_step=c["wall_ms_per_step"], peer_wait=tot, A=a, B=b, C=cc, D=d,
+                               other=tot - a - b - cc - d)
+    for k in ("A", "B", "C", "D", "other", "peer_wait"):
+        out["hour_share"][k] = type_weighted_share(shares, {t: (v[k], v["wall_ms_per_step"]) for t, v in out["types"].items()})
+    return out
+
+
+def skew_cause_markdown(sp):
+    types = list(sp["types"])
+    names = dict(A="A expert-load imbalance (Combine: routed experts, Stage1 ends later, draft; Stage1 after-arrival excess)",
+                 B="B prefill indexer at the chunk's position (ratio-2 full-scan layers, prefill-carrying steps)",
+                 C="C uneven decode rows (the late rank's other pre-Stage1 work, less B)",
+                 D="D host gaps before Stage1 (GPU idle on the late rank)", other="other (draft, sampling, glue, overlap)",
+                 peer_wait="peer wait (sum)")
+    L = [f"Peer wait by cause, ms per rank-step; hour share = sum of share x ms / wall per step, shares {json.dumps(sp['shares'])}", "",
+         "| cause | " + " | ".join(f"{t} ms/step ({sp['types'][t]['steps']} steps, wall {sp['types'][t]['wall_ms_per_step']:.2f})"
+                                    for t in types) + " | hour share |", "|---|" + "---|" * (len(types) + 1)]
+    for k in ("A", "B", "C", "D", "other", "peer_wait"):
+        L.append(f"| {names[k]} | " + " | ".join(f"{sp['types'][t][k]:.3f}" for t in types) + f" | {sp['hour_share'][k]:.4f} |")
+    return L
+
+
+# --part-overlap: how much of one part's kernel time runs concurrently with other kernels (e.g. the shared expert on the
+# aux stream beside Gluon Petit's MegaMoE launches)
+def part_overlap(paths, spec, part, other_rx, anchor=None, window_gap_s=1.0, min_steps=3, windows=None):
+    """Per step type of a --trace (typed_steps' type, joint over the ranks as trace_windows types them): the kernels of
+    `part` (the parts file's classification), their GPU ms per rank-step, the ms of it that runs at the same time as a
+    kernel matching other_rx on the same GPU (interval intersection with the union of those kernels), that share, and
+    the streams (rocprofv3 Stream_Id) the part's and the other kernels ran on (kernel counts), so a fork onto another
+    stream that does or does not run concurrently shows."""
+    per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--part-overlap", windows)
+    orx = re.compile(other_rx)
+    by = {}
+    for _agent, _wi, _win, _steps, ss in per:
+        for st in ss:
+            ks = st["ks"]
+            b = by.setdefault(st["joint_type"], dict(steps=0, wall_ms=0.0, part_ms=0.0, overlap_ms=0.0, other_ms=0.0,
+                                                     part_kernels=0, part_streams=defaultdict(int),
+                                                     other_streams=defaultdict(int)))
+            b["steps"] += 1
+            b["wall_ms"] += st["wall"] / 1e6
+            oth = [k for k in ks if orx.search(k["kernel"])]
+            iv = union_intervals((k["start"], k["end"]) for k in oth)
+            for k in oth:
+                b["other_ms"] += (k["end"] - k["start"]) / 1e6
+                b["other_streams"][k["stream"]] += 1
+            for k, r in zip(ks, st["rows"]):
+                if r.get("part") != part:
+                    continue
+                b["part_kernels"] += 1
+                b["part_streams"][k["stream"]] += 1
+                b["part_ms"] += (k["end"] - k["start"]) / 1e6
+                b["overlap_ms"] += sum(max(0, min(e, k["end"]) - max(s, k["start"])) for s, e in iv) / 1e6
+    out = {}
+    for t, b in by.items():
+        n = b["steps"]
+        out[t] = dict(steps=n, wall_ms_per_step=b["wall_ms"] / n, part_ms_per_step=b["part_ms"] / n,
+                      overlap_ms_per_step=b["overlap_ms"] / n, other_ms_per_step=b["other_ms"] / n,
+                      overlap_share=b["overlap_ms"] / b["part_ms"] if b["part_ms"] else None,
+                      part_kernels_per_step=b["part_kernels"] / n, part_streams=dict(b["part_streams"]),
+                      other_streams=dict(b["other_streams"]))
+    return dict(part=part, other=other_rx, types=out)
+
+
+def part_overlap_markdown(po):
+    L = [f"`{po['part']}` kernels against kernels matching `{po['other']}` on the same GPU (per rank-step, by step type):",
+         "", "| step type | rank-steps | wall ms | part ms | part kernels | overlapped ms | overlapped share | "
+         "other ms | part streams (kernels) | other streams (kernels) |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for t, v in po["types"].items():
+        sh = "-" if v["overlap_share"] is None else f"{v['overlap_share']:.3f}"
+        L.append(f"| {t} | {v['steps']} | {v['wall_ms_per_step']:.2f} | {v['part_ms_per_step']:.3f} | "
+                 f"{v['part_kernels_per_step']:.1f} | {v['overlap_ms_per_step']:.3f} | {sh} | {v['other_ms_per_step']:.3f} | "
+                 f"{json.dumps(v['part_streams'], sort_keys=True)} | {json.dumps(v['other_streams'], sort_keys=True)} |")
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step_kernels", nargs="*",
@@ -1939,6 +2234,14 @@ def main():
                     help="--compare-traces: decode_floor.py --extend-tokens --out-json and its new tokens per rank: "
                     "floor ms per 1k computed prefill tokens per part")
     ap.add_argument("--compare-json", help="--compare-traces: result JSON")
+    ap.add_argument("--compare-steps", metavar="TYPE=SHARE,...",
+                    help="--compare-traces: also per rank-step of each step type (compare_steps): every side's GPU ms "
+                    "per part per decode-only and prefill-carrying step, each later side's excess over the first's cost "
+                    "at its own work per step, and that excess as a share of its rank time weighted by these step-type "
+                    "shares (e.g. decode-only=0.2937,prefill-carrying=0.7028 from e2e_decompose.py --step-kinds)")
+    ap.add_argument("--step-floor", action="append", default=[], metavar="TYPE=FLOOR_JSON",
+                    help="--compare-steps: decode_floor.py --out-json of the last side's step of TYPE (floor ms per "
+                    "rank-step beside it; repeatable)")
     ap.add_argument("--work-source", choices=("trace", "client-log"), default="trace",
                     help="--trace aggregate: the work the per-1k figures divide by. trace (default): generated tokens = "
                     "the trace's verify rows x the log's acceptance when every window has them (else the AgentX output "
@@ -1965,6 +2268,16 @@ def main():
     ap.add_argument("--agent-ranks", help="--collective-skew --rounds-log: AGENT=DP_RANK,... (default: agents in sorted "
                     "order are DP ranks 0, 1, ...)")
     ap.add_argument("--skew-json", help="--collective-skew: result JSON")
+    ap.add_argument("--skew-shares", metavar="TYPE=SHARE,...",
+                    help="--collective-skew (or --skew-in): also split Petit's peer wait into causes A-D "
+                    "(skew_cause_split: expert-load imbalance, the prefill indexer's position, uneven decode rows, host "
+                    "gaps) in ms per rank-step and as hour share weighted by these step-type shares")
+    ap.add_argument("--skew-in", metavar="SKEW_JSON",
+                    help="instead of a trace: a --skew-json result to split with --skew-shares")
+    ap.add_argument("--part-overlap", metavar="PART=KERNEL_REGEX",
+                    help="--trace: instead of the parts tables, how much of PART's kernel time runs concurrently with "
+                    "kernels matching KERNEL_REGEX on the same GPU, per step type, with both kernels' streams "
+                    "(part_overlap; e.g. 'shared expert=^MegaMoE'; --aggregate-windows picks windows)")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -1991,9 +2304,15 @@ def main():
         fd = floor_per_1k(*a.floor_decode.rsplit(":", 1)[:1], float(a.floor_decode.rsplit(":", 1)[1])) if a.floor_decode else None
         fp = floor_per_1k(*a.floor_prefill.rsplit(":", 1)[:1], float(a.floor_prefill.rsplit(":", 1)[1])) if a.floor_prefill else None
         cmp = compare_traces(sides, groups, fd, fp)
+        out = compare_markdown(cmp)
+        if a.compare_steps:
+            shares = type_shares(a.compare_steps)
+            floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
+            cmp["steps"] = compare_steps(sides, shares, groups, floors)
+            out += ["", "## per rank-step by step type (compare_steps)", ""] + compare_steps_markdown(cmp["steps"])
         if a.compare_json:
             json.dump(cmp, open(a.compare_json, "w"), indent=1)
-        print("\n".join(compare_markdown(cmp)))
+        print("\n".join(out))
         return
     if a.mean_parts:
         if not a.step_kernels:
@@ -2011,6 +2330,19 @@ def main():
             spec = region_parts_spec(spec, dict(x.split("=", 1) for x in a.region_part))
         except ValueError as e:
             ap.error(str(e))
+    if a.skew_in:
+        if not a.skew_shares:
+            ap.error("--skew-in needs --skew-shares")
+        sp = skew_cause_split(json.load(open(a.skew_in)), type_shares(a.skew_shares))
+        print("\n".join(skew_cause_markdown(sp)))
+        return
+    if a.trace and a.part_overlap:
+        if not a.parts:
+            ap.error("--part-overlap needs --parts")
+        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        pa, rx = a.part_overlap.split("=", 1)
+        print("\n".join(part_overlap_markdown(part_overlap(a.trace, spec, pa, rx, a.anchor, a.window_gap, a.min_steps, wins))))
+        return
     if a.trace and a.collective_skew:
         if not a.parts:
             ap.error("--collective-skew needs --parts")
@@ -2019,10 +2351,14 @@ def main():
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
                               chunk=a.chunk)
+        out = skew_markdown(res)
+        if a.skew_shares:
+            res["cause_split"] = skew_cause_split(res, type_shares(a.skew_shares))
+            out += [""] + skew_cause_markdown(res["cause_split"])
         if a.skew_json:
             with open(a.skew_json, "w") as f:
                 json.dump(res, f, indent=1)
-        print("\n".join(skew_markdown(res)))
+        print("\n".join(out))
         return
     if a.trace:
         if not a.parts:
