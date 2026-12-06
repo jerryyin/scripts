@@ -7,7 +7,9 @@ layer digest, unpacks the layers in order with whiteouts under ``--unpack-to`` (
 inside the root, never on the host), and writes ``runtime.env``: a sourceable file that runs the
 image's Python from the host with the host's glibc and the image's other libraries, its ``Env``
 rewritten into the root, and the image's absolute paths (``/opt/rocm``, ``/sgl-workspace``, ...)
-redirected by ``PATH``/``LD_LIBRARY_PATH``/``PYTHONPATH``.
+redirected by ``PATH``/``LD_LIBRARY_PATH``/``PYTHONPATH``. ``runtime.env`` leaves ``HOME`` to the caller (the image's
+``Env`` HOME is dropped, and the image's ``/root`` is ``RT_HOME``), so users of one shared, read-only runtime write
+their homes where they point them, never into the runtime.
 """
 
 from __future__ import annotations
@@ -363,11 +365,14 @@ def image_env(
         for key in ("ROCM_PATH", "ROCM_HOME", "HIP_PATH"):
             if key not in env:
                 lines.append(f"export {key}={shell_quote(str(rocm))}")
-    # HOME is the image's /root, as in a container: whatever an engine writes under ~ (~/.cache, ~/.cargo,
-    # ~/.triton) stays in the runtime instead of the host's home
+    # HOME stays the caller's: a runtime may be shared and read only (one copy per engine), and an engine writes
+    # under ~ (~/.cache, ~/.cargo, ~/.triton). RT_HOME names the image's /root, what the image built there (e.g.
+    # SGLang's Rust extensions in ~/.cache/sglang): the toolkit recipes' RECIPE_STATE_DIR seeds its HOME from it
+    # (reference-recipe-common.sh recipe_state_seed); a caller who wants a container's HOME in a private runtime
+    # sets HOME="$RT_HOME" after sourcing this file.
     home = resolve_in_root(rootfs, "root", follow_last=True)
     home.mkdir(parents=True, exist_ok=True)
-    lines.append(f"export HOME={shell_quote(str(home))}")
+    lines.append(f"export RT_HOME={shell_quote(str(home))}")
     lines.append(f"export RT_PYTHON={shell_quote(python)}")
     if include_shim is not None:
         # the image's gcc searches the host's /usr/include: its multiarch Python headers come from the shim

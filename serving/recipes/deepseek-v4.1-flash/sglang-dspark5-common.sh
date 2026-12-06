@@ -26,10 +26,11 @@
 #                      --decode-log-interval 1 (a breakdown run's setting, never a reported point's)
 # The image is an SGLang source checkout: at the first start it builds the Rust extensions it does not
 # ship (sglang-mm, rust_tree_core) with the image's cargo into $HOME/.cache/sglang
-# (srt/rust_extensions/loader.py, SGLANG_RUST_BUILD_MODE auto; "never" fails on rust_tree_core). Under an
-# image runtime HOME is the image's /root, so the build stays in the runtime; CARGO_BUILD_JOBS (image: 4)
-# bounds it. With RECIPE_STATE_DIR (../reference-recipe-common.sh) HOME, and so this cache, is below that
-# directory, seeded from the runtime HOME's built extensions, and the runtime is only read.
+# (srt/rust_extensions/loader.py, SGLANG_RUST_BUILD_MODE auto; "never" fails on rust_tree_core). The toolkit's
+# image runtime.env leaves HOME to the caller (the image's /root is RT_HOME; an older runtime.env made HOME the
+# image's /root, so the build stayed in the runtime); CARGO_BUILD_JOBS (image: 4) bounds it. With
+# RECIPE_STATE_DIR (../reference-recipe-common.sh) HOME, and so this cache, is below that directory, seeded from
+# the runtime home's (RT_HOME's) built extensions, and the runtime is only read.
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
