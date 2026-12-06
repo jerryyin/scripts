@@ -89,6 +89,20 @@ def test_mxfp8_decode_needs_mnk_and_an_eight_int_config(tmp_path):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "6,5120,4096"])
 
 
+def test_dsv41_selected_options_apply_to_it_only(tmp_path):
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage1", "--rows", "498"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "combine", "--swa-only"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_decode", "--mnk", "6,5120,4096",
+                  "--rows", "768"])  # the default value given explicitly is refused too
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--rows", "0"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--heads", "-1"])
+
+
 ASM_FACTS = """\t.text
 \t.file\t1 "/t/moe" "decode_stage1.py"
 \t.file\t2 "/t/moe" "decode_common.py"
