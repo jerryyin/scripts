@@ -570,6 +570,88 @@ def test_part_overlap_shared_expert_beside_moe(tmp_path):
     assert "| decode-only | 3 |" in "\n".join(kc.part_overlap_markdown(po))
 
 
+def test_host_gaps_split_idle_by_host_activity(tmp_path):
+    """--host-gaps: a gap whose next kernel was launched after the GPU went idle is host-late, split by the HIP calls
+    on the launching thread (and the host code between them) and by the ROCTx range active; a gap whose kernel was
+    already enqueued is a device-side wait; the round boundary is its own position; the forward thread's HIP calls
+    per step are counted."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "glue", "kernel": "^prep$"}, {"part": "routed experts", "kernel": "^MegaMoE"},
+                      {"part": "shared expert", "kernel": "^shared$"}],
+            "rows": ["glue", "routed experts", "shared expert"], "default": "other", "anchor": "^prep$"}
+    us = 1000
+    kernels, api, markers = [], [], []
+    corr = 0
+
+    def launch(fn, s_, e, thread=7):
+        nonlocal corr
+        corr += 1
+        api.append(("HIP_RUNTIME_API", fn, 101, thread, corr, s_, e))
+        return corr
+
+    for step in range(4):
+        t = 1_000_000_000 + step * 100 * us
+        kernels.append((t, t + 1 * us, "prep", 1, launch("hipLaunchKernel", t - 3 * us, t - 2 * us)))
+        api.append(("HIP_RUNTIME_API", "hipEventRecord", 101, 7, 0, t + 5 * us, t + 10 * us))
+        api.append(("HIP_RUNTIME_API", "hipStreamWaitEvent", 101, 7, 0, t + 12 * us, t + 15 * us))
+        sh = launch("hipLaunchKernel", t + 20 * us, t + 22 * us)
+        s1 = launch("hipLaunchKernel", t + 25 * us, t + 29 * us)  # returns after the GPU went idle at t + 1
+        s2 = launch("hipLaunchKernel", t + 38 * us, t + 40 * us)  # enqueued before its gap opens at t + 60
+        kernels += [(t + 30 * us, t + 50 * us, "MegaMoEStage1", 1, s1), (t + 50 * us, t + 60 * us, "shared", 2, sh),
+                    (t + 70 * us, t + 75 * us, "MegaMoEStage2", 1, s2)]
+        api.append(("HIP_RUNTIME_API", "hipStreamSynchronize", 101, 7, 0, t + 76 * us, t + 90 * us))
+        markers += [("MARKER_CORE_API", "round_execute", 101, 7, 0, t - 5 * us, t + 60 * us),
+                    ("MARKER_CORE_API", f"forward_step ext=1 dec={70 + step}", 101, 7, 0, t, t + 55 * us),
+                    ("MARKER_CORE_API", "round_complete", 101, 9, 0, t + 60 * us, t + 99 * us)]
+    kp, ap_, mp = tmp_path / "101_kernel_trace.csv", tmp_path / "101_hip_api_trace.csv", tmp_path / "101_marker_api_trace.csv"
+    with open(kp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Stream_Id", "Correlation_Id", "Kernel_Name", "Start_Timestamp",
+                    "End_Timestamp", "Workgroup_Size_X", "Grid_Size_X"])
+        for s_, e, n, st, c in kernels:
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", st, c, n, s_, e, 256, 512])
+    for path, rows in ((ap_, api), (mp, markers)):
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Domain", "Function", "Process_Id", "Thread_Id", "Correlation_Id", "Start_Timestamp",
+                        "End_Timestamp"])
+            w.writerows(rows)
+    hg = kc.host_gaps([str(kp)], spec, [str(ap_), str(mp)])
+    v = hg["types"]["decode-only"]
+    # 3 closed steps: per step a 29 us host-late gap before Stage1 and a 10 us queued gap before Stage2; the 25 us
+    # boundary gap before the 2nd and 3rd steps' prep is host-late (behind a hipStreamSynchronize)
+    assert v["steps"] == 3
+    assert v["idle_ms_per_step"] == pytest.approx((3 * 39 + 2 * 25) / 3 / 1000)
+    assert v["classes"]["host-late"] == pytest.approx((3 * 29 + 2 * 25) / 3 / 1000)
+    assert v["classes"]["queued (device-side wait)"] == pytest.approx(10 / 1000)
+    b = v["by_position"]["round boundary (before the step's first kernel)"]
+    assert b == {"host-late": pytest.approx(2 * 25 / 3 / 1000)}
+    api_ms = v["host_late_by_api"]
+    assert api_ms["hipEventRecord"] == pytest.approx(5 / 1000) and api_ms["hipStreamWaitEvent"] == pytest.approx(3 / 1000)
+    assert api_ms["hipStreamSynchronize"] == pytest.approx(2 * 14 / 3 / 1000)
+    # inside the Stage1 gap [t + 1, t + 29]: the shared expert's launch (2 us) and Stage1's own (4 us); the boundary
+    # gap [t + 75, t + 100] holds the next prep's launch [t + 97, t + 98], which starts 2 us after it returns
+    assert api_ms["hipLaunchKernel"] == pytest.approx((3 * 6 + 2 * 1) / 3 / 1000)
+    assert api_ms["(outside the HIP API: host code)"] == pytest.approx((3 * 14 + 2 * 8) / 3 / 1000)
+    assert api_ms["(launch returned, kernel not yet started)"] == pytest.approx((3 * 1 + 2 * 2) / 3 / 1000)
+    assert sum(api_ms.values()) == pytest.approx(v["classes"]["host-late"])
+    assert v["host_late_in_blocking_calls"] == {"hipStreamSynchronize": pytest.approx(2 * 14 / 3 / 1000)}
+    assert v["host_late_by_range"]["round_execute>forward_step ext=N dec=N"] == pytest.approx(29 / 1000)
+    assert v["host_late_by_range"]["(no range)"] == pytest.approx(2 * 25 / 3 / 1000)
+    # the control thread's round_complete [t + 60, t + 99] is open during the boundary gaps' middle (t + 86.5)
+    assert v["host_late_other_threads"] == {"thread 9: round_complete": pytest.approx(2 * 25 / 3 / 1000)}
+    top = v["next_kernels"][0]
+    assert (top["part"], top["kernel"], top["cls"]) == ("routed experts", "MegaMoEStage1", "host-late")
+    calls = v["forward_thread_calls"]
+    assert calls["hipEventRecord"]["calls_per_step"] == pytest.approx(1.0)
+    assert calls["hipEventRecord"]["us_per_call"] == pytest.approx(5.0)
+    assert calls["hipLaunchKernel"]["calls_per_step"] == pytest.approx(4.0)
+    assert v["forward_thread_ranges"]["forward_step ext=N dec=N"]["per_step"] == pytest.approx(1.0)
+    assert hg["ranks"]["Agent 1"]["decode-only"]["host_late_ms_per_step"] == pytest.approx(v["classes"]["host-late"])
+    md = "\n".join(kc.host_gaps_markdown(hg))
+    assert "| hipEventRecord | 1.0 | 5.00 |" in md and "round boundary" in md
+
+
 def test_trace_windows_step_types(tmp_path):
     """--trace: windows cut at idle > 1 s, steps at the anchor, typed by step_types, busy/idle per type, parts."""
     spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
