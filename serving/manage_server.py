@@ -379,7 +379,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="RECIPE_NAME=VALUE",
         help="override one RECIPE_* variable of the configuration's recipe_env for this run (repeatable; e.g. "
         "RECIPE_DECODE_LOG_INTERVAL=1 for a step table); recorded in run.json, and the kv-capacity layout is "
-        "looked up with the override, so a variant no table entry measured gives no-expected-value",
+        "looked up with the override (a variable the table lists in pool_neutral_recipe_env aside), so a variant no "
+        "table entry measured gives no-expected-value",
     )
     config.add_argument(
         "--server-port",
