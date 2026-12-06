@@ -10,7 +10,10 @@
 # (the minimal run: run_cpu_tests.sh TREE OFF).
 # Per set it runs tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py and
 # test_gluon_petit_variants.py, then test/runtime/test_gluon_petit_backend.py; once (switches off)
-# test/runtime/test_deepseek_v4_config.py; prints one summary line each and exits 1 if any failed.
+# test/runtime/test_deepseek_v4_config.py; prints one summary line each and exits 1 if any failed. A file of the
+# default set that TREE does not have is skipped and named "(absent, skipped: FILE)" on its line. The stand-in also
+# answers two device queries with no device (cpu_standin.py): ServerArgs' GPU memory (MI355X, 288 GiB;
+# CPU_TESTS_GPU_MEMORY_MIB) and torch.cuda.is_current_stream_capturing (False).
 # Extra pytest arguments for the kernel set: CPU_TESTS_KERNEL_ARGS. Timeout per pytest: CPU_TESTS_TIMEOUT (900 s).
 # CPU_TESTS_ONLY="PATH[::NODE] ..." (TREE-relative, whitespace-separated, never globbed; a word starting
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
@@ -30,7 +33,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,29p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,32p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -106,15 +109,31 @@ if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
   done
   exit $status
 fi
+# the default set's files present in TREE (DIR-relative), and a note naming the absent ones (an older or other
+# tree, e.g. one without test_gluon_petit_variants.py): an absent file is skipped, not a pytest error
+present() {  # DIR FILE... -> PRESENT=(...) ABSENT_NOTE
+  local dir=$1 f; shift; PRESENT=() ABSENT_NOTE=""
+  for f in "$@"; do
+    if [[ -f $dir/$f ]]; then PRESENT+=("$f"); else ABSENT_NOTE+="${ABSENT_NOTE:+, }$f"; fi
+  done
+  [[ -z $ABSENT_NOTE ]] || ABSENT_NOTE="(absent, skipped: $ABSENT_NOTE) "
+}
 for sw in "$@"; do
   asm_dir "$sw"
-  # shellcheck disable=SC2086
-  k=$(run "$TREE/tokenspeed-kernel" "$sw" test/amd/ops/moe/test_gluon_petit.py \
-      test/amd/ops/moe/test_gluon_petit_variants.py ${CPU_TESTS_KERNEL_ARGS:-}) || status=1
-  b=$(run "$TREE" "$sw" test/runtime/test_gluon_petit_backend.py) || status=1
+  present "$TREE/tokenspeed-kernel" test/amd/ops/moe/test_gluon_petit.py test/amd/ops/moe/test_gluon_petit_variants.py
+  k="$ABSENT_NOTE"
+  if (( ${#PRESENT[@]} )); then
+    # shellcheck disable=SC2086
+    k+=$(run "$TREE/tokenspeed-kernel" "$sw" "${PRESENT[@]}" ${CPU_TESTS_KERNEL_ARGS:-}) || status=1
+  fi
+  present "$TREE" test/runtime/test_gluon_petit_backend.py
+  b="$ABSENT_NOTE"
+  if (( ${#PRESENT[@]} )); then b+=$(run "$TREE" "$sw" "${PRESENT[@]}") || status=1; fi
   echo "[$sw] kernel CPU set: $k| backend: $b"
 done
 asm_dir OFF
-c=$(run "$TREE" OFF test/runtime/test_deepseek_v4_config.py) || status=1
+present "$TREE" test/runtime/test_deepseek_v4_config.py
+c="$ABSENT_NOTE"
+if (( ${#PRESENT[@]} )); then c+=$(run "$TREE" OFF "${PRESENT[@]}") || status=1; fi
 echo "[OFF] test_deepseek_v4_config.py: $c"
 exit $status

@@ -1,11 +1,16 @@
 """gfx950 platform stand-in for TokenSpeed code run without a device (tokenspeed/cpu-tests).
 
-Two parts, both static answers that never open a device:
+Four parts, all static answers that never open a device:
 - platform(): tokenspeed_kernel's platform from the owner fixture `mi350_platform`
   ($TS_KERNEL_TEST/conftest.py, i.e. tokenspeed-kernel/test/conftest.py), evaluated from that file;
 - StubDriver: a Triton driver that answers the target queries (hip / gfx950 / wave 64, device 0, stream 0)
   and nothing else. Anything that needs a device (loading a binary, a launcher, device properties) raises
-  StandInError, an AttributeError naming the attribute, so a test that would launch a kernel fails loudly.
+  StandInError, an AttributeError naming the attribute, so a test that would launch a kernel fails loudly;
+- the GPU memory query of TokenSpeed's ServerArgs (tokenspeed.runtime.utils.common.get_amdgpu_memory_capacity,
+  which raises "No AMD GPU available" without a device): with no device, MI355X's capacity GPU_MEMORY_MIB
+  (CPU_TESTS_GPU_MEMORY_MIB overrides it; ServerArgs only compares it with 25,000 MiB), else the real query;
+- torch.cuda.is_current_stream_capturing (ROCm torch raises hipErrorNoDevice without a device): with no device
+  False, as no capture can be underway, else the real query.
 
 install() applies both whenever the modules are imported: right after `tokenspeed_kernel.platform` executes
 the platform is overridden, and right after `tokenspeed_triton.runtime.driver` executes the stub is set active
@@ -27,6 +32,10 @@ import sys
 
 PLATFORM_MODULE = "tokenspeed_kernel.platform"
 TRITON_DRIVER_MODULE = "tokenspeed_triton.runtime.driver"
+TOKENSPEED_COMMON_MODULE = "tokenspeed.runtime.utils.common"
+TORCH_CUDA_MODULE = "torch.cuda"
+# MI355X: 288 GiB of HBM3E a GPU, in MiB (get_amdgpu_memory_capacity's unit)
+GPU_MEMORY_MIB = 288 * 1024
 
 
 class StandInError(AttributeError):
@@ -95,6 +104,43 @@ def apply_triton_driver(module=None) -> None:
         module.driver.set_active(StubDriver())
 
 
+def _no_device() -> bool:
+    import torch
+    return not torch.cuda.is_available()
+
+
+def apply_gpu_memory(module=None) -> None:
+    """ServerArgs' GPU memory query: MI355X's capacity (CPU_TESTS_GPU_MEMORY_MIB) when there is no device."""
+    module = module or _module(TOKENSPEED_COMMON_MODULE)
+    original = getattr(module, "get_amdgpu_memory_capacity", None)
+    if original is None or getattr(original, "_cpu_tests_standin", False):
+        return
+
+    def get_amdgpu_memory_capacity(*args, **kwargs):
+        if _no_device():
+            return int(os.environ.get("CPU_TESTS_GPU_MEMORY_MIB") or GPU_MEMORY_MIB)
+        return original(*args, **kwargs)
+
+    get_amdgpu_memory_capacity._cpu_tests_standin = True
+    module.get_amdgpu_memory_capacity = get_amdgpu_memory_capacity
+
+
+def apply_stream_capturing(module=None) -> None:
+    """torch.cuda.is_current_stream_capturing: False when there is no device (no capture can be underway)."""
+    module = module or _module(TORCH_CUDA_MODULE)
+    original = getattr(module, "is_current_stream_capturing", None)
+    if original is None or getattr(original, "_cpu_tests_standin", False):
+        return
+
+    def is_current_stream_capturing():
+        if not module.is_available():
+            return False
+        return original()
+
+    is_current_stream_capturing._cpu_tests_standin = True
+    module.is_current_stream_capturing = is_current_stream_capturing
+
+
 class _Loader(importlib.abc.Loader):
     def __init__(self, loader, after):
         self.loader, self.after = loader, after
@@ -124,8 +170,10 @@ class _AfterImport(importlib.abc.MetaPathFinder):
 
 
 def install() -> None:
-    """Apply the platform and the Triton stub now for modules already imported, and on import otherwise."""
-    after = {PLATFORM_MODULE: apply_platform, TRITON_DRIVER_MODULE: apply_triton_driver}
+    """Apply the platform, the Triton stub and the two device queries now for modules already imported, and on
+    import otherwise."""
+    after = {PLATFORM_MODULE: apply_platform, TRITON_DRIVER_MODULE: apply_triton_driver,
+             TOKENSPEED_COMMON_MODULE: apply_gpu_memory, TORCH_CUDA_MODULE: apply_stream_capturing}
     for name, fn in after.items():
         if name in sys.modules:
             fn(sys.modules[name])
