@@ -1450,3 +1450,9 @@ def test_step_kinds_split_extend_marks_the_ranks_that_extend() -> None:
     assert "extend_by_rank" not in e2e.step_kinds_spec(plain, meta)["kinds"][0]
     assert "extend_rule" not in e2e.step_kinds_spec(plain, meta)
     assert "Extending ranks per chosen mixed kind" in e2e.step_kinds_markdown("x", res)
+    # --spec-recipe-env: the source run's recipe variables beyond its configuration's, after the configuration
+    env = {"RECIPE_PREFILL_ATTEMPT_INTERVAL": "default", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "default"}
+    with_env = e2e.step_kinds_spec(res, dict(meta, recipe_env=env))
+    keys = list(with_env)
+    assert with_env["recipe_env"] == env and keys.index("recipe_env") == keys.index("configuration_sha256") + 1
+    assert {k: v for k, v in with_env.items() if k != "recipe_env"} == spec and "recipe_env" not in spec

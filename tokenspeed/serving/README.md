@@ -247,7 +247,9 @@ model and fit.
     by decode requests, the other parts by the decode rows' share of the round's rows), the decode-row-only kernels'
     share and kernel_components' attribution (a decode-only step's parts, the upper end);
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`
-    FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`);
+    FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`;
+    `--spec-recipe-env RECIPE_X=V`, repeatable, records as `recipe_env` the recipe variables the run set beyond its
+    configuration's, e.g. a gate turned off, which a proxy run of the spec must set too);
     `--step-kinds-request-sample N` lists in each kind with request spans up to N of its prefilled requests' [prompt,
     cached] pairs in scheduling order (`prefill_request_sample`), which `step_proxy.py`'s stream draws;
     `--step-kinds-finished-fallback` gives a kind without request spans the window's finished requests' prompt length

@@ -2404,6 +2404,11 @@ def step_kinds_spec(res, meta, trace=None, cross=None, finished_fallback=False, 
             "stall_share": round(res["classes"]["stall"]["share_of_rank_time"], 4),
             "class_share": {c: round(res["classes"][c]["share_of_rank_time"], 4) for c in res["classes"]},
             "decode_rows_log_model": res["decode_rows_log_model"]}
+    if meta.get("recipe_env"):
+        # the recipe variables the source run set beyond its configuration's, right after the configuration
+        spec = {k2: v2 for k, v in spec.items()
+                for k2, v2 in ([(k, v)] + ([("recipe_env", dict(meta["recipe_env"]))]
+                                           if k == "configuration_sha256" else []))}
     if res.get("split_extend"):
         spec["extend_rule"] = ("a mixed kind's extend_by_rank marks, busiest first as decode_requests_by_rank, the "
                                "ranks that carry prompt tokens (1) and those that only decode (0): the extend_ranks "
@@ -2533,6 +2538,15 @@ def main_step_kinds(a, ap):
                 "configuration": os.path.basename(a.spec_configuration),
                 "configuration_sha256": sha256(a.spec_configuration), "layout": layout,
                 "chunk_tokens": a.spec_chunk_tokens, "acceptance_forced": a.spec_acceptance, "sources": sources}
+        if a.spec_recipe_env:
+            import re
+            env = {}
+            for x in a.spec_recipe_env:
+                k, eq, v = x.partition("=")
+                if not eq or not re.fullmatch(r"RECIPE_[A-Z0-9_]+", k):
+                    ap.error(f"--spec-recipe-env {x!r}: expected RECIPE_X=V")
+                env[k] = v
+            meta["recipe_env"] = env
         spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None,
                                a.step_kinds_finished_fallback, a.step_kinds_request_sample)
         with open(a.step_kinds_spec, "w") as fh:
@@ -2839,6 +2853,10 @@ def main():
     sk.add_argument("--spec-layout", default="dp=8,ep=8,gpus=8", metavar="dp=N,ep=N,gpus=N")
     sk.add_argument("--spec-chunk-tokens", type=int)
     sk.add_argument("--spec-acceptance", type=float, help="the forced acceptance length")
+    sk.add_argument("--spec-recipe-env", action="append", default=[], metavar="RECIPE_X=V",
+                    help="a recipe variable the first --log's run set beyond its configuration's (e.g. a gate turned "
+                         "off by manage_server.py --recipe-env); recorded as the spec's recipe_env, which a proxy run "
+                         "of the spec sets too")
     sk.add_argument("--spec-point", action="append", default=[], metavar="NAME=SHA256SUMS",
                     help="per --log: the kept point's name and its SHA256SUMS file (its SHA-256 is recorded)")
     a = ap.parse_args()
