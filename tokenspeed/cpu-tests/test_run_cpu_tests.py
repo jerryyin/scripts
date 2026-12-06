@@ -331,3 +331,62 @@ def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
     assert len(logs) == 3, logs  # kernel set, backend, test_deepseek_v4_config.py
     kernel = next(p for p in logs if "test_gluon_petit.py" in p.name)
     assert "AssertionError" in kernel.read_text() and "1 failed" in kernel.read_text()
+
+
+# TokenSpeed's ServerArgs memory query (python/tokenspeed/runtime/utils/common.py) and its from-import, and a test
+# that, like test_deepseek_v4_config.py's ServerArgs cases and test_cuda_stream.py's staged-branch cases, asks the
+# device for its memory and whether a graph capture is underway
+TS_COMMON = """
+import torch
+def get_amdgpu_memory_capacity():
+    if not torch.cuda.is_available():
+        raise RuntimeError("No AMD GPU available. Ensure ROCm drivers and a ROCm-enabled PyTorch build are installed.")
+    return min(torch.cuda.get_device_properties(i).total_memory // (1024 * 1024) for i in range(torch.cuda.device_count()))
+"""
+TS_SERVER_ARGS = "from tokenspeed.runtime.utils.common import get_amdgpu_memory_capacity\n"
+DEVICE_QUERIES_TEST = """
+import os, torch
+from tokenspeed.runtime.utils import server_args
+def test_server_args_memory_is_the_stand_ins():
+    assert not torch.cuda.is_available()
+    assert server_args.get_amdgpu_memory_capacity() == int(os.environ.get("WANT_MIB", 288 * 1024))
+def test_no_capture_is_underway_without_a_device():
+    assert torch.cuda.is_current_stream_capturing() is False
+"""
+
+
+def test_the_stand_in_answers_serverargs_memory_and_stream_capture_without_a_device(tmp_path):
+    tree = fake_tree(tmp_path / "tree", packages=True)
+    for rel, text in {"python/tokenspeed/__init__.py": "", "python/tokenspeed/runtime/__init__.py": "",
+                      "python/tokenspeed/runtime/utils/__init__.py": "",
+                      "python/tokenspeed/runtime/utils/common.py": TS_COMMON,
+                      "python/tokenspeed/runtime/utils/server_args.py": TS_SERVER_ARGS,
+                      "test/runtime/test_device_queries.py": DEVICE_QUERIES_TEST}.items():
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(text)
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ONLY="test/runtime/test_device_queries.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and "2 passed" in r.stdout, r.stdout + r.stderr
+    env.update(CPU_TESTS_GPU_MEMORY_MIB="4096", WANT_MIB="4096")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and "2 passed" in r.stdout, r.stdout + r.stderr
+    # without the stand-in (no marker, no plugin; still under no-gpu-run) the memory query raises as with no device
+    no_gpu = RUN.parent.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    out = subprocess.run([str(no_gpu), "--", "python3", "-c", "from tokenspeed.runtime.utils import server_args as s\n"
+                          "s.get_amdgpu_memory_capacity()"], capture_output=True, text=True,
+                         env=dict(python_env(tree / "python"), NO_GPU_CACHE=str(tmp_path / "cache")))
+    assert out.returncode != 0 and "No AMD GPU available" in out.stderr, out.stdout + out.stderr
+
+
+def test_a_default_set_file_the_tree_lacks_is_skipped_and_named(tmp_path):
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit_variants.py").unlink()
+    (tree / "test/runtime/test_deepseek_v4_config.py").unlink()
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"))
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.strip().split("\n")
+    assert lines[0].startswith("[OFF] kernel CPU set: (absent, skipped: test/amd/ops/moe/test_gluon_petit_variants.py) "
+                               "3 passed"), lines
+    assert "backend: 1 passed" in lines[0]
+    assert lines[1] == "[OFF] test_deepseek_v4_config.py: (absent, skipped: test/runtime/test_deepseek_v4_config.py)"
