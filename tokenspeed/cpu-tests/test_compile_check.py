@@ -101,6 +101,8 @@ def test_dsv41_selected_options_apply_to_it_only(tmp_path):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--rows", "0"])
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--heads", "-1"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--waves"])
 
 
 ASM_FACTS = """\t.text
