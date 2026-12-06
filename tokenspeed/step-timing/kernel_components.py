@@ -95,6 +95,12 @@ wait for it, and what the last arriver did longer since its previous collective 
 --part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
 kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
 expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
+--host-gaps CSV [CSV ...] (with --trace; rocprofv3 --hip-runtime-trace and --marker-trace CSVs of the traced processes,
+e.g. prof.sh trace with PROF_TRACE_EXTRA='--hip-runtime-trace --marker-trace') gives instead every step's GPU-idle gaps
+(at least --host-gap-min-us) by what the host did meanwhile (host_gaps): host-late (the next kernel's launch returned
+after the GPU went idle) or queued on the device, the host-late time by HIP function and blocking call on the
+launching thread and by ROCTx range (TokenSpeed's nvtx_range under TOKENSPEED_NVTX=1), the gap's position (round
+boundary or inside the step), the kernel that ends it, per rank, and the forward thread's HIP calls per step.
 --skew-shares TYPE=SHARE,... (with --collective-skew, or --skew-in SKEW_JSON for a saved result) splits Gluon Petit's
 peer wait into causes A-D (skew_cause_split): A expert-load imbalance (Combine waiting on the late rank's Stage2 and
 Stage1 end, Stage1's after-arrival excess), B the prefill indexer's position cost (ratio-2 full-scan layers of
@@ -613,12 +619,23 @@ def region_parts_spec(spec, region_parts):
 
 
 # --trace: whole collection-period windows of a busy server (large-batch decode and prefill-carrying steps)
+def _trace_pid(path, row=None):
+    """The process of a rocprofv3 CSV row: its Process_Id column, else the file name's leading number (prof.sh trace
+    writes <pid>_kernel_trace.csv, <pid>_hip_api_trace.csv, <pid>_marker_api_trace.csv), else the path."""
+    if row is not None and row.get("Process_Id"):
+        return str(row["Process_Id"])
+    m = re.match(r"(\d+)_", os.path.basename(path))
+    return m.group(1) if m else path
+
+
 def load_rocprof(paths):
     """Kernels of rocprofv3 kernel-trace CSVs grouped by GPU agent: {agent: [dict(start, end, kernel, grid_wg,
-    wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream)]} sorted by start (ns, the trace clock); the
-    LDS is the trace's static size (analyze_trace.py LDS_RULE)."""
+    wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream, corr, pid)]} sorted by start (ns, the trace
+    clock); the LDS is the trace's static size (analyze_trace.py LDS_RULE); corr (Correlation_Id, 0 when absent) and
+    pid (_trace_pid) join a kernel to the HIP API call that launched it (--host-gaps)."""
     by = defaultdict(list)
     for path in paths:
+        fpid = _trace_pid(path)
         with open(path, newline="") as f:
             for r in csv.DictReader(f):
                 if r.get("Kind", "KERNEL_DISPATCH") != "KERNEL_DISPATCH":
@@ -630,7 +647,8 @@ def load_rocprof(paths):
                     grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_size=wx * wy * wz,
                     vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
                     lds_static_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
-                    stream=r.get("Stream_Id", "")))
+                    stream=r.get("Stream_Id", ""), corr=int(r.get("Correlation_Id") or 0),
+                    pid=str(r["Process_Id"]) if r.get("Process_Id") else fpid))
     for k in by.values():
         k.sort(key=lambda x: x["start"])
     return dict(by)
@@ -2259,6 +2277,249 @@ def part_overlap_markdown(po):
     return L
 
 
+# --host-gaps: what each rank's host was doing while its GPU sat idle (rocprofv3 --hip-runtime-trace and --marker-trace
+# beside the kernel trace). A gap is host-late when the kernel that ends it was enqueued (its launch call returned)
+# after the GPU went idle; else the kernel was already queued and the GPU waited on the device side (a stream wait, a
+# barrier packet, a peer).
+HOST_SYNC_RX = re.compile(r"Synchronize|^hipMemcpy$|^hipMemcpyDtoH$|^hipMemcpyHtoD$|^hipMemcpyWithStream$|"
+                          r"^hipMalloc|^hipFree|^hipHostMalloc|^hipHostFree|^hipHostRegister|^hipHostUnregister")
+
+
+def load_host_api(paths):
+    """rocprofv3 HIP API (--hip-runtime-trace: <pid>_hip_api_trace.csv) and marker (--marker-trace:
+    <pid>_marker_api_trace.csv) CSVs by process: {pid: dict(calls={thread: [dict(fn, start, end)] by start},
+    by_corr={Correlation_Id: dict(fn, thread, start, end)}, markers={thread: [dict(name, start, end)] by start})}.
+    A row is a marker when its Domain names MARKER (or the file is a marker trace); its name is the Function (or
+    Message) column: a ROCTx range's message, roctxRangePush to roctxRangePop."""
+    out = {}
+    for path in paths:
+        marker_file = "marker" in os.path.basename(path)
+        with open(path, newline="") as f:
+            for r in csv.DictReader(f):
+                pid = _trace_pid(path, r)
+                d = out.setdefault(pid, dict(calls=defaultdict(list), by_corr={}, markers=defaultdict(list)))
+                thread = str(r.get("Thread_Id", ""))
+                start, end = int(r["Start_Timestamp"]), int(r["End_Timestamp"])
+                name = r.get("Function") or r.get("Message") or r.get("Operation") or "?"
+                if marker_file or "MARKER" in (r.get("Domain") or "").upper():
+                    d["markers"][thread].append(dict(name=name, start=start, end=end))
+                    continue
+                call = dict(fn=name, thread=thread, start=start, end=end)
+                d["calls"][thread].append(call)
+                corr = int(r.get("Correlation_Id") or 0)
+                if corr:
+                    d["by_corr"][corr] = call
+    for d in out.values():
+        for lst in list(d["calls"].values()) + list(d["markers"].values()):
+            lst.sort(key=lambda x: (x["start"], -x["end"]))
+        d["call_starts"] = {t: [c["start"] for c in lst] for t, lst in d["calls"].items()}
+    return out
+
+
+def _range_name(name):
+    """A ROCTx range name with its numbers folded (forward_step ext=1 dec=74 -> forward_step ext=N dec=N)."""
+    return re.sub(r"\d+", "N", name)
+
+
+def _range_path(markers, t):
+    """outer>inner names of the ranges of one thread that contain time t ('(no range)' when none)."""
+    path = [_range_name(m["name"]) for m in markers if m["start"] <= t <= m["end"]]
+    return ">".join(path) if path else "(no range)"
+
+
+def _api_overlap(host, thread, s, e):
+    """{HIP function: ns of [s, e] inside its calls on `thread`} and the ns inside none (outside the HIP API)."""
+    calls = host["calls"].get(thread, [])
+    starts = host["call_starts"].get(thread, [])
+    by = defaultdict(float)
+    iv = []
+    # calls are short; any call overlapping [s, e] starts within the longest call's length before s, so scan back
+    i = bisect.bisect_left(starts, s)
+    j = i
+    while j > 0 and calls[j - 1]["end"] > s:
+        j -= 1
+    while j < len(calls) and calls[j]["start"] < e:
+        c = calls[j]
+        o = min(e, c["end"]) - max(s, c["start"])
+        if o > 0:
+            by[c["fn"]] += o
+            iv.append((max(s, c["start"]), min(e, c["end"])))
+        j += 1
+    inside = sum(b - a for a, b in union_intervals(iv))
+    return dict(by), max(0, (e - s) - inside)
+
+
+def host_gaps(paths, spec, host_paths, anchor=None, window_gap_s=1.0, min_steps=3, windows=None, min_gap_us=10.0,
+              top=15):
+    """Per step type of a --trace (typed_steps' joint type): every GPU-idle gap of at least min_gap_us inside a step
+    or before its first kernel (the round boundary), split by what the rank's host did meanwhile, from rocprofv3's
+    HIP API and ROCTx marker traces of the same processes (load_host_api):
+      - class: host-late (the next kernel's launch call ended after the GPU went idle: the GPU waited for the host),
+        queued (it was enqueued before: a device-side wait) or no launch record;
+      - host-late ms by HIP function overlapping the gap on the launching thread (e.g. hipStreamSynchronize, a
+        blocking hipMemcpy, hipEventRecord / hipStreamWaitEvent, the launch calls) and outside any HIP call (Python);
+      - host-late ms by the ROCTx range path active at the gap's middle (TokenSpeed's nvtx_range with TOKENSPEED_NVTX=1:
+        round_execute>execute_forward_op>...), and by the ranges other threads of the process had open then (e.g. the
+        control thread's round_complete holding the interpreter lock);
+      - by position (round boundary or inside the step) and by the kernel that ends the gap (part: kernel);
+      - per rank: idle and host-late ms per step;
+      - the forward thread's HIP calls per step (calls, us per call; the thread that launched most of the step's
+        kernels, the host span from the step's first launch to the next step's), so a fork's hipEventRecord and
+        hipStreamWaitEvent per layer and their host cost show; and the ROCTx ranges opened in that span.
+    Ms are per rank-step of the type."""
+    per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--host-gaps", windows)
+    host = load_host_api(host_paths)
+    gmin = min_gap_us * 1000.0
+
+    def bucket():
+        return dict(steps=0, idle=0.0, gaps=0, cls=defaultdict(float), api=defaultdict(float),
+                    ranges=defaultdict(float), others=defaultdict(float), pos=defaultdict(lambda: defaultdict(float)),
+                    nxt=defaultdict(lambda: [0.0, 0]), calls=defaultdict(lambda: [0, 0.0]),
+                    opened=defaultdict(lambda: [0, 0.0]), sync=defaultdict(float))
+    by = defaultdict(bucket)
+    ranks = defaultdict(lambda: defaultdict(lambda: [0, 0.0, 0.0]))
+    for agent, _wi, _win, _steps, ss in per:
+        prev_end = None
+        for n, st in enumerate(ss):
+            ks, rows = st["ks"], st["rows"]
+            t = st["joint_type"]
+            b = by[t]
+            b["steps"] += 1
+            rk = ranks[agent][t]
+            rk[0] += 1
+            order = sorted(range(len(ks)), key=lambda i: ks[i]["start"])
+            busy_end = prev_end
+            for pos_i, i in enumerate(order):
+                k = ks[i]
+                if busy_end is not None and k["start"] - busy_end >= gmin:
+                    g0, g1 = busy_end, k["start"]
+                    dur = g1 - g0
+                    pos = "round boundary (before the step's first kernel)" if pos_i == 0 else "inside the step"
+                    hd = host.get(k.get("pid"))
+                    call = hd["by_corr"].get(k.get("corr")) if hd and k.get("corr") else None
+                    if call is None:
+                        cls = "no launch record"
+                    elif call["end"] <= g0:
+                        cls = "queued (device-side wait)"
+                    else:
+                        cls = "host-late"
+                    b["idle"] += dur
+                    b["gaps"] += 1
+                    b["cls"][cls] += dur
+                    b["pos"][pos][cls] += dur
+                    key = (rows[i].get("part", "?"), k["kernel"], cls)
+                    b["nxt"][key][0] += dur
+                    b["nxt"][key][1] += 1
+                    rk[1] += dur
+                    if cls == "host-late":
+                        rk[2] += dur
+                        e = min(g1, call["end"])
+                        fns, outside = _api_overlap(hd, call["thread"], g0, e)
+                        for fn, v in fns.items():
+                            b["api"][fn] += v
+                            if HOST_SYNC_RX.search(fn):
+                                b["sync"][fn] += v
+                        b["api"]["(outside the HIP API: host code)"] += outside
+                        # the gap past the launch's return, if any, is the launch-to-start latency
+                        if g1 > e:
+                            b["api"]["(launch returned, kernel not yet started)"] += g1 - e
+                        mid = (g0 + e) // 2
+                        b["ranges"][_range_path(hd["markers"].get(call["thread"], []), mid)] += dur
+                        for th, ms_ in hd["markers"].items():
+                            if th != call["thread"]:
+                                path = _range_path(ms_, mid)
+                                if path != "(no range)":
+                                    b["others"][f"thread {th}: {path}"] += dur
+                busy_end = k["end"] if busy_end is None else max(busy_end, k["end"])
+            prev_end = busy_end
+            # the forward thread's HIP calls and ROCTx ranges over the step's host span
+            hd = host.get(ks[0].get("pid")) if ks else None
+            if hd:
+                launches = [hd["by_corr"].get(k.get("corr")) for k in ks if k.get("corr")]
+                launches = [c for c in launches if c is not None]
+                if launches:
+                    thread = max(set(c["thread"] for c in launches),
+                                 key=lambda th: sum(1 for c in launches if c["thread"] == th))
+                    h0 = min(c["start"] for c in launches if c["thread"] == thread)
+                    nxt = ss[n + 1]["ks"] if n + 1 < len(ss) else None
+                    h1 = None
+                    if nxt:
+                        nl = [hd["by_corr"].get(k.get("corr")) for k in nxt if k.get("corr")]
+                        nl = [c["start"] for c in nl if c is not None and c["thread"] == thread]
+                        h1 = min(nl) if nl else None
+                    if h1 is None:
+                        h1 = max(c["end"] for c in launches if c["thread"] == thread)
+                    calls = hd["calls"].get(thread, [])
+                    starts = hd["call_starts"].get(thread, [])
+                    for c in calls[bisect.bisect_left(starts, h0):bisect.bisect_left(starts, h1)]:
+                        v = b["calls"][c["fn"]]
+                        v[0] += 1
+                        v[1] += c["end"] - c["start"]
+                    for m in hd["markers"].get(thread, []):
+                        if h0 <= m["start"] < h1:
+                            v = b["opened"][_range_name(m["name"])]
+                            v[0] += 1
+                            v[1] += m["end"] - m["start"]
+    out = {}
+    for t, b in by.items():
+        n = b["steps"] or 1
+        ms = lambda v: v / 1e6 / n  # noqa: E731 - ns summed over the type's steps -> ms per rank-step
+        out[t] = dict(
+            steps=b["steps"], gaps_per_step=b["gaps"] / n, idle_ms_per_step=ms(b["idle"]),
+            classes={c: ms(v) for c, v in sorted(b["cls"].items(), key=lambda x: -x[1])},
+            by_position={p: {c: ms(v) for c, v in d.items()} for p, d in b["pos"].items()},
+            host_late_by_api={f: ms(v) for f, v in sorted(b["api"].items(), key=lambda x: -x[1])[:top]},
+            host_late_in_blocking_calls={f: ms(v) for f, v in sorted(b["sync"].items(), key=lambda x: -x[1])},
+            host_late_by_range={r: ms(v) for r, v in sorted(b["ranges"].items(), key=lambda x: -x[1])[:top]},
+            host_late_other_threads={r: ms(v) for r, v in sorted(b["others"].items(), key=lambda x: -x[1])[:top]},
+            next_kernels=[dict(part=p, kernel=k, cls=c, ms_per_step=ms(v[0]), gaps_per_step=v[1] / n)
+                          for (p, k, c), v in sorted(b["nxt"].items(), key=lambda x: -x[1][0])[:top]],
+            forward_thread_calls={f: dict(calls_per_step=v[0] / n, us_per_call=v[1] / v[0] / 1e3 if v[0] else 0.0,
+                                          ms_per_step=ms(v[1]))
+                                  for f, v in sorted(b["calls"].items(), key=lambda x: -x[1][1])[:top]},
+            forward_thread_ranges={r: dict(per_step=v[0] / n, ms_per_step=ms(v[1]))
+                                   for r, v in sorted(b["opened"].items(), key=lambda x: -x[1][1])[:top]})
+    rank_out = {a: {t: dict(steps=v[0], idle_ms_per_step=v[1] / 1e6 / v[0], host_late_ms_per_step=v[2] / 1e6 / v[0])
+                    for t, v in d.items()} for a, d in sorted(ranks.items())}
+    return dict(min_gap_us=min_gap_us, types=out, ranks=rank_out)
+
+
+def host_gaps_markdown(hg):
+    L = [f"GPU-idle gaps of at least {hg['min_gap_us']:g} us and what the host did meanwhile (ms per rank-step):", ""]
+    for t, v in hg["types"].items():
+        L += [f"### {t}: {v['steps']} rank-steps, {v['gaps_per_step']:.1f} gaps and {v['idle_ms_per_step']:.3f} ms idle "
+              "a step", "", "| class | ms | " + " | ".join(v["by_position"]) + " |",
+              "|---|---|" + "---|" * len(v["by_position"])]
+        for c, x in v["classes"].items():
+            L.append(f"| {c} | {x:.3f} | " + " | ".join(f"{d.get(c, 0.0):.3f}" for d in v["by_position"].values()) + " |")
+        L += ["", "| host-late time by HIP function on the launching thread | ms |", "|---|---|"]
+        L += [f"| {f} | {x:.3f} |" for f, x in v["host_late_by_api"].items()]
+        if v["host_late_in_blocking_calls"]:
+            L += ["", "blocking calls inside host-late gaps: " + ", ".join(
+                f"{f} {x:.3f} ms" for f, x in v["host_late_in_blocking_calls"].items())]
+        L += ["", "| host-late time by ROCTx range (outer>inner) | ms |", "|---|---|"]
+        L += [f"| {r} | {x:.3f} |" for r, x in v["host_late_by_range"].items()]
+        if v["host_late_other_threads"]:
+            L += ["", "| ranges open on the process's other threads during host-late gaps | ms |", "|---|---|"]
+            L += [f"| {r} | {x:.3f} |" for r, x in v["host_late_other_threads"].items()]
+        L += ["", "| next kernel (part: kernel) | class | ms | gaps |", "|---|---|---|---|"]
+        L += [f"| {x['part']}: {x['kernel'][:90]} | {x['cls']} | {x['ms_per_step']:.3f} | {x['gaps_per_step']:.2f} |"
+              for x in v["next_kernels"]]
+        L += ["", "| forward thread's HIP call | calls a step | us a call | ms a step |", "|---|---|---|---|"]
+        L += [f"| {f} | {x['calls_per_step']:.1f} | {x['us_per_call']:.2f} | {x['ms_per_step']:.3f} |"
+              for f, x in v["forward_thread_calls"].items()]
+        if v["forward_thread_ranges"]:
+            L += ["", "| ROCTx range opened on the forward thread | per step | ms a step |", "|---|---|---|"]
+            L += [f"| {r} | {x['per_step']:.2f} | {x['ms_per_step']:.3f} |" for r, x in v["forward_thread_ranges"].items()]
+        L.append("")
+    types = sorted({t for d in hg["ranks"].values() for t in d})
+    L += ["| rank | " + " | ".join(f"{t} idle / host-late ms" for t in types) + " |", "|---|" + "---|" * len(types)]
+    for a, d in hg["ranks"].items():
+        L.append(f"| {a} | " + " | ".join(
+            f"{d[t]['idle_ms_per_step']:.3f} / {d[t]['host_late_ms_per_step']:.3f}" if t in d else "-" for t in types) + " |")
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step_kernels", nargs="*",
@@ -2346,6 +2607,14 @@ def main():
                     help="--trace: instead of the parts tables, how much of PART's kernel time runs concurrently with "
                     "kernels matching KERNEL_REGEX on the same GPU, per step type, with both kernels' streams "
                     "(part_overlap; e.g. 'shared expert=^MegaMoE'; --aggregate-windows picks windows)")
+    ap.add_argument("--host-gaps", nargs="+", metavar="CSV",
+                    help="--trace: instead of the parts tables, the GPU-idle gaps of every step and what each rank's host "
+                    "did meanwhile, from these rocprofv3 --hip-runtime-trace / --marker-trace CSVs of the same processes "
+                    "(<pid>_hip_api_trace.csv, <pid>_marker_api_trace.csv; host_gaps: host-late or device-side, by HIP "
+                    "function, ROCTx range, position and next kernel; the forward thread's HIP calls per step); "
+                    "--aggregate-windows picks windows")
+    ap.add_argument("--host-gap-min-us", type=float, default=10.0, help="--host-gaps: shortest gap counted (us)")
+    ap.add_argument("--host-gaps-json", help="--host-gaps: result JSON")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -2410,6 +2679,16 @@ def main():
         wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
         pa, rx = a.part_overlap.split("=", 1)
         print("\n".join(part_overlap_markdown(part_overlap(a.trace, spec, pa, rx, a.anchor, a.window_gap, a.min_steps, wins))))
+        return
+    if a.trace and a.host_gaps:
+        if not a.parts:
+            ap.error("--host-gaps needs --parts")
+        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        hg = host_gaps(a.trace, spec, a.host_gaps, a.anchor, a.window_gap, a.min_steps, wins, a.host_gap_min_us, a.top)
+        if a.host_gaps_json:
+            with open(a.host_gaps_json, "w") as f:
+                json.dump(hg, f, indent=1)
+        print("\n".join(host_gaps_markdown(hg)))
         return
     if a.trace and a.collective_skew:
         if not a.parts:
