@@ -87,7 +87,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE
            share_of_rank_time_k x (1 - 1 / s_k)), s_k = kind k's proxy step time before / after (median over a
            side's runs of each run's --stat); the kinds touched are --touches, else every kind with a speedup;
            with two or more runs on a side, the range from the runs' spread (s_k from the slowest before over the
-           fastest after, and the reverse)
+           fastest after, and the reverse); a side given as `spec` is the spec's own measured_step_ms (--before spec
+           --after RUN: how far a proxy run's kinds land from the full run, weighed as one throughput ratio)
 
 The proxy's step times are screens, never a serving point. Every attention-DP round of TokenSpeed with expert
 parallelism runs the MoE token exchange across all EP ranks in lockstep, so a kind's step time is the full layout's
@@ -546,10 +547,23 @@ def estimate(spec, speedups, touches=None):
             "speedups": {k: speedups[k] for k in touched}, "shares": {k: shares[k] for k in touched}}
 
 
-def run_steps(paths, stat="median"):
-    """{kind: [the kind's step-time stat of each proxy run]} over proxy.json files."""
+SPEC_SIDE = "spec"
+
+
+def run_steps(paths, stat="median", spec=None):
+    """{kind: [the kind's step-time stat of each proxy run]} over proxy.json files; the path SPEC_SIDE ("spec")
+    stands for the spec's own measured_step_ms (the full run the kinds were read from), so --before spec --after RUN
+    weighs how far a proxy run's kinds land from the full run as one throughput ratio."""
     out = collections.defaultdict(list)
     for p in paths:
+        if p == SPEC_SIDE:
+            if spec is None:
+                raise SystemExit("--before/--after spec needs the spec")
+            for k in spec["kinds"]:
+                v = (k.get("measured_step_ms") or {}).get(stat)
+                if v is not None:
+                    out[k["name"]].append(v)
+            continue
         with open(p) as fh:
             res = json.load(fh)
         for name, k in res["kinds"].items():
@@ -560,7 +574,7 @@ def run_steps(paths, stat="median"):
 
 
 def estimate_from_runs(spec, before, after, touches=None, stat="median"):
-    b, a = run_steps(before, stat), run_steps(after, stat)
+    b, a = run_steps(before, stat, spec), run_steps(after, stat, spec)
     common = [k for k in b if k in a]
     touched = list(touches) if touches else common
     sp = {k: statistics.median(b[k]) / statistics.median(a[k]) for k in touched}

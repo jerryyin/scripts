@@ -67,6 +67,22 @@ def test_estimate_from_runs_and_range(tmp_path) -> None:
     assert "x1.2104" in out
 
 
+def test_estimate_against_the_spec_side(tmp_path) -> None:
+    """--before spec: each kind's before time is the spec's measured median, so a proxy run that is exactly the
+    spec estimates x1, and one 10 % faster on every kind estimates 1 / (1 - covered share x (1 - 1/1.1)) above 1."""
+    spec = json.loads(SPEC.read_text())
+    run = {"kinds": {k["name"]: {"step_ms": {"median": k["measured_step_ms"]["median"]}} for k in spec["kinds"]}}
+    p = tmp_path / "run.json"
+    p.write_text(json.dumps(run))
+    assert abs(step_proxy.estimate_from_runs(spec, ["spec"], [str(p)])["throughput_ratio"] - 1.0) < 1e-12
+    for k in run["kinds"].values():
+        k["step_ms"]["median"] /= 1.1
+    p.write_text(json.dumps(run))
+    cov = sum(k["share_of_rank_time"] for k in spec["kinds"])
+    got = step_proxy.estimate_from_runs(spec, ["spec"], [str(p)])["throughput_ratio"]
+    assert abs(got - 1 / (1 - cov * (1 - 1 / 1.1))) < 1e-9
+
+
 def test_plan_groups_kinds_by_context_and_counts_the_fill() -> None:
     p = step_proxy.plan(step_proxy.load_spec(SPEC))
     assert [(g["decode_requests_per_rank"], g["context_tokens"], g["kinds"]) for g in p["groups"]] == [
