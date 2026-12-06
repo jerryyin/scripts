@@ -67,7 +67,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                    (setup phases profile:start, profile:stop, the latter listing DIR's files), so the profile covers
                    the ramps and held kinds, not the fill; e.g. EXPERT_LOAD on a server started with
                    --expert-distribution-recorder-mode stat writes one *.expert-load.pt a rank. A start other than
-                   HTTP 200 ends the drive; a failed stop is an error of the run (exit 1)
+                   HTTP 200 ends the drive; a failed stop is an error of the run (exit 1). The calls are
+                   serving/server_profile.py's (manage_server.py run --server-profile posts the same)
            and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then tokens of the
            token bank decoded back to text; the key makes every prompt's first page distinct. --bank picks the bank:
            source  (default) the --corpus files (*.md *.py *.rs *.txt below a directory, in sorted order, up to
@@ -112,6 +113,7 @@ import datetime as dt
 import glob
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import socket
@@ -125,6 +127,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import batch_log  # noqa: E402
 from batch_log import percentile  # noqa: E402
+
+# The profile's control calls live once, in serving/server_profile.py (manage_server.py run --server-profile posts
+# them too); loaded by path, so serving/ does not join this tool's import path.
+_SP_SPEC = importlib.util.spec_from_file_location(
+    "server_profile", os.path.join(HERE, os.pardir, os.pardir, "serving", "server_profile.py"))
+server_profile = importlib.util.module_from_spec(_SP_SPEC)
+_SP_SPEC.loader.exec_module(server_profile)
 
 SPEC_SCHEMA = "step-proxy-spec/1"
 SPEC_KEYS = ("schema", "engine", "commit", "configuration", "configuration_sha256", "layout", "chunk_tokens",
@@ -755,17 +764,12 @@ class Server:
             return r.status, data[:500].decode(errors="replace"), time.time() - t0
         return 200, json.loads(data).get("usage") or {}, time.time() - t0
 
+    def base_url(self):
+        return f"http://{self.host}:{self.port}"
+
     def control(self, path, payload=None):
         """POST a control call (e.g. /start_profile, /stop_profile); returns (status, body text)."""
-        c = self.conn()
-        try:
-            c.request("POST", path, json.dumps(payload if payload is not None else {}),
-                      {"Content-Type": "application/json"})
-            r = c.getresponse()
-            data = r.read()
-        finally:
-            c.close()
-        return r.status, data[:2000].decode(errors="replace")
+        return server_profile.control(self.base_url(), path, payload, self.timeout)
 
 
 class Holder(threading.Thread):
@@ -1172,28 +1176,22 @@ class Driver:
         if not a.profile_activities:
             return False
         t0 = time.time()
-        acts = [x for x in a.profile_activities.split(",") if x]
-        os.makedirs(a.profile_dir, exist_ok=True)
-        status, body = self.server.control("/start_profile", {"activities": acts,
-                                                              "output_dir": os.path.abspath(a.profile_dir)})
-        self.phase("profile:start", t0, type="setup", activities=acts, output_dir=os.path.abspath(a.profile_dir),
-                   status=status, response=body)
-        if status != 200:
-            raise SystemExit(f"/start_profile {acts}: HTTP {status}: {body}")
+        rec = server_profile.start(self.server.base_url(), a.profile_activities, a.profile_dir, self.server.timeout)
+        self.phase("profile:start", t0, type="setup", activities=rec["activities"], output_dir=rec["output_dir"],
+                   status=rec["status"], response=rec["response"])
+        if not rec["ok"]:
+            raise SystemExit(f"/start_profile {rec['activities']}: HTTP {rec['status']}: {rec['response']}")
         return True
 
     def stop_profile(self):
         """POST /stop_profile (on every exit once started) and list what the profile wrote; a server that cannot be
         reached is an error of the run, not an exception that would hide the one the drive is exiting on."""
         t0 = time.time()
-        try:
-            status, body = self.server.control("/stop_profile")
-        except (OSError, http.client.HTTPException) as exc:
-            status, body = None, f"{type(exc).__name__}: {exc}"
-        written = sorted(os.listdir(self.a.profile_dir)) if os.path.isdir(self.a.profile_dir) else []
-        if status != 200:
-            self.errors.append({"profile": "stop", "status": status, "error": body[:300]})
-        self.phase("profile:stop", t0, type="setup", status=status, response=body, files=written)
+        rec = server_profile.stop(self.server.base_url(), self.a.profile_dir, self.server.timeout)
+        if not rec["ok"]:
+            self.errors.append({"profile": "stop", "status": rec["status"], "error": rec["response"][:300]})
+        self.phase("profile:stop", t0, type="setup", status=rec["status"], response=rec["response"],
+                   files=rec["files"])
 
     def stream_summary(self):
         for kind, us in self.stream_usage.items():
