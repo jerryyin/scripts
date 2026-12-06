@@ -11,7 +11,9 @@
 # its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
 # capture-only, recipe_apply_env_variant), the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant)
 # and the rank host variants (RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL, RECIPE_GC_GEN0_THRESHOLD;
-# recipe_apply_host_variant, its own header group, and its item in recipe_json),
+# recipe_apply_host_variant, its own header group, and its item in recipe_json) and the eight-wave selected
+# attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
+# recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -343,6 +345,16 @@
 #   RECIPE_GC_GEN0_THRESHOLD default | N -> TOKENSPEED_GC_GEN0_THRESHOLD=N: the generation-0 threshold while serving
 #                          (default: CPython's 700, or 100,000 with RECIPE_GC_YOUNG_INTERVAL); alone it raises the
 #                          threshold and leaves the collections automatic. Named gc_gen0_threshold=N
+#   Selected-attention kernel variant (toolkit port only; a server-environment variant like the rank host variants,
+#   on every layout, all DeepSeek V4.1: no flag changes, --print-argv reports it under "env", and off unsets it, so
+#   the server never inherits it from the caller; on a TokenSpeed without the switch the variable is ignored):
+#   RECIPE_SELECTED_WAVES  off (default) | on -> TOKENSPEED_DSV41_SELECTED_WAVES=1: every rank's DeepSeek V4.1
+#                          decode selected attention on gfx950 launches the eight-wave DMA-ring kernel in place of
+#                          the four-wave one wherever selected_waves_plan admits the shape (whole 64-head blocks, at
+#                          most 256 SWA and 1024 global slots a row; other shapes keep the four-wave kernel); read
+#                          once at import (TokenSpeed tokenspeed-kernel-amd ops/gfx950/attention/dsv41/selected.py
+#                          and selected_waves.py, "feat(dsv41): opt-in eight-wave gfx950 selected attention with a
+#                          DMA ring", Campaign-Request r11-attn). Named selected_waves=on, after the host variants
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -551,6 +563,7 @@ recipe_apply_variant() {
   recipe_apply_expert_placement_variant
   recipe_apply_petit_sub_batch_variant
   recipe_apply_host_variant
+  recipe_apply_selected_waves_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -1009,6 +1022,22 @@ recipe_apply_host_variant() {
   fi
 }
 
+# Selected-attention kernel variant (see the header): RECIPE_VARIANT_WAVES holds its item, named last; its variable
+# is appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets it on start.
+RECIPE_UNSET_ENV+=(TOKENSPEED_DSV41_SELECTED_WAVES)
+recipe_apply_selected_waves_variant() {
+  local waves="${RECIPE_SELECTED_WAVES:-off}"
+  RECIPE_VARIANT_WAVES=()
+  case "${waves}" in
+    off) ;;
+    on)
+      RECIPE_SERVER_ENV+=(TOKENSPEED_DSV41_SELECTED_WAVES=1)
+      RECIPE_VARIANT_WAVES+=("selected_waves=on")
+      ;;
+    *) recipe_die "RECIPE_SELECTED_WAVES=${waves}: expected off or on" ;;
+  esac
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1029,7 +1058,7 @@ recipe_json() {
     "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
-      "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}")" \
+      "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
