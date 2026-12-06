@@ -5,9 +5,10 @@
 # Toolkit port (jerryyin/scripts serving/recipes/deepseek-v4.1-flash/) of lightseekorg/amd-tracking
 # apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh at
 # 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
-# variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json)
-# and the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group, and its item
-# in recipe_json), each off by default and adding no flag, env or variant_id item when off: every existing configuration's
+# variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json),
+# the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
+# in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, the header's last group, and
+# its item in recipe_json), each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
 # (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged.
@@ -279,9 +280,10 @@
 #                          (--port + rand(100, 1000)) stays the engine's. Named dist_init_addr in variant only
 #   Expert-placement variants (toolkit port only; the Gluon Petit layouts, whose DeepSeek V4.1 MoE takes a static
 #   permutation of its 384 experts over the EP ranks: TokenSpeed "feat(dsv41): serve a static expert permutation
-#   under Gluon Petit" and "feat(moe): count a rank's own routed rows for an expert-owned exchange" (request r10-eplb);
-#   a TokenSpeed without them refuses either flag set for DeepSeek V4). Applied last; off (the default) adds no flag,
-#   so the argv, env and variant_id are unchanged; a set value is named at the end of variant and variant_id:
+#   under Gluon Petit" and "feat(moe): count a rank's own routed rows for an expert-owned exchange" (0e7a94d2 and
+#   e15d3914 on users/jerryyin/dsv41-mi355-c64-384); a TokenSpeed without them refuses either flag set for DeepSeek
+#   V4). Applied last; off (the default) adds no flag, so the argv, env and variant_id are unchanged; a set value is
+#   named at the end of variant and variant_id:
 #   RECIPE_EXPERT_LOAD_RECORD off (default) | on -> --expert-distribution-recorder-mode stat (per-layer, per-expert
 #                          routed-row counters; an EXPERT_LOAD profile, the gateway's POST /start_profile
 #                          {"activities": ["EXPERT_LOAD"], "output_dir": DIR} then /stop_profile, writes one
@@ -293,6 +295,21 @@
 #                          Either adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
 #                          placement and DeepSeek V4 takes static only), all after --ep-size's value; refused unless the
 #                          recipe's --moe-backend is gluon_petit
+#   Petit sub-batch variant (toolkit port only; the Gluon Petit layouts: TokenSpeed "feat(moe): Gluon Petit splits a
+#   call into sub-batches every rank agrees on" and "feat(dsv41): --gluon-petit-sub-batch-tokens serves prefill chunks
+#   above Petit's capacity"; a TokenSpeed without them refuses the flag as unknown). Applied last; off (the default)
+#   adds no flag and keeps the layout's chunk bound, so the argv, env and variant_id are unchanged; a set value is
+#   named at the end of variant and variant_id:
+#   RECIPE_PETIT_SUB_BATCH off (default) | N -> --gluon-petit-sub-batch-tokens N after --all2all-backend's value: each
+#                          MoE layer's Petit call runs as calls of at most N tokens a rank (every rank as many as the
+#                          rank with the most tokens needs), and Petit's capacity is sized for N, so RECIPE_PREFILL_CHUNK
+#                          may exceed the layout's bound (RECIPE_LAYOUT_MAX_PREFILL_CHUNK, 2624 at EP8), which bounds N
+#                          instead. The server also refuses N below a decode step's tokens a rank (max_num_seqs / DP x
+#                          6 verify rows; 1008 at RECIPE_MAX_NUM_SEQS=1344 on DP8) and prefill graphs, so the recipe
+#                          refuses it with RECIPE_PREFILL_GRAPH=on and unless --moe-backend is gluon_petit. Named
+#                          petit_sub_batch=N. Not pool-neutral: the chunk it admits moves the V4.1 attention reserve
+#                          out of the KV pool, so serving/config/kv-capacity's pool_neutral_recipe_env leaves it in
+#                          the layout match and a job with it reads its own layout's entry (none until one is measured)
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -472,7 +489,7 @@ RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY=""
 RECIPE_LAYOUT_REJECTED=""              # verbatim reason when e8fd096e rejects the layout
 
 recipe_apply_variant() {
-  local kv="${RECIPE_KV_CACHE_DTYPE:-fp8}" chunk="${RECIPE_PREFILL_CHUNK:-default}" refusal
+  local kv="${RECIPE_KV_CACHE_DTYPE:-fp8}" chunk="${RECIPE_PREFILL_CHUNK:-default}" refusal bound
   case "${kv}" in
     fp8) RECIPE_KV_FLAG=fp8 ;;
     bf16) RECIPE_KV_FLAG=bfloat16 ;; # --kv-cache-dtype choices, server_args.py:2993
@@ -482,8 +499,10 @@ recipe_apply_variant() {
   if [[ "${chunk}" == default ]]; then
     chunk="${RECIPE_LAYOUT_PREFILL_CHUNK:-$(recipe_get --chunked-prefill-size)}"
   fi
-  refusal="$(recipe_prefill_chunk_refusal "${chunk}" "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}" \
-    "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY}")"
+  # Petit sub-batches lift the layout's chunk bound; recipe_apply_petit_sub_batch_variant bounds N by it instead.
+  bound="${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}"
+  [[ "${RECIPE_PETIT_SUB_BATCH:-off}" == off ]] || bound=""
+  refusal="$(recipe_prefill_chunk_refusal "${chunk}" "${bound}" "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY}")"
   [[ -z "${refusal}" ]] || recipe_die "${refusal}"
   recipe_set --max-prefill-tokens "${chunk}"
   recipe_set --chunked-prefill-size "${chunk}"
@@ -497,6 +516,7 @@ recipe_apply_variant() {
   recipe_apply_monokernel_variant
   recipe_apply_observability_variant
   recipe_apply_expert_placement_variant
+  recipe_apply_petit_sub_batch_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -897,6 +917,25 @@ recipe_apply_expert_placement_variant() {
   recipe_insert_after --ep-size "${flags[@]}" --ep-dispatch-algorithm static
 }
 
+# Petit sub-batch variant (see the header): RECIPE_VARIANT_SUBBATCH holds its item, named last.
+recipe_apply_petit_sub_batch_variant() {
+  local sub="${RECIPE_PETIT_SUB_BATCH:-off}" backend bound="${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}"
+  RECIPE_VARIANT_SUBBATCH=()
+  [[ "${sub}" != off ]] || return 0
+  [[ "${sub}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_PETIT_SUB_BATCH=${sub}: expected off or a positive integer (tokens a rank per Petit call)"
+  backend="$(recipe_get --moe-backend || true)"
+  [[ "${backend}" == gluon_petit ]] ||
+    recipe_die "RECIPE_PETIT_SUB_BATCH=${sub}: TokenSpeed splits only Gluon Petit MoE calls, only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
+  if [[ -n "${bound}" ]] && ((sub > bound)); then
+    recipe_die "RECIPE_PETIT_SUB_BATCH=${sub} > ${bound}: ${RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY}"
+  fi
+  [[ " ${TS_ARGV[*]} " == *" --disable-prefill-graph "* ]] ||
+    recipe_die "RECIPE_PETIT_SUB_BATCH=${sub}: TokenSpeed refuses Petit sub-batches with prefill graphs (--gluon-petit-sub-batch-tokens requires --disable-prefill-graph); leave RECIPE_PREFILL_GRAPH off"
+  recipe_insert_after --all2all-backend --gluon-petit-sub-batch-tokens "${sub}"
+  RECIPE_VARIANT_SUBBATCH+=("petit_sub_batch=${sub}")
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -916,7 +955,8 @@ recipe_json() {
     "$(printf '%s\n' "${RECIPE_SERVER_ENV[@]}")" "${RECIPE_VARIANT_FUSION}" \
     "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
-      "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}")" \
+      "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
+      "${RECIPE_VARIANT_SUBBATCH[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys

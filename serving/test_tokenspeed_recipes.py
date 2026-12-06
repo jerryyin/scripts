@@ -10,6 +10,8 @@ no server, no TokenSpeed import.
 - The same configurations' start path (an env-printing TS_BIN stub) gives the stub the same argv and environment.
 - Each observability knob, off by default, adds exactly its flags at its anchor and its variant and variant_id items
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
+- So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
+  Petit layouts' chunk bound).
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
 the port's original); without it every test is skipped.
 """
@@ -59,6 +61,15 @@ def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess
 
 def record(done: subprocess.CompletedProcess[str]) -> dict:
     return json.loads(done.stdout.splitlines()[-1])
+
+
+def assert_refused(test: unittest.TestCase, recipe: Path, env: dict[str, str], says: str) -> None:
+    """recipe --print-argv under env exits 2, prints nothing on stdout and says why on stderr."""
+    with test.subTest(recipe=recipe.name, env=env):
+        done = print_argv(recipe, env)
+        test.assertEqual(done.returncode, 2, done.stdout)
+        test.assertIn(says, done.stderr)
+        test.assertEqual(done.stdout, "")
 
 
 def configurations() -> list[tuple[str, Path]]:
@@ -244,11 +255,7 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
         ]
         for layout in ("dp2tp2", "tp2ep1"):
             for env, says in cases:
-                with self.subTest(layout=layout, env=env):
-                    done = print_argv(PORT / f"tokenspeed-dspark5-{layout}.sh", env)
-                    self.assertEqual(done.returncode, 2, done.stdout)
-                    self.assertIn(says, done.stderr)
-                    self.assertEqual(done.stdout, "")
+                assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 
 
 class ExpertPlacementVariantTest(unittest.TestCase):
@@ -299,11 +306,51 @@ class ExpertPlacementVariantTest(unittest.TestCase):
              "only under --moe-backend gluon_petit"),
         ]
         for recipe, env, says in cases:
-            with self.subTest(recipe=recipe.name, env=env):
-                done = print_argv(recipe, env)
-                self.assertEqual(done.returncode, 2, done.stdout)
-                self.assertIn(says, done.stderr)
-                self.assertEqual(done.stdout, "")
+            assert_refused(self, recipe, env, says)
+
+
+class PetitSubBatchVariantTest(unittest.TestCase):
+    """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
+    layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
+    value, the chunk may exceed the layout's bound, which bounds N instead, and the item is named last in variant and
+    variant_id; every other value and layout is refused."""
+
+    def test_off_adds_nothing_and_n_admits_a_chunk_above_the_bound(self) -> None:
+        for layout, bound in (("dp4ep4-petit", 4096), ("dp8ep8-petit", 2624)):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {"RECIPE_PREFILL_CHUNK": "2560"}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_PREFILL_CHUNK": "2560",
+                                                        "RECIPE_PETIT_SUB_BATCH": "off"})), base, layout)
+            for chunk, sub in (("2560", "2560"), ("4096", "2560"), ("8192", "2560"), ("16384", str(bound))):
+                with self.subTest(layout=layout, chunk=chunk, sub=sub):
+                    got = record(print_argv(recipe, {"RECIPE_PREFILL_CHUNK": chunk, "RECIPE_PETIT_SUB_BATCH": sub}))
+                    plain = [chunk if base["argv"][i - 1] in ("--chunked-prefill-size", "--max-prefill-tokens")
+                             else value for i, value in enumerate(base["argv"])]
+                    at = plain.index("--all2all-backend") + 2
+                    self.assertEqual(got["argv"], plain[:at] + ["--gluon-petit-sub-batch-tokens", sub] + plain[at:])
+                    self.assertEqual(got["variant"], {**base["variant"], "prefill_chunk": int(chunk),
+                                                      "petit_sub_batch": sub})
+                    self.assertEqual(got["variant_id"], base["variant_id"].replace(",chunk=2560", f",chunk={chunk}")
+                                     + f",petit_sub_batch={sub}")
+                    self.assertEqual(got["env"], base["env"])
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [
+            (petit, {"RECIPE_PREFILL_CHUNK": "8192"}, "prefill chunk 8192 > 2624"),
+            (petit, {"RECIPE_PREFILL_CHUNK": "8192", "RECIPE_PETIT_SUB_BATCH": "2625"},
+             "RECIPE_PETIT_SUB_BATCH=2625 > 2624: Gluon Petit admits at most 2624"),
+            (petit, {"RECIPE_PETIT_SUB_BATCH": "on"}, "RECIPE_PETIT_SUB_BATCH=on: expected off or a positive integer"),
+            (petit, {"RECIPE_PETIT_SUB_BATCH": "0"}, "RECIPE_PETIT_SUB_BATCH=0: expected off or a positive integer"),
+            (petit, {"RECIPE_PETIT_SUB_BATCH": "2560", "RECIPE_PREFILL_GRAPH": "on",
+                     "RECIPE_LANGUAGE_MODEL_ONLY": "on"}, "requires --disable-prefill-graph"),
+            (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_PETIT_SUB_BATCH": "2560"},
+             "only under --moe-backend gluon_petit; this recipe uses auto"),
+            (PORT / "tokenspeed-dspark5-tp2ep1.sh", {"RECIPE_PETIT_SUB_BATCH": "2560"},
+             "only under --moe-backend gluon_petit"),
+        ]
+        for recipe, env, says in cases:
+            assert_refused(self, recipe, env, says)
 
 
 if __name__ == "__main__":
