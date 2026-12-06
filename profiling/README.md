@@ -23,7 +23,7 @@ profiling/
 ├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls (pytest)
 ```
 
 ## Files
@@ -101,7 +101,16 @@ profiling/
   compile from a hang; with `--vram-timeline` each GPU's device VRAM in use (`memory.vram_used`, DRM
   `mem_info_vram_used`: first, min, max and its time, last) and the samples where any GPU's value moved by
   at least GIB GiB (default 0.1), to show a climb to the device total before an out-of-memory abort (which
-  process holds it is `serving/gpu_admission.py memory`'s job).
+  process holds it is `serving/gpu_admission.py memory`'s job). `--eviction-timeline [BIN_S] [--vram-full-gib GIB]
+  [--co-evict-gpus N] [--stalls LINE_GAPS_JSON [--stall-lead S]] [--log-pressure LABEL=PRESSURE_JSON]` explains
+  the KFD queue evictions of each window: the sample intervals where an own process's `evicted_ms` grew, joined
+  into episodes and classed per GPU `vram-full` (that GPU's device VRAM at the full mark, default 0.5 GiB under
+  the largest sampled: TTM moving buffers out of a full VRAM), `co-evicted` (N or more GPUs at once, default 4: a
+  host-side cause such as invalidated registered host memory) or `single`; per GPU the seconds by class, the
+  episodes by GPU set, bins of BIN_S s (evicted s, VRAM max, samples at full, GTT max, and with `--log-pressure`
+  the `tokenspeed/serving/batch_log.py pressure --json` running/queue medians, KV share and decode-line share of
+  the same bins) and, with `tokenspeed/serving/batch_log.py line-gaps --out-json` stalls, per stall the evicted
+  ms inside it and in its lead, and per GPU the evicted ms inside stalls, in leads and elsewhere.
 - `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
   [--native | --nonblocking] --out STACKS.jsonl` — where a running program's host side is: every interval
   it runs `py-spy dump --json` on every process of the process groups (rescanned each sample, so ranks that
