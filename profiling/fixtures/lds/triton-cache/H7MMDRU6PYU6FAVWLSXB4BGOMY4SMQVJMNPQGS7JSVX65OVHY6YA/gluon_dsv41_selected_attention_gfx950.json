@@ -1,0 +1,11 @@
+{
+ "name": "gluon_dsv41_selected_attention_gfx950",
+ "shared": 100352,
+ "num_warps": 4,
+ "target": {
+  "backend": "hip",
+  "arch": "gfx950",
+  "warp_size": 64
+ },
+ "hash": "3fd8c1c69e7e29e282b65cae1e04ce66392642a9635f034be9956feebaa7c7b0"
+}

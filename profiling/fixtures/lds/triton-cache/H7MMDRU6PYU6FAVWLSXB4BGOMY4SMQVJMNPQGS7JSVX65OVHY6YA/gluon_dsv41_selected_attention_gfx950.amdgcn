@@ -1,0 +1,5 @@
+	.amdhsa_kernel gluon_dsv41_selected_attention_gfx950
+		.amdhsa_group_segment_fixed_size 0
+    .group_segment_fixed_size: 0
+    .name:           gluon_dsv41_selected_attention_gfx950
+    .symbol:         gluon_dsv41_selected_attention_gfx950.kd

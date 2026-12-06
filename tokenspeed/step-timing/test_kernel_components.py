@@ -1166,3 +1166,34 @@ def test_collective_skew_arrival_wait_and_causes(tmp_path):
     assert doc["collectives"] == ["coll1=^coll1$", "coll2=^coll2$"] and doc["log_lag"] is None
     assert {(x["collective"], x["instances"]) for x in doc["groups"]} == {("coll1", 3), ("coll2", 3)}
     assert "| decode-only | coll1 |" in out
+
+
+def test_part_tables_show_the_traced_lds_as_static_and_the_joined_total():
+    """analyze_trace.py LDS_RULE: a trace row's LDS is the descriptor's static size (0 for the Gluon selected attention,
+    whose 100,352 B are dynamic); the table shows the joined total when --kernel-lds names the kernel, else the static
+    size marked 's', and a step_kernels.csv of an older analyze_trace.py (lds_bytes only) is read as static."""
+    lds_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "profiling", "fixtures", "lds",
+                           "triton-cache")
+    lds = kc.ANALYZE_TRACE.kernel_lds([lds_dir])
+    assert lds == {"gluon_dsv41_selected_attention_gfx950": 100352}
+
+    def rows(old):
+        out = []
+        for i, (name, static) in enumerate((("gluon_dsv41_selected_attention_gfx950", "0"), ("Cijk_gemm", "43008"))):
+            r = dict(kernel=name, part="p", dur_us=10.0, offset_us=20.0 * i, gap_us=0.0, grid_wg="300", wg_size="256",
+                     vgpr="64")
+            r.update({"lds_bytes": static} if old else {"lds_static_bytes": static, "lds_bytes": ""})
+            out.append(r)
+        return out
+
+    for old in (False, True):
+        for joined in (None, lds):
+            _totals, summary, table = kc.part_tables(rows(old), ["p"], 0.0, 256, None, joined)
+            by = {t["kernel"]: t for t in table}
+            attn = by["gluon_dsv41_selected_attention_gfx950"]
+            assert (attn["lds_static_bytes"], by["Cijk_gemm"]["lds_static_bytes"]) == (0, 43008)
+            assert attn["lds_bytes"] == (100352 if joined else None)
+            assert by["Cijk_gemm"]["lds_bytes"] is None
+            md = "\n".join(kc.parts_markdown(_totals, summary, table, ["p"]))
+            assert ("| 100352 |" if joined else "| 0s |") in md and "| 43008s |" in md
+            assert "Ns is the trace's static LDS only (dynamic not traced" in md

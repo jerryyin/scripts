@@ -48,7 +48,13 @@ profiling/
   busy and idle time and per-category time per segment), and the step's wall, kernel-busy time and
   idle fraction in `report.md`. From a rocprofv3 CSV, `step_kernels.csv` also carries each kernel's
   launch geometry and resources (`grid_wg` = workgroups, the product over x/y/z of ceil(grid work-items /
-  workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_bytes`, `scratch_bytes`), and
+  workgroup size); `wg_size`, `vgpr`, `accum_vgpr`, `sgpr`, `lds_static_bytes`, `scratch_bytes`, and `lds_bytes`), and
+  LDS (`LDS_RULE`): rocprofv3's `LDS_Block_Size` is the kernel descriptor's static group segment
+  (`.group_segment_fixed_size`), so a Triton or Gluon kernel, whose LDS is all dynamic (given at launch), reads 0
+  there (TokenSpeed's `gluon_dsv41_selected_attention_gfx950`: 0 traced, 100,352 B in its Triton metadata);
+  the traced column is `lds_static_bytes`, and `lds_bytes` (static + dynamic a workgroup) is filled only from
+  `--kernel-lds PATH` (a JSON object `{symbol: bytes}` or a Triton cache directory: each `<hash>/<name>.json`'s
+  `shared` plus its `.amdgcn`'s static size; a symbol cached with two sizes is left empty), never a guessed 0.
   `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
   workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
   kernel's decode grid with its prefill grid. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
