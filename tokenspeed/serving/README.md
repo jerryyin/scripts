@@ -371,7 +371,8 @@ round 9's step table), the tests' input.
   --profile-dir DIR` posts `/start_profile` with those activities and `output_dir` DIR once the fill is done and
   `/stop_profile` after the last kind, on every exit, setup phases `profile:start`/`profile:stop`, so a profile covers
   the ramps and held kinds and not the fill, e.g. `EXPERT_LOAD` on a server with
-  `--expert-distribution-recorder-mode stat`, one `*.expert-load.pt` a rank):
+  `--expert-distribution-recorder-mode stat`, one `*.expert-load.pt` a rank; the calls are `serving/server_profile.py`'s,
+  which `manage_server.py run --server-profile` posts around a measured client):
   - route: TokenSpeed's recipes with `RECIPE_SESSION_AFFINITY=correlation-id` start SMG with `--grouped-dp-sticky
     hash --routing-key-headers x-correlation-id` (one ID, one rank); probe requests find one ID per rank by the rank
     whose batch line each probe made;
