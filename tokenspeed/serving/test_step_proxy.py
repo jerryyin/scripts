@@ -342,6 +342,24 @@ def word_tokenizer(path):
     return path
 
 
+def test_round_budget_sets_a_mixed_ranks_prompt_target() -> None:
+    """A build serving a 1,024-token chunk on a 2,560-token spec: each mixed rank's prompt target is 1,024 less its
+    own verify rows; decode kinds are unchanged; without the budget the spec's round holds."""
+    spec = json.loads(SPEC.read_text())
+    mix = dict(spec["kinds"][0], decode_requests_per_rank=83, decode_requests_by_rank=[105, 96, 91, 86, 81, 75, 68, 56],
+               prefill_tokens_per_step=2062)
+    t = step_proxy.kind_target(mix, 8, 6, 1024)
+    assert t["prompt_tokens_by_rank"] == [1024 - 6 * d for d in mix["decode_requests_by_rank"]]
+    assert t["prompt_tokens"] == 1024 - 6 * 83 and t["round_budget"] == 1024
+    assert step_proxy.kind_target(mix, 8, 6)["prompt_tokens_by_rank"][0] == 2062 + 6 * 83 - 6 * 105
+    dec = step_proxy.kind_target(spec["kinds"][1], 8, 6, 1024)
+    assert dec["prompt_tokens"] == 0 and dec["prompt_tokens_by_rank"] is None
+    row = {"step_ms": 100.0, "kind": "Mix", "rank": 0, "decode_rows": 105, "prompt_tokens": 1024 - 630,
+           "peer_kinds": {"Mix": 7}}
+    assert step_proxy.round_matches(row, t, 8)[0] and not step_proxy.round_matches(
+        row, step_proxy.kind_target(mix, 8, 6), 8)[0]
+
+
 def test_agentx_bank_composes_separated_blocks(tmp_path, monkeypatch) -> None:
     pool = list(range(1, 201))
     toks = step_proxy.compose_blocks(pool, 0, "k", 130, 64)
