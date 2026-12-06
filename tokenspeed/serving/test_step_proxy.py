@@ -173,6 +173,29 @@ def test_scale_resamples_the_rank_profile_and_check_spec_refuses_a_bad_one(tmp_p
         raise AssertionError("an 8-rank profile accepted on 4 ranks")
 
 
+def test_scale_uniform_and_kinds(tmp_path) -> None:
+    """scale --uniform: no rank profile, every rank at decode_requests_per_rank; --kinds keeps the named kinds."""
+    spec = json.loads(SPEC.read_text())
+    spec["kinds"][0]["decode_requests_by_rank"] = [9, 9, 8, 8, 8, 8, 7, 7][:int(spec["layout"]["dp"])]
+    names = [k["name"] for k in spec["kinds"]]
+    out = step_proxy.scale_spec(spec, 8, 8, 8, uniform=True, kinds=names[:2])
+    assert [k["name"] for k in out["kinds"]] == names[:2]
+    assert all("decode_requests_by_rank" not in k for k in out["kinds"])
+    k0 = out["kinds"][0]
+    assert step_proxy.kind_decode_by_rank(k0, 8) == [int(round(k0["decode_requests_per_rank"]))] * 8
+    assert "uniform" in out["scaled_from"]["rule"] and out["kinds"][0]["share_of_rank_time"] == spec["kinds"][0][
+        "share_of_rank_time"]
+    sp = tmp_path / "s.json"
+    sp.write_text(json.dumps(spec))
+    o = tmp_path / "u.json"
+    assert step_proxy.main(["scale", str(sp), "--dp", "8", "--ep", "8", "--gpus", "8", "--out", str(o), "--uniform",
+                            "--kinds", names[0]]) == 0
+    assert [k["name"] for k in json.loads(o.read_text())["kinds"]] == names[:1]
+    import pytest
+    with pytest.raises(SystemExit):
+        step_proxy.scale_spec(spec, 8, 8, 8, kinds=["nope"])
+
+
 def test_check_spec_refuses_missing_keys() -> None:
     spec = step_proxy.load_spec(SPEC)
     del spec["kinds"][0]["prefill_prefix_hit_share"]
