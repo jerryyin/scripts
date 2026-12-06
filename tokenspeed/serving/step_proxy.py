@@ -72,8 +72,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                    semianalysis_cc_traces_weka prompt from its hash blocks (default_block_size 64): blocks of
                    --bank-block-tokens tokens, each the tokenizer's block-separation token (BOS) and tokens from a
                    pool offset the key's and block's hash picks (agentx_pool, compose_blocks); --corpus is not read
-       step_proxy.py measure --spec SPEC --log LOG --phases PHASES_JSON [--run-json RUN_JSON] [--lease-record DIR]
-                    [--lag 1] [--out FILE]
+       step_proxy.py measure --spec SPEC --log LOG (--phases PHASES_JSON | --window KIND=START,END ... [--round-budget N])
+                    [--run-json RUN_JSON] [--lease-record DIR] [--lag 1] [--out FILE]
            per kind window of PHASES_JSON, the server log's rounds (batch_log.round_rows, every round logged) of
            every rank, timed as batch_log.dp_rounds times them (--lag 1, batch_log.ROUND_LAG: a round's time is the gap
            after the next round's dispatch, as e2e_decompose.py --step-kinds times the spec's), each checked against the kind (round_matches: line kind, decode rows, prompt tokens, decode
@@ -466,6 +466,21 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
             "reasons": dict(reasons),
             "composition": {k: {"median": statistics.median(v), "p10": percentile(v, .1), "p90": percentile(v, .9)}
                             for k, v in comp.items() if v}}
+
+
+def window_phases(spec, windows, round_budget=None):
+    """A phases document for measure from explicit KIND=START,END log windows (ranks: the spec's layout), so the
+    matching rounds of any stretch of a run, not only drive's kind windows, can be timed against a kind."""
+    names = {k["name"] for k in spec["kinds"]}
+    out = []
+    for w in windows:
+        kind, _, span = w.partition("=")
+        start, _, end = span.partition(",")
+        if kind not in names or not start or not end or parse_iso(start) >= parse_iso(end):
+            raise SystemExit(f"--window {w!r}: expected KIND=START,END with a kind of the spec and START < END")
+        out.append({"name": f"kind:{kind}", "type": "kind", "kind": kind, "start_utc": start, "end_utc": end})
+    return {"schema": PHASES_SCHEMA, "ranks": list(range(int(spec["layout"]["dp"]))), "round_budget": round_budget,
+            "phases": out, "source": "measure --window"}
 
 
 def lease_wait(record_dir):
@@ -1245,7 +1260,11 @@ def main(argv=None):
     me = sub.add_parser("measure")
     me.add_argument("--spec", required=True)
     me.add_argument("--log", required=True)
-    me.add_argument("--phases", required=True)
+    me.add_argument("--phases", help="drive's phases.json (or --window)")
+    me.add_argument("--window", action="append", default=[], metavar="KIND=START,END",
+                    help="instead of --phases: time KIND's matching rounds in this log window (ISO 8601 UTC), e.g. a "
+                         "ramp or any stretch of a run not driven by drive; repeatable")
+    me.add_argument("--round-budget", type=int, help="with --window: the served chunk (drive --round-budget)")
     me.add_argument("--run-json")
     me.add_argument("--lease-record")
     me.add_argument("--lag", type=int, default=batch_log.ROUND_LAG, choices=(0, 1),
@@ -1300,8 +1319,13 @@ def main(argv=None):
         return 0 if res["kinds"] and not d.errors else 1
     if a.mode == "measure":
         spec = load_spec(a.spec)
-        with open(a.phases) as fh:
-            phases = json.load(fh)
+        if bool(a.phases) == bool(a.window):
+            ap.error("measure needs --phases or --window, not both")
+        if a.window:
+            phases = window_phases(spec, a.window, a.round_budget)
+        else:
+            with open(a.phases) as fh:
+                phases = json.load(fh)
         res = measure(spec, a.log, phases, a.run_json, a.lease_record, lag=a.lag)
         if a.out:
             with open(a.out, "w") as fh:
