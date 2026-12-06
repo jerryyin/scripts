@@ -419,11 +419,15 @@ def test_agentx_bank_composes_separated_blocks(tmp_path, monkeypatch) -> None:
     assert text.startswith("[k]\n") and text == bank.prompt("k", 138)
     # the separation token stays in the text (decoded with skip_special_tokens=False)
     assert text.split("\n", 1)[1].split()[0] == "[UNK]"
-    # drive's source bank needs a corpus
+    # drive's source bank needs a corpus, and --kinds names of the spec
     import pytest
     with pytest.raises(SystemExit):
         step_proxy.main(["drive", "--spec", str(SPEC), "--out", str(tmp_path / "o"), "--base-url", "http://x:1",
                          "--log", str(tmp_path / "log"), "--tokenizer", str(tok)])
+    with pytest.raises(SystemExit):
+        step_proxy.main(["drive", "--spec", str(SPEC), "--out", str(tmp_path / "o"), "--base-url", "http://x:1",
+                         "--log", str(tmp_path / "log"), "--tokenizer", str(tok), "--corpus", str(tmp_path),
+                         "--kinds", "no-such-kind"])
 
 
 def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
@@ -478,6 +482,40 @@ def test_drive_end_to_end_against_a_fake_server(tmp_path) -> None:
     assert res["kinds"]["dec-big"]["composition"]["decode_rows"]["median"] == 4
     assert res["kinds"]["mix"]["target"]["prompt_tokens_by_rank"] == [64, 82]
     assert res["kinds"]["mix"]["stream_cached_share"] > 0.7
+
+
+
+def test_drive_kinds_drives_only_the_named_kinds(tmp_path) -> None:
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [dict(spec["kinds"][1], name="dec-big", decode_requests_per_rank=4, decode_requests_by_rank=[4, 4],
+                          decode_context_tokens=300),
+                     dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=1, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    try:
+        out = tmp_path / "out"
+        rc = step_proxy.main(["drive", "--spec", str(sp), "--out", str(out), "--base-url",
+                              f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+                              "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
+                              "--corpus", str(corpus), "--min-rounds", "20", "--min-hold-seconds", "1",
+                              "--max-hold-seconds", "5", "--establish-timeout", "30", "--ramp-timeout", "30",
+                              "--kinds", "dec-small"])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    phases = json.loads((out / "phases.json").read_text())
+    assert rc == 0, phases["errors"]
+    assert [p["name"] for p in phases["phases"]] == ["bank", "route", "fill", "ramp:g0", "establish:dec-small",
+                                                    "kind:dec-small"]
+    assert phases["phases"][2]["requests"] == 2  # only dec-small's group: 1 request a rank
+    assert list(json.loads((out / "proxy.json").read_text())["kinds"]) == ["dec-small"]
 
 
 def test_a_failed_ramp_cancels_the_held_requests(tmp_path) -> None:
