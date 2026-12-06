@@ -1062,3 +1062,80 @@ def test_sglang_extend_parts_by_region_and_symbol():
     rows = _parts(_rows([n for n, _ in SGLANG_EXTEND_STEP]), path)[0]
     assert [r["component"] for r in rows] == ["draft", "draft", "target", "target"] + ["extend"] * 11 + ["extend tail"] * 4
     assert [r["part"] for r in rows] == [p for _, p in SGLANG_EXTEND_STEP]
+
+
+def test_collective_skew_arrival_wait_and_causes(tmp_path):
+    """--collective-skew: two ranks' collectives paired by overlap; the late rank (longer attention) sets the arrival
+    wait at the first collective, whose decomposition is its extra attention; at the second the late rank's longer
+    stage-2 kernel is the cause; the chain spans the first collective's last arrival to the second's last end; each
+    rank's step joins its batch line (lag 0) and its lateness follows its decode requests."""
+    import datetime
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "expert dispatch", "kernel": "^coll1$"},
+                      {"part": "routed experts", "kernel": "^st2$"}, {"part": "expert combine", "kernel": "^coll2$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "expert dispatch", "routed experts", "expert combine", "glue"], "default": "other",
+            "anchor": "^prep$"}
+    lay = {"Agent 1": [("prep", 0, 1), ("attn", 1, 11), ("coll1", 11, 41), ("st2", 41, 51), ("coll2", 51, 71)],
+           "Agent 2": [("prep", 0, 1), ("attn", 1, 31), ("coll1", 31, 41), ("st2", 41, 66), ("coll2", 66, 71)]}
+    ks = []
+    t0 = 1_000_000_000
+    for step in range(4):
+        for agent, rows in lay.items():
+            ks += [(t0 + step * 100_000 + a * 1000, t0 + step * 100_000 + b * 1000, n, agent) for n, a, b in rows]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    epoch = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc).timestamp()
+    log = tmp_path / "server.stderr.log"
+    with open(log, "w") as f:
+        for step in range(4):
+            ts = datetime.datetime.fromtimestamp(epoch + 1 + step * 1e-4 - 5e-5, datetime.timezone.utc)
+            for rank, running in ((0, 10), (1, 30)):
+                f.write(f"[ts] {ts.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}  INFO ts_control::batch_log: Decode batch. "
+                        f"#dp-rank: {rank}, #running-req: {running}, avg_seq_len: 5.0, #queue-req: 0\n")
+    res = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"), clock_offset=epoch,
+                             rounds_log=str(log))
+    g = {(x["collective"], x["layer_group"]): x for x in res["groups"]}
+    c1 = g[("coll1", kc.SKEW_FIRST)]
+    # 3 closed steps, one coll1 each: skew 20 us, late Agent 2; arrival wait (20 + 0) / 2 = 10 us per rank; the
+    # min-duration split's wait (30 - 10 + 0) / 2 the same
+    assert c1["instances"] == 3 and c1["late_rank"] == {"Agent 2": 3}
+    assert c1["skew_us"]["p50"] == pytest.approx(20.0)
+    assert c1["us_per_instance"]["arrival_wait"] == pytest.approx(10.0)
+    assert c1["us_per_instance"]["peer_wait_min_duration"] == pytest.approx(10.0)
+    assert c1["us_per_instance"]["last_arriver_duration"] == pytest.approx(10.0)
+    # the first step's coll1 has no earlier collective: 2 decomposed instances, the late rank's extra attention
+    d = c1["late_decomposition_us_per_instance"]
+    assert c1["decomposed_instances"] == 2 and d["attention"] == pytest.approx(10.0)
+    assert d["previous collective ends later"] == pytest.approx(0.0) and d["(sum = mean arrival wait)"] == pytest.approx(10.0)
+    c2 = g[("coll2", kc.SKEW_FIRST)]
+    assert c2["late_rank"] == {"Agent 2": 3} and c2["us_per_instance"]["arrival_wait"] == pytest.approx(7.5)
+    assert c2["late_decomposition_us_per_instance"]["routed experts"] == pytest.approx(7.5)
+    assert c2["sync_gap_us"]["p50"] == pytest.approx(5.0)
+    ch = res["chains"][0]
+    assert ch["last_arrival_to_last_end_us"] == pytest.approx(40.0) and ch["first_arrival_to_last_end_us"] == pytest.approx(60.0)
+    causes = {(r["collective"], r["cause"]): r["ms_per_step"] for r in res["causes"]["decode-only"]["rows"]}
+    # coll1: 10 us x 3 instances (scaled from the 2 decomposed) over 3 steps; coll2: 7.5 us
+    assert causes[("coll1", "attention")] == pytest.approx(0.010)
+    assert causes[("coll2", "routed experts")] == pytest.approx(0.0075)
+    assert res["causes"]["decode-only"]["peer_wait_ms_per_step"] == pytest.approx(0.0175)
+    pc = res["causes"]["decode-only"]["collectives_ms_per_step"]["coll1"]
+    assert pc["launches"] == pytest.approx(1.0) and pc["last_arriver_duration"] == pytest.approx(0.010)
+    assert pc["duration"] == pytest.approx(0.020) and pc["last_arrival_to_last_end"] == pytest.approx(0.010)
+    rel = res["work_vs_lateness"][f"decode-only | coll1 | {kc.SKEW_FIRST}"]["log decode requests"]
+    assert rel["pearson"] == pytest.approx(1.0) and rel["latest_rank_has_most"] == rel["steps"] == 3
+    # lateness +-10 us against decode requests +-10: 1 us per request; spread 20
+    assert rel["us_lateness_per_unit"] == pytest.approx(1.0) and rel["max_minus_min_mean"] == pytest.approx(20.0)
+    assert res["log_check"]["Agent 1"]["line_kind_matches_step_type"] == res["log_check"]["Agent 1"]["steps"] == 3
+    md = "\n".join(kc.skew_markdown(res))
+    assert "coll1" in md and "peer wait" in md
+    # the command line: the same result as JSON, the tables printed
+    sp, sj = tmp_path / "parts.json", tmp_path / "skew.json"
+    sp.write_text(json.dumps(spec))
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts", str(sp),
+                          "--collective-skew", "--skew-collective", "coll1=^coll1$", "--skew-collective", "coll2=^coll2$",
+                          "--skew-json", str(sj)], check=True, capture_output=True, text=True).stdout
+    doc = json.loads(sj.read_text())
+    assert doc["collectives"] == ["coll1=^coll1$", "coll2=^coll2$"] and doc["log_lag"] is None
+    assert {(x["collective"], x["instances"]) for x in doc["groups"]} == {("coll1", 3), ("coll2", 3)}
+    assert "| decode-only | coll1 |" in out
