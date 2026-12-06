@@ -792,6 +792,41 @@ def test_compare_traces_ranked_excess(tmp_path):
 
 
 
+def test_compare_traces_concurrent_overlap_row():
+    """trace_attribution gives the concurrent kernels' overlap (kernel - busy time) as a negative row, so the rows add
+    up to the wall; compare_traces adds it to a --trace-json saved without it, and a group nets a part running on a
+    concurrent stream (a shared expert beside the MoE) against it."""
+    def agg(dec_overlap, pre_overlap):
+        # 10 decode-only steps (wall 100 ms: shared 20 + MoE 70 + idle 10 + overlap), 5 prefill-carrying (wall 200 ms)
+        by = {"decode-only": dict(steps=10, wall_ms=1000.0, idle_ms=100.0, parts={"shared expert": 200.0, "MoE": 700.0}),
+              "prefill-carrying": dict(steps=5, wall_ms=1000.0, idle_ms=50.0, parts={"shared expert": 100.0, "MoE": 850.0})}
+        for t, o in (("decode-only", dec_overlap), ("prefill-carrying", pre_overlap)):
+            b = by[t]
+            b["parts"]["MoE"] += o
+            b["kernel_ms"] = sum(b["parts"].values())
+            b["busy_ms"] = b["wall_ms"] - b["idle_ms"]
+        return {"windows": [0], "by_type": by, "output_tokens": 1000.0, "prefill_tokens": 5000.0, "work_source": "client-log"}
+    ref = agg(0.0, 0.0)
+    x = agg(150.0, 50.0)  # the shared expert runs beside the MoE: 15 ms per decode-only step, 10 per prefill-carrying
+    at = kc.trace_attribution(x, prefill_tokens=5000.0)
+    rows = {r["part"]: r for r in at["rows"]}
+    o = rows[kc.OVERLAP_ROW]
+    assert o["decode_only_ms"] == pytest.approx(-150.0) and o["prefill_carrying_ms"] == pytest.approx(-50.0)
+    assert o["decode_share_ms"] == pytest.approx(-150.0 - 5 * 15.0) and o["prefill_share_ms"] == pytest.approx(-50.0 + 5 * 15.0)
+    for t, k in (("decode-only", "decode_only_ms"), ("prefill-carrying", "prefill_carrying_ms")):
+        assert sum(r[k] for r in at["rows"]) == pytest.approx(x["by_type"][t]["wall_ms"])
+    ref["attribution"] = kc.trace_attribution(ref, prefill_tokens=5000.0)
+    x["attribution"] = dict(at, rows=[r for r in at["rows"] if r["part"] != kc.OVERLAP_ROW])  # saved before the row
+    cmp = kc.compare_traces([("ref", {"aggregate": ref}), ("x", {"aggregate": x})],
+                            {"shared expert, net": ["shared expert", kc.OVERLAP_ROW]})
+    by = {r["part"]: r for r in cmp["rows"]}
+    # x's shared expert (300 ms) less its 200 ms of overlap; the MoE's 200 ms of stretch shows as its own excess
+    assert by["shared expert, net"]["x"]["gpu_ms"] == pytest.approx(300.0 - 200.0)
+    assert by["shared expert, net"]["excess_gpu_ms"] == pytest.approx(-200.0)
+    assert by["MoE"]["excess_gpu_ms"] == pytest.approx(200.0)
+    assert sum(r["excess_gpu_ms"] for r in cmp["rows"]) == pytest.approx(0.0)
+
+
 def test_compare_steps_per_step_excess_at_own_work():
     """--compare-steps: per rank-step and step type each side's part ms, the reference's cost at the side's own work
     per step (decode ms per decode request x requests + prefill ms per token x tokens), the excess weighted by the

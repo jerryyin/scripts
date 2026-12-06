@@ -53,8 +53,9 @@ windows by step type; --mean-parts averages steps chosen outside, by their logge
 
 --compare-traces LABEL=TRACE_JSON ... (instead of a trace; the first the reference) sets two engines' --trace aggregates
 side by side per part: decode GPU ms per 1k output tokens, prefill GPU ms per 1k computed prefill tokens, GPU ms and share
-of the traced rank-time, and the last engine's excess over the reference at its own work (GPU ms and share), ranked;
---group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
+of the traced rank-time, and the last engine's excess over the reference at its own work (GPU ms and share), ranked,
+with a negative "concurrent kernels' overlap (minus)" row (kernel time minus GPU busy time: kernels on concurrent streams,
+added to a --trace-json saved without it) so the rows add up to the wall; --group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
 FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--compare-json the result).
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
@@ -1052,6 +1053,8 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
 
 
 PEER_WAIT = "peer wait (in collectives)"
+# kernel time minus GPU busy time (kernels on concurrent streams), as a negative row: parts + idle + this row = wall
+OVERLAP_ROW = "concurrent kernels' overlap (minus)"
 
 
 def split_collective_wait(entries, tol_us=1000.0):
@@ -1660,13 +1663,30 @@ def trace_aggregate(res, phase=None, windows=None):
                          for (t, pp, k), (n, ms) in sorted(syms.items(), key=lambda kv: -kv[1][1])])
 
 
+def _attribution_row(name, dv, pv, d_steps, p_steps, out_tok, pre_tok):
+    """One trace_attribution row: dv / pv the part's ms over the decode-only / prefill-carrying steps."""
+    base = dv / d_steps
+    dec = dv + p_steps * base
+    exc = pv - p_steps * base
+    return dict(part=name, decode_only_ms=dv, prefill_carrying_ms=pv, decode_ms_per_step=base, decode_share_ms=dec,
+                prefill_share_ms=exc, decode_ms_per_1k_output=1e3 * dec / out_tok if out_tok else None,
+                prefill_ms_per_1k_prefill=1e3 * exc / pre_tok if pre_tok else None)
+
+
+def _overlap_ms(b):
+    """A step type's concurrent kernels' overlap row value: -(kernel ms - busy ms), None without both."""
+    return -(b["kernel_ms"] - b["busy_ms"]) if "kernel_ms" in b and "busy_ms" in b else None
+
+
 def trace_attribution(ag, decode="decode-only", prefill="prefill-carrying", prefill_tokens=None, output_tokens=None):
     """Splits trace_aggregate's part times into decode work and prefill work: a prefill-carrying step also verifies
     its decode rows, so its decode share is taken as the mean decode-only step's part time (per rank-step, same
     window set) and the rest of the step's part time (at least 0 per part) is the prefill's. Per part: decode ms
     (decode-only steps + prefill-carrying steps x the decode-only mean), prefill ms (the excess), ms per 1k output
     tokens of the decode share (output_tokens, default the AgentX tokens) and ms per 1k computed prefill tokens of the
-    prefill share (prefill_tokens, default the trace's step_shape_derived "prefill_tokens", else the log's)."""
+    prefill share (prefill_tokens, default the trace's step_shape_derived "prefill_tokens", else the log's). Beside the
+    parts, "(idle)" (host gaps) and OVERLAP_ROW (minus the kernel time that ran concurrently with other kernels), so
+    the rows add up to the steps' wall."""
     d, p = ag["by_type"].get(decode), ag["by_type"].get(prefill)
     if not d or not p or not d["steps"]:
         return None
@@ -1678,14 +1698,25 @@ def trace_attribution(ag, decode="decode-only", prefill="prefill-carrying", pref
     for n in names:
         dv = d["idle_ms"] if n == "(idle)" else d["parts"].get(n, 0.0)
         pv = p["idle_ms"] if n == "(idle)" else p["parts"].get(n, 0.0)
-        base = dv / d["steps"]
-        dec = dv + p["steps"] * base
-        exc = pv - p["steps"] * base
-        rows.append(dict(part=n, decode_only_ms=dv, prefill_carrying_ms=pv, decode_ms_per_step=base, decode_share_ms=dec,
-                         prefill_share_ms=exc, decode_ms_per_1k_output=1e3 * dec / out_tok if out_tok else None,
-                         prefill_ms_per_1k_prefill=1e3 * exc / pre_tok if pre_tok else None))
+        rows.append(_attribution_row(n, dv, pv, d["steps"], p["steps"], out_tok, pre_tok))
+    if _overlap_ms(d) is not None and _overlap_ms(p) is not None:
+        rows.append(_attribution_row(OVERLAP_ROW, _overlap_ms(d), _overlap_ms(p), d["steps"], p["steps"], out_tok, pre_tok))
     return dict(decode_steps=d["steps"], prefill_steps=p["steps"], output_tokens=out_tok, prefill_tokens=pre_tok,
                 rows=rows)
+
+
+def attribution_with_overlap(ag, decode="decode-only", prefill="prefill-carrying"):
+    """ag's saved attribution, with the OVERLAP_ROW row added from its step types' kernel and busy time when it was
+    written before trace_attribution gave that row (same work, same arithmetic)."""
+    at = ag.get("attribution")
+    if not at or any(r["part"] == OVERLAP_ROW for r in at["rows"]):
+        return at
+    d, p = ag["by_type"].get(decode), ag["by_type"].get(prefill)
+    if not d or not p or not d.get("steps") or _overlap_ms(d) is None or _overlap_ms(p) is None:
+        return at
+    row = _attribution_row(OVERLAP_ROW, _overlap_ms(d), _overlap_ms(p), d["steps"], p["steps"], at.get("output_tokens"),
+                           at.get("prefill_tokens"))
+    return dict(at, rows=at["rows"] + [row])
 
 
 def aggregate_markdown(ag, top=20):
@@ -1895,7 +1926,7 @@ def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None):
     data = []
     for label, res in sides:
         ag = res["aggregate"]
-        at = ag.get("attribution")
+        at = attribution_with_overlap(ag)
         if not at:
             raise ValueError(f"{label}: the --trace-json has no decode / prefill attribution (--aggregate-phase)")
         wall = sum(b["wall_ms"] for b in ag["by_type"].values())
@@ -1963,7 +1994,6 @@ def floor_per_1k(path, tokens):
 
 
 # --compare-steps: the same sides per rank-step of each step type, the reference's cost at each engine's own work per step
-OVERLAP_ROW = "concurrent kernels' overlap (minus)"
 
 
 def step_work(res, verify_rows=6):
@@ -2028,7 +2058,7 @@ def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only",
     for label, res in sides:
         w = step_work(res)
         per = {t: grouped(dict(v["parts"], **{"(idle)": v["idle_ms"], OVERLAP_ROW: -v["overlap_ms"]})) for t, v in w.items()}
-        at = res["aggregate"].get("attribution") or {}
+        at = attribution_with_overlap(res["aggregate"]) or {}
         pre_cost = grouped({r["part"]: r["prefill_share_ms"] for r in at.get("rows", [])})
         pre_tok = at.get("prefill_tokens") or 0.0
         data.append(dict(label=label, work=w, per=per, pre_cost={p: v / pre_tok for p, v in pre_cost.items()} if pre_tok else {}))
