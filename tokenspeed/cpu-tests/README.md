@@ -96,7 +96,13 @@ and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finali
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
 `_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
 SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
-CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes.
+CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes. Also not MoE,
+`dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as
+`launch_gluon_dsv41_selected_attention_gfx950` launches it at `--rows R` (default 768: a 128-request
+decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue
+(`--swa-only`: no global reader; `--no-rope`: plain); its JIT launches become `warmup()` and its CUDA-device
+check sees CPU tensors as device tensors, and it prints the grid, VGPRs, AGPRs, SGPRs, spills, scratch, LDS,
+occupancy and MFMA count.
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config` (46671ec2c and later on `users/jerryyin/ep4-beats-tp4`; upstream main has none,
 and the tool says so and exits). `compile_check.py compare A.s B.s` is generic: it compares the
@@ -104,13 +110,15 @@ instruction lines of any two AMDGCN listings (no directives, labels, comments or
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
-`mxfp8_decode` reads and its `--mnk`/`--config` usage.
+`mxfp8_decode` reads and its `--mnk`/`--config` usage, and that `dsv41_selected`'s options apply to it only.
 
 ```bash
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel stage2 --asm-out stage2.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel mxfp8_decode --mnk 6,5120,4096
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel dsv41_selected --rows 768 --heads 64 --asm-out selected.s
 ```
 
 `compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic
