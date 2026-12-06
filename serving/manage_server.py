@@ -23,7 +23,8 @@ to measurement_record finish --point-verdict and listed in run.json "points". ru
 (config/serving/<model>/*.json: layout recipe + recipe_env variant, server settings, clients; a matrix
 client with workload "model" takes the model configuration's canonical workload, random-token prompts
 by default) into run options (--client-command / --measure steps given beside it run after the
-configuration's clients, on the same load); run --require-tokenspeed-commit SHA / --require-clean-tokenspeed
+configuration's clients, on the same load, their --measure-tool / --measure-result beside the configuration's
+own); run --require-tokenspeed-commit SHA / --require-clean-tokenspeed
 refuse to start (status tokenspeed-source-refused, nothing started) unless --tokenspeed-source is at SHA / has no
 change, recorded in run.json tokenspeed_source_check (with --config they are passed into the run, so an emitted
 job checks when it executes); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
@@ -3637,6 +3638,22 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 matrix_argv=_matrix_argv(flags),
             )
         clients.append(entry)
+    # The caller's own --measure-tool / --measure-result (e.g. a --measure step's client, step_proxy.py and the
+    # batch_log.py it imports) go into the run beside the configuration's, so its measurement records hash them and
+    # an emitted job checks them before it starts; a tool the configuration already measures is not repeated.
+    measured_tools = {argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--measure-tool"}
+    caller_tools = []
+    for tool in getattr(args, "measure_tool", None) or []:
+        path = str(absolute(tool))
+        if path not in measured_tools:
+            measured_tools.add(path)
+            caller_tools.append(path)
+            argv += ["--measure-tool", path]
+    caller_results = []
+    for item in getattr(args, "measure_result", None) or []:
+        result_name, _, pattern = item.partition("=")
+        caller_results.append(f"{result_name}={absolute(pattern)}")
+        argv += ["--measure-result", caller_results[-1]]
     meta = {
         "config": str(config_path),
         "config_sha256": sha256_file(config_path),
@@ -3660,6 +3677,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         "min_token_capacity": min_capacity,
         "server_port": port,
     }
+    if caller_tools or caller_results:
+        meta["caller_measure"] = {"tools": caller_tools, "results": caller_results}
     if durations:
         meta["client_duration_overrides"] = durations
     if fast:
