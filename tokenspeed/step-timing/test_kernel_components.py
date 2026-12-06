@@ -617,6 +617,36 @@ def test_trace_busy_union_and_aiperf(tmp_path):
     assert tok["output_tokens"] == pytest.approx(2.0) and tok["requests_active"] == 1
 
 
+def test_trace_logs_parsed_once_per_file(tmp_path):
+    """--trace reads the AIPerf export and the server log once per file, not once per window and rank; each window
+    slices the parsed lines by stamp, and a rewritten file is parsed again."""
+    import datetime
+    recs = [{"metadata": {"request_start_ns": int(s * 1e9), "request_end_ns": int((s + 10) * 1e9), "benchmark_phase": "profiling"},
+             "metrics": {"time_to_first_token": {"value": 0.0}, "output_sequence_length": {"value": 11}}} for s in (0, 20)]
+    f = tmp_path / "p.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    epoch = datetime.datetime(2026, 12, 5, tzinfo=datetime.timezone.utc).timestamp()
+    log = tmp_path / "server.stderr.log"
+    with open(log, "w") as g:
+        for i, (rank, running) in enumerate(((1, 30), (0, 10), (0, 12), (1, 32))):
+            ts = datetime.datetime.fromtimestamp(epoch + 10 * i, datetime.timezone.utc)
+            g.write(f"[ts] {ts.strftime('%Y-%m-%dT%H:%M:%S.%fZ')}  INFO ts_control::batch_log: Decode batch. "
+                    f"#dp-rank: {rank}, #running-req: {running}, avg_seq_len: 5.0, #queue-req: 0\n")
+    kc._aiperf_records.cache_clear()
+    kc._round_lines.cache_clear()
+    toks = [kc.aiperf_window_tokens(str(f), lo, lo + 2.0)["output_tokens"] for lo in (2.0, 22.0, 40.0)]
+    assert toks == [pytest.approx(2.0), pytest.approx(2.0), 0.0]
+    win = [kc.rounds_in_window(str(log), epoch + lo, epoch + lo + 15) for lo in (-1, 19, 40)]
+    assert win[0]["1"]["decode_lines"] == 1 and win[0]["0"]["decode_running_median"] == 10
+    assert win[1]["0"]["decode_running_median"] == 12 and win[1]["1"]["decode_running_median"] == 32 and win[2] == {}
+    assert kc._aiperf_records.cache_info().misses == 1 and kc._aiperf_records.cache_info().hits == 2
+    assert kc._round_lines.cache_info().misses == 1 and kc._round_lines.cache_info().hits == 2
+    f.write_text(json.dumps(recs[0]) + "\n")
+    os.utime(f, ns=(1, 1))
+    assert kc.aiperf_window_tokens(str(f), 22.0, 24.0)["output_tokens"] == 0.0
+    assert kc._aiperf_records.cache_info().misses == 2
+
+
 def test_trace_collective_peer_wait(tmp_path):
     """Two ranks' RCCL launches end together: the shorter is the transfer, the rest of the longer is peer wait."""
     spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
