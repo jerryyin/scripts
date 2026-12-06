@@ -104,7 +104,7 @@ the AgentX output tokens and the server log's computed prefill tokens, the same 
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
 and step type.
 """
-import argparse, bisect, csv, json, os, re, statistics, sys
+import argparse, bisect, csv, functools, json, os, re, statistics, sys
 from collections import defaultdict
 
 # DeepSeek V4.1 Flash's layer types, the one block of model values: the target layers with an indexer, by
@@ -739,14 +739,18 @@ def step_type(rows, types, default, shape=None):
     return default
 
 
-def aiperf_window_tokens(path, lo_s, hi_s):
-    """AgentX output tokens inside [lo_s, hi_s] (epoch s): each record's output tokens (minus the first) spread
-    evenly over its first-token-to-end span, the first token at its first-token time; also the records active and
-    the phases seen. Records are AIPerf profile_export.jsonl lines."""
-    out = 0.0
-    active = 0
-    phases = defaultdict(float)
-    with open(path) as f:
+def _file_key(path):
+    """A parsed file's cache key: its path, size and modification time (a rewritten file is parsed again)."""
+    st = os.stat(path)
+    return (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=4)
+def _aiperf_records(key):
+    """The records of an AIPerf profile_export.jsonl (key: _file_key), parsed once for every window of a --trace:
+    [(request start s, end s, first-token s, output tokens, phase)]."""
+    out = []
+    with open(key[0]) as f:
         for line in f:
             try:
                 d = json.loads(line)
@@ -757,54 +761,80 @@ def aiperf_window_tokens(path, lo_s, hi_s):
             if st is None or en is None:
                 continue
             st, en = st / 1e9, en / 1e9
-            if en < lo_s or st > hi_s:
-                continue
-            active += 1
             ttft = (m.get("time_to_first_token") or {}).get("value")
             osl = (m.get("output_sequence_length") or {}).get("value") or 0
-            ft = st + ttft / 1e3 if ttft is not None else st
-            tok = 0.0
-            if lo_s <= ft <= hi_s and osl:
-                tok += 1
-            if osl > 1 and en > ft:
-                ov = max(0.0, min(en, hi_s) - max(ft, lo_s))
-                tok += (osl - 1) * ov / (en - ft)
-            out += tok
-            phases[md.get("benchmark_phase", "?")] += tok
+            out.append((st, en, st + ttft / 1e3 if ttft is not None else st, osl, md.get("benchmark_phase", "?")))
+    return out
+
+
+def aiperf_window_tokens(path, lo_s, hi_s):
+    """AgentX output tokens inside [lo_s, hi_s] (epoch s): each record's output tokens (minus the first) spread
+    evenly over its first-token-to-end span, the first token at its first-token time; also the records active and
+    the phases seen. Records are AIPerf profile_export.jsonl lines (read once per file: _aiperf_records)."""
+    out = 0.0
+    active = 0
+    phases = defaultdict(float)
+    for st, en, ft, osl, phase in _aiperf_records(_file_key(path)):
+        if en < lo_s or st > hi_s:
+            continue
+        active += 1
+        tok = 0.0
+        if lo_s <= ft <= hi_s and osl:
+            tok += 1
+        if osl > 1 and en > ft:
+            ov = max(0.0, min(en, hi_s) - max(ft, lo_s))
+            tok += (osl - 1) * ov / (en - ft)
+        out += tok
+        phases[phase] += tok
     return dict(output_tokens=out, requests_active=active, output_tokens_by_phase=dict(phases))
+
+
+ROUND_FIELDS = ("kind", "ts", "dp_rank", "new_token", "cached_token", "running", "new_seq", "avg_accept_len")
+
+
+@functools.lru_cache(maxsize=4)
+def _round_lines(key):
+    """A TokenSpeed server log's Prefill / Mix / Decode lines with a time stamp (key: _file_key; batch_log.py's
+    parser, the fields rounds_in_window reads), parsed once for every window of a --trace: (stamps, lines) sorted by
+    stamp, the log's order kept among equal stamps."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    out = []
+    with open(key[0], errors="replace") as f:
+        for line in f:
+            e = bl.parse_line(line)
+            if not e or e["kind"] not in ("Prefill", "Mix", "Decode") or e.get("ts") is None:
+                continue
+            out.append({k: e[k] for k in ROUND_FIELDS if k in e})
+    out.sort(key=lambda e: e["ts"])
+    return [e["ts"] for e in out], out
 
 
 def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
     """TokenSpeed rounds logged in [lo_s, hi_s] (epoch s) per DP rank, from batch_log.py's parser: lines per kind,
     extend tokens (#new-token of Prefill and Mix lines), cached tokens, the median #running-req of the Decode lines
-    and of the Mix lines, and the mean avg_accept_len of the Decode lines."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    and of the Mix lines, and the mean avg_accept_len of the Decode lines. The log is read once per file
+    (_round_lines)."""
     ranks = defaultdict(lambda: dict(Prefill=0, Mix=0, Decode=0, new_token=0, cached_token=0, mix_running=[],
                                      decode_running=[], accept=[], prefill_new_token=0, mix_new_token=0,
                                      mix_decode_tokens=0.0, mix_lines=[]))
-    with open(log, errors="replace") as f:
-        for line in f:
-            e = bl.parse_line(line)
-            if not e or e["kind"] not in ("Prefill", "Mix", "Decode") or e.get("ts") is None:
-                continue
-            if not lo_s <= e["ts"] <= hi_s:
-                continue
-            r = ranks[e.get("dp_rank", 0)]
-            r[e["kind"]] += 1
-            if e["kind"] in ("Prefill", "Mix"):
-                r["new_token"] += e.get("new_token") or 0
-                r["cached_token"] += e.get("cached_token") or 0
-                r["prefill_new_token" if e["kind"] == "Prefill" else "mix_new_token"] += e.get("new_token") or 0
-                if e["kind"] == "Mix":
-                    r["mix_lines"].append(e)
-                if e["kind"] == "Mix" and e.get("running") is not None:
-                    r["mix_running"].append(e["running"])
-            else:
-                if e.get("running") is not None:
-                    r["decode_running"].append(e["running"])
-                if e.get("avg_accept_len") is not None:
-                    r["accept"].append(e["avg_accept_len"])
+    stamps, lines = _round_lines(_file_key(log))
+    for e in lines[bisect.bisect_left(stamps, lo_s):bisect.bisect_right(stamps, hi_s)]:
+        r = ranks[e.get("dp_rank", 0)]
+        r[e["kind"]] += 1
+        if e["kind"] in ("Prefill", "Mix"):
+            r["new_token"] += e.get("new_token") or 0
+            r["cached_token"] += e.get("cached_token") or 0
+            r["prefill_new_token" if e["kind"] == "Prefill" else "mix_new_token"] += e.get("new_token") or 0
+            if e["kind"] == "Mix":
+                r["mix_lines"].append(e)
+            if e["kind"] == "Mix" and e.get("running") is not None:
+                r["mix_running"].append(e["running"])
+        else:
+            if e.get("running") is not None:
+                r["decode_running"].append(e["running"])
+            if e.get("avg_accept_len") is not None:
+                r["accept"].append(e["avg_accept_len"])
     out = {}
     for q, r in sorted(ranks.items()):
         med = lambda v: statistics.median(v) if v else None
@@ -821,6 +851,16 @@ def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
     return out
 
 
+@functools.lru_cache(maxsize=4)
+def _vllm_events(key, year, offset_s):
+    """A vLLM server log's stats and SpecDecoding lines (key: _file_key; engine_logs.py parse_vllm_lines), parsed once
+    for every window of a --trace."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import engine_logs as el
+    with open(key[0], errors="replace") as f:
+        return el.parse_vllm_lines(f, year, offset_s)
+
+
 def vllm_stats_in_window(log, lo_s, hi_s, offset_s=None, year=None):
     """vLLM's periodic stats lines (engine_logs.py parse_vllm_lines / vllm_log_summary; the Rust frontend's lines sum
     both engines) whose stamp lies in (lo_s, hi_s + 1] (a line covers the interval before its whole-second stamp):
@@ -830,9 +870,7 @@ def vllm_stats_in_window(log, lo_s, hi_s, offset_s=None, year=None):
     import datetime as _dt
     import engine_logs as el
     year = year or _dt.datetime.fromtimestamp(lo_s, _dt.timezone.utc).year
-    with open(log, errors="replace") as f:
-        ev = el.parse_vllm_lines(f, year, offset_s)
-    summ = el.vllm_log_summary(ev, (lo_s, hi_s + 1.0))
+    summ = el.vllm_log_summary(_vllm_events(_file_key(log), year, offset_s), (lo_s, hi_s + 1.0))
     span = hi_s - lo_s
     out = {}
     for key, o in summ.items():
