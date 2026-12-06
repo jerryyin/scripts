@@ -133,6 +133,21 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with #new-token == G nearest in time within --grid-tol-s (default 3) gives grid_new_token, grid_new_seq,
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
+       batch_log.py gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N]
+                    [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--name NAME] [--json]
+           replays TokenSpeed's attention-DP prefill-delay gate (--prefill-attempt-interval / --prefill-any-attempt-interval,
+           docs/design/prefill-delay.md; gate_rounds) over a log written with --decode-log-interval 1 and classifies
+           every decode-only round (no rank extends) by cause (GATE_CAUSES): no-prefill-work, all-blocked-empty-queue (a
+           decoding rank without prefill work fails the ALL vote; prefill waits for an ANY point), interval-wait (every
+           decoding rank has work, the round is no attempt point), kv-watermark, batch-full (a rank at --max-batch),
+           opened-no-extend. The vote of round t is read from each rank's line of round t-1 (the probe rides that round's
+           all-gather): want = #queue-req > 0 below the watermark, or a full-budget chunk (resident). Per window and per
+           --parts slice: rounds and seconds of mixed, decode-only and stall (> 1 s) rounds, the decode-only time per
+           cause, the decode-only runs (length histogram, ended at an ALL or ANY point), per rank the share of rounds it
+           decoded without prefill work, the decode-only rounds it (alone) blocked, medians of #queue-req, of present
+           requests (#running-req + #queue-req: the rank's sessions in a request) and of #running-req, its first chunks
+           with a prefix hit and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix
+           round = #new-token - verify rows x decode rows). Markdown tables, or the JSON with --json.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
            dp_rounds: every rank's line within --peer-tol-ms of the round's first line), step_ms (the round's time,
@@ -169,6 +184,7 @@ FIELD_RES = {
     "gen_tput": re.compile(r"gen throughput \(token/s\): " + NUM),
     "avg_accept_len": re.compile(r"avg_accept_len: " + NUM),
     "accept_rate": re.compile(r"accept_rate: " + NUM),
+    "page_ratio": re.compile(r"page ratio: " + NUM),
 }
 KIND_RE = re.compile(r"\b(Prefill|Mix|Decode) batch\.")
 FINISH_RE = re.compile(r"Req: (\S+) Finish! RequestStats\((.*)\)")
@@ -365,6 +381,21 @@ def dp_rounds(events, tol_s=0.02, lag=ROUND_LAG):
     return out
 
 
+def line_decode_rows(e):
+    """The decode rows of a batch line's round: #running-req on a Decode line, #running-req - #new-seq on a
+    Prefill/Mix line (round_rows, gate_rounds)."""
+    running = e.get("running") or 0
+    return running if e["kind"] == "Decode" else max(running - (e.get("new_seq") or 0), 0)
+
+
+def line_prompt_tokens(e, verify_rows):
+    """The prompt tokens a batch line's round computed: on a Prefill/Mix line #new-token less verify_rows tokens per
+    decode row (line_decode_rows), on a Decode line 0 (round_rows, gate_rounds)."""
+    if e["kind"] == "Decode":
+        return 0
+    return max((e.get("new_token") or 0) - verify_rows * line_decode_rows(e), 0)
+
+
 def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_LAG):
     """One row per Prefill/Mix/Decode line in [start, end), in time order (the `rounds` mode): the line's fields,
     round (the index of its dp_rounds round over all of events, paired within peer_tol_s), step_ms = that round's
@@ -378,11 +409,8 @@ def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_
                 continue
             rank, kind = e["dp_rank"], e["kind"]
             running, new_seq = e.get("running", 0), e.get("new_seq", 0)
-            decode_rows = running if kind == "Decode" else max(running - new_seq, 0)
-            if verify_rows is None:
-                prompt = None
-            else:
-                prompt = 0 if kind == "Decode" else max(e.get("new_token", 0) - verify_rows * decode_rows, 0)
+            decode_rows = line_decode_rows(e)
+            prompt = None if verify_rows is None else line_prompt_tokens(e, verify_rows)
             peers = {x: sum(1 for r, o in rnd["lines"].items() if r != rank and o["kind"] == x)
                      for x in ROUND_LINE_KINDS}
             rows.append({"rank": rank, "kind": kind, "ts": e["ts"],
@@ -1567,7 +1595,272 @@ def trace_steps_main(argv):
     return 0
 
 
+# The prefill-delay gate (TokenSpeed docs/design/prefill-delay.md, tokenspeed-engine/crates/ts-control/src/event_loop.rs
+# PrefillDelay::attempt_points / EventLoop::prefill_allowed, tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
+# Scheduler::ProbePrefillGate): the counter is the rounds since the last round in which any rank extended; round c is an
+# ALL point when c % attempt == 0 (it opens when every rank that would decode wants prefill) and an ANY point when
+# c != 0 and c % any == 0 (it opens when any rank wants prefill); every other round plans decode only. A rank wants
+# prefill when it holds a resident prompt chunk, or a waiting prompt (#queue-req counts Submitted, Prefetching,
+# PeerLooking, Retracted and Restoring requests) while its KV pool is at most 0.9 full (kPrefillWatermark). The vote of
+# round t reads the probes every rank published in round t-1's batch all-gather, so the log line of round t-1 (its
+# #queue-req, written as the round planned) stands for the probe.
+GATE_CAUSES = (
+    ("no-prefill-work", "no rank had prefill work (every queue empty, no resident chunk): decode-only with or "
+                        "without the gate"),
+    ("all-blocked-empty-queue", "some rank had prefill work but a decoding rank had none (empty queue, no resident "
+                                "chunk): the ALL condition fails, prefill waits for an ANY point"),
+    ("interval-wait", "every decoding rank had prefill work, but the round was no attempt point (the gate's interval "
+                      "between points)"),
+    ("kv-watermark", "a decoding rank's only work was waiting prompts above the 0.9 KV watermark"),
+    ("batch-full", "a rank with work was at its batch-size cap (--max-num-seqs / DP)"),
+    ("opened-no-extend", "an attempt point the vote passes (from the previous round's lines), yet no rank extended "
+                         "(stale probe, a prompt still prefetching, an admission refusal)"),
+)
+
+
+def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=None, budget=None, max_batch=None,
+                watermark=0.9, parts=3, peer_tol_s=0.02, lag=ROUND_LAG):
+    """Replay the attention-DP prefill-delay gate over the rounds of [start, end) (dp_rounds over all of events, every
+    round logged: --decode-log-interval 1) and classify every decode-only round (no rank extends) by cause, GATE_CAUSES:
+    the probe of round t is read from each rank's line of round t-1 (want = #queue-req > 0 and the rank's last page
+    ratio <= watermark, or a resident chunk = a Prefill/Mix line whose #new-token reached the budget; decodes = decode
+    rows > 0), the counter c from the rounds since the last round with an extend. A decode-only round with a rank whose
+    batch is at max_batch counts as batch-full, one whose blocker's queue waits above the watermark as kv-watermark.
+    Time is the rounds' step ms (dp_rounds; a round without a time counts its kind's median). Returns per window and per
+    part (parts equal slices of [start, end)): rounds and seconds by class (mixed: some rank extends; decode-only;
+    stall: a round over 1 s), decode-only rounds and seconds per cause with shares, decode-only runs (length histogram,
+    how each ended: at an ALL point, an ANY point or other), per rank: share of rounds it had no prefill work while
+    decoding, rounds it alone blocked ALL, medians of #queue-req and of present requests (#running-req + #queue-req),
+    first chunks with a prefix hit (lines with #cached-token > 0); the Mix rounds' prompt-entry rate: Mix rounds per s,
+    prompt tokens a rank per Mix round (#new-token - verify_rows x decode rows) and prompt tokens per s (all ranks)."""
+    rounds = dp_rounds(events, peer_tol_s, lag)
+    if budget is None:
+        budget = max((e.get("new_token") or 0 for r in rounds for e in r["lines"].values()
+                      if e["kind"] != "Decode"), default=0)
+    ranks = sorted({k for r in rounds for k in r["lines"]})
+    span = (end - start) / max(parts, 1)
+    last_ratio = {k: 0.0 for k in ranks}
+    c = 0
+    rows = []
+    prev = None
+    for r in rounds:
+        L = r["lines"]
+        extends = any(e["kind"] != "Decode" for e in L.values())
+        for k, e in L.items():
+            if e.get("page_ratio") is not None:
+                last_ratio[k] = e["page_ratio"]
+        if start <= r["ts"] < end:
+            row = {"ts": r["ts"], "ms": r["ms"], "c": c, "extends": extends, "lines": L, "prev": prev,
+                   "ratio": dict(last_ratio)}
+            rows.append(row)
+        c = 0 if extends else c + 1
+        prev = L
+    med = {}
+    for kind in (True, False):
+        ms = [x["ms"] for x in rows if x["extends"] == kind and x["ms"] is not None and x["ms"] < 1000]
+        med[kind] = statistics.median(ms) if ms else 0.0
+
+    def probe(row):
+        """(want, decodes, queue, batch-full, above watermark) per rank from the previous round's lines."""
+        out = {}
+        for k in ranks:
+            e = (row["prev"] or {}).get(k)
+            if e is None:
+                out[k] = (False, False, 0, False, False)
+                continue
+            q = e.get("queue") or 0
+            running = e.get("running") or 0
+            drows = line_decode_rows(e)
+            resident = e["kind"] != "Decode" and budget and (e.get("new_token") or 0) >= budget
+            high = row["ratio"].get(k, 0.0) > watermark
+            want = bool(resident) or (q > 0 and not high)
+            out[k] = (want, drows > 0, q, bool(max_batch) and running >= max_batch, q > 0 and high)
+        return out
+
+    def classify(row):
+        p = probe(row)
+        c = row["c"]
+        any_point = c != 0 and c % any_interval == 0
+        all_point = c % attempt == 0
+        wants = [k for k in ranks if p[k][0]]
+        blockers = [k for k in ranks if p[k][1] and not p[k][0]]
+        if not wants:
+            if any(p[k][4] for k in ranks):
+                return "kv-watermark", blockers
+            return "no-prefill-work", blockers
+        if any(p[k][3] for k in wants) and not blockers:
+            return "batch-full", blockers
+        if blockers:
+            if any(p[k][4] for k in blockers):
+                return "kv-watermark", blockers
+            if any_point:
+                return "opened-no-extend", blockers
+            return "all-blocked-empty-queue", blockers
+        if any_point or all_point:
+            return "opened-no-extend", blockers
+        return "interval-wait", blockers
+
+    def ms(row):
+        return row["ms"] if row["ms"] is not None else med[row["extends"]]
+
+    def summarize(sel, seconds):
+        out = {"rounds": len(sel), "seconds": seconds}
+        mixed = [x for x in sel if x["extends"]]
+        dec = [x for x in sel if not x["extends"]]
+        stall = [x for x in sel if (x["ms"] or 0) >= 1000]
+        t_m, t_d, t_s = (sum(ms(x) for x in g if (x["ms"] or 0) < 1000) / 1e3 for g in (mixed, dec, sel))
+        t_stall = sum(x["ms"] for x in stall) / 1e3
+        total_t = t_s + t_stall
+        out["classes"] = {"mixed": {"rounds": len(mixed), "s": t_m, "per_s": len(mixed) / seconds},
+                          "decode_only": {"rounds": len(dec), "s": t_d, "per_s": len(dec) / seconds},
+                          "stall": {"rounds": len(stall), "s": t_stall}}
+        out["decode_only_time_share"] = t_d / total_t if total_t else None
+        causes = collections.OrderedDict((name, {"rounds": 0, "s": 0.0}) for name, _ in GATE_CAUSES)
+        blockers = collections.Counter()
+        sole = collections.Counter()
+        for x in dec:
+            name, b = classify(x)
+            causes[name]["rounds"] += 1
+            causes[name]["s"] += ms(x) / 1e3 if (x["ms"] or 0) < 1000 else 0.0
+            for k in b:
+                blockers[k] += 1
+            if len(b) == 1:
+                sole[b[0]] += 1
+        for v in causes.values():
+            v["share_of_decode_only_s"] = v["s"] / t_d if t_d else None
+            v["share_of_time"] = v["s"] / total_t if total_t else None
+        out["causes"] = causes
+        # decode-only runs: lengths and the point that ended each
+        runs, cur = [], 0
+        for x in sel:
+            if x["extends"]:
+                if cur:
+                    runs.append(cur)
+                cur = 0
+            else:
+                cur += 1
+        ends = collections.Counter()
+        for n in runs:
+            ends["any" if n % any_interval == 0 else "all" if n % attempt == 0 else "other"] += 1
+        hist = collections.Counter(min(n, 40) for n in runs)
+        out["decode_only_runs"] = {"n": len(runs), "ended_at": dict(ends),
+                                   "length_hist": {str(k): v for k, v in sorted(hist.items())},
+                                   "per_s": len(runs) / seconds}
+        # mixed rounds: prompt entry
+        prompt = [line_prompt_tokens(e, verify_rows or 0) for x in mixed for e in x["lines"].values()]
+        n_ranks = max(len(ranks), 1)
+        out["prompt_entry"] = {"mix_rounds_per_s": len(mixed) / seconds,
+                               "prompt_tokens_per_rank_per_mix_round": (sum(prompt) / len(mixed) / n_ranks)
+                               if mixed else None,
+                               "prompt_tokens_per_s": sum(prompt) / seconds, "verify_rows": verify_rows,
+                               "budget": budget,
+                               "mix_decode_rows_median": statistics.median(
+                                   [line_decode_rows(e) for x in mixed for e in x["lines"].values()
+                                    if e["kind"] != "Decode"] or [0])}
+        per_rank = {}
+        for k in ranks:
+            lines = [x["lines"][k] for x in sel if k in x["lines"]]
+            prob = [probe(x)[k] for x in sel if x["prev"] is not None]
+            per_rank[str(k)] = {
+                "no_work_while_decoding_share": (sum(1 for p in prob if p[1] and not p[0]) / len(prob)) if prob else None,
+                "blocked_decode_only_rounds": blockers[k], "sole_blocker_rounds": sole[k],
+                "queue_median": statistics.median([e.get("queue") or 0 for e in lines]) if lines else None,
+                "present_median": statistics.median([(e.get("running") or 0) + (e.get("queue") or 0) for e in lines])
+                if lines else None,
+                "running_median": statistics.median([e.get("running") or 0 for e in lines]) if lines else None,
+                "first_chunks_with_hit": sum(1 for e in lines if e["kind"] != "Decode" and (e.get("cached_token") or 0) > 0),
+                "prompt_tokens": sum(line_prompt_tokens(e, verify_rows or 0) for e in lines)}
+        out["per_rank"] = per_rank
+        pres = [v["present_median"] for v in per_rank.values() if v["present_median"] is not None]
+        out["present_spread"] = {"min": min(pres), "max": max(pres), "max_over_mean": max(pres) / (sum(pres) / len(pres))
+                                 } if pres else None
+        return out
+
+    res = {"window": [start, end], "attempt": attempt, "any": any_interval, "budget": budget, "ranks": ranks,
+           "max_batch": max_batch, "watermark": watermark, "medians_ms": {"mixed": med[True], "decode_only": med[False]},
+           "all": summarize(rows, end - start), "parts": []}
+    for i in range(parts if parts > 1 else 0):
+        lo, hi = start + i * span, start + (i + 1) * span
+        res["parts"].append(dict(summarize([x for x in rows if lo <= x["ts"] < hi], hi - lo), start=lo, end=hi))
+    return res
+
+
+def render_gate(res, name=""):
+    out = []
+    a = res["all"]
+
+    def block(title, s):
+        cl = s["classes"]
+        out.append(f"{title}: rounds {s['rounds']}, mixed {cl['mixed']['rounds']} ({cl['mixed']['per_s']:.3f}/s, "
+                   f"{cl['mixed']['s']:.1f} s), decode-only {cl['decode_only']['rounds']} "
+                   f"({cl['decode_only']['per_s']:.3f}/s, {cl['decode_only']['s']:.1f} s), stall {cl['stall']['rounds']} "
+                   f"({cl['stall']['s']:.1f} s); decode-only time share {s['decode_only_time_share']:.4f}")
+        pe = s["prompt_entry"]
+        ppr = pe["prompt_tokens_per_rank_per_mix_round"]
+        out.append(f"  prompt entry: {pe['mix_rounds_per_s']:.3f} Mix rounds/s x "
+                   f"{ppr if ppr is None else round(ppr, 1)} prompt tokens a rank per Mix round "
+                   f"(budget {pe['budget']}, verify rows {pe['verify_rows']}, Mix decode rows median "
+                   f"{pe['mix_decode_rows_median']}) = {pe['prompt_tokens_per_s']:.0f} prompt tokens/s, all ranks")
+        out.append("  | cause | rounds | s | share of decode-only s | share of time |")
+        out.append("  |---|---|---|---|---|")
+        for k, v in s["causes"].items():
+            sh = v["share_of_decode_only_s"]
+            st = v["share_of_time"]
+            out.append(f"  | {k} | {v['rounds']} | {v['s']:.1f} | {'-' if sh is None else f'{sh:.4f}'} | "
+                       f"{'-' if st is None else f'{st:.4f}'} |")
+        r = s["decode_only_runs"]
+        out.append(f"  decode-only runs: {r['n']} ({r['per_s']:.3f}/s), ended at {r['ended_at']}, lengths "
+                   f"{r['length_hist']}")
+        out.append("  | rank | no work while decoding | blocked rounds | sole blocker | queue median | present median "
+                   "| running median | first chunks with hit | prompt tokens |")
+        out.append("  |---|---|---|---|---|---|---|---|---|")
+        for k, v in s["per_rank"].items():
+            nw = v["no_work_while_decoding_share"]
+            out.append(f"  | {k} | {'-' if nw is None else f'{nw:.4f}'} | {v['blocked_decode_only_rounds']} | "
+                       f"{v['sole_blocker_rounds']} | {v['queue_median']} | {v['present_median']} | "
+                       f"{v['running_median']} | {v['first_chunks_with_hit']} | {v['prompt_tokens']} |")
+        ps = s["present_spread"]
+        if ps:
+            out.append(f"  present requests a rank (median): min {ps['min']}, max {ps['max']}, max/mean "
+                       f"{ps['max_over_mean']:.3f}")
+
+    out.append(f"## {name} gate {res['attempt']}/{res['any']}, budget {res['budget']}, medians mixed "
+               f"{res['medians_ms']['mixed']:.1f} ms / decode-only {res['medians_ms']['decode_only']:.1f} ms")
+    block("window", a)
+    for i, p in enumerate(res["parts"]):
+        block(f"part {i + 1}/{len(res['parts'])}", p)
+    return "\n".join(out)
+
+
+def gate_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py gate", description="replay the attention-DP prefill-delay gate "
+                                 "and classify every decode-only round by cause (gate_rounds)")
+    ap.add_argument("log")
+    ap.add_argument("--window", required=True, help="START,END (ISO 8601; UTC without an offset)")
+    ap.add_argument("--attempt", type=int, default=10, help="--prefill-attempt-interval (ALL points)")
+    ap.add_argument("--any", type=int, default=16, dest="any_interval", help="--prefill-any-attempt-interval")
+    ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (speculative verify rows)")
+    ap.add_argument("--budget", type=int, help="tokens a round may hold a rank (default: the largest #new-token)")
+    ap.add_argument("--max-batch", type=int, help="requests a rank may run (--max-num-seqs / DP); default no check")
+    ap.add_argument("--watermark", type=float, default=0.9, help="KV page ratio above which new prompts do not vote")
+    ap.add_argument("--parts", type=int, default=3, help="equal slices of the window (default 3: thirds)")
+    ap.add_argument("--peer-tol-ms", type=float, default=20.0)
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    apply_record_time_zone(a, [a.log])
+    _, start, end = closed_window(ap, "gate=" + a.window)
+    res = gate_rounds(engine_events(a, [a.log]), start, end, a.attempt, a.any_interval, a.verify_rows, a.budget,
+                      a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3)
+    print(json.dumps(res, indent=1) if a.json else render_gate(res, a.name))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["gate"]:
+        sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
         sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rounds"]:
