@@ -58,9 +58,10 @@
 #                      for a rocprofv3 kernel trace of the engine and its ranks behind a router; logged as
 #                      "recipe: engine wrap: ..." on stderr at start; absent from --print-argv and the record
 #   RECIPE_STATE_DIR   off (default: every engine state and cache where the runtime's env and the engines put
-#                      them; an image runtime's runtime.env exports HOME=<runtime>/rootfs/root, and aiter writes
-#                      its JIT modules and FlyDSL cache into its package directory when that is writable, so the
-#                      runtime is written) | an absolute directory: after sourcing <ENGINE>_ENV_FILE the recipe
+#                      them: HOME is the caller's (the toolkit's runtime.env leaves it, naming the image's home
+#                      RT_HOME=<runtime>/rootfs/root; an older one exports HOME there, so the runtime is written),
+#                      and aiter writes its JIT modules and FlyDSL cache into its package directory when that is
+#                      writable) | an absolute directory: after sourcing <ENGINE>_ENV_FILE the recipe
 #                      puts every engine state and cache below it (RECIPE_STATE_ENV: HOME, XDG_CACHE_HOME,
 #                      XDG_CONFIG_HOME, CARGO_HOME, CCACHE_DIR, AITER_JIT_DIR, FLYDSL_RUNTIME_CACHE_DIR,
 #                      TRITON_CACHE_DIR, AMD_COMGR_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR, TORCH_EXTENSIONS_DIR,
@@ -165,15 +166,15 @@ RECIPE_STATE_SEED_HOME_EXCLUDES=(./.cargo ./.rustup ./go ./.cache/ccache ./.cach
 RECIPE_STATE_SEED_JIT_EXCLUDES=(./build ./__pycache__ ./flydsl_cache)
 
 # recipe_state_seed PYTHON: on the first start with this RECIPE_STATE_DIR (no seed marker), copy what the engines
-# need from the runtime into it, reading the runtime only: the runtime's HOME (runtime.env's, when it lies in
-# RT_ROOTFS) without its toolchains and build trees (RECIPE_STATE_SEED_HOME_EXCLUDES) into HOME, e.g. SGLang's
+# need from the runtime into it, reading the runtime only: the runtime's HOME (runtime.env's RT_HOME, or the HOME an
+# older runtime.env exports, when it lies in RT_ROOTFS) without its toolchains and build trees (RECIPE_STATE_SEED_HOME_EXCLUDES) into HOME, e.g. SGLang's
 # built Rust extensions and JIT kernels (~/.cache/sglang), tvm-ffi's addon, tilelang's kernels; and aiter's
 # prebuilt JIT modules (the package's jit directory, found by PYTHON without importing aiter, less
 # RECIPE_STATE_SEED_JIT_EXCLUDES) into AITER_JIT_DIR, which aiter then imports them from, and its FlyDSL cache
 # into FLYDSL_RUNTIME_CACHE_DIR. The runtime's rustup toolchains stay where they are (RUSTUP_HOME, read: SGLang's
 # Rust-extension loader fingerprints `cargo --version` and `rustc -vV`). Then export RECIPE_STATE_ENV.
 recipe_state_seed() {
-  local python=$1 rt_home=$HOME s=${RECIPE_STATE_DIR%/} jit kv dirs=() ex=()
+  local python=$1 rt_home=${RT_HOME:-$HOME} s=${RECIPE_STATE_DIR%/} jit kv dirs=() ex=()
   for kv in "${RECIPE_STATE_ENV[@]}"; do dirs+=("${kv#*=}"); done
   mkdir -p "${dirs[@]}"
   if [[ -n ${RT_ROOTFS:-} && $rt_home == "${RT_ROOTFS%/}"/* && -d $rt_home ]]; then
