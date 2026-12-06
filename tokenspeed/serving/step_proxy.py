@@ -27,6 +27,7 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
                     [--model NAME] [--kinds NAME,NAME] (only these kinds of the spec are filled and held)
                     [--no-fill] (no fill phase: a build whose prefix cache keeps none of the filled prompts)
+                    [--profile-activities A,B --profile-dir DIR] (a server profile framing the ramps and kinds)
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
            MANAGE_SERVER_STATE_FILE, whose stderr_log is the default --log; the server must log every round:
@@ -61,6 +62,12 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                               read by measure)
                    hold       until each rank has --min-rounds matched rounds and --min-hold-seconds passed, or
                               --max-hold-seconds passed: the kind's window
+           profile with --profile-activities A,B --profile-dir DIR: POST /start_profile {"activities": [A, B],
+                   "output_dir": DIR} once the fill is done and /stop_profile after the last kind, on every exit
+                   (setup phases profile:start, profile:stop, the latter listing DIR's files), so the profile covers
+                   the ramps and held kinds, not the fill; e.g. EXPERT_LOAD on a server started with
+                   --expert-distribution-recorder-mode stat writes one *.expert-load.pt a rank. A start other than
+                   HTTP 200 ends the drive; a failed stop is an error of the run (exit 1)
            and then writes DIR/proxy.json (measure). Prompts are text: a bracketed key line, then tokens of the
            token bank decoded back to text; the key makes every prompt's first page distinct. --bank picks the bank:
            source  (default) the --corpus files (*.md *.py *.rs *.txt below a directory, in sorted order, up to
@@ -748,6 +755,18 @@ class Server:
             return r.status, data[:500].decode(errors="replace"), time.time() - t0
         return 200, json.loads(data).get("usage") or {}, time.time() - t0
 
+    def control(self, path, payload=None):
+        """POST a control call (e.g. /start_profile, /stop_profile); returns (status, body text)."""
+        c = self.conn()
+        try:
+            c.request("POST", path, json.dumps(payload if payload is not None else {}),
+                      {"Content-Type": "application/json"})
+            r = c.getresponse()
+            data = r.read()
+        finally:
+            c.close()
+        return r.status, data[:2000].decode(errors="replace")
+
 
 class Holder(threading.Thread):
     """One decoding request held open: streamed, ignore_eos; cancel() closes the stream (the server aborts it)."""
@@ -1049,6 +1068,7 @@ class Driver:
             self.fill(ids)
         by_name = {k["name"]: k for k in self.spec["kinds"]}
         stream = None
+        profiling = self.start_profile()
         try:
             for g in self.plan["groups"]:
                 holders = {r: [] for r in range(self.nranks)}
@@ -1138,9 +1158,42 @@ class Driver:
             for hs in (getattr(self, "holders", None) or {}).values():
                 for h in hs:
                     h.cancel()
+            if profiling:
+                self.stop_profile()
             fol.stop.set()
         self.stream_summary()
         self.save()
+
+    def start_profile(self):
+        """--profile-activities: POST /start_profile {"activities": [...], "output_dir": --profile-dir} once the fill
+        is done, so the profile frames the ramps and the held kinds (the full run's composition), not the fill's
+        prefill-only prompts; e.g. EXPERT_LOAD, whose stop writes one *.expert-load.pt a rank. True when started."""
+        a = self.a
+        if not a.profile_activities:
+            return False
+        t0 = time.time()
+        acts = [x for x in a.profile_activities.split(",") if x]
+        os.makedirs(a.profile_dir, exist_ok=True)
+        status, body = self.server.control("/start_profile", {"activities": acts,
+                                                              "output_dir": os.path.abspath(a.profile_dir)})
+        self.phase("profile:start", t0, type="setup", activities=acts, output_dir=os.path.abspath(a.profile_dir),
+                   status=status, response=body)
+        if status != 200:
+            raise SystemExit(f"/start_profile {acts}: HTTP {status}: {body}")
+        return True
+
+    def stop_profile(self):
+        """POST /stop_profile (on every exit once started) and list what the profile wrote; a server that cannot be
+        reached is an error of the run, not an exception that would hide the one the drive is exiting on."""
+        t0 = time.time()
+        try:
+            status, body = self.server.control("/stop_profile")
+        except (OSError, http.client.HTTPException) as exc:
+            status, body = None, f"{type(exc).__name__}: {exc}"
+        written = sorted(os.listdir(self.a.profile_dir)) if os.path.isdir(self.a.profile_dir) else []
+        if status != 200:
+            self.errors.append({"profile": "stop", "status": status, "error": body[:300]})
+        self.phase("profile:stop", t0, type="setup", status=status, response=body, files=written)
 
     def stream_summary(self):
         for kind, us in self.stream_usage.items():
@@ -1257,6 +1310,11 @@ def main(argv=None):
     dr.add_argument("--min-hold-seconds", type=float, default=20.0)
     dr.add_argument("--max-hold-seconds", type=float, default=90.0)
     dr.add_argument("--nonce", help="prompt key prefix (default: the start time)")
+    dr.add_argument("--profile-activities", metavar="A,B",
+                    help="POST /start_profile with these activities after the fill and /stop_profile after the last "
+                         "kind (on every exit), e.g. EXPERT_LOAD (a server started with "
+                         "--expert-distribution-recorder-mode stat; one *.expert-load.pt a rank)")
+    dr.add_argument("--profile-dir", help="with --profile-activities: the profile's output_dir")
     me = sub.add_parser("measure")
     me.add_argument("--spec", required=True)
     me.add_argument("--log", required=True)
@@ -1302,6 +1360,8 @@ def main(argv=None):
             ap.error("drive needs --base-url and --log (or SERVER_BASE_URL and MANAGE_SERVER_STATE_FILE)")
         if a.bank == "source" and not a.corpus:
             ap.error("drive --bank source needs --corpus")
+        if bool(a.profile_activities) != bool(a.profile_dir):
+            ap.error("drive --profile-activities and --profile-dir go together")
         if a.kinds:
             want = [x for x in a.kinds.split(",") if x]
             unknown = sorted(set(want) - {k["name"] for k in spec["kinds"]})
