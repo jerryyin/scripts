@@ -539,6 +539,37 @@ def test_drive_kinds_drives_only_the_named_kinds(tmp_path) -> None:
     assert phases["phases"][2]["skipped"] and phases["phases"][2]["requests"] == 0  # --no-fill: the ramp prefills
     assert list(json.loads((out / "proxy.json").read_text())["kinds"]) == ["dec-small"]
 
+
+def test_a_failed_ramp_cancels_the_held_requests(tmp_path) -> None:
+    """A ramp that cannot reach its composition (here a timeout of 0 s) ends the drive, and every decode request it
+    held is cancelled (its stream closed), so none stays open in the server for the next client."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=2, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    import pytest
+    try:
+        a = ["drive", "--spec", str(sp), "--out", str(tmp_path / "out"), "--base-url",
+             f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+             "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")), "--corpus", str(corpus),
+             "--no-fill", "--ramp-timeout", "0"]
+        with pytest.raises(SystemExit):
+            step_proxy.main(a)
+        deadline = time.time() + 5
+        while time.time() < deadline and any(engine.decoding[r] for r in range(2)):
+            time.sleep(0.05)
+        assert not any(engine.decoding[r] for r in range(2)), engine.decoding
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+
 if __name__ == "__main__":
     import pytest
     sys.exit(pytest.main([__file__, "-q"]))

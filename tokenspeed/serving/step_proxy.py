@@ -1012,6 +1012,7 @@ class Driver:
         try:
             for g in self.plan["groups"]:
                 holders = {r: [] for r in range(self.nranks)}
+                self.holders = holders
                 t0 = time.time()
                 n, nr = g["decode_requests_per_rank"], g["decode_requests_by_rank"]
 
@@ -1091,6 +1092,12 @@ class Driver:
         finally:
             if stream is not None:
                 stream[1].set()
+            # on every exit, a failed ramp or kind included, cancel the held decode requests: a request left open
+            # when the process exits can stay queued in the server and decode on (ignore_eos, max_tokens) into the
+            # next client's windows
+            for hs in (getattr(self, "holders", None) or {}).values():
+                for h in hs:
+                    h.cancel()
             fol.stop.set()
         self.stream_summary()
         self.save()
