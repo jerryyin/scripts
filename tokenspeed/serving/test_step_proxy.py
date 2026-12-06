@@ -711,3 +711,90 @@ def test_a_failed_ramp_still_stops_the_profile(tmp_path) -> None:
 if __name__ == "__main__":
     import pytest
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_extend_by_rank_target_match_check_and_scale(tmp_path) -> None:
+    """A mixed kind whose extend_by_rank leaves rank 2 decoding beside the others' chunks: rank 2's round matches as a
+    Decode line with its own decode rows and no prompt target, the others as Mix lines with theirs, and only when
+    exactly the marked number of ranks extends; check_spec refuses a bad mark; scale keeps the share of extending
+    ranks; a spec without the mark behaves as before (every rank extends)."""
+    spec = per_rank_spec()
+    k = dict(spec["kinds"][0], extend_by_rank=[1, 1, 0, 1, 1, 1, 1, 1], extend_ranks=7)
+    t = step_proxy.kind_target(k, 8, 6)
+    assert t["line_by_rank"][2] == "Decode" and t["extend_ranks"] == 7 and t["prompt_tokens_by_rank"][2] == 0
+    assert t["prompt_tokens_by_rank"][0] == 2038 + 6 * 87 - 6 * 105
+    mix = {"rank": 0, "kind": "Mix", "step_ms": 150.0, "decode_rows": 105, "prompt_tokens": 1930,
+           "peer_kinds": {"Mix": 6, "Decode": 1, "Prefill": 0}}
+    dec = {"rank": 2, "kind": "Decode", "step_ms": 150.0, "decode_rows": 91, "prompt_tokens": 0,
+           "peer_kinds": {"Mix": 7, "Decode": 0, "Prefill": 0}}
+    assert step_proxy.round_matches(mix, t, 8) == (True, "matched")
+    assert step_proxy.round_matches(dec, t, 8) == (True, "matched")
+    assert step_proxy.round_matches(dict(dec, decode_rows=60), t, 8) == (False, "decode-rows")
+    assert step_proxy.round_matches(dict(mix, peer_kinds={"Mix": 7, "Decode": 0}), t, 8) == (False, "peers-not-lockstep")
+    assert step_proxy.round_matches(dict(dec, kind="Mix", prompt_tokens=2000), t, 8) == (False, "line-Mix")
+    assert step_proxy.round_matches(dict(mix, rank=2), t, 8) == (False, "line-Mix")
+    # without the mark: every rank's line is Mix, as before
+    assert "line_by_rank" not in step_proxy.kind_target(spec["kinds"][0], 8, 6)
+    assert step_proxy.kind_extend_by_rank(spec["kinds"][0], 8) == [True] * 8
+    assert step_proxy.kind_extend_by_rank(spec["kinds"][1], 8) == [False] * 8
+    spec["kinds"][0] = k
+    step_proxy.check_spec(spec)
+    assert step_proxy.plan(spec, fill_tokens_per_s=25000.0)["order"][0]["extend_by_rank"] == [1, 1, 0, 1, 1, 1, 1, 1]
+    for bad in ([1] * 7, [0] * 8, [1, 1, 2, 1, 1, 1, 1, 1]):
+        try:
+            step_proxy.check_spec(dict(spec, kinds=[dict(k, extend_by_rank=bad, extend_ranks=sum(bad))] + spec["kinds"][1:]))
+        except SystemExit as e:
+            assert "extend_by_rank" in str(e)
+        else:
+            raise AssertionError(bad)
+    try:
+        step_proxy.check_spec(dict(spec, kinds=[dict(k, extend_ranks=8)] + spec["kinds"][1:]))
+    except SystemExit as e:
+        assert "extend_ranks 8" in str(e)
+    else:
+        raise AssertionError("extend_ranks")
+    sc = step_proxy.scale_spec(spec, 4, 4, 4)
+    assert sum(sc["kinds"][0]["extend_by_rank"]) == round(7 * 4 / 8)
+    assert sc["kinds"][0]["extend_ranks"] == sum(sc["kinds"][0]["extend_by_rank"])
+    step_proxy.check_spec(sc)
+
+
+def test_drive_holds_a_kind_in_which_one_rank_only_decodes(tmp_path) -> None:
+    """A gate-off kind on two ranks: rank 0 (the busiest, 6 requests) only decodes while rank 1 (3 requests) takes a
+    prompt chunk every round; the stream feeds rank 1 only, and the kind's rounds match on both ranks."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [
+        dict(spec["kinds"][0], name="mix-part", decode_requests_per_rank=4.5, decode_requests_by_rank=[6, 3],
+             decode_context_tokens=300, prefill_tokens_per_step=73, prefill_prompt_tokens=400,
+             prefill_prefix_hit_share=0.75, extend_by_rank=[0, 1], extend_ranks=1, share_of_rank_time=0.4),
+        dict(spec["kinds"][0], name="mix-all", decode_requests_per_rank=4.5, decode_requests_by_rank=[6, 3],
+             decode_context_tokens=300, prefill_tokens_per_step=73, prefill_prompt_tokens=400,
+             prefill_prefix_hit_share=0.75, extend_by_rank=[1, 1], extend_ranks=2, share_of_rank_time=0.5)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    try:
+        out = tmp_path / "out"
+        rc = step_proxy.main(["drive", "--spec", str(sp), "--out", str(out), "--base-url",
+                              f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+                              "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
+                              "--corpus", str(corpus), "--min-rounds", "30", "--min-hold-seconds", "1",
+                              "--max-hold-seconds", "8", "--establish-timeout", "30", "--ramp-timeout", "30"])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    res = json.loads((out / "proxy.json").read_text())
+    phases = json.loads((out / "phases.json").read_text())
+    assert rc == 0, phases["errors"]
+    part, full = res["kinds"]["mix-part"], res["kinds"]["mix-all"]
+    assert part["target"]["line_by_rank"] == ["Decode", "Mix"] and part["min_matched_rounds_per_rank"] >= 30, part
+    assert full["min_matched_rounds_per_rank"] >= 30, full
+    assert part["per_rank"]["0"]["prompt_tokens_median"] is None and part["per_rank"]["1"]["prompt_tokens_median"] == 82
+    assert [p.get("extend_by_rank") for p in phases["phases"] if p["type"] == "kind"] in ([[0, 1], [1, 1]],
+                                                                                         [[1, 1], [0, 1]])
