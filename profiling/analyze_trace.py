@@ -23,7 +23,7 @@ gap before it (start minus the latest end of all earlier kernels of the step, an
 its category; with --layer-anchor REGEX the step is cut into segments at every kernel matching
 it (one per layer) and layers.csv gives each segment's kernel count, busy/idle time and
 per-category time. A rocprofv3 trace's launch geometry and resources (workgroups = product over
-x/y/z of ceil(grid / workgroup size), workgroup size, arch/accum VGPRs, SGPRs, LDS and scratch bytes)
+x/y/z of ceil(grid / workgroup size), workgroup size, arch/accum VGPRs, SGPRs, static LDS and scratch bytes)
 are kept as step_kernels.csv columns (empty for Chrome traces), and --symbol-geometry writes
 symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps and outside them
 (before the first anchor / step, e.g. a phase's prefill), as min/median/max and launch counts.
@@ -34,6 +34,12 @@ idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the l
 dispatches per rank-step, total us, the duration distribution per dispatch (mean, p10, p50, p90, max us) and the launch
 geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape), sorted by total time
 (two engines' kernels side by side, e.g. the kernels that differ most between them).
+LDS (LDS_RULE): rocprofv3's kernel-trace CSV gives LDS_Block_Size, the kernel descriptor's static group segment
+(.group_segment_fixed_size), not the dispatch's runtime size; the LDS a launch adds (HIP's dynamic shared memory, all
+of a Triton or Gluon kernel's, whose descriptor says 0) is not in it. The column is therefore lds_static_bytes, and
+lds_bytes (static + dynamic per workgroup) is filled only from --kernel-lds PATH (repeatable): a JSON object
+{kernel symbol: bytes} or a Triton cache directory (each <hash>/<name>.json's "shared" plus its <name>.amdgcn's
+.group_segment_fixed_size; a symbol cached with different sizes is left empty), empty for a kernel it does not name.
 Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
 collective_wait.csv, report.md
 """
@@ -85,7 +91,57 @@ def load_chrome(path):
     return {"main": (kernels, sorted(launches))}
 
 
-GEOM_FIELDS = ("grid_wg", "wg_size", "vgpr", "accum_vgpr", "sgpr", "lds_bytes", "scratch_bytes")
+GEOM_FIELDS = ("grid_wg", "wg_size", "vgpr", "accum_vgpr", "sgpr", "lds_static_bytes", "scratch_bytes")
+LDS_RULE = ("lds_static_bytes is rocprofv3's LDS_Block_Size: the kernel descriptor's static group segment "
+            "(.group_segment_fixed_size); a launch's dynamic LDS (all of a Triton or Gluon kernel's) is not traced, so "
+            "such a kernel reads 0 there. lds_bytes is static + dynamic per workgroup from --kernel-lds (code-object and "
+            "Triton metadata), empty when not given or not known for the kernel")
+
+
+def _amdgcn_static_lds(path):
+    try:
+        m = re.search(r"\.group_segment_fixed_size:\s*(\d+)", open(path, errors="replace").read())
+    except OSError:
+        return None
+    return int(m.group(1)) if m else None
+
+
+def kernel_lds(paths):
+    """--kernel-lds: {kernel symbol: LDS bytes per workgroup, static + dynamic} from JSON maps and Triton cache
+    directories (LDS_RULE); a symbol whose sources disagree maps to None."""
+    seen = defaultdict(set)
+    for path in paths:
+        if os.path.isdir(path):
+            for d in sorted(os.listdir(path)):
+                sub = os.path.join(path, d)
+                if not os.path.isdir(sub):
+                    continue
+                for fn in sorted(os.listdir(sub)):
+                    if not fn.endswith(".json") or fn.startswith("__grp__"):
+                        continue
+                    try:
+                        meta = json.load(open(os.path.join(sub, fn)))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(meta, dict) or not isinstance(meta.get("shared"), int) or not meta.get("name"):
+                        continue
+                    static = _amdgcn_static_lds(os.path.join(sub, fn[:-5] + ".amdgcn")) or 0
+                    seen[meta["name"]].add(static + meta["shared"])
+        else:
+            for name, v in json.load(open(path)).items():
+                seen[name].add(None if v is None else int(v))
+    return {name: (next(iter(v)) if len(v) == 1 else None) for name, v in seen.items()}
+
+
+def lds_of(name, lds):
+    """The joined lds_bytes of a kernel symbol ('' when unknown); a symbol with its argument list is looked up by
+    its name before the first '(' too."""
+    if not lds:
+        return ""
+    v = lds.get(name)
+    if v is None:
+        v = lds.get(re.sub(r"\(.*", "", name).strip())
+    return "" if v is None else v
 
 
 def _int(row, *names):
@@ -306,10 +362,14 @@ def main():
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
+    ap.add_argument("--kernel-lds", action="append", default=[], metavar="PATH",
+                    help="LDS bytes per workgroup (static + dynamic) by kernel symbol: a JSON object or a Triton cache "
+                         "directory (repeatable); fills the lds_bytes column (LDS_RULE: the trace has the static size only)")
     ap.add_argument("--gap-us", type=float, default=300.0)
     ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
     ap.add_argument("--top", type=int, default=30)
     a = ap.parse_args()
+    a.lds = kernel_lds(a.kernel_lds)
     if a.step_mode == "anchor" and not a.anchor:
         ap.error("--step-mode anchor needs --anchor")
     anchor_rx = re.compile(a.anchor) if a.anchor else None
@@ -455,7 +515,8 @@ def main():
     if a.symbol_geometry:
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if a.kernel_stats:
-        write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks))
+        write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
+                           a.lds)
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     if a.detail_steps:
@@ -471,10 +532,10 @@ def pct(sorted_vals, q):
 
 KERNEL_STATS_FIELDS = ["kernel", "ranks", "dispatches", "dispatches_per_rank_step", "total_us", "mean_us", "p10_us",
                        "p50_us", "p90_us", "max_us", "grid_wg_min", "grid_wg_median", "grid_wg_max", "wg_size", "vgpr",
-                       "lds_bytes"]
+                       "lds_static_bytes", "lds_bytes"]
 
 
-def write_kernel_stats(path, kstats, rank_steps):
+def write_kernel_stats(path, kstats, rank_steps, lds=None):
     """--kernel-stats: per kernel symbol over the analysed steps of every rank (rank_steps = their number): dispatches,
     total and per-dispatch duration distribution, and the launch geometry (workgroups min/median/max; workgroup size,
     VGPRs and LDS of the most frequent geometry), sorted by total time."""
@@ -486,7 +547,7 @@ def write_kernel_stats(path, kstats, rank_steps):
         rows.append([name, len(e["ranks"]), len(d), f"{len(d) / max(1, rank_steps):.3f}", f"{sum(d):.1f}",
                      f"{sum(d) / len(d):.2f}", f"{pct(d, 0.1):.2f}", f"{pct(d, 0.5):.2f}", f"{pct(d, 0.9):.2f}",
                      f"{d[-1]:.2f}", wg[0] if wg else "", pct(wg, 0.5) if wg else "", wg[-1] if wg else "",
-                     top[1] if top else "", top[2] if top else "", top[5] if top else ""])
+                     top[1] if top else "", top[2] if top else "", top[5] if top else "", lds_of(name, lds)])
     rows.sort(key=lambda r: -float(r[4]))
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -549,11 +610,12 @@ def write_detail_steps(a, per_rank, ranks, pats, default, cache, layer_rx):
                 with open(os.path.join(d, name), "w", newline="") as f:
                     w = csv.writer(f)
                     w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue",
-                                "category", "kernel"] + list(GEOM_FIELDS))
+                                "category", "kernel"] + list(GEOM_FIELDS) + ["lds_bytes"])
                     for i, r in enumerate(kernel_rows(st["kernels"], pats, default, cache, layer_rx)):
                         w.writerow([rk, st["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
                                     f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]]
-                                   + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))])
+                                   + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))]
+                                   + [lds_of(r["name"], a.lds)])
                 wi.writerow([rk, st["step"], name, f"{st['wall_us']:.1f}", f"{st['busy_us']:.1f}", st["n_kernels"],
                              utc_iso(st["start_us"], a.clock_offset) if a.clock_offset is not None else "",
                              max((geom(k)[0] for k in st["kernels"] if grx.search(k[2]) and geom(k)), default="")
@@ -568,7 +630,7 @@ def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
             open(os.path.join(a.out, "layers.csv"), "w", newline="") as g:
         w, wl = csv.writer(f), csv.writer(g)
         w.writerow(["rank", "step", "i", "segment", "offset_us", "gap_before_us", "dur_us", "queue", "category", "kernel"]
-                   + list(GEOM_FIELDS))
+                   + list(GEOM_FIELDS) + ["lds_bytes"])
         wl.writerow(["rank", "step", "segment", "n_kernels", "span_us", "kernel_us", "idle_gap_us"]
                     + [f"{c}_us" for c in cats] + [f"{c}_n" for c in cats])
         for rk in ranks:
@@ -584,7 +646,8 @@ def write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx):
             for i, r in enumerate(rows):
                 w.writerow([rk, pick["step"], i, r["segment"], f"{r['offset_us']:.2f}", f"{r['gap_us']:.2f}",
                             f"{r['dur_us']:.2f}", r["queue"], r["cat"], r["name"]]
-                           + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))])
+                           + ["" if v is None else v for v in (r["geom"] or ("",) * len(GEOM_FIELDS))]
+                           + [lds_of(r["name"], a.lds)])
             segs = segment_table(rows)
             for sg, d in sorted(segs.items()):
                 wl.writerow([rk, pick["step"], sg, d["n"], f"{d['end'] - d['start']:.1f}", f"{d['dur']:.1f}",
