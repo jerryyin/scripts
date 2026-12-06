@@ -5,8 +5,9 @@
 # Toolkit port (jerryyin/scripts serving/recipes/deepseek-v4.1-flash/) of lightseekorg/amd-tracking
 # apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh at
 # 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
-# variants (recipe_apply_observability_variant, the header's last group, and their two items in recipe_json),
-# each off by default and adding no flag, env or variant_id item when off: every existing configuration's
+# variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json)
+# and the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group, and its item
+# in recipe_json), each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
 # (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged.
@@ -276,6 +277,22 @@
 #                          DIST_INIT_ADDR; a layout without attention DP gets it after --attn-tp-size's value (without
 #                          it the engine derives them from its own random --port, PortArgs.init_new). The NCCL port
 #                          (--port + rand(100, 1000)) stays the engine's. Named dist_init_addr in variant only
+#   Expert-placement variants (toolkit port only; the Gluon Petit layouts, whose DeepSeek V4.1 MoE takes a static
+#   permutation of its 384 experts over the EP ranks: TokenSpeed "feat(dsv41): serve a static expert permutation
+#   under Gluon Petit" and "feat(moe): count a rank's own routed rows for an expert-owned exchange" (request r10-eplb);
+#   a TokenSpeed without them refuses either flag set for DeepSeek V4). Applied last; off (the default) adds no flag,
+#   so the argv, env and variant_id are unchanged; a set value is named at the end of variant and variant_id:
+#   RECIPE_EXPERT_LOAD_RECORD off (default) | on -> --expert-distribution-recorder-mode stat (per-layer, per-expert
+#                          routed-row counters; an EXPERT_LOAD profile, the gateway's POST /start_profile
+#                          {"activities": ["EXPERT_LOAD"], "output_dir": DIR} then /stop_profile, writes one
+#                          *.expert-load.pt a rank). Named expert_load_record=on
+#   RECIPE_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-expert-location FILE.pt: a pinned permutation
+#                          (physical_to_logical_map, `tokenspeed expert-placement --records DIR --algorithm
+#                          deepseek_refined --out FILE.pt`). Named expert_placement=sha256:<the file's SHA-256>
+#                          (the path is per host)
+#                          Either adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
+#                          placement and DeepSeek V4 takes static only), all after --ep-size's value; refused unless the
+#                          recipe's --moe-backend is gluon_petit
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -479,6 +496,7 @@ recipe_apply_variant() {
   recipe_apply_env_variant
   recipe_apply_monokernel_variant
   recipe_apply_observability_variant
+  recipe_apply_expert_placement_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -857,6 +875,28 @@ recipe_apply_observability_variant() {
   fi
 }
 
+# Expert-placement variants (see the header): RECIPE_VARIANT_PLACEMENT holds the variant items, named last.
+recipe_apply_expert_placement_variant() {
+  local record="${RECIPE_EXPERT_LOAD_RECORD:-off}" plan="${RECIPE_EXPERT_PLACEMENT:-trivial}" flags=() backend
+  RECIPE_VARIANT_PLACEMENT=()
+  case "${record}" in
+    off) ;;
+    on) flags+=(--expert-distribution-recorder-mode stat); RECIPE_VARIANT_PLACEMENT+=("expert_load_record=on") ;;
+    *) recipe_die "RECIPE_EXPERT_LOAD_RECORD=${record}: expected off or on" ;;
+  esac
+  if [[ "${plan}" != trivial ]]; then
+    [[ "${plan}" == *.pt && -f "${plan}" ]] ||
+      recipe_die "RECIPE_EXPERT_PLACEMENT=${plan}: expected trivial or an existing .pt placement file (tokenspeed expert-placement --out)"
+    flags+=(--init-expert-location "${plan}")
+    RECIPE_VARIANT_PLACEMENT+=("expert_placement=sha256:$(sha256sum "${plan}" | cut -d' ' -f1)")
+  fi
+  ((${#flags[@]} > 0)) || return 0
+  backend="$(recipe_get --moe-backend || true)"
+  [[ "${backend}" == gluon_petit ]] ||
+    recipe_die "RECIPE_EXPERT_LOAD_RECORD and RECIPE_EXPERT_PLACEMENT: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
+  recipe_insert_after --ep-size "${flags[@]}" --ep-dispatch-algorithm static
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -876,7 +916,7 @@ recipe_json() {
     "$(printf '%s\n' "${RECIPE_SERVER_ENV[@]}")" "${RECIPE_VARIANT_FUSION}" \
     "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
-      "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}")" \
+      "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
