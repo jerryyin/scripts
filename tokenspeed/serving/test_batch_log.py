@@ -697,3 +697,63 @@ def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_pee
     only = batch_log.round_rows(ev, T, T + 0.1, 6)
     assert len(only) == 2 and abs(only[0]["step_ms"] - 40.0) < 1e-3
     assert batch_log.ROUND_LAG == 1 and [r["ms"] is None for r in batch_log.dp_rounds(ev, lag=0)] == [False, False, True]
+
+
+def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds() -> None:
+    """Two ranks under the 10/16 gate. Round 0 is a Mix round in which rank 1's last prompt ends in a partial chunk and
+    its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so rounds 1-4 vote
+    from a blocker: all-blocked-empty-queue; from round 5 both ranks have work but the counter is no attempt point:
+    interval-wait) until the ALL point at counter 10 opens. The next drain keeps rank 1 empty for 16 rounds (every round
+    all-blocked, the ALL point at 10 failing) until the ANY point at 16. The last round follows a full-budget chunk on
+    both ranks (a resident chunk), so the ALL point at counter 0 passes from the lines, yet nobody extends:
+    opened-no-extend. Prompt tokens a Mix round: #new-token less 6 verify rows per decode row."""
+    lines, t, k = [], T, 0
+
+    def rnd(kinds, q1, tok1=2560, q0=5):
+        nonlocal t, k
+        for rank, kind, q, tok in ((0, kinds[0], q0, 2560), (1, kinds[1], q1, tok1)):
+            if kind == "Mix":
+                lines.append(batch(t + 0.001 * rank, "Mix", rank, new_seq=1, new_token=tok, running_req=11,
+                                   queue_req=q, cached_token=50000 if rank == 0 else 0))
+            else:
+                lines.append(batch(t + 0.001 * rank, "Decode", rank, running_req=10, queue_req=q))
+        t += 0.1
+        k += 1
+
+    rnd(("Mix", "Mix"), 0, tok1=1000)
+    for i in range(1, 11):
+        rnd(("Decode", "Decode"), 0 if i <= 3 else 1)
+    rnd(("Mix", "Mix"), 0, tok1=900)
+    for _ in range(16):
+        rnd(("Decode", "Decode"), 0)
+    rnd(("Mix", "Mix"), 1, tok1=2560)
+    rnd(("Decode", "Decode"), 1)
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window",
+                              f"{ts(T)},{ts(t + 1)}", "--verify-rows", "6", "--max-batch", "168", "--parts", "1",
+                              "--json"], capture_output=True, text=True, check=True)
+        text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window",
+                               f"{ts(T)},{ts(t + 1)}", "--verify-rows", "6"], capture_output=True, text=True,
+                              check=True).stdout
+    res = json.loads(out.stdout)
+    a = res["all"]
+    assert res["budget"] == 2560 and res["parts"] == []
+    assert a["rounds"] == 30 and a["classes"]["mixed"]["rounds"] == 3 and a["classes"]["decode_only"]["rounds"] == 27
+    causes = {name: v["rounds"] for name, v in a["causes"].items()}
+    assert causes == {"no-prefill-work": 0, "all-blocked-empty-queue": 4 + 16, "interval-wait": 6, "kv-watermark": 0,
+                      "batch-full": 0, "opened-no-extend": 1}
+    runs = a["decode_only_runs"]
+    assert runs["n"] == 2 and runs["ended_at"] == {"all": 1, "any": 1} and runs["length_hist"] == {"10": 1, "16": 1}
+    assert a["per_rank"]["1"]["sole_blocker_rounds"] == 20 and a["per_rank"]["0"]["blocked_decode_only_rounds"] == 0
+    pe = a["prompt_entry"]
+    assert pe["mix_decode_rows_median"] == 10
+    assert abs(pe["prompt_tokens_per_rank_per_mix_round"] - ((2560 - 60) * 3 + (1000 - 60) + (900 - 60) + (2560 - 60)) / 6) < 1e-9
+    assert a["per_rank"]["0"]["first_chunks_with_hit"] == 3 and a["per_rank"]["1"]["first_chunks_with_hit"] == 0
+    assert "| all-blocked-empty-queue | 20 |" in text and "ended at {'all': 1, 'any': 1}" in text
+    # waiting prompts above the 0.9 KV watermark do not vote: kv-watermark (the first round has no previous lines)
+    hi = [batch(T + 0.1 * i + 0.001 * r, "Decode", r, running_req=10, queue_req=2).replace(
+        "#queue-req", "page ratio: 0.95, #queue-req") for i in range(3) for r in (0, 1)]
+    kv = batch_log.gate_rounds(batch_log.parse_lines(hi), T, T + 1, parts=1)["all"]["causes"]
+    assert kv["kv-watermark"]["rounds"] == 2 and kv["no-prefill-work"]["rounds"] == 1
