@@ -25,7 +25,9 @@
 # ran ...`; the last one with a duration when there is one), so under torchrun, where every rank prints its
 # summary to the one log and two can run together on one line (`... in 188.07s (0:03:08)6 passed, ...`), it is
 # one rank's summary with the counts pytest printed. When the ranks' summaries (durations dropped) disagree, the
-# line adds ` (rank summaries differ: <A>; <B>...)` with each distinct one. TESTS_JOB_TIMEOUT (seconds per file,
+# line adds ` (rank summaries differ: <A>; <B>...)` with each distinct one. A rank's summary glued after other text
+# with no separator (`plugin.py:104` then `2 passed`: `plugin.py:1042 passed`) is not read (its count cannot be
+# split from the text before it); the line adds ` (<n> rank summary unreadable: glued to other output)`. TESTS_JOB_TIMEOUT (seconds per file,
 # default 1200; 3600 with --torchrun unless --collect-only) bounds each file. A relative <log-dir> is taken
 # from the caller's directory.
 # Under gpu-lease (GPU_LEASE_GRACE_FILE set) it touches the grace file every TESTS_JOB_GRACE_EVERY seconds
@@ -223,9 +225,16 @@ on_signal() { stopped=$1; if [ -n "$child" ]; then kill -"$1" "$child" 2>/dev/nu
 wait_child() { wrc=0; wait "$child" || wrc=$?; while kill -0 "$child" 2>/dev/null; do wrc=0; wait "$child" || wrc=$?; done; child=""; }
 # the last non-blank line of stdin, carriage returns read as line ends (progress bars)
 last_line() { tr '\r' '\n' | grep -av '^[[:space:]]*$' | tail -1; }
-# every pytest summary in a log, one per line, even when two ranks' summaries share a line
+# every pytest summary in a log, one per line, even when two ranks' summaries share a line. A summary starts a line or
+# follows a blank, "=", ")", "]", "%" or a duration's "<digit>s" (another rank's summary or progress glued before it),
+# never a ", " inside a summary;
+# a count glued to other text (one rank's "plugin.py:104" and another's "2 passed" read "plugin.py:1042 passed") is
+# not a summary: the digits cannot be split, so it is counted by unreadable() instead of misread.
 outcome='[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)'
-summaries() { grep -aoE "($outcome(, $outcome)*|no tests ran)( in [0-9]+(\.[0-9]+)?s( \([0-9]+:[0-9]{2}:[0-9]{2}\))?)?" "$1"; }
+summary_re="($outcome(, $outcome)*|no tests ran)( in [0-9]+(\.[0-9]+)?s( \([0-9]+:[0-9]{2}:[0-9]{2}\))?)?"
+summaries() { grep -aoP "(?<!, )(?:(?<![^\s=)\]%])|(?<=[0-9]s))$summary_re" "$1"; }
+# timed summary-like matches glued to other text (any match minus the anchored ones)
+unreadable() { echo $(( $(grep -aoE "$summary_re" "$1" | grep -ac ' in ') - $(summaries "$1" | grep -ac ' in ') )); }
 trap 'on_signal TERM' TERM
 trap 'on_signal INT' INT
 cd "$ts/tokenspeed-kernel"
@@ -269,6 +278,9 @@ for f in "$@"; do
     if [ "$np" -gt 0 ] && [ -n "$timed" ]; then
       counts=$(sed -E 's/ in [0-9.]+s.*$//' <<<"$timed" | LC_ALL=C sort -u)
       [ "$(wc -l <<<"$counts")" -le 1 ] || summary="$summary (rank summaries differ: $(paste -sd';' <<<"$counts" | sed 's/;/; /g'))"
+    fi
+    if [ "$np" -gt 0 ] && glued=$(unreadable "$log") && [ "$glued" -gt 0 ]; then
+      summary="$summary ($glued rank summary unreadable: glued to other output)"
     fi
   fi
   echo "$f$ranks$seltag rc=$rc $(( $(date +%s) - s ))s ${summary:-$(tail -1 "$log")} | $imports" | tee -a "$logd/results.txt"
