@@ -251,5 +251,60 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                     self.assertEqual(done.stdout, "")
 
 
+class ExpertPlacementVariantTest(unittest.TestCase):
+    """RECIPE_EXPERT_LOAD_RECORD and RECIPE_EXPERT_PLACEMENT (the port's own variants; no amd-tracking needed): off
+    changes nothing; set, the Gluon Petit layouts get the flags after --ep-size's value and the items last in
+    variant and variant_id; every other value and layout is refused."""
+
+    def test_off_adds_nothing_and_on_adds_the_flags_after_ep_size(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            plan = Path(name) / "plan.pt"
+            plan.write_bytes(b"pinned placement")
+            digest = "sha256:" + __import__("hashlib").sha256(b"pinned placement").hexdigest()
+            for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+                recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+                base = record(print_argv(recipe, {}))
+                off = record(print_argv(recipe, {"RECIPE_EXPERT_LOAD_RECORD": "off",
+                                                 "RECIPE_EXPERT_PLACEMENT": "trivial"}))
+                self.assertEqual(off, base, layout)
+                at = base["argv"].index("--ep-size") + 2
+                cases = [
+                    ({"RECIPE_EXPERT_LOAD_RECORD": "on"}, ["--expert-distribution-recorder-mode", "stat"],
+                     {"expert_load_record": "on"}),
+                    ({"RECIPE_EXPERT_PLACEMENT": str(plan)}, ["--init-expert-location", str(plan)],
+                     {"expert_placement": digest}),
+                    ({"RECIPE_EXPERT_LOAD_RECORD": "on", "RECIPE_EXPERT_PLACEMENT": str(plan)},
+                     ["--expert-distribution-recorder-mode", "stat", "--init-expert-location", str(plan)],
+                     {"expert_load_record": "on", "expert_placement": digest}),
+                ]
+                for env, flags, items in cases:
+                    with self.subTest(layout=layout, env=env):
+                        got = record(print_argv(recipe, env))
+                        self.assertEqual(got["argv"], base["argv"][:at] + flags
+                                         + ["--ep-dispatch-algorithm", "static"] + base["argv"][at:])
+                        self.assertEqual(got["variant"], {**base["variant"], **items})
+                        self.assertEqual(got["variant_id"], base["variant_id"]
+                                         + "".join(f",{k}={v}" for k, v in items.items()))
+                        self.assertEqual(got["env"], base["env"])
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [
+            (petit, {"RECIPE_EXPERT_LOAD_RECORD": "1"}, "RECIPE_EXPERT_LOAD_RECORD=1: expected off or on"),
+            (petit, {"RECIPE_EXPERT_PLACEMENT": "/nonexistent/plan.pt"}, "an existing .pt placement file"),
+            (petit, {"RECIPE_EXPERT_PLACEMENT": str(PORT)}, "an existing .pt placement file"),
+            (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_EXPERT_LOAD_RECORD": "on"},
+             "only under --moe-backend gluon_petit; this recipe uses auto"),
+            (PORT / "tokenspeed-dspark5-tp2ep1.sh", {"RECIPE_EXPERT_LOAD_RECORD": "on"},
+             "only under --moe-backend gluon_petit"),
+        ]
+        for recipe, env, says in cases:
+            with self.subTest(recipe=recipe.name, env=env):
+                done = print_argv(recipe, env)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(says, done.stderr)
+                self.assertEqual(done.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()
