@@ -384,3 +384,73 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+# A tokenspeed_kernel.benchmark.ci result (the fields read): per case its harness samples and the Proton profile's
+# kernels with their device-time p50.
+def bench_doc(scale: float) -> dict:
+    def case(cid, samples, kernels):
+        return {"id": cid, "result": {"status": "success", "samples_us": samples},
+                "profile": {"kernels": [{"name": n, "device_time_us": {"p50": p * scale}} for n, p in kernels]}}
+    return {"schema_version": 1, "cases": [
+        case("dsv41/rope_0", [10.0, 12.0, 11.0], [("attn_main", 8.0), ("attn_reduce", 1.0)]),
+        case("dsv41/rope_1", [20.0, 22.0, 21.0], [("attn_main", 18.0), ("attn_reduce", 2.0)]),
+        case("dsv41/rope_2", [30.0, 33.0], [("attn_main", 28.0)]),
+        {"id": "dsv41/failed", "result": {"status": "error", "samples_us": []}},
+    ]}
+
+
+def test_summarize_list_metric_list_sum_and_weighted_sum() -> None:
+    path = write("base.json", json.dumps(bench_doc(1.0)))
+    args = [str(path), "--rows-field", "cases", "--key", "id", "--metric", "result.samples_us",
+            "--list-sum", "attn=profile.kernels:device_time_us.p50:name~^attn_main$",
+            "--list-sum", "all=profile.kernels:device_time_us.p50", "--format", "json"]
+    rows = {r["id"]: r for r in json.loads(run_summarize(args))}
+    # a list-valued metric: each sample is one value
+    r0 = rows["dsv41/rope_0"]
+    assert (r0["result.samples_us_n"], r0["result.samples_us_median"], r0["result.samples_us_min"],
+            r0["result.samples_us_max"]) == (3, 11.0, 10.0, 12.0)
+    assert r0["attn_median"] == 8.0 and r0["all_median"] == 9.0 and r0["attn_n"] == 1
+    # no profile, no samples: not counted
+    f = rows["dsv41/failed"]
+    assert f["result.samples_us_n"] == 0 and f["attn_n"] == 0 and f["attn_median"] is None
+    # a step of 2 + 18 + 20 calls (terms of one name add up), the regexes each matching one case
+    step = ["--weighted-sum", "step=rope_0$*2", "--weighted-sum", "step=rope_2$*18", "--weighted-sum", "step=rope_1$*20"]
+    rows = {r["id"]: r for r in json.loads(run_summarize(args + step))}
+    s = rows["step"]
+    assert s["attn_median"] == 2 * 8.0 + 18 * 28.0 + 20 * 18.0 and s["attn_n"] == 1
+    assert s["result.samples_us_median"] == 2 * 11.0 + 18 * 31.5 + 20 * 21.0
+    assert s["result.samples_us_min"] == 2 * 10.0 + 18 * 30.0 + 20 * 20.0 and s["result.samples_us_n"] == 2
+    # two such summaries compared case by case and per step
+    head = write("head.json", json.dumps(bench_doc(0.5)))
+    tables = []
+    for label, p in (("base", path), ("head", head)):
+        out = write(f"{label}.csv", run_summarize([str(p)] + args[1:-2] + step))
+        tables += ["--table", f"{label}={out}"]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert rc.main(["compare", "--key", "id", "--metric", "attn", *tables, "--ratio", "head/base",
+                        "--format", "json"]) == 0
+    got = {r["key"][0]: r["ratios"]["head/base"] for r in json.loads(buf.getvalue())}
+    assert got["step"]["ratio"] == 0.5 and got["dsv41/rope_2"]["ratio"] == 0.5 and got["dsv41/failed"] is None
+    # refusals: a regex matching no case or several, a name that is a case, a bad spec, a name collision
+    for bad in (["--weighted-sum", "s=nothing*2"], ["--weighted-sum", "s=rope*2"],
+                ["--weighted-sum", "dsv41/rope_0=rope_1$*1"], ["--weighted-sum", "s=rope_1$"],
+                ["--list-sum", "x=profile.kernels"], ["--list-sum", "x=a:b:name"], ["--list-sum", "attn=a:b"],
+                ["--list-sum", "x=a:b:name~("]):
+        try:
+            run_summarize(args + bad)
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(f"{bad} accepted")
+    try:
+        run_summarize([str(path), "--rows-field", "cases", "--key", "id,result.status", "--metric", "result.samples_us",
+                       "--weighted-sum", "s=rope_1$*1"])
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("--weighted-sum with a two-column key accepted")
+    # without the options the output is that of the tool before them for a scalar metric
+    assert run_summarize([str(path), "--rows-field", "cases", "--key", "id", "--metric", "result.status"]).startswith(
+        "id,result.status_n,")
