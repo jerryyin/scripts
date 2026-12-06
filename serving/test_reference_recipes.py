@@ -372,8 +372,9 @@ class StartRuleTest(unittest.TestCase):
                 self.assertIn("Set GPU_IDS", done.stderr)
 
 
-# A stand-in image runtime: runtime.env exports HOME inside its rootfs (as prepare_runtime.py --kind image's does),
-# its Python finds an aiter package with prebuilt JIT modules, and the engine writes its environment and exits.
+# A stand-in image runtime: runtime.env names the image's home RT_HOME inside its rootfs and leaves HOME to the caller
+# (as prepare_runtime.py --kind image's does; home="HOME": an older runtime.env that exports HOME there), its Python
+# finds an aiter package with prebuilt JIT modules, and the engine writes its environment and exits.
 FAKE_RUNTIME_PYTHON = textwrap.dedent(
     """\
     #!/usr/bin/env bash
@@ -388,7 +389,7 @@ class StateDirStartTest(unittest.TestCase):
     """RECIPE_STATE_DIR on the start path: the runtime is only read; HOME, aiter's JIT directory and FlyDSL's cache
     are seeded once from it, without its toolchains and build trees, and every state variable points below it."""
 
-    def runtime(self, tmp: Path) -> Path:
+    def runtime(self, tmp: Path, home: str = "RT_HOME") -> Path:
         rootfs = tmp / "rt" / "rootfs"
         files = {
             "root/.cache/sglang/jit/gfx950/k.so": "jit", "root/.cache/sglang/rust_extensions/artifacts/a.so": "rust",
@@ -404,7 +405,7 @@ class StateDirStartTest(unittest.TestCase):
         python.write_text(FAKE_RUNTIME_PYTHON)
         python.chmod(0o755)
         env_file = tmp / "rt" / "runtime.env"
-        env_file.write_text(f"export RT_ROOTFS='{rootfs}'\nexport HOME='{rootfs}/root'\n"
+        env_file.write_text(f"export RT_ROOTFS='{rootfs}'\nexport {home}='{rootfs}/root'\n"
                             f"export CCACHE_DIR='{rootfs}/root/.cache/ccache'\nexport RT_PYTHON='{python}'\n")
         return rootfs
 
@@ -424,18 +425,24 @@ class StateDirStartTest(unittest.TestCase):
         return dict(line.split("=", 1) for line in (tmp / "env.out").read_text().splitlines() if "=" in line)
 
     def test_off_keeps_the_runtime_env(self) -> None:
-        with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name)
-            rootfs = self.runtime(tmp)
-            env = self.start(tmp)
-            self.assertEqual(env["HOME"], f"{rootfs}/root")
-            self.assertNotIn("AITER_JIT_DIR", env)
-            self.assertNotIn("recipe: state:", self.stderr)
+        for home in ("RT_HOME", "HOME"):
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                rootfs = self.runtime(tmp, home)
+                env = self.start(tmp, HOME=str(tmp / "caller"))
+                # the toolkit's runtime.env leaves the caller's HOME; an older one's HOME is the image's
+                self.assertEqual(env["HOME"], str(tmp / "caller") if home == "RT_HOME" else f"{rootfs}/root")
+                self.assertNotIn("AITER_JIT_DIR", env)
+                self.assertNotIn("recipe: state:", self.stderr)
 
     def test_on_seeds_once_and_reads_the_runtime_only(self) -> None:
-        with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name)
-            rootfs = self.runtime(tmp)
+        for home in ("RT_HOME", "HOME"):
+            with self.subTest(home=home), tempfile.TemporaryDirectory() as name:
+                self.seeds_once(Path(name), home)
+
+    def seeds_once(self, tmp: Path, home: str) -> None:
+        if True:
+            rootfs = self.runtime(tmp, home)
             before = self.snapshot(tmp / "rt")
             state = tmp / "state"
             env = self.start(tmp, RECIPE_STATE_DIR=str(state))
