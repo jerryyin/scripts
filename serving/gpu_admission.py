@@ -2953,11 +2953,17 @@ def span_verdict(verdict: dict, samples: list[dict], start_utc: str, end_utc: st
 
 
 def kv_layout(table: dict | None, recipe: str, recipe_env: Mapping[str, str]) -> str | None:
-    """The kv-capacity table's layout whose recipe and recipe_env equal the given ones (None: no entry)."""
+    """The kv-capacity table's layout whose recipe and recipe_env equal the given ones (None: no entry). The
+    variables a table names in pool_neutral_recipe_env (toolkit port addition: each with the measurement showing it
+    leaves the pool within tolerance, e.g. a log interval or a trace endpoint a job adds) are left out on both
+    sides, so a run that adds only them reads its configuration's layout; a table without it matches exactly."""
+    neutral = set((table or {}).get("pool_neutral_recipe_env") or {})
+
+    def kept(env: Mapping[str, str]) -> dict:
+        return {k: v for k, v in dict(env).items() if k not in neutral}
+
     for name, layout in (table or {}).get("layouts", {}).items():
-        if layout.get("recipe") == recipe and dict(layout.get("recipe_env", {})) == dict(
-            recipe_env
-        ):
+        if layout.get("recipe") == recipe and kept(layout.get("recipe_env", {})) == kept(recipe_env):
             return name
     return None
 

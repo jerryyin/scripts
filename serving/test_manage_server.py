@@ -337,6 +337,40 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertIn(f"--kv-table {HERE / 'config/kv-capacity/deepseek-v4.1-flash.json'}", job)
             self.assertIn("--kv-layout agentic-vllm-dep8-c1024", job)
 
+    def test_a_dp8_job_with_pool_neutral_overrides_checks_its_kv_pool_against_the_toolkits_layout(self) -> None:
+        """The campaign's DP8 chunk-2560 sharedaux configuration (its recipe and recipe_env as the toolkit's kv-capacity
+        layout repeats them) emitted with the overrides every campaign job adds (--recipe-env
+        RECIPE_DECODE_LOG_INTERVAL=1, --otlp-sink: RECIPE_OTLP_TRACES_ENDPOINT, RECIPE_TRACE_SAMPLE_RATIO) reads the
+        toolkit's table and layout (pool_neutral_recipe_env); an override the table does not name pool-neutral does not."""
+        layout = "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16"
+        table_path = HERE / "config/kv-capacity/deepseek-v4.1-flash.json"
+        entry = json.loads(table_path.read_text())["layouts"][layout]
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            config = tmp / f"{layout}.json"
+            config.write_text(json.dumps({
+                "schema_version": 1, "model": "deepseek-v4.1-flash", "gpu_count": 8, "recipe": entry["recipe"],
+                "recipe_env": entry["recipe_env"], "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+                "server": {"port": 31980, "health_path": "/readiness", "gpu_attribution": "placement"},
+                "clients": [{"name": "smoke", "kind": "smoke"}]}))
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            base = [sys.executable, str(PORT), "run", "--config", str(config), "--recipe-root", str(HERE / "recipes"),
+                    "--model-path", "/m", "--tokenspeed-source", str(AMD), "--run-dir", str(tmp / "run"),
+                    "--emit-job", str(tmp / "job.sh"), "--server-port", "32600", "--client", "smoke",
+                    "--recipe-env", "RECIPE_DECODE_LOG_INTERVAL=1", "--otlp-sink"]
+            done = subprocess.run(base, env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertIn(f"--kv-table {table_path}", job)
+            self.assertIn(f"--kv-layout {layout}", job)
+            self.assertIn("--server-env RECIPE_OTLP_TRACES_ENDPOINT=http://127.0.0.1:32604/v1/traces", job)
+            done = subprocess.run(base + ["--recipe-env", "RECIPE_EXPERT_LOAD_RECORD=on"], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertNotIn("--kv-layout", job)
+            self.assertNotIn(str(table_path), job)
+
     def test_amd_trackings_tokenspeed_dp2tp2_configurations_emit_jobs(self) -> None:
         """The port emits a TokenSpeed job for amd-tracking's DP2TP2 configurations (default recipe root), whose
         SMG_ZMQ_SOCKET_DIR is below the job's TMPDIR unless the environment sets one."""

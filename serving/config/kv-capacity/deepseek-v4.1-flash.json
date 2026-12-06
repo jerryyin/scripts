@@ -1,8 +1,14 @@
 {
   "schema_version": 1,
   "model": "deepseek-v4.1-flash",
-  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` (manage_server.py still reads amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE).",
+  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` and by `manage_server.py run --config` when it holds the configuration's layout (else amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE). Layouts bind to builds by ancestry (gpu_admission KV_CAPACITY_RULE): an entry applies to a TokenSpeed commit c when tokenspeed_from is an ancestor of c and c an ancestor of tokenspeed_through (git merge-base --is-ancestor in the --tokenspeed-source checkout; without one only the two named commits), so a range names one line of history; a history rewritten by a fold is another line and gets its own entry. A layout is found from a configuration's recipe and recipe_env; the variables in pool_neutral_recipe_env (each with its evidence) are left out of that match on both sides, so a run that adds only them (a job's --recipe-env, --otlp-sink) reads its configuration's layout.",
   "tolerance_gib": 0.5,
+  "pool_neutral_recipe_env": {
+    "RECIPE_DECODE_LOG_INTERVAL": "the engine's decode log line interval: host logging only. Every measured DP8 C=1024 point of TokenSpeed 8ff75853 and later ran with it at 1; f6e1f5d2's entry (without it) and 8ff75853's (with it) are both parents=61113",
+    "RECIPE_OTLP_TRACES_ENDPOINT": "the OTLP span exporter's endpoint (engine --otlp-traces-endpoint): host-side request spans; the same measured points as RECIPE_DECODE_LOG_INTERVAL, and its port differs per job",
+    "RECIPE_TRACE_SAMPLE_RATIO": "the OTLP span sampling ratio, with RECIPE_OTLP_TRACES_ENDPOINT: the same measured points",
+    "RECIPE_EXPERT_PLACEMENT": "a pinned static expert permutation (--init-expert-location FILE.pt --ep-dispatch-algorithm static): parents=61060 with it against 61062 without on TokenSpeed 9a2ef940 in one session (request r10-eplb-gpu, proxies p1 and p0): -2 parents, 6.2 MiB a rank, within tolerance_gib"
+  },
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
       "recipe": "tokenspeed-dspark5-dp2tp2.sh",
@@ -117,6 +123,30 @@
             "tokenspeed_from": "f6e1f5d2a72efbe67cdfe96c34462497f435ad74",
             "tokenspeed_through": "f6e1f5d2a72efbe67cdfe96c34462497f435ad74",
             "source": "measured deepseek-v4.1-flash agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 (campaign tools serving-config at 205939f8e38e4aca44cf757c214eb8dfe5bf5bdd): Cache profile parents=61113 x parent_bytes=3225600 B on all 8 DP ranks, unguarded start, TokenSpeed f6e1f5d2a72efbe67cdfe96c34462497f435ad74 (campaign dsv41-mi355-c64-384 run 20261204T025939Z-7a03da8c5f request r5-ep8 point r5-ep8-full-c1024 (client agentic-c1024), load window admissible (1769 samples, max gap 0.51 s))"
+          },
+          {
+            "kv_pool_gib_per_rank": 183.588,
+            "tokenspeed_from": "8ff7585305fe7639c60b1eda2fa4ac7ad7623c43",
+            "tokenspeed_through": "090f50e0d1650c25004fbc16fa9219894dab1a05",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 (campaign tools serving-config at 59f8899c63aeed038df0266f8d83609877aa8224, with the pool-neutral RECIPE_DECODE_LOG_INTERVAL=1, RECIPE_OTLP_TRACES_ENDPOINT, RECIPE_TRACE_SAMPLE_RATIO=1): Cache profile parents=61113 x parent_bytes=3225600 B on all 8 DP ranks, unguarded start, TokenSpeed 8ff7585305fe7639c60b1eda2fa4ac7ad7623c43 (campaign dsv41-mi355-c64-384 request r9-c-ts, kept point r9-c-ts-c1024, load window admissible); parents=61114 (183.591 GiB) at 80235a540d673a8d0738f84d54cf4f815d664289, whose tree 3b6e702ec9b0a49b1849006aaef11a9a210f85dc equals 090f50e0's (request r10-fix1, kept point r10-fix1-c1024, load window admissible). The range is the folded campaign line 8ff75853 -> ab647d32 -> 090f50e0 (ab647d32 bound by ancestry, not measured alone); the next commit, b2cf9fc6 (the Petit shared expert forked before the collective), takes 52 parents (160 MiB) a rank"
+          },
+          {
+            "kv_pool_gib_per_rank": 183.591,
+            "tokenspeed_from": "8ff7585305fe7639c60b1eda2fa4ac7ad7623c43",
+            "tokenspeed_through": "80235a540d673a8d0738f84d54cf4f815d664289",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 (campaign tools serving-config at 59f8899c63aeed038df0266f8d83609877aa8224, pool-neutral overrides as above): parents=61114 x 3225600 B on all 8 DP ranks, unguarded start, TokenSpeed 80235a540d673a8d0738f84d54cf4f815d664289, the line before the round-0010 fold (8ff75853 -> a22cecd3 -> 29649f28 -> 80235a54; campaign dsv41-mi355-c64-384 request r10-fix1, kept point r10-fix1-c1024, load window admissible)"
+          },
+          {
+            "kv_pool_gib_per_rank": 183.435,
+            "tokenspeed_from": "b2cf9fc60c3550bdf1ae56d6738dc1d8b9a5e51d",
+            "tokenspeed_through": "ef2d47b24995bc418f6a7d5332a92446fe8ff85b",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 (campaign tools serving-config at 59f8899c63aeed038df0266f8d83609877aa8224, pool-neutral overrides as above): parents=61062 x 3225600 B on all 8 DP ranks, unguarded start, TokenSpeed ef2d47b24995bc418f6a7d5332a92446fe8ff85b, the installed campaign head (campaign dsv41-mi355-c64-384 request r10-confirm, kept point r10-confirm-c1024, load window admissible); parents=61062 also at eca9e6d36eb05f31a0e36c50cafa5e2739fa79cf, whose tree 48309436d746b77bbe6e4c1cdbb40fa17de8fd72 equals b2cf9fc6's (request r10-fix2, proxy p1). The commits between b2cf9fc6 and ef2d47b2 on the folded line are bound by ancestry"
+          },
+          {
+            "kv_pool_gib_per_rank": 183.435,
+            "tokenspeed_from": "eca9e6d36eb05f31a0e36c50cafa5e2739fa79cf",
+            "tokenspeed_through": "9a2ef94093784928049d14ef2995f2b9b38e2c97",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 (campaign tools serving-config at 59f8899c63aeed038df0266f8d83609877aa8224, pool-neutral overrides as above): parents=61062 x 3225600 B on all 8 DP ranks, unguarded start, TokenSpeed 9a2ef94093784928049d14ef2995f2b9b38e2c97 (tree 85ade9175f722000ad060fb36014a39478d42b84, equal to ef2d47b2's), the line before the round-0010 fold (campaign dsv41-mi355-c64-384 request r10-eplb-gpu proxy p0, load window admissible); parents=61060 (183.429 GiB) with RECIPE_EXPERT_PLACEMENT (proxy p1 and kept point r10-eplb-c1024, load windows admissible); parents=61062 at eca9e6d3 (request r10-fix2, proxy p1)"
           }
         ],
         "guarded": []

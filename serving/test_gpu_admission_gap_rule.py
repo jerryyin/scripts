@@ -330,6 +330,59 @@ class RejudgeTest(unittest.TestCase):
                        "agentic-dp4ep4-petit-fp8-chunk4096-sharedaux-c128-mixed-gate10-16"):
             self.assertNotIn(layout, table["layouts"])
 
+    # The campaign's DP8 C=1024 layout on later builds, by line of history (KV_CAPACITY_RULE ancestry): commit, Cache
+    # profile parents measured there (or at a commit of the same tree), GiB per rank of its entry.
+    DP8_BUILDS = (
+        ("8ff7585305fe7639c60b1eda2fa4ac7ad7623c43", 61113, 183.588),  # r9-c-ts-c1024
+        ("090f50e0d1650c25004fbc16fa9219894dab1a05", 61114, 183.588),  # tree of 80235a54 (r10-fix1-c1024)
+        ("80235a540d673a8d0738f84d54cf4f815d664289", 61114, 183.591),  # r10-fix1-c1024, the pre-fold line
+        ("b2cf9fc60c3550bdf1ae56d6738dc1d8b9a5e51d", 61062, 183.435),  # tree of eca9e6d3 (r10-fix2 p1)
+        ("ef2d47b24995bc418f6a7d5332a92446fe8ff85b", 61062, 183.435),  # r10-confirm-c1024
+        ("eca9e6d36eb05f31a0e36c50cafa5e2739fa79cf", 61062, 183.435),  # r10-fix2 p1, the pre-fold line
+        ("9a2ef94093784928049d14ef2995f2b9b38e2c97", 61060, 183.435),  # r10-eplb-c1024 (with a placement)
+    )
+
+    def test_toolkit_kv_table_binds_the_dp8_layout_to_the_campaign_builds(self) -> None:
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        layout = self.EP_LAYOUTS[0][0]
+        for commit, parents, gib in self.DP8_BUILDS:
+            with self.subTest(commit=commit):
+                got = g.kv_expected(table, layout, "unguarded", commit)  # a range's own ends: no checkout needed
+                self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
+                check = g.kv_capacity_check({"cache_profiles": [{"parents": parents, "parent_bytes": 3225600}] * 8},
+                                            got)
+                self.assertEqual(check["status"], "match")
+        # a commit inside a range is bound by git ancestry in the --tokenspeed-source checkout: a synthetic line
+        with tempfile.TemporaryDirectory() as tmp:
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            heads = []
+            for n in range(3):
+                subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", str(n)], check=True)
+                heads.append(subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True,
+                                            check=True).stdout.strip())
+            ranged = {"layouts": {layout: {"expected": {"unguarded": [
+                {"kv_pool_gib_per_rank": 183.435, "tokenspeed_from": heads[0], "tokenspeed_through": heads[2]}]}}}}
+            self.assertEqual(g.kv_expected(ranged, layout, "unguarded", heads[1], tmp)["status"], "expected")
+            self.assertEqual(g.kv_expected(ranged, layout, "unguarded", heads[1])["status"], "no-expected-value")
+
+    def test_kv_layout_leaves_the_tables_pool_neutral_variables_out(self) -> None:
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        layout = self.EP_LAYOUTS[0][0]
+        entry = table["layouts"][layout]
+        self.assertEqual(sorted(table["pool_neutral_recipe_env"]), ["RECIPE_DECODE_LOG_INTERVAL", "RECIPE_EXPERT_PLACEMENT",
+                                                                   "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO"])
+        jobs = {**entry["recipe_env"], "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_TRACE_SAMPLE_RATIO": "1",
+                "RECIPE_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:34454/v1/traces"}  # r10-confirm-c1024's overrides
+        self.assertEqual(g.kv_layout(table, entry["recipe"], entry["recipe_env"]), layout)
+        self.assertEqual(g.kv_layout(table, entry["recipe"], jobs), layout)
+        self.assertEqual(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_EXPERT_PLACEMENT": "/p/plan.pt"}), layout)
+        self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_EXPERT_LOAD_RECORD": "on"}))
+        self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_PREFILL_CHUNK": "4096"}))
+        # a table without pool_neutral_recipe_env (amd-tracking's) matches exactly
+        exact = {k: v for k, v in table.items() if k != "pool_neutral_recipe_env"}
+        self.assertIsNone(g.kv_layout(exact, entry["recipe"], jobs))
+
     def test_rejudge_toolkit_kv_table_matches_a_synthetic_ep_point(self) -> None:
         table = SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json"
         commit = "f6e1f5d2a72efbe67cdfe96c34462497f435ad74"
