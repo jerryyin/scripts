@@ -369,6 +369,18 @@ def fake_server(engine):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path in ("/start_profile", "/stop_profile"):
+                # the control calls of drive --profile-activities: a stop writes one record a rank
+                engine.controls = getattr(engine, "controls", []) + [(self.path, body, time.time())]
+                if self.path == "/start_profile":
+                    engine.profile_dir = body["output_dir"]
+                else:
+                    for r in range(engine.ranks):
+                        Path(engine.profile_dir, f"p-DP{r}.expert-load.pt").write_bytes(b"x")
+                out = b'{"success": true}'
+                self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers()
+                self.wfile.write(out)
+                return
             job = engine.admit(self.headers["X-Correlation-ID"], body["prompt"], True if body.get("stream") else None)
             job[1].wait()
             if not body.get("stream"):
@@ -596,6 +608,46 @@ def test_drive_kinds_drives_only_the_named_kinds(tmp_path) -> None:
     assert list(json.loads((out / "proxy.json").read_text())["kinds"]) == ["dec-small"]
 
 
+def test_drive_profile_activities_frame_the_ramps_and_kinds(tmp_path) -> None:
+    """--profile-activities EXPERT_LOAD --profile-dir DIR: /start_profile after the fill, /stop_profile after the last
+    kind, both recorded as setup phases (measure ignores them), the files the stop wrote listed."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=1, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    common = ["drive", "--spec", str(sp), "--base-url", f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+              "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")), "--corpus", str(corpus)]
+    try:
+        try:  # the two options go together
+            step_proxy.main(common + ["--out", str(tmp_path / "bad"), "--profile-activities", "EXPERT_LOAD"])
+            raise AssertionError("--profile-activities without --profile-dir was accepted")
+        except SystemExit as exc:
+            assert exc.code == 2
+        out, prof = tmp_path / "out", tmp_path / "expert-load"
+        rc = step_proxy.main(common + ["--out", str(out), "--min-rounds", "20", "--min-hold-seconds", "1",
+                                       "--max-hold-seconds", "5", "--establish-timeout", "30", "--ramp-timeout", "30",
+                                       "--profile-activities", "EXPERT_LOAD", "--profile-dir", str(prof)])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    phases = json.loads((out / "phases.json").read_text())
+    assert rc == 0, phases["errors"]
+    assert [p["name"] for p in phases["phases"]] == ["bank", "route", "fill", "profile:start", "ramp:g0",
+                                                    "establish:dec-small", "kind:dec-small", "profile:stop"]
+    assert [(c[0], c[1]) for c in engine.controls] == [
+        ("/start_profile", {"activities": ["EXPERT_LOAD"], "output_dir": str(prof)}), ("/stop_profile", {})]
+    assert phases["phases"][3]["status"] == 200 and phases["phases"][3]["activities"] == ["EXPERT_LOAD"]
+    assert phases["phases"][-1]["files"] == ["p-DP0.expert-load.pt", "p-DP1.expert-load.pt"]
+    assert list(json.loads((out / "proxy.json").read_text())["kinds"]) == ["dec-small"]
+
+
 def test_a_failed_ramp_cancels_the_held_requests(tmp_path) -> None:
     """A ramp that cannot reach its composition (here a timeout of 0 s) ends the drive, and every decode request it
     held is cancelled (its stream closed), so none stays open in the server for the next client."""
@@ -625,6 +677,36 @@ def test_a_failed_ramp_cancels_the_held_requests(tmp_path) -> None:
     finally:
         engine.stop.set()
         srv.shutdown()
+
+def test_a_failed_ramp_still_stops_the_profile(tmp_path) -> None:
+    """--profile-activities on a drive whose ramp fails: /stop_profile is still posted, its phase saved."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [dict(spec["kinds"][2], name="dec-small", decode_requests_per_rank=2, decode_context_tokens=120)]
+    sp = tmp_path / "spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / "server.stderr.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = FakeEngine(log)
+    srv = fake_server(engine)
+    import pytest
+    out, prof = tmp_path / "out", tmp_path / "expert-load"
+    try:
+        with pytest.raises(SystemExit):
+            step_proxy.main(["drive", "--spec", str(sp), "--out", str(out), "--base-url",
+                             f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+                             "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")), "--corpus", str(corpus),
+                             "--no-fill", "--ramp-timeout", "0",
+                             "--profile-activities", "EXPERT_LOAD", "--profile-dir", str(prof)])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    assert [c[0] for c in engine.controls] == ["/start_profile", "/stop_profile"]
+    phases = json.loads((out / "phases.json").read_text())["phases"]
+    assert phases[-1]["name"] == "profile:stop" and phases[-1]["status"] == 200
+
 
 if __name__ == "__main__":
     import pytest
