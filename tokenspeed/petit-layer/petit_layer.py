@@ -101,6 +101,15 @@ STEP_TIMING_REL = "python/tokenspeed/runtime/utils/step_timing.py"
 STEP_TIMING_DIFF = HERE.parent / "step-timing" / "instrumentation.diff"
 
 
+def routing_label(args: dict) -> str:
+    """The rows' routing: the --routing name, and for counts the recorded layer and whether a placement routed it
+    (counts-L12, counts-L12-placed), so a trivial and a planned run of one load are separate keys."""
+    routing = args.get("routing", "test")
+    if routing == "counts":
+        return f"counts-L{args.get('count_layer')}" + ("-placed" if args.get("placement") else "")
+    return routing
+
+
 def record_rows(record: dict, source: str = "") -> list[dict]:
     """One row per profile x routing x mode x tokens x repetition of an output JSON (any version),
     for numerics/range_compare.py (summarize --key profile,mode,tokens_per_gpu --metric
@@ -111,7 +120,7 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
         for mode, t in r["timing_ms"].items():
             for k, rep in enumerate(t["per_repetition"]):
                 rows.append({
-                    "profile": record["profile"]["name"], "routing": args.get("routing", "test"),
+                    "profile": record["profile"]["name"], "routing": routing_label(args),
                     "seed": args.get("seed", 0), "mode": mode, "tokens_per_gpu": r["tokens_per_gpu"],
                     "active_ranks": r.get("active_ranks", record.get("world_size")),
                     "candidate": r.get("candidate", "petit"), "launched": r.get("launched", ""),
@@ -431,12 +440,22 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--iters", type=int, default=50, help="timed calls per repetition")
     ap.add_argument("--reps", type=int, default=3, help="timed repetitions (>= 3)")
     ap.add_argument("--mode", choices=("eager", "graph", "both"), default="both")
-    ap.add_argument("--routing", choices=("test", "uniform", "skew"), default="test",
+    ap.add_argument("--routing", choices=("test", "uniform", "skew", "counts"), default="test",
                     help="timed routing: the test's _routing (balanced over destination ranks, rank offset "
-                         "+seed), uniform random distinct experts per token (seeded), or skew: expert i of a "
+                         "+seed), uniform random distinct experts per token (seeded), skew: expert i of a "
                          "fixed global permutation drawn with weight (i+1)^-S (--skew), the same hot experts "
-                         "on every rank")
+                         "on every rank, or counts: expert e drawn with weight its recorded routes in layer "
+                         "--count-layer of --counts")
     ap.add_argument("--skew", type=float, default=0.5, help="exponent S of --routing skew")
+    ap.add_argument("--counts", nargs="+", default=None,
+                    help="with --routing counts: TokenSpeed expert load records (*.expert-load.pt of the "
+                         "EXPERT_LOAD profile, or directories of them; every rank's, summed)")
+    ap.add_argument("--count-layer", type=int, default=None,
+                    help="with --routing counts: the MoE layer whose recorded load is drawn")
+    ap.add_argument("--placement", default=None,
+                    help="with --routing counts: a .pt holding a permutation physical_to_logical_map "
+                         "[layers, experts] (tokenspeed expert-placement --out); each drawn expert is "
+                         "routed to the slot holding it in --count-layer, as the served router does")
     ap.add_argument("--stage2-tile", choices=STAGE2_TILES, default="petit",
                     help="force stage 2's tile: n256 or n128 (needs a TokenSpeed whose "
                          "MegaMoESolutionAdapter.Kernels takes stage2_n128); petit keeps Petit's own")
@@ -486,6 +505,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--active-ranks must be >= 1")
     if a.layers < 1:
         ap.error("--layers must be >= 1")
+    if (a.routing == "counts") != (a.counts is not None) or (a.routing == "counts") != (a.count_layer is not None):
+        ap.error("--routing counts needs --counts and --count-layer, which apply to it only")
+    if a.placement is not None and a.routing != "counts":
+        ap.error("--placement needs --routing counts")
     if a.marker_us is not None and (not a.stages or a.marker_us < 0):
         ap.error("--marker-us needs --stages and must be >= 0")
     if a.candidates is not None and a.candidates != "all":
@@ -601,6 +624,66 @@ def load_test(ts_src: Path):
             "closures_sha256": hashlib.sha256(closures.encode()).hexdigest(),
             "tolerance": test_tolerance(source)}
     return module, info
+
+
+def count_files(paths: list[str]) -> list[Path]:
+    """The record files of --counts: each file, and each directory's *.expert-load.pt, sorted."""
+    files = []
+    for path in map(Path, paths):
+        found = sorted(path.glob("*.expert-load.pt")) if path.is_dir() else [path]
+        if not found:
+            raise ValueError(f"{path} holds no *.expert-load.pt records")
+        files += found
+    return files
+
+
+def load_counts(paths: list[str]):
+    """[layers, experts] int64 routes, summed over TokenSpeed expert load records (files or directories
+    of *.expert-load.pt). Every rank's record counts its own tokens under attention DP."""
+    import torch
+    files = count_files(paths)
+    total = None
+    for f in files:
+        count = torch.load(f, weights_only=True)["logical_count"].to(torch.int64)
+        if total is not None and count.shape != total.shape:
+            raise ValueError(f"{f}: logical_count {tuple(count.shape)} != {tuple(total.shape)}")
+        total = count if total is None else total + count
+    return total
+
+
+def count_weight(counts, layer: int, experts: int):
+    """Draw weight of each expert in one layer: its recorded routes (an unrouted expert keeps a weight of
+    1e-6 of a route, so a token can still draw top_k distinct experts)."""
+    import torch
+    if counts.shape[1] != experts:
+        raise ValueError(f"the records route {counts.shape[1]} experts, the profile {experts}")
+    if not 0 <= layer < counts.shape[0]:
+        raise ValueError(f"--count-layer {layer} is outside the records' {counts.shape[0]} layers")
+    return counts[layer].to(torch.float64).clamp_min(1e-6)
+
+
+def placement_slots(path: str, layer: int, experts: int):
+    """[experts] int64: the slot holding each logical expert in one layer of a permutation placement."""
+    import torch
+    p2l = torch.load(path, weights_only=True)["physical_to_logical_map"].to(torch.int64)
+    if p2l.shape[1] != experts or not 0 <= layer < p2l.shape[0]:
+        raise ValueError(f"{path}: physical_to_logical_map {tuple(p2l.shape)} has no layer {layer} "
+                         f"of {experts} experts")
+    row = p2l[layer]
+    if not torch.equal(row.sort().values, torch.arange(experts)):
+        raise ValueError(f"{path}: layer {layer} is not a permutation of {experts} experts (replicas "
+                         "need more slots than Petit holds)")
+    slots = torch.empty(experts, dtype=torch.int64)
+    slots[row] = torch.arange(experts)
+    return slots
+
+
+def draw_counts(weight, slots, count: int, top_k: int, gen):
+    """[count, top_k] int64: each token's top_k distinct experts drawn with weight (count_weight), then each
+    mapped to the slot holding it (placement_slots) when slots is given."""
+    import torch
+    ids = torch.multinomial(weight.expand(count, -1), top_k, replacement=False, generator=gen)
+    return ids if slots is None else slots[ids]
 
 
 def routing_summary(ids, profile, ws):
@@ -980,6 +1063,15 @@ def main(argv=None) -> int:
         hops["producers_by_rank"] = prods
         return hops
 
+    recorded = slots = None
+    routing_inputs = {}
+    if a.routing == "counts":
+        recorded = count_weight(load_counts(a.counts), a.count_layer, profile.experts)
+        routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
+        if a.placement is not None:
+            slots = placement_slots(a.placement, a.count_layer, profile.experts)
+            routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
+
     def timed_routing(count):
         if a.routing == "test":
             return mod._routing(count, rank + a.seed, profile, ws, device)
@@ -992,6 +1084,8 @@ def main(argv=None) -> int:
             weight = torch.empty(profile.experts)
             weight[order] = torch.arange(1, profile.experts + 1, dtype=torch.float32) ** -a.skew
             new_ids = torch.multinomial(weight.expand(count, -1), profile.top_k, replacement=False, generator=gen)
+        elif a.routing == "counts":
+            new_ids = draw_counts(recorded, slots, count, profile.top_k, gen)
         else:
             new_ids = torch.rand((count, profile.experts), generator=gen).argsort(dim=1)[:, :profile.top_k]
         new_w = torch.softmax(torch.rand((count, profile.top_k), generator=gen), dim=1)
@@ -1242,6 +1336,7 @@ def main(argv=None) -> int:
                            "tokenspeed_kernel": str(Path(mod.tokenspeed_kernel.__file__).resolve())},
             "runtime": dist_timing.runtime_versions(),
             "args": {k: v for k, v in vars(a).items()},
+            **({"routing_inputs": routing_inputs} if routing_inputs else {}),
             "petit_capacity": state_capacity,
             "petit_switches": petit_switches(),
             "world_size": ws,
