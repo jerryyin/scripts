@@ -309,6 +309,65 @@ class ExpertPlacementVariantTest(unittest.TestCase):
             assert_refused(self, recipe, env, says)
 
 
+class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
+    """RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only and RECIPE_NVTX (the port's own values; no amd-tracking
+    needed): capture-only exports both TokenSpeed switches on a Gluon Petit layout with on's argv, named in variant
+    and variant_id; RECIPE_NVTX=on adds --enable-nvtx after --sampling-backend's value, named nvtx=on; off adds
+    nothing; other values and layouts are refused; the server never inherits either variable from the caller."""
+
+    def test_capture_only_exports_both_switches(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            on = record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on"}))
+            got = record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "capture-only"}))
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], on["argv"])
+                self.assertEqual(got["env"], {**on["env"], "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY": "1"})
+                self.assertEqual(got["variant"]["petit_shared_expert_aux_stream"], "capture-only")
+                self.assertEqual(got["variant_id"], on["variant_id"].replace(
+                    "petit_shared_expert_aux_stream=on", "petit_shared_expert_aux_stream=capture-only"))
+
+    def test_nvtx_adds_its_flag_only_when_on(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_NVTX": "off"})), base, layout)
+            got = record(print_argv(recipe, {"RECIPE_NVTX": "on"}))
+            argv = base["argv"]
+            at = argv.index("--sampling-backend") + 2
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], argv[:at] + ["--enable-nvtx"] + argv[at:])
+                self.assertEqual(got["variant"], {**base["variant"], "nvtx": "on"})
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",nvtx=on")
+                self.assertEqual(got["env"], base["env"])
+
+    def test_the_server_inherits_neither_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
+            stub.chmod(0o755)
+            env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                   "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY": "1", "TOKENSPEED_NVTX": "1",
+                   "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on"}
+            done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1\n", done.stdout)
+            self.assertNotIn("TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY", done.stdout)
+            self.assertNotIn("TOKENSPEED_NVTX", done.stdout)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = [
+            (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "capture-only"},
+             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: only the Gluon Petit MoE backend"),
+            (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh", {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "eager"},
+             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=eager: expected off, on or capture-only"),
+            (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_NVTX": "1"}, "RECIPE_NVTX=1: expected off or on"),
+        ]
+        for recipe, env, says in cases:
+            assert_refused(self, recipe, env, says)
+
+
 class PetitSubBatchVariantTest(unittest.TestCase):
     """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
     layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
