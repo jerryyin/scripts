@@ -415,6 +415,7 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
     reasons = collections.Counter()
     steps, rank_steps = [], collections.defaultdict(list)
     comp = collections.defaultdict(list)
+    rank_comp = collections.defaultdict(lambda: collections.defaultdict(list))
     for row in rows:
         if row["rank"] not in per_rank or row["step_ms"] is None:
             continue
@@ -423,6 +424,9 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
         reasons[why] += 1
         if row["kind"] == target["line"]:
             comp["decode_rows"].append(row["decode_rows"])
+            rank_comp[row["rank"]]["decode_rows"].append(row["decode_rows"])
+            if target["type"] != "decode" and row["prompt_tokens"] is not None:
+                rank_comp[row["rank"]]["prompt_tokens"].append(row["prompt_tokens"])
             if target["type"] != "decode":
                 comp["prompt_tokens"].append(row["prompt_tokens"])
                 if row.get("cached_token"):
@@ -438,7 +442,9 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
     return {"step_ms": summary(steps),
             "matched_rounds": matched, "rounds": total, "matched_fraction": matched / total if total else None,
             "per_rank": {str(r): {**v, "matched_fraction": v["matched"] / v["rounds"] if v["rounds"] else None,
-                                  "step_ms_median": statistics.median(rank_steps[r]) if rank_steps[r] else None}
+                                  "step_ms_median": statistics.median(rank_steps[r]) if rank_steps[r] else None,
+                                  **{f"{x}_median": statistics.median(rank_comp[r][x]) if rank_comp[r][x] else None
+                                     for x in ("decode_rows", "prompt_tokens")}}
                          for r, v in per_rank.items()},
             "min_matched_rounds_per_rank": min((v["matched"] for v in per_rank.values()), default=0),
             "reasons": dict(reasons),
@@ -494,6 +500,9 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
                             "stream": ph.get("stream"),
                             **{x: ph[x] for x in ("stream_requests_finished", "stream_prompt_tokens_median",
                                                   "stream_cached_share") if x in ph}, **res}
+        sm = (k.get("measured_step_ms") or {}).get("median")
+        kinds[k["name"]]["median_vs_spec"] = (res["step_ms"]["median"] / sm - 1.0
+                                              if sm and res["step_ms"].get("median") else None)
     wall = collections.OrderedDict()
     if lease_record:
         lw = lease_wait(lease_record)
@@ -1099,7 +1108,8 @@ def state_log():
 
 def render_result(res):
     lines = ["| kind | type | share | window s | matched / rounds | min matched a rank | step ms p10 | median | p90 "
-             "| mean | spec median | decode rows | prompt tokens | context |", "|" + "---|" * 14]
+             "| mean | spec median | vs spec | decode rows | decode rows by rank | prompt tokens | context |",
+             "|" + "---|" * 16]
     for name, k in res["kinds"].items():
         s, c = k["step_ms"], k["composition"]
         f = lambda v, d=1: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
@@ -1108,7 +1118,10 @@ def render_result(res):
             f"{k['rounds']} ({f(k['matched_fraction'], 3)}) | {k['min_matched_rounds_per_rank']} | {f(s.get('p10'))} | "
             f"{f(s.get('median'))} | {f(s.get('p90'))} | {f(s.get('mean'))} | "
             f"{f((k.get('spec_measured_step_ms') or {}).get('median'))} | "
-            f"{f(c.get('decode_rows', {}).get('median'), 0)} | {f(c.get('prompt_tokens', {}).get('median'), 0)} | "
+            f"{'-' if k.get('median_vs_spec') is None else format(100 * k['median_vs_spec'], '+.1f') + ' %'} | "
+            f"{f(c.get('decode_rows', {}).get('median'), 0)} | "
+            f"{', '.join(f(v.get('decode_rows_median'), 0) for _, v in sorted(k['per_rank'].items(), key=lambda x: int(x[0])))} | "
+            f"{f(c.get('prompt_tokens', {}).get('median'), 0)} | "
             f"{f(c.get('context_tokens', {}).get('median'), 0)} |")
     lines.append("")
     lines.append("| phase | seconds |")
