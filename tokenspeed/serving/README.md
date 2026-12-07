@@ -397,8 +397,8 @@ profile to another rank count (busiest and least busy kept). A mixed kind's opti
 `e2e_decompose.py --step-kinds-split-extend`, in the same busiest-first order) marks the ranks that carry a prompt chunk
 (1) and those that only decode (0) (`kind_extend_by_rank`): drive starts the kind's stream on the extending ranks only,
 and a round matches when its rank writes its own line (Mix or Decode) and exactly `extend_ranks` ranks extend.
-`fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024, from
-round 9's step table), the tests' input.
+`fixtures/step-proxy/provisional-dep8-spec.json` is a provisional DEP8 spec (TokenSpeed `8ff75853`, C=1024; its
+`provisional` field says where its numbers come from), the tests' input.
 
 - `drive --spec SPEC --out DIR --tokenizer CKPT (--corpus PATH | --bank agentx)` runs as a measured client of `manage_server.py run`
   (`SERVER_BASE_URL`, `MANAGE_SERVER_STATE_FILE`'s `stderr_log`), against a server started with the full run's
