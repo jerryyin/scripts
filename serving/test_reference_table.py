@@ -262,6 +262,22 @@ class FailedPoint(unittest.TestCase):
         return subprocess.run(["bash", str(HERE / "keep_point.sh"), *argv], text=True,
                               capture_output=True, check=check)
 
+    def test_files_mode_keeps_named_files_with_their_sums(self):
+        """--files keeps a reduction-only directory (trace reductions with no run of their own)."""
+        with scratch() as root:
+            a, b = root / "a" / "ts-trace.json", root / "b" / "vllm-trace.json"
+            for f, text in ((a, "{}\n"), (b, "[]\n")):
+                f.parent.mkdir(parents=True)
+                f.write_text(text)
+            done = self.keep("--files", str(root / "kept"), str(a), str(b))
+            self.assertIn("2 files", done.stdout)
+            sums = (root / "kept" / "SHA256SUMS").read_text().splitlines()
+            self.assertEqual([line.split()[1] for line in sums], ["./ts-trace.json", "./vllm-trace.json"])
+            for refused in ((str(root / "kept"), str(a)), (str(root / "x"), str(root / "a")),
+                            (str(root / "y"), str(a), str(a)), (str(root / "z"),)):
+                self.assertEqual(self.keep("--files", *refused, check=False).returncode, 2, refused)
+            self.assertFalse((root / "x").exists() or (root / "y").exists())
+
     def test_failed_point_is_kept_and_listed_not_admissible(self):
         with scratch() as root:
             run, rec = self.make_run(root)
