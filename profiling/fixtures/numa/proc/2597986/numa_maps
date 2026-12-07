@@ -1,0 +1,2 @@
+7f0000000000 default anon=54000000 N0=447377 N1=54049729 kernelpagesize_kB=4
+7f3000000000 default huge anon=24 N1=24 kernelpagesize_kB=2048

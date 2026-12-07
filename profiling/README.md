@@ -22,6 +22,8 @@ profiling/
 ├── test_dist_timing.py   # non-GPU unit tests for its statistics and argument helpers (pytest)
 ├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
+├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
+├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
 └── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls (pytest)
 ```
@@ -130,6 +132,20 @@ profiling/
   (the admission samples' `own` processes carry the same `pgid`). py-spy is `$PY_SPY`, else the one on
   `PATH` (`--py-spy` overrides both); attaching needs CAP_SYS_PTRACE, or root with
   `kernel.yama.ptrace_scope` at most 1.
+- `numa_placement.py gpus [--json]` and `numa_placement.py procs (--pgid PGID | --pid PID | --cmdline-regex RE)...
+  [--json]` — where a GPU job sits on the host's NUMA nodes, read live (`--sys-root`, `--proc-root` read another
+  tree). `gpus`: per GPU in HIP ordinal order (`serving/gpu_admission.py` `gpu_id_map`, the one ordinal mapping),
+  its KFD node, gpu_id and PCI address (the KFD node's `domain` and `location_id`), its DRM card and that PCI
+  device's `numa_node` and `local_cpulist` (flagged when the list is not its node's `cpulist`), every host node's
+  `cpulist`, `kernel.numa_balancing`, `vm.zone_reclaim_mode` and the caller's `HIP_VISIBLE_DEVICES`; run it inside
+  the job's lease. `procs`: per selected process (the members of `--pgid`, `--pid`, filtered by `--cmdline-regex`
+  over cmdline and comm, or the regex alone over every process) its main thread's `Cpus_allowed_list` and the
+  node holding it (`cpu_node`), its pages per node summed from `/proc/PID/numa_maps` (and bytes by each mapping's
+  `kernelpagesize_kB`), the share on `cpu_node`, and its threads grouped by `Cpus_allowed_list` with their names;
+  exit 1 when nothing matches. For a TokenSpeed server's ranks, `--cmdline-regex 'tokenspeed::scheduler'` or the
+  `--pgid` of its `server.json` `process_group`, while it serves. `serving/manage_server.py`'s host-memory record
+  (`gpu_numa_nodes`, each node's meminfo) is taken before the start and judges memory; this reads where the
+  running processes' CPUs and pages are.
 - `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
   and scratch usage.
 - `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process
@@ -253,5 +269,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py -q    # no GPU required
 ```
