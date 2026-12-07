@@ -3081,9 +3081,13 @@ def derived_dist_init_addr(
     server_port: int | None, default_port: int, server_env: dict[str, str], resolved: dict
 ) -> str | None:
     """The DIST_INIT_ADDR a --server-port override gives the job (DIST_INIT_PORT_OFFSET), or None: no override,
-    the override equals the configuration's port, the configuration sets DIST_INIT_ADDR, or the recipe's
-    argv has no --dist-init-addr (no attention DP)."""
+    the override equals the configuration's port, the configuration sets DIST_INIT_ADDR, the job names the
+    rendezvous itself (RECIPE_DIST_INIT_ADDR=HOST:PORT, which the toolkit's TokenSpeed recipes take in place of
+    DIST_INIT_ADDR: so a port block above the server port holds it, where port - 90 may lie outside the block),
+    or the recipe's argv has no --dist-init-addr (no attention DP)."""
     if server_port is None or server_port == default_port or "DIST_INIT_ADDR" in server_env:
+        return None
+    if server_env.get("RECIPE_DIST_INIT_ADDR", "default") != "default":
         return None
     if "--dist-init-addr" not in (resolved.get("argv") or []):
         return None

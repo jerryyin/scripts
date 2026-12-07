@@ -364,6 +364,13 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertIn(f"--kv-table {table_path}", job)
             self.assertIn(f"--kv-layout {layout}", job)
             self.assertIn("--server-env RECIPE_OTLP_TRACES_ENDPOINT=http://127.0.0.1:32604/v1/traces", job)
+            # the job's own rendezvous in its port block replaces the derived server port - 90
+            done = subprocess.run(base + ["--recipe-env", "RECIPE_DIST_INIT_ADDR=127.0.0.1:32610"], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertNotIn("DIST_INIT_ADDR=127.0.0.1:32510", job)
+            self.assertIn("--server-env RECIPE_DIST_INIT_ADDR=127.0.0.1:32610", job)
             done = subprocess.run(base + ["--recipe-env", "RECIPE_PREFILL_SINGLE_ROUND=on"], env=env, text=True,
                                   capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
