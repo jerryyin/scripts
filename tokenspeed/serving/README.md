@@ -134,7 +134,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   budget). Every decode-only round (no rank extends) gets one cause (`GATE_CAUSES`): `no-prefill-work`,
   `all-blocked-empty-queue` (a decoding rank without work fails the ALL vote), `interval-wait` (every decoding rank
   has work, the round is no attempt point), `kv-watermark`, `batch-full` (a rank at `--max-batch`) or
-  `opened-no-extend`. Per window and per `--parts` slice: rounds and seconds of mixed, decode-only and stall (> 1 s)
+  `opened-no-extend`. Per window and per `--parts` slice: rounds and seconds of mixed, decode-only and stall
+  (`--stall-ms`, default 1000; at a large prefill chunk a full-budget round itself takes over 1 s, so set it above that)
   rounds, decode-only time per cause, decode-only runs (length histogram, ended at an ALL or ANY point), per rank the
   share of rounds it decoded without prefill work, the decode-only rounds it (alone) blocked, medians of
   `#queue-req`, present requests (`#running-req + #queue-req`) and `#running-req`, first chunks with a prefix hit

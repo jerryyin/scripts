@@ -2826,7 +2826,8 @@ def main():
     sk.add_argument("--step-kinds-mix-edges", default=",".join(map(str, STEP_KIND_MIX_EDGES)),
                     help="mixed bins: edges of the median decode requests per rank")
     sk.add_argument("--step-kinds-stall-ms", type=float, default=1000.0,
-                    help="a round longer than this is a stall, not a step (no kind)")
+                    help="a round longer than this is a stall, not a step (no kind); at a large prefill chunk a "
+                         "full-budget Mix round itself takes over 1 s, so set it above that")
     sk.add_argument("--step-kinds-context-age-s", type=float, default=300.0,
                     help="a Mix line's context comes from the rank's Decode lines no further than this away (else none)")
     sk.add_argument("--step-kinds-coverage", type=float, default=0.95, help="share of rank time the kinds cover")

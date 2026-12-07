@@ -733,6 +733,39 @@ def test_rounds_petit_sub_batch_counts_the_calls_every_rank_agrees_on() -> None:
     assert refused.returncode == 2 and "--verify-rows" in refused.stderr
 
 
+def test_gate_stall_ms_sets_the_stall_class_threshold() -> None:
+    """A full-budget Mix line followed by a 1.2 s round (a large prefill chunk) among 0.1 s decode rounds: under the
+    default 1 s threshold that round is a stall and its time leaves its class; with --stall-ms 2000 it counts in its
+    class again. A threshold that is not positive is refused."""
+    lines, t = [], T
+    for i in range(12):
+        for rank in (0, 1):
+            if i == 5:
+                lines.append(batch(t + 0.001 * rank, "Mix", rank, new_seq=1, new_token=32512, running_req=11,
+                                   queue_req=1))
+            else:
+                lines.append(batch(t + 0.001 * rank, "Decode", rank, running_req=10, queue_req=0))
+        t += 1.2 if i == 5 else 0.1
+    events = batch_log.parse_lines(lines)
+    default = batch_log.gate_rounds(events, T, t, parts=1)
+    wide = batch_log.gate_rounds(events, T, t, parts=1, stall_ms=2000.0)
+    assert default["stall_ms"] == 1000.0 and wide["stall_ms"] == 2000.0
+    d, w = default["all"]["classes"], wide["all"]["classes"]
+    assert d["stall"]["rounds"] == 1 and w["stall"]["rounds"] == 0 and w["stall"]["s"] == 0
+    assert d["mixed"]["rounds"] == w["mixed"]["rounds"] == 1
+    assert abs(d["stall"]["s"] - 1.2) < 1e-3 and abs(w["decode_only"]["s"] - d["decode_only"]["s"] - 1.2) < 1e-3
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "server.stderr.log"
+        log.write_text("".join(lines))
+        argv = [sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window", f"{ts(T)},{ts(t)}",
+                "--parts", "1", "--json"]
+        cli = json.loads(subprocess.run(argv + ["--stall-ms", "2000"], capture_output=True, text=True,
+                                        check=True).stdout)
+        refused = subprocess.run(argv + ["--stall-ms", "0"], capture_output=True, text=True)
+    assert cli["stall_ms"] == 2000.0 and cli["all"]["classes"]["stall"]["rounds"] == 0
+    assert refused.returncode == 2 and "--stall-ms 0" in refused.stderr
+
+
 def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds() -> None:
     """Two ranks under the 10/16 gate. Round 0 is a Mix round in which rank 1's last prompt ends in a partial chunk and
     its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so rounds 1-4 vote
