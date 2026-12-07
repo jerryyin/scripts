@@ -13,8 +13,10 @@
 # and the rank host variants (RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL, RECIPE_GC_GEN0_THRESHOLD;
 # recipe_apply_host_variant, its own header group, and its item in recipe_json), the eight-wave selected
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
-# recipe_json) and the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
-# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json),
+# recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
+# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
+# fraction (RECIPE_GPU_MEMORY_UTILIZATION; recipe_apply_memory_variant, its own header group, and its item in
+# recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -371,6 +373,13 @@
 #                          so the widest row's last CTAs wait half as long; the same logits bits. Read once at import
 #                          (same file, "perf(dsv41): opt-in balanced gfx950 CSA2 Full scoring for decode rows").
 #                          Named index_balanced_score=on, after index_balanced_select
+#   Device-memory variant (toolkit port only; on every layout):
+#   RECIPE_GPU_MEMORY_UTILIZATION default | F -> --gpu-memory-utilization F in place of the baseline's 0.9: the
+#                          fraction of each GPU's memory the server may take, model weights and KV pool included,
+#                          so a lower F leaves the rest for transients (a large prefill chunk's activations,
+#                          kernel scratch) and shrinks the KV pool (server_args.py --gpu-memory-utilization). F is
+#                          a decimal in (0, 1), written 0.NN (for example 0.85); named gpu_memory_utilization=F,
+#                          last. A KV-capacity table entry measured at 0.9 does not hold for another F
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -581,6 +590,7 @@ recipe_apply_variant() {
   recipe_apply_host_variant
   recipe_apply_selected_waves_variant
   recipe_apply_index_balanced_variant
+  recipe_apply_memory_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -1062,6 +1072,17 @@ recipe_apply_index_balanced_variant() {
     RECIPE_VARIANT_INDEX_BALANCE
 }
 
+# Device-memory variant (see the header): RECIPE_VARIANT_MEMORY holds its item, named last.
+recipe_apply_memory_variant() {
+  local fraction="${RECIPE_GPU_MEMORY_UTILIZATION:-default}"
+  RECIPE_VARIANT_MEMORY=()
+  [[ "${fraction}" == default ]] && return 0
+  [[ "${fraction}" =~ ^0\.[0-9]*[1-9]$ ]] ||
+    recipe_die "RECIPE_GPU_MEMORY_UTILIZATION=${fraction}: expected 'default' or a decimal in (0, 1) such as 0.85, with no trailing zero"
+  recipe_set --gpu-memory-utilization "${fraction}"
+  RECIPE_VARIANT_MEMORY+=("gpu_memory_utilization=${fraction}")
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1083,7 +1104,7 @@ recipe_json() {
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
-      "${RECIPE_VARIANT_INDEX_BALANCE[@]}")" \
+      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys

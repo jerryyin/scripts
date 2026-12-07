@@ -556,6 +556,43 @@ class IndexBalancedVariantTest(unittest.TestCase):
                                    f"{knob}={value}: expected off or on")
 
 
+class MemoryVariantTest(unittest.TestCase):
+    """RECIPE_GPU_MEMORY_UTILIZATION (the port's own variant; no amd-tracking needed): a fraction replaces the
+    baseline's --gpu-memory-utilization 0.9 on every layout, named last in variant and variant_id (after the indexer
+    balance variants); unset or default changes nothing; a value that is not a decimal in (0, 1) is refused."""
+
+    def test_a_fraction_replaces_the_baseline_value_and_is_named_last(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_GPU_MEMORY_UTILIZATION": "default"})), base, layout)
+            at = base["argv"].index("--gpu-memory-utilization")
+            self.assertEqual(base["argv"][at + 1], "0.9")
+            got = record(print_argv(recipe, {"RECIPE_GPU_MEMORY_UTILIZATION": "0.85"}))
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], base["argv"][:at + 1] + ["0.85"] + base["argv"][at + 2:])
+                self.assertEqual(got["env"], base["env"])
+                self.assertEqual(got["variant"], {**base["variant"], "gpu_memory_utilization": "0.85"})
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",gpu_memory_utilization=0.85")
+
+    def test_after_the_indexer_balance_variants(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PREFILL_CHUNK": "32512", "RECIPE_PETIT_SUB_BATCH": "2560", "RECIPE_SELECTED_WAVES": "on",
+               "RECIPE_INDEX_BALANCED_SCORE": "on"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"}))
+        self.assertTrue(base["variant_id"].endswith(",selected_waves=on,index_balanced_score=on"), base["variant_id"])
+        self.assertEqual(got["variant_id"], base["variant_id"] + ",gpu_memory_utilization=0.85")
+        self.assertEqual(got["env"], base["env"])
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        for layout in ("dp2tp2", "dp8ep8-petit"):
+            for value in ("1", "1.0", "0", "0.0", "0.80", ".85", "85", "0.9x"):
+                assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh",
+                               {"RECIPE_GPU_MEMORY_UTILIZATION": value},
+                               f"RECIPE_GPU_MEMORY_UTILIZATION={value}: expected 'default' or a decimal in (0, 1)")
+
+
 class PetitSubBatchVariantTest(unittest.TestCase):
     """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
     layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
