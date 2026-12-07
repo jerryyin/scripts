@@ -295,6 +295,15 @@ class OtlpSinkTest(unittest.TestCase):
             self.assertIn("| spans no AIPerf record joins | smoke 1, cancelled 1, other 0;", text)
             self.assertIn("| profiling: span first_token - AIPerf start - AIPerf TTFT (ms) | median -0.50 [p10 -0.70, "
                           "p90 -0.30] (n 2) |", text)
+            self.assertNotIn("queue_ms", t)  # the parts only with --parts
+            parted = json.loads(subprocess.run([sys.executable, str(SINK), "join", "--point", str(point), "--json",
+                                                "--parts"], capture_output=True, text=True, check=True).stdout)
+            pt = parted["aiperf"]["timing_ms"]["profiling"]
+            self.assertEqual({k: pt[k]["n"] for k in ("queue_ms", "prefill_ms", "first_token_ms", "decode_ms")},
+                             {"queue_ms": 2, "prefill_ms": 2, "first_token_ms": 2, "decode_ms": 2})
+            self.assertAlmostEqual(pt["decode_ms"]["median"], 1400.0, places=3)  # first_token to the span's end
+            self.assertEqual(pt["queue_ms"], t["scheduled_after_start_ms"])
+            self.assertEqual({k: v for k, v in pt.items() if k in t}, t)  # the rest unchanged
             (point / "server.stderr.log").write_text(log.replace(f" {c(3, 'dp_rank')}{c(2, '=')}1", ""))
             norank = json.loads(subprocess.run([sys.executable, str(SINK), "join", str(point / "otlp-traces.jsonl"),
                                                 "--log", str(point / "server.stderr.log"), "--json"],
