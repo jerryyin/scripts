@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # keep_point.sh [--failed REASON] [--emit FILE] RUN_DIR REC_DIR MEASURE DEST [EXTRA_FILE ...]
+# keep_point.sh --files DEST FILE [FILE ...]
 #
 # Keep one measured point for later rounds: copy what a manage_server.py run directory (RUN_DIR)
 # and its locked-job.sh record directory (REC_DIR) hold for client MEASURE (e.g. agentic-c1) into
@@ -40,7 +41,30 @@
 # run.json's status, or "not-started" without run.json, the normally required files that were absent),
 # which marks the point failed:
 # reference_table.py --position lists it as a repetition that is not admissible, with the reason.
+#
+# --files DEST FILE... keeps files that are no run's point (for example kernel_components.py --trace
+# reductions of another request's traces): each FILE is copied into DEST under its own name, and
+# DEST/SHA256SUMS written the same way. Refused (exit 2, nothing written): an existing DEST, a FILE that
+# is not a regular file, two FILEs with one name, a FILE named SHA256SUMS.
 set -euo pipefail
+if [ "${1:-}" = --files ]; then
+  [ $# -ge 3 ] || { echo "keep_point: --files needs DEST and at least one FILE" >&2; exit 2; }
+  dest=$(realpath -m -- "$2"); shift 2
+  [ ! -e "$dest" ] || { echo "keep_point: $dest exists" >&2; exit 2; }
+  declare -A seen=()
+  for f in "$@"; do
+    [ -f "$f" ] || { echo "keep_point: --files $f is not a regular file" >&2; exit 2; }
+    b=$(basename -- "$f")
+    [ "$b" != SHA256SUMS ] || { echo "keep_point: --files $f: SHA256SUMS is written here" >&2; exit 2; }
+    [ -z "${seen[$b]:-}" ] || { echo "keep_point: --files $f and ${seen[$b]} share the name $b" >&2; exit 2; }
+    seen[$b]=$f
+  done
+  mkdir -p "$dest"
+  for f in "$@"; do cp -p "$f" "$dest/"; done
+  (cd "$dest" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+  echo "keep_point: $(($(wc -l < "$dest/SHA256SUMS"))) files in $dest"
+  exit 0
+fi
 failed=
 if [ "${1:-}" = --failed ]; then
   [ $# -ge 2 ] && [ -n "$2" ] || { echo "keep_point: --failed needs a REASON" >&2; exit 2; }
