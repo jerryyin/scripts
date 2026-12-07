@@ -238,6 +238,56 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(state["status"], "host-memory-stalled")
         self.assertIn("utc_offset", run["server_time_zone"])
 
+    def test_a_load_stalled_by_a_crash_is_a_failed_start_not_a_requeue(self) -> None:
+        """Round 0012's r12-smoke: every rank raised a ValueError during the load and the group stopped growing; the
+        stall watch called it host-memory-stalled (exit 76, re-queued). The same stall with a traceback in the
+        server's stderr log since the spawn is a failed start: exit 1, the exception line recorded."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            write_topology(topology)
+            processes.mkdir()
+            proc.mkdir()
+            (proc / "meminfo").write_text(f"MemTotal: {3170 * GB // 1024} kB\nMemAvailable: {2000 * GB // 1024} kB\n")
+            write_nodes(tmp / "nodes", {0: 900 * GB, 1: 51 * GB}, file_pages=900 * GB)
+            # an earlier start's traceback in the same log is not this start's
+            (tmp / "e.log").write_text("Traceback (most recent call last):\nOSError: an earlier start\n")
+            command = tmp / "server.sh"
+            command.write_text("#!/usr/bin/env bash\n: \"$GPU_IDS\"\n"
+                               "printf '[rank3]: Traceback (most recent call last):\\n[rank3]:   File \"prefill.py\", "
+                               "line 494, in forward\\n[rank3]: ValueError: q must be smaller than 2 GiB\\n' >&2\n"
+                               "exec sleep 60\n")
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file", str(tmp / "s.json"),
+                 "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"), "--run-dir", str(tmp / "run"),
+                 "--health-url", "http://127.0.0.1:9/health", "--timeout-seconds", "40", "--poll-seconds", "0.2",
+                 "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root", str(proc),
+                 "--gpu-count", "8", "--gpu-ids", "4", "5", "--gpu-poll-seconds", "0.1", "--gpu-timeout-seconds", "1",
+                 "--stop-grace-seconds", "5", "--host-memory-need-bytes", "207758032400",
+                 "--host-memory-stall-seconds", "2", "--node-root", str(tmp / "nodes"), "--execute"],
+                env=env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(done.returncode, 1, done.stderr[-2000:])
+            run = json.loads((tmp / "run" / "run.json").read_text())
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["error"], "RuntimeError: server died during startup: "
+                                       "[rank3]: ValueError: q must be smaller than 2 GiB")
+        self.assertTrue(run["stop"]["process_group_empty"])
+
+    def test_startup_exception_reads_only_what_the_log_gained(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            log = Path(name) / "e.log"
+            log.write_text("Traceback (most recent call last):\n  File \"x.py\", line 1\nOSError: old\n")
+            offset = log.stat().st_size
+            self.assertIsNone(self.m.startup_exception(log, offset))
+            self.assertEqual(self.m.startup_exception(log, 0), "OSError: old")
+            with log.open("a") as stream:
+                stream.write("INFO loading\nTraceback (most recent call last):\n  File \"KeyError: in a path.py\"\n"
+                             "torch.AcceleratorError: CUDA error: too many resources requested for launch\n")
+            self.assertEqual(self.m.startup_exception(log, offset),
+                             "torch.AcceleratorError: CUDA error: too many resources requested for launch")
+            self.assertIsNone(self.m.startup_exception(Path(name) / "missing.log", 0))
+
     def test_the_time_zone_is_the_servers_tz(self) -> None:
         import datetime
         import zoneinfo

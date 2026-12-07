@@ -57,7 +57,9 @@ owner of server start/stop and of the serving job. Its differences from that fil
   each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
   start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
   under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
-  caller to re-queue.
+  caller to re-queue. A load that stalls because the server crashed (its stderr log gained a Python traceback since
+  the spawn) is a failed start instead (status failed, error "server died during startup: <exception line>", exit 1),
+  never re-queued.
 - run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
   SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
   record names it (client_duration_overrides) and the job header's clients line says it.
@@ -1009,6 +1011,7 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
 
     args.stdout_log.parent.mkdir(parents=True, exist_ok=True)
     args.stderr_log.parent.mkdir(parents=True, exist_ok=True)
+    stderr_offset = args.stderr_log.stat().st_size if args.stderr_log.is_file() else 0
     with (
         args.stdout_log.open("ab", buffering=0) as stdout,
         args.stderr_log.open("ab", buffering=0) as stderr,
@@ -1054,7 +1057,13 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
                 host_numa_memory(node_root, args.proc_root.resolve()),
             )
             if stalled:
+                crashed = startup_exception(args.stderr_log, stderr_offset)
                 terminate_process_group(state, 30.0)
+                if crashed is not None:
+                    # A crashed server stops growing too; that is a failed start, not one to re-queue.
+                    state.update(status="failed", host_memory_stall=watch.last, startup_exception=crashed)
+                    write_state(args.state_file, state)
+                    raise RuntimeError(f"server died during startup: {crashed}")
                 state.update(status="host-memory-stalled", host_memory_reason=stalled, host_memory_stall=watch.last)
                 write_state(args.state_file, state)
                 args.host_memory_last["stall"] = watch.last
@@ -1223,7 +1232,8 @@ HOST_MEMORY_RULE = (
     "--host-memory-stall-seconds S > 0: stalled (host-memory-stalled; our server group stopped) when a leased "
     "GPU's node has less MemFree than the need still to pin there (need total less the group's RssAnon + RssShmem) "
     "plus the margin, and at the group's growth rate over the last S s the rest cannot be pinned before the "
-    "readiness deadline. Both end the start with exit status 76 for the caller to re-queue."
+    "readiness deadline. Both end the start with exit status 76 for the caller to re-queue. A stall whose server "
+    "log gained a Python traceback since the spawn is a crash, not host memory: a failed start (exit 1)."
 )
 
 
@@ -1457,6 +1467,29 @@ def _group_members(process_group: int, proc_root: Path) -> list[int]:
                 if int(stat[stat.rindex(")") + 2 :].split()[2]) == process_group:
                     members.append(int(entry.name))
     return members
+
+
+def startup_exception(log: Path, offset: int) -> str | None:
+    """The exception line of the last Python traceback `log` gained after byte `offset`, else None.
+
+    The load-stall watch sees a crashed server as a stalled one (its ranks stop pinning memory): round 0012's
+    r12-smoke ranks raised "ValueError: q must be smaller than 2 GiB" and the start was reported as
+    host-memory-stalled and re-queued. A traceback since the spawn names the crash."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            text = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    at = text.rfind("Traceback (most recent call last)")
+    if at < 0:
+        return None
+    found = None
+    for line in text[at:].splitlines():
+        if re.search(r"\b[A-Za-z_][\w.]*(?:Error|Exception|Interrupt): ", line) and not line.lstrip().startswith("File "):
+            found = line.strip()
+            break
+    return (found or "a Python traceback without an exception line")[:400]
 
 
 class LoadStallWatch:
