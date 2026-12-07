@@ -47,6 +47,24 @@ fi
 "$python" -m pip install "${editable[@]}" ./python
 set +x
 
+# The compiled packages' metadata names no commit, so stamp what they were built from beside them:
+# tokenspeed-build.json in the interpreter's purelib (HEAD and the compiled directories' git status),
+# which manage_server.py run records in run.json as tokenspeed_build.
+"$python" - "$checkout" "$rev" <<'STAMP'
+import datetime, json, subprocess, sys, sysconfig
+from pathlib import Path
+checkout, rev = sys.argv[1:]
+compiled = [d for d in ("tokenspeed-scheduler", "tokenspeed-engine") if (Path(checkout) / d).is_dir()]
+status = subprocess.run(["git", "-C", checkout, "status", "--porcelain", "--", *compiled], check=True,
+                        capture_output=True, text=True).stdout.splitlines()
+stamp = Path(sysconfig.get_paths()["purelib"]) / "tokenspeed-build.json"
+stamp.write_text(json.dumps({"schema_version": 1, "checkout": checkout, "head": rev, "compiled": compiled,
+                             "compiled_changes": status, "python": sys.executable,
+                             "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                            indent=1) + "\n")
+print(f"stamped {stamp}: {rev}, {len(status)} changed path(s) in {', '.join(compiled) or 'no compiled package'}")
+STAMP
+
 # Run from / so the checkout's directories cannot satisfy the lookups. Without INSTALL_IMPORT_CHECK=1
 # nothing is imported (no GPU); with it, every package is imported too (under the caller's GPU lease).
 (cd / && "$python" - "$checkout" "${INSTALL_IMPORT_CHECK:-0}" <<'EOF'
