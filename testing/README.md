@@ -8,6 +8,8 @@ example `tokenspeed/cpu-tests/run_cpu_tests.sh` for TokenSpeed's tests).
 | Path | Job |
 | --- | --- |
 | `run_owner_tests.sh` | `run_owner_tests.sh TREE OUTDIR` runs the serving owner tests of TREE (a clone of this toolkit at one commit: `serving/test_*.py`, `tokenspeed/serving/test_*.py`, `tokenspeed/test_install.py`, `tokenspeed/serving/{sustained,correctness}/test_*.py`, in that order, or the TREE-relative globs given after OUTDIR instead, quoted, e.g. `'tokenspeed/step-timing/test_*.py'` for another owner's tests), one `pytest -q` per file from its directory, and prints `PATH: <pytest's last line>` per file; each file's whole output is in `OUTDIR/<PATH with / as _>.log`. `AMD_TRACKING_ROOT` and `INFERENCEX_E2E` are required, with no default. `amd-smi` and `rocm-smi` stubs under `OUTDIR/stub-bin`, first on `PATH`, keep every test from querying the GPUs; their calls are in `OUTDIR/smi-calls.log`. Tests: `test_run_owner_tests.py` |
+| `cut_window_samples.py` | `cut_window_samples.py WINDOW_DIR INDICES` keeps the comma-separated 0-based lines of an admission window fixture's `samples.jsonl.gz`, byte for byte and in that order, rewritten with gzip mtime 0, so a fixture shrinks to the samples its tests pin. Tests: `test_cut_window_samples.py` |
+| `dead_defs.py` | `dead_defs.py FILE... [--tests DIR]` lists each module-level function, class and assigned name of the FILEs that no code of them or of DIR's `test_*.py` names (strings and comments do not count): leads for a consolidation's review, not verdicts. Tests: `test_dead_defs.py` |
 | `fixture_audit.sh` | `fixture_audit.sh [--unread DIR]... LOG -- COMMAND [ARG...]` runs COMMAND with the audit hook `fixture-audit/sitecustomize.py` first on `PYTHONPATH` and `FIXTURE_AUDIT_LOG=LOG`: every Python process it starts appends each opened path containing `fixtures` to LOG. A test that checks a child's whole `PYTHONPATH` must allow for the caller's, the hook's directory under the audit. It prints the count of distinct files read and, per `--unread DIR`, each file under DIR no process read and the read/unread counts; exit status COMMAND's. Tests: `test_fixture_audit.py` |
 
 Compare a base and a head tree's counts (the durations differ from run to run; the counts must not):
@@ -31,4 +33,4 @@ cd serving && ../testing/fixture_audit.sh --unread fixtures "$OUT/audit.log" -- 
   python3 -m pytest -q -p no:cacheprovider test_gpu_admission*.py
 ```
 
-Tests: `cd testing && python3 -m pytest -q -p no:cacheprovider test_run_owner_tests.py test_fixture_audit.py`.
+Tests: `cd testing && python3 -m pytest -q -p no:cacheprovider test_run_owner_tests.py test_fixture_audit.py test_cut_window_samples.py test_dead_defs.py`.
