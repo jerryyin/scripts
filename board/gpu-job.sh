@@ -21,9 +21,12 @@
 #   lease-status-during.txt   with GPU_JOB_LEASE_STATUS_EVERY_S=N (default 0: off), every N s while the command
 #                        runs a `=== <UTC>` line, a `numa_memfree_kb node0=<kB> node1=<kB> ...` line (MemFree of
 #                        each NUMA node, from GPU_JOB_NUMA_NODES, default /sys/devices/system/node, node*/meminfo;
-#                        `numa_memfree_kb none ...` when it has none) and `gpu-lease status`: the other jobs on the
-#                        host (ours and other tenants') and the host memory they leave, over the whole job, not
-#                        only at its ends
+#                        `numa_memfree_kb none ...` when it has none), a `numa_filepages_kb node0=<kB> ...` line
+#                        (each node's page cache, FilePages), a `vmstat compact_stall=<n> ...` line (the
+#                        reclaim, compaction and NUMA-balancing counters of GPU_JOB_VMSTAT, default /proc/vmstat,
+#                        that a KFD eviction storm under host reclaim follows; `vmstat none` without it) and
+#                        `gpu-lease status`: the other jobs on the host (ours and other tenants') and the host
+#                        memory they leave, over the whole job, not only at its ends
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
@@ -51,6 +54,7 @@ rocm_smi=${GPU_JOB_ROCM_SMI:-rocm-smi}
 lease_bin=${GPU_LEASE_BIN:-/data/lock/gpu-lease}
 meminfo=${GPU_JOB_MEMINFO:-/proc/meminfo}
 numa_dir=${GPU_JOB_NUMA_NODES:-/sys/devices/system/node}
+vmstat=${GPU_JOB_VMSTAT:-/proc/vmstat}
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 echo "lock_acquired_utc $(stamp)" > "$rec/times.txt"
@@ -74,6 +78,20 @@ numa_memfree() {  # one line: MemFree (kB) of every NUMA node under $numa_dir, b
          END { printf "numa_memfree_kb"; for (i = 0; i <= max; i++) if (i in kb) printf " node%d=%s", i, kb[i]; print "" }' "${files[@]}"
 }
 
+numa_filepages() {  # one line: FilePages (kB, the page cache) of every NUMA node under $numa_dir, by node number
+    local files=("$numa_dir"/node[0-9]*/meminfo)
+    [ -r "${files[0]}" ] || return 0  # numa_memfree said there are none
+    awk '$3 == "FilePages:" { kb[$2] = $4; if ($2 + 0 > max) max = $2 + 0 }
+         END { printf "numa_filepages_kb"; for (i = 0; i <= max; i++) if (i in kb) printf " node%d=%s", i, kb[i]; print "" }' "${files[@]}"
+}
+
+host_vmstat() {  # one line: the reclaim, compaction and NUMA-balancing counters of $vmstat
+    if [ ! -r "$vmstat" ]; then echo "vmstat none (no $vmstat)"; return 0; fi
+    awk 'BEGIN { n = split("pgscan_kswapd pgscan_direct pgsteal_kswapd pgsteal_direct compact_stall compact_migrate_scanned compact_isolated pgmigrate_success thp_collapse_alloc numa_pte_updates numa_hint_faults", k, " ") }
+         { v[$1] = $2 }
+         END { printf "vmstat"; for (i = 1; i <= n; i++) if (k[i] in v) printf " %s=%s", k[i], v[k[i]]; print "" }' "$vmstat"
+}
+
 poll_lease_status() {  # in the background while $child runs; output to lease-status-during.txt
     local out="$rec/lease-status-during.txt"
     trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # every step this sampler started, even one just forked
@@ -83,6 +101,8 @@ poll_lease_status() {  # in the background while $child runs; output to lease-st
     while kill -0 "$child" 2>/dev/null; do
         echo "=== $(stamp)" >> "$out"
         step numa_memfree numa_memfree
+        step numa_filepages numa_filepages
+        step vmstat host_vmstat
         if [ -x "$lease_bin" ]; then step "gpu-lease status" "$lease_bin" status
         else echo "no gpu-lease at $lease_bin" >> "$out"; fi
         sleep "$status_every" & wait "$!" || true
