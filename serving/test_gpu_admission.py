@@ -866,6 +866,11 @@ class AdmissionWindowTest(unittest.TestCase):
             self.host.kfd(9301, 1, 500 * MiB)  # small: never aborts
             time.sleep(0.5)
             self.assertIsNone(server.poll())
+            proc = self.host.roots["proc"] / "9300"
+            proc.mkdir(parents=True, exist_ok=True)
+            (proc / "cmdline").write_bytes(b"python3\0probe.py\0--gpu\0001")
+            (proc / "cgroup").write_text("0::/user.slice/user-1001.slice\n")
+            (proc / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\n")
             self.host.kfd(9300, 1, 2 * GiB)
             deadline = time.time() + 5
             while server.poll() is None and time.time() < deadline:
@@ -873,6 +878,9 @@ class AdmissionWindowTest(unittest.TestCase):
         self.assertEqual(server.poll(), -15)
         aborted = json.loads((out / "abort.json").read_text())
         self.assertEqual((aborted["pid"], aborted["gpu"]), (9300, 1))
+        # who it was, read while it ran (a short-lived PID may be gone by the time anyone looks)
+        self.assertEqual(aborted["process"], {"cmdline": "python3 probe.py --gpu 1",
+                                              "cgroup": "0::/user.slice/user-1001.slice", "uid": 1001})
         self.assertGreaterEqual(aborted["foreign_for_s"], 0.2)
         self.assertEqual(window.aborted, aborted)
         self.assertFalse(window.verdict["admissible"])
