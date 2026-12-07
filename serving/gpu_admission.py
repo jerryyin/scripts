@@ -1986,6 +1986,26 @@ def _abort_due(
     return None
 
 
+def process_description(proc_root: Path, pid: int) -> dict:
+    """Who a foreign PID is, read from /proc while it runs: its command line, cgroups and real user ID (None
+    where unreadable), so an abort for a short-lived PID, gone before anyone could look, still names its owner."""
+    base = proc_root / str(pid)
+
+    def text(name: str) -> str | None:
+        try:
+            return (base / name).read_bytes().decode(errors="replace")
+        except OSError:
+            return None
+
+    cmdline, cgroup, status = text("cmdline"), text("cgroup"), text("status")
+    uid = next((line.split()[1] for line in (status or "").splitlines() if line.startswith("Uid:")), None)
+    return {
+        "cmdline": cmdline.replace("\0", " ").strip() if cmdline is not None else None,
+        "cgroup": cgroup.strip() if cgroup is not None else None,
+        "uid": int(uid) if uid is not None and uid.isdigit() else None,
+    }
+
+
 def replay_abort(
     meta: dict,
     samples: list[dict],
@@ -2067,6 +2087,7 @@ class AdmissionWindow:
             self.meta["abort"] = {"pgid": abort_pgid, "after_s": abort_after, "rule": ABORT_RULE}
         self._kept: list[dict] = []
         self._foreign_since: dict[int, float] = {}
+        self._foreign_process: dict[int, dict] = {}
         self.aborted: dict | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -2106,12 +2127,14 @@ class AdmissionWindow:
 
     def _check_abort(self, now: float) -> None:
         """Apply ABORT_RULE to the samples so far; on a match stop the server group and record why."""
-        due = _abort_due(
-            self._foreign_since, abort_candidates(self.meta, self._kept), now, self.abort_after
-        )
+        large = abort_candidates(self.meta, self._kept)
+        for pid in large:  # read at its first sighting: a short-lived PID may be gone by the abort
+            if pid not in self._foreign_process:
+                self._foreign_process[pid] = process_description(self.roots["proc"], pid)
+        due = _abort_due(self._foreign_since, large, now, self.abort_after)
         if due is None:
             return
-        self.aborted = {**due, "signalled_pgid": self.abort_pgid}
+        self.aborted = {**due, "signalled_pgid": self.abort_pgid, "process": self._foreign_process.get(due["pid"])}
         (self.out / "abort.json").write_text(
             json.dumps(self.aborted, indent=1) + "\n", encoding="utf-8"
         )
