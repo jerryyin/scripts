@@ -52,6 +52,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
   "<framework>:".
 - With --config, the toolkit checkout holding this file is a measured repository (--measure-repo
   serving-tools=...) beside amd-tracking.
+- run.json tokenspeed_build: what the installed compiled TokenSpeed packages were built from, read from the
+  tokenspeed-build.json that the toolkit's tokenspeed/install.sh writes into the purelib of TS_BIN's interpreter.
 - Host memory (HOST_MEMORY_RULE): every start records the server's host-memory need per rank (--host-memory-need-bytes,
   a configuration's server.host_memory_need_bytes, or derived from the recipe record), every host NUMA node's memory,
   each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
@@ -2232,6 +2234,37 @@ def _tokenspeed_commit(args: argparse.Namespace, summary: dict) -> str | None:
     return output if head.get("rc") == 0 and re.fullmatch(r"[0-9a-f]{40}", output) else None
 
 
+def installed_tokenspeed_build(ts_bin: str | None) -> dict | None:
+    """tokenspeed/install.sh's tokenspeed-build.json (the checkout, HEAD and compiled directories' changes the
+    compiled packages were built from) in the purelib of the interpreter TS_BIN's #! line names; None without
+    TS_BIN, else {"ts_bin", "stamp", ...the stamp} or a "reason" it could not be read (a build installed before
+    install.sh stamped builds has none). Round 0012's r12-smoke could only infer the build commit."""
+    if not ts_bin:
+        return None
+    record: dict = {"ts_bin": ts_bin, "stamp": None}
+    try:
+        first = Path(ts_bin).read_bytes()[:4096].decode("utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        return {**record, "reason": "TS_BIN is not readable"}
+    if not first.startswith("#!"):
+        return {**record, "reason": "TS_BIN has no #! line naming its interpreter"}
+    try:
+        done = subprocess.run([*shlex.split(first[2:]), "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                              capture_output=True, text=True, timeout=60)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {**record, "reason": f"TS_BIN's interpreter did not run: {exc}"}
+    if done.returncode != 0 or not done.stdout.strip():
+        return {**record, "reason": f"TS_BIN's interpreter gave no purelib: {done.stderr.strip()[-300:]}"}
+    stamp = Path(done.stdout.strip().splitlines()[-1]) / "tokenspeed-build.json"
+    record["stamp"] = str(stamp)
+    try:
+        return {**record, **json.loads(stamp.read_text(encoding="utf-8"))}
+    except FileNotFoundError:
+        return {**record, "reason": "no stamp: installed before tokenspeed/install.sh stamped its builds"}
+    except (OSError, ValueError) as exc:
+        return {**record, "reason": f"stamp not readable: {exc}"}
+
+
 SOURCE_CHANGES_LISTED = 20  # changed paths listed in tokenspeed_source_check (all are counted)
 
 
@@ -2464,6 +2497,9 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
     # A PYTHONPATH the server inherits can shadow the installed TokenSpeed (an overlay tree); record each
     # entry and, for one inside a git checkout, that checkout's HEAD and changes, so a point says what ran.
     summary["pythonpath_entries"] = pythonpath_entries(server_environment(args).get("PYTHONPATH", ""))
+    # What the installed compiled packages were built from (their metadata names no commit; tokenspeed/install.sh
+    # stamps it), for the ts the recipe starts; None for a recipe that starts no ts.
+    summary["tokenspeed_build"] = installed_tokenspeed_build(server_environment(args).get("TS_BIN"))
     required_commit = getattr(args, "require_tokenspeed_commit", None)
     if required_commit or getattr(args, "require_clean_tokenspeed", False):
         check = tokenspeed_source_check(

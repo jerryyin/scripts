@@ -49,5 +49,42 @@ class InstallCheckTest(unittest.TestCase):
             self.assertNotIn("imported", other.stderr)
 
 
+def stamp_script() -> str:
+    text = (HERE / "install.sh").read_text()
+    return re.search(r"<<'STAMP'\n(.*?)\nSTAMP\n", text, re.S).group(1)
+
+
+class BuildStampTest(unittest.TestCase):
+    """install.sh stamps the commit the compiled packages were built from (their metadata names none: round 0012's
+    r12-smoke could only infer it), and the compiled directories' changes, in the interpreter's purelib."""
+
+    def test_stamp_names_the_head_and_the_compiled_directories_changes(self) -> None:
+        import json
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            checkout, purelib = root / "ts", root / "purelib"
+            for d in ("tokenspeed-scheduler", "python"):
+                (checkout / d).mkdir(parents=True)
+                (checkout / d / "f").write_text("1\n")
+            purelib.mkdir()
+            git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            (checkout / "tokenspeed-scheduler" / "f").write_text("2\n")
+            (checkout / "python" / "f").write_text("2\n")  # not compiled: not listed
+            # sysconfig's purelib pointed at the temporary directory
+            script = ("import sysconfig\n_paths = sysconfig.get_paths\n"
+                      f"sysconfig.get_paths = lambda *a, **k: {{**_paths(*a, **k), 'purelib': {str(purelib)!r}}}\n"
+                      + stamp_script())
+            done = subprocess.run([sys.executable, "-c", script, str(checkout), head], text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            stamp = json.loads((purelib / "tokenspeed-build.json").read_text())
+        self.assertEqual((stamp["head"], stamp["checkout"], stamp["compiled"]), (head, str(checkout), ["tokenspeed-scheduler"]))
+        self.assertEqual(stamp["compiled_changes"], [" M tokenspeed-scheduler/f"])
+        self.assertIn("1 changed path(s) in tokenspeed-scheduler", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
