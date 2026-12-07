@@ -1202,18 +1202,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     ranks, default sorted order) and the late rank's lateness is set against its decode requests, prompt tokens and
     the extend chunk's position in its request (_skew_log_lines; chunk: the chunked-prefill size)."""
     agents = load_rocprof(paths)
-    rules, pdefault, _ = load_parts(spec)
-    anchor = anchor or spec.get("anchor")
-    if not anchor:
-        raise SystemExit("--collective-skew needs --anchor or a parts file 'anchor'")
+    # pass 1, typed_steps: every rank's windows and steps, parted and typed, jointly over the ranks by the parts file
+    typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
     positional = parts_classifier(spec) in ("position", "hybrid")
-    types = [(t["type"], re.compile(t["kernel"]), re.compile(t["absent"]) if t.get("absent") else None,
-              t.get("shape_min")) for t in spec.get("step_types", ())]
-    shapes = {n: (re.compile(v["kernel"]), v.get("from", "grid_x"), float(v.get("div", 1)))
-              for n, v in spec.get("step_shape", {}).items()}
-    derived = spec.get("step_shape_derived", {})
     tdefault = spec.get("step_type_default", "decode-only")
-    joint = spec.get("step_type_scope", "rank") == "dp"
     colls = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in collectives]
     tol = tol_us * 1e3
     names = sorted(agents)
@@ -1221,42 +1213,26 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     lines = _skew_log_lines(rounds_log, chunk) if rounds_log else None
     line_ts = {r: [e["ts"] for e in v] for r, v in lines.items()} if lines else None
     per = defaultdict(dict)
-    for agent, kernels in sorted(agents.items()):
-        for wi, win in enumerate(split_windows(kernels, window_gap_s)):
-            if windows is not None and wi not in windows:
-                continue
-            steps = split_steps(win, anchor, float(spec.get("anchor_merge_us", 0.0)))
-            if len(steps) < min_steps:
-                continue
-            ss, flat = [], []
-            for si, (ks, wall) in enumerate(steps):
-                rows = assign_parts(classify_by_parts(step_rows(ks), spec), rules, pdefault)
-                vals = _step_shape(ks, shapes)
-                own = step_type(rows, types, tdefault, _derived_shapes(dict(vals), derived))
-                st = dict(start=ks[0]["start"], wall=wall, type=own, shape=_derived_shapes(vals, derived, own))
-                if lines is not None and clock_offset is not None:
-                    q = ranks.get(agent)
-                    ts = line_ts.get(q, [])
-                    j = bisect.bisect_right(ts, st["start"] / 1e9 + clock_offset) - 1 - log_lag
-                    st["line"] = _skew_line_work(lines[q][j], verify_rows) if 0 <= j < len(ts) else None
-                ss.append(st)
-                occ = defaultdict(int)
-                for r, k in zip(rows, ks):
-                    c = next((n for n, rx in colls if rx.search(k["kernel"])), None)
-                    flat.append(dict(start=k["start"], end=k["end"], part=r["part"], layer=r.get("layer", -1), step=si,
-                                     kernel=k["kernel"],
-                                     coll=c, occ=occ[c] if c else None, stream=k.get("stream", "")))
-                    if c:
-                        occ[c] += 1
-            per[wi][agent] = dict(steps=ss, ks=flat)
-    for wi, d in per.items():
-        if joint:
-            joint_step_types({a: x["steps"] for a, x in d.items()}, tdefault, float(spec.get("dp_step_tol_us", 5000.0)),
-                             spec.get("dp_peer_type"))
-        else:
-            for x in d.values():
-                for s in x["steps"]:
-                    s["joint_type"] = s["type"]
+    for agent, wi, _, _, typed_ss in typed:
+        ss, flat = [], []
+        for si, t in enumerate(typed_ss):
+            st = dict(start=t["start"], wall=t["wall"], type=t["type"], shape=t["shape"])
+            if lines is not None and clock_offset is not None:
+                q = ranks.get(agent)
+                ts = line_ts.get(q, [])
+                j = bisect.bisect_right(ts, st["start"] / 1e9 + clock_offset) - 1 - log_lag
+                st["line"] = _skew_line_work(lines[q][j], verify_rows) if 0 <= j < len(ts) else None
+            st["joint_type"] = t["joint_type"]
+            ss.append(st)
+            occ = defaultdict(int)
+            for r, k in zip(t["rows"], t["ks"]):
+                c = next((n for n, rx in colls if rx.search(k["kernel"])), None)
+                flat.append(dict(start=k["start"], end=k["end"], part=r["part"], layer=r.get("layer", -1), step=si,
+                                 kernel=k["kernel"],
+                                 coll=c, occ=occ[c] if c else None, stream=k.get("stream", "")))
+                if c:
+                    occ[c] += 1
+        per[wi][agent] = dict(steps=ss, ks=flat)
     groups, by_launch = {}, {}
     step_wall = defaultdict(dict)   # step type -> (window, reference step) -> wall ns
     chain = defaultdict(dict)   # (window, step, launch) -> {collective: (first start, last start, last end, ...)}
