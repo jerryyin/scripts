@@ -11,9 +11,10 @@
 # its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
 # capture-only, recipe_apply_env_variant), the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant)
 # and the rank host variants (RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL, RECIPE_GC_GEN0_THRESHOLD;
-# recipe_apply_host_variant, its own header group, and its item in recipe_json) and the eight-wave selected
+# recipe_apply_host_variant, its own header group, and its item in recipe_json), the eight-wave selected
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
-# recipe_json),
+# recipe_json) and the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
+# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -355,6 +356,21 @@
 #                          once at import (TokenSpeed tokenspeed-kernel-amd ops/gfx950/attention/dsv41/selected.py
 #                          and selected_waves.py, "feat(dsv41): opt-in eight-wave gfx950 selected attention with a
 #                          DMA ring", Campaign-Request r11-attn). Named selected_waves=on, after the host variants
+#   Indexer balance variants (toolkit port only; server-environment variants like the selected-attention one, on
+#   every layout: no flag changes, --print-argv reports them under "env", and off unsets them, so the server never
+#   inherits them from the caller; on a TokenSpeed without the switches the variables are ignored):
+#   RECIPE_INDEX_BALANCED_SELECT off (default) | on -> TOKENSPEED_DSV41_INDEX_BALANCED_SELECT=1: every rank's gfx950
+#                          CSA2 row select cuts a Full tile's decode and verify rows (each reading its own request's
+#                          history) into ceil(1024 / rows) column slices of their own live widths (at most 16), so a
+#                          launch no longer lasts as long as its widest row; same ids, order, ties and lengths. Read
+#                          once at import (TokenSpeed tokenspeed-kernel-amd ops/gfx950/attention/dsv41/indexer.py,
+#                          "perf(dsv41): opt-in balanced gfx950 CSA2 row selection for decode rows"). Named
+#                          index_balanced_select=on, after selected_waves
+#   RECIPE_INDEX_BALANCED_SCORE off (default) | on -> TOKENSPEED_DSV41_INDEX_BALANCED_SCORE=1: every rank's gfx950
+#                          per-row CSA2 scorer sizes a decode tile's Full grid for 32,768 CTAs (twice the default),
+#                          so the widest row's last CTAs wait half as long; the same logits bits. Read once at import
+#                          (same file, "perf(dsv41): opt-in balanced gfx950 CSA2 Full scoring for decode rows").
+#                          Named index_balanced_score=on, after index_balanced_select
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -564,6 +580,7 @@ recipe_apply_variant() {
   recipe_apply_petit_sub_batch_variant
   recipe_apply_host_variant
   recipe_apply_selected_waves_variant
+  recipe_apply_index_balanced_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -1038,6 +1055,26 @@ recipe_apply_selected_waves_variant() {
   esac
 }
 
+# Indexer balance variants (see the header): RECIPE_VARIANT_INDEX_BALANCE holds their items, named last; their
+# variables are appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets them on start.
+RECIPE_UNSET_ENV+=(TOKENSPEED_DSV41_INDEX_BALANCED_SELECT TOKENSPEED_DSV41_INDEX_BALANCED_SCORE)
+recipe_apply_index_balanced_variant() {
+  local item name value
+  RECIPE_VARIANT_INDEX_BALANCE=()
+  for item in SELECT:select SCORE:score; do
+    name="RECIPE_INDEX_BALANCED_${item%%:*}"
+    value="${!name:-off}"
+    case "${value}" in
+      off) ;;
+      on)
+        RECIPE_SERVER_ENV+=("TOKENSPEED_DSV41_INDEX_BALANCED_${item%%:*}=1")
+        RECIPE_VARIANT_INDEX_BALANCE+=("index_balanced_${item#*:}=on")
+        ;;
+      *) recipe_die "${name}=${value}: expected off or on" ;;
+    esac
+  done
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1058,7 +1095,8 @@ recipe_json() {
     "$(printf '%s\n' "${RECIPE_VARIANT_PETIT[@]}" "${RECIPE_VARIANT_AGENTIC[@]}" \
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
-      "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}")" \
+      "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
+      "${RECIPE_VARIANT_INDEX_BALANCE[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
