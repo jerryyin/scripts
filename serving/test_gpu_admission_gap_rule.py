@@ -370,15 +370,24 @@ class RejudgeTest(unittest.TestCase):
         table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
         layout = self.EP_LAYOUTS[0][0]
         entry = table["layouts"][layout]
-        self.assertEqual(sorted(table["pool_neutral_recipe_env"]), ["RECIPE_DECODE_LOG_INTERVAL", "RECIPE_EXPERT_PLACEMENT",
-                                                                   "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO"])
+        self.assertEqual(sorted(table["pool_neutral_recipe_env"]), [
+            "RECIPE_DECODE_LOG_INTERVAL", "RECIPE_EXPERT_LOAD_RECORD", "RECIPE_EXPERT_PLACEMENT",
+            "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL", "RECIPE_PREFILL_ATTEMPT_INTERVAL",
+            "RECIPE_TRACE_SAMPLE_RATIO"])
         jobs = {**entry["recipe_env"], "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_TRACE_SAMPLE_RATIO": "1",
                 "RECIPE_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:34454/v1/traces"}  # r10-confirm-c1024's overrides
         self.assertEqual(g.kv_layout(table, entry["recipe"], entry["recipe_env"]), layout)
         self.assertEqual(g.kv_layout(table, entry["recipe"], jobs), layout)
         self.assertEqual(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_EXPERT_PLACEMENT": "/p/plan.pt"}), layout)
-        self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_EXPERT_LOAD_RECORD": "on"}))
+        # a gate-off hour and a recording hour kept the gate-on pool (61062, 61064 parents)
+        gate_off = {**jobs, "RECIPE_PREFILL_ATTEMPT_INTERVAL": "default", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "default"}
+        self.assertEqual(g.kv_layout(table, entry["recipe"], gate_off), layout)
+        self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_EXPERT_LOAD_RECORD": "on"}), layout)
         self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_PREFILL_CHUNK": "4096"}))
+        # a larger chunk served through Petit sub-batches is its own layout
+        self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_PREFILL_CHUNK": "4096",
+                                                              "RECIPE_PETIT_SUB_BATCH": "2560"}),
+                         "agentic-dp8ep8-petit-fp8-chunk4096-subbatch2560-sharedaux-c1024-mixed-gate10-16")
         # a table without pool_neutral_recipe_env (amd-tracking's) matches exactly
         exact = {k: v for k, v in table.items() if k != "pool_neutral_recipe_env"}
         self.assertIsNone(g.kv_layout(exact, entry["recipe"], jobs))

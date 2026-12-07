@@ -7,7 +7,10 @@
     "RECIPE_DECODE_LOG_INTERVAL": "the engine's decode log line interval: host logging only. Every measured DP8 C=1024 point of TokenSpeed 8ff75853 and later ran with it at 1; f6e1f5d2's entry (without it) and 8ff75853's (with it) are both parents=61113",
     "RECIPE_OTLP_TRACES_ENDPOINT": "the OTLP span exporter's endpoint (engine --otlp-traces-endpoint): host-side request spans; the same measured points as RECIPE_DECODE_LOG_INTERVAL, and its port differs per job",
     "RECIPE_TRACE_SAMPLE_RATIO": "the OTLP span sampling ratio, with RECIPE_OTLP_TRACES_ENDPOINT: the same measured points",
-    "RECIPE_EXPERT_PLACEMENT": "a pinned static expert permutation (--init-expert-location FILE.pt --ep-dispatch-algorithm static): parents=61060 with it against 61062 without on TokenSpeed 9a2ef940 in one session (request r10-eplb-gpu, proxies p1 and p0): -2 parents, 6.2 MiB a rank, within tolerance_gib"
+    "RECIPE_EXPERT_PLACEMENT": "a pinned static expert permutation (--init-expert-location FILE.pt --ep-dispatch-algorithm static): parents=61060 with it against 61062 without on TokenSpeed 9a2ef940 in one session (request r10-eplb-gpu, proxies p1 and p0): -2 parents, 6.2 MiB a rank, within tolerance_gib",
+    "RECIPE_PREFILL_ATTEMPT_INTERVAL": "the attention-DP prefill-delay gate's attempt interval (scheduling only): DP8 C=1024 with the gate off (RECIPE_PREFILL_ATTEMPT_INTERVAL=default RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=default) logged parents=61062 on every rank, the same as the gate-10/16 hours of TokenSpeed ef2d47b2 (campaign dsv41-mi355-c64-384 request r11-gate, kept point r11-gate-c1024, SHA256SUMS 041666a6bd952a71afe83e7d8adab84adfc50dcb1b0a0624b788c09757312016)",
+    "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "the gate's any-rank attempt interval, with RECIPE_PREFILL_ATTEMPT_INTERVAL: the same measured point",
+    "RECIPE_EXPERT_LOAD_RECORD": "the per-expert load recorder: parents=61064 with it and the gate off at ef2d47b2 against 61062 without (campaign dsv41-mi355-c64-384 request r11-rec, kept point r11-rec-c1024): +2 parents, 6.2 MiB a rank, within tolerance_gib"
   },
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
@@ -231,6 +234,68 @@
           }
         ],
         "guarded": []
+      }
+    },
+    "agentic-dp8ep8-petit-fp8-chunk4096-subbatch2560-sharedaux-c1024-mixed-gate10-16": {
+      "recipe": "tokenspeed-dspark5-dp8ep8-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "4096",
+        "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on",
+        "RECIPE_PREFIX_CACHING": "on",
+        "RECIPE_PARSERS": "deepseek_v41",
+        "RECIPE_METRICS": "on",
+        "RECIPE_MAX_MODEL_LEN": "1048576",
+        "RECIPE_IDLE_CONNECTION_TIMEOUT": "900",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MAX_NUM_SEQS": "1344",
+        "RECIPE_CUDAGRAPH_MAX_BS": "168",
+        "RECIPE_SESSION_AFFINITY": "correlation-id",
+        "RECIPE_PREFILL_ATTEMPT_INTERVAL": "10",
+        "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
+        "RECIPE_MIXED_BATCH": "on",
+        "RECIPE_PETIT_SUB_BATCH": "2560"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 183.249,
+            "tokenspeed_from": "092ed379d81199f2482c1ba0dca3e7ad4734d8b2",
+            "tokenspeed_through": "092ed379d81199f2482c1ba0dca3e7ad4734d8b2",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 with RECIPE_PREFILL_CHUNK=4096 and RECIPE_PETIT_SUB_BATCH=2560 (Gluon Petit sub-batches lift the 2,560-token chunk bound): Cache profile parents=61000 x parent_bytes=3225600 B on all 8 DP ranks, unguarded start, TokenSpeed 092ed379d81199f2482c1ba0dca3e7ad4734d8b2, whose server tree equals dda7f998's (campaign dsv41-mi355-c64-384 request r11-enable, smoke starts; no hour at this chunk ran)"
+          }
+        ]
+      }
+    },
+    "agentic-dp8ep8-petit-fp8-chunk8192-subbatch2560-sharedaux-c1024-mixed-gate10-16": {
+      "recipe": "tokenspeed-dspark5-dp8ep8-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "8192",
+        "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on",
+        "RECIPE_PREFIX_CACHING": "on",
+        "RECIPE_PARSERS": "deepseek_v41",
+        "RECIPE_METRICS": "on",
+        "RECIPE_MAX_MODEL_LEN": "1048576",
+        "RECIPE_IDLE_CONNECTION_TIMEOUT": "900",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MAX_NUM_SEQS": "1344",
+        "RECIPE_CUDAGRAPH_MAX_BS": "168",
+        "RECIPE_SESSION_AFFINITY": "correlation-id",
+        "RECIPE_PREFILL_ATTEMPT_INTERVAL": "10",
+        "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
+        "RECIPE_MIXED_BATCH": "on",
+        "RECIPE_PETIT_SUB_BATCH": "2560"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 182.621,
+            "tokenspeed_from": "092ed379d81199f2482c1ba0dca3e7ad4734d8b2",
+            "tokenspeed_through": "092ed379d81199f2482c1ba0dca3e7ad4734d8b2",
+            "source": "measured agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16 with RECIPE_PREFILL_CHUNK=8192 and RECIPE_PETIT_SUB_BATCH=2560 (Gluon Petit sub-batches lift the 2,560-token chunk bound): Cache profile parents=60791 x parent_bytes=3225600 B on all 8 DP ranks, unguarded start, TokenSpeed 092ed379d81199f2482c1ba0dca3e7ad4734d8b2, whose server tree equals dda7f998's (campaign dsv41-mi355-c64-384 request r11-enable, smoke starts; no hour at this chunk ran)"
+          }
+        ]
       }
     }
   }

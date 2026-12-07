@@ -364,7 +364,7 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertIn(f"--kv-table {table_path}", job)
             self.assertIn(f"--kv-layout {layout}", job)
             self.assertIn("--server-env RECIPE_OTLP_TRACES_ENDPOINT=http://127.0.0.1:32604/v1/traces", job)
-            done = subprocess.run(base + ["--recipe-env", "RECIPE_EXPERT_LOAD_RECORD=on"], env=env, text=True,
+            done = subprocess.run(base + ["--recipe-env", "RECIPE_PREFILL_SINGLE_ROUND=on"], env=env, text=True,
                                   capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             job = (tmp / "job.sh").read_text()
