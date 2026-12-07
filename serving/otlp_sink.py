@@ -26,7 +26,7 @@ the server and stops it after, in its own process group.
       whose startTimeUnixNano is 0 (the request's created time unset), spans per event set
       (scheduled/prefill_done/first_token), error-status spans, peers, first and last span end; beside the sink's
       counters when its stats file exists.
-  otlp_sink.py join [SPANS] [--point DIR] [--log SERVER_LOG] [--aiperf PROFILE_EXPORT] [--json]
+  otlp_sink.py join [SPANS] [--point DIR] [--log SERVER_LOG] [--aiperf PROFILE_EXPORT] [--json] [--parts]
       The spans against the server log and AIPerf's records (JOIN_RULE), as a table or JSON: span rids against the
       log's `event=ts_request_finished` rids (sets equal, rids on one side only, prompt/completion/cached tokens and
       finish reason equal) and its `event=ts_request_accepted` lines; AIPerf's records (profile_export.jsonl) joined
@@ -36,7 +36,8 @@ the server and stops it after, in its own process group.
       tokenspeed.tpot_ms - AIPerf ITL, AIPerf end - span end and scheduled - request_start (gateway, tokenization
       and queue), with input/output/cached tokens equal; and each request's attention-DP rank where a log line
       names it (the span has no rank attribute; ts-control's request lines name none at 7a4ac505 and 8ff75853,
-      so the table says so). --point DIR reads a kept point (keep_point.sh): DIR/otlp-traces.jsonl,
+      so the table says so). --parts adds each joined request's time split at its span events (PARTS: queue,
+      prefill, first token, decode). --point DIR reads a kept point (keep_point.sh): DIR/otlp-traces.jsonl,
       DIR/server.stderr.log and DIR/aiperf/profile_export.jsonl, each unless given. The log is parsed by
       tokenspeed/serving/batch_log.py request_lines, percentiles are numerics/range_compare.py's.
 """
@@ -370,7 +371,14 @@ def _num(value: object) -> float | None:
         return None
 
 
-def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None) -> dict:
+# join --parts: a joined request's time split at its span events, per phase (p10, median, p90 ms): queue (AIPerf start
+# to scheduled: gateway, tokenization and the scheduler's queue), prefill (scheduled to prefill_done), first token
+# (prefill_done to first_token) and decode (first_token to the span's end). Without --parts the output is unchanged.
+PARTS = (("queue_ms", None, "scheduled"), ("prefill_ms", "scheduled", "prefill_done"),
+         ("first_token_ms", "prefill_done", "first_token"), ("decode_ms", "first_token", None))
+
+
+def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, parts: bool = False) -> dict:
     """JOIN_RULE: the spans of spans_path against the server log's request lines and AIPerf's records (module doc)."""
     import re
     batch_log, percentile = _toolkit_imports()
@@ -476,6 +484,12 @@ def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None) 
                 d["end_ms"].append((md["request_end_ns"] - span["end_ns"]) / 1e6)
             if start and "scheduled" in ev:
                 d["scheduled_after_start_ms"].append((ev["scheduled"] - start) / 1e6)
+            if parts:
+                for key, a, b in PARTS:
+                    lo = start if a is None else ev.get(a)
+                    hi = span["end_ns"] if b is None else ev.get(b)
+                    if lo and hi:
+                        d.setdefault(key, []).append((hi - lo) / 1e6)
             t = tokens.setdefault(phase, {"input": [0, 0], "output": [0, 0], "cached": [0, 0]})
             for key, metric, attr in (("input", "input_sequence_length", "gen_ai.usage.input_tokens"),
                                       ("output", "output_sequence_length", "gen_ai.usage.output_tokens"),
@@ -556,7 +570,10 @@ def join_lines(doc: dict) -> list[str]:
                      + "".join(f"; {k} e.g. {', '.join(v)}" for k, v in ap["unjoined_span_examples"].items())
                      + f"; rid[:36] shared by several spans: {ap['prefix_shared_by_spans']}"))
         labels = {"ttft_ms": "span first_token - AIPerf start - AIPerf TTFT", "itl_ms": "span tpot_ms - AIPerf ITL",
-                  "end_ms": "AIPerf end - span end", "scheduled_after_start_ms": "span scheduled - AIPerf start"}
+                  "end_ms": "AIPerf end - span end", "scheduled_after_start_ms": "span scheduled - AIPerf start",
+                  "queue_ms": "part: queue, AIPerf start to scheduled", "prefill_ms": "part: prefill, scheduled to "
+                  "prefill_done", "first_token_ms": "part: prefill_done to first_token",
+                  "decode_ms": "part: decode, first_token to span end"}
         for p, parts in ap["timing_ms"].items():
             for k, label in labels.items():
                 st = parts.get(k)
@@ -589,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
     joiner.add_argument("--log", type=Path, help="the server log (event=ts_request_finished / accepted lines)")
     joiner.add_argument("--aiperf", type=Path, help="AIPerf's profile_export.jsonl")
     joiner.add_argument("--json", action="store_true")
+    joiner.add_argument("--parts", action="store_true", help="also each joined request's time split at its span "
+                        "events (queue, prefill, first token, decode), p10/median/p90 ms per phase (PARTS)")
     args = parser.parse_args(argv)
     if args.command == "run":
         return run(args)
@@ -600,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
         log = args.log or (point / "server.stderr.log" if point and (point / "server.stderr.log").is_file() else None)
         aiperf = args.aiperf or (point / "aiperf" / "profile_export.jsonl"
                                  if point and (point / "aiperf" / "profile_export.jsonl").is_file() else None)
-        doc = join(spans, log, aiperf)
+        doc = join(spans, log, aiperf, parts=args.parts)
         print(json.dumps(doc, indent=1, sort_keys=True) if args.json else "\n".join(join_lines(doc)))
         return 0
     doc = summary(args.file, args.stats)
