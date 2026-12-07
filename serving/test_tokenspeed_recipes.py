@@ -494,6 +494,68 @@ class SelectedWavesVariantTest(unittest.TestCase):
                                f"RECIPE_SELECTED_WAVES={value}: expected off or on")
 
 
+class IndexBalancedVariantTest(unittest.TestCase):
+    """RECIPE_INDEX_BALANCED_SELECT and RECIPE_INDEX_BALANCED_SCORE (the port's own variants; no amd-tracking
+    needed): on exports TOKENSPEED_DSV41_INDEX_BALANCED_SELECT=1 / TOKENSPEED_DSV41_INDEX_BALANCED_SCORE=1 on every
+    layout with the argv unchanged, named last in variant and variant_id (after selected_waves, select before
+    score); off adds nothing; other values are refused; the server never inherits a variable from the caller."""
+
+    SWITCHES = (("RECIPE_INDEX_BALANCED_SELECT", "TOKENSPEED_DSV41_INDEX_BALANCED_SELECT", "index_balanced_select"),
+                ("RECIPE_INDEX_BALANCED_SCORE", "TOKENSPEED_DSV41_INDEX_BALANCED_SCORE", "index_balanced_score"))
+
+    def test_each_on_exports_its_variable_and_is_named_last(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            for knob, variable, name in self.SWITCHES:
+                self.assertEqual(record(print_argv(recipe, {knob: "off"})), base, layout)
+                got = record(print_argv(recipe, {knob: "on"}))
+                with self.subTest(layout=layout, knob=knob):
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], variable: "1"})
+                    self.assertEqual(list(got["env"])[-1], variable)
+                    self.assertEqual(got["variant"], {**base["variant"], name: "on"})
+                    self.assertEqual(got["variant_id"], base["variant_id"] + f",{name}=on")
+
+    def test_both_after_selected_waves_select_first(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_MIXED_BATCH": "on",
+               "RECIPE_NUMA_AFFINITY": "on", "RECIPE_SELECTED_WAVES": "on"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_INDEX_BALANCED_SCORE": "on",
+                                         "RECIPE_INDEX_BALANCED_SELECT": "on"}))
+        self.assertEqual(got["argv"], base["argv"])
+        self.assertTrue(base["variant_id"].endswith(",numa_affinity=on,selected_waves=on"), base["variant_id"])
+        self.assertEqual(got["variant_id"],
+                         base["variant_id"] + ",index_balanced_select=on,index_balanced_score=on")
+        self.assertEqual(list(got["env"])[-2:], ["TOKENSPEED_DSV41_INDEX_BALANCED_SELECT",
+                                                 "TOKENSPEED_DSV41_INDEX_BALANCED_SCORE"])
+
+    def test_the_server_inherits_a_variable_only_when_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "ts"
+            stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
+            stub.chmod(0o755)
+            for knob, variable, _ in self.SWITCHES:
+                for value, exported in (("off", False), ("on", True), (None, False)):
+                    env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                           variable: "1"}
+                    if value is not None:
+                        env[knob] = value
+                    done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")], env=env,
+                                          text=True, capture_output=True)
+                    with self.subTest(knob=knob, value=value):
+                        self.assertEqual(done.returncode, 0, done.stderr)
+                        self.assertEqual(f"{variable}=1\n" in done.stdout, exported)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        for layout in ("dp2tp2", "dp8ep8-petit"):
+            for knob, _, _ in self.SWITCHES:
+                for value in ("1", "balanced", "ON"):
+                    assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", {knob: value},
+                                   f"{knob}={value}: expected off or on")
+
+
 class PetitSubBatchVariantTest(unittest.TestCase):
     """RECIPE_PETIT_SUB_BATCH (the port's own variant; no amd-tracking needed): off changes nothing and keeps the
     layout's chunk bound; set on a Gluon Petit layout, --gluon-petit-sub-batch-tokens N follows --all2all-backend's
