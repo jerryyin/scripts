@@ -109,6 +109,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -170,8 +171,15 @@ SERVER_PROFILE_RULE = (
     "run --server-profile A,B: for each measured client, POST /start_profile {activities, output_dir: "
     "<server-profile-dir>/<measure>} after its admission window opens and before the client starts (a start other "
     "than HTTP 200 skips the client: rc None, skipped server-profile-start-failed), POST /stop_profile after the "
-    "client on every exit path, before the window stops (a stop other than HTTP 200 is recorded as not ok)"
+    "client on every exit path, before the window stops (a stop other than HTTP 200 is recorded as not ok). With "
+    "--server-profile-phase profiling the calls frame AIPerf's profiling phase instead of the whole client (its "
+    "warm-up was 31 % of a recorded hour): /start_profile once the client's aiperf.log "
+    "(RUN_DIR/<measure>/result/aiperf_artifacts/logs/aiperf.log) has 'Phase profiling (profiling) started', "
+    "/stop_profile once it has 'Phase profiling (profiling) complete' or the client ends (a phase that never "
+    "starts gives no profile, recorded with phase_started false)"
 )
+SERVER_PROFILE_PHASE_LINES = ("Phase profiling (profiling) started", "Phase profiling (profiling) complete")
+SERVER_PROFILE_PHASE_POLL_SECONDS = 0.5
 OTLP_SINK_PORT_OFFSET = 4
 OTLP_SINK_FILES = {"spans": "otlp-traces.jsonl", "stats": "otlp-sink.json", "log": "otlp-sink.log"}
 OTLP_SINK_RULE = ("run --otlp-sink HOST:PORT starts serving/otlp_sink.py in its own process group before the server "
@@ -453,6 +461,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"with --server-profile: the profiles' directory, one subdirectory per measured client (default "
         f"RUN_DIR/{SERVER_PROFILE_DIR})",
     )
+    run.add_argument(
+        "--server-profile-phase",
+        choices=("client", "profiling"),
+        default="client",
+        help="with --server-profile: frame the whole measured client (client, the default) or only AIPerf's "
+        "profiling phase as its aiperf.log reports it (profiling; SERVER_PROFILE_RULE)",
+    )
     run.add_argument("--keep-going", action="store_true", help="run later clients after a failure")
     run.add_argument(
         "--deadline-utc",
@@ -533,6 +548,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"--otlp-sink {args.otlp_sink}: expected HOST:PORT")
     if args.command == "run" and args.server_profile_dir is not None and not args.server_profile:
         parser.error("--server-profile-dir needs --server-profile")
+    if args.command == "run" and args.server_profile_phase != "client" and not args.server_profile:
+        parser.error("--server-profile-phase needs --server-profile")
     if args.command == "run" and args.server_profile is not None and not [
         x for x in args.server_profile.split(",") if x.strip()
     ]:
@@ -1819,8 +1836,14 @@ def _run_measured(
     )
     client: dict[str, object] = {"index": index, "command": command}
     profile = None
+    phase_watch = None
     try:
-        profile = _server_profile_start(args, name, environment)
+        if getattr(args, "server_profile", None) and getattr(args, "server_profile_phase", "client") == "profiling":
+            phase_watch = _ProfilePhaseWatch(args, name, environment["SERVER_BASE_URL"])
+            measured["server_profile"] = phase_watch.record
+            phase_watch.start()
+        else:
+            profile = _server_profile_start(args, name, environment)
         if profile is not None:
             measured["server_profile"] = profile
         if profile is not None and not profile["start"]["ok"]:
@@ -1833,6 +1856,8 @@ def _run_measured(
             client = interrupted.args[1]
         raise
     finally:
+        if phase_watch is not None:
+            phase_watch.finish()
         if profile is not None and profile["start"]["ok"]:
             profile["stop"] = _server_profile().stop(environment["SERVER_BASE_URL"], profile["start"]["output_dir"])
         if measured["window_start_rc"] == 0:
@@ -1927,6 +1952,57 @@ SERVER_PROFILE = None
 def _server_profile_dir(args: argparse.Namespace) -> Path:
     given = getattr(args, "server_profile_dir", None)
     return (given if given is not None else args.run_dir / SERVER_PROFILE_DIR).resolve()
+
+
+class _ProfilePhaseWatch:
+    """--server-profile-phase profiling: a thread that watches the measured client's aiperf.log and frames AIPerf's
+    profiling phase with the profile calls (SERVER_PROFILE_RULE); finish() stops it and posts a stop still owed."""
+
+    def __init__(self, args: argparse.Namespace, name: str, base_url: str) -> None:
+        self.log = args.run_dir / name / "result" / "aiperf_artifacts" / "logs" / "aiperf.log"
+        self.base_url, self.activities = base_url, args.server_profile
+        self.output_dir = str(_server_profile_dir(args) / name)
+        self.record: dict[str, object] = {"phase": "profiling", "activities": [
+            x.strip() for x in args.server_profile.split(",") if x.strip()], "output_dir": self.output_dir,
+            "aiperf_log": str(self.log), "phase_started": False}
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._watch, name="server-profile-phase", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _seen(self) -> tuple[bool, bool]:
+        try:
+            text = self.log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False, False
+        return SERVER_PROFILE_PHASE_LINES[0] in text, SERVER_PROFILE_PHASE_LINES[1] in text
+
+    def _step(self) -> bool:
+        """Post what the log calls for now; True once nothing is left to post."""
+        started, complete = self._seen()
+        with self._lock:
+            if started and "start" not in self.record:
+                self.record["phase_started"] = True
+                self.record["start"] = _server_profile().start(self.base_url, self.activities, self.output_dir)
+            if complete and self.record.get("start", {}).get("ok") and "stop" not in self.record:
+                self.record["stop"] = _server_profile().stop(self.base_url, self.output_dir)
+            return "stop" in self.record or ("start" in self.record and not self.record["start"].get("ok"))
+
+    def _watch(self) -> None:
+        while not self._done.is_set():
+            if self._step():
+                return
+            self._done.wait(SERVER_PROFILE_PHASE_POLL_SECONDS)
+
+    def finish(self) -> None:
+        self._done.set()
+        self._thread.join()
+        self._step()
+        with self._lock:
+            if self.record.get("start", {}).get("ok") and "stop" not in self.record:
+                self.record["stop"] = _server_profile().stop(self.base_url, self.output_dir)
 
 
 def _server_profile_start(args: argparse.Namespace, name: str, environment: dict[str, str]) -> dict | None:
@@ -3471,6 +3547,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         profile_dir = absolute(args.server_profile_dir) if args.server_profile_dir else run_dir / SERVER_PROFILE_DIR
         argv += ["--server-profile", args.server_profile, "--server-profile-dir", str(profile_dir),
                  "--measure-tool", str(SERVER_PROFILE_PATH)]
+        if getattr(args, "server_profile_phase", "client") != "client":
+            argv += ["--server-profile-phase", args.server_profile_phase]
     if getattr(args, "tokenspeed_commit", None):
         argv += ["--tokenspeed-commit", args.tokenspeed_commit]
     if getattr(args, "require_tokenspeed_commit", None):
