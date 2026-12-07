@@ -156,7 +156,7 @@ profiling/
   rocprofv3's `--collection-period` (`-P START_DELAY:COLLECTION_TIME:REPEAT`, seconds by default) sets
   the windows. With rocprofv3 1.4.2, a repeat of 0 (documented as "repeat indefinitely", e.g.
   `-P 200:6:0`) recorded a single window. To get several windows, give one triplet per window with
-  repeat 1, e.g. `PROF_TRACE_EXTRA='-P 240:10:1 50:10:1 50:10:1'`. Check where the windows fell by the
+  repeat 1, e.g. `PROF_TRACE_EXTRA='-P 240:10:1 50:10:1 50:10:1'`; `prof.sh windows '240:10:1 50:10:2' [SCALE]` prints that value from a spec with repeats (SCALE 1000 for `--collection-period-unit msec`). Check where the windows fell by the
   kernel timestamps in the CSV rather than computing it from the delays.
   `PROF_WRAP_BIN=<launcher>` makes `prof.sh ARGS...` mean `prof.sh trace <launcher> ARGS...`, so
   `prof.sh` can stand in for a launcher that a recipe execs without arguments of its own, for example

@@ -7,6 +7,7 @@ show_usage() {
   echo "Usage:"
   echo "  $0 trace <command> [args...]   # Run rocprofv3 kernel trace"
   echo "  $0 att <command> [args...]     # Run rocprofv3 ATT profiling"
+  echo "  $0 windows 'D:T:1 G:T:N ...' [SCALE]  # Print a --collection-period value, one triplet per window"
   exit 1
 }
 
@@ -267,6 +268,21 @@ PY
   fi
 }
 
+# windows SPEC [SCALE]: SPEC is "DELAY:TIME:REPEAT ..." in rocprofv3's --collection-period form; print it with every
+# triplet of REPEAT N written as N triplets of REPEAT 1 (rocprofv3 1.4.2 recorded one window for a triplet whose repeat
+# was not 1: README "Trace a busy server in windows"), each number times SCALE (default 1; 1000 for
+# --collection-period-unit msec). Exit 2 on a triplet that is not three non-negative integers.
+windows() {
+  local spec=${1:-} scale=${2:-1} t d dur n i out=()
+  [[ -n $spec && $scale =~ ^[1-9][0-9]*$ ]] || { echo "prof.sh windows: usage: windows 'D:T:N ...' [SCALE]" >&2; return 2; }
+  for t in $spec; do
+    [[ $t =~ ^[0-9]+:[0-9]+:[0-9]+$ ]] || { echo "prof.sh windows: '$t' is not DELAY:TIME:REPEAT" >&2; return 2; }
+    IFS=: read -r d dur n <<<"$t"
+    for ((i = 0; i < n; i++)); do out+=("$((d * scale)):$((dur * scale)):1"); done
+  done
+  echo "${out[*]}"
+}
+
 # --- Main entry point ---
 # As a launcher stand-in (for example an amd-tracking recipe's TS_BIN, which is exec'd with the
 # server's arguments only): PROF_WRAP_BIN=<real launcher> makes `prof.sh ARGS...` mean
@@ -282,6 +298,11 @@ if [[ -n "${PROF_WRAP_BIN:-}" ]]; then
     att) att_caller="PROF_WRAP_MODE=att"; att "$wrap_bin" "$@" ;;
     *) echo "Error: PROF_WRAP_MODE must be trace or att, got '$wrap_mode'" >&2; exit 2 ;;
   esac
+  exit $?
+fi
+if [[ ${1:-} == windows ]]; then
+  shift
+  windows "$@"
   exit $?
 fi
 if [[ $# -lt 2 ]]; then
