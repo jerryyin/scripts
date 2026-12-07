@@ -130,7 +130,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import batch_log  # noqa: E402
-from batch_log import percentile  # noqa: E402
+from batch_log import parse_iso_utc as parse_iso, percentile  # noqa: E402  (the one ISO 8601 reader)
 
 # The profile's control calls live once, in serving/server_profile.py (manage_server.py run --server-profile posts
 # them too); loaded by path, so serving/ does not join this tool's import path.
@@ -478,11 +478,6 @@ def summary(values):
 
 def iso(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def parse_iso(text):
-    d = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    return (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp()
 
 
 def sha256_file(path):
