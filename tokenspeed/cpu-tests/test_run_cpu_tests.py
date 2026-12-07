@@ -175,6 +175,23 @@ def test_only_runs_the_named_paths_per_set_and_directory(tmp_path):
     assert "kernel CPU set" not in r.stdout
 
 
+def test_per_file_runs_each_named_path_in_its_own_pytest(tmp_path):
+    """CPU_TESTS_PER_FILE=1: one pytest and one summary line per set and named path (round 0012's r12-ct-ts ran the
+    script 26 times per tree for per-file counts)."""
+    tree = fake_tree(tmp_path / "tree", packages=True)
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_PER_FILE="1",
+               CPU_TESTS_ONLY=f"{KERNEL_FILE} test/runtime/test_deepseek_v4_config.py {NODE} -rs")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 0 and len(lines) == 3, r.stdout + r.stderr
+    assert lines[0].startswith(f"[OFF] {KERNEL_FILE}: 3 passed")
+    assert lines[1].startswith("[OFF] test/runtime/test_deepseek_v4_config.py: 1 passed")
+    assert lines[2].startswith(f"[OFF] {NODE}: 1 passed")
+    env["CPU_TESTS_PER_FILE"] = "yes"
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 2 and "CPU_TESTS_PER_FILE: 0 or 1" in r.stderr
+
+
 def test_only_a_missing_path_exits_2_before_running(tmp_path):
     r = run(tmp_path, "OFF", only="test/runtime/test_deepseek_v4_config.py test/runtime/test_nope.py::t")
     assert r.returncode == 2 and r.stdout == "", r.stdout

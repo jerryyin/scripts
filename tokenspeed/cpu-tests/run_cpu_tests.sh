@@ -19,6 +19,8 @@
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
 # switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
+# CPU_TESTS_PER_FILE=1 (with CPU_TESTS_ONLY) runs each named path in its own pytest instead: one line per set and
+# path, so each file's counts come from one invocation (a consolidation proof's per-file counts).
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
 # CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
@@ -33,7 +35,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,32p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,34p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -102,8 +104,14 @@ if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
     if (( rc )); then echo "[$sw] $*: $o(exit $rc)"; else echo "[$sw] $*: $o"; fi
     return $rc
   }
+  case ${CPU_TESTS_PER_FILE:-0} in 0 | 1) ;; *) echo "run_cpu_tests.sh: CPU_TESTS_PER_FILE: 0 or 1" >&2; exit 2 ;; esac
   for sw in "$@"; do
     asm_dir "$sw"
+    if [[ ${CPU_TESTS_PER_FILE:-0} == 1 ]]; then
+      for w in "${kern[@]}"; do only "$sw" tokenspeed-kernel/ "$w" || status=1; done
+      for w in "${top[@]}"; do only "$sw" "" "$w" || status=1; done
+      continue
+    fi
     if (( ${#kern[@]} )); then only "$sw" tokenspeed-kernel/ "${kern[@]}" || status=1; fi
     if (( ${#top[@]} )); then only "$sw" "" "${top[@]}" || status=1; fi
   done
