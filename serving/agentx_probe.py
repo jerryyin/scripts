@@ -1319,7 +1319,8 @@ RECIPE_RULE = (
     "any concurrency; none: the window itself. The stated error band is recipe_bands()'s for the probe's regime, window "
     "and the calibration used: estimate / hour - 1 over the evidence's full points with the same rule, leave one "
     "configuration out. P90 TTFT and median ITL are the window's own, beside, with their uncalibrated band. A fast or "
-    "per-lane-N warmup is refused: its state at t0 is not the standard one (r5-fastpair, r9-b-warm-n0, r9-b-warm-n1)")
+    "per-lane-N warmup is refused: its state at t0 is not the standard one (measured fast-warmup probes missed their "
+    "full points by up to -31 % on total throughput)")
 AB_RULE = (
     "ab: two probes (or full points) of two configurations at one concurrency and GPU count, both with the standard "
     "warmup, over the same window [s, s + T] (WINDOW_RULE completed): B / A - 1 per metric, no calibration (a common "
@@ -1535,7 +1536,7 @@ def probe_checks(p: dict, key: str, what: str) -> list[str]:
     long (the agentx argv's --benchmark-duration, else the last record's end), the collapse indicator."""
     if p["warmup"] != "standard":
         raise SystemExit(f"{what} {p['name']}: warmup {p['warmup']}; the recipe takes the standard warmup only (a fast or "
-                         "per-lane-N warmup leaves another server state at t0: r5-fastpair, r9-b-warm-n0, r9-b-warm-n1)")
+                         "per-lane-N warmup leaves another server state at t0)")
     s, t = parse_key(key)
     length = p["declared_s"] or p["profile_s"]
     if key not in p["windows"]:
@@ -1587,7 +1588,7 @@ def estimate(probe: dict, fulls: list[dict], key: str, by: str, regime: str | No
         if far:
             warnings.append("the probe's speed against " + ", ".join(f"{n} {x:.2f}x" for n, x in far.items())
                             + f" is outside {1 - SPEED_TOLERANCE:g}-{1 + SPEED_TOLERANCE:g}: those points' ratios are "
-                            "extrapolated for it (r9-b-records: r9-c384 against r2-base-c384-r1, 0.36x, -25 % at "
+                            "extrapolated for it (a full point at 0.36x another's speed read -25 % against it at "
                             "[0, 1200]); calibrate with points of its speed, or drop them")
         if by == "regime":
             pred["speed_basis"] = "output tok/s per server and lane, the calibration points scaled to the probe's C"
