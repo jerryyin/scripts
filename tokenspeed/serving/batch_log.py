@@ -149,6 +149,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with a prefix hit and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix
            round = #new-token - verify rows x decode rows). Markdown tables, or the JSON with --json.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
+                            [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
            dp_rounds: every rank's line within --peer-tol-ms of the round's first line), step_ms (the round's time,
            dp_rounds: the gap between the dispatches of rounds i+LAG and i+LAG+1, --lag 1 by default, ROUND_LAG; the
@@ -158,7 +159,13 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            verify rows per decode row, with --verify-rows N: the prompt tokens the round computed; 0 on a Decode line)
            and peer_kinds (per kind, how many other ranks' lines of that kind the round holds: whether the ranks ran
            the same kind of round in lockstep). step_proxy.py measure reads its step kinds from these rows, and
-           e2e_decompose.py --step-kinds its rounds from dp_rounds.
+           e2e_decompose.py --step-kinds its rounds from dp_rounds. --petit-sub-batch N (TokenSpeed
+           --gluon-petit-sub-batch-tokens N; needs --verify-rows) adds per row moe_rows (the MoE rows the line's rank
+           fed the round: #new-token on a Prefill/Mix line, verify rows x #running-req on a Decode line), round_moe_rows
+           (their maximum over the round's ranks, the count every rank agrees on) and petit_calls (max(1,
+           ceil(round_moe_rows / N)), the Petit calls each MoE layer of the round made), and --calls-summary prints
+           instead, per petit_calls value, the rounds, their Mix and Prefill lines, the lines (and Mix lines) above N
+           prompt tokens and the largest prompt tokens (any line, Mix lines) and #new-token a rank (petit_calls_summary).
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -396,14 +403,47 @@ def line_prompt_tokens(e, verify_rows):
     return max((e.get("new_token") or 0) - verify_rows * line_decode_rows(e), 0)
 
 
-def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_LAG):
+def line_moe_rows(e, verify_rows):
+    """The MoE rows a batch line's rank fed its round: verify_rows per decode row (line_decode_rows) plus the prompt
+    tokens (line_prompt_tokens), i.e. #new-token on a Prefill/Mix line and verify_rows x #running-req on a Decode
+    line (round_rows --petit-sub-batch)."""
+    return verify_rows * line_decode_rows(e) + line_prompt_tokens(e, verify_rows)
+
+
+def petit_calls_summary(rows, sub_batch):
+    """Per petit_calls value of round_rows(..., sub_batch=N) rows: the rounds, their Mix and Prefill lines, the lines
+    (and the Mix lines) whose prompt_tokens exceed N, and the largest prompt_tokens (of any line, of a Mix line) and
+    new_token of a line (the --calls-summary of the rounds mode)."""
+    out = {}
+    for r in rows:
+        s = out.setdefault(r["petit_calls"], {"petit_calls": r["petit_calls"], "rounds": set(), "mix_lines": 0,
+                                               "prefill_lines": 0, "lines_above_sub_batch_prompt": 0,
+                                               "mix_lines_above_sub_batch_prompt": 0, "max_prompt_tokens": 0,
+                                               "max_mix_prompt_tokens": 0, "max_new_token": 0})
+        s["rounds"].add(r["round"])
+        s["mix_lines"] += r["kind"] == "Mix"
+        s["prefill_lines"] += r["kind"] == "Prefill"
+        s["lines_above_sub_batch_prompt"] += (r["prompt_tokens"] or 0) > sub_batch
+        s["mix_lines_above_sub_batch_prompt"] += r["kind"] == "Mix" and (r["prompt_tokens"] or 0) > sub_batch
+        if r["kind"] == "Mix":
+            s["max_mix_prompt_tokens"] = max(s["max_mix_prompt_tokens"], r["prompt_tokens"] or 0)
+        s["max_prompt_tokens"] = max(s["max_prompt_tokens"], r["prompt_tokens"] or 0)
+        s["max_new_token"] = max(s["max_new_token"], r["new_token"] or 0)
+    return [dict(s, rounds=len(s["rounds"])) for _, s in sorted(out.items())]
+
+
+def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_LAG, sub_batch=None):
     """One row per Prefill/Mix/Decode line in [start, end), in time order (the `rounds` mode): the line's fields,
     round (the index of its dp_rounds round over all of events, paired within peer_tol_s), step_ms = that round's
     time (dp_rounds at lag; lines after `end` time the window's last rounds), decode_rows, prompt_tokens (with
     verify_rows: #new-token - verify_rows x decode_rows on a Prefill/Mix line, 0 on a Decode line; None without
-    verify_rows) and peer_kinds {kind: the other ranks' lines of that kind in the same round}."""
+    verify_rows) and peer_kinds {kind: the other ranks' lines of that kind in the same round}; with sub_batch N (needs
+    verify_rows) moe_rows, round_moe_rows and petit_calls (line_moe_rows; the rounds mode's --petit-sub-batch)."""
+    if sub_batch is not None and verify_rows is None:
+        raise ValueError("sub_batch needs verify_rows")
     rows = []
     for k, rnd in enumerate(dp_rounds(events, peer_tol_s, lag)):
+        round_moe = None if sub_batch is None else max(line_moe_rows(o, verify_rows) for o in rnd["lines"].values())
         for e in rnd["lines"].values():
             if not (start <= e["ts"] < end):
                 continue
@@ -420,6 +460,9 @@ def round_rows(events, start, end, verify_rows=None, peer_tol_s=0.02, lag=ROUND_
                          "cached_token": e.get("cached_token"), "avg_seq_len": e.get("avg_seq_len"),
                          "queue": e.get("queue"), "decode_rows": decode_rows, "prompt_tokens": prompt,
                          "peer_kinds": peers})
+            if sub_batch is not None:
+                rows[-1].update(moe_rows=line_moe_rows(e, verify_rows), round_moe_rows=round_moe,
+                                petit_calls=max(1, -(-round_moe // sub_batch)))
     rows.sort(key=lambda r: r["ts"])
     return rows
 
@@ -436,12 +479,24 @@ def rounds_main(argv):
     ap.add_argument("--lag", type=int, default=ROUND_LAG, choices=(0, 1),
                     help="1 (default, ROUND_LAG): a round's time is the gap after the next round's dispatch "
                          "(TokenSpeed's overlap scheduler); 0: the gap after its own lines")
+    ap.add_argument("--petit-sub-batch", type=int, metavar="N",
+                    help="TokenSpeed --gluon-petit-sub-batch-tokens N: add moe_rows, round_moe_rows and petit_calls "
+                         "(needs --verify-rows)")
+    ap.add_argument("--calls-summary", action="store_true",
+                    help="with --petit-sub-batch: print petit_calls_summary instead of the rows")
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if a.petit_sub_batch is not None and (a.verify_rows is None or a.petit_sub_batch < 1):
+        ap.error("--petit-sub-batch needs --verify-rows and a positive N")
+    if a.calls_summary and a.petit_sub_batch is None:
+        ap.error("--calls-summary needs --petit-sub-batch")
     apply_record_time_zone(a, [a.log])
     _, start, end = closed_window(ap, "rounds=" + a.window)
-    rows = round_rows(engine_events(a, [a.log]), start, end, a.verify_rows, a.peer_tol_ms / 1e3, a.lag)
+    rows = round_rows(engine_events(a, [a.log]), start, end, a.verify_rows, a.peer_tol_ms / 1e3, a.lag,
+                      a.petit_sub_batch)
+    if a.calls_summary:
+        rows = petit_calls_summary(rows, a.petit_sub_batch)
     text = json.dumps(rows, indent=1)
     if a.out_json:
         with open(a.out_json, "w") as fh:
