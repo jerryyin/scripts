@@ -12,6 +12,7 @@ or later); without it every test is skipped.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import shlex
@@ -842,6 +843,39 @@ class ManageServerPortTest(unittest.TestCase):
                              (["EXPERT_LOAD"], str(prof), ["broken", "hour"]))
             self.assertEqual(top["measures"]["hour"], clients[1]["server_profile"])
 
+    def test_server_profile_phase_profiling_frames_only_aiperfs_profiling_phase(self) -> None:
+        """--server-profile-phase profiling: no call while the client warms up; /start_profile once its aiperf.log
+        reports the profiling phase started, /stop_profile once it reports it complete (an hour's warm-up was 31 % of a
+        whole-client recording); a client whose phase never starts gets no profile."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            log = tmp / "run" / "hour" / "result" / "aiperf_artifacts" / "logs" / "aiperf.log"
+            line = "2026-12-06 16:33:03.777 - PhaseRunner - NOTICE - Phase profiling (profiling) {} | x"
+            hour = (f"mkdir -p {shlex.quote(str(log.parent))}; echo 'Phase warmup (warmup) started' > {shlex.quote(str(log))}; "
+                    f"sleep 1.5; echo {shlex.quote(line.format('started'))} >> {shlex.quote(str(log))}; sleep 1.5; "
+                    f"echo {shlex.quote(line.format('complete'))} >> {shlex.quote(str(log))}; sleep 1.5")
+            done, summary, calls = self.profile_server_run(
+                tmp, "--keep-going", "--measure", f"hour={hour}", "--measure", "nophase=sleep 1",
+                "--server-profile", "EXPERT_LOAD", "--server-profile-phase", "profiling")
+            self.assertEqual(summary["status"], "ok", done.stderr[-3000:])
+            self.assertEqual([c["path"] for c in calls], ["/start_profile", "/stop_profile"])
+            hour_client, nophase = summary["clients"]
+            record = hour_client["server_profile"]
+            self.assertEqual((record["phase"], record["phase_started"]), ("profiling", True))
+            self.assertEqual((record["start"]["status"], record["stop"]["status"]), (200, 200))
+            self.assertEqual(record["stop"]["files"], ["p-DP0.expert-load.pt", "p-DP1.expert-load.pt"])
+            # inside the client: the start 1.5 s after its warm-up began, the stop 1.5 s later, before it ended
+            utc = lambda text: datetime.datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").timestamp()  # noqa: E731
+            self.assertGreaterEqual(calls[1]["t"] - calls[0]["t"], 1.0)
+            self.assertGreaterEqual(utc(record["start"]["requested_at"]), utc(hour_client["started_at"]) + 1)
+            self.assertLessEqual(utc(record["stop"]["answered_at"]), utc(hour_client["finished_at"]))
+            self.assertEqual((nophase["server_profile"]["phase_started"], "start" in nophase["server_profile"]),
+                             (False, False))
+        refused = subprocess.run([sys.executable, str(PORT), "run", "--server-profile-phase", "profiling"],
+                                 env={**os.environ, "AMD_TRACKING_ROOT": str(AMD)}, text=True, capture_output=True)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("--server-profile-phase needs --server-profile", refused.stderr)
+
     def test_a_refused_server_profile_skips_its_client_and_no_option_posts_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name).resolve()
@@ -874,6 +908,11 @@ class ManageServerPortTest(unittest.TestCase):
                           f"\\\n  --measure-tool {HERE / 'server_profile.py'} ", job)
             self.assertIn(f"  {HERE / 'server_profile.py'}\n", job)  # its hash is checked when the job starts
             self.assertEqual(json.loads(done.stdout)["server_profile"]["activities"], "EXPERT_LOAD")
+            self.assertNotIn("--server-profile-phase", job)  # the default frames the whole client
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke-agentic-c256",
+                             "--server-profile", "EXPERT_LOAD", "--server-profile-phase", "profiling")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(" --server-profile-phase profiling \\\n", (tmp / "job.sh").read_text())
             done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke-agentic-c256")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertNotIn("server-profile", (tmp / "job.sh").read_text())
