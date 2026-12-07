@@ -42,6 +42,15 @@ def tree(tmp_path: Path) -> Path:
     return t
 
 
+def checkout(path: Path) -> str:
+    """A git checkout with one commit, as AMD_TRACKING_ROOT must be."""
+    path.mkdir(parents=True, exist_ok=True)
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    return str(path)
+
+
 def env(tmp_path: Path, **extra: str) -> dict:
     e = {k: v for k, v in os.environ.items() if k not in ("AMD_TRACKING_ROOT", "INFERENCEX_E2E")}
     e.update(extra)
@@ -52,7 +61,7 @@ def test_one_line_per_file_in_order_with_logs_and_stub_calls(tmp_path):
     t, out = tree(tmp_path), tmp_path / "out"
     r = subprocess.run(
         ["bash", str(RUN), str(t), str(out)], capture_output=True, text=True, check=True,
-        env=env(tmp_path, AMD_TRACKING_ROOT=str(tmp_path / "amd-tracking"),
+        env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
                 INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
     lines = r.stdout.splitlines()
     assert [line.split(": ", 1)[0] for line in lines] == [
@@ -71,7 +80,7 @@ def test_globs_replace_the_serving_list(tmp_path):
     r = subprocess.run(
         ["bash", str(RUN), str(t), str(out), "tokenspeed/step-timing/test_*.py", "tokenspeed/serving/*/test_*.py",
          "numerics/test_*.py"], capture_output=True, text=True, check=True,
-        env=env(tmp_path, AMD_TRACKING_ROOT=str(tmp_path / "amd-tracking"),
+        env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
                 INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
     lines = r.stdout.splitlines()
     assert [line.split(": ", 1)[0] for line in lines] == [
@@ -87,6 +96,15 @@ def test_required_inputs_have_no_default(tmp_path, missing):
     r = subprocess.run(["bash", str(RUN), str(tree(tmp_path)), str(tmp_path / "out")],
                        capture_output=True, text=True, env=env(tmp_path, **given))
     assert r.returncode != 0 and missing in r.stderr and r.stdout == ""
+
+
+def test_an_extracted_amd_tracking_is_refused(tmp_path):
+    """serving/'s tests read AMD_TRACKING_ROOT's HEAD: with an extract 22 of them failed."""
+    extract = tmp_path / "amd-tracking-extract"
+    extract.mkdir()
+    r = subprocess.run(["bash", str(RUN), str(tree(tmp_path)), str(tmp_path / "out")], capture_output=True, text=True,
+                       env=env(tmp_path, AMD_TRACKING_ROOT=str(extract), INFERENCEX_E2E=str(tmp_path)))
+    assert r.returncode == 2 and "not a git checkout" in r.stderr and r.stdout == ""
 
 
 def test_usage(tmp_path):
