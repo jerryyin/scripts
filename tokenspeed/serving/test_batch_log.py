@@ -699,6 +699,37 @@ def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_pee
     assert batch_log.ROUND_LAG == 1 and [r["ms"] is None for r in batch_log.dp_rounds(ev, lag=0)] == [False, False, True]
 
 
+def test_rounds_petit_sub_batch_counts_the_calls_every_rank_agrees_on() -> None:
+    """--petit-sub-batch 2560: a Mix round where rank 0 enters 7,000 prompt tokens beside 100 decode rows (7,600 MoE
+    rows) and rank 1 only decodes (100 rows x 6), so both ranks make ceil(7,600 / 2,560) = 3 calls; then a Decode
+    round of 168 rows a rank (1,008 MoE rows), one call. --calls-summary groups them by calls."""
+    lines = [batch(T, "Mix", 0, new_seq=1, new_token=7600, running_req=101),
+             batch(T + 0.001, "Decode", 1, running_req=100),
+             batch(T + 0.200, "Decode", 0, running_req=168),
+             batch(T + 0.201, "Decode", 1, running_req=168)]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        base = [sys.executable, str(HERE / "batch_log.py"), "rounds", str(log), "--window", f"{ts(T)},{ts(T + 1)}",
+                "--verify-rows", "6", "--petit-sub-batch", "2560"]
+        rows = json.loads(subprocess.run(base, capture_output=True, text=True, check=True).stdout)
+        summary = json.loads(subprocess.run(base + ["--calls-summary"], capture_output=True, text=True,
+                                            check=True).stdout)
+        refused = subprocess.run(base[:-4] + ["--petit-sub-batch", "2560"], capture_output=True, text=True)
+    assert [(r["rank"], r["kind"], r["moe_rows"], r["round_moe_rows"], r["petit_calls"]) for r in rows] == [
+        (0, "Mix", 7600, 7600, 3), (1, "Decode", 600, 7600, 3), (0, "Decode", 1008, 1008, 1),
+        (1, "Decode", 1008, 1008, 1)]
+    assert rows[0]["prompt_tokens"] == 7000
+    assert summary == [
+        {"petit_calls": 1, "rounds": 1, "mix_lines": 0, "prefill_lines": 0, "lines_above_sub_batch_prompt": 0,
+         "mix_lines_above_sub_batch_prompt": 0, "max_prompt_tokens": 0, "max_mix_prompt_tokens": 0,
+         "max_new_token": 0},
+        {"petit_calls": 3, "rounds": 1, "mix_lines": 1, "prefill_lines": 0, "lines_above_sub_batch_prompt": 1,
+         "mix_lines_above_sub_batch_prompt": 1, "max_prompt_tokens": 7000, "max_mix_prompt_tokens": 7000,
+         "max_new_token": 7600}]
+    assert refused.returncode == 2 and "--verify-rows" in refused.stderr
+
+
 def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds() -> None:
     """Two ranks under the 10/16 gate. Round 0 is a Mix round in which rank 1's last prompt ends in a partial chunk and
     its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so rounds 1-4 vote
