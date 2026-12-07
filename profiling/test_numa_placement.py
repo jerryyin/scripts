@@ -1,12 +1,11 @@
 """CPU tests for numa_placement.py on a recorded host tree (fixtures/numa/; no GPU, no live /sys or /proc read).
 
-The tree holds round-0011 request r11-screen's NUMA check of this campaign's MI355X host (dsv41-mi355-c64-384): host
+The tree holds a recorded NUMA check of an 8x MI355X host: host
 nodes 0 (0-63,128-191) and 1 (64-127,192-255), numa_balancing 0, zone_reclaim_mode 0; three of its GPUs, KFD nodes
 2-4 at PCI 05:00, 15:00 and 85:00 (location_id 1280, 5376, 34048) whose DRM cards enumerate in another order
 (card1 05:00, card2 85:00, card3 15:00; card0 a BMC display without numa_node), 15:00's local_cpulist changed to
 0-255 to be flagged; and two rank processes of one server group (pgid 2597000) with rank dp0's and dp4's pages per
-node of r11-screen's P0 table (53,647,342 / 853,260 and 447,377 / 54,049,753), split over mappings, plus an
-unrelated process. Run: cd profiling && python3 -m pytest -q -p no:cacheprovider test_numa_placement.py
+node as recorded (53,647,342 / 853,260 and 447,377 / 54,049,753), split over mappings, plus an unrelated process. Run: cd profiling && python3 -m pytest -q -p no:cacheprovider test_numa_placement.py
 """
 import json
 import subprocess
