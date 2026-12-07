@@ -134,7 +134,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
        batch_log.py gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N]
-                    [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--name NAME] [--json]
+                    [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--stall-ms 1000]
+                    [--name NAME] [--json]
            replays TokenSpeed's attention-DP prefill-delay gate (--prefill-attempt-interval / --prefill-any-attempt-interval,
            docs/design/prefill-delay.md; gate_rounds) over a log written with --decode-log-interval 1 and classifies
            every decode-only round (no rank extends) by cause (GATE_CAUSES): no-prefill-work, all-blocked-empty-queue (a
@@ -142,7 +143,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            decoding rank has work, the round is no attempt point), kv-watermark, batch-full (a rank at --max-batch),
            opened-no-extend. The vote of round t is read from each rank's line of round t-1 (the probe rides that round's
            all-gather): want = #queue-req > 0 below the watermark, or a full-budget chunk (resident). Per window and per
-           --parts slice: rounds and seconds of mixed, decode-only and stall (> 1 s) rounds, the decode-only time per
+           --parts slice: rounds and seconds of mixed, decode-only and stall (>= --stall-ms, default 1 s: at a large
+           prefill chunk a full-budget Mix round itself takes over 1 s, so set it above that) rounds, the decode-only time per
            cause, the decode-only runs (length histogram, ended at an ALL or ANY point), per rank the share of rounds it
            decoded without prefill work, the decode-only rounds it (alone) blocked, medians of #queue-req, of present
            requests (#running-req + #queue-req: the rank's sessions in a request) and of #running-req, its first chunks
@@ -1677,7 +1679,7 @@ GATE_CAUSES = (
 
 
 def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=None, budget=None, max_batch=None,
-                watermark=0.9, parts=3, peer_tol_s=0.02, lag=ROUND_LAG):
+                watermark=0.9, parts=3, peer_tol_s=0.02, lag=ROUND_LAG, stall_ms=1000.0):
     """Replay the attention-DP prefill-delay gate over the rounds of [start, end) (dp_rounds over all of events, every
     round logged: --decode-log-interval 1) and classify every decode-only round (no rank extends) by cause, GATE_CAUSES:
     the probe of round t is read from each rank's line of round t-1 (want = #queue-req > 0 and the rank's last page
@@ -1686,7 +1688,7 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
     batch is at max_batch counts as batch-full, one whose blocker's queue waits above the watermark as kv-watermark.
     Time is the rounds' step ms (dp_rounds; a round without a time counts its kind's median). Returns per window and per
     part (parts equal slices of [start, end)): rounds and seconds by class (mixed: some rank extends; decode-only;
-    stall: a round over 1 s), decode-only rounds and seconds per cause with shares, decode-only runs (length histogram,
+    stall: a round of stall_ms or more, default 1 s), decode-only rounds and seconds per cause with shares, decode-only runs (length histogram,
     how each ended: at an ALL point, an ANY point or other), per rank: share of rounds it had no prefill work while
     decoding, rounds it alone blocked ALL, medians of #queue-req and of present requests (#running-req + #queue-req),
     first chunks with a prefix hit (lines with #cached-token > 0); the Mix rounds' prompt-entry rate: Mix rounds per s,
@@ -1715,7 +1717,7 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
         prev = L
     med = {}
     for kind in (True, False):
-        ms = [x["ms"] for x in rows if x["extends"] == kind and x["ms"] is not None and x["ms"] < 1000]
+        ms = [x["ms"] for x in rows if x["extends"] == kind and x["ms"] is not None and x["ms"] < stall_ms]
         med[kind] = statistics.median(ms) if ms else 0.0
 
     def probe(row):
@@ -1765,8 +1767,8 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
         out = {"rounds": len(sel), "seconds": seconds}
         mixed = [x for x in sel if x["extends"]]
         dec = [x for x in sel if not x["extends"]]
-        stall = [x for x in sel if (x["ms"] or 0) >= 1000]
-        t_m, t_d, t_s = (sum(ms(x) for x in g if (x["ms"] or 0) < 1000) / 1e3 for g in (mixed, dec, sel))
+        stall = [x for x in sel if (x["ms"] or 0) >= stall_ms]
+        t_m, t_d, t_s = (sum(ms(x) for x in g if (x["ms"] or 0) < stall_ms) / 1e3 for g in (mixed, dec, sel))
         t_stall = sum(x["ms"] for x in stall) / 1e3
         total_t = t_s + t_stall
         out["classes"] = {"mixed": {"rounds": len(mixed), "s": t_m, "per_s": len(mixed) / seconds},
@@ -1779,7 +1781,7 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
         for x in dec:
             name, b = classify(x)
             causes[name]["rounds"] += 1
-            causes[name]["s"] += ms(x) / 1e3 if (x["ms"] or 0) < 1000 else 0.0
+            causes[name]["s"] += ms(x) / 1e3 if (x["ms"] or 0) < stall_ms else 0.0
             for k in b:
                 blockers[k] += 1
             if len(b) == 1:
@@ -1835,7 +1837,8 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
         return out
 
     res = {"window": [start, end], "attempt": attempt, "any": any_interval, "budget": budget, "ranks": ranks,
-           "max_batch": max_batch, "watermark": watermark, "medians_ms": {"mixed": med[True], "decode_only": med[False]},
+           "max_batch": max_batch, "watermark": watermark, "stall_ms": stall_ms,
+           "medians_ms": {"mixed": med[True], "decode_only": med[False]},
            "all": summarize(rows, end - start), "parts": []}
     for i in range(parts if parts > 1 else 0):
         lo, hi = start + i * span, start + (i + 1) * span
@@ -1904,14 +1907,19 @@ def gate_main(argv):
     ap.add_argument("--watermark", type=float, default=0.9, help="KV page ratio above which new prompts do not vote")
     ap.add_argument("--parts", type=int, default=3, help="equal slices of the window (default 3: thirds)")
     ap.add_argument("--peer-tol-ms", type=float, default=20.0)
+    ap.add_argument("--stall-ms", type=float, default=1000.0,
+                    help="a round of this many ms or more is a stall, outside the mixed and decode-only classes "
+                         "(default 1000; above a full-budget Mix round's time when the prefill chunk is large)")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if a.stall_ms <= 0:
+        ap.error(f"--stall-ms {a.stall_ms:g}: expected a positive number of milliseconds")
     apply_record_time_zone(a, [a.log])
     _, start, end = closed_window(ap, "gate=" + a.window)
     res = gate_rounds(engine_events(a, [a.log]), start, end, a.attempt, a.any_interval, a.verify_rows, a.budget,
-                      a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3)
+                      a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3, stall_ms=a.stall_ms)
     print(json.dumps(res, indent=1) if a.json else render_gate(res, a.name))
     return 0
 
