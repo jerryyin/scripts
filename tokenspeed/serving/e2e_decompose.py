@@ -1906,7 +1906,7 @@ def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_ag
     prompt tokens computed (#new-token less verify_rows per decode
     request), prefill requests (#new-seq), #cached-token and #queue-req. Only every round's line gives every round
     (--decode-log-interval 1); above 1 the decode-only rounds between Decode lines are not seen."""
-    from batch_log import dp_rounds
+    from batch_log import dp_rounds, line_decode_rows, line_prompt_tokens
     rounds = dp_rounds(events, tol_s, lag)
     dec = collections.defaultdict(lambda: ([], []))
     for e in sorted((e for e in events if e.get("kind") == "Decode" and e.get("ts") is not None
@@ -1935,12 +1935,11 @@ def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_ag
         ranks = {}
         for r, e in by.items():
             cls = STEP_KIND_CLASS[e["kind"]]
+            d, p = line_decode_rows(e), line_prompt_tokens(e, verify_rows)
             if cls == "decode":
-                d, p, ns, c, cached = e.get("running", 0), 0, 0, e.get("avg_seq_len"), 0
+                ns, c, cached = 0, e.get("avg_seq_len"), 0
             else:
-                ns = e.get("new_seq", 0); d = max(e.get("running", 0) - ns, 0)
-                p = max(e.get("new_token", 0) - verify_rows * d, 0)
-                c = context(r, e["ts"]) if d else None; cached = e.get("cached_token", 0)
+                ns, c, cached = e.get("new_seq", 0), context(r, e["ts"]) if d else None, e.get("cached_token", 0)
             ranks[r] = {"class": cls, "decode": d, "context": c, "prompt_tokens": p, "new_seq": ns,
                         "new_token": e.get("new_token", 0) if cls != "decode" else 0, "cached_token": cached,
                         "queue": e.get("queue"), "running": e.get("running", 0)}
