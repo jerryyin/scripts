@@ -22,7 +22,10 @@
 #                      job runs on whichever is granted first. Every set is requested at once, each with its own gpu-lease wait, so the
 #                      job keeps its place in every queue; the first admitted set claims the job (mkdir of
 #                      <record-dir>/.lease-winner), a set admitted later finds the claim taken and exits at once,
-#                      and the requests still waiting are stopped. The granted set is in <record-dir>/gpus and
+#                      and the requests still waiting are stopped. Sets admitted together therefore each hold
+#                      their own lease for about a second before the losers exit (`gpu-lease status` shows
+#                      them admitted and released): GPU_LEASE_COUNT=1 on four free GPUs briefly held four
+#                      single-GPU leases. A caller that must never hold more than one set names fewer sets. The granted set is in <record-dir>/gpus and
 #                      reaches the job as HIP_VISIBLE_DEVICES. Unset: the one set HIP_VISIBLE_DEVICES (which is
 #                      checked as below either way)
 #   GPU_LEASE_POLL     with GPU_LEASE_SETS, seconds between checks for a claimed set (default 2)
