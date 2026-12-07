@@ -44,7 +44,9 @@ beside it, not gated. Nor does a repetition whose agentx argv (the same file) se
 fast mode, AIPERF_EXPERIMENTAL_FAST=1, sets 1: the toolkit's manage_server.py --client-fast-warmup), or, without that
 argv, whose run.json point entry says "warmup": "infx-fast" (manage_server.py --fast-warmup-measure; read as 1) or
 "per-lane-N" (manage_server.py --warmup-requests-measure, from --client-warmup-requests; read as N): the
-scenario's warmup is the agentx preset's. Its configuration is labelled <config>+warmup<N>, so it never joins a group of
+scenario's warmup is the agentx preset's. A point whose emitted job overrode a recipe variable beyond logging, traces,
+ports and state paths (recipe_env_overrides; OBSERVATION_ONLY_RECIPE_ENV) is labelled <config>+VAR=VALUE..., a group of
+its own. A fast-warmup configuration is labelled <config>+warmup<N>, so it never joins a group of
 standard-warmup repetitions (--position, --cells, --curve, --curve-config) whatever --min-duration-s admits, and it is
 never screen-eligible for --profile-cut-s (a ratio over mixed warmup kinds is what the toolkit's agentx_probe.py refuses;
 it owns fast-warmup screens). The commits are run.json's tokenspeed_source_check.head and
@@ -453,12 +455,27 @@ def emits(directory: Path) -> list[dict]:
     return [read_json(emit) or {} for emit in sorted(directory.glob("*.emit.json"))]
 
 
+# Recipe variables a job overrides without changing what is served: logging, traces, ports and state paths. Any
+# other override (recipe_env_overrides of the emit record) is a variant of its configuration and is named in the
+# label, <config>+VAR=VALUE..., so it never joins the configuration's group (a gate-off hour labelled as its
+# gate-on configuration would pool with the gate-on hours).
+OBSERVATION_ONLY_RECIPE_ENV = frozenset({
+    "RECIPE_DECODE_LOG_INTERVAL", "RECIPE_LOG_STATS_INTERVAL", "RECIPE_LOG_REQUEST_STATS", "RECIPE_ITERATION_DETAILS",
+    "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO", "RECIPE_STATE_DIR", "RECIPE_DIST_INIT_ADDR",
+})
+
+
 def point_config(directory: Path, run: dict | None) -> str:
-    """The serving configuration: the emitted job's config file stem, else recipe:<recipe stem>."""
+    """The serving configuration: the emitted job's config file stem, else recipe:<recipe stem>; then each recipe
+    variable the job overrode beyond OBSERVATION_ONLY_RECIPE_ENV, sorted, as +VAR=VALUE."""
     for meta in emits(directory):
         config = meta.get("config")
         if config:
-            return Path(config).stem
+            overrides = meta.get("recipe_env_overrides")
+            overrides = overrides if isinstance(overrides, dict) else {}
+            variant = "".join(f"+{name}={overrides[name]}" for name in sorted(overrides)
+                              if name not in OBSERVATION_ONLY_RECIPE_ENV)
+            return Path(config).stem + variant
     command = (((run or {}).get("records") or {}).get("recipe_argv") or {}).get("command") or ""
     for word in command.split():
         if word.endswith(".sh"):

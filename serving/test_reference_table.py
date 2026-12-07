@@ -49,6 +49,24 @@ class Layout(unittest.TestCase):
         self.assertEqual(rt.layout(row(offload_mode="weights", metrics={})), "TP4 offload=weights")
 
 
+class ConfigurationVariant(unittest.TestCase):
+    """A job that overrode a recipe variable beyond logging, traces, ports and state is its own configuration."""
+
+    def test_point_config_names_the_overrides_that_change_what_is_served(self):
+        with tempfile.TemporaryDirectory() as name:
+            point = Path(name)
+            emit = {"config": "/c/agentic-dp8ep8-gate10-16.json", "recipe_env_overrides": {
+                "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:35454/v1/traces",
+                "RECIPE_TRACE_SAMPLE_RATIO": "1"}}
+            (point / "job.job.emit.json").write_text(json.dumps(emit))
+            self.assertEqual(rt.point_config(point, None), "agentic-dp8ep8-gate10-16")
+            emit["recipe_env_overrides"].update(RECIPE_PREFILL_ATTEMPT_INTERVAL="default",
+                                                RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL="default")
+            (point / "job.job.emit.json").write_text(json.dumps(emit))
+            self.assertEqual(rt.point_config(point, None), "agentic-dp8ep8-gate10-16"
+                             "+RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=default+RECIPE_PREFILL_ATTEMPT_INTERVAL=default")
+
+
 # No host-path defaults (as AMD_TREE below): a default named one host's checkout and skipped elsewhere without saying why.
 TOOLKIT = Path(os.environ.get("TOOLKIT_DIR") or Path(__file__).resolve().parents[1])  # this checkout unless named
 INFERENCEX = Path(os.environ.get("INFERENCEX_E2E", "/nonexistent-inferencex-e2e"))
