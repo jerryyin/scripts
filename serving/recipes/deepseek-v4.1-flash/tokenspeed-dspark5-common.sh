@@ -337,12 +337,12 @@
 #                          its GPU's NUMA-local CPUs (sysfs PCI numa_node / local_cpulist) at distributed init, before
 #                          the model and its Engram host tables are built, so the tables are faulted in on the GPU's
 #                          node (TokenSpeed utils/common.py _set_rocm_numa_cpu_affinity, "feat(amd): opt-in NUMA-local
-#                          CPU affinity for ROCm ranks", Campaign-Request r11-numa). Named numa_affinity=on
+#                          CPU affinity for ROCm ranks"). Named numa_affinity=on
 #   RECIPE_GC_YOUNG_INTERVAL off (default) | N -> TOKENSPEED_GC_YOUNG_INTERVAL=N: every rank collects Python's young
 #                          garbage generations every N forwarded rounds, in the same round, and CPython's own young
 #                          collections are held off by a generation-0 threshold of 100,000 (TokenSpeed
 #                          engine/gc_hooks.py, "perf(engine): opt-in young-generation collections in the same round on
-#                          every rank", Campaign-Request r11-numa). Named gc_young_interval=N
+#                          every rank"). Named gc_young_interval=N
 #   RECIPE_GC_GEN0_THRESHOLD default | N -> TOKENSPEED_GC_GEN0_THRESHOLD=N: the generation-0 threshold while serving
 #                          (default: CPython's 700, or 100,000 with RECIPE_GC_YOUNG_INTERVAL); alone it raises the
 #                          threshold and leaves the collections automatic. Named gc_gen0_threshold=N
@@ -355,7 +355,7 @@
 #                          most 256 SWA and 1024 global slots a row; other shapes keep the four-wave kernel); read
 #                          once at import (TokenSpeed tokenspeed-kernel-amd ops/gfx950/attention/dsv41/selected.py
 #                          and selected_waves.py, "feat(dsv41): opt-in eight-wave gfx950 selected attention with a
-#                          DMA ring", Campaign-Request r11-attn). Named selected_waves=on, after the host variants
+#                          DMA ring"). Named selected_waves=on, after the host variants
 #   Indexer balance variants (toolkit port only; server-environment variants like the selected-attention one, on
 #   every layout: no flag changes, --print-argv reports them under "env", and off unsets them, so the server never
 #   inherits them from the caller; on a TokenSpeed without the switches the variables are ignored):
@@ -1011,21 +1011,25 @@ recipe_apply_petit_sub_batch_variant() {
   RECIPE_VARIANT_SUBBATCH+=("petit_sub_batch=${sub}")
 }
 
+# recipe_env_switch VAR ENV ITEM ITEMS: the one on/off server-environment switch. VAR off (default) | on; on appends
+# ENV=1 to RECIPE_SERVER_ENV and ITEM to the array named ITEMS; any other value is refused.
+recipe_env_switch() {
+  local name="$1" env="$2" item="$3" value="${!1:-off}"
+  local -n items="$4"
+  case "${value}" in
+    off) ;;
+    on) RECIPE_SERVER_ENV+=("${env}=1"); items+=("${item}") ;;
+    *) recipe_die "${name}=${value}: expected off or on" ;;
+  esac
+}
+
 # Rank host variants (see the header): RECIPE_VARIANT_HOST holds their items, named last; their variables are
 # appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets every one of them on start.
 RECIPE_UNSET_ENV+=(TOKENSPEED_ROCM_NUMA_AFFINITY TOKENSPEED_GC_YOUNG_INTERVAL TOKENSPEED_GC_GEN0_THRESHOLD)
 recipe_apply_host_variant() {
-  local numa="${RECIPE_NUMA_AFFINITY:-off}" young="${RECIPE_GC_YOUNG_INTERVAL:-off}"
-  local gen0="${RECIPE_GC_GEN0_THRESHOLD:-default}"
+  local young="${RECIPE_GC_YOUNG_INTERVAL:-off}" gen0="${RECIPE_GC_GEN0_THRESHOLD:-default}"
   RECIPE_VARIANT_HOST=()
-  case "${numa}" in
-    off) ;;
-    on)
-      RECIPE_SERVER_ENV+=(TOKENSPEED_ROCM_NUMA_AFFINITY=1)
-      RECIPE_VARIANT_HOST+=("numa_affinity=on")
-      ;;
-    *) recipe_die "RECIPE_NUMA_AFFINITY=${numa}: expected off or on" ;;
-  esac
+  recipe_env_switch RECIPE_NUMA_AFFINITY TOKENSPEED_ROCM_NUMA_AFFINITY numa_affinity=on RECIPE_VARIANT_HOST
   if [[ "${young}" != off ]]; then
     [[ "${young}" =~ ^[1-9][0-9]*$ ]] ||
       recipe_die "RECIPE_GC_YOUNG_INTERVAL=${young}: expected off or a positive integer (forwarded rounds)"
@@ -1043,36 +1047,19 @@ recipe_apply_host_variant() {
 # is appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets it on start.
 RECIPE_UNSET_ENV+=(TOKENSPEED_DSV41_SELECTED_WAVES)
 recipe_apply_selected_waves_variant() {
-  local waves="${RECIPE_SELECTED_WAVES:-off}"
   RECIPE_VARIANT_WAVES=()
-  case "${waves}" in
-    off) ;;
-    on)
-      RECIPE_SERVER_ENV+=(TOKENSPEED_DSV41_SELECTED_WAVES=1)
-      RECIPE_VARIANT_WAVES+=("selected_waves=on")
-      ;;
-    *) recipe_die "RECIPE_SELECTED_WAVES=${waves}: expected off or on" ;;
-  esac
+  recipe_env_switch RECIPE_SELECTED_WAVES TOKENSPEED_DSV41_SELECTED_WAVES selected_waves=on RECIPE_VARIANT_WAVES
 }
 
 # Indexer balance variants (see the header): RECIPE_VARIANT_INDEX_BALANCE holds their items, named last; their
 # variables are appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets them on start.
 RECIPE_UNSET_ENV+=(TOKENSPEED_DSV41_INDEX_BALANCED_SELECT TOKENSPEED_DSV41_INDEX_BALANCED_SCORE)
 recipe_apply_index_balanced_variant() {
-  local item name value
   RECIPE_VARIANT_INDEX_BALANCE=()
-  for item in SELECT:select SCORE:score; do
-    name="RECIPE_INDEX_BALANCED_${item%%:*}"
-    value="${!name:-off}"
-    case "${value}" in
-      off) ;;
-      on)
-        RECIPE_SERVER_ENV+=("TOKENSPEED_DSV41_INDEX_BALANCED_${item%%:*}=1")
-        RECIPE_VARIANT_INDEX_BALANCE+=("index_balanced_${item#*:}=on")
-        ;;
-      *) recipe_die "${name}=${value}: expected off or on" ;;
-    esac
-  done
+  recipe_env_switch RECIPE_INDEX_BALANCED_SELECT TOKENSPEED_DSV41_INDEX_BALANCED_SELECT index_balanced_select=on \
+    RECIPE_VARIANT_INDEX_BALANCE
+  recipe_env_switch RECIPE_INDEX_BALANCED_SCORE TOKENSPEED_DSV41_INDEX_BALANCED_SCORE index_balanced_score=on \
+    RECIPE_VARIANT_INDEX_BALANCE
 }
 
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
