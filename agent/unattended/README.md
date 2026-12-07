@@ -10,6 +10,8 @@ true. A measurement's provenance record is written by amd-tracking's
 agent/unattended/
 ├── README.md                        # this file
 ├── heartbeat.py                     # status file where every field carries its own vintage
+├── fold_fixups.py                   # fold a run's fixup! commits at a round boundary and prove the fold
+├── test_fold_fixups.py
 └── verdict_run_correspondence.py    # is this go/no-go verdict from the LATEST check, or an old one?
 ```
 
@@ -26,6 +28,18 @@ agent/unattended/
   ```bash
   python3 verdict_run_correspondence.py            # print the check as JSON
   python3 verdict_run_correspondence.py selftest   # fixtures only, nothing outside /tmp
+  ```
+
+- `fold_fixups.py` — for an unattended loop whose workers commit fixes as `fixup!` commits with a
+  `Campaign-Request: <request>` trailer (triton-investigations' `orchestration/local`): `fold REPO BASE`
+  folds a branch's fixups into their targets with `git rebase -i --autosquash`, carrying each fixup's
+  trailers into the folded commit, and proves the fold (`check REPO BASE OLD NEW`: equal trees, no
+  `fixup!` left, every commit trailered, one-to-one in order, each folded commit differing from its old
+  one by exactly the net lines of the fixups moved into it); `heads REPO BASE OLD NEW [SHA...]` maps
+  measured pre-fold heads to the folded commits. The module docstring states every mode and check.
+
+  ```bash
+  python3 -m unittest test_fold_fixups.py     # scratch repositories only, no network
   ```
 
 ## The shared idea: a stale field must not be able to wear a fresh field's clothes
