@@ -420,6 +420,9 @@ def test_interval_fit_and_round_sizes_cli() -> None:
         p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "round-sizes", str(log), "--window", w],
                            capture_output=True, text=True, check=True)
         assert "rank1: rounds=" in p.stdout and "gap #new-token [8192," in p.stdout
+        two = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "round-sizes", str(log), "--window", w,
+                              "--window", w.replace("w=", "v=")], capture_output=True, text=True)
+        assert two.returncode == 2 and "one window a call" in two.stderr and two.stdout == ""
 
 
 def _decode_pages(t, rank, run, a, c, total=100, queue=0):

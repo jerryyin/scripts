@@ -86,7 +86,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            fit is valid (INTERVAL_FIT_VALID: e2e_decompose.py uses a valid fit in place of its unattributed time).
            This mode is the one prefill round-cost fit over a serving log; e2e_decompose.py --chunk-fit fits the
            chunk-time line of synthetic prefill points for its what-ifs.
-       batch_log.py round-sizes LOG [LOG ...] --window NAME=START,END [--out-json PATH]
+       batch_log.py round-sizes LOG [LOG ...] --window NAME=START,END [--out-json PATH]   (one window a call)
            per rank, how big prefill rounds are (round_sizes: full-budget share, rounds under 1024/4096 new tokens,
            #new-seq and tokens per request medians, queue after the round) and the Prefill->Prefill gap by
            #new-token bin (gap_envelope; p10 approaches the round's own time). Prefix-cache shares per rank are
@@ -1026,13 +1026,16 @@ def round_sizes_main(argv):
     ap = argparse.ArgumentParser(prog="batch_log.py round-sizes",
                                  description="prefill round sizes and the Prefill->Prefill gap envelope by size per rank")
     ap.add_argument("log", nargs="+")
-    ap.add_argument("--window", required=True, metavar="NAME=START,END")
+    # One window a call: repeated, argparse kept only the last, silently.
+    ap.add_argument("--window", required=True, action="append", metavar="NAME=START,END")
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if len(a.window) > 1:
+        ap.error(f"--window given {len(a.window)} times; round-sizes takes one window a call")
     apply_record_time_zone(a, a.log)
     events = engine_events(a, a.log)
-    name, s, e = closed_window(ap, a.window)
+    name, s, e = closed_window(ap, a.window[0])
     rounds = prefill_rounds(events, s, e)
     res = {"window": name, "sizes": round_sizes(rounds), "envelope": gap_envelope(rounds)}
     print(f"== {name} prefill rounds={len(rounds)}")
