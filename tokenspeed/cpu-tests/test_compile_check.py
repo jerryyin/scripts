@@ -166,6 +166,72 @@ def test_dsv41_dense_prefill_defaults_reach_the_compile(tmp_path, monkeypatch, c
                     ("dsv41_dense_prefill", None, {"rows": 8192, "heads": 16, "width": 128, "kv_rows": 2097152})]
     assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 2
 
+FAKE_LAUNCHER = """\
+from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
+
+
+def {launch}(q, kv, indices, lens, attn_sink, softmax_scale, out=None):
+    assert q.is_cuda and out.is_cuda  # the tool's CPU tensors pass the device check
+    if q.shape[1] in (64, 128) and indices.shape[1] > 128:
+        sparse_launch(q, kv, out)
+    else:
+        {dense}[(q.shape[0], 1)](q, kv, out)
+
+
+{dense} = None  # a JIT kernel in the real tree; the tool swaps every kernel for its warmup stand-in
+"""
+
+
+def fake_dense_prefill_tree(root, legacy):
+    """A tokenspeed_kernel_amd with only the dense-prefill modules: upstream's attention/dsv41 names, or the legacy
+    attention/dsv4 names of a tree before #4211 beside a dsv41 package without them (the campaign branch)."""
+    names = (dict(pkg="dsv4", module="prefill", sparse="sparse_prefill", launch="launch_gluon_dsv4_prefill_gfx950",
+                  dense="gluon_dsv4_prefill_gfx950", k64="gluon_dsv4_prefill_sparse_k64_gfx950",
+                  k32="gluon_dsv4_prefill_sparse_k32_gfx950") if legacy else
+             dict(pkg="dsv41", module="dense_prefill", sparse="dense_prefill_sparse",
+                  launch="launch_gluon_dsv41_dense_prefill_gfx950", dense="gluon_dsv41_dense_prefill_gfx950",
+                  k64="gluon_dsv41_dense_prefill_sparse_k64_gfx950", k32="gluon_dsv41_dense_prefill_sparse_k32_gfx950"))
+    attention = root / "tokenspeed_kernel_amd/ops/gfx950/attention"
+    for d in (attention.parents[2], attention.parents[1], attention.parent, attention, attention / "dsv41",
+              attention / names["pkg"]):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "__init__.py").touch()
+    (attention / names["pkg"] / f"{names['sparse']}.py").write_text(
+        f"{names['k64']} = None\n{names['k32']} = None\n\n\ndef sparse_launch(q, kv, out):\n"
+        f"    {names['k64']}[(8, 1, 1)](q, kv, out)\n")
+    (attention / names["pkg"] / f"{names['module']}.py").write_text(FAKE_LAUNCHER.format(**names))
+    return names
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("heads,width,kernel", [(16, 640, "dense"), (64, 640, "k64")])
+def test_dsv41_dense_prefill_runs_the_trees_launcher(tmp_path, monkeypatch, legacy, heads, width, kernel):
+    """The kernel the launcher of the tree launches, under its own names: dsv41 dense_prefill.py, or before #4211 the
+    legacy dsv4 prefill.py and sparse_prefill.py; the tree's kernels are restored afterwards."""
+    pytest.importorskip("torch")
+    import sys
+    from types import SimpleNamespace
+    names = fake_dense_prefill_tree(tmp_path, legacy)
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    warmed = []
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            warmed.append(grid)
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=1024))
+    import importlib
+    dp = importlib.import_module(f"tokenspeed_kernel_amd.ops.gfx950.attention.{names['pkg']}.{names['module']}")
+    sp = importlib.import_module(f"tokenspeed_kernel_amd.ops.gfx950.attention.{names['pkg']}.{names['sparse']}")
+    for m, n in ((dp, names["dense"]), (sp, names["k64"]), (sp, names["k32"])):
+        setattr(m, n, Kernel())
+    asm, info = pcc._compile_dsv41_dense_prefill(rows=4, heads=heads, width=width, kv_rows=8)
+    assert asm == ASM_A and len(warmed) == 1
+    assert info["name"] == names[kernel] and info["lds_bytes"] == 1024
+    assert all(isinstance(getattr(m, n), Kernel) for m, n in ((dp, names["dense"]), (sp, names["k64"])))
+
+
 ASM_FACTS = """\t.text
 \t.file\t1 "/t/moe" "decode_stage1.py"
 \t.file\t2 "/t/moe" "decode_common.py"

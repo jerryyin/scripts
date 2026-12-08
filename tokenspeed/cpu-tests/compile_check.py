@@ -42,9 +42,12 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                (selected_waves.py, gluon_dsv41_selected_attention_waves_gfx950) the launcher runs with
                                waves=True, where the tree has it (the tool says so and exits where it does not)
   dsv41_dense_prefill          not MoE: the gfx950 DeepSeek V4.1 dense-workspace prefill attention
-                               (attention/dsv41/dense_prefill.py) as launch_gluon_dsv41_dense_prefill_gfx950 launches
-                               it at --rows R query tokens (default 2560) x --heads H (default 64) x --width W selected
-                               rows a token (default 640: 128 SWA + 512 top-k) over an --kv-rows N BF16 workspace
+                               (attention/dsv41/dense_prefill.py; in a tree before upstream #4211, 072033cca, the same
+                               kernels under the legacy attention/dsv4/prefill.py and sparse_prefill.py names, as on
+                               the campaign branch) as launch_gluon_dsv41_dense_prefill_gfx950 (legacy:
+                               launch_gluon_dsv4_prefill_gfx950) launches it at --rows R query tokens (default 2560)
+                               x --heads H (default 64) x --width W selected rows a token (default 640: 128 SWA +
+                               512 top-k) over an --kv-rows N BF16 workspace
                                (default 4096; 2097152 or more, 2 GiB, takes the 64-bit row gather where the tree has
                                one): the 16-head-group kernel (gluon_dsv41_dense_prefill_gfx950), or for 64/128 heads
                                above width 128 the 64-head sparse kernel it hands off to (dense_prefill_sparse.py, its
@@ -340,6 +343,27 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
                  "mfma": sum(1 for i in instructions(asm) if i.startswith("v_mfma"))}
 
 
+def dense_prefill_kernels():
+    """The dense-workspace prefill attention's launcher and its three JIT kernels as (module, name) pairs:
+    attention/dsv41/dense_prefill.py and dense_prefill_sparse.py, or in a tree before upstream #4211 (072033cca,
+    which renamed them) the legacy attention/dsv4/prefill.py and sparse_prefill.py (launch_gluon_dsv4_prefill_gfx950,
+    gluon_dsv4_prefill_gfx950, gluon_dsv4_prefill_sparse_k64_gfx950 / _k32_), the campaign branch's names."""
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill as dp
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse as sp
+    except ImportError as error:  # no dsv41 package, or one without dense_prefill ("cannot import name")
+        if not (error.name or "").startswith("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41"):
+            raise
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4 import prefill as dp
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv4 import sparse_prefill as sp
+        return dp.launch_gluon_dsv4_prefill_gfx950, [
+            (dp, "gluon_dsv4_prefill_gfx950"), (sp, "gluon_dsv4_prefill_sparse_k64_gfx950"),
+            (sp, "gluon_dsv4_prefill_sparse_k32_gfx950")]
+    return dp.launch_gluon_dsv41_dense_prefill_gfx950, [
+        (dp, "gluon_dsv41_dense_prefill_gfx950"), (sp, "gluon_dsv41_dense_prefill_sparse_k64_gfx950"),
+        (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
+
+
 def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int = 640, kv_rows: int = 4096):
     """The dense-workspace prefill attention as its launcher launches it, every JIT launch replaced by warmup()
     (compile only), with CPU tensors the launcher's device checks see as device tensors: q [rows, heads, 512], a
@@ -347,8 +371,7 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
     output. Reports the one kernel the launcher picks (the 16-head-group kernel, or the sparse K64/K32 kernel for
     64/128 heads and widths above 128)."""
     import torch
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill as dp
-    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse as sp
+    launch, names = dense_prefill_kernels()
     compiled = {}
 
     class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
@@ -373,15 +396,13 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
     indices = cpu(torch.zeros((rows, width), dtype=torch.int32))
     lens = cpu(torch.full((rows,), width, dtype=torch.int32))
     sink = cpu(torch.zeros((heads,), dtype=torch.float32))
-    names = [(dp, "gluon_dsv41_dense_prefill_gfx950"), (sp, "gluon_dsv41_dense_prefill_sparse_k64_gfx950"),
-             (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
     saved = {}
     for m, n in names:
         saved[(m, n)] = getattr(m, n)
         setattr(m, n, _Warmup(saved[(m, n)], n))
     t0 = time.time()
     try:
-        dp.launch_gluon_dsv41_dense_prefill_gfx950(q, kv, indices, lens, sink, 512 ** -0.5, cpu(torch.empty_like(q)))
+        launch(q, kv, indices, lens, sink, 512 ** -0.5, cpu(torch.empty_like(q)))
     finally:
         for (m, n), k in saved.items():
             setattr(m, n, k)

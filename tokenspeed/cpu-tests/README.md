@@ -118,7 +118,9 @@ occupancy and MFMA count. `--waves` compiles the opt-in eight-wave kernel instea
 and the printed `name=` says which kernel was compiled (the eight-wave one also when TokenSpeed's
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
 does not admit the shape). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
-(`attention/dsv41/dense_prefill.py`) as `launch_gluon_dsv41_dense_prefill_gfx950` launches it at `--rows R`
+(`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
+same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
+`launch_gluon_dsv41_dense_prefill_gfx950` (legacy: `launch_gluon_dsv4_prefill_gfx950`) launches it at `--rows R`
 query tokens (default 2560) x `--heads H` (default 64) x `--width W` selected rows a token (default 640: 128 SWA +
 512 top-k) over a `--kv-rows N`-row BF16 workspace (default 4096; 2,097,152 rows or more is 2 GiB, where a tree
 with the 64-bit row gather compiles it); CPU tensors (zero pages, never touched) pass its device checks, and it
@@ -134,7 +136,8 @@ to show a switch-off kernel is unchanged between two trees, and exits 1 when the
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
 `mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
-options apply to them only (and their defaults), and the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
+options apply to them only (and their defaults), that `dsv41_dense_prefill` runs the tree's own launcher under
+either the dsv41 or the legacy dsv4 names (a fake tree of each), and the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
 on the other kernels.
 
 ```bash
