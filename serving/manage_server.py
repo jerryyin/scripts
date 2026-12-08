@@ -3115,6 +3115,9 @@ def load_serving_config(path: Path) -> dict:
         timeout = client.get("timeout_seconds", SMOKE_TIMEOUT_SECONDS)
         if client["kind"] == "smoke" and not (isinstance(timeout, int) and timeout > 0):
             raise ValueError(f"{path}: {client['name']}: timeout_seconds is a positive integer")
+        revision = client.get("dataset_revision")
+        if revision is not None and (client["kind"] != "gsm8k" or not re.fullmatch(r"[0-9a-f]{40}", str(revision))):
+            raise ValueError(f"{path}: {client['name']}: dataset_revision is a gsm8k client's full 40-hex dataset commit")
         if client["kind"] in ("matrix", "gsm8k") and not client.get("measure", True):
             raise ValueError(f"{path}: {client['name']}: matrix and gsm8k clients are measured")
     return config
@@ -3345,16 +3348,46 @@ def _matrix_argv(flags: dict) -> list[str]:
     return argv
 
 
+# openai/gsm8k on the Hugging Face Hub as the GSM8K clients read it: TokenSpeed's eval configuration names the
+# dataset only, so EvalScope resolved `main` at run time (740312ad on 2026-12-07, round 14's r14-corr-ep4 and
+# r14-soak-base); pinned so a later run scores the same questions. A gsm8k client's "dataset_revision" overrides it.
+GSM8K_DATASET_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+
+
+def pinned_dataset_args(words: list[str], revision: str) -> list[str]:
+    """`words` (an evalscope eval command) with every dataset's EvalScope `dataset_revision` set to `revision`: in
+    each entry of --dataset-args, else in a --dataset-args made for the --datasets names."""
+    out = list(words)
+    if "--dataset-args" in out:
+        at = out.index("--dataset-args") + 1
+        args = json.loads(out[at])
+        out[at] = json.dumps({name: {**entry, "dataset_revision": revision} for name, entry in args.items()},
+                             separators=(",", ":"))
+        return out
+    names: list[str] = []
+    if "--datasets" in out:
+        for word in out[out.index("--datasets") + 1:]:
+            if word.startswith("--"):
+                break
+            names.append(word)
+    if not names:
+        raise ValueError("the eval command names no --datasets to pin a revision for")
+    return out + ["--dataset-args", json.dumps({n: {"dataset_revision": revision} for n in names},
+                                               separators=(",", ":"))]
+
+
 def gsm8k_command(
-    eval_config: Path, evalscope: Path, served_model: str, work_dir: Path, runner_temp: Path
+    eval_config: Path, evalscope: Path, served_model: str, work_dir: Path, runner_temp: Path,
+    dataset_revision: str = GSM8K_DATASET_REVISION,
 ) -> str:
     """TokenSpeed's eval command (eval.command of its CI eval config) pointed at the managed server, with
     EvalScope's dataset cache (--dataset-dir, gsm8k_dataset_dir) under RUNNER_TEMP, inside the job's run
-    directory, instead of its default under ~/.cache/modelscope."""
+    directory, instead of its default under ~/.cache/modelscope, and the dataset read at `dataset_revision`
+    (pinned_dataset_args)."""
     import yaml  # TokenSpeed's eval configuration is YAML
 
     spec = yaml.safe_load(eval_config.read_text(encoding="utf-8"))
-    words = shlex.split(spec["eval"]["command"])
+    words = pinned_dataset_args(shlex.split(spec["eval"]["command"]), dataset_revision)
     out: list[str] = [f"RUNNER_TEMP={shlex.quote(str(runner_temp))}"]
     index = 0
     while index < len(words):
@@ -3833,8 +3866,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 argv += ["--record", record, "--measure-repo", f"inferencex={inferencex}"]
         else:
             eval_config = source / client["eval_config"]
+            revision = client.get("dataset_revision", GSM8K_DATASET_REVISION)
             command = f"mkdir -p {shlex.quote(str(out))} && " + gsm8k_command(
-                eval_config, evalscope, served, out, gsm8k_temp
+                eval_config, evalscope, served, out, gsm8k_temp, revision
             )
             argv += [
                 "--measure",
@@ -3849,6 +3883,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env)
         if kind == "gsm8k":
             entry["dataset_dir"] = str(gsm8k_dataset_dir(gsm8k_temp))
+            entry["dataset_revision"] = client.get("dataset_revision", GSM8K_DATASET_REVISION)
         if kind == "matrix":
             # What the matrix runs, beside the job: its options and where its prompts come from.
             entry.update(
