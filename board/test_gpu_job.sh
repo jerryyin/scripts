@@ -89,4 +89,19 @@ rc=${PIPESTATUS[0]}; set -e; ms=$(( ($(date +%s%N) - s0) / 1000000 ))
 [ "$ms" -lt 10000 ] || fail "with the sampler on, the piped job took $ms ms: the sampler held its output after the command"
 [ "$(grep -c '^=== ' "$t/rec10/lease-status-during.txt")" -eq 1 ] || fail "rec10: expected one during snapshot"
 grep -q '^exit_status 7$' "$t/rec10/times.txt" || fail "rec10: times.txt lacks exit_status 7"
+# 6. GPU_JOB_ROCR_VISIBLE=1: the command sees the leased GPUs as ROCR_VISIBLE_DEVICES and no HIP_VISIBLE_DEVICES;
+# set without HIP_VISIBLE_DEVICES, or to another value, it is a usage error before anything is recorded
+HIP_VISIBLE_DEVICES=4,5 GPU_JOB_ROCR_VISIBLE=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec13" \
+    bash -c 'echo "rocr=${ROCR_VISIBLE_DEVICES-unset} hip=${HIP_VISIBLE_DEVICES-unset}" > "$0/out13"' "$t"
+[ "$(cat "$t/out13")" = "rocr=4,5 hip=unset" ] || fail "GPU_JOB_ROCR_VISIBLE=1: $(cat "$t/out13")"
+grep -q '^ROCR_VISIBLE_DEVICES=4,5 ' "$t/rec13/settings.txt" || fail "settings.txt lacks ROCR_VISIBLE_DEVICES"
+env -u ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES=4,5 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec14" \
+    bash -c 'echo "rocr=${ROCR_VISIBLE_DEVICES-unset} hip=${HIP_VISIBLE_DEVICES-unset}" > "$0/out14"' "$t"
+[ "$(cat "$t/out14")" = "rocr=unset hip=4,5" ] || fail "default visibility: $(cat "$t/out14")"
+! grep -q "^ROCR_VISIBLE_DEVICES=" "$t/rec14/settings.txt" || fail "default settings.txt names ROCR_VISIBLE_DEVICES"
+for bad in "HIP_VISIBLE_DEVICES= GPU_JOB_ROCR_VISIBLE=1" "HIP_VISIBLE_DEVICES=1 GPU_JOB_ROCR_VISIBLE=yes"; do
+    rc=0; env $bad "$here/gpu-job.sh" "$t/rec15" true 2>/dev/null || rc=$?
+    [ "$rc" -eq 2 ] || fail "$bad: exit $rc, expected 2"
+    [ ! -e "$t/rec15" ] || fail "$bad created the record directory"
+done
 echo "test_gpu_job.sh: all passed"
