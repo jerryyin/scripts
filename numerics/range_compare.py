@@ -12,6 +12,9 @@ list under --rows-field):
              --list-sum NAME=LIST:VALUE[:FIELD~REGEX] (repeatable) adds a metric NAME, per row the
              sum of VALUE over the elements of the row's list LIST whose FIELD matches REGEX (None
              when none does), e.g. one kernel's device time among a case's profiled kernels;
+             --drop-above VALUE drops every value of a --metric (not of a --product or --list-sum)
+             above VALUE before it is summarized and writes <metric>_dropped, their count per group (e.g. samples of a kernel timing stalled
+             seconds by a device-wide queue eviction, which no kernel of the case takes);
              --weighted-sum NAME=KEY_REGEX*COUNT (repeatable, terms of one NAME add up; one-column
              --key) appends a group NAME whose every metric is the sum of COUNT x the metric of the
              one group whose key KEY_REGEX matches (median of medians times counts, min of mins,
@@ -264,6 +267,8 @@ def weighted_rows(summary: list[dict], key: list[str], metrics: list[str],
             rows.append((names[hits[0]], c))
         rec = {key[0]: name}
         for m in metrics:
+            if all(f"{m}_dropped" in r for r, _ in rows):  # --drop-above: the terms' dropped values, not weighted
+                rec[f"{m}_dropped"] = sum(r[f"{m}_dropped"] for r, _ in rows)
             ns = [r[f"{m}_n"] for r, _ in rows]
             rec[f"{m}_n"] = min(ns)
             for q in ("median", "min", "max"):
@@ -273,7 +278,10 @@ def weighted_rows(summary: list[dict], key: list[str], metrics: list[str],
     return out
 
 
-def summarize(rows: list[dict], key: list[str], metrics: list[str]) -> list[dict]:
+def summarize(rows: list[dict], key: list[str], metrics: list[str], drop_above: float | None = None,
+              drop_metrics: list[str] | None = None) -> list[dict]:
+    """Per group of ``key``: each metric's n, median, min and max; with ``drop_above``, the values above it of each
+    metric in ``drop_metrics`` (default: every metric) are left out and counted in <metric>_dropped."""
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
         groups.setdefault(key_of(row, key), []).append(row)
@@ -282,6 +290,10 @@ def summarize(rows: list[dict], key: list[str], metrics: list[str]) -> list[dict
         rec = dict(zip(key, k))
         for m in metrics:
             vals = [v for r in groups[k] for v in values(r, m)]
+            if drop_above is not None and (drop_metrics is None or m in drop_metrics):
+                kept = [v for v in vals if v <= drop_above]
+                rec[f"{m}_dropped"] = len(vals) - len(kept)
+                vals = kept
             rec[f"{m}_n"] = len(vals)
             rec[f"{m}_median"] = statistics.median(vals) if vals else None
             rec[f"{m}_min"] = min(vals) if vals else None
@@ -612,6 +624,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--weighted-sum", action="append", default=[],
                    help="NAME=KEY_REGEX*COUNT: append group NAME, COUNT x the one group whose key matches KEY_REGEX "
                         "(repeatable; terms of one NAME add up, e.g. a step's calls of several cases)")
+    s.add_argument("--drop-above", type=float, default=None,
+                   help="leave out --metric values above this (not --product or --list-sum ones) and count them "
+                        "in <metric>_dropped")
     s.add_argument("--format", choices=["csv", "json"], default="csv")
     c = sub.add_parser("compare")
     c.add_argument("--table", action="append", required=True, help="LABEL=PATH")
@@ -650,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
         metrics = a.metric + [n for n, _, _ in products] + [s_[0] for s_ in sums]
         try:
             rows = add_list_sums(add_products(rows, products), sums)
-            out = summarize(rows, key, metrics)
+            out = summarize(rows, key, metrics, a.drop_above, a.metric)
             out += weighted_rows(out, key, metrics, weighted)
         except ValueError as exc:
             ap.error(str(exc))

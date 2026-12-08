@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import tempfile
@@ -33,6 +34,32 @@ def test_summarize_groups_and_nested_fields() -> None:
     out = rc.summarize(rows, ["B"], ["s.x"])
     assert out[0] == {"B": 1, "s.x_n": 3, "s.x_median": 2.0, "s.x_min": 1.0, "s.x_max": 3.0}
     assert out[1]["s.x_median"] == 5.0 and out[1]["s.x_n"] == 1
+
+
+def test_summarize_drop_above_leaves_out_and_counts_stalled_samples() -> None:
+    rows = [{"id": "a", "s": [10.0, 12.0, 2.0e6, 11.0]}, {"id": "b", "s": [3.0e6, 4.0e6, 5.0]}]
+    out = rc.summarize(rows, ["id"], ["s"], drop_above=1.0e5)
+    assert out[0] == {"id": "a", "s_dropped": 1, "s_n": 3, "s_median": 11.0, "s_min": 10.0, "s_max": 12.0}
+    assert out[1] == {"id": "b", "s_dropped": 2, "s_n": 1, "s_median": 5.0, "s_min": 5.0, "s_max": 5.0}
+    assert "s_dropped" not in rc.summarize(rows, ["id"], ["s"])[0]
+    # only the metrics named (the CLI's --metric): a --product of other units keeps its values
+    rows = [{"id": "a", "s": [1.0, 9.0], "p": 50.0}, {"id": "a", "s": [2.0], "p": 70.0}]
+    out = rc.summarize(rows, ["id"], ["s", "p"], drop_above=5.0, drop_metrics=["s"])
+    assert out == [{"id": "a", "s_dropped": 1, "s_n": 2, "s_median": 1.5, "s_min": 1.0, "s_max": 2.0,
+                    "p_n": 2, "p_median": 60.0, "p_min": 50.0, "p_max": 70.0}]
+
+
+def test_cli_drop_above_counts_per_group_and_spares_products(tmp_path, capsys) -> None:
+    table = tmp_path / "t.json"
+    table.write_text(json.dumps([{"id": "a", "us": [10.0, 2.0e6, 12.0], "x": 3.0, "y": 1.0e6}]))
+    assert rc.main(["summarize", str(table), "--key", "id", "--metric", "us", "--product", "xy=x*y",
+                    "--drop-above", "1e5"]) == 0
+    out = list(csv.DictReader(io.StringIO(capsys.readouterr().out)))
+    summary = rc.summarize([{"id": "a", "us": [1.0, 9.0]}, {"id": "b", "us": [9.0, 9.0, 2.0]}], ["id"], ["us"], 5.0)
+    step = rc.weighted_rows(summary, ["id"], ["us"], {"step": [("^a$", 2.0), ("^b$", 1.0)]})
+    assert step == [{"id": "step", "us_dropped": 3, "us_n": 1, "us_median": 4.0, "us_min": 4.0, "us_max": 4.0}]
+    assert out == [{"id": "a", "us_dropped": "1", "us_n": "2", "us_median": "11.0", "us_min": "10.0", "us_max": "12.0",
+                    "xy_n": "1", "xy_median": "3000000.0", "xy_min": "3000000.0", "xy_max": "3000000.0"}]
 
 
 def test_dotted_keys_resolve() -> None:
