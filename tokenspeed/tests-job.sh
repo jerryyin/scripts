@@ -60,9 +60,10 @@
 # itself is killed, the reaper gets SIGTERM (PR_SET_PDEATHSIG) and stops everything below it the same way.
 # Otherwise it exits 1 when any file's pytest (or collection) exited non-zero, else 0 (2 on a usage error).
 # --collect-only: only collect each file's test IDs (to compare a refactor's tests at base and head), with `python3 -m pytest --collect-only` (TokenSpeed's import
-# needs a GPU, so run it under the lease like any other mode); with --torchrun N as one process with
-# WORLD_SIZE=N RANK=0 LOCAL_RANK=0, for module-level parametrization by world size, seeing the same first N
-# leased GPUs as the torchrun run. It writes the IDs to
+# needs a GPU, so run it under the lease like any other mode), as one process on the first leased GPU; with
+# --torchrun N it sets WORLD_SIZE=N RANK=0 LOCAL_RANK=0, for module-level parametrization by world size, and
+# needs one leased GPU, not N (with --gpus N it sees the first N leased GPUs, as that run does).
+# It writes the IDs to
 # <log-dir>/<file>[.wsN].ids (the output to <file>[.wsN].collect.log) and one results.txt line per file:
 # file, ws=N (with --torchrun), collect, exit status, seconds, ids=<count> sha256=<of the .ids file>.
 set -uo pipefail
@@ -90,8 +91,9 @@ report=${TESTS_JOB_REPORT_CHARS:-s}
 [[ "$report" =~ ^[A-Za-z]+$ ]] || { echo "tests-job.sh: TESTS_JOB_REPORT_CHARS='$report' is not a set of pytest -r characters" >&2; exit 2; }
 reap_grace=${TESTS_JOB_REAP_GRACE:-10}
 [[ "$reap_grace" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "tests-job.sh: TESTS_JOB_REAP_GRACE='$reap_grace' is not a number of seconds" >&2; exit 2; }
-# the first 1 (or N) of the leased GPUs; an unset HIP_VISIBLE_DEVICES is the default all-eight lease
-need=$(( np > 0 ? np : (ngpus > 0 ? ngpus : 1) )); leased_list=${HIP_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}
+# the first 1 (or N) of the leased GPUs; an unset HIP_VISIBLE_DEVICES is the default all-eight lease;
+# --collect-only --torchrun N collects in one process on the first one
+need=$(( collect == 0 && np > 0 ? np : (ngpus > 0 ? ngpus : 1) )); leased_list=${HIP_VISIBLE_DEVICES-0,1,2,3,4,5,6,7}
 IFS=, read -r -a leased <<<"$leased_list"
 for g in "${leased[@]}"; do
   [[ "$g" =~ ^[0-9]+$ ]] || { echo "tests-job.sh: HIP_VISIBLE_DEVICES='$leased_list' is not a comma list of GPU indices" >&2; exit 2; }

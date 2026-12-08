@@ -138,15 +138,16 @@ kill "$(cat "$SLOW_PID")" 2>/dev/null || true
 grep -Eq '^test/slow_two.py rc=[0-9]+ [0-9]+s stopped by SIGTERM; last output: \.\.\.s \[ 74%\] \| imports: /fake/ts/tokenspeed/__init__.py .*$' "$t/s/results.txt" || fail "TERM line: $(cat "$t/s/results.txt")"
 [ "$(wc -l < "$t/s/results.txt")" -eq 1 ] || fail "a file ran after TERM: $(cat "$t/s/results.txt")"
 
-# 6. --collect-only: one process, WORLD_SIZE from --torchrun, the IDs in <file>[.wsN].ids with count and hash
+# 6. --collect-only: one process on one leased GPU, WORLD_SIZE from --torchrun, the IDs in <file>[.wsN].ids with
+#    count and hash
 "$here/tests-job.sh" --collect-only "$t/k" "$t/ts" test/test_one.py >/dev/null
 "$here/tests-job.sh" --collect-only --torchrun 8 "$t/k" "$t/ts" test/test_dist.py >/dev/null
 grep -q '^python3 cwd=tokenspeed-kernel hip=0 args=-m pytest --collect-only -q -p no:cacheprovider -rs test/test_one.py$' "$t/k/test_one.collect.log" || fail "collect argv: $(head -1 "$t/k/test_one.collect.log")"
-grep -q '^python3 cwd=tokenspeed-kernel hip=0,1,2,3,4,5,6,7 args=-m pytest --collect-only ' "$t/k/test_dist.ws8.collect.log" || fail "collect ws8 argv"
+grep -q '^python3 cwd=tokenspeed-kernel hip=0 args=-m pytest --collect-only ' "$t/k/test_dist.ws8.collect.log" || fail "collect ws8 argv: $(head -2 "$t/k/test_dist.ws8.collect.log")"
 [ "$(wc -l < "$t/k/test_dist.ws8.ids")" -eq 8 ] || fail "ws8 ids: $(cat "$t/k/test_dist.ws8.ids")"
 grep -q '^test/test_dist.py::test_x\[ws8-1\]$' "$t/k/test_dist.ws8.ids" || fail "ws8 id text"
 h=$(sha256sum "$t/k/test_dist.ws8.ids" | cut -d' ' -f1)
-grep -Eq "^test/test_dist.py ws=8 collect rc=0 [0-9]+s ids=8 sha256=$h \\| imports: /fake/ts/.* hip=0,1,2,3,4,5,6,7 cwd=tokenspeed-kernel\$" "$t/k/results.txt" || fail "collect line: $(cat "$t/k/results.txt")"
+grep -Eq "^test/test_dist.py ws=8 collect rc=0 [0-9]+s ids=8 sha256=$h \\| imports: /fake/ts/.* hip=0 cwd=tokenspeed-kernel\$" "$t/k/results.txt" || fail "collect line: $(cat "$t/k/results.txt")"
 grep -Eq '^test/test_one.py collect rc=0 [0-9]+s ids=1 sha256=' "$t/k/results.txt" || fail "collect line 1: $(cat "$t/k/results.txt")"
 
 # 6b. --select EXPR passes pytest -k EXPR (before the file) in every mode and is recorded in results.txt
@@ -200,7 +201,11 @@ grep -q '^torchrun cwd=tokenspeed-kernel hip=2,3,4,5 args=--nnodes=1 --nproc_per
 HIP_VISIBLE_DEVICES=6,7,0,1 "$here/tests-job.sh" --torchrun 2 "$t/l" "$t/ts" test/test_dist.py >/dev/null
 grep -q '^torchrun cwd=tokenspeed-kernel hip=6,7 args=--nnodes=1 --nproc_per_node=2 ' "$t/l/test_dist.np2.log" || fail "leased 6,7,0,1 np2: $(cat "$t/l/test_dist.np2.log")"
 HIP_VISIBLE_DEVICES=2,3,4,5 "$here/tests-job.sh" --collect-only --torchrun 4 "$t/l" "$t/ts" test/test_dist.py >/dev/null
-grep -q '^python3 cwd=tokenspeed-kernel hip=2,3,4,5 args=-m pytest --collect-only ' "$t/l/test_dist.ws4.collect.log" || fail "leased collect ws4: $(head -1 "$t/l/test_dist.ws4.collect.log")"
+grep -q '^python3 cwd=tokenspeed-kernel hip=2 args=-m pytest --collect-only ' "$t/l/test_dist.ws4.collect.log" || fail "leased collect ws4: $(head -2 "$t/l/test_dist.ws4.collect.log")"
+# collection runs one process: --collect-only --torchrun 8 needs one leased GPU, not 8, and still sets WORLD_SIZE=8
+HIP_VISIBLE_DEVICES=3 "$here/tests-job.sh" --collect-only --torchrun 8 "$t/l1" "$t/ts" test/test_dist.py >/dev/null || fail "collect ws8 on one leased GPU refused"
+grep -q '^python3 cwd=tokenspeed-kernel hip=3 args=-m pytest --collect-only ' "$t/l1/test_dist.ws8.collect.log" || fail "collect ws8 on GPU 3: $(head -2 "$t/l1/test_dist.ws8.collect.log")"
+[ "$(wc -l < "$t/l1/test_dist.ws8.ids")" -eq 8 ] || fail "collect ws8 on one GPU ids: $(cat "$t/l1/test_dist.ws8.ids")"
 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "$here/tests-job.sh" "$t/l8" "$t/ts" test/test_one.py >/dev/null
 grep -q '^python3 cwd=tokenspeed-kernel hip=0 args=' "$t/l8/test_one.log" || fail "all-eight lease: $(head -1 "$t/l8/test_one.log")"
 
