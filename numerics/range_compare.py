@@ -39,7 +39,7 @@ Standard library only.
 
   range_compare.py summarize --key batch_size --metric output_tok_s stages.json --rows-field stages
   range_compare.py summarize --key c --metric summary.TPOT --rows-field results benchmark.json \\
-      --product "step=summary.TPOT*summary.Avg Decoded Tok/Iter"
+      --product "out=summary.Req Throughput (req/s)*summary.Avg Output Tokens"
   range_compare.py compare --key L,B --metric system_tok_s \\
       --table EP4=ep4/summary.csv --table TP4=tp4/summary.csv --ratio EP4/TP4 [--scale EP8=0.5]
   range_compare.py summarize base.json --rows-field cases --key id --metric result.samples_us \\

@@ -38,10 +38,15 @@ several configurations and the question is which is faster.
   holding dots, such as EvalScope's `Spec. Accept Rate` in `summary.Spec. Accept Rate`, is matched
   when splitting at every dot finds nothing;
   `--where NAME~REGEX` filters); `--product NAME=A*B` (repeatable) adds a derived metric `NAME`,
-  the per-row product of fields `A` and `B` (for example TPOT x Avg Decoded Tok/Iter = time per
-  decode step), summarized after the `--metric` columns, not counted in a row where a factor is
+  the per-row product of fields `A` and `B` (for example requests/s x average output tokens = output
+  tokens/s), summarized after the `--metric` columns, not counted in a row where a factor is
   missing or not a number, and refused when `NAME` is already a key, metric, other `--product` or
   input field. A metric field holding a list of numbers (a run's samples) counts each element as one value.
+  EvalScope's `summary.Avg Decoded Tok/Iter` is not speculative acceptance and TPOT x it is not a decode
+  step: under streaming it counts output tokens per received stream chunk, and a chunk can carry several
+  decode steps (21-133 with DSpark 5, whose steps hold at most 6 tokens, against a server acceptance of
+  5.12-5.38 in dsv41-mi355-c64-384 round 14's r14-perf-ep4). The server's acceptance per request is
+  `tokenspeed/serving/e2e_decompose.py --accept-split`'s.
   `--list-sum NAME=LIST:VALUE[:FIELD~REGEX]` (repeatable) adds a metric `NAME`, per row the sum of `VALUE` over
   the elements of the row's list `LIST` whose `FIELD` matches `REGEX` (none counted when no element does), and
   `--weighted-sum NAME=KEY_REGEX*COUNT` (repeatable; the terms of one `NAME` add up; a one-column `--key`) appends
@@ -81,7 +86,7 @@ several configurations and the question is which is faster.
 
   ```bash
   python3 range_compare.py summarize benchmark.json --rows-field results --key c \
-      --metric summary.TPOT --product "step=summary.TPOT*summary.Avg Decoded Tok/Iter"
+      --metric summary.TPOT --product "out=summary.Req Throughput (req/s)*summary.Avg Output Tokens"
   python3 range_compare.py compare --key L,B --metric system_tok_s --bounds \
       --table EP4=ep4/summary.csv --table TP4=tp4/summary.csv --ratio EP4/TP4
   for s in base head; do   # tokenspeed_kernel.benchmark.ci results; a step of 2 + 18 + 20 attention calls
