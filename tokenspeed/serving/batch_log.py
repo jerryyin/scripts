@@ -133,6 +133,30 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with #new-token == G nearest in time within --grid-tol-s (default 3) gives grid_new_token, grid_new_seq,
            grid_cached_token, grid_running and grid_line_utc (how SGLang's extend steps get their lines, whose
            times are too coarse for the window rule).
+       batch_log.py memory LOG [LOG ...] [--window START,END] [--bin-s 60] [--before 10] [--rank R ...] [--json]
+           the device-memory records of a TokenSpeed server run with --memory-log (TokenSpeed
+           execution/memory_delta.py; the recipe's RECIPE_MEMORY_LOG=on): one `MemoryStep:` record per forward
+           step a rank (key=value: t epoch seconds, rank, dp_rank, gpu, step, kind prefill|mixed|decode|idle,
+           extend_tokens, decode_rows, decode_tokens, reqs, alloc, alloc_peak, reserved, reserved_peak,
+           device_used, device_total, inactive_split, segments, retries, ooms, largest_free(_step), wd_min_free,
+           cost_us, prev_log_us; the peaks since the previous record), one `MemoryStatic:` a rank at serving start
+           (kv_arena, fixed_workspace, graph_pool_reserved/allocated, petit_heap_reserved/physical, weights,
+           draft_weights, vmm_weights, weights_loaded, draft_weights_loaded, alloc, reserved, device_used) and
+           `MemoryWatchdog: dump|status` lines. Per
+           rank (global rank): the static terms; the timeline in --bin-s bins (steps, kinds, min/max of
+           allocated, reserved, the reserved peak, device used, fragmentation = reserved - allocated, outside =
+           device used - reserved, and the watchdog's lowest free); the peak of device used (the larger of a
+           record's device_used and device_total - wd_min_free, the watchdog's lowest free between records) and
+           the peak of the reserved peak, each with its step's makeup; the decomposition at each peak into
+           weights (weights_loaded + draft_weights_loaded, the driver's free bytes across each weight load, when the
+           static record has them, else the memory summary's weights + draft_weights - vmm_weights, which miss weights
+           held outside parameters and buffers) + KV arena + fixed workspaces + CUDA-graph pools (allocated) + PyTorch working
+           memory (allocated less those) + fragmentation (reserved - allocated) + outside the allocator (device used
+           - reserved: Gluon Petit's physical heap and the rest: kernel scratch, communication buffers, the HIP
+           context), which sums to device used by construction; allocator retries and OOMs (last values and the
+           first step each rose); the --before records before the device-used peak; the watchdog's dumps; and the
+           logger's own cost (median and p99 of cost_us and prev_log_us, and the largest-free reads' cost).
+           --window keeps records in [START, END] (ISO 8601, UTC without an offset); --json prints the whole result.
        batch_log.py gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N]
                     [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--stall-ms 1000]
                     [--name NAME] [--json]
@@ -1924,7 +1948,256 @@ def gate_main(argv):
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# memory: TokenSpeed's --memory-log records (execution/memory_delta.py)
+
+MEMORY_RECORD_RE = re.compile(r"(MemoryStep:|MemoryStatic:|MemoryWatchdog: dump|MemoryWatchdog: status)((?: \S+=\S*)+)")
+MEMORY_GIB = float(1 << 30)
+
+
+def memory_value(text):
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
+def parse_memory_line(raw):
+    """One memory record of a server log line as {"record": "step"|"static"|"dump"|"status", fields...}, else None."""
+    line = ANSI.sub("", raw.rstrip("\n"))
+    m = MEMORY_RECORD_RE.search(line)
+    if not m:
+        return None
+    kind = {"MemoryStep:": "step", "MemoryStatic:": "static", "MemoryWatchdog: dump": "dump",
+            "MemoryWatchdog: status": "status"}[m.group(1)]
+    rec = {"record": kind}
+    for pair in m.group(2).split():
+        k, _, v = pair.partition("=")
+        rec[k] = v if k in ("kind", "files", "error") else memory_value(v)
+    return rec
+
+
+def load_memory_records(paths):
+    recs = []
+    for path in paths:
+        with open(path, errors="replace") as fh:
+            recs += [r for r in (parse_memory_line(l) for l in fh) if r is not None]
+    return recs
+
+
+def memory_used(r):
+    """A step record's device-used bytes: the larger of its own reading and the watchdog's lowest free since the
+    previous record (device_total - wd_min_free)."""
+    used = r.get("device_used", 0)
+    if r.get("wd_min_free") is not None and r.get("device_total"):
+        used = max(used, r["device_total"] - r["wd_min_free"])
+    return used
+
+
+def memory_decompose(r, static, peak=False):
+    """Device used at record r as the sum of its terms (bytes). peak=True takes the step's allocator peaks (alloc_peak,
+    reserved_peak) in place of the current values. The static terms come from the rank's MemoryStatic record."""
+    alloc = r["alloc_peak"] if peak else r["alloc"]
+    reserved = r["reserved_peak"] if peak else r["reserved"]
+    used = max(memory_used(r), reserved) if peak else memory_used(r)
+    if "weights_loaded" in static:  # the driver's free bytes across each model's weight load (TokenSpeed weight_loader)
+        weights = static["weights_loaded"] + static.get("draft_weights_loaded", 0)
+    else:  # the memory summary's parameters and buffers (undercounts weights held outside them, e.g. packed MoE)
+        weights = static.get("weights", 0) + static.get("draft_weights", 0) - static.get("vmm_weights", 0)
+    kv = static.get("kv_arena", 0)
+    fixed = static.get("fixed_workspace", 0)
+    graphs = static.get("graph_pool_allocated", 0)
+    petit = static.get("petit_heap_physical", 0)
+    terms = {
+        "weights": weights,
+        "kv_arena": kv,
+        "fixed_workspace": fixed,
+        "graph_pools_allocated": graphs,
+        "torch_working": alloc - weights - kv - fixed - graphs,
+        "fragmentation": reserved - alloc,
+        "petit_heap_physical": petit,
+        "outside_other": used - reserved - petit,
+    }
+    terms["device_used"] = used
+    terms["check_sum"] = sum(v for k, v in terms.items() if k not in ("device_used",))
+    return terms
+
+
+def _q(xs, q):
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * (len(xs) - 1) + 0.5))] if xs else None
+
+
+def memory_summary(recs, start=None, end=None, bin_s=60.0, before=10, ranks=None):
+    out = {}
+    by_rank = collections.defaultdict(lambda: {"steps": [], "static": None, "dumps": [], "status": []})
+    for r in recs:
+        if ranks and r.get("rank") not in ranks:
+            continue
+        t = r.get("t")
+        if r["record"] != "static" and t is not None and (start is not None and t < start or end is not None and t > end):
+            continue
+        slot = by_rank[r.get("rank")]
+        if r["record"] == "step":
+            slot["steps"].append(r)
+        elif r["record"] == "static":
+            slot["static"] = r
+        elif r["record"] == "dump":
+            slot["dumps"].append(r)
+        else:
+            slot["status"].append(r)
+    for rank in sorted(k for k in by_rank if k is not None):
+        d = by_rank[rank]
+        steps = sorted(d["steps"], key=lambda r: (r["t"], r["step"]))
+        static = d["static"] or {}
+        res = {"rank": rank, "dp_rank": (steps[0] if steps else static).get("dp_rank"), "records": len(steps),
+               "static": {k: v for k, v in static.items() if k not in ("record",)}, "dumps": d["dumps"],
+               "status": d["status"]}
+        if not steps:
+            out[rank] = res
+            continue
+        t0 = steps[0]["t"]
+        bins = collections.OrderedDict()
+        for r in steps:
+            b = int((r["t"] - t0) // bin_s)
+            x = bins.setdefault(b, {"start": t0 + b * bin_s, "steps": 0, "kinds": collections.Counter()})
+            x["steps"] += 1
+            x["kinds"][r["kind"]] += 1
+            vals = {"alloc": r["alloc"], "reserved": r["reserved"], "reserved_peak": r["reserved_peak"],
+                    "device_used": memory_used(r), "fragmentation": r["reserved"] - r["alloc"],
+                    "outside": r["device_used"] - r["reserved"]}
+            if r.get("wd_min_free") is not None:
+                vals["wd_min_free"] = r["wd_min_free"]
+            for k, v in vals.items():
+                lo, hi = x.get(k, (v, v))
+                x[k] = (min(lo, v), max(hi, v))
+        res["timeline"] = [{**x, "kinds": dict(x["kinds"])} for x in bins.values()]
+        i_used = max(range(len(steps)), key=lambda i: (memory_used(steps[i]), -i))
+        i_res = max(range(len(steps)), key=lambda i: (steps[i]["reserved_peak"], -i))
+
+        def makeup(r):
+            return {k: r.get(k) for k in ("t", "step", "kind", "extend_tokens", "decode_rows", "decode_tokens", "reqs",
+                                          "startup")}
+
+        res["peak_device_used"] = {**makeup(steps[i_used]), "device_used": memory_used(steps[i_used]),
+                                   "device_used_record": steps[i_used]["device_used"],
+                                   "wd_min_free": steps[i_used].get("wd_min_free"),
+                                   "device_total": steps[i_used]["device_total"],
+                                   "decomposition": memory_decompose(steps[i_used], static)}
+        res["peak_reserved"] = {**makeup(steps[i_res]), "reserved_peak": steps[i_res]["reserved_peak"],
+                                "alloc_peak": steps[i_res]["alloc_peak"],
+                                "decomposition": memory_decompose(steps[i_res], static, peak=True)}
+        res["before_peak"] = [{**makeup(r), "alloc": r["alloc"], "alloc_peak": r["alloc_peak"],
+                               "reserved": r["reserved"], "reserved_peak": r["reserved_peak"],
+                               "device_used": memory_used(r)} for r in steps[max(0, i_used - before):i_used + 1]]
+        first = {}
+        for k in ("retries", "ooms"):
+            rose = next((r for p, r in zip(steps, steps[1:]) if r[k] > p[k]), None)
+            if rose is None and steps[0][k] > 0:
+                rose = steps[0]
+            first[k] = {"last": steps[-1][k], "first_rose_step": rose["step"] if rose else None,
+                        "first_rose_t": rose["t"] if rose else None}
+        res["allocator"] = first
+        costs = [r["cost_us"] for r in steps if "cost_us" in r and not r.get("cost_includes_snapshot")]
+        snaps = [r["cost_us"] for r in steps if r.get("cost_includes_snapshot")]
+        logs = [r["prev_log_us"] for r in steps if "prev_log_us" in r]
+        span = steps[-1]["t"] - steps[0]["t"]
+        res["cost"] = {"cost_us_median": _q(costs, 0.5), "cost_us_p99": _q(costs, 0.99),
+                       "log_us_median": _q(logs, 0.5), "log_us_p99": _q(logs, 0.99),
+                       "snapshot_records": len(snaps), "snapshot_cost_us_median": _q(snaps, 0.5),
+                       "steps_per_s": (len(steps) - 1) / span if span > 0 else None}
+        out[rank] = res
+    return out
+
+
+def _gib(v):
+    return "-" if v is None else f"{v / MEMORY_GIB:.2f}"
+
+
+def render_memory(summary):
+    lines = []
+    for rank, res in summary.items():
+        lines.append(f"== rank {rank} (dp_rank {res['dp_rank']}): {res['records']} step records")
+        st = res["static"]
+        if st:
+            keys = [k for k in st if k not in ("t", "rank", "dp_rank", "gpu", "segments")]
+            lines.append("static (GiB): " + " ".join(f"{k}={_gib(st[k])}" for k in keys))
+        if not res["records"]:
+            continue
+        lines.append("timeline (GiB, min-max per bin): start_utc steps kinds | alloc | reserved | reserved_peak | "
+                     "device_used | fragmentation | outside | wd_min_free")
+        for b in res["timeline"]:
+            def mm(k):
+                return f"{_gib(b[k][0])}-{_gib(b[k][1])}" if k in b else "-"
+            kinds = ",".join(f"{k}:{v}" for k, v in sorted(b["kinds"].items()))
+            lines.append(f"  {_utc(b['start'])} {b['steps']} {kinds} | {mm('alloc')} | {mm('reserved')} | "
+                         f"{mm('reserved_peak')} | {mm('device_used')} | {mm('fragmentation')} | {mm('outside')} | "
+                         f"{mm('wd_min_free')}")
+        for name, key in (("device-used peak", "peak_device_used"), ("reserved peak", "peak_reserved")):
+            p = res[key]
+            head = (f"{name}: {_utc(p['t'])} step {p['step']} kind={p['kind']} extend_tokens={p['extend_tokens']} "
+                    f"decode_rows={p['decode_rows']} reqs={p['reqs']}" + (" (startup)" if p.get("startup") else ""))
+            if key == "peak_device_used":
+                head += (f" device_used={_gib(p['device_used'])} (record {_gib(p['device_used_record'])}, "
+                         f"watchdog min free {_gib(p['wd_min_free'])}) of {_gib(p['device_total'])}")
+            else:
+                head += f" reserved_peak={_gib(p['reserved_peak'])} alloc_peak={_gib(p['alloc_peak'])}"
+            lines.append(head)
+            dec = p["decomposition"]
+            lines.append("  = " + " + ".join(f"{k} {_gib(v)}" for k, v in dec.items()
+                                               if k not in ("device_used", "check_sum"))
+                         + f" = {_gib(dec['check_sum'])} (device used {_gib(dec['device_used'])})")
+        a = res["allocator"]
+        lines.append(f"allocator: retries={a['retries']['last']} (first rose at step {a['retries']['first_rose_step']}) "
+                     f"ooms={a['ooms']['last']} (first rose at step {a['ooms']['first_rose_step']})")
+        lines.append("before the device-used peak: utc step kind extend decode_rows reqs | alloc alloc_peak reserved "
+                     "reserved_peak device_used (GiB)")
+        for r in res["before_peak"]:
+            lines.append(f"  {_utc(r['t'])} {r['step']} {r['kind']} {r['extend_tokens']} {r['decode_rows']} {r['reqs']} | "
+                         f"{_gib(r['alloc'])} {_gib(r['alloc_peak'])} {_gib(r['reserved'])} {_gib(r['reserved_peak'])} "
+                         f"{_gib(r['device_used'])}")
+        c = res["cost"]
+        lines.append(f"logger cost: record {c['cost_us_median']} us median, {c['cost_us_p99']} us p99; log line "
+                     f"{c['log_us_median']} us median, {c['log_us_p99']} us p99; {c['snapshot_records']} largest-free "
+                     f"reads, {c['snapshot_cost_us_median']} us median; {c['steps_per_s'] and round(c['steps_per_s'], 2)} "
+                     "records/s")
+        for dmp in res["dumps"]:
+            lines.append(f"watchdog dump {dmp.get('n')}: {_utc(dmp['t'])} free={_gib(dmp.get('free'))} "
+                         f"threshold={_gib(dmp.get('threshold'))} seconds={dmp.get('seconds')} "
+                         f"pickle_bytes={dmp.get('pickle_bytes')} json_bytes={dmp.get('json_bytes')} files={dmp.get('files')}")
+    return "\n".join(lines)
+
+
+def memory_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py memory", description="TokenSpeed --memory-log records, per rank")
+    ap.add_argument("log", nargs="+")
+    ap.add_argument("--window", help="START,END (ISO 8601; UTC without an offset)")
+    ap.add_argument("--bin-s", type=float, default=60.0)
+    ap.add_argument("--before", type=int, default=10)
+    ap.add_argument("--rank", type=int, action="append", help="global rank (repeatable); default every rank")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if a.bin_s <= 0:
+        ap.error("--bin-s must be positive")
+    start = end = None
+    if a.window:
+        _, start, end = closed_window(ap, "memory=" + a.window)
+    recs = load_memory_records(a.log)
+    if not any(r["record"] == "step" for r in recs):
+        print(f"batch_log.py memory: no MemoryStep record in {' '.join(a.log)} (was the server run with --memory-log?)",
+              file=sys.stderr)
+        return 1
+    res = memory_summary(recs, start, end, a.bin_s, a.before, a.rank)
+    print(json.dumps(res, indent=1, default=str) if a.json else render_memory(res))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["memory"]:
+        sys.exit(memory_main(sys.argv[2:]))
     if sys.argv[1:2] == ["gate"]:
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
