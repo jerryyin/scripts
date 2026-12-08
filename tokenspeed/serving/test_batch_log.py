@@ -853,6 +853,11 @@ def test_memory_records_parse_and_decompose_at_the_peak() -> None:
     assert res[0]["peak_device_used"]["device_used"] == 309220868096 - 675282944
     assert res[0]["peak_device_used"]["decomposition"]["weights"] == 7302617728 + 517897352
     assert res[1]["peak_device_used"]["decomposition"]["weights"] == 0
+    # serving allocated 131,623,936 B more than at its start; the summary's weights miss 139 GiB (startup_rest)
+    dec0 = res[0]["peak_device_used"]["decomposition"]
+    assert dec0["working_since_start"] == 265680008192 - 265548384256
+    assert dec0["startup_rest"] == 265548384256 - 7302617728 - 517897352 - 101261260800 - 7243972872 - 74752
+    assert "torch_working" not in dec0
     # fragmentation (reserved - allocated) at the peak: 33.00 GiB on rank 0
     assert round(res[0]["peak_device_used"]["decomposition"]["fragmentation"] / 2**30, 2) == 33.0
     # weights_loaded, when the static record has it, replaces the summary's weights, and weights_allocated both
@@ -884,6 +889,7 @@ def test_memory_cli_renders_each_rank_and_refuses_a_log_without_records() -> Non
     assert "== rank 0 (dp_rank 0): 10 step records" in out and "== rank 1 (dp_rank 0): 10 step records" in out
     assert "device-used peak: 2026-12-08T19:58:46.371010Z step 15 kind=prefill extend_tokens=16384" in out
     assert "fragmentation 33.00" in out and "= 287.36 (device used 287.36)" in out
+    assert "startup_rest 138.97 + working_since_start 0.12" in out
     assert out.count("watchdog dump") == 4
     js = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(MEMORY_FIXTURE), "--json"],
                                    capture_output=True, text=True, check=True).stdout)
