@@ -61,6 +61,9 @@ def test_capacity_raises_token_limit_and_sets_plan() -> None:
         petit_layer.check_tokens([4097], 4096)
     assert petit_layer.apply_capacity({"a": 1}, 1024) == {"a": 1}  # default: plan unchanged
     assert petit_layer.apply_capacity({"a": 1}, 4096) == {"a": 1, "gluon_petit_max_tokens_per_rank": 4096}
+    # From upstream #4071 on the plan carries persistent_max_num_tokens_per_gpu, which sizes the workspace.
+    assert petit_layer.apply_capacity({"persistent_max_num_tokens_per_gpu": 65504}, 7808) == {
+        "persistent_max_num_tokens_per_gpu": 7808}
 
 
 SAMPLE = '''

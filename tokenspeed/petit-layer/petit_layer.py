@@ -337,16 +337,33 @@ def check_tokens(tokens: list[int], capacity: int = PETIT_MAX_TOKENS_PER_RANK) -
             f"tokens per GPU {bad} outside 0..{capacity}: Petit's per-rank capacity is "
             f"MegaMoeConfig.max_tokens_per_rank={capacity} (default 1024, tokenspeed_kernel/thirdparty/gluon_petit/"
             "petit_kernel/__init__.py:251; raise it with --capacity at a TokenSpeed that reads "
-            "plan['gluon_petit_max_tokens_per_rank'])")
+            "plan['gluon_petit_max_tokens_per_rank'] or, upstream #4071 on, plan['persistent_max_num_tokens_per_gpu'])")
     return tokens
 
 
+# The plan field that sizes Petit's workspace from upstream TokenSpeed #4071 (a04b9012) on, where every
+# Petit plan carries it (the test's _make_plan sets it to the largest capacity).
+PERSISTENT_CAPACITY_FIELD = "persistent_max_num_tokens_per_gpu"
+
+
 def apply_capacity(plan: dict, capacity: int) -> dict:
-    """--capacity: the server's per-rank capacity in the MoE plan, as the runtime sets it
+    """--capacity: the server's per-rank capacity in the MoE plan, as the runtime sets it: the plan's
+    persistent_max_num_tokens_per_gpu when it has one (upstream #4071 on), else gluon_petit_max_tokens_per_rank
     (python/tokenspeed/runtime/layers/moe/expert.py at TokenSpeed 46671ec2); 1024 leaves the plan as is."""
     if capacity != PETIT_MAX_TOKENS_PER_RANK:
-        plan["gluon_petit_max_tokens_per_rank"] = capacity
+        field = PERSISTENT_CAPACITY_FIELD if PERSISTENT_CAPACITY_FIELD in plan else "gluon_petit_max_tokens_per_rank"
+        plan[field] = capacity
     return plan
+
+
+def petit_state_capacity(layer, plan: dict, device) -> int | None:
+    """The per-rank capacity the Petit layer was built with: the workspace's MegaMoeConfig.max_tokens_per_rank
+    for a plan with persistent_max_num_tokens_per_gpu (upstream #4071 on), else the layer state's field."""
+    state = getattr(layer, "_moe_backend_state", None)
+    if PERSISTENT_CAPACITY_FIELD in plan:
+        from tokenspeed_kernel.ops.moe import gluon
+        return gluon._get_workspace(device, state.profile).config.max_tokens_per_rank
+    return getattr(state, "max_tokens_per_rank", None)
 
 
 def candidate_names(text: str | None, experts: int) -> list[str] | None:
@@ -469,10 +486,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "MXFP4 codes per layer (no reference for the timed inputs)")
     ap.add_argument("--seed", type=int, default=0, help="routing seed (see --routing)")
     ap.add_argument("--capacity", type=int, default=PETIT_MAX_TOKENS_PER_RANK,
-                    help="Petit's per-rank token capacity: set as plan['gluon_petit_max_tokens_per_rank'] "
+                    help="Petit's per-rank token capacity: set as plan['persistent_max_num_tokens_per_gpu'] "
+                         "(upstream TokenSpeed #4071 and later; checked against the workspace's "
+                         "MegaMoeConfig) or, without that field, plan['gluon_petit_max_tokens_per_rank'] "
                          "(what the server passes from ServerArgs.gluon_petit_max_tokens_per_rank(), "
-                         "TokenSpeed 46671ec2 and later) when not 1024, and checked against the layer "
-                         "state; --tokens may go up to it (default 1024: the plan is unchanged)")
+                         "TokenSpeed 46671ec2 and later; checked against the layer state) when not 1024; "
+                         "--tokens may go up to it (default 1024: the plan is unchanged)")
     ap.add_argument("--stages", action="store_true",
                     help="also split each call into prep, s1, s2, comb, post (eager: events; graph: the "
                          "step-timing marker writer on a second, marked graph); per rank, max over ranks, "
@@ -950,10 +969,11 @@ def main(argv=None) -> int:
     mod._weights(layer, profile, rank, ws)
     plan = apply_capacity(mod._make_plan(profile, ws), a.capacity)
     mod.kernel_moe_process_weights(plan, layer)
-    state_capacity = getattr(getattr(layer, "_moe_backend_state", None), "max_tokens_per_rank", None)
+    state_capacity = petit_state_capacity(layer, plan, device)
     if a.capacity != PETIT_MAX_TOKENS_PER_RANK and state_capacity != a.capacity:
         raise SystemExit(f"--capacity {a.capacity}: the Petit layer state holds {state_capacity}; this "
-                         "TokenSpeed does not read plan['gluon_petit_max_tokens_per_rank']")
+                         "TokenSpeed reads neither plan['persistent_max_num_tokens_per_gpu'] nor "
+                         "plan['gluon_petit_max_tokens_per_rank']")
     cache_dir = os.environ.get("TRITON_CACHE_DIR")
     modes = ("eager", "graph") if a.mode == "both" else (a.mode,)
     results = []
