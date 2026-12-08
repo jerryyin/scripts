@@ -16,6 +16,9 @@
 # host, and then held the lease idle for minutes). T is TESTS_JOB_RDZV_TIMEOUT (seconds, default 30), so a
 # rendezvous that cannot form fails within about T s. The log's second line (after the imports
 # line below) is `rendezvous: c10d 127.0.0.1:<port> local_addr=127.0.0.1 timeout=<T>s`.
+# TESTS_JOB_MASTER_PORT=P (with --torchrun) instead runs every rank on the static rendezvous
+# `--master-addr=127.0.0.1 --master-port=P`, whose store the ranks share, so the job binds port P only (a host
+# whose rules give each user a port range); the log's second line is then `rendezvous: static 127.0.0.1:P`.
 # The leased GPUs are the comma list HIP_VISIBLE_DEVICES that the lease passes (0,1,2,3,4,5,6,7
 # when unset, so GPU 0 or 0..N-1 under the default lease); the run's HIP_VISIBLE_DEVICES is the first 1 (or
 # N) of them, and fewer leased GPUs than that, or an entry that is not a GPU index, exits 2. One results.txt line
@@ -64,7 +67,7 @@ set -uo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
 main() {
-np=0; ngpus=0; collect=0; select=""
+np=0; ngpus=0; collect=0; select=""; master_port=""
 usage="usage: tests-job.sh [--collect-only] [--torchrun N | --gpus N] [--select EXPR] <log-dir> <tokenspeed-worktree> <test-file>..."
 while [ $# -gt 0 ]; do
   case $1 in
@@ -111,8 +114,14 @@ if [ "$collect" = 1 ]; then
 elif [ "$np" -gt 0 ]; then
   rdzv_t=${TESTS_JOB_RDZV_TIMEOUT:-30}
   [[ "$rdzv_t" =~ ^[1-9][0-9]*$ ]] || { echo "tests-job.sh: TESTS_JOB_RDZV_TIMEOUT='$rdzv_t' is not a positive number of seconds" >&2; exit 2; }
-  run=(torchrun --nnodes=1 "--nproc_per_node=$np" --rdzv-backend=c10d RDZV_ENDPOINT "--rdzv-id=tests-job-$$"
-       --local-addr=127.0.0.1 "--rdzv-conf=is_host=true,join_timeout=$rdzv_t,read_timeout=$rdzv_t" -m pytest)
+  master_port=${TESTS_JOB_MASTER_PORT:-}
+  if [ -n "$master_port" ]; then
+    [[ "$master_port" =~ ^[1-9][0-9]*$ ]] && [ "$master_port" -le 65535 ] || { echo "tests-job.sh: TESTS_JOB_MASTER_PORT='$master_port' is not a port number" >&2; exit 2; }
+    run=(torchrun --nnodes=1 "--nproc_per_node=$np" --master-addr=127.0.0.1 "--master-port=$master_port" -m pytest)
+  else
+    run=(torchrun --nnodes=1 "--nproc_per_node=$np" --rdzv-backend=c10d RDZV_ENDPOINT "--rdzv-id=tests-job-$$"
+         --local-addr=127.0.0.1 "--rdzv-conf=is_host=true,join_timeout=$rdzv_t,read_timeout=$rdzv_t" -m pytest)
+  fi
   tag=".np$np"; ranks=" np=$np"; limit=${TESTS_JOB_TIMEOUT:-3600}
 elif [ "$ngpus" -gt 0 ]; then
   # one pytest process on the first N leased GPUs; the test spawns its own ranks
@@ -248,7 +257,9 @@ for f in "$@"; do
     imports="imports: failed rc=$irc: $(last_line < "$log.imports")"
   fi
   rm -f "$log.imports"; echo "$imports" >> "$log"
-  if [ "$np" -gt 0 ] && [ "$collect" = 0 ]; then
+  if [ "$np" -gt 0 ] && [ "$collect" = 0 ] && [ -n "$master_port" ]; then
+    echo "rendezvous: static 127.0.0.1:$master_port" >> "$log"
+  elif [ "$np" -gt 0 ] && [ "$collect" = 0 ]; then
     port=$(free_port) || { echo "tests-job.sh: no free loopback port" >&2; exit 2; }
     for i in "${!argv[@]}"; do [ "${argv[$i]}" = RDZV_ENDPOINT ] && argv[$i]="--rdzv-endpoint=127.0.0.1:$port"; done
     echo "rendezvous: c10d 127.0.0.1:$port local_addr=127.0.0.1 timeout=${rdzv_t}s" >> "$log"
