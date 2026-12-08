@@ -10,7 +10,13 @@
     "RECIPE_EXPERT_PLACEMENT": "a pinned static expert permutation (--init-expert-location FILE.pt --ep-dispatch-algorithm static): parents=61060 with it against 61062 without on TokenSpeed 9a2ef940 in one session (request r10-eplb-gpu, proxies p1 and p0): -2 parents, 6.2 MiB a rank, within tolerance_gib",
     "RECIPE_PREFILL_ATTEMPT_INTERVAL": "the attention-DP prefill-delay gate's attempt interval (scheduling only): DP8 C=1024 with the gate off (RECIPE_PREFILL_ATTEMPT_INTERVAL=default RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=default) logged parents=61062 on every rank, the same as the gate-10/16 hours of TokenSpeed ef2d47b2 (campaign dsv41-mi355-c64-384 request r11-gate, kept point r11-gate-c1024, SHA256SUMS 041666a6bd952a71afe83e7d8adab84adfc50dcb1b0a0624b788c09757312016)",
     "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "the gate's any-rank attempt interval, with RECIPE_PREFILL_ATTEMPT_INTERVAL: the same measured point",
-    "RECIPE_EXPERT_LOAD_RECORD": "the per-expert load recorder: parents=61064 with it and the gate off at ef2d47b2 against 61062 without (campaign dsv41-mi355-c64-384 request r11-rec, kept point r11-rec-c1024): +2 parents, 6.2 MiB a rank, within tolerance_gib"
+    "RECIPE_EXPERT_LOAD_RECORD": "the per-expert load recorder: parents=61064 with it and the gate off at ef2d47b2 against 61062 without (campaign dsv41-mi355-c64-384 request r11-rec, kept point r11-rec-c1024): +2 parents, 6.2 MiB a rank, within tolerance_gib",
+    "RECIPE_MEMORY_LOG": "TokenSpeed's device-memory records and watchdog (--memory-log, --memory-watchdog-*; TokenSpeed 6f75c8f5): host-side allocator and driver reads, a history the allocator keeps in host memory, and dumps to files, with no device allocation. Campaign dsv41-mi355-c64-384 request r16-memlog, tp2ep1 (agentic-baseline-vllm-mimic-tp2-c64.json) on 6f75c8f5: parents=31392 with RECIPE_MEMORY_LOG=on RECIPE_MEMORY_WATCHDOG_GIB=1000 and without at --gpu-memory-utilization 0.9, parents=21892 with RECIPE_MEMORY_LOG=on RECIPE_MEMORY_WATCHDOG_GIB=8 and without (twice) at 0.8, CUDA-graph reserve 3099590656 bytes in all five",
+    "RECIPE_MEMORY_LOG_LARGEST_FREE": "with RECIPE_MEMORY_LOG: the same measurement",
+    "RECIPE_MEMORY_WATCHDOG_GIB": "with RECIPE_MEMORY_LOG: the same measurement",
+    "RECIPE_MEMORY_WATCHDOG_DIR": "with RECIPE_MEMORY_LOG: the same measurement",
+    "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "with RECIPE_MEMORY_LOG: the same measurement",
+    "RECIPE_MEMORY_WATCHDOG_HISTORY": "with RECIPE_MEMORY_LOG: the same measurement"
   },
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
