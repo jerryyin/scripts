@@ -30,7 +30,13 @@
 #                        failed migrations among them; `vmstat none` without it) and
 #                        `gpu-lease status`: the other jobs on the host (ours and other tenants') and the host
 #                        memory they leave, over the whole job, not only at its ends
-#   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv
+#   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv (and, with
+#                        GPU_JOB_ROCR_VISIBLE=1, the ROCR_VISIBLE_DEVICES it runs with)
+# GPU_JOB_ROCR_VISIBLE=1 runs the command with the leased GPUs as ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
+# unset (the same devices, numbered from 0 alike), for a tool that refuses HIP_VISIBLE_DEVICES: Triton's Proton
+# profiler on AMD GPUs ("Proton does not work when the environment variable HIP_VISIBLE_DEVICES is set"), which
+# TokenSpeed's `python3 -m tokenspeed_kernel.benchmark.ci` uses by default. Exit 2 when it is set without
+# HIP_VISIBLE_DEVICES. Default 0: the command sees HIP_VISIBLE_DEVICES as leased.
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
 # command, and the after-step still runs once it exits: times.txt then also has `signal TERM|INT`.
@@ -46,6 +52,12 @@ if [ "$#" -lt 2 ]; then
     exit 2
 fi
 status_every=${GPU_JOB_LEASE_STATUS_EVERY_S:-0}
+rocr_visible=${GPU_JOB_ROCR_VISIBLE:-0}
+case "$rocr_visible" in
+    0) ;;
+    1) [ -n "${HIP_VISIBLE_DEVICES:-}" ] || { echo "gpu-job: GPU_JOB_ROCR_VISIBLE=1 needs HIP_VISIBLE_DEVICES (the leased GPUs)" >&2; exit 2; } ;;
+    *) echo "gpu-job: GPU_JOB_ROCR_VISIBLE must be 0 or 1, got '$rocr_visible'" >&2; exit 2 ;;
+esac
 case "$status_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_LEASE_STATUS_EVERY_S must be whole seconds, got '$status_every'" >&2; exit 2 ;; esac
 rec=$1; shift
 mkdir -p "$rec"
@@ -137,7 +149,13 @@ fi
 ulimit -c 0
 export HSA_DISABLE_COREDUMP_ON_EXCEPTION=1
 export HSA_COREDUMP_PATTERN="$rec/gpucore.%p"
-{ echo "ulimit_c $(ulimit -c)"; echo "HSA_DISABLE_COREDUMP_ON_EXCEPTION=$HSA_DISABLE_COREDUMP_ON_EXCEPTION"; echo "HSA_COREDUMP_PATTERN=$HSA_COREDUMP_PATTERN"; echo "cwd $(pwd)"; printf 'argv'; printf ' %q' "$@"; echo; } > "$rec/settings.txt"
+if [ "$rocr_visible" = 1 ]; then
+    export ROCR_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES
+    unset HIP_VISIBLE_DEVICES
+fi
+{ echo "ulimit_c $(ulimit -c)"; echo "HSA_DISABLE_COREDUMP_ON_EXCEPTION=$HSA_DISABLE_COREDUMP_ON_EXCEPTION"; echo "HSA_COREDUMP_PATTERN=$HSA_COREDUMP_PATTERN"
+  [ "$rocr_visible" = 1 ] && echo "ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES (GPU_JOB_ROCR_VISIBLE=1, HIP_VISIBLE_DEVICES unset)"
+  echo "cwd $(pwd)"; printf 'argv'; printf ' %q' "$@"; echo; } > "$rec/settings.txt"
 
 echo "start_utc $(stamp)" >> "$rec/times.txt"
 # The command runs in the background (stdin kept) so a signal reaches this script's trap at once; the

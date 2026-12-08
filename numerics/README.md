@@ -56,7 +56,8 @@ several configurations and the question is which is faster.
   a group `NAME` whose every metric is the sum of `COUNT` x that metric of the one group `KEY_REGEX` matches
   (medians, mins and maxes each summed; `_n` the smallest), refusing a regex that matches no group or several.
   Together they read a `tokenspeed_kernel.benchmark.ci` result (TokenSpeed's kernel benchmark harness, `cases`
-  with `id`, `result.samples_us` and the Proton `profile.kernels` with `name` and `device_time_us.p50`): per case
+  with `id`, `result.samples_us` and the Proton `profile.kernels` with `name` and `device_time_us.p50`; under a
+  lease, run the harness with `GPU_JOB_ROCR_VISIBLE=1`, as Proton refuses `HIP_VISIBLE_DEVICES`): per case
   the harness samples and one kernel's device p50, and a decode step's calls of several cases as one row; two
   such summaries are compared case by case and per step with `compare --ratio head/base`. `compare` joins such summary tables on their keys and, for each
   `--ratio A/B`, prints the ratio of medians, its conservative bounds `[A_min/B_max, A_max/B_min]`

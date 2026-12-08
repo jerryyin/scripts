@@ -146,7 +146,10 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   `rocm-smi`, `df`, `/proc/meminfo` and `gpu-lease status` snapshots before and after (the lease status is the only
   one that names other users' GPU processes from inside a container), with `GPU_JOB_LEASE_STATUS_EVERY_S=N` also
   every N s while the command runs, with each NUMA node's MemFree and page cache, the host's MemFree and MemAvailable and its reclaim, compaction, migration and THP counters (every `compact_*`, `pgmigrate_*`, `thp_*`), stopped with it (`lease-status-during.txt`: the host's other jobs and the host memory they leave over the whole job), and a SIGTERM from the lease
-  passed to the command with the after-step still recorded. Variables, defaults and recorded files
+  passed to the command with the after-step still recorded. `GPU_JOB_ROCR_VISIBLE=1` hands the command the
+  leased GPUs as `ROCR_VISIBLE_DEVICES` with `HIP_VISIBLE_DEVICES` unset, for Triton's Proton profiler, which
+  refuses `HIP_VISIBLE_DEVICES` on AMD GPUs (TokenSpeed's `tokenspeed_kernel.benchmark.ci` uses it by default).
+  Variables, defaults and recorded files
   are in their headers. Both are one `main` function run by their last line, so a checkout that
   rewrites one while a job runs does not change that job. Tests: `test_leased_job.sh`,
   `test_gpu_job.sh`.
