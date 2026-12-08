@@ -182,7 +182,9 @@ every request of the point matched one (the server counts verify steps; EvalScop
 can carry more than one step), else EvalScope's per-request values; acceptance_source names the one used and
 the largest per-request difference between the two is reported. A request of A_i tokens per step decodes in
 (O-1) / A_i steps, so the mean TPOT is s x mean(1/A_i) and A is the harmonic mean 1 / mean(1/A_i); the
-arithmetic means (EvalScope's "Avg Decoded Tok/Iter" among them) are shown for information. The decode
+arithmetic means are shown for information, and so is EvalScope's summary "Avg Decoded Tok/Iter"
+(acceptance_evalscope_summary), which counts output tokens per stream chunk, not acceptance: a chunk can carry
+several steps (21-133 against a server acceptance of 5.12-5.38 with DSpark 5 in round 14's r14-perf-ep4). The decode
 part splits into
   step_part_ms   = D x (s_X - s_REF) / A_REF          (X's step at REF's acceptance)
   accept_part_ms = D x s_X x (1/A_X - 1/A_REF)        (X's acceptance at X's step)
@@ -1578,7 +1580,7 @@ def accept_split_markdown(res):
                    f"{rng(r['step_part_ms'], '.0f')} | "
                    f"{rng(r['accept_part_ms'], '.0f')} | {rng(r['other_part_ms'], '.0f')} | {rng(r['accept_share'], '.2f')} | "
                    f"{rng(r['step_share'], '.2f')} | {rng(r['ttft_share'], '.2f')} |")
-    out += ["", "| config | C | reps | tok/s | TTFT ms | TPOT ms | acceptance used (harmonic) | EvalScope summary acceptance | decode step ms "
+    out += ["", "| config | C | reps | tok/s | TTFT ms | TPOT ms | acceptance used (harmonic) | EvalScope Avg Decoded Tok/Iter (stream chunks, not acceptance) | decode step ms "
             "| step/A ms |", "|" + "---|" * 10]
     for r in res.get("point_summary", []):
         out.append(f"| {r['label']} | {r['concurrency']} | {r['repetitions']} | {rng(r['tok_per_s'], '.1f')} | "

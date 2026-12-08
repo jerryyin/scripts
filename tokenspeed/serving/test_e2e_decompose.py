@@ -774,7 +774,7 @@ def test_gap_table_rate_parts_and_their_excess_per_serving_hour() -> None:
 
 
 def _accept_bench(path, rows):
-    """benchmark.json with one result per (phase, tok/s, TTFT ms, TPOT ms, EvalScope summary acceptance), O = 101."""
+    """benchmark.json with one result per (phase, tok/s, TTFT ms, TPOT ms, EvalScope Avg Decoded Tok/Iter), O = 101."""
     results = [{"phase": ph, "concurrency": 1, "summary": {
         "Avg Output Tokens": 101.0, "Output Throughput (tok/s)": tps, "Avg TTFT (ms)": ttft,
         "Avg TPOT (ms)": tpot, "Avg Latency (s)": (ttft + 100 * tpot) / 1e3, "Avg Decoded Tok/Iter": acc}}
