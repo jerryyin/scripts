@@ -37,10 +37,12 @@
 # (default 60) while a file's pytest runs, and never longer than that run's timeout: cold Gluon compiles
 # keep every GPU at 0 % for minutes, and the lease's idle watchdog stopped whole-file runs during them.
 # Before each file it runs, in the same environment and directory, `python3 -c 'import tokenspeed,
-# tokenspeed_kernel; print("imports:", tokenspeed.__file__, tokenspeed_kernel.__file__)'` (bounded by
-# TESTS_JOB_IMPORT_TIMEOUT, default 300 s) and writes its `imports: <tokenspeed> <tokenspeed_kernel>` line (or
-# `imports: failed rc=N: <last output>`) as the file's log's first line and at the end of its results.txt line
-# after " | ", recording which TokenSpeed tree the tests imported (pytest's capture hides PYTHONVERBOSE).
+# tokenspeed_kernel; ...'` (bounded by TESTS_JOB_IMPORT_TIMEOUT, default 300 s), which prints
+# `imports: <tokenspeed> <tokenspeed_kernel> <tokenspeed_kernel_amd>`: the two packages' __file__ and the third's
+# origin from importlib.util.find_spec (found, not imported; `absent` when it is not importable, `namespace:<dirs>`
+# for a namespace package), and writes that line (or `imports: failed rc=N: <last output>`) as the file's log's
+# first line and at the end of its results.txt line after " | ", recording which TokenSpeed tree the tests
+# imported (pytest's capture hides PYTHONVERBOSE). Readers split it on spaces: three paths after `imports:`.
 # --select EXPR: run (or collect) only the tests pytest's `-k EXPR` selects, in every mode.
 # pytest runs with `-r$TESTS_JOB_REPORT_CHARS` (default `s`: skip reasons). It comes after PYTEST_ADDOPTS, so
 # PYTEST_ADDOPTS=-rA is overridden; set TESTS_JOB_REPORT_CHARS=A to keep the output of passing tests (a
@@ -250,7 +252,7 @@ cd "$ts/tokenspeed-kernel"
 for f in "$@"; do
   log="$logd/$(basename "$f" .py)$tag.log"
   s=$(date +%s); argv=("${run[@]}"); : > "$log"
-  timeout "${TESTS_JOB_IMPORT_TIMEOUT:-300}" python3 -c 'import tokenspeed, tokenspeed_kernel; print("imports:", tokenspeed.__file__, tokenspeed_kernel.__file__)' > "$log.imports" 2>&1 <&0 &
+  timeout "${TESTS_JOB_IMPORT_TIMEOUT:-300}" python3 -c 'import tokenspeed, tokenspeed_kernel; import importlib.util; amd = importlib.util.find_spec("tokenspeed_kernel_amd"); print("imports:", tokenspeed.__file__, tokenspeed_kernel.__file__, "absent" if amd is None else amd.origin or "namespace:" + ",".join(amd.submodule_search_locations or []))' > "$log.imports" 2>&1 <&0 &
   child=$!; wait_child; irc=$wrc
   imports=$(grep -a '^imports: ' "$log.imports" | tail -1)
   if [ "$irc" -ne 0 ] || [ -z "$imports" ]; then
