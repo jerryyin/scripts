@@ -824,3 +824,70 @@ def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds()
         "#queue-req", "page ratio: 0.95, #queue-req") for i in range(3) for r in (0, 1)]
     kv = batch_log.gate_rounds(batch_log.parse_lines(hi), T, T + 1, parts=1)["all"]["causes"]
     assert kv["kv-watermark"]["rounds"] == 2 and kv["no-prefill-work"]["rounds"] == 1
+
+
+MEMORY_FIXTURE = HERE / "fixtures" / "memory-log" / "tp2-dump-cut.log"
+
+
+def test_memory_records_parse_and_decompose_at_the_peak() -> None:
+    """batch_log.py memory on a real --memory-log log cut at its abort (fixtures/memory-log): every term of the
+    decomposition sums to device used, the device-used peak is the last step before the abort on both ranks, and the
+    records before it climb."""
+    recs = batch_log.load_memory_records([MEMORY_FIXTURE])
+    assert [r["record"] for r in recs].count("static") == 2
+    assert [r["record"] for r in recs].count("step") == 20
+    assert [r["record"] for r in recs].count("dump") == 4
+    res = batch_log.memory_summary(recs, before=3)
+    assert sorted(res) == [0, 1]
+    for rank in (0, 1):
+        peak = res[rank]["peak_device_used"]
+        assert peak["step"] == 15 and peak["kind"] == "prefill" and peak["extend_tokens"] == 16384
+        dec = peak["decomposition"]
+        assert dec["check_sum"] == dec["device_used"] == peak["device_used"]
+        assert dec["kv_arena"] == 101261260800 and dec["fixed_workspace"] == 7243972872
+        assert [r["step"] for r in res[rank]["before_peak"]] == [12, 13, 14, 15]
+        assert res[rank]["allocator"]["retries"]["last"] == 0 and res[rank]["allocator"]["ooms"]["first_rose_step"] is None
+        assert [d["n"] for d in res[rank]["dumps"]] == [1, 8]
+        assert res[rank]["peak_reserved"]["decomposition"]["check_sum"] == res[rank]["peak_reserved"]["decomposition"]["device_used"]
+    # rank 0's device-used peak: the watchdog's lowest free between records (0.63 GiB) is above the record's own
+    assert res[0]["peak_device_used"]["device_used"] == 309220868096 - 675282944
+    assert res[0]["peak_device_used"]["decomposition"]["weights"] == 7302617728 + 517897352
+    assert res[1]["peak_device_used"]["decomposition"]["weights"] == 0
+    # fragmentation (reserved - allocated) at the peak: 33.00 GiB on rank 0
+    assert round(res[0]["peak_device_used"]["decomposition"]["fragmentation"] / 2**30, 2) == 33.0
+    # weights_loaded, when the static record has it, replaces the summary's weights
+    static = dict(res[0]["static"], weights_loaded=150 * 2**30, draft_weights_loaded=2**30)
+    last = [r for r in recs if r["record"] == "step" and r["rank"] == 0][-1]
+    assert batch_log.memory_decompose(last, static)["weights"] == 151 * 2**30
+
+
+def test_memory_timeline_bins_and_window() -> None:
+    recs = batch_log.load_memory_records([MEMORY_FIXTURE])
+    res = batch_log.memory_summary(recs, bin_s=10.0)
+    bins = res[0]["timeline"]
+    assert sum(b["steps"] for b in bins) == 10
+    assert bins[-1]["device_used"][1] == res[0]["peak_device_used"]["device_used"]
+    t15 = res[0]["peak_device_used"]["t"]
+    windowed = batch_log.memory_summary(recs, start=t15 - 1.0, end=t15 + 1.0)
+    assert windowed[0]["records"] == 3 and windowed[0]["peak_device_used"]["step"] == 15
+    # the static record is kept whatever the window
+    assert windowed[0]["static"]["kv_arena"] == 101261260800
+
+
+def test_memory_cli_renders_each_rank_and_refuses_a_log_without_records() -> None:
+    done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(MEMORY_FIXTURE), "--before", "2"],
+                          capture_output=True, text=True, check=True)
+    out = done.stdout
+    assert "== rank 0 (dp_rank 0): 10 step records" in out and "== rank 1 (dp_rank 0): 10 step records" in out
+    assert "device-used peak: 2026-12-08T19:58:46.371010Z step 15 kind=prefill extend_tokens=16384" in out
+    assert "fragmentation 33.00" in out and "= 287.36 (device used 287.36)" in out
+    assert out.count("watchdog dump") == 4
+    js = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(MEMORY_FIXTURE), "--json"],
+                                   capture_output=True, text=True, check=True).stdout)
+    assert js["1"]["peak_device_used"]["step"] == 15
+    with tempfile.TemporaryDirectory() as d:
+        empty = Path(d) / "server.log"
+        empty.write_text("[ts] no records\n")
+        done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(empty)],
+                              capture_output=True, text=True)
+        assert done.returncode == 1 and "no MemoryStep record" in done.stderr
