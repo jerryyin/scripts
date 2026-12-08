@@ -10,6 +10,7 @@ cat > "$t/bin/python3" <<S
 #!/usr/bin/env bash
 case "\$1:\$2" in  # tests-job.sh's imports record (FAKE_IMPORT_FAIL: the import fails), then its own helpers
   "-c:import tokenspeed, tokenspeed_kernel;"*)
+    [ -z "\${REAL_IMPORTS:-}" ] || exec "$real_python3" "\$@"  # the real check on stand-in packages
     [ -z "\${FAKE_IMPORT_FAIL:-}" ] || { echo "ModuleNotFoundError: No module named 'tokenspeed'" >&2; exit 1; }
     echo "imports: /fake/ts/tokenspeed/__init__.py /fake/ts/tokenspeed-kernel/tokenspeed_kernel/__init__.py hip=\$HIP_VISIBLE_DEVICES cwd=\$(basename "\$PWD")"
     exit 0;;
@@ -168,6 +169,20 @@ rc=0; FAKE_IMPORT_FAIL=1 "$here/tests-job.sh" "$t/imp" "$t/ts" test/test_one.py 
 grep -Eq "^test/test_one.py rc=0 [0-9]+s 3 passed, 1 skipped in 0.20s \| imports: failed rc=1: ModuleNotFoundError: No module named 'tokenspeed'\$" "$t/imp/results.txt" || fail "failed import line: $(cat "$t/imp/results.txt")"
 head -1 "$t/imp/test_one.log" | grep -q '^imports: failed rc=1: ' || fail "failed import log: $(cat "$t/imp/test_one.log")"
 [ ! -e "$t/imp/test_one.log.imports" ] || fail "imports scratch left behind"
+
+# 6d. the imports line names tokenspeed_kernel_amd's origin as a third path (importlib.util.find_spec, so it is
+#     not imported), or "absent" when it is not importable; run by the real python3 on stand-in packages
+mkdir -p "$t/pk/tokenspeed" "$t/pk/tokenspeed_kernel" "$t/pk-amd/tokenspeed_kernel_amd"
+: > "$t/pk/tokenspeed/__init__.py"; : > "$t/pk-amd/tokenspeed_kernel_amd/__init__.py"
+# stand-in for an environment without the AMD package (the host's site-packages may hold one): None in sys.modules
+echo 'import os, sys
+if os.environ.get("STANDIN_NO_AMD"): sys.modules["tokenspeed_kernel_amd"] = None' > "$t/pk/tokenspeed_kernel/__init__.py"
+echo 'raise SystemExit("tokenspeed_kernel_amd imported")' > "$t/pk-amd/tokenspeed_kernel_amd/__init__.py"
+REAL_IMPORTS=1 PYTHONPATH="$t/pk:$t/pk-amd" "$here/tests-job.sh" "$t/amd" "$t/ts" test/test_one.py >/dev/null
+head -1 "$t/amd/test_one.log" | grep -qx "imports: $t/pk/tokenspeed/__init__.py $t/pk/tokenspeed_kernel/__init__.py $t/pk-amd/tokenspeed_kernel_amd/__init__.py" || fail "imports line with tokenspeed_kernel_amd: $(head -1 "$t/amd/test_one.log")"
+grep -Eq "^test/test_one.py rc=0 [0-9]+s 3 passed, 1 skipped in 0.20s \| imports: $t/pk/tokenspeed/__init__.py $t/pk/tokenspeed_kernel/__init__.py $t/pk-amd/tokenspeed_kernel_amd/__init__.py\$" "$t/amd/results.txt" || fail "results line with tokenspeed_kernel_amd: $(cat "$t/amd/results.txt")"
+STANDIN_NO_AMD=1 REAL_IMPORTS=1 PYTHONPATH="$t/pk:$t/pk-amd" "$here/tests-job.sh" "$t/noamd" "$t/ts" test/test_one.py >/dev/null
+head -1 "$t/noamd/test_one.log" | grep -qx "imports: $t/pk/tokenspeed/__init__.py $t/pk/tokenspeed_kernel/__init__.py absent" || fail "imports line without tokenspeed_kernel_amd: $(head -1 "$t/noamd/test_one.log")"
 
 # 7. usage errors exit 2 and run nothing
 for args in "--select" "--torchrun x $t/c $t/ts test/a.py" "--torchrun 0 $t/c $t/ts test/a.py" "$t/c $t/ts" "--nope $t/c $t/ts test/a.py"; do
