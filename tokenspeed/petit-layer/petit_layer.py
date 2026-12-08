@@ -258,6 +258,33 @@ def load_step_timing(out_dir: str):
     return module
 
 
+def harvest_sampled(step_timing) -> None:
+    """Write every pending sampled replay's record of the marker writer (load_step_timing), waiting for its events,
+    the last one included. The writer's own _harvest() keeps the last sampled replay (its open step waits for the
+    next replay's begin event), so a loop that only calls _harvest() lost its last sample, and harvested each
+    earlier one after the next replay had re-recorded its timing points."""
+    step_timing._S.open_step = None
+    step_timing._harvest(block=True)
+
+
+def sample_marked_replays(step_timing, graph, iters: int) -> list[dict]:
+    """--stages graph: ``iters`` sampled replays of a marked graph; their step records, oldest first.
+
+    Before each, the previous sample is read (a host sync: every replay re-records its timing points), then one
+    unsampled replay, so that the collective realigns the ranks and the sampled replay starts behind it on a busy
+    queue, as in the unmarked loop; the last sample is read after the loop. Clears step_timing.RECORDS."""
+    for _ in range(iters):
+        harvest_sampled(step_timing)
+        graph.replay()
+        token = step_timing.before_replay(graph)
+        graph.replay()
+        step_timing.after_replay(token)
+    harvest_sampled(step_timing)
+    steps = [r for r in step_timing.RECORDS if r.get("type") == "step"]
+    del step_timing.RECORDS[:]
+    return steps
+
+
 class Stages:
     """--stages: the timing-point hook (None: off) the launch wrappers and marked calls call."""
     mark = None
@@ -1210,20 +1237,7 @@ def main(argv=None) -> int:
             torch.cuda.synchronize()
             dist.barrier()
             if mode == "graph":
-                g = per[name]["marked_graph"]
-                for _ in range(a.iters):
-                    # Read the previous sample first (a host sync: its timing points are re-recorded by
-                    # every replay), then one unsampled replay, so that the collective realigns the ranks
-                    # and the sampled replay starts behind it on a busy queue, as in the unmarked loop.
-                    step_timing._harvest()
-                    g.replay()
-                    token = step_timing.before_replay(g)
-                    g.replay()
-                    step_timing.after_replay(token)
-                step_timing._harvest()
-                steps = [r for r in step_timing.RECORDS if r.get("type") == "step"]
-                del step_timing.RECORDS[:]
-                for r in steps[-a.iters:]:
+                for r in sample_marked_replays(step_timing, per[name]["marked_graph"], a.iters):
                     out.append(mean_stages(stage_split(per[name]["marked_names"], r["t"], a.layers)))
             else:
                 blocks = []
