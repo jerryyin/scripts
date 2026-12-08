@@ -124,6 +124,16 @@ def hip_ids(indices, bus_raw, topology_root):
     return ids
 
 
+def amd_smi_indices(hips, bus_raw, topology_root):
+    """amd-smi GPU indices of the given HIP ids (the inverse of hip_ids), matched by PCI bus address."""
+    index_of = {address: i for i, address in amd_smi_buses(bus_raw).items()}
+    order = [address for _, address in gpu_nodes(topology_root)]
+    missing = [h for h in hips if not 0 <= h < len(order) or order[h] not in index_of]
+    if missing:
+        raise SystemExit(f"HIP {missing} is not an amd-smi GPU (KFD topology {topology_root})")
+    return [index_of[order[h]] for h in hips]
+
+
 def memory_holders(indices, bus_raw, topology_root, process_root):
     """amd-smi GPU index -> [(host PID, bytes)] held there, from KFD's per-process vram_<gpu_id>."""
     index_of = {address: i for i, address in amd_smi_buses(bus_raw).items()}
@@ -165,7 +175,9 @@ def report_pick(a, pick):
     return ids
 
 
-def main(argv=None):
+def main(argv=None, exclude=None):
+    """Run the CLI. `exclude`, if given, is called on every poll and returns amd-smi indices that
+    are not candidates on that poll (gpu-queue --peers: GPUs another queue has claimed)."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("n", type=int, nargs="?")
     ap.add_argument("--snapshot", action="store_true", help="print the current process list as JSON and exit")
@@ -203,7 +215,9 @@ def main(argv=None):
     end, streak, last = time.time() + a.timeout, 0, None
     while True:
         busy = observe()
-        free = sorted(g for g, pids in busy.items() if not pids and (want is None or g in want))
+        skip = set(exclude()) if exclude else set()
+        free = sorted(g for g, pids in busy.items() if not pids and (want is None or g in want)
+                      and g not in skip)
         pick = free[:a.n] if len(free) >= a.n else None
         streak = streak + 1 if pick and pick == last else (1 if pick else 0)
         last = pick

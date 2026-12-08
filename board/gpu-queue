@@ -2,10 +2,10 @@
 """A GPU job queue for a shared host with no scheduler: claim GPUs once, run queued jobs back to back.
 
 usage: gpu-queue add DIR [--name NAME] [--count N [--idle-by usage|process] [--confirm N]]
-                     (--file SCRIPT | -- COMMAND...)
+                     [--peers PARENT] (--file SCRIPT | -- COMMAND...)
        gpu-queue status DIR
        gpu-queue serve DIR --count N [--container NAME] [--poll 1] [--confirm 2]
-                       [--idle-by usage|process] [--log FILE] [--once]
+                       [--idle-by usage|process] [--log FILE] [--once] [--peers PARENT]
                        [--reclaim-after SECONDS [--reclaim-grace 30]]
 
 On a shared host, GPUs a finished job releases are taken by other users' queues before a
@@ -35,8 +35,19 @@ large allocations, so a small cap does not starve them. `add --count` passes bot
 One serve runs per DIR: it holds an flock on DIR/serve.lock, which records its --count, and exits
 if another serve holds it. `add --count N` starts `serve DIR --count N --once` in the background
 when no serve holds the lock, and refuses a job that needs more GPUs than the running serve
-claims; without --count it refuses to queue into an unserved DIR. Serves of different DIRs do not
-see each other's claims, so share one DIR per host.
+claims; without --count it refuses to queue into an unserved DIR.
+
+--peers PARENT (or GPU_QUEUE_PEERS=PARENT; `add` passes it to the serve it starts; local serves
+only) lets several DIRs directly below PARENT run at once without claiming the same GPUs, which a
+0%-activity check cannot see (a queue's own memory holder and a server that is still loading read
+0%). From its claim until it releases, a serve holds an exclusive flock on DIR/claim, which holds
+the claim as JSON: HIP ids, amd-smi indices, serve PID, claim time. While waiting it leaves out
+every GPU in a claim some other PARENT/*/claim has locked, re-read on every poll (a claim file
+whose lock is not held is stale and ignored), and logs each exclusion. It probes those files with a
+non-blocking shared flock on a read-only open, so it never writes outside DIR. If two serves pick
+the same GPUs at once, each re-reads its peers after taking its lock; the claim with the later time
+(ties: the larger DIR name) retreats and waits again. `status` shows a held claim. Without --peers
+and GPU_QUEUE_PEERS, serves of different DIRs do not see each other's claims, so share one DIR.
 
 --reclaim-after (host serve with --container only; every GPU process on the machine must be
 yours): when a pending job has waited that many seconds without a claim, `serve` stops every
@@ -63,9 +74,13 @@ DIR/serve.log; it flags STALE when jobs are queued or running and no serve holds
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
 import fcntl
+import importlib.util
+import io
+import json
 import os
 import re
 import shlex
@@ -81,6 +96,8 @@ STATES = ('pending', 'running', 'done', 'failed')
 SERVE_LOG = 'serve.log'  # default --log of a serve without --container, inside DIR
 LOCK = 'serve.lock'  # flock of DIR's one serve; holds its --count
 LOCK_TRIES = 10  # 0.1 s apart, to ride out an add or status probing the lock
+CLAIM = 'claim'  # with --peers: flock'd while DIR's serve holds GPUs; JSON of the claim
+CLAIM_TRIES = 40  # 0.05 s apart, to ride out a peer's probe of CLAIM, or its claim being written
 # Run inside the container: hold an flock on $1 until stdin closes, which the host serve's exit does.
 HOLD_LOCK = 'exec 9>>"$1" && flock -n 9 && printf "%s\\n" "$2" > "$1" && echo locked && exec cat > /dev/null'
 JOB_RE = re.compile(r'^[0-9TZ-]+-[A-Za-z0-9._-]+\.sh$')
@@ -218,14 +235,177 @@ def start_serve(queue: Path, count: int, *hold_args: str) -> int:
     return child.pid
 
 
-def note(log: Path, message: str) -> None:
+def note(log: Path, message: str, echo: bool = True) -> None:
     line = f'{dt.datetime.now().astimezone():%Y-%m-%dT%H:%M:%S%z} {message}'
     with log.open('a') as fh:
         fh.write(line + '\n')
+    if not echo:  # a log line written while gpu-wait.py's stdout (its answer) is captured
+        return
     try:
         print(line, flush=True)
     except OSError:  # a hung-up terminal; the line is in the log
         pass
+
+
+_gpu_wait_module = None
+
+
+def gpu_wait():
+    """gpu-wait.py as a module (the one owner of amd-smi indices <-> HIP ids)."""
+    global _gpu_wait_module
+    if _gpu_wait_module is None:
+        spec = importlib.util.spec_from_file_location('gpu_wait', GPU_WAIT)
+        _gpu_wait_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_gpu_wait_module)
+    return _gpu_wait_module
+
+
+def claim_time() -> float:
+    return time.time()
+
+
+def probe_claim(path: Path) -> str | None:
+    """Text of the claim file at `path` while some process holds its lock; None when it is absent or
+    its lock is not held (stale). Read-only open, non-blocking shared flock: never writes."""
+    try:
+        fh = path.open('r')
+    except FileNotFoundError:
+        return None
+    with fh:
+        text = ''
+        for attempt in range(CLAIM_TRIES):
+            if attempt:
+                time.sleep(0.05)
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fh.seek(0)
+                text = fh.read().strip()
+                if text:
+                    return text
+                continue  # held, not written yet (or being given up): look again
+            return None
+    return text  # held, and still empty: the caller treats it as unreadable
+
+
+def read_claim(text: str) -> dict | None:
+    try:
+        claim = json.loads(text)
+        return {'hip': [int(i) for i in claim['hip']], 'amd_smi': [int(i) for i in claim['amd_smi']],
+                'pid': claim['pid'], 'time': float(claim['time'])}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def peer_claims(peers: str, queue: str | Path, log: Path | None = None) -> list[tuple[str, dict]]:
+    """(directory name, claim) of every held PEERS/*/claim except queue's own."""
+    own = Path(queue).resolve()
+    found = []
+    for path in sorted(Path(peers).glob(f'*/{CLAIM}')):
+        if path.parent.resolve() == own:
+            continue
+        text = probe_claim(path)
+        if text is None:
+            continue
+        claim = read_claim(text)
+        if claim is None:
+            if log:
+                note(log, f'peer claim {path} is held but unreadable ({text[:80]!r}); not excluded', echo=False)
+            continue
+        found.append((path.parent.name, claim))
+    return found
+
+
+class PeerExclusion:
+    """gpu-wait's per-poll `exclude`: amd-smi indices in peers' held claims; logs each change."""
+
+    def __init__(self, peers: str, queue: str | Path, log: Path):
+        self.peers, self.queue, self.log = peers, queue, log
+        self.seen: dict[str, dict] = {}
+
+    def __call__(self) -> set[int]:
+        claims = dict(peer_claims(self.peers, self.queue, self.log))
+        for name, claim in claims.items():
+            if self.seen.get(name) != claim:
+                note(self.log, f'peer {name} holds HIP {claim["hip"]} (amd-smi {claim["amd_smi"]}, '
+                               f'serve pid {claim["pid"]}): excluded from this wait', echo=False)
+        for name in self.seen.keys() - claims.keys():
+            note(self.log, f'peer {name} released its claim; its GPUs are candidates again', echo=False)
+        self.seen = claims
+        return {i for claim in claims.values() for i in claim['amd_smi']}
+
+
+def claim_indices(args: argparse.Namespace, hip: str) -> list[int]:
+    """amd-smi indices of the HIP ids `hip` ("1,3"), by gpu-wait's mapping."""
+    gw = gpu_wait()
+    extra = list(getattr(args, 'gpu_wait_args', ()))  # test hooks of gpu-wait.py
+    bus_json = extra[extra.index('--amd-smi-bus-json') + 1] if '--amd-smi-bus-json' in extra else None
+    bus_raw = gw.read_amd_smi_cmd(['static', '--bus'], bus_json)
+    return gw.amd_smi_indices([int(i) for i in hip.split(',')], bus_raw, gw.KFD['topology_root'])
+
+
+class Claim:
+    """DIR/claim, flock'd exclusively by this serve from take() to release()."""
+
+    def __init__(self, queue: Path):
+        self.path, self.name, self.fh, self.record = queue / CLAIM, queue.resolve().name, None, None
+
+    def take(self, hip: str, amd_smi: list[int]) -> None:
+        fh = self.path.open('a+')
+        for attempt in range(CLAIM_TRIES):  # a peer's or status's probe holds a shared lock briefly
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            fh.close()
+            raise SystemExit(f'cannot lock {self.path}')
+        # The time is taken under the lock, so claims order the way their locks were taken.
+        self.record = {'hip': [int(i) for i in hip.split(',')], 'amd_smi': amd_smi, 'pid': os.getpid(),
+                       'time': claim_time(), 'at': dt.datetime.now().astimezone().isoformat(timespec='seconds')}
+        fh.truncate(0)
+        fh.write(json.dumps(self.record) + '\n')
+        fh.flush()
+        self.fh = fh
+
+    def beaten_by(self, peers: str, log: Path) -> str | None:
+        """Re-read the peers' held claims; the name of a peer whose overlapping claim is earlier
+        than this one (time, then DIR name: the larger loses), else None. Logs each overlap."""
+        mine = self.record
+        loser = None
+        for name, claim in peer_claims(peers, self.path.parent, log):
+            both = sorted(set(mine['amd_smi']) & set(claim['amd_smi']))
+            if not both:
+                continue
+            later = (mine['time'], self.name) > (claim['time'], name)
+            note(log, f'overlap: amd-smi {both} also in the claim of {name} (HIP {claim["hip"]}, '
+                      f'time {claim["time"]:.6f}, mine {mine["time"]:.6f}); '
+                      f'{"mine is later: retreating" if later else "mine is earlier: keeping it"}')
+            loser = loser or (name if later else None)
+        return loser
+
+    def release(self) -> None:
+        if self.fh is not None:
+            self.fh.close()  # the kernel drops the lock; the file stays, stale
+            self.fh = None
+
+
+def wait_excluding_peers(args: argparse.Namespace, log: Path, argv: list[str]) -> str | None:
+    """wait_for_gpus through gpu-wait.py in this process, skipping GPUs in peers' held claims."""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            code = gpu_wait().main([*argv, *getattr(args, 'gpu_wait_args', ())],
+                                   exclude=PeerExclusion(args.peers, args.dir, log))
+    except SystemExit as error:
+        raise SystemExit(f'gpu-wait.py failed: {error.code}')
+    hip = out.getvalue().strip()
+    if code == 1 and not hip and args.reclaim_after:
+        return None
+    if code != 0 or not hip:
+        raise SystemExit(f'gpu-wait.py failed ({code})')
+    return hip
 
 
 def wait_for_gpus(args: argparse.Namespace, log: Path) -> str | None:
@@ -234,6 +414,8 @@ def wait_for_gpus(args: argparse.Namespace, log: Path) -> str | None:
     cmd = [sys.executable, str(GPU_WAIT), str(args.count), '--hip', '--idle-by', args.idle_by,
            '--poll', str(args.poll), '--confirm', str(args.confirm), '--timeout', timeout,
            '--log', str(log)]
+    if getattr(args, 'peers', None):
+        return wait_excluding_peers(args, log, cmd[2:])
     result = subprocess.run(cmd, capture_output=True, text=True)
     hip = result.stdout.strip()
     if result.returncode == 1 and not hip and args.reclaim_after:
@@ -434,18 +616,45 @@ def _serve(args: argparse.Namespace, store: Store, log: Path, wait, reclaim, loc
             time.sleep(args.poll)
             continue
         note(log, f'{len(store.jobs("pending"))} job(s) pending; waiting for {args.count} idle GPUs')
+        hip, claim = claim_gpus(args, store, log, wait, reclaim, spare)
+        try:
+            note(log, f'claimed HIP {hip}' + (f' (amd-smi {claim.record["amd_smi"]}, {claim.path})' if claim else ''))
+            options = hold_options(args)
+            holder = None if args.container else hold(hip, log, Path(store.root), **options)
+            try:
+                drain(store, hip, log, holder.start() if holder else None)
+            finally:
+                if holder:
+                    holder.stop()
+        finally:
+            if claim:  # after the holder: the GPUs stay claimed until it no longer holds them
+                claim.release()
+        note(log, f'queue empty; released HIP {hip}')
+
+
+def claim_gpus(args: argparse.Namespace, store: Store, log: Path, wait, reclaim,
+               spare: str | None) -> tuple[str, Claim | None]:
+    """Wait for GPUs; with --peers, lock DIR/claim and give the GPUs up again (and wait on) when
+    a peer's earlier claim overlaps. Returns the HIP ids and the held claim (None without --peers)."""
+    while True:
         while (hip := wait(args, log)) is None:
             note(log, f'no claim after {args.reclaim_after}s; reclaiming')
             reclaim(spare, args.reclaim_grace, log)
-        note(log, f'claimed HIP {hip}')
-        options = hold_options(args)
-        holder = None if args.container else hold(hip, log, Path(store.root), **options)
+        peers = getattr(args, 'peers', None)
+        if not peers:
+            return hip, None
+        claim = Claim(Path(store.root))
         try:
-            drain(store, hip, log, holder.start() if holder else None)
-        finally:
-            if holder:
-                holder.stop()
-        note(log, f'queue empty; released HIP {hip}')
+            claim.take(hip, claim_indices(args, hip))
+            beaten = claim.beaten_by(peers, log)
+        except BaseException:
+            claim.release()
+            raise
+        if beaten is None:
+            return hip, claim
+        claim.release()
+        note(log, f'retreat: released the claim on HIP {hip} (amd-smi {claim.record["amd_smi"]}) '
+                  f'to {beaten}; waiting again')
 
 
 def hold_options(args: argparse.Namespace) -> dict:
@@ -468,7 +677,8 @@ def hold_argv(args: argparse.Namespace) -> list[str]:
 def wait_argv(args: argparse.Namespace) -> list[str]:
     """The serve's idle-check options an `add --count` was given (the serve's defaults otherwise)."""
     return ((['--idle-by', args.idle_by] if getattr(args, 'idle_by', None) else [])
-            + (['--confirm', str(args.confirm)] if getattr(args, 'confirm', None) is not None else []))
+            + (['--confirm', str(args.confirm)] if getattr(args, 'confirm', None) is not None else [])
+            + (['--peers', args.peers] if getattr(args, 'peers', None) else []))
 
 
 def add(args: argparse.Namespace, spawn=start_serve) -> int:
@@ -535,6 +745,12 @@ def status(args: argparse.Namespace, now: float | None = None) -> int:
             print(f'  {name}{suffix}')
     count = serving(queue)
     print('serve: none' if count is None else f'serve: running, {count or "?"} GPUs per claim')
+    text = probe_claim(queue / CLAIM)
+    if text is not None:
+        claim = read_claim(text)
+        print(f'claim: HIP {",".join(map(str, claim["hip"]))} (amd-smi {",".join(map(str, claim["amd_smi"]))}), '
+              f'serve pid {claim["pid"]}, since {dt.datetime.fromtimestamp(claim["time"]).astimezone():%Y-%m-%dT%H:%M:%S%z}'
+              if claim else f'claim: held, unreadable ({text[:80]!r})')
     log = queue / SERVE_LOG
     if log.exists():
         lines = log.read_text().splitlines()
@@ -555,6 +771,12 @@ def hold_flags(p: argparse.ArgumentParser) -> None:
                    help='give the holder a gate (DIR/hold.gate, GPU_HOLD_GATE) for N ranks that load board/memgate')
 
 
+def peers_flag(p: argparse.ArgumentParser) -> None:
+    p.add_argument('--peers', metavar='PARENT',
+                   help='directory holding peer queue DIRs: never claim GPUs a peer DIR/claim holds '
+                        '(default: $GPU_QUEUE_PEERS; local serves only)')
+
+
 def parse(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -566,6 +788,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     hold_flags(p)
     p.add_argument('--idle-by', choices=('usage', 'process'), help="the serve's idle check, if add starts it")
     p.add_argument('--confirm', type=int, help="the serve's consecutive idle polls, if add starts it")
+    peers_flag(p)
     p = sub.add_parser('status', help='list jobs by state (run where DIR is local)')
     p.add_argument('dir')
     p = sub.add_parser('serve', help='claim GPUs and run queued jobs (run on the host)')
@@ -581,6 +804,7 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
                    help='host serve only: stop GPU processes outside --container after a job '
                         'waits this long')
     hold_flags(p)
+    peers_flag(p)
     p.add_argument('--reclaim-grace', type=int, default=30,
                    help='seconds between SIGTERM and SIGKILL')
     argv = sys.argv[1:] if argv is None else argv
@@ -588,6 +812,14 @@ def parse(argv: list[str] | None = None) -> argparse.Namespace:
     command = argv[argv.index('--') + 1:] if '--' in argv else []
     args = parser.parse_args(argv[:argv.index('--')] if '--' in argv else argv)
     args.command = command
+    if args.cmd in ('add', 'serve'):
+        explicit = args.peers
+        peers = args.peers or os.environ.get('GPU_QUEUE_PEERS')
+        args.peers = os.path.abspath(peers) if peers else None
+        if args.cmd == 'serve' and args.container and args.peers:
+            if explicit:
+                parser.error('--peers needs a local serve: DIR/claim must be a local file')
+            args.peers = None  # only $GPU_QUEUE_PEERS: a host serve through docker exec has no claim
     if args.cmd == 'serve' and args.reclaim_after is not None and not args.container:
         parser.error('--reclaim-after needs --container: a serve inside a container cannot see '
                      "other containers' processes")
