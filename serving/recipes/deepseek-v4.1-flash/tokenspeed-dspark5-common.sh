@@ -5,8 +5,8 @@
 # Toolkit port (jerryyin/scripts serving/recipes/deepseek-v4.1-flash/) of lightseekorg/amd-tracking
 # apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh at
 # 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
-# variants (recipe_apply_observability_variant with the device-memory records and watchdog of recipe_memory_variant,
-# the header's last group but one, and their two items in recipe_json),
+# variants (recipe_apply_observability_variant with the device-memory records and watchdog of
+# recipe_memory_records_variant, the header's last group but one, and their two items in recipe_json),
 # the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
 # in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, its own header group, and
 # its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
@@ -991,7 +991,7 @@ recipe_apply_observability_variant() {
     on) engine+=(--enable-nvtx); RECIPE_VARIANT_OBS+=("nvtx=on") ;;
     *) recipe_die "RECIPE_NVTX=${nvtx}: expected off or on" ;;
   esac
-  recipe_memory_variant
+  recipe_memory_records_variant
   ((${#engine[@]} == 0)) || recipe_insert_after --sampling-backend "${engine[@]}"
   if [[ "${kvstore}" != off ]]; then
     [[ "${kvstore}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v k="${kvstore}" 'BEGIN { exit !(k > 0) }' ||
@@ -1028,11 +1028,11 @@ recipe_apply_observability_variant() {
   fi
 }
 
-# recipe_memory_variant: RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB,
+# recipe_memory_records_variant: RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB,
 # RECIPE_MEMORY_WATCHDOG_DIR and RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (see the header), called by
 # recipe_apply_observability_variant: appends their flags to its engine array and their items to RECIPE_VARIANT_OBS
 # (the directory to RECIPE_VARIANT_OBS_RECORD). All unset adds nothing.
-recipe_memory_variant() {
+recipe_memory_records_variant() {
   local log="${RECIPE_MEMORY_LOG:-off}" largest="${RECIPE_MEMORY_LOG_LARGEST_FREE:-default}"
   local gib="${RECIPE_MEMORY_WATCHDOG_GIB:-off}" dir="${RECIPE_MEMORY_WATCHDOG_DIR:-}"
   local interval="${RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S:-default}"
