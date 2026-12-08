@@ -16,7 +16,8 @@
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
 # recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
 # recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
-# fraction (RECIPE_GPU_MEMORY_UTILIZATION; recipe_apply_memory_variant, its own header group, and its item in
+# variants (RECIPE_GPU_MEMORY_UTILIZATION, RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
+# RECIPE_PYTORCH_ALLOC_CONF; recipe_apply_memory_variant, its own header group, and their items in
 # recipe_json) and the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
 # group; no item in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
@@ -405,13 +406,41 @@
 #                          so the widest row's last CTAs wait half as long; the same logits bits. Read once at import
 #                          (same file, "perf(dsv41): opt-in balanced gfx950 CSA2 Full scoring for decode rows").
 #                          Named index_balanced_score=on, after index_balanced_select
-#   Device-memory variant (toolkit port only; on every layout):
+#   Device-memory variants (toolkit port only; on every layout; named last, in this order):
 #   RECIPE_GPU_MEMORY_UTILIZATION default | F -> --gpu-memory-utilization F in place of the baseline's 0.9: the
 #                          fraction of each GPU's memory the server may take, model weights and KV pool included,
 #                          so a lower F leaves the rest for transients (a large prefill chunk's activations,
 #                          kernel scratch) and shrinks the KV pool (server_args.py --gpu-memory-utilization). F is
 #                          a decimal in (0, 1), written 0.NN (for example 0.85); named gpu_memory_utilization=F,
 #                          last. A KV-capacity table entry measured at 0.9 does not hold for another F
+#   RECIPE_TORCH_MEMORY_RESERVE_GIB off (default) | G > 0 -> --torch-memory-reserve-gib G after
+#                          --gpu-memory-utilization's value (engine; TokenSpeed "feat(memory): --torch-memory-reserve-gib
+#                          caps PyTorch's allocator below a reserve", execution/torch_memory_cap.py): once serving's static
+#                          memory is in place (KV pool, workspaces, CUDA-graph pools) each rank caps PyTorch's caching
+#                          allocator at the bytes it reserves then plus the free memory beyond G GiB
+#                          (set_per_process_memory_fraction), so G GiB stay free for memory outside it (kernel scratch
+#                          the runtime maps at dispatch, RCCL buffers). At the cap the allocator frees its cached blocks
+#                          and retries, then raises an out-of-memory error instead of growing until the runtime aborts.
+#                          One `TorchMemoryCap:` line a rank. Applied after the KV pool is sized, so the pool is
+#                          unchanged (serving/config/kv-capacity pool_neutral_recipe_env). A TokenSpeed without the commit
+#                          refuses the flag. Named torch_memory_reserve_gib=G
+#   RECIPE_HSA_NO_SCRATCH_RECLAIM default (unset: ROCr's own, reclaim on) | 0 | 1 -> HSA_NO_SCRATCH_RECLAIM=V in the
+#                          server's environment (no flag): read by ROCr (libhsa-runtime64); 1 keeps the scratch a queue
+#                          was given for a kernel's private segment mapped once a dispatch needed it, instead of letting
+#                          the runtime reclaim it and map it again at a later dispatch (which fails with
+#                          HSA_STATUS_ERROR_OUT_OF_RESOURCES when the device has 0 bytes free then). vLLM's ROCm image
+#                          sets 1, amd-tracking's SGLang recipe 0. Scratch kept from startup is memory the KV pool is
+#                          sized beside, so not pool-neutral. default unsets it, so the server never inherits it from
+#                          the caller. Named hsa_no_scratch_reclaim=V
+#   RECIPE_PYTORCH_ALLOC_CONF default | OPT:VAL[,OPT:VAL...] -> PYTORCH_HIP_ALLOC_CONF=VALUE in the server's environment
+#                          (no flag), PyTorch's caching-allocator options on ROCm, e.g. expandable_segments:True; and
+#                          PYTORCH_CUDA_ALLOC_CONF unset, which PyTorch would read first (c10/hip/HIPAllocatorConfig.h:
+#                          PYTORCH_CUDA_ALLOC_CONF, then PYTORCH_HIP_ALLOC_CONF, then PYTORCH_ALLOC_CONF). TokenSpeed's
+#                          launcher appends its pinned-host defaults to the variable it finds first
+#                          (utils/launcher.py set_pinned_allocator_default), here this one. OPT is lowercase letters
+#                          and '_', VAL letters, digits, '_' and '.'. Changes how startup's allocations are placed, so
+#                          not pool-neutral. default unsets PYTORCH_HIP_ALLOC_CONF, so the server never inherits it.
+#                          Named pytorch_alloc_conf=VALUE with each ',' written '+' (variant_id separates items by ',')
 #   Petit chunk-bound variant (toolkit port only; the Gluon Petit layouts):
 #   RECIPE_PETIT_CHUNK_BOUND layout (default) | N -> the recipe bounds RECIPE_PREFILL_CHUNK (and RECIPE_PETIT_SUB_BATCH)
 #                          by N instead of the layout's RECIPE_LAYOUT_MAX_PREFILL_CHUNK (2624 at EP8), for a TokenSpeed
@@ -1179,15 +1208,40 @@ recipe_apply_index_balanced_variant() {
     RECIPE_VARIANT_INDEX_BALANCE
 }
 
-# Device-memory variant (see the header): RECIPE_VARIANT_MEMORY holds its item, named last.
+# Device-memory variants (see the header): RECIPE_VARIANT_MEMORY holds their items, named last; the runtime and
+# allocator variables are appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets them on start.
+RECIPE_UNSET_ENV+=(HSA_NO_SCRATCH_RECLAIM PYTORCH_HIP_ALLOC_CONF)
 recipe_apply_memory_variant() {
-  local fraction="${RECIPE_GPU_MEMORY_UTILIZATION:-default}"
+  local fraction="${RECIPE_GPU_MEMORY_UTILIZATION:-default}" reserve="${RECIPE_TORCH_MEMORY_RESERVE_GIB:-off}"
+  local reclaim="${RECIPE_HSA_NO_SCRATCH_RECLAIM:-default}" conf="${RECIPE_PYTORCH_ALLOC_CONF:-default}"
+  local option='[a-z_]+:[A-Za-z0-9_.]+'
   RECIPE_VARIANT_MEMORY=()
-  [[ "${fraction}" == default ]] && return 0
-  [[ "${fraction}" =~ ^0\.[0-9]*[1-9]$ ]] ||
-    recipe_die "RECIPE_GPU_MEMORY_UTILIZATION=${fraction}: expected 'default' or a decimal in (0, 1) such as 0.85, with no trailing zero"
-  recipe_set --gpu-memory-utilization "${fraction}"
-  RECIPE_VARIANT_MEMORY+=("gpu_memory_utilization=${fraction}")
+  if [[ "${fraction}" != default ]]; then
+    [[ "${fraction}" =~ ^0\.[0-9]*[1-9]$ ]] ||
+      recipe_die "RECIPE_GPU_MEMORY_UTILIZATION=${fraction}: expected 'default' or a decimal in (0, 1) such as 0.85, with no trailing zero"
+    recipe_set --gpu-memory-utilization "${fraction}"
+    RECIPE_VARIANT_MEMORY+=("gpu_memory_utilization=${fraction}")
+  fi
+  if [[ "${reserve}" != off ]]; then
+    [[ "${reserve}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v g="${reserve}" 'BEGIN { exit !(g > 0) }' ||
+      recipe_die "RECIPE_TORCH_MEMORY_RESERVE_GIB=${reserve}: expected off or GiB of device memory > 0 the allocator leaves free"
+    recipe_insert_after --gpu-memory-utilization --torch-memory-reserve-gib "${reserve}"
+    RECIPE_VARIANT_MEMORY+=("torch_memory_reserve_gib=${reserve}")
+  fi
+  case "${reclaim}" in
+    default) ;;
+    0 | 1)
+      RECIPE_SERVER_ENV+=("HSA_NO_SCRATCH_RECLAIM=${reclaim}")
+      RECIPE_VARIANT_MEMORY+=("hsa_no_scratch_reclaim=${reclaim}") ;;
+    *) recipe_die "RECIPE_HSA_NO_SCRATCH_RECLAIM=${reclaim}: expected default, 0 or 1" ;;
+  esac
+  if [[ "${conf}" != default ]]; then
+    [[ "${conf}" =~ ^${option}(,${option})*$ ]] ||
+      recipe_die "RECIPE_PYTORCH_ALLOC_CONF=${conf}: expected default or OPT:VAL[,OPT:VAL...] (OPT lowercase letters and '_', VAL letters, digits, '_' and '.'), e.g. expandable_segments:True"
+    RECIPE_SERVER_ENV+=("PYTORCH_HIP_ALLOC_CONF=${conf}")
+    RECIPE_UNSET_ENV+=(PYTORCH_CUDA_ALLOC_CONF)
+    RECIPE_VARIANT_MEMORY+=("pytorch_alloc_conf=${conf//,/+}")
+  fi
 }
 
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.

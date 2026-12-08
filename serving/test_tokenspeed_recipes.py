@@ -14,6 +14,8 @@ no server, no TokenSpeed import.
   Petit layouts' chunk bound).
 - So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
   with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
+- So do the port's allocator and runtime memory variants (RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
+  RECIPE_PYTORCH_ALLOC_CONF), after RECIPE_GPU_MEMORY_UTILIZATION's item.
 - RECIPE_PETIT_CHUNK_BOUND replaces a Gluon Petit layout's chunk bound and changes no record otherwise; unset or
   layout, every layout's record is byte for byte the same.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
@@ -676,6 +678,111 @@ class MemoryVariantTest(unittest.TestCase):
                 assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh",
                                {"RECIPE_GPU_MEMORY_UTILIZATION": value},
                                f"RECIPE_GPU_MEMORY_UTILIZATION={value}: expected 'default' or a decimal in (0, 1)")
+
+
+class AllocatorReserveVariantTest(unittest.TestCase):
+    """RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM and RECIPE_PYTORCH_ALLOC_CONF (the port's own
+    device-memory variants; no amd-tracking needed): the reserve adds --torch-memory-reserve-gib G after
+    --gpu-memory-utilization's value, the other two export HSA_NO_SCRATCH_RECLAIM and PYTORCH_HIP_ALLOC_CONF with the
+    argv unchanged, each named last in variant and variant_id after gpu_memory_utilization; unset, off or default they
+    change nothing; bad values are refused; the server inherits neither variable from the caller, nor
+    PYTORCH_CUDA_ALLOC_CONF when RECIPE_PYTORCH_ALLOC_CONF is set."""
+
+    OFF = {"RECIPE_TORCH_MEMORY_RESERVE_GIB": "off", "RECIPE_HSA_NO_SCRATCH_RECLAIM": "default",
+           "RECIPE_PYTORCH_ALLOC_CONF": "default"}
+
+    def test_the_reserve_adds_its_flag_after_the_memory_fraction(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            self.assertEqual(record(print_argv(recipe, self.OFF)), base, layout)
+            at = base["argv"].index("--gpu-memory-utilization") + 2
+            for gib in ("1", "2.5"):
+                got = record(print_argv(recipe, {"RECIPE_TORCH_MEMORY_RESERVE_GIB": gib}))
+                with self.subTest(layout=layout, gib=gib):
+                    self.assertEqual(got["argv"],
+                                     base["argv"][:at] + ["--torch-memory-reserve-gib", gib] + base["argv"][at:])
+                    self.assertEqual(got["env"], base["env"])
+                    self.assertEqual(got["variant"], {**base["variant"], "torch_memory_reserve_gib": gib})
+                    self.assertEqual(got["variant_id"], base["variant_id"] + f",torch_memory_reserve_gib={gib}")
+
+    def test_the_runtime_variables_are_exported_and_named(self) -> None:
+        cases = (
+            ({"RECIPE_HSA_NO_SCRATCH_RECLAIM": "1"}, {"HSA_NO_SCRATCH_RECLAIM": "1"}, {"hsa_no_scratch_reclaim": "1"}),
+            ({"RECIPE_HSA_NO_SCRATCH_RECLAIM": "0"}, {"HSA_NO_SCRATCH_RECLAIM": "0"}, {"hsa_no_scratch_reclaim": "0"}),
+            ({"RECIPE_PYTORCH_ALLOC_CONF": "expandable_segments:True"},
+             {"PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True"},
+             {"pytorch_alloc_conf": "expandable_segments:True"}),
+            ({"RECIPE_PYTORCH_ALLOC_CONF": "expandable_segments:True,garbage_collection_threshold:0.8"},
+             {"PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True,garbage_collection_threshold:0.8"},
+             {"pytorch_alloc_conf": "expandable_segments:True+garbage_collection_threshold:0.8"}),
+        )
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            for env, exported, named in cases:
+                got = record(print_argv(recipe, env))
+                with self.subTest(layout=layout, env=env):
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], **exported})
+                    self.assertEqual(got["variant"], {**base["variant"], **named})
+                    self.assertEqual(got["variant_id"],
+                                     base["variant_id"] + "".join(f",{k}={v}" for k, v in named.items()))
+
+    def test_all_after_the_memory_fraction_in_order(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_SELECTED_WAVES": "on", "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_TORCH_MEMORY_RESERVE_GIB": "2",
+                                         "RECIPE_HSA_NO_SCRATCH_RECLAIM": "1",
+                                         "RECIPE_PYTORCH_ALLOC_CONF": "expandable_segments:True"}))
+        self.assertTrue(base["variant_id"].endswith(",selected_waves=on,gpu_memory_utilization=0.85"),
+                        base["variant_id"])
+        self.assertEqual(got["variant_id"], base["variant_id"] + ",torch_memory_reserve_gib=2"
+                         ",hsa_no_scratch_reclaim=1,pytorch_alloc_conf=expandable_segments:True")
+        self.assertEqual(list(got["env"])[-2:], ["HSA_NO_SCRATCH_RECLAIM", "PYTORCH_HIP_ALLOC_CONF"])
+        at = got["argv"].index("--gpu-memory-utilization")
+        self.assertEqual(got["argv"][at:at + 4], ["--gpu-memory-utilization", "0.85", "--torch-memory-reserve-gib", "2"])
+
+    def _start(self, env: dict[str, str]) -> str:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\necho "argv $*"\n')
+            stub.chmod(0o755)
+            done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")],
+                                  env={"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7",
+                                       "TS_BIN": str(stub), **env}, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout
+
+    def test_the_server_inherits_none_of_the_variables(self) -> None:
+        caller = {"HSA_NO_SCRATCH_RECLAIM": "1", "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+                  "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512"}
+        out = self._start(caller)
+        self.assertNotIn("HSA_NO_SCRATCH_RECLAIM", out)
+        self.assertNotIn("PYTORCH_HIP_ALLOC_CONF", out)
+        # untouched unless RECIPE_PYTORCH_ALLOC_CONF is set
+        self.assertIn("PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:512\n", out)
+        self.assertNotIn("--torch-memory-reserve-gib", out)
+        out = self._start({**caller, "RECIPE_HSA_NO_SCRATCH_RECLAIM": "0", "RECIPE_TORCH_MEMORY_RESERVE_GIB": "1.5",
+                           "RECIPE_PYTORCH_ALLOC_CONF": "garbage_collection_threshold:0.8"})
+        self.assertIn("HSA_NO_SCRATCH_RECLAIM=0\n", out)
+        self.assertIn("PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.8\n", out)
+        self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF", out)
+        self.assertIn(" --torch-memory-reserve-gib 1.5 ", out)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp2tp2.sh"
+        for value in ("0", "0.0", "-1", "on", "1G", ".5"):
+            assert_refused(self, recipe, {"RECIPE_TORCH_MEMORY_RESERVE_GIB": value},
+                           f"RECIPE_TORCH_MEMORY_RESERVE_GIB={value}: expected off or GiB")
+        for value in ("2", "on", "true", "off"):
+            assert_refused(self, recipe, {"RECIPE_HSA_NO_SCRATCH_RECLAIM": value},
+                           f"RECIPE_HSA_NO_SCRATCH_RECLAIM={value}: expected default, 0 or 1")
+        for value in ("expandable_segments", "expandable_segments:True,", "Expandable:True", "a:b c",
+                      "roundup_power2_divisions:[256:1]", "off"):
+            assert_refused(self, recipe, {"RECIPE_PYTORCH_ALLOC_CONF": value},
+                           f"RECIPE_PYTORCH_ALLOC_CONF={value}: expected default or OPT:VAL")
 
 
 class PetitSubBatchVariantTest(unittest.TestCase):
