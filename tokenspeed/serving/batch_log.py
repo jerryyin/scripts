@@ -169,11 +169,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            instead, per petit_calls value, the rounds, their Mix and Prefill lines, the lines (and Mix lines) above N
            prompt tokens and the largest prompt tokens (any line, Mix lines) and #new-token a rank (petit_calls_summary).
        batch_log.py prefix-share LOG [LOG ...] --aiperf-dir DIR --gpus N [--verify-rows N] [--slices K] [--json]
-           the prefix-cache share an AIPerf profiling window reached (prefix_share): cached / (new + cached) summed over
-           the Prefill and Mix lines of the logs timestamped in [window start, end), the window being e2e_decompose.
-           aiperf_window of DIR's profile_export.jsonl; beside the theoretical share (the last
-           theoretical_prefix_cache_hit=X% line of DIR's aiperf.log or logs/aiperf.log), their ratio and the computed
-           tokens per second per GPU. Details: the prefix_share docstring and serving/README.md.
+           the prefix-cache share an AIPerf profiling window reached, cached / (new + cached) over its Prefill and Mix
+           lines, beside AIPerf's theoretical share. Definition: the prefix_share docstring (--help) and serving/README.md.
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -588,11 +585,16 @@ def dp_tokens(events, windows):
     return out
 
 
+def dp_token_totals(ranks):
+    """{key: sum over the DP ranks} of one window's dp_tokens entry ({dp_rank: {key: sum}}), keys TOKEN_KEYS."""
+    return {k: sum(r[k] for r in ranks.values()) for k in TOKEN_KEYS}
+
+
 def render_dp_tokens(tokens, requests=None):
     """One row per window and rank plus an "all" row; requests {window: N} adds per-request figures to "all"."""
     rows = []
     for name, ranks in tokens.items():
-        tot = {k: sum(r[k] for r in ranks.values()) for k in TOKEN_KEYS}
+        tot = dp_token_totals(ranks)
         for label, r in [(f"rank{k}", ranks[k]) for k in sorted(ranks)] + [("all", tot)]:
             seen = r["new_token"] + r["cached_token"]
             row = (f"{name} {label} new_seq={r['new_seq']} mix_new_seq={r['mix_new_seq']} prefilled={r['new_token']} "
@@ -1379,6 +1381,23 @@ def _utc(t):
     return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def finished_token_sums(events, windows, kind):
+    """{window name: {"requests_finished", "prompt_tokens", "cached_tokens", "new_tokens" (prompt - cached), "cached_share"
+    (cached / prompt, None without prompt tokens)}} over the events of `kind` in each window (in_windows) that carry
+    prompt_tokens / cached_tokens: pressure_events' "RequestFinished" (pressure) or request_lines' "finished"
+    (prefix_share); a missing field counts 0."""
+    out = {name: dict.fromkeys(("requests_finished", "prompt_tokens", "cached_tokens"), 0) for name, _, _ in windows}
+    for name, e in in_windows(events, windows, (kind,)):
+        a = out[name]
+        a["requests_finished"] += 1
+        a["prompt_tokens"] += e.get("prompt_tokens") or 0
+        a["cached_tokens"] += e.get("cached_tokens") or 0
+    for a in out.values():
+        a["new_tokens"] = a["prompt_tokens"] - a["cached_tokens"]
+        a["cached_share"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    return out
+
+
 def pressure(events, windows, extra=(), budget=None):
     """{window name: {"ranks": {dp_rank: stats}, "all": stats}} for `pressure` (module docstring). `events` are
     parse_lines output, `extra` pressure_events output; both are windowed by in_windows. Decode lines are written
@@ -1434,21 +1453,10 @@ def pressure(events, windows, extra=(), budget=None):
                         full[x["kind"]].append(y["ts"] - x["ts"])
             r["full_budget"] = {"budget": b, "prefill": _summ_ms(full["Prefill"]), "mix": _summ_ms(full["Mix"])}
             out[name]["ranks"][rank] = r
-    for name, _, _ in windows:
-        out[name]["all"] = {"retract": 0, "retract_refused": 0, "requests_finished": 0, "prompt_tokens": 0,
-                            "cached_tokens": 0}
-    for name, e in in_windows(extra, windows, ("Retract", "RetractRefused", "RequestFinished")):
-        a = out[name]["all"]
-        if e["kind"] == "RequestFinished":
-            a["requests_finished"] += 1
-            a["prompt_tokens"] += e.get("prompt_tokens") or 0
-            a["cached_tokens"] += e.get("cached_tokens") or 0
-        else:
-            a["retract" if e["kind"] == "Retract" else "retract_refused"] += 1
-    for name in out:
-        a = out[name]["all"]
-        a["new_tokens"] = a["prompt_tokens"] - a["cached_tokens"]
-        a["cached_share"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    for name, fin in finished_token_sums(extra, windows, "RequestFinished").items():
+        out[name]["all"] = {"retract": 0, "retract_refused": 0, **fin}
+    for name, e in in_windows(extra, windows, ("Retract", "RetractRefused")):
+        out[name]["all"]["retract" if e["kind"] == "Retract" else "retract_refused"] += 1
     return out
 
 
@@ -1963,12 +1971,16 @@ def _share(cached, new):
     return cached / (new + cached) if new + cached else None
 
 
+def _rate(tokens, seconds, gpus):
+    return tokens / seconds / gpus if seconds > 0 and gpus else None
+
+
 def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), theoretical=None):
     """The prefix-cache share a window reached, from the Prefill and Mix lines of `events` (parse_lines output)
     timestamped in window = (start, end) epoch seconds as in_windows does, [start, end) (e2e_decompose.aiperf_window
     gives the AIPerf profiling window); Decode lines are not read.
 
-    headline (the standing orders' definition): new = sum of #new-token (the tokens the rounds computed), cached =
+    headline: new = sum of #new-token (the tokens the rounds computed), cached =
     sum of #cached-token (ahead of a request's first chunk only, batch_log.rs), share = cached / (new + cached),
     computed_tok_s_gpu = new / window seconds / gpus; with `theoretical` (aiperf_theoretical) also theoretical_share
     and ratio = share / theoretical_share. A Mix line's #new-token also holds its decode rows' tokens, so new
@@ -1983,14 +1995,14 @@ def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), 
     secs = end - start
     win = [("w", start, end)]
     tokens = dp_tokens(events, win)["w"]
-    tot = {k: sum(r[k] for r in tokens.values()) for k in TOKEN_KEYS}
+    tot = dp_token_totals(tokens)
     new, cached = tot["new_token"], tot["cached_token"]
     out = {"window": {"start": start, "end": end, "seconds": secs, "start_utc": _utc(start), "end_utc": _utc(end)},
            "gpus": gpus,
            "lines": {"Prefill": tot["prefill_lines"], "Mix": tot["mix_lines"], "per_rank": {
                str(r): {"Prefill": v["prefill_lines"], "Mix": v["mix_lines"]} for r, v in sorted(tokens.items())}},
            "headline": {"new_tokens": new, "cached_tokens": cached, "share": _share(cached, new),
-                        "computed_tok_s_gpu": new / secs / gpus if secs > 0 and gpus else None}}
+                        "computed_tok_s_gpu": _rate(new, secs, gpus)}}
     h = out["headline"]
     h["theoretical_share"] = theoretical["fraction"] if theoretical else None
     h["theoretical_percent"] = theoretical["percent"] if theoretical else None
@@ -2002,27 +2014,23 @@ def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), 
     else:
         pt = sum(line_prompt_tokens(e, verify_rows) for _, e in in_windows(events, win, ("Prefill", "Mix")))
         out["prompt_only"] = {"verify_rows": verify_rows, "prompt_tokens": pt, "cached_tokens": cached,
-                              "share": _share(cached, pt), "computed_tok_s_gpu": pt / secs / gpus if secs > 0 and gpus else None,
+                              "share": _share(cached, pt), "computed_tok_s_gpu": _rate(pt, secs, gpus),
                               "rule": "per Prefill/Mix line #new-token - verify_rows x (#running-req - #new-seq), floored at 0"}
-    fin = [r for _, r in in_windows(requests, win, ("finished",))]
-    fin = [r for r in fin if r.get("prompt_tokens") is not None]
-    if fin:
-        p, c = sum(r["prompt_tokens"] for r in fin), sum(r.get("cached_tokens") or 0 for r in fin)
-        out["requests"] = {"finished": len(fin), "prompt_tokens": p, "cached_tokens": c, "new_tokens": p - c,
-                           "share": _share(c, p - c)}
-    else:
-        out["requests"] = None
+    fin = finished_token_sums([r for r in requests if r.get("prompt_tokens") is not None], win, "finished")["w"]
+    out["requests"] = None if not fin["requests_finished"] else {
+        "finished": fin["requests_finished"], "prompt_tokens": fin["prompt_tokens"], "cached_tokens": fin["cached_tokens"],
+        "new_tokens": fin["new_tokens"], "share": fin["cached_share"]}
     out["slices"] = []
     if slices:
         sw = [(i, start + secs * i / slices, end if i == slices - 1 else start + secs * (i + 1) / slices)
               for i in range(slices)]
         st = dp_tokens(events, [(str(i), a, b) for i, a, b in sw])
         for i, a, b in sw:
-            r = st[str(i)]
-            n, c = sum(v["new_token"] for v in r.values()), sum(v["cached_token"] for v in r.values())
-            out["slices"].append({"index": i, "start_utc": _utc(a), "end_utc": _utc(b), "new_tokens": n, "cached_tokens": c,
-                                  "share": _share(c, n), "computed_tok_s_gpu": n / (b - a) / gpus if b > a and gpus else None,
-                                  "lines": sum(v["prefill_lines"] + v["mix_lines"] for v in r.values())})
+            t = dp_token_totals(st[str(i)])
+            out["slices"].append({"index": i, "start_utc": _utc(a), "end_utc": _utc(b), "new_tokens": t["new_token"],
+                                  "cached_tokens": t["cached_token"], "share": _share(t["cached_token"], t["new_token"]),
+                                  "computed_tok_s_gpu": _rate(t["new_token"], b - a, gpus),
+                                  "lines": t["prefill_lines"] + t["mix_lines"]})
     return out
 
 
