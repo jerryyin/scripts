@@ -654,6 +654,70 @@ def test_trace_steps_matches_lines_to_trace_steps() -> None:
     assert rows[2]["grid_new_token"] == "1128" and rows[2]["grid_cached_token"] == "72448"
 
 
+def test_memory_dump_states_groups_and_history() -> None:
+    """batch_log.py memory-dump: block states (live, pending free after record_stream, cached free), per-stream
+    groups, the cached-free distribution, sites, and the most bytes pending free at once in the history."""
+    G, M = 1 << 30, 1 << 20
+    fr = lambda name: [{"name": name, "filename": "/x/model.py", "line": 7},
+                       {"name": "wrap", "filename": "/usr/lib/torch/nn/module.py", "line": 1}]
+    snap = {"segments": [
+        {"stream": 0, "segment_pool_id": (0, 0), "segment_type": "large", "total_size": 4 * G,
+         "blocks": [{"size": 4 * G, "state": "active_allocated", "frames": fr("kv")}]},
+        {"stream": 9, "segment_pool_id": (0, 0), "segment_type": "large", "total_size": 2 * G,
+         "blocks": [{"size": 1280 * M, "state": "active_pending_free", "frames": fr("hc_post")},
+                    {"size": 768 * M, "state": "inactive"}]},
+        {"stream": 9, "segment_pool_id": (0, 0), "segment_type": "large", "total_size": 2 * G,
+         "blocks": [{"size": 1280 * M, "state": "active_pending_free", "frames": fr("hc_post")},
+                    {"size": 1 * M, "state": "inactive"}, {"size": 767 * M, "state": "active_allocated", "frames": fr("out")}]}],
+        "device_traces": [[{"action": "snapshot", "time_us": 0}], [
+            {"action": "alloc", "addr": 1, "size": G, "time_us": 1_000_000},
+            {"action": "segment_alloc", "addr": 1, "size": 2 * G, "time_us": 1_000_000, "frames": fr("out")},
+            {"action": "free_requested", "addr": 1, "size": G, "time_us": 1_500_000},
+            {"action": "alloc", "addr": 2, "size": G, "time_us": 2_000_000},
+            {"action": "free_requested", "addr": 2, "size": G, "time_us": 2_100_000},
+            {"action": "free_completed", "addr": 1, "size": G, "time_us": 3_000_000},
+            {"action": "free_completed", "addr": 2, "size": G, "time_us": 3_000_000}]]}
+    meta = {"trigger": {"time": 1.8e9, "free_bytes": G, "total_bytes": 288 * G, "threshold_bytes": 8 * G},
+            "memory_stats": {"allocated_bytes.all.current": 5 * G, "num_alloc_retries": 3, "other": 1}}
+    res = batch_log.memory_dump_summary(snap, meta, top=5, frames=2)
+    assert res["states"]["active_pending_free"] == {"blocks": 2, "bytes": 2560 * M}
+    assert res["states"]["inactive"]["bytes"] == 769 * M
+    assert res["memory_stats"] == {"allocated_bytes.all.current": 5 * G, "num_alloc_retries": 3}
+    g9 = [g for g in res["groups"] if g["stream"] == 9][0]
+    assert (g9["segments"], g9["reserved"], g9["live"], g9["pending_free"], g9["cached_free"], g9["largest_cached_free"]) == (
+        2, 4 * G, 767 * M, 2560 * M, 769 * M, 768 * M)
+    assert res["free_blocks"]["largest"] == 768 * M and res["free_blocks"]["buckets"] == {
+        "<2MiB": {"blocks": 1, "bytes": M}, "512MiB-1GiB": {"blocks": 1, "bytes": 768 * M}}
+    assert res["pending_sites"] == [{"size": 1280 * M, "count": 2, "bytes": 2560 * M, "site": "hc_post@model.py:7"}]
+    assert res["largest_live"][0]["site"] == "kv@model.py:7"
+    tr = res["trace"]
+    assert tr["max_pending_free"] == 2 * G and tr["max_pending_free_at_s"] == 1.1 and tr["live_change_then"] == 0
+    assert tr["segment_alloc_sites"] == [{"site": "out@model.py:7", "segments": 1, "bytes": 2 * G}]
+    text = batch_log.render_memory_dump("d", res)
+    assert "active_pending_free=2.50" in text and "most pending free at once 2.00 GiB at +1.1 s" in text
+
+
+def test_memory_dump_cli_reads_pickle_and_its_json() -> None:
+    """batch_log.py memory-dump PICKLE: the pickle read without torch, the .json beside it joined when present."""
+    import pickle
+    G = 1 << 30
+    snap = {"segments": [{"stream": 0, "segment_pool_id": (0, 0), "segment_type": "large", "total_size": 2 * G,
+                          "blocks": [{"size": G, "state": "active_allocated"}, {"size": G, "state": "inactive"}]}],
+            "device_traces": []}
+    with tempfile.TemporaryDirectory() as d:
+        a, b = Path(d) / "memwatch-r0-0.pickle", Path(d) / "memwatch-r1-0.pickle"
+        for p in (a, b):
+            p.write_bytes(pickle.dumps(snap))
+        a.with_suffix(".json").write_text(json.dumps({"trigger": {"rank": 0, "dump_index": 0, "time": T,
+                                                                  "free_bytes": G, "total_bytes": 288 * G}}))
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "memory-dump", str(a), str(b)]
+        js = json.loads(subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True).stdout)
+        text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+    assert js[str(a)]["trigger"]["rank"] == 0 and "trigger" not in js[str(b)] and js[str(b)]["trace"] is None
+    assert js[str(b)]["free_blocks"] == {"blocks": 1, "bytes": G, "largest": G, "buckets": {">=1GiB": {"blocks": 1, "bytes": G}}}
+    assert text.count("== ") == 2 and "trigger: utc 2027-01-15T08:00:00" in text and "free 1.00 GiB of 288.00" in text
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

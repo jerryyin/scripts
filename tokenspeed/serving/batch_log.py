@@ -162,6 +162,20 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            first step each rose); the --before records before the device-used peak; the watchdog's dumps; and the
            logger's own cost (median and p99 of cost_us and prev_log_us, and the largest-free reads' cost).
            --window keeps records in [START, END] (ISO 8601, UTC without an offset); --json prints the whole result.
+       batch_log.py memory-dump PICKLE [PICKLE ...] [--top 10] [--frames 4] [--json]
+           a TokenSpeed memory watchdog dump (--memory-watchdog-gib: memwatch-*.pickle, torch's
+           _dump_snapshot, read with pickle alone, no torch; its .json beside it when present): the trigger (time,
+           free bytes) and memory_stats (allocated, reserved, active, inactive split, segments, device
+           allocations, retries, OOMs, all-stream syncs); bytes per block state (active_allocated: live tensors;
+           active_pending_free: freed by Python but held until an event of another stream that used the block,
+           Tensor.record_stream, completes, counted in reserved and not in allocated; inactive: cached free); per
+           (stream, pool, segment type) the segments, reserved, live, pending-free and cached-free bytes and the
+           largest cached-free block; the cached-free blocks' size distribution (count, total, largest, buckets);
+           the largest live and the pending-free blocks grouped by size and allocation site (the first --frames
+           frames outside torch); and, from the allocator history (device_traces, with
+           --memory-watchdog-history-entries > 0), its span, the new segments (segment_alloc) per site, and the
+           most bytes pending free at once with the live bytes then (relative to the history's start). --json
+           prints the whole result.
        batch_log.py gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N]
                     [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--stall-ms 1000]
                     [--name NAME] [--json]
@@ -2211,7 +2225,158 @@ def memory_main(argv):
     return 0
 
 
+DUMP_FREE_BUCKETS = ((2 << 20, "<2MiB"), (64 << 20, "2-64MiB"), (512 << 20, "64-512MiB"), (1 << 30, "512MiB-1GiB"),
+                     (None, ">=1GiB"))
+
+
+def dump_site(frames, n=4):
+    """An allocation site: the first n frames outside torch and contextlib, 'name@file:line < ...'."""
+    keep = [f for f in frames or () if "/torch/" not in f.get("filename", "") and "contextlib" not in f.get("filename", "")]
+    return " < ".join(f"{f.get('name')}@{str(f.get('filename', '')).rsplit('/', 1)[-1]}:{f.get('line')}" for f in keep[:n])
+
+
+def memory_dump_summary(snapshot, meta=None, top=10, frames=4):
+    """Summary of one torch.cuda.memory._dump_snapshot dict (segments, device_traces) and the watchdog JSON."""
+    out = {"states": {}, "groups": [], "free_blocks": {}, "largest_live": [], "pending_sites": [], "trace": None}
+    if meta:
+        ms = meta.get("memory_stats") or {}
+        keys = ("allocated_bytes.all.current", "reserved_bytes.all.current", "active_bytes.all.current",
+                "inactive_split_bytes.all.current", "allocated_bytes.all.peak", "reserved_bytes.all.peak",
+                "segment.all.current", "num_device_alloc", "num_device_free", "num_alloc_retries", "num_ooms",
+                "num_sync_all_streams")
+        out["trigger"] = meta.get("trigger")
+        out["memory_stats"] = {k: ms.get(k) for k in keys if k in ms}
+    groups, live, pend, free = {}, {}, {}, []
+    for seg in snapshot.get("segments", ()):
+        key = (seg.get("stream"), str(tuple(seg.get("segment_pool_id") or ())), seg.get("segment_type"))
+        g = groups.setdefault(key, {"stream": key[0], "pool": key[1], "type": key[2], "segments": 0, "reserved": 0,
+                                    "live": 0, "pending_free": 0, "cached_free": 0, "largest_cached_free": 0})
+        g["segments"] += 1
+        g["reserved"] += seg.get("total_size", 0)
+        for b in seg.get("blocks", ()):
+            st, size = b.get("state"), b.get("size", 0)
+            s = out["states"].setdefault(st, {"blocks": 0, "bytes": 0})
+            s["blocks"] += 1
+            s["bytes"] += size
+            if st == "active_allocated":
+                g["live"] += size
+                k = (size, dump_site(b.get("frames"), frames))
+                live[k] = live.get(k, 0) + 1
+            elif st == "active_pending_free":
+                g["pending_free"] += size
+                k = (size, dump_site(b.get("frames"), frames))
+                pend[k] = pend.get(k, 0) + 1
+            elif st == "inactive":
+                g["cached_free"] += size
+                g["largest_cached_free"] = max(g["largest_cached_free"], size)
+                free.append(size)
+    out["groups"] = sorted(groups.values(), key=lambda g: -g["reserved"])
+    buckets = {}
+    for size in free:
+        name = next(n for lim, n in DUMP_FREE_BUCKETS if lim is None or size < lim)
+        b = buckets.setdefault(name, {"blocks": 0, "bytes": 0})
+        b["blocks"] += 1
+        b["bytes"] += size
+    out["free_blocks"] = {"blocks": len(free), "bytes": sum(free), "largest": max(free, default=0),
+                          "buckets": {n: buckets[n] for _, n in DUMP_FREE_BUCKETS if n in buckets}}
+    out["largest_live"] = [{"size": k[0], "count": n, "bytes": k[0] * n, "site": k[1]}
+                           for k, n in sorted(live.items(), key=lambda kv: (-kv[0][0] * kv[1], -kv[0][0]))[:top]]
+    out["pending_sites"] = [{"size": k[0], "count": n, "bytes": k[0] * n, "site": k[1]}
+                            for k, n in sorted(pend.items(), key=lambda kv: -kv[0][0] * kv[1])[:top]]
+    traces = [t for t in snapshot.get("device_traces") or () if any(e.get("action") != "snapshot" for e in t)]
+    if traces:
+        tr = max(traces, key=len)
+        t0 = tr[0].get("time_us", 0)
+        actions, seg_sites, alloc, pending, held, best = {}, {}, 0, 0, {}, (0, None, 0)
+        for e in tr:
+            a = e.get("action")
+            actions[a] = actions.get(a, 0) + 1
+            if a == "alloc":
+                alloc += e.get("size", 0)
+            elif a == "free_requested":
+                alloc -= e.get("size", 0)
+                pending += e.get("size", 0)
+                held[e.get("addr")] = e.get("size", 0)
+            elif a == "free_completed" and e.get("addr") in held:
+                pending -= held.pop(e.get("addr"))
+            elif a == "segment_alloc":
+                k = dump_site(e.get("frames"), frames)
+                r = seg_sites.setdefault(k, {"site": k, "segments": 0, "bytes": 0})
+                r["segments"] += 1
+                r["bytes"] += e.get("size", 0)
+            if pending > best[0]:
+                best = (pending, round((e.get("time_us", t0) - t0) / 1e6, 3), alloc)
+        out["trace"] = {"entries": len(tr), "span_s": round((tr[-1].get("time_us", t0) - t0) / 1e6, 3),
+                        "actions": actions, "max_pending_free": best[0], "max_pending_free_at_s": best[1],
+                        "live_change_then": best[2],
+                        "segment_alloc_sites": sorted(seg_sites.values(), key=lambda r: -r["bytes"])[:top]}
+    return out
+
+
+def render_memory_dump(name, res):
+    G = float(1 << 30)
+    out = [f"== {name}"]
+    t = res.get("trigger") or {}
+    if t:
+        out.append(f"trigger: utc {_utc(t['time']) if t.get('time') else None} dump {t.get('dump_index')} slot {t.get('slot')} "
+                   f"free {t.get('free_bytes', 0) / G:.2f} GiB of {t.get('total_bytes', 0) / G:.2f} "
+                   f"(threshold {t.get('threshold_bytes', 0) / G:.2f}) snapshot_s {t.get('snapshot_seconds')}")
+    ms = res.get("memory_stats") or {}
+    if ms:
+        out.append("memory_stats: " + " ".join(
+            f"{k}={v / G:.2f}GiB" if k.endswith(("_bytes.all.current", "_bytes.all.peak")) else f"{k}={v}"
+            for k, v in ms.items()))
+    out.append("block states (GiB): " + " ".join(f"{k}={v['bytes'] / G:.2f} ({v['blocks']} blocks)"
+                                                 for k, v in sorted(res["states"].items())))
+    out.append("segments by stream / pool / type (GiB): segments reserved live pending_free cached_free largest_cached_free")
+    for g in res["groups"]:
+        if g["reserved"] >= (64 << 20):
+            out.append(f"  stream {g['stream']} pool {g['pool']} {g['type']}: {g['segments']} {g['reserved'] / G:.2f} "
+                       f"{g['live'] / G:.2f} {g['pending_free'] / G:.2f} {g['cached_free'] / G:.2f} "
+                       f"{g['largest_cached_free'] / G:.3f}")
+    fb = res["free_blocks"]
+    out.append(f"cached-free blocks: {fb['blocks']} blocks {fb['bytes'] / G:.2f} GiB, largest {fb['largest'] / G:.3f} GiB; " +
+               " ".join(f"{n}: {b['blocks']}/{b['bytes'] / G:.2f}GiB" for n, b in fb["buckets"].items()))
+    out.append("largest live allocations (count x GiB = GiB | site):")
+    out += [f"  {r['count']} x {r['size'] / G:.3f} = {r['bytes'] / G:.2f} | {r['site']}" for r in res["largest_live"]]
+    out.append("pending-free blocks (count x GiB = GiB | site):")
+    out += [f"  {r['count']} x {r['size'] / G:.3f} = {r['bytes'] / G:.2f} | {r['site']}" for r in res["pending_sites"]]
+    tr = res.get("trace")
+    if tr:
+        out.append(f"history: {tr['entries']} entries over {tr['span_s']} s, actions {tr['actions']}; most pending free at once "
+                   f"{tr['max_pending_free'] / G:.2f} GiB at +{tr['max_pending_free_at_s']} s (live then "
+                   f"{tr['live_change_then'] / G:+.2f} GiB against the history's start)")
+        out.append("  new segments by site (segments, GiB | site):")
+        out += [f"    {r['segments']} {r['bytes'] / G:.2f} | {r['site']}" for r in tr["segment_alloc_sites"]]
+    return "\n".join(out)
+
+
+def memory_dump_main(argv):
+    import argparse, json, pickle
+    ap = argparse.ArgumentParser(prog="batch_log.py memory-dump",
+                                 description="TokenSpeed memory watchdog dumps (memwatch-*.pickle and their .json)")
+    ap.add_argument("pickle", nargs="+")
+    ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--frames", type=int, default=4)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    res = {}
+    for p in a.pickle:
+        with open(p, "rb") as fh:
+            snap = pickle.load(fh)
+        meta = None
+        side = p[:-len(".pickle")] + ".json" if p.endswith(".pickle") else None
+        if side and os.path.exists(side):
+            with open(side) as fh:
+                meta = json.load(fh)
+        res[p] = memory_dump_summary(snap, meta, a.top, a.frames)
+    print(json.dumps(res, indent=1, default=str) if a.json else "\n".join(render_memory_dump(p, r) for p, r in res.items()))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["memory-dump"]:
+        sys.exit(memory_dump_main(sys.argv[2:]))
     if sys.argv[1:2] == ["memory"]:
         sys.exit(memory_main(sys.argv[2:]))
     if sys.argv[1:2] == ["gate"]:
