@@ -13,7 +13,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import batch, finish, finish_acc, lockstep_engine_log, ts  # noqa: E402
+from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour, ts,  # noqa: E402
+                          write_prefix_share_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -718,13 +719,6 @@ def test_memory_dump_cli_reads_pickle_and_its_json() -> None:
     assert text.count("== ") == 2 and "trigger: utc 2027-01-15T08:00:00" in text and "free 1.00 GiB of 288.00" in text
 
 
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("PASS", name)
-
-
 def test_rounds_mode_gives_round_time_decode_rows_prompt_tokens_and_lockstep_peers() -> None:
     """Two ranks in lockstep: a Mix round (87 decode rows beside a 2,038-token chunk), then a decode-only round on rank
     0 while rank 1 prefills, then a Decode round of both, dispatched 150 and 40 ms apart. Each line's round and the
@@ -1100,3 +1094,145 @@ def test_step_makeup_reads_capped_req_on_a_capped_log_and_the_cli() -> None:
         bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "step-makeup", str(log), "--window",
                               STEPS_WINDOW, "--threshold", "0"], capture_output=True, text=True)
         assert bad.returncode == 2 and "--threshold 0" in bad.stderr
+
+
+def prefix_share_events(requests=True):
+    lines, recs, log, truth = prefix_share_hour(T, requests)
+    return lines, recs, log, truth
+
+
+def test_prefix_share_headline_sums_window_edges_and_decode_lines() -> None:
+    """Prefill + Mix lines in [T+10, T+70) of the profiling phase: 15,000 new, 135,000 cached, share 0.9, 125 tok/s/GPU
+    over 2 GPUs. The lines at T+9.999 and T+70.001 and the Decode lines (with #new-token) are not read; the warm-up and
+    the errored profiling record reaching T-100..T+900 do not set the window; the sums agree with dp_tokens."""
+    from e2e_decompose import aiperf_window
+    lines, recs, log, truth = prefix_share_events()
+    with tempfile.TemporaryDirectory() as d:
+        export = Path(d) / "profile_export.jsonl"
+        export.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        window = aiperf_window(str(export))
+    assert window == truth["window"] == (T + 10, T + 70)
+    events = batch_log.parse_lines(lines)
+    theo = {"percent": 96.0, "fraction": 0.96, "lines": 3}
+    res = batch_log.prefix_share(events, window, 2, theoretical=theo)
+    h = res["headline"]
+    assert (h["new_tokens"], h["cached_tokens"]) == (15000, 135000)
+    assert abs(h["share"] - 0.9) < 1e-12 and h["computed_tok_s_gpu"] == 15000 / 60 / 2 == 125.0
+    assert abs(h["theoretical_share"] - 0.96) < 1e-12 and abs(h["ratio"] - 0.9 / 0.96) < 1e-12
+    assert res["window"]["seconds"] == 60.0
+    assert res["lines"] == {"Prefill": 3, "Mix": 2, "per_rank": {"0": {"Prefill": 2, "Mix": 1}, "1": {"Prefill": 1, "Mix": 1}}}
+    assert res["ranks"]["0"] == {"new_tokens": 9982, "cached_tokens": 108000, "share": 108000 / (9982 + 108000)}
+    assert res["ranks"]["1"] == {"new_tokens": 5018, "cached_tokens": 27000, "share": 27000 / 32018}
+    tok = batch_log.dp_tokens(events, [("w", *window)])["w"]
+    assert sum(v["new_token"] for v in tok.values()) == 15000 and sum(v["cached_token"] for v in tok.values()) == 135000
+    # the line at exactly the window start (T+10) is kept above; a window starting just after it drops it, and one ending
+    # exactly at a line (T+60) drops that line too ([start, end))
+    inside = batch_log.prefix_share(events, (T + 10.0005, T + 60.0), 2)["headline"]
+    assert inside["new_tokens"] == 15000 - 4000 - 4970 == 6030 and inside["cached_tokens"] == 135000 - 36000 - 63000
+    assert res["prompt_only"] is None and res["slices"] == []
+
+
+def test_prefix_share_prompt_only_removes_the_decode_rows_verify_tokens() -> None:
+    """--verify-rows 6: the Mix lines at T+30 (running 3, new-seq 1: 2 decode rows) and T+45 (4, 1: 3 rows) lose 12 and
+    18 tokens, so 14,970 prompt tokens and a share of 135,000 / 149,970 (the headline is unchanged); Prefill lines lose
+    none."""
+    lines, recs, log, truth = prefix_share_events()
+    res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, verify_rows=6)
+    po = res["prompt_only"]
+    assert po["prompt_tokens"] == 14970 == 15000 - 12 - 18 and po["cached_tokens"] == 135000
+    assert abs(po["share"] - 135000 / 149970) < 1e-12 and abs(po["computed_tok_s_gpu"] - 14970 / 60 / 2) < 1e-12
+    assert res["headline"]["new_tokens"] == 15000 and abs(res["headline"]["share"] - 0.9) < 1e-12
+    assert "verify_rows x (#running-req - #new-seq)" in po["rule"]
+
+
+def test_prefix_share_slices_partition_the_window() -> None:
+    """3 slices of 20 s: [T+10, T+30) the Prefill lines of T+10 and T+20, [T+30, T+50) the Mix lines (the one at T+30 starts
+    its slice), [T+50, T+70) the Prefill line of T+60; they add up to the headline."""
+    lines, recs, log, truth = prefix_share_events()
+    res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, slices=3)
+    s = res["slices"]
+    assert [(x["new_tokens"], x["cached_tokens"], x["lines"]) for x in s] == [(7000, 63000, 2), (3030, 9000, 2), (4970, 63000, 1)]
+    assert abs(s[0]["share"] - 0.9) < 1e-12 and abs(s[1]["share"] - 9000 / 12030) < 1e-12
+    assert abs(s[2]["computed_tok_s_gpu"] - 4970 / 20 / 2) < 1e-12
+    assert sum(x["new_tokens"] for x in s) == 15000 and sum(x["cached_tokens"] for x in s) == 135000
+
+
+def test_prefix_share_request_level_sums_count_requests_finishing_in_the_window() -> None:
+    """The two ts_request_finished lines in the window (T+40, T+65) give 150,000 prompt, 135,000 cached, 15,000 new tokens;
+    the ones at T+5 and T+71 are outside; without such lines the request-level result is None."""
+    lines, recs, log, truth = prefix_share_events()
+    res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, requests=batch_log.request_lines(lines))
+    assert res["requests"] == {"finished": 2, "prompt_tokens": 150000, "cached_tokens": 135000, "new_tokens": 15000,
+                               "share": 0.9}
+    lines, _, _, _ = prefix_share_events(requests=False)
+    res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, requests=batch_log.request_lines(lines))
+    assert res["requests"] is None
+    assert "absent" in batch_log.render_prefix_share(res)
+
+
+def test_prefix_share_theoretical_is_the_last_line_in_percent() -> None:
+    """The theoretical share is the last theoretical_prefix_cache_hit=X% line of aiperf.log (a percent, ANSI stripped);
+    none gives None and a ratio of None."""
+    lines, recs, log, truth = prefix_share_events()
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "aiperf.log"
+        p.write_text(log)
+        assert batch_log.aiperf_theoretical(str(p)) == {"percent": 96.0, "fraction": 0.96, "lines": 3}
+        p.write_text("nothing here\n")
+        assert batch_log.aiperf_theoretical(str(p)) is None
+    res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2)
+    assert res["headline"]["theoretical_share"] is None and res["headline"]["ratio"] is None
+
+
+def run_prefix_share(*args, env=None):
+    return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-share", *map(str, args)],
+                          capture_output=True, text=True, check=True, env=env)
+
+
+def test_prefix_share_command_reads_both_aiperf_layouts() -> None:
+    """The command prints the headline and --json the same numbers, for a run directory's aiperf_artifacts/ (logs/aiperf.log)
+    and a kept point's aiperf/ (aiperf.log)."""
+    for layout in ("run", "point"):
+        with tempfile.TemporaryDirectory() as name:
+            log, art, truth = write_prefix_share_hour(name, T, layout)
+            out = run_prefix_share(log, "--aiperf-dir", art, "--gpus", 2, "--verify-rows", 6, "--slices", 3, "--json")
+            res = json.loads(out.stdout)
+            h = res["headline"]
+            assert (h["new_tokens"], h["cached_tokens"], h["computed_tok_s_gpu"]) == (15000, 135000, 125.0), layout
+            assert abs(h["share"] - 0.9) < 1e-12 and abs(h["theoretical_percent"] - 96.0) < 1e-12
+            assert abs(h["ratio"] - 0.9375) < 1e-12 and res["window"]["seconds"] == 60.0
+            assert res["prompt_only"]["prompt_tokens"] == 14970 and res["requests"]["finished"] == 2 and len(res["slices"]) == 3
+            assert res["notes"] == [] and out.stderr == ""
+            text = run_prefix_share(log, "--aiperf-dir", art, "--gpus", 2).stdout
+            assert "share reached cached/(new+cached) 90.000 %" in text and "theoretical share 96.000 %" in text
+            assert "ratio share/theoretical 0.9375" in text and "computed prompt tok/s/GPU 125.0" in text
+            assert "computed tokens (new) 15000, cached tokens 135000" in text and "not computed (give --verify-rows)" in text
+
+
+def test_prefix_share_command_reads_the_logs_in_the_servers_time_zone() -> None:
+    """A log of naive local timestamps (no Z) is read in the server_time_zone of the run.json beside it, whatever the
+    process's TZ, as the other modes do (apply_record_time_zone): the same window, so the same sums; a log read in the wrong
+    zone spans no part of the window and the command says so."""
+    import re
+    import zoneinfo
+    with tempfile.TemporaryDirectory() as name:
+        log, art, truth = write_prefix_share_hour(name, T, "point")
+        ny = zoneinfo.ZoneInfo("America/New_York")
+        text = log.read_text()
+        for t in sorted(set(re.findall(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z", text))):
+            epoch = datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc).timestamp()
+            text = text.replace(t, datetime.datetime.fromtimestamp(epoch, ny).strftime("%Y-%m-%dT%H:%M:%S.%f"))
+        log.write_text(text)
+        env = {"TZ": "UTC", "PATH": "/usr/bin:/bin"}
+        wrong = run_prefix_share(log, "--aiperf-dir", art, "--gpus", 2, "--json", env=env)
+        assert any("do not span the whole window" in n for n in json.loads(wrong.stdout)["notes"])
+        (log.parent / "run.json").write_text(json.dumps({"server_time_zone": {"name": "America/New_York", "utc_offset": "-05:00"}}))
+        right = json.loads(run_prefix_share(log, "--aiperf-dir", art, "--gpus", 2, "--json", env=env).stdout)
+    assert (right["headline"]["new_tokens"], right["headline"]["cached_tokens"]) == (15000, 135000) and right["notes"] == []
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("PASS", name)
