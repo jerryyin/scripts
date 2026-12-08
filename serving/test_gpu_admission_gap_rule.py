@@ -375,7 +375,7 @@ class RejudgeTest(unittest.TestCase):
             "RECIPE_MEMORY_LOG", "RECIPE_MEMORY_LOG_LARGEST_FREE", "RECIPE_MEMORY_WATCHDOG_DIR",
             "RECIPE_MEMORY_WATCHDOG_GIB", "RECIPE_MEMORY_WATCHDOG_HISTORY", "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S",
             "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL", "RECIPE_PREFILL_ATTEMPT_INTERVAL",
-            "RECIPE_TRACE_SAMPLE_RATIO"])
+            "RECIPE_TORCH_MEMORY_RESERVE_GIB", "RECIPE_TRACE_SAMPLE_RATIO"])
         jobs = {**entry["recipe_env"], "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_TRACE_SAMPLE_RATIO": "1",
                 "RECIPE_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:34454/v1/traces"}  # r10-confirm-c1024's overrides
         self.assertEqual(g.kv_layout(table, entry["recipe"], entry["recipe_env"]), layout)
@@ -389,6 +389,12 @@ class RejudgeTest(unittest.TestCase):
         memory = {"RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/run/mw",
                   "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "300", "RECIPE_MEMORY_WATCHDOG_HISTORY": "off"}
         self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, **memory}), layout)
+        # the allocator cap is applied after the pool is sized; the runtime and allocator settings may move it
+        self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_TORCH_MEMORY_RESERVE_GIB": "2"}),
+                         layout)
+        for name, value in (("RECIPE_HSA_NO_SCRATCH_RECLAIM", "1"),
+                            ("RECIPE_PYTORCH_ALLOC_CONF", "expandable_segments:True")):
+            self.assertIsNone(g.kv_layout(table, entry["recipe"], {**gate_off, name: value}))
         self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_PREFILL_CHUNK": "4096"}))
         # a larger chunk served through Petit sub-batches is its own layout
         self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_PREFILL_CHUNK": "4096",

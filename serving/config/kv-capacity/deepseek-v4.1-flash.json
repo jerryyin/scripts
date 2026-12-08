@@ -16,7 +16,8 @@
     "RECIPE_MEMORY_WATCHDOG_GIB": "with RECIPE_MEMORY_LOG: the same measurement",
     "RECIPE_MEMORY_WATCHDOG_DIR": "with RECIPE_MEMORY_LOG: the same measurement",
     "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "with RECIPE_MEMORY_LOG: the same measurement",
-    "RECIPE_MEMORY_WATCHDOG_HISTORY": "with RECIPE_MEMORY_LOG: the same measurement"
+    "RECIPE_MEMORY_WATCHDOG_HISTORY": "with RECIPE_MEMORY_LOG: the same measurement",
+    "RECIPE_TORCH_MEMORY_RESERVE_GIB": "the cap on PyTorch's caching allocator (--torch-memory-reserve-gib; TokenSpeed dev users/jerryyin/dsv41-mi355-c64-384-dev 801842e8 with fixup 0ea3d84c): applied in HostBootstrap.enter_serving, after the KV pool is sized and the CUDA graphs captured, and read nowhere else (ServerArgs.torch_memory_reserve_gib's one reader is rust_host._apply_torch_memory_cap), so it cannot move the pool. By construction (campaign dsv41-mi355-c64-384 request r16-cap-dev); no start with it has been measured yet: its first served start should log the same parents as without"
   },
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
