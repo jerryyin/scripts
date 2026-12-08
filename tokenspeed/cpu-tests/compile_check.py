@@ -8,6 +8,7 @@ resources and instruction mix per source region.
                            [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128 only)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves]   (dsv41_selected only)
+                           [--rows R] [--heads H] [--width W] [--kv-rows N]   (dsv41_dense_prefill only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
@@ -40,6 +41,16 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                and the MFMA instruction count. --waves: the opt-in eight-wave DMA-ring kernel
                                (selected_waves.py, gluon_dsv41_selected_attention_waves_gfx950) the launcher runs with
                                waves=True, where the tree has it (the tool says so and exits where it does not)
+  dsv41_dense_prefill          not MoE: the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+                               (attention/dsv41/dense_prefill.py) as launch_gluon_dsv41_dense_prefill_gfx950 launches
+                               it at --rows R query tokens (default 2560) x --heads H (default 64) x --width W selected
+                               rows a token (default 640: 128 SWA + 512 top-k) over an --kv-rows N BF16 workspace
+                               (default 4096; 2097152 or more, 2 GiB, takes the 64-bit row gather where the tree has
+                               one): the 16-head-group kernel (gluon_dsv41_dense_prefill_gfx950), or for 64/128 heads
+                               above width 128 the 64-head sparse kernel it hands off to (dense_prefill_sparse.py, its
+                               K64 tile up to 256 workgroups, else K32, by the launcher's choice); CPU tensors (zero
+                               pages, never touched) that the launcher's device checks see as device tensors. Prints
+                               the kernel name and the same resources as dsv41_selected
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4, with a petit_kernel first argument; upstream main from #4071, a04b9012, on,
 without it; compile says so and exits when the owner test has none), the opt-in kernels the commits that add
@@ -77,7 +88,7 @@ import time
 from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage2", "stage2_n128", "combine", "combine_residual", "trace_ping",
-           "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected")
+           "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected", "dsv41_dense_prefill")
 PETIT_KERNELS = KERNELS[:7]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 
 
@@ -131,7 +142,7 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
-                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024):
+                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -146,6 +157,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_mxfp8_decode(*mnk, config)
     if kernel == "dsv41_selected":
         return _compile_dsv41_selected(**(selected or {}))
+    if kernel == "dsv41_dense_prefill":
+        return _compile_dsv41_dense_prefill(**(dense_prefill or {}))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -327,6 +340,62 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
                  "mfma": sum(1 for i in instructions(asm) if i.startswith("v_mfma"))}
 
 
+def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int = 640, kv_rows: int = 4096):
+    """The dense-workspace prefill attention as its launcher launches it, every JIT launch replaced by warmup()
+    (compile only), with CPU tensors the launcher's device checks see as device tensors: q [rows, heads, 512], a
+    ``kv_rows``-row BF16 workspace (zero pages, not touched), int32 indices [rows, width], full lengths and the
+    output. Reports the one kernel the launcher picks (the 16-head-group kernel, or the sparse K64/K32 kernel for
+    64/128 heads and widths above 128)."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill as dp
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_sparse as sp
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __init__(self, kernel, key):
+            self.kernel, self.key = kernel, key
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled[self.key] = (self.kernel.warmup(*args, grid=grid, **kwargs), grid)
+            return launch
+
+    class _Cpu(torch.Tensor):  # is_cuda for the launcher's device check only
+        @property
+        def is_cuda(self):
+            return True
+
+    def cpu(t):
+        return t.as_subclass(_Cpu)
+
+    q = cpu(torch.zeros((rows, heads, 512), dtype=torch.bfloat16))
+    kv = cpu(torch.zeros((kv_rows, 512), dtype=torch.bfloat16))
+    indices = cpu(torch.zeros((rows, width), dtype=torch.int32))
+    lens = cpu(torch.full((rows,), width, dtype=torch.int32))
+    sink = cpu(torch.zeros((heads,), dtype=torch.float32))
+    names = [(dp, "gluon_dsv41_dense_prefill_gfx950"), (sp, "gluon_dsv41_dense_prefill_sparse_k64_gfx950"),
+             (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
+    saved = {}
+    for m, n in names:
+        saved[(m, n)] = getattr(m, n)
+        setattr(m, n, _Warmup(saved[(m, n)], n))
+    t0 = time.time()
+    try:
+        dp.launch_gluon_dsv41_dense_prefill_gfx950(q, kv, indices, lens, sink, 512 ** -0.5, cpu(torch.empty_like(q)))
+    finally:
+        for (m, n), k in saved.items():
+            setattr(m, n, k)
+    (name, (k_, grid)), = compiled.items()
+    asm = k_.asm["amdgcn"]
+    res = _resources(asm)
+    return asm, {"kernel": "dsv41_dense_prefill", "name": name, "rows": rows, "heads": heads, "width": width,
+                 "kv_rows": kv_rows, "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1),
+                 **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
+                                        "scratch_bytes", "occupancy_waves_per_simd")},
+                 "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm)),
+                 "mfma": sum(1 for i in instructions(asm) if i.startswith("v_mfma"))}
+
+
 _LOAD = re.compile(r"^(buffer|global|flat|scratch)_load_(lds_)?(ubyte|sbyte|ushort|sshort|short_d16\w*|dwordx4|dwordx3|dwordx2|dword|b128|b96|b64|b32|u8|i8|u16|i16)")
 _WIDTH = {"ubyte": 1, "sbyte": 1, "u8": 1, "i8": 1, "ushort": 2, "sshort": 2, "u16": 2, "i16": 2, "dword": 4,
           "b32": 4, "dwordx2": 8, "b64": 8, "dwordx3": 12, "b96": 12, "dwordx4": 16, "b128": 16}
@@ -448,8 +517,13 @@ def main(argv=None) -> int:
                    help="mxfp8_decode: M,N,K")
     c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
                    help="mxfp8_decode: 8 ints instead of _choose_config's")
-    c.add_argument("--rows", type=int, default=None, help="dsv41_selected: query rows (default 768)")
-    c.add_argument("--heads", type=int, default=None, help="dsv41_selected: query heads (default 64)")
+    c.add_argument("--rows", type=int, default=None,
+                   help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560)")
+    c.add_argument("--heads", type=int, default=None,
+                   help="dsv41_selected, dsv41_dense_prefill: query heads (default 64)")
+    c.add_argument("--width", type=int, default=None,
+                   help="dsv41_dense_prefill: selected rows a token (default 640)")
+    c.add_argument("--kv-rows", type=int, default=None, help="dsv41_dense_prefill: workspace rows (default 4096)")
     c.add_argument("--no-rope", action="store_true", help="dsv41_selected: no RoPE epilogue")
     c.add_argument("--swa-only", action="store_true", help="dsv41_selected: no global reader")
     c.add_argument("--waves", action="store_true", help="dsv41_selected: the opt-in eight-wave kernel")
@@ -504,12 +578,16 @@ def main(argv=None) -> int:
         ap.error(f"--mnk and --config apply to --kernel mxfp8_decode only, not {a.kernel}")
     if a.config is not None and len(a.config) != 8:
         ap.error("--config takes 8 ints")
-    if a.kernel != "dsv41_selected" and (a.rows is not None or a.heads is not None or a.no_rope or a.swa_only
-                                         or a.waves):
-        ap.error(f"--rows, --heads, --no-rope, --swa-only and --waves apply to --kernel dsv41_selected only, "
-                 f"not {a.kernel}")
+    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and (a.rows is not None or a.heads is not None):
+        ap.error(f"--rows and --heads apply to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel != "dsv41_selected" and (a.no_rope or a.swa_only or a.waves):
+        ap.error(f"--no-rope, --swa-only and --waves apply to --kernel dsv41_selected only, not {a.kernel}")
+    if a.kernel != "dsv41_dense_prefill" and (a.width is not None or a.kv_rows is not None):
+        ap.error(f"--width and --kv-rows apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
+    if (a.width is not None and a.width < 1) or (a.kv_rows is not None and a.kv_rows < 1):
+        ap.error("--width and --kv-rows must be positive")
     if a.kernel not in PETIT_KERNELS and (a.ep is not None or a.capacity is not None):
         ap.error(f"--ep and --capacity apply to the Petit kernels ({', '.join(PETIT_KERNELS)}) only, not {a.kernel}")
     if not a.kernel.startswith("stage1") and a.stage1_tile is not None:
@@ -519,8 +597,10 @@ def main(argv=None) -> int:
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  "waves": a.waves} if a.kernel == "dsv41_selected" else None)
+    dense_prefill = ({"rows": a.rows or 2560, "heads": a.heads or 64, "width": a.width or 640,
+                      "kv_rows": a.kv_rows or 4096} if a.kernel == "dsv41_dense_prefill" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
-                               a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024)
+                               a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
