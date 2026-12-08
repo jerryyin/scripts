@@ -373,9 +373,9 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
 
 
 class MemoryRecordsVariantTest(unittest.TestCase):
-    """RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB, RECIPE_MEMORY_WATCHDOG_DIR and
-    RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (the port's own; no amd-tracking needed): unset or off they change no
-    record; set, their flags follow --sampling-backend's value (after --enable-nvtx when that is on) and are named
+    """RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB, RECIPE_MEMORY_WATCHDOG_DIR,
+    RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S and RECIPE_MEMORY_WATCHDOG_HISTORY (the port's own; no amd-tracking needed):
+    unset or off they change no record; set, their flags follow --sampling-backend's value (after --enable-nvtx when that is on) and are named
     at the end of variant and variant_id, the dump directory in variant only; refusals exit 2."""
 
     def test_unset_or_off_changes_nothing(self) -> None:
@@ -383,7 +383,8 @@ class MemoryRecordsVariantTest(unittest.TestCase):
             recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
             base = record(print_argv(recipe, {}))
             off = {"RECIPE_MEMORY_LOG": "off", "RECIPE_MEMORY_LOG_LARGEST_FREE": "default",
-                   "RECIPE_MEMORY_WATCHDOG_GIB": "off", "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "default"}
+                   "RECIPE_MEMORY_WATCHDOG_GIB": "off", "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "default",
+                   "RECIPE_MEMORY_WATCHDOG_HISTORY": "default"}
             self.assertEqual(record(print_argv(recipe, off)), base, layout)
 
     def test_each_variable_adds_its_flags_and_items(self) -> None:
@@ -402,6 +403,14 @@ class MemoryRecordsVariantTest(unittest.TestCase):
              {"memory_log": "on", "memory_watchdog_gib": "2.5", "memory_watchdog_dir": "/d",
               "memory_watchdog_min_interval_s": "300"},
              ",memory_log=on,memory_watchdog_gib=2.5,memory_watchdog_min_interval_s=300"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/d", "RECIPE_MEMORY_WATCHDOG_HISTORY": "off"},
+             ["--memory-watchdog-gib", "8", "--memory-watchdog-dir", "/d", "--memory-watchdog-history-entries", "0"],
+             {"memory_watchdog_gib": "8", "memory_watchdog_dir": "/d", "memory_watchdog_history": "off"},
+             ",memory_watchdog_gib=8,memory_watchdog_history=off"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/d", "RECIPE_MEMORY_WATCHDOG_HISTORY": "all"},
+             ["--memory-watchdog-gib", "8", "--memory-watchdog-dir", "/d", "--memory-watchdog-history-stacks", "all"],
+             {"memory_watchdog_gib": "8", "memory_watchdog_dir": "/d", "memory_watchdog_history": "all"},
+             ",memory_watchdog_gib=8,memory_watchdog_history=all"),
         ]
         for layout in LAYOUTS:
             recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
@@ -436,6 +445,9 @@ class MemoryRecordsVariantTest(unittest.TestCase):
             ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/d",
               "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "0"},
              "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=0: expected 'default' (120) or seconds > 0"),
+            ({"RECIPE_MEMORY_WATCHDOG_HISTORY": "off"}, "RECIPE_MEMORY_WATCHDOG_HISTORY=off: needs RECIPE_MEMORY_WATCHDOG_GIB"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/d", "RECIPE_MEMORY_WATCHDOG_HISTORY": "cpp"},
+             "RECIPE_MEMORY_WATCHDOG_HISTORY=cpp: expected default, python, all or off"),
         ]
         for env, says in cases:
             assert_refused(self, recipe, env, says)
