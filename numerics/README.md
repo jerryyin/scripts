@@ -49,6 +49,9 @@ several configurations and the question is which is faster.
   `tokenspeed/serving/e2e_decompose.py --accept-split`'s.
   `--list-sum NAME=LIST:VALUE[:FIELD~REGEX]` (repeatable) adds a metric `NAME`, per row the sum of `VALUE` over
   the elements of the row's list `LIST` whose `FIELD` matches `REGEX` (none counted when no element does), and
+  `--drop-above VALUE` leaves out every value of a `--metric` above `VALUE` (a sample stalled by something outside
+  the measured work, such as a device-wide queue eviction; not the `--product` or `--list-sum` values) and writes
+  `<metric>_dropped`, their count per group (a `--weighted-sum` group: its terms' counts added).
   `--weighted-sum NAME=KEY_REGEX*COUNT` (repeatable; the terms of one `NAME` add up; a one-column `--key`) appends
   a group `NAME` whose every metric is the sum of `COUNT` x that metric of the one group `KEY_REGEX` matches
   (medians, mins and maxes each summed; `_n` the smallest), refusing a regex that matches no group or several.
