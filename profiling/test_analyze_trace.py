@@ -237,6 +237,34 @@ def test_kernel_stats(tmp_path):
     assert list(ks)[0] == "g_gemm"  # sorted by total time
 
 
+def test_queue_stats(tmp_path):
+    """--queue-stats: dispatches and us per rank, hardware queue and category over the analysed steps."""
+    rows, t = [], 1_000_000
+    for step in range(3):
+        for name, queue in (("A_embed", "7"), ("g_gemm", "7"), ("g_gemm", "10"), ("s_argmax", "10")):
+            rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + 1000, "Agent_Id": "1",
+                         "Queue_Id": queue})
+            t += 2000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [{"category": "gemm", "regex": "gemm"}], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--queue-stats", str(trace)],
+                   check=True, capture_output=True)
+    qs = [(r["queue"], r["category"], r["dispatches"], r["total_us"])
+          for r in csv.DictReader(open(out / "queue_stats.csv"))]
+    # queues in numeric order (7 before 10), categories in the map's order
+    assert qs == [("7", "gemm", "3", "3.0"), ("7", "other", "3", "3.0"), ("10", "gemm", "3", "3.0"),
+                  ("10", "other", "3", "3.0")]
+    report = (out / "report.md").read_text()
+    assert "| r0:agent1 | 2 | gemm | 2: 7=3, 10=3 |" in report
+
+
 LDS_FIXTURES = os.path.join(HERE, "fixtures", "lds")
 
 

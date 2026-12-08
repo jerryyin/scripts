@@ -34,6 +34,10 @@ idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the l
 dispatches per rank-step, total us, the duration distribution per dispatch (mean, p10, p50, p90, max us) and the launch
 geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape), sorted by total time
 (two engines' kernels side by side, e.g. the kernels that differ most between them).
+--queue-stats writes queue_stats.csv: per rank, hardware queue (a rocprofv3 trace's Queue_Id; a Chrome trace's
+kernel args.stream, else 0) and category over the analysed steps, the dispatches and their total us, and adds a report section with each rank's
+queue count and, per category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one
+hardware queue or several).
 LDS (LDS_RULE): rocprofv3's kernel-trace CSV gives LDS_Block_Size, the kernel descriptor's static group segment
 (.group_segment_fixed_size), not the dispatch's runtime size; the LDS a launch adds (HIP's dynamic shared memory, all
 of a Triton or Gluon kernel's, whose descriptor says 0) is not in it. The column is therefore lds_static_bytes, and
@@ -362,6 +366,8 @@ def main():
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
+    ap.add_argument("--queue-stats", action="store_true",
+                    help="write queue_stats.csv: dispatches and us per rank, hardware queue and category")
     ap.add_argument("--kernel-lds", action="append", default=[], metavar="PATH",
                     help="LDS bytes per workgroup (static + dynamic) by kernel symbol: a JSON object or a Triton cache "
                          "directory (repeatable); fills the lds_bytes column (LDS_RULE: the trace has the static size only)")
@@ -382,6 +388,7 @@ def main():
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
     kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set()})  # --kernel-stats: symbol -> dispatches
+    qstats = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))  # --queue-stats: rank -> (queue, category) -> n, us
     for i, p in enumerate(a.traces):
         data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
         for sub, (kernels, launches) in data.items():
@@ -422,6 +429,10 @@ def main():
                     cat_t[c] += k[1]
                     kern_tot[rk][k[2]][0] += k[1]
                     kern_tot[rk][k[2]][1] += 1
+                    if a.queue_stats:
+                        q = qstats[rk][(str(k[3]), c)]
+                        q[0] += 1
+                        q[1] += k[1]
                     if a.kernel_stats:
                         e = kstats[k[2]]
                         e["dur"].append(k[1])
@@ -517,6 +528,8 @@ def main():
     if a.kernel_stats:
         write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
                            a.lds)
+    if a.queue_stats:
+        L += write_queue_stats(os.path.join(a.out, "queue_stats.csv"), qstats, ranks, cats)
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     if a.detail_steps:
@@ -553,6 +566,32 @@ def write_kernel_stats(path, kstats, rank_steps, lds=None):
         w = csv.writer(f)
         w.writerow(KERNEL_STATS_FIELDS)
         w.writerows(rows)
+
+
+def _queue_key(q):
+    """Queue IDs in numeric order (9 before 10), any non-numeric ID after them."""
+    return (0, int(q), "") if q.isdigit() else (1, 0, q)
+
+
+def write_queue_stats(path, qstats, ranks, cats):
+    """queue_stats.csv (rank, queue, category, dispatches, total_us) and the report lines: per rank the queues
+    used, and per category the queues its dispatches ran on with their dispatch counts."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "queue", "category", "dispatches", "total_us"])
+        for rk in ranks:
+            for (q, c), (n, us) in sorted(qstats[rk].items(), key=lambda x: (_queue_key(x[0][0]), cats.index(x[0][1]))):
+                w.writerow([rk, q, c, n, f"{us:.1f}"])
+    L = ["## Dispatches per hardware queue", "",
+         "| rank | queues | category | queues of the category: dispatches |", "|---|---|---|---|"]
+    for rk in ranks:
+        queues = sorted({q for q, _c in qstats[rk]}, key=_queue_key)
+        for c in cats:
+            per_q = [(q, qstats[rk][(q, c)][0]) for q in queues if (q, c) in qstats[rk]]
+            if per_q:
+                L.append(f"| {rk} | {len(queues)} | {c} | {len(per_q)}: "
+                         + ", ".join(f"{q}={n}" for q, n in per_q) + " |")
+    return L + [""]
 
 
 def write_symbol_geometry(path, geo, ranks):
