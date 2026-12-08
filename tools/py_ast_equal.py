@@ -7,8 +7,13 @@ module and of every class and function. When the two ASTs differ, the tool lists
 definitions differ, by qualified name (`Class.method`, `outer.inner`; `<module>` is the module's
 own statements outside any definition), each as changed, added or removed.
 
-    py_ast_equal.py [--ignore-docstrings] OLD.py NEW.py
-    py_ast_equal.py [--ignore-docstrings] --git REPO REV_A REV_B PATH...
+    py_ast_equal.py [--ignore-docstrings] [--drop-keyword NAME=VALUE]... OLD.py NEW.py
+    py_ast_equal.py [--ignore-docstrings] [--drop-keyword NAME=VALUE]... --git REPO REV_A REV_B PATH...
+
+--drop-keyword NAME=VALUE (repeatable) removes every call's keyword argument NAME whose value is the
+Python literal VALUE (`fork_in_hip_graph=False`) from both versions before comparing: it proves an edit
+that only spells out an argument with the value every caller had before (a parameter that loses its
+default) changes nothing else. The same keyword with another value is kept, so it still differs.
 
 With --git, each PATH (relative to the repository root) is read at both revisions with
 `git -C REPO show REV:PATH`; a path missing at one revision is reported as added or removed.
@@ -28,6 +33,38 @@ from typing import Dict, List, Optional, Tuple
 
 DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 MODULE = "<module>"
+
+
+def parse_keyword(text: str) -> Tuple[str, object]:
+    """Split NAME=VALUE, with VALUE a Python literal."""
+    name, sep, value = text.partition("=")
+    if not sep or not name.isidentifier():
+        raise ValueError("--drop-keyword takes NAME=VALUE, got %r" % text)
+    try:
+        return name, ast.literal_eval(value)
+    except (ValueError, TypeError, SyntaxError):
+        raise ValueError("--drop-keyword %s: VALUE %r is not a Python literal" % (text, value)) from None
+
+
+def drop_keywords(tree: ast.AST, keywords: List[Tuple[str, object]]) -> ast.AST:
+    """Remove each call's keyword argument NAME=VALUE for every (NAME, VALUE) in ``keywords``."""
+
+    def dropped(keyword: ast.keyword) -> bool:
+        if keyword.arg is None:
+            return False
+        try:
+            value = ast.literal_eval(keyword.value)
+        except (ValueError, TypeError):  # not a literal (a name, a call), or an unhashable key in one
+            return False
+        return any(
+            keyword.arg == name and type(value) is type(literal) and value == literal
+            for name, literal in keywords
+        )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            node.keywords = [k for k in node.keywords if not dropped(k)]
+    return tree
 
 
 def strip_docstrings(tree: ast.AST) -> ast.AST:
@@ -90,22 +127,33 @@ def _record(node: ast.AST, prefix: str, qualname: str, out: Dict[str, str]) -> N
     out[qualname] = ast.dump(shell)
 
 
-def definitions(source: str, filename: str, ignore_docstrings: bool) -> Dict[str, str]:
+def definitions(
+    source: str,
+    filename: str,
+    ignore_docstrings: bool,
+    keywords: Optional[List[Tuple[str, object]]] = None,
+) -> Dict[str, str]:
     """Map each qualname (and `<module>`) to the dump of its own statements."""
     tree = ast.parse(source, filename=filename)
     if ignore_docstrings:
         strip_docstrings(tree)
+    if keywords:
+        drop_keywords(tree, keywords)
     out: Dict[str, str] = {}
     _record(tree, "", MODULE, out)
     return out
 
 
 def compare(
-    old: Optional[str], new: Optional[str], filename: str, ignore_docstrings: bool
+    old: Optional[str],
+    new: Optional[str],
+    filename: str,
+    ignore_docstrings: bool,
+    keywords: Optional[List[Tuple[str, object]]] = None,
 ) -> List[Tuple[str, str]]:
     """Return (kind, qualname) for every definition that differs; empty when the ASTs are equal."""
-    a = definitions(old, filename, ignore_docstrings) if old is not None else {}
-    b = definitions(new, filename, ignore_docstrings) if new is not None else {}
+    a = definitions(old, filename, ignore_docstrings, keywords) if old is not None else {}
+    b = definitions(new, filename, ignore_docstrings, keywords) if new is not None else {}
     result = []
     for name in a:
         if name not in b:
@@ -137,6 +185,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ignore-docstrings", action="store_true",
                         help="drop module, class and function docstrings before comparing")
+    parser.add_argument("--drop-keyword", action="append", default=[], metavar="NAME=VALUE",
+                        help="drop call keyword arguments NAME=VALUE (a Python literal) before comparing")
     parser.add_argument("--git", nargs=3, metavar=("REPO", "REV_A", "REV_B"),
                         help="read each PATH at two revisions of REPO")
     parser.add_argument("paths", nargs="+", metavar="PATH",
@@ -144,6 +194,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if args.git is None and len(args.paths) != 2:
         parser.error("give OLD.py NEW.py, or --git REPO REV_A REV_B PATH...")
+    try:
+        keywords = [parse_keyword(text) for text in args.drop_keyword]
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         if args.git is None:
             with open(args.paths[0], encoding="utf-8") as fa, open(args.paths[1], encoding="utf-8") as fb:
@@ -156,7 +210,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if old is None and new is None:
                 print("py_ast_equal: %s exists at neither revision" % label, file=sys.stderr)
                 return 2
-            diffs = compare(old, new, label, args.ignore_docstrings)
+            diffs = compare(old, new, label, args.ignore_docstrings, keywords)
             print("%s %s" % ("differs" if diffs else "equal", label))
             for kind, name in diffs:
                 print("  %-7s %s" % (kind, name))
