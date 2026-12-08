@@ -12,6 +12,8 @@ no server, no TokenSpeed import.
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
   Petit layouts' chunk bound).
+- RECIPE_PETIT_CHUNK_BOUND replaces a Gluon Petit layout's chunk bound and changes no record otherwise; unset or
+  layout, every layout's record is byte for byte the same.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
 the port's original); without it every test is skipped.
 """
@@ -633,6 +635,70 @@ class PetitSubBatchVariantTest(unittest.TestCase):
             (PORT / "tokenspeed-dspark5-tp2ep1.sh", {"RECIPE_PETIT_SUB_BATCH": "2560"},
              "only under --moe-backend gluon_petit"),
         ]
+        for recipe, env, says in cases:
+            assert_refused(self, recipe, env, says)
+
+
+
+class PetitChunkBoundVariantTest(unittest.TestCase):
+    """RECIPE_PETIT_CHUNK_BOUND (the port's own variant; no amd-tracking needed): unset or layout changes no byte of
+    any layout's record; N replaces a Gluon Petit layout's chunk bound (2624 at EP8, 4096 at EP4), so a chunk up to N
+    passes with the argv, env, variant and variant_id of that chunk and no item of its own, a chunk above N is refused
+    with N as the reason, N also bounds RECIPE_PETIT_SUB_BATCH, and a value that is not a positive integer or a layout
+    without a Petit bound is refused."""
+
+    def test_unset_or_layout_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in ({}, {"RECIPE_PREFILL_CHUNK": "2048"}, {"RECIPE_PREFILL_CHUNK": "8192",
+                                                                "RECIPE_PETIT_SUB_BATCH": "2048"}):
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_PETIT_CHUNK_BOUND": "layout"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_n_replaces_the_layout_bound(self) -> None:
+        for layout, bound, chunk in (("dp8ep8-petit", 2624, "32768"), ("dp4ep4-petit", 4096, "8192")):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            assert_refused(self, recipe, {"RECIPE_PREFILL_CHUNK": chunk}, f"prefill chunk {chunk} > {bound}")
+            base = record(print_argv(recipe, {"RECIPE_PREFILL_CHUNK": "2560"}))
+            got = record(print_argv(recipe, {"RECIPE_PREFILL_CHUNK": chunk, "RECIPE_PETIT_CHUNK_BOUND": chunk}))
+            plain = [chunk if base["argv"][i - 1] in ("--chunked-prefill-size", "--max-prefill-tokens") else value
+                     for i, value in enumerate(base["argv"])]
+            with self.subTest(layout=layout):
+                self.assertEqual(sum(a != b for a, b in zip(base["argv"], got["argv"])), 2)
+                self.assertEqual(got["argv"], plain)
+                self.assertEqual(got["env"], base["env"])
+                self.assertEqual(got["variant"], {**base["variant"], "prefill_chunk": int(chunk)})
+                self.assertEqual(got["variant_id"], base["variant_id"].replace(",chunk=2560", f",chunk={chunk}"))
+
+    def test_n_bounds_the_sub_batch(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_SUB_BATCH": "4096"}
+        assert_refused(self, recipe, env, "RECIPE_PETIT_SUB_BATCH=4096 > 2624")
+        got = record(print_argv(recipe, {**env, "RECIPE_PETIT_CHUNK_BOUND": "32768"}))
+        self.assertEqual(got, record(print_argv(recipe, {**env, "RECIPE_PETIT_CHUNK_BOUND": "4096"})))
+        at = got["argv"].index("--gluon-petit-sub-batch-tokens")
+        self.assertEqual(got["argv"][at + 1], "4096")
+        self.assertTrue(got["variant_id"].endswith(",chunk=32768,petit_sub_batch=4096"), got["variant_id"])
+        assert_refused(self, recipe, {**env, "RECIPE_PETIT_CHUNK_BOUND": "4095"},
+                       "RECIPE_PETIT_SUB_BATCH=4096 > 4095: RECIPE_PETIT_CHUNK_BOUND=4095")
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [
+            (petit, {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_CHUNK_BOUND": "9184"},
+             "prefill chunk 32768 > 9184: RECIPE_PETIT_CHUNK_BOUND=9184: the Gluon Petit capacity"),
+            (petit, {"RECIPE_PETIT_CHUNK_BOUND": "512"}, "prefill chunk 1024 > 512: RECIPE_PETIT_CHUNK_BOUND=512"),
+        ]
+        for value in ("big", "0", "-1", "32k", "default", ""):
+            if value:
+                cases.append((petit, {"RECIPE_PETIT_CHUNK_BOUND": value},
+                              f"RECIPE_PETIT_CHUNK_BOUND={value}: expected layout or a positive integer"))
+        for recipe, layout in (("dp2tp2", "dp2tp2"), ("tp2ep1", "tp2")):
+            cases.append((PORT / f"tokenspeed-dspark5-{recipe}.sh", {"RECIPE_PETIT_CHUNK_BOUND": "32768"},
+                          f"RECIPE_PETIT_CHUNK_BOUND=32768: layout {layout} has no Petit chunk bound to replace"))
         for recipe, env, says in cases:
             assert_refused(self, recipe, env, says)
 

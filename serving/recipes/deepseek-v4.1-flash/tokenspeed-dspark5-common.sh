@@ -16,7 +16,8 @@
 # recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
 # recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
 # fraction (RECIPE_GPU_MEMORY_UTILIZATION; recipe_apply_memory_variant, its own header group, and its item in
-# recipe_json),
+# recipe_json) and the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
+# group; no item in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -34,7 +35,8 @@
 #   RECIPE_PREFILL_CHUNK   default (the layout's own) | positive integer N
 #                          -> --chunked-prefill-size N --max-prefill-tokens N, in every layout (under
 #                          attention DP, dp2ep2 and dp2tp2, each rank's chunk); only the Gluon Petit
-#                          layouts bound it (RECIPE_LAYOUT_MAX_PREFILL_CHUNK)
+#                          layouts bound it (RECIPE_LAYOUT_MAX_PREFILL_CHUNK; RECIPE_PETIT_SUB_BATCH lifts that
+#                          bound, RECIPE_PETIT_CHUNK_BOUND replaces it)
 #   Retained-KV decode variants (the decode harness run_nightly_tiered.py needs them; every
 #   layout applies them identically, after its layout flags):
 #   RECIPE_PREFIX_CACHING  off (default) | on  -> --enable-prefix-caching replaces
@@ -380,6 +382,13 @@
 #                          kernel scratch) and shrinks the KV pool (server_args.py --gpu-memory-utilization). F is
 #                          a decimal in (0, 1), written 0.NN (for example 0.85); named gpu_memory_utilization=F,
 #                          last. A KV-capacity table entry measured at 0.9 does not hold for another F
+#   Petit chunk-bound variant (toolkit port only; the Gluon Petit layouts):
+#   RECIPE_PETIT_CHUNK_BOUND layout (default) | N -> the recipe bounds RECIPE_PREFILL_CHUNK (and RECIPE_PETIT_SUB_BATCH)
+#                          by N instead of the layout's RECIPE_LAYOUT_MAX_PREFILL_CHUNK (2624 at EP8), for a TokenSpeed
+#                          whose Gluon Petit admits more rows a rank (per-row buffer descriptors: no 32-bit heap
+#                          ceiling). Adds no flag, env or variant_id item: the bound is the recipe's refusal only, and
+#                          the server still refuses a chunk above its own Petit capacity
+#                          (server_args.py validate_petit_moe_options)
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -558,6 +567,19 @@ RECIPE_LAYOUT_MAX_PREFILL_CHUNK=""     # upper bound on the chunk; empty: none
 RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY=""
 RECIPE_LAYOUT_REJECTED=""              # verbatim reason when e8fd096e rejects the layout
 
+# Petit chunk-bound variant (see the header): replace the layout's chunk bound and its reason with
+# RECIPE_PETIT_CHUNK_BOUND=N; layout (the default) keeps them. Called once, before the bound is read.
+recipe_apply_petit_chunk_bound() {
+  local value="${RECIPE_PETIT_CHUNK_BOUND:-layout}"
+  [[ "${value}" == layout ]] && return 0
+  [[ "${value}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_PETIT_CHUNK_BOUND=${value}: expected layout or a positive integer (Petit rows a rank)"
+  [[ -n "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}" ]] ||
+    recipe_die "RECIPE_PETIT_CHUNK_BOUND=${value}: layout ${RECIPE_LAYOUT} has no Petit chunk bound to replace"
+  RECIPE_LAYOUT_MAX_PREFILL_CHUNK="${value}"
+  RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY="RECIPE_PETIT_CHUNK_BOUND=${value}: the Gluon Petit capacity a rank the served TokenSpeed admits at this EP size"
+}
+
 recipe_apply_variant() {
   local kv="${RECIPE_KV_CACHE_DTYPE:-fp8}" chunk="${RECIPE_PREFILL_CHUNK:-default}" refusal bound
   case "${kv}" in
@@ -570,6 +592,7 @@ recipe_apply_variant() {
     chunk="${RECIPE_LAYOUT_PREFILL_CHUNK:-$(recipe_get --chunked-prefill-size)}"
   fi
   # Petit sub-batches lift the layout's chunk bound; recipe_apply_petit_sub_batch_variant bounds N by it instead.
+  recipe_apply_petit_chunk_bound
   bound="${RECIPE_LAYOUT_MAX_PREFILL_CHUNK}"
   [[ "${RECIPE_PETIT_SUB_BATCH:-off}" == off ]] || bound=""
   refusal="$(recipe_prefill_chunk_refusal "${chunk}" "${bound}" "${RECIPE_LAYOUT_MAX_PREFILL_CHUNK_WHY}")"
