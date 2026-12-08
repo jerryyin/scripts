@@ -372,7 +372,7 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
             assert_refused(self, recipe, env, says)
 
 
-class MemoryVariantTest(unittest.TestCase):
+class MemoryRecordsVariantTest(unittest.TestCase):
     """RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB, RECIPE_MEMORY_WATCHDOG_DIR and
     RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (the port's own; no amd-tracking needed): unset or off they change no
     record; set, their flags follow --sampling-backend's value (after --enable-nvtx when that is on) and are named
