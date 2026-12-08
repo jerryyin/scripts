@@ -310,6 +310,33 @@ def test_host_mem_joins_counters_to_episodes_bins_and_split() -> None:
     assert split["a"]["episodes"] == 4 and split["b"]["episodes"] == 5 and split["b"]["elsewhere"] == 4
 
 
+def test_vram_full_onset_and_drops() -> None:
+    """vram_full_onset: per GPU the first sample at or above the full threshold (seconds from t0) and the
+    sample-to-sample VRAM falls of at least 5 GiB (a caching allocator releasing its cache), samples outside
+    the window ignored; --eviction-timeline prints both on the window line."""
+    T = 1_800_000_000.0
+    used = [(233.0, 233.0), (279.0, 240.0), (287.8, 250.0), (241.0, 251.0), (287.9, 248.0), (100.0, 100.0)]
+    samples = []
+    for k, (a, b) in enumerate(used):
+        s = _sample(T + 0.5 * k, [100] * 4, [32] * 4)
+        s["memory"] = {"vram_used": {"0": int(a * (1 << 30)), "1": int(b * (1 << 30))}}
+        samples.append(s)
+    full = int(287.48 * (1 << 30))
+    res = ga.vram_full_onset(samples, T, T + 2.0, full)  # the last sample (a 187.9 GiB fall) is outside
+    assert res["first_full_s"] == {"0": 1.0, "1": None} and res["first_full_utc"]["0"] == ts(T + 1.0)
+    assert res["vram_drops"] == {"0": 1, "1": 0} and res["vram_drop_gib"]["0"] == 46.8
+    with tempfile.TemporaryDirectory() as d:
+        sj, out = Path(d) / "samples.jsonl", Path(d) / "out.json"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples[:-1]))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 2.0)}",
+                     "--eviction-timeline", "--vram-full-gib", "287.48"])
+        ev = json.loads(out.read_text())["windows"][0]["evictions"]["summary"]
+        assert ev["first_full_s"]["0"] == 1.0 and ev["vram_drops"]["0"] == 1
+        assert "first at full g0=1.0s" in buf.getvalue() and "g0=1/47GiB" in buf.getvalue()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

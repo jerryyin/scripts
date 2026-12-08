@@ -32,7 +32,10 @@ evicted_ms grew, joined into episodes (intervals within 1 s), each GPU's share o
 (that GPU's device VRAM in use at or above --vram-full-gib, default 0.5 GiB under the largest value sampled: TTM
 moving buffer objects out of a full VRAM), 'co-evicted' (at least --co-evict-gpus GPUs evicted in the episode: one
 host-side cause, such as host memory management invalidating the processes' registered host memory, userptr) or
-'single'; per GPU the seconds by class, the episodes by GPU set, and bins of BIN_S s (evicted s, VRAM max, samples
+'single'; per GPU the seconds by class, when the window's device VRAM first reached full (first_full_utc,
+first_full_s from the window start) and its falls of at least 5 GiB between samples (vram_drops, vram_drop_gib:
+a caching allocator's cache released, by an empty_cache or after a failed device allocation), the episodes by GPU
+set, and bins of BIN_S s (evicted s, VRAM max, samples
 at full; with --log-pressure LABEL=JSON, batch_log.py pressure's running and queue medians, KV active share and
 decode-line share per bin). --stalls LINE_GAPS_JSON (tokenspeed/serving/batch_log.py line-gaps --out-json) adds the stall table:
 the ranks' gaps joined into stalls, per stall the evicted ms per GPU inside it and in the --stall-lead s before
@@ -388,6 +391,36 @@ def eviction_bins(samples, intervals, t0, t1, bin_s, full_bytes):
     return bins
 
 
+VRAM_DROP_GIB = 5.0
+
+
+def vram_full_onset(samples, t0, t1, full_bytes, drop_gib=VRAM_DROP_GIB):
+    """Per GPU over the samples in [t0, t1]: first_full_utc and first_full_s (the first sample whose device VRAM in
+    use is at or above full_bytes, and its seconds from t0; None when none is), and vram_drops / vram_drop_gib (the
+    sample-to-sample falls of at least drop_gib GiB and the GiB they sum to: a caching allocator returns its
+    cached segments only on an empty_cache, its own after a failed device allocation included, so on a server that
+    never calls it each drop is such a release)."""
+    gib = float(1 << 30)
+    first, drops, dropped, prev = {}, {}, {}, {}
+    for s in samples:
+        if not t0 <= s["t"] <= t1:
+            continue
+        for g, v in ((s.get("memory") or {}).get("vram_used") or {}).items():
+            v = v or 0
+            if g not in first and v >= full_bytes:
+                first[g] = s["t"]
+            if g in prev and prev[g] - v >= drop_gib * gib:
+                drops[g] = drops.get(g, 0) + 1
+                dropped[g] = dropped.get(g, 0.0) + (prev[g] - v) / gib
+            prev[g] = v
+    gpus = sorted(prev, key=int)
+    return {"first_full_utc": {g: (_utc(first[g]) if g in first else None) for g in gpus},
+            "first_full_s": {g: (round(first[g] - t0, 3) if g in first else None) for g in gpus},
+            "vram_drop_min_gib": drop_gib,
+            "vram_drops": {g: drops.get(g, 0) for g in gpus},
+            "vram_drop_gib": {g: round(dropped.get(g, 0.0), 1) for g in gpus}}
+
+
 def load_stalls(path, merge_s=0.0):
     """Stalls from batch_log.py line-gaps --out-json (a list of gaps, or {"gaps": [...], ...}): every rank's gap
     joined with the gaps it overlaps (within merge_s) into one stall [start, end] with the ranks it covers."""
@@ -595,6 +628,7 @@ def eviction_report(samples, t0, t1, own, bin_s=300.0, full_bytes=None, co_gpus=
             for g, v in b[src].items():
                 agg[g] = agg.get(g, 0) + v if key == "full_samples" else max(agg.get(g, 0), v)
         out["summary"][key] = dict(sorted(agg.items(), key=lambda kv: int(kv[0])))
+    out["summary"].update(vram_full_onset(samples, t0, t1, full_bytes))
     if host:
         for k, b in enumerate(out["bins"]):
             b["host"] = host_span(host, t0 + k * bin_s, min(t1, t0 + (k + 1) * bin_s))
@@ -643,6 +677,10 @@ def eviction_lines(label, rep, top=12):
     out.append("   window: samples at full " + " ".join(f"g{g}={v}" for g, v in sm["full_samples"].items()) +
                " | vram max " + " ".join(f"{v:.1f}" for v in sm["vram_max_gib"].values()) +
                " | gtt max " + " ".join(f"{v:.1f}" for v in sm["gtt_max_gib"].values()))
+    out.append("   window: first at full " + " ".join(
+        f"g{g}={'-' if s is None else f'{s:.1f}s'}" for g, s in sm["first_full_s"].items()) +
+        f" | VRAM drops >= {sm['vram_drop_min_gib']:.0f} GiB " +
+        " ".join(f"g{g}={n}/{sm['vram_drop_gib'][g]:.0f}GiB" for g, n in sm["vram_drops"].items()))
     for key, row in list(rep["summary"]["gpu_sets"].items())[:top]:
         out.append(f"   set {key}: {row['episodes']} episodes {row['ms'] / 1000:.1f} GPU-s")
     for b in rep["bins"]:
