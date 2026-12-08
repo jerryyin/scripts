@@ -99,8 +99,10 @@ gfx950 without a GPU (`cpu_standin.py`'s stub Triton driver answers the target q
 prints compile time, VGPRs, LDS bytes and instruction count (`--asm-out` writes the AMDGCN). The
 kernels are Gluon Petit's `stage1`, `stage2`, `combine` and its opt-in variants `stage1_n128`
 (`TOKENSPEED_PETIT_STAGE1_N128`), `stage2_n128` (`TOKENSPEED_PETIT_STAGE2_N128`),
-`combine_residual` (`TOKENSPEED_PETIT_FUSE_POST`) and `trace_ping` (`TOKENSPEED_PETIT_TRACE=1`),
-and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
+`combine_residual` (`TOKENSPEED_PETIT_FUSE_POST`) and `trace_ping` (`TOKENSPEED_PETIT_TRACE=1`), each for
+the workspace `_megamoe_config` sizes at `--ep 4|8` (default 4) and per-rank capacity `--capacity N` (default
+1024), and stage 1 with the tile `--stage1-tile m32|m64w4|m64w8` (default `m32`; `Kernels`' 64-row tile with 4 or
+8 warps), each printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
 `_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
@@ -117,17 +119,22 @@ and the printed `name=` says which kernel was compiled (the eight-wave one also 
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
 does not admit the shape).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
-`_megamoe_config` (46671ec2c and later on `users/jerryyin/ep4-beats-tp4`; upstream main has none,
-and the tool says so and exits). `compile_check.py compare A.s B.s` is generic: it compares the
+`_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
+or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
+with none. `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
-`mxfp8_decode` reads and its `--mnk`/`--config` usage, and that `dsv41_selected`'s options apply to it only.
+`mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s options apply to it only, and
+the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
+on the other kernels.
 
 ```bash
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel stage2 --asm-out stage2.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel stage1 --ep 8 --capacity 32768 --stage1-tile m64w8 --asm-out stage1-ep8-32768-m64w8.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel mxfp8_decode --mnk 6,5120,4096
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
