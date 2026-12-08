@@ -331,6 +331,116 @@
           }
         ]
       }
+    },
+    "aux-ab-dp8ep8-petit-fp8-chunk2560-s64": {
+      "recipe": "tokenspeed-dspark5-dp8ep8-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "2560",
+        "RECIPE_MAX_NUM_SEQS": "64",
+        "RECIPE_CUDAGRAPH_MAX_BS": "8"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46): Cache profile parents=65179 x parent_bytes=3225600 B on every DP rank, unguarded start, TokenSpeed upstream main 579ca8fb1f5a849b9e4921651ca67bab53bb9c46 on PYTHONPATH over its own installed build (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve, start ep8/main-1, load window admissible)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "c5bf98ee1909488f2d486b6216f6bea83148a79d",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: A (the Gluon Petit per-row descriptors), start ep8/A-1: parents=65179 on every rank, load window admissible (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "7520dcaaebe6627de09caca2a4b4393fb9389938",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: A (the Gluon Petit per-row descriptors), the squashed pull-request commit, whose tree equals c5bf98ee's; bound by ancestry from main, its tree measured as c5bf98ee (start ep8/A-1, parents=65179, load window admissible) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "bdb9c56428474e29b12f8f7921cc5d5f1688f0dc",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B (the prefill q bound), start ep8/B-1: parents=65179 on every rank, load window tolerable only (one 6.53 s sampler gap, no foreign PID), so the value is main's (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "0530b3c50ae9d96ea11134245935bd5a8e1ed6a1",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B (the prefill q bound), the squashed pull-request commit, whose tree equals bdb9c564's; bound by ancestry from main, its tree measured as bdb9c564 (start ep8/B-1, parents=65179, load window tolerable only (one 6.53 s sampler gap, no foreign PID), so the value is main's) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "8764568e22397dbc3237285b2d3e56da25531db8",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B2 (the prefill KV 64-bit gather), start ep8/B2-1: parents=65179 on every rank, load window admissible (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 195.803,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "7a5a712bd928d819c79cf0e8e89393770c5b06dc",
+            "source": "measured aux-ab-dp8ep8-petit-fp8-chunk2560-s64-gsm8k3 (the recipe_env of aux-ab-dp8ep8-petit-fp8-chunk2560-s64 and its -tput copy) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B2 (the prefill KV 64-bit gather), the squashed pull-request commit, whose tree equals 8764568e's; bound by ancestry from main, its tree measured as 8764568e (start ep8/B2-1, parents=65179, load window admissible) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          }
+        ]
+      }
+    },
+    "aux-ab-dp4ep4-petit-fp8-chunk4096-s64": {
+      "recipe": "tokenspeed-dspark5-dp4ep4-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "4096",
+        "RECIPE_MAX_NUM_SEQS": "64",
+        "RECIPE_CUDAGRAPH_MAX_BS": "16"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46): Cache profile parents=53147 x parent_bytes=3225600 B on every DP rank, unguarded start, TokenSpeed upstream main 579ca8fb1f5a849b9e4921651ca67bab53bb9c46 on PYTHONPATH over its own installed build (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve, start ep4/main-1 and ep4/main-2, load window admissible)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "c5bf98ee1909488f2d486b6216f6bea83148a79d",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: A (the Gluon Petit per-row descriptors), start ep4/A-1: parents=53147 on every rank, load window admissible (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "7520dcaaebe6627de09caca2a4b4393fb9389938",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: A (the Gluon Petit per-row descriptors), the squashed pull-request commit, whose tree equals c5bf98ee's; bound by ancestry from main, its tree measured as c5bf98ee (start ep4/A-1, parents=53147, load window admissible) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "bdb9c56428474e29b12f8f7921cc5d5f1688f0dc",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B (the prefill q bound), start ep4/B-1r: parents=53147 on every rank, load window admissible (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "0530b3c50ae9d96ea11134245935bd5a8e1ed6a1",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B (the prefill q bound), the squashed pull-request commit, whose tree equals bdb9c564's; bound by ancestry from main, its tree measured as bdb9c564 (start ep4/B-1r, parents=53147, load window admissible) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "8764568e22397dbc3237285b2d3e56da25531db8",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B2 (the prefill KV 64-bit gather), start ep4/B2-1: parents=53147 on every rank, load window admissible (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          },
+          {
+            "kv_pool_gib_per_rank": 159.658,
+            "tokenspeed_from": "579ca8fb1f5a849b9e4921651ca67bab53bb9c46",
+            "tokenspeed_through": "7a5a712bd928d819c79cf0e8e89393770c5b06dc",
+            "source": "measured aux-ab-dp4ep4-petit-fp8-chunk4096-s64 (the recipe_env of its -tput copy and of aux-hang-trial-dp4ep4-petit-fp8-chunk4096-s64) (campaign tools serving-config at 26cced8cefc2e4d6f4c303a4a5e857f8ba97dd46), one commit on main 579ca8fb: B2 (the prefill KV 64-bit gather), the squashed pull-request commit, whose tree equals 8764568e's; bound by ancestry from main, its tree measured as 8764568e (start ep4/B2-1, parents=53147, load window admissible) (campaign dsv41-mi355-c64-384 run 20261208T112214Z-85328e0d49 request r15-serve). The persistent workspace is the same as main's at this capacity (A sizes it at today's capacity, B and B2 free 0 bytes)"
+          }
+        ]
+      }
     }
   }
 }
