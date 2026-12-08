@@ -93,6 +93,29 @@ class PyAstEqualTests(unittest.TestCase):
         rc, out = self.run_main(*self.pair(src, src.replace("return 2", "return 3")))
         self.assertEqual(out.splitlines()[1:], ["  changed f#2"])
 
+    def test_drop_keyword_ignores_only_that_argument_and_value(self):
+        src = "def f(fork):\n    with fork.scope(enable=True) as s:\n        return s\n"
+        spelled = src.replace("enable=True)", "enable=True, hip=False)")
+        files = self.pair(src, spelled)
+        rc, out = self.run_main(*files)
+        self.assertEqual((rc, out.splitlines()[1:]), (1, ["  changed f"]))
+        rc, out = self.run_main("--drop-keyword", "hip=False", *files)
+        self.assertEqual((rc, out.splitlines()[1:]), (0, []))
+        # Another value, or a value of another type, still differs.
+        for value in ("True", "0"):
+            changed = src.replace("enable=True)", "enable=True, hip=%s)" % value)
+            rc, out = self.run_main("--drop-keyword", "hip=False", *self.pair(src, changed))
+            self.assertEqual((rc, out.splitlines()[1:]), (1, ["  changed f"]))
+        # A keyword whose value is not a literal (a name, an unhashable dict key) is kept, not an error.
+        for value in ("flag", "{[]: 1}"):
+            changed = src.replace("enable=True)", "enable=True, hip=%s)" % value)
+            rc, out = self.run_main("--drop-keyword", "hip=False", *self.pair(src, changed))
+            self.assertEqual((rc, out.splitlines()[1:]), (1, ["  changed f"]))
+        for bad in ("hip", "hip=flag", "1x=False"):
+            with self.assertRaises(SystemExit) as usage:
+                self.run_main("--drop-keyword", bad, *files)
+            self.assertEqual(usage.exception.code, 2)
+
     def test_syntax_error_exits_2(self):
         rc, _ = self.run_main(*self.pair(OLD, "def broken(:\n"))
         self.assertEqual(rc, 2)
