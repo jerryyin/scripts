@@ -17,6 +17,14 @@
 # runtime, so the import check is opt-in: INSTALL_IMPORT_CHECK=1 imports every package as well, and
 # must run under the caller's GPU lease (e.g. the campaign's locked-job.sh with GPU_LEASE_COUNT=1
 # around this script), never on a host's GPUs without one.
+#
+# Rust (the engine step builds tokenspeed-engine with cargo): with CARGO_HOME set, $CARGO_HOME/bin goes
+# first on PATH, and when the checkout has the engine step and $CARGO_HOME/bin/cargo is missing, rustup
+# installs a minimal stable toolchain into CARGO_HOME and RUSTUP_HOME (`sh.rustup.rs -y --profile minimal
+# --default-toolchain stable --no-modify-path`, so no shell profile is edited and nothing lands under
+# $HOME) before any package is installed. That install needs RUSTUP_HOME set as well (else exit 1, since
+# rustup would put its toolchains in ~/.rustup), plus curl and network access. Without CARGO_HOME, cargo
+# is whatever PATH holds, and the engine step installs Rust itself when cargo is missing.
 
 set -euo pipefail
 
@@ -25,6 +33,27 @@ python=python3
 export PIP_BREAK_SYSTEM_PACKAGES=1 MAX_JOBS="${MAX_JOBS:-$(nproc)}"
 rev=$(git -C "$checkout" rev-parse HEAD)
 editable=(--no-build-isolation --config-settings editable_mode=compat --editable)
+
+# cargo_home_rust CHECKOUT: the CARGO_HOME toolchain of the header (returns 1 when it cannot provide one).
+cargo_home_rust() {
+    [ -n "${CARGO_HOME:-}" ] || return 0
+    export CARGO_HOME PATH="$CARGO_HOME/bin:$PATH"
+    if [ -x "$CARGO_HOME/bin/cargo" ] || [ ! -f "$1/test/ci_system/install_tokenspeed_engine.sh" ]; then
+        return 0
+    fi
+    if [ -z "${RUSTUP_HOME:-}" ]; then
+        echo "error: CARGO_HOME=$CARGO_HOME has no bin/cargo; set RUSTUP_HOME too to install rustup there, not under \$HOME" >&2
+        return 1
+    fi
+    export RUSTUP_HOME
+    mkdir -p "$CARGO_HOME" "$RUSTUP_HOME" || return 1
+    echo "installing rustup into CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME" >&2
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+        sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path || return 1
+    [ -x "$CARGO_HOME/bin/cargo" ] || { echo "error: rustup left no $CARGO_HOME/bin/cargo" >&2; return 1; }
+    "$CARGO_HOME/bin/cargo" --version >&2
+}
+cargo_home_rust "$checkout" || exit 1
 # The engine step installs Rust when cargo is missing, but not when it is present and broken.
 if [ -f "$checkout/test/ci_system/install_tokenspeed_engine.sh" ] && command -v cargo > /dev/null &&
         ! cargo --version > /dev/null 2>&1; then

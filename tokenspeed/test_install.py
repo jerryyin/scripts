@@ -86,5 +86,98 @@ class BuildStampTest(unittest.TestCase):
         self.assertIn("1 changed path(s) in tokenspeed-scheduler", done.stdout)
 
 
+def cargo_home_function() -> str:
+    text = (HERE / "install.sh").read_text()
+    return re.search(r"^cargo_home_rust\(\) \{\n.*?^\}\n", text, re.S | re.M).group(0)
+
+
+# Stands in for `curl https://sh.rustup.rs`: prints an installer that records its arguments and leaves a cargo in
+# $CARGO_HOME/bin and a toolchain marker in $RUSTUP_HOME, as rustup-init does.
+FAKE_CURL = """#!/bin/bash
+echo "curl $*" >> "$CALLS"
+cat <<'INSTALLER'
+echo "rustup-init $*" >> "$CALLS"
+mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME/toolchains/stable"
+printf '#!/bin/sh\necho "cargo 1.0.0 (stub)"\n' > "$CARGO_HOME/bin/cargo"
+chmod +x "$CARGO_HOME/bin/cargo"
+INSTALLER
+"""
+
+
+class CargoHomeTest(unittest.TestCase):
+    """CARGO_HOME set: $CARGO_HOME/bin first on PATH and, when the checkout has the engine step and cargo is missing
+    there, rustup installed into CARGO_HOME/RUSTUP_HOME with --no-modify-path (round 0014's r14-commit ran a wrapper
+    around install.sh to keep the toolchain out of $HOME). curl is a stub; nothing is downloaded."""
+
+    def run_fn(self, root: Path, env: dict, engine: bool = True) -> subprocess.CompletedProcess:
+        checkout = root / "ts"
+        (checkout / "test" / "ci_system").mkdir(parents=True, exist_ok=True)
+        step = checkout / "test" / "ci_system" / "install_tokenspeed_engine.sh"
+        if engine:
+            step.write_text("")
+        elif step.exists():
+            step.unlink()
+        stub = root / "stub-bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "curl").write_text(FAKE_CURL)
+        (stub / "curl").chmod(0o755)
+        script = ("set -euo pipefail\n" + cargo_home_function() + 'cargo_home_rust "$1" || exit 1\n'
+                  'echo "PATH=$PATH"; echo "cargo=$(command -v cargo || true)"\n')
+        base = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root / "home"), "CALLS": str(root / "calls")}
+        return subprocess.run(["bash", "-c", script, "install.sh", str(checkout)], env={**base, **env}, text=True,
+                              capture_output=True)
+
+    def calls(self, root: Path) -> list:
+        path = root / "calls"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_without_cargo_home_nothing_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done = self.run_fn(root, {})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"PATH={root / 'stub-bin'}:/usr/bin:/bin\n", done.stdout)
+            self.assertEqual(self.calls(root), [])
+
+    def test_installs_rustup_into_cargo_and_rustup_home_once(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            cargo, rustup = root / "rust" / "cargo", root / "rust" / "rustup"
+            env = {"CARGO_HOME": str(cargo), "RUSTUP_HOME": str(rustup)}
+            done = self.run_fn(root, env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"PATH={cargo / 'bin'}:", done.stdout)
+            self.assertIn(f"cargo={cargo / 'bin' / 'cargo'}", done.stdout)
+            self.assertIn("cargo 1.0.0 (stub)", done.stderr)
+            self.assertEqual(self.calls(root), [
+                "curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs",
+                "rustup-init -y --profile minimal --default-toolchain stable --no-modify-path"])
+            self.assertTrue((rustup / "toolchains" / "stable").is_dir())
+            self.assertFalse((root / "home").exists())  # nothing under $HOME
+            again = self.run_fn(root, env)  # cargo present now: PATH only
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(len(self.calls(root)), 2)
+
+    def test_install_sh_runs_it_before_any_package(self) -> None:
+        text = (HERE / "install.sh").read_text()
+        call = text.index('\ncargo_home_rust "$checkout" || exit 1\n')
+        self.assertLess(call, text.index("pip install"))
+        self.assertLess(call, text.index("install_tokenspeed_engine.sh\" ] && command -v cargo"))
+
+    def test_missing_rustup_home_or_engine_step(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            cargo = root / "cargo"
+            refused = self.run_fn(root, {"CARGO_HOME": str(cargo)})
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("set RUSTUP_HOME too", refused.stderr)
+            # a checkout without the engine step needs no Rust: PATH only, nothing installed
+            older = self.run_fn(root, {"CARGO_HOME": str(cargo)}, engine=False)
+            self.assertEqual(older.returncode, 0, older.stderr)
+            self.assertIn(f"PATH={cargo / 'bin'}:", older.stdout)
+            self.assertEqual(self.calls(root), [])
+            self.assertFalse(cargo.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
