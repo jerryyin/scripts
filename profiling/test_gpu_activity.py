@@ -253,6 +253,61 @@ def test_eviction_timeline_options_need_the_mode_and_a_window_label() -> None:
         raise AssertionError("a -05:00 time was read as UTC")
 
 
+def test_host_mem_joins_counters_to_episodes_bins_and_split() -> None:
+    """--host-mem: a host sample file (meminfo, node meminfo and vmstat lines under `=== UTC` blocks) and a
+    gpu-job.sh lease-status-during.txt (its gpu-lease status lines after `vmstat`, `pid 4242` too, skipped) are read
+    alike; the co-eviction at T+5 s gets the compact_stall increase of the host samples around it and its lead, the
+    bin the window's increase and the minimum MemFree per node, and the split puts every compact_stall step in the
+    episodes and none elsewhere, while pgsteal_kswapd moves evenly."""
+    T = 1_800_000_000.0
+    c, vram = [0] * 8, [270.0] * 8
+    samples = [_ev_sample(T, c, vram)]
+    for k in range(1, 61):
+        if k in (10, 11):
+            c = [c[g] + (400 if g >= 4 else 0) for g in range(8)]
+        samples.append(_ev_sample(T + 0.5 * k, c, vram))
+    blocks, stall, steal = [], 0, 0
+    for k in range(0, 31, 2):
+        stall += 7 if k == 4 else 0
+        steal += 1
+        free0 = 10_485_760 if k != 4 else 1_048_576
+        blocks.append(f"=== {ts(T + k)}\nMemFree:  20971520 kB\nMemAvailable:  31457280 kB\n"
+                      f"Node 0 MemFree:  {free0} kB\nNode 1 MemFree:  10485760 kB\n"
+                      f"compact_stall {stall}\npgsteal_kswapd {steal}\nthp_collapse_alloc 3\n")
+    with tempfile.TemporaryDirectory() as d:
+        sj, out = Path(d) / "samples.jsonl", Path(d) / "out.json"
+        hm, during = Path(d) / "hostmem.txt", Path(d) / "d.txt"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        hm.write_text("".join(blocks))
+        during.write_text(f"=== {ts(T + 31)}\nnuma_memfree_kb node0=5242880 node1=6291456\n"
+                          f"vmstat compact_stall={stall} pgsteal_kswapd={steal + 1}\ngpu 0: free\n  busy 0%\n  pid 4242\n")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 30)}",
+                     "--eviction-timeline", "60", "--vram-full-gib", "287.5", "--host-mem", str(hm),
+                     "--host-mem", str(during), "--host-lead", "1"])
+        ev = json.loads(out.read_text())["windows"][0]["evictions"]
+        rows = ga.load_host_mem([str(during)])
+    assert rows[0][1] == {"node0.MemFree": 5242880, "node1.MemFree": 6291456, "compact_stall": 7, "pgsteal_kswapd": 17}
+    (e,) = ev["episodes"]
+    assert e["gpus"] == ["4", "5", "6", "7"]
+    # episode (T+4.5, T+5.5] with a 1 s lead: host samples T+2 .. T+6, compact_stall stepped at T+4
+    assert e["host"]["delta"]["compact_stall"] == 7 and e["host"]["min_gib"]["node0.MemFree"] == 1.0
+    b = ev["bins"][0]["host"]
+    assert b["delta"]["compact_stall"] == 7 and b["delta"]["thp_collapse_alloc"] == 0
+    assert b["min_gib"]["MemFree"] == 20.0 and b["min_gib"]["node0.MemFree"] == 1.0
+    sp = ev["summary"]["host"]["counters"]
+    assert sp["compact_stall"]["episodes"] == 7 and sp["compact_stall"]["elsewhere"] == 0
+    assert sp["pgsteal_kswapd"]["episodes"] + sp["pgsteal_kswapd"]["elsewhere"] == 15
+    assert ev["summary"]["host"]["episode_s"] == 4.0 and ev["summary"]["host"]["elsewhere_s"] == 26.0
+    assert "host split" in buf.getvalue() and "compact_stall 7" in buf.getvalue()
+    # two sources interleaved in time: a key only one of them carries pairs its own samples only
+    mixed = [(T + 0.0, {"a": 0, "b": 0}), (T + 1.0, {"b": 5}), (T + 2.0, {"a": 4, "b": 9}), (T + 3.0, {"b": 9})]
+    assert ga.host_span(mixed, T + 0.5, T + 1.5)["delta"] == {"a": 4, "b": 9}
+    split = ga.host_split(mixed, [{"t0": T + 0.2, "t1": T + 0.8}], T, T + 3.0, 0.0)["counters"]
+    assert split["a"]["episodes"] == 4 and split["b"]["episodes"] == 5 and split["b"]["elsewhere"] == 4
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
