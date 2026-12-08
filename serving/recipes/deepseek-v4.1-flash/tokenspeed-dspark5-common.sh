@@ -5,7 +5,8 @@
 # Toolkit port (jerryyin/scripts serving/recipes/deepseek-v4.1-flash/) of lightseekorg/amd-tracking
 # apps/inference_engine_benchmark/recipes/deepseek-v4.1-flash/tokenspeed-dspark5-common.sh at
 # 312e8f3099daeebd3105280acee3369d1f104b16, identical to it but for the observability and serving-limit
-# variants (recipe_apply_observability_variant, the header's last group but one, and their two items in recipe_json),
+# variants (recipe_apply_observability_variant with the device-memory records and watchdog of recipe_memory_variant,
+# the header's last group but one, and their two items in recipe_json),
 # the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
 # in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, its own header group, and
 # its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
@@ -280,6 +281,29 @@
 #                          (TokenSpeed "feat(profiling): nvtx_range emits ROCTx ranges on ROCm"; before it the
 #                          flag is a no-op on ROCm). The server never inherits TOKENSPEED_NVTX from the caller,
 #                          on or off. Named nvtx=on
+#   RECIPE_MEMORY_LOG      off (default) | on -> --memory-log after --sampling-backend's value (engine; TokenSpeed
+#                          "feat(memory): per-step device-memory records and a pre-abort watchdog",
+#                          execution/memory_delta.py StepMemoryLog): one `MemoryStep:` record a forward step a rank
+#                          (allocator allocated/reserved and their peaks since the previous record, driver-used bytes,
+#                          retries, OOMs, segments, largest free cached block, the step's kind and size) and one
+#                          `MemoryStatic:` record a rank when serving begins; read by the toolkit's
+#                          tokenspeed/serving/batch_log.py memory. A TokenSpeed without the commit refuses the flag.
+#                          Named memory_log=on
+#   RECIPE_MEMORY_LOG_LARGEST_FREE default (the engine's 50) | N >= 0 -> --memory-log-largest-free-interval N after
+#                          --memory-log: the largest free cached block read from an allocator snapshot every Nth record
+#                          (0 never). Refused without RECIPE_MEMORY_LOG=on. Named memory_log_largest_free=N
+#   RECIPE_MEMORY_WATCHDOG_GIB off (default) | G > 0 -> --memory-watchdog-gib G --memory-watchdog-dir DIR after
+#                          --sampling-backend's value (engine; MemoryWatchdog): every rank records the allocator's
+#                          memory history from startup and a thread polls free device memory (every 25 ms), dumping
+#                          the history (*.pickle), memory_stats() and the last step records (*.json) to DIR below G GiB
+#                          free, rate-limited (the first crossing, then every 120 s or a further 1 GiB drop, at most
+#                          32 dumps, 4 file sets kept a rank). Named memory_watchdog_gib=G; DIR in variant only
+#   RECIPE_MEMORY_WATCHDOG_DIR (required with RECIPE_MEMORY_WATCHDOG_GIB, refused without) an absolute directory, e.g.
+#                          <run dir>/memory-watchdog (the server's working directory is the caller's, not the run
+#                          directory). Named memory_watchdog_dir in variant only
+#   RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S default (120) | S > 0 -> --memory-watchdog-min-interval-s S after the
+#                          watchdog's flags: seconds between dumps while free memory stays low. Refused without
+#                          RECIPE_MEMORY_WATCHDOG_GIB. Named memory_watchdog_min_interval_s=S
 #   RECIPE_KVSTORE         off (default: the baseline's --disable-kvstore --kvstore-ratio 0) | R > 0 -> drops
 #                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
 #                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
@@ -967,6 +991,7 @@ recipe_apply_observability_variant() {
     on) engine+=(--enable-nvtx); RECIPE_VARIANT_OBS+=("nvtx=on") ;;
     *) recipe_die "RECIPE_NVTX=${nvtx}: expected off or on" ;;
   esac
+  recipe_memory_variant
   ((${#engine[@]} == 0)) || recipe_insert_after --sampling-backend "${engine[@]}"
   if [[ "${kvstore}" != off ]]; then
     [[ "${kvstore}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v k="${kvstore}" 'BEGIN { exit !(k > 0) }' ||
@@ -1000,6 +1025,50 @@ recipe_apply_observability_variant() {
       recipe_insert_after --attn-tp-size --dist-init-addr "${dist}"
     fi
     RECIPE_VARIANT_OBS_RECORD+=("dist_init_addr=${dist}")
+  fi
+}
+
+# recipe_memory_variant: RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB,
+# RECIPE_MEMORY_WATCHDOG_DIR and RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (see the header), called by
+# recipe_apply_observability_variant: appends their flags to its engine array and their items to RECIPE_VARIANT_OBS
+# (the directory to RECIPE_VARIANT_OBS_RECORD). All unset adds nothing.
+recipe_memory_variant() {
+  local log="${RECIPE_MEMORY_LOG:-off}" largest="${RECIPE_MEMORY_LOG_LARGEST_FREE:-default}"
+  local gib="${RECIPE_MEMORY_WATCHDOG_GIB:-off}" dir="${RECIPE_MEMORY_WATCHDOG_DIR:-}"
+  local interval="${RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S:-default}"
+  case "${log}" in
+    off)
+      [[ "${largest}" == default ]] ||
+        recipe_die "RECIPE_MEMORY_LOG_LARGEST_FREE=${largest}: needs RECIPE_MEMORY_LOG=on" ;;
+    on)
+      engine+=(--memory-log)
+      RECIPE_VARIANT_OBS+=("memory_log=on")
+      if [[ "${largest}" != default ]]; then
+        [[ "${largest}" =~ ^(0|[1-9][0-9]*)$ ]] ||
+          recipe_die "RECIPE_MEMORY_LOG_LARGEST_FREE=${largest}: expected 'default' or an integer >= 0 (records between two largest-free reads; 0 never)"
+        engine+=(--memory-log-largest-free-interval "${largest}")
+        RECIPE_VARIANT_OBS+=("memory_log_largest_free=${largest}")
+      fi ;;
+    *) recipe_die "RECIPE_MEMORY_LOG=${log}: expected off or on" ;;
+  esac
+  if [[ "${gib}" == off ]]; then
+    [[ -z "${dir}" ]] || recipe_die "RECIPE_MEMORY_WATCHDOG_DIR=${dir}: needs RECIPE_MEMORY_WATCHDOG_GIB"
+    [[ "${interval}" == default ]] ||
+      recipe_die "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=${interval}: needs RECIPE_MEMORY_WATCHDOG_GIB"
+    return 0
+  fi
+  [[ "${gib}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v g="${gib}" 'BEGIN { exit !(g > 0) }' ||
+    recipe_die "RECIPE_MEMORY_WATCHDOG_GIB=${gib}: expected off or GiB of free device memory > 0"
+  [[ "${dir}" == /* && "${dir}" != *[[:space:]]* ]] ||
+    recipe_die "RECIPE_MEMORY_WATCHDOG_DIR=${dir:-(unset)}: RECIPE_MEMORY_WATCHDOG_GIB needs an absolute directory without spaces for its dumps (e.g. <run dir>/memory-watchdog)"
+  engine+=(--memory-watchdog-gib "${gib}" --memory-watchdog-dir "${dir}")
+  RECIPE_VARIANT_OBS+=("memory_watchdog_gib=${gib}")
+  RECIPE_VARIANT_OBS_RECORD+=("memory_watchdog_dir=${dir}")
+  if [[ "${interval}" != default ]]; then
+    [[ "${interval}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v s="${interval}" 'BEGIN { exit !(s > 0) }' ||
+      recipe_die "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=${interval}: expected 'default' (120) or seconds > 0"
+    engine+=(--memory-watchdog-min-interval-s "${interval}")
+    RECIPE_VARIANT_OBS+=("memory_watchdog_min_interval_s=${interval}")
   fi
 }
 

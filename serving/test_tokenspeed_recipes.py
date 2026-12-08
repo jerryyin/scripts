@@ -12,6 +12,8 @@ no server, no TokenSpeed import.
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
   Petit layouts' chunk bound).
+- So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
+  with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
 - RECIPE_PETIT_CHUNK_BOUND replaces a Gluon Petit layout's chunk bound and changes no record otherwise; unset or
   layout, every layout's record is byte for byte the same.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
@@ -367,6 +369,75 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
             (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_NVTX": "1"}, "RECIPE_NVTX=1: expected off or on"),
         ]
         for recipe, env, says in cases:
+            assert_refused(self, recipe, env, says)
+
+
+class MemoryVariantTest(unittest.TestCase):
+    """RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB, RECIPE_MEMORY_WATCHDOG_DIR and
+    RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (the port's own; no amd-tracking needed): unset or off they change no
+    record; set, their flags follow --sampling-backend's value (after --enable-nvtx when that is on) and are named
+    at the end of variant and variant_id, the dump directory in variant only; refusals exit 2."""
+
+    def test_unset_or_off_changes_nothing(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            off = {"RECIPE_MEMORY_LOG": "off", "RECIPE_MEMORY_LOG_LARGEST_FREE": "default",
+                   "RECIPE_MEMORY_WATCHDOG_GIB": "off", "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "default"}
+            self.assertEqual(record(print_argv(recipe, off)), base, layout)
+
+    def test_each_variable_adds_its_flags_and_items(self) -> None:
+        cases = [
+            ({"RECIPE_MEMORY_LOG": "on"}, ["--memory-log"], {"memory_log": "on"}, ",memory_log=on"),
+            ({"RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_LOG_LARGEST_FREE": "0"},
+             ["--memory-log", "--memory-log-largest-free-interval", "0"],
+             {"memory_log": "on", "memory_log_largest_free": "0"}, ",memory_log=on,memory_log_largest_free=0"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/run/memory-watchdog"},
+             ["--memory-watchdog-gib", "8", "--memory-watchdog-dir", "/run/memory-watchdog"],
+             {"memory_watchdog_gib": "8", "memory_watchdog_dir": "/run/memory-watchdog"}, ",memory_watchdog_gib=8"),
+            ({"RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_WATCHDOG_GIB": "2.5", "RECIPE_MEMORY_WATCHDOG_DIR": "/d",
+              "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "300"},
+             ["--memory-log", "--memory-watchdog-gib", "2.5", "--memory-watchdog-dir", "/d",
+              "--memory-watchdog-min-interval-s", "300"],
+             {"memory_log": "on", "memory_watchdog_gib": "2.5", "memory_watchdog_dir": "/d",
+              "memory_watchdog_min_interval_s": "300"},
+             ",memory_log=on,memory_watchdog_gib=2.5,memory_watchdog_min_interval_s=300"),
+        ]
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            argv = base["argv"]
+            at = argv.index("--sampling-backend") + 2
+            for env, flags, items, suffix in cases:
+                got = record(print_argv(recipe, env))
+                with self.subTest(layout=layout, env=env):
+                    self.assertEqual(got["argv"], argv[:at] + flags + argv[at:])
+                    self.assertEqual(got["variant"], {**base["variant"], **items})
+                    self.assertEqual(got["variant_id"], base["variant_id"] + suffix)
+                    self.assertEqual(got["env"], base["env"])
+            got = record(print_argv(recipe, {"RECIPE_NVTX": "on", "RECIPE_MEMORY_LOG": "on"}))
+            self.assertEqual(got["argv"], argv[:at] + ["--enable-nvtx", "--memory-log"] + argv[at:], layout)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [
+            ({"RECIPE_MEMORY_LOG": "1"}, "RECIPE_MEMORY_LOG=1: expected off or on"),
+            ({"RECIPE_MEMORY_LOG_LARGEST_FREE": "10"}, "RECIPE_MEMORY_LOG_LARGEST_FREE=10: needs RECIPE_MEMORY_LOG=on"),
+            ({"RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_LOG_LARGEST_FREE": "-1"},
+             "RECIPE_MEMORY_LOG_LARGEST_FREE=-1: expected 'default' or an integer >= 0"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8"}, "RECIPE_MEMORY_WATCHDOG_DIR=(unset): RECIPE_MEMORY_WATCHDOG_GIB needs"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "rel/dir"},
+             "RECIPE_MEMORY_WATCHDOG_DIR=rel/dir: RECIPE_MEMORY_WATCHDOG_GIB needs an absolute directory"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "0", "RECIPE_MEMORY_WATCHDOG_DIR": "/d"},
+             "RECIPE_MEMORY_WATCHDOG_GIB=0: expected off or GiB of free device memory > 0"),
+            ({"RECIPE_MEMORY_WATCHDOG_DIR": "/d"}, "RECIPE_MEMORY_WATCHDOG_DIR=/d: needs RECIPE_MEMORY_WATCHDOG_GIB"),
+            ({"RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "60"},
+             "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=60: needs RECIPE_MEMORY_WATCHDOG_GIB"),
+            ({"RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/d",
+              "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "0"},
+             "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=0: expected 'default' (120) or seconds > 0"),
+        ]
+        for env, says in cases:
             assert_refused(self, recipe, env, says)
 
 
