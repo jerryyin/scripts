@@ -117,7 +117,14 @@ occupancy and MFMA count. `--waves` compiles the opt-in eight-wave kernel instea
 `gluon_dsv41_selected_attention_waves_gfx950`, the launch with `waves=True`; a tree without it says so and exits),
 and the printed `name=` says which kernel was compiled (the eight-wave one also when TokenSpeed's
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
-does not admit the shape).
+does not admit the shape). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+(`attention/dsv41/dense_prefill.py`) as `launch_gluon_dsv41_dense_prefill_gfx950` launches it at `--rows R`
+query tokens (default 2560) x `--heads H` (default 64) x `--width W` selected rows a token (default 640: 128 SWA +
+512 top-k) over a `--kv-rows N`-row BF16 workspace (default 4096; 2,097,152 rows or more is 2 GiB, where a tree
+with the 64-bit row gather compiles it); CPU tensors (zero pages, never touched) pass its device checks, and it
+prints the kernel the launcher picked (`name=`: the 16-head-group `gluon_dsv41_dense_prefill_gfx950`, or for 64
+or 128 heads above width 128 the sparse kernel's K64 tile up to 256 workgroups, else K32) with the same resources
+as `dsv41_selected`.
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
@@ -126,8 +133,8 @@ instruction lines of any two AMDGCN listings (no directives, labels, comments or
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
-`mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s options apply to it only, and
-the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
+`mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
+options apply to them only (and their defaults), and the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
 on the other kernels.
 
 ```bash
@@ -141,6 +148,8 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel dsv41_selected --rows 768 --heads 64 --asm-out selected.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel dsv41_selected --rows 768 --heads 64 --waves --asm-out selected-waves.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel dsv41_dense_prefill --rows 512 --width 128 --kv-rows 2097152 --asm-out dense-prefill-2gib.s
 ```
 
 `compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic

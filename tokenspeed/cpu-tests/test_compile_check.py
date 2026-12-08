@@ -139,6 +139,33 @@ def test_dsv41_selected_options_apply_to_it_only(tmp_path):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--waves"])
 
 
+
+def test_dsv41_dense_prefill_options_apply_to_it_only(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["dsv41_selected", "--width", "640"], ["dsv41_selected", "--kv-rows", "2097152"],
+                 ["stage1", "--width", "128"], ["dsv41_dense_prefill", "--waves"],
+                 ["dsv41_dense_prefill", "--no-rope"], ["dsv41_dense_prefill", "--swa-only"],
+                 ["dsv41_dense_prefill", "--width", "0"], ["dsv41_dense_prefill", "--kv-rows", "-1"],
+                 ["dsv41_dense_prefill", "--rows", "0"], ["dsv41_dense_prefill", "--ep", "8"],
+                 ["dsv41_dense_prefill", "--mnk", "6,5120,4096"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+
+
+def test_dsv41_dense_prefill_defaults_reach_the_compile(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def fake_compile(ts_src, kernel, profile, mnk, config, selected, stage1_tile, ep, capacity, dense_prefill):
+        seen.append((kernel, selected, dense_prefill))
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_dense_prefill"]
+    assert pcc.main(base) == 0
+    assert pcc.main(base + ["--rows", "8192", "--heads", "16", "--width", "128", "--kv-rows", "2097152"]) == 0
+    assert seen == [("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096}),
+                    ("dsv41_dense_prefill", None, {"rows": 8192, "heads": 16, "width": 128, "kv_rows": 2097152})]
+    assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 2
+
 ASM_FACTS = """\t.text
 \t.file\t1 "/t/moe" "decode_stage1.py"
 \t.file\t2 "/t/moe" "decode_common.py"
