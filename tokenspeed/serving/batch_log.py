@@ -152,9 +152,12 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            weights (weights_allocated + draft_weights_allocated, the allocator bytes each weight load added, when the
            static record has them; else weights_loaded + draft_weights_loaded, the driver's free bytes across each load,
            which also hold what loading created outside the allocator; else the memory summary's weights +
-           draft_weights - vmm_weights, which miss weights held outside parameters and buffers) + KV arena + fixed workspaces + CUDA-graph pools (allocated) + PyTorch working
-           memory (allocated less those) + fragmentation (reserved - allocated) + outside the allocator (device used
-           - reserved: Gluon Petit's physical heap and the rest: kernel scratch, communication buffers, the HIP
+           draft_weights - vmm_weights, which miss weights held outside parameters and buffers) + KV arena + fixed
+           workspaces + CUDA-graph pools (allocated) + the rest of what was allocated when serving began (startup_rest:
+           the static record's alloc less those terms, negative when they overlap) + PyTorch working memory since then
+           (working_since_start: allocated less that alloc, exact; without a static record one torch_working term,
+           allocated less the others) + fragmentation (reserved - allocated) + outside the allocator (device used -
+           reserved: Gluon Petit's physical heap and the rest: kernel scratch, communication buffers, the HIP
            context), which sums to device used by construction; allocator retries and OOMs (last values and the
            first step each rose); the --before records before the device-used peak; the watchdog's dumps; and the
            logger's own cost (median and p99 of cost_us and prev_log_us, and the largest-free reads' cost).
@@ -2014,16 +2017,25 @@ def memory_decompose(r, static, peak=False):
     fixed = static.get("fixed_workspace", 0)
     graphs = static.get("graph_pool_allocated", 0)
     petit = static.get("petit_heap_physical", 0)
+    start = static.get("alloc")  # allocated bytes when serving began (MemoryStatic)
     terms = {
         "weights": weights,
         "kv_arena": kv,
         "fixed_workspace": fixed,
         "graph_pools_allocated": graphs,
-        "torch_working": alloc - weights - kv - fixed - graphs,
+    }
+    if start is None:
+        terms["torch_working"] = alloc - weights - kv - fixed - graphs
+    else:
+        # the rest of what was allocated at serving start (negative when the static terms overlap), and what
+        # serving allocated since: the latter is exact whatever the static split
+        terms["startup_rest"] = start - weights - kv - fixed - graphs
+        terms["working_since_start"] = alloc - start
+    terms.update({
         "fragmentation": reserved - alloc,
         "petit_heap_physical": petit,
         "outside_other": used - reserved - petit,
-    }
+    })
     terms["device_used"] = used
     terms["check_sum"] = sum(v for k, v in terms.items() if k not in ("device_used",))
     return terms
