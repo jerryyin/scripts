@@ -22,9 +22,12 @@
 #                        runs a `=== <UTC>` line, a `numa_memfree_kb node0=<kB> node1=<kB> ...` line (MemFree of
 #                        each NUMA node, from GPU_JOB_NUMA_NODES, default /sys/devices/system/node, node*/meminfo;
 #                        `numa_memfree_kb none ...` when it has none), a `numa_filepages_kb node0=<kB> ...` line
-#                        (each node's page cache, FilePages), a `vmstat compact_stall=<n> ...` line (the
-#                        reclaim, compaction and NUMA-balancing counters of GPU_JOB_VMSTAT, default /proc/vmstat,
-#                        that a KFD eviction storm under host reclaim follows; `vmstat none` without it) and
+#                        (each node's page cache, FilePages), a `meminfo_kb MemFree=<kB> MemAvailable=<kB>` line
+#                        (the host's, from GPU_JOB_MEMINFO; `meminfo_kb none` without it), a
+#                        `vmstat compact_stall=<n> ...` line (the reclaim, compaction and NUMA-balancing counters
+#                        of GPU_JOB_VMSTAT, default /proc/vmstat, that a KFD eviction storm under host reclaim
+#                        follows, then every other compact_*, pgmigrate_* and thp_* counter, kcompactd's and
+#                        failed migrations among them; `vmstat none` without it) and
 #                        `gpu-lease status`: the other jobs on the host (ours and other tenants') and the host
 #                        memory they leave, over the whole job, not only at its ends
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv
@@ -85,11 +88,23 @@ numa_filepages() {  # one line: FilePages (kB, the page cache) of every NUMA nod
          END { printf "numa_filepages_kb"; for (i = 0; i <= max; i++) if (i in kb) printf " node%d=%s", i, kb[i]; print "" }' "${files[@]}"
 }
 
-host_vmstat() {  # one line: the reclaim, compaction and NUMA-balancing counters of $vmstat
+host_meminfo() {  # one line: the host's MemFree and MemAvailable (kB) from $meminfo
+    if [ ! -r "$meminfo" ]; then echo "meminfo_kb none (no $meminfo)"; return 0; fi
+    awk '$1 == "MemFree:" || $1 == "MemAvailable:" { v[substr($1, 1, length($1) - 1)] = $2 }
+         END { printf "meminfo_kb"; if ("MemFree" in v) printf " MemFree=%s", v["MemFree"]
+               if ("MemAvailable" in v) printf " MemAvailable=%s", v["MemAvailable"]; print "" }' "$meminfo"
+}
+
+host_vmstat() {  # one line: the reclaim, compaction and NUMA-balancing counters of $vmstat, then every other
+    # compact_*, pgmigrate_* and thp_* counter in the file's order (round 14's r14-soak-base attributed KFD
+    # evictions only with compact_daemon_*, pgmigrate_fail and thp_fault_alloc, which the fixed list lacked)
     if [ ! -r "$vmstat" ]; then echo "vmstat none (no $vmstat)"; return 0; fi
-    awk 'BEGIN { n = split("pgscan_kswapd pgscan_direct pgsteal_kswapd pgsteal_direct compact_stall compact_migrate_scanned compact_isolated pgmigrate_success thp_collapse_alloc numa_pte_updates numa_hint_faults", k, " ") }
+    awk 'BEGIN { n = split("pgscan_kswapd pgscan_direct pgsteal_kswapd pgsteal_direct compact_stall compact_migrate_scanned compact_isolated pgmigrate_success thp_collapse_alloc numa_pte_updates numa_hint_faults", k, " ")
+                 for (i = 1; i <= n; i++) fixed[k[i]] = 1 }
          { v[$1] = $2 }
-         END { printf "vmstat"; for (i = 1; i <= n; i++) if (k[i] in v) printf " %s=%s", k[i], v[k[i]]; print "" }' "$vmstat"
+         !($1 in fixed) && $1 ~ /^(compact_|pgmigrate_|thp_)/ { extra[++m] = $1 }
+         END { printf "vmstat"; for (i = 1; i <= n; i++) if (k[i] in v) printf " %s=%s", k[i], v[k[i]]
+               for (i = 1; i <= m; i++) printf " %s=%s", extra[i], v[extra[i]]; print "" }' "$vmstat"
 }
 
 poll_lease_status() {  # in the background while $child runs; output to lease-status-during.txt
@@ -102,6 +117,7 @@ poll_lease_status() {  # in the background while $child runs; output to lease-st
         echo "=== $(stamp)" >> "$out"
         step numa_memfree numa_memfree
         step numa_filepages numa_filepages
+        step meminfo host_meminfo
         step vmstat host_vmstat
         if [ -x "$lease_bin" ]; then step "gpu-lease status" "$lease_bin" status
         else echo "no gpu-lease at $lease_bin" >> "$out"; fi

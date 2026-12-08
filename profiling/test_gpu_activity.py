@@ -280,6 +280,7 @@ def test_host_mem_joins_counters_to_episodes_bins_and_split() -> None:
         sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
         hm.write_text("".join(blocks))
         during.write_text(f"=== {ts(T + 31)}\nnuma_memfree_kb node0=5242880 node1=6291456\n"
+                          f"meminfo_kb MemFree=20971520 MemAvailable=31457280\n"
                           f"vmstat compact_stall={stall} pgsteal_kswapd={steal + 1}\ngpu 0: free\n  busy 0%\n  pid 4242\n")
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -288,7 +289,8 @@ def test_host_mem_joins_counters_to_episodes_bins_and_split() -> None:
                      "--host-mem", str(during), "--host-lead", "1"])
         ev = json.loads(out.read_text())["windows"][0]["evictions"]
         rows = ga.load_host_mem([str(during)])
-    assert rows[0][1] == {"node0.MemFree": 5242880, "node1.MemFree": 6291456, "compact_stall": 7, "pgsteal_kswapd": 17}
+    assert rows[0][1] == {"node0.MemFree": 5242880, "node1.MemFree": 6291456, "MemFree": 20971520,
+                          "MemAvailable": 31457280, "compact_stall": 7, "pgsteal_kswapd": 17}
     (e,) = ev["episodes"]
     assert e["gpus"] == ["4", "5", "6", "7"]
     # episode (T+4.5, T+5.5] with a 1 s lead: host samples T+2 .. T+6, compact_stall stepped at T+4

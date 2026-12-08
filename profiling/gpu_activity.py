@@ -466,7 +466,8 @@ def load_host_mem(paths):
     """Host memory samples, merged by time: blocks that start with a `=== <UTC>` line, each followed by lines of
     /proc/meminfo (`MemFree:  123 kB`), /sys/devices/system/node/nodeN/meminfo (`Node 0 MemFree:  123 kB`, key
     node0.MemFree), /proc/vmstat (`compact_stall 12`), or board/gpu-job.sh's lease-status-during.txt
-    (`numa_memfree_kb node0=1 node1=2`, `numa_filepages_kb node0=3`, `vmstat compact_stall=1 pgscan_kswapd=2`); in a
+    (`numa_memfree_kb node0=1 node1=2`, `numa_filepages_kb node0=3`, `meminfo_kb MemFree=4 MemAvailable=5`,
+    `vmstat compact_stall=1 pgscan_kswapd=2`); in a
     block of that file the lines after its `vmstat` line (`gpu-lease status`) are skipped, and so are other lines.
     Returns [(t, {key: int})] sorted by t, values as written (kB for the gauges)."""
     rows = {}
@@ -486,7 +487,12 @@ def load_host_mem(paths):
                     continue
                 if cur is None or lease_status:
                     continue
-                if w[0] in ("numa_memfree_kb", "numa_filepages_kb"):
+                if w[0] == "meminfo_kb":
+                    for kv in w[1:]:
+                        k, _, v = kv.partition("=")
+                        if v.isdigit():
+                            cur[k] = int(v)
+                elif w[0] in ("numa_memfree_kb", "numa_filepages_kb"):
                     name = "MemFree" if w[0] == "numa_memfree_kb" else "FilePages"
                     for kv in w[1:]:
                         k, _, v = kv.partition("=")
