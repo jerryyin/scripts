@@ -69,6 +69,40 @@ def test_compile_names_the_tokenspeed_it_needs():
     pcc.require_megamoe_config(UpstreamTest)
 
 
+
+def test_megamoe_config_takes_either_tokenspeed_form():
+    calls = []
+
+    class Branch:  # TokenSpeed 46671ec2c: _megamoe_config(petit_kernel, profile, world_size, max_tokens_per_rank)
+        @staticmethod
+        def _megamoe_config(petit_kernel, profile, world_size, max_tokens_per_rank):
+            calls.append(("branch", petit_kernel, profile, world_size, max_tokens_per_rank))
+
+    class Upstream:  # upstream main from #4071: _megamoe_config(profile, world_size, max_tokens_per_rank)
+        @staticmethod
+        def _megamoe_config(profile, world_size, max_tokens_per_rank):
+            calls.append(("upstream", profile, world_size, max_tokens_per_rank))
+
+    pcc.megamoe_config(Branch, "pk", "prof", 8, 32768)
+    pcc.megamoe_config(Upstream, "pk", "prof", 8, 32768)
+    assert calls == [("branch", "pk", "prof", 8, 32768), ("upstream", "prof", 8, 32768)]
+
+
+def test_stage1_tiles_are_kernels_m64_and_w8():
+    assert pcc.STAGE1_TILES == {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, True)}
+
+
+def test_petit_options_apply_to_petit_kernels_only(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["mxfp8_decode", "--mnk", "6,5120,4096", "--ep", "8"], ["dsv41_selected", "--capacity", "1024"],
+                 ["a4w4_ep_finalize", "--ep", "4"], ["stage2", "--stage1-tile", "m64w8"],
+                 ["combine", "--stage1-tile", "m32"], ["stage1", "--ep", "6"], ["stage1", "--capacity", "0"],
+                 ["stage1", "--stage1-tile", "m64"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+    assert set(pcc.PETIT_KERNELS) == {"stage1", "stage1_n128", "stage2", "stage2_n128", "combine",
+                                      "combine_residual", "trace_ping"}
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"

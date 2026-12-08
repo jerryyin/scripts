@@ -4,6 +4,8 @@ device opened, nothing launched), compare two AMDGCN listings' instruction strea
 resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
+                           [--ep 4|8] [--capacity N]   (Petit kernels only)
+                           [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128 only)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves]   (dsv41_selected only)
   compile_check.py compare A.s B.s
@@ -14,7 +16,10 @@ compile: a stub Triton driver answers JITFunction.run's target queries (hip / gf
 warmup() compiles one specialization; prints compile time, VGPRs, LDS bytes and the instruction count, and
 writes the AMDGCN to --asm-out. KERNEL is one of
   stage1, stage2, combine      Gluon Petit's launches as MegaMoESolutionAdapter.Kernels builds them (stage 1:
-                               one row, external inputs)
+                               one row, external inputs), for the workspace _megamoe_config sizes at --ep E (4 or
+                               8, default 4) and per-rank capacity --capacity N tokens (default 1024); stage 1's
+                               tile is --stage1-tile: m32 (default), m64w4 or m64w8 (Kernels' m64 and w8, the
+                               64-row tile with 4 or 8 warps)
   stage1_n128, stage2_n128     Petit's 32x128 stage-1 / stage-2 tiles (Kernels(n128=True) of
                                TOKENSPEED_PETIT_STAGE1_N128, Kernels(stage2_n128=True) of TOKENSPEED_PETIT_STAGE2_N128)
   combine_residual             Petit's combine with the post add (MegaMoECombineResidual, TOKENSPEED_PETIT_FUSE_POST)
@@ -36,8 +41,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                (selected_waves.py, gluon_dsv41_selected_attention_waves_gfx950) the launcher runs with
                                waves=True, where the tree has it (the tool says so and exits where it does not)
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
-on users/jerryyin/ep4-beats-tp4; upstream main has none; compile says so and exits), the opt-in kernels the
-commits that add them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
+on users/jerryyin/ep4-beats-tp4, with a petit_kernel first argument; upstream main from #4071, a04b9012, on,
+without it; compile says so and exits when the owner test has none), the opt-in kernels the commits that add
+them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
 `mi350_platform` of tokenspeed-kernel/test/conftest.py (evaluated from that file). Run it under
 board/no-gpu/no-gpu-run when another process holds the GPUs.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
@@ -63,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import os
 import re
 import sys
@@ -71,6 +78,7 @@ from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage2", "stage2_n128", "combine", "combine_residual", "trace_ping",
            "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected")
+PETIT_KERNELS = KERNELS[:7]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 
 
 def instructions(asm: str) -> list[str]:
@@ -101,7 +109,7 @@ def compare_dirs(old: Path, new: Path) -> dict:
 # which the owner test re-exports (added by TokenSpeed 46671ec2c, "Size Gluon Petit's per-rank token
 # capacity from the server", on branch users/jerryyin/ep4-beats-tp4 of jerryyin/tokenspeed).
 NEEDS_TOKENSPEED = ("a TokenSpeed whose tokenspeed_kernel.ops.moe.gluon has _megamoe_config (46671ec2c and later on "
-                    "users/jerryyin/ep4-beats-tp4; upstream main has none)")
+                    "users/jerryyin/ep4-beats-tp4; upstream main from #4071, a04b9012, on)")
 
 
 def require_megamoe_config(test_module) -> None:
@@ -111,7 +119,19 @@ def require_megamoe_config(test_module) -> None:
                          f"{test_module.__file__} imports none")
 
 
-def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None):
+def megamoe_config(t, pk, prof, ep: int, capacity: int):
+    """The owner test's _megamoe_config at EP `ep` and per-rank capacity `capacity`: TokenSpeed 46671ec2c's
+    (petit_kernel, profile, ep, capacity) form, or upstream main's (profile, ep, capacity) from #4071 on."""
+    if "petit_kernel" in inspect.signature(t._megamoe_config).parameters:
+        return t._megamoe_config(pk, prof, ep, capacity)
+    return t._megamoe_config(prof, ep, capacity)
+
+
+STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, True)}
+
+
+def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
+                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -133,14 +153,15 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     from lib.moe.rocm.mega_moe import mega_moe_two_stage_kernel as K
     prof = {"dsv41_flash": t._DSV41_FLASH_PROFILE, "dsv41_flash_dspark": t._DSV41_FLASH_DSPARK_PROFILE}[profile]
     require_megamoe_config(t)
-    config = t._megamoe_config(pk, prof, 4, 1024)
+    config = megamoe_config(t, pk, prof, ep, capacity)
     adapter = mod._MegaMoESolution(config._solution_id_for_tokens(1))
     hidden = adapter.Config.kHiddenSize
     u8 = lambda n: torch.empty(n, dtype=torch.uint8)  # noqa: E731
     bf = lambda *s: torch.empty(*s, dtype=torch.bfloat16)  # noqa: E731
     t0 = time.time()
     if kernel.startswith("stage1"):
-        s1, _, _ = adapter.Kernels(True, False, False, True, **({"n128": True} if kernel == "stage1_n128" else {}))
+        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True,
+                                   **({"n128": True} if kernel == "stage1_n128" else {}))
         k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, u8(64), u8(64), u8(64), s1,
                                    num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
@@ -160,7 +181,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                                     num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     asm = k.asm["amdgcn"]
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
-    return asm, {"kernel": kernel, "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
+    return asm, {"kernel": kernel, "ep": ep, "capacity": capacity,
+                 **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}),
+                 "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
 
@@ -415,6 +438,12 @@ def main(argv=None) -> int:
     c.add_argument("--kernel", required=True, choices=KERNELS)
     c.add_argument("--profile", default="dsv41_flash", choices=("dsv41_flash", "dsv41_flash_dspark"))
     c.add_argument("--asm-out", default=None)
+    c.add_argument("--stage1-tile", choices=tuple(STAGE1_TILES),
+                   default=None, help="stage1, stage1_n128: the stage-one tile (Kernels' m64, w8): m32 (default), "
+                   "m64w4 or m64w8")
+    c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
+    c.add_argument("--capacity", type=int, default=None,
+                   help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
     c.add_argument("--mnk", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
                    help="mxfp8_decode: M,N,K")
     c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
@@ -481,10 +510,17 @@ def main(argv=None) -> int:
                  f"not {a.kernel}")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
+    if a.kernel not in PETIT_KERNELS and (a.ep is not None or a.capacity is not None):
+        ap.error(f"--ep and --capacity apply to the Petit kernels ({', '.join(PETIT_KERNELS)}) only, not {a.kernel}")
+    if not a.kernel.startswith("stage1") and a.stage1_tile is not None:
+        ap.error(f"--stage1-tile applies to --kernel stage1 or stage1_n128 only, not {a.kernel}")
+    if a.capacity is not None and a.capacity < 1:
+        ap.error("--capacity must be positive")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  "waves": a.waves} if a.kernel == "dsv41_selected" else None)
-    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected)
+    asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
+                               a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
