@@ -304,6 +304,12 @@
 #   RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S default (120) | S > 0 -> --memory-watchdog-min-interval-s S after the
 #                          watchdog's flags: seconds between dumps while free memory stays low. Refused without
 #                          RECIPE_MEMORY_WATCHDOG_GIB. Named memory_watchdog_min_interval_s=S
+#   RECIPE_MEMORY_WATCHDOG_HISTORY default (python: each allocation's Python stack, the last 100,000 events) |
+#                          python | all | off -> --memory-watchdog-history-stacks python|all, or for off
+#                          --memory-watchdog-history-entries 0 (no history: dumps hold the segments, not who allocated
+#                          them, and allocations pay nothing), after the watchdog's flags. Recording a stack costs every
+#                          allocation (eager prefill steps make thousands). Refused without RECIPE_MEMORY_WATCHDOG_GIB.
+#                          Named memory_watchdog_history=V
 #   RECIPE_KVSTORE         off (default: the baseline's --disable-kvstore --kvstore-ratio 0) | R > 0 -> drops
 #                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
 #                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
@@ -1029,13 +1035,13 @@ recipe_apply_observability_variant() {
 }
 
 # recipe_memory_records_variant: RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB,
-# RECIPE_MEMORY_WATCHDOG_DIR and RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S (see the header), called by
+# RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S and RECIPE_MEMORY_WATCHDOG_HISTORY (see the header), called by
 # recipe_apply_observability_variant: appends their flags to its engine array and their items to RECIPE_VARIANT_OBS
 # (the directory to RECIPE_VARIANT_OBS_RECORD). All unset adds nothing.
 recipe_memory_records_variant() {
   local log="${RECIPE_MEMORY_LOG:-off}" largest="${RECIPE_MEMORY_LOG_LARGEST_FREE:-default}"
   local gib="${RECIPE_MEMORY_WATCHDOG_GIB:-off}" dir="${RECIPE_MEMORY_WATCHDOG_DIR:-}"
-  local interval="${RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S:-default}"
+  local interval="${RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S:-default}" history="${RECIPE_MEMORY_WATCHDOG_HISTORY:-default}"
   case "${log}" in
     off)
       [[ "${largest}" == default ]] ||
@@ -1055,6 +1061,8 @@ recipe_memory_records_variant() {
     [[ -z "${dir}" ]] || recipe_die "RECIPE_MEMORY_WATCHDOG_DIR=${dir}: needs RECIPE_MEMORY_WATCHDOG_GIB"
     [[ "${interval}" == default ]] ||
       recipe_die "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S=${interval}: needs RECIPE_MEMORY_WATCHDOG_GIB"
+    [[ "${history}" == default ]] ||
+      recipe_die "RECIPE_MEMORY_WATCHDOG_HISTORY=${history}: needs RECIPE_MEMORY_WATCHDOG_GIB"
     return 0
   fi
   [[ "${gib}" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v g="${gib}" 'BEGIN { exit !(g > 0) }' ||
@@ -1070,6 +1078,13 @@ recipe_memory_records_variant() {
     engine+=(--memory-watchdog-min-interval-s "${interval}")
     RECIPE_VARIANT_OBS+=("memory_watchdog_min_interval_s=${interval}")
   fi
+  case "${history}" in
+    default) ;;
+    python | all) engine+=(--memory-watchdog-history-stacks "${history}") ;;
+    off) engine+=(--memory-watchdog-history-entries 0) ;;
+    *) recipe_die "RECIPE_MEMORY_WATCHDOG_HISTORY=${history}: expected default, python, all or off" ;;
+  esac
+  [[ "${history}" == default ]] || RECIPE_VARIANT_OBS+=("memory_watchdog_history=${history}")
 }
 
 # Expert-placement variants (see the header): RECIPE_VARIANT_PLACEMENT holds the variant items, named last.
