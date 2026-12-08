@@ -268,4 +268,10 @@ rc=0; TESTS_JOB_REAP_GRACE=x "$here/tests-job.sh" "$t/o6" "$t/ts" test/test_one.
 [ "$rc" -eq 2 ] && [ ! -e "$t/o6" ] || fail "a bad TESTS_JOB_REAP_GRACE was not refused (exit $rc)"
 # tests-job.sh is one main function run by its last line (a rewrite while a job runs cannot reach it)
 [ "$(tail -n 1 "$here/tests-job.sh")" = 'main "$@"; exit' ] || fail "tests-job.sh does not end with main \"\$@\"; exit"
+# TESTS_JOB_MASTER_PORT: a static rendezvous on that loopback port, logged; a bad value exits 2 at once
+TESTS_JOB_MASTER_PORT=41017 "$here/tests-job.sh" --torchrun 4 "$t/mp" "$t/ts" test/test_dist.py >/dev/null
+grep -q "^torchrun cwd=tokenspeed-kernel hip=0,1,2,3 args=--nnodes=1 --nproc_per_node=4 --master-addr=127.0.0.1 --master-port=41017 -m pytest -q -p no:cacheprovider -rs test/test_dist.py\$" "$t/mp/test_dist.np4.log" || fail "master port argv: $(cat "$t/mp/test_dist.np4.log")"
+grep -q '^rendezvous: static 127.0.0.1:41017$' "$t/mp/test_dist.np4.log" || fail "master port log: $(cat "$t/mp/test_dist.np4.log")"
+rc=0; TESTS_JOB_MASTER_PORT=x "$here/tests-job.sh" --torchrun 4 "$t/mpx" "$t/ts" test/test_dist.py 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "a bad TESTS_JOB_MASTER_PORT was not refused (exit $rc)"
 echo "test_tests_job.sh: all passed"
