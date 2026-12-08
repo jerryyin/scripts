@@ -47,7 +47,11 @@ idle: `--tokens 1024 --active-ranks 1`). Petit holds at most 1024 tokens per ran
 by default; larger counts are rejected. From TokenSpeed 46671ec2 the server sizes the capacity from its
 chunk (`ServerArgs.gluon_petit_max_tokens_per_rank()`, EP4 up to 7,808) and passes it in the MoE plan as
 `gluon_petit_max_tokens_per_rank`; `--capacity N` does the same here (asserting the layer state holds N),
-so `--tokens 1024,2048,3072,4096 --capacity 4096` times calls above 1024 rows.
+so `--tokens 1024,2048,3072,4096 --capacity 4096` times calls above 1024 rows. From upstream TokenSpeed #4071
+(a04b9012) every Petit plan carries `persistent_max_num_tokens_per_gpu`, which sizes the workspace (the test's
+`_make_plan` sets it to the largest capacity that fits, or `PETIT_MAX_TOKENS_PER_RANK`); on such a plan
+`--capacity N` sets that field instead and asserts the workspace's `MegaMoeConfig.max_tokens_per_rank` is N, and
+the default leaves the test's value (recorded with the plan in the JSON).
 
 **Petit's launch choices.** Per call Petit picks a producer geometry (`cta56`, `cta64`, `cta128`,
 `cta192`: the dispatch's producer blocks, `_select_mega_moe_producer_geometry`) and a stage-1 tile
