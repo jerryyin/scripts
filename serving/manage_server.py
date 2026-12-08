@@ -27,7 +27,8 @@ configuration's clients, on the same load, their --measure-tool / --measure-resu
 own); run --require-tokenspeed-commit SHA / --require-clean-tokenspeed
 refuse to start (status tokenspeed-source-refused, nothing started) unless --tokenspeed-source is at SHA / has no
 change, recorded in run.json tokenspeed_source_check (with --config they are passed into the run, so an emitted
-job checks when it executes); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
+job checks when it executes), and unless the server imports that checkout's tokenspeed and compiled packages built
+from it (TREE_CHECK_RULE, run.json tokenspeed_tree_check); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
 and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
 acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
 
@@ -2266,6 +2267,12 @@ def installed_tokenspeed_build(ts_bin: str | None) -> dict | None:
 
 
 SOURCE_CHANGES_LISTED = 20  # changed paths listed in tokenspeed_source_check (all are counted)
+TREE_CHECK_RULE = (
+    "with --require-tokenspeed-commit/--require-clean-tokenspeed: the tokenspeed package is imported from "
+    "--tokenspeed-source's checkout (the first PYTHONPATH entry holding tokenspeed/, else the installed build's "
+    "checkout), and the installed compiled packages were built at its HEAD or at a commit whose compiled "
+    "directories are the same; else the run is refused (run.json tokenspeed_tree_check)"
+)
 
 
 def tokenspeed_source_check(source: Path, commit: str | None, clean: bool) -> dict:
@@ -2301,6 +2308,65 @@ def tokenspeed_source_check(source: Path, commit: str | None, clean: bool) -> di
         "status": "refused" if reasons else "ok",
         "reasons": reasons,
     }
+
+
+COMPILED_TOKENSPEED = ("tokenspeed-scheduler", "tokenspeed-engine")  # tokenspeed/install.sh's compiled packages
+
+
+def imported_tree_check(source: Path, entries: list[dict], build: dict | None) -> dict:
+    """Whether the server imports the TokenSpeed that --tokenspeed-source names (TREE_CHECK_RULE).
+
+    The Python package `tokenspeed` comes from the first PYTHONPATH entry holding tokenspeed/__init__.py (an
+    overlay tree), else from the installed build's checkout (install.sh's editable install, its stamp's
+    "checkout"); that checkout must be the source's. The compiled packages always come from the installed build:
+    when its stamp's head is not the source's HEAD, the compiled directories must not differ between the two.
+    Status "ok", "refused" with the reasons, or "not-applicable" (no ts: a reference engine's recipe). Round 14
+    (run 20261207T200931Z-24baf0f98d) checked this by hand in every lane, and a run could pass
+    --require-tokenspeed-commit while the system Python imported another tree."""
+    top = subprocess.run(["git", "-C", str(source), "--no-optional-locks", "rev-parse", "--show-toplevel", "HEAD"],
+                         capture_output=True, text=True)
+    record: dict = {"rule": TREE_CHECK_RULE, "source": str(source.resolve()), "provider": None, "provider_checkout": None,
+                    "build_checkout": (build or {}).get("checkout"), "build_head": (build or {}).get("head"),
+                    "status": "ok", "reasons": []}
+    reasons: list[str] = record["reasons"]
+    if build is None:
+        record["status"] = "not-applicable"
+        return record
+    if top.returncode != 0:
+        reasons.append(f"{source} is not a git checkout: {top.stderr.strip()}")
+        record["status"] = "refused"
+        return record
+    checkout, head = top.stdout.split()
+    checkout = str(Path(checkout).resolve())
+    overlay = next((entry for entry in entries
+                    if entry.get("exists") and (Path(entry["path"]) / "tokenspeed" / "__init__.py").is_file()), None)
+    if overlay is not None:
+        record.update(provider=f"PYTHONPATH {overlay['path']}", provider_checkout=overlay.get("checkout"))
+    else:
+        record.update(provider="installed build", provider_checkout=build.get("checkout"))
+    provider_checkout = record["provider_checkout"]
+    if not provider_checkout:
+        reasons.append(f"the tokenspeed package's tree ({record['provider']}) names no git checkout"
+                       + (f": {build['reason']}" if overlay is None and build.get("reason") else ""))
+    elif str(Path(provider_checkout).resolve()) != checkout:
+        reasons.append(f"the server imports tokenspeed from {provider_checkout} ({record['provider']}), "
+                       f"not from --tokenspeed-source {checkout}")
+    built = build.get("head")
+    if not built:
+        reasons.append("the installed build has no stamp (tokenspeed/install.sh), so its compiled packages' commit "
+                       "is unknown" + (f": {build['reason']}" if build.get("reason") else ""))
+    elif built != head:
+        compiled = [d for d in build.get("compiled") or COMPILED_TOKENSPEED]
+        diff = subprocess.run(["git", "-C", checkout, "--no-optional-locks", "diff", "--quiet", built, head, "--",
+                               *compiled], capture_output=True, text=True)
+        if diff.returncode != 0:
+            reasons.append(f"the compiled packages were built at {built}, whose {', '.join(compiled)} differ from "
+                           f"--tokenspeed-source's HEAD {head} (or {built} is not in that checkout): reinstall")
+    if build.get("compiled_changes"):
+        reasons.append(f"the compiled packages were built from a tree with {len(build['compiled_changes'])} "
+                       "uncommitted change(s) in them")
+    record["status"] = "refused" if reasons else "ok"
+    return record
 
 
 def _kv_capacity(args: argparse.Namespace, summary: dict, capacity: dict) -> dict:
@@ -2506,10 +2572,12 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
             args.tokenspeed_source, required_commit, bool(args.require_clean_tokenspeed)
         )
         summary["tokenspeed_source_check"] = check
-        if check["status"] != "ok":
+        tree = imported_tree_check(args.tokenspeed_source, summary["pythonpath_entries"], summary["tokenspeed_build"])
+        summary["tokenspeed_tree_check"] = tree
+        if check["status"] != "ok" or tree["status"] == "refused":
             summary.update(
                 status="tokenspeed-source-refused",
-                error="; ".join(check["reasons"]),
+                error="; ".join(check["reasons"] + tree["reasons"]),
                 stop={"skipped": "not started: TokenSpeed source refused"},
                 points=[],
                 finished_at=utc_now(),
