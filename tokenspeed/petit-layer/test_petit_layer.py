@@ -379,6 +379,86 @@ def test_load_step_timing_keeps_records_in_memory(tmp_path) -> None:
     assert len(st.SOURCE_SHA256) == 64
 
 
+
+class _FakeClock:
+    """A device timeline for the step-timing writer's events: record() stamps the current time, and a replay of a
+    marked graph re-records the graph's marker events (as a captured graph's event nodes are) 101 and 102 after
+    its start, then ends 3 later."""
+
+    def __init__(self):
+        self.now = 0
+        clock = self
+
+        class Event:
+            def __init__(self, enable_timing=False, external=False):
+                self.t = None
+
+            def record(self, stream=None):
+                self.t = clock.now
+
+            def query(self):
+                return self.t is not None
+
+            def synchronize(self):
+                pass
+
+            def elapsed_time(self, other):
+                return other.t - self.t
+        self.cuda = type("cuda", (), {"Event": Event})
+
+
+class _FakeMarkedGraph:
+    def __init__(self, clock, pool):
+        self.clock, self.pool, self.replays = clock, pool, 0
+
+    def replay(self):
+        self.replays += 1
+        self.clock.now += 100
+        for i, ev in enumerate(self.pool):
+            ev.t = self.clock.now + 1 + i
+        self.clock.now += 3
+
+
+def _marked_writer(tmp_path):
+    st = petit_layer.load_step_timing(str(tmp_path / "st"))
+    clock = _FakeClock()
+    st.torch = clock  # the writer's events (torch.cuda.Event) on the fake timeline
+    pool = [clock.cuda.Event() for _ in range(2)]
+    graph = _FakeMarkedGraph(clock, pool)
+    seq = st._Seq(0, pool, None)
+    seq.names = ["0:petit.s1", "0:petit.s2"]
+    st._S.seqs[id(graph)] = seq
+    return st, graph
+
+
+def test_stages_graph_harvests_every_sample_with_its_own_timing_points(tmp_path) -> None:
+    pytest.importorskip("torch")
+    st, graph = _marked_writer(tmp_path)
+    steps = petit_layer.sample_marked_replays(st, graph, 20)
+    # every sampled replay is written (r15: "--stages graph: 19 of 20 calls harvested" at TokenSpeed 579ca8fb),
+    # each with its own replay's points (101, 102 after its begin), read before the next replay re-records them
+    assert len(steps) == 20 and graph.replays == 40
+    assert [r["t"] for r in steps] == [[101, 102]] * 20
+    assert st.RECORDS == [] and st._S.pending == []
+    # a second block starts clean: nothing of the first is left to be counted in it
+    assert len(petit_layer.sample_marked_replays(st, graph, 3)) == 3
+
+
+def test_step_timing_harvest_alone_keeps_the_last_sample(tmp_path) -> None:
+    # why sample_marked_replays does not call the writer's _harvest(): it keeps the open (last) sampled step
+    pytest.importorskip("torch")
+    st, graph = _marked_writer(tmp_path)
+    for _ in range(3):
+        st._harvest()
+        graph.replay()
+        token = st.before_replay(graph)
+        graph.replay()
+        st.after_replay(token)
+    st._harvest()
+    steps = [r for r in st.RECORDS if r.get("type") == "step"]
+    assert len(steps) == 2 and len(st._S.pending) == 1
+    assert [r["t"] for r in steps] == [[204, 205]] * 2  # the next, unsampled replay's points
+
 def test_stage_table_per_rank_and_max() -> None:
     def cell(scale):
         net = {n: scale * (i + 1) * 1e-3 for i, n in enumerate(petit_layer.STAGES)}
