@@ -39,7 +39,11 @@ the ranks' gaps joined into stalls, per stall the evicted ms per GPU inside it a
 it, the episode classes and when the first eviction began against the stall's start, and per GPU the evicted ms
 inside stalls, in the leads and elsewhere: whether evictions precede, coincide with or follow the stalls. KFD adds
 an eviction's duration to evicted_ms when the queues are restored, so an interval's growth is evictions that ended in
-it (a 9 s eviction shows as one 9 s step at its end). Which
+it (a 9 s eviction shows as one 9 s step at its end). --host-mem HOSTMEM (repeatable; `=== <UTC>` blocks of
+/proc/meminfo, node*/meminfo and /proc/vmstat lines, or board/gpu-job.sh's lease-status-during.txt) adds to each
+episode (and the --host-lead s before it) and each bin the host counters' increases (compaction, THP, migration,
+reclaim, NUMA) and the minimum free memory per node, and to the summary each counter's rate in the episodes against
+elsewhere: whether the evictions follow host memory management. Which
 process holds the memory (server, holder, foreign KFD PIDs) is serving/gpu_admission.py memory's job.
 
   gpu_activity.py --samples load/samples.jsonl --samples measure/samples.jsonl \\
@@ -455,12 +459,126 @@ def stall_evictions(stalls, intervals, episodes, lead_s=10.0, gpus=()):
     return {"stalls": rows, "summary": summary}
 
 
+HOST_GAUGES = ("MemFree", "MemAvailable", "FilePages")
+
+
+def load_host_mem(paths):
+    """Host memory samples, merged by time: blocks that start with a `=== <UTC>` line, each followed by lines of
+    /proc/meminfo (`MemFree:  123 kB`), /sys/devices/system/node/nodeN/meminfo (`Node 0 MemFree:  123 kB`, key
+    node0.MemFree), /proc/vmstat (`compact_stall 12`), or board/gpu-job.sh's lease-status-during.txt
+    (`numa_memfree_kb node0=1 node1=2`, `numa_filepages_kb node0=3`, `vmstat compact_stall=1 pgscan_kswapd=2`); in a
+    block of that file the lines after its `vmstat` line (`gpu-lease status`) are skipped, and so are other lines.
+    Returns [(t, {key: int})] sorted by t, values as written (kB for the gauges)."""
+    rows = {}
+    for path in paths:
+        cur, lease_status = None, False
+        with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as f:
+            for line in f:
+                w = line.split()
+                if not w:
+                    continue
+                if w[0] == "===" and len(w) >= 2:
+                    try:
+                        cur = rows.setdefault(parse_iso(w[1]), {})
+                    except ValueError:
+                        cur = None
+                    lease_status = False
+                    continue
+                if cur is None or lease_status:
+                    continue
+                if w[0] in ("numa_memfree_kb", "numa_filepages_kb"):
+                    name = "MemFree" if w[0] == "numa_memfree_kb" else "FilePages"
+                    for kv in w[1:]:
+                        k, _, v = kv.partition("=")
+                        if k.startswith("node") and v.isdigit():
+                            cur[f"{k}.{name}"] = int(v)
+                elif w[0] == "vmstat":
+                    for kv in w[1:]:
+                        k, _, v = kv.partition("=")
+                        if v.isdigit():
+                            cur[k] = int(v)
+                    lease_status = True  # gpu-job.sh writes `gpu-lease status` after it: not host counters
+                elif w[0] == "Node" and len(w) >= 4 and w[1].isdigit() and w[2].endswith(":") and w[3].isdigit():
+                    cur[f"node{w[1]}.{w[2][:-1]}"] = int(w[3])
+                elif len(w) >= 2 and w[1].isdigit() and (w[0].endswith(":") or len(w) == 2):
+                    cur[w[0].rstrip(":")] = int(w[1])
+    return sorted(rows.items())
+
+
+def _host_gauge(key):
+    return key.rsplit(".", 1)[-1] in HOST_GAUGES
+
+
+def _host_series(rows):
+    """{key: ([t], [value])} over the host samples that carry the key: two sources sampled apart (a 5 s sampler and
+    gpu-job.sh's) each keep their own series, so a key one source lacks never pairs a sample of the other."""
+    out = {}
+    for t, r in rows:
+        for k, v in r.items():
+            ts, vs = out.setdefault(k, ([], []))
+            ts.append(t)
+            vs.append(v)
+    return out
+
+
+def host_span(rows, a, b):
+    """The host counters over [a, b], per key from the last sample carrying it at or before a (else its first) to its
+    first at or after b (else its last): per counter the increase (delta) and per gauge (MemFree, MemAvailable,
+    FilePages, also per NUMA node) the minimum over those samples in GiB (min_gib); from_utc/to_utc/span_s are the
+    widest bracket over the keys. None without samples."""
+    if not rows:
+        return None
+    delta, gmin, lo, hi = {}, {}, None, None
+    for k, (ts, vs) in sorted(_host_series(rows).items()):
+        i = max((n for n, t in enumerate(ts) if t <= a), default=0)
+        j = max(i, min((n for n, t in enumerate(ts) if t >= b), default=len(ts) - 1))
+        lo = ts[i] if lo is None else min(lo, ts[i])
+        hi = ts[j] if hi is None else max(hi, ts[j])
+        if _host_gauge(k):
+            gmin[k] = min(vs[i:j + 1])
+        else:
+            delta[k] = vs[j] - vs[i]
+    return {"from_utc": _utc(lo), "to_utc": _utc(hi), "span_s": round(hi - lo, 3), "delta": delta,
+            "min_gib": {k: round(v / (1 << 20), 2) for k, v in sorted(gmin.items())}}
+
+
+def host_split(rows, episodes, t0, t1, lead_s=10.0):
+    """Per host counter, its increase over the intervals between consecutive samples carrying it inside [t0, t1]
+    that overlap an eviction episode or the lead_s seconds before it ('episodes') against the other intervals
+    ('elsewhere'), with the seconds each covers (over the counter's own samples) and the rates per second: whether
+    a counter moves with the evictions. episode_s/elsewhere_s are those of the most sampled counter."""
+    spans = [(e["t0"] - lead_s, e["t1"]) for e in episodes]
+    counters, top = {}, (0, 0.0, 0.0)
+    for k, (ts, vs) in sorted(_host_series(rows).items()):
+        if _host_gauge(k):
+            continue
+        d, sec, n = {"episodes": 0, "elsewhere": 0}, {"episodes": 0.0, "elsewhere": 0.0}, 0
+        for ta, tb, va, vb in zip(ts, ts[1:], vs, vs[1:]):
+            if tb <= t0 or ta >= t1:
+                continue
+            side = "episodes" if any(ta < b and tb > a for a, b in spans) else "elsewhere"
+            d[side] += vb - va
+            sec[side] += tb - ta
+            n += 1
+        if n > top[0]:
+            top = (n, sec["episodes"], sec["elsewhere"])
+        counters[k] = {"episodes": d["episodes"], "elsewhere": d["elsewhere"],
+                       "episodes_per_s": round(d["episodes"] / sec["episodes"], 4) if sec["episodes"] else None,
+                       "elsewhere_per_s": round(d["elsewhere"] / sec["elsewhere"], 4) if sec["elsewhere"] else None}
+    return {"lead_s": lead_s, "episode_s": round(top[1], 3), "elsewhere_s": round(top[2], 3), "counters": counters}
+
+
 def eviction_report(samples, t0, t1, own, bin_s=300.0, full_bytes=None, co_gpus=4, join_s=1.0,
-                    stalls=None, lead_s=10.0):
+                    stalls=None, lead_s=10.0, host=None, host_lead_s=10.0):
     """--eviction-timeline for one window [t0, t1]: the eviction intervals' episodes with their classes, the
-    per-GPU summary by class and by GPU set, bins of bin_s seconds and, given stalls, the stall table."""
+    per-GPU summary by class and by GPU set, bins of bin_s seconds and, given stalls, the stall table; given host
+    memory samples (load_host_mem), each episode's host counters over it and the host_lead_s s before it, each
+    bin's, and the summary's host split (host_split)."""
     ivs = eviction_intervals(samples, t0, t1, own)
     eps = eviction_episodes(ivs, join_s, co_gpus, full_bytes)
+    if host:
+        for e in eps:
+            e["host"] = host_span(host, e["t0"] - host_lead_s, e["t1"])
     gpus = sorted({g for s in samples for g in s.get("busy", {})}, key=int)
     out = {"vram_full_gib": round(full_bytes / (1 << 30), 3), "co_gpus": co_gpus, "join_s": join_s, "bin_s": bin_s,
            "episodes": [{k: v for k, v in e.items() if k not in ("t0", "t1")} for e in eps],
@@ -471,6 +589,10 @@ def eviction_report(samples, t0, t1, own, bin_s=300.0, full_bytes=None, co_gpus=
             for g, v in b[src].items():
                 agg[g] = agg.get(g, 0) + v if key == "full_samples" else max(agg.get(g, 0), v)
         out["summary"][key] = dict(sorted(agg.items(), key=lambda kv: int(kv[0])))
+    if host:
+        for k, b in enumerate(out["bins"]):
+            b["host"] = host_span(host, t0 + k * bin_s, min(t1, t0 + (k + 1) * bin_s))
+        out["summary"]["host"] = host_split(host, eps, t0, t1, host_lead_s)
     if stalls is not None:
         sel = [s for s in stalls if t0 <= s["t0"] and s["t1"] <= t1]  # both lines of a gap in the window
         out["stall_table"] = stall_evictions(sel, ivs, eps, lead_s, gpus)
@@ -526,9 +648,27 @@ def eviction_lines(label, rep, top=12):
                    (f" | stalls {b['stalls']} {b['stall_s']:.1f}s" if "stalls" in b else "") +
                    (f" | running {b['log']['running_median']} queue {b['log']['queue_median']} kv "
                     f"{b['log']['kv_active_share_median']} decode-lines {b['log']['decode_line_share']}" if "log" in b else ""))
+    hs = rep["summary"].get("host")
+    moving = [k for k, c in hs["counters"].items() if c["episodes"] or c["elsewhere"]] if hs else []
+
+    def host_cells(h):
+        if not h:
+            return ""
+        d = " ".join(f"{k}={h['delta'][k]}" for k in moving if h["delta"].get(k))
+        g = " ".join(f"{k}={v:.1f}" for k, v in h["min_gib"].items())
+        return f" | host {h['from_utc'][11:19]}-{h['to_utc'][11:19]} {d or 'no counter moved'} | min GiB {g}"
+    if hs:
+        for b in rep["bins"]:
+            out.append(f"   host bin {b['start_utc'][11:19]}{host_cells(b.get('host'))}")
     for e in sorted(rep["episodes"], key=lambda e: -sum(e["ms"].values()))[:top]:
         out.append(f"   episode {e['start_utc'][11:23]} {e['span_s']:.1f}s gpus {','.join(e['gpus'])} " +
-                   " ".join(f"g{g}={v / 1000:.2f}s/{e['class'][g]}" for g, v in e["ms"].items()))
+                   " ".join(f"g{g}={v / 1000:.2f}s/{e['class'][g]}" for g, v in e["ms"].items()) +
+                   host_cells(e.get("host")))
+    if hs:
+        out.append(f"   host split (episodes with {hs['lead_s']:.0f} s lead: {hs['episode_s']:.0f} s, elsewhere "
+                   f"{hs['elsewhere_s']:.0f} s): " + ("; ".join(
+                       f"{k} {c['episodes']} ({c['episodes_per_s']}/s) vs {c['elsewhere']} ({c['elsewhere_per_s']}/s)"
+                       for k, c in hs["counters"].items() if k in moving) or "no counter moved"))
     st = rep.get("stall_table")
     if st:
         s = st["summary"]
@@ -598,10 +738,17 @@ def main(argv=None):
                     help="--eviction-timeline: batch_log.py pressure --json run with one window per bin of window "
                          "LABEL (repeatable); adds the running and queue medians, KV active share and decode-line "
                          "share to each bin")
+    ap.add_argument("--host-mem", action="append", default=[], metavar="HOSTMEM",
+                    help="--eviction-timeline: host memory samples (repeatable; `=== UTC` blocks of /proc/meminfo, "
+                         "node*/meminfo and /proc/vmstat lines, or board/gpu-job.sh's lease-status-during.txt); adds "
+                         "each episode's and bin's counter increases and minimum free memory, and the counters' "
+                         "rates in episodes against elsewhere")
+    ap.add_argument("--host-lead", type=float, default=10.0, metavar="S",
+                    help="--host-mem: seconds before an episode counted with it (default 10)")
     ap.add_argument("--out-json", required=True)
     a = ap.parse_args(argv)
-    if (a.stalls or a.vram_full_gib is not None or a.log_pressure) and a.eviction_timeline is None:
-        ap.error("--stalls, --vram-full-gib and --log-pressure need --eviction-timeline")
+    if (a.stalls or a.vram_full_gib is not None or a.log_pressure or a.host_mem) and a.eviction_timeline is None:
+        ap.error("--stalls, --vram-full-gib, --log-pressure and --host-mem need --eviction-timeline")
     if a.eviction_timeline is not None and a.eviction_timeline <= 0:
         ap.error("--eviction-timeline BIN_S must be > 0")
     if a.vram_timeline is not None and a.vram_timeline <= 0:
@@ -635,9 +782,11 @@ def main(argv=None):
                 ap.error(f"--log-pressure {spec!r}: no --window {label}")
             with open(path) as fh:
                 pressure[label] = json.load(fh)
+        host = load_host_mem(a.host_mem) if a.host_mem else None
         for w in res["windows"]:
             w["evictions"] = eviction_report(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), own,
-                                             a.eviction_timeline, full, a.co_evict_gpus, 1.0, stalls, a.stall_lead)
+                                             a.eviction_timeline, full, a.co_evict_gpus, 1.0, stalls, a.stall_lead,
+                                             host, a.host_lead)
             if w["label"] in pressure:
                 join_log_pressure(w["evictions"]["bins"], pressure[w["label"]])
             extra += eviction_lines(w["label"], w["evictions"])

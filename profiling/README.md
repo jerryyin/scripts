@@ -25,7 +25,7 @@ profiling/
 ├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, host memory counters (pytest)
 ```
 
 ## Files
@@ -116,7 +116,12 @@ profiling/
   episodes by GPU set, bins of BIN_S s (evicted s, VRAM max, samples at full, GTT max, and with `--log-pressure`
   the `tokenspeed/serving/batch_log.py pressure --json` running/queue medians, KV share and decode-line share of
   the same bins) and, with `tokenspeed/serving/batch_log.py line-gaps --out-json` stalls, per stall the evicted
-  ms inside it and in its lead, and per GPU the evicted ms inside stalls, in leads and elsewhere.
+  ms inside it and in its lead, and per GPU the evicted ms inside stalls, in leads and elsewhere. `--host-mem
+  HOSTMEM` (repeatable, with `--eviction-timeline`; `=== <UTC>` blocks of `/proc/meminfo`, `node*/meminfo` and
+  `/proc/vmstat` lines, or `board/gpu-job.sh`'s `lease-status-during.txt`, whose `gpu-lease status` lines are
+  skipped) adds to each episode (with the `--host-lead S` seconds before it, default 10) and each bin the host
+  counters' increases (compaction, THP, migration, reclaim, NUMA) and the minimum free memory per node, and to the
+  summary each counter's rate in the episodes against elsewhere: whether the evictions follow host memory management.
 - `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
   [--native | --nonblocking] --out STACKS.jsonl` — where a running program's host side is: every interval
   it runs `py-spy dump --json` on every process of the process groups (rescanned each sample, so ranks that
