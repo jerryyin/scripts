@@ -1127,7 +1127,10 @@ PLACEMENT_RULE = (
     "absent from its pre-window sample; at its last sample, i.e. readiness; a measurement window: in every "
     "sample; in either window, when no own process has /dev/kfd open at its last sample (a load that failed, a "
     "server that exited or was stopped during the window), in every sample from their first to their last, "
-    "from the first sample in a measurement window, and gone at the last); "
+    "from the first sample in a measurement window, and gone at the last; a measurement window's PID that is in "
+    "every sample from the first until it disappears for good, where our process groups' /dev/kfd holders "
+    "dropped within 30 s before that, is an own rank that exited (a crashed rank): own, and reported once as "
+    "placement-rank-exited at its first absent sample instead of as foreign or as a missing rank after it); "
     "admissible iff no GPU has a KFD owner in a load window's pre-window sample (none before our start), every "
     "sample has at most as many own KFD PIDs as our process groups have processes with /dev/kfd open (in that "
     "sample or the one before: a subprocess that just closed /dev/kfd keeps its KFD entry briefly), every "
@@ -1167,6 +1170,26 @@ def own_counts(samples: list[dict], min_drm_vram: int | None = None) -> list[int
         counts.append(len(holders | previous))
         previous = holders
     return counts
+
+
+PLACEMENT_EXIT_LAG_S = 30.0
+
+
+def _rank_exited(pid: int, judged: list[dict], kfd_open_counts: list[int]) -> bool:
+    """PLACEMENT_RULE's exited rank: in a measurement window, ``pid`` is in every sample from the first to its
+    last and in none after, and our process groups' /dev/kfd holders dropped within PLACEMENT_EXIT_LAG_S
+    before its last sample or at the sample after it (the driver reaps a dead process's KFD entry seconds
+    after the process is gone: 4.5 s for a DEP8 rank that aborted out of device memory)."""
+    seen = [index for index, sample in enumerate(judged) if pid in sample["kfd"]]
+    if not seen or seen[0] != 0 or seen[-1] - seen[0] + 1 != len(seen) or seen[-1] == len(judged) - 1:
+        return False
+    last, gone = seen[-1], seen[-1] + 1
+    low = float(judged[last]["t"]) - PLACEMENT_EXIT_LAG_S
+    return any(
+        kfd_open_counts[index] < kfd_open_counts[index - 1]
+        for index in range(1, gone + 1)
+        if float(judged[index]["t"]) >= low
+    )
 
 
 def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict]]:
@@ -1232,6 +1255,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
                 if any(other != pid and not (pid in home and other in newcomers) for other in pids):
                     shared.add(pid)
     own: dict[int, str] = {}
+    exited: dict[int, int] = {}  # a measurement window's own rank that exited during it: its first absent sample
     for pid, gpus in sorted(gpus_of.items()):
         if pid in before or pid in shared or pid in newcomers or len(gpus) != 1:
             continue
@@ -1242,7 +1266,9 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             if seen[-1] - seen[0] + 1 != len(seen) or pid in samples[-1]["kfd"] or (not load and seen[0] != 0):
                 continue  # an own rank is in every sample from its first to its last, and gone with our processes
         elif final is None and any(pid not in sample["kfd"] for sample in judged):
-            continue  # a measurement window: an own rank is in every sample (no rank replaced between two)
+            if load or not _rank_exited(pid, judged, kfd_open_counts):
+                continue  # a measurement window: an own rank is in every sample (no rank replaced between two)
+            exited[pid] = next(i for i, sample in enumerate(judged) if pid not in sample["kfd"])
         own[pid] = f"placement:gpu{next(iter(gpus))}"
     for pid in sorted(newcomers):
         gpus = gpus_of[pid]
@@ -1259,6 +1285,19 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
                     "detail": {gpu: g["vram"] for gpu, g in row.items()},
                 }
             )
+    for pid, index in sorted(exited.items()):
+        violations.append(
+            {
+                "sample": index,
+                "utc": samples[index]["utc"],
+                "kind": "placement-rank-exited",
+                "own_pid": pid,  # not "pid": that key names a foreign PID (window_foreign_pids)
+                "gpu": int(own[pid].removeprefix("placement:gpu")),
+                "detail": "an own rank, alone on its GPU from the window's first sample, exited during the window "
+                "as our process groups' /dev/kfd holders dropped (a crashed rank)",
+            }
+        )
+    exited_gpus = {int(own[pid].removeprefix("placement:gpu")): index for pid, index in exited.items()}
     if ended:
         violations.append(
             {
@@ -1287,7 +1326,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             continue
         held = {int(own[pid].removeprefix("placement:gpu")) for pid in ranks}
         for gpu in gpu_ids:
-            if gpu not in held:
+            if gpu not in held and not (gpu in exited_gpus and index >= exited_gpus[gpu]):
                 violations.append(
                     {
                         "sample": index,

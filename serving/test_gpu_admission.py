@@ -1739,6 +1739,38 @@ class PlacementAttributionTest(unittest.TestCase):
         self.assertEqual(self.admission.window_foreign_pids(verdict), ["5557"])
         self.assertIn("placement-server-exited", self.kinds(verdict))
 
+    def test_a_rank_that_crashes_during_a_measurement_window_is_ours_and_reported_once(self) -> None:
+        # Rank 6 aborts (out of device memory) while the other seven keep serving. Its process closes /dev/kfd
+        # first; the driver reaps its KFD entry a few samples later. It was alone on GPU 6 from the window's
+        # first sample, so it is our rank that exited, not a foreign process, and GPU 6 is not "missing a
+        # rank" from sample 0; the window still fails, with one placement-rank-exited.
+        self.ranks()
+        samples = [self.sample(0.0), self.sample(0.5)]
+        (self.host.roots["proc"] / "18" / "fd" / "3").unlink()
+        samples += [self.sample(1.0), self.sample(1.5)]
+        self.host.kfd_gone(9006)
+        samples += [self.sample(2.0), self.sample(2.5)]
+        verdict = self.admission.window_verdict(self.meta(False), samples)
+        self.assertFalse(verdict["admissible"])
+        self.assertEqual(
+            verdict["own"]["kfd_pids"], {str(9000 + g): f"placement:gpu{g}" for g in range(8)}
+        )
+        self.assertEqual(self.admission.window_foreign_pids(verdict), [])
+        exited = [v for v in verdict["violations"] if v["kind"] == "placement-rank-exited"]
+        self.assertEqual([(v["own_pid"], v["gpu"], v["sample"]) for v in exited], [(9006, 6, 4)])
+        self.assertNotIn("placement-rank-missing", self.kinds(verdict))
+        # The same disappearance with no drop in our /dev/kfd holders is not ours.
+        self.tearDown()
+        self.setUp()
+        self.ranks()
+        samples = [self.sample(0.0), self.sample(0.5)]
+        self.host.kfd_gone(9006)
+        samples += [self.sample(1.0), self.sample(1.5)]
+        verdict = self.admission.window_verdict(self.meta(False), samples)
+        self.assertIn("9006", self.admission.window_foreign_pids(verdict))
+        self.assertNotIn("placement-rank-exited", self.kinds(verdict))
+        self.assertIn("placement-rank-missing", self.kinds(verdict))
+
     def test_a_brief_small_extra_process_during_load_is_not_tolerated(self) -> None:
         samples = [self.sample(0.0)]
         self.ranks()
