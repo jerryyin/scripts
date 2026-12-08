@@ -168,6 +168,12 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            ceil(round_moe_rows / N)), the Petit calls each MoE layer of the round made), and --calls-summary prints
            instead, per petit_calls value, the rounds, their Mix and Prefill lines, the lines (and Mix lines) above N
            prompt tokens and the largest prompt tokens (any line, Mix lines) and #new-token a rank (petit_calls_summary).
+       batch_log.py prefix-share LOG [LOG ...] --aiperf-dir DIR --gpus N [--verify-rows N] [--slices K] [--json]
+           the prefix-cache share an AIPerf profiling window reached (prefix_share): cached / (new + cached) summed over
+           the Prefill and Mix lines of the logs timestamped in [window start, end), the window being e2e_decompose.
+           aiperf_window of DIR's profile_export.jsonl; beside the theoretical share (the last
+           theoretical_prefix_cache_hit=X% line of DIR's aiperf.log or logs/aiperf.log), their ratio and the computed
+           tokens per second per GPU. Details: the prefix_share docstring and serving/README.md.
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -1924,9 +1930,186 @@ def gate_main(argv):
     return 0
 
 
+THEORETICAL_RE = re.compile(r"theoretical_prefix_cache_hit=([-+]?\d+(?:\.\d+)?)%")
+
+
+def aiperf_files(aiperf_dir):
+    """(profile_export.jsonl, aiperf.log) inside an AIPerf artifact directory of either layout a
+    serving/manage_server.py run leaves: RUN/<measure>/result/aiperf_artifacts/ (profile_export.jsonl beside logs/aiperf.log)
+    or a kept point's aiperf/ (profile_export.jsonl beside aiperf.log, serving/keep_point.sh). SystemExit when
+    either is missing."""
+    export = os.path.join(aiperf_dir, "profile_export.jsonl")
+    logs = [os.path.join(aiperf_dir, n) for n in ("aiperf.log", os.path.join("logs", "aiperf.log"))]
+    found = [x for x in logs if os.path.isfile(x)]
+    if not os.path.isfile(export) or not found:
+        raise SystemExit(f"--aiperf-dir {aiperf_dir}: need profile_export.jsonl and aiperf.log (or logs/aiperf.log); "
+                         f"found {[x for x in [export] + logs if os.path.isfile(x)]}")
+    return export, found[0]
+
+
+def aiperf_theoretical(path):
+    """The theoretical prefix-cache hit AIPerf's realtime stats block printed last in aiperf.log: the last
+    `theoretical_prefix_cache_hit=X%` (aiperf/records/records_manager.py _render_realtime_block, `{:.1f}%`: a PERCENT with one
+    decimal, so the share is known to 0.05 points) as {"percent", "fraction", "lines"}; None when the log has none."""
+    last, n = None, 0
+    with open(path, errors="replace") as fh:
+        for raw in fh:
+            for m in THEORETICAL_RE.finditer(ANSI.sub("", raw)):
+                last, n = float(m.group(1)), n + 1
+    return None if last is None else {"percent": last, "fraction": last / 100.0, "lines": n}
+
+
+def _share(cached, new):
+    return cached / (new + cached) if new + cached else None
+
+
+def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), theoretical=None):
+    """The prefix-cache share a window reached, from the Prefill and Mix lines of `events` (parse_lines output)
+    timestamped in window = (start, end) epoch seconds as in_windows does, [start, end) (e2e_decompose.aiperf_window
+    gives the AIPerf profiling window); Decode lines are not read.
+
+    headline (the standing orders' definition): new = sum of #new-token (the tokens the rounds computed), cached =
+    sum of #cached-token (ahead of a request's first chunk only, batch_log.rs), share = cached / (new + cached),
+    computed_tok_s_gpu = new / window seconds / gpus; with `theoretical` (aiperf_theoretical) also theoretical_share
+    and ratio = share / theoretical_share. A Mix line's #new-token also holds its decode rows' tokens, so new
+    over-counts the prompt tokens by those; that is the definition, not an error.
+    prompt_only (with verify_rows, not the headline): the same with each line's new replaced by
+    line_prompt_tokens(e, verify_rows) = max(#new-token - verify_rows x (#running-req - #new-seq), 0).
+    ranks: the headline sums per attention-DP rank (dp_tokens). slices: the headline in `slices` equal parts of the
+    window ([start + i w/K, start + (i+1) w/K), the last one to the window's end). requests (request_lines output):
+    the request-level prompt / cached / new tokens of the `ts_request_finished` lines timestamped in the window (new =
+    prompt - cached), absent when the log has none."""
+    start, end = window
+    secs = end - start
+    win = [("w", start, end)]
+    tokens = dp_tokens(events, win)["w"]
+    tot = {k: sum(r[k] for r in tokens.values()) for k in TOKEN_KEYS}
+    new, cached = tot["new_token"], tot["cached_token"]
+    out = {"window": {"start": start, "end": end, "seconds": secs, "start_utc": _utc(start), "end_utc": _utc(end)},
+           "gpus": gpus,
+           "lines": {"Prefill": tot["prefill_lines"], "Mix": tot["mix_lines"], "per_rank": {
+               str(r): {"Prefill": v["prefill_lines"], "Mix": v["mix_lines"]} for r, v in sorted(tokens.items())}},
+           "headline": {"new_tokens": new, "cached_tokens": cached, "share": _share(cached, new),
+                        "computed_tok_s_gpu": new / secs / gpus if secs > 0 and gpus else None}}
+    h = out["headline"]
+    h["theoretical_share"] = theoretical["fraction"] if theoretical else None
+    h["theoretical_percent"] = theoretical["percent"] if theoretical else None
+    h["ratio"] = h["share"] / theoretical["fraction"] if theoretical and h["share"] is not None and theoretical["fraction"] else None
+    out["ranks"] = {str(r): {"new_tokens": v["new_token"], "cached_tokens": v["cached_token"],
+                             "share": _share(v["cached_token"], v["new_token"])} for r, v in sorted(tokens.items())}
+    if verify_rows is None:
+        out["prompt_only"] = None
+    else:
+        pt = sum(line_prompt_tokens(e, verify_rows) for _, e in in_windows(events, win, ("Prefill", "Mix")))
+        out["prompt_only"] = {"verify_rows": verify_rows, "prompt_tokens": pt, "cached_tokens": cached,
+                              "share": _share(cached, pt), "computed_tok_s_gpu": pt / secs / gpus if secs > 0 and gpus else None,
+                              "rule": "per Prefill/Mix line #new-token - verify_rows x (#running-req - #new-seq), floored at 0"}
+    fin = [r for _, r in in_windows(requests, win, ("finished",))]
+    fin = [r for r in fin if r.get("prompt_tokens") is not None]
+    if fin:
+        p, c = sum(r["prompt_tokens"] for r in fin), sum(r.get("cached_tokens") or 0 for r in fin)
+        out["requests"] = {"finished": len(fin), "prompt_tokens": p, "cached_tokens": c, "new_tokens": p - c,
+                           "share": _share(c, p - c)}
+    else:
+        out["requests"] = None
+    out["slices"] = []
+    if slices:
+        sw = [(i, start + secs * i / slices, end if i == slices - 1 else start + secs * (i + 1) / slices)
+              for i in range(slices)]
+        st = dp_tokens(events, [(str(i), a, b) for i, a, b in sw])
+        for i, a, b in sw:
+            r = st[str(i)]
+            n, c = sum(v["new_token"] for v in r.values()), sum(v["cached_token"] for v in r.values())
+            out["slices"].append({"index": i, "start_utc": _utc(a), "end_utc": _utc(b), "new_tokens": n, "cached_tokens": c,
+                                  "share": _share(c, n), "computed_tok_s_gpu": n / (b - a) / gpus if b > a and gpus else None,
+                                  "lines": sum(v["prefill_lines"] + v["mix_lines"] for v in r.values())})
+    return out
+
+
+def render_prefix_share(res):
+    def pct(x):
+        return "n/a" if x is None else f"{100 * x:.3f} %"
+    w, h, ln = res["window"], res["headline"], res["lines"]
+    rows = [f"window {w['start_utc']} .. {w['end_utc']} = {w['seconds']:.3f} s (epoch {w['start']:.6f} .. {w['end']:.6f}), "
+            f"{res['gpus']} GPUs",
+            f"lines in window: Prefill {ln['Prefill']}, Mix {ln['Mix']}; per rank " + ", ".join(
+                f"rank{r} Prefill {v['Prefill']} Mix {v['Mix']}" for r, v in ln["per_rank"].items()),
+            "HEADLINE (Prefill + Mix lines, #new-token and #cached-token as logged)",
+            f"  computed tokens (new) {h['new_tokens']}, cached tokens {h['cached_tokens']}",
+            f"  share reached cached/(new+cached) {pct(h['share'])}",
+            f"  theoretical share {pct(h['theoretical_share'])}  ratio share/theoretical "
+            + ("n/a" if h["ratio"] is None else f"{h['ratio']:.4f}"),
+            "  computed prompt tok/s/GPU " + ("n/a" if h["computed_tok_s_gpu"] is None else f"{h['computed_tok_s_gpu']:.1f}"),
+            "per rank (headline sums): " + "; ".join(
+                f"rank{r} new {v['new_tokens']} cached {v['cached_tokens']} share {pct(v['share'])}"
+                for r, v in res["ranks"].items())]
+    po = res["prompt_only"]
+    rows.append("SECONDARY (a), not the headline: prompt-only share, " + (
+        f"verify_rows {po['verify_rows']}: prompt tokens {po['prompt_tokens']}, share {pct(po['share'])}, "
+        f"tok/s/GPU {po['computed_tok_s_gpu']:.1f} ({po['rule']})" if po else "not computed (give --verify-rows)"))
+    rq = res["requests"]
+    rows.append("SECONDARY (b), not the headline: request-level, ts_request_finished lines finishing in the window: " + (
+        f"{rq['finished']} requests, prompt {rq['prompt_tokens']}, cached {rq['cached_tokens']}, new {rq['new_tokens']}, "
+        f"share {pct(rq['share'])}" if rq else "absent (the log has no event=ts_request_finished line with prompt_tokens there)"))
+    for s in res["slices"]:
+        rows.append(f"slice {s['index']} {s['start_utc']} .. {s['end_utc']}: lines {s['lines']} new {s['new_tokens']} "
+                    f"cached {s['cached_tokens']} share {pct(s['share'])}")
+    return "\n".join(rows)
+
+
+def prefix_share_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py prefix-share", description=prefix_share.__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", nargs="+", help="TokenSpeed server log(s) of the run, in order")
+    ap.add_argument("--aiperf-dir", required=True, metavar="DIR",
+                    help="AIPerf artifacts: profile_export.jsonl (the window, e2e_decompose.aiperf_window) and aiperf.log "
+                         "or logs/aiperf.log (the theoretical share)")
+    ap.add_argument("--gpus", type=int, required=True, help="GPUs the server used (tok/s/GPU divisor)")
+    ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (6 for DSpark with 5 drafts): "
+                    "adds the prompt-only share (secondary)")
+    ap.add_argument("--slices", type=int, default=0, metavar="K", help="also the headline share in K equal parts of the window")
+    ap.add_argument("--json", action="store_true", help="print one JSON object instead of the text")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    if a.gpus < 1 or a.slices < 0 or (a.verify_rows is not None and a.verify_rows < 0):
+        ap.error("--gpus needs a positive count, --slices and --verify-rows non-negative numbers")
+    apply_record_time_zone(a, a.log)
+    export, aiperf_log = aiperf_files(a.aiperf_dir)
+    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
+    window = aiperf_window(export)
+    theoretical = aiperf_theoretical(aiperf_log)
+    events, requests = [], []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            lines = fh.readlines()
+        events += parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval)
+        requests += request_lines(lines) if a.engine == "tokenspeed" else []
+    res = prefix_share(events, window, a.gpus, a.verify_rows, a.slices, requests, theoretical)
+    res["aiperf"] = {"profile_export": os.path.basename(export), "aiperf_log": aiperf_log,
+                     "theoretical_lines": theoretical["lines"] if theoretical else 0}
+    ts_all = [e["ts"] for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None]
+    res["logs"] = {"files": a.log, "first_batch_line_utc": _utc(min(ts_all)) if ts_all else None,
+                   "last_batch_line_utc": _utc(max(ts_all)) if ts_all else None}
+    notes = []
+    if not ts_all or min(ts_all) > window[0] or max(ts_all) < window[1]:
+        notes.append("the logs' batch lines do not span the whole window (wrong log, slice or time zone: --run-record / TZ)")
+    if not res["lines"]["Prefill"] + res["lines"]["Mix"]:
+        notes.append("no Prefill or Mix line in the window")
+    if theoretical is None:
+        notes.append(f"{aiperf_log} has no theoretical_prefix_cache_hit= line: no theoretical share or ratio")
+    res["notes"] = notes
+    for n in notes:
+        print("WARNING: " + n, file=sys.stderr)
+    print(json.dumps(res, indent=1) if a.json else render_prefix_share(res))
+    return 0
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["gate"]:
         sys.exit(gate_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["prefix-share"]:
+        sys.exit(prefix_share_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
         sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rounds"]:

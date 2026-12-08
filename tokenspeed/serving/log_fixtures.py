@@ -86,6 +86,64 @@ def write_agentic_c1(d, T=1_800_000_000.0):
     return truth
 
 
+def request_finished(t, rid, prompt, cached, out=500):
+    """ts-control's `event=ts_request_finished` line (output.rs)."""
+    return (f"[ts] {ts(t)}  INFO ts_control::output: event=ts_request_finished rid=\"{rid}\" finish_reason=\"length\" "
+            f"prompt_tokens={prompt} completion_tokens={out} cached_tokens={cached}\n")
+
+
+def prefix_share_hour(T, requests=True):
+    """A 60 s AIPerf profiling window [T+10, T+70) on 2 attention-DP ranks, for `batch_log.py prefix-share`.
+    Returns (log lines, profile_export.jsonl records, aiperf.log text, truth). Inside the window: Prefill lines at
+    T+10 (the window start, kept), T+20, T+60 and Mix lines at T+30, T+45 (new / cached 4000/36000 r0, 3000/27000 r1,
+    4970/63000 r0 and 1012/9000 r0, 2018/0 r1: 15,000 new, 135,000 cached, share 0.9; the Mix lines hold 2 and 3
+    decode rows of 6 verify tokens, so their prompt tokens are 1000 and 2000), two Decode lines carrying
+    #new-token / #cached-token that must not be read, and just outside the window a Prefill line at T+9.999 and
+    one at T+70.001. The records: the profiling window's first start / last end, a warm-up record and an errored
+    profiling record reaching far outside it (they must not set the window), a record without benchmark_phase
+    (profiling). aiperf.log has two theoretical_prefix_cache_hit lines (the last one, 96.0 %, counts).
+    requests: `event=ts_request_finished` lines, two (T+40, T+65: 150,000 prompt, 135,000 cached) in the window
+    and one each at T+5 and T+71."""
+    lines = [batch(T + 9.999, "Prefill", 0, new_seq=1, new_token=777, cached_token=7777, running_req=1),
+             batch(T + 10.0, "Prefill", 0, new_seq=1, new_token=4000, cached_token=36000, running_req=1),
+             batch(T + 20.0, "Prefill", 1, new_seq=2, new_token=3000, cached_token=27000, running_req=2),
+             batch(T + 25.0, "Decode", 0, running_req=3).rstrip("\n") + ", #new-token: 99999, #cached-token: 99999\n",
+             batch(T + 30.0, "Mix", 0, new_seq=1, new_token=1012, cached_token=9000, running_req=3),
+             batch(T + 45.0, "Mix", 1, new_seq=1, new_token=2018, cached_token=0, running_req=4),
+             batch(T + 50.0, "Decode", 1, running_req=4).rstrip("\n") + ", #new-token: 99999, #cached-token: 99999\n",
+             batch(T + 60.0, "Prefill", 0, new_seq=1, new_token=4970, cached_token=63000, running_req=1),
+             batch(T + 70.001, "Prefill", 1, new_seq=1, new_token=888, cached_token=8888, running_req=1)]
+    if requests:
+        lines += [request_finished(T + 5, "r0", 1000, 900), request_finished(T + 40, "r1", 100000, 90000),
+                  request_finished(T + 65, "r2", 50000, 45000), request_finished(T + 71, "r3", 2000, 1000)]
+    ns = lambda t: int(round(t * 1e9))  # noqa: E731
+    recs = [{"metadata": {"benchmark_phase": "warmup", "request_start_ns": ns(T - 100), "request_end_ns": ns(T + 500)}},
+            {"metadata": {"benchmark_phase": "profiling", "request_start_ns": ns(T), "request_end_ns": ns(T + 900)},
+             "error": {"code": 500}},
+            {"metadata": {"request_start_ns": ns(T + 10), "request_end_ns": ns(T + 40)}},
+            {"metadata": {"benchmark_phase": "profiling", "request_start_ns": ns(T + 20), "request_end_ns": ns(T + 70)}}]
+    log = ("2027-01-15 08:00:00 INFO [realtime 00:00 warmup]\n"
+           "  trace   theoretical_prefix_cache_hit=90.0%\n"
+           "\x1b[2m2027-01-15 08:00:40 INFO\x1b[0m   trace   theoretical_prefix_cache_hit=95.0%\n"
+           "  rps=1.0 (avg 1.0)  done=3 ok=3 err=0\n"
+           "  trace   theoretical_prefix_cache_hit=96.0%\n")
+    return lines, recs, log, {"window": (T + 10, T + 70), "new": 15000, "cached": 135000}
+
+
+def write_prefix_share_hour(d, T=1_800_000_000.0, layout="run"):
+    """prefix_share_hour()'s server.log and AIPerf artifacts in directory d: AIPerf's artifacts at d/aiperf (layout
+    "point": profile_export.jsonl and aiperf.log, a kept point's) or d/aiperf_artifacts (layout "run": aiperf.log in
+    logs/, a run directory's). Returns (server log path, aiperf dir, truth)."""
+    d = Path(d)
+    lines, recs, log, truth = prefix_share_hour(T)
+    art = d / ("aiperf" if layout == "point" else "aiperf_artifacts")
+    (art / ("" if layout == "point" else "logs")).mkdir(parents=True, exist_ok=True)
+    (d / "server.log").write_text("".join(lines))
+    (art / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    (art / ("aiperf.log" if layout == "point" else "logs/aiperf.log")).write_text(log)
+    return d / "server.log", art, truth
+
+
 def hidden_decode_log(T, finish_in_gap=False):
     """One rank (e2e_decompose.py --decode-log-interval): Prefill chunks of 8192 tokens every 0.1 s, one
     Prefill -> Prefill gap of 0.6 s (0.5 s of decode rounds a --decode-log-interval of 40 leaves unlogged), two
