@@ -100,7 +100,46 @@ def test_usage_idleness_held_memory_and_hip_ids(tmp_path=None):
         gw.KFD.update(old)
 
 
+def test_exclude_callable_and_amd_smi_indices_of_hip_ids(tmp_path=None):
+    root = Path(tmp_path or tempfile.mkdtemp())
+    metric, bus = root / "metric.json", root / "bus.json"
+    metric.write_text(json.dumps(METRIC))
+    bus.write_text(json.dumps(BUS))
+    topology = fake_topology(root)
+    assert gw.amd_smi_indices([1, 0, 2, 3], bus.read_text(), topology) == [0, 3, 2, 1]
+    assert gw.amd_smi_indices([0, 1], bus.read_text(), topology) == [3, 0], "the inverse of hip_ids"
+    try:
+        gw.amd_smi_indices([4], bus.read_text(), topology)
+    except SystemExit as error:
+        assert "HIP [4]" in str(error)
+    else:
+        raise AssertionError("a HIP id with no GPU must be refused")
+    # GPU 0 is busy in METRIC; the callable takes GPUs out of the candidates on every poll.
+    common = ["--amd-smi-metric-json", str(metric), "--amd-smi-bus-json", str(bus), "--host-lock", "",
+              "--poll", "0", "--confirm", "1", "--timeout", "0"]
+    old = dict(gw.KFD)
+    gw.KFD.update(topology_root=str(topology), process_root=str(fake_kfd_processes(root)))
+    try:
+        assert run("2", *common) == (0, "1,2")
+        polls = []
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = gw.main(["2", *common], exclude=lambda: polls.append(1) or {1, 2})
+        assert (rc, out.getvalue().strip(), polls) == (1, "", [1]), "GPU 0 is busy, 1 and 2 excluded"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = gw.main(["2", *common], exclude=lambda: {1})
+        assert (rc, out.getvalue().strip()) == (0, "2,3")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = gw.main(["2", *common, "--hip"], exclude=lambda: {1})
+        assert (rc, out.getvalue().strip()) == (0, "2,0"), "amd-smi 2,3 are HIP 2,0"
+    finally:
+        gw.KFD.update(old)
+
+
 if __name__ == "__main__":
     test_free_gpus_and_host_lock()
     test_usage_idleness_held_memory_and_hip_ids()
+    test_exclude_callable_and_amd_smi_indices_of_hip_ids()
     print("ok")

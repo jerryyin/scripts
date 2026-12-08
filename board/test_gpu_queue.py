@@ -434,6 +434,284 @@ def test_hold_options_reach_the_holder_and_add_passes_them_to_the_serve_it_start
     assert not started and '--hold-busy-free-cap 16.0 --confirm 20 ignored' in err.getvalue(), err.getvalue()
 
 
+# --- --peers: queues under one parent never claim the same GPUs ---------------------------------
+# Four stand-in GPUs. amd-smi indices 0-3 sit on PCI buses 05, 15, 65, 75; HIP enumerates the buses
+# as 75, 05, 65, 15, so HIP 0,1,2,3 are amd-smi 3,0,2,1.
+AMD_OF_HIP = {0: 3, 1: 0, 2: 2, 3: 1}
+HIP_OF_AMD = {a: h for h, a in AMD_OF_HIP.items()}
+
+
+def fake_host(root: Path) -> Path:
+    """amd-smi (all four GPUs at 0%, their buses) and KFD (topology, no processes) stand-ins."""
+    import json
+    for node, gpu_id, bus in [(0, 0, 0), (1, 0, 0), (2, 7, 0x75), (3, 8, 0x05), (4, 9, 0x65), (10, 11, 0x15)]:
+        d = root / 'topology' / str(node)
+        d.mkdir(parents=True)
+        (d / 'gpu_id').write_text(f'{gpu_id}\n')
+        (d / 'properties').write_text(f'location_id {bus << 8}\ndomain 0\n')
+    (root / 'procs').mkdir()
+    (root / 'metric.json').write_text(json.dumps({'gpu_data': [
+        {'gpu': i, 'usage': {'gfx_activity': {'value': 0, 'unit': '%'}}} for i in range(4)]}))
+    (root / 'bus.json').write_text(json.dumps({'gpu_data': [
+        {'gpu': i, 'bus': {'bdf': f'0000:{b:02x}:00.0'}} for i, b in enumerate([0x05, 0x15, 0x65, 0x75])]}))
+    return root
+
+
+def host_wait_args(host: Path) -> list[str]:
+    return ['--amd-smi-metric-json', str(host / 'metric.json'), '--amd-smi-bus-json', str(host / 'bus.json'),
+            '--host-lock', '']
+
+
+@contextmanager
+def host_kfd(host: Path):
+    gw = gq.gpu_wait()
+    saved = dict(gw.KFD)
+    gw.KFD.update(topology_root=str(host / 'topology'), process_root=str(host / 'procs'))
+    try:
+        yield
+    finally:
+        gw.KFD.update(saved)
+
+
+class PeerClaim:
+    """Another queue's claim: PARENT/NAME/claim for the given HIP ids, flock'd while held."""
+
+    def __init__(self, parent: Path, name: str, hips: list[int], when: float = 1.0, held: bool = True):
+        import json
+        (parent / name).mkdir(parents=True, exist_ok=True)
+        self.fh = (parent / name / gq.CLAIM).open('w')
+        self.fh.write(json.dumps({'hip': hips, 'amd_smi': [AMD_OF_HIP[h] for h in hips], 'pid': 4242,
+                                  'time': when}) + '\n')
+        self.fh.flush()
+        if held:
+            gq.fcntl.flock(self.fh, gq.fcntl.LOCK_EX)
+        else:
+            self.fh.close()
+
+    def release(self):
+        self.fh.close()
+
+
+def peer_serve_args(queue: Path, parent: Path, host: Path, count: int):
+    args = gq.parse(['serve', str(queue), '--count', str(count), '--once', '--poll', '0', '--confirm', '1',
+                     '--peers', str(parent)])
+    args.gpu_wait_args = host_wait_args(host)
+    return args
+
+
+def run_peer_serve(queue: Path, parent: Path, host: Path, count: int, wait=None):
+    """Serve QUEUE in this process with the real GPU wait on the stand-in host (or `wait`)."""
+    with host_kfd(host):
+        return quiet(gq.serve, peer_serve_args(queue, parent, host, count), gq.Store(str(queue)),
+                     queue / 'serve.log', wait=wait or gq.wait_for_gpus, hold=NoHold)
+
+
+def queue_job(queue: Path, body: str, name: str = 'job') -> None:
+    with served(queue):
+        quiet(gq.main, ['add', str(queue), '--name', name, '--', body])
+
+
+def done_hips(queue: Path) -> set[int]:
+    (job,) = (queue / 'done').glob('*.sh')
+    return {int(h) for h in (queue / 'done' / f'{job.name}.log').read_text().split()[0].split(',')}
+
+
+def test_peer_held_claim_excludes_its_gpus_and_a_stale_one_is_ignored(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    host, parent = fake_host(root / 'host'), root / 'queues'
+    # A held claim on two GPUs: the serve takes the other two.
+    peer = PeerClaim(parent, 'peer', [1, 3])
+    try:
+        queue = parent / 'q'
+        queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+        assert run_peer_serve(queue, parent, host, 2)[0] == 0
+        assert done_hips(queue) == {0, 2}, 'must take the GPUs the peer does not hold'
+        log = (queue / 'serve.log').read_text()
+        assert 'peer peer holds HIP [1, 3] (amd-smi [0, 1]' in log and 'excluded' in log, log
+        assert 'claimed HIP' in log and 'overlap' not in log, log
+        assert gq.probe_claim(queue / gq.CLAIM) is None, 'the claim lock must be released with the claim'
+        # All four GPUs claimed by the peer and one more serve: no claim is possible.
+        peer.release()
+        peer = PeerClaim(parent, 'peer', [0, 1, 2, 3], held=False)  # stale: nobody holds its lock
+        queue = parent / 'q4'
+        queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+        assert run_peer_serve(queue, parent, host, 4)[0] == 0
+        assert done_hips(queue) == {0, 1, 2, 3}, 'a claim file whose lock is not held is stale'
+        assert 'excluded' not in (queue / 'serve.log').read_text()
+    finally:
+        peer.fh.close()
+
+
+# A local serve of the real gpu-queue on the stand-in host, its memory holder the fake one.
+PEER_SERVE = """import importlib.machinery, importlib.util, sys
+from pathlib import Path
+tool, fake, queue, parent, host, count = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader('gpu_queue', tool)
+gq = importlib.util.module_from_spec(importlib.util.spec_from_loader('gpu_queue', loader))
+sys.modules['gpu_queue'] = gq
+loader.exec_module(gq)
+gq.GPU_HOLD = Path(fake)
+gq.gpu_wait().KFD.update(topology_root=host + '/topology', process_root=host + '/procs')
+args = gq.parse(['serve', queue, '--count', count, '--once', '--poll', '0.05', '--confirm', '1',
+                 '--peers', parent])
+args.gpu_wait_args = ['--amd-smi-metric-json', host + '/metric.json', '--amd-smi-bus-json',
+                      host + '/bus.json', '--host-lock', '']
+sys.exit(gq.serve(args, gq.Store(queue), Path(queue) / 'serve.log'))
+"""
+
+
+def start_peer_serve(root: Path, queue: Path, parent: Path, host: Path, count: int) -> subprocess.Popen:
+    fake = root / 'fake-gpu-hold.py'
+    fake.write_text(FAKE_HOLDER)
+    return subprocess.Popen([sys.executable, '-c', PEER_SERVE, str(HERE / 'gpu-queue'), str(fake), str(queue),
+                             str(parent), str(host), str(count)], stdout=subprocess.DEVNULL,
+                            stderr=(root / f'{queue.name}.err').open('w'), start_new_session=True)
+
+
+def stop_serves(serves: list) -> None:
+    for serve in serves:
+        if serve.poll() is None:
+            serve.terminate()  # the serve stops its holder on SIGTERM
+            serve.wait(30)
+        if group_alive(serve.pid):
+            os.killpg(serve.pid, signal.SIGKILL)
+
+
+def test_two_serves_with_peers_claim_disjoint_pairs(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    host, parent = fake_host(root / 'host'), root / 'queues'
+    queues = [parent / 'a', parent / 'b']
+    go = root / 'go'
+    for q in queues:  # each job reports its GPUs, then holds the claim until `go` exists
+        queue_job(q, f'echo $HIP_VISIBLE_DEVICES > {root}/{q.name}.hip; while [ ! -e {go} ]; do sleep 0.05; done')
+    serves = []
+    try:
+        serves = [start_peer_serve(root, q, parent, host, 2) for q in queues]
+        hips = [root / 'a.hip', root / 'b.hip']
+        assert wait_until(lambda: all(h.exists() and h.read_text().strip() for h in hips)), \
+            [(q / 'serve.log').read_text() for q in queues if (q / 'serve.log').exists()]
+        a, b = ({int(i) for i in h.read_text().split(',')} for h in hips)
+        assert len(a) == len(b) == 2 and not a & b and a | b == {0, 1, 2, 3}, (a, b)
+        _, listing = quiet(gq.status, argparse.Namespace(dir=str(queues[0])))
+        assert f'claim: HIP {hips[0].read_text().strip()} (amd-smi ' in listing and 'serve pid' in listing, listing
+        go.touch()
+        assert [s.wait(60) for s in serves] == [0, 0]
+        _, listing = quiet(gq.status, argparse.Namespace(dir=str(queues[0])))
+        assert 'claim: HIP' not in listing, 'a released claim is stale and not shown'
+    finally:
+        stop_serves(serves)
+
+
+def test_serve_waits_while_peers_hold_all_gpus_and_claims_after_they_release(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    host, parent = fake_host(root / 'host'), root / 'queues'
+    queue = parent / 'q'
+    queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+    peers = [PeerClaim(parent, 'p1', [0, 1]), PeerClaim(parent, 'p2', [2, 3])]
+    serves = []
+    try:
+        serves = [start_peer_serve(root, queue, parent, host, 2)]
+        log = queue / 'serve.log'
+        assert wait_until(lambda: log.exists() and log.read_text().count('excluded from this wait') == 2), \
+            log.read_text() if log.exists() else 'no log'
+        time.sleep(0.5)
+        assert serves[0].poll() is None and 'claimed HIP' not in log.read_text(), 'no GPU is free to claim'
+        assert gq.probe_claim(queue / gq.CLAIM) is None and not list((queue / 'done').glob('*.sh'))
+        peers[0].release()  # p1's GPUs, HIP 0 and 1, become candidates
+        assert serves[0].wait(60) == 0, log.read_text()
+        assert done_hips(queue) == {0, 1}
+        assert 'peer p1 released its claim' in log.read_text()
+    finally:
+        for peer in peers:
+            peer.fh.close()
+        stop_serves(serves)
+
+
+def test_overlapping_claims_the_later_one_retreats(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    host, parent = fake_host(root / 'host'), root / 'queues'
+    saved = gq.claim_time
+
+    def race(peer_name: str, peer_time: float, ours: float = 200.0):
+        """A serve whose wait ignores the peer's claim (the two picked the same free pair at once)."""
+        picks = iter(['1,3', '2,0'])
+        waits: list[str] = []
+        queue = parent / f'q-{peer_name}-{peer_time}'
+        peer = PeerClaim(parent, peer_name, [1, 3], when=peer_time)  # amd-smi 0,1
+        gq.claim_time = lambda: ours
+        try:
+            queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+            assert run_peer_serve(queue, parent, host, 2,
+                                  wait=lambda _a, _l: waits.append('wait') or next(picks))[0] == 0
+        finally:
+            gq.claim_time = saved
+            peer.release()
+        return len(waits), done_hips(queue), (queue / 'serve.log').read_text()
+
+    waits, hips, log = race('peer', 100.0)  # the peer claimed first: we give the GPUs up
+    assert (waits, hips) == (2, {2, 0}) and 'mine is later: retreating' in log and 'retreat: released' in log, log
+    waits, hips, log = race('peer', 300.0)  # we claimed first: we keep them
+    assert (waits, hips) == (1, {1, 3}) and 'mine is earlier: keeping it' in log and 'retreat' not in log, log
+    waits, hips, log = race('a-peer', 200.0)  # same time: the larger DIR name loses
+    assert (waits, hips) == (2, {2, 0}) and 'retreating' in log, log
+    waits, hips, log = race('z-peer', 200.0)
+    assert (waits, hips) == (1, {1, 3}) and 'keeping it' in log, log
+    # A peer whose GPUs do not overlap is no reason to retreat.
+    queue = parent / 'q-disjoint'
+    peer = PeerClaim(parent, 'other', [0, 2], when=1.0)
+    try:
+        queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+        assert run_peer_serve(queue, parent, host, 2, wait=lambda _a, _l: '1,3')[0] == 0
+    finally:
+        peer.release()
+    assert 'overlap' not in (queue / 'serve.log').read_text() and done_hips(queue) == {1, 3}
+
+
+def test_without_peers_nothing_changes(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    saved_env = os.environ.pop('GPU_QUEUE_PEERS', None)
+    try:
+        args = gq.parse(['serve', str(root / 'q'), '--count', '2'])
+        assert args.peers is None
+        calls = []
+        saved_run = subprocess.run
+
+        class Done:
+            returncode, stdout, stderr = 0, '1,3\n', ''
+        subprocess.run = lambda cmd, **kw: calls.append(cmd) or Done()
+        try:
+            assert gq.wait_for_gpus(args, root / 'serve.log') == '1,3'
+        finally:
+            subprocess.run = saved_run
+        assert calls == [[sys.executable, str(gq.GPU_WAIT), '2', '--hip', '--idle-by', 'usage', '--poll', '1',
+                          '--confirm', '2', '--timeout', gq.NO_TIME_LIMIT, '--log', str(root / 'serve.log')]], calls
+        queue = root / 'q'
+        queue_job(queue, 'true')
+        claims: list[str] = []
+        assert serve_once(queue, root / 'serve.log', claims)[0] == 0 and claims == ['claim']
+        assert not (queue / gq.CLAIM).exists(), 'no claim file without --peers'
+        assert gq.wait_argv(gq.parse(['add', 'q', '--', 'true'])) == []
+        # The environment variable stands in for --peers; the flag overrides it; a container serve ignores it.
+        os.environ['GPU_QUEUE_PEERS'] = str(root / 'env')
+        assert gq.parse(['serve', 'q', '--count', '2']).peers == str(root / 'env')
+        assert gq.parse(['serve', 'q', '--count', '2', '--peers', str(root / 'flag')]).peers == str(root / 'flag')
+        assert gq.parse(['serve', 'q', '--count', '2', '--container', 'c']).peers is None
+        started = []
+        quiet(gq.add, gq.parse(['add', str(root / 'q2'), '--count', '2', '--', 'true']),
+              spawn=lambda _q, count, *rest: started.append((count, rest)) or 4242)
+        assert started == [(2, ('--peers', str(root / 'env')))], started
+        try:
+            quiet(gq.main, ['serve', str(root / 'q3'), '--count', '2', '--container', 'c', '--peers', str(root)])
+        except SystemExit as error:
+            assert error.code == 2
+        else:
+            raise AssertionError('--peers with --container must be refused')
+    finally:
+        os.environ.pop('GPU_QUEUE_PEERS', None)
+        if saved_env is not None:
+            os.environ['GPU_QUEUE_PEERS'] = saved_env
+
+
 if __name__ == '__main__':
     test_queue_runs_back_to_back_in_one_claim()
     test_empty_queue_claims_nothing_and_recovers_interrupted_jobs()
@@ -449,4 +727,9 @@ if __name__ == '__main__':
     test_an_exception_while_draining_stops_the_holder()
     test_container_lock_holder_keeps_the_lock_until_stdin_closes()
     test_hold_options_reach_the_holder_and_add_passes_them_to_the_serve_it_starts()
+    test_peer_held_claim_excludes_its_gpus_and_a_stale_one_is_ignored()
+    test_two_serves_with_peers_claim_disjoint_pairs()
+    test_serve_waits_while_peers_hold_all_gpus_and_claims_after_they_release()
+    test_overlapping_claims_the_later_one_retreats()
+    test_without_peers_nothing_changes()
     print('ok')
