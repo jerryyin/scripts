@@ -8,7 +8,7 @@ why. guard blocks until a deadline and then stops the server if it is still the 
 it in the background as a safety net for unattended work. run = start, then each --client-command
 in order (own session, logs in --run-dir), then stop on every exit path (success, client failure,
 --deadline-utc, SIGINT/SIGTERM, the server's death: status server-died; with --stall-seconds S, no server log
-growth for S s while a client runs: status server-stalled), check the server group is empty
+growth for S s while a client runs, MemoryWatchdog: lines not counted: status server-stalled), check the server group is empty
 and write --run-dir/run.json.
 run --measure NAME=CMD is a measured client: measurement_record begin, gpu_admission window start
 (the server's process group as own), CMD, window stop, measurement_record finish --admission; its
@@ -485,7 +485,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         help="stop a running client and then the server, status server-stalled, when neither server log "
         "(--stdout-log, --stderr-log) has grown for this many seconds while the client ran: a server spinning on "
-        "the GPU passes the lease's idle check and would hold the GPUs to the deadline (off by default; a "
+        "the GPU passes the lease's idle check and would hold the GPUs to the deadline. Growth is a whole new line "
+        "other than TokenSpeed's MemoryWatchdog: lines (STALL_IGNORED_LINE), which its watchdog thread keeps writing "
+        "from a hung server (off by default; a "
         "configuration's server.stall_seconds sets it for --config)",
     )
     run.add_argument(
@@ -1648,8 +1650,48 @@ class ServerStalled(Exception):
     """No server log grew for --stall-seconds while a client ran."""
 
 
-def _log_sizes(paths: list[Path]) -> tuple[int, ...]:
-    return tuple(path.stat().st_size if path.is_file() else -1 for path in paths)
+# Lines that are not server progress for the stall rule: TokenSpeed's memory watchdog (--memory-watchdog-gib) writes
+# a `MemoryWatchdog: status` line every 300 s and dump lines while memory is short from a thread of its own, so they
+# keep coming from a hung server (r16-hour1 of dsv41-mi355-c64-384: 35 min, the 1,200 s stall never fired).
+STALL_IGNORED_LINE = re.compile(rb"MemoryWatchdog:")
+STALL_PARTIAL_LIMIT = 1 << 16  # a line still unterminated after this many bytes counts as growth
+
+
+class _LogProgress:
+    """The stall rule's view of the server logs: a log grew when it gained a whole line (ended by \\n or \\r, so a
+    progress bar counts) that does not match STALL_IGNORED_LINE, or was replaced or truncated. Bytes before the
+    watch began are not read."""
+
+    def __init__(self, paths: list[Path]) -> None:
+        self.paths = paths
+        self.state = {path: (self._size(path), b"") for path in paths}
+
+    @staticmethod
+    def _size(path: Path) -> int:
+        return path.stat().st_size if path.is_file() else -1
+
+    def grew(self) -> bool:
+        grew = False
+        for path in self.paths:
+            offset, partial = self.state[path]
+            size = self._size(path)
+            if size < 0:  # gone (or not yet there): a change only when it was there
+                grew, self.state[path] = grew or offset >= 0, (-1, b"")
+                continue
+            if size < offset or offset < 0:  # truncated, replaced by a shorter file, or created
+                offset, partial, grew = 0, b"", True
+            if size > offset:
+                with path.open("rb") as handle:
+                    handle.seek(offset)
+                    data = handle.read(size - offset)
+                offset += len(data)
+                *lines, partial = re.split(rb"[\r\n]", partial + data)
+                if any(line.strip() and not STALL_IGNORED_LINE.search(line) for line in lines):
+                    grew = True
+                if len(partial) > STALL_PARTIAL_LIMIT:
+                    partial, grew = b"", True
+            self.state[path] = (offset, partial)
+        return grew
 
 
 def _run_client(
@@ -1665,7 +1707,8 @@ def _run_client(
     server_group, a client whose server's process group is gone (the server died) is stopped too, recorded
     as stopped "server-died" with server_died_at, instead of running on to the deadline. With stall (the
     server's logs and --stall-seconds), a client during which no log grew for that long is stopped, recorded
-    as stopped "server-stalled" with server_stalled_at and the logs' last growth."""
+    as stopped "server-stalled" with server_stalled_at and the logs' last growth (_LogProgress: lines matching
+    STALL_IGNORED_LINE are not growth)."""
     record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
     grace = _LeaseGrace(os.environ.get(LEASE_GRACE_ENV) or None, deadline, stall is not None)
     stdout_path = run_dir / f"client-{index}.stdout.log"
@@ -1680,7 +1723,7 @@ def _run_client(
             env=environment,
             start_new_session=True,
         )
-        sizes, grew_at = (_log_sizes(stall[0]), time.monotonic()) if stall else ((), 0.0)
+        progress, grew_at = (_LogProgress(stall[0]), time.monotonic()) if stall else (None, 0.0)
         grace.refresh()
         try:
             while True:
@@ -1701,14 +1744,14 @@ def _run_client(
                     if server_group is not None and not process_group_exists(server_group):
                         record["server_died_at"] = utc_now()
                         raise ServerDied() from None
-                    if stall:
-                        now_sizes = _log_sizes(stall[0])
-                        if now_sizes != sizes:
-                            sizes, grew_at = now_sizes, time.monotonic()
+                    if stall and progress is not None:
+                        if progress.grew():
+                            grew_at = time.monotonic()
                         elif time.monotonic() - grew_at >= stall[1]:
                             record["server_stalled_at"] = utc_now()
                             record["server_stall"] = {"logs": [str(path) for path in stall[0]],
                                                       "stall_seconds": stall[1],
+                                                      "ignored_lines": STALL_IGNORED_LINE.pattern.decode(),
                                                       "silent_seconds": round(time.monotonic() - grew_at, 1)}
                             raise ServerStalled() from None
         except (subprocess.TimeoutExpired, RunInterrupted, ServerDied, ServerStalled) as error:
