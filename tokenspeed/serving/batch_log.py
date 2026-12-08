@@ -141,16 +141,18 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            device_used, device_total, inactive_split, segments, retries, ooms, largest_free(_step), wd_min_free,
            cost_us, prev_log_us; the peaks since the previous record), one `MemoryStatic:` a rank at serving start
            (kv_arena, fixed_workspace, graph_pool_reserved/allocated, petit_heap_reserved/physical, weights,
-           draft_weights, vmm_weights, weights_loaded, draft_weights_loaded, alloc, reserved, device_used) and
+           draft_weights, vmm_weights, weights_allocated, draft_weights_allocated, weights_loaded,
+           draft_weights_loaded, alloc, reserved, device_used) and
            `MemoryWatchdog: dump|status` lines. Per
            rank (global rank): the static terms; the timeline in --bin-s bins (steps, kinds, min/max of
            allocated, reserved, the reserved peak, device used, fragmentation = reserved - allocated, outside =
            device used - reserved, and the watchdog's lowest free); the peak of device used (the larger of a
            record's device_used and device_total - wd_min_free, the watchdog's lowest free between records) and
            the peak of the reserved peak, each with its step's makeup; the decomposition at each peak into
-           weights (weights_loaded + draft_weights_loaded, the driver's free bytes across each weight load, when the
-           static record has them, else the memory summary's weights + draft_weights - vmm_weights, which miss weights
-           held outside parameters and buffers) + KV arena + fixed workspaces + CUDA-graph pools (allocated) + PyTorch working
+           weights (weights_allocated + draft_weights_allocated, the allocator bytes each weight load added, when the
+           static record has them; else weights_loaded + draft_weights_loaded, the driver's free bytes across each load,
+           which also hold what loading created outside the allocator; else the memory summary's weights +
+           draft_weights - vmm_weights, which miss weights held outside parameters and buffers) + KV arena + fixed workspaces + CUDA-graph pools (allocated) + PyTorch working
            memory (allocated less those) + fragmentation (reserved - allocated) + outside the allocator (device used
            - reserved: Gluon Petit's physical heap and the rest: kernel scratch, communication buffers, the HIP
            context), which sums to device used by construction; allocator retries and OOMs (last values and the
@@ -2002,7 +2004,9 @@ def memory_decompose(r, static, peak=False):
     alloc = r["alloc_peak"] if peak else r["alloc"]
     reserved = r["reserved_peak"] if peak else r["reserved"]
     used = max(memory_used(r), reserved) if peak else memory_used(r)
-    if "weights_loaded" in static:  # the driver's free bytes across each model's weight load (TokenSpeed weight_loader)
+    if "weights_allocated" in static:  # the allocator bytes each model's weight load added (TokenSpeed weight_loader)
+        weights = static["weights_allocated"] + static.get("draft_weights_allocated", 0)
+    elif "weights_loaded" in static:  # the driver's free bytes across each load (also what loading put outside torch)
         weights = static["weights_loaded"] + static.get("draft_weights_loaded", 0)
     else:  # the memory summary's parameters and buffers (undercounts weights held outside them, e.g. packed MoE)
         weights = static.get("weights", 0) + static.get("draft_weights", 0) - static.get("vmm_weights", 0)

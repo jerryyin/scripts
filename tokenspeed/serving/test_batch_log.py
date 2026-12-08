@@ -855,10 +855,13 @@ def test_memory_records_parse_and_decompose_at_the_peak() -> None:
     assert res[1]["peak_device_used"]["decomposition"]["weights"] == 0
     # fragmentation (reserved - allocated) at the peak: 33.00 GiB on rank 0
     assert round(res[0]["peak_device_used"]["decomposition"]["fragmentation"] / 2**30, 2) == 33.0
-    # weights_loaded, when the static record has it, replaces the summary's weights
+    # weights_loaded, when the static record has it, replaces the summary's weights, and weights_allocated both
     static = dict(res[0]["static"], weights_loaded=150 * 2**30, draft_weights_loaded=2**30)
     last = [r for r in recs if r["record"] == "step" and r["rank"] == 0][-1]
     assert batch_log.memory_decompose(last, static)["weights"] == 151 * 2**30
+    static.update(weights_allocated=140 * 2**30, draft_weights_allocated=2 * 2**30)
+    dec = batch_log.memory_decompose(last, static)
+    assert dec["weights"] == 142 * 2**30 and dec["check_sum"] == dec["device_used"]
 
 
 def test_memory_timeline_bins_and_window() -> None:
