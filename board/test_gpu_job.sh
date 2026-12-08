@@ -62,16 +62,20 @@ sleep 1.5; [ "$(grep -c '^=== ' "$t/rec8/lease-status-during.txt")" -eq "$n" ] |
 [ ! -e "$t/rec3/lease-status-during.txt" ] || fail "during snapshots taken without GPU_JOB_LEASE_STATUS_EVERY_S"
 # each snapshot also has MemFree per NUMA node, by node number (node10 after node2); none said when there is no node
 for i in 0 2 10; do mkdir -p "$t/numa/node$i"; printf 'Node %s MemTotal: 999 kB\nNode %s MemFree: %s kB\nNode %s FilePages: %s kB\n' "$i" "$i" "$((i + 100))" "$i" "$((i + 500))" > "$t/numa/node$i/meminfo"; done
-printf 'nr_free_pages 1\npgscan_kswapd 7\ncompact_stall 3\npgmigrate_success 9\n' > "$t/vmstat"
-GPU_JOB_NUMA_NODES=$t/numa GPU_JOB_VMSTAT=$t/vmstat GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec11" sleep 1.5
+printf 'nr_free_pages 1\npgscan_kswapd 7\ncompact_stall 3\npgmigrate_success 9\npgmigrate_fail 2\ncompact_daemon_wake 4\nthp_fault_alloc 5\nnuma_other 6\n' > "$t/vmstat"
+printf 'MemTotal: 999 kB\nMemFree: 11 kB\nMemAvailable: 22 kB\n' > "$t/meminfo"
+GPU_JOB_NUMA_NODES=$t/numa GPU_JOB_VMSTAT=$t/vmstat GPU_JOB_MEMINFO=$t/meminfo GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec11" sleep 1.5
 n=$(grep -c '^=== ' "$t/rec11/lease-status-during.txt")
 [ "$n" -ge 1 ] && [ "$(grep -cx 'numa_memfree_kb node0=100 node2=102 node10=110' "$t/rec11/lease-status-during.txt")" -eq "$n" ] || fail "rec11: NUMA MemFree not in every snapshot: $(cat "$t/rec11/lease-status-during.txt")"
 # and each node's page cache and the host's reclaim and compaction counters
 [ "$(grep -cx 'numa_filepages_kb node0=500 node2=502 node10=510' "$t/rec11/lease-status-during.txt")" -eq "$n" ] || fail "rec11: NUMA FilePages not in every snapshot"
-[ "$(grep -cx 'vmstat pgscan_kswapd=7 compact_stall=3 pgmigrate_success=9' "$t/rec11/lease-status-during.txt")" -eq "$n" ] || fail "rec11: vmstat counters not in every snapshot: $(cat "$t/rec11/lease-status-during.txt")"
-GPU_JOB_NUMA_NODES=$t/none GPU_JOB_VMSTAT=$t/none/vmstat GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec12" sleep 0.5
+# (the fixed counters, then every other compact_*, pgmigrate_* and thp_* one in the file's order) and host MemFree
+[ "$(grep -cx 'vmstat pgscan_kswapd=7 compact_stall=3 pgmigrate_success=9 pgmigrate_fail=2 compact_daemon_wake=4 thp_fault_alloc=5' "$t/rec11/lease-status-during.txt")" -eq "$n" ] || fail "rec11: vmstat counters not in every snapshot: $(cat "$t/rec11/lease-status-during.txt")"
+[ "$(grep -cx 'meminfo_kb MemFree=11 MemAvailable=22' "$t/rec11/lease-status-during.txt")" -eq "$n" ] || fail "rec11: host MemFree/MemAvailable not in every snapshot"
+GPU_JOB_NUMA_NODES=$t/none GPU_JOB_VMSTAT=$t/none/vmstat GPU_JOB_MEMINFO=$t/none/meminfo GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec12" sleep 0.5
 grep -qx "numa_memfree_kb none (no $t/none/node\*/meminfo)" "$t/rec12/lease-status-during.txt" || fail "rec12: missing NUMA nodes not said"
 grep -qx "vmstat none (no $t/none/vmstat)" "$t/rec12/lease-status-during.txt" || fail "rec12: missing vmstat not said"
+grep -qx "meminfo_kb none (no $t/none/meminfo)" "$t/rec12/lease-status-during.txt" || fail "rec12: missing meminfo not said"
 rc=0; GPU_JOB_LEASE_STATUS_EVERY_S=x "$here/gpu-job.sh" "$t/rec9" true 2>/dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "bad GPU_JOB_LEASE_STATUS_EVERY_S exit $rc, expected 2"
 [ ! -e "$t/rec9" ] || fail "bad GPU_JOB_LEASE_STATUS_EVERY_S created the record directory"
