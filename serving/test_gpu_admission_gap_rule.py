@@ -372,6 +372,8 @@ class RejudgeTest(unittest.TestCase):
         entry = table["layouts"][layout]
         self.assertEqual(sorted(table["pool_neutral_recipe_env"]), [
             "RECIPE_DECODE_LOG_INTERVAL", "RECIPE_EXPERT_LOAD_RECORD", "RECIPE_EXPERT_PLACEMENT",
+            "RECIPE_MEMORY_LOG", "RECIPE_MEMORY_LOG_LARGEST_FREE", "RECIPE_MEMORY_WATCHDOG_DIR",
+            "RECIPE_MEMORY_WATCHDOG_GIB", "RECIPE_MEMORY_WATCHDOG_HISTORY", "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S",
             "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL", "RECIPE_PREFILL_ATTEMPT_INTERVAL",
             "RECIPE_TRACE_SAMPLE_RATIO"])
         jobs = {**entry["recipe_env"], "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_TRACE_SAMPLE_RATIO": "1",
@@ -383,6 +385,10 @@ class RejudgeTest(unittest.TestCase):
         gate_off = {**jobs, "RECIPE_PREFILL_ATTEMPT_INTERVAL": "default", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "default"}
         self.assertEqual(g.kv_layout(table, entry["recipe"], gate_off), layout)
         self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_EXPERT_LOAD_RECORD": "on"}), layout)
+        # the device-memory records and watchdog keep the pool (r16-memlog: equal parents with and without)
+        memory = {"RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_WATCHDOG_GIB": "8", "RECIPE_MEMORY_WATCHDOG_DIR": "/run/mw",
+                  "RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S": "300", "RECIPE_MEMORY_WATCHDOG_HISTORY": "off"}
+        self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, **memory}), layout)
         self.assertIsNone(g.kv_layout(table, entry["recipe"], {**jobs, "RECIPE_PREFILL_CHUNK": "4096"}))
         # a larger chunk served through Petit sub-batches is its own layout
         self.assertEqual(g.kv_layout(table, entry["recipe"], {**gate_off, "RECIPE_PREFILL_CHUNK": "4096",
