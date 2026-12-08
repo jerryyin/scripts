@@ -25,7 +25,7 @@ profiling/
 ├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, host memory counters (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters (pytest)
 ```
 
 ## Files
@@ -112,8 +112,10 @@ profiling/
   the KFD queue evictions of each window: the sample intervals where an own process's `evicted_ms` grew, joined
   into episodes and classed per GPU `vram-full` (that GPU's device VRAM at the full mark, default 0.5 GiB under
   the largest sampled: TTM moving buffers out of a full VRAM), `co-evicted` (N or more GPUs at once, default 4: a
-  host-side cause such as invalidated registered host memory) or `single`; per GPU the seconds by class, the
-  episodes by GPU set, bins of BIN_S s (evicted s, VRAM max, samples at full, GTT max, and with `--log-pressure`
+  host-side cause such as invalidated registered host memory) or `single`; per GPU the seconds by class, the first
+  sample at the full mark (`first_full_utc`, `first_full_s`) and the VRAM falls of at least 5 GiB between samples
+  (`vram_drops`, `vram_drop_gib`: a caching allocator's cache released), the episodes by GPU set, bins of BIN_S s
+  (evicted s, VRAM max, samples at full, GTT max, and with `--log-pressure`
   the `tokenspeed/serving/batch_log.py pressure --json` running/queue medians, KV share and decode-line share of
   the same bins) and, with `tokenspeed/serving/batch_log.py line-gaps --out-json` stalls, per stall the evicted
   ms inside it and in its lead, and per GPU the evicted ms inside stalls, in leads and elsewhere. `--host-mem
