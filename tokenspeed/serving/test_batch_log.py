@@ -13,8 +13,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour, ts,  # noqa: E402
-                          write_prefix_share_hour)
+from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour, request_finished,  # noqa: E402
+                          ts, write_prefix_share_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -473,13 +473,11 @@ def test_pressure_mix_decode_rows_slots_and_full_budget_rounds() -> None:
 def test_pressure_retractions_and_request_prefix_cache_tokens_per_window() -> None:
     """Scheduler retraction lines (spdlog, local time) and ts_request_finished lines carry no DP rank: per window."""
     spd = lambda t, msg: f"[{datetime.datetime.fromtimestamp(t).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}] [info] {msg}\n"  # noqa: E731
-    fin = lambda t, rid, p, c: (f"[ts] {ts(t)}  INFO ts_control::output: event=ts_request_finished rid=\"{rid}\" "  # noqa: E731
-                                f"role=Mixed prompt_tokens={p} completion_tokens=7 finish_reason=\"length\" "
-                                f"cached_tokens={c} e2e_latency_s=1.0\n")
     lines = [spd(T + 1, "[Scheduler] retract: suspended request a (5000 tokens) with its image"),
              spd(T + 2, "[Scheduler] forced retraction of request b refused: its image does not fit"),
              spd(T + 12, "[Scheduler] retract: suspended request c (10 tokens) with its image"),
-             fin(T + 3, "x", 1000, 600), fin(T + 4, "y", 3000, 0), fin(T + 13, "z", 50, 50),
+             request_finished(T + 3, "x", 1000, 600), request_finished(T + 4, "y", 3000, 0),
+             request_finished(T + 13, "z", 50, 50),
              batch(T + 5, "Decode", 0, running_req=1)]
     assert [e["kind"] for e in batch_log.parse_lines(lines)] == ["Decode"]  # other modes do not see them
     res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 10), ("v", T + 10, None)],
@@ -1096,17 +1094,12 @@ def test_step_makeup_reads_capped_req_on_a_capped_log_and_the_cli() -> None:
         assert bad.returncode == 2 and "--threshold 0" in bad.stderr
 
 
-def prefix_share_events(requests=True):
-    lines, recs, log, truth = prefix_share_hour(T, requests)
-    return lines, recs, log, truth
-
-
 def test_prefix_share_headline_sums_window_edges_and_decode_lines() -> None:
     """Prefill + Mix lines in [T+10, T+70) of the profiling phase: 15,000 new, 135,000 cached, share 0.9, 125 tok/s/GPU
     over 2 GPUs. The lines at T+9.999 and T+70.001 and the Decode lines (with #new-token) are not read; the warm-up and
     the errored profiling record reaching T-100..T+900 do not set the window; the sums agree with dp_tokens."""
     from e2e_decompose import aiperf_window
-    lines, recs, log, truth = prefix_share_events()
+    lines, recs, log, truth = prefix_share_hour(T)
     with tempfile.TemporaryDirectory() as d:
         export = Path(d) / "profile_export.jsonl"
         export.write_text("".join(json.dumps(r) + "\n" for r in recs))
@@ -1136,7 +1129,7 @@ def test_prefix_share_prompt_only_removes_the_decode_rows_verify_tokens() -> Non
     """--verify-rows 6: the Mix lines at T+30 (running 3, new-seq 1: 2 decode rows) and T+45 (4, 1: 3 rows) lose 12 and
     18 tokens, so 14,970 prompt tokens and a share of 135,000 / 149,970 (the headline is unchanged); Prefill lines lose
     none."""
-    lines, recs, log, truth = prefix_share_events()
+    lines, recs, log, truth = prefix_share_hour(T)
     res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, verify_rows=6)
     po = res["prompt_only"]
     assert po["prompt_tokens"] == 14970 == 15000 - 12 - 18 and po["cached_tokens"] == 135000
@@ -1148,7 +1141,7 @@ def test_prefix_share_prompt_only_removes_the_decode_rows_verify_tokens() -> Non
 def test_prefix_share_slices_partition_the_window() -> None:
     """3 slices of 20 s: [T+10, T+30) the Prefill lines of T+10 and T+20, [T+30, T+50) the Mix lines (the one at T+30 starts
     its slice), [T+50, T+70) the Prefill line of T+60; they add up to the headline."""
-    lines, recs, log, truth = prefix_share_events()
+    lines, recs, log, truth = prefix_share_hour(T)
     res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, slices=3)
     s = res["slices"]
     assert [(x["new_tokens"], x["cached_tokens"], x["lines"]) for x in s] == [(7000, 63000, 2), (3030, 9000, 2), (4970, 63000, 1)]
@@ -1160,11 +1153,11 @@ def test_prefix_share_slices_partition_the_window() -> None:
 def test_prefix_share_request_level_sums_count_requests_finishing_in_the_window() -> None:
     """The two ts_request_finished lines in the window (T+40, T+65) give 150,000 prompt, 135,000 cached, 15,000 new tokens;
     the ones at T+5 and T+71 are outside; without such lines the request-level result is None."""
-    lines, recs, log, truth = prefix_share_events()
+    lines, recs, log, truth = prefix_share_hour(T)
     res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, requests=batch_log.request_lines(lines))
     assert res["requests"] == {"finished": 2, "prompt_tokens": 150000, "cached_tokens": 135000, "new_tokens": 15000,
                                "share": 0.9}
-    lines, _, _, _ = prefix_share_events(requests=False)
+    lines, _, _, _ = prefix_share_hour(T, requests=False)
     res = batch_log.prefix_share(batch_log.parse_lines(lines), truth["window"], 2, requests=batch_log.request_lines(lines))
     assert res["requests"] is None
     assert "absent" in batch_log.render_prefix_share(res)
@@ -1173,7 +1166,7 @@ def test_prefix_share_request_level_sums_count_requests_finishing_in_the_window(
 def test_prefix_share_theoretical_is_the_last_line_in_percent() -> None:
     """The theoretical share is the last theoretical_prefix_cache_hit=X% line of aiperf.log (a percent, ANSI stripped);
     none gives None and a ratio of None."""
-    lines, recs, log, truth = prefix_share_events()
+    lines, recs, log, truth = prefix_share_hour(T)
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "aiperf.log"
         p.write_text(log)

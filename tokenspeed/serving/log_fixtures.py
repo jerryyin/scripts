@@ -101,7 +101,7 @@ def prefix_share_hour(T, requests=True):
     #new-token / #cached-token that must not be read, and just outside the window a Prefill line at T+9.999 and
     one at T+70.001. The records: the profiling window's first start / last end, a warm-up record and an errored
     profiling record reaching far outside it (they must not set the window), a record without benchmark_phase
-    (profiling). aiperf.log has two theoretical_prefix_cache_hit lines (the last one, 96.0 %, counts).
+    (profiling). aiperf.log has three theoretical_prefix_cache_hit lines (the last one, 96.0 %, counts; the middle one carries ANSI codes).
     requests: `event=ts_request_finished` lines, two (T+40, T+65: 150,000 prompt, 135,000 cached) in the window
     and one each at T+5 and T+71."""
     lines = [batch(T + 9.999, "Prefill", 0, new_seq=1, new_token=777, cached_token=7777, running_req=1),
@@ -127,7 +127,7 @@ def prefix_share_hour(T, requests=True):
            "\x1b[2m2027-01-15 08:00:40 INFO\x1b[0m   trace   theoretical_prefix_cache_hit=95.0%\n"
            "  rps=1.0 (avg 1.0)  done=3 ok=3 err=0\n"
            "  trace   theoretical_prefix_cache_hit=96.0%\n")
-    return lines, recs, log, {"window": (T + 10, T + 70), "new": 15000, "cached": 135000}
+    return lines, recs, log, {"window": (T + 10, T + 70)}
 
 
 def write_prefix_share_hour(d, T=1_800_000_000.0, layout="run"):
