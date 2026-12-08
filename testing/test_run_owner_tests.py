@@ -89,6 +89,56 @@ def test_globs_replace_the_serving_list(tmp_path):
     assert (out / "tokenspeed_step-timing_test_c.py.log").is_file() and not (out / "serving_test_a.py.log").exists()
 
 
+# bash owner tests (test_*.sh): one passes, reading the stub amd-smi; one fails with its message on stderr
+TEST_SH_OK = """#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+[ "$(basename "$PWD")" = "$(basename "$here")" ]  # run from its directory
+amd-smi list 2>/dev/null || true
+echo "running"
+echo "test_d.sh: all passed"
+"""
+TEST_SH_FAIL = """#!/usr/bin/env bash
+echo "first"
+echo "FAIL: e is wrong" >&2
+exit 1
+"""
+
+
+def bash_tree(tmp_path: Path) -> Path:
+    t = tree(tmp_path)
+    (t / "tokenspeed" / "test_d.sh").write_text(TEST_SH_OK)
+    (t / "tokenspeed" / "serving" / "correctness" / "test_e.sh").write_text(TEST_SH_FAIL)
+    (t / "tokenspeed" / "serving" / "correctness" / "helper.sh").write_text("exit 1\n")  # not a test file: not run
+    return t
+
+
+def test_bash_owner_tests_are_lines_too(tmp_path):
+    """A matched test_*.sh runs with bash from its directory, a line with its output's last line; the default set
+    has the .sh tests of its directories, each after the directory's .py ones."""
+    t, out = bash_tree(tmp_path), tmp_path / "out"
+    r = subprocess.run(
+        ["bash", str(RUN), str(t), str(out)], capture_output=True, text=True, check=True,
+        env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
+                INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
+    assert r.stdout.splitlines() == [
+        r.stdout.splitlines()[0], "tokenspeed/test_d.sh: test_d.sh: all passed",
+        r.stdout.splitlines()[2], "tokenspeed/serving/correctness/test_e.sh: FAIL: e is wrong"]
+    assert [line.split(": ", 1)[0] for line in r.stdout.splitlines()] == [
+        "serving/test_a.py", "tokenspeed/test_d.sh", "tokenspeed/serving/correctness/test_b.py",
+        "tokenspeed/serving/correctness/test_e.sh"]
+    assert (out / "tokenspeed_test_d.sh.log").read_text() == "running\ntest_d.sh: all passed\n"
+    assert "amd-smi list" in (out / "smi-calls.log").read_text()  # the stub is first on PATH for bash tests too
+    g = subprocess.run(
+        ["bash", str(RUN), str(t), str(tmp_path / "out-globs"), "tokenspeed/serving/correctness/test_*",
+         "tokenspeed/test_*.sh"], capture_output=True, text=True, check=True,
+        env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
+                INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
+    assert [line.split(": ", 1)[0] for line in g.stdout.splitlines()] == [
+        "tokenspeed/serving/correctness/test_b.py", "tokenspeed/serving/correctness/test_e.sh", "tokenspeed/test_d.sh"]
+    assert g.stdout.splitlines()[0].split(": ", 1)[1].startswith("1 failed, 1 passed")
+
+
 @pytest.mark.parametrize("missing", ["AMD_TRACKING_ROOT", "INFERENCEX_E2E"])
 def test_required_inputs_have_no_default(tmp_path, missing):
     given = {"AMD_TRACKING_ROOT": str(tmp_path), "INFERENCEX_E2E": str(tmp_path)}
