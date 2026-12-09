@@ -269,14 +269,21 @@ def test_once_serve_takes_a_job_queued_as_it_stops(tmp=None):
 
 
 # Stands in for gpu-hold.py (no GPU): a child in its own group, both gone after SIGTERM or SIGINT.
+# The handlers are installed before the child starts, and `--ready FILE` (as gpu-hold.py takes it) is
+# written only once both are in place: a signal that arrives earlier would end the holder at the
+# default action and leave the child running, which is a race of the test, not of the tool.
 FAKE_HOLDER = """import signal, subprocess, sys, time
-child = subprocess.Popen(['sleep', '300'])
+child = []
 def stop(*_):
-    child.terminate()
-    child.wait()
+    for proc in child:
+        proc.terminate()
+        proc.wait()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
+child.append(subprocess.Popen(['sleep', '300']))
+if '--ready' in sys.argv:
+    open(sys.argv[sys.argv.index('--ready') + 1], 'w').write('ready\\n')
 while True:
     time.sleep(0.1)
 """
@@ -331,6 +338,8 @@ def test_stop_signal_stops_the_holder_group_and_leaves_the_job(tmp=None):
             assert wait_until(lambda: holder_file.exists() and job_file.exists()
                               and holder_file.read_text().strip() and job_file.read_text().strip()), \
                 'the job never started'
+            assert wait_until(lambda: (queue / 'hold.ready').exists()), \
+                'the fake holder never installed its handlers and started its child'
             holder, job = int(holder_file.read_text()), int(job_file.read_text())
             assert group_alive(holder) and holder != serve.pid
             started = time.monotonic()
@@ -359,6 +368,7 @@ def test_memory_hold_stop_ends_its_group_and_is_idempotent(tmp=None):
     try:
         hold = gq.MemoryHold('0,1,2,3', root / 'serve.log', root)
         pgid = int(hold.start()['GPU_ADMISSION_OWN_PGIDS'])
+        assert wait_until(lambda: (root / 'hold.ready').exists()), 'holder ready'
         assert wait_until(lambda: len(subprocess.run(['pgrep', '-g', str(pgid)], capture_output=True,
                                                      text=True).stdout.split()) == 2), 'holder and child'
         hold.stop()
