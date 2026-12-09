@@ -38,9 +38,9 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            --decode-log-interval 1, amd-tracking RECIPE_DECODE_LOG_INTERVAL=1), in phases written to DIR/phases.json:
            route   one probe request at a time with X-Correlation-ID candidates until every attention-DP rank has
                    one (the rank is the one whose batch line the probe made); TokenSpeed's recipes with
-                   RECIPE_SESSION_AFFINITY=correlation-id start SMG with --grouped-dp-sticky hash
-                   --routing-key-headers x-correlation-id, which pins every request carrying one ID to the rank its
-                   hash picks, so every later request of a rank carries that rank's ID
+                   RECIPE_SESSION_AFFINITY=correlation-id start SMG with --policy consistent_hashing
+                   --routing-key-headers x-correlation-id, which keeps every request carrying one ID on the rank
+                   its hash picks, so every later request of a rank carries that rank's ID
            fill    every distinct prompt of the plan, sent once with max_tokens 1 (prefill only), so the prefix
                    cache holds its pages: each group's decode requests (one distinct prompt each: the sparse
                    attention and the CSA2 indexer read each request's own KV pages, so requests that shared pages
@@ -962,8 +962,8 @@ class Driver:
                 ids[ranks[0]] = cid
             if len(ids) == self.nranks:
                 break
-        self.routing = {"mechanism": "X-Correlation-ID header; SMG --grouped-dp-sticky hash --routing-key-headers "
-                                     "x-correlation-id pins one ID to one attention-DP rank",
+        self.routing = {"mechanism": "X-Correlation-ID header; SMG --policy consistent_hashing --routing-key-headers "
+                                     "x-correlation-id keeps one ID on one attention-DP rank",
                         "ids": {str(r): c for r, c in sorted(ids.items())}, "probes": len(probes),
                         "probe_log": probes}
         self.phase("route", t0, type="setup")

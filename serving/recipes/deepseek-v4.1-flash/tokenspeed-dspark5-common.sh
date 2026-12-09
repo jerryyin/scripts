@@ -89,19 +89,25 @@
 #                          [1, num_speculative_tokens + 1] = [1, 6] (server_args.py
 #                          --synthetic-acceptance-length, sampling/backends/base.py). Benchmark only:
 #                          the generated text is not valid output.
-#   RECIPE_SESSION_AFFINITY off (default) | correlation-id -> adds --grouped-dp-sticky hash
-#                          --routing-key-headers x-correlation-id after --policy: the SMG gateway pins
-#                          every request carrying the same X-Correlation-ID to one attention-DP engine
-#                          (the engine its hash picks), so later turns of one AgentX session reach the
-#                          rank that holds their prefix. `ts serve` registers the DP ranks as one
-#                          grouped worker (cli/_proc.py spawn_gateway, --zmq-engine-count N), so the
-#                          --policy, which chooses among workers, never picks a rank; with
-#                          --grouped-dp-sticky off (SMG's default) each request goes to the least-loaded
-#                          engine. AIPerf sends X-Correlation-ID, the stable conversation-instance id, on
-#                          every request (aiperf transports/base_transports.py), with no client setting;
-#                          the flags reach SMG through cli/_argsplit.py's gateway fall-through (`smg
-#                          launch --help`). Refused without attention DP (--data-parallel-size > 1): one
-#                          engine has nothing to pin.
+#   RECIPE_SESSION_AFFINITY off (default) | correlation-id -> --policy consistent_hashing in place of
+#                          round_robin, and --routing-key-headers x-correlation-id after it: the SMG
+#                          gateway keys every request carrying the same X-Correlation-ID to one
+#                          attention-DP rank (its consistent-hash ring owner), so later turns of one
+#                          AgentX session reach the rank that holds their prefix. SMG registers each
+#                          attention-DP rank as a worker of its own (smg-project/smg#8070, in
+#                          tokenspeed-smg from 1.16.0.post20261203), so --policy picks the rank:
+#                          round_robin alternates ranks per request, and SMG's --grouped-dp-sticky acts
+#                          only on a worker that groups ranks, so it does nothing here. consistent_hashing
+#                          keeps a keyed request on its ring owner whatever its load (SMG lifts the
+#                          worker-overload veto for a policy that routes by session key), where
+#                          --routing-key-override drops its pin once a rank queues
+#                          --worker-overload-waiting-requests. SMG reads the key only from the headers
+#                          --routing-key-headers names (default x-smg-routing-key); AIPerf sends
+#                          X-Correlation-ID, the stable conversation-instance id, on every request
+#                          (aiperf transports/base_transports.py), with no client setting. The flags reach
+#                          SMG through cli/_argsplit.py's gateway fall-through (`smg launch --help`).
+#                          Refused without attention DP (--data-parallel-size > 1): one rank has nothing
+#                          to keep. Off keeps round_robin, which spreads requests evenly over the ranks.
 #   Scheduler variants (how a prompt's prefill rounds share the engine with running decodes; every
 #   layout applies them identically, after its layout flags, inserted after --chunked-prefill-size's
 #   value). Each is an engine ServerArgs flag (server_args.py add_cli_args), so `ts serve` routes it to
@@ -903,8 +909,9 @@ recipe_apply_agentic_variant() {
     off) ;;
     correlation-id)
       (($(recipe_dp_size) > 1)) ||
-        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: pins a session to one attention-DP engine; this layout has no --data-parallel-size > 1"
-      recipe_insert_after --policy --grouped-dp-sticky hash --routing-key-headers x-correlation-id
+        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: keeps a session on one attention-DP rank; this layout has no --data-parallel-size > 1"
+      recipe_set --policy consistent_hashing
+      recipe_insert_after --policy --routing-key-headers x-correlation-id
       RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
       ;;
     *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off or correlation-id" ;;

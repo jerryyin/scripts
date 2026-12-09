@@ -165,6 +165,23 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                     self.assertEqual((port.returncode, port.stdout), (original.returncode, original.stdout))
                     self.assertIn("argv: serve ", port.stdout)
 
+    def test_session_affinity_keys_the_rank_by_consistent_hashing(self) -> None:
+        """RECIPE_SESSION_AFFINITY=correlation-id replaces --policy round_robin with consistent_hashing keyed on
+        X-Correlation-ID; off keeps round_robin; a layout without attention DP refuses it."""
+        for layout in LAYOUTS:
+            name = f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(PORT / name, {}))
+            at = base["argv"].index("--policy") + 1
+            self.assertEqual(base["argv"][at], "round_robin")
+            env = {"RECIPE_SESSION_AFFINITY": "correlation-id"}
+            if base["variant"]["data_parallel_size"] == 1:
+                assert_refused(self, PORT / name, env, "no --data-parallel-size > 1")
+                continue
+            with self.subTest(layout=layout):
+                expected = list(base["argv"])
+                expected[at:at + 1] = ["consistent_hashing", "--routing-key-headers", "x-correlation-id"]
+                self.assertEqual(record(print_argv(PORT / name, env))["argv"], expected)
+
     def test_each_knob_adds_its_flags_at_its_anchor_only_when_set(self) -> None:
         """Off (unset or the default word) adds nothing; set, each knob adds exactly its flags at its anchor, named in
         variant and variant_id (the endpoint URL and the dist-init address in variant only)."""
