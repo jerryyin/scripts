@@ -1013,3 +1013,64 @@ def test_memory_cli_renders_each_rank_and_refuses_a_log_without_records() -> Non
         done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(empty)],
                               capture_output=True, text=True)
         assert done.returncode == 1 and "no MemoryStep record" in done.stderr
+
+
+STEPS_FIXTURE = HERE / "fixtures" / "step-makeup" / "r16-hour-steps.log"
+STEPS_WINDOW = "2026-12-09T03:30:05.405Z,2026-12-09T03:30:08.000Z"
+
+
+def steps_window():
+    return tuple(batch_log.parse_iso_utc(t) for t in STEPS_WINDOW.split(","))
+
+
+def test_step_makeup_counts_every_extend_row_and_bounds_the_cap() -> None:
+    """batch_log.py step-makeup on three DP8 rounds of round 16's hour (fixtures/step-makeup): a Prefill step of one
+    427-token request alone (not eligible for a cap), a Prefill round of 32,768 tokens a rank and a Mix round of 32,762
+    prompt tokens and one decode row a rank; prompt tokens per step, extend rows per step (#new-seq) and, at T = 8192,
+    exact capped steps where #new-seq x T < prompt tokens and bounds otherwise; MemoryStep records agree."""
+    start, end = steps_window()
+    events = batch_log.load_events([STEPS_FIXTURE])
+    memory = batch_log.load_memory_records([STEPS_FIXTURE])
+    res = batch_log.step_makeup(events, start, end, verify_rows=6, threshold=8192, memory=memory)
+    a = res["all"]
+    assert (a["steps"], a["steps_by_kind"], a["prompt_tokens"]) == (17, {"Prefill": 9, "Mix": 8}, 427 + 8 * 32768 + 8 * 32762)
+    assert a["requests_a_step"]["hist"] == {"1": 6, "2": 4, "3": 2, "4": 3, "5": 2}
+    assert a["prompt_tokens_a_step"]["median"] == 32762 and a["prompt_tokens_a_step"]["max"] == 32768
+    th = a["threshold"]
+    # capped exactly: #new-seq 1-3 at 32,7xx tokens (11 steps); undecided: #new-seq 4-5 (5); not: the 427-token step
+    assert (th["capped_exact"], th["undecided"], th["not_capped_exact"]) == (11, 5, 1)
+    assert th["capped_steps_bounds"] == [11, 16] and th["capped_requests_bounds"][0] == 11
+    assert th["eligible_steps"] == 16 and th["steps_above_T"] == 16
+    r2 = res["per_rank"]["2"]
+    assert r2["steps"] == 3 and r2["threshold"]["capped_exact"] == 1 and r2["threshold"]["undecided"] == 1
+    assert res["memory_check"]["all_equal"] and res["memory_check"]["per_rank"]["2"]["memory_extend_tokens"] == \
+        427 + 32768 + 32762
+    assert "capped_log" not in a
+    # the Mix lines' prompt tokens are #new-token less 6 per decode row: 32,768 - 6
+    assert sorted(batch_log.line_prompt_tokens(e, 6) for e in events if e["kind"] == "Mix") == [32762] * 8
+
+
+def test_step_makeup_reads_capped_req_on_a_capped_log_and_the_cli() -> None:
+    """A capped log's lines end with ', #capped-req: K' (the cap's server flag): capped steps are K >= 1 and capped
+    requests sum K; the CLI renders the table and refuses a non-positive --threshold."""
+    start, end = steps_window()
+    text = STEPS_FIXTURE.read_text()
+    capped_k = iter([0, 1, 1, 2, 0, 1, 3, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1])
+    lines = [line.rstrip("\n") + f", #capped-req: {next(capped_k)}" if " batch. " in line else line.rstrip("\n")
+             for line in text.splitlines()]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("\n".join(lines) + "\n")
+        res = batch_log.step_makeup(batch_log.load_events([log]), start, end, 6, None, None)
+        cl = res["all"]["capped_log"]
+        assert (cl["lines_with_field"], cl["capped_steps"], cl["capped_requests"]) == (17, 14, 17)
+        assert res["all"]["requests_a_step"]["hist"] == {"1": 6, "2": 4, "3": 2, "4": 3, "5": 2}  # parsing unchanged
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "step-makeup", str(log), "--window",
+                              STEPS_WINDOW, "--verify-rows", "6", "--threshold", "8192", "--log-utc-offset=-05:00"],
+                             capture_output=True, text=True, check=True).stdout
+        assert "| all | 17 | 0.819 | 30,862.8 / 32,762 / 32,762 / 32,768 / 32,768 | 2.47 / 1 / 2 / 4 / 5 | 14 / 17 | " \
+               "T=8192: 11 / 5 -> [11, 16]; [11, 34] |" in out
+        assert "MemoryStep check (extend tokens and rows per step, per rank, as multisets): equal on every rank" in out
+        bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "step-makeup", str(log), "--window",
+                              STEPS_WINDOW, "--threshold", "0"], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--threshold 0" in bad.stderr

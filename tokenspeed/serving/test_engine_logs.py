@@ -251,3 +251,43 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
+
+
+VLL_STEPS = FX / "aiperf-server-metrics-vllm-dep8-steps.json"
+
+
+def test_histogram_bounds() -> None:
+    b = {"1024.0": 10, "2048.0": 12, "4096.0": 15, "+Inf": 20}
+    assert EL.prom_quantile_bounds(b, 0.5) == (0.0, 1024.0)
+    assert EL.prom_quantile_bounds(b, 0.6) == (1024.0, 2048.0)  # rank 12, the 12th observation: (1024, 2048]
+    assert EL.prom_quantile_bounds(b, 0.7) == (2048.0, 4096.0) and EL.prom_quantile_bounds(b, 0.9)[1] == float("inf")
+    assert EL.prom_count_above(b, 2048.0) == (8.0, 8.0) and EL.prom_count_above(b, 3000.0) == (5.0, 8.0)
+    # sum 50,000 of which the 12 at or below 2048 hold [0 x 10 + 1024 x 2, 1024 x 10 + 2048 x 2] = [2048, 14336]
+    assert EL.prom_sum_bounds_above(b, 50000.0, 2048.0) == (50000.0 - 14336.0, 50000.0 - 2048.0)
+    assert EL.prom_sum_bounds_above(b, 50000.0, 3000.0) is None
+
+
+def test_vllm_step_makeup_on_two_dep8_engines() -> None:
+    """batch_log.py step-makeup --engine vllm on engines 0 and 1 of r9-c-vllm's DEP8 hour (fixtures/engine-logs, cut by
+    cut_aiperf_export.py vllm-steps): iteration_tokens_total's sum is the computed prompt plus the generated tokens (so
+    a record holds the prefill-completing requests' whole computed prompt, not the step's scheduled tokens: engine 0's
+    1,224 records above 16,384 tokens average at least 43,501), round 12's 27,618 per record above 2,048 tokens,
+    queue-time and TTFT percentile bounds and the requests whose computed prompt exceeds 8,192 bounded by the buckets
+    5,000 and 10,000."""
+    n = EL.read_aiperf_server_metrics(str(VLL_STEPS))
+    res = EL.vllm_step_makeup(n, threshold=8192, min_tokens=2048.0)
+    r0 = res["ranks"]["0"]
+    assert (r0["steps"], r0["steps_above_min_tokens"], r0["prompt_tokens_computed"]) == (65282, 2725.0, 75258142.0)
+    assert r0["records_sum_is_computed_plus_generated"] and r0["generation_tokens"] == 13243677.0
+    assert round(r0["prompt_tokens_per_step_above_min_tokens"]) == 27618
+    assert r0["requests_computed_above_threshold_bounds"] == (1191.0, 2390.0)
+    assert r0["queue_s"]["p90_bounds"] == (2.5, 5.0) and r0["ttft_s"]["p99_bounds"] == (10.0, 20.0)
+    top = EL.prom_sum_bounds_above(r0["step_tokens_buckets"], r0["records_sum"], 16384.0)
+    assert int(top[0] / EL.prom_count_above(r0["step_tokens_buckets"], 16384.0)[0]) == 43501  # above the 32,768 budget
+    a = res["ranks"]["all"]
+    assert a["steps"] == 65282 + 65284 and abs(a["steps_per_s"] - (65282 + 65284) / 2 / res["seconds"]) < 1e-9
+    assert set(res["missing"]) == {"requests_with_prompt_tokens_a_step", "capped_steps"}
+    out = run("batch_log.py", "step-makeup", "--engine", "vllm", "--server-metrics", str(VLL_STEPS), "--threshold",
+              "8192", "--prefill-step-min-tokens", "1024")
+    assert "| 0 | 65282 (17.93) | 2,853 (0.784) | 22.88 | 75,258,142 | 26,379 |" in out
+    assert "not in vLLM's records: capped_steps" in out
