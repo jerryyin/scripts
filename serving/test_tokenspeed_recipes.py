@@ -18,6 +18,9 @@ no server, no TokenSpeed import.
   RECIPE_PYTORCH_ALLOC_CONF), after RECIPE_GPU_MEMORY_UTILIZATION's item.
 - RECIPE_PETIT_CHUNK_BOUND replaces a Gluon Petit layout's chunk bound and changes no record otherwise; unset or
   layout, every layout's record is byte for byte the same.
+- RECIPE_LONG_PREFILL_TOKEN_THRESHOLD adds --long-prefill-token-threshold N and long_prefill_threshold=N after the
+  other scheduler variants; unset or default, every layout's record is byte for byte the same; 0, a non-integer and N
+  above the step budget are refused.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
 the port's original); without it every test is skipped.
 """
@@ -891,6 +894,73 @@ class PetitChunkBoundVariantTest(unittest.TestCase):
                           f"RECIPE_PETIT_CHUNK_BOUND=32768: layout {layout} has no Petit chunk bound to replace"))
         for recipe, env, says in cases:
             assert_refused(self, recipe, env, says)
+
+
+class LongPrefillThresholdVariantTest(unittest.TestCase):
+    """RECIPE_LONG_PREFILL_TOKEN_THRESHOLD (the port's own scheduler variant; no amd-tracking needed): unset or default
+    changes no byte of any layout's record; N adds --long-prefill-token-threshold N after every other scheduler flag
+    and long_prefill_threshold=N after every other scheduler item of variant and variant_id, nothing else; N up to the
+    step budget (the resolved RECIPE_PREFILL_CHUNK) passes, above it, 0 and a non-integer are refused."""
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in ({}, {"RECIPE_PREFILL_CHUNK": "1024", "RECIPE_MIXED_BATCH": "on"}):
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "default"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_n_adds_its_flag_and_item_after_the_other_scheduler_variants(self) -> None:
+        sched = {"RECIPE_MIXED_BATCH": "on", "RECIPE_DECODE_LOG_INTERVAL": "1"}
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env, n in (({"RECIPE_PREFILL_CHUNK": "1024"}, "512"), ({"RECIPE_PREFILL_CHUNK": "1024", **sched}, "1024")):
+                with self.subTest(layout=layout, env=env, n=n):
+                    base = record(print_argv(recipe, env))
+                    got = record(print_argv(recipe, {**env, "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": n}))
+                    at = base["argv"].index("--chunked-prefill-size") + 2
+                    while at < len(base["argv"]) and base["argv"][at] in (
+                            "--enable-mixed-batch", "--decode-log-interval", "1"):
+                        at += 1
+                    self.assertEqual(got["argv"], base["argv"][:at] + ["--long-prefill-token-threshold", n]
+                                     + base["argv"][at:])
+                    self.assertEqual(got["env"], base["env"])
+                    self.assertEqual(got["variant"], {**base["variant"], "long_prefill_threshold": n})
+                    items = base["variant_id"].split(",")
+                    last = max((i for i, item in enumerate(items) if item.startswith(
+                        ("mixed_batch=", "decode_log_interval=", "chunk="))), default=len(items) - 1)
+                    self.assertEqual(got["variant_id"], ",".join(items[:last + 1] + [f"long_prefill_threshold={n}"]
+                                                                 + items[last + 1:]))
+
+    def test_the_reference_hour_at_8192_differs_in_the_flag_and_item_only(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_CHUNK_BOUND": "32768", "RECIPE_MIXED_BATCH": "on",
+               "RECIPE_PREFILL_ATTEMPT_INTERVAL": "14", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "14",
+               "RECIPE_PREFILL_SINGLE_ROUND": "on", "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_MEMORY_LOG": "on"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192"}))
+        at = base["argv"].index("--decode-log-interval") + 2
+        self.assertEqual(got["argv"], base["argv"][:at] + ["--long-prefill-token-threshold", "8192"] + base["argv"][at:])
+        self.assertEqual(got["variant_id"], base["variant_id"].replace(
+            ",decode_log_interval=1", ",decode_log_interval=1,long_prefill_threshold=8192"))
+        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)}, {"argv", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [({"RECIPE_PREFILL_CHUNK": "1024", "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "1025"},
+                  "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=1025 > the step budget 1024 (RECIPE_PREFILL_CHUNK)"),
+                 ({"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192"},
+                  "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=8192 > the step budget 1024")]
+        for value in ("0", "00"):
+            cases.append(({"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": value},
+                          f"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD={value}: 0 is the server's off"))
+        for value in ("-1", "8k", "8192.0", "08192", "on"):
+            cases.append(({"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": value},
+                          f"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD={value}: expected 'default' or a positive integer"))
+        for env, says in cases:
+            assert_refused(self, petit, env, says)
 
 
 if __name__ == "__main__":

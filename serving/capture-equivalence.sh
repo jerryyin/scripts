@@ -477,7 +477,9 @@ done
 }
 # obs_records: the toolkit port's observability and serving-limit variants (tokenspeed-dspark5-common.sh
 # recipe_apply_observability_variant) on each ported layout under the caller's R, every knob off, on and refused
-# (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking)
+# (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking), and the port's
+# per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
+# the step budget, 0 and a non-integer)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -508,6 +510,13 @@ dist-env RECIPE_DIST_INIT_ADDR=127.0.0.1:29910 DIST_INIT_ADDR=127.0.0.1:31000
 dist-bad RECIPE_DIST_INIT_ADDR=127.0.0.1:80
 all RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_TRACE_SAMPLE_RATIO=0.5 RECIPE_LOG_REQUEST_STATS=on RECIPE_KVSTORE=2 RECIPE_REQUEST_TIMEOUT_SECS=3600 RECIPE_DISABLE_RETRIES=on RECIPE_DIST_INIT_ADDR=127.0.0.1:29910
 all-agentic RECIPE_OTLP_TRACES_ENDPOINT=$url RECIPE_LOG_REQUEST_STATS=on RECIPE_METRICS=on RECIPE_SYNTHETIC_ACCEPTANCE=3.51 RECIPE_IDLE_CONNECTION_TIMEOUT=900 RECIPE_REQUEST_TIMEOUT_SECS=3600
+cap-default RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=default
+cap-512 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=512
+cap-at-chunk RECIPE_PREFILL_CHUNK=1024 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=1024
+cap-sched RECIPE_MIXED_BATCH=on RECIPE_DECODE_LOG_INTERVAL=1 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=512
+cap-above-chunk RECIPE_PREFILL_CHUNK=1024 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=1025
+cap-0 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=0
+cap-bad RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=8k
 CASES
   done
 }
