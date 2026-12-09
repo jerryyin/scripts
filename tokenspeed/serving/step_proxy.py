@@ -130,7 +130,7 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import batch_log  # noqa: E402
-from batch_log import parse_iso_utc as parse_iso, percentile  # noqa: E402  (the one ISO 8601 reader)
+from batch_log import parse_time, percentile  # noqa: E402
 
 # The profile's control calls live once, in serving/server_profile.py (manage_server.py run --server-profile posts
 # them too); loaded by path, so serving/ does not join this tool's import path.
@@ -542,7 +542,7 @@ def window_phases(spec, windows, round_budget=None):
     for w in windows:
         kind, _, span = w.partition("=")
         start, _, end = span.partition(",")
-        if kind not in names or not start or not end or parse_iso(start) >= parse_iso(end):
+        if kind not in names or not start or not end or parse_time(start) >= parse_time(end):
             raise SystemExit(f"--window {w!r}: expected KIND=START,END with a kind of the spec and START < END")
         out.append({"name": f"kind:{kind}", "type": "kind", "kind": kind, "start_utc": start, "end_utc": end})
     return {"schema": PHASES_SCHEMA, "ranks": list(range(int(spec["layout"]["dp"]))), "round_budget": round_budget,
@@ -557,8 +557,8 @@ def lease_wait(record_dir):
         got = times["lock_acquired_utc"].strip()
     except (OSError, KeyError, ValueError):
         return None
-    req_t = parse_iso(req[:26] + "Z" if "." in req else req)
-    return {"requested_utc": req, "acquired_utc": got, "seconds": parse_iso(got) - req_t}
+    req_t = parse_time(req[:26] + "Z" if "." in req else req)
+    return {"requested_utc": req, "acquired_utc": got, "seconds": parse_time(got) - req_t}
 
 
 def server_load(run_json):
@@ -569,7 +569,7 @@ def server_load(run_json):
     if not run.get("started_at") or not clients or not clients[0].get("started_at"):
         return None
     return {"started_utc": run["started_at"], "ready_utc": clients[0]["started_at"],
-            "seconds": parse_iso(clients[0]["started_at"]) - parse_iso(run["started_at"])}
+            "seconds": parse_time(clients[0]["started_at"]) - parse_time(run["started_at"])}
 
 
 def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, events=None, lag=batch_log.ROUND_LAG):
@@ -584,7 +584,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
         if ph.get("type") != "kind":
             continue
         k = by_name[ph["kind"]]
-        start, end = parse_iso(ph["start_utc"]), parse_iso(ph["end_utc"])
+        start, end = parse_time(ph["start_utc"]), parse_time(ph["end_utc"])
         rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3, lag)
         target = kind_target(k, len(ranks), verify, phases.get("round_budget"))
         res = measure_kind(rows, target, ranks, tol)
@@ -611,10 +611,10 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
             wall["load"] = ld
     for ph in phases["phases"]:
         wall[ph["name"]] = {"start_utc": ph["start_utc"], "end_utc": ph["end_utc"],
-                            "seconds": parse_iso(ph["end_utc"]) - parse_iso(ph["start_utc"])}
+                            "seconds": parse_time(ph["end_utc"]) - parse_time(ph["start_utc"])}
     if phases["phases"]:
-        wall["proxy_total"] = {"seconds": parse_iso(phases["phases"][-1]["end_utc"]) -
-                               parse_iso(phases["phases"][0]["start_utc"])}
+        wall["proxy_total"] = {"seconds": parse_time(phases["phases"][-1]["end_utc"]) -
+                               parse_time(phases["phases"][0]["start_utc"])}
     return {"schema": RESULT_SCHEMA, "label": "screen: step-kind proxy (not a serving point)",
             "spec": {"configuration": spec["configuration"], "commit": spec["commit"], "layout": spec["layout"],
                      "scaled_from": spec.get("scaled_from"), "provisional": spec.get("provisional")},
