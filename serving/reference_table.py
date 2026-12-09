@@ -462,6 +462,8 @@ def emits(directory: Path) -> list[dict]:
 OBSERVATION_ONLY_RECIPE_ENV = frozenset({
     "RECIPE_DECODE_LOG_INTERVAL", "RECIPE_LOG_STATS_INTERVAL", "RECIPE_LOG_REQUEST_STATS", "RECIPE_ITERATION_DETAILS",
     "RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO", "RECIPE_STATE_DIR", "RECIPE_DIST_INIT_ADDR",
+    # where the memory watchdog writes its dumps, a run path; RECIPE_MEMORY_WATCHDOG_GIB (whether it watches) stays
+    "RECIPE_MEMORY_WATCHDOG_DIR",
 })
 
 

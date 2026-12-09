@@ -66,6 +66,21 @@ class ConfigurationVariant(unittest.TestCase):
             self.assertEqual(rt.point_config(point, None), "agentic-dp8ep8-gate10-16"
                              "+RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=default+RECIPE_PREFILL_ATTEMPT_INTERVAL=default")
 
+    def test_the_watchdog_directory_is_a_run_path_not_a_variant(self):
+        """Two hours with the same memory watchdog write its dumps under their own run directories; the
+        directory leaves the label, the watchdog's threshold stays in it."""
+        with tempfile.TemporaryDirectory() as name:
+            labels = []
+            for run in ("hour-a", "hour-b"):
+                point = Path(name) / run
+                point.mkdir()
+                emit = {"config": "/c/agentic-dp8ep8-gate10-16.json", "recipe_env_overrides": {
+                    "RECIPE_MEMORY_LOG": "on", "RECIPE_MEMORY_WATCHDOG_GIB": "8",
+                    "RECIPE_MEMORY_WATCHDOG_DIR": f"/state/{run}/jobs/hour/memory-watchdog"}}
+                (point / "job.job.emit.json").write_text(json.dumps(emit))
+                labels.append(rt.point_config(point, None))
+            self.assertEqual(labels, ["agentic-dp8ep8-gate10-16+RECIPE_MEMORY_LOG=on+RECIPE_MEMORY_WATCHDOG_GIB=8"] * 2)
+
 
 # No host-path defaults (as AMD_TREE below): a default named one host's checkout and skipped elsewhere without saying why.
 TOOLKIT = Path(os.environ.get("TOOLKIT_DIR") or Path(__file__).resolve().parents[1])  # this checkout unless named
