@@ -2248,6 +2248,62 @@ def render_memory(summary):
     return "\n".join(lines)
 
 
+MEMORY_TABLE_RULE = ("one row a rank over the records read (the window's): static reserved (the startup record); "
+                     "reserved peak (the largest reserved_peak) and G = reserved peak - static reserved; device-used "
+                     "peak (memory_used: the record's device used, or the watchdog's lowest free between records when "
+                     "lower) with its step and kind; minimum free = device_total - device-used peak; allocator "
+                     "retries and OOMs (the last record's counters); watchdog dumps logged in the records read; "
+                     "an 'all' row gives each column's minimum-maximum over the ranks")
+
+
+def memory_table(summary):
+    """The per-rank memory table of a memory_summary(): MEMORY_TABLE_RULE. Values in bytes (None when absent)."""
+    rows = {}
+    for rank, res in summary.items():
+        st = res.get("static") or {}
+        if not res.get("records"):
+            rows[rank] = {"records": 0, "static_reserved": st.get("reserved")}
+            continue
+        pu, pr = res["peak_device_used"], res["peak_reserved"]
+        a = res["allocator"]
+        rows[rank] = {"records": res["records"], "static_reserved": st.get("reserved"),
+                      "reserved_peak": pr["reserved_peak"],
+                      "growth": None if st.get("reserved") is None else pr["reserved_peak"] - st["reserved"],
+                      "device_used_peak": pu["device_used"], "device_used_peak_t": pu["t"],
+                      "device_used_peak_step": pu["step"], "device_used_peak_kind": pu["kind"],
+                      "device_total": pu["device_total"], "min_free": pu["device_total"] - pu["device_used"],
+                      "retries": a["retries"]["last"], "ooms": a["ooms"]["last"], "dumps": len(res.get("dumps") or [])}
+    span = {}
+    for k in ("static_reserved", "reserved_peak", "growth", "device_used_peak", "min_free", "retries", "ooms", "dumps"):
+        vals = [r[k] for r in rows.values() if r.get(k) is not None]
+        span[k] = (min(vals), max(vals)) if vals else None
+    return {"rule": MEMORY_TABLE_RULE, "ranks": rows, "all": span}
+
+
+def render_memory_table(table):
+    lines = ["| rank | records | static reserved | reserved peak | G (peak - static) | device-used peak (utc, step, kind) "
+             "| minimum free | retries / OOMs | dumps |", "|---|---|---|---|---|---|---|---|---|"]
+    for rank, r in table["ranks"].items():
+        if not r["records"]:
+            lines.append(f"| {rank} | 0 | {_gib(r['static_reserved'])} | - | - | - | - | - | - |")
+            continue
+        lines.append(f"| {rank} | {r['records']} | {_gib(r['static_reserved'])} | {_gib(r['reserved_peak'])} | "
+                     f"{_gib(r['growth'])} | {_gib(r['device_used_peak'])} ({_utc(r['device_used_peak_t'])}, "
+                     f"{r['device_used_peak_step']}, {r['device_used_peak_kind']}) | {_gib(r['min_free'])} | "
+                     f"{r['retries']} / {r['ooms']} | {r['dumps']} |")
+    a = table["all"]
+
+    def mm(k, gib=True):
+        if a.get(k) is None:
+            return "-"
+        lo, hi = a[k]
+        return f"{_gib(lo)}-{_gib(hi)}" if gib else f"{lo}-{hi}"
+    lines.append(f"| all | | {mm('static_reserved')} | {mm('reserved_peak')} | {mm('growth')} | {mm('device_used_peak')} | "
+                 f"{mm('min_free')} | {mm('retries', False)} / {mm('ooms', False)} | {mm('dumps', False)} |")
+    lines.append(f"GiB = 2^30 B; {table['rule']}")
+    return "\n".join(lines)
+
+
 def memory_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py memory", description="TokenSpeed --memory-log records, per rank")
@@ -2257,6 +2313,10 @@ def memory_main(argv):
     ap.add_argument("--before", type=int, default=10)
     ap.add_argument("--rank", type=int, action="append", help="global rank (repeatable); default every rank")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--table", action="store_true",
+                    help="one row a rank (static reserved, reserved peak, its growth, device-used peak, minimum free, "
+                         "retries/OOMs, dumps) and their range over the ranks, instead of the timelines "
+                         "(MEMORY_TABLE_RULE); with --json the table as JSON")
     a = ap.parse_args(argv)
     if a.bin_s <= 0:
         ap.error("--bin-s must be positive")
@@ -2269,6 +2329,10 @@ def memory_main(argv):
               file=sys.stderr)
         return 1
     res = memory_summary(recs, start, end, a.bin_s, a.before, a.rank)
+    if a.table:
+        table = memory_table(res)
+        print(json.dumps(table, indent=1, default=str) if a.json else render_memory_table(table))
+        return 0
     print(json.dumps(res, indent=1, default=str) if a.json else render_memory(res))
     return 0
 
