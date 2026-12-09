@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -678,6 +679,100 @@ class ManageServerPortTest(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0)
                     self.assertIn("env AIPERF_EXTRA_INPUTS passes agentx options ['--warmup-requests-per-lane']",
                                   done.stderr)
+
+    def test_client_max_seconds_cuts_one_client_and_runs_the_next(self) -> None:
+        """--client-max-seconds NAME=S (CLIENT_MAX_SECONDS_RULE): the configured client NAME, under its measured name
+        after --client-warmup-requests, is stopped S s after it starts by the job's run (--client-max-seconds in its
+        argv, which the job's run parses), recorded in the emitted record and the job header; _run_client stops only
+        that client (stopped client-max-seconds) unless the deadline comes first; label_cut_points makes its point a
+        cut screen; refusals: a client that is not measured, unknown or unselected, S not positive, a name twice, and
+        at run level a NAME that is no --measure (r16-confirm: AgentX's 1,099 primers took 949-1,240 s and the only cut
+        was the deadline, which skipped every later client)."""
+        config = "agentic-sglang-dp2tp2-c64.json"
+        sys.path.insert(0, str(HERE))
+        os.environ.setdefault("AMD_TRACKING_ROOT", str(AMD))
+        try:
+            import manage_server as MS
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, config, "--client-max-seconds", "agentic-c64=330", "--client-warmup-requests",
+                             "agentic-c64=1")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            meta = json.loads(done.stdout)
+            cut = meta["client_max_seconds"]["agentic-c64"]
+            self.assertEqual((cut["measure"], cut["seconds"]), ("agentic-c64-warmup-1", 330.0))
+            job = (tmp / "job.sh").read_text()
+            self.assertIn("; agentic-c64 stopped 330 s after it starts as agentic-c64-warmup-1 (--client-max-seconds, "
+                          "a cut screen; the next clients run)", job)
+            run_line = job[job.index("exec python3 "):]
+            words = shlex.split(run_line.replace("\\\n", " "))
+            parsed = MS.parse_args(words[words.index("run"):words.index("--gpu-ids")] + ["--gpu-ids", "6", "7"])
+            self.assertEqual(parsed.client_max_seconds, ["agentic-c64-warmup-1=330"])
+            self.assertEqual(MS.client_max_seconds(parsed), {"agentic-c64-warmup-1": 330.0})
+            plain = self.emit(tmp, config)
+            self.assertNotIn("client_max_seconds", json.loads(plain.stdout))
+            self.assertNotIn("--client-max-seconds", (tmp / "job.sh").read_text())
+            for bad, says in ((("--client-max-seconds", "smoke=30"), "is not a measured client"),
+                              (("--client-max-seconds", "nosuch=30"), "is not a measured client"),
+                              (("--client-max-seconds", "agentic-c64=30", "--client", "smoke-agentic-c64"),
+                               "is not a selected client"),
+                              (("--client-max-seconds", "agentic-c64=0"), "S is a positive number of seconds"),
+                              (("--client-max-seconds", "agentic-c64=x"), "S is a positive number of seconds"),
+                              (("--client-max-seconds", "agentic-c64=30", "--client-max-seconds", "agentic-c64=40"),
+                               "is given twice")):
+                with self.subTest(bad=bad):
+                    refused = self.emit(tmp, config, *bad)
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertIn("--client-max-seconds", refused.stderr)
+                    self.assertIn(says, refused.stderr)
+            with self.assertRaises(SystemExit):
+                MS.parse_args(["run", "--command-file", "/x", "--measure", "a=true", "--client-max-seconds", "b=5"])
+            # the client is stopped at its own limit, its group only; a deadline before the limit stays a deadline
+            started = time.monotonic()
+            record = MS._run_client("sleep 60", 0, tmp, {"PATH": "/usr/bin:/bin"}, None, None, None, 0.5)
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual((record["stopped"], record["client_max_seconds"]), ("client-max-seconds", 0.5))
+            record = MS._run_client("sleep 60", 1, tmp, {"PATH": "/usr/bin:/bin"}, time.time() + 0.5, None, None, 600)
+            self.assertEqual(record["stopped"], "deadline")
+            self.assertNotIn("client_max_seconds", record)
+            record = MS._run_client("true", 2, tmp, {"PATH": "/usr/bin:/bin"}, None, None, None, 30)
+            self.assertEqual(record["rc"], 0)
+            self.assertNotIn("stopped", record)
+            clients = [{"measure": "a", "stopped": "client-max-seconds", "client_max_seconds": 330.0,
+                        "point": {"admissible": True}, "point_admissible": True},
+                       {"measure": "b", "point": {"admissible": True}, "point_admissible": True}]
+            MS.label_cut_points(clients)
+            self.assertEqual(clients[0]["point"], {"admissible": False, "cut": "client-max-seconds=330.0"})
+            self.assertFalse(clients[0]["point_admissible"])
+            self.assertEqual(clients[1]["point"], {"admissible": True})
+            # run.json names the limits on every exit path (here a server command that fails its start)
+            topology, processes, proc = tmp / "topology", tmp / "processes", tmp / "proc"
+            for path in (topology, processes, proc):
+                path.mkdir()
+            for ordinal in range(2):
+                node = topology / str(ordinal + 2)
+                node.mkdir()
+                (node / "gpu_id").write_text(f"{1000 + ordinal}\n")
+                (node / "properties").write_text(f"location_id {ordinal * 4096}\n")
+            command = tmp / "server.sh"
+            command.write_text("#!/usr/bin/env bash\nexit 3\n")
+            command.chmod(0o755)
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp)}
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--command-file", str(command), "--state-file",
+                 str(tmp / "state.json"), "--stdout-log", str(tmp / "o.log"), "--stderr-log", str(tmp / "e.log"),
+                 "--health-url", "http://127.0.0.1:1/health", "--timeout-seconds", "5", "--poll-seconds", "0.1",
+                 "--gpu-topology-root", str(topology), "--gpu-process-root", str(processes), "--proc-root",
+                 str(proc), "--gpu-count", "2", "--gpu-ids", "0", "1", "--gpu-poll-seconds", "0.1",
+                 "--gpu-timeout-seconds", "2", "--host-memory-need-bytes", "0", "--measure", "agentic-c64=true",
+                 "--client-max-seconds", "agentic-c64=330", "--run-dir", str(tmp / "rj"), "--execute"],
+                env=env, text=True, capture_output=True, timeout=120)
+            self.assertNotEqual(done.returncode, 0)
+            summary = json.loads((tmp / "rj" / "run.json").read_text())
+            self.assertEqual(summary["client_max_seconds"]["measures"], {"agentic-c64": 330.0})
+            self.assertEqual(summary["client_max_seconds"]["rule"], MS.CLIENT_MAX_SECONDS_RULE)
 
     def test_warmup_requests_measure_is_recorded_in_run_json(self) -> None:
         """run --warmup-requests-measure NAME=N records the warmup in run.json (warmup_requests, written on every exit

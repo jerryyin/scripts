@@ -82,6 +82,12 @@ owner of server start/stop and of the serving job. Its differences from that fil
   clients line says it, and run --warmup-requests-measure NAME-warmup-N=N records it in run.json (warmup_requests,
   and "warmup" "per-lane-N" in the point's entry of "points"). A configuration's client env may not put an agentx
   option (a "--" word) in AIPERF_EXTRA_INPUTS: a warmup change is this option, so it is always labelled.
+- run --client-max-seconds NAME=S (CLIENT_MAX_SECONDS_RULE) stops the measured client NAME, exactly its own process
+  group, S seconds after it starts, and goes on to the next client: the client's record says stopped
+  "client-max-seconds", run.json client_max_seconds lists it, and its point is labelled a cut screen ("cut", never
+  admissible), so a short look at one client no longer needs --deadline-utc, which skips every later client. With
+  --config, NAME is a configured client (after --client-fast-warmup / --client-warmup-requests, its measured name);
+  the emitted record names it (client_max_seconds) and the job header's clients line says it.
 - run --otlp-sink HOST:PORT (OTLP_SINK_RULE) runs the job's trace receiver, serving/otlp_sink.py, in its own
   process group from before the server's start to after its stop, its spans in the run directory's
   otlp-traces.jsonl (OTLP_SINK_FILES); run --config --otlp-sink puts it on 127.0.0.1:<server port + 4> and gives the
@@ -280,6 +286,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="measured client NAME runs the agentx preset with N warmup requests per lane (WARMUP_REQUESTS; run "
         "--config --client-warmup-requests passes it): run.json warmup_requests lists it and its entry of \"points\" "
         "says warmup 'per-lane-N' (repeatable; NAME is a --measure name, N in 1-9)",
+    )
+    measure.add_argument(
+        "--client-max-seconds",
+        action="append",
+        default=[],
+        metavar="NAME=S",
+        help="stop the measured client NAME (its own process group only) S seconds after it starts and go on to the "
+        "next client (CLIENT_MAX_SECONDS_RULE): its record says stopped client-max-seconds, run.json "
+        "client_max_seconds lists it and its point is a cut screen, never admissible (repeatable; NAME is a "
+        "--measure name, with --config a configured client; S > 0)",
     )
     measure.add_argument("--window-interval", type=float, default=0.5)
     measure.add_argument(
@@ -549,6 +565,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 parser.error(f"--warmup-requests-measure {item}: N is an integer in 1-9")
             if name in args.fast_warmup_measure:
                 parser.error(f"--warmup-requests-measure {item}: {name} is also a --fast-warmup-measure")
+    if args.command == "run" and args.client_max_seconds:
+        measured = {step["name"] for step in args.steps if step["measure"]}
+        seen = set()
+        for item in args.client_max_seconds:
+            name, _, seconds = item.partition("=")
+            if args.config is None and name not in measured:
+                parser.error(f"--client-max-seconds {item}: {name!r} is not a --measure name")
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", seconds) or float(seconds) <= 0:
+                parser.error(f"--client-max-seconds {item}: S is a positive number of seconds")
+            if name in seen:
+                parser.error(f"--client-max-seconds {item}: {name} is given twice")
+            seen.add(name)
     if args.command == "run" and args.otlp_sink is not None:
         if args.otlp_sink == "auto" and args.config is None:
             parser.error("--otlp-sink without HOST:PORT needs --config (127.0.0.1:<server port + "
@@ -1648,6 +1676,13 @@ class ServerDied(Exception):
     """The server's process group was gone while a client ran."""
 
 
+CLIENT_MAX_SECONDS_RULE = (
+    "run --client-max-seconds NAME=S: the measured client NAME is stopped (its own process group: SIGTERM, then "
+    "SIGKILL) S seconds after it starts, its record says stopped client-max-seconds, and the run goes on to the next "
+    "client with the server up; its point is a cut screen (point cut, admissible false), never a full point"
+)
+
+
 class ServerStalled(Exception):
     """No server log grew for --stall-seconds while a client ran."""
 
@@ -1716,8 +1751,11 @@ def _run_client(
     deadline: float | None,
     server_group: int | None = None,
     stall: tuple[list[Path], float] | None = None,
+    max_seconds: float | None = None,
 ) -> dict[str, object]:
-    """Run one client in its own session; on timeout or interruption stop exactly its group. With
+    """Run one client in its own session; on timeout or interruption stop exactly its group. With max_seconds
+    (--client-max-seconds), the client is stopped that long after it starts, recorded as stopped
+    "client-max-seconds" (before the deadline, which stops it as "deadline"). With
     server_group, a client whose server's process group is gone (the server died) is stopped too, recorded
     as stopped "server-died" with server_died_at, instead of running on to the deadline. With stall (the
     server's logs and --stall-seconds), a client during which no log grew for that long is stopped, recorded
@@ -1726,6 +1764,11 @@ def _run_client(
     (or the stall's own seconds, if fewer) is enough, and the record names the fault line."""
     record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
     grace = _LeaseGrace(os.environ.get(LEASE_GRACE_ENV) or None, deadline, stall is not None)
+    cutoff = None if max_seconds is None else time.time() + max_seconds
+    cut = cutoff is not None and (deadline is None or cutoff < deadline)  # the client's own limit comes first
+    if cut:
+        record["client_max_seconds"] = max_seconds
+    until = cutoff if cut else deadline
     stdout_path = run_dir / f"client-{index}.stdout.log"
     stderr_path = run_dir / f"client-{index}.stderr.log"
     record.update({"stdout_log": str(stdout_path), "stderr_log": str(stderr_path)})
@@ -1742,14 +1785,14 @@ def _run_client(
         grace.refresh()
         try:
             while True:
-                timeout = None if deadline is None else max(0.0, deadline - time.time())
+                timeout = None if until is None else max(0.0, until - time.time())
                 if server_group is not None or stall or grace.refreshing:
                     timeout = SERVER_POLL_SECONDS if timeout is None else min(timeout, SERVER_POLL_SECONDS)
                 try:
                     record["rc"] = process.wait(timeout=timeout)
                     break
                 except subprocess.TimeoutExpired:
-                    if deadline is not None and time.time() >= deadline:
+                    if until is not None and time.time() >= until:
                         raise
                     grace.refresh()
                     if server_group is not None:
@@ -1777,7 +1820,7 @@ def _run_client(
             _stop_client_group(process)
             record["rc"] = process.returncode
             record["stopped"] = (
-                "deadline"
+                ("client-max-seconds" if cut else "deadline")
                 if isinstance(error, subprocess.TimeoutExpired)
                 else "server-died"
                 if isinstance(error, ServerDied)
@@ -1881,6 +1924,7 @@ def _run_measured(
     deadline: float | None,
     server_group: int,
     stall: tuple[list[Path], float] | None = None,
+    max_seconds: float | None = None,
 ) -> dict[str, object]:
     """measurement_record begin, window start (server group = own), client, window stop, finish."""
     name, command = step["name"], step["command"]
@@ -1948,7 +1992,7 @@ def _run_measured(
             client = {"index": index, "command": command, "rc": None, "skipped": "server-profile-start-failed",
                       "started_at": utc_now(), "finished_at": utc_now()}
         else:
-            client = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
+            client = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall, max_seconds)
     except RunInterrupted as interrupted:
         if len(interrupted.args) > 1:
             client = interrupted.args[1]
@@ -2019,6 +2063,9 @@ def _run_measured(
         for path in _measure_results(args, name):
             finish += ["--result", str(path)]
         note = f"client rc={client.get('rc')}" + (
+            f"; stopped: client-max-seconds {client['client_max_seconds']:g} s, a cut screen, never a full point"
+            if client.get("stopped") == "client-max-seconds" else ""
+        ) + (
             f"; {args.measure_note}" if args.measure_note else ""
         )
         finish += ["--note", note]
@@ -2576,6 +2623,23 @@ def label_warmup_points(clients: list[dict], args: argparse.Namespace) -> None:
             client["point"]["warmup"] = WARMUP_REQUESTS["label"] % counts[client["measure"]]
 
 
+def client_max_seconds(args: argparse.Namespace) -> dict[str, float]:
+    """--client-max-seconds as {measure name: seconds}."""
+    return {name: float(s) for name, _, s in
+            (item.partition("=") for item in getattr(args, "client_max_seconds", None) or [])}
+
+
+def label_cut_points(clients: list[dict]) -> None:
+    """A measured client stopped by --client-max-seconds is a cut screen: its point says so and is not admissible
+    (CLIENT_MAX_SECONDS_RULE)."""
+    for client in clients:
+        if client.get("stopped") != "client-max-seconds" or not client.get("point"):
+            continue
+        client["point"]["cut"] = f"client-max-seconds={client.get('client_max_seconds')}"
+        client["point"]["admissible"] = False
+        client["point_admissible"] = False
+
+
 def run_job(args: argparse.Namespace) -> dict[str, object]:
     """start + client commands + stop on every exit path; writes run_dir/run.json."""
     if not args.execute:
@@ -2608,6 +2672,8 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
             "rule": "these measured clients ran the agentx preset with N warmup requests per lane (not its 10): a "
             "screen, never a full InferenceX point",
         }
+    if client_max_seconds(args):
+        summary["client_max_seconds"] = {"measures": client_max_seconds(args), "rule": CLIENT_MAX_SECONDS_RULE}
     load_window: dict[str, object] = {
         "enabled": bool(args.load_window),
         "rule": "spawn to readiness, server process group as own; a record of this server counts when "
@@ -2685,6 +2751,7 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         environment["MANAGE_SERVER_GPUS"] = ",".join(str(gpu_id) for gpu_id in args.gpu_ids)
         stall_logs = [path for path in (args.stdout_log, args.stderr_log) if path is not None]
         stall = (stall_logs, args.stall_seconds) if getattr(args, "stall_seconds", None) and stall_logs else None
+        client_limits = client_max_seconds(args)
         for index, step in enumerate(args.steps):
             command = step["command"]
             if deadline is not None and time.time() >= deadline:
@@ -2699,13 +2766,16 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                 status = "deadline"
                 continue
             if step["measure"]:
-                record = _run_measured(args, step, index, environment, deadline, server_group, stall)
+                record = _run_measured(args, step, index, environment, deadline, server_group, stall,
+                                       client_limits.get(step["name"]))
             else:
                 record = _run_client(command, index, args.run_dir, environment, deadline, server_group, stall)
             summary["clients"].append(record)
             if record.get("stopped") in ("server-died", "server-stalled"):
                 status = str(record["stopped"])
                 break
+            if record.get("stopped") == "client-max-seconds":
+                continue  # stopped as asked; the next client runs
             if record.get("stopped") == "deadline":
                 status = "deadline"
             elif record["rc"] != 0:
@@ -2793,6 +2863,7 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                         client["point"]["after_stop"] = "KFD owners left after the stop"
                         client["point_admissible"] = False
         label_warmup_points(summary["clients"], args)
+        label_cut_points(summary["clients"])
         if getattr(args, "server_profile", None):
             summary["server_profile"] = {
                 "activities": [x.strip() for x in args.server_profile.split(",") if x.strip()],
@@ -3612,6 +3683,17 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             ],
         }
         selected = [warm[name]["measure"] if name in warm else name for name in selected]
+    cut: dict[str, dict] = {}  # configured name -> its --client-max-seconds (CLIENT_MAX_SECONDS_RULE)
+    for item in getattr(args, "client_max_seconds", None) or []:
+        name, _, seconds = item.partition("=")
+        kind = next((c["kind"] for c in load_serving_config(config_path)["clients"] if c["name"] == name), None)
+        if kind not in ("matrix", "gsm8k", "infx-agentic"):
+            raise ValueError(f"--client-max-seconds {item}: {name!r} is not a measured client of {config_path.name}")
+        measure = warm[name]["measure"] if name in warm else fast.get(name, name)
+        if measure not in selected:
+            raise ValueError(f"--client-max-seconds {item}: {name} is not a selected client ({selected})")
+        cut[name] = {"measure": measure, "seconds": float(seconds)}
+    cut_by_measure = {spec["measure"]: spec["seconds"] for spec in cut.values()}
     kinds = {client["kind"] for client in config["clients"] if client["name"] in selected}
     need_venv = bool(kinds & VENV_CLIENT_KINDS)
     for name in (
@@ -3940,6 +4022,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 "--measure-tool",
                 str(eval_config),
             ]
+        if name in cut_by_measure:
+            argv += ["--client-max-seconds", f"{name}={cut_by_measure[name]:g}"]
         entry = {"name": name, "kind": kind, "measured": kind in ("matrix", "gsm8k", "infx-agentic")}
         if kind == "infx-agentic":
             entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env)
@@ -4004,6 +4088,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         }
     if warm:
         meta["client_warmup_requests"] = warm
+    if cut:
+        meta["client_max_seconds"] = {name: {**spec, "rule": CLIENT_MAX_SECONDS_RULE} for name, spec in cut.items()}
     if getattr(args, "server_profile", None):
         meta["server_profile"] = {"activities": args.server_profile, "dir": argv[argv.index("--server-profile-dir") + 1],
                                   "rule": SERVER_PROFILE_RULE}
@@ -4124,6 +4210,11 @@ def emit_job(args: argparse.Namespace) -> dict:
             f"({warm['variable']}='{warm['value']}', the preset's {warm['preset_requests_per_lane']}; "
             "--client-warmup-requests, a screen)"
             for name, warm in (meta.get("client_warmup_requests") or {}).items()
+        )
+        + "".join(
+            f"; {name} stopped {spec['seconds']:g} s after it starts as {spec['measure']} (--client-max-seconds, a cut "
+            "screen; the next clients run)"
+            for name, spec in (meta.get("client_max_seconds") or {}).items()
         ),
         "ENV_FILES": " ".join(q(str(p.resolve())) for p in args.env_file),
         "RUN_DIR": q(str(args.run_dir.resolve())),
