@@ -327,8 +327,10 @@ model and fit.
   the lines' mean stays as `acceptance_lines`). A TokenSpeed window under an attention-DP gate (14/14 at a 32k
   step: a Mix round about every 15) has few Mix -> Mix gaps, so the default chunk median bounds each Mix round's
   prefill at a few ms and counts the rest as decode; decompose it with `--decode-log-interval 1
-  --prefill-rounds-from-lines` (`PREFILL_ROUNDS_FROM_LINES_RULE`: a Prefill/Mix line's whole gap to the rank's
-  next line is its round, as `batch_log.py gate` counts rounds; the record's `prefill_round_rule`).
+  --prefill-rounds-from-lines` (`PREFILL_ROUNDS_FROM_LINES_RULE`: a Prefill/Mix round's time is the rank's gap
+  after the next line, the overlap scheduler's one-round lag `batch_log.ROUND_LAG`, booked whole as prefill with
+  its resident decode rows, as `batch_log.py gate` counts rounds; `--step-table`'s prefill rounds with decode
+  resident follow it; the record's `prefill_round_rule`).
 - `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency
   gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median
   [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`,
