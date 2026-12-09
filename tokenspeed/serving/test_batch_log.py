@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import subprocess
@@ -1304,6 +1305,54 @@ def test_prefix_misses_low_hit_threshold_and_page_split() -> None:
     assert cls["00000004"] == "near_zero" and cls["00000002"] == "near_zero"  # the 41 % turn is below a 0.5 threshold
     rows, _ = batch_log.miss_requests(recs, requests, page=20)
     assert {r["x_request_id"][:8]: r["class"] for r in rows if r["counted"]}["00000001"] == "partial_tail_lost"  # reprefill 32 > 20
+
+
+def test_prefix_misses_hit_buckets_follow_low_hit() -> None:
+    """The lowest hit bucket ends at --low-hit (the near_zero threshold; default 5 %, the names unchanged), the others at 50 % and
+    95 % where those lie above it; the four later turns (hit 0 %, 41 %, and two at or above 95 %) fall by those edges."""
+    names = batch_log.miss_hit_bucket_names
+    assert names() == ["<5%", "5-50%", "50-95%", ">=95%"] and names(0.05) == names()
+    assert names(0.1) == ["<10%", "10-50%", "50-95%", ">=95%"]
+    assert names(0.5) == ["<50%", "50-95%", ">=95%"] and names(0.6) == ["<60%", "60-95%", ">=95%"]
+    assert names(0.99) == ["<99%", ">=99%"]
+    with tempfile.TemporaryDirectory() as name:
+        log, art, _ = write_prefix_misses_hour(name, T)
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art)]
+        default = json.loads(subprocess.run([*cmd, "--json"], capture_output=True, text=True, check=True).stdout)
+        half = json.loads(subprocess.run([*cmd, "--json", "--low-hit", "0.5"], capture_output=True, text=True, check=True).stdout)
+        text = subprocess.run([*cmd, "--low-hit", "0.5"], capture_output=True, text=True, check=True).stdout
+    assert {k: v["requests"] for k, v in default["tables"]["hit_buckets"].items()} == {"<5%": 1, "5-50%": 1, "50-95%": 0, ">=95%": 2}
+    assert {k: v["requests"] for k, v in half["tables"]["hit_buckets"].items()} == {"<50%": 2, "50-95%": 0, ">=95%": 2}
+    assert half["tables"]["classes"]["near_zero"]["requests"] == 2  # the same threshold names the class
+    assert "  <50%     requests      2 recomputed" in text and "<5%" not in text.split("LATER TURNS BY HIT")[1].split("RANK JOIN")[0]
+    assert sum(v["recomputed_tokens"] for v in half["tables"]["hit_buckets"].values()) == 40000
+
+
+def test_prefix_misses_text_names_the_release_groups_from_the_data() -> None:
+    """The slice lines name the parent-release groups of the server metrics: the fixture's group 1 alone is "g1", never a
+    made-up "g1/g2" with a zero group 2; groups 1 and 2 (or 3, or a host tier) are named as they come."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, _ = write_prefix_misses_hour(name, T)
+        res = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art),
+                                         "--slices", "2", "--json"], capture_output=True, text=True, check=True).stdout)
+
+    def releases(groups):
+        out = copy.deepcopy(res)
+        for i, sl in enumerate(out["pool"]["slices"]):
+            sl["parent_releases"] = {r: {k: v + i for k, v in g.items()} for r, g in groups.items()}
+        return [x for x in batch_log.render_prefix_misses(out).splitlines() if x.startswith("slice ")]
+    assert batch_log.miss_group_label("tier=device/group=2") == "g2" and batch_log.miss_group_label("tier=host/group=1") == "host:g1"
+    assert batch_log.miss_group_label("other") == "other"
+    one = releases({"0": {"tier=device/group=1": 7.0}, "1": {"tier=device/group=1": 0.0}})
+    assert all(" r0 releases g1 " in x and " r1 releases g1 " in x and "g2" not in x for x in one), one
+    assert one[0].endswith("r0 releases g1 7 r1 releases g1 0") and one[1].endswith("r0 releases g1 8 r1 releases g1 1"), one
+    two = releases({"0": {"tier=device/group=1": 7.0, "tier=device/group=2": 3.0}, "1": {"tier=device/group=2": 4.0}})
+    assert two[0].endswith("r0 releases g1/g2 7/3 r1 releases g1/g2 0/4"), two
+    three = releases({"0": {"tier=device/group=3": 5.0}})
+    assert three[0].endswith("r0 releases g3 5") and "g1" not in three[0], three
+    many = releases({"0": {"tier=device/group=10": 1.0, "tier=device/group=2": 2.0}})
+    assert many[0].endswith("r0 releases g2/g10 2/1"), many
+    assert releases({"0": {}})[0].endswith("0 "), "no release series: no releases text"
 
 
 def test_prefix_misses_reads_the_page_from_the_log_or_needs_it_given() -> None:
