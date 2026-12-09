@@ -678,14 +678,21 @@ def gap_table_markdown(res):
     return "\n".join(out) + "\n"
 
 
-# --prefill-rounds-from-lines: at --decode-log-interval 1 every round writes its batch line at dispatch, so the gap from
-# a Prefill/Mix line to the rank's next line is that round. By default a Prefill/Mix -> Decode gap is prefill only up to
-# the rank's median Prefill/Mix -> Prefill/Mix gap for the chunk size; when Prefill/Mix rounds rarely follow each other
-# (an attention-DP gate of 14/14, one prompt round in about 15) that median comes from a few short gaps, and the long
-# Mix rounds' time is counted as decode: r16-confirm's gate-14 32k hour read prefill_time_s 15.81 and prefill round
-# 9.11 ms where batch_log.py gate showed 1,744 Mix rounds at a 966.6 ms median.
-PREFILL_ROUNDS_FROM_LINES_RULE = ("a Prefill/Mix line's whole gap to the rank's next line is its round, prefill "
-                                  "(--prefill-rounds-from-lines, at --decode-log-interval 1; batch_log.py gate's rounds)")
+# --prefill-rounds-from-lines: at --decode-log-interval 1 every round writes its batch line at dispatch, and TokenSpeed's
+# overlap scheduler dispatches round i+1 once round i-1's results are in, so the gap after the rank's next line (round
+# i+1's) is round i's time (batch_log.ROUND_LAG = 1, as batch_log.py gate and e2e_decompose.py --step-kinds time a
+# round). A Prefill/Mix round is booked whole, its resident decode rows with it, as one mixed round of prefill; every
+# other gap keeps the line rules of a decode round. By default a Prefill/Mix -> Decode gap is prefill only up to the
+# rank's median Prefill/Mix -> Prefill/Mix gap for the chunk size; when Prefill/Mix rounds rarely follow each other (an
+# attention-DP gate of 14/14, one prompt round in about 15) that median comes from a few short gaps, and the long Mix
+# rounds' time is counted as decode: r16-confirm's gate-14 32k hour read prefill_time_s 15.81 and prefill round 9.11 ms
+# where batch_log.py gate showed 1,744 Mix rounds at a 966.6 ms median. Taking the gap after the Prefill/Mix line's
+# own (lag 0) still read the decode-sized gap before the Mix round ran: r17-hour's rank 0 read prefill_time_s 130.16
+# over 1,788 Prefill/Mix lines (about 71 ms each) where gate showed 1,799 Mix rounds at a 952.2 ms median.
+PREFILL_ROUNDS_FROM_LINES_RULE = ("a Prefill/Mix round's time is the rank's gap after the next line (batch_log.ROUND_LAG "
+                                  "1, the overlap scheduler's lag), booked whole as prefill with its resident decode "
+                                  "rows (--prefill-rounds-from-lines, at --decode-log-interval 1; batch_log.py gate's "
+                                  "rounds)")
 
 
 def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None,
@@ -696,8 +703,10 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
     docstring); None or 1 counts the whole gap as prefill. events: the log's parsed events when they are not
     TokenSpeed's (--engine sglang: engine_logs.parse_sglang_lines), with count_rule the engine's round count rule of
     batch_log.interval_fit. prefill_rounds_from_lines (--prefill-rounds-from-lines, PREFILL_ROUNDS_FROM_LINES_RULE;
-    needs decode_log_interval 1): a Prefill/Mix line's whole gap to the rank's next line is its round, prefill, as
-    batch_log.py gate counts it, in place of the chunk median that otherwise bounds a Prefill/Mix -> Decode gap."""
+    needs decode_log_interval 1): each gap is the time of the round one line before it (ROUND_LAG), and a
+    Prefill/Mix round's gap is prefill whole, its resident decode rows included, as batch_log.py gate counts it, in
+    place of the chunk median that otherwise bounds a Prefill/Mix -> Decode gap; a gap that times a decode round
+    keeps the line rules (decode, or at most one decode interval before a Prefill/Mix line and the rest idle)."""
     if prefill_rounds_from_lines and decode_log_interval != 1:
         raise ValueError("prefill rounds from lines need --decode-log-interval 1 (every round writes its line)")
     hide = decode_log_interval is not None and decode_log_interval > 1
@@ -788,10 +797,21 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
         spans = ifit["kept_spans"].get(str(r), []) if use_fit else []
         span_t0 = [s for s, _ in spans]
         cov = [0.0, 0.0, 0.0]  # the line rule's prefill, decode and unattributed inside the fit's kept intervals
-        for a, b, g in gaps:
+        for i, (a, b, g) in enumerate(gaps):
             before = (tp, td, pgx["unattributed_s"])
             lf = all_finished(a, b) if fts else None
-            if lf is not None:  # requests ended at lf: [a, lf] is its chunk and/or decode, (lf, b] waits for arrivals
+            # the round this gap times: the line before a (ROUND_LAG), a itself for the rank's first gap
+            rnd = gaps[i - 1][0] if i else a
+            if lf is None and prefill_rounds_from_lines:
+                if rnd["kind"] in ("Prefill", "Mix"):
+                    tp += g
+                elif b["kind"] == "Decode" or dmed is None:
+                    td += g
+                else:  # a decode round, then waiting for arrivals before a Prefill/Mix dispatch
+                    c = min(g, dmed); td += c; gap_idle += g - c
+                if a["kind"] in ("Prefill", "Mix") and b["kind"] not in ("Prefill", "Mix"):
+                    nb += 1; p2d.append((g, a, b))
+            elif lf is not None:  # requests ended at lf: [a, lf] is its chunk and/or decode, (lf, b] waits for arrivals
                 c = min(lf - a["ts"], cmed(a.get("new_token", 0))) if a["kind"] in ("Prefill", "Mix") else 0.0
                 tp += c; td += lf - a["ts"] - c; gap_idle += b["ts"] - lf
                 fsplit["n"] += 1; fsplit["from_prefill"] += a["kind"] in ("Prefill", "Mix")
@@ -812,7 +832,7 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                     else:
                         tp += g
                 else:
-                    c = g if prefill_rounds_from_lines else min(g, cmed(a.get("new_token", 0)))
+                    c = min(g, cmed(a.get("new_token", 0)))
                     tp += c; td += g - c; nb += 1
                     p2d.append((g, a, b))
             elif b["kind"] == "Decode" or dmed is None:
@@ -982,7 +1002,7 @@ def aiperf_window(path, phase="profiling"):
     return min(st) / 1e9, max(en) / 1e9
 
 
-def step_table(log, interval, window=None, long_factor=1.5, events=None):
+def step_table(log, interval, window=None, long_factor=1.5, events=None, prefill_rounds_from_lines=False):
     """Decode round time from consecutive Decode lines of one rank (one line per `interval` rounds).
 
     A gap is "clean" when no Prefill/Mix line of ANY rank lies between the two lines (with attention DP and
@@ -991,7 +1011,9 @@ def step_table(log, interval, window=None, long_factor=1.5, events=None):
     step_ms = gap / interval. A gap that holds other ranks' Prefill/Mix lines is "prefill-held": its excess over
     interval x the clean median step of its bin is decode stall caused by prefill. Also per rank: Prefill/Mix
     rounds dispatched while decode requests were resident (#running-req > #new-seq) and their chunk time
-    (gap to the rank's next line when that is a Prefill/Mix line, else the median chunk gap). clean_all pools
+    (gap to the rank's next line when that is a Prefill/Mix line, else the median chunk gap; with
+    prefill_rounds_from_lines the round's time at ROUND_LAG, the gap after the rank's next line, as decompose books
+    it under PREFILL_ROUNDS_FROM_LINES_RULE). clean_all pools
     a rank's clean gaps over its bins (n, median, p10, p90, min, max step ms, accepted tokens per round).
 
     mix_rounds (per rank): with mixed rounds every decode round rides in a Mix line, so there may be no clean
@@ -1021,7 +1043,10 @@ def step_table(log, interval, window=None, long_factor=1.5, events=None):
             g = b["ts"] - a["ts"]
             if a["kind"] in ("Prefill", "Mix") and a.get("running", 0) > a.get("new_seq", 0):
                 pf_res_n += 1; pf_res_tok += a.get("new_token", 0)
-                pf_res_s += g if b["kind"] in ("Prefill", "Mix") else min(g, cmed)
+                if prefill_rounds_from_lines:  # the gap after the next line, when the window holds it
+                    pf_res_s += L[i + 2]["ts"] - b["ts"] if i + 2 < len(L) else min(g, cmed)
+                else:
+                    pf_res_s += g if b["kind"] in ("Prefill", "Mix") else min(g, cmed)
             if a["kind"] != "Decode" or b["kind"] != "Decode":
                 continue
             k = (b.get("running", 0), ctx_bucket(b.get("avg_seq_len", 0)))
@@ -2745,9 +2770,11 @@ def main():
                     help="request prompt length (default: the most common one >= 1000); with --predict, L")
     ap.add_argument("--decode-log-interval", type=int, help="rounds per Decode line, for per-round times")
     ap.add_argument("--prefill-rounds-from-lines", action="store_true",
-                    help="TokenSpeed at --decode-log-interval 1: a Prefill/Mix line's whole gap to the rank's next line "
-                    "is its round, prefill (PREFILL_ROUNDS_FROM_LINES_RULE, as batch_log.py gate counts rounds), not "
-                    "the chunk median; for gated windows where Prefill/Mix rounds rarely follow each other")
+                    help="TokenSpeed at --decode-log-interval 1: a Prefill/Mix round's time is the rank's gap after the "
+                    "next line (the overlap scheduler's one-round lag), booked whole as prefill with its resident decode "
+                    "rows (PREFILL_ROUNDS_FROM_LINES_RULE, as batch_log.py gate counts rounds), not the chunk median; "
+                    "for gated windows where Prefill/Mix rounds rarely follow each other; also --step-table's prefill "
+                    "rounds with decode resident")
     ap.add_argument("--markdown", action="store_true", help="also print one table row per run")
     ap.add_argument("--window-from-aiperf", action="append", default=[],
                     help="AIPerf profile_export.jsonl per --log: decompose only its profiling phase (first request start "
@@ -3032,7 +3059,8 @@ def main():
         for w in r["warnings"]:
             print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
         if a.step_table:
-            r["step_table"] = step_table(lg, a.decode_log_interval, win, events=evs)
+            r["step_table"] = step_table(lg, a.decode_log_interval, win, events=evs,
+                                         prefill_rounds_from_lines=a.prefill_rounds_from_lines)
         if a.predict_intvty:
             r["intvty_prediction"] = predict_intvty(r["step_table"], (a.intvty_export or a.window_from_aiperf)[i])
         r["label"] = a.label[i] if i < len(a.label) else os.path.basename(lg)

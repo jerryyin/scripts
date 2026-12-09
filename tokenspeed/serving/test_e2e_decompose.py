@@ -1459,31 +1459,39 @@ def test_step_kinds_split_extend_marks_the_ranks_that_extend() -> None:
 
 
 def _gate14_log(T, waves=40, mix_s=0.9666, decode_s=0.050, mix_mix=((5, 0.009), (17, 0.009), (29, 0.009))):
-    """One rank at --decode-log-interval 1 under a 14/14 attention-DP gate at a 32k step (r16-confirm's hour): a Mix
-    round of 27,090 prompt tokens beside 160 decode rows about every 15 rounds, 966.6 ms, the rounds between
-    decode-only, 50 ms; at the waves in mix_mix a second Mix line follows 9 ms after the first (two lines of one
-    dispatch), the only Mix -> Mix gaps, which the chunk median is taken from. Returns (lines, end, truth)."""
-    t, lines, mix_time, mix_rounds = T, [], 0.0, 0
+    """One rank at --decode-log-interval 1 under a 14/14 attention-DP gate at a 32k step (r16-confirm's and r17-hour's
+    hours): a Mix round of 27,090 prompt tokens beside 160 decode rows about every 15 rounds, 966.6 ms, the rounds
+    between decode-only, 50 ms; at the waves in mix_mix a short Mix round (9 ms) runs just before the long one, the
+    only Mix -> Mix line pairs. Lines are written as TokenSpeed's overlap scheduler writes them (batch_log.ROUND_LAG):
+    round k+1's line at the end of round k-1, so the gap after a Mix line is the decode round before it and the long
+    gap comes one line later. The log starts with a decode round's line. Returns (lines, end, truth)."""
     extra = dict(mix_mix)
+    rounds = [("Decode", decode_s)]
     for w in range(waves):
-        lines.append(batch(t, "Mix", 0, new_seq=1, new_token=27090 + 160, running_req=161))
         if w in extra:
-            t += extra[w]; mix_time += extra[w]; mix_rounds += 1
-            lines.append(batch(t, "Mix", 0, new_seq=1, new_token=27090 + 160, running_req=161))
-        t += mix_s; mix_time += mix_s; mix_rounds += 1
-        for _ in range(14):
-            lines.append(batch(t, "Decode", 0, running_req=161, gen=3000.0, acc=3.24))
-            t += decode_s
-    lines.append(batch(t, "Decode", 0, running_req=161, gen=3000.0, acc=3.24))
-    return lines, t, {"prefill_s": mix_time, "prefill_rounds": mix_rounds}
+            rounds.append(("Mix", extra[w]))
+        rounds.append(("Mix", mix_s))
+        rounds += [("Decode", decode_s)] * 14
+    rounds.append(("Decode", decode_s))
+    times = [T, T + decode_s]  # line k+1 = line k + round k-1's time (the first gap: a decode round before the log)
+    for k in range(1, len(rounds) - 1):
+        times.append(times[-1] + rounds[k - 1][1])
+    lines = [batch(t, "Mix", 0, new_seq=1, new_token=27090 + 160, running_req=161) if kind == "Mix" else
+             batch(t, "Decode", 0, running_req=161, gen=3000.0, acc=3.24) for (kind, _), t in zip(rounds, times)]
+    # the rounds the lines time (every gap but the last line's): round k-1 for the gap after line k, k >= 1
+    timed = rounds[:len(times) - 2]
+    mix = [d for kind, d in timed if kind == "Mix"]
+    return lines, times[-1], {"prefill_s": sum(mix), "prefill_rounds": sum(kind == "Mix" for kind, _ in rounds)}
 
 
 def test_prefill_rounds_from_lines_reads_a_gated_32k_window() -> None:
     """On a gate-14 32k window the default rule bounds each Mix -> Decode gap by the chunk median of the few Mix -> Mix
-    gaps (9 ms) and counts the 966.6 ms Mix rounds as decode, as r16-confirm's gap table read (prefill round 9.11 ms);
-    --prefill-rounds-from-lines counts each Mix line's gap to the next line as its round, as batch_log.py gate does.
-    The default is unchanged; the rule needs --decode-log-interval 1; --gap-acceptance replaces the lines' acceptance
-    (3.24 here, the server counters' 3.5047 in r16-confirm) and says so."""
+    gaps and counts the 966.6 ms Mix rounds as decode, as r16-confirm's gap table read (prefill round 9.11 ms);
+    --prefill-rounds-from-lines times each round by the gap after the next line (ROUND_LAG, the overlap scheduler's
+    lag) and books a Mix round whole as prefill, as batch_log.py gate does (taking the gap after the Mix line's own
+    read the decode round before it: r17-hour's 71 ms rounds). The default is unchanged; the rule needs
+    --decode-log-interval 1; --gap-acceptance replaces the lines' acceptance (3.24 here, the server counters' 3.5047
+    in r16-confirm) and says so."""
     e2e = load("e2e_decompose.py")
     T = 1_800_000_000.0
     lines, end, truth = _gate14_log(T)
@@ -1494,11 +1502,17 @@ def test_prefill_rounds_from_lines_reads_a_gated_32k_window() -> None:
         fixed = e2e.decompose(str(log), window=(T, end), decode_log_interval=1, prefill_rounds_from_lines=True)
         b, f = e2e.gap_parts(base)["all"], e2e.gap_parts(fixed)["all"]
         assert b["prefill_rounds"] == f["prefill_rounds"] == truth["prefill_rounds"] == 43
-        assert b["prefill_round_ms"] < 20 and b["prefill_time_s"] < 1.0  # the misattribution
+        assert b["prefill_round_ms"] < 60 and b["prefill_time_s"] < 3.0  # the misattribution
         assert abs(f["prefill_time_s"] - truth["prefill_s"]) < 1e-3
         assert abs(f["prefill_round_ms"] - 1e3 * truth["prefill_s"] / truth["prefill_rounds"]) < 1e-3
         assert abs(f["prefill_time_s"] + f["decode_time_s"] - (b["prefill_time_s"] + b["decode_time_s"])) < 1e-6
         assert fixed["prefill_round_rule"] == e2e.PREFILL_ROUNDS_FROM_LINES_RULE and "prefill_round_rule" not in base
+        # --step-table's prefill rounds with decode resident time each round the same way under the rule
+        resident = e2e.step_table(str(log), 1, (T, end), prefill_rounds_from_lines=True)["ranks"]["0"][
+            "prefill_rounds_with_decode_resident"]
+        assert resident["n"] == truth["prefill_rounds"] and abs(resident["time_s"] - truth["prefill_s"]) < 1e-3
+        assert e2e.step_table(str(log), 1, (T, end))["ranks"]["0"]["prefill_rounds_with_decode_resident"][
+            "time_s"] < 3.0
         try:
             e2e.decompose(str(log), window=(T, end), decode_log_interval=40, prefill_rounds_from_lines=True)
             raise AssertionError("interval 40 accepted")
