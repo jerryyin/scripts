@@ -60,6 +60,21 @@ def test_parse_window_bounds() -> None:
     assert batch_log.parse_window(f"naive={start[:-1]}") == ("naive", T, None)  # no offset: UTC
 
 
+def test_parse_window_takes_the_epoch_seconds_prefix_share_json_prints() -> None:
+    assert batch_log.parse_window(f"w={T},{T + 10.25}") == ("w", T, T + 10.25)
+    assert batch_log.parse_window("w=1781234567") == ("w", 1781234567.0, None)
+    assert batch_log.parse_window(f"w={T},") == ("w", T, None)
+    # ISO 8601 stays as it was, the 8-digit basic date included
+    assert batch_log.parse_window("w=20261112,2026-11-12T00:00:10Z") == ("w", 1794441600.0, 1794441610.0)
+    assert batch_log.parse_time(" 2026-11-12T00:00:00+00:00 ") == 1794441600.0
+    for bad in ("w=soon", "w=12:00"):
+        try:
+            batch_log.parse_window(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
 def test_dp_spread_cli() -> None:
     with tempfile.TemporaryDirectory() as d:
         log = Path(d) / "server.stderr.log"
@@ -519,6 +534,28 @@ def test_pressure_cli() -> None:
                            capture_output=True, text=True, check=True)
         res = json.loads(p.stdout)["w"]
         assert res["ranks"]["0"]["full_budget"]["mix"]["n"] == 1 and res["ranks"]["1"]["lines"]["Prefill"] == 1
+
+
+def test_pressure_window_takes_the_epoch_seconds_prefix_share_json_prints() -> None:
+    """prefix-share --json gives "window": {"start", "end" (epoch seconds), "start_utc", "end_utc"}; each form is the
+    same window for pressure."""
+    lines = [batch(T + 1, "Mix", 0, new_seq=1, new_token=8192, running_req=4, queue_req=1),
+             batch(T + 3, "Prefill", 1, new_seq=2, new_token=900), batch(T + 30, "Prefill", 1, new_seq=1, new_token=7)]
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        out = {}
+        for form, bounds in (("iso", f"{ts(T)},{ts(T + 10)}"), ("epoch", f"{T},{T + 10}"),
+                             ("printed", f"{T:.6f},{T + 10:.6f}"),
+                             ("utc", f"{batch_log._utc(T)},{batch_log._utc(T + 10)}")):
+            p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window",
+                                f"w={bounds}", "--json"], capture_output=True, text=True, check=True)
+            out[form] = json.loads(p.stdout)
+        assert out["epoch"]["w"]["ranks"]["1"]["lines"]["Prefill"] == 1, "the line at T+30 is outside the window"
+        assert out["iso"] == out["epoch"] == out["printed"] == out["utc"]
+        p = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "pressure", str(log), "--window",
+                            f"w={T}", "--json"], capture_output=True, text=True, check=True)  # open end: to the log's end
+        assert json.loads(p.stdout)["w"]["ranks"]["1"]["lines"]["Prefill"] == 2
 
 
 def test_pressure_notes_a_prefill_bound_rank_whose_running_comes_from_ramp_decode_lines() -> None:
