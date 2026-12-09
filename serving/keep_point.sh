@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # keep_point.sh [--failed REASON] [--emit FILE] RUN_DIR REC_DIR MEASURE DEST [EXTRA_FILE ...]
+# keep_point.sh --eval [--emit FILE] RUN_DIR REC_DIR CLIENTS DEST [EXTRA_FILE ...]
 # keep_point.sh --files DEST FILE [FILE ...]
 #
 # Keep one measured point for later rounds: copy what a manage_server.py run directory (RUN_DIR)
@@ -42,6 +43,15 @@
 # which marks the point failed:
 # reference_table.py --position lists it as a repetition that is not admissible, with the reason.
 #
+# --eval keeps an EvalScope point (manage_server.py's gsm8k-N clients), which has no AgentX aggregate:
+# CLIENTS is a comma-separated list of the run's EvalScope clients (gsm8k-1,gsm8k-2), each of which needs
+# RUN_DIR/measure/<client>/record.json and its EvalScope work directory RUN_DIR/<client>/ (else exit 1,
+# nothing written). DEST/<client>/ keeps the work directory as it is (configs, logs, predictions, reports,
+# reviews), DEST/measure/<client>/ the measurement and admission files (samples gzipped, as above); run.json,
+# the server and client logs (client-0.stdout.log holds a smoke client's completion), the load window, the
+# lease records and the EXTRA_FILEs as for an AgentX point; no aggregate or aiperf/. eval_agreement.py
+# compare reads a kept repetition's reviews with --review LABEL:REP=DEST/<client>. Not with --failed.
+#
 # --files DEST FILE... keeps files that are no run's point (for example kernel_components.py --trace
 # reductions of another request's traces): each FILE is copied into DEST under its own name, and
 # DEST/SHA256SUMS written the same way. Refused (exit 2, nothing written): an existing DEST, a FILE that
@@ -65,8 +75,11 @@ if [ "${1:-}" = --files ]; then
   echo "keep_point: $(($(wc -l < "$dest/SHA256SUMS"))) files in $dest"
   exit 0
 fi
+evalmode=
+if [ "${1:-}" = --eval ]; then evalmode=1; shift; fi
 failed=
 if [ "${1:-}" = --failed ]; then
+  [ -z "$evalmode" ] || { echo "keep_point: --eval keeps a completed EvalScope point; not with --failed" >&2; exit 2; }
   [ $# -ge 2 ] && [ -n "$2" ] || { echo "keep_point: --failed needs a REASON" >&2; exit 2; }
   failed=$2; shift 2
 fi
@@ -121,7 +134,19 @@ else
   [ -n "$has_emit" ] || echo "keep_point: warning: no emit record (*.emit.json, emit.json or --emit) kept; gpu_admission.py rejudge --kv-table will find no layout for $dest" >&2
 fi
 missing=()
-for f in "$run/$measure/$measure.json" "$run/run.json" "$run/measure/$measure/record.json"; do
+if [ -n "$evalmode" ]; then
+  IFS=, read -r -a clients <<< "$measure"
+  [ ${#clients[@]} -gt 0 ] || { echo "keep_point: --eval needs CLIENTS (e.g. gsm8k-1,gsm8k-2)" >&2; exit 2; }
+  required=("$run/run.json")
+  for c in "${clients[@]}"; do
+    [[ "$c" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "keep_point: --eval client '$c' is not a client name" >&2; exit 2; }
+    required+=("$run/measure/$c/record.json")
+    [ -d "$run/$c" ] || { echo "keep_point: missing $run/$c (the EvalScope work directory)" >&2; exit 1; }
+  done
+else
+  clients=("$measure") required=("$run/$measure/$measure.json" "$run/run.json" "$run/measure/$measure/record.json")
+fi
+for f in "${required[@]}"; do
   [ -f "$f" ] && continue
   if [ -z "$failed" ]; then echo "keep_point: missing $f" >&2; exit 1; fi
   missing+=("${f#"$run"/}")
@@ -130,10 +155,15 @@ mkdir -p "$dest/aiperf" "$dest/load-window" "$dest/measure" "$dest/lease"
 copy() {  # copy() SRC DESTDIR: optional file
   if [ -f "$1" ]; then cp -p "$1" "$2/"; else echo "keep_point: absent (optional) $1" >&2; fi
 }
+if [ -n "$evalmode" ]; then
+  rmdir "$dest/aiperf"
+  for c in "${clients[@]}"; do cp -a "$run/$c" "$dest/"; done
+else
 copy "$run/$measure/$measure.json" "$dest"
 copy "$run/$measure/$measure.acceptance.json" "$dest"
 for f in profile_export.jsonl server_metrics_export.json logs/aiperf.log; do copy "$run/$measure/result/aiperf_artifacts/$f" "$dest/aiperf"; done
 copy "$run/$measure/result/benchmark_command.txt" "$dest/aiperf"
+fi
 for f in run.json server-capacity.json kv-capacity-check.json server.json job-events.log server.stdout.log server.stderr.log; do
   copy "$run/$f" "$dest"
 done
@@ -151,11 +181,12 @@ keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gz
   else echo "keep_point: absent (optional) $1/samples.jsonl" >&2; fi
 }
 keep_samples "$run/load-window" "$dest/load-window"
-if [ -d "$run/measure/$measure" ]; then
-  (cd "$run/measure" && find "$measure" -type f ! -path "$measure/admission/samples.jsonl" -print0 \
-    | xargs -0 -r cp -p --parents -t "$dest/measure") || { echo "keep_point: copying measure/$measure failed" >&2; exit 1; }
-  [ ! -d "$run/measure/$measure/admission" ] || keep_samples "$run/measure/$measure/admission" "$dest/measure/$measure/admission"
-fi
+for m in "${clients[@]}"; do
+  [ -d "$run/measure/$m" ] || continue
+  (cd "$run/measure" && find "$m" -type f ! -path "$m/admission/samples.jsonl" -print0 \
+    | xargs -0 -r cp -p --parents -t "$dest/measure") || { echo "keep_point: copying measure/$m failed" >&2; exit 1; }
+  [ ! -d "$run/measure/$m/admission" ] || keep_samples "$run/measure/$m/admission" "$dest/measure/$m/admission"
+done
 for f in "$rec"/*-before.txt "$rec"/*-after.txt "$rec"/times.txt "$rec"/settings.txt "$rec"/lock-requested-utc; do
   [ -f "$f" ] && cp -p "$f" "$dest/lease/"
 done

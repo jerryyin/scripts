@@ -296,6 +296,43 @@ class FailedPoint(unittest.TestCase):
                 self.assertEqual(self.keep("--files", *refused, check=False).returncode, 2, refused)
             self.assertFalse((root / "x").exists() or (root / "y").exists())
 
+    def test_eval_point_keeps_each_evalscope_client(self):
+        """--eval keeps a GSM8K job (manage_server.py's gsm8k-N clients), which writes no AgentX aggregate: each
+        client's EvalScope work directory and measurement files, beside the run's own files; a missing client
+        fails and writes nothing, and --eval with --failed is refused."""
+        with scratch() as root:
+            run, rec = self.make_run(root)
+            (run / "run.json").write_text(json.dumps({"status": "ok", "points": []}))
+            for c in ("gsm8k-1", "gsm8k-2"):
+                review = run / c / "20261209_113610" / "reviews" / "DeepSeek-V4.1-Flash" / "gsm8k_main.jsonl"
+                review.parent.mkdir(parents=True)
+                review.write_text('{"index": 0}\n')
+                (run / "measure" / c / "admission").mkdir(parents=True)
+                (run / "measure" / c / "record.json").write_text("{}")
+                (run / "measure" / c / "admission" / "samples.jsonl").write_text('{"t": 1}\n')
+            emit = root / "refcheck.emit.json"
+            emit.write_text(json.dumps({"config": "/x/agentic-dp8ep8-petit-fp8.json", "gpu_count": 8}))
+            refused = self.keep("--eval", str(run), str(rec), "gsm8k-1,gsm8k-3", str(root / "none"), check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("gsm8k-3", refused.stderr)
+            self.assertFalse((root / "none").exists())
+            self.assertEqual(self.keep("--eval", "--failed", "x", str(run), str(rec), "gsm8k-1",
+                                       str(root / "both"), check=False).returncode, 2)
+            # without --eval the missing AgentX aggregate still fails
+            self.assertEqual(self.keep(str(run), str(rec), "gsm8k-1", str(root / "plain"), check=False).returncode, 1)
+            dest = root / "point"
+            self.keep("--eval", str(run), str(rec), "gsm8k-1,gsm8k-2", str(dest), str(emit))
+            for name in ("run.json", "server.stderr.log", "client-2.stdout.log", "load-window/verdict.json",
+                         "lease/times.txt", "lease/lease-1/job.json", "refcheck.emit.json",
+                         "gsm8k-1/20261209_113610/reviews/DeepSeek-V4.1-Flash/gsm8k_main.jsonl",
+                         "gsm8k-2/20261209_113610/reviews/DeepSeek-V4.1-Flash/gsm8k_main.jsonl",
+                         "measure/gsm8k-1/record.json", "measure/gsm8k-2/admission/samples.jsonl.gz"):
+                self.assertTrue((dest / name).is_file(), name)
+            self.assertFalse((dest / "aiperf").exists() or (dest / "failed.json").exists()
+                             or (dest / "measure/gsm8k-1/admission/samples.jsonl").exists())
+            sums = (dest / "SHA256SUMS").read_text()
+            self.assertIn("./gsm8k-2/20261209_113610/reviews/DeepSeek-V4.1-Flash/gsm8k_main.jsonl", sums)
+
     def test_failed_point_is_kept_and_listed_not_admissible(self):
         with scratch() as root:
             run, rec = self.make_run(root)
