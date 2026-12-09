@@ -14,7 +14,7 @@ class PullImagesTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix='image pull ')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(os.path.realpath(temporary.name))  # TMPDIR may be a symlink
         self.script = Path(shutil.copy2(ROOT / 'pull-base-images.sh', self.root))
         self.compose = self.root / 'docker-compose.yml'
         self.compose.write_text('services: {}\n')
