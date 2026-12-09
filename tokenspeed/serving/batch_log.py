@@ -2255,12 +2255,25 @@ def _miss_finish(a, total_new):
     return a
 
 
-def miss_tables(rows):
+def miss_hit_edges(low_hit=MISS_LOW_HIT):
+    """Ascending hit-fraction edges of the later-turn hit buckets: low_hit (the near_zero threshold), then .5 and .95 where
+    they lie above it."""
+    return [low_hit] + [e for e in (.5, .95) if e > low_hit]
+
+
+def miss_hit_bucket_names(low_hit=MISS_LOW_HIT):
+    """Names of the hit buckets of miss_hit_edges, e.g. "<5%", "5-50%", "50-95%", ">=95%" for the default low_hit."""
+    pc = [f"{100 * e:g}%" for e in miss_hit_edges(low_hit)]
+    return [f"<{pc[0]}"] + [f"{a[:-1]}-{b}" for a, b in zip(pc, pc[1:])] + [f">={pc[-1]}"]
+
+
+def miss_tables(rows, low_hit=MISS_LOW_HIT):
     """The counted rows' tokens: "total", "classes" (MISS_CLASSES, plus "later_turns" = every class but first), "by_agent_depth"
     and "by_turn_bucket" (turn_index in MISS_TURN_BUCKETS; None when AIPerf gave none) each {key: {class: row}} with
     row = requests, prompt / cached / recomputed tokens, hit, reprefill_tokens (later turns: recomputed tokens the session's
     previous turn had already computed), delta_tokens (the rest) and share_of_recomputed (of the window's recomputed
-    tokens), and "hit_buckets" (later turns by hit: <5 %, 5-50 %, 50-95 %, >=95 %)."""
+    tokens), and "hit_buckets" (later turns by hit, miss_hit_bucket_names: <5%, 5-50%, 50-95%, >=95% for the default low_hit, whose
+    value is the first edge, so the "<" bucket holds the near_zero turns)."""
     counted = [r for r in rows if r["counted"]]
     total = _miss_row()
     for r in counted:
@@ -2292,10 +2305,11 @@ def miss_tables(rows):
     by_turn = table(bucket)
     order = [name for _, _, name in MISS_TURN_BUCKETS] + ["none"]
     by_turn = {k: by_turn[k] for k in order if k in by_turn}
-    hb = {n: _miss_row() for n in ("<5%", "5-50%", "50-95%", ">=95%")}
+    names, edges = miss_hit_bucket_names(low_hit), miss_hit_edges(low_hit)
+    hb = {n: _miss_row() for n in names}
     for r in counted:
         if not r["first"]:
-            _miss_add(hb["<5%" if r["hit"] < .05 else "5-50%" if r["hit"] < .5 else "50-95%" if r["hit"] < .95 else ">=95%"], r)
+            _miss_add(hb[names[sum(1 for e in edges if r["hit"] >= e)]], r)
     return {"total": total, "classes": classes, "by_agent_depth": by_depth, "by_turn_bucket": by_turn,
             "hit_buckets": {k: _miss_finish(v, tn) for k, v in hb.items()}}
 
@@ -2570,7 +2584,7 @@ def prefix_misses(rows, events, window, metrics=None, logs_lines=(), slices=6, l
     input_sequence_length differ from the server's cached and prompt tokens."""
     res = {"window": {"start": window[0], "end": window[1], "seconds": window[1] - window[0], "start_utc": _utc(window[0]),
                       "end_utc": _utc(window[1])}, "low_hit": low_hit}
-    res["tables"] = miss_tables(rows)
+    res["tables"] = miss_tables(rows, low_hit)
     cr = [r for r in rows if r["counted"] and r["cache_read"] is not None]
     res["agreement"] = {"counted": sum(1 for r in rows if r["counted"]),
                         "aiperf_cache_read_differs": sum(1 for r in cr if r["cache_read"] != r["cached"]),
@@ -2578,6 +2592,15 @@ def prefix_misses(rows, events, window, metrics=None, logs_lines=(), slices=6, l
     res["ranks"] = miss_ranks(rows, events)
     res["pool"] = miss_pool(rows, events, logs_lines, window, metrics, slices)
     return res
+
+
+def miss_group_label(key):
+    """Short name of a parent-release series key as the server's metric labels spell it ("tier=device/group=1" -> "g1";
+    another tier is named: "tier=host/group=1" -> "host:g1"; a key of another shape is shown as it is)."""
+    kv = dict(x.partition("=")[::2] for x in key.split("/"))
+    if "group" not in kv:
+        return key
+    return ("" if kv.get("tier", "device") == "device" else kv["tier"] + ":") + "g" + kv["group"]
 
 
 def render_prefix_misses(res):
@@ -2653,11 +2676,14 @@ def render_prefix_misses(res):
                         f"({pct(nz['requests'] / later['requests'] if later['requests'] else None)} % of later turns), recomputed: "
                         + ", ".join(f"{c} {tab[c]['requests']} req {tab[c]['recomputed_tokens']}" for c in MISS_CLASSES)
                         + f", reprefill {later['reprefill_tokens']}")
+    groups = sorted({k for s in p["slices"] for g in (s.get("parent_releases") or {}).values() for k in g},
+                    key=lambda k: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", k)])  # the data's, group 2 before 10
     for s in p["slices"]:
         rk = " ".join(f"r{r}: mean {pct(v['resident_mean'])} max {pct(v['resident_max'])} full {pct(v['full_fraction'])}"
                       for r, v in s["ranks"].items())
         pr = s.get("parent_releases") or {}
-        rel = " ".join(f"r{r} releases g1/g2 {g.get('tier=device/group=1', 0):.0f}/{g.get('tier=device/group=2', 0):.0f}" for r, g in pr.items())
+        rel = " ".join(f"r{r} releases {'/'.join(map(miss_group_label, groups))} "
+                       f"{'/'.join(format(g.get(k, 0), '.0f') for k in groups)}" for r, g in pr.items()) if groups else ""
         rows.append(f"slice {s['index']} {s['start_utc']} .. {s['end_utc']}: requests {s['requests']} hit {pct(s['hit'])} % recomputed "
                     f"{s['recomputed_tokens']} (first {s['first_tokens']}, near_zero {s['near_zero_tokens']}, partial_tail_lost "
                     f"{s['partial_tail_lost_tokens']}, partial_complete {s['partial_complete_tokens']}; reprefill {s['reprefill_tokens']}) {rk} {rel}")
@@ -2673,7 +2699,7 @@ def prefix_misses_main(argv):
     ap.add_argument("--aiperf-dir", required=True, metavar="DIR",
                     help="AIPerf artifacts: profile_export.jsonl (records, window), server_metrics_export.json (pool gauges, optional)")
     ap.add_argument("--slices", type=int, default=6, metavar="K", help="time slices of the window for the class and pool timeline (default 6)")
-    ap.add_argument("--low-hit", type=float, default=MISS_LOW_HIT, help="a later turn below this hit fraction is near_zero (default 0.05)")
+    ap.add_argument("--low-hit", type=float, default=MISS_LOW_HIT, help="a later turn below this hit fraction is near_zero, and the lowest edge of the later-turn hit buckets (default 0.05)")
     ap.add_argument("--page", type=int, metavar="N", help="prefix-cache page in tokens, the boundary of partial_tail_lost (default: the P "
                     "of the logs' Cache profile lines, which must agree)")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of the text")
