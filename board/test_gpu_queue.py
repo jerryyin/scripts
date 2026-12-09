@@ -677,6 +677,54 @@ def test_overlapping_claims_the_later_one_retreats(tmp=None):
     assert 'overlap' not in (queue / 'serve.log').read_text() and done_hips(queue) == {1, 3}
 
 
+def test_a_retreating_or_released_claim_leaves_no_claim_file(tmp=None):
+    root = Path(tmp or tempfile.mkdtemp())
+    host, parent = fake_host(root / 'host'), root / 'queues'
+    saved = gq.claim_time
+    queue = parent / 'q'
+    claim_file = queue / gq.CLAIM
+    seen: list[str] = []
+
+    def wait(_args, _log):
+        # The second wait follows the retreat: no claim file may remain of the first claim.
+        seen.append('file' if claim_file.exists() else 'no file')
+        return ['1,3', '2,0'][len(seen) - 1]
+    peer = PeerClaim(parent, 'peer', [1, 3], when=100.0)  # earlier than ours, on the same GPUs
+    gq.claim_time = lambda: 200.0
+    try:
+        queue_job(queue, 'echo $HIP_VISIBLE_DEVICES')
+        assert run_peer_serve(queue, parent, host, 2, wait=wait)[0] == 0
+    finally:
+        gq.claim_time = saved
+        peer.release()
+    assert seen == ['no file', 'no file'], seen
+    assert 'retreat: released' in (queue / 'serve.log').read_text()
+    assert done_hips(queue) == {2, 0}
+    assert not claim_file.exists(), 'the queue emptied: the released claim leaves no file'
+    # While the claim is kept (a job runs in DIR/running), the file is there; at the end it is gone.
+    queue2 = parent / 'q2'
+    queue_job(queue2, 'cp ../claim ../claim.during; true')
+    assert run_peer_serve(queue2, parent, host, 2, wait=lambda _a, _l: '2,0')[0] == 0
+    during = gq.read_claim((queue2 / 'claim.during').read_text())
+    assert during and during['hip'] == [2, 0], during
+    assert not (queue2 / gq.CLAIM).exists()
+    # A claim file left by a serve that died has no lock held: still ignored by probes and status.
+    queue3 = parent / 'q3'
+    PeerClaim(queue3.parent, 'q3', [0, 1], held=False)
+    assert (queue3 / gq.CLAIM).exists() and gq.probe_claim(queue3 / gq.CLAIM) is None
+    assert gq.peer_claims(str(parent), parent / 'other') == []
+    _, listing = quiet(gq.status, argparse.Namespace(dir=str(queue3)))
+    assert 'claim: HIP' not in listing, listing
+    # Releasing twice, or after the file was removed by hand, is harmless.
+    claim = gq.Claim(queue2)
+    claim.take('1,3', [0, 1])
+    assert (queue2 / gq.CLAIM).exists()
+    (queue2 / gq.CLAIM).unlink()
+    claim.release()
+    claim.release()
+    assert not (queue2 / gq.CLAIM).exists()
+
+
 def test_without_peers_nothing_changes(tmp=None):
     root = Path(tmp or tempfile.mkdtemp())
     saved_env = os.environ.pop('GPU_QUEUE_PEERS', None)
@@ -741,5 +789,6 @@ if __name__ == '__main__':
     test_two_serves_with_peers_claim_disjoint_pairs()
     test_serve_waits_while_peers_hold_all_gpus_and_claims_after_they_release()
     test_overlapping_claims_the_later_one_retreats()
+    test_a_retreating_or_released_claim_leaves_no_claim_file()
     test_without_peers_nothing_changes()
     print('ok')
