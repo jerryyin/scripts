@@ -74,7 +74,7 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   when the queue empties. `--peers PARENT` (or `GPU_QUEUE_PEERS=PARENT`; passed on by `add`; local
   serves only) lets several DIRs directly below PARENT run at once without claiming the same GPUs: a serve holds
   `DIR/claim` (a flock'd JSON file) from its claim until it releases and leaves out the GPUs of every other held
-  `PARENT/*/claim`; of two overlapping claims the later retreats. A claim that retreats or is released when the queue empties removes `DIR/claim` (a file left by a serve that died has no lock held and is ignored). `status` shows a held claim; `gpu-queue --help` has the
+  `PARENT/*/claim`; of two overlapping claims the later retreats. `status` shows a held claim; `gpu-queue --help` has the
   protocol. Without `--peers` and `GPU_QUEUE_PEERS`, serves of different DIRs do not see each other's claims, so share one DIR.
   Jobs get `HIP_VISIBLE_DEVICES` and the serve's environment,
   not the caller's, so a job script sets up its own directory and environment; output and exit

@@ -387,12 +387,8 @@ class Claim:
         return loser
 
     def release(self) -> None:
-        """Give the claim up: remove DIR/claim, then drop its lock. A released claim (a retreat, or the
-        queue emptied) leaves no file, so nothing that lists DIR or reads the file takes it for a live
-        claim. Unlinked while still locked: a prober that opened the file earlier gets the lock only
-        once it is closed, finds nobody holding it and ignores it; one that opens later finds no file.
-        Only a serve that died without releasing leaves a stale file, which `status` and the peers'
-        probes ignore because its lock is not held."""
+        """Give the claim up: remove DIR/claim while it is still locked (a prober that opened it earlier gets
+        the lock once it is closed and ignores the file), then drop the lock. `gpu-queue --help` has the protocol."""
         if self.fh is None:
             return
         try:
