@@ -1456,3 +1456,78 @@ def test_step_kinds_split_extend_marks_the_ranks_that_extend() -> None:
     keys = list(with_env)
     assert with_env["recipe_env"] == env and keys.index("recipe_env") == keys.index("configuration_sha256") + 1
     assert {k: v for k, v in with_env.items() if k != "recipe_env"} == spec and "recipe_env" not in spec
+
+
+def _gate14_log(T, waves=40, mix_s=0.9666, decode_s=0.050, mix_mix=((5, 0.009), (17, 0.009), (29, 0.009))):
+    """One rank at --decode-log-interval 1 under a 14/14 attention-DP gate at a 32k step (r16-confirm's hour): a Mix
+    round of 27,090 prompt tokens beside 160 decode rows about every 15 rounds, 966.6 ms, the rounds between
+    decode-only, 50 ms; at the waves in mix_mix a second Mix line follows 9 ms after the first (two lines of one
+    dispatch), the only Mix -> Mix gaps, which the chunk median is taken from. Returns (lines, end, truth)."""
+    t, lines, mix_time, mix_rounds = T, [], 0.0, 0
+    extra = dict(mix_mix)
+    for w in range(waves):
+        lines.append(batch(t, "Mix", 0, new_seq=1, new_token=27090 + 160, running_req=161))
+        if w in extra:
+            t += extra[w]; mix_time += extra[w]; mix_rounds += 1
+            lines.append(batch(t, "Mix", 0, new_seq=1, new_token=27090 + 160, running_req=161))
+        t += mix_s; mix_time += mix_s; mix_rounds += 1
+        for _ in range(14):
+            lines.append(batch(t, "Decode", 0, running_req=161, gen=3000.0, acc=3.24))
+            t += decode_s
+    lines.append(batch(t, "Decode", 0, running_req=161, gen=3000.0, acc=3.24))
+    return lines, t, {"prefill_s": mix_time, "prefill_rounds": mix_rounds}
+
+
+def test_prefill_rounds_from_lines_reads_a_gated_32k_window() -> None:
+    """On a gate-14 32k window the default rule bounds each Mix -> Decode gap by the chunk median of the few Mix -> Mix
+    gaps (9 ms) and counts the 966.6 ms Mix rounds as decode, as r16-confirm's gap table read (prefill round 9.11 ms);
+    --prefill-rounds-from-lines counts each Mix line's gap to the next line as its round, as batch_log.py gate does.
+    The default is unchanged; the rule needs --decode-log-interval 1; --gap-acceptance replaces the lines' acceptance
+    (3.24 here, the server counters' 3.5047 in r16-confirm) and says so."""
+    e2e = load("e2e_decompose.py")
+    T = 1_800_000_000.0
+    lines, end, truth = _gate14_log(T)
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.log"
+        log.write_text("".join(lines))
+        base = e2e.decompose(str(log), window=(T, end), decode_log_interval=1)
+        fixed = e2e.decompose(str(log), window=(T, end), decode_log_interval=1, prefill_rounds_from_lines=True)
+        b, f = e2e.gap_parts(base)["all"], e2e.gap_parts(fixed)["all"]
+        assert b["prefill_rounds"] == f["prefill_rounds"] == truth["prefill_rounds"] == 43
+        assert b["prefill_round_ms"] < 20 and b["prefill_time_s"] < 1.0  # the misattribution
+        assert abs(f["prefill_time_s"] - truth["prefill_s"]) < 1e-3
+        assert abs(f["prefill_round_ms"] - 1e3 * truth["prefill_s"] / truth["prefill_rounds"]) < 1e-3
+        assert abs(f["prefill_time_s"] + f["decode_time_s"] - (b["prefill_time_s"] + b["decode_time_s"])) < 1e-6
+        assert fixed["prefill_round_rule"] == e2e.PREFILL_ROUNDS_FROM_LINES_RULE and "prefill_round_rule" not in base
+        try:
+            e2e.decompose(str(log), window=(T, end), decode_log_interval=40, prefill_rounds_from_lines=True)
+            raise AssertionError("interval 40 accepted")
+        except ValueError as error:
+            assert "--decode-log-interval 1" in str(error)
+        # the gap table: acceptance from the lines unless --gap-acceptance gives the server's
+        paths = []
+        for name, run in (("a", base), ("b", fixed)):
+            path = Path(d) / f"{name}.json"
+            path.write_text(json.dumps([run]))
+            paths.append(str(path))
+        res = e2e.gap_table([("ref", paths[0], None), ("x", paths[1], None)], acceptance={"x": 3.5047})
+        ref, x = (s["all"] for s in res["sides"])
+        assert abs(ref["acceptance"] - 3.24) < 1e-9 and ref["acceptance_source"].startswith("lines")
+        assert x["acceptance"] == 3.5047 and abs(x["acceptance_lines"] - 3.24) < 1e-9
+        assert x["acceptance_source"].startswith("given: --gap-acceptance")
+        try:
+            e2e.gap_table([("ref", paths[0], None)], acceptance={"nosuch": 3.5})
+            raise AssertionError("unknown label accepted")
+        except ValueError as error:
+            assert "--gap-acceptance names labels ['nosuch']" in str(error)
+        out = Path(d) / "cli.json"
+        cli = [sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(log), "--window",
+               f"{ts(T)},{ts(end)}", "--prefill-rounds-from-lines", "--out-json", str(out)]
+        done = subprocess.run(cli, capture_output=True, text=True)
+        assert done.returncode == 2 and "need --decode-log-interval 1" in done.stderr
+        done = subprocess.run(cli + ["--decode-log-interval", "1"], capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        assert abs(json.loads(out.read_text())[0]["ranks"]["0"]["prefill_time_s"] - truth["prefill_s"]) < 1e-3
+        done = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--gap-table", f"ref={paths[0]}",
+                               "--gap-acceptance", "ref=x"], capture_output=True, text=True)
+        assert done.returncode == 2 and "A is a number" in done.stderr
