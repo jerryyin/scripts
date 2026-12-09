@@ -9,6 +9,7 @@ Docker-specific operations live here. Linux environment setup is owned by
 - `dockerfile2bash.sh` translates a limited set of Dockerfile instructions to shell.
 - `run_dockerfile.sh` executes supported Dockerfile instructions directly on the host.
   These helpers implement only part of Dockerfile syntax; `dbuild` uses Docker itself.
+- `nccl-shm-redirect/` is an `LD_PRELOAD` shim that moves RCCL's per-rank `/dev/shm/nccl-*` segment out of a container whose `/dev/shm` is Docker's 64 MB default (build, use and test: its README).
 
 Dockerfiles and Compose services live here. Commands in `bin/` are owned by this repository:
 

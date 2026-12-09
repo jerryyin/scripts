@@ -95,7 +95,8 @@ services:
 
   triton:
     <<: *base-service
-    # RCCL keeps a 41 MB proxy pool per GPU process in /dev/shm; Docker's 64 MB default fits one.
+    # RCCL keeps a 41 MB proxy pool per GPU process in /dev/shm; Docker's 64 MB default fits one
+    # (a container kept at that default can redirect the segments: nccl-shm-redirect/README.md).
     shm_size: "16g"
     build:
       context: .
