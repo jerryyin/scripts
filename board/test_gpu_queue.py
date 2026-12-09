@@ -530,7 +530,7 @@ def test_peer_held_claim_excludes_its_gpus_and_a_stale_one_is_ignored(tmp=None):
         assert 'peer peer holds HIP [1, 3] (amd-smi [0, 1]' in log and 'excluded' in log, log
         assert 'claimed HIP' in log and 'overlap' not in log, log
         assert gq.probe_claim(queue / gq.CLAIM) is None, 'the claim lock must be released with the claim'
-        # All four GPUs claimed by the peer and one more serve: no claim is possible.
+        # The peer's claim on all four GPUs is a file nobody holds a lock on: stale, ignored.
         peer.release()
         peer = PeerClaim(parent, 'peer', [0, 1, 2, 3], held=False)  # stale: nobody holds its lock
         queue = parent / 'q4'

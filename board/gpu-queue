@@ -400,11 +400,16 @@ def wait_excluding_peers(args: argparse.Namespace, log: Path, argv: list[str]) -
                                    exclude=PeerExclusion(args.peers, args.dir, log))
     except SystemExit as error:
         raise SystemExit(f'gpu-wait.py failed: {error.code}')
-    hip = out.getvalue().strip()
+    return gpu_wait_answer(args, code, out.getvalue())
+
+
+def gpu_wait_answer(args: argparse.Namespace, code: int, stdout: str, stderr: str | None = None) -> str | None:
+    """The HIP ids gpu-wait.py printed; None when it timed out (exit 1) under args.reclaim_after; else a failure."""
+    hip = stdout.strip()
     if code == 1 and not hip and args.reclaim_after:
         return None
     if code != 0 or not hip:
-        raise SystemExit(f'gpu-wait.py failed ({code})')
+        raise SystemExit(f'gpu-wait.py failed ({code})' + ('' if stderr is None else f': {stderr.strip()}'))
     return hip
 
 
@@ -417,12 +422,7 @@ def wait_for_gpus(args: argparse.Namespace, log: Path) -> str | None:
     if getattr(args, 'peers', None):
         return wait_excluding_peers(args, log, cmd[2:])
     result = subprocess.run(cmd, capture_output=True, text=True)
-    hip = result.stdout.strip()
-    if result.returncode == 1 and not hip and args.reclaim_after:
-        return None
-    if result.returncode != 0 or not hip:
-        raise SystemExit(f'gpu-wait.py failed ({result.returncode}): {result.stderr.strip()}')
-    return hip
+    return gpu_wait_answer(args, result.returncode, result.stdout, result.stderr)
 
 
 # Run inside the named container: PID and command line of each process with /dev/kfd open,
