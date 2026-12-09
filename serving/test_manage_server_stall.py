@@ -1,6 +1,8 @@
 """run --stall-seconds: a client during which no server log grew for that long is stopped as server-stalled
 (a server spinning on the GPU passes the lease's idle check and would otherwise hold the GPUs to the job's
 deadline); a server whose log keeps growing is left alone, unless only TokenSpeed's memory watchdog lines grow it.
+After a device-fault line (a HIP error) the log's silence stops the client after STALL_FAULT_SECONDS, not the stall's
+whole window; a fault the server survives stops nothing.
 No GPU, no server: the client is a shell command."""
 
 from __future__ import annotations
@@ -94,6 +96,68 @@ class StallTest(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 30)
             self.assertEqual(record["stopped"], "server-stalled")
             self.assertEqual(record["server_stall"]["ignored_lines"], "MemoryWatchdog:")
+
+    def test_a_fault_line_then_silence_stops_the_client_before_the_stall(self) -> None:
+        """r16-hour1: a hipBLASLt out of memory on one rank, then no batch line, only the watchdog's lines."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            log = tmp / "server.stderr.log"
+            log.write_text("Decode batch.\n")
+            self.m.STALL_FAULT_SECONDS = 0.5
+            done = threading.Event()
+
+            def write() -> None:
+                time.sleep(0.3)
+                with log.open("a") as out:
+                    out.write("[ts] Hip error: 'out of memory'(2) at /opt/rocm/hipblaslt/library/src/amd_detail/"
+                              "hipblaslt.cpp:414\n")
+                while not done.is_set():
+                    with log.open("a") as out:
+                        out.write("INFO - MemoryWatchdog: status t=1 rank=7 free=0\n")
+                    time.sleep(0.2)
+
+            writer = threading.Thread(target=write)
+            writer.start()
+            try:
+                started = time.monotonic()
+                record = self.m._run_client("sleep 60", 0, tmp, {"PATH": "/usr/bin:/bin"}, None, None, ([log], 600.0))
+            finally:
+                done.set()
+                writer.join()
+                self.m.STALL_FAULT_SECONDS = 45.0
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertEqual(record["stopped"], "server-stalled")
+            stall = record["server_stall"]
+            self.assertEqual(stall["stall_seconds"], 600.0)
+            self.assertEqual(stall["fault_seconds"], 0.5)
+            self.assertIn("Hip error: 'out of memory'(2)", stall["fault_line"])
+
+    def test_a_fault_the_server_survives_stops_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            log = tmp / "server.stderr.log"
+            log.write_text("")
+            self.m.STALL_FAULT_SECONDS = 0.5
+            done = threading.Event()
+
+            def write() -> None:
+                with log.open("a") as out:
+                    out.write("[ts] Hip error: 'out of memory'(2) at hipblaslt.cpp:414\n")
+                while not done.is_set():
+                    with log.open("a") as out:
+                        out.write("Decode batch.\n")
+                    time.sleep(0.2)
+
+            writer = threading.Thread(target=write)
+            writer.start()
+            try:
+                record = self.m._run_client("sleep 2", 0, tmp, {"PATH": "/usr/bin:/bin"}, None, None, ([log], 600.0))
+            finally:
+                done.set()
+                writer.join()
+                self.m.STALL_FAULT_SECONDS = 45.0
+            self.assertEqual(record["rc"], 0)
+            self.assertNotIn("stopped", record)
 
     def test_log_progress_counts_whole_lines_other_than_the_watchdog(self) -> None:
         with tempfile.TemporaryDirectory() as name:
