@@ -667,8 +667,7 @@ def render_dp_tokens(tokens, requests=None):
 
 
 def parse_window(text):
-    """NAME=START[,END] -> (name, start_epoch_or_None, end_epoch_or_None); times are ISO 8601, UTC unless an
-    offset is given, or epoch seconds as prefix-share --json prints them (window.start, window.end; parse_time)."""
+    """NAME=START[,END] -> (name, start_epoch_or_None, end_epoch_or_None); each bound as parse_time reads it."""
     name, _, span = text.partition("=")
     if not name or not _:
         raise ValueError(f"expected NAME=START[,END], got {text!r}")
@@ -769,9 +768,9 @@ EPOCH_SECONDS = re.compile(r"\d+(\.\d+)?")
 
 
 def parse_time(text):
-    """Epoch seconds of a window bound: an ISO 8601 time as line_gaps writes it (UTC when it carries no offset), or
-    epoch seconds as prefix-share --json prints them ("window": {"start": 1781234567.25, ...}): digits with an optional
-    fraction. Eight digits and no fraction stay ISO 8601's basic date (20261112), as before."""
+    """Epoch seconds of a time as the module usage defines it (ISO 8601, UTC when it carries no offset, or epoch seconds):
+    digits with an optional fraction are epoch seconds, except eight digits and no fraction, which stay ISO 8601's basic
+    date (20261112)."""
     text = text.strip()
     if EPOCH_SECONDS.fullmatch(text) and not (len(text) == 8 and text.isdigit()):
         return float(text)
@@ -779,12 +778,9 @@ def parse_time(text):
     return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).timestamp()
 
 
-parse_iso_utc = parse_time  # the line-gaps spelling: its --window takes the same bounds
-
-
 def line_gaps_in_window(gaps, start, end):
     """The gaps of line_gaps whose two lines both lie in [start, end] (epoch seconds)."""
-    return [g for g in gaps if start <= parse_iso_utc(g["from_utc"]) and parse_iso_utc(g["to_utc"]) <= end]
+    return [g for g in gaps if start <= parse_time(g["from_utc"]) and parse_time(g["to_utc"]) <= end]
 
 
 def line_gaps_summary(gaps, thresholds, ranks=()):
@@ -830,8 +826,8 @@ def line_gaps_main(argv):
         start, sep, end = a.window.partition(",")
         if not sep:
             ap.error("--window needs START,END")
-        gaps = line_gaps_in_window(gaps, parse_iso_utc(start), parse_iso_utc(end))
-        lo, hi = parse_iso_utc(start), parse_iso_utc(end)
+        lo, hi = parse_time(start), parse_time(end)
+        gaps = line_gaps_in_window(gaps, lo, hi)
         seen = {k: [t for t in v if lo <= t <= hi] for k, v in seen.items()}
     summary = None
     if a.summary:

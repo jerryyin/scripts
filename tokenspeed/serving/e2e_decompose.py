@@ -73,8 +73,9 @@ in different slices is in neither; a gap split at Finish lines (finish_split_gap
 waits for arrivals, so it is not a boundary. The per-rank stdout line prints it as p2d=n/median/max s, stalls N.
 
 --window START,END (per --log, in place of --window-from-aiperf): decompose (and --step-table) only [START, END],
-ISO 8601 times, UTC when they carry no offset (batch_log.parse_iso_utc), e.g. a probe's cut window or a window a
-trace or a tool printed; the run records it as window_given. It follows the same window rules as --window-from-aiperf.
+times as batch_log.parse_time reads them (ISO 8601, UTC when they carry no offset, or epoch seconds), e.g. a probe's
+cut window or a window a trace or a tool printed; the run records it as window_given. It follows the same window
+rules as --window-from-aiperf.
 
 --step-compare A=JSON --step-compare B=JSON (instead of a decomposition): two one-run decompositions of this tool
 with --step-table (e.g. traced against control, or one TokenSpeed build against another at the same load) bin by
@@ -2602,11 +2603,11 @@ def main_step_kinds(a, ap):
 
 
 def explicit_window(text, ap):
-    """--window START,END as (t0, t1) epoch seconds (ISO 8601, UTC without an offset); START < END."""
-    from batch_log import parse_iso_utc
+    """--window START,END as (t0, t1) epoch seconds (times as batch_log.parse_time reads them); START < END."""
+    from batch_log import parse_time
     start, sep, end = text.partition(",")
     try:
-        t0, t1 = parse_iso_utc(start.strip()), parse_iso_utc(end.strip())
+        t0, t1 = parse_time(start.strip()), parse_time(end.strip())
     except ValueError:
         t0 = t1 = None
     if not sep or t0 is None or not t0 < t1:

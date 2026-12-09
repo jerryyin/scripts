@@ -1076,7 +1076,7 @@ STEPS_WINDOW = "2026-12-09T03:30:05.405Z,2026-12-09T03:30:08.000Z"
 
 
 def steps_window():
-    return tuple(batch_log.parse_iso_utc(t) for t in STEPS_WINDOW.split(","))
+    return tuple(batch_log.parse_time(t) for t in STEPS_WINDOW.split(","))
 
 
 def test_step_makeup_counts_every_extend_row_and_bounds_the_cap() -> None:
