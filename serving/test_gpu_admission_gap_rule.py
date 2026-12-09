@@ -337,6 +337,15 @@ class RejudgeTest(unittest.TestCase):
             self.assertEqual(got["entry"]["tokenspeed_from"], got["entry"]["tokenspeed_through"])
         # b85468084 stays one entry: a second for one commit would never be read (the first match wins)
         self.assertEqual(len(table["layouts"]["agentic-dp2tp2-fp8-c256-mixed-gate10-16"]["expected"]["unguarded"]), 1 + 8)
+        # b85468084's two measured pools (27712 and r2-hour-a's 27906, 0.583 GiB apart) both read match under its tolerance
+        expected = g.kv_expected(table, "agentic-dp2tp2-fp8-c256-mixed-gate10-16", "unguarded",
+                                 "b85468084261697acbf23ceea705675b82c67283")
+        self.assertEqual(expected["tolerance_gib"], 1.0)
+        for parents, difference in ((27712, 0.0), (27906, 0.583), (27906 + 200, 0.583 + 0.601)):
+            capacity = {"cache_profiles": [{"parents": parents, "parent_bytes": 3225600}] * 2}
+            check = g.kv_capacity_check(capacity, expected)
+            self.assertEqual((check["status"], check["difference_gib"]),
+                             ("match" if parents < 28000 else "mismatch", difference), parents)
         # a commit no start measured stays without a value
         self.assertEqual(g.kv_expected(table, "agentic-baseline-vllm-mimic-dp2tp2-c256", "unguarded", "b" * 40)["status"],
                          "no-expected-value")
