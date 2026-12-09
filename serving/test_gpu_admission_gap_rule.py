@@ -337,7 +337,7 @@ class RejudgeTest(unittest.TestCase):
             self.assertEqual(got["entry"]["tokenspeed_from"], got["entry"]["tokenspeed_through"])
         # b85468084 stays one entry: a second for one commit would never be read (the first match wins)
         self.assertEqual(len(table["layouts"]["agentic-dp2tp2-fp8-c256-mixed-gate10-16"]["expected"]["unguarded"]), 1 + 8)
-        # b85468084's two measured pools (27712 and r2-hour-a's 27906, 0.583 GiB apart) both read match under its tolerance
+        # b85468084's two measured pools (27712 parents, and the third measured start's 27906, 0.583 GiB apart) both read match under its tolerance
         expected = g.kv_expected(table, "agentic-dp2tp2-fp8-c256-mixed-gate10-16", "unguarded",
                                  "b85468084261697acbf23ceea705675b82c67283")
         self.assertEqual(expected["tolerance_gib"], 1.0)
