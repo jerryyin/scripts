@@ -72,7 +72,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   **partial_complete** (the rest: what it recomputes is the new content). Per class: requests, prompt / cached / recomputed
   tokens, hit, share of the window's recomputed tokens, `reprefill` (a later turn's max(0, min(previous prompt, prompt) -
   cached): recomputed tokens the session had already computed; an upper bound when the context was rewritten) and `delta`
-  (the rest); the same by `agent_depth` and `turn_index` bucket, and the later turns by hit. **Rank join:** no log line names a
+  (the rest; `hit_if_no_reprefill` = (cached + reprefill) / prompt is the hit the window would have had if no later turn had
+  recomputed what its session already held); the same by `agent_depth` and `turn_index` bucket, and the later turns by hit. **Rank join:** no log line names a
   request's attention-DP rank, but a request's first Prefill/Mix line carries `#cached-token` = cached_tokens - 128 (all four
   r2 hours, exactly) and `#dp-rank`; a request with cached tokens is `resolved_exclusive` when all lines with its key between
   its accepted time and first token are on one rank and no other request's window holds such a line, `resolved_shared` when
@@ -82,7 +83,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   the previous turn's rank) as the join's false-change count; `inferred_rank_change` is the share of later turns that lost
   their tail or their prefix. **Pool:** the `Cache profile` pages, the Decode lines' `#pages(active/cached/total)` per rank,
   and from `server_metrics_export.json` per rank the resident (active + reclaimable cached) fraction of the pool (mean, p50, max,
-  seconds at or above 99 %, first time full), the active tokens, the `cache_releases` totals (no eviction counter exists),
+  seconds at or above 99 %, first time full), the active and resident tokens, the `cache_releases` totals (no eviction counter exists),
   the requests split by whether any rank's 1 s slice at their start was full, and `--slices K` (default 6) equal parts of the
   window with their class tokens and the ranks' resident mean/max/full fraction.
 - `line-gaps THRESHOLD_S LOG... [--window START,END] [--summary S[,S...]]` lists per log and rank every gap

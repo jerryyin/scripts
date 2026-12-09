@@ -967,6 +967,7 @@ def test_prefix_misses_classes_pin_and_sum_to_the_recomputed_tokens() -> None:
         "first": (5, 134400, 0), "near_zero": (1, 20744, 20244), "partial_tail_lost": (1, 18200, 17200),
         "partial_complete": (2, 1056, 56)}
     assert abs(c["near_zero"]["share_of_recomputed"] - 20744 / 174400) < 1e-12
+    assert abs(t["total"]["hit_if_no_reprefill"] - (89600 + 37500) / 264000) < 1e-12
     assert c["later_turns"]["recomputed_tokens"] == 40000 and c["later_turns"]["requests"] == 4
     for tab in (t["classes"], *t["by_agent_depth"].values(), *t["by_turn_bucket"].values()):
         assert sum(tab[k]["recomputed_tokens"] for k in batch_log.MISS_CLASSES) == tab["all"]["recomputed_tokens"]
@@ -1028,6 +1029,7 @@ def test_prefix_misses_pool_timeline_and_pool_state_split() -> None:
     assert (m["0"]["first_full_offset_s"], m["0"]["seconds_full"], m["0"]["seconds_profiled"]) == (95.0, 215, 310)
     assert (m["1"]["first_full_offset_s"], m["1"]["seconds_full"]) == (190.0, 120)
     assert abs(m["0"]["resident_max"] - 1.0) < 1e-12 and m["1"]["active_tokens_mean"] == 2000
+    assert m["0"]["resident_tokens_mean"] is None and m["0"]["cached_only_tokens_mean"] is None  # the fixture has no such gauge
     assert p["metrics"]["totals"]["cache_releases"] == {"0": {"tier=device/group=1/unit=parents": 7.0}, "1": {"tier=device/group=1/unit=parents": 9.0}}
     d0 = p["decode_pages"]["0"]
     assert (d0["lines_total"], d0["pool_pages"], d0["first_full_offset_s"]) == (2, 1000, 190.0) and abs(d0["resident_max"] - 0.995) < 1e-12

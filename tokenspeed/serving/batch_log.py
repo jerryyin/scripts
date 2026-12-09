@@ -2233,6 +2233,7 @@ def _miss_add(a, row):
 
 def _miss_finish(a, total_new):
     a["hit"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    a["hit_if_no_reprefill"] = (a["cached_tokens"] + a["reprefill_tokens"]) / a["prompt_tokens"] if a["prompt_tokens"] else None
     a["share_of_recomputed"] = a["recomputed_tokens"] / total_new if total_new else None
     return a
 
@@ -2441,10 +2442,12 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
         for ph in ("warmup", "profiling"):
             for rank, series in metrics["phases"][ph].get("kv_cache_resident_usage_perc", {}).items():
                 res.setdefault(rank, []).extend(series)
-        act = {}
+        act, rtok = {}, {}
         for ph in ("warmup", "profiling"):
             for rank, series in metrics["phases"][ph].get("num_used_tokens", {}).items():
                 act.setdefault(rank, []).extend(series)
+            for rank, series in metrics["phases"][ph].get("num_resident_kv_tokens", {}).items():
+                rtok.setdefault(rank, []).extend(series)
         per_rank_bins = {rank: sorted(s) for rank, s in res.items()}
         mm = {}
         for rank, s in sorted(per_rank_bins.items()):
@@ -2460,6 +2463,10 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
                 "first_full_offset_s": None if first is None else first - start,
                 "active_tokens_mean": statistics.fmean([x[1] for x in act.get(rank, []) if x[1] is not None and start * 1e9 <= x[0] < end * 1e9] or [0]),
                 "active_tokens_max": max((x[2] for x in act.get(rank, []) if x[2] is not None), default=None)}
+            rt = [x[1] for x in rtok.get(rank, []) if x[1] is not None and start * 1e9 <= x[0] < end * 1e9]
+            mm[str(rank)]["resident_tokens_mean"] = statistics.fmean(rt) if rt else None
+            mm[str(rank)]["cached_only_tokens_mean"] = (mm[str(rank)]["resident_tokens_mean"] - mm[str(rank)]["active_tokens_mean"]
+                                                        if rt else None)
         out["metrics"] = {"ranks": mm, "totals": metrics["totals"]}
     import bisect
     starts = {rank: [x[0] for x in s] for rank, s in per_rank_bins.items()}
@@ -2535,7 +2542,8 @@ def render_prefix_misses(res):
     w = res["window"]
     rows = [f"window {w['start_utc']} .. {w['end_utc']} = {w['seconds']:.1f} s; counted requests {tot['requests']} "
             f"(prompt {tot['prompt_tokens']}, cached {tot['cached_tokens']}, recomputed {tot['recomputed_tokens']}, "
-            f"hit {pct(tot['hit'])} %); near_zero = a later turn with hit < {100 * res['low_hit']:g} %",
+            f"hit {pct(tot['hit'])} %, {pct(tot['hit_if_no_reprefill'])} % if the reprefill tokens had hit); near_zero = a later turn with hit < "
+            f"{100 * res['low_hit']:g} %",
             f"agreement with AIPerf: cache_read differs on {res['agreement']['aiperf_cache_read_differs']}, "
             f"input_sequence_length differs on {res['agreement']['aiperf_isl_differs']} of {res['agreement']['counted']}"]
     head = f"{'':20s} {'requests':>8s} {'recomputed':>12s} {'% of recomp':>11s} {'hit %':>6s} {'reprefill':>11s} {'delta':>11s}"
@@ -2577,7 +2585,9 @@ def render_prefix_misses(res):
             rows.append(f"  rank {r} resident mean {pct(v['resident_mean'])} p50 {pct(v['resident_p50'])} max {pct(v['resident_max'])} %, "
                         f"seconds >= {100 * p['full_threshold']:g} %: {v['seconds_full']}/{v['seconds_profiled']}, first {v['first_full_utc']} "
                         f"(offset {None if v['first_full_offset_s'] is None else round(v['first_full_offset_s'])} s), "
-                        f"active tokens mean {v['active_tokens_mean']:.0f} max {v['active_tokens_max']}")
+                        f"active tokens mean {v['active_tokens_mean']:.0f} max {v['active_tokens_max']}, resident tokens mean "
+                        f"{'n/a' if v['resident_tokens_mean'] is None else format(v['resident_tokens_mean'], '.0f')} (cached only "
+                        f"{'n/a' if v['cached_only_tokens_mean'] is None else format(v['cached_only_tokens_mean'], '.0f')})")
         for r, d in sorted(p["metrics"]["totals"].get("cache_releases", {}).items()):
             rows.append(f"  rank {r} cache_releases " + ", ".join(f"{k}={v:.0f}" for k, v in sorted(d.items())))
     else:
