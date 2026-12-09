@@ -1,7 +1,8 @@
 """otlp_sink.py: a span posted in the shape TokenSpeed's exporter sends (ts-control/src/trace.rs otlp_request and span
 at 7a4ac5058ec817770c60c446fbb844bb7de45dbd: one ExportTraceServiceRequest of OTLP/HTTP JSON, 64-bit integers as
 strings, attributes as typed values) is written and counted, what is not OTLP JSON is counted as a drop and not
-written, SIGTERM stops it cleanly, and summary reports the file. No GPU, no network beyond 127.0.0.1."""
+written, SIGTERM stops it cleanly, and summary reports the file; join (with --parts and --wait) against a log and an
+AIPerf export. No GPU, no network beyond 127.0.0.1."""
 
 from __future__ import annotations
 
@@ -304,6 +305,29 @@ class OtlpSinkTest(unittest.TestCase):
             self.assertAlmostEqual(pt["decode_ms"]["median"], 1400.0, places=3)  # first_token to the span's end
             self.assertEqual(pt["queue_ms"], t["scheduled_after_start_ms"])
             self.assertEqual({k: v for k, v in pt.items() if k in t}, t)  # the rest unchanged
+            waited = json.loads(subprocess.run([sys.executable, str(SINK), "join", "--point", str(point), "--json",
+                                                "--wait", "--threshold", "5000"],
+                                               capture_output=True, text=True, check=True).stdout)
+            self.assertEqual({k: v for k, v in waited["aiperf"].items() if k != "wait"}, doc["aiperf"])  # unchanged
+            wt = waited["aiperf"]["wait"]["phases"]["profiling"]
+            # prof: start 2.0 s before first_token, scheduled 0.6 s before it; late: 1.5 s and scheduled 0.05 s before
+            self.assertEqual((wt["queue_ms"]["n"], wt["first_token_ms"]["n"]), (2, 2))
+            self.assertAlmostEqual(wt["queue_ms"]["median"], 1425.0, places=3)
+            self.assertAlmostEqual(wt["queue_ms"]["p99"], 1449.5, places=3)
+            self.assertAlmostEqual(wt["first_token_ms"]["median"], 1750.0, places=3)
+            self.assertAlmostEqual(wt["first_token_ms"]["p99"], 1995.0, places=3)
+            self.assertEqual((wt["computed_prompt_tokens"]["median"], wt["requests_computed_above_threshold"]),
+                             (113222 - 107520, 2))  # 5,702 computed tokens each, above 5,000
+            self.assertEqual(waited["aiperf"]["wait"]["phases"]["warmup"]["queue_ms"]["n"], 1)
+            text = subprocess.run([sys.executable, str(SINK), "join", "--point", str(point), "--wait", "--threshold",
+                                   "8192"], capture_output=True, text=True, check=True).stdout
+            self.assertIn("| profiling: wait: queue, AIPerf start to scheduled (ms) | median 1425.00, p90 1445.00, p99 "
+                          "1449.50 [mean 1425.00, p10 1405.00] (n 2) |", text)
+            self.assertIn("| profiling: requests with computed prompt tokens > 8192 | 0 of 2 |", text)
+            refused = subprocess.run([sys.executable, str(SINK), "join", "--point", str(point), "--threshold", "8192"],
+                                     capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("--threshold T needs --wait", refused.stderr)
             (point / "server.stderr.log").write_text(log.replace(f" {c(3, 'dp_rank')}{c(2, '=')}1", ""))
             norank = json.loads(subprocess.run([sys.executable, str(SINK), "join", str(point / "otlp-traces.jsonl"),
                                                 "--log", str(point / "server.stderr.log"), "--json"],

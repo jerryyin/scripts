@@ -27,6 +27,7 @@ the server and stops it after, in its own process group.
       (scheduled/prefill_done/first_token), error-status spans, peers, first and last span end; beside the sink's
       counters when its stats file exists.
   otlp_sink.py join [SPANS] [--point DIR] [--log SERVER_LOG] [--aiperf PROFILE_EXPORT] [--json] [--parts]
+                    [--wait [--threshold T]]
       The spans against the server log and AIPerf's records (JOIN_RULE), as a table or JSON: span rids against the
       log's `event=ts_request_finished` rids (sets equal, rids on one side only, prompt/completion/cached tokens and
       finish reason equal) and its `event=ts_request_accepted` lines; AIPerf's records (profile_export.jsonl) joined
@@ -37,7 +38,9 @@ the server and stops it after, in its own process group.
       and queue), with input/output/cached tokens equal; and each request's attention-DP rank where a log line
       names it (the span has no rank attribute; ts-control's request lines name none at 7a4ac505 and 8ff75853,
       so the table says so). --parts adds each joined request's time split at its span events (PARTS: queue,
-      prefill, first token, decode). --point DIR reads a kept point (keep_point.sh): DIR/otlp-traces.jsonl,
+      prefill, first token, decode); --wait how long each waited to start (WAIT_RULE: queue to the first scheduled
+      chunk and first token, median/p90/p99 per phase) and, with --threshold T, the requests whose computed prompt
+      tokens exceed T. --point DIR reads a kept point (keep_point.sh): DIR/otlp-traces.jsonl,
       DIR/server.stderr.log and DIR/aiperf/profile_export.jsonl, each unless given. The log is parsed by
       tokenspeed/serving/batch_log.py request_lines, percentiles are numerics/range_compare.py's.
 """
@@ -376,9 +379,25 @@ def _num(value: object) -> float | None:
 # (prefill_done to first_token) and decode (first_token to the span's end). Without --parts the output is unchanged.
 PARTS = (("queue_ms", None, "scheduled"), ("prefill_ms", "scheduled", "prefill_done"),
          ("first_token_ms", "prefill_done", "first_token"), ("decode_ms", "first_token", None))
+# join --wait: how long each joined request waited to start, per phase (n, mean, p10, median, p90, p99 ms): queue (AIPerf
+# request start to the span's scheduled event, TokenSpeed's first dispatch of the request into a forward batch: its
+# first prompt chunk, ts-control request_stats.rs mark_scheduled, set once) and first token (AIPerf start to the span's
+# first_token event); AIPerf's start is the arrival, as TokenSpeed leaves the span's start (the frontend's creation
+# time) 0 when the gateway does not set it. With --threshold T also the computed prompt tokens of each joined request
+# (gen_ai.usage.input_tokens - tokenspeed.prompt_cached_tokens) and the requests above T: those a per-request prefill
+# cap at T splits when it applies. Without --wait the output is unchanged.
+WAIT_RULE = ("per joined request: queue_ms = span scheduled - AIPerf request_start_ns, first_token_ms = span first_token "
+             "- AIPerf request_start_ns (n, mean, p10, median, p90, p99; numerics/range_compare.py percentile, linear); "
+             "computed prompt tokens = input_tokens - prompt_cached_tokens, requests above --threshold T")
 
 
-def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, parts: bool = False) -> dict:
+def _wait_stats(values: list[float], percentile) -> dict:
+    return {"n": len(values), "mean": (sum(values) / len(values)) if values else None,
+            **{k: percentile(values, q) for k, q in (("p10", 0.1), ("median", 0.5), ("p90", 0.9), ("p99", 0.99))}}
+
+
+def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, parts: bool = False,
+         wait: bool = False, threshold: int | None = None) -> dict:
     """JOIN_RULE: the spans of spans_path against the server log's request lines and AIPerf's records (module doc)."""
     import re
     batch_log, percentile = _toolkit_imports()
@@ -449,6 +468,7 @@ def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, 
         records = Counter(); joined_n = Counter(); errors = Counter(); unjoined: dict[str, list[str]] = {}
         joined_rids: set[str] = set()
         diffs: dict[str, dict[str, list[float]]] = {}
+        waits: dict[str, dict[str, list[float]]] = {}
         tokens: dict[str, dict[str, list[int]]] = {}
         first_start = None
         handle = open(aiperf, encoding="utf-8")
@@ -484,6 +504,15 @@ def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, 
                 d["end_ms"].append((md["request_end_ns"] - span["end_ns"]) / 1e6)
             if start and "scheduled" in ev:
                 d["scheduled_after_start_ms"].append((ev["scheduled"] - start) / 1e6)
+            if wait:
+                w = waits.setdefault(phase, {"queue_ms": [], "first_token_ms": [], "computed_prompt_tokens": []})
+                if start and "scheduled" in ev:
+                    w["queue_ms"].append((ev["scheduled"] - start) / 1e6)
+                if start and "first_token" in ev:
+                    w["first_token_ms"].append((ev["first_token"] - start) / 1e6)
+                inp, cached = _num(attrs.get("gen_ai.usage.input_tokens")), _num(attrs.get("tokenspeed.prompt_cached_tokens"))
+                if inp is not None:
+                    w["computed_prompt_tokens"].append(inp - (cached or 0))
             if parts:
                 for key, a, b in PARTS:
                     lo = start if a is None else ev.get(a)
@@ -526,6 +555,17 @@ def join(spans_path: Path, log: Path | None = None, aiperf: Path | None = None, 
                                        for p in phases},
                          "tokens_equal": {p: {k: {"equal": v[0], "compared": v[1]} for k, v in tokens.get(p, {}).items()}
                                           for p in phases}}
+        if wait:
+            doc["aiperf"]["wait"] = {"rule": WAIT_RULE, "threshold": threshold, "phases": {}}
+            for p in phases:
+                w = waits.get(p, {"queue_ms": [], "first_token_ms": [], "computed_prompt_tokens": []})
+                comp = w["computed_prompt_tokens"]
+                doc["aiperf"]["wait"]["phases"][p] = {
+                    "queue_ms": _wait_stats(w["queue_ms"], percentile),
+                    "first_token_ms": _wait_stats(w["first_token_ms"], percentile),
+                    "computed_prompt_tokens": _wait_stats(comp, percentile),
+                    "requests_computed_above_threshold": (sum(1 for c in comp if c > threshold)
+                                                          if threshold is not None else None)}
     return doc
 
 
@@ -580,6 +620,18 @@ def join_lines(doc: dict) -> list[str]:
                 if st and st["n"]:
                     rows.append((f"{p}: {label} (ms)", f"median {_fmt(st['median'])} [p10 {_fmt(st['p10'])}, p90 "
                                  f"{_fmt(st['p90'])}] (n {st['n']})"))
+            wt = ((ap.get("wait") or {}).get("phases") or {}).get(p)
+            if wt:
+                for k, label in (("queue_ms", "wait: queue, AIPerf start to scheduled (ms)"),
+                                 ("first_token_ms", "wait: first token, AIPerf start to first_token (ms)"),
+                                 ("computed_prompt_tokens", "computed prompt tokens a request")):
+                    st = wt[k]
+                    if st["n"]:
+                        rows.append((f"{p}: {label}", f"median {_fmt(st['median'])}, p90 {_fmt(st['p90'])}, p99 "
+                                     f"{_fmt(st['p99'])} [mean {_fmt(st['mean'])}, p10 {_fmt(st['p10'])}] (n {st['n']})"))
+                if wt["requests_computed_above_threshold"] is not None:
+                    rows.append((f"{p}: requests with computed prompt tokens > {ap['wait']['threshold']}",
+                                 f"{wt['requests_computed_above_threshold']} of {wt['computed_prompt_tokens']['n']}"))
             eq = ap["tokens_equal"].get(p)
             if eq:
                 rows.append((f"{p}: input / output / cached tokens equal",
@@ -608,6 +660,10 @@ def main(argv: list[str] | None = None) -> int:
     joiner.add_argument("--json", action="store_true")
     joiner.add_argument("--parts", action="store_true", help="also each joined request's time split at its span "
                         "events (queue, prefill, first token, decode), p10/median/p90 ms per phase (PARTS)")
+    joiner.add_argument("--wait", action="store_true", help="also how long each joined request waited to start: queue "
+                        "(AIPerf start to scheduled) and first token, n/mean/p10/median/p90/p99 ms per phase (WAIT_RULE)")
+    joiner.add_argument("--threshold", type=int, metavar="T", help="with --wait: the requests whose computed prompt "
+                        "tokens exceed T (a per-request prefill cap at T splits them)")
     args = parser.parse_args(argv)
     if args.command == "run":
         return run(args)
@@ -619,7 +675,9 @@ def main(argv: list[str] | None = None) -> int:
         log = args.log or (point / "server.stderr.log" if point and (point / "server.stderr.log").is_file() else None)
         aiperf = args.aiperf or (point / "aiperf" / "profile_export.jsonl"
                                  if point and (point / "aiperf" / "profile_export.jsonl").is_file() else None)
-        doc = join(spans, log, aiperf, parts=args.parts)
+        if args.threshold is not None and (not args.wait or args.threshold < 1):
+            parser.error("--threshold T needs --wait and a positive T")
+        doc = join(spans, log, aiperf, parts=args.parts, wait=args.wait, threshold=args.threshold)
         print(json.dumps(doc, indent=1, sort_keys=True) if args.json else "\n".join(join_lines(doc)))
         return 0
     doc = summary(args.file, args.stats)
