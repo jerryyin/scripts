@@ -933,6 +933,33 @@ def test_memory_records_parse_and_decompose_at_the_peak() -> None:
     assert dec["weights"] == 142 * 2**30 and dec["check_sum"] == dec["device_used"]
 
 
+def test_memory_decomposition_names_a_watchdog_peak_approximate() -> None:
+    """A device-used peak read from the watchdog (the fixture's rank 0, its record's own reading lowered) pairs two
+    moments: the decomposition keeps its terms and sum, says so (used_from watchdog) and splits outside_other into the
+    record's remainder and what the device gained before the watchdog's reading (r16-hour1: 75.64 GiB of
+    outside_other, 8-10 GiB at the record)."""
+    recs = batch_log.load_memory_records([MEMORY_FIXTURE])
+    # rank 0's last step as r16-hour1's ranks read: the record's own device used 70 GiB below the watchdog's
+    last = max((r for r in recs if r["record"] == "step" and r["rank"] == 0), key=lambda r: r["step"])
+    two = [dict(r, device_used=r["device_used"] - 70 * 2**30) if r is last else r for r in recs]
+    res = batch_log.memory_summary(two, before=2)
+    dec0 = res[0]["peak_device_used"]["decomposition"]
+    assert dec0["used_from"] == "watchdog" and dec0["between_records"] == 70 * 2**30
+    assert dec0["outside_other_at_record"] + dec0["between_records"] == dec0["outside_other"]
+    assert dec0["check_sum"] == dec0["device_used"] == batch_log.memory_used(last)  # the same terms and sum as before
+    before = batch_log.memory_summary(recs)[0]["peak_device_used"]["decomposition"]
+    assert {k: v for k, v in dec0.items() if k not in batch_log.MEMORY_DECOMPOSE_NOTES} == \
+        {k: v for k, v in before.items() if k not in batch_log.MEMORY_DECOMPOSE_NOTES}  # no term changed
+    dec1 = res[1]["peak_device_used"]["decomposition"]
+    assert dec1["used_from"] == "record" and "between_records" not in dec1
+    assert [res[r]["peak_reserved"]["decomposition"]["used_from"] for r in (0, 1)] == ["watchdog", "record"]
+    text = batch_log.render_memory(res)
+    assert "  approximate: device used is the watchdog's lowest free between records, the other terms the record's; " \
+           "outside_other = " in text and "+ 70.00 the device gained before the watchdog's reading" in text
+    assert "approximate" not in batch_log.render_memory(batch_log.memory_summary(recs))
+    assert "fixed_workspace 6.75 is the startup budget's hold-back" in text
+
+
 def test_memory_timeline_bins_and_window() -> None:
     recs = batch_log.load_memory_records([MEMORY_FIXTURE])
     res = batch_log.memory_summary(recs, bin_s=10.0)

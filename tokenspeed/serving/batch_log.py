@@ -2015,12 +2015,28 @@ def memory_used(r):
     return used
 
 
+# Keys of a decomposition that are not terms of its sum (memory_decompose).
+MEMORY_DECOMPOSE_NOTES = ("device_used", "check_sum", "used_from", "outside_other_at_record", "between_records")
+
+
 def memory_decompose(r, static, peak=False):
     """Device used at record r as the sum of its terms (bytes). peak=True takes the step's allocator peaks (alloc_peak,
-    reserved_peak) in place of the current values. The static terms come from the rank's MemoryStatic record."""
+    reserved_peak) in place of the current values. The static terms come from the rank's MemoryStatic record.
+
+    used_from names where device used came from: "record" (the record's own reading), "watchdog" (the watchdog's
+    lowest free since the previous record, device_total - wd_min_free, which is larger) or "reserved_peak" (peak=True,
+    the step's reserved peak, larger still). Under "watchdog" the sum pairs device used at the watchdog's moment with
+    the allocator's terms at the record's, so outside_other holds whatever the device gained between the two; the
+    decomposition is then approximate, and outside_other_at_record (the record's device used less reserved and the
+    Petit heaps) and between_records (what the watchdog read beyond the record) split it. None of these notes, nor
+    device_used, is a term of check_sum. fixed_workspace is the startup budget's hold-back at its full size, not bytes
+    allocated: the part not allocated comes back as a negative share of startup_rest."""
     alloc = r["alloc_peak"] if peak else r["alloc"]
     reserved = r["reserved_peak"] if peak else r["reserved"]
     used = max(memory_used(r), reserved) if peak else memory_used(r)
+    record_used = r.get("device_used", 0)
+    used_from = ("reserved_peak" if peak and reserved > memory_used(r) else
+                 "watchdog" if memory_used(r) > record_used else "record")
     if "weights_allocated" in static:  # the allocator bytes each model's weight load added (TokenSpeed weight_loader)
         weights = static["weights_allocated"] + static.get("draft_weights_allocated", 0)
     elif "weights_loaded" in static:  # the driver's free bytes across each load (also what loading put outside torch)
@@ -2051,7 +2067,11 @@ def memory_decompose(r, static, peak=False):
         "outside_other": used - reserved - petit,
     })
     terms["device_used"] = used
-    terms["check_sum"] = sum(v for k, v in terms.items() if k not in ("device_used",))
+    terms["check_sum"] = sum(v for k, v in terms.items() if k not in MEMORY_DECOMPOSE_NOTES)
+    terms["used_from"] = used_from
+    if used_from == "watchdog":
+        terms["outside_other_at_record"] = record_used - reserved - petit
+        terms["between_records"] = used - record_used
     return terms
 
 
@@ -2168,6 +2188,7 @@ def render_memory(summary):
         for name, key in (("device-used peak", "peak_device_used"), ("reserved peak", "peak_reserved")):
             p = res[key]
             head = (f"{name}: {_utc(p['t'])} step {p['step']} kind={p['kind']} extend_tokens={p['extend_tokens']} "
+
                     f"decode_rows={p['decode_rows']} reqs={p['reqs']}" + (" (startup)" if p.get("startup") else ""))
             if key == "peak_device_used":
                 head += (f" device_used={_gib(p['device_used'])} (record {_gib(p['device_used_record'])}, "
@@ -2177,8 +2198,16 @@ def render_memory(summary):
             lines.append(head)
             dec = p["decomposition"]
             lines.append("  = " + " + ".join(f"{k} {_gib(v)}" for k, v in dec.items()
-                                               if k not in ("device_used", "check_sum"))
+                                               if k not in MEMORY_DECOMPOSE_NOTES)
                          + f" = {_gib(dec['check_sum'])} (device used {_gib(dec['device_used'])})")
+            if dec.get("used_from") == "watchdog":
+                lines.append(f"  approximate: device used is the watchdog's lowest free between records, the other terms "
+                             f"the record's; outside_other = {_gib(dec['outside_other_at_record'])} at the record + "
+                             f"{_gib(dec['between_records'])} the device gained before the watchdog's reading "
+                             "(the reserved peak below is one record's)")
+            if dec.get("fixed_workspace"):
+                lines.append(f"  fixed_workspace {_gib(dec['fixed_workspace'])} is the startup budget's hold-back, not "
+                             "allocated bytes: what of it was not allocated is a negative part of startup_rest")
         a = res["allocator"]
         lines.append(f"allocator: retries={a['retries']['last']} (first rose at step {a['retries']['first_rose_step']}) "
                      f"ooms={a['ooms']['last']} (first rose at step {a['ooms']['first_rose_step']})")
