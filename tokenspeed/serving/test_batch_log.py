@@ -1015,6 +1015,32 @@ def test_memory_cli_renders_each_rank_and_refuses_a_log_without_records() -> Non
         assert done.returncode == 1 and "no MemoryStep record" in done.stderr
 
 
+def test_memory_table_one_row_a_rank_and_the_cli() -> None:
+    """batch_log.py memory --table on the memory-log fixture: one row a rank with the reserved peak and its growth over
+    the startup record, the device-used peak (the watchdog's reading on rank 0), minimum free = device total - that
+    peak, the allocator counters and the dumps; the 'all' row spans the ranks; --json gives the same table."""
+    recs = batch_log.load_memory_records([MEMORY_FIXTURE])
+    res = batch_log.memory_summary(recs)
+    table = batch_log.memory_table(res)
+    for rank in (0, 1):
+        r, x = table["ranks"][rank], res[rank]
+        assert r["reserved_peak"] == x["peak_reserved"]["reserved_peak"]
+        assert r["growth"] == x["peak_reserved"]["reserved_peak"] - x["static"]["reserved"]
+        assert r["device_used_peak"] == x["peak_device_used"]["device_used"] and r["device_used_peak_step"] == 15
+        assert r["min_free"] == x["peak_device_used"]["device_total"] - x["peak_device_used"]["device_used"]
+        assert (r["retries"], r["ooms"], r["dumps"], r["records"]) == (0, 0, 2, 10)
+    assert table["ranks"][0]["min_free"] == 675282944
+    frees = sorted(table["ranks"][r]["min_free"] for r in (0, 1))
+    assert table["all"]["min_free"] == tuple(frees) and frees[1] == 675282944
+    assert table["all"]["dumps"] == (2, 2)
+    done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(MEMORY_FIXTURE), "--table"],
+                          capture_output=True, text=True, check=True).stdout
+    assert done.count("\n| 0 | 10 |") == 1 and "| 0.63 | 0 / 0 | 2 |" in done and done.splitlines()[-2].startswith("| all |")
+    js = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(MEMORY_FIXTURE), "--table",
+                                    "--json"], capture_output=True, text=True, check=True).stdout)
+    assert js["ranks"]["0"]["min_free"] == 675282944 and js["rule"] == batch_log.MEMORY_TABLE_RULE
+
+
 STEPS_FIXTURE = HERE / "fixtures" / "step-makeup" / "r16-hour-steps.log"
 STEPS_WINDOW = "2026-12-09T03:30:05.405Z,2026-12-09T03:30:08.000Z"
 
