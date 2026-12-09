@@ -676,7 +676,9 @@ PARTS = [
      "exact: prompt_tokens_by_source{local_compute,local_cache_hit,external_kv_transfer}"),
     ("prefill round size distribution", "exact: round-sizes",
      "exact: Prefill lines (round-sizes --engine sglang)",
-     "approximate: iteration_tokens_total histogram (bucketed, one record per engine-step stats record, decode tokens included)"),
+     "approximate: iteration_tokens_total histogram (bucketed, one record per engine step: the computed prompt tokens of "
+     "the requests whose prefill completed in it, all their chunks at once, plus its generated tokens; not the step's "
+     "scheduled tokens, VLLM_STEP_MAKEUP_RULE)"),
     ("prefill time per rank", "exact at --decode-log-interval 1, else chunk median + interval fit",
      "approximate: Prefill-line times exact (input-throughput chain, ~1 ms), round time = chunk median of Prefill->Prefill "
      "gaps; unlogged decode rounds between them unattributed or the interval fit. Exact: --decode-log-interval 1",
