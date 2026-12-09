@@ -41,9 +41,10 @@ claims; without --count it refuses to queue into an unserved DIR.
 only) lets several DIRs directly below PARENT run at once without claiming the same GPUs, which a
 0%-activity check cannot see (a queue's own memory holder and a server that is still loading read
 0%). From its claim until it releases, a serve holds an exclusive flock on DIR/claim, which holds
-the claim as JSON: HIP ids, amd-smi indices, serve PID, claim time. While waiting it leaves out
+the claim as JSON: HIP ids, amd-smi indices, serve PID, claim time. Releasing the claim (the queue
+emptied, or a retreat below) removes DIR/claim. While waiting it leaves out
 every GPU in a claim some other PARENT/*/claim has locked, re-read on every poll (a claim file
-whose lock is not held is stale and ignored), and logs each exclusion. It probes those files with a
+whose lock is not held, left by a serve that died, is stale and ignored), and logs each exclusion. It probes those files with a
 non-blocking shared flock on a read-only open, so it never writes outside DIR. If two serves pick
 the same GPUs at once, each re-reads its peers after taking its lock; the claim with the later time
 (ties: the larger DIR name) retreats and waits again. `status` shows a held claim. Without --peers
@@ -386,9 +387,21 @@ class Claim:
         return loser
 
     def release(self) -> None:
-        if self.fh is not None:
-            self.fh.close()  # the kernel drops the lock; the file stays, stale
-            self.fh = None
+        """Give the claim up: remove DIR/claim, then drop its lock. A released claim (a retreat, or the
+        queue emptied) leaves no file, so nothing that lists DIR or reads the file takes it for a live
+        claim. Unlinked while still locked: a prober that opened the file earlier gets the lock only
+        once it is closed, finds nobody holding it and ignores it; one that opens later finds no file.
+        Only a serve that died without releasing leaves a stale file, which `status` and the peers'
+        probes ignore because its lock is not held."""
+        if self.fh is None:
+            return
+        try:
+            if os.stat(self.path).st_ino == os.fstat(self.fh.fileno()).st_ino:  # still the file we locked
+                self.path.unlink()
+        except FileNotFoundError:
+            pass
+        self.fh.close()
+        self.fh = None
 
 
 def wait_excluding_peers(args: argparse.Namespace, log: Path, argv: list[str]) -> str | None:
