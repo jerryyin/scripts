@@ -2128,8 +2128,9 @@ def memory_summary(recs, start=None, end=None, bin_s=60.0, before=10, ranks=None
         i_res = max(range(len(steps)), key=lambda i: (steps[i]["reserved_peak"], -i))
 
         def makeup(r):
+            # extend_context_max / _sum: the extend rows' context before the step (TokenSpeed records that have them)
             return {k: r.get(k) for k in ("t", "step", "kind", "extend_tokens", "decode_rows", "decode_tokens", "reqs",
-                                          "startup")}
+                                          "startup", "extend_context_max", "extend_context_sum")}
 
         res["peak_device_used"] = {**makeup(steps[i_used]), "device_used": memory_used(steps[i_used]),
                                    "device_used_record": steps[i_used]["device_used"],
@@ -2166,6 +2167,13 @@ def _gib(v):
     return "-" if v is None else f"{v / MEMORY_GIB:.2f}"
 
 
+def _memory_context(p):
+    """The extend rows' context before a step, when its record has it (else nothing)."""
+    if p.get("extend_context_max") is None:
+        return ""
+    return f"extend_context_max={p['extend_context_max']} extend_context_sum={p.get('extend_context_sum')} "
+
+
 def render_memory(summary):
     lines = []
     for rank, res in summary.items():
@@ -2188,7 +2196,7 @@ def render_memory(summary):
         for name, key in (("device-used peak", "peak_device_used"), ("reserved peak", "peak_reserved")):
             p = res[key]
             head = (f"{name}: {_utc(p['t'])} step {p['step']} kind={p['kind']} extend_tokens={p['extend_tokens']} "
-
+                    + _memory_context(p) +
                     f"decode_rows={p['decode_rows']} reqs={p['reqs']}" + (" (startup)" if p.get("startup") else ""))
             if key == "peak_device_used":
                 head += (f" device_used={_gib(p['device_used'])} (record {_gib(p['device_used_record'])}, "
@@ -2216,7 +2224,9 @@ def render_memory(summary):
         for r in res["before_peak"]:
             lines.append(f"  {_utc(r['t'])} {r['step']} {r['kind']} {r['extend_tokens']} {r['decode_rows']} {r['reqs']} | "
                          f"{_gib(r['alloc'])} {_gib(r['alloc_peak'])} {_gib(r['reserved'])} {_gib(r['reserved_peak'])} "
-                         f"{_gib(r['device_used'])}")
+                         f"{_gib(r['device_used'])}"
+                         + (f" | context max {r['extend_context_max']} sum {r['extend_context_sum']}"
+                            if r.get("extend_context_max") is not None else ""))
         c = res["cost"]
         lines.append(f"logger cost: record {c['cost_us_median']} us median, {c['cost_us_p99']} us p99; log line "
                      f"{c['log_us_median']} us median, {c['log_us_p99']} us p99; {c['snapshot_records']} largest-free "
