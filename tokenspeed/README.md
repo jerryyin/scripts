@@ -16,3 +16,19 @@ instrumenting its source. Generic pieces live in the cross-project subjects (`pr
 | [cpu-tests](cpu-tests/README.md) | Run TokenSpeed's Gluon Petit owner tests that need no GPU on a tree (checkout or `git archive` export), per switch set, under `board/no-gpu/no-gpu-run`; compile Petit (at an EP size, per-rank capacity and stage-1 tile; and A4W4 EP finalize, the gfx950 MXFP8 decode GEMM, and the gfx950 DeepSeek V4.1 selected attention, four- or eight-wave, and its dense-workspace prefill attention) kernels for gfx950 without a GPU and compare AMDGCN listings; compare the MXFP8 decode GEMM's config selection between two `decode.py` revisions without importing TokenSpeed |
 | [kernel-outputs](kernel-outputs/README.md) | Write one TokenSpeed kernel's outputs for seeded inputs on one tree, for a byte comparison of two trees with `numerics/compare.py`: the gfx950 DeepSeek V4.1 dense prefill (`dsv41_prefill_outputs.py`, GPU) |
 | [step-timing](step-timing/README.md) | Test-only instrumentation that times each component of a decode step inside the captured graph |
+
+## Which smg-project/smg commit a tokenspeed-smg release was built from
+
+TokenSpeed's gateway is the `tokenspeed-smg` wheel, built by maturin from the `bindings/python` package of
+[smg-project/smg](https://github.com/smg-project/smg). Its sdist has that package's `pyproject.toml` and
+`src/smg/` at the root, its `README.md` is the package's, and the gateway's own `model_gateway/README.md`
+sits at `README.md` (maturin copies the readme a manifest names, `readme = "../README.md"`). Give
+`tools/map_sdist_to_commit.py` those moves (a blob-less clone of smg is enough; `--explain COMMIT` takes the
+same four flags):
+
+```bash
+git clone --filter=blob:none https://github.com/smg-project/smg.git "$SMG"
+python3 tools/map_sdist_to_commit.py --repo "$SMG" --sdist tokenspeed_smg-VERSION.tar.gz --since DATE --top 8 \
+  --remap pyproject.toml=bindings/python/pyproject.toml --remap README.md=bindings/python/README.md \
+  --remap model_gateway/README.md=README.md --remap-prefix src/smg/=bindings/python/src/smg/
+```
