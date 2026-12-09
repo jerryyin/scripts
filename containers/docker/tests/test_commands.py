@@ -18,7 +18,7 @@ class CommandTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix='docker commands ')
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(os.path.realpath(temporary.name))  # TMPDIR may be a symlink
         self.checkout = self.root / "Someone's scripts/containers/docker"
         self.checkout.mkdir(parents=True)
         shutil.copytree(ROOT / 'bin', self.checkout / 'bin')

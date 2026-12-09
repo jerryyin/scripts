@@ -17,7 +17,7 @@ CLI = [os.environ['COMPOSE_CLI']] if os.environ.get('COMPOSE_CLI') else ['docker
 class ComposeRoles(unittest.TestCase):
     def test_every_service_preserves_scope_mounts_and_rejects_old_startup(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
-            directory = Path(scratch)
+            directory = Path(os.path.realpath(scratch))  # TMPDIR may be a symlink
             for scope in ('work', 'homelab'):
                 root, vault = directory / scope, directory / f'vault-{scope}'
                 lock = directory / 'lock'
