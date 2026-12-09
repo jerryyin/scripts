@@ -186,7 +186,10 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                 text, err = ((tmp / side / "argv" / f"{stem}.{ext}").read_text() for side in ("a",) for ext in ("txt", "err"))
                 self.assertEqual(verdict == "same", text == "", record)
                 if verdict == "same":
-                    self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
+                    # the port's RECIPE_SESSION_AFFINITY also accepts key-headers, which its refusal names
+                    ported_err = (tmp / "b" / "argv" / f"{stem}.err").read_text().replace(
+                        "expected off, correlation-id or key-headers", "expected off or correlation-id")
+                    self.assertEqual(err, ported_err, record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
             self.assertEqual(len(obs), 4 * 21)
             self.assertEqual(set(compare(tmp / "a", tmp / "b", *obs)[1].values()), {"only-b"})
