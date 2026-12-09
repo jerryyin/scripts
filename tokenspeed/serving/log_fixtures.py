@@ -92,6 +92,12 @@ def request_finished(t, rid, prompt, cached, out=500):
             f"prompt_tokens={prompt} completion_tokens={out} cached_tokens={cached}\n")
 
 
+def request_accepted(t, rid, input_tokens, max_new=500):
+    """ts-control's `event=ts_request_accepted` line (output.rs)."""
+    return (f"[ts] {ts(t)}  INFO ts_control::output: event=ts_request_accepted rid=\"{rid}\" role=Plain "
+            f"input_tokens={input_tokens} max_new_tokens={max_new}\n")
+
+
 def prefix_share_hour(T, requests=True):
     """A 60 s AIPerf profiling window [T+10, T+70) on 2 attention-DP ranks, for `batch_log.py prefix-share`.
     Returns (log lines, profile_export.jsonl records, aiperf.log text, truth). Inside the window: Prefill lines at
@@ -208,3 +214,84 @@ def evalscope_db(path: Path, rows) -> None:
         c.execute("INSERT INTO result VALUES (?,?,?,?,?,?,?,?,?)", r)
     c.commit()
     c.close()
+
+
+# prefix_misses_hour: (session, depth, turn_index, start s after T, phase, prompt, cached, rank of its first-chunk line or None)
+# 3 sessions in a 310 s profiling window [T+110, T+420) on 2 ranks (S1, S2, S3), three first requests of their own (S4, S5, S6)
+MISS_REQUESTS = (
+    ("S1", 0, 4, 10, "warmup", 20000, 0, None),          # first (warm-up, not counted)
+    ("S1", 0, 5, 110, "profiling", 20500, 19968, 0),     # partial_complete (reprefill 32), rank 0
+    ("S1", 0, 6, 210, "profiling", 21000, 256, 1),       # near_zero (hit 1.2 %, reprefill 20244), rank 1: changed
+    ("S2", 1, 2, 120, "profiling", 30000, 5120, 1),      # first (shared prefix hit), rank 1
+    ("S2", 1, 3, 220, "profiling", 31000, 12800, 0),     # partial_tail_lost (reprefill 17200), rank 0: changed
+    ("S2", 1, 4, 320, "profiling", 31500, 30976, 0),     # partial_complete (reprefill 24), rank 0: kept
+    ("S3", 0, 9, 400, "profiling", 10000, 0, None),      # first, cold (no cached tokens: no line key)
+    ("S4", 0, 1, 150, "profiling", 40000, 5120, 0),      # first, same key as S2's first but 30 s later: no overlap
+    ("S5", 0, 1, 250, "profiling", 40000, 7680, 0),      # first; S5 and S6 share a key, their lines are on both ranks
+    ("S6", 0, 1, 250.2, "profiling", 40000, 7680, 1))
+
+
+def prefix_misses_hour(T):
+    """A synthetic hour for `batch_log.py prefix-misses`: MISS_REQUESTS (each AIPerf start, 1 s time_to_first_token, finished 5 s
+    later; the server accepts it 10 ms after its start and its first-chunk Prefill line, #cached-token = cached - 128, is
+    0.5 s after) plus an errored profiling record (not counted) and a record without server lines (unjoined). Pool: two
+    `Cache profile` lines (1000 pages of 256 tokens), Decode lines with #pages (rank 0 full at T+300) and a
+    server_metrics_export.json (1 s slices over T..T+420: warm-up T..T+110 at 30 %, rank 0 resident 50 % then 100 % from
+    T+205, rank 1 100 % from T+300; cache_releases counters). Returns (log lines, AIPerf records, metrics dict, truth)."""
+    ns = lambda t: int(round(t * 1e9))  # noqa: E731
+    lines, recs = [], []
+    lines.append("[ts] [2027-01-15 07:59:00 ATTN TP RANK 0] Cache profile: parent_bytes=3225600, P=256, parents=1000, "
+                 "token_capacity=256000, layers=40\n" * 2)
+    for i, (sid, depth, turn, s, phase, prompt, cached, rank) in enumerate(MISS_REQUESTS):
+        xid = f"{i:08d}-0000-4000-8000-000000000000"
+        rid = f"{xid}-{i:08d}-1111-4111-8111-111111111111"
+        start = T + s
+        lines.append(request_accepted(start + 0.01, rid, prompt))
+        if rank is not None:
+            lines.append(batch(start + 0.5, "Prefill", rank, new_seq=1, new_token=8192, cached_token=cached - 128, running_req=1))
+        lines.append(request_finished(start + 5, rid, prompt, cached))
+        recs.append({"metadata": {"x_request_id": xid, "x_correlation_id": sid, "conversation_id": sid + "-conv",
+                                  "turn_index": turn, "agent_depth": depth, "benchmark_phase": phase,
+                                  "request_start_ns": ns(start), "request_end_ns": ns(start + 5 if i != 6 else T + 420)},
+                     "metrics": {"input_sequence_length": {"value": prompt}, "usage_prompt_cache_read_tokens": {"value": cached},
+                                 "time_to_first_token": {"value": 1000.0}}})
+    recs.append({"metadata": {"x_request_id": "e" * 36, "x_correlation_id": "S7", "benchmark_phase": "profiling",
+                              "request_start_ns": ns(T + 300), "request_end_ns": ns(T + 305), "turn_index": 3, "agent_depth": 0},
+                 "metrics": {}, "error": {"code": 500}})
+    recs.append({"metadata": {"x_request_id": "f" * 36, "x_correlation_id": "S8", "benchmark_phase": "profiling",
+                              "request_start_ns": ns(T + 310), "request_end_ns": ns(T + 315), "turn_index": 3, "agent_depth": 0},
+                 "metrics": {"input_sequence_length": {"value": 1000}}})
+    dec = lambda t, rank, a, c: batch(t, "Decode", rank, running_req=3).rstrip("\n").replace(  # noqa: E731
+        ", gen throughput", f", #pages(active/cached/total): {a}/{c}/1000, page ratio: 0.00, gen throughput") + "\n"
+    lines += [dec(T + 150, 0, 100, 200), dec(T + 300, 0, 500, 495), dec(T + 300, 1, 100, 100)]
+    series = lambda rank, f: [{"start_ns": ns(T + k), "end_ns": ns(T + k + 1), "avg": f(k), "min": f(k), "max": f(k)}  # noqa: E731
+                              for k in range(0, 420)]
+    r0 = lambda k: 0.3 if k < 110 else 0.5 if k < 205 else 1.0  # noqa: E731
+    r1 = lambda k: 0.3 if k < 110 else 0.6 if k < 300 else 1.0  # noqa: E731
+
+    def gauge(name, fn0, fn1, lo, hi):
+        return {name: {"series": [{"labels": {"dp_rank": str(r)}, "timeslices": [x for x in series(r, fn) if lo <= x["start_ns"] / 1e9 - T < hi]}
+                                  for r, fn in ((0, fn0), (1, fn1))]}}
+
+    metrics = {"summary": {"phase_time_ranges": {"warmup": {"start_ns": ns(T), "end_ns": ns(T + 110)},
+                                                 "profiling": {"start_ns": ns(T + 110), "end_ns": ns(T + 420)}}},
+               "metrics": {**gauge("tokenspeed:kv_cache_resident_usage_perc", r0, r1, 110, 420),
+                           **gauge("tokenspeed:num_used_tokens", lambda k: 1000, lambda k: 2000, 110, 420),
+                           "tokenspeed:cache_releases": {"series": [
+                               {"labels": {"dp_rank": "0", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 7.0}},
+                               {"labels": {"dp_rank": "1", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 9.0}}]}},
+               "warmup_metrics": gauge("tokenspeed:kv_cache_resident_usage_perc", r0, r1, 0, 110)}
+    return lines, recs, metrics, {"window": (T + 110, T + 420)}
+
+
+def write_prefix_misses_hour(d, T=1_800_000_000.0):
+    """prefix_misses_hour()'s server.log and AIPerf artifacts (profile_export.jsonl, server_metrics_export.json) in d/aiperf_artifacts.
+    Returns (server log path, aiperf dir, truth)."""
+    d = Path(d)
+    lines, recs, metrics, truth = prefix_misses_hour(T)
+    art = d / "aiperf_artifacts"
+    art.mkdir(parents=True, exist_ok=True)
+    (d / "server.log").write_text("".join(lines))
+    (art / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    (art / "server_metrics_export.json").write_text(json.dumps(metrics))
+    return d / "server.log", art, truth
