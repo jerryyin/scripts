@@ -222,6 +222,12 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py prefix-share LOG [LOG ...] --aiperf-dir DIR --gpus N [--verify-rows N] [--slices K] [--json]
            the prefix-cache share an AIPerf profiling window reached, cached / (new + cached) over its Prefill and Mix
            lines, beside AIPerf's theoretical share. Definition: the prefix_share docstring (--help) and serving/README.md.
+       batch_log.py prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--json]
+           where the recomputed prompt tokens of that window are, per request (prefix_misses): each AIPerf record joined to its
+           ts_request_finished line, classified first / near_zero / partial_tail_lost / partial_complete, by agent depth and
+           turn_index bucket; the attention-DP rank of the requests a batch line identifies and the consecutive-turn rank
+           changes; the KV pool (Cache profile, Decode-line pages, server_metrics_export.json) against the misses by time
+           slice. Definition: the prefix_misses, miss_requests, miss_ranks and miss_pool docstrings (--help).
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -2878,6 +2884,570 @@ def prefix_share_main(argv):
     return 0
 
 
+# prefix-misses: where an AIPerf profiling window's recomputed prompt tokens are, request by request.
+# The server's ts_request_finished line holds the request's prompt and cached tokens (rid = x_request_id + "-" + suffix,
+# the join key serving/otlp_sink.py uses); AIPerf's profile_export.jsonl holds its session (x_correlation_id, a subagent
+# carries its own), turn_index, agent_depth and times. A request's first Prefill/Mix line carries `#cached-token` =
+# cached_tokens - 128 (every cached request, all four r2 hours, exactly: LINE_CACHED_BLOCK) and no request id.
+MISS_LOW_HIT = 0.05      # a later turn with a hit below this fraction of its prompt is "near_zero"
+MISS_PAGE = 256          # prefix-cache page tokens (Cache profile: P=256): a later turn that recomputes more than one page of
+#                          what its session's previous turn already held is "partial_tail_lost"
+MISS_FULL = 0.99         # KV pool "full": resident (active + cached) pages / pool at or above this
+LINE_CACHED_BLOCK = 128
+MISS_CLASSES = ("first", "near_zero", "partial_tail_lost", "partial_complete")
+MISS_TURN_BUCKETS = ((0, 0, "0"), (1, 4, "1-4"), (5, 9, "5-9"), (10, 19, "10-19"), (20, 39, "20-39"), (40, None, "40+"))
+CACHE_PROFILE_RE = re.compile(r"Cache profile: parent_bytes=(\d+), P=(\d+), parents=(\d+), token_capacity=(\d+)")
+POOL_GAUGES = ("kv_cache_resident_usage_perc", "num_resident_kv_tokens", "num_used_tokens", "num_requests_resident")
+POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
+
+
+def aiperf_request_records(export):
+    """Every record of an AIPerf profile_export.jsonl (all phases) as {"x_request_id", "cid" (x_correlation_id, a session;
+    subagents carry their own), "conversation_id", "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when
+    absent, as e2e_decompose.aiperf_window), "error" (the record has one), "start" / "end" (epoch seconds), "ttft_s"
+    (time_to_first_token, None when absent), "isl" (input_sequence_length), "cache_read"
+    (usage_prompt_cache_read_tokens)}, in file order."""
+    import json
+    out = []
+    with open(export) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            md, mt = rec.get("metadata", {}), rec.get("metrics", {})
+            val = lambda k: (mt.get(k) or {}).get("value")  # noqa: E731
+            ttft = val("time_to_first_token")
+            out.append({"x_request_id": md.get("x_request_id"), "cid": md.get("x_correlation_id"),
+                        "conversation_id": md.get("conversation_id"), "turn_index": md.get("turn_index"),
+                        "agent_depth": md.get("agent_depth", 0) or 0, "phase": md.get("benchmark_phase", "profiling"),
+                        "error": bool(rec.get("error")),
+                        "start": md["request_start_ns"] / 1e9 if md.get("request_start_ns") else None,
+                        "end": md["request_end_ns"] / 1e9 if md.get("request_end_ns") else None,
+                        "ttft_s": None if ttft is None else ttft / 1e3, "isl": val("input_sequence_length"),
+                        "cache_read": val("usage_prompt_cache_read_tokens")})
+    return out
+
+
+def miss_requests(records, requests, low_hit=MISS_LOW_HIT, page=MISS_PAGE):
+    """Join AIPerf `records` (aiperf_request_records) to the server's request_lines `requests` on x_request_id = rid[:36] and
+    classify each. Returns (rows, notes): one row per joined record that has prompt and cached tokens, in session order
+    (per x_correlation_id by start time, all phases: a session's warm-up turns precede its profiling turns, whose cache they
+    filled), each {record fields, "rid", "accepted" / "finished" (server epoch s), "prompt", "cached", "new" (prompt - cached,
+    the recomputed tokens), "hit" (cached / prompt), "first" (no earlier row of the session), "prev_prompt",
+    "reprefill" (a later turn's max(0, min(prev_prompt, prompt) - cached): tokens the session's previous turn already
+    computed that this turn recomputed; an upper bound when the context was rewritten), "delta" (new - reprefill),
+    "class", "counted" (profiling phase, no error: the requests the tables sum)}. Classes: first (the session's first
+    request), near_zero (a later turn with hit < low_hit), partial_tail_lost (a later turn, hit >= low_hit, reprefill > page),
+    partial_complete (a later turn, hit >= low_hit, reprefill <= page: what it recomputes is new content)."""
+    acc, fin, notes = {}, {}, []
+    for r in requests:
+        key = r["rid"][:36]
+        if r["kind"] == "accepted":
+            acc[key] = r["ts"]
+        elif r.get("prompt_tokens") is not None and r.get("cached_tokens") is not None:
+            if key in fin:
+                notes.append(f"x_request_id {key} has more than one finished line (the last is used)")
+            fin[key] = r
+    rows, unjoined = [], 0
+    for rec in records:
+        f = fin.get(str(rec["x_request_id"])[:36])
+        if f is None or not f["prompt_tokens"] or rec["start"] is None:
+            unjoined += 1
+            continue
+        row = dict(rec, rid=f["rid"], accepted=acc.get(f["rid"][:36]), finished=f["ts"], prompt=f["prompt_tokens"],
+                   cached=f["cached_tokens"], finish_reason=f.get("finish_reason"))
+        row["new"], row["hit"] = row["prompt"] - row["cached"], row["cached"] / row["prompt"]
+        row["counted"] = rec["phase"] == "profiling" and not rec["error"]
+        rows.append(row)
+    if unjoined:
+        notes.append(f"{unjoined} AIPerf records have no server ts_request_finished line with prompt and cached tokens "
+                     "(not classified)")
+    order = collections.defaultdict(list)
+    for i, row in enumerate(rows):
+        order[row["cid"] if row["cid"] is not None else ("record", i)].append(row)
+    for sess in order.values():
+        sess.sort(key=lambda r: r["start"])
+        prev = None
+        for row in sess:
+            row["first"], row["prev_prompt"], row["prev"] = prev is None, None if prev is None else prev["prompt"], prev
+            if prev is None:
+                row["reprefill"], row["class"] = 0, "first"
+            else:
+                row["reprefill"] = max(0, min(prev["prompt"], row["prompt"]) - row["cached"])
+                row["class"] = ("near_zero" if row["hit"] < low_hit else
+                                "partial_tail_lost" if row["reprefill"] > page else "partial_complete")
+            row["delta"] = row["new"] - row["reprefill"]
+            prev = row
+    rows.sort(key=lambda r: r["start"])
+    return rows, notes
+
+
+def _miss_row():
+    return dict.fromkeys(("requests", "prompt_tokens", "cached_tokens", "recomputed_tokens", "reprefill_tokens",
+                          "delta_tokens"), 0)
+
+
+def _miss_add(a, row):
+    a["requests"] += 1
+    a["prompt_tokens"] += row["prompt"]
+    a["cached_tokens"] += row["cached"]
+    a["recomputed_tokens"] += row["new"]
+    a["reprefill_tokens"] += row["reprefill"]
+    a["delta_tokens"] += row["delta"]
+
+
+def _miss_finish(a, total_new):
+    a["hit"] = a["cached_tokens"] / a["prompt_tokens"] if a["prompt_tokens"] else None
+    a["hit_if_no_reprefill"] = (a["cached_tokens"] + a["reprefill_tokens"]) / a["prompt_tokens"] if a["prompt_tokens"] else None
+    a["share_of_recomputed"] = a["recomputed_tokens"] / total_new if total_new else None
+    return a
+
+
+def miss_tables(rows):
+    """The counted rows' tokens: "total", "classes" (MISS_CLASSES, plus "later_turns" = every class but first), "by_agent_depth"
+    and "by_turn_bucket" (turn_index in MISS_TURN_BUCKETS; None when AIPerf gave none) each {key: {class: row}} with
+    row = requests, prompt / cached / recomputed tokens, hit, reprefill_tokens (later turns: recomputed tokens the session's
+    previous turn had already computed), delta_tokens (the rest) and share_of_recomputed (of the window's recomputed
+    tokens), and "hit_buckets" (later turns by hit: <5 %, 5-50 %, 50-95 %, >=95 %)."""
+    counted = [r for r in rows if r["counted"]]
+    total = _miss_row()
+    for r in counted:
+        _miss_add(total, r)
+    tn = total["recomputed_tokens"]
+    _miss_finish(total, tn)
+
+    def table(keyfn):
+        t = collections.defaultdict(lambda: {c: _miss_row() for c in MISS_CLASSES + ("later_turns", "all")})
+        for r in counted:
+            k = keyfn(r)
+            _miss_add(t[k][r["class"]], r)
+            if not r["first"]:
+                _miss_add(t[k]["later_turns"], r)
+            _miss_add(t[k]["all"], r)
+        return {str(k): {c: _miss_finish(v, tn) for c, v in cl.items()} for k, cl in sorted(t.items(), key=lambda kv: str(kv[0]))}
+
+    def bucket(r):
+        ti = r["turn_index"]
+        if ti is None:
+            return "none"
+        for lo, hi, name in MISS_TURN_BUCKETS:
+            if ti >= lo and (hi is None or ti <= hi):
+                return name
+        return "none"
+
+    classes = table(lambda r: "all")["all"]
+    by_depth = table(lambda r: r["agent_depth"])
+    by_turn = table(bucket)
+    order = [name for _, _, name in MISS_TURN_BUCKETS] + ["none"]
+    by_turn = {k: by_turn[k] for k in order if k in by_turn}
+    hb = {n: _miss_row() for n in ("<5%", "5-50%", "50-95%", ">=95%")}
+    for r in counted:
+        if not r["first"]:
+            _miss_add(hb["<5%" if r["hit"] < .05 else "5-50%" if r["hit"] < .5 else "50-95%" if r["hit"] < .95 else ">=95%"], r)
+    return {"total": total, "classes": classes, "by_agent_depth": by_depth, "by_turn_bucket": by_turn,
+            "hit_buckets": {k: _miss_finish(v, tn) for k, v in hb.items()}}
+
+
+def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
+    """The attention-DP rank of a request, joined from the batch lines: no log line names a request's rank, but a request's
+    FIRST Prefill/Mix line carries #cached-token = cached_tokens - block (block = 128: every cached request of the four r2
+    hours) and its #dp-rank. A request with cached_tokens > 0 has that line, when it is the only cached request of its round,
+    among the lines with that #cached-token between its server accepted time and its first token (AIPerf request start +
+    time_to_first_token, else its finished time); when all such lines are on one rank the request's rank is that rank. A
+    request with no cached tokens has no such key (cold). status per request: "cold", "none" (no line with the key: it was
+    batched with other cached requests, whose #cached-token adds up), "ambiguous" (candidate lines on both ranks),
+    "resolved_exclusive" (one rank, and no other request's window holds a line with that key) or "resolved_shared" (one rank,
+    but another request with the same key is in flight at the same time, so the line could be its own: it can be wrong when
+    this request's own line was a multi-request one). Sets row["rank"] (None unless resolved), row["rank_status"].
+    Returns the summary: statuses, and per class of the later turn the consecutive-turn rank changes over the pairs whose two
+    turns are both resolved_exclusive (and over both resolved kinds): pairs, changed. "validation": the same pairs for later
+    turns that hit >= 95 % of the previous prompt, whose prefix can only be on the previous turn's rank (shared system prompts
+    aside): changes there are the join's false changes."""
+    by_c = collections.defaultdict(list)
+    for e in events:
+        if e["kind"] in ("Prefill", "Mix") and e["ts"] is not None and e.get("cached_token"):
+            by_c[e["cached_token"]].append(e)
+    cands = {}
+    for i, r in enumerate(rows):
+        r["rank"], r["rank_status"] = None, "cold"
+        if r["cached"] <= 0:
+            continue
+        lo = (r["accepted"] if r["accepted"] is not None else r["start"]) - slack_s
+        hi = (r["start"] + r["ttft_s"] if r["ttft_s"] is not None else r["finished"]) + slack_s
+        c = [e for e in by_c.get(r["cached"] - block, ()) if lo <= e["ts"] <= hi]
+        cands[i] = c
+        ranks = {e["dp_rank"] for e in c}
+        r["rank_status"] = "none" if not c else "ambiguous" if len(ranks) > 1 else "resolved"
+        if len(ranks) == 1:
+            r["rank"] = next(iter(ranks))
+    # competitors: other requests whose window holds a line this request's candidates include
+    users = collections.Counter()
+    for i, c in cands.items():
+        for e in c:
+            users[id(e)] += 1
+    for i, c in cands.items():
+        r = rows[i]
+        if r["rank_status"] == "resolved":
+            r["rank_status"] = "resolved_exclusive" if all(users[id(e)] == 1 for e in c) else "resolved_shared"
+    status = collections.Counter(r["rank_status"] for r in rows if r["counted"])
+    out = {"rule": f"first Prefill/Mix line with #cached-token = cached_tokens - {block} in [accepted - {slack_s} s, "
+                   f"first token + {slack_s} s]", "requests": sum(status.values()), "status": dict(status)}
+
+    def pairs(ok, sel=lambda cur, prev: True):
+        n = ch = 0
+        sessions = set()
+        for r in rows:
+            p = r.get("prev")
+            if not r["counted"] or p is None or not ok(r) or not ok(p) or not sel(r, p):
+                continue
+            n += 1
+            if r["rank"] != p["rank"]:
+                ch += 1
+                sessions.add(r["cid"])
+        return {"pairs": n, "changed": ch, "changed_fraction": ch / n if n else None, "sessions_with_change": len(sessions)}
+
+    excl = lambda r: r["rank_status"] == "resolved_exclusive"  # noqa: E731
+    both = lambda r: r["rank_status"] in ("resolved_exclusive", "resolved_shared")  # noqa: E731
+    out["later_turns"] = sum(1 for r in rows if r["counted"] and not r["first"])
+    out["pairs_exclusive"] = {"all": pairs(excl)}
+    out["pairs_resolved"] = {"all": pairs(both)}
+    for cl in MISS_CLASSES[1:]:
+        out["pairs_exclusive"][cl] = pairs(excl, lambda cur, p, cl=cl: cur["class"] == cl)
+        out["pairs_resolved"][cl] = pairs(both, lambda cur, p, cl=cl: cur["class"] == cl)
+    out["validation"] = {
+        "rule": "later turns that hit everything the previous turn held (partial_complete: cached within one page of "
+                "min(previous prompt, prompt)): their prefix is on the previous turn's rank, so a change there is a wrong join",
+        "exclusive": out["pairs_exclusive"]["partial_complete"], "resolved": out["pairs_resolved"]["partial_complete"]}
+    out["pairs_exclusive_by_agent_depth"] = {
+        str(d): pairs(excl, lambda cur, p, d=d: cur["agent_depth"] == d) for d in sorted({r["agent_depth"] for r in rows})}
+    later = collections.Counter(r["class"] for r in rows if r["counted"] and not r["first"])
+    moved = later["near_zero"] + later["partial_tail_lost"]
+    out["inferred_rank_change"] = {
+        "later_turns": out["later_turns"], "near_zero": later["near_zero"], "partial_tail_lost": later["partial_tail_lost"],
+        "partial_complete": later["partial_complete"],
+        "moved_fraction": moved / out["later_turns"] if out["later_turns"] else None,
+        "rule": "inference from the classes, calibrated by the joined pairs above: a later turn that lost its previous turn's "
+                "tail or all of its prefix is one whose rank changed (near_zero + partial_tail_lost) over the later turns"}
+    return out
+
+
+def aiperf_server_metrics(path):
+    """The pool gauges and counters of AIPerf's server_metrics_export.json (the server's /metrics, one fetch per ~0.33 s,
+    1 s time slices): {"phases": {"warmup" | "profiling": {gauge: {rank: [(start_ns, avg, max), ...]}}},
+    "totals": {counter: {rank: {"tier/group/unit": total}}} (profiling phase), "ranges": {phase: (start_ns, end_ns)},
+    "releases": {rank: {"tier/group": [(start_ns, parents released in that second), ...]}} (cache_releases, unit parents, warm-up
+    then profiling)}."""
+    import json
+    with open(path) as fh:
+        d = json.load(fh)
+    prefix = "tokenspeed:"
+    out = {"phases": {}, "totals": {}, "ranges": {}, "releases": {}}
+    for phase, key in (("profiling", "metrics"), ("warmup", "warmup_metrics")):
+        m = d.get(key) or {}
+        for s in (m.get(prefix + "cache_releases") or {}).get("series", []):
+            lab = s["labels"]
+            if lab.get("unit") == "parents":
+                out["releases"].setdefault(int(lab.get("dp_rank", 0)), {}).setdefault(
+                    "/".join(f"{k}={lab[k]}" for k in ("tier", "group") if k in lab), []).extend(
+                    (x["start_ns"], x.get("total") or 0) for x in s.get("timeslices", []))
+        out["phases"][phase] = {}
+        for g in POOL_GAUGES:
+            ser = (m.get(prefix + g) or {}).get("series", [])
+            out["phases"][phase][g] = {}
+            for s in ser:
+                rank = int(s["labels"].get("dp_rank", 0))
+                out["phases"][phase][g][rank] = [(t["start_ns"], t.get("avg"), t.get("max")) for t in s.get("timeslices", [])]
+    for c in POOL_COUNTERS:
+        out["totals"][c] = {}
+        for s in (d.get("metrics", {}).get(prefix + c) or {}).get("series", []):
+            lab = s["labels"]
+            sub = "/".join(f"{k}={lab[k]}" for k in ("tier", "group", "unit") if k in lab)
+            out["totals"][c].setdefault(int(lab.get("dp_rank", 0)), {})[sub] = s["stats"].get("total")
+    out["ranges"] = {k: (v["start_ns"], v["end_ns"]) for k, v in (d.get("summary", {}).get("phase_time_ranges") or {}).items()}
+    return out
+
+
+def decode_pool_samples(events):
+    """Per rank the Decode lines' (ts, active, cached, total) pages, from `#pages(active/cached/total)` (a Decode line
+    is logged per decode-log-interval rounds of a decode-only stretch, so a log with mixed rounds holds few)."""
+    out = collections.defaultdict(list)
+    for e in events:
+        if e["kind"] == "Decode" and e["ts"] is not None and e.get("dp_rank") is not None:
+            m = PAGES_RE.search(e["line"])
+            if m:
+                out[e["dp_rank"]].append((e["ts"], int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    return out
+
+
+def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL):
+    """The KV pool against the misses. cache_profile: the server's `Cache profile:` lines (one per rank: pool parents,
+    P = the prefix-cache granularity in tokens, token_capacity in tokens). decode_pages: per rank the Decode lines' pages. metrics (the AIPerf
+    server_metrics_export.json, when present): per rank the resident (active + reclaimable cached) fraction of the pool
+    over warm-up + profiling (mean, p50, max of the 1 s slices' averages, the seconds whose slice max reached `full`, the
+    first such second as UTC and as an offset from the window start, which is negative in the warm-up), the active
+    tokens' mean and max, the counters' totals (cache_releases by tier/group/unit: pages and slots the pool released,
+    request teardown included; there is no eviction counter) and per group the parents released (parent_releases:
+    in the window, and the first second one was, as an offset from the window start; a group whose parents are only
+    released when the prefix cache gives them up shows when eviction began). slices: the window in `slices` equal parts: per part the
+    counted requests' class tokens, hit, the ranks' resident mean/max and the fraction of seconds a rank was full.
+    by_pool_state: the counted requests split by whether any rank's 1 s slice holding the request's start second was full."""
+    start, end = window
+    out = {"full_threshold": full, "cache_profile": [], "decode_pages": {}, "metrics": None, "slices": [], "by_pool_state": None}
+    for raw in logs_lines:
+        m = CACHE_PROFILE_RE.search(raw)
+        if m:
+            out["cache_profile"].append({"parent_bytes": int(m.group(1)), "page_tokens": int(m.group(2)),
+                                         "pool_pages": int(m.group(3)), "token_capacity": int(m.group(4))})
+    samples = decode_pool_samples(events)
+    for rank, smp in sorted(samples.items()):
+        w = [s for s in smp if start <= s[0] < end]
+        ratio = lambda s: (s[1] + s[2]) / s[3]  # noqa: E731
+        first = next((s[0] for s in smp if ratio(s) >= full), None)
+        out["decode_pages"][str(rank)] = {
+            "lines_total": len(smp), "lines_in_window": len(w), "pool_pages": smp[-1][3],
+            "resident_max": max((ratio(s) for s in smp), default=None),
+            "resident_max_in_window": max((ratio(s) for s in w), default=None),
+            "active_max": max((s[1] / s[3] for s in smp), default=None),
+            "first_full_utc": None if first is None else _utc(first),
+            "first_full_offset_s": None if first is None else first - start}
+    secs = end - start
+    per_rank_bins = {}
+    if metrics:
+        res = {}
+        for ph in ("warmup", "profiling"):
+            for rank, series in metrics["phases"][ph].get("kv_cache_resident_usage_perc", {}).items():
+                res.setdefault(rank, []).extend(series)
+        act, rtok = {}, {}
+        for ph in ("warmup", "profiling"):
+            for rank, series in metrics["phases"][ph].get("num_used_tokens", {}).items():
+                act.setdefault(rank, []).extend(series)
+            for rank, series in metrics["phases"][ph].get("num_resident_kv_tokens", {}).items():
+                rtok.setdefault(rank, []).extend(series)
+        per_rank_bins = {rank: sorted(s) for rank, s in res.items()}
+        mm = {}
+        for rank, s in sorted(per_rank_bins.items()):
+            prof = [x for x in s if start * 1e9 <= x[0] < end * 1e9]
+            full_bins = [x for x in s if x[2] is not None and x[2] >= full]
+            first = full_bins[0][0] / 1e9 if full_bins else None
+            avgs = [x[1] for x in prof if x[1] is not None]
+            mm[str(rank)] = {
+                "resident_mean": statistics.fmean(avgs) if avgs else None, "resident_p50": statistics.median(avgs) if avgs else None,
+                "resident_max": max((x[2] for x in prof if x[2] is not None), default=None),
+                "seconds_full": sum(1 for x in prof if x[2] is not None and x[2] >= full), "seconds_profiled": len(prof),
+                "first_full_utc": None if first is None else _utc(first),
+                "first_full_offset_s": None if first is None else first - start,
+                "active_tokens_mean": statistics.fmean([x[1] for x in act.get(rank, []) if x[1] is not None and start * 1e9 <= x[0] < end * 1e9] or [0]),
+                "active_tokens_max": max((x[2] for x in act.get(rank, []) if x[2] is not None), default=None)}
+            rt = [x[1] for x in rtok.get(rank, []) if x[1] is not None and start * 1e9 <= x[0] < end * 1e9]
+            mm[str(rank)]["resident_tokens_mean"] = statistics.fmean(rt) if rt else None
+            mm[str(rank)]["cached_only_tokens_mean"] = (mm[str(rank)]["resident_tokens_mean"] - mm[str(rank)]["active_tokens_mean"]
+                                                        if rt else None)
+        for rank, groups in sorted(metrics.get("releases", {}).items()):
+            rel = {}
+            for g, series in sorted(groups.items()):
+                series = sorted(series)
+                first = next((x[0] for x in series if x[1] > 0), None)
+                rel[g] = {"parents_in_window": sum(x[1] for x in series if start * 1e9 <= x[0] < end * 1e9),
+                          "first_release_offset_s": None if first is None else first / 1e9 - start}
+            mm.setdefault(str(rank), {})["parent_releases"] = rel
+        out["metrics"] = {"ranks": mm, "totals": metrics["totals"]}
+    import bisect
+    starts = {rank: [x[0] for x in s] for rank, s in per_rank_bins.items()}
+
+    def full_at(t):
+        """True / False when a 1 s slice holds t on at least one rank (full if any is), None without."""
+        seen, hit = False, False
+        for rank, s in per_rank_bins.items():
+            i = bisect.bisect_right(starts[rank], t * 1e9) - 1
+            if i >= 0 and t * 1e9 < s[i][0] + 1.5e9:
+                seen = True
+                hit = hit or (s[i][2] is not None and s[i][2] >= full)
+        return hit if seen else None
+
+    counted = [r for r in rows if r["counted"]]
+    for r in counted:
+        r["pool_full"] = full_at(r["start"]) if per_rank_bins else None
+    if per_rank_bins:
+        st = {}
+        for r in counted:
+            key = "unknown" if r["pool_full"] is None else "full" if r["pool_full"] else "not_full"
+            t = st.setdefault(key, {c: _miss_row() for c in MISS_CLASSES + ("later_turns",)})
+            _miss_add(t[r["class"]], r)
+            if not r["first"]:
+                _miss_add(t["later_turns"], r)
+        tn = sum(r["new"] for r in counted)
+        out["by_pool_state"] = {k: {c: _miss_finish(v, tn) for c, v in t.items()} for k, t in st.items()}
+    for i in range(slices):
+        a, b = start + secs * i / slices, end if i == slices - 1 else start + secs * (i + 1) / slices
+        part = [r for r in counted if a <= r["start"] < b]
+        row = {"index": i, "start_utc": _utc(a), "end_utc": _utc(b), "requests": len(part),
+               "prompt_tokens": sum(r["prompt"] for r in part), "cached_tokens": sum(r["cached"] for r in part)}
+        row["recomputed_tokens"] = row["prompt_tokens"] - row["cached_tokens"]
+        row["hit"] = row["cached_tokens"] / row["prompt_tokens"] if row["prompt_tokens"] else None
+        for c in MISS_CLASSES:
+            row[c + "_tokens"] = sum(r["new"] for r in part if r["class"] == c)
+        row["reprefill_tokens"] = sum(r["reprefill"] for r in part)
+        row["ranks"] = {}
+        for rank, s in sorted(per_rank_bins.items()):
+            w = [x for x in s if a * 1e9 <= x[0] < b * 1e9]
+            avgs = [x[1] for x in w if x[1] is not None]
+            row["ranks"][str(rank)] = {"resident_mean": statistics.fmean(avgs) if avgs else None,
+                                       "resident_max": max((x[2] for x in w if x[2] is not None), default=None),
+                                       "full_fraction": sum(1 for x in w if x[2] is not None and x[2] >= full) / len(w) if w else None}
+        if metrics:
+            row["parent_releases"] = {str(rank): {g: sum(x[1] for x in series if a * 1e9 <= x[0] < b * 1e9)
+                                                  for g, series in sorted(groups.items())}
+                                      for rank, groups in sorted(metrics.get("releases", {}).items())}
+        for rank, smp in sorted(samples.items()):
+            w = [(s[1] + s[2]) / s[3] for s in smp if a <= s[0] < b]
+            row.setdefault("decode_pages", {})[str(rank)] = {"lines": len(w), "resident_max": max(w, default=None)}
+        out["slices"].append(row)
+    return out
+
+
+def prefix_misses(rows, events, window, metrics=None, logs_lines=(), slices=6, low_hit=MISS_LOW_HIT):
+    """Where the recomputed prompt tokens of an AIPerf profiling window are (the miss_requests rows, counted = profiling
+    phase, no error): the tables of miss_tables, the rank join and consecutive-turn rank changes of miss_ranks, and the KV
+    pool against the misses (miss_pool)."""
+    res = {"window": {"start": window[0], "end": window[1], "seconds": window[1] - window[0], "start_utc": _utc(window[0]),
+                      "end_utc": _utc(window[1])}, "low_hit": low_hit}
+    res["tables"] = miss_tables(rows)
+    cr = [r for r in rows if r["counted"] and r["cache_read"] is not None]
+    res["agreement"] = {"counted": sum(1 for r in rows if r["counted"]),
+                        "aiperf_cache_read_differs": sum(1 for r in cr if r["cache_read"] != r["cached"]),
+                        "aiperf_isl_differs": sum(1 for r in rows if r["counted"] and r["isl"] is not None and r["isl"] != r["prompt"])}
+    res["ranks"] = miss_ranks(rows, events)
+    res["pool"] = miss_pool(rows, events, logs_lines, window, metrics, slices)
+    return res
+
+
+def render_prefix_misses(res):
+    def pct(x):
+        return "  n/a" if x is None else f"{100 * x:5.1f}"
+    t = res["tables"]
+    tot = t["total"]
+    w = res["window"]
+    rows = [f"window {w['start_utc']} .. {w['end_utc']} = {w['seconds']:.1f} s; counted requests {tot['requests']} "
+            f"(prompt {tot['prompt_tokens']}, cached {tot['cached_tokens']}, recomputed {tot['recomputed_tokens']}, "
+            f"hit {pct(tot['hit'])} %, {pct(tot['hit_if_no_reprefill'])} % if the reprefill tokens had hit); near_zero = a later turn with hit < "
+            f"{100 * res['low_hit']:g} %",
+            f"agreement with AIPerf: cache_read differs on {res['agreement']['aiperf_cache_read_differs']}, "
+            f"input_sequence_length differs on {res['agreement']['aiperf_isl_differs']} of {res['agreement']['counted']}"]
+    head = f"{'':20s} {'requests':>8s} {'recomputed':>12s} {'% of recomp':>11s} {'hit %':>6s} {'reprefill':>11s} {'delta':>11s}"
+
+    def block(title, tab):
+        rows.append(title)
+        rows.append("  " + head)
+        for c in MISS_CLASSES + ("later_turns", "all"):
+            v = tab[c]
+            rows.append(f"  {c:20s} {v['requests']:8d} {v['recomputed_tokens']:12d} {pct(v['share_of_recomputed']):>11s} "
+                        f"{pct(v['hit']):>6s} {v['reprefill_tokens']:11d} {v['delta_tokens']:11d}")
+    block("CLASSES (reprefill = recomputed tokens the session's previous turn had already computed; delta = the rest)", t["classes"])
+    for title, key in (("BY AGENT DEPTH", "by_agent_depth"), ("BY TURN_INDEX BUCKET", "by_turn_bucket")):
+        for k, tab in t[key].items():
+            block(f"{title} {k}", tab)
+    rows.append("LATER TURNS BY HIT")
+    for k, v in t["hit_buckets"].items():
+        rows.append(f"  {k:8s} requests {v['requests']:6d} recomputed {v['recomputed_tokens']:12d} ({pct(v['share_of_recomputed'])} % of all)")
+    rk = res["ranks"]
+    rows.append(f"RANK JOIN ({rk['rule']}): " + ", ".join(f"{k} {v}" for k, v in sorted(rk["status"].items())))
+    for key in ("pairs_exclusive", "pairs_resolved"):
+        rows.append(f"  consecutive turns, both {key.split('_')[1]}: " + "; ".join(
+            f"{c} {v['changed']}/{v['pairs']}" for c, v in rk[key].items()))
+    rows.append("  by agent depth, both exclusive: " + "; ".join(
+        f"depth {d} {v['changed']}/{v['pairs']}" for d, v in rk["pairs_exclusive_by_agent_depth"].items()))
+    v = rk["validation"]
+    rows.append(f"  validation (partial_complete turns, whose rank cannot change): exclusive "
+                f"{v['exclusive']['changed']}/{v['exclusive']['pairs']}, resolved {v['resolved']['changed']}/{v['resolved']['pairs']}")
+    ir = rk["inferred_rank_change"]
+    rows.append(f"  inferred rank change (near_zero + partial_tail_lost) / later turns: {ir['near_zero']} + {ir['partial_tail_lost']} "
+                f"of {ir['later_turns']} = {pct(ir['moved_fraction'])} %")
+    p = res["pool"]
+    rows.append("POOL cache_profile: " + "; ".join(f"parents {c['pool_pages']} (token_capacity {c['token_capacity']}, P={c['page_tokens']})"
+                                                   for c in p["cache_profile"]))
+    for r, v in p["decode_pages"].items():
+        rows.append(f"  rank {r} Decode lines {v['lines_total']} ({v['lines_in_window']} in window): resident max {pct(v['resident_max'])} %, "
+                    f"first >= {100 * p['full_threshold']:g} % {v['first_full_utc']} (offset {v['first_full_offset_s']})")
+    if p["metrics"]:
+        for r, v in p["metrics"]["ranks"].items():
+            rows.append(f"  rank {r} resident mean {pct(v['resident_mean'])} p50 {pct(v['resident_p50'])} max {pct(v['resident_max'])} %, "
+                        f"seconds >= {100 * p['full_threshold']:g} %: {v['seconds_full']}/{v['seconds_profiled']}, first {v['first_full_utc']} "
+                        f"(offset {None if v['first_full_offset_s'] is None else round(v['first_full_offset_s'])} s), "
+                        f"active tokens mean {v['active_tokens_mean']:.0f} max {v['active_tokens_max']}, resident tokens mean "
+                        f"{'n/a' if v['resident_tokens_mean'] is None else format(v['resident_tokens_mean'], '.0f')} (cached only "
+                        f"{'n/a' if v['cached_only_tokens_mean'] is None else format(v['cached_only_tokens_mean'], '.0f')})")
+        for r, v in p["metrics"]["ranks"].items():
+            rel = v.get("parent_releases") or {}
+            if rel:
+                rows.append(f"  rank {r} parents released in the window (first second, offset from the window start): " + ", ".join(
+                    f"{g.split('/')[-1]} {x['parents_in_window']:.0f} ({'never' if x['first_release_offset_s'] is None else round(x['first_release_offset_s'])})"
+                    for g, x in rel.items()))
+        for r, d in sorted(p["metrics"]["totals"].get("cache_releases", {}).items()):
+            rows.append(f"  rank {r} cache_releases " + ", ".join(f"{k}={v:.0f}" for k, v in sorted(d.items())))
+    else:
+        rows.append("  no server_metrics_export.json: pool fill from the Decode lines only")
+    if p["by_pool_state"]:
+        rows.append("REQUESTS BY POOL STATE AT THEIR START (any rank full in the 1 s slice)")
+        for k, tab in p["by_pool_state"].items():
+            later, nz = tab["later_turns"], tab["near_zero"]
+            rows.append(f"  {k:9s} later turns {later['requests']:6d} hit {pct(later['hit'])} % near_zero {nz['requests']:5d} "
+                        f"({pct(nz['requests'] / later['requests'] if later['requests'] else None)} % of later turns), recomputed: "
+                        + ", ".join(f"{c} {tab[c]['requests']} req {tab[c]['recomputed_tokens']}" for c in MISS_CLASSES)
+                        + f", reprefill {later['reprefill_tokens']}")
+    for s in p["slices"]:
+        rk = " ".join(f"r{r}: mean {pct(v['resident_mean'])} max {pct(v['resident_max'])} full {pct(v['full_fraction'])}"
+                      for r, v in s["ranks"].items())
+        pr = s.get("parent_releases") or {}
+        rel = " ".join(f"r{r} releases g1/g2 {g.get('tier=device/group=1', 0):.0f}/{g.get('tier=device/group=2', 0):.0f}" for r, g in pr.items())
+        rows.append(f"slice {s['index']} {s['start_utc']} .. {s['end_utc']}: requests {s['requests']} hit {pct(s['hit'])} % recomputed "
+                    f"{s['recomputed_tokens']} (first {s['first_tokens']}, near_zero {s['near_zero_tokens']}, partial_tail_lost "
+                    f"{s['partial_tail_lost_tokens']}, partial_complete {s['partial_complete_tokens']}; reprefill {s['reprefill_tokens']}) {rk} {rel}")
+    return "\n".join(rows)
+
+
+def prefix_misses_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py prefix-misses", description=prefix_misses.__doc__ + "\n\n" + miss_requests.__doc__
+                                 + "\n\n" + miss_ranks.__doc__ + "\n\n" + miss_pool.__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", nargs="+", help="TokenSpeed server log(s) of the run, in order")
+    ap.add_argument("--aiperf-dir", required=True, metavar="DIR",
+                    help="AIPerf artifacts: profile_export.jsonl (records, window), server_metrics_export.json (pool gauges, optional)")
+    ap.add_argument("--slices", type=int, default=6, metavar="K", help="time slices of the window for the class and pool timeline (default 6)")
+    ap.add_argument("--low-hit", type=float, default=MISS_LOW_HIT, help="a later turn below this hit fraction is near_zero (default 0.05)")
+    ap.add_argument("--json", action="store_true", help="print one JSON object instead of the text")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    if a.slices < 0 or not 0 < a.low_hit < 1:
+        ap.error("--slices needs a non-negative count and --low-hit a fraction between 0 and 1")
+    if a.engine != "tokenspeed":
+        ap.error("prefix-misses reads TokenSpeed's request lines (--engine tokenspeed)")
+    apply_record_time_zone(a, a.log)
+    export = os.path.join(a.aiperf_dir, "profile_export.jsonl")
+    if not os.path.isfile(export):
+        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: no profile_export.jsonl")
+    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
+    window = aiperf_window(export)
+    events, requests, lines = [], [], []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            ls = fh.readlines()
+        events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
+        requests += request_lines(ls)
+        lines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
+    rows, notes = miss_requests(aiperf_request_records(export), requests, a.low_hit)
+    mpath = os.path.join(a.aiperf_dir, "server_metrics_export.json")
+    metrics = aiperf_server_metrics(mpath) if os.path.isfile(mpath) else None
+    res = prefix_misses(rows, events, window, metrics, lines, a.slices, a.low_hit)
+    res["notes"] = notes
+    for n in notes:
+        print("WARNING: " + n, file=sys.stderr)
+    res["logs"] = {"files": a.log}
+    print(json.dumps(res, indent=1) if a.json else render_prefix_misses(res))
+    return 0
+
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["step-makeup"]:
         sys.exit(step_makeup_main(sys.argv[2:]))
@@ -2889,6 +3459,8 @@ if __name__ == "__main__":
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-share"]:
         sys.exit(prefix_share_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["prefix-misses"]:
+        sys.exit(prefix_misses_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
         sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rounds"]:
