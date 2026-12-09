@@ -306,7 +306,13 @@ model and fit.
   (`3600 x (1 - X / REF)`, for a time `3600 x (1 - REF / X)`), ranked (`rate_excess`); a TokenSpeed side at
   `--decode-log-interval` > 1 takes its generation tokens from `--gap-generation LABEL=AGGREGATE_JSON` (the
   InferenceX aggregate's `server_metrics.tokens.generation_total`), since its Decode lines carry only the
-  decode-only rounds' tokens.
+  decode-only rounds' tokens. A side's acceptance is its lines' mean unless `--gap-acceptance LABEL=A` gives
+  another record's, e.g. the server counters through `manage_server.py infx-acceptance` (`acceptance_source`;
+  the lines' mean stays as `acceptance_lines`). A TokenSpeed window under an attention-DP gate (14/14 at a 32k
+  step: a Mix round about every 15) has few Mix -> Mix gaps, so the default chunk median bounds each Mix round's
+  prefill at a few ms and counts the rest as decode; decompose it with `--decode-log-interval 1
+  --prefill-rounds-from-lines` (`PREFILL_ROUNDS_FROM_LINES_RULE`: a Prefill/Mix line's whole gap to the rank's
+  next line is its round, as `batch_log.py gate` counts rounds; the record's `prefill_round_rule`).
 - `--accept-split REF=BENCHMARK_JSON --accept-split X=BENCHMARK_JSON ...` splits each run's mean latency
   gap to REF, per point paired by phase and concurrency, into a TTFT part and a decode part (median
   [min, max] of the per-repetition differences); with `--accept-decompose LABEL=JSON`,

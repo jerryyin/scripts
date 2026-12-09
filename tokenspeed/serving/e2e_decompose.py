@@ -408,12 +408,14 @@ def rate_excess(x, ref):
     return sorted(rows, key=lambda e: -e["excess_s_per_hour"])
 
 
-def gap_parts(run, pressure=None, generation_tokens=None):
+def gap_parts(run, pressure=None, generation_tokens=None, acceptance=None):
     """Per DP rank and over the ranks, the gap table's parts of one decomposition (this tool's JSON record for one
     run, any --engine) and optionally batch_log.py pressure --json of the same log and window (its one window).
     Each part names its source: exact, approximate (how) or missing, per engine (engine_logs.parts_table).
     generation_tokens: the run's output tokens over the window summed over the ranks from another record
-    (--gap-generation, e.g. the InferenceX aggregate's server generation total), for the rate parts (gap_rates)."""
+    (--gap-generation, e.g. the InferenceX aggregate's server generation total), for the rate parts (gap_rates).
+    acceptance: the run's acceptance from another record (--gap-acceptance, e.g. the server's counters through
+    manage_server.py infx-acceptance) in place of the lines' mean for "all" (acceptance_source says which)."""
     import engine_logs
     eng = run.get("engine", "tokenspeed")
     window = run.get("server_span_s")
@@ -553,6 +555,11 @@ def gap_parts(run, pressure=None, generation_tokens=None):
         allr["generation_tokens"], allr["generation_tokens_source"] = allr["decode_tokens"], GENERATION_SOURCES[eng]
     else:
         allr["generation_tokens"], allr["generation_tokens_source"] = None, GENERATION_SOURCES["missing"]
+    if acceptance is not None:
+        allr["acceptance_lines"], allr["acceptance"] = allr["acceptance"], acceptance
+        allr["acceptance_source"] = "given: --gap-acceptance (e.g. the server counters, manage_server.py infx-acceptance)"
+    else:
+        allr["acceptance_source"] = "lines: mean of the Decode lines' avg_accept_len (or the engine's acceptance_length)"
     allr.update(gap_rates(eng, window, len(ranks), allr))
     fit = run.get("interval_fit") or {}
     return {"label": run.get("label"), "engine": eng, "window_s": window, "decode_log_interval": interval,
@@ -562,17 +569,22 @@ def gap_parts(run, pressure=None, generation_tokens=None):
             "parts_source": {p["part"]: p[eng] for p in engine_logs.parts_table()}}
 
 
-def gap_table(specs, generation=None):
+def gap_table(specs, generation=None, acceptance=None):
     """specs: [(label, decomposition JSON path, pressure JSON path or None)], the first the reference (REF). Per
     part every label's value over the ranks, X / REF for every later label, decode rounds at matched running batch
     (clean Decode-line steps of the same batch in both, and each interval fit's decode round at REF's median
     running batch), per later label the time part whose window share exceeds REF's most (largest_excess), and the
     rate parts every engine gives (RATE_PARTS) with their excess over REF in seconds per serving hour per rank,
-    ranked (rate_excess). generation: {label: output tokens over the window} (--gap-generation)."""
+    ranked (rate_excess). generation: {label: output tokens over the window} (--gap-generation); acceptance:
+    {label: acceptance} (--gap-acceptance)."""
     generation = generation or {}
+    acceptance = acceptance or {}
     unknown = sorted(set(generation) - {label for label, _, _ in specs})
     if unknown:
         raise ValueError(f"--gap-generation names labels {unknown} that no --gap-table gives")
+    unknown = sorted(set(acceptance) - {label for label, _, _ in specs})
+    if unknown:
+        raise ValueError(f"--gap-acceptance names labels {unknown} that no --gap-table gives")
     sides = []
     for label, path, ppath in specs:
         with open(path) as f:
@@ -583,7 +595,7 @@ def gap_table(specs, generation=None):
         if ppath:
             with open(ppath) as f:
                 pressure = json.load(f)
-        g = gap_parts(runs[0], pressure, generation.get(label))
+        g = gap_parts(runs[0], pressure, generation.get(label), acceptance.get(label))
         g["label"], g["file"], g["sha256"] = label, path, sha256(path)
         sides.append(g)
     ref = sides[0]
@@ -666,14 +678,28 @@ def gap_table_markdown(res):
     return "\n".join(out) + "\n"
 
 
+# --prefill-rounds-from-lines: at --decode-log-interval 1 every round writes its batch line at dispatch, so the gap from
+# a Prefill/Mix line to the rank's next line is that round. By default a Prefill/Mix -> Decode gap is prefill only up to
+# the rank's median Prefill/Mix -> Prefill/Mix gap for the chunk size; when Prefill/Mix rounds rarely follow each other
+# (an attention-DP gate of 14/14, one prompt round in about 15) that median comes from a few short gaps, and the long
+# Mix rounds' time is counted as decode: r16-confirm's gate-14 32k hour read prefill_time_s 15.81 and prefill round
+# 9.11 ms where batch_log.py gate showed 1,744 Mix rounds at a 966.6 ms median.
+PREFILL_ROUNDS_FROM_LINES_RULE = ("a Prefill/Mix line's whole gap to the rank's next line is its round, prefill "
+                                  "(--prefill-rounds-from-lines, at --decode-log-interval 1; batch_log.py gate's rounds)")
+
+
 def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, window=None, decode_log_interval=None,
-              events=None, count_rule="tokenspeed"):
+              events=None, count_rule="tokenspeed", prefill_rounds_from_lines=False):
     """window=(t0, t1) epoch seconds overrides the run start/end rules (e.g. an AIPerf profile window).
     decode_log_interval (rounds per Decode line): above 1, the excess of a Prefill/Mix -> Prefill/Mix gap over
     the rank's median chunk time for that chunk size is hidden decode or unattributed, not prefill (module
     docstring); None or 1 counts the whole gap as prefill. events: the log's parsed events when they are not
     TokenSpeed's (--engine sglang: engine_logs.parse_sglang_lines), with count_rule the engine's round count rule of
-    batch_log.interval_fit."""
+    batch_log.interval_fit. prefill_rounds_from_lines (--prefill-rounds-from-lines, PREFILL_ROUNDS_FROM_LINES_RULE;
+    needs decode_log_interval 1): a Prefill/Mix line's whole gap to the rank's next line is its round, prefill, as
+    batch_log.py gate counts it, in place of the chunk median that otherwise bounds a Prefill/Mix -> Decode gap."""
+    if prefill_rounds_from_lines and decode_log_interval != 1:
+        raise ValueError("prefill rounds from lines need --decode-log-interval 1 (every round writes its line)")
     hide = decode_log_interval is not None and decode_log_interval > 1
     ev = parse_lines(open(log, errors="replace")) if events is None else events
     fin = [e for e in ev if e["kind"] == "Finish"]
@@ -700,6 +726,7 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
            "run_start_rule": "given window" if window else f"first Prefill/Mix line with #new-token >= {start_min_tokens}",
            "run_end_rule": "given window" if window else f"last 'Finish! RequestStats' line with prompt_tokens == {req_prompt}",
            "decode_log_interval": decode_log_interval,
+           **({"prefill_round_rule": PREFILL_ROUNDS_FROM_LINES_RULE} if prefill_rounds_from_lines else {}),
            "prefill_gap_rule": ("Prefill/Mix -> Prefill/Mix gap: min(gap, chunk median) prefill, excess hidden decode "
                                 "(Finish line in the gap) or unattributed" if hide else
                                 "Prefill/Mix -> Prefill/Mix gap: whole gap prefill"),
@@ -785,7 +812,8 @@ def decompose(log, req_prompt=None, start_min_tokens=512, out_tokens=None, windo
                     else:
                         tp += g
                 else:
-                    c = min(g, cmed(a.get("new_token", 0))); tp += c; td += g - c; nb += 1
+                    c = g if prefill_rounds_from_lines else min(g, cmed(a.get("new_token", 0)))
+                    tp += c; td += g - c; nb += 1
                     p2d.append((g, a, b))
             elif b["kind"] == "Decode" or dmed is None:
                 td += g
@@ -2716,6 +2744,10 @@ def main():
     ap.add_argument("--prompt-tokens", type=int, default=None,
                     help="request prompt length (default: the most common one >= 1000); with --predict, L")
     ap.add_argument("--decode-log-interval", type=int, help="rounds per Decode line, for per-round times")
+    ap.add_argument("--prefill-rounds-from-lines", action="store_true",
+                    help="TokenSpeed at --decode-log-interval 1: a Prefill/Mix line's whole gap to the rank's next line "
+                    "is its round, prefill (PREFILL_ROUNDS_FROM_LINES_RULE, as batch_log.py gate counts rounds), not "
+                    "the chunk median; for gated windows where Prefill/Mix rounds rarely follow each other")
     ap.add_argument("--markdown", action="store_true", help="also print one table row per run")
     ap.add_argument("--window-from-aiperf", action="append", default=[],
                     help="AIPerf profile_export.jsonl per --log: decompose only its profiling phase (first request start "
@@ -2776,6 +2808,9 @@ def main():
                     "value and X / REF, decode step ms at matched running batch, each interval fit's decode round at "
                     "REF's median running batch, and the time part with the largest excess over REF; PRESSURE_JSON is "
                     "batch_log.py pressure --json of the same log and window (running batch, queue share, KV use)")
+    ap.add_argument("--gap-acceptance", action="append", default=[], metavar="LABEL=A",
+                    help="with --gap-table: LABEL's acceptance from another record, e.g. the server counters "
+                    "(manage_server.py infx-acceptance), in place of the Decode lines' mean (acceptance_source)")
     ap.add_argument("--gap-generation", action="append", default=[], metavar="LABEL=AGGREGATE_JSON",
                     help="with --gap-table: LABEL's output tokens over the window from its InferenceX aggregate "
                     "(agentic-cN.json server_metrics.tokens.generation_total) for the rate parts; needed for a "
@@ -2881,7 +2916,19 @@ def main():
         for x in a.gap_generation:
             label, path = split_spec(x, "--gap-generation")
             gen[label] = aggregate_generation_tokens(path)
-        res = gap_table(specs, gen)
+        accept = {}
+        for x in a.gap_acceptance:
+            label, value = split_spec(x, "--gap-acceptance")
+            try:
+                accept[label] = float(value)
+            except ValueError:
+                ap.error(f"--gap-acceptance {x}: A is a number")
+            if not accept[label] > 0:
+                ap.error(f"--gap-acceptance {x}: A is positive")
+        try:
+            res = gap_table(specs, gen, accept)
+        except ValueError as error:
+            ap.error(str(error))
         if a.out_json:
             json.dump(res, open(a.out_json, "w"), indent=1)
         print(gap_table_markdown(res), end="")
@@ -2961,6 +3008,8 @@ def main():
     if a.window and a.window_from_aiperf:
         ap.error("give --window or --window-from-aiperf, not both")
     given = [explicit_window(w, ap) for w in a.window]
+    if a.prefill_rounds_from_lines and a.engine != "tokenspeed":
+        ap.error("--prefill-rounds-from-lines reads TokenSpeed's batch lines (--engine tokenspeed)")
     for i, lg in enumerate(a.log):
         win = aiperf_window(a.window_from_aiperf[i]) if i < len(a.window_from_aiperf) else None
         if i < len(given):
@@ -2974,7 +3023,12 @@ def main():
         else:
             refuse_foreign_log(lg, a.log_year or (dt.datetime.fromtimestamp(win[0], dt.timezone.utc).year
                                                    if win else None))
-            r, evs = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval), None
+            try:
+                r = decompose(lg, a.prompt_tokens, window=win, decode_log_interval=a.decode_log_interval,
+                              prefill_rounds_from_lines=a.prefill_rounds_from_lines)
+            except ValueError as error:
+                ap.error(f"--prefill-rounds-from-lines: {error}")
+            evs = None
         for w in r["warnings"]:
             print(f"WARNING: {os.path.basename(lg)}: {w}", file=sys.stderr)
         if a.step_table:
