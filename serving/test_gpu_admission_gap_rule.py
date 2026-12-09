@@ -310,6 +310,56 @@ class RejudgeTest(unittest.TestCase):
             got = g.kv_expected(table, layout, "unguarded", "b85468084261697acbf23ceea705675b82c67283")
             self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", gib))
 
+    # The dsv41-2gpu-prefix-cache-drop campaign's DP2TP2 starts (round 0002, unguarded, load window admissible): layout, TokenSpeed
+    # commit, Cache profile parents (parent_bytes 3,225,600 on both DP ranks), and the run each entry cites.
+    DP2TP2_STARTS = (
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "fb0d2109ef24824d34908863b2f6471dbac554bd", 27319, "r2-bis-c31"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "ad448e9c877fb638b0834d10e54dc77926f7a183", 27414, "r2-bis-p0"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "06246b7f7c28f58d1be281ca63bd76f38241b568", 27319, "r2-bis-q30"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "a86b4f59696c1d64ab28d19b7be230001b8a192d", 27319, "r2-bis-q67"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "a2e3a361a2e302cac06713a8c91bfb4a71d51d7f", 27319, "r2-bis-q86"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "4d98489426b13a170c1c8db4d500fe35980e28ff", 27653, "r2-fix-a"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "55f5924639c79a885c25fd4b8409da3ab1311939", 27653, "r2-fix2-a"),
+        ("agentic-dp2tp2-fp8-c256-mixed-gate10-16", "148e53edbd5303f6ec452e31b421b729e8577d65", 29151, "r2-latest-a"),
+        ("agentic-baseline-vllm-mimic-dp2tp2-c256", "4d98489426b13a170c1c8db4d500fe35980e28ff", 26839, "r2-fix-b"),
+        ("agentic-baseline-vllm-mimic-dp2tp2-c256", "55f5924639c79a885c25fd4b8409da3ab1311939", 28337, "r2-fix2-b"),
+        ("agentic-baseline-vllm-mimic-dp2tp2-c256", "7a4ac5058ec817770c60c446fbb844bb7de45dbd", 26703, "r2-hour-b2"),
+        ("agentic-baseline-vllm-mimic-dp2tp2-c256", "148e53edbd5303f6ec452e31b421b729e8577d65", 26839, "r2-latest-b2"),
+    )
+
+    def test_toolkit_kv_table_holds_the_campaign_dp2tp2_starts(self) -> None:
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        for layout, commit, parents, run in self.DP2TP2_STARTS:
+            got = g.kv_expected(table, layout, "unguarded", commit)
+            self.assertEqual((got["status"], got["kv_pool_gib_per_rank"]), ("expected", round(parents * 3225600 / GIB, 3)), run)
+            self.assertIn(f"request {run},", got["entry"]["source"])
+            self.assertIn(f"parents={parents} x parent_bytes=3225600 B", got["entry"]["source"])
+            self.assertEqual(got["entry"]["tokenspeed_from"], got["entry"]["tokenspeed_through"])
+        # b85468084 is measured twice at 27,712 parents (83.249 GiB) in dsv41-mi355-c64-384; the hour of round 0002 logged
+        # 27,906 (83.832 GiB), 0.583 GiB above that and over tolerance_gib: the older entry stands, the newer is not added.
+        got = g.kv_expected(table, "agentic-dp2tp2-fp8-c256-mixed-gate10-16", "unguarded", "b85468084261697acbf23ceea705675b82c67283")
+        self.assertEqual(got["kv_pool_gib_per_rank"], 83.249)
+        self.assertEqual(len(table["layouts"]["agentic-dp2tp2-fp8-c256-mixed-gate10-16"]["expected"]["unguarded"]), 1 + 8)
+        # a commit no start measured stays without a value
+        self.assertEqual(g.kv_expected(table, "agentic-baseline-vllm-mimic-dp2tp2-c256", "unguarded", "b" * 40)["status"],
+                         "no-expected-value")
+
+    def test_the_settings_b_layout_is_the_config_with_its_chunk_override_and_no_other_layout_matches_it(self) -> None:
+        """A settings-B job (the vLLM-mimic configuration with --recipe-env RECIPE_PREFILL_CHUNK=8192, its decode log interval
+        pool-neutral) reads this layout; the configuration as it stands (chunk 16384) and settings A read their own or none."""
+        table = json.loads((SHARED_DIR / "config" / "kv-capacity" / "deepseek-v4.1-flash.json").read_text())
+        b = "agentic-baseline-vllm-mimic-dp2tp2-c256"
+        layout = table["layouts"][b]
+        self.assertEqual(layout["recipe"], "tokenspeed-dspark5-dp2tp2.sh")
+        self.assertEqual({k: layout["recipe_env"][k] for k in ("RECIPE_PREFILL_CHUNK", "RECIPE_MAX_NUM_SEQS", "RECIPE_CUDAGRAPH_MAX_BS")},
+                         {"RECIPE_PREFILL_CHUNK": "8192", "RECIPE_MAX_NUM_SEQS": "512", "RECIPE_CUDAGRAPH_MAX_BS": "170"})
+        env = dict(layout["recipe_env"])
+        self.assertEqual(g.kv_layout(table, layout["recipe"], env), b)
+        self.assertEqual(g.kv_layout(table, layout["recipe"], {**env, "RECIPE_DECODE_LOG_INTERVAL": "7"}), b)  # pool-neutral
+        self.assertIsNone(g.kv_layout(table, layout["recipe"], {**env, "RECIPE_PREFILL_CHUNK": "16384"}))
+        a = table["layouts"]["agentic-dp2tp2-fp8-c256-mixed-gate10-16"]
+        self.assertEqual(g.kv_layout(table, a["recipe"], a["recipe_env"]), "agentic-dp2tp2-fp8-c256-mixed-gate10-16")
+
     EP_LAYOUTS = (  # layout, DP ranks, Cache profile parents, GiB per rank, all at TokenSpeed f6e1f5d2
         ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16", 8, 61113, 183.588),
         ("agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c512-mixed-gate10-16", 8, 62438, 187.568),
