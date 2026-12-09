@@ -13,8 +13,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour, request_finished,  # noqa: E402
-                          ts, write_prefix_share_hour)
+from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_misses_hour, prefix_share_hour,  # noqa: E402
+                          request_finished, ts, write_prefix_misses_hour, write_prefix_share_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -947,6 +947,121 @@ def test_prefix_share_command_reads_the_logs_in_the_servers_time_zone() -> None:
         (log.parent / "run.json").write_text(json.dumps({"server_time_zone": {"name": "America/New_York", "utc_offset": "-05:00"}}))
         right = json.loads(run_prefix_share(log, "--aiperf-dir", art, "--gpus", 2, "--json", env=env).stdout)
     assert (right["headline"]["new_tokens"], right["headline"]["cached_tokens"]) == (15000, 135000) and right["notes"] == []
+
+
+
+
+def test_prefix_misses_classes_pin_and_sum_to_the_recomputed_tokens() -> None:
+    """The fixture hour's 9 counted requests fall in first (5), near_zero (1), partial_tail_lost (1) and partial_complete (2); every
+    table (classes, agent depth, turn bucket, hit bucket) sums to the window's recomputed tokens (prompt - cached, 174,400),
+    reprefill + delta = recomputed per class, the warm-up request and the errored one are not counted and the unjoined ones are named."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, truth = write_prefix_misses_hour(name, T)
+        res = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art),
+                                         "--slices", "2", "--json"], capture_output=True, text=True, check=True).stdout)
+    t = res["tables"]
+    assert (t["total"]["requests"], t["total"]["prompt_tokens"], t["total"]["cached_tokens"], t["total"]["recomputed_tokens"]) == \
+        (9, 264000, 89600, 174400)
+    c = t["classes"]
+    assert {k: (c[k]["requests"], c[k]["recomputed_tokens"], c[k]["reprefill_tokens"]) for k in batch_log.MISS_CLASSES} == {
+        "first": (5, 134400, 0), "near_zero": (1, 20744, 20244), "partial_tail_lost": (1, 18200, 17200),
+        "partial_complete": (2, 1056, 56)}
+    assert abs(c["near_zero"]["share_of_recomputed"] - 20744 / 174400) < 1e-12
+    assert abs(t["total"]["hit_if_no_reprefill"] - (89600 + 37500) / 264000) < 1e-12
+    assert c["later_turns"]["recomputed_tokens"] == 40000 and c["later_turns"]["requests"] == 4
+    for tab in (t["classes"], *t["by_agent_depth"].values(), *t["by_turn_bucket"].values()):
+        assert sum(tab[k]["recomputed_tokens"] for k in batch_log.MISS_CLASSES) == tab["all"]["recomputed_tokens"]
+        assert all(v["reprefill_tokens"] + v["delta_tokens"] == v["recomputed_tokens"] for v in tab.values())
+    for key in ("by_agent_depth", "by_turn_bucket"):
+        assert sum(v["all"]["recomputed_tokens"] for v in t[key].values()) == 174400
+    assert {k: v["all"]["requests"] for k, v in t["by_agent_depth"].items()} == {"0": 6, "1": 3}
+    assert {k: v["all"]["requests"] for k, v in t["by_turn_bucket"].items()} == {"1-4": 6, "5-9": 3}
+    assert {k: v["requests"] for k, v in t["hit_buckets"].items()} == {"<5%": 1, "5-50%": 1, "50-95%": 0, ">=95%": 2}
+    assert sum(v["recomputed_tokens"] for v in t["hit_buckets"].values()) == 40000
+    assert res["agreement"] == {"counted": 9, "aiperf_cache_read_differs": 0, "aiperf_isl_differs": 0}
+    assert len(res["notes"]) == 1 and "2 AIPerf records have no server" in res["notes"][0]
+
+
+def test_prefix_misses_low_hit_threshold_and_page_split() -> None:
+    """--low-hit and the page (256 tokens) are the class boundaries: a 0.5 threshold makes the 41 % turn near_zero, a 20-token page
+    makes the 32-token reprefill a lost tail."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, _ = write_prefix_misses_hour(name, T)
+        recs = batch_log.aiperf_request_records(art / "profile_export.jsonl")
+        requests = batch_log.request_lines(log.read_text().splitlines(True))
+    rows, _ = batch_log.miss_requests(recs, requests, low_hit=0.5)
+    cls = {r["x_request_id"][:8]: r["class"] for r in rows if r["counted"]}
+    assert cls["00000004"] == "near_zero" and cls["00000002"] == "near_zero"  # the 41 % turn is below a 0.5 threshold
+    rows, _ = batch_log.miss_requests(recs, requests, page=20)
+    assert {r["x_request_id"][:8]: r["class"] for r in rows if r["counted"]}["00000001"] == "partial_tail_lost"  # reprefill 32 > 20
+
+
+def test_prefix_misses_rank_join_statuses_and_consecutive_turn_changes() -> None:
+    """A request's rank is its first Prefill line with #cached-token = cached - 128 in [accepted, first token]: S1's two later turns
+    (rank 0 then 1) and S2's three (1, 0, 0) are resolved exclusively, S5 and S6 (one key, lines on both ranks, overlapping
+    windows) are ambiguous, S3 (no cached tokens) cold; the pairs count 2 changes in 3, by class near_zero 1/1, partial_tail_lost
+    1/1, partial_complete 0/1 (the validation: a complete hit stays on its rank)."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, truth = write_prefix_misses_hour(name, T)
+        res = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art),
+                                         "--json"], capture_output=True, text=True, check=True).stdout)
+    rk = res["ranks"]
+    assert rk["status"] == {"resolved_exclusive": 6, "ambiguous": 2, "cold": 1} and rk["later_turns"] == 4
+    assert {k: (v["changed"], v["pairs"]) for k, v in rk["pairs_exclusive"].items()} == {
+        "all": (2, 3), "near_zero": (1, 1), "partial_tail_lost": (1, 1), "partial_complete": (0, 1)}
+    assert (rk["validation"]["exclusive"]["changed"], rk["validation"]["exclusive"]["pairs"]) == (0, 1)
+    assert {d: (v["changed"], v["pairs"]) for d, v in rk["pairs_exclusive_by_agent_depth"].items()} == {"0": (1, 1), "1": (1, 2)}
+    assert rk["pairs_exclusive"]["all"]["sessions_with_change"] == 2
+    assert rk["inferred_rank_change"]["moved_fraction"] == 0.5
+
+
+def test_prefix_misses_pool_timeline_and_pool_state_split() -> None:
+    """Rank 0's resident pool reaches 100 % at T+205 (offset 95 s from the window start), rank 1's at T+300 (190 s); 215 / 120 of
+    the 310 profiled seconds are full; the Decode lines' pages give rank 0 99.5 % at T+300; the 9 counted requests split 3 not
+    full / 6 full by whether any rank was full in the second they started; the two slices of 155 s carry the class tokens."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, truth = write_prefix_misses_hour(name, T)
+        res = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art),
+                                         "--slices", "2", "--json"], capture_output=True, text=True, check=True).stdout)
+    p = res["pool"]
+    assert p["cache_profile"] == [{"parent_bytes": 3225600, "page_tokens": 256, "pool_pages": 1000, "token_capacity": 256000}] * 2
+    m = p["metrics"]["ranks"]
+    assert (m["0"]["first_full_offset_s"], m["0"]["seconds_full"], m["0"]["seconds_profiled"]) == (95.0, 215, 310)
+    assert (m["1"]["first_full_offset_s"], m["1"]["seconds_full"]) == (190.0, 120)
+    assert abs(m["0"]["resident_max"] - 1.0) < 1e-12 and m["1"]["active_tokens_mean"] == 2000
+    assert m["0"]["resident_tokens_mean"] is None and m["0"]["cached_only_tokens_mean"] is None  # the fixture has no such gauge
+    assert p["metrics"]["totals"]["cache_releases"] == {"0": {"tier=device/group=1/unit=parents": 7.0}, "1": {"tier=device/group=1/unit=parents": 9.0}}
+    assert m["0"]["parent_releases"]["tier=device/group=1"] == {"parents_in_window": 7.0, "first_release_offset_s": 100.0}
+    assert m["1"]["parent_releases"]["tier=device/group=1"] == {"parents_in_window": 9.0, "first_release_offset_s": 195.0}
+    d0 = p["decode_pages"]["0"]
+    assert (d0["lines_total"], d0["pool_pages"], d0["first_full_offset_s"]) == (2, 1000, 190.0) and abs(d0["resident_max"] - 0.995) < 1e-12
+    assert p["decode_pages"]["1"]["first_full_utc"] is None
+    ps = p["by_pool_state"]
+    assert {k: v["all"]["requests"] if "all" in v else sum(v[c]["requests"] for c in batch_log.MISS_CLASSES) for k, v in ps.items()} == \
+        {"not_full": 3, "full": 6}
+    assert ps["full"]["near_zero"]["requests"] == 1 and ps["not_full"]["near_zero"]["requests"] == 0
+    s0, s1 = p["slices"]
+    assert (s0["requests"], s1["requests"]) == (7, 2) and s0["requests"] + s1["requests"] == 9
+    assert s0["recomputed_tokens"] + s1["recomputed_tokens"] == 174400
+    assert s0["near_zero_tokens"] == 20744 and s1["first_tokens"] == 10000 and s0["ranks"]["0"]["full_fraction"] > 0.38
+    assert s0["parent_releases"] == {"0": {"tier=device/group=1": 7.0}, "1": {"tier=device/group=1": 0.0}}
+    assert s1["parent_releases"] == {"0": {"tier=device/group=1": 0.0}, "1": {"tier=device/group=1": 9.0}}
+    assert s1["ranks"]["0"]["full_fraction"] == 1.0 and s1["ranks"]["1"]["full_fraction"] > 0.77
+
+
+def test_prefix_misses_text_and_missing_metrics_export() -> None:
+    """The text form names the classes and the rank join; without server_metrics_export.json the pool comes from the log alone."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, truth = write_prefix_misses_hour(name, T)
+        text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art)],
+                              capture_output=True, text=True, check=True).stdout
+        (art / "server_metrics_export.json").unlink()
+        res = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art),
+                                         "--json"], capture_output=True, text=True, check=True).stdout)
+    import re
+    assert re.search(r"partial_tail_lost\s+1\s+18200\s+10\.4", text) and "consecutive turns, both exclusive: all 2/3" in text
+    assert "counted requests 9 (prompt 264000, cached 89600, recomputed 174400" in text
+    assert res["pool"]["metrics"] is None and res["pool"]["by_pool_state"] is None and res["pool"]["decode_pages"]["0"]["lines_total"] == 2
 
 
 if __name__ == "__main__":
