@@ -72,15 +72,10 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   One serve runs per DIR (it holds `DIR/serve.lock`), and `add --count N` starts one for N GPUs
   when none runs (with the `--idle-by`, `--confirm` and hold options given to `add`); it exits
   when the queue empties. `--peers PARENT` (or `GPU_QUEUE_PEERS=PARENT`; passed on by `add`; local
-  serves only) lets several DIRs directly below PARENT run at once without claiming the same GPUs:
-  from its claim until it releases, a serve holds an exclusive flock on `DIR/claim` (JSON: HIP ids,
-  amd-smi indices, serve PID, claim time), and while waiting it leaves out every GPU in a claim
-  another `PARENT/*/claim` holds (a file whose lock is not held is stale and ignored; peers are
-  probed with a non-blocking shared flock on a read-only open, so a serve writes only in its DIR),
-  re-reading on every poll and logging each exclusion. If two serves pick the same GPUs at once,
-  each re-reads its peers after locking and the claim with the later time (ties: the larger DIR
-  name) retreats and waits again; `status` shows a held claim. Without `--peers` and
-  `GPU_QUEUE_PEERS`, serves of different DIRs do not see each other's claims, so share one DIR.
+  serves only) lets several DIRs directly below PARENT run at once without claiming the same GPUs: a serve holds
+  `DIR/claim` (a flock'd JSON file) from its claim until it releases and leaves out the GPUs of every other held
+  `PARENT/*/claim`; of two overlapping claims the later retreats. `status` shows a held claim; `gpu-queue --help` has the
+  protocol. Without `--peers` and `GPU_QUEUE_PEERS`, serves of different DIRs do not see each other's claims, so share one DIR.
   Jobs get `HIP_VISIBLE_DEVICES` and the serve's environment,
   not the caller's, so a job script sets up its own directory and environment; output and exit
   status land in `DIR/done/` or `DIR/failed/`. A local serve stopped by SIGTERM, SIGINT or SIGHUP
