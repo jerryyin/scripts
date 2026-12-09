@@ -960,6 +960,28 @@ def test_memory_decomposition_names_a_watchdog_peak_approximate() -> None:
     assert "fixed_workspace 6.75 is the startup budget's hold-back" in text
 
 
+def test_memory_peaks_carry_the_extend_rows_context() -> None:
+    """A record's extend_context_max / _sum (the extend rows' context before the step, TokenSpeed's MemoryStep) ride
+    with the peaks and the rows before them; records without them (the fixture's) print as before."""
+    recs = batch_log.load_memory_records([MEMORY_FIXTURE])
+    res = batch_log.memory_summary(recs, before=2)
+    assert res[0]["peak_device_used"]["extend_context_max"] is None
+    text = batch_log.render_memory(res)
+    assert "extend_context_max" not in text and "context max" not in text
+    ctx = [dict(r, extend_context_max=32768 * (r["step"] % 3), extend_context_sum=65536) if r["record"] == "step" else r
+           for r in recs]
+    res = batch_log.memory_summary(ctx, before=2)
+    p = res[1]["peak_device_used"]
+    assert (p["extend_context_max"], p["extend_context_sum"]) == (0, 65536)
+    assert [r["extend_context_max"] for r in res[1]["before_peak"]] == [32768, 65536, 0]
+    text = batch_log.render_memory(res)
+    assert "extend_tokens=16384 extend_context_max=0 extend_context_sum=65536 decode_rows=" in text
+    assert "| context max 32768 sum 65536" in text
+    line = "[ts] MemoryStep: t=1.0 rank=0 step=3 kind=prefill extend_tokens=32768 extend_context_max=32768 " \
+           "extend_context_sum=32768 decode_rows=0"
+    assert batch_log.parse_memory_line(line)["extend_context_max"] == 32768
+
+
 def test_memory_timeline_bins_and_window() -> None:
     recs = batch_log.load_memory_records([MEMORY_FIXTURE])
     res = batch_log.memory_summary(recs, bin_s=10.0)
