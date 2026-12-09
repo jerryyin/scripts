@@ -207,7 +207,7 @@ import argparse, bisect, collections, csv, datetime as dt, hashlib, itertools, j
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "profiling"))
-from batch_log import acceptance_by_rid, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
+from batch_log import acceptance_by_rid, aiperf_request_records, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
 from gpu_activity import (load_samples, own_kfd_pids, parse_iso, window_activity, window_state,  # noqa: E402
                           window_timeline)
 
@@ -940,18 +940,10 @@ def aiperf_window(path, phase="profiling"):
     load_records_with_accounting, request_metrics.py compute_throughput_stats): a record without
     metadata.benchmark_phase is profiling, a record with an error is dropped, so the window is the one its
     throughput is divided by."""
-    st, en = [], []
-    for line in open(path):
-        if not line.strip():
-            continue
-        rec = json.loads(line); md = rec.get("metadata", {})
-        if rec.get("error") or md.get("benchmark_phase", "profiling") != phase:
-            continue
-        if md.get("request_start_ns") and md.get("request_end_ns"):
-            st.append(md["request_start_ns"]); en.append(md["request_end_ns"])
-    if not st:
+    kept = [r for r in aiperf_request_records(path) if r["phase"] == phase and not r["error"] and r["start"] and r["end"]]
+    if not kept:
         raise SystemExit(f"{path}: no {phase} records with request_start_ns/request_end_ns")
-    return min(st) / 1e9, max(en) / 1e9
+    return min(r["start"] for r in kept), max(r["end"] for r in kept)
 
 
 def step_table(log, interval, window=None, long_factor=1.5, events=None):

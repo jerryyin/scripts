@@ -60,34 +60,19 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   (b) the request-level prompt, cached and new tokens and share of the `event=ts_request_finished` lines (`request_lines`)
   finishing in the window, or "absent"; the per-rank headline sums and line counts; and `--slices K` the headline in K equal
   parts of the window. `--json` prints one JSON object; the command warns when the logs' batch lines do not span the window.
-- `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--json]` is the one reader of where an
-  AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`).
-  DIR holds `profile_export.jsonl` (the records and the window as in `prefix-share`) and, when present,
-  `server_metrics_export.json` (the pool gauges). Each AIPerf record joins the server's `event=ts_request_finished` line on
-  `x_request_id = rid[:36]` (prompt and cached tokens; the AIPerf input_sequence_length and cache-read counts are compared
-  and the differences counted) and falls in a class by its session (`x_correlation_id`; subagents carry their own), over the
-  warm-up and profiling records: **first** (the session's first request: what AIPerf's theoretical share counts as misses),
-  **near_zero** (a later turn that hit less than `--low-hit`, default 5 %, of its prompt), **partial_tail_lost** (a later turn
-  that hit at least that but recomputed more than one 256-token page of what the previous turn had already held) and
-  **partial_complete** (the rest: what it recomputes is the new content). Per class: requests, prompt / cached / recomputed
-  tokens, hit, share of the window's recomputed tokens, `reprefill` (a later turn's max(0, min(previous prompt, prompt) -
-  cached): recomputed tokens the session had already computed; an upper bound when the context was rewritten) and `delta`
-  (the rest; `hit_if_no_reprefill` = (cached + reprefill) / prompt is the hit the window would have had if no later turn had
-  recomputed what its session already held); the same by `agent_depth` and `turn_index` bucket, and the later turns by hit. **Rank join:** no log line names a
-  request's attention-DP rank, but a request's first Prefill/Mix line carries `#cached-token` = cached_tokens - 128 (all four
-  r2 hours, exactly) and `#dp-rank`; a request with cached tokens is `resolved_exclusive` when all lines with its key between
-  its accepted time and first token are on one rank and no other request's window holds such a line, `resolved_shared` when
-  another request could own the line, `ambiguous` (both ranks), `none` (its round held other cached requests, whose
-  `#cached-token` add up) or `cold` (no cached tokens, no key); the consecutive-turn rank changes are counted over the pairs
-  whose two turns are both resolved, by class of the later turn, with the `partial_complete` pairs (whose prefix can only be on
-  the previous turn's rank) as the join's false-change count; `inferred_rank_change` is the share of later turns that lost
-  their tail or their prefix. **Pool:** the `Cache profile` pages, the Decode lines' `#pages(active/cached/total)` per rank,
-  and from `server_metrics_export.json` per rank the resident (active + reclaimable cached) fraction of the pool (mean, p50, max,
-  seconds at or above 99 %, first time full), the active and resident tokens, the `cache_releases` totals and, per group, the
-  parents released in the window and in each slice with the first second one was (no eviction counter exists; a group whose parents
-  are released only when the prefix cache gives them up, TokenSpeed's global-KV groups 1 and 2 on DeepSeek V4.1, shows when eviction began),
-  the requests split by whether any rank's 1 s slice at their start was full, and `--slices K` (default 6) equal parts of the
-  window with their class tokens and the ranks' resident mean/max/full fraction.
+- `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]` is the one reader of where an
+  AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`). DIR holds
+  `profile_export.jsonl` (the records and the window, as in `prefix-share`) and, when present, `server_metrics_export.json`
+  (the pool gauges). Each AIPerf record joins the server's `event=ts_request_finished` line on `x_request_id = rid[:36]`
+  and falls in a class by its session: **first**, **near_zero** (hit below `--low-hit`, default 5 %), **partial_tail_lost**
+  (recomputed more than one prefix-cache page, `--page`, default the `P=` of the log's `Cache profile` lines, of what the
+  previous turn had already held) or **partial_complete**; per class, by `agent_depth` and by `turn_index` bucket it gives
+  requests, prompt / cached / recomputed tokens, hit, `reprefill` and `delta`. It also joins each request's attention-DP rank
+  from the batch lines (the consecutive-turn rank changes, with a validation count) and lays the KV pool (the `Cache profile`
+  pages, the Decode lines' `#pages(active/cached/total)`, the per-rank resident fraction, `cache_releases` and parents released
+  from `server_metrics_export.json`) against the misses, overall, by pool state at each request's start and in `--slices K`
+  (default 6) equal parts of the window. The definitions of the classes, the rank join and the pool columns are the
+  `prefix_misses`, `miss_requests`, `miss_ranks` and `miss_pool` docstrings, which `--help` prints.
 - `line-gaps THRESHOLD_S LOG... [--window START,END] [--summary S[,S...]]` lists per log and rank every gap
   above THRESHOLD_S s between consecutive batch lines, with both lines' kinds and log timestamps (the times of
   prefill-chunk stalls); `--window` keeps the gaps whose two lines lie in it (e.g. the AIPerf profiling
