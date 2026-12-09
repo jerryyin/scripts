@@ -16,7 +16,8 @@
 # recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
 # recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
 # fraction (RECIPE_GPU_MEMORY_UTILIZATION; recipe_apply_memory_variant, its own header group, and its item in
-# recipe_json),
+# recipe_json) and the gateway routing policy (RECIPE_GATEWAY_POLICY, recipe_apply_gateway_policy_variant, its own
+# header group, and its item in recipe_json; RECIPE_SESSION_AFFINITY's key-headers value is the port's too),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -97,6 +98,23 @@
 #                          the flags reach SMG through cli/_argsplit.py's gateway fall-through (`smg
 #                          launch --help`). Refused without attention DP (--data-parallel-size > 1): one
 #                          engine has nothing to pin.
+#                          key-headers (toolkit port only) -> only --routing-key-headers x-correlation-id after
+#                          --policy, no --grouped-dp-sticky: the gateway reads the routing key, and whether
+#                          anything pins to an engine is left to the gateway's --policy and `ts serve`'s own
+#                          --grouped-dp-sticky default. Refused without attention DP like correlation-id.
+#                          Named session_affinity=key-headers.
+#   RECIPE_GATEWAY_POLICY  (toolkit port only) unset (default) | round_robin -> the baseline's --policy
+#                          round_robin, argv unchanged byte for byte (set, round_robin adds only the variant
+#                          item) | none -> no --policy flag at all, so `ts serve` chooses the gateway's policy
+#                          itself; every gateway flag that otherwise follows --policy (RECIPE_IDLE_CONNECTION_TIMEOUT,
+#                          RECIPE_SESSION_AFFINITY's flags, RECIPE_REQUEST_TIMEOUT_SECS, RECIPE_DISABLE_RETRIES)
+#                          still appears, in the same relative order and place (after --port's value, before
+#                          --engine-startup-timeout: where they sit after --policy round_robin) | NAME ->
+#                          --policy NAME in the baseline's place, NAME one of the names `smg launch --help` lists
+#                          for --policy: random, round_robin, passthrough, cache_aware, power_of_two, least_load,
+#                          manual, consistent_hashing, prefix_hash, bucket (any other word is refused, since a
+#                          misspelled policy would fail only after the engines have loaded). A set value is
+#                          named gateway_policy=VALUE, last in variant and variant_id; unset adds no item.
 #   Scheduler variants (how a prompt's prefill rounds share the engine with running decodes; every
 #   layout applies them identically, after its layout flags, inserted after --chunked-prefill-size's
 #   value). Each is an engine ServerArgs flag (server_args.py add_cli_args), so `ts serve` routes it to
@@ -591,6 +609,7 @@ recipe_apply_variant() {
   recipe_apply_selected_waves_variant
   recipe_apply_index_balanced_variant
   recipe_apply_memory_variant
+  recipe_apply_gateway_policy_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -803,7 +822,13 @@ recipe_apply_agentic_variant() {
       recipe_insert_after --policy --grouped-dp-sticky hash --routing-key-headers x-correlation-id
       RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
       ;;
-    *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off or correlation-id" ;;
+    key-headers)
+      (($(recipe_dp_size) > 1)) ||
+        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: sets the gateway's routing key for attention-DP engines; this layout has no --data-parallel-size > 1"
+      recipe_insert_after --policy --routing-key-headers x-correlation-id
+      RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
+      ;;
+    *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off, correlation-id or key-headers" ;;
   esac
 }
 
@@ -1083,6 +1108,36 @@ recipe_apply_memory_variant() {
   RECIPE_VARIANT_MEMORY+=("gpu_memory_utilization=${fraction}")
 }
 
+# Gateway-policy variant (see the header): RECIPE_VARIANT_GATEWAY holds its item, named last. Runs after every
+# variant that anchors a gateway flag on --policy, so those flags are placed as with the baseline's --policy
+# round_robin; none then drops --policy and its value, leaving them where they were, after --port's value.
+RECIPE_GATEWAY_POLICIES=(random round_robin passthrough cache_aware power_of_two least_load manual consistent_hashing
+  prefix_hash bucket) # `smg launch --help`: --policy {...}
+recipe_apply_gateway_policy_variant() {
+  local policy="${RECIPE_GATEWAY_POLICY:-}" known="" name i out=()
+  RECIPE_VARIANT_GATEWAY=()
+  [[ -n "${policy}" ]] || return 0
+  if [[ "${policy}" == none ]]; then
+    for ((i = 0; i < ${#TS_ARGV[@]}; i++)); do
+      if [[ "${TS_ARGV[i]}" == --policy ]]; then
+        while ((i + 1 < ${#TS_ARGV[@]})) && [[ "${TS_ARGV[i + 1]}" != --* ]]; do i=$((i + 1)); done
+      else
+        out+=("${TS_ARGV[i]}")
+      fi
+    done
+    ((${#out[@]} < ${#TS_ARGV[@]})) || recipe_die "RECIPE_GATEWAY_POLICY=none: --policy is not in the argv"
+    TS_ARGV=("${out[@]}")
+  else
+    for name in "${RECIPE_GATEWAY_POLICIES[@]}"; do
+      [[ "${policy}" == "${name}" ]] && known=1
+    done
+    [[ -n "${known}" ]] ||
+      recipe_die "RECIPE_GATEWAY_POLICY=${policy}: expected unset, none or one of ${RECIPE_GATEWAY_POLICIES[*]}"
+    recipe_set --policy "${policy}"
+  fi
+  RECIPE_VARIANT_GATEWAY+=("gateway_policy=${policy}")
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1104,7 +1159,7 @@ recipe_json() {
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
-      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}")" \
+      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}" "${RECIPE_VARIANT_GATEWAY[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys

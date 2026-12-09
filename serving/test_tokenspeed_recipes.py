@@ -12,6 +12,9 @@ no server, no TokenSpeed import.
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
   Petit layouts' chunk bound).
+- RECIPE_GATEWAY_POLICY (unset or round_robin: the baseline's argv; none: no --policy, the gateway flags where they
+  were; a name: --policy NAME) and RECIPE_SESSION_AFFINITY=key-headers (only --routing-key-headers) are the port's
+  own (no amd-tracking needed), named last and as session_affinity.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
 the port's original); without it every test is skipped.
 """
@@ -635,6 +638,134 @@ class PetitSubBatchVariantTest(unittest.TestCase):
         ]
         for recipe, env, says in cases:
             assert_refused(self, recipe, env, says)
+
+
+class GatewayPolicyVariantTest(unittest.TestCase):
+    """RECIPE_GATEWAY_POLICY and RECIPE_SESSION_AFFINITY=key-headers (the port's own; no amd-tracking needed). Unset
+    changes nothing; round_robin keeps the argv; none drops --policy round_robin only, every gateway flag staying in
+    its place after --port's value; a name replaces round_robin; a set value is named gateway_policy=VALUE, last;
+    key-headers adds only --routing-key-headers x-correlation-id; unknown values are refused."""
+
+    GATEWAY = {"RECIPE_IDLE_CONNECTION_TIMEOUT": "900", "RECIPE_REQUEST_TIMEOUT_SECS": "3600",
+               "RECIPE_DISABLE_RETRIES": "on"}
+    POLICIES = ("random", "round_robin", "passthrough", "cache_aware", "power_of_two", "least_load", "manual",
+                "consistent_hashing", "prefix_hash", "bucket")
+
+    @staticmethod
+    def recipe(layout: str) -> Path:
+        return PORT / f"tokenspeed-dspark5-{layout}.sh"
+
+    def test_unset_and_round_robin_keep_the_argv(self) -> None:
+        for layout in LAYOUTS:
+            for extra in ({}, self.GATEWAY, {**self.GATEWAY, "RECIPE_SESSION_AFFINITY": "correlation-id"}
+                          if layout.startswith("dp") else {}):
+                base = record(print_argv(self.recipe(layout), extra))
+                self.assertEqual(base["argv"][base["argv"].index("--policy"):][:2], ["--policy", "round_robin"])
+                self.assertFalse(any(item.startswith("gateway_policy") for item in base["variant_id"].split(",")))
+                self.assertNotIn("gateway_policy", base["variant"])
+                with self.subTest(layout=layout, extra=extra):
+                    empty = record(print_argv(self.recipe(layout), {**extra, "RECIPE_GATEWAY_POLICY": ""}))
+                    self.assertEqual(empty, base)
+                    named = record(print_argv(self.recipe(layout), {**extra, "RECIPE_GATEWAY_POLICY": "round_robin"}))
+                    self.assertEqual(named["argv"], base["argv"])
+                    self.assertEqual(named["env"], base["env"])
+                    self.assertEqual(named["variant_id"], base["variant_id"] + ",gateway_policy=round_robin")
+                    self.assertEqual(named["variant"], {**base["variant"], "gateway_policy": "round_robin"})
+
+    def test_none_drops_only_the_policy_and_leaves_the_gateway_flags_in_place(self) -> None:
+        for layout in LAYOUTS:
+            dp = layout.startswith("dp")
+            for extra in ({}, self.GATEWAY, {**self.GATEWAY, "RECIPE_SESSION_AFFINITY": "key-headers"} if dp else {},
+                          {**self.GATEWAY, "RECIPE_SESSION_AFFINITY": "correlation-id"} if dp else {}):
+                base = record(print_argv(self.recipe(layout), extra))
+                at = base["argv"].index("--policy")
+                with self.subTest(layout=layout, extra=extra):
+                    got = record(print_argv(self.recipe(layout), {**extra, "RECIPE_GATEWAY_POLICY": "none"}))
+                    self.assertEqual(got["argv"], base["argv"][:at] + base["argv"][at + 2:])
+                    self.assertNotIn("--policy", got["argv"])
+                    self.assertEqual(got["argv"][got["argv"].index("--port") + 2], base["argv"][at + 2])
+                    self.assertEqual(got["env"], base["env"])
+                    self.assertEqual(got["variant_id"], base["variant_id"] + ",gateway_policy=none")
+                    self.assertEqual(got["variant"], {**base["variant"], "gateway_policy": "none"})
+
+    def test_a_name_replaces_round_robin_and_is_named_last(self) -> None:
+        for layout in LAYOUTS:
+            base = record(print_argv(self.recipe(layout), self.GATEWAY))
+            at = base["argv"].index("--policy")
+            for name in self.POLICIES:
+                with self.subTest(layout=layout, policy=name):
+                    got = record(print_argv(self.recipe(layout), {**self.GATEWAY, "RECIPE_GATEWAY_POLICY": name}))
+                    self.assertEqual(got["argv"], base["argv"][:at + 1] + [name] + base["argv"][at + 2:])
+                    self.assertEqual(got["variant_id"], base["variant_id"] + f",gateway_policy={name}")
+        # last, after every other variant, the device-memory fraction included
+        got = record(print_argv(self.recipe("dp2tp2"), {"RECIPE_GATEWAY_POLICY": "consistent_hashing",
+                                                       "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"}))
+        self.assertTrue(got["variant_id"].endswith(",gpu_memory_utilization=0.85,gateway_policy=consistent_hashing"),
+                        got["variant_id"])
+
+    def test_key_headers_adds_only_the_routing_key_header(self) -> None:
+        for layout in LAYOUTS:
+            if not layout.startswith("dp"):
+                continue
+            base = record(print_argv(self.recipe(layout), {}))
+            sticky = record(print_argv(self.recipe(layout), {"RECIPE_SESSION_AFFINITY": "correlation-id"}))
+            got = record(print_argv(self.recipe(layout), {"RECIPE_SESSION_AFFINITY": "key-headers"}))
+            at = base["argv"].index("--policy") + 2
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], base["argv"][:at] + ["--routing-key-headers", "x-correlation-id"]
+                                 + base["argv"][at:])
+                self.assertNotIn("--grouped-dp-sticky", got["argv"])
+                self.assertEqual(sticky["argv"], base["argv"][:at] + ["--grouped-dp-sticky", "hash", "--routing-key-headers",
+                                                                       "x-correlation-id"] + base["argv"][at:])
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",session_affinity=key-headers")
+                self.assertEqual(got["variant"], {**base["variant"], "session_affinity": "key-headers"})
+                self.assertEqual(got["env"], base["env"])
+                # with a named or no policy the header stays where it sits after --policy's place
+                for policy in ("consistent_hashing", "none"):
+                    both = record(print_argv(self.recipe(layout), {"RECIPE_SESSION_AFFINITY": "key-headers",
+                                                                   "RECIPE_GATEWAY_POLICY": policy,
+                                                                   "RECIPE_IDLE_CONNECTION_TIMEOUT": "900"}))
+                    words = both["argv"]
+                    self.assertEqual("--policy" in words, policy != "none")
+                    head = words.index("--routing-key-headers")
+                    self.assertEqual(words[head - (2 if policy == "none" else 4):head],
+                                     ["--port", "30000"] + ([] if policy == "none" else ["--policy", policy]))
+                    self.assertEqual(words[head:head + 4], ["--routing-key-headers", "x-correlation-id",
+                                                            "--idle-connection-timeout-secs", "900"])
+                    self.assertEqual(words[head + 4], "--engine-startup-timeout")
+
+    def test_the_start_path_passes_the_policy_to_the_server(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            stub = Path(name) / "ts"
+            stub.write_text('#!/bin/sh\necho "argv: $*"\n')
+            stub.chmod(0o755)
+            base = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1", "TS_BIN": str(stub),
+                    "RECIPE_SESSION_AFFINITY": "key-headers", "RECIPE_IDLE_CONNECTION_TIMEOUT": "900"}
+            for policy, words in (("none", "--port 30000 --routing-key-headers x-correlation-id "
+                                           "--idle-connection-timeout-secs 900 --engine-startup-timeout "),
+                                  ("consistent_hashing", "--port 30000 --policy consistent_hashing --routing-key-headers "
+                                                         "x-correlation-id --idle-connection-timeout-secs 900 "
+                                                         "--engine-startup-timeout ")):
+                done = subprocess.run(["bash", str(self.recipe("dp2tp2"))], env={**base, "RECIPE_GATEWAY_POLICY": policy},
+                                      text=True, capture_output=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(words, done.stdout)
+                self.assertEqual("--policy" in done.stdout, policy != "none")
+                resolved = json.loads(done.stderr.split("recipe-resolved ", 1)[1].splitlines()[0])
+                self.assertTrue(resolved["variant_id"].endswith(f",gateway_policy={policy}"))
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        for layout in ("dp2tp2", "tp2ep1"):
+            recipe = self.recipe(layout)
+            for value in ("consistent_hash", "Random", "round-robin", "None", "0", "off", "default", "--policy"):
+                assert_refused(self, recipe, {"RECIPE_GATEWAY_POLICY": value},
+                               f"RECIPE_GATEWAY_POLICY={value}: expected unset, none or one of random round_robin")
+        for env, says in (({"RECIPE_SESSION_AFFINITY": "key-headers"}, "this layout has no --data-parallel-size > 1"),
+                          ({"RECIPE_SESSION_AFFINITY": "correlation-id"}, "this layout has no --data-parallel-size > 1"),
+                          ({"RECIPE_SESSION_AFFINITY": "sticky"}, "expected off, correlation-id or key-headers")):
+            assert_refused(self, self.recipe("tp2ep1"), env, says)
+        assert_refused(self, self.recipe("dp2tp2"), {"RECIPE_SESSION_AFFINITY": "sticky"},
+                       "RECIPE_SESSION_AFFINITY=sticky: expected off, correlation-id or key-headers")
 
 
 if __name__ == "__main__":
