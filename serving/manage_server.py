@@ -8,7 +8,8 @@ why. guard blocks until a deadline and then stops the server if it is still the 
 it in the background as a safety net for unattended work. run = start, then each --client-command
 in order (own session, logs in --run-dir), then stop on every exit path (success, client failure,
 --deadline-utc, SIGINT/SIGTERM, the server's death: status server-died; with --stall-seconds S, no server log
-growth for S s while a client runs, MemoryWatchdog: lines not counted: status server-stalled), check the server group is empty
+growth for S s while a client runs, MemoryWatchdog: lines not counted, 45 s after a device-fault line: status
+server-stalled), check the server group is empty
 and write --run-dir/run.json.
 run --measure NAME=CMD is a measured client: measurement_record begin, gpu_admission window start
 (the server's process group as own), CMD, window stop, measurement_record finish --admission; its
@@ -487,7 +488,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(--stdout-log, --stderr-log) has grown for this many seconds while the client ran: a server spinning on "
         "the GPU passes the lease's idle check and would hold the GPUs to the deadline. Growth is a whole new line "
         "other than TokenSpeed's MemoryWatchdog: lines (STALL_IGNORED_LINE), which its watchdog thread keeps writing "
-        "from a hung server (off by default; a "
+        "from a hung server; after a device-fault line (STALL_FAULT_LINE: a HIP error, a memory access fault, "
+        "HSA_STATUS_ERROR) STALL_FAULT_SECONDS (45 s) without growth is enough (off by default; a "
         "configuration's server.stall_seconds sets it for --config)",
     )
     run.add_argument(
@@ -1655,6 +1657,14 @@ class ServerStalled(Exception):
 # keep coming from a hung server (r16-hour1 of dsv41-mi355-c64-384: 35 min, the 1,200 s stall never fired).
 STALL_IGNORED_LINE = re.compile(rb"MemoryWatchdog:")
 STALL_PARTIAL_LIMIT = 1 << 16  # a line still unterminated after this many bytes counts as growth
+# A device fault in a server log (STALL_FAULT_LINE): with --stall-seconds, a log that grows no further for
+# STALL_FAULT_SECONDS after it is a stall at once, not after the whole --stall-seconds. amd-tracking's server-job.sh
+# stops a server SERVER_JOB_FAULT_WAIT (45 s) after 'Memory access fault' or HSA_STATUS_ERROR only; a HIP library's
+# out of memory (`Hip error: 'out of memory'(2) at .../hipblaslt.cpp:414`) left one rank dead and seven spinning in the
+# expert exchange for 35 min, holding 8 GPUs (r16-hour1 of dsv41-mi355-c64-384). A fault the server survives (its
+# log goes on growing) stops nothing.
+STALL_FAULT_LINE = re.compile(rb"Hip error: |hipError[A-Za-z]+|Memory access fault|HSA_STATUS_ERROR")
+STALL_FAULT_SECONDS = 45.0
 
 
 class _LogProgress:
@@ -1665,6 +1675,7 @@ class _LogProgress:
     def __init__(self, paths: list[Path]) -> None:
         self.paths = paths
         self.state = {path: (self._size(path), b"") for path in paths}
+        self.fault: str | None = None  # the last STALL_FAULT_LINE line read, decoded, at most 400 characters
 
     @staticmethod
     def _size(path: Path) -> int:
@@ -1688,6 +1699,9 @@ class _LogProgress:
                 *lines, partial = re.split(rb"[\r\n]", partial + data)
                 if any(line.strip() and not STALL_IGNORED_LINE.search(line) for line in lines):
                     grew = True
+                faults = [line for line in lines if STALL_FAULT_LINE.search(line)]
+                if faults:
+                    self.fault = faults[-1].strip().decode(errors="replace")[:400]
                 if len(partial) > STALL_PARTIAL_LIMIT:
                     partial, grew = b"", True
             self.state[path] = (offset, partial)
@@ -1708,7 +1722,8 @@ def _run_client(
     as stopped "server-died" with server_died_at, instead of running on to the deadline. With stall (the
     server's logs and --stall-seconds), a client during which no log grew for that long is stopped, recorded
     as stopped "server-stalled" with server_stalled_at and the logs' last growth (_LogProgress: lines matching
-    STALL_IGNORED_LINE are not growth)."""
+    STALL_IGNORED_LINE are not growth); once a log line matched STALL_FAULT_LINE, STALL_FAULT_SECONDS without growth
+    (or the stall's own seconds, if fewer) is enough, and the record names the fault line."""
     record: dict[str, object] = {"index": index, "command": command, "started_at": utc_now()}
     grace = _LeaseGrace(os.environ.get(LEASE_GRACE_ENV) or None, deadline, stall is not None)
     stdout_path = run_dir / f"client-{index}.stdout.log"
@@ -1745,14 +1760,18 @@ def _run_client(
                         record["server_died_at"] = utc_now()
                         raise ServerDied() from None
                     if stall and progress is not None:
+                        limit = stall[1] if progress.fault is None else min(stall[1], STALL_FAULT_SECONDS)
                         if progress.grew():
                             grew_at = time.monotonic()
-                        elif time.monotonic() - grew_at >= stall[1]:
+                        elif time.monotonic() - grew_at >= limit:
                             record["server_stalled_at"] = utc_now()
                             record["server_stall"] = {"logs": [str(path) for path in stall[0]],
                                                       "stall_seconds": stall[1],
                                                       "ignored_lines": STALL_IGNORED_LINE.pattern.decode(),
                                                       "silent_seconds": round(time.monotonic() - grew_at, 1)}
+                            if progress.fault is not None:
+                                record["server_stall"].update(fault_line=progress.fault,
+                                                              fault_seconds=STALL_FAULT_SECONDS)
                             raise ServerStalled() from None
         except (subprocess.TimeoutExpired, RunInterrupted, ServerDied, ServerStalled) as error:
             _stop_client_group(process)
