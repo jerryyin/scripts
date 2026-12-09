@@ -28,7 +28,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py dp-spread LOG --window NAME=START[,END] [--window ...] [--json]
                     [--tokens [--requests NAME=N ...]]
            new-sequence rows per DP rank in each window; START/END are ISO 8601 times (UTC when no offset
-           is given, e.g. 2026-11-12T23:05:00Z); a window without START counts nothing, one without END
+           is given, e.g. 2026-11-12T23:05:00Z) or epoch seconds, as prefix-share --json prints its window
+           (window.start, window.end; every mode's NAME=START,END and line-gaps' START,END take both); a window
+           without START counts nothing, one without END
            runs to the end of the log. Prints "NAME rank0=K rank1=K ... total=K" per window. K is the sum of
            "#new-seq" over Prefill lines, i.e. prefill rows, not requests: a chunked prompt counts once
            per chunk (over-counting), and a request whose chunks all ran in Mix rounds is not counted
@@ -614,7 +616,7 @@ def render_dp_tokens(tokens, requests=None):
 
 def parse_window(text):
     """NAME=START[,END] -> (name, start_epoch_or_None, end_epoch_or_None); times are ISO 8601, UTC unless an
-    offset is given."""
+    offset is given, or epoch seconds as prefix-share --json prints them (window.start, window.end; parse_time)."""
     name, _, span = text.partition("=")
     if not name or not _:
         raise ValueError(f"expected NAME=START[,END], got {text!r}")
@@ -624,8 +626,7 @@ def parse_window(text):
         if not part:
             bounds.append(None)
             continue
-        d = dt.datetime.fromisoformat(part.replace("Z", "+00:00"))
-        bounds.append((d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp())
+        bounds.append(parse_time(part))
     return name, bounds[0], bounds[1]
 
 
@@ -712,10 +713,21 @@ def line_gaps(paths, threshold, engine=None, utc_offset=None, interval=40, count
     return out
 
 
-def parse_iso_utc(text):
-    """Epoch seconds of an ISO 8601 time as line_gaps writes it (UTC when it carries no offset)."""
+EPOCH_SECONDS = re.compile(r"\d+(\.\d+)?")
+
+
+def parse_time(text):
+    """Epoch seconds of a window bound: an ISO 8601 time as line_gaps writes it (UTC when it carries no offset), or
+    epoch seconds as prefix-share --json prints them ("window": {"start": 1781234567.25, ...}): digits with an optional
+    fraction. Eight digits and no fraction stay ISO 8601's basic date (20261112), as before."""
+    text = text.strip()
+    if EPOCH_SECONDS.fullmatch(text) and not (len(text) == 8 and text.isdigit()):
+        return float(text)
     t = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
     return (t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)).timestamp()
+
+
+parse_iso_utc = parse_time  # the line-gaps spelling: its --window takes the same bounds
 
 
 def line_gaps_in_window(gaps, start, end):
