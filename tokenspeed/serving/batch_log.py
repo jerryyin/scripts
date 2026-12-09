@@ -222,12 +222,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py prefix-share LOG [LOG ...] --aiperf-dir DIR --gpus N [--verify-rows N] [--slices K] [--json]
            the prefix-cache share an AIPerf profiling window reached, cached / (new + cached) over its Prefill and Mix
            lines, beside AIPerf's theoretical share. Definition: the prefix_share docstring (--help) and serving/README.md.
-       batch_log.py prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--json]
-           where the recomputed prompt tokens of that window are, per request (prefix_misses): each AIPerf record joined to its
-           ts_request_finished line, classified first / near_zero / partial_tail_lost / partial_complete, by agent depth and
-           turn_index bucket; the attention-DP rank of the requests a batch line identifies and the consecutive-turn rank
-           changes; the KV pool (Cache profile, Decode-line pages, server_metrics_export.json) against the misses by time
-           slice. Definition: the prefix_misses, miss_requests, miss_ranks and miss_pool docstrings (--help).
+       batch_log.py prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]
+           where that window's recomputed prompt tokens are, per request, by class, agent depth and turn, with the attention-DP
+           rank join and the KV pool against the misses. Definition: the prefix_misses, miss_requests, miss_ranks and
+           miss_pool docstrings (--help).
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -1367,6 +1365,12 @@ RETRACT_RE = re.compile(r"\[Scheduler\] (retract: suspended request|forced retra
 REQ_FINISHED_RE = re.compile(r"\bevent=ts_request_finished\b")
 
 
+def decode_pages(e):
+    """(active, cached, total) pages of a Decode event's `#pages(active/cached/total)`; None without that field or with an empty pool."""
+    m = PAGES_RE.search(e["line"])
+    return tuple(int(x) for x in m.groups()) if m and int(m.group(3)) else None
+
+
 def pressure_events(lines):
     """Events of the lines parse_line leaves out, for pressure(): "Retract" / "RetractRefused" from the scheduler's
     `[Scheduler] retract: suspended request ...` / `forced retraction of request RID refused ...` lines
@@ -1482,10 +1486,10 @@ def pressure(events, windows, extra=(), budget=None):
                   "held_max": None, "held_max_utc": None}
             act = []
             for e in dec:
-                m = PAGES_RE.search(e["line"])
-                if not m or not int(m.group(3)):
+                pages = decode_pages(e)
+                if pages is None:
                     continue
-                a, c, t = (int(x) for x in m.groups())
+                a, c, t = pages
                 kv["pages_total"] = t; kv["decode_lines_with_pages"] += 1; act.append(a / t)
                 if kv["active_max"] is None or a > kv["active_max"]:
                     kv["active_max"], kv["active_max_utc"] = a, _utc(e["ts"])
@@ -2888,25 +2892,24 @@ def prefix_share_main(argv):
 # The server's ts_request_finished line holds the request's prompt and cached tokens (rid = x_request_id + "-" + suffix,
 # the join key serving/otlp_sink.py uses); AIPerf's profile_export.jsonl holds its session (x_correlation_id, a subagent
 # carries its own), turn_index, agent_depth and times. A request's first Prefill/Mix line carries `#cached-token` =
-# cached_tokens - 128 (every cached request, all four r2 hours, exactly: LINE_CACHED_BLOCK) and no request id.
+# cached_tokens - LINE_CACHED_BLOCK and no request id.
 MISS_LOW_HIT = 0.05      # a later turn with a hit below this fraction of its prompt is "near_zero"
-MISS_PAGE = 256          # prefix-cache page tokens (Cache profile: P=256): a later turn that recomputes more than one page of
-#                          what its session's previous turn already held is "partial_tail_lost"
 MISS_FULL = 0.99         # KV pool "full": resident (active + cached) pages / pool at or above this
+# A TokenSpeed DeepSeek V4.1 build's constant: no log line states it, so it is not read from the log (miss_ranks's `block`).
 LINE_CACHED_BLOCK = 128
 MISS_CLASSES = ("first", "near_zero", "partial_tail_lost", "partial_complete")
 MISS_TURN_BUCKETS = ((0, 0, "0"), (1, 4, "1-4"), (5, 9, "5-9"), (10, 19, "10-19"), (20, 39, "20-39"), (40, None, "40+"))
-CACHE_PROFILE_RE = re.compile(r"Cache profile: parent_bytes=(\d+), P=(\d+), parents=(\d+), token_capacity=(\d+)")
+CACHE_PROFILE_RE = re.compile(r"Cache profile: parent_bytes=(\d+), P=(\d+), parents=(\d+), token_capacity=(\d+)")  # also serving/gpu_admission.py
 POOL_GAUGES = ("kv_cache_resident_usage_perc", "num_resident_kv_tokens", "num_used_tokens", "num_requests_resident")
 POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
 
 
 def aiperf_request_records(export):
-    """Every record of an AIPerf profile_export.jsonl (all phases) as {"x_request_id", "cid" (x_correlation_id, a session;
-    subagents carry their own), "conversation_id", "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when
-    absent, as e2e_decompose.aiperf_window), "error" (the record has one), "start" / "end" (epoch seconds), "ttft_s"
-    (time_to_first_token, None when absent), "isl" (input_sequence_length), "cache_read"
-    (usage_prompt_cache_read_tokens)}, in file order."""
+    """The one reader of an AIPerf profile_export.jsonl's records (e2e_decompose.aiperf_window takes its window from it), all
+    phases, as {"x_request_id", "cid" (x_correlation_id, a session; subagents carry their own), "conversation_id",
+    "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when absent), "error" (the record has one),
+    "start" / "end" (epoch seconds, None when absent), "ttft_s" (time_to_first_token, None when absent), "isl"
+    (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order."""
     import json
     out = []
     with open(export) as fh:
@@ -2914,7 +2917,7 @@ def aiperf_request_records(export):
             if not line.strip():
                 continue
             rec = json.loads(line)
-            md, mt = rec.get("metadata", {}), rec.get("metrics", {})
+            md, mt = rec.get("metadata") or {}, rec.get("metrics") or {}
             val = lambda k: (mt.get(k) or {}).get("value")  # noqa: E731
             ttft = val("time_to_first_token")
             out.append({"x_request_id": md.get("x_request_id"), "cid": md.get("x_correlation_id"),
@@ -2928,7 +2931,7 @@ def aiperf_request_records(export):
     return out
 
 
-def miss_requests(records, requests, low_hit=MISS_LOW_HIT, page=MISS_PAGE):
+def miss_requests(records, requests, page, low_hit=MISS_LOW_HIT):
     """Join AIPerf `records` (aiperf_request_records) to the server's request_lines `requests` on x_request_id = rid[:36] and
     classify each. Returns (rows, notes): one row per joined record that has prompt and cached tokens, in session order
     (per x_correlation_id by start time, all phases: a session's warm-up turns precede its profiling turns, whose cache they
@@ -2937,8 +2940,10 @@ def miss_requests(records, requests, low_hit=MISS_LOW_HIT, page=MISS_PAGE):
     "reprefill" (a later turn's max(0, min(prev_prompt, prompt) - cached): tokens the session's previous turn already
     computed that this turn recomputed; an upper bound when the context was rewritten), "delta" (new - reprefill),
     "class", "counted" (profiling phase, no error: the requests the tables sum)}. Classes: first (the session's first
-    request), near_zero (a later turn with hit < low_hit), partial_tail_lost (a later turn, hit >= low_hit, reprefill > page),
-    partial_complete (a later turn, hit >= low_hit, reprefill <= page: what it recomputes is new content)."""
+    request: what AIPerf's theoretical share counts as misses), near_zero (a later turn with hit < low_hit),
+    partial_tail_lost (a later turn, hit >= low_hit, reprefill > page), partial_complete (a later turn, hit >= low_hit,
+    reprefill <= page: what it recomputes is new content). `page` is the prefix-cache page in tokens, the `P=` of the log's
+    `Cache profile:` lines (prefix-misses reads it from them, or --page)."""
     acc, fin, notes = {}, {}, []
     for r in requests:
         key = r["rid"][:36]
@@ -3050,12 +3055,13 @@ def miss_tables(rows):
 
 def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
     """The attention-DP rank of a request, joined from the batch lines: no log line names a request's rank, but a request's
-    FIRST Prefill/Mix line carries #cached-token = cached_tokens - block (block = 128: every cached request of the four r2
-    hours) and its #dp-rank. A request with cached_tokens > 0 has that line, when it is the only cached request of its round,
-    among the lines with that #cached-token between its server accepted time and its first token (AIPerf request start +
-    time_to_first_token, else its finished time); when all such lines are on one rank the request's rank is that rank. A
-    request with no cached tokens has no such key (cold). status per request: "cold", "none" (no line with the key: it was
-    batched with other cached requests, whose #cached-token adds up), "ambiguous" (candidate lines on both ranks),
+    FIRST Prefill/Mix line carries #cached-token = cached_tokens - block (block = LINE_CACHED_BLOCK = 128, a TokenSpeed
+    DeepSeek V4.1 build's constant that no log line states) and its #dp-rank. A request with cached_tokens > 0 has that line,
+    when it is the only cached request of its round, among the lines with that #cached-token between its server accepted time
+    and its first token (AIPerf request start + time_to_first_token, else its finished time); when all such lines are on one
+    rank the request's rank is that rank. A request with no cached tokens has no such key (cold). status per request: "cold",
+    "none" (no line with the key: it was batched with other cached requests, whose #cached-token adds up), "ambiguous"
+    (candidate lines on both ranks),
     "resolved_exclusive" (one rank, and no other request's window holds a line with that key) or "resolved_shared" (one rank,
     but another request with the same key is in flight at the same time, so the line could be its own: it can be wrong when
     this request's own line was a multi-request one). Sets row["rank"] (None unless resolved), row["rank_status"].
@@ -3133,7 +3139,9 @@ def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
 
 def aiperf_server_metrics(path):
     """The pool gauges and counters of AIPerf's server_metrics_export.json (the server's /metrics, one fetch per ~0.33 s,
-    1 s time slices): {"phases": {"warmup" | "profiling": {gauge: {rank: [(start_ns, avg, max), ...]}}},
+    1 s time slices). Not engine_logs.read_aiperf_server_metrics, which keeps one endpoint's profiling-phase totals and drops the
+    time slices and the warm-up phase this reads (and engine_logs imports this module):
+    {"phases": {"warmup" | "profiling": {gauge: {rank: [(start_ns, avg, max), ...]}}},
     "totals": {counter: {rank: {"tier/group/unit": total}}} (profiling phase), "ranges": {phase: (start_ns, end_ns)},
     "releases": {rank: {"tier/group": [(start_ns, parents released in that second), ...]}} (cache_releases, unit parents, warm-up
     then profiling)}."""
@@ -3167,15 +3175,22 @@ def aiperf_server_metrics(path):
     return out
 
 
+def cache_profiles(lines):
+    """The server's `Cache profile:` lines (one per rank) as {"parent_bytes", "page_tokens" (P: the prefix-cache page, in tokens),
+    "pool_pages" (parents), "token_capacity"}."""
+    return [{"parent_bytes": int(m.group(1)), "page_tokens": int(m.group(2)), "pool_pages": int(m.group(3)),
+             "token_capacity": int(m.group(4))} for m in map(CACHE_PROFILE_RE.search, lines) if m]
+
+
 def decode_pool_samples(events):
     """Per rank the Decode lines' (ts, active, cached, total) pages, from `#pages(active/cached/total)` (a Decode line
     is logged per decode-log-interval rounds of a decode-only stretch, so a log with mixed rounds holds few)."""
     out = collections.defaultdict(list)
     for e in events:
         if e["kind"] == "Decode" and e["ts"] is not None and e.get("dp_rank") is not None:
-            m = PAGES_RE.search(e["line"])
-            if m:
-                out[e["dp_rank"]].append((e["ts"], int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            pages = decode_pages(e)
+            if pages:
+                out[e["dp_rank"]].append((e["ts"], *pages))
     return out
 
 
@@ -3193,11 +3208,7 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
     by_pool_state: the counted requests split by whether any rank's 1 s slice holding the request's start second was full."""
     start, end = window
     out = {"full_threshold": full, "cache_profile": [], "decode_pages": {}, "metrics": None, "slices": [], "by_pool_state": None}
-    for raw in logs_lines:
-        m = CACHE_PROFILE_RE.search(raw)
-        if m:
-            out["cache_profile"].append({"parent_bytes": int(m.group(1)), "page_tokens": int(m.group(2)),
-                                         "pool_pages": int(m.group(3)), "token_capacity": int(m.group(4))})
+    out["cache_profile"] = cache_profiles(logs_lines)
     samples = decode_pool_samples(events)
     for rank, smp in sorted(samples.items()):
         w = [s for s in smp if start <= s[0] < end]
@@ -3308,7 +3319,8 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
 def prefix_misses(rows, events, window, metrics=None, logs_lines=(), slices=6, low_hit=MISS_LOW_HIT):
     """Where the recomputed prompt tokens of an AIPerf profiling window are (the miss_requests rows, counted = profiling
     phase, no error): the tables of miss_tables, the rank join and consecutive-turn rank changes of miss_ranks, and the KV
-    pool against the misses (miss_pool)."""
+    pool against the misses (miss_pool); "agreement" counts the requests whose AIPerf usage_prompt_cache_read_tokens or
+    input_sequence_length differ from the server's cached and prompt tokens."""
     res = {"window": {"start": window[0], "end": window[1], "seconds": window[1] - window[0], "start_utc": _utc(window[0]),
                       "end_utc": _utc(window[1])}, "low_hit": low_hit}
     res["tables"] = miss_tables(rows)
@@ -3415,11 +3427,13 @@ def prefix_misses_main(argv):
                     help="AIPerf artifacts: profile_export.jsonl (records, window), server_metrics_export.json (pool gauges, optional)")
     ap.add_argument("--slices", type=int, default=6, metavar="K", help="time slices of the window for the class and pool timeline (default 6)")
     ap.add_argument("--low-hit", type=float, default=MISS_LOW_HIT, help="a later turn below this hit fraction is near_zero (default 0.05)")
+    ap.add_argument("--page", type=int, metavar="N", help="prefix-cache page in tokens, the boundary of partial_tail_lost (default: the P "
+                    "of the logs' Cache profile lines, which must agree)")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of the text")
     add_engine_args(ap)
     a = ap.parse_args(argv)
-    if a.slices < 0 or not 0 < a.low_hit < 1:
-        ap.error("--slices needs a non-negative count and --low-hit a fraction between 0 and 1")
+    if a.slices < 0 or not 0 < a.low_hit < 1 or (a.page is not None and a.page < 1):
+        ap.error("--slices needs a non-negative count, --low-hit a fraction between 0 and 1 and --page a positive count")
     if a.engine != "tokenspeed":
         ap.error("prefix-misses reads TokenSpeed's request lines (--engine tokenspeed)")
     apply_record_time_zone(a, a.log)
@@ -3435,7 +3449,10 @@ def prefix_misses_main(argv):
         events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
         requests += request_lines(ls)
         lines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
-    rows, notes = miss_requests(aiperf_request_records(export), requests, a.low_hit)
+    pages = {p["page_tokens"] for p in cache_profiles(lines)}
+    if a.page is None and len(pages) != 1:
+        raise SystemExit("the logs' Cache profile lines " + (f"give pages {sorted(pages)}" if pages else "are absent") + ": give --page N")
+    rows, notes = miss_requests(aiperf_request_records(export), requests, a.page if a.page is not None else pages.pop(), a.low_hit)
     mpath = os.path.join(a.aiperf_dir, "server_metrics_export.json")
     metrics = aiperf_server_metrics(mpath) if os.path.isfile(mpath) else None
     res = prefix_misses(rows, events, window, metrics, lines, a.slices, a.low_hit)

@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_misses_hour, prefix_share_hour,  # noqa: E402
+from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour,  # noqa: E402
                           request_finished, ts, write_prefix_misses_hour, write_prefix_share_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
@@ -1224,8 +1224,6 @@ def test_prefix_share_command_reads_the_logs_in_the_servers_time_zone() -> None:
     assert (right["headline"]["new_tokens"], right["headline"]["cached_tokens"]) == (15000, 135000) and right["notes"] == []
 
 
-
-
 def test_prefix_misses_classes_pin_and_sum_to_the_recomputed_tokens() -> None:
     """The fixture hour's 9 counted requests fall in first (5), near_zero (1), partial_tail_lost (1) and partial_complete (2); every
     table (classes, agent depth, turn bucket, hit bucket) sums to the window's recomputed tokens (prompt - cached, 174,400),
@@ -1264,11 +1262,25 @@ def test_prefix_misses_low_hit_threshold_and_page_split() -> None:
         log, art, _ = write_prefix_misses_hour(name, T)
         recs = batch_log.aiperf_request_records(art / "profile_export.jsonl")
         requests = batch_log.request_lines(log.read_text().splitlines(True))
-    rows, _ = batch_log.miss_requests(recs, requests, low_hit=0.5)
+    rows, _ = batch_log.miss_requests(recs, requests, 256, low_hit=0.5)
     cls = {r["x_request_id"][:8]: r["class"] for r in rows if r["counted"]}
     assert cls["00000004"] == "near_zero" and cls["00000002"] == "near_zero"  # the 41 % turn is below a 0.5 threshold
     rows, _ = batch_log.miss_requests(recs, requests, page=20)
     assert {r["x_request_id"][:8]: r["class"] for r in rows if r["counted"]}["00000001"] == "partial_tail_lost"  # reprefill 32 > 20
+
+
+def test_prefix_misses_reads_the_page_from_the_log_or_needs_it_given() -> None:
+    """The page is the P of the log's Cache profile lines: a log without them is refused until --page gives it, and --page 256 (the
+    fixture's P) gives the output the log's own P does."""
+    with tempfile.TemporaryDirectory() as name:
+        log, art, _ = write_prefix_misses_hour(name, T)
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "prefix-misses", str(log), "--aiperf-dir", str(art), "--json"]
+        from_log = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        log.write_text("".join(x for x in log.read_text().splitlines(True) if "Cache profile" not in x))
+        refused = subprocess.run(cmd, capture_output=True, text=True)
+        given = subprocess.run([*cmd, "--page", "256"], capture_output=True, text=True, check=True).stdout
+    assert refused.returncode != 0 and "Cache profile lines are absent: give --page N" in refused.stderr
+    assert json.loads(given)["tables"] == json.loads(from_log)["tables"]
 
 
 def test_prefix_misses_rank_join_statuses_and_consecutive_turn_changes() -> None:
