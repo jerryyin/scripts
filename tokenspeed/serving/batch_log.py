@@ -117,6 +117,14 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            cache use (median/max), mean prefix-cache hit rate and prompt / generation throughput, and the
            SpecDecoding lines' tokens (engine_logs.vllm_log_summary), e.g. over agentx_probe.py settle --windows-out
            bins.
+       batch_log.py step-makeup LOG --window START,END [--verify-rows N] [--threshold T] [--no-memory] [--json]
+       batch_log.py step-makeup --engine vllm --server-metrics EXPORT [--threshold T] [--prefill-step-min-tokens M]
+           what a prefill-carrying step holds, per rank and over all ranks (step_makeup, STEP_MAKEUP_RULE): steps and
+           a second, prompt tokens a step (mean, p10, median, p90, max), requests with prompt tokens a step (#new-seq:
+           every extend row, a running request's chunk or a new admission), capped steps and requests from a capped
+           log's #capped-req, and at --threshold T the steps a per-request cap would have capped (STEP_CAP_RULE: exact
+           where the line decides, else bounds); the window's MemoryStep records (--memory-log) are checked against
+           the lines. --engine vllm: the same from vLLM's Prometheus histograms (engine_logs.vllm_step_makeup).
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -237,6 +245,7 @@ FIELD_RES = {
     "avg_accept_len": re.compile(r"avg_accept_len: " + NUM),
     "accept_rate": re.compile(r"accept_rate: " + NUM),
     "page_ratio": re.compile(r"page ratio: " + NUM),
+    "capped": re.compile(r"#capped-req: (\d+)"),
 }
 KIND_RE = re.compile(r"\b(Prefill|Mix|Decode) batch\.")
 FINISH_RE = re.compile(r"Req: (\S+) Finish! RequestStats\((.*)\)")
@@ -2413,7 +2422,212 @@ def memory_dump_main(argv):
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# step-makeup: what a prefill-carrying step holds, per rank and over all ranks (the per-request prefill cap's measures)
+
+STEP_MAKEUP_RULE = (
+    "a prefill-carrying step is one Prefill or Mix batch line of a rank in [START, END) (TokenSpeed writes one per "
+    "dispatched round that holds extend rows); its prompt tokens are #new-token less --verify-rows tokens per decode "
+    "row (#running-req - #new-seq), its requests with prompt tokens #new-seq: the extend rows, every request with "
+    "prompt tokens in the step, a running request's next chunk and a new admission alike (ts-control batch_log.rs "
+    "log_extend: #new-seq = ForwardBatchView.num_extends = the scheduler's ForwardBatch::NumExtends(), one row per "
+    "PrefillOperation, first chunk or later); 'all' pools every rank's steps, its per-second rates are per rank (the "
+    "pooled count / ranks / window). With --memory-log's MemoryStep records in the window (kind prefill or mixed) the "
+    "same steps' extend_tokens and extend rows (reqs - decode_rows) are compared per rank as multisets (memory_check).")
+STEP_CAP_RULE = (
+    "cap at T on an uncapped log (--threshold T; the cap applies while more than one request is running or waiting, "
+    "here #running-req + #queue-req > 1 on the line, to every row): a step is capped (exact) when it is eligible and its "
+    "P prompt tokens exceed S x T over its S rows (some row holds more than T); not capped (exact) when P <= T or it is "
+    "not eligible; otherwise (T < P <= S x T, eligible) undecided by the line. capped_steps_bounds = [exact, exact + "
+    "undecided]; capped_requests_bounds = [exact steps, sum over eligible steps of min(S, P // (T + 1))] (each capped "
+    "row holds more than T). A counterfactual on this log's schedule: the cap would change the steps after it. On a "
+    "capped log the lines' #capped-req K gives capped steps (K >= 1) and capped requests (sum of K) directly.")
+
+
+def _dist(xs, hist=False):
+    """n, mean, p10, median, p90, max (numerics/range_compare.py percentile, linear) and, with hist, {value: count}."""
+    out = {"n": len(xs), "mean": (sum(xs) / len(xs)) if xs else None, "p10": percentile(xs, 0.1),
+           "median": percentile(xs, 0.5), "p90": percentile(xs, 0.9), "max": max(xs) if xs else None}
+    if hist:
+        out["hist"] = {str(k): v for k, v in sorted(collections.Counter(xs).items())}
+    return out
+
+
+def step_cap_class(e, prompt, threshold):
+    """STEP_CAP_RULE for one Prefill/Mix line with `prompt` prompt tokens: ("capped" | "not" | "undecided", the most
+    rows that can exceed threshold)."""
+    rows = e.get("new_seq") or 0
+    eligible = (e.get("running") or 0) + (e.get("queue") or 0) > 1
+    if not eligible or prompt <= threshold or rows <= 0:
+        return "not", 0
+    most = min(rows, prompt // (threshold + 1))
+    return ("capped" if prompt > rows * threshold else "undecided"), most
+
+
+def step_makeup(events, start, end, verify_rows=0, threshold=None, memory=None):
+    """STEP_MAKEUP_RULE (and STEP_CAP_RULE with threshold) over the Prefill/Mix lines of events in [start, end), per
+    rank and "all"; memory: batch_log.parse_memory_line records of the same log (MemoryStep ones are compared)."""
+    seconds = end - start
+    lines = [e for e in events if e["kind"] in ("Prefill", "Mix") and e.get("ts") is not None and start <= e["ts"] < end]
+    ranks = sorted({e["dp_rank"] for e in events if e["kind"] in ROUND_LINE_KINDS and e.get("ts") is not None
+                    and start <= e["ts"] < end})
+    by = collections.defaultdict(list)
+    for e in lines:
+        by[e["dp_rank"]].append(e)
+    mem = collections.defaultdict(list)
+    for r in memory or []:
+        if r.get("record") == "step" and r.get("kind") in ("prefill", "mixed") and start <= (r.get("t") or 0) < end:
+            mem[r.get("dp_rank", 0)].append(r)
+
+    def block(ls, n_ranks):
+        prompt = [line_prompt_tokens(e, verify_rows) for e in ls]
+        rows = [e.get("new_seq") or 0 for e in ls]
+        out = {"steps": len(ls), "steps_per_s": len(ls) / seconds / max(n_ranks, 1) if seconds else None,
+               "steps_by_kind": {k: sum(1 for e in ls if e["kind"] == k) for k in ("Prefill", "Mix")},
+               "prompt_tokens": sum(prompt), "prompt_tokens_per_s": sum(prompt) / seconds / max(n_ranks, 1)
+               if seconds else None,
+               "prompt_tokens_a_step": _dist(prompt), "requests_a_step": _dist(rows, hist=True),
+               "prompt_tokens_a_request_a_step": _dist([p / n for p, n in zip(prompt, rows) if n])}
+        capped = [e.get("capped") for e in ls]
+        if any(k is not None for k in capped):
+            ks = [k or 0 for k in capped]
+            out["capped_log"] = {"lines_with_field": sum(1 for k in capped if k is not None),
+                                 "capped_steps": sum(1 for k in ks if k >= 1), "capped_requests": sum(ks),
+                                 "capped_requests_a_capped_step": _dist([k for k in ks if k >= 1])}
+        if threshold is not None:
+            cls = [step_cap_class(e, p, threshold) for e, p in zip(ls, prompt)]
+            exact = sum(1 for c, _ in cls if c == "capped")
+            und = sum(1 for c, _ in cls if c == "undecided")
+            out["threshold"] = {"T": threshold, "eligible_steps": sum(
+                1 for e in ls if (e.get("running") or 0) + (e.get("queue") or 0) > 1),
+                "steps_above_T": sum(1 for p in prompt if p > threshold),
+                "capped_exact": exact, "undecided": und, "not_capped_exact": len(ls) - exact - und,
+                "capped_steps_bounds": [exact, exact + und],
+                "capped_requests_bounds": [exact, sum(m for _, m in cls)]}
+        return out
+
+    res = {"rule": STEP_MAKEUP_RULE, "cap_rule": STEP_CAP_RULE if threshold is not None else None,
+           "window": [start, end], "seconds": seconds, "verify_rows": verify_rows, "ranks": [str(k) for k in ranks],
+           "per_rank": {str(k): block(by.get(k, []), 1) for k in ranks}, "all": block(lines, len(ranks))}
+    if mem:
+        check = {}
+        for k in ranks:
+            got = mem.get(k, [])
+            a = sorted((line_prompt_tokens(e, verify_rows), e.get("new_seq") or 0) for e in by.get(k, []))
+            b = sorted((r.get("extend_tokens") or 0, (r.get("reqs") or 0) - (r.get("decode_rows") or 0)) for r in got)
+            check[str(k)] = {"memory_steps": len(got), "line_steps": len(a),
+                             "memory_extend_tokens": sum(x for x, _ in b), "line_prompt_tokens": sum(x for x, _ in a),
+                             "equal": a == b}
+        res["memory_check"] = {"source": "MemoryStep records (--memory-log), kind prefill|mixed", "per_rank": check,
+                               "all_equal": all(v["equal"] for v in check.values())}
+    return res
+
+
+def render_step_makeup(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    out = [f"## {name} step makeup over {res['seconds']:.1f} s, verify rows {res['verify_rows']}",
+           "| rank | prefill-carrying steps | a second | prompt tokens a step mean / p10 / median / p90 / max | "
+           "requests a step mean / p10 / median / p90 / max | capped (log) steps / requests | "
+           "cap at T: exact / undecided -> steps bounds; requests bounds |", "|" + "---|" * 7]
+    for k, b in list(res["per_rank"].items()) + [("all", res["all"])]:
+        p, q = b["prompt_tokens_a_step"], b["requests_a_step"]
+        cl = b.get("capped_log")
+        th = b.get("threshold")
+        out.append(f"| {k} | {b['steps']} | {f(b['steps_per_s'], 3)} | {f(p['mean'])} / {f(p['p10'], 0)} / "
+                   f"{f(p['median'], 0)} / {f(p['p90'], 0)} / {f(p['max'], 0)} | {f(q['mean'], 2)} / {f(q['p10'], 0)} / "
+                   f"{f(q['median'], 0)} / {f(q['p90'], 0)} / {f(q['max'], 0)} | "
+                   + (f"{cl['capped_steps']} / {cl['capped_requests']}" if cl else "-") + " | "
+                   + (f"T={th['T']}: {th['capped_exact']} / {th['undecided']} -> {th['capped_steps_bounds']}; "
+                      f"{th['capped_requests_bounds']}" if th else "-") + " |")
+    out.append(f"requests a step, all ranks (#new-seq: count): {res['all']['requests_a_step']['hist']}")
+    mc = res.get("memory_check")
+    if mc:
+        out.append("MemoryStep check (extend tokens and rows per step, per rank, as multisets): " + (
+            "equal on every rank" if mc["all_equal"] else "DIFFERS: " + ", ".join(
+                f"rank {k} {v['memory_steps']}/{v['line_steps']} steps" for k, v in mc["per_rank"].items()
+                if not v["equal"])))
+    return "\n".join(out)
+
+
+def render_vllm_step_makeup(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    b2 = lambda v, d=1: "-" if not v else f"[{f(v[0], d)}, {f(v[1], d)}]"  # noqa: E731
+    out = [f"## {name} vLLM step makeup over {f(res['seconds'])} s, records above M = {res['min_tokens']:g} tokens "
+           "(prefill-completing steps: engine_logs.VLLM_STEP_MAKEUP_RULE)",
+           "| engine | steps (a second) | records above M (a second) | steps per such record | prompt tokens computed "
+           "| per record above M | record tokens mean bounds | p10 / median / p90 bounds | sum = computed + generated | "
+           "requests computed > T bounds | queue s p50 / p90 / p99 bounds | TTFT s p50 / p90 / p99 bounds |",
+           "|" + "---|" * 12]
+    for k, x in res["ranks"].items():
+        t = x.get("step_tokens_above_min_tokens_bucket_bounds") or {}
+        qs, ts = x.get("queue_s") or {}, x.get("ttft_s") or {}
+        out.append(f"| {k} | {x.get('steps')} ({f(x.get('steps_per_s'), 2)}) | {f(x.get('steps_above_min_tokens'), 0)} "
+                   f"({f(x.get('steps_above_min_tokens_per_s'), 3)}) | {f(x.get('steps_per_step_above_min_tokens'), 2)} | "
+                   f"{f(x.get('prompt_tokens_computed'), 0)} | {f(x.get('prompt_tokens_per_step_above_min_tokens'), 0)} | "
+                   f"{b2(x.get('step_tokens_above_min_tokens_mean_bounds'), 0)} | "
+                   + " / ".join(b2(t.get(q), 0) for q in ("p10", "p50", "p90")) + " | "
+                   f"{x.get('records_sum_is_computed_plus_generated', '-')} | "
+                   f"{b2(x.get('requests_computed_above_threshold_bounds'), 0)} | "
+                   + " / ".join(b2(qs.get(f"p{q}_bounds"), 2) for q in (50, 90, 99)) + " | "
+                   + " / ".join(b2(ts.get(f"p{q}_bounds"), 2) for q in (50, 90, 99)) + " |")
+    out += [f"not in vLLM's records: {k}: {v}" for k, v in res["missing"].items()]
+    return "\n".join(out)
+
+
+def step_makeup_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py step-makeup", description="what a prefill-carrying step holds, "
+                                 "per rank and all ranks: prompt tokens, requests with prompt tokens, capped steps "
+                                 "(#capped-req, or bounds at --threshold on an uncapped log); --engine vllm reads "
+                                 "vLLM's Prometheus histograms instead (engine_logs.vllm_step_makeup)")
+    ap.add_argument("log", nargs="?", help="TokenSpeed server log (not with --engine vllm)")
+    ap.add_argument("--window", help="START,END (ISO 8601; UTC without an offset); --engine vllm: the seconds only "
+                    "(default the export's phase span)")
+    ap.add_argument("--verify-rows", type=int, default=0,
+                    help="tokens a decode row feeds a step (1 + speculative tokens; DSpark 5 drafts: 6); default 0")
+    ap.add_argument("--threshold", type=int, metavar="T", help="the per-request cap's T (STEP_CAP_RULE)")
+    ap.add_argument("--no-memory", action="store_true", help="skip the MemoryStep comparison")
+    ap.add_argument("--server-metrics", metavar="EXPORT", help="--engine vllm: AIPerf's server_metrics_export.json")
+    ap.add_argument("--metrics-endpoint", help="--engine vllm: the scraped endpoint to keep (a substring)")
+    ap.add_argument("--prefill-step-min-tokens", type=float, default=2048.0, metavar="M",
+                    help="--engine vllm: iteration_tokens_total records above M tokens (a bucket edge) count as "
+                         "prefill-completing steps, a lower bound of the prefill-carrying ones when M >= max_num_seqs x "
+                         "(1 + speculative tokens) (default 2048, round 12's rule; DEP8's 160 x 6 = 960 needs M >= 1024)")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
+    ap.add_argument("--log-utc-offset", metavar="+HH:MM")
+    ap.add_argument("--run-record", metavar="RUN_JSON")
+    a = ap.parse_args(argv)
+    if a.threshold is not None and a.threshold < 1:
+        ap.error(f"--threshold {a.threshold}: expected a positive number of tokens")
+    if a.engine == "vllm":
+        import engine_logs
+        if not a.server_metrics or a.log:
+            ap.error("--engine vllm reads --server-metrics EXPORT and no LOG")
+        seconds = None
+        if a.window:
+            _, start, end = closed_window(ap, "w=" + a.window)
+            seconds = end - start
+        res = engine_logs.vllm_step_makeup(engine_logs.read_aiperf_server_metrics(a.server_metrics, a.metrics_endpoint),
+                                           a.threshold, a.prefill_step_min_tokens, seconds)
+        print(json.dumps(res, indent=1) if a.json else render_vllm_step_makeup(res, a.name))
+        return 0
+    if not a.log or not a.window or a.server_metrics:
+        ap.error("--engine tokenspeed needs LOG and --window (and no --server-metrics)")
+    a.decode_log_interval = 40
+    apply_record_time_zone(a, [a.log])
+    _, start, end = closed_window(ap, "step-makeup=" + a.window)
+    events = engine_events(a, [a.log])
+    memory = None if a.no_memory else load_memory_records([a.log])
+    res = step_makeup(events, start, end, a.verify_rows, a.threshold, memory)
+    print(json.dumps(res, indent=1) if a.json else render_step_makeup(res, a.name))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["step-makeup"]:
+        sys.exit(step_makeup_main(sys.argv[2:]))
     if sys.argv[1:2] == ["memory-dump"]:
         sys.exit(memory_dump_main(sys.argv[2:]))
     if sys.argv[1:2] == ["memory"]:

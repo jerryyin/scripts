@@ -3,7 +3,9 @@
 
 cut_aiperf_export.py SOURCE ENGINE OUT          write OUT: of SOURCE, the profiling phase's range, the target URL
                                                 and the KEEP metrics with the statistics engine_logs.metric_parts
-                                                reads (STATS; buckets only of BUCKETS)
+                                                reads (STATS; buckets only of BUCKETS); ENGINE sglang, vllm or
+                                                vllm-steps (engines 0 and 1 of the metrics engine_logs.vllm_step_makeup
+                                                reads; --check compares those engines' rows)
 cut_aiperf_export.py --check CUT FULL ENGINE    engine_logs.read_aiperf_server_metrics + metric_parts on CUT and
                                                 on FULL: every field the cut gives against the full's, the chosen
                                                 endpoint and (vLLM) the endpoint matching "32300"; exit 1 on a
@@ -23,9 +25,15 @@ KEEP = {  # metric: label filter (None: every series)
     "vllm": {"vllm:prompt_tokens_by_source": None, "vllm:spec_decode_num_drafts": None,
              "vllm:spec_decode_num_accepted_tokens": None, "vllm:iteration_tokens_total": None,
              "vllm:num_requests_running": None},
+    # batch_log.py step-makeup --engine vllm (engine_logs.vllm_step_makeup): two engines of a DEP8 hour
+    "vllm-steps": {name: ("engine", {"0", "1"}) for name in (
+        "vllm:iteration_tokens_total", "vllm:prompt_tokens_by_source", "vllm:generation_tokens",
+        "vllm:request_prefill_kv_computed_tokens", "vllm:request_queue_time_seconds",
+        "vllm:time_to_first_token_seconds")},
 }
 STATS = {"counter": ("total",), "histogram": ("count", "sum"), "gauge": ("avg", "p50", "p90", "max")}
-BUCKETS = {"vllm:iteration_tokens_total"}
+BUCKETS = {"vllm:iteration_tokens_total", "vllm:request_prefill_kv_computed_tokens", "vllm:request_queue_time_seconds",
+           "vllm:time_to_first_token_seconds"}
 DROP_LABELS = {"model_name", "engine_type", "moe_ep_rank", "pp_rank"}
 
 
@@ -94,6 +102,11 @@ def check(cut_path, full_path, engine):
 
     def fields(path):
         n = EL.read_aiperf_server_metrics(path)
+        if engine == "vllm-steps":  # the kept engines' rows of vllm_step_makeup (the cut has two engines, so no "all")
+            res = EL.vllm_step_makeup(n, threshold=8192, min_tokens=1024.0)
+            out = flat({r: res["ranks"][r] for r in ("0", "1")})
+            out["/endpoint"] = n["endpoint"]
+            return out
         parts = EL.metric_parts(n, engine)
         parts.pop("source")
         out = flat(parts)

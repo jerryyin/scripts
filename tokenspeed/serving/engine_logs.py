@@ -364,6 +364,57 @@ def prom_quantile(buckets, q):
     return bs[-2][0] if len(bs) > 1 else None
 
 
+def _cum_buckets(buckets):
+    """Cumulative buckets {le: count} as [(le, count)] sorted by le ('+Inf' as math.inf)."""
+    return sorted(((math.inf if k in ("+Inf", "inf", "Inf") else float(k)), float(v)) for k, v in buckets.items())
+
+
+def prom_quantile_bounds(buckets, q):
+    """The bucket that holds the q-quantile of a cumulative histogram: (lower edge, upper edge), the rank q x count
+    (Prometheus histogram_quantile's rank) falling in (lower, upper]; the upper edge is math.inf in the +Inf bucket and
+    the lower edge 0 in the first. None for an empty histogram. Exact bounds, where prom_quantile interpolates."""
+    bs = _cum_buckets(buckets)
+    if not bs or bs[-1][1] <= 0:
+        return None
+    rank, lo = q * bs[-1][1], 0.0
+    for le, c in bs:
+        if c >= rank and c > 0:
+            return (lo, le)
+        lo = le
+    return (lo, math.inf)
+
+
+def prom_count_above(buckets, x):
+    """Observations above x in a cumulative histogram: (lower, upper) bounds, equal when x is a bucket edge (the
+    count above the largest edge <= x is the upper bound, above the smallest edge >= x the lower)."""
+    bs = _cum_buckets(buckets)
+    if not bs:
+        return None
+    total = bs[-1][1]
+    below = [c for le, c in bs if le <= x]
+    above = [c for le, c in bs if le >= x]
+    return (total - (above[0] if above else total), total - (below[-1] if below else 0.0))
+
+
+def prom_sum_bounds_above(buckets, total_sum, x):
+    """Bounds of the summed values of the observations above the bucket edge x, from the histogram's exact sum less
+    the bounds of the observations at or below x (each in its bucket (lower, upper]): (lower, upper), or None when x
+    is not an edge."""
+    bs = _cum_buckets(buckets)
+    if not any(le == x for le, _ in bs):
+        return None
+    lo_sum = hi_sum = 0.0
+    prev_le, prev_c = 0.0, 0.0
+    for le, c in bs:
+        if le > x:
+            break
+        n = c - prev_c
+        lo_sum += n * prev_le
+        hi_sum += n * le
+        prev_le, prev_c = le, c
+    return (total_sum - hi_sum, total_sum - lo_sum)
+
+
 RANK_LABEL = {"sglang": "dp_rank", "vllm": "engine"}
 
 
@@ -505,6 +556,111 @@ def metric_parts(norm, engine):
         raise ValueError(f"metric_parts: engine {engine!r} has no Prometheus reader")
     return {"source": norm.get("source"), "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"),
             "ranks": {r: ranks[r] for r in sorted(ranks)}, "global": glob}
+
+
+# ------------------------------------------------------------------------------------- vLLM step makeup (batch_log)
+VLLM_STEP_MAKEUP_RULE = (
+    "vLLM records no per-step line here: per engine (DP rank) and pooled over engines ('all', its per-second rates per "
+    "engine), from the Prometheus histograms over the scraped window. iteration_tokens_total holds one record per "
+    "engine step, but its value is not the step's scheduled tokens: it is the computed (uncached) prompt tokens of the "
+    "requests whose prefill completed in that step, all their chunks at once, plus the tokens generated in it (its sum "
+    "equals prompt_tokens_by_source local_compute plus generation_tokens; records above the 32,768-token step budget "
+    "show it). A record above M tokens (--prefill-step-min-tokens, a bucket edge) is a step that completed a prefill "
+    "when M >= max_num_seqs x (1 + speculative tokens), the most a step can generate: their count is a lower bound of "
+    "the prefill-carrying steps (a step carrying only a middle chunk records no prompt token), so computed prompt "
+    "tokens / that count is an upper bound of the mean prompt tokens a prefill-carrying step (round 12's 27,511 read "
+    "M = 2048 as prefill steps). The records' own tokens above M are bounded from the histogram's exact sum "
+    "(prom_sum_bounds_above) and their p10/median/p90 by their buckets (prom_quantile_bounds). Requests with prompt "
+    "tokens a step and capped steps are not in these records. Requests whose computed prompt exceeds T "
+    "(request_prefill_kv_computed_tokens, bounds between bucket edges) are those a cap at T split when it applied. "
+    "Queue time (engine arrival to first scheduled) and TTFT (request_queue_time_seconds, "
+    "time_to_first_token_seconds) percentiles are bucket bounds beside histogram_quantile's estimate.")
+
+
+def vllm_step_makeup(norm, threshold=None, min_tokens=2048.0, seconds=None):
+    """VLLM_STEP_MAKEUP_RULE over read_aiperf_server_metrics(...) (or prom_snapshot_pair's form): per engine and "all"
+    the steps, steps/s per engine (seconds: the window, default the export's phase span), the records above
+    min_tokens (prefill-completing steps), prompt tokens computed and per such record, those records' token bounds,
+    the identity check (records' sum = computed prompt + generated tokens), computed prompt tokens per request above
+    threshold, and queue time / TTFT percentile bounds (p50, p90, p99)."""
+    if seconds is None and norm.get("phase_ns"):
+        seconds = (norm["phase_ns"]["end_ns"] - norm["phase_ns"]["start_ns"]) / 1e9
+    per = collections.defaultdict(dict)
+
+    def pool(name, by=None):
+        out = {}
+        for r, m in _by_rank(norm, name, "vllm", by).items():
+            out[r] = m
+        if out:
+            ss = [s for m in out.values() for s in m.values()]
+            if by is None:
+                out["all"] = {"": _sum_hists(ss) if ss and "buckets" in ss[0] else
+                              {"stats": {"total": sum(s["stats"].get("total") or 0 for s in ss)}}}
+        return out
+
+    it = pool("vllm:iteration_tokens_total")
+    engines = max(len([r for r in it if r != "all"]), 1)
+    for r, m in it.items():
+        div = engines if r == "all" else 1
+        s = m[""]; b = s.get("buckets") or {}; n = s["stats"].get("count") or 0
+        above = prom_count_above(b, min_tokens)
+        steps_above = above[0] if above and above[0] == above[1] else None
+        sb = prom_sum_bounds_above(b, s["stats"].get("sum") or 0.0, min_tokens)
+        tail = {}
+        if b and steps_above:
+            # the counted steps' buckets alone: the cumulative counts above min_tokens, shifted
+            bs = _cum_buckets(b); base = max([c for le, c in bs if le <= min_tokens], default=0.0)
+            sub = {("+Inf" if math.isinf(le) else str(le)): c - base for le, c in bs if le > min_tokens}
+            for q in (0.1, 0.5, 0.9):
+                lo, hi = prom_quantile_bounds(sub, q)
+                tail[f"p{int(q * 100)}"] = [max(lo, min_tokens), hi]
+        per[r].update({"steps": n, "steps_per_s": n / seconds / div if seconds and n else None,
+                       "records_sum": s["stats"].get("sum"),
+                       "steps_above_min_tokens": steps_above,
+                       "steps_above_min_tokens_per_s": steps_above / seconds / div if seconds and steps_above else None,
+                       "steps_per_step_above_min_tokens": n / steps_above if steps_above else None,
+                       "step_tokens_above_min_tokens_mean_bounds": [sb[0] / steps_above, sb[1] / steps_above]
+                       if sb and steps_above else None,
+                       "step_tokens_above_min_tokens_bucket_bounds": tail or None,
+                       "step_tokens_buckets": dict(b)})
+    src = pool("vllm:prompt_tokens_by_source", "source")
+    comp = {}
+    for r, m in src.items():
+        comp[r] = (m.get("local_compute") or {}).get("stats", {}).get("total")
+    if comp:
+        comp["all"] = sum(v or 0 for v in comp.values())
+    gen = pool("vllm:generation_tokens")
+    for r, v in comp.items():
+        x = per[r]
+        x["prompt_tokens_computed"] = v
+        g = ((gen.get(r) or {}).get("") or {}).get("stats", {}).get("total")
+        x["generation_tokens"] = g
+        x["records_sum_is_computed_plus_generated"] = (x.get("records_sum") is not None and v is not None
+                                                       and g is not None and abs(x["records_sum"] - v - g) < 0.5)
+        x["prompt_tokens_per_step_above_min_tokens"] = (v / x["steps_above_min_tokens"]
+                                                         if v is not None and x.get("steps_above_min_tokens") else None)
+    req = pool("vllm:request_prefill_kv_computed_tokens")
+    for r, m in req.items():
+        s = m[""]; b = s.get("buckets") or {}
+        per[r]["requests"] = s["stats"].get("count")
+        per[r]["computed_prompt_tokens_per_request_mean"] = ((s["stats"].get("sum") or 0) / s["stats"]["count"]
+                                                             if s["stats"].get("count") else None)
+        if threshold is not None:
+            per[r]["requests_computed_above_threshold_bounds"] = prom_count_above(b, threshold)
+    for name, key in (("vllm:request_queue_time_seconds", "queue_s"), ("vllm:time_to_first_token_seconds", "ttft_s")):
+        for r, m in pool(name).items():
+            s = m[""]; b = s.get("buckets") or {}; n = s["stats"].get("count") or 0
+            per[r][key] = {"n": n, "mean": (s["stats"].get("sum") or 0) / n if n else None,
+                           **{f"p{int(q * 100)}_bounds": prom_quantile_bounds(b, q) for q in (0.5, 0.9, 0.99)},
+                           **{f"p{int(q * 100)}_estimate": prom_quantile(b, q) for q in (0.5, 0.9, 0.99)}}
+    return {"engine": "vllm", "rule": VLLM_STEP_MAKEUP_RULE, "source": norm.get("source"), "path": norm.get("path"),
+            "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"), "seconds": seconds,
+            "min_tokens": min_tokens, "threshold": threshold,
+            "missing": {"requests_with_prompt_tokens_a_step": "no per-step record: iteration_tokens_total counts "
+                        "tokens, not requests (vLLM's --enable-logging-iteration-details would give it)",
+                        "capped_steps": "no per-step record of the long_prefill_token_threshold cut (the cap is "
+                        "always on in vLLM's recipe; only requests whose computed prompt exceeds T are bounded)"},
+            "ranks": {r: per[r] for r in sorted(per, key=lambda k: (k == "all", k))}}
 
 
 # ----------------------------------------------------------------------------------------- the parts and their source
