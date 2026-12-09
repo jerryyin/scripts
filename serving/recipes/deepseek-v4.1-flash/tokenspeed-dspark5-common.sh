@@ -18,8 +18,9 @@
 # recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
 # variants (RECIPE_GPU_MEMORY_UTILIZATION, RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
 # RECIPE_PYTORCH_ALLOC_CONF; recipe_apply_memory_variant, its own header group, and their items in
-# recipe_json) and the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
-# group; no item in recipe_json),
+# recipe_json), the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
+# group; no item in recipe_json) and the per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD; the last flag
+# and item of recipe_apply_scheduler_variant, documented with the scheduler variants),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -143,6 +144,15 @@
 #   RECIPE_DECODE_LOG_INTERVAL default | N -> --decode-log-interval N (int, default 40): a decode
 #                          batch line every N decode rounds (diagnostic; the engine reads it as u64,
 #                          tokenspeed-engine/crates/ts-host BatchLogConfig decode_log_interval)
+#   RECIPE_LONG_PREFILL_TOKEN_THRESHOLD default | N (toolkit port only) -> --long-prefill-token-threshold N
+#                          (int, server default 0 = off): at most N prompt tokens of one request in a step while more
+#                          than one request is running or waiting, applied to running requests' next chunks and to
+#                          new admissions alike (vLLM's long_prefill_token_threshold; InferenceX's DeepSeek V4.1
+#                          vLLM recipe serves 8192 under a 32768-token step). With N set the server's Prefill/Mix
+#                          batch lines end with ", #capped-req: K" (requests the cap shortened in that step; read by
+#                          tokenspeed/serving/batch_log.py step-makeup). N <= the step budget (the resolved
+#                          RECIPE_PREFILL_CHUNK): a larger N never caps. Named long_prefill_threshold=N, the last
+#                          scheduler item; needs a TokenSpeed build that has the flag (the server refuses it otherwise)
 #   Prefill-graph variants (how a prefill round launches its forward; every layout applies them
 #   identically, after its layout flags). Unset (the default) keeps the baseline's
 #   --disable-prefill-graph, so the argv is unchanged; a set value is named in variant and variant_id
@@ -773,6 +783,18 @@ recipe_apply_scheduler_variant() {
   if [[ "${logn}" != default ]]; then
     flags+=(--decode-log-interval "${logn}")
     RECIPE_VARIANT_SCHED+=("decode_log_interval=${logn}")
+  fi
+  # the per-request prefill cap (toolkit port only; see the header)
+  local cap="${RECIPE_LONG_PREFILL_TOKEN_THRESHOLD:-default}"
+  if [[ "${cap}" != default ]]; then
+    [[ ! "${cap}" =~ ^0+$ ]] ||
+      recipe_die "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=${cap}: 0 is the server's off; leave the variable unset (default) instead"
+    [[ "${cap}" =~ ^[1-9][0-9]*$ ]] ||
+      recipe_die "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=${cap}: expected 'default' or a positive integer (prompt tokens of one request a step)"
+    ((cap <= RECIPE_VARIANT_CHUNK)) ||
+      recipe_die "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=${cap} > the step budget ${RECIPE_VARIANT_CHUNK} (RECIPE_PREFILL_CHUNK): a cap above the step never caps"
+    flags+=(--long-prefill-token-threshold "${cap}")
+    RECIPE_VARIANT_SCHED+=("long_prefill_threshold=${cap}")
   fi
   ((${#flags[@]} == 0)) || recipe_insert_after --chunked-prefill-size "${flags[@]}"
 }
