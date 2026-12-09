@@ -1031,6 +1031,8 @@ def test_prefix_misses_pool_timeline_and_pool_state_split() -> None:
     assert abs(m["0"]["resident_max"] - 1.0) < 1e-12 and m["1"]["active_tokens_mean"] == 2000
     assert m["0"]["resident_tokens_mean"] is None and m["0"]["cached_only_tokens_mean"] is None  # the fixture has no such gauge
     assert p["metrics"]["totals"]["cache_releases"] == {"0": {"tier=device/group=1/unit=parents": 7.0}, "1": {"tier=device/group=1/unit=parents": 9.0}}
+    assert m["0"]["parent_releases"]["tier=device/group=1"] == {"parents_in_window": 7.0, "first_release_offset_s": 100.0}
+    assert m["1"]["parent_releases"]["tier=device/group=1"] == {"parents_in_window": 9.0, "first_release_offset_s": 195.0}
     d0 = p["decode_pages"]["0"]
     assert (d0["lines_total"], d0["pool_pages"], d0["first_full_offset_s"]) == (2, 1000, 190.0) and abs(d0["resident_max"] - 0.995) < 1e-12
     assert p["decode_pages"]["1"]["first_full_utc"] is None
@@ -1042,6 +1044,8 @@ def test_prefix_misses_pool_timeline_and_pool_state_split() -> None:
     assert (s0["requests"], s1["requests"]) == (7, 2) and s0["requests"] + s1["requests"] == 9
     assert s0["recomputed_tokens"] + s1["recomputed_tokens"] == 174400
     assert s0["near_zero_tokens"] == 20744 and s1["first_tokens"] == 10000 and s0["ranks"]["0"]["full_fraction"] > 0.38
+    assert s0["parent_releases"] == {"0": {"tier=device/group=1": 7.0}, "1": {"tier=device/group=1": 0.0}}
+    assert s1["parent_releases"] == {"0": {"tier=device/group=1": 0.0}, "1": {"tier=device/group=1": 9.0}}
     assert s1["ranks"]["0"]["full_fraction"] == 1.0 and s1["ranks"]["1"]["full_fraction"] > 0.77
 
 

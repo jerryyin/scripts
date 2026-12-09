@@ -2369,14 +2369,22 @@ def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
 def aiperf_server_metrics(path):
     """The pool gauges and counters of AIPerf's server_metrics_export.json (the server's /metrics, one fetch per ~0.33 s,
     1 s time slices): {"phases": {"warmup" | "profiling": {gauge: {rank: [(start_ns, avg, max), ...]}}},
-    "totals": {counter: {rank: {"group/unit" or "": total}}} (profiling phase), "ranges": {phase: (start_ns, end_ns)}}."""
+    "totals": {counter: {rank: {"tier/group/unit": total}}} (profiling phase), "ranges": {phase: (start_ns, end_ns)},
+    "releases": {rank: {"tier/group": [(start_ns, parents released in that second), ...]}} (cache_releases, unit parents, warm-up
+    then profiling)}."""
     import json
     with open(path) as fh:
         d = json.load(fh)
     prefix = "tokenspeed:"
-    out = {"phases": {}, "totals": {}, "ranges": {}}
+    out = {"phases": {}, "totals": {}, "ranges": {}, "releases": {}}
     for phase, key in (("profiling", "metrics"), ("warmup", "warmup_metrics")):
         m = d.get(key) or {}
+        for s in (m.get(prefix + "cache_releases") or {}).get("series", []):
+            lab = s["labels"]
+            if lab.get("unit") == "parents":
+                out["releases"].setdefault(int(lab.get("dp_rank", 0)), {}).setdefault(
+                    "/".join(f"{k}={lab[k]}" for k in ("tier", "group") if k in lab), []).extend(
+                    (x["start_ns"], x.get("total") or 0) for x in s.get("timeslices", []))
         out["phases"][phase] = {}
         for g in POOL_GAUGES:
             ser = (m.get(prefix + g) or {}).get("series", [])
@@ -2407,13 +2415,15 @@ def decode_pool_samples(events):
 
 
 def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL):
-    """The KV pool against the misses. cache_profile: the server's `Cache profile:` lines (one per rank: pool parents =
-    pages, P = tokens per page, token_capacity). decode_pages: per rank the Decode lines' pages. metrics (the AIPerf
+    """The KV pool against the misses. cache_profile: the server's `Cache profile:` lines (one per rank: pool parents,
+    P = the prefix-cache granularity in tokens, token_capacity in tokens). decode_pages: per rank the Decode lines' pages. metrics (the AIPerf
     server_metrics_export.json, when present): per rank the resident (active + reclaimable cached) fraction of the pool
     over warm-up + profiling (mean, p50, max of the 1 s slices' averages, the seconds whose slice max reached `full`, the
     first such second as UTC and as an offset from the window start, which is negative in the warm-up), the active
-    tokens' mean and max, and the counters' totals (cache_releases by tier/group/unit: pages and slots the pool released,
-    request teardown included; there is no eviction counter). slices: the window in `slices` equal parts: per part the
+    tokens' mean and max, the counters' totals (cache_releases by tier/group/unit: pages and slots the pool released,
+    request teardown included; there is no eviction counter) and per group the parents released (parent_releases:
+    in the window, and the first second one was, as an offset from the window start; a group whose parents are only
+    released when the prefix cache gives them up shows when eviction began). slices: the window in `slices` equal parts: per part the
     counted requests' class tokens, hit, the ranks' resident mean/max and the fraction of seconds a rank was full.
     by_pool_state: the counted requests split by whether any rank's 1 s slice holding the request's start second was full."""
     start, end = window
@@ -2467,6 +2477,14 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
             mm[str(rank)]["resident_tokens_mean"] = statistics.fmean(rt) if rt else None
             mm[str(rank)]["cached_only_tokens_mean"] = (mm[str(rank)]["resident_tokens_mean"] - mm[str(rank)]["active_tokens_mean"]
                                                         if rt else None)
+        for rank, groups in sorted(metrics.get("releases", {}).items()):
+            rel = {}
+            for g, series in sorted(groups.items()):
+                series = sorted(series)
+                first = next((x[0] for x in series if x[1] > 0), None)
+                rel[g] = {"parents_in_window": sum(x[1] for x in series if start * 1e9 <= x[0] < end * 1e9),
+                          "first_release_offset_s": None if first is None else first / 1e9 - start}
+            mm.setdefault(str(rank), {})["parent_releases"] = rel
         out["metrics"] = {"ranks": mm, "totals": metrics["totals"]}
     import bisect
     starts = {rank: [x[0] for x in s] for rank, s in per_rank_bins.items()}
@@ -2511,6 +2529,10 @@ def miss_pool(rows, events, logs_lines, window, metrics, slices, full=MISS_FULL)
             row["ranks"][str(rank)] = {"resident_mean": statistics.fmean(avgs) if avgs else None,
                                        "resident_max": max((x[2] for x in w if x[2] is not None), default=None),
                                        "full_fraction": sum(1 for x in w if x[2] is not None and x[2] >= full) / len(w) if w else None}
+        if metrics:
+            row["parent_releases"] = {str(rank): {g: sum(x[1] for x in series if a * 1e9 <= x[0] < b * 1e9)
+                                                  for g, series in sorted(groups.items())}
+                                      for rank, groups in sorted(metrics.get("releases", {}).items())}
         for rank, smp in sorted(samples.items()):
             w = [(s[1] + s[2]) / s[3] for s in smp if a <= s[0] < b]
             row.setdefault("decode_pages", {})[str(rank)] = {"lines": len(w), "resident_max": max(w, default=None)}
@@ -2576,7 +2598,8 @@ def render_prefix_misses(res):
     rows.append(f"  inferred rank change (near_zero + partial_tail_lost) / later turns: {ir['near_zero']} + {ir['partial_tail_lost']} "
                 f"of {ir['later_turns']} = {pct(ir['moved_fraction'])} %")
     p = res["pool"]
-    rows.append("POOL cache_profile: " + "; ".join(f"pages {c['pool_pages']} x {c['page_tokens']} tokens" for c in p["cache_profile"]))
+    rows.append("POOL cache_profile: " + "; ".join(f"parents {c['pool_pages']} (token_capacity {c['token_capacity']}, P={c['page_tokens']})"
+                                                   for c in p["cache_profile"]))
     for r, v in p["decode_pages"].items():
         rows.append(f"  rank {r} Decode lines {v['lines_total']} ({v['lines_in_window']} in window): resident max {pct(v['resident_max'])} %, "
                     f"first >= {100 * p['full_threshold']:g} % {v['first_full_utc']} (offset {v['first_full_offset_s']})")
@@ -2588,6 +2611,12 @@ def render_prefix_misses(res):
                         f"active tokens mean {v['active_tokens_mean']:.0f} max {v['active_tokens_max']}, resident tokens mean "
                         f"{'n/a' if v['resident_tokens_mean'] is None else format(v['resident_tokens_mean'], '.0f')} (cached only "
                         f"{'n/a' if v['cached_only_tokens_mean'] is None else format(v['cached_only_tokens_mean'], '.0f')})")
+        for r, v in p["metrics"]["ranks"].items():
+            rel = v.get("parent_releases") or {}
+            if rel:
+                rows.append(f"  rank {r} parents released in the window (first second, offset from the window start): " + ", ".join(
+                    f"{g.split('/')[-1]} {x['parents_in_window']:.0f} ({'never' if x['first_release_offset_s'] is None else round(x['first_release_offset_s'])})"
+                    for g, x in rel.items()))
         for r, d in sorted(p["metrics"]["totals"].get("cache_releases", {}).items()):
             rows.append(f"  rank {r} cache_releases " + ", ".join(f"{k}={v:.0f}" for k, v in sorted(d.items())))
     else:
@@ -2603,9 +2632,11 @@ def render_prefix_misses(res):
     for s in p["slices"]:
         rk = " ".join(f"r{r}: mean {pct(v['resident_mean'])} max {pct(v['resident_max'])} full {pct(v['full_fraction'])}"
                       for r, v in s["ranks"].items())
+        pr = s.get("parent_releases") or {}
+        rel = " ".join(f"r{r} releases g1/g2 {g.get('tier=device/group=1', 0):.0f}/{g.get('tier=device/group=2', 0):.0f}" for r, g in pr.items())
         rows.append(f"slice {s['index']} {s['start_utc']} .. {s['end_utc']}: requests {s['requests']} hit {pct(s['hit'])} % recomputed "
                     f"{s['recomputed_tokens']} (first {s['first_tokens']}, near_zero {s['near_zero_tokens']}, partial_tail_lost "
-                    f"{s['partial_tail_lost_tokens']}, partial_complete {s['partial_complete_tokens']}; reprefill {s['reprefill_tokens']}) {rk}")
+                    f"{s['partial_tail_lost_tokens']}, partial_complete {s['partial_complete_tokens']}; reprefill {s['reprefill_tokens']}) {rk} {rel}")
     return "\n".join(rows)
 
 

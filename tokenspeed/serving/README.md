@@ -83,7 +83,9 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   the previous turn's rank) as the join's false-change count; `inferred_rank_change` is the share of later turns that lost
   their tail or their prefix. **Pool:** the `Cache profile` pages, the Decode lines' `#pages(active/cached/total)` per rank,
   and from `server_metrics_export.json` per rank the resident (active + reclaimable cached) fraction of the pool (mean, p50, max,
-  seconds at or above 99 %, first time full), the active and resident tokens, the `cache_releases` totals (no eviction counter exists),
+  seconds at or above 99 %, first time full), the active and resident tokens, the `cache_releases` totals and, per group, the
+  parents released in the window and in each slice with the first second one was (no eviction counter exists; a group whose parents
+  are released only when the prefix cache gives them up, TokenSpeed's global-KV groups 1 and 2 on DeepSeek V4.1, shows when eviction began),
   the requests split by whether any rank's 1 s slice at their start was full, and `--slices K` (default 6) equal parts of the
   window with their class tokens and the ranks' resident mean/max/full fraction.
 - `line-gaps THRESHOLD_S LOG... [--window START,END] [--summary S[,S...]]` lists per log and rank every gap

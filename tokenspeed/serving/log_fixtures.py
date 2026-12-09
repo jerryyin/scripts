@@ -237,7 +237,7 @@ def prefix_misses_hour(T):
     0.5 s after) plus an errored profiling record (not counted) and a record without server lines (unjoined). Pool: two
     `Cache profile` lines (1000 pages of 256 tokens), Decode lines with #pages (rank 0 full at T+300) and a
     server_metrics_export.json (1 s slices over T..T+420: warm-up T..T+110 at 30 %, rank 0 resident 50 % then 100 % from
-    T+205, rank 1 100 % from T+300; cache_releases counters). Returns (log lines, AIPerf records, metrics dict, truth)."""
+    T+205, rank 1 100 % from T+300; cache_releases counters: rank 0 releases 7 group-1 parents at T+210..216, rank 1 9 at T+305..313). Returns (log lines, AIPerf records, metrics dict, truth)."""
     ns = lambda t: int(round(t * 1e9))  # noqa: E731
     lines, recs = [], []
     lines.append("[ts] [2027-01-15 07:59:00 ATTN TP RANK 0] Cache profile: parent_bytes=3225600, P=256, parents=1000, "
@@ -278,8 +278,10 @@ def prefix_misses_hour(T):
                "metrics": {**gauge("tokenspeed:kv_cache_resident_usage_perc", r0, r1, 110, 420),
                            **gauge("tokenspeed:num_used_tokens", lambda k: 1000, lambda k: 2000, 110, 420),
                            "tokenspeed:cache_releases": {"series": [
-                               {"labels": {"dp_rank": "0", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 7.0}},
-                               {"labels": {"dp_rank": "1", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 9.0}}]}},
+                               {"labels": {"dp_rank": "0", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 7.0},
+                                "timeslices": [{"start_ns": ns(T + k), "end_ns": ns(T + k + 1), "total": 1.0} for k in range(210, 217)]},
+                               {"labels": {"dp_rank": "1", "group": "1", "tier": "device", "unit": "parents"}, "stats": {"total": 9.0},
+                                "timeslices": [{"start_ns": ns(T + k), "end_ns": ns(T + k + 1), "total": 1.0} for k in range(305, 314)]}]}},
                "warmup_metrics": gauge("tokenspeed:kv_cache_resident_usage_perc", r0, r1, 0, 110)}
     return lines, recs, metrics, {"window": (T + 110, T + 420)}
 
