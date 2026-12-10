@@ -60,6 +60,11 @@ of the traced rank-time, and the last engine's excess over the reference at its 
 with a negative "concurrent kernels' overlap (minus)" row (kernel time minus GPU busy time: kernels on concurrent streams,
 added to a --trace-json saved without it) so the rows add up to the wall; --group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
 FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--compare-json the result).
+Every later side's excess is also split into decode and prefill shares (excess_by_side). --compare-windows re-aggregates
+the last side's full --trace-json one window at a time against the reference (compare_windows: per part the per-window
+excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
+part of the last side holds or changed against side PREV (compare_verdict: |change| within max(window SD or range,
+--verdict-min-pp) and the same rank among the top three).
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
 own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
@@ -1970,6 +1975,18 @@ def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None):
             exc += (b["prefill_ms_per_1k_prefill"] - a["prefill_ms_per_1k_prefill"]) * x["pre_tok"] / 1e3
         row["excess_gpu_ms"] = exc
         row["excess_share"] = exc / x["wall"] if x["wall"] else None
+        # every later side's excess over the reference at its own work, split into decode and prefill (the comment's
+        # columns): decode = (S - REF) ms per 1k output x S's output tokens, prefill likewise, each / S's rank-time
+        row["excess_by_side"] = {}
+        for d in data[1:]:
+            s = row[d["label"]]
+            dec = ((s["decode_ms_per_1k_output"] - a["decode_ms_per_1k_output"]) * d["out"] / 1e3
+                   if a["decode_ms_per_1k_output"] is not None and s["decode_ms_per_1k_output"] is not None else 0.0)
+            pre = ((s["prefill_ms_per_1k_prefill"] - a["prefill_ms_per_1k_prefill"]) * d["pre_tok"] / 1e3
+                   if a["prefill_ms_per_1k_prefill"] is not None and s["prefill_ms_per_1k_prefill"] is not None else 0.0)
+            row["excess_by_side"][d["label"]] = dict(
+                decode_share=dec / d["wall"] if d["wall"] else None, prefill_share=pre / d["wall"] if d["wall"] else None,
+                share=(dec + pre) / d["wall"] if d["wall"] else None)
         row["floor_decode_ms_per_1k_output"] = fl(floor_decode, k)
         row["floor_prefill_ms_per_1k_prefill"] = fl(floor_prefill, k)
         out.append(row)
@@ -1997,6 +2014,115 @@ def compare_markdown(cmp):
     for s in cmp["sides"]:
         L.append(f"{s['label']}: windows {s['windows']}, work source {s['work_source']}, {s['out']:.0f} output tokens, "
                  f"{s['pre_tok']:.0f} computed prefill tokens, traced rank-time {s['wall']:.0f} ms")
+    return L
+
+
+def compare_windows(sides, groups=None):
+    """--compare-windows: the last side's excess share per part in each of its aggregate's windows alone. The last
+    side must be a full --trace-json (its "windows"); each window is re-aggregated (trace_aggregate, the same work
+    source; client-log: AgentX output tokens and the log's computed prefill tokens of that window) and compared with the
+    reference's whole aggregate (compare_traces). A window without a decode-only step has no decode / prefill split
+    and is listed as skipped. Per part (and the total over every part): the per-window excess shares, their mean,
+    population SD, min, max and range: the window-to-window spread a whole-trace value is judged with."""
+    label, res = sides[-1]
+    ag0 = res.get("aggregate") or {}
+    if "windows" not in res or not isinstance(res["windows"], list):
+        raise ValueError(f"{label}: --compare-windows needs a full --trace-json (with its windows)")
+    src = ag0.get("work_source", "trace")
+    if src != "client-log":
+        raise ValueError(f"{label}: --compare-windows needs a --work-source client-log aggregate (got {src})")
+    vals, used, skipped = defaultdict(dict), [], []
+    for w in ag0["windows"]:
+        ag = trace_aggregate(res, None, {w})
+        ag["work_source"] = src
+        ag["attribution"] = trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+        if not ag["attribution"]:
+            skipped.append(w)
+            continue
+        used.append(w)
+        cmp = compare_traces([sides[0], (f"{label}@{w}", {"aggregate": ag})], groups)
+        tot = dict(share=0.0, decode_share=0.0, prefill_share=0.0)
+        for r in cmp["rows"]:
+            e = r["excess_by_side"][f"{label}@{w}"]
+            vals[r["part"]][w] = e
+            for k in tot:
+                tot[k] += e[k] or 0.0
+        vals[TOTAL_ROW][w] = tot
+
+    def stats(xs):
+        if not xs:
+            return dict(n=0, mean=None, sd=None, min=None, max=None, range=None)
+        m = sum(xs) / len(xs)
+        return dict(n=len(xs), mean=m, sd=(sum((x - m) ** 2 for x in xs) / len(xs)) ** 0.5, min=min(xs), max=max(xs),
+                    range=max(xs) - min(xs))
+    parts = {}
+    for p, byw in vals.items():
+        parts[p] = dict(per_window={str(w): v for w, v in byw.items()},
+                        **{k: stats([v[k] for v in byw.values() if v[k] is not None])
+                           for k in ("share", "decode_share", "prefill_share")})
+    return dict(engine=label, reference=sides[0][0], windows=used, skipped=skipped, parts=parts)
+
+
+TOTAL_ROW = "total (every part)"
+
+
+def compare_windows_markdown(cw):
+    f = lambda v: "-" if v is None else f"{100 * v:.1f}"
+    L = [f"{cw['engine']} against {cw['reference']}, one window at a time: windows {cw['windows']}"
+         + (f"; skipped (no decode-only step) {cw['skipped']}" if cw["skipped"] else ""), "",
+         "| part | mean excess share % | SD (pp) | min % | max % | range (pp) | " + " | ".join(f"w{w}" for w in cw["windows"]) + " |",
+         "|---|---|---|---|---|---|" + "---|" * len(cw["windows"])]
+    order = sorted(cw["parts"], key=lambda p: (p == TOTAL_ROW, -(cw["parts"][p]["share"]["mean"] or 0.0)))
+    for p in order:
+        s = cw["parts"][p]["share"]
+        pw = cw["parts"][p]["per_window"]
+        L.append(f"| {p} | {f(s['mean'])} | {f(s['sd'])} | {f(s['min'])} | {f(s['max'])} | {f(s['range'])} | "
+                 + " | ".join(f((pw.get(str(w)) or {}).get("share")) for w in cw["windows"]) + " |")
+    return L
+
+
+def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
+    """--compare-verdict: each part's excess share in side `last` against side `prev` (both over the same reference,
+    compare_traces' excess_by_side): holds when |last - prev| <= max(the part's window-to-window spread in `last`
+    (compare_windows' SD, or its range with spread="range"), min_pp percentage points) and its rank among the top
+    `top` parts (by excess share; None below them) is the same on both sides; changed otherwise. The total over every
+    part is judged by the first rule alone."""
+    rows = cmp["rows"]
+    rank = lambda lab: {r["part"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -(r["excess_by_side"][lab]["share"] or 0.0)))
+                        if i < top}
+    rp, rl = rank(prev), rank(last)
+    out = []
+    for r in rows + [None]:
+        if r is None:
+            p = TOTAL_ROW
+            a = {k: sum((x["excess_by_side"][prev][k] or 0.0) for x in rows) for k in ("decode_share", "prefill_share", "share")}
+            b = {k: sum((x["excess_by_side"][last][k] or 0.0) for x in rows) for k in ("decode_share", "prefill_share", "share")}
+        else:
+            p, a, b = r["part"], r["excess_by_side"][prev], r["excess_by_side"][last]
+        sp = ((cw["parts"].get(p) or {}).get("share") or {}).get(spread) if cw else None
+        tol = max(sp or 0.0, min_pp / 100.0)
+        d = (b["share"] or 0.0) - (a["share"] or 0.0)
+        same_rank = True if r is None else rp.get(p) == rl.get(p)
+        out.append(dict(part=p, prev=a, last=b, delta=d, spread=sp, tolerance=tol, rank_prev=None if r is None else rp.get(p),
+                        rank_last=None if r is None else rl.get(p), within=abs(d) <= tol, same_rank=same_rank,
+                        verdict="holds" if abs(d) <= tol and same_rank else "changed"))
+    out.sort(key=lambda v: (v["part"] == TOTAL_ROW, -(v["last"]["share"] or 0.0)))
+    return dict(prev=prev, last=last, min_pp=min_pp, spread=spread, top=top, rows=out)
+
+
+def compare_verdict_markdown(v):
+    f = lambda x: "-" if x is None else f"{100 * x:.1f}"
+    L = [f"{v['last']} against {v['prev']}: holds = |change| within max(window {v['spread']}, {v['min_pp']} pp) and the "
+         f"same rank among the top {v['top']}", "",
+         f"| part | {v['prev']} decode / prefill / total % | {v['last']} decode / prefill / total % | change (pp) | "
+         f"window {v['spread']} (pp) | tolerance (pp) | rank {v['prev']} / {v['last']} | verdict |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in v["rows"]:
+        a, b = r["prev"], r["last"]
+        L.append(f"| {r['part']} | {f(a['decode_share'])} / {f(a['prefill_share'])} / {f(a['share'])} | "
+                 f"{f(b['decode_share'])} / {f(b['prefill_share'])} / {f(b['share'])} | {100 * r['delta']:+.1f} | "
+                 f"{f(r['spread'])} | {100 * r['tolerance']:.1f} | {r['rank_prev'] or '-'} / {r['rank_last'] or '-'} | "
+                 f"**{r['verdict']}** |")
     return L
 
 
@@ -2559,6 +2685,17 @@ def main():
                     help="--compare-traces: decode_floor.py --extend-tokens --out-json and its new tokens per rank: "
                     "floor ms per 1k computed prefill tokens per part")
     ap.add_argument("--compare-json", help="--compare-traces: result JSON")
+    ap.add_argument("--compare-windows", action="store_true",
+                    help="--compare-traces: also the last side's excess share per part in each of its windows alone "
+                    "(compare_windows; the last side a full --trace-json with --work-source client-log): the "
+                    "window-to-window spread (SD, range) of every part and of the total")
+    ap.add_argument("--compare-verdict", metavar="PREV",
+                    help="--compare-traces with --compare-windows: judge each part of the last side against side PREV "
+                    "(compare_verdict): holds when the change in its excess share is within max(the last side's window "
+                    "spread, --verdict-min-pp) and its rank among the top three is unchanged, else changed")
+    ap.add_argument("--verdict-min-pp", type=float, default=2.0, help="--compare-verdict: least tolerance (pp)")
+    ap.add_argument("--verdict-spread", choices=("sd", "range"), default="sd",
+                    help="--compare-verdict: the window spread used (population SD, default, or max - min)")
     ap.add_argument("--compare-steps", metavar="TYPE=SHARE,...",
                     help="--compare-traces: also per rank-step of each step type (compare_steps): every side's GPU ms "
                     "per part per decode-only and prefill-carrying step, each later side's excess over the first's cost "
@@ -2643,6 +2780,18 @@ def main():
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
             cmp["steps"] = compare_steps(sides, shares, groups, floors)
             out += ["", "## per rank-step by step type (compare_steps)", ""] + compare_steps_markdown(cmp["steps"])
+        if a.compare_verdict and not a.compare_windows:
+            ap.error("--compare-verdict needs --compare-windows")
+        if a.compare_windows:
+            cmp["windows_excess"] = compare_windows(sides, groups)
+            out += ["", "## the last side's excess share per window (compare_windows)", ""]
+            out += compare_windows_markdown(cmp["windows_excess"])
+        if a.compare_verdict:
+            if a.compare_verdict not in [s_[0] for s_ in sides[1:-1]]:
+                ap.error(f"--compare-verdict {a.compare_verdict}: not a side between the reference and the last")
+            cmp["verdict"] = compare_verdict(cmp, cmp["windows_excess"], a.compare_verdict, sides[-1][0],
+                                             a.verdict_min_pp, a.verdict_spread)
+            out += ["", "## holds or changed (compare_verdict)", ""] + compare_verdict_markdown(cmp["verdict"])
         if a.compare_json:
             json.dump(cmp, open(a.compare_json, "w"), indent=1)
         print("\n".join(out))

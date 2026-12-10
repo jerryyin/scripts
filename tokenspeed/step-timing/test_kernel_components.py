@@ -1538,6 +1538,62 @@ def test_part_tables_show_the_traced_lds_as_static_and_the_joined_total():
             assert "Ns is the trace's static LDS only (dynamic not traced" in md
 
 
+def _windows_side(windows):
+    """A --trace-json-like result: windows = [(index, output_tokens, prefill_tokens, {type: (steps, wall, {part: ms})})]
+    on one agent, aggregated over the profiling phase with --work-source client-log."""
+    ws = []
+    for i, out, pre, types in windows:
+        by = {t: dict(steps=n, wall_ms=wall, busy_ms=wall, idle_ms=0.0, kernel_ms=sum(parts.values()), parts=dict(parts))
+              for t, (n, wall, parts) in types.items()}
+        ws.append(dict(agent="Agent 1", window_index=i, steps_span_s=1.0, by_type=by, symbols={},
+                       aiperf=dict(output_tokens=out, output_tokens_by_phase={"profiling": out}),
+                       rounds={"0": dict(prefill_tokens_est=pre)}))
+    res = {"windows": ws}
+    ag = res["aggregate"] = kc.trace_aggregate(res, "profiling")
+    ag["work_source"] = "client-log"
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+    return res
+
+
+def test_compare_windows_and_verdict():
+    """--compare-windows: the last side's excess share per part in each window alone (a window without a decode-only
+    step skipped), with SD and range; --compare-verdict: holds within max(window SD, min pp) at the same top-3 rank."""
+    ref = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"a": 50.0, "b": 50.0}),
+                                               "prefill-carrying": (10, 200.0, {"a": 100.0, "b": 100.0})})])
+    mid = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 150.0, {"a": 100.0, "b": 50.0}),
+                                               "prefill-carrying": (10, 250.0, {"a": 150.0, "b": 100.0})})])
+    # window 0: a's decode 10 ms a step (ref 5) on 1000 output tokens: (20 - 10) ms/1k x 1k = 10 ms excess of 300 ms
+    # window 1: a's decode 12 ms a step; window 2 has no decode-only step (skipped)
+    x = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 150.0, {"a": 100.0, "b": 50.0}),
+                                             "prefill-carrying": (10, 150.0, {"a": 100.0, "b": 50.0})}),
+                       (1, 1000.0, 1000.0, {"decode-only": (10, 170.0, {"a": 120.0, "b": 50.0}),
+                                             "prefill-carrying": (10, 170.0, {"a": 120.0, "b": 50.0})}),
+                       (2, 1000.0, 1000.0, {"prefill-carrying": (10, 170.0, {"a": 120.0, "b": 50.0})})])
+    sides = [("ref", ref), ("mid", mid), ("x", x)]
+    cmp = kc.compare_traces(sides)
+    cw = kc.compare_windows(sides)
+    assert cw["windows"] == [0, 1] and cw["skipped"] == [2]
+    a = cw["parts"]["a"]["decode_share"]
+    # w0: decode (200 - 100 ms/1k) x 1k = 100 ms over 300 ms; w1: (240 - 100) x 1k = 140 over 340
+    assert cw["parts"]["a"]["per_window"]["0"]["decode_share"] == pytest.approx(100.0 / 300.0)
+    assert cw["parts"]["a"]["per_window"]["1"]["decode_share"] == pytest.approx(140.0 / 340.0)
+    assert a["range"] == pytest.approx(140.0 / 340.0 - 100.0 / 300.0)
+    assert a["sd"] == pytest.approx(a["range"] / 2)
+    assert kc.TOTAL_ROW in cw["parts"]
+    by = {r["part"]: r for r in cmp["rows"]}
+    e = by["a"]["excess_by_side"]["mid"]
+    assert e["decode_share"] == pytest.approx(100.0 / 400.0) and e["prefill_share"] == pytest.approx(0.0)
+    assert e["share"] == pytest.approx(e["decode_share"] + e["prefill_share"])
+    v = kc.compare_verdict(cmp, cw, "mid", "x", min_pp=2.0)
+    rows = {r["part"]: r for r in v["rows"]}
+    # prefill: ref 50 ms/1k, x 0 in both windows: -50 ms; the total share is decode + prefill
+    assert cw["parts"]["a"]["per_window"]["0"]["share"] == pytest.approx((100.0 - 50.0) / 300.0)
+    assert rows["a"]["tolerance"] == pytest.approx(max(cw["parts"]["a"]["share"]["sd"], 0.02))
+    assert rows["a"]["verdict"] == ("holds" if abs(rows["a"]["delta"]) <= rows["a"]["tolerance"] else "changed")
+    assert rows["a"]["rank_prev"] == 1 and rows[kc.TOTAL_ROW]["rank_prev"] is None
+    assert "**" in "\n".join(kc.compare_verdict_markdown(v)) and "w0" in "\n".join(kc.compare_windows_markdown(cw))
+
+
 def test_ts_dp8ep8_main_head_before_draft_norm():
     """TokenSpeed main (traced at 4bd8be75): the target's final norm is fused into its last mHC collapse, so the LM head,
     argmax, chain verify and _apply_stop_conditions_kernel run inside the target region and _reference_rmsnorm_kernel
