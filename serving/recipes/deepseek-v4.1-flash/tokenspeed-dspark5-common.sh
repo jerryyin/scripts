@@ -24,7 +24,8 @@
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
-# (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged.
+# (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged, but
+# for dp8ep8-petit's comment on its chunk bound (comment lines only: upstream main sizes Gluon Petit from the server).
 #
 # The TP4 baseline (attention TP4 / MoE TP4 / all-reduce) is written once, in
 # recipe_baseline_argv. A layout recipe sets RECIPE_LAYOUT, edits only the flags that

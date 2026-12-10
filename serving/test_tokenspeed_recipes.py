@@ -40,6 +40,9 @@ PORT = HERE / "recipes" / "deepseek-v4.1-flash"
 AMD = os.environ.get("AMD_TRACKING_ROOT")
 ORIGINAL = Path(AMD or "/nonexistent") / "apps" / "inference_engine_benchmark" / "recipes" / "deepseek-v4.1-flash"
 LAYOUTS = ("dp2tp2", "tp2ep1", "dp4ep4-petit", "dp8ep8-petit")
+# layouts whose recipe differs from amd-tracking's in comment lines only: dp8ep8-petit's chunk-bound comment names
+# upstream main's Gluon Petit sizing (engine/rank_setup.py resolve_chunked_prefill_size, #4071)
+COMMENT_ONLY = ("dp8ep8-petit",)
 HOST = {"MODEL_PATH": "/dummy/model", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "30000"}
 PATHS = {"recipe", "recipe_sha256", "common", "common_sha256"}  # differ by construction: the files' places and digests
 KNOBS = ("RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO", "RECIPE_LOG_REQUEST_STATS", "RECIPE_KVSTORE",
@@ -122,10 +125,17 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
 
     def test_the_layouts_are_amd_trackings_unchanged(self) -> None:
         """Every ported layout recipe and the shared tokenspeed-recipe-common.sh are amd-tracking's files byte for
-        byte (so their recipe_sha256 is amd-tracking's); only the DeepSeek common script differs."""
+        byte (so their recipe_sha256 is amd-tracking's), but for the comment lines of COMMENT_ONLY's layouts, whose
+        other lines are amd-tracking's in order; only the DeepSeek common script differs otherwise."""
+        def code(path: Path) -> list[str]:
+            return [line for line in path.read_text().splitlines() if not line.lstrip().startswith("#")]
         for layout in LAYOUTS:
             name = f"tokenspeed-dspark5-{layout}.sh"
-            self.assertEqual((PORT / name).read_bytes(), (ORIGINAL / name).read_bytes(), name)
+            if layout in COMMENT_ONLY:
+                self.assertEqual(code(PORT / name), code(ORIGINAL / name), name)
+                self.assertNotEqual((PORT / name).read_bytes(), (ORIGINAL / name).read_bytes(), name)
+            else:
+                self.assertEqual((PORT / name).read_bytes(), (ORIGINAL / name).read_bytes(), name)
         self.assertEqual((PORT.parent / "tokenspeed-recipe-common.sh").read_bytes(),
                          (ORIGINAL.parent / "tokenspeed-recipe-common.sh").read_bytes())
 
