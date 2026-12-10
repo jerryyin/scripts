@@ -21,8 +21,9 @@ no server, no TokenSpeed import.
 - RECIPE_LONG_PREFILL_TOKEN_THRESHOLD adds --long-prefill-token-threshold N and long_prefill_threshold=N after the
   other scheduler variants; unset or default, every layout's record is byte for byte the same; 0, a non-integer and N
   above the step budget are refused.
-AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking 312e8f3099daeebd3105280acee3369d1f104b16,
-the port's original); without it every test is skipped.
+AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking e152d753a10439aa59da424e11bc0bcfea554f2e on
+users/jerryyin/dsv41-mi355-vs-inferencex-consolidated, the port's original since its session-affinity change; at the
+earlier 312e8f3099daeebd3105280acee3369d1f104b16 38 of the 47 tests fail); without it every test is skipped.
 """
 
 from __future__ import annotations
