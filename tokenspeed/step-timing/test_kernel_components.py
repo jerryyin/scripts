@@ -1536,3 +1536,36 @@ def test_part_tables_show_the_traced_lds_as_static_and_the_joined_total():
             md = "\n".join(kc.parts_markdown(_totals, summary, table, ["p"]))
             assert ("| 100352 |" if joined else "| 0s |") in md and "| 43008s |" in md
             assert "Ns is the trace's static LDS only (dynamic not traced" in md
+
+
+def test_ts_dp8ep8_main_head_before_draft_norm():
+    """TokenSpeed main (traced at 4bd8be75): the target's final norm is fused into its last mHC collapse, so the LM head,
+    argmax, chain verify and _apply_stop_conditions_kernel run inside the target region and _reference_rmsnorm_kernel
+    is the DSpark draft's norm. The stop conditions end the target: the trailing seam and the verification are the head
+    (sampling+verification), the draft's norm, layers and Petit launches are the DSpark draft, and every target layer
+    keeps its sparse MLA row."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    head = ["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"]
+    layers = [ts_dp8ep8_main_layer(p) for p in PREFILL_MAIN]
+    target = layers[0] + ["gluon_mhc_post_gfx950"] + layers[1]
+    verify = ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "Cijk_Alik_Bljk_BBS_lm_head", "gluon_argmax_gfx950",
+              "_verify_chain_target_sampled_kernel", "_write_synthetic_outputs", "_apply_stop_conditions_kernel"]
+    draft = ["_dspark_anchors_kernel", "gluon_mm_mxfp8_gfx950", "_reference_rmsnorm_kernel", "_dspark_rows_kernel",
+             "gluon_dsv41_dense_prefill_sparse_k32_gfx950", "MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine",
+             "_block_step_kernel", "_commit_ngram"]
+    rows = kc.assign_parts(kc.classify_by_parts(_rows(head + target + verify + draft), spec), rules, default)
+    n0 = len(head) + len(target)
+    # the mHC collapse keeps the parts file's norms rule, as the seam before the final norm does in the older order
+    assert [r["part"] for r in rows[n0:n0 + len(verify)]] == ["norms+elementwise"] * 2 + ["sampling+verification"] * 5
+    assert {r["component"] for r in rows[n0:n0 + len(verify)]} == {"head + sampling/accept glue"}
+    assert [r["part"] for r in rows[n0 + len(verify):]] == ["DSpark draft"] * len(draft)
+    assert sorted({r["layer"] for r in rows if r["layer"] >= 0}) == [0, 1]
+    assert "other" not in [r["part"] for r in rows]
+    # the older order (final norm, head, stop conditions, draft) is unchanged by the rule
+    old = head + target + ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "Cijk_Alik_Bljk_BBS_lm_head",
+                           "_apply_stop_conditions_kernel"] + draft[:2] + draft[3:]
+    rows = kc.assign_parts(kc.classify_by_parts(_rows(old), spec), rules, default)
+    assert {r["component"] for r in rows[n0:n0 + 4]} == {"head + sampling/accept glue"}
+    assert [r["part"] for r in rows[n0 + 2:n0 + 4]] == ["sampling+verification"] * 2
+    assert [r["part"] for r in rows[n0 + 4:]] == ["DSpark draft"] * (len(draft) - 1)

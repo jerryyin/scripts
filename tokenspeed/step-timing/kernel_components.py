@@ -10,8 +10,11 @@ TokenSpeed c4dde9666b4b4492e1e3ab5c8a5e30f5cfdc9478 on gfx950 (TP4, DSpark draft
 
 Layers: a target layer starts at _mhc_init_kernel (layer 0) or at the gluon_mhc_post that follows the previous
 layer's post-MoE all-reduce; the target layers end at the final norm (_reference_rmsnorm_kernel), the head and
-sampling glue end at _apply_stop_conditions_kernel, and everything after it is the DSpark draft. Kernels before
-the first layer are step glue (input prep, metadata, embedding).
+sampling glue end at _apply_stop_conditions_kernel, and everything after it is the DSpark draft. TokenSpeed main
+(0eb81a54 and later) fuses the final norm into the last mHC collapse and runs the LM head, verify and stop conditions
+before any _reference_rmsnorm_kernel (then the draft's own norm): a _apply_stop_conditions_kernel inside the target
+ends it there and the rest of the step is the draft. Kernels before the first layer are step glue (input prep,
+metadata, embedding).
 
 usage: kernel_components.py STEP_KERNELS.csv [--rank R] [--out DIR] [--json FILE] [--tax-us US]
                             [--list-layers I,J,...] [--list-outside]
@@ -220,6 +223,15 @@ def classify(rows):
             region, phase, layer = "target", "pre_attn", 0
         elif region == "target" and n.startswith("_reference_rmsnorm_kernel"):
             region = "head"
+        elif region == "target" and n.startswith("_apply_stop_conditions_kernel"):
+            # TokenSpeed main 0eb81a54 and later: the target's final norm is fused into its last mHC collapse and its
+            # LM head, argmax, chain verify and stop conditions run before any _reference_rmsnorm_kernel (which is
+            # then the DSpark draft's norm), so the head opens no region of its own: the trailing seam (mHC post, LM
+            # head, verify) is a layer without sparse MLA and folds into the head below, and the stop conditions end
+            # the target as they end the head in the older order; everything after them is the draft (r1-trace)
+            r["component"], r["layer"] = "head + sampling/accept glue", -1
+            region = "draft"
+            continue
         # a layer opens at the mHC post after the previous layer's MoE all-reduce, or at K1 (it folds that post in)
         if region == "target" and phase in ("moe_ar", "ep_combined") and (
                 n.startswith("gluon_mhc_post") or RX["k1"].search(n)):
