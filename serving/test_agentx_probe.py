@@ -777,5 +777,70 @@ class RecipeEvidenceTest(unittest.TestCase):
         self.assertEqual(limits["collapsing"]["0:2400"]["total"]["pairs"], 3)
 
 
+class RequestsModeTest(unittest.TestCase):
+    """requests: what the client sent (--extra-inputs, scenario injections) and got (ISL, OSL, reasoning, OSL fixed by
+    the trace), and the same trace turns of two points. Synthetic records: no InferenceX needed."""
+
+    @staticmethod
+    def record(phase: str, conv: str, turn: int, isl: int, osl: int, reasoning: int, mismatch: float = 0.0) -> str:
+        m = {"input_sequence_length": isl, "output_sequence_length": osl, "reasoning_token_count": reasoning,
+             "osl_mismatch_diff_pct": mismatch}
+        return json.dumps({"metadata": {"benchmark_phase": phase, "conversation_id": conv, "turn_index": turn,
+                                        "was_cancelled": False},
+                           "metrics": {k: {"value": v, "unit": "tokens"} for k, v in m.items()}})
+
+    def point(self, tmp: Path, name: str, rows: list[str], extra: str | None) -> Path:
+        d = tmp / name / "aiperf"
+        d.mkdir(parents=True)
+        (d / "profile_export.jsonl").write_text("\n".join(rows) + "\n")
+        words = ["/x/agentx", "profile", "--concurrency", "4"]
+        if extra is not None:
+            words += ["--extra-inputs", extra]
+        words += ["--tokenizer-trust-remote-code", "--public-dataset", "semianalysis_cc_traces_weka_062126"]
+        import shlex
+        (d / "benchmark_command.txt").write_text(shlex.join(words) + "\n")
+        (d / "aiperf.log").write_text("2026-12-05 05:38:37.448 - aiperf.common.scenario.validator - INFO - Scenario "
+                                      "'agentx': injecting extra_inputs.ignore_eos=true (was absent).\n")
+        agg = tmp / name / "agentic-c4.json"
+        agg.write_text("{}\n")
+        return agg
+
+    def test_requests_reports_inputs_lengths_and_same_turn_pairs(self) -> None:
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            a = self.point(tmp, "a", [self.record("warmup", "c1", 0, 100, 1, 1),
+                                      self.record("profiling", "c1", 1, 1000, 10, 6),
+                                      self.record("profiling", "c1", 1, 1005, 10, 6),  # a repeat: first record kept
+                                      self.record("profiling", "c2", 1, 2000, 30, 10)], None)
+            extra = '{"chat_template_kwargs":{"thinking":true},"temperature":1}'
+            b = self.point(tmp, "b", [self.record("profiling", "c1", 1, 1002, 10, 9),
+                                      self.record("profiling", "c2", 1, 1990, 30, 20, mismatch=-5.0),
+                                      self.record("profiling", "c3", 1, 50, 5, 1)], extra)
+            out = tmp / "r.json"
+            run = subprocess.run([sys.executable, str(TOOL), "--json", str(out), "requests", str(a), str(b)],
+                                 capture_output=True, text=True, check=True)
+            self.assertIn("| a | `none` | injecting extra_inputs.ignore_eos=true (was absent). |", run.stdout)
+            self.assertIn(f"| b | `{extra}` |", run.stdout)
+            doc = json.loads(out.read_text())
+            pa, pb = doc["points"]
+            self.assertEqual(pa["settings"]["extra_inputs"], [])
+            self.assertEqual(pb["settings"]["extra_inputs"], [extra])
+            prof = pa["phases"]["profiling"]
+            self.assertEqual((prof["records"], prof["with_metrics"], prof["osl_fixed"], prof["osl_checked"]),
+                             (3, 3, 3, 3))
+            self.assertAlmostEqual(prof["isl_mean"], (1000 + 1005 + 2000) / 3)
+            self.assertAlmostEqual(prof["reasoning_share"], 22 / 50)
+            self.assertEqual(pa["phases"]["warmup"]["osl_mean"], 1.0)
+            self.assertEqual(pb["phases"]["profiling"]["osl_fixed"], 2)  # the -5 % mismatch is not fixed
+            pr = doc["pairs"]
+            self.assertEqual((pr["keys_a"], pr["keys_b"], pr["common"]), (2, 3, 2))
+            self.assertAlmostEqual(pr["isl_diff_mean"], (2 - 10) / 2)
+            self.assertEqual((pr["isl_within"], pr["isl_diff_min"], pr["isl_diff_max"]), (1, -10, 2))
+            self.assertEqual(pr["osl_equal"], 2)
+            self.assertAlmostEqual(pr["reasoning_mean_b"], (9 + 20) / 2)
+            with self.assertRaises(SystemExit):
+                AP.main(["requests", str(a), str(b), str(a)])
+
+
 if __name__ == "__main__":
     unittest.main()

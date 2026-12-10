@@ -125,6 +125,15 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    full points as evidence (--json FILE, for --evidence), its bands and A/B limits as
                                    tables
   evidence --evidence FILE         an evidence file's bands and A/B limits as tables (--json FILE writes it again)
+  requests [--pair-key conversation_id,turn_index] POINT [POINT]
+                                   what the client sent and got per point (REQUESTS_RULE): the agentx argv's
+                                   --extra-inputs words (benchmark_command.txt) and AIPerf's scenario injections
+                                   (aiperf.log "Scenario NAME: injecting" lines), and per phase the records, those with
+                                   metrics, mean ISL and OSL, mean reasoning tokens and their share of OSL, and the
+                                   records whose OSL equals the trace's max_tokens (osl_mismatch_diff_pct 0: OSL fixed
+                                   by the trace under ignore_eos); with two points, the profiling records of the same
+                                   trace turn (first record per key) side by side: ISL difference B - A (mean, share
+                                   within +-5 tokens, most common values), OSL equality and mean reasoning tokens
 
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
@@ -1796,6 +1805,142 @@ def markdown_bands(evidence: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+REQUESTS_RULE = ("records by metadata.benchmark_phase; ISL/OSL/reasoning are AIPerf's input_sequence_length, "
+                 "output_sequence_length and reasoning_token_count (server token counts under the agentx preset's "
+                 "use_server_token_count); OSL fixed = osl_mismatch_diff_pct == 0 (the server returned exactly the "
+                 "trace turn's max_tokens); a pair is the first profiling record of each (conversation_id, turn_index) "
+                 "in each point")
+PAIR_WITHIN = 5  # tokens: the ISL difference counted as the same prompt (the cache-bust prefix varies by a few tokens)
+EXTRA_INPUTS_OPTION = "--extra-inputs"
+SCENARIO_LINE = re.compile(r"Scenario '[^']+': (injecting|auto-set|setting) (.*)$")
+
+
+def request_settings(export: Path) -> dict:
+    """The --extra-inputs words of the agentx argv (benchmark_command.txt beside the export) and AIPerf's scenario
+    lines (aiperf.log beside it): what every request carried beyond the trace."""
+    out = {"extra_inputs": None, "benchmark_command": None, "scenario": []}
+    command = export.parent / "benchmark_command.txt"
+    if command.is_file():
+        words = shlex.split(command.read_text())
+        out["benchmark_command"] = str(command)
+        extra: list[str] = []
+        for i, word in enumerate(words):
+            if word == EXTRA_INPUTS_OPTION:
+                for w in words[i + 1:]:
+                    if w.startswith("--"):
+                        break
+                    extra.append(w)
+        out["extra_inputs"] = extra
+    log = export.parent / "aiperf.log"
+    if log.is_file():
+        with log.open(errors="replace") as f:
+            for n, line in enumerate(f):
+                m = SCENARIO_LINE.search(line.rstrip("\n"))
+                if m:
+                    out["scenario"].append(f"{m.group(1)} {m.group(2)}")
+                if n > 200:  # the scenario validator logs at start
+                    break
+    return out
+
+
+def _metric(x: dict, key: str):
+    v = x.get(key)
+    return v.get("value") if isinstance(v, dict) else None
+
+
+def request_content(export: Path, keep_pairs: tuple | None = None) -> dict:
+    """REQUESTS_RULE over one export, streamed line by line; with keep_pairs, also the first profiling record of
+    each key (ISL, OSL, reasoning) for request_pairs()."""
+    phases: dict[str, dict] = {}
+    pairs: dict[tuple, tuple] = {}
+    with export.open() as f:
+        for line in f:
+            d = json.loads(line)
+            meta, x = d.get("metadata") or {}, d.get("metrics") or {}
+            ph = phases.setdefault(str(meta.get("benchmark_phase")), {
+                "records": 0, "with_metrics": 0, "isl_sum": 0.0, "osl_sum": 0.0, "reasoning_sum": 0.0,
+                "reasoning_n": 0, "osl_fixed": 0, "osl_checked": 0, "cancelled": 0})
+            ph["records"] += 1
+            if meta.get("was_cancelled"):
+                ph["cancelled"] += 1
+            isl, osl = _metric(x, "input_sequence_length"), _metric(x, "output_sequence_length")
+            if isl is None or osl is None:
+                continue
+            ph["with_metrics"] += 1
+            ph["isl_sum"] += isl
+            ph["osl_sum"] += osl
+            r = _metric(x, "reasoning_token_count")
+            if r is not None:
+                ph["reasoning_sum"] += r
+                ph["reasoning_n"] += 1
+            mm = _metric(x, "osl_mismatch_diff_pct")
+            if mm is not None:
+                ph["osl_checked"] += 1
+                ph["osl_fixed"] += mm == 0
+            if keep_pairs and meta.get("benchmark_phase") == "profiling":
+                key = tuple(meta.get(k) for k in keep_pairs)
+                if key not in pairs:
+                    pairs[key] = (isl, osl, r)
+    out = {}
+    for name, ph in phases.items():
+        n = ph["with_metrics"]
+        out[name] = {
+            "records": ph["records"], "with_metrics": n, "cancelled": ph["cancelled"],
+            "isl_mean": ph["isl_sum"] / n if n else None, "osl_mean": ph["osl_sum"] / n if n else None,
+            "reasoning_mean": ph["reasoning_sum"] / ph["reasoning_n"] if ph["reasoning_n"] else None,
+            "reasoning_share": ph["reasoning_sum"] / ph["osl_sum"] if ph["osl_sum"] else None,
+            "osl_fixed": ph["osl_fixed"], "osl_checked": ph["osl_checked"]}
+    return {"phases": out, "pairs": pairs}
+
+
+def request_pairs(a: dict, b: dict) -> dict:
+    """The same trace turns of two points (request_content()'s pairs): ISL difference b - a, OSL equality, mean
+    reasoning tokens of each."""
+    common = sorted(set(a) & set(b), key=repr)
+    diffs = [b[k][0] - a[k][0] for k in common]
+    n = len(common)
+    hist: dict[float, int] = {}
+    for d in diffs:
+        hist[d] = hist.get(d, 0) + 1
+    return {
+        "keys_a": len(a), "keys_b": len(b), "common": n,
+        "isl_diff_mean": statistics.fmean(diffs) if n else None,
+        "isl_within": sum(abs(d) <= PAIR_WITHIN for d in diffs), "isl_within_tokens": PAIR_WITHIN,
+        "isl_diff_min": min(diffs) if n else None, "isl_diff_max": max(diffs) if n else None,
+        "isl_diff_top": sorted(hist.items(), key=lambda kv: (-kv[1], kv[0]))[:11],
+        "osl_equal": sum(a[k][1] == b[k][1] for k in common),
+        "osl_mean": statistics.fmean(a[k][1] for k in common) if n else None,
+        "reasoning_mean_a": statistics.fmean((a[k][2] or 0) for k in common) if n else None,
+        "reasoning_mean_b": statistics.fmean((b[k][2] or 0) for k in common) if n else None,
+    }
+
+
+def markdown_requests(points: list[dict], pairs: dict | None) -> str:
+    rows = ["| point | --extra-inputs | scenario injections |", "|---|---|---|"]
+    for p in points:
+        st = p["settings"]
+        extra = " ".join(st["extra_inputs"]) if st["extra_inputs"] else "none"
+        rows.append(f"| {p['name']} | `{extra}` | {'; '.join(st['scenario']) or 'none logged'} |")
+    rows += ["", "| point | phase | records | with metrics | cancelled | mean ISL | mean OSL | mean reasoning | "
+             "reasoning / OSL | OSL = max_tokens |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for p in points:
+        for name, ph in sorted(p["phases"].items()):
+            f = lambda v, fmt: "-" if v is None else format(v, fmt)
+            rows.append(f"| {p['name']} | {name} | {ph['records']:,} | {ph['with_metrics']:,} | {ph['cancelled']:,} | "
+                        f"{f(ph['isl_mean'], ',.1f')} | {f(ph['osl_mean'], ',.2f')} | {f(ph['reasoning_mean'], ',.2f')} | "
+                        f"{f(ph['reasoning_share'], '.3f')} | {ph['osl_fixed']:,} of {ph['osl_checked']:,} |")
+    if pairs is not None:
+        pr = pairs
+        rows += ["", f"Same trace turns ({points[0]['name']} = A, {points[1]['name']} = B): {pr['common']:,} keys "
+                 f"(A {pr['keys_a']:,}, B {pr['keys_b']:,}); ISL B - A mean {pr['isl_diff_mean']:+.3f}, "
+                 f"min {pr['isl_diff_min']:+g}, max {pr['isl_diff_max']:+g}, within +-{pr['isl_within_tokens']} tokens "
+                 f"{pr['isl_within']:,} ({pr['isl_within'] / pr['common']:.4f}); most common differences "
+                 + ", ".join(f"{d:+g}: {c:,}" for d, c in pr["isl_diff_top"])
+                 + f"; OSL equal {pr['osl_equal']:,} of {pr['common']:,}, mean OSL {pr['osl_mean']:,.2f}; mean "
+                 f"reasoning tokens A {pr['reasoning_mean_a']:,.2f}, B {pr['reasoning_mean_b']:,.2f}"]
+    return "\n".join(rows)
+
+
 def pct(x) -> str:
     return "-" if x is None else f"{100 * x:+.1f}%"
 
@@ -1941,6 +2086,10 @@ def main(argv: list[str] | None = None) -> int:
     ev.add_argument("--provenance", default="", help="where the points come from, kept in the evidence")
     ev.add_argument("--evidence", type=Path, help="with no point: an evidence mode's JSON whose tables to print")
     ev.add_argument("points", nargs="*", metavar="CONFIG=FULL_POINT")
+    rq = sub.add_parser("requests", help="what the client sent and got per point; two points: the same trace turns")
+    rq.add_argument("--pair-key", default="conversation_id,turn_index",
+                    help="metadata fields naming one trace turn (default %(default)s)")
+    rq.add_argument("points", nargs="+", metavar="POINT")
     args = ap.parse_args(argv)
     status = 0
     if args.mode == "points":
@@ -1957,6 +2106,26 @@ def main(argv: list[str] | None = None) -> int:
                       f"{1 + len(r['copies'])} | {r['export_sha256']} | {r['name']} | {r['aggregate']} |")
         if args.json:
             args.json.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+        return 0
+    if args.mode == "requests":
+        if len(args.points) > 2:
+            raise SystemExit("requests: give one or two points")
+        key = tuple(k for k in args.pair_key.split(",") if k)
+        points = []
+        for text in args.points:
+            p = parse_point(text, False)
+            export = Path(p["export"])
+            content = request_content(export, key if len(args.points) == 2 else None)
+            points.append({"name": p["name"], "aggregate": p["aggregate"], "export": str(export),
+                           "settings": request_settings(export), "phases": content["phases"],
+                           "_pairs": content["pairs"]})
+        pairs = request_pairs(points[0]["_pairs"], points[1]["_pairs"]) if len(points) == 2 else None
+        for p in points:
+            del p["_pairs"]
+        print(markdown_requests(points, pairs))
+        if args.json:
+            args.json.write_text(json.dumps({"rule": REQUESTS_RULE, "points": points, "pairs": pairs}, indent=1,
+                                            sort_keys=True, default=str) + "\n")
         return 0
     ix = import_infx(infx_path(args.inferencex))
     if args.mode == "verify":
