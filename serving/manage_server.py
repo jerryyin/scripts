@@ -55,7 +55,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - With --config, the toolkit checkout holding this file is a measured repository (--measure-repo
   serving-tools=...) beside amd-tracking.
 - run.json tokenspeed_build: what the installed compiled TokenSpeed packages were built from, read from the
-  tokenspeed-build.json that the toolkit's tokenspeed/install.sh writes into the purelib of TS_BIN's interpreter.
+  tokenspeed-build.json that the toolkit's tokenspeed/install.sh writes into the purelib of TS_BIN's interpreter
+  (PROF_WRAP_BIN's when TS_BIN is the profiling wrapper profiling/prof.sh: tokenspeed_launcher).
 - Host memory (HOST_MEMORY_RULE): every start records the server's host-memory need per rank (--host-memory-need-bytes,
   a configuration's server.host_memory_need_bytes, or derived from the recipe record), every host NUMA node's memory,
   each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
@@ -2358,6 +2359,18 @@ def _tokenspeed_commit(args: argparse.Namespace, summary: dict) -> str | None:
     return output if head.get("rc") == 0 and re.fullmatch(r"[0-9a-f]{40}", output) else None
 
 
+def tokenspeed_launcher(environment: dict[str, str]) -> str | None:
+    """The launcher whose interpreter imports tokenspeed: PROF_WRAP_BIN when TS_BIN is a profiling wrapper
+    (profiling/prof.sh, a bash script that runs PROF_WRAP_BIN under rocprofv3: emit-trace-jobs.sh's traced jobs), else
+    TS_BIN. Reading the stamp through prof.sh's own #! interpreter (bash) refused every traced job run with
+    --require-tokenspeed-commit (r1-trace). A PROF_WRAP_BIN beside any other TS_BIN is not read: that TS_BIN is the
+    launcher."""
+    ts_bin = environment.get("TS_BIN")
+    if ts_bin and os.path.basename(ts_bin) == "prof.sh" and environment.get("PROF_WRAP_BIN"):
+        return environment["PROF_WRAP_BIN"]
+    return ts_bin
+
+
 def installed_tokenspeed_build(ts_bin: str | None) -> dict | None:
     """tokenspeed/install.sh's tokenspeed-build.json (the checkout, HEAD and compiled directories' changes the
     compiled packages were built from) in the purelib of the interpreter TS_BIN's #! line names; None without
@@ -2707,7 +2720,7 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
     summary["pythonpath_entries"] = pythonpath_entries(server_environment(args).get("PYTHONPATH", ""))
     # What the installed compiled packages were built from (their metadata names no commit; tokenspeed/install.sh
     # stamps it), for the ts the recipe starts; None for a recipe that starts no ts.
-    summary["tokenspeed_build"] = installed_tokenspeed_build(server_environment(args).get("TS_BIN"))
+    summary["tokenspeed_build"] = installed_tokenspeed_build(tokenspeed_launcher(server_environment(args)))
     required_commit = getattr(args, "require_tokenspeed_commit", None)
     if required_commit or getattr(args, "require_clean_tokenspeed", False):
         check = tokenspeed_source_check(

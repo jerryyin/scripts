@@ -50,6 +50,26 @@ class TokenSpeedBuildTest(unittest.TestCase):
         self.assertEqual((build["ts_bin"], build["head"], build["compiled_changes"]), (str(ts), "a" * 40, []))
         self.assertNotIn("reason", build)
 
+    def test_a_profiling_wrappers_launcher_is_read(self) -> None:
+        """TS_BIN=profiling/prof.sh (a bash script) wraps PROF_WRAP_BIN: the stamp is read through the wrapped launcher."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            purelib = tmp / "site"
+            purelib.mkdir()
+            ts = self.ts_bin(tmp, purelib)
+            (purelib / "tokenspeed-build.json").write_text(json.dumps({"schema_version": 1, "head": "b" * 40}))
+            wrapper = tmp / "prof.sh"
+            wrapper.write_text("#!/usr/bin/env bash\nexec \"$PROF_WRAP_BIN\" \"$@\"\n")
+            self.assertEqual(self.m.tokenspeed_launcher({"TS_BIN": str(wrapper), "PROF_WRAP_BIN": str(ts)}), str(ts))
+            self.assertEqual(self.m.tokenspeed_launcher({"TS_BIN": str(ts)}), str(ts))
+            # a stray PROF_WRAP_BIN beside a launcher that is no profiling wrapper, or with no TS_BIN, is not read
+            self.assertEqual(self.m.tokenspeed_launcher({"TS_BIN": str(ts), "PROF_WRAP_BIN": str(wrapper)}), str(ts))
+            self.assertIsNone(self.m.tokenspeed_launcher({"PROF_WRAP_BIN": str(ts)}))
+            self.assertIsNone(self.m.tokenspeed_launcher({}))
+            build = self.m.installed_tokenspeed_build(self.m.tokenspeed_launcher({"TS_BIN": str(wrapper), "PROF_WRAP_BIN": str(ts)}))
+            self.assertEqual(build["head"], "b" * 40)
+            self.assertIn("no purelib", self.m.installed_tokenspeed_build(str(wrapper))["reason"])
+
     def test_no_ts_bin_or_no_interpreter_line(self) -> None:
         self.assertIsNone(self.m.installed_tokenspeed_build(None))
         with tempfile.TemporaryDirectory() as name:
