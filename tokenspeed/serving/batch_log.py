@@ -172,6 +172,18 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            first step each rose); the --before records before the device-used peak; the watchdog's dumps; and the
            logger's own cost (median and p99 of cost_us and prev_log_us, and the largest-free reads' cost).
            --window keeps records in [START, END] (ISO 8601, UTC without an offset); --json prints the whole result.
+       batch_log.py memory LOG [LOG ...] --predict-utilization U1,U2,... [--utilization U] [--free-from LOG]
+                           [--graph-bytes R] [--workspace-bytes W] [--draw MIN,MAX] [--json]
+           a TokenSpeed DeepSeek V4.1 start's KV pool, free memory after start and (with --draw) hour minimum free at
+           other --gpu-memory-utilization values, from the start's logged terms (no --memory-log needed):
+           start_memory_terms reads T0 (the lowest `Init comm buff end. Avail mem=X GB`, the free memory the
+           utilization multiplies), the start's utilization (ServerArgs gpu_memory_utilization, or --utilization), the
+           `CUDA-graph memory reserve: R bytes`, the `Cache resident:` parent_bytes, parents, arena_bytes,
+           fixed_workspace_bytes and budget_bytes, and each rank's `Device free` / `Device total` of its first
+           `Device memory summary`; predict_utilization applies START_PREDICT_RULE (dsv41-mi355-c64-384 round 16's
+           code-only method). --free-from takes free after start (and its utilization) from another start's log,
+           --graph-bytes / --workspace-bytes the predicted start's terms in place of LOG's, --draw an hour's free after
+           start minus its minimum free (GiB).
        batch_log.py memory-dump PICKLE [PICKLE ...] [--top 10] [--frames 4] [--json]
            a TokenSpeed memory watchdog dump (--memory-watchdog-gib: memwatch-*.pickle, torch's
            _dump_snapshot, read with pickle alone, no torch; its .json beside it when present): the trigger (time,
@@ -2345,6 +2357,160 @@ def render_memory_table(table):
     return "\n".join(lines)
 
 
+START_PREDICT_RULE = (
+    "TokenSpeed sizes the KV pool from the free memory F at its cache profile less (1 - u) x T0, T0 the lowest free "
+    "memory over the ranks after communication init (layers/attention/utils.py: free - (1 - u) x T0), less the "
+    "CUDA-graph reserve and the fixed attention workspace, in parents of parent_bytes. From one start at u: F = "
+    "(budget_bytes + graph reserve) / 2^30 + (1 - u) x T0 GiB; at u': parents = floor(((F - (1 - u') x T0) x 2^30 - "
+    "graph' - workspace') / parent_bytes) (graph' and workspace' the start's unless given; parents counts the null "
+    "parent, so usable = parents - 1, which the `Cache resident` line logs), KV GiB = parents x parent_bytes / 2^30; "
+    "free after start(u') = free after start(u) - (u' - u) x T0 per rank (min and max over the ranks: the graph "
+    "reserve, workspace and weights move the KV pool, not free memory), device used = device total - free; hour "
+    "minimum free = free after start - the serving draw (a measured hour's free after start minus its minimum free). "
+    "Exact at the logged start; the free memory is the summary's, rounded to 0.01 GB (GiB).")
+INIT_COMM_RE = re.compile(r"Init comm buff end\. Avail mem=([0-9.]+) GB")
+GRAPH_RESERVE_RE = re.compile(r"CUDA-graph memory reserve: (\d+) bytes")
+CACHE_RESIDENT_RE = re.compile(r"Cache resident: .*?parent_bytes=(\d+), parents=(\d+),.*?arena_bytes=(\d+), "
+                               r"fixed_workspace_bytes=(\d+), budget_bytes=(\d+)")
+UTILIZATION_RE = re.compile(r"ServerArgs\(.*?\bgpu_memory_utilization=([0-9.]+)")
+SUMMARY_HEAD_RE = re.compile(r"Device memory summary \(rank (\d+)")
+SUMMARY_ROW_RE = re.compile(r"\|\s*(Device free|Device total)\s*\|\s*([0-9.]+)\s*\|")
+
+
+def start_memory_terms(paths):
+    """The memory terms a TokenSpeed start logs (START_PREDICT_RULE), from its server log(s): t0_gib (the lowest Init
+    comm buff end free memory) and t0_values, utilization (the first ServerArgs dump's gpu_memory_utilization, None
+    without one), graph_reserve_bytes, parent_bytes, parents_logged (usable), arena_bytes, fixed_workspace_bytes and
+    budget_bytes (each the distinct values the lines hold: the first is used, and `agree` says whether every line held
+    the same), free_gib {rank: Device free of its first summary}, device_total_gib. A term the log lacks is None."""
+    t0, graph, cache, util, free, total = [], [], [], None, {}, None
+    rank = None
+    for path in paths:
+        with open(path, errors="replace") as fh:
+            for raw in fh:
+                line = ANSI.sub("", raw)
+                m = INIT_COMM_RE.search(line)
+                if m:
+                    t0.append(float(m.group(1)))
+                m = GRAPH_RESERVE_RE.search(line)
+                if m:
+                    graph.append(int(m.group(1)))
+                m = CACHE_RESIDENT_RE.search(line)
+                if m:
+                    cache.append(tuple(int(x) for x in m.groups()))
+                if util is None:
+                    m = UTILIZATION_RE.search(line)
+                    if m:
+                        util = float(m.group(1))
+                m = SUMMARY_HEAD_RE.search(line)
+                if m:
+                    rank = int(m.group(1))
+                    continue
+                m = SUMMARY_ROW_RE.search(line)
+                if m and rank is not None:
+                    if m.group(1) == "Device free":
+                        free.setdefault(rank, float(m.group(2)))
+                    else:
+                        total = total if total is not None else float(m.group(2))
+                        rank = None
+    first = cache[0] if cache else (None,) * 5
+    return {"t0_gib": min(t0) if t0 else None, "t0_values": sorted(set(t0)), "utilization": util,
+            "graph_reserve_bytes": graph[0] if graph else None, "parent_bytes": first[0], "parents_logged": first[1],
+            "arena_bytes": first[2], "fixed_workspace_bytes": first[3], "budget_bytes": first[4],
+            "agree": {"graph_reserve": len(set(graph)) <= 1, "cache_resident": len(set(cache)) <= 1},
+            "lines": {"init_comm": len(t0), "graph_reserve": len(graph), "cache_resident": len(cache),
+                      "summaries": len(free)},
+            "free_gib": dict(sorted(free.items())), "device_total_gib": total}
+
+
+def predict_utilization(terms, utilizations, graph_bytes=None, workspace_bytes=None, free_terms=None, draw=None):
+    """START_PREDICT_RULE over `terms` (start_memory_terms of the reference start): per utilization u' its parents
+    (counting the null parent), usable parents, KV GiB, free after start (min, max over the ranks), device used after
+    start (min, max) and, with draw (min, max GiB), the hour's minimum free (min, max). graph_bytes / workspace_bytes
+    replace the reference start's terms for the predicted start; free_terms (another start's start_memory_terms)
+    gives free after start and its utilization. The arithmetic is the r1-args-audit kv_ladder.py's, term for term."""
+    G = 1 << 30
+    need = ("t0_gib", "utilization", "graph_reserve_bytes", "parent_bytes", "fixed_workspace_bytes", "budget_bytes")
+    missing = [k for k in need if terms.get(k) is None]
+    ft = free_terms or terms
+    if not ft.get("free_gib") or ft.get("utilization") is None:
+        missing.append("free_gib/utilization of the free-after-start start")
+    if missing:
+        raise ValueError(f"the start log lacks {', '.join(missing)}")
+    t0, u = terms["t0_gib"], terms["utilization"]
+    graph = terms["graph_reserve_bytes"] if graph_bytes is None else graph_bytes
+    work = terms["fixed_workspace_bytes"] if workspace_bytes is None else workspace_bytes
+    pb = terms["parent_bytes"]
+    F = (terms["budget_bytes"] + terms["graph_reserve_bytes"]) / G + (1 - u) * t0
+    fr = (min(ft["free_gib"].values()), max(ft["free_gib"].values()))
+    total = ft.get("device_total_gib") or terms.get("device_total_gib")
+    rows = []
+    for up in utilizations:
+        n = (int((F - (1 - up) * t0) * G) - graph - work) // pb
+        fa = [f - (up - ft["utilization"]) * t0 for f in fr]
+        row = {"utilization": up, "parents": n, "usable_parents": n - 1, "kv_gib": n * pb / G, "free_after_start_gib": fa,
+               "device_used_after_start_gib": None if total is None else [total - fa[1], total - fa[0]],
+               "hour_minimum_free_gib": None if draw is None else [fa[0] - draw[1], fa[1] - draw[0]]}
+        rows.append(row)
+    return {"rule": START_PREDICT_RULE, "F_gib": F, "t0_gib": t0, "reference_utilization": u,
+            "free_reference_utilization": ft["utilization"], "graph_reserve_bytes": graph, "fixed_workspace_bytes": work,
+            "parent_bytes": pb, "free_after_start_reference_gib": list(fr), "device_total_gib": total,
+            "draw_gib": list(draw) if draw else None, "rows": rows}
+
+
+def render_predict_utilization(res, terms):
+    def rng(v, nd=2):
+        return "-" if v is None else f"{v[0]:.{nd}f}-{v[1]:.{nd}f}"
+    out = [f"reference start: u {res['reference_utilization']}, T0 {res['t0_gib']} GiB, budget {terms['budget_bytes']} B, "
+           f"graph reserve {terms['graph_reserve_bytes']} B, workspace {terms['fixed_workspace_bytes']} B, parents "
+           f"{terms['parents_logged']} usable (arena {terms['arena_bytes']} B), free after start "
+           f"{rng(res['free_after_start_reference_gib'])} GiB at u {res['free_reference_utilization']}",
+           f"F {res['F_gib']:.3f} GiB; predicted start: graph {res['graph_reserve_bytes']} B, workspace "
+           f"{res['fixed_workspace_bytes']} B; draw {rng(res['draw_gib'], 1)} GiB",
+           "| u | parents (usable) | KV GiB | free after start GiB | device used after start GiB | hour minimum free GiB |",
+           "|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        out.append(f"| {r['utilization']:.2f} | {r['parents']} ({r['usable_parents']}) | {r['kv_gib']:.2f} | "
+                   f"{rng(r['free_after_start_gib'])} | {rng(r['device_used_after_start_gib'])} | "
+                   f"{rng(r['hour_minimum_free_gib'])} |")
+    return "\n".join(out)
+
+
+def predict_utilization_main(a, ap):
+    import json
+    def fractions(text, name):
+        try:
+            vals = [float(x) for x in text.split(",") if x.strip()]
+        except ValueError:
+            vals = []
+        if not vals or any(not 0 < v < 1 for v in vals):
+            ap.error(f"{name} {text}: expected comma-separated fractions in (0, 1)")
+        return vals
+    us = fractions(a.predict_utilization, "--predict-utilization")
+    draw = None
+    if a.draw:
+        try:
+            draw = tuple(float(x) for x in a.draw.split(","))
+        except ValueError:
+            draw = ()
+        if len(draw) != 2 or draw[0] > draw[1] or draw[0] < 0:
+            ap.error(f"--draw {a.draw}: expected MIN,MAX GiB with 0 <= MIN <= MAX")
+    terms = start_memory_terms(a.log)
+    if a.utilization is not None:
+        terms["utilization"] = fractions(str(a.utilization), "--utilization")[0]
+    free_terms = start_memory_terms([a.free_from]) if a.free_from else None
+    try:
+        res = predict_utilization(terms, us, a.graph_bytes, a.workspace_bytes, free_terms, draw)
+    except ValueError as exc:
+        print(f"batch_log.py memory --predict-utilization: {' '.join(a.log)}: {exc}", file=sys.stderr)
+        return 1
+    res["terms"] = terms
+    if free_terms is not None:
+        res["free_terms"] = free_terms
+    print(json.dumps(res, indent=1) if a.json else render_predict_utilization(res, terms))
+    return 0
+
+
 def memory_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py memory", description="TokenSpeed --memory-log records, per rank")
@@ -2358,7 +2524,26 @@ def memory_main(argv):
                     help="one row a rank (static reserved, reserved peak, its growth, device-used peak, minimum free, "
                          "retries/OOMs, dumps) and their range over the ranks, instead of the timelines "
                          "(MEMORY_TABLE_RULE); with --json the table as JSON")
+    ap.add_argument("--predict-utilization", metavar="U1,U2,...",
+                    help="instead of the records: the KV pool, free after start and hour minimum free at these "
+                         "--gpu-memory-utilization values, from LOG's start lines (START_PREDICT_RULE)")
+    ap.add_argument("--utilization", type=float, help="--predict-utilization: LOG's own utilization (default its "
+                    "ServerArgs gpu_memory_utilization)")
+    ap.add_argument("--free-from", metavar="LOG", help="--predict-utilization: free after start (and its utilization) "
+                    "from this start's log instead of LOG's")
+    ap.add_argument("--graph-bytes", type=int, help="--predict-utilization: the predicted start's CUDA-graph reserve "
+                    "(default LOG's)")
+    ap.add_argument("--workspace-bytes", type=int, help="--predict-utilization: the predicted start's fixed workspace "
+                    "(default LOG's)")
+    ap.add_argument("--draw", metavar="MIN,MAX", help="--predict-utilization: the serving draw, an hour's free after "
+                    "start minus its minimum free (GiB), for the hour-minimum column")
     a = ap.parse_args(argv)
+    if a.predict_utilization is not None:
+        if a.table or a.window or a.rank:
+            ap.error("--predict-utilization reads the start lines only: no --table, --window or --rank")
+        return predict_utilization_main(a, ap)
+    if any(v is not None for v in (a.utilization, a.free_from, a.graph_bytes, a.workspace_bytes, a.draw)):
+        ap.error("--utilization, --free-from, --graph-bytes, --workspace-bytes and --draw go with --predict-utilization")
     if a.bin_s <= 0:
         ap.error("--bin-s must be positive")
     start = end = None

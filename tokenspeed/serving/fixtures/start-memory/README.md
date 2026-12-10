@@ -1,0 +1,10 @@
+# Start memory fixtures for `batch_log.py memory --predict-utilization`
+
+Two TokenSpeed DeepSeek V4.1 Flash DEP8 (`ep8-petit`, 32,768-token step, Petit capacity 32,768) starts of the earlier
+campaign dsv41-mi355-c64-384, the lines `start_memory_terms` reads. Test data: `test_batch_log.py`'s
+`test_memory_*` tests pin that the prediction reproduces each start from the other, and the r1-args-audit ladder.
+
+| file | source | cut |
+| --- | --- | --- |
+| `r16-hour1-start-lines.log` | kept point `r16-hour1-c1024` (round 16's DEP8 hour at `--gpu-memory-utilization 0.75`, TokenSpeed `9122ffa95546d837b9a3841218860066688a32ee`), `server.stderr.log` (`1f1614379d2111f705671d540f8174e769213774a2e9ea3c2e7c60180f7a002a`), unchanged (colour codes kept) | `sed -n '21p;54p;57p;61p;63p;66p;69p;72p;75p;485,492p;495,496p;499,500p;503,504p;506p;1572p;1800p;1816,1817p;1819p;1835,1836p;1840p;1856,1857p;1860p;1876,1877p;1880p;1896,1897p;1900p;1916,1917p;1920p;1936,1937p;1940p;1956,1957p'`: the ServerArgs dump (`gpu_memory_utilization=0.75`), the eight `Init comm buff end` lines (281.625-282.500), the eight `CUDA-graph memory reserve: 5425846620 bytes` and `Cache resident` lines (parents 41,707, arena 134,533,324,800, workspace 15,034,105,160, budget 149,568,366,244), and each rank's summary header with its `Device free` (77.43-78.30) and `Device total` rows |
+| `r15-c-hour-start-lines.log` | round 15's `r15-c-hour` at 0.83 (TokenSpeed `b04c2755`, as the r1-args-audit cites it); its log is not kept, so the lines are **reconstructed** in TokenSpeed's formats from the values the kept worker reports quote: `evidence/workers/round-15-r15-c-hour.md:154` (`parents=49207 ... arena_bytes=158725324800, fixed_workspace_bytes=15034121608, budget_bytes=173759769538`) and `round-16-r16-mem-terms.md:72-97` (Init comm buff end 281.6250..282.5000, graph reserve 5,425,846,620 B captured 5,125,439,488, device free after start 54.90-55.78, total 287.98) in `jerryyin/triton-investigations` `investigations/dsv41-mi355-c64-384/` | two ranks' `Init comm buff end` (the min and max), one graph reserve and one `Cache resident` line, two summaries (the min and max free) |

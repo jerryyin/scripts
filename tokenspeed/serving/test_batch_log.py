@@ -1606,6 +1606,94 @@ def test_gateway_workers_reads_prometheus_samples_with_a_timestamp_or_no_labels(
     assert res["snapshots"][0]["overloaded"] == 3.0 and res["snapshots"][0]["requests_total"] == {"0": 100.0, "1": 40.0}
 
 
+
+START_MEMORY = HERE / "fixtures" / "start-memory"
+START_075 = START_MEMORY / "r16-hour1-start-lines.log"   # dsv41-mi355-c64-384 r16-hour1-c1024 at 0.75 (cut)
+START_083 = START_MEMORY / "r15-c-hour-start-lines.log"  # r15-c-hour at 0.83 (reconstructed from its quoted lines)
+
+
+def predict(*args):
+    done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", *map(str, args), "--json"],
+                          capture_output=True, text=True, check=True)
+    return json.loads(done.stdout)
+
+
+def test_memory_start_terms_of_the_kept_075_start() -> None:
+    """start_memory_terms on r16-hour1's start lines: T0 the lowest of the eight Init comm buff end lines, u from the
+    ServerArgs dump, the graph reserve and Cache resident terms every rank logged alike, each rank's Device free."""
+    t = batch_log.start_memory_terms([str(START_075)])
+    assert (t["t0_gib"], t["utilization"], t["graph_reserve_bytes"]) == (281.625, 0.75, 5425846620)
+    assert (t["parent_bytes"], t["parents_logged"], t["arena_bytes"]) == (3225600, 41707, 134533324800)
+    assert (t["fixed_workspace_bytes"], t["budget_bytes"]) == (15034105160, 149568366244)
+    assert t["agree"] == {"graph_reserve": True, "cache_resident": True}
+    assert t["lines"] == {"init_comm": 8, "graph_reserve": 8, "cache_resident": 8, "summaries": 8}
+    assert (min(t["free_gib"].values()), max(t["free_gib"].values()), t["device_total_gib"]) == (77.43, 78.30, 287.98)
+
+
+def test_memory_predict_utilization_reproduces_the_kept_starts() -> None:
+    """--predict-utilization from one kept start reproduces it and the other: from the 0.75 start (r16-hour1) 41,708
+    parents (41,707 usable, as its Cache resident line logs) and 77.43-78.30 GiB free at 0.75, and at 0.83 r15-c-hour's
+    logged 49,207 usable parents with 54.90-55.77 GiB free (logged 54.90-55.78: the summary's 0.01 rounding); from the
+    0.83 start, its own 49,208 and 54.90-55.78 exactly, and with the 0.75 start's graph reserve and workspace its
+    41,708 parents and 77.43-78.31 (logged 77.43-78.30)."""
+    r = {row["utilization"]: row for row in predict(START_075, "--predict-utilization", "0.83,0.75")["rows"]}
+    assert (r[0.75]["parents"], r[0.75]["usable_parents"]) == (41708, 41707)
+    assert [round(x, 2) for x in r[0.75]["free_after_start_gib"]] == [77.43, 78.30]
+    assert (r[0.83]["parents"], r[0.83]["usable_parents"]) == (49208, 49207)
+    assert [round(x, 2) for x in r[0.83]["free_after_start_gib"]] == [54.90, 55.77]
+    assert round(r[0.83]["kv_gib"], 2) == 147.82 and round(r[0.75]["kv_gib"], 2) == 125.29
+    own = predict(START_083, "--predict-utilization", "0.83")
+    assert own["rows"][0]["usable_parents"] == own["terms"]["parents_logged"] == 49207
+    assert own["rows"][0]["parents"] * 3225600 == own["terms"]["arena_bytes"]
+    assert [round(x, 2) for x in own["rows"][0]["free_after_start_gib"]] == [54.90, 55.78]
+    other = predict(START_083, "--predict-utilization", "0.75", "--graph-bytes", 5425846620,
+                    "--workspace-bytes", 15034105160)["rows"][0]
+    assert (other["parents"], other["usable_parents"]) == (41708, 41707)
+    assert [round(x, 2) for x in other["free_after_start_gib"]] == [77.43, 78.31]
+
+
+def test_memory_predict_utilization_gives_the_audits_ladder() -> None:
+    """With F from the 0.83 start, free after start from the 0.75 start (--free-from), the baseline build's estimated
+    graph reserve and workspace and the 18.5-23.3 GiB serving draw, the ladder is the r1-args-audit's section 6 table
+    (kv_ladder.py) row for row."""
+    res = predict(START_083, "--free-from", START_075, "--predict-utilization", "0.92,0.9,0.88,0.85,0.83,0.8,0.75",
+                  "--graph-bytes", 7847552965, "--workspace-bytes", 17316258120, "--draw", "18.5,23.3")
+    assert round(res["F_gib"], 3) == 214.756
+    got = [(r["utilization"], r["parents"], round(r["kv_gib"], 2), *[round(x, 2) for x in r["free_after_start_gib"]],
+            *[round(x, 2) for x in r["device_used_after_start_gib"]], *[round(x, 2) for x in r["hour_minimum_free_gib"]])
+           for r in res["rows"]]
+    assert got == [(0.92, 56187, 168.79, 29.55, 30.42, 257.56, 258.43, 6.25, 11.92),
+                   (0.9, 54312, 163.16, 35.19, 36.06, 251.92, 252.79, 11.89, 17.56),
+                   (0.88, 52437, 157.52, 40.82, 41.69, 246.29, 247.16, 17.52, 23.19),
+                   (0.85, 49624, 149.07, 49.27, 50.14, 237.84, 238.71, 25.97, 31.64),
+                   (0.83, 47749, 143.44, 54.9, 55.77, 232.21, 233.08, 31.6, 37.27),
+                   (0.8, 44937, 134.99, 63.35, 64.22, 223.76, 224.63, 40.05, 45.72),
+                   (0.75, 40250, 120.91, 77.43, 78.3, 209.68, 210.55, 54.13, 59.8)]
+    text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(START_083), "--free-from",
+                           str(START_075), "--predict-utilization", "0.9", "--graph-bytes", "7847552965",
+                           "--workspace-bytes", "17316258120", "--draw", "18.5,23.3"], capture_output=True, text=True,
+                          check=True).stdout
+    assert "| 0.90 | 54312 (54311) | 163.16 | 35.19-36.06 | 251.92-252.79 | 11.89-17.56 |" in text
+
+
+def test_memory_predict_utilization_refusals() -> None:
+    """Bad fractions or draw, the record options with --predict-utilization and its options without it exit 2; a log
+    without the start lines exits 1 naming what it lacks."""
+    def run(*args):
+        return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", *map(str, args)],
+                              capture_output=True, text=True)
+    for args in (["--predict-utilization", "0.9,1.2"], ["--predict-utilization", "x"], ["--predict-utilization", "0.9",
+                 "--draw", "5"], ["--predict-utilization", "0.9", "--draw", "9,3"], ["--predict-utilization", "0.9",
+                 "--table"], ["--graph-bytes", "1"], ["--draw", "1,2"]):
+        done = run(START_075, *args)
+        assert done.returncode == 2, args
+    with tempfile.TemporaryDirectory() as d:
+        empty = Path(d) / "server.stderr.log"
+        empty.write_text("nothing\n")
+        done = run(empty, "--predict-utilization", "0.9")
+        assert done.returncode == 1 and "lacks t0_gib, utilization, graph_reserve_bytes" in done.stderr
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

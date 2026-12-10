@@ -1,0 +1,11 @@
+[ts] - INFO - headless server_args=ServerArgs(model='/models/DeepSeek-V4.1-Flash-1017', gpu_memory_utilization=0.83, chunked_prefill_size=32768, max_prefill_tokens=32768) (reconstructed)
+[ts] [ATTN TP RANK 0] - INFO - Init comm buff end. Avail mem=281.6250 GB (distributed_initializer.py:314)
+[ts] [ATTN TP RANK 0] - INFO - Init comm buff end. Avail mem=282.5000 GB (distributed_initializer.py:314)
+[ts] [ATTN TP RANK 0] - INFO - CUDA-graph memory reserve: 5425846620 bytes (this rank: startup residue reserved 0, captured 5125439488) (cudagraph_memory.py:344)
+[ts] [ATTN TP RANK 0] Cache resident: pp_rank=0, window=(0, 40), parent_bytes=3225600, parents=49207, local_limit=49207, agreed_limit=49207, arena_bytes=158725324800, fixed_workspace_bytes=15034121608, budget_bytes=173759769538
+[ts] [ATTN TP RANK 0] - INFO - Device memory summary (rank 0, cuda 0, GB):
+[ts] | Device free                     |      55.78 |
+[ts] | Device total                    |     287.98 |
+[ts] [ATTN TP RANK 0] - INFO - Device memory summary (rank 1, cuda 1, GB):
+[ts] | Device free                     |      54.90 |
+[ts] | Device total                    |     287.98 |
