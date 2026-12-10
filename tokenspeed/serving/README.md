@@ -75,7 +75,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `line_prompt_tokens` = max(`#new-token` - V x (`#running-req` - `#new-seq`), 0) (V = 6 for DSpark with 5 drafts);
   (b) the request-level prompt, cached and new tokens and share of the `event=ts_request_finished` lines (`request_lines`)
   finishing in the window, or "absent"; the per-rank headline sums and line counts; and `--slices K` the headline in K equal
-  parts of the window. `--json` prints one JSON object; the command warns when the logs' batch lines do not span the window.
+  parts of the window. `--json` prints one JSON object; the command warns when the logs' batch lines do not span the window to within `SPAN_SLACK_S` (30 s) at either end (a server's last batch line comes a little before the last request ends).
 - `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]` is the one reader of where an
   AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`). DIR holds
   `profile_export.jsonl` (the records and the window, as in `prefix-share`) and, when present, `server_metrics_export.json`

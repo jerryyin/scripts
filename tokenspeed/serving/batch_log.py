@@ -2851,6 +2851,16 @@ def render_prefix_share(res):
     return "\n".join(rows)
 
 
+# A server logs its last batch line of a window a little before AIPerf's last request ends (r2-latest-a: 0.2 s, r2-fix2-a:
+# 1.7 s): within this slack the logs still span the window; a wrong log, slice or time zone misses it by far more.
+SPAN_SLACK_S = 30.0
+
+
+def logs_span_window(ts_all, window, slack=SPAN_SLACK_S):
+    """Whether batch lines at epoch times ``ts_all`` span ``window`` (start, end) to within ``slack`` seconds at each end."""
+    return bool(ts_all) and min(ts_all) <= window[0] + slack and max(ts_all) >= window[1] - slack
+
+
 def prefix_share_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py prefix-share", description=prefix_share.__doc__,
@@ -2886,7 +2896,7 @@ def prefix_share_main(argv):
     res["logs"] = {"files": a.log, "first_batch_line_utc": _utc(min(ts_all)) if ts_all else None,
                    "last_batch_line_utc": _utc(max(ts_all)) if ts_all else None}
     notes = []
-    if not ts_all or min(ts_all) > window[0] or max(ts_all) < window[1]:
+    if not logs_span_window(ts_all, window):
         notes.append("the logs' batch lines do not span the whole window (wrong log, slice or time zone: --run-record / TZ)")
     if not res["lines"]["Prefill"] + res["lines"]["Mix"]:
         notes.append("no Prefill or Mix line in the window")

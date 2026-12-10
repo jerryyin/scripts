@@ -1241,6 +1241,17 @@ def test_prefix_share_command_reads_both_aiperf_layouts() -> None:
             assert "computed tokens (new) 15000, cached tokens 135000" in text and "not computed (give --verify-rows)" in text
 
 
+def test_prefix_share_span_note_allows_a_short_tail_and_head() -> None:
+    """The last batch line a second or two before the window's end (the last request's end) still spans it; lines that
+    stop a minute short, start a minute late or are absent do not."""
+    w = (1000.0, 5000.0)
+    assert batch_log.logs_span_window([1000.0, 4998.3], w)
+    assert batch_log.logs_span_window([1001.0, 4999.8], w)
+    assert not batch_log.logs_span_window([1000.0, 4940.0], w)
+    assert not batch_log.logs_span_window([1060.0, 5000.0], w)
+    assert not batch_log.logs_span_window([], w)
+
+
 def test_prefix_share_command_reads_the_logs_in_the_servers_time_zone() -> None:
     """A log of naive local timestamps (no Z) is read in the server_time_zone of the run.json beside it, whatever the
     process's TZ, as the other modes do (apply_record_time_zone): the same window, so the same sums; a log read in the wrong
