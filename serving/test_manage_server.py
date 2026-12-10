@@ -429,6 +429,38 @@ class ManageServerPortTest(unittest.TestCase):
                                       text=True, capture_output=True)
                 self.assertEqual(long.returncode, 2)
 
+    def test_print_argv_prints_the_recipe_record_an_emitted_job_records(self) -> None:
+        """run --config C --print-argv prints the recipe_argv --emit-job records for C (a moved --server-port and a
+        --recipe-env variant included), with no run dir, TokenSpeed source or InferenceX, and writes nothing."""
+        amd_configs = Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash"
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+        config = str(amd_configs / "agentic-dp2tp2-fp8-c256-mixed-gate10-16.json")
+        for extra in ([], ["--server-port", "32600", "--recipe-env", "RECIPE_DECODE_LOG_INTERVAL=1"]):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory(dir="/tmp") as name:
+                tmp = Path(name)
+                emitted = subprocess.run(
+                    [sys.executable, str(PORT), "run", "--config", config, "--model-path", "/m", "--tokenspeed-source",
+                     str(AMD), "--inferencex", str(tmp / "infx"), "--run-dir", str(tmp / "run"), "--emit-job",
+                     str(tmp / "job.sh"), "--client", "agentic-c256", *extra], env=env, text=True, capture_output=True)
+                self.assertEqual(emitted.returncode, 0, emitted.stderr)
+                printed = subprocess.run(
+                    [sys.executable, str(PORT), "run", "--config", config, "--model-path", "/m", "--print-argv", *extra],
+                    env=env, text=True, capture_output=True, cwd=tmp)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                self.assertEqual(json.loads(printed.stdout), json.loads(emitted.stdout)["recipe_argv"])
+                # nothing beside what --emit-job wrote
+                self.assertEqual(sorted(p.name for p in tmp.iterdir() if p.name != "run"), ["job.sh"])
+        refused = {
+            "--print-argv needs --model-path": ["--config", config, "--print-argv"],
+            "--print-argv needs --config": ["--print-argv", "--model-path", "/m"],
+            "--print-argv runs nothing": ["--config", config, "--model-path", "/m", "--print-argv", "--emit-job", "/tmp/x"],
+        }
+        for message, argv in refused.items():
+            with self.subTest(refused=message):
+                done = subprocess.run([sys.executable, str(PORT), "run", *argv], env=env, text=True, capture_output=True)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(message, done.stderr)
+
     def test_client_duration_overrides_an_agentic_clients_profile(self) -> None:
         """--client-duration NAME=SECONDS runs that infx-agentic client with DURATION=SECONDS (a probe,
         serving/agentx_probe.py), records it in the emitted record and the job header, and leaves every other

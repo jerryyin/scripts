@@ -370,6 +370,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--emit-job", type=Path, help="write the gpu-queue job for --config; runs nothing"
     )
     config.add_argument(
+        "--print-argv",
+        action="store_true",
+        help="print the configuration's recipe record (the recipe's own --print-argv JSON: argv, env, variant), "
+        "as --emit-job records it in recipe_argv, and run nothing; needs only --config and --model-path "
+        "(--recipe-root, --recipe-env, --server-port and --server-env act as for a run)",
+    )
+    config.add_argument(
         "--recipe-root",
         type=Path,
         help="directory of the recipes: the configuration's recipe is RECIPE_ROOT/<model>/<recipe> "
@@ -591,6 +598,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         x for x in args.server_profile.split(",") if x.strip()
     ]:
         parser.error("--server-profile needs at least one activity, e.g. EXPERT_LOAD")
+    if args.command == "run" and args.print_argv:
+        if args.config is None:
+            parser.error("--print-argv needs --config")
+        if args.emit_job is not None or args.execute:
+            parser.error("--print-argv runs nothing: not with --emit-job or --execute")
+        if args.model_path is None:
+            parser.error("--print-argv needs --model-path (the recipe's MODEL_PATH is in its argv)")
     if args.command == "run" and args.config is None:
         missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
         if missing:
@@ -3551,16 +3565,74 @@ def gsm8k_dataset_dir(runner_temp: Path) -> Path:
     return runner_temp / "evalscope-datasets"
 
 
-def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
-    """Expand --config into manage_server.py run options (all but --gpu-ids/--execute)."""
-    config_path = args.config.resolve()
-    config = load_serving_config(config_path)
+def config_recipe_env(args: argparse.Namespace, config: dict, config_path: Path) -> dict:
+    """The configuration with its --recipe-env overrides (RECIPE_* names only) applied."""
     overrides = dict(item.partition("=")[::2] for item in getattr(args, "recipe_env", None) or [])
     bad = sorted(name for name in overrides if not re.fullmatch(r"RECIPE_[A-Z0-9_]+", name))
     if bad:
         raise ValueError(f"--recipe-env takes RECIPE_* names only, not {bad}")
     if overrides:
         config = {**config, "recipe_env": {**config["recipe_env"], **overrides}}
+    return config
+
+
+def config_server_env(args: argparse.Namespace, config: dict, config_path: Path, model_path: Path,
+                      port: int) -> dict[str, str]:
+    """The server environment a configuration's recipe resolves its argv under."""
+    # --server-env beside --config gives only the host values the configuration asks for (host_server_env).
+    host_env = dict(item.partition("=")[::2] for item in getattr(args, "server_env", None) or [])
+    stray = sorted(set(host_env) - set(config["host_server_env"]))
+    missing = sorted(set(config["host_server_env"]) - set(host_env))
+    if stray or missing:
+        raise ValueError(
+            f"{config_path.name}: --server-env gives only host_server_env "
+            f"{config['host_server_env']}: not named {stray}, missing {missing}"
+        )
+    return {
+        **config["recipe_env"],
+        **config["server_env"],
+        "MODEL_PATH": str(model_path),
+        "SERVER_HOST": "127.0.0.1",
+        "SERVER_PORT": str(port),
+        **{name: host_env[name] for name in config["host_server_env"]},
+    }
+
+
+def moved_dist_init(args: argparse.Namespace, recipe: Path, config_port: int, server_env: dict[str, str],
+                    resolved: dict) -> dict:
+    """The recipe record again when --server-port moves an attention-DP recipe's DIST_INIT_ADDR (server_env
+    gains it); else `resolved` unchanged."""
+    dist_init_addr = derived_dist_init_addr(args.server_port, config_port, server_env, resolved)
+    if dist_init_addr is None:
+        return resolved
+    server_env["DIST_INIT_ADDR"] = dist_init_addr
+    resolved = recipe_print_argv(recipe, server_env)
+    words = resolved.get("argv") or []
+    if words[words.index("--dist-init-addr") + 1] != dist_init_addr:
+        raise ValueError(
+            f"recipe {recipe.name} ignores DIST_INIT_ADDR={dist_init_addr} (--server-port {args.server_port})"
+        )
+    return resolved
+
+
+def config_print_argv(args: argparse.Namespace) -> dict:
+    """run --config C --print-argv: the recipe record a run or an emitted job of C would record as recipe_argv
+    (the recipe's own --print-argv JSON), with nothing started, written or checked out."""
+    config_path = args.config.resolve()
+    config = config_recipe_env(args, load_serving_config(config_path), config_path)
+    port = args.server_port or config["server"]["port"]
+    recipe = recipe_path(config, getattr(args, "recipe_root", None))
+    server_env = config_server_env(args, config, config_path, Path(os.path.abspath(args.model_path)), port)
+    resolved = recipe_print_argv(recipe, server_env)
+    return moved_dist_init(args, recipe, config["server"]["port"], server_env, resolved)
+
+
+def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
+    """Expand --config into manage_server.py run options (all but --gpu-ids/--execute)."""
+    config_path = args.config.resolve()
+    config = config_recipe_env(args, load_serving_config(config_path), config_path)
+    # the --recipe-env overrides (recorded as recipe_env_overrides; --otlp-sink adds its endpoint below)
+    overrides = dict(item.partition("=")[::2] for item in getattr(args, "recipe_env", None) or [])
     # A RECIPE_* variable set by an --env-file reaches the server but not the recipe's --print-argv
     # record, so the record would not say what ran: such a variant goes through --recipe-env.
     for env_file in [path for path in getattr(args, "env_file", None) or [] if Path(path).is_file()]:
@@ -3735,23 +3807,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     venv = absolute(args.client_venv) if args.client_venv is not None else Path("/nonexistent-client-venv")
     bank = absolute(args.token_corpus) if args.token_corpus is not None else None
     python, evalscope = venv / "bin/python", venv / "bin/evalscope"
-    # --server-env beside --config gives only the host values the configuration asks for (host_server_env).
-    host_env = dict(item.partition("=")[::2] for item in getattr(args, "server_env", None) or [])
-    stray = sorted(set(host_env) - set(config["host_server_env"]))
-    missing = sorted(set(config["host_server_env"]) - set(host_env))
-    if stray or missing:
-        raise ValueError(
-            f"{config_path.name}: --server-env gives only host_server_env "
-            f"{config['host_server_env']}: not named {stray}, missing {missing}"
-        )
-    server_env = {
-        **config["recipe_env"],
-        **config["server_env"],
-        "MODEL_PATH": str(model_path),
-        "SERVER_HOST": "127.0.0.1",
-        "SERVER_PORT": str(port),
-        **{name: host_env[name] for name in config["host_server_env"]},
-    }
+    server_env = config_server_env(args, config, config_path, model_path, port)
     resolved = recipe_print_argv(recipe, server_env)
     if sink_listen is not None and (resolved.get("variant") or {}).get("otlp_traces_endpoint") != \
             overrides["RECIPE_OTLP_TRACES_ENDPOINT"]:
@@ -3764,15 +3820,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             raise ValueError(
                 f"{config_path.name}: {client['name']}: framework {framework} is not the recipe's engine {engine}"
             )
-    dist_init_addr = derived_dist_init_addr(args.server_port, server["port"], server_env, resolved)
-    if dist_init_addr is not None:
-        server_env["DIST_INIT_ADDR"] = dist_init_addr
-        resolved = recipe_print_argv(recipe, server_env)
-        words = resolved.get("argv") or []
-        if words[words.index("--dist-init-addr") + 1] != dist_init_addr:
-            raise ValueError(
-                f"recipe {recipe.name} ignores DIST_INIT_ADDR={dist_init_addr} (--server-port {args.server_port})"
-            )
+    resolved = moved_dist_init(args, recipe, server["port"], server_env, resolved)
 
     def pick(name, default):
         value = getattr(args, name, None)
@@ -4306,6 +4354,9 @@ def main() -> None:
         result = infx_acceptance(args.result_dir.resolve(), args.inferencex.resolve(), args.engine)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     elif args.command == "run":
+        if args.config is not None and args.print_argv:
+            print(json.dumps(config_print_argv(args), indent=2, sort_keys=True))
+            return
         if args.config is not None and args.emit_job is not None:
             print(json.dumps(emit_job(args), indent=2, sort_keys=True))
             return
