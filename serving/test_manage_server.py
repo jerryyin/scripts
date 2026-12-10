@@ -390,7 +390,9 @@ class ManageServerPortTest(unittest.TestCase):
             "agentic-dp2tp2-fp8-c384-slots256-mixed-gate10-16.json": "agentic-c384",
         }
         for config, client in cases.items():
-            with self.subTest(config=config), tempfile.TemporaryDirectory() as name:
+            # the job's TMPDIR is this directory and the job refuses a socket directory longer than 80 characters,
+            # so it is made below /tmp whatever TMPDIR the test runs under (the long-TMPDIR refusal is checked below)
+            with self.subTest(config=config), tempfile.TemporaryDirectory(dir="/tmp") as name:
                 tmp = Path(name)
                 env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
                 done = subprocess.run(
