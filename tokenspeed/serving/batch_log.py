@@ -177,6 +177,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            where that window's recomputed prompt tokens are, per request, by class, agent depth and turn, with the attention-DP
            rank join and the KV pool against the misses. Definition: the prefix_misses, miss_requests, miss_ranks and
            miss_pool docstrings (--help).
+       batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
+           the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
+           snapshot and interpolated over a window. Definition: serving/README.md.
 """
 import collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -2733,6 +2736,114 @@ def prefix_misses_main(argv):
     return 0
 
 
+GATEWAY_SERIES = ("smg_worker_requests_total", "smg_worker_requests_active", "smg_worker_selection_total", "smg_workers_overloaded",
+                  "smg_worker_state", "smg_worker_overload_fallback_total", "smg_worker_overload_shed_total",
+                  "smg_worker_liveness_fallback_total")
+GATEWAY_WORKER_RANK = re.compile(r'[^"]*@(\d+)')
+
+
+def gateway_snapshot_time(path):
+    """Epoch seconds of the UTC stamp in a snapshot file name (``metrics-20261209T170438Z.txt``)."""
+    m = re.search(r"-(\d{8}T\d{6}Z)\.", os.path.basename(path))
+    return dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def gateway_snapshots(gdir):
+    """The gateway's ``metrics-*.txt`` snapshots in ``gdir`` (sorted by name), one row each (serving/README.md, ``gateway-workers``);
+    the lines are read one at a time by engine_logs.parse_prom_text."""
+    import glob
+    import engine_logs
+    rows = []
+    for f in sorted(glob.glob(os.path.join(gdir, "metrics-*.txt"))):
+        row = {"t": gateway_snapshot_time(f), "file": os.path.basename(f), "requests_total": {}, "requests_active": {},
+               "excluded": {}, "overloaded": None, "selection": {}, "fallback": 0, "shed": 0}
+        for line in open(f, errors="replace"):
+            if line.startswith("#") or not line.startswith(GATEWAY_SERIES):
+                continue
+            for (name, labels), val in engine_logs.parse_prom_text(line)[0].items():
+                labels = dict(labels)
+                w = GATEWAY_WORKER_RANK.fullmatch(labels.get("worker", ""))
+                if name == "smg_worker_requests_total" and w:
+                    row["requests_total"][w.group(1)] = val
+                elif name == "smg_worker_requests_active" and w:
+                    row["requests_active"][w.group(1)] = val
+                elif name == "smg_worker_state" and w and val == 1 and labels.get("state") == "excluded":
+                    row["excluded"][w.group(1)] = labels.get("reason", "")
+                elif name == "smg_workers_overloaded":
+                    row["overloaded"] = val
+                elif name == "smg_worker_selection_total" and "policy" in labels:
+                    row["selection"][labels["policy"]] = val
+                elif name in ("smg_worker_overload_fallback_total", "smg_worker_liveness_fallback_total"):
+                    row["fallback"] += val
+                elif name == "smg_worker_overload_shed_total":
+                    row["shed"] += val
+        rows.append(row)
+    return rows
+
+
+def gateway_counter_at(rows, t, rank):
+    """A rank's requests_total at epoch time ``t``: linear between the two snapshots that bracket it, None outside them."""
+    pts = [(row["t"], row["requests_total"].get(rank)) for row in rows if row["requests_total"].get(rank) is not None]
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            return v0 + (v1 - v0) * (t - t0) / (t1 - t0) if t1 > t0 else v1
+    return None
+
+
+def gateway_workers(gdir, ws="", we=""):
+    """gateway_snapshots of ``gdir`` and the window ``ws``..``we`` (ISO 8601 strings, kept as given) -> (result dict, text lines)."""
+    def utc(t):
+        return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    rows = gateway_snapshots(gdir)
+    ranks = sorted({r for row in rows for r in row["requests_total"]})
+    out = ["snapshot UTC | " + " | ".join(f"rank{r} requests_total (active)" for r in ranks)
+           + " | excluded | workers_overloaded | selection_total by policy | overload fallbacks, sheds"]
+    for row in rows:
+        t = dt.datetime.fromtimestamp(row["t"], dt.timezone.utc).strftime("%H:%M:%S")
+        out.append(f"{t} | " + " | ".join(f"{row['requests_total'].get(r, '-')} ({row['requests_active'].get(r, '-')})" for r in ranks)
+                   + f" | {row['excluded'] or '-'} | {row['overloaded']} | {row['selection']} | {row['fallback']}, {row['shed']}")
+    res = {"ranks": ranks, "snapshots": rows, "window": {"start": ws, "end": we}}
+    if rows and ws and we:
+        t0, t1 = utc(ws), utc(we)
+        win = {}
+        for r in ranks:
+            a, b = gateway_counter_at(rows, t0, r), gateway_counter_at(rows, t1, r)
+            win[r] = None if a is None or b is None else round(b - a, 1)
+        last = rows[-1]
+        res["window_requests_interpolated"] = win
+        res["last_snapshot_totals"] = last["requests_total"]
+        every = int(rows[1]["t"] - rows[0]["t"]) if len(rows) > 1 else "?"
+        out.append(f"profile window requests per rank, interpolated between the bracketing snapshots (approximate; snapshots every {every} s): {win}")
+        out.append(f"last snapshot ({dt.datetime.fromtimestamp(last['t'], dt.timezone.utc).strftime('%H:%M:%S')} UTC) "
+                   f"cumulative requests_total per rank: {last['requests_total']}")
+    return res, out
+
+
+def gateway_workers_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py gateway-workers",
+                                 description="the gateway's requests per attention-DP rank worker from its /metrics snapshots, per snapshot and "
+                                 "interpolated over a window (definition: serving/README.md)")
+    ap.add_argument("gateway_dir", metavar="GATEWAY_DIR", help="the directory of the gateway's metrics-YYYYmmddTHHMMSSZ.txt snapshots "
+                    "(none or a missing directory: the header line only)")
+    ap.add_argument("--window", default=",", metavar="START,END", help="ISO 8601 times (Z or an offset; none: this process's time zone) "
+                    "of the window to interpolate, e.g. prefix-share --json's window.start_utc,window.end_utc; either empty: no window rows")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON (json.dump indent 1, no trailing newline) instead of the text")
+    ap.add_argument("--json-out", metavar="PATH", help="also write that JSON to PATH, the text still going to stdout")
+    a = ap.parse_args(argv)
+    if a.window.count(",") != 1:
+        ap.error("--window needs START,END (either may be empty)")
+    ws, we = a.window.split(",")
+    res, lines = gateway_workers(a.gateway_dir, ws, we)
+    if a.json_out:
+        with open(a.json_out, "w") as fh:
+            json.dump(res, fh, indent=1)
+    if a.json:
+        json.dump(res, sys.stdout, indent=1)
+    else:
+        print("\n".join(lines))
+    return 0
+
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["gate"]:
@@ -2741,6 +2852,8 @@ if __name__ == "__main__":
         sys.exit(prefix_share_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-misses"]:
         sys.exit(prefix_misses_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["gateway-workers"]:
+        sys.exit(gateway_workers_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
         sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rounds"]:
