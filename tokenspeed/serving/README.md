@@ -76,6 +76,16 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   (b) the request-level prompt, cached and new tokens and share of the `event=ts_request_finished` lines (`request_lines`)
   finishing in the window, or "absent"; the per-rank headline sums and line counts; and `--slices K` the headline in K equal
   parts of the window. `--json` prints one JSON object; the command warns when the logs' batch lines do not span the window to within `SPAN_SLACK_S` (30 s) at either end (a server's last batch line comes a little before the last request ends).
+  `prefix-share --engine vllm --aiperf-dir DIR --gpus N [--server-metrics EXPORT] [--metrics-endpoint S] [--json]` gives the
+  same headline fields for a vLLM run (`prefix_share_vllm`, `VLLM_PREFIX_RULE`), whose log has no per-step cached tokens:
+  from its Prometheus counters over AIPerf's profiling phase (DIR's `server_metrics_export.json` unless `--server-metrics`,
+  read by `engine_logs.read_aiperf_server_metrics` and `metric_parts` as `e2e_decompose.py --engine vllm` reads them), new =
+  `vllm:prompt_tokens_by_source` `local_compute` and cached = `local_cache_hit` + `external_kv_transfer`, summed over the
+  engines (attention-DP ranks), share = cached / (new + cached), computed prompt tok/s/GPU over the export's phase seconds,
+  beside the same theoretical share of `aiperf.log`; per engine the same sums, and, not the headline, vLLM's own
+  `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`. vLLM's new holds no decode rows. No LOG, `--verify-rows`,
+  `--slices` or `--log-year` (refused). On `r9-c-vllm-c1024`: 603,831,013 computed, 14,199,731,968 cached, 95.921 %
+  against a theoretical 96.8 % (ratio 0.9909), equal to the server's hits / queries.
 - `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]` is the one reader of where an
   AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`). DIR holds
   `profile_export.jsonl` (the records and the window, as in `prefix-share`) and, when present, `server_metrics_export.json`

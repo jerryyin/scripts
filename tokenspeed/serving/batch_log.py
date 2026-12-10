@@ -224,6 +224,12 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py prefix-share LOG [LOG ...] --aiperf-dir DIR --gpus N [--verify-rows N] [--slices K] [--json]
            the prefix-cache share an AIPerf profiling window reached, cached / (new + cached) over its Prefill and Mix
            lines, beside AIPerf's theoretical share. Definition: the prefix_share docstring (--help) and serving/README.md.
+       batch_log.py prefix-share --engine vllm --aiperf-dir DIR --gpus N [--server-metrics EXPORT] [--metrics-endpoint S]
+                                 [--json]
+           the same headline for a vLLM run, from its Prometheus counters over the profiling phase (AIPerf's
+           server_metrics_export.json, as e2e_decompose.py --engine vllm reads them): cached = vllm:prompt_tokens_by_source
+           local_cache_hit + external_kv_transfer, computed = local_compute, summed over the engines (DP ranks), beside
+           AIPerf's theoretical share and vLLM's own prefix_cache_hits / prefix_cache_queries. VLLM_PREFIX_RULE.
        batch_log.py prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]
            where that window's recomputed prompt tokens are, per request, by class, agent depth and turn, with the attention-DP
            rank join and the KV pool against the misses. Definition: the prefix_misses, miss_requests, miss_ranks and
@@ -396,7 +402,7 @@ def apply_record_time_zone(a, logs):
 
 def add_engine_args(ap, interval=True, vllm=False):
     """--engine / --log-utc-offset (and --decode-log-interval for the SGLang Decode-line times) of every mode; vllm
-    (pressure only) adds --engine vllm and --log-year."""
+    (pressure and prefix-share) adds --engine vllm and --log-year."""
     ap.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm") if vllm else ("tokenspeed", "sglang"),
                     default="tokenspeed",
                     help="the server whose log this is (default tokenspeed; sglang: scheduler 'Prefill batch, ' / "
@@ -2820,6 +2826,88 @@ def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), 
     return out
 
 
+VLLM_PREFIX_RULE = (
+    "vLLM logs no per-step cached tokens (its stats lines give a rolling hit %), so the share comes from its Prometheus "
+    "counters over AIPerf's profiling phase (server_metrics_export.json, engine_logs.read_aiperf_server_metrics and "
+    "metric_parts, the reader of e2e_decompose.py --engine vllm): per engine (attention-DP rank) "
+    "vllm:prompt_tokens_by_source local_compute is the computed (new) prompt tokens and local_cache_hit + "
+    "external_kv_transfer the cached ones; the headline sums them over the engines, share = cached / (new + cached), "
+    "computed_tok_s_gpu = new / the export's profiling-phase seconds / gpus. A vLLM step's computed tokens hold no "
+    "decode rows, so the headline is prompt tokens only (TokenSpeed's Mix-line new also holds decode rows). Secondary: "
+    "vLLM's own vllm:prefix_cache_hits / vllm:prefix_cache_queries (the server's Prometheus hit rate).")
+
+
+def prefix_share_vllm(parts, gpus, theoretical=None, phase_ns=None):
+    """The prefix-cache share a vLLM run reached over AIPerf's profiling phase, from engine_logs.metric_parts(norm,
+    "vllm") of its server_metrics_export.json (VLLM_PREFIX_RULE). Same headline fields as prefix_share (new_tokens,
+    cached_tokens, share, computed_tok_s_gpu, theoretical_share, theoretical_percent, ratio) and ranks; window is the
+    export's phase (phase_ns {"start_ns", "end_ns"}; seconds None without it); lines, prompt_only, requests and
+    slices are None or empty (no per-step lines); prometheus_hit: sum of prefix_cache_hits / sum of
+    prefix_cache_queries over the engines (None when the export has neither)."""
+    ranks = {r: x for r, x in parts["ranks"].items() if r != "all" and x.get("prompt_tokens_by_source") is not None}
+    new = cached = hits = queries = 0.0
+    have_hits = False
+    out_ranks = {}
+    for r in sorted(ranks, key=lambda k: (len(k), k)):
+        src = ranks[r]["prompt_tokens_by_source"]
+        n = src.get("local_compute") or 0.0
+        c = (src.get("local_cache_hit") or 0.0) + (src.get("external_kv_transfer") or 0.0)
+        new += n
+        cached += c
+        out_ranks[r] = {"new_tokens": n, "cached_tokens": c, "share": _share(c, n),
+                        "prefix_cache_hits": ranks[r].get("prefix_cache_hits"),
+                        "prefix_cache_queries": ranks[r].get("prefix_cache_queries")}
+        if ranks[r].get("prefix_cache_queries") is not None:
+            have_hits = True
+            hits += ranks[r].get("prefix_cache_hits") or 0.0
+            queries += ranks[r]["prefix_cache_queries"]
+    start = end = secs = None
+    if phase_ns and phase_ns.get("start_ns") is not None and phase_ns.get("end_ns") is not None:
+        start, end = phase_ns["start_ns"] / 1e9, phase_ns["end_ns"] / 1e9
+        secs = end - start
+    out = {"engine": "vllm", "rule": VLLM_PREFIX_RULE,
+           "window": {"start": start, "end": end, "seconds": secs,
+                      "start_utc": _utc(start) if start is not None else None,
+                      "end_utc": _utc(end) if end is not None else None,
+                      "source": "server_metrics_export.json summary.phase_time_ranges (the counters' span)"},
+           "gpus": gpus, "engines": len(out_ranks), "lines": None,
+           "headline": {"new_tokens": new, "cached_tokens": cached, "share": _share(cached, new),
+                        "computed_tok_s_gpu": _rate(new, secs, gpus) if secs else None}}
+    h = out["headline"]
+    h["theoretical_share"] = theoretical["fraction"] if theoretical else None
+    h["theoretical_percent"] = theoretical["percent"] if theoretical else None
+    h["ratio"] = h["share"] / theoretical["fraction"] if theoretical and h["share"] is not None and theoretical["fraction"] else None
+    out["ranks"] = out_ranks
+    out["prometheus_hit"] = None if not have_hits else {
+        "prefix_cache_hits": hits, "prefix_cache_queries": queries, "share": hits / queries if queries else None}
+    out["prompt_only"], out["requests"], out["slices"] = None, None, []
+    return out
+
+
+def render_prefix_share_vllm(res):
+    def pct(x):
+        return "n/a" if x is None else f"{100 * x:.3f} %"
+    w, h = res["window"], res["headline"]
+    span = ("unknown (the export has no profiling phase range)" if w["seconds"] is None else
+            f"{w['start_utc']} .. {w['end_utc']} = {w['seconds']:.3f} s (epoch {w['start']:.6f} .. {w['end']:.6f})")
+    rows = [f"window (vLLM Prometheus counters, AIPerf profiling phase) {span}, {res['gpus']} GPUs, "
+            f"{res['engines']} engines",
+            "HEADLINE (vllm:prompt_tokens_by_source summed over the engines)",
+            f"  computed tokens (new) {h['new_tokens']:.0f}, cached tokens {h['cached_tokens']:.0f}",
+            f"  share reached cached/(new+cached) {pct(h['share'])}",
+            f"  theoretical share {pct(h['theoretical_share'])}  ratio share/theoretical "
+            + ("n/a" if h["ratio"] is None else f"{h['ratio']:.4f}"),
+            "  computed prompt tok/s/GPU " + ("n/a" if h["computed_tok_s_gpu"] is None else f"{h['computed_tok_s_gpu']:.1f}"),
+            "per engine (headline sums): " + "; ".join(
+                f"engine{r} new {v['new_tokens']:.0f} cached {v['cached_tokens']:.0f} share {pct(v['share'])}"
+                for r, v in res["ranks"].items())]
+    ph = res["prometheus_hit"]
+    rows.append("SECONDARY, not the headline: vLLM's own vllm:prefix_cache_hits / vllm:prefix_cache_queries: " + (
+        f"hits {ph['prefix_cache_hits']:.0f}, queries {ph['prefix_cache_queries']:.0f}, share {pct(ph['share'])}"
+        if ph else "absent from the export"))
+    return "\n".join(rows)
+
+
 def render_prefix_share(res):
     def pct(x):
         return "n/a" if x is None else f"{100 * x:.3f} %"
@@ -2851,6 +2939,36 @@ def render_prefix_share(res):
     return "\n".join(rows)
 
 
+def prefix_share_vllm_main(a):
+    import json
+    import engine_logs
+    logs = [os.path.join(a.aiperf_dir, n) for n in ("aiperf.log", os.path.join("logs", "aiperf.log"))]
+    found = [x for x in logs if os.path.isfile(x)]
+    if not found:
+        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: need aiperf.log (or logs/aiperf.log) for the theoretical share")
+    aiperf_log = found[0]
+    export = a.server_metrics or os.path.join(a.aiperf_dir, "server_metrics_export.json")
+    if not os.path.isfile(export):
+        raise SystemExit(f"--engine vllm: no AIPerf server metrics export {export} (give --server-metrics)")
+    theoretical = aiperf_theoretical(aiperf_log)
+    norm = engine_logs.read_aiperf_server_metrics(export, a.metrics_endpoint)
+    res = prefix_share_vllm(engine_logs.metric_parts(norm, "vllm"), a.gpus, theoretical, norm.get("phase_ns"))
+    res["aiperf"] = {"server_metrics": export, "endpoint": norm.get("endpoint"), "aiperf_log": aiperf_log,
+                     "theoretical_lines": theoretical["lines"] if theoretical else 0}
+    notes = []
+    if not res["engines"]:
+        notes.append(f"{export}: no vllm:prompt_tokens_by_source series at endpoint {norm.get('endpoint')}")
+    if res["window"]["seconds"] is None:
+        notes.append(f"{export}: no profiling phase range: no computed tok/s/GPU")
+    if theoretical is None:
+        notes.append(f"{aiperf_log} has no theoretical_prefix_cache_hit= line: no theoretical share or ratio")
+    res["notes"] = notes
+    for n in notes:
+        print("WARNING: " + n, file=sys.stderr)
+    print(json.dumps(res, indent=1) if a.json else render_prefix_share_vllm(res))
+    return 0
+
+
 # A server logs its last batch line of a window a little before AIPerf's last request ends (r2-latest-a: 0.2 s, r2-fix2-a:
 # 1.7 s): within this slack the logs still span the window; a wrong log, slice or time zone misses it by far more.
 SPAN_SLACK_S = 30.0
@@ -2865,7 +2983,8 @@ def prefix_share_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py prefix-share", description=prefix_share.__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("log", nargs="+", help="TokenSpeed server log(s) of the run, in order")
+    ap.add_argument("log", nargs="*", help="TokenSpeed (or SGLang) server log(s) of the run, in order; none with "
+                    "--engine vllm")
     ap.add_argument("--aiperf-dir", required=True, metavar="DIR",
                     help="AIPerf artifacts: profile_export.jsonl (the window, e2e_decompose.aiperf_window) and aiperf.log "
                          "or logs/aiperf.log (the theoretical share)")
@@ -2874,10 +2993,23 @@ def prefix_share_main(argv):
                     "adds the prompt-only share (secondary)")
     ap.add_argument("--slices", type=int, default=0, metavar="K", help="also the headline share in K equal parts of the window")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of the text")
-    add_engine_args(ap)
+    ap.add_argument("--server-metrics", metavar="EXPORT",
+                    help="--engine vllm: AIPerf's server_metrics_export.json (default DIR/server_metrics_export.json)")
+    ap.add_argument("--metrics-endpoint", help="--engine vllm: the scraped endpoint to keep (a substring; default the "
+                    "one with the most series, engine_logs.read_aiperf_server_metrics)")
+    add_engine_args(ap, vllm=True)
     a = ap.parse_args(argv)
     if a.gpus < 1 or a.slices < 0 or (a.verify_rows is not None and a.verify_rows < 0):
         ap.error("--gpus needs a positive count, --slices and --verify-rows non-negative numbers")
+    if a.engine == "vllm":
+        if a.log or a.verify_rows is not None or a.slices or a.log_year is not None:
+            ap.error("--engine vllm reads the Prometheus counters of --server-metrics (default "
+                     "DIR/server_metrics_export.json): no LOG, --verify-rows, --slices or --log-year (no per-step lines)")
+        return prefix_share_vllm_main(a)
+    if a.server_metrics or a.metrics_endpoint or a.log_year is not None:
+        ap.error("--server-metrics, --metrics-endpoint and --log-year are read with --engine vllm only")
+    if not a.log:
+        ap.error("the following arguments are required: log")
     apply_record_time_zone(a, a.log)
     export, aiperf_log = aiperf_files(a.aiperf_dir)
     from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module

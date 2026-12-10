@@ -1241,6 +1241,69 @@ def test_prefix_share_command_reads_both_aiperf_layouts() -> None:
             assert "computed tokens (new) 15000, cached tokens 135000" in text and "not computed (give --verify-rows)" in text
 
 
+VLLM_PREFIX_EXPORT = HERE / "fixtures" / "engine-logs" / "aiperf-server-metrics-vllm-dep8-prefix.json"
+VLLM_PREFIX_LOG = HERE / "fixtures" / "engine-logs" / "aiperf-vllm-dep8-theoretical.log"
+
+
+def vllm_aiperf_dir(d: str) -> str:
+    """A kept vLLM point's aiperf/ layout over the fixtures (fixtures/engine-logs README): the cut export and aiperf.log."""
+    (Path(d) / "server_metrics_export.json").symlink_to(VLLM_PREFIX_EXPORT)
+    (Path(d) / "aiperf.log").symlink_to(VLLM_PREFIX_LOG)
+    return d
+
+
+def test_prefix_share_engine_vllm_reads_the_prometheus_counters() -> None:
+    """prefix-share --engine vllm on the r9-c-vllm-c1024 hour's counters (fixtures/engine-logs, every engine's
+    vllm:prompt_tokens_by_source and prefix_cache_hits/queries, equal to the full export's): computed 603,831,013 and
+    cached 14,199,731,968 prompt tokens over 8 engines, share 95.921 %, the same as vLLM's own hits / queries, beside
+    AIPerf's last theoretical 96.8 % (ratio 0.9909), over the export's 3,640.0 s profiling phase; the engine's own
+    endpoint (32051, not the router 32050 the client targets) is read, as e2e_decompose.py --engine vllm reads it."""
+    with tempfile.TemporaryDirectory() as d:
+        art = vllm_aiperf_dir(d)
+        res = json.loads(run_prefix_share("--engine", "vllm", "--aiperf-dir", art, "--gpus", 8, "--json").stdout)
+        h = res["headline"]
+        assert (h["new_tokens"], h["cached_tokens"]) == (603831013.0, 14199731968.0)
+        assert abs(h["share"] - 14199731968 / 14803562981) < 1e-15 and round(100 * h["share"], 3) == 95.921
+        assert (h["theoretical_percent"], h["theoretical_share"]) == (96.8, 0.968) and round(h["ratio"], 4) == 0.9909
+        assert abs(res["window"]["seconds"] - 3640.002) < 1e-3 and round(h["computed_tok_s_gpu"], 1) == 20735.9
+        assert res["engines"] == 8 and sorted(res["ranks"]) == [str(r) for r in range(8)]
+        assert res["ranks"]["0"]["new_tokens"] == 75258142.0 and res["ranks"]["0"]["cached_tokens"] == 1772611968.0
+        assert res["prometheus_hit"]["prefix_cache_queries"] == 14803562981.0
+        assert res["prometheus_hit"]["share"] == h["share"] and res["notes"] == []
+        assert res["aiperf"]["theoretical_lines"] == 2 and res["aiperf"]["endpoint"] == "http://127.0.0.1:32051/metrics"
+        assert res["lines"] is None and res["prompt_only"] is None and res["slices"] == []
+        text = run_prefix_share("--engine", "vllm", "--aiperf-dir", art, "--gpus", 8).stdout
+        assert "computed tokens (new) 603831013, cached tokens 14199731968" in text
+        assert "share reached cached/(new+cached) 95.921 %" in text and "theoretical share 96.800 %" in text
+        assert "ratio share/theoretical 0.9909" in text and "computed prompt tok/s/GPU 20735.9" in text
+        assert "prefix_cache_queries: hits 14199731968, queries 14803562981, share 95.921 %" in text
+        # --server-metrics names the export in place of DIR/server_metrics_export.json
+        (Path(d) / "server_metrics_export.json").unlink()
+        again = json.loads(run_prefix_share("--engine", "vllm", "--aiperf-dir", art, "--gpus", 8, "--server-metrics",
+                                            VLLM_PREFIX_EXPORT, "--json").stdout)
+        assert again["headline"] == h
+
+
+def test_prefix_share_engine_vllm_refusals() -> None:
+    """--engine vllm takes no LOG, --verify-rows, --slices or --log-year (exit 2) and needs the export (exit 1, named);
+    the TokenSpeed mode still needs a LOG and refuses the vLLM-only options (exit 2)."""
+    def run(*args):
+        return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "prefix-share", *map(str, args)],
+                              capture_output=True, text=True)
+    with tempfile.TemporaryDirectory() as d:
+        art = vllm_aiperf_dir(d)
+        for extra in (["some.log"], ["--verify-rows", "6"], ["--slices", "2"], ["--log-year", "2026"]):
+            done = run(*extra, "--engine", "vllm", "--aiperf-dir", art, "--gpus", 8)
+            assert done.returncode == 2 and "--engine vllm reads the Prometheus counters" in done.stderr, extra
+        (Path(d) / "server_metrics_export.json").unlink()
+        done = run("--engine", "vllm", "--aiperf-dir", art, "--gpus", 8)
+        assert done.returncode == 1 and "no AIPerf server metrics export" in done.stderr
+        done = run("--aiperf-dir", art, "--gpus", 8)
+        assert done.returncode == 2 and "the following arguments are required: log" in done.stderr
+        done = run("x.log", "--aiperf-dir", art, "--gpus", 8, "--server-metrics", VLLM_PREFIX_EXPORT)
+        assert done.returncode == 2 and "read with --engine vllm only" in done.stderr
+
+
 def test_prefix_share_span_note_allows_a_short_tail_and_head() -> None:
     """The last batch line a second or two before the window's end (the last request's end) still spans it; lines that
     stop a minute short, start a minute late or are absent do not."""

@@ -1,0 +1,805 @@
+{
+ "aiperf_version": "1.0.14",
+ "input_config": {
+  "endpoint": {
+   "urls": [
+    "http://127.0.0.1:32050"
+   ]
+  }
+ },
+ "metrics": {
+  "vllm:prefix_cache_hits": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1772611968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 1921199616.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "2"
+     },
+     "stats": {
+      "total": 1806304896.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "3"
+     },
+     "stats": {
+      "total": 1719580672.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "4"
+     },
+     "stats": {
+      "total": 1814845184.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "5"
+     },
+     "stats": {
+      "total": 1663843968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "6"
+     },
+     "stats": {
+      "total": 1695348864.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "7"
+     },
+     "stats": {
+      "total": 1805996800.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1772611968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 1921199616.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "2"
+     },
+     "stats": {
+      "total": 1806304896.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "3"
+     },
+     "stats": {
+      "total": 1719580672.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "4"
+     },
+     "stats": {
+      "total": 1814845184.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "5"
+     },
+     "stats": {
+      "total": 1663843968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "6"
+     },
+     "stats": {
+      "total": 1695348864.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "7"
+     },
+     "stats": {
+      "total": 1805996800.0
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "vllm:prefix_cache_queries": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1847870110.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 1997222789.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "2"
+     },
+     "stats": {
+      "total": 1884052110.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "3"
+     },
+     "stats": {
+      "total": 1799204822.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "4"
+     },
+     "stats": {
+      "total": 1891039675.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "5"
+     },
+     "stats": {
+      "total": 1734362071.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "6"
+     },
+     "stats": {
+      "total": 1774429158.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "7"
+     },
+     "stats": {
+      "total": 1875382246.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "0"
+     },
+     "stats": {
+      "total": 1847870110.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "1"
+     },
+     "stats": {
+      "total": 1997222789.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "2"
+     },
+     "stats": {
+      "total": 1884052110.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "3"
+     },
+     "stats": {
+      "total": 1799204822.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "4"
+     },
+     "stats": {
+      "total": 1891039675.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "5"
+     },
+     "stats": {
+      "total": 1734362071.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "6"
+     },
+     "stats": {
+      "total": 1774429158.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "7"
+     },
+     "stats": {
+      "total": 1875382246.0
+     }
+    }
+   ],
+   "type": "counter"
+  },
+  "vllm:prompt_tokens_by_source": {
+   "series": [
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1772611968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 75258142.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1921199616.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 76023173.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1806304896.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 77747214.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1719580672.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 79624150.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1814845184.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 76194491.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1663843968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 70518103.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1695348864.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 79080294.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1805996800.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32050/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 69385446.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1772611968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "0",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 75258142.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1921199616.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "1",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 76023173.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1806304896.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "2",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 77747214.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1719580672.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "3",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 79624150.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1814845184.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "4",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 76194491.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1663843968.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "5",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 70518103.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1695348864.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "6",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 79080294.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "external_kv_transfer"
+     },
+     "stats": {
+      "total": 0.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "local_cache_hit"
+     },
+     "stats": {
+      "total": 1805996800.0
+     }
+    },
+    {
+     "endpoint_url": "http://127.0.0.1:32051/metrics",
+     "labels": {
+      "engine": "7",
+      "source": "local_compute"
+     },
+     "stats": {
+      "total": 69385446.0
+     }
+    }
+   ],
+   "type": "counter"
+  }
+ },
+ "metrics_phase": "profiling",
+ "schema_version": "1.1",
+ "summary": {
+  "phase_time_ranges": {
+   "profiling": {
+    "end_ns": 1796471583963775125,
+    "start_ns": 1796467943962017037
+   }
+  }
+ }
+}

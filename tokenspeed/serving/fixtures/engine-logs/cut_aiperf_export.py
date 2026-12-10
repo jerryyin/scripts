@@ -5,7 +5,8 @@ cut_aiperf_export.py SOURCE ENGINE OUT          write OUT: of SOURCE, the profil
                                                 and the KEEP metrics with the statistics engine_logs.metric_parts
                                                 reads (STATS; buckets only of BUCKETS); ENGINE sglang, vllm or
                                                 vllm-steps (engines 0 and 1 of the metrics engine_logs.vllm_step_makeup
-                                                reads; --check compares those engines' rows)
+                                                reads; --check compares those engines' rows) or vllm-prefix (every
+                                                engine's counters batch_log.py prefix-share --engine vllm reads)
 cut_aiperf_export.py --check CUT FULL ENGINE    engine_logs.read_aiperf_server_metrics + metric_parts on CUT and
                                                 on FULL: every field the cut gives against the full's, the chosen
                                                 endpoint and (vLLM) the endpoint matching "32300"; exit 1 on a
@@ -30,6 +31,9 @@ KEEP = {  # metric: label filter (None: every series)
         "vllm:iteration_tokens_total", "vllm:prompt_tokens_by_source", "vllm:generation_tokens",
         "vllm:request_prefill_kv_computed_tokens", "vllm:request_queue_time_seconds",
         "vllm:time_to_first_token_seconds")},
+    # batch_log.py prefix-share --engine vllm: every engine's prompt tokens by source and vLLM's own hit counters
+    "vllm-prefix": {"vllm:prompt_tokens_by_source": None, "vllm:prefix_cache_hits": None,
+                    "vllm:prefix_cache_queries": None},
 }
 STATS = {"counter": ("total",), "histogram": ("count", "sum"), "gauge": ("avg", "p50", "p90", "max")}
 BUCKETS = {"vllm:iteration_tokens_total", "vllm:request_prefill_kv_computed_tokens", "vllm:request_queue_time_seconds",
@@ -107,7 +111,7 @@ def check(cut_path, full_path, engine):
             out = flat({r: res["ranks"][r] for r in ("0", "1")})
             out["/endpoint"] = n["endpoint"]
             return out
-        parts = EL.metric_parts(n, engine)
+        parts = EL.metric_parts(n, "vllm" if engine == "vllm-prefix" else engine)
         parts.pop("source")
         out = flat(parts)
         out["/endpoint"] = n["endpoint"]
