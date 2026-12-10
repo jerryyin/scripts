@@ -20,7 +20,8 @@
 # RECIPE_PYTORCH_ALLOC_CONF; recipe_apply_memory_variant, its own header group, and their items in
 # recipe_json), the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
 # group; no item in recipe_json) and the per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD; the last flag
-# and item of recipe_apply_scheduler_variant, documented with the scheduler variants),
+# and item of recipe_apply_scheduler_variant, documented with the scheduler variants) and the Engram storage
+# variant (RECIPE_ENGRAM_HOST_TABLE; recipe_apply_engram_variant, its own header group, and its item in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
@@ -465,6 +466,33 @@
 #                          ceiling). Adds no flag, env or variant_id item: the bound is the recipe's refusal only, and
 #                          the server still refuses a chunk above its own Petit capacity
 #                          (server_args.py validate_petit_moe_options)
+#   Engram storage variant (toolkit port only; the attention-DP layouts of at least four ranks, dp4ep4-petit and
+#   dp8ep8-petit). Citations: TokenSpeed upstream main 0eb81a5445517af6bda91c2456b3fab7acf32f3f and pull request
+#   #4375 at its head 76ac2c0090e2197429ab2f267d26e68c75a63c65 ("feat(dsv41): enable attention DP + MoE EP on MI355X
+#   with Gluon Petit, Iris and Gluon"), python/tokenspeed/runtime/models/deepseek_v41.py and deepseek_v41_engram.py:
+#   RECIPE_ENGRAM_HOST_TABLE on (default) | off -> off leaves the layout's --engram-host-table
+#                          --engram-host-table-layout sharded out of the argv, so the two Engram tables (layers 1 and
+#                          14, 202.7 GB, recipe_engram_host_table) are held in device memory, as vLLM holds them.
+#                          Which device storage then serves them is the served TokenSpeed's choice: at main the model
+#                          takes the host branch only with the flag (deepseek_v41.py:4434-4435, `elif host_table and
+#                          config.engram_layer_ids`) and otherwise keeps engram_storage None, "ordinary GPU storage
+#                          sharded across attention TP" (deepseek_v41_engram.py:898), i.e. both whole tables on every
+#                          rank at attention TP1; #4375 adds after the host branch `elif config.engram_layer_ids and
+#                          EngramIrisShards.serves(mapping)` (deepseek_v41.py:4439-4442 at its head), whose serves()
+#                          (deepseek_v41_engram.py:902-912) holds on AMD under attention DP (mapping.attn.has_dp) when
+#                          one Iris heap maps the world (iris_maps_world(), the answer of discover_iris_world, which
+#                          main's execution/distributed_initializer.py:272-275 runs at every AMD start): each world
+#                          rank then holds 1/world of each table's rows in a dedicated Iris heap (25.3 GB a rank at
+#                          DP8, 50.7 GB at DP4) and gathers the rest from their owners (_iris_mxfp8_row_gather_kernel).
+#                          #4375 needs no other flag for it (its server_args.py hunks add only the automatic Petit
+#                          route and a checkpoint field), and --engram-group-size, which would take the branch before
+#                          both, stays unset. So serve off with a TokenSpeed that has #4375 (main without it puts the
+#                          whole 202.7 GB on every rank). Refused without attention DP (--data-parallel-size 1, tp2ep1:
+#                          serves() is false and the tables are sharded over attention TP2, 101.4 GB a rank, which with
+#                          the 144 GB of MoE TP2 experts leaves no KV cache, recipe_engram_host_table) and at
+#                          --data-parallel-size 2 (dp2tp2: the Iris shards are the same 101.4 GB a rank beside the same
+#                          MoE TP2 experts). Named engram_host_table=off, last in variant and variant_id; on adds
+#                          nothing. Not pool-neutral: the tables' device share leaves the KV pool
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -690,6 +718,7 @@ recipe_apply_variant() {
   recipe_apply_selected_waves_variant
   recipe_apply_index_balanced_variant
   recipe_apply_memory_variant
+  recipe_apply_engram_variant
 }
 
 # Decode monokernel variants (see the header): RECIPE_VARIANT_MONO holds the key=on items, which recipe_json
@@ -1274,6 +1303,42 @@ recipe_apply_memory_variant() {
   fi
 }
 
+# recipe_drop FLAG: remove FLAG and its value(s) from TS_ARGV; FLAG must be in it.
+recipe_drop() {
+  local flag="$1" found=0 i=0 out=()
+  while ((i < ${#TS_ARGV[@]})); do
+    if [[ "${TS_ARGV[i]}" == "${flag}" ]]; then
+      found=1
+      i=$((i + 1))
+      while ((i < ${#TS_ARGV[@]})) && [[ "${TS_ARGV[i]}" != --* ]]; do i=$((i + 1)); done
+    else
+      out+=("${TS_ARGV[i]}")
+      i=$((i + 1))
+    fi
+  done
+  ((found)) || recipe_die "recipe_drop: ${flag} is not in the argv"
+  TS_ARGV=("${out[@]}")
+}
+
+# Engram storage variant (see the header): RECIPE_VARIANT_ENGRAM holds its item, named last.
+recipe_apply_engram_variant() {
+  local table="${RECIPE_ENGRAM_HOST_TABLE:-on}" dp
+  RECIPE_VARIANT_ENGRAM=()
+  case "${table}" in
+    on) return 0 ;;
+    off) ;;
+    *) recipe_die "RECIPE_ENGRAM_HOST_TABLE=${table}: expected on or off" ;;
+  esac
+  dp="$(recipe_dp_size)"
+  ((dp > 1)) ||
+    recipe_die "RECIPE_ENGRAM_HOST_TABLE=off: TokenSpeed shards the Engram tables over an Iris heap only under attention DP (#4375 EngramIrisShards.serves: mapping.attn.has_dp); without it they are sharded over attention TP (101.4 GB a rank at TP2, which with the 144 GB of MoE TP2 experts leaves no KV cache)"
+  ((dp > 2)) ||
+    recipe_die "RECIPE_ENGRAM_HOST_TABLE=off: at --data-parallel-size ${dp} the Iris shards hold 101.4 GB a rank, which with the 144 GB of MoE TP2 experts leaves no KV cache"
+  recipe_drop --engram-host-table
+  recipe_drop --engram-host-table-layout
+  RECIPE_VARIANT_ENGRAM+=("engram_host_table=off")
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1295,7 +1360,7 @@ recipe_json() {
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
-      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}")" \
+      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}" "${RECIPE_VARIANT_ENGRAM[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys

@@ -479,7 +479,8 @@ done
 # recipe_apply_observability_variant) on each ported layout under the caller's R, every knob off, on and refused
 # (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking), and the port's
 # per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
-# the step budget, 0 and a non-integer)
+# the step budget, 0 and a non-integer) and Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
+# on, off and a refused value)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -517,6 +518,9 @@ cap-sched RECIPE_MIXED_BATCH=on RECIPE_DECODE_LOG_INTERVAL=1 RECIPE_LONG_PREFILL
 cap-above-chunk RECIPE_PREFILL_CHUNK=1024 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=1025
 cap-0 RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=0
 cap-bad RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=8k
+engram-on RECIPE_ENGRAM_HOST_TABLE=on
+engram-off RECIPE_ENGRAM_HOST_TABLE=off
+engram-bad RECIPE_ENGRAM_HOST_TABLE=sharded
 CASES
   done
 }
