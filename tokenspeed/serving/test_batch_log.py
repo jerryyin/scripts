@@ -14,8 +14,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
-from log_fixtures import (batch, finish, finish_acc, lockstep_engine_log, prefix_share_hour,  # noqa: E402
-                          request_finished, ts, write_prefix_misses_hour, write_prefix_share_hour)
+from log_fixtures import (batch, finish, finish_acc, gateway_snapshot, lockstep_engine_log, prefix_share_hour,  # noqa: E402
+                          request_finished, ts, write_gateway_snapshots, write_prefix_misses_hour, write_prefix_share_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -1435,6 +1435,87 @@ def test_prefix_misses_text_and_missing_metrics_export() -> None:
     assert re.search(r"partial_tail_lost\s+1\s+18200\s+10\.4", text) and "consecutive turns, both exclusive: all 2/3" in text
     assert "counted requests 9 (prompt 264000, cached 89600, recomputed 174400" in text
     assert res["pool"]["metrics"] is None and res["pool"]["by_pool_state"] is None and res["pool"]["decode_pages"]["0"]["lines_total"] == 2
+
+
+def gateway_workers(*args):
+    return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gateway-workers", *map(str, args)],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def test_gateway_workers_interpolates_the_window_between_snapshots() -> None:
+    """Window 00:00 .. 01:00 on counters 0 -> 100 (00:30) -> 300 (01:30): rank 0 is 50 at 00:00 and 200 at 01:00, rank 1 is 20 and 60."""
+    with tempfile.TemporaryDirectory() as name:
+        d = write_gateway_snapshots(Path(name) / "gateway")
+        text = gateway_workers(d, "--window", "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z")
+    lines = text.splitlines()
+    assert lines[0] == ("snapshot UTC | rank0 requests_total (active) | rank1 requests_total (active) | excluded | "
+                        "workers_overloaded | selection_total by policy | overload fallbacks, sheds")
+    assert lines[1] == "23:30:00 | 0.0 (0.0) | 0.0 (0.0) | {'0': 'pending'} | 0.0 | {'passthrough': 0.0} | 0, 0"
+    assert lines[2] == "00:30:00 | 100.0 (90.0) | 40.0 (10.0) | {'0': 'overloaded'} | 1.0 | {'passthrough': 140.0} | 0, 0"
+    assert lines[3] == "01:30:00 | 300.0 (200.0) | 80.0 (20.0) | {'0': 'overloaded'} | 1.0 | {'passthrough': 380.0} | 0, 0"
+    assert lines[4] == ("profile window requests per rank, interpolated between the bracketing snapshots "
+                        "(approximate; snapshots every 3600 s): {'0': 150.0, '1': 40.0}")
+    assert lines[5] == "last snapshot (01:30:00 UTC) cumulative requests_total per rank: {'0': 300.0, '1': 80.0}"
+    assert len(lines) == 6
+
+
+def test_gateway_workers_json_out_and_json_are_the_same_bytes() -> None:
+    """--json-out writes the file a caller keeps beside the text on stdout; --json prints the same bytes (indent 1, no trailing newline)."""
+    with tempfile.TemporaryDirectory() as name:
+        d = write_gateway_snapshots(Path(name) / "gateway")
+        window = "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z"
+        text = gateway_workers(d, "--window", window, "--json-out", Path(name) / "gateway.json")
+        written = (Path(name) / "gateway.json").read_text()
+        printed = gateway_workers(d, "--window", window, "--json")
+    assert printed == written and not written.endswith("\n") and "profile window requests" in text
+    res = json.loads(written)
+    assert res["window_requests_interpolated"] == {"0": 150.0, "1": 40.0} and res["ranks"] == ["0", "1"]
+    assert res["window"] == {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T01:00:00Z"}
+    assert res["last_snapshot_totals"] == {"0": 300.0, "1": 80.0}
+    assert [s["file"] for s in res["snapshots"]] == ["metrics-20251231T233000Z.txt", "metrics-20260101T003000Z.txt",
+                                                      "metrics-20260101T013000Z.txt"]
+    assert res["snapshots"][1] == {"t": 1767227400.0, "file": "metrics-20260101T003000Z.txt", "requests_total": {"0": 100.0, "1": 40.0},
+                                   "requests_active": {"0": 90.0, "1": 10.0}, "excluded": {"0": "overloaded"}, "overloaded": 1.0,
+                                   "selection": {"passthrough": 140.0}, "fallback": 0, "shed": 0}
+    assert written == json.dumps(res, indent=1)
+
+
+def test_gateway_workers_without_a_window_or_outside_the_snapshots() -> None:
+    """No window: the table alone and no window keys; a window before the first snapshot: None per rank; one snapshot: spacing '?'."""
+    with tempfile.TemporaryDirectory() as name:
+        d = write_gateway_snapshots(Path(name) / "gateway")
+        plain = gateway_workers(d, "--json")
+        before = gateway_workers(d, "--window", "2025-12-31T20:00:00Z,2026-01-01T00:00:00Z")
+        one = Path(name) / "one"
+        one.mkdir()
+        fname, text = gateway_snapshot("20260101T003000Z", 100, 40, 90, 10, "overloaded", 1)
+        (one / fname).write_text(text)
+        single = gateway_workers(one, "--window", "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z")
+    assert "window_requests_interpolated" not in json.loads(plain)
+    assert before.splitlines()[-2].endswith("{'0': None, '1': None}")
+    assert "snapshots every ? s): {'0': None, '1': None}" in single
+
+
+def test_gateway_workers_no_snapshot() -> None:
+    """An empty or missing directory gives the header line and an empty result, with or without a window."""
+    header = ("snapshot UTC |  | excluded | workers_overloaded | selection_total by policy | overload fallbacks, sheds\n")
+    with tempfile.TemporaryDirectory() as name:
+        for d in (name, Path(name) / "missing"):
+            assert gateway_workers(d, "--window", "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z") == header
+            assert gateway_workers(d) == header
+            assert gateway_workers(d, "--json") == json.dumps({"ranks": [], "snapshots": [], "window": {"start": "", "end": ""}}, indent=1)
+
+
+def test_gateway_workers_reads_prometheus_samples_with_a_timestamp_or_no_labels() -> None:
+    """engine_logs.parse_prom_text reads the sample lines: a trailing timestamp is not the value, a series without labels counts."""
+    with tempfile.TemporaryDirectory() as name:
+        fname, text = gateway_snapshot("20260101T003000Z", 100, 40, 90, 10, "overloaded", 1)
+        text = text.replace('smg_workers_overloaded{model="m"} 1', "smg_workers_overloaded 3").replace(
+            'smg_worker_requests_total{worker="ipc:///tmp/x/ts-serve-1@1",model="m"} 40',
+            'smg_worker_requests_total{worker="ipc:///tmp/x/ts-serve-1@1",model="m"} 40 1767227400000')
+        Path(name, fname).write_text(text)
+        res = json.loads(gateway_workers(name, "--json"))
+    assert res["snapshots"][0]["overloaded"] == 3.0 and res["snapshots"][0]["requests_total"] == {"0": 100.0, "1": 40.0}
 
 
 if __name__ == "__main__":

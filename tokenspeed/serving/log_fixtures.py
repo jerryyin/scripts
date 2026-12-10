@@ -297,3 +297,34 @@ def write_prefix_misses_hour(d, T=1_800_000_000.0):
     (art / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
     (art / "server_metrics_export.json").write_text(json.dumps(metrics))
     return d / "server.log", art, truth
+
+
+def gateway_snapshot(stamp, r0, r1, active0, active1, reason0, overloaded, worker="ipc:///tmp/x/ts-serve-1"):
+    """One smg gateway /metrics snapshot, as `metrics-STAMP.txt` (STAMP = YYYYmmddTHHMMSSZ): requests_total and requests_active of
+    the two attention-DP rank workers (`worker="...@0"`, `@1`), rank 0 excluded for REASON0, `smg_workers_overloaded`, the
+    passthrough selection total and a series the gateway analysis ignores. Returns (file name, text)."""
+    text = "\n".join([
+        "# HELP smg_worker_requests_total x",
+        f'smg_worker_requests_total{{worker="{worker}@0",model="m"}} {r0}',
+        f'smg_worker_requests_total{{worker="{worker}@1",model="m"}} {r1}',
+        f'smg_worker_requests_active{{worker="{worker}@0"}} {active0}',
+        f'smg_worker_requests_active{{worker="{worker}@1"}} {active1}',
+        f'smg_worker_state{{worker="{worker}@0",state="excluded",reason="{reason0}"}} 1',
+        f'smg_worker_state{{worker="{worker}@1",state="available",reason="none"}} 1',
+        f'smg_workers_overloaded{{model="m"}} {overloaded}',
+        f'smg_worker_selection_total{{worker_type="regular",policy="passthrough"}} {r0 + r1}',
+        'smg_tokio_worker_parks_total{worker="0"} 5',
+        ""])
+    return f"metrics-{stamp}.txt", text
+
+
+def write_gateway_snapshots(d):
+    """Three snapshots 30 min apart in d (2025-12-31T23:30:00Z, 2026-01-01T00:30:00Z, 01:30:00Z): rank 0 / 1 requests_total 0 / 0,
+    100 / 40 and 300 / 80. Returns d."""
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    for args in (("20251231T233000Z", 0, 0, 0, 0, "pending", 0), ("20260101T003000Z", 100, 40, 90, 10, "overloaded", 1),
+                 ("20260101T013000Z", 300, 80, 200, 20, "overloaded", 1)):
+        name, text = gateway_snapshot(*args)
+        (d / name).write_text(text)
+    return d
