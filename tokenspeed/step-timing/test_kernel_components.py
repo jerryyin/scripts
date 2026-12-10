@@ -1146,6 +1146,82 @@ def test_ts_dp8ep8_parts_indexer_kernels():
     assert with_index[:n] + with_index[n + 3:] == plain
 
 
+# One target layer of a TokenSpeed DP8EP8 Mix round with upstream main 0eb81a54's names and its picks' (TS_DP8EP8_LAYER's
+# order; the indexer kernels before the SWA insert, as test_ts_dp8ep8_parts_indexer_kernels places them): #4375's Gluon
+# Q-norm quantize, in-place RoPE and SwiGLU quantize, main's indexer kernels, and the prefill attention as named after
+# upstream #4211 (PREFILL_MAIN, one per layer); PREDECESSOR names each one's kernel in TS_DP8EP8_LAYER's build (None: a
+# kernel that build had no launch for, which takes the indexer chain's part)
+PREFILL_MAIN = ("gluon_dsv41_dense_prefill_sparse_k32_gfx950", "gluon_dsv41_dense_prefill_sparse_k64_gfx950",
+                "gluon_dsv41_dense_prefill_gfx950", "_dsv41_dense_prefill_kernel")
+
+
+def ts_dp8ep8_main_layer(prefill):
+    return [
+        "gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "gluon_rmsnorm_fp8_group32_ue8m0_gfx950",
+        "gluon_mm_mxfp8_gfx950", "gluon_dsv41_rope_inplace_gfx950", "_rotate_index_query_heads",
+        "_index_k_layernorm_rope_fp8_scatter_kernel", "_gather_index_k_workspace_kernel", "gluon_dsv41_index_qtile_gfx950",
+        "gluon_dsv41_index_topk_select_gfx950", "_swa_rope_insert", prefill, "_decode_window_kernel",
+        "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x320x64", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+        "gluon_mm_mxfp8_gfx950", "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "gluon_mhc_mixes_project_gfx950",
+        "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT192x96x64", "Cijk_SS_BiasS_HAS_ScaleAlphaVec_PostGSU4_VW4",
+        "_sqrt_softplus_topk_kernel", "MegaMoEQuantizeMxFp4Kernel", "__amd_rocclr_copyBuffer", "MegaMoEStage1",
+        "MegaMoEStage2", "MegaMoECombine", "gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+        "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+        "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>"]
+
+
+PREDECESSOR = {"gluon_rmsnorm_fp8_group32_ue8m0_gfx950": "_rmsnorm_fp8_group32_ue8m0",
+               "gluon_dsv41_rope_inplace_gfx950": "_rope_inplace_kernel",
+               "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950": "_silu_and_mul_fp8_group32_ue8m0",
+               "_iris_mxfp8_row_gather_kernel": "_host_mxfp8_row_gather_kernel",
+               "_rotate_index_query_heads": None, "_index_k_layernorm_rope_fp8_scatter_kernel": None,
+               "_gather_index_k_workspace_kernel": None,
+               **{name: "gluon_dsv4_prefill_sparse_k32_gfx950" for name in PREFILL_MAIN}}
+ENGRAM_IRIS = ["gluon_mhc_post_gfx950", "_iris_mxfp8_row_gather_kernel", "gluon_mm_mxfp8_gfx950",
+               "_normalized_dot_gate_kernel"]
+
+
+def test_ts_dp8ep8_parts_main_names():
+    """parts-ts-dp8ep8.json on a Mix round of four layers with main's and the picks' names (ts_dp8ep8_main_layer, one
+    prefill attention of PREFILL_MAIN a layer, #4375's Iris Engram gather between layers 0 and 1): one sparse-MLA row per
+    layer (the prefill attention; no layer folded into the head), no kernel in "other", and every renamed or new kernel in
+    the part its predecessor had: the prefill attention attention, the Q-norm quantize norms+elementwise, the RoPE and
+    main's indexer kernels indexer+topk, the SwiGLU quantize the shared expert, the Iris gather dense projections."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    head = ["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"]
+    tail = ["gluon_mhc_post_gfx950", "_reference_rmsnorm_kernel", "Cijk_Alik_Bljk_BBS_lm_head", "gluon_argmax_gfx950",
+            "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", "MegaMoEStage1", "gluon_dsv41_dense_prefill_gfx950"]
+    layers = [ts_dp8ep8_main_layer(p) for p in PREFILL_MAIN]
+    names = head + layers[0] + ENGRAM_IRIS + layers[1] + ["gluon_mhc_post_gfx950"] + layers[2] + ["gluon_mhc_post_gfx950"] \
+        + layers[3] + tail
+    rows = kc.assign_parts(kc.classify_by_parts(_rows(names), spec), rules, default)
+    parts = [r["part"] for r in rows]
+    assert "other" not in parts
+    assert sorted({r["layer"] for r in rows if r["layer"] >= 0}) == [0, 1, 2, 3]
+    for i, prefill in enumerate(PREFILL_MAIN):
+        mla = [r["kernel"] for r in rows if r["layer"] == i and r["component"] == "sparse MLA"]
+        assert mla == [prefill], (i, mla)
+    part = {}
+    for r in rows:
+        if r["kernel"] in PREDECESSOR and r["component"] != "DSpark draft (+tail)":
+            part.setdefault(r["kernel"], set()).add(r["part"])
+    assert part == {**{p: {"attention"} for p in PREFILL_MAIN},
+                    "gluon_rmsnorm_fp8_group32_ue8m0_gfx950": {"norms+elementwise"},
+                    "gluon_dsv41_rope_inplace_gfx950": {"indexer+topk"}, "_rotate_index_query_heads": {"indexer+topk"},
+                    "_index_k_layernorm_rope_fp8_scatter_kernel": {"indexer+topk"},
+                    "_gather_index_k_workspace_kernel": {"indexer+topk"},
+                    "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950": {"shared expert"},
+                    "_iris_mxfp8_row_gather_kernel": {"dense projections"}}
+    # the same round with each kernel's predecessor (main's new indexer kernels left out) has the same parts
+    old = [PREDECESSOR.get(n, n) for n in names]
+    keep = [i for i, n in enumerate(old) if n is not None]
+    old_parts = [r["part"] for r in kc.assign_parts(kc.classify_by_parts(_rows([old[i] for i in keep]), spec), rules,
+                                                    default)]
+    assert old_parts == [parts[i] for i in keep]
+    assert parts[-2:] == ["DSpark draft", "DSpark draft"]
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]

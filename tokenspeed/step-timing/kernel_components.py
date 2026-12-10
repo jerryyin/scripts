@@ -174,12 +174,20 @@ RX = {k: re.compile(v) for k, v in {
     "k2": r"^attn_wo_kernel\b",
     # gluon_dsv4_prefill*: the prefill sparse attention of an eager Mix round's forward (TokenSpeed DP8EP8, where a Mix
     # round's layers attend only through it on some layers; without it those layers held no attention and were taken
-    # for the head)
-    "mla": r"selected_attention|_dsv4_sparse_attention_kernel|gluon_dsv4_prefill",
+    # for the head). Its names after upstream #4211 (072033cc, on main 0eb81a54): gluon_dsv41_dense_prefill_gfx950 and
+    # gluon_dsv41_dense_prefill_sparse_k32/_k64_gfx950 (gfx950) and _dsv41_dense_prefill_kernel (Triton); _gather_kv_rows,
+    # the 64-bit KV row gather of the dense prefill (TokenSpeed 2300ab4b), is a @gluon.jit helper inlined into
+    # gluon_dsv41_dense_prefill_gfx950 there, named in case a build launches it
+    "mla": r"selected_attention|_dsv4_sparse_attention_kernel|gluon_dsv4_prefill|gluon_dsv41_dense_prefill"
+           r"|_dsv41_dense_prefill_kernel|_gather_kv_rows",
     # gluon_dsv41_index_*: every TokenSpeed DeepSeek V4.1 indexer kernel (query tile, top-k, top-k select, block max,
-    # block select); the query tile and block select ran in the q-projection phase and were counted as its norms
+    # block select); the query tile and block select ran in the q-projection phase and were counted as its norms.
+    # Upstream main 0eb81a54's indexer kernels _gather_index_k_workspace_kernel (ops/attention/dsa/_triton/topk.py),
+    # _index_k_layernorm_rope_fp8_scatter_kernel and _rotate_index_query_heads (ops/kvcache/triton.py) are the chain too,
+    # and TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950 takes _rope_inplace_kernel's place (and its part)
     "index": r"_compressor_|_pack_index_queries|gluon_dsv41_index_|index_topk|index_block_max|_global_slots"
-             r"|_group_slots|^_pack_kernel|gemv_a16w16|_rope_inplace_kernel",
+             r"|_group_slots|^_pack_kernel|gemv_a16w16|_rope_inplace_kernel|_gather_index_k_workspace_kernel"
+             r"|_index_k_layernorm_rope_fp8_scatter_kernel|_rotate_index_query_heads|gluon_dsv41_rope_inplace",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
     "moe": r"_mxfp4_quantize|_stage1_mxfp4|_stage2_mxfp4|_pipelined_moe|moe",
     # the sorted MoE path TokenSpeed 8245acc9 runs at batch 16 (moe_sorting stages, then these two between the
@@ -269,7 +277,7 @@ def classify(rows):
             elif RX["mhc"].search(n):
                 comp = "mHC seam pre-FFN" if phase in ("wo", "pre_ffn") else "mHC seam pre-attention"
                 phase = "pre_ffn" if phase in ("wo", "pre_ffn") else "pre_attn"
-            elif n.startswith("_rmsnorm_fp8"):
+            elif n.startswith(("_rmsnorm_fp8", "gluon_rmsnorm_fp8")):  # Q's latent norm + quantize; Gluon from #4375
                 comp, phase = "qkv_a (+q/kv norm)", "qproj"
             elif phase == "pre_attn":
                 comp = "qkv_a (+q/kv norm)"
