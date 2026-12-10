@@ -98,7 +98,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `state="excluded"` and value 1), `overloaded` (`smg_workers_overloaded`, None when absent), `selection` (policy ->
   `smg_worker_selection_total`), `fallback` (the sum of `smg_worker_overload_fallback_total` and `smg_worker_liveness_fallback_total`)
   and `shed` (the sum of `smg_worker_overload_shed_total`); a later sample of the same series replaces an earlier one. The text is a header
-  line and one row per snapshot (`-` for a rank without a value). With `--window START,END` (ISO 8601; both given, and a snapshot) the
+  line and one row per snapshot (`-` for a rank without a value). With `--window START,END` (ISO 8601, UTC when it carries no offset, or epoch seconds, as every mode's window; both given, and a snapshot) the
   window's requests per rank (`window_requests_interpolated`) are the rank's `requests_total` at END less at START, each read linearly
   between the two snapshots that bracket the time (None for a rank when a time lies outside the snapshots), rounded to 0.1, and the text
   adds that line (with the snapshot spacing taken from the first two snapshots, `?` with one) and the last snapshot's

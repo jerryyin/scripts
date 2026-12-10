@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import datetime
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -1494,6 +1495,19 @@ def test_gateway_workers_without_a_window_or_outside_the_snapshots() -> None:
     assert "window_requests_interpolated" not in json.loads(plain)
     assert before.splitlines()[-2].endswith("{'0': None, '1': None}")
     assert "snapshots every ? s): {'0': None, '1': None}" in single
+
+
+def test_gateway_workers_window_reads_times_as_every_mode_does() -> None:
+    """The window is read by parse_time, the toolkit's one reader of window bounds: epoch seconds and an ISO time
+    without an offset (UTC, whatever this process's time zone) give the same rows as the Z form."""
+    with tempfile.TemporaryDirectory() as name:
+        d = write_gateway_snapshots(Path(name) / "gateway")
+        want = json.loads(gateway_workers(d, "--window", "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z", "--json"))
+        for window in ("1767225600,1767229200", "2026-01-01T00:00:00,2026-01-01T01:00:00"):
+            env = {**os.environ, "TZ": "America/New_York"}
+            got = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gateway-workers", str(d), "--window",
+                                             window, "--json"], capture_output=True, text=True, check=True, env=env).stdout)
+            assert got["window_requests_interpolated"] == want["window_requests_interpolated"] == {"0": 150.0, "1": 40.0}, window
 
 
 def test_gateway_workers_no_snapshot() -> None:

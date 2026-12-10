@@ -3508,7 +3508,7 @@ GATEWAY_WORKER_RANK = re.compile(r'[^"]*@(\d+)')
 
 
 def gateway_snapshot_time(path):
-    """Epoch seconds of the UTC stamp in a snapshot file name (``metrics-20261209T170438Z.txt``)."""
+    """Epoch seconds of the UTC stamp in a snapshot file name (``metrics-20260101T003000Z.txt``)."""
     m = re.search(r"-(\d{8}T\d{6}Z)\.", os.path.basename(path))
     return dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).timestamp()
 
@@ -3556,9 +3556,7 @@ def gateway_counter_at(rows, t, rank):
 
 
 def gateway_workers(gdir, ws="", we=""):
-    """gateway_snapshots of ``gdir`` and the window ``ws``..``we`` (ISO 8601 strings, kept as given) -> (result dict, text lines)."""
-    def utc(t):
-        return dt.datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()
+    """gateway_snapshots of ``gdir`` and the window ``ws``..``we`` (times parse_time reads, kept as given) -> (result dict, text lines)."""
     rows = gateway_snapshots(gdir)
     ranks = sorted({r for row in rows for r in row["requests_total"]})
     out = ["snapshot UTC | " + " | ".join(f"rank{r} requests_total (active)" for r in ranks)
@@ -3569,7 +3567,7 @@ def gateway_workers(gdir, ws="", we=""):
                    + f" | {row['excluded'] or '-'} | {row['overloaded']} | {row['selection']} | {row['fallback']}, {row['shed']}")
     res = {"ranks": ranks, "snapshots": rows, "window": {"start": ws, "end": we}}
     if rows and ws and we:
-        t0, t1 = utc(ws), utc(we)
+        t0, t1 = parse_time(ws), parse_time(we)
         win = {}
         for r in ranks:
             a, b = gateway_counter_at(rows, t0, r), gateway_counter_at(rows, t1, r)
@@ -3591,7 +3589,7 @@ def gateway_workers_main(argv):
                                  "interpolated over a window (definition: serving/README.md)")
     ap.add_argument("gateway_dir", metavar="GATEWAY_DIR", help="the directory of the gateway's metrics-YYYYmmddTHHMMSSZ.txt snapshots "
                     "(none or a missing directory: the header line only)")
-    ap.add_argument("--window", default=",", metavar="START,END", help="ISO 8601 times (Z or an offset; none: this process's time zone) "
+    ap.add_argument("--window", default=",", metavar="START,END", help="times: ISO 8601 (UTC when it carries no offset) or epoch seconds "
                     "of the window to interpolate, e.g. prefix-share --json's window.start_utc,window.end_utc; either empty: no window rows")
     ap.add_argument("--json", action="store_true", help="print the result as JSON (json.dump indent 1, no trailing newline) instead of the text")
     ap.add_argument("--json-out", metavar="PATH", help="also write that JSON to PATH, the text still going to stdout")
