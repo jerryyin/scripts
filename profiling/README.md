@@ -25,7 +25,7 @@ profiling/
 ├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all` (pytest)
 ```
 
 ## Files
@@ -102,7 +102,10 @@ profiling/
   admission samples: per GPU device busy and, for the measured process's own KFD processes, `cu_occupancy`,
   queues, SDMA time and KFD queue eviction time (`evicted_ms_delta`, the growth of the own processes'
   `evicted_ms` counters, and `evicted_samples`, the sample intervals it grew in), each GPU busy, idle or
-  unobserved (samples may be gzip-compressed, `*.gz`, as `keep_point.sh` keeps them); with `--cache-listing`
+  unobserved (samples may be gzip-compressed, `*.gz`, as `keep_point.sh` keeps them; the own KFD processes are those
+  within 5 % of an own process's DRM VRAM, or with `--own-kfd all` every sampled KFD process, for an admissible
+  placement window of a server that maps peer GPUs' memory, such as an Iris heap, whose DRM VRAM exceeds the device
+  and matches none); with `--cache-listing`
   (a Triton cache file listing) the cache files written in each window grouped per kernel, to tell a JIT
   compile from a hang; with `--vram-timeline` each GPU's device VRAM in use (`memory.vram_used`, DRM
   `mem_info_vram_used`: first, min, max and its time, last) and the samples where any GPU's value moved by

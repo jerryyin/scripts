@@ -88,10 +88,19 @@ def load_samples(paths):
     return [rows[t] for t in sorted(rows)]
 
 
-def own_kfd_pids(samples, tolerance=0.05):
+OWN_KFD_MODES = ("drm-vram", "all")
+
+
+def own_kfd_pids(samples, tolerance=0.05, mode="drm-vram"):
     """KFD host PIDs of the measured server: a KFD PID whose largest VRAM on a GPU is within `tolerance`
     (relative) of the DRM VRAM of an own process with /dev/kfd open and >= 1 MiB DRM VRAM, in any sample
-    (gpu_admission.py's first-pass match; the verdict's matching is the authority, this only labels)."""
+    (gpu_admission.py's first-pass match; the verdict's matching is the authority, this only labels).
+    mode "all" (--own-kfd all) takes every KFD PID of the samples as the server's: for windows gpu_admission.py
+    judged admissible under placement attribution (no foreign process on the GPUs), where the DRM match fails
+    because the server maps peer GPUs' memory (an Iris heap: a rank's DRM VRAM counts the imported buffers,
+    477 GB against its KFD process's 287 GB on a 288 GB device)."""
+    if mode == "all":
+        return {pid for s in samples for pid, row in s.get("kfd", {}).items() if row}
     own = set()
     for s in samples:
         drm = [p.get("drm_vram") or 0 for p in s.get("own", {}).values()
@@ -241,13 +250,13 @@ def window_state(act, busy_share=0.5):
     return {"state": state, "busy_gpus": busy, "idle_gpus": idle, "per_gpu": per}
 
 
-def activity_windows(samples, specs, margin_s=0.0):
+def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram"):
     """Windows (LABEL, "START_UTC,END_UTC") of GPU activity (e.g. a stall a server log shows as a gap between
     two lines): per window, window_activity and window_state
     from START + margin to END - margin and window_timeline over [START, END]; plus 'observed', the state of
     every GPU over all samples, so a GPU no own KFD process was seen on is reported 'unobserved'."""
-    own = own_kfd_pids(samples)
-    out = {"own_kfd_pids": sorted(own), "windows": []}
+    own = own_kfd_pids(samples, mode=own_mode)
+    out = {"own_kfd_pids": sorted(own), "own_kfd_mode": own_mode, "windows": []}
     if samples:
         whole = window_activity(samples, samples[0]["t"], samples[-1]["t"], own)
         out["observed"] = {**whole, **window_state(whole, busy_share=0.0)}
@@ -760,6 +769,10 @@ def main(argv=None):
                     help="gpu_admission.py samples.jsonl (repeatable)")
     ap.add_argument("--window", action="append", required=True, metavar="LABEL=START_UTC,END_UTC")
     ap.add_argument("--margin", type=float, default=1.0, help="seconds trimmed from each end of a window (default 1)")
+    ap.add_argument("--own-kfd", choices=OWN_KFD_MODES, default="drm-vram",
+                    help="which KFD processes are the server's: drm-vram (default; within 5 %% of an own process's "
+                         "DRM VRAM) or all (every KFD process sampled: an admissible placement window, when the "
+                         "server maps peer GPUs' memory and its DRM VRAM exceeds the device, e.g. an Iris heap)")
     ap.add_argument("--cache-listing", action="append", default=[], metavar="LISTING",
                     help="Triton cache listing (find DIR -type f -printf '%%T@ %%s %%p\\n', repeatable)")
     ap.add_argument("--vram-timeline", nargs="?", type=float, const=0.1, default=None, metavar="GIB",
@@ -804,7 +817,7 @@ def main(argv=None):
             ap.error(f"--window {w!r}: expected LABEL=START_UTC,END_UTC")
         specs.append((label, span))
     samples = load_samples(a.samples)
-    res = activity_windows(samples, specs, a.margin)
+    res = activity_windows(samples, specs, a.margin, a.own_kfd)
     if a.vram_timeline is not None:
         for w in res["windows"]:
             w.update(vram_window(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), a.vram_timeline))

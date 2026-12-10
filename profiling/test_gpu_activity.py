@@ -342,3 +342,32 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
     print("ok")
+
+
+def test_own_kfd_all_counts_a_server_whose_drm_vram_exceeds_the_device() -> None:
+    """A rank that maps peer GPUs' memory (an Iris heap) reads DRM VRAM above the device, so the DRM match finds no
+    own KFD process and its evictions read 0; --own-kfd all takes every sampled KFD process as the server's."""
+    T = 1_800_000_000.0
+    samples = []
+    for k in range(6):
+        s = _ev_sample(T + 0.5 * k, [0, 0, 0] + [250 if k >= 3 else 0] * 5, [270.0] * 8)
+        for o in s["own"].values():
+            o["drm_vram"] = 477 << 30
+        samples.append(s)
+    assert ga.own_kfd_pids(samples) == set()
+    assert ga.own_kfd_pids(samples, mode="all") == {str(100 + g) for g in range(8)}
+    with tempfile.TemporaryDirectory() as d:
+        sj = Path(d) / "samples.jsonl"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        res = {}
+        for mode in ("drm-vram", "all"):
+            out = Path(d) / f"{mode}.json"
+            with redirect_stdout(io.StringIO()):
+                ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 2.5)}",
+                         "--margin", "0", "--eviction-timeline", "60", "--vram-full-gib", "287.48", "--own-kfd", mode])
+            res[mode] = json.loads(out.read_text())
+    assert res["drm-vram"]["own_kfd_mode"] == "drm-vram" and res["all"]["own_kfd_mode"] == "all"
+    by = lambda r: r["windows"][0]["evictions"]["summary"]["ms_by_class"]
+    assert sum(sum(c.values()) for c in by(res["drm-vram"]).values()) == 0
+    assert by(res["all"])["3"]["co-evicted"] == 250 and by(res["all"])["0"]["co-evicted"] == 0
+
