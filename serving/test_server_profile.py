@@ -67,3 +67,60 @@ def test_a_refused_start_and_an_unreachable_stop_are_records(tmp_path) -> None:
     assert (stop["ok"], stop["status"], stop["files"]) == (False, None, [])
     assert stop["response"].startswith("ConnectionRefusedError")
     assert os.path.isdir(tmp_path)
+
+
+def test_a_gateway_partial_success_of_duplicate_calls_is_ok(tmp_path) -> None:
+    """PARTIAL_RULE (r2-place-rec): smg's fan-out over 8 DP workers answers 206 with 1 success and 7 duplicates."""
+    def gateway(call: str, duplicate: str, errors: list[str] | None = None) -> dict:
+        failed = [{"worker": f"ipc:///s/ts-serve-1@{i}", "error": f"{call[1:]} failed for worker ipc:///s/ts-serve-1@{i}: "
+                   + (errors[i - 2] if errors else " | ".join([duplicate] * 8))} for i in range(2, 9)]
+        body = {"status": "partial_success", "message": f"Profile x: 1 succeeded, {len(failed)} failed",
+                "workers_profiled": 1, "total_workers": 8, "successful": ["ipc:///s/ts-serve-1@1"], "failed": failed}
+        return {"call": call, "status": 206, "response": json.dumps(body)}
+    start = gateway("/start_profile", "Profiling is already in progress. Call /stop_profile first.")
+    assert server_profile.call_ok(start) and start["partial"] is True
+    stop = gateway("/stop_profile", "Profiling is not in progress. Call /start_profile first.")
+    assert server_profile.call_ok(stop) and stop["partial"] is True
+    # another failure, no success, a cut body or another status is not ok
+    other = gateway("/start_profile", "", errors=["CUDA error"] * 7)
+    assert not server_profile.call_ok(other) and "partial" not in other
+    none = gateway("/stop_profile", "Profiling is not in progress.")
+    none["response"] = none["response"].replace('"successful": ["ipc:///s/ts-serve-1@1"]', '"successful": []')
+    assert not server_profile.call_ok(none)
+    cut = gateway("/start_profile", "Profiling is already in progress.")
+    cut["response"] = cut["response"][:100]
+    assert not server_profile.call_ok(cut)
+    assert server_profile.call_ok({"call": "/stop_profile", "status": 200, "response": "{}"})
+    assert not server_profile.call_ok({"call": "/stop_profile", "status": 500, "response": "{}"})
+    assert not server_profile.call_ok({"call": "/stop_profile", "status": None, "response": "ConnectionRefusedError"})
+
+
+def test_start_and_stop_through_a_partial_success_gateway(tmp_path) -> None:
+    """start() and stop() against a stand-in that answers 206 with duplicate failures: both ok, partial."""
+    calls = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            calls.append((self.path, body))
+            dup = "already in progress" if self.path == "/start_profile" else "not in progress"
+            if self.path == "/stop_profile":
+                Path(calls[0][1]["output_dir"], "p-DP0.expert-load.pt").write_bytes(b"x")
+            self.send_response(206)
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "partial_success", "successful": ["w@1"],
+                                         "failed": [{"worker": "w@2", "error": f"Profiling is {dup}."}]}).encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        start = server_profile.start(url, "EXPERT_LOAD", str(tmp_path / "p"))
+        stop = server_profile.stop(url, str(tmp_path / "p"))
+    finally:
+        srv.shutdown()
+    assert start["ok"] and start["partial"] and stop["ok"] and stop["partial"]
+    assert stop["files"] == ["p-DP0.expert-load.pt"]

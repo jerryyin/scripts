@@ -14,6 +14,11 @@ control(base_url, path, payload) posts one call and returns (HTTP status, body t
 two calls and return their record: the call, its UTC request and answer times, seconds, status and response
 (stop also lists DIR's files afterwards). A server that cannot be reached is a record with status None and the
 error as response, never an exception, so a caller exiting on another failure still records the stop.
+"ok" is HTTP 200, or (PARTIAL_RULE) an attention-DP gateway's HTTP 206 "partial_success" whose failures are all the
+call already done on every rank: TokenSpeed's smg gateway posts the call to each of its N DP workers, the first
+worker's call reaches every rank, and the other N - 1 answer "Profiling is already in progress" (start) or
+"Profiling is not in progress" (stop), so a profile that did start (and stop) read as failed and manage_server.py
+never posted the stop (r2-place-rec: "Profile start: 1 succeeded, 7 failed"); such a record has "partial": true.
 Tests: serving/test_server_profile.py.
 """
 
@@ -59,6 +64,33 @@ def _call(base_url: str, path: str, payload: dict | None, timeout: float) -> dic
             "answered_at": _utc(t1), "seconds": round(t1 - t0, 3), "status": status, "response": body}
 
 
+PARTIAL_RULE = ("HTTP 206 partial_success counts as ok when at least one worker succeeded and every failure is the "
+                "call already done by that worker: start 'Profiling is already in progress', stop 'Profiling is not in "
+                "progress' (an attention-DP gateway posts the call to each DP worker and the first one reaches every rank)")
+DUPLICATE_ERRORS = {"/start_profile": "Profiling is already in progress", "/stop_profile": "Profiling is not in progress"}
+
+
+def call_ok(record: dict) -> bool:
+    """PARTIAL_RULE: whether a control call's record (status, response) succeeded; marks a duplicate-only 206
+    partial success with record["partial"] = True."""
+    if record.get("status") == 200:
+        return True
+    if record.get("status") != 206:
+        return False
+    try:
+        body = json.loads(record.get("response") or "")
+    except ValueError:  # the body is kept to 2000 bytes; a cut body is not judged
+        return False
+    duplicate = DUPLICATE_ERRORS.get(record.get("call"))
+    failed = body.get("failed") or []
+    if body.get("status") != "partial_success" or not body.get("successful") or duplicate is None:
+        return False
+    if not all(duplicate in str(item.get("error", "")) for item in failed):
+        return False
+    record["partial"] = True
+    return True
+
+
 def activity_list(activities: str | list[str]) -> list[str]:
     """'A,B' (or a list) -> ['A', 'B'], empty items dropped."""
     items = activities.split(",") if isinstance(activities, str) else list(activities)
@@ -72,7 +104,7 @@ def start(base_url: str, activities: str | list[str], output_dir: str,
     os.makedirs(out, exist_ok=True)
     acts = activity_list(activities)
     record = _call(base_url, "/start_profile", {"activities": acts, "output_dir": out}, timeout)
-    record.update(activities=acts, output_dir=out, ok=record["status"] == 200)
+    record.update(activities=acts, output_dir=out, ok=call_ok(record))
     return record
 
 
@@ -81,5 +113,5 @@ def stop(base_url: str, output_dir: str, timeout: float = CONTROL_TIMEOUT_SECOND
     out = os.path.abspath(output_dir)
     record = _call(base_url, "/stop_profile", None, timeout)
     record.update(output_dir=out, files=sorted(os.listdir(out)) if os.path.isdir(out) else [],
-                  ok=record["status"] == 200)
+                  ok=call_ok(record))
     return record
