@@ -137,3 +137,82 @@ def test_result_json_names_the_amd_kernels_entry_and_mode(tmp_path, monkeypatch)
             assert res["case"] == "r2-l539-q676" and res["layout"]["rows"] == 676
     head = bench.describe(bench.parse_args(["sparse-mla"]))
     assert head["kernel"] == "amd_kernels.attention.sparse_mla_decode" and head["case"] == "r2-l498-q498"
+
+
+def test_prefill_indexer_layout_follows_vllm_split() -> None:
+    """prefill-indexer: one request's chunk of C rows at S, row bounds (S + r + 1) // ratio, the logits width
+    (S + C) // ratio, and the rows a launch takes within VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (split_prefill_chunks)."""
+    a = bench.parse_args(["prefill-indexer", "--chunk", "8192", "--start", "294912"])
+    assert (a.ratio, a.page_entries, a.parts, a.seed, a.logits_mb) == (2, 64, ["both"], 7301, 512)
+    L = a.layout
+    assert L["width"] == 151552 and L["pages"] == 2368 and L["rows_per_launch"] == (512 << 20) // (4 * 151552) == 885
+    assert L["launches"] == 10 and L["keys_scored"] == sum((294912 + r + 1) // 2 for r in range(8192))
+    assert bench.describe(a)["case"] == "r2-c8192-s294912"
+    b = bench.parse_args(["prefill-indexer", "--chunk", "2048", "--start", "0,73728", "--ratio", "1", "--source",
+                          "--part", "logits,topk"])
+    assert b.page_entries == 128 and b.starts == [0, 73728] and b.parts == ["logits", "topk"]
+    assert b.layouts[0]["launches"] == 1 and b.layouts[0]["block_width"] == 256
+    assert b.layouts[0]["keys_scored"] == 2098176 == bench.indexer_prefill_layout(2048, 0, 1, 128)["keys_scored"]
+    assert bench.describe(b)["case"] == "r1-c2048-s0-source"
+    for argv in (["prefill-indexer", "--chunk", "0", "--start", "0"],
+                 ["prefill-indexer", "--chunk", "8", "--start", "0", "--part", "scores"],
+                 ["prefill-indexer", "--chunk", "1", "--start", "0", "--ratio", "2"]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(argv)
+
+
+def test_prefill_indexer_several_cases_write_json_lines(tmp_path, monkeypatch) -> None:
+    """Several --start and --part values: one result a (start, part), starts outer, as a JSON list in --out."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(empty_cache=lambda: None))
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    seen = []
+    monkeypatch.setattr(bench, "prefill_indexer_call",
+                        lambda a, torch, dev: seen.append((a.start, a.part, a.layout["width"])) or (lambda: None))
+    out = tmp_path / "res.json"
+    assert bench.main(["prefill-indexer", "--chunk", "64", "--start", "0,128", "--part", "logits,topk",
+                       "--samples", "2", "--warmup", "0", "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert seen == [(0, "logits", 32), (0, "topk", 32), (128, "logits", 96), (128, "topk", 96)]
+    assert [(r["case"], r["part"], r["layout"]["width"]) for r in rows] == [
+        ("r2-c64-s0", "logits", 32), ("r2-c64-s0", "topk", 32), ("r2-c64-s128", "logits", 96),
+        ("r2-c64-s128", "topk", 96)]
+    assert rows[0]["kernel"] == "aiter paged_mxfp4_mqa_logits + top_k_per_row_decode (logits)"
+    assert rows[0]["subcommand"] == "prefill-indexer" and "starts" not in rows[0] and "layouts" not in rows[0]
+
+
+def test_aiter_private_dirs_link_the_image_modules(tmp_path, monkeypatch) -> None:
+    """With --cache-dir, aiter's JIT dir is DIR/aiter-jit (symlinks to the package's prebuilt *.so) and FlyDSL's runtime
+    cache DIR/flydsl-runtime (empty), so nothing is written beside the (read-only) package."""
+    pkg = tmp_path / "site" / "aiter"
+    (pkg / "jit" / "flydsl_cache" / "k").mkdir(parents=True)
+    (pkg / "__init__.py").write_text("raise RuntimeError('aiter must not be imported')\n")
+    (pkg / "jit" / "module_topk_plain.so").write_bytes(b"so")
+    (pkg / "jit" / "core.py").write_text("")
+    (pkg / "jit" / "flydsl_cache" / "k" / "x.bin").write_bytes(b"k")
+    monkeypatch.syspath_prepend(str(tmp_path / "site"))
+    env = bench.aiter_private_dirs(str(tmp_path / "cache"))
+    own = tmp_path / "cache" / "aiter-jit"
+    assert env == {"AITER_JIT_DIR": str(own), "FLYDSL_RUNTIME_CACHE_DIR": str(tmp_path / "cache" / "flydsl-runtime")}
+    assert sorted(p.name for p in own.iterdir()) == ["module_topk_plain.so"]
+    assert (own / "module_topk_plain.so").is_symlink() and (own / "module_topk_plain.so").read_bytes() == b"so"
+    assert list((tmp_path / "cache" / "flydsl-runtime").iterdir()) == []
+    assert bench.aiter_private_dirs(str(tmp_path / "cache")) == env and bench.aiter_private_dirs(None) == {}
+    # an image runtime without the include shim on CPATH gets one below the cache dir
+    rootfs = tmp_path / "rootfs"
+    (rootfs / "usr" / "include" / "x86_64-linux-gnu" / "python3.14").mkdir(parents=True)
+    (rootfs / "usr" / "include" / "x86_64-linux-gnu" / "python3.14" / "pyconfig.h").write_text("")
+    monkeypatch.setenv("RT_ROOTFS", str(rootfs))
+    monkeypatch.setenv("CPATH", "/x")
+    env2 = bench.aiter_private_dirs(str(tmp_path / "cache"))
+    shim = tmp_path / "cache" / "include-shim"
+    assert env2["CPATH"] == f"{shim}:/x"
+    assert (shim / "x86_64-linux-gnu" / "python3.14" / "pyconfig.h").is_file()
+    monkeypatch.setenv("CPATH", f"{shim}:/x")
+    assert "CPATH" not in bench.aiter_private_dirs(str(tmp_path / "cache"))
