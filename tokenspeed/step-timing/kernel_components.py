@@ -60,6 +60,10 @@ of the traced rank-time, and the last engine's excess over the reference at its 
 with a negative "concurrent kernels' overlap (minus)" row (kernel time minus GPU busy time: kernels on concurrent streams,
 added to a --trace-json saved without it) so the rows add up to the wall; --group ROW=PART,... merges parts on every side (a fused launch with the parts it holds), --floor-decode / --floor-prefill
 FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--compare-json the result).
+--compare-kernels PART[,PART] adds, per side, the parts' kernels per step type (dispatches, dispatches per rank-step,
+total ms, us per dispatch) and the decode decomposition of each part's ms per 1k output tokens into decode-only
+dispatches per rank-step x us per dispatch / output tokens per rank-step (decode-only + prefill-carrying steps), with
+each later side's ratio to the reference factor by factor (compare_kernels).
 Every later side's excess is also split into decode and prefill shares (excess_by_side). --compare-windows re-aggregates
 the last side's full --trace-json one window at a time against the reference (compare_windows: per part the per-window
 excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
@@ -2194,6 +2198,78 @@ def step_work(res, verify_rows=6):
     return out
 
 
+def compare_kernels(sides, parts, decode="decode-only", prefill="prefill-carrying"):
+    """sides: [(label, --trace-json result)], the first the reference. Per side and part of `parts`: the part's kernels
+    per step type (dispatches, dispatches per rank-step of that type, total ms, us per dispatch, from the aggregate's
+    symbols), and the decode decomposition of the attribution's decode ms per 1k output tokens: decode-only dispatches per
+    rank-step x their mean us per dispatch = ms per decode-only rank-step; output tokens per rank-step = the
+    attribution's output tokens / (decode-only + prefill-carrying rank-steps); ms per 1k = ms per step / tokens per
+    step x 1000 (the attribution's decode share: decode-only steps plus prefill-carrying steps at the decode-only mean).
+    Each later side's factors are divided by the reference's (ratios multiply to the per-1k ratio)."""
+    out = []
+    for part in parts:
+        rows = []
+        for label, res in sides:
+            ag = res["aggregate"]
+            at = ag.get("attribution") or {}
+            steps = {t: b["steps"] for t, b in ag["by_type"].items()}
+            kern = []
+            for sym in ag.get("symbols", []):
+                if sym["part"] != part:
+                    continue
+                n = steps.get(sym["step_type"]) or 0
+                kern.append(dict(step_type=sym["step_type"], kernel=sym["kernel"], dispatches=sym["dispatches"],
+                                 per_rank_step=sym["dispatches"] / n if n else None, total_ms=sym["total_ms"],
+                                 us_per_dispatch=sym["us_per_dispatch"]))
+            kern.sort(key=lambda k: (k["step_type"], -k["total_ms"]))
+            dk = [k for k in kern if k["step_type"] == decode]
+            n_dec = steps.get(decode) or 0
+            disp = sum(k["dispatches"] for k in dk) / n_dec if n_dec else None
+            ms = sum(k["total_ms"] for k in dk)
+            us = 1e3 * ms / sum(k["dispatches"] for k in dk) if dk else None
+            n_all = (at.get("decode_steps") or 0) + (at.get("prefill_steps") or 0)
+            tok = at["output_tokens"] / n_all if at.get("output_tokens") and n_all else None
+            step_ms = ms / n_dec if n_dec else None
+            per_1k = 1e3 * step_ms / tok if step_ms is not None and tok else None
+            rows.append(dict(label=label, kernels=kern, decode_dispatches_per_step=disp, decode_us_per_dispatch=us,
+                             decode_ms_per_step=step_ms, output_tokens_per_rank_step=tok, decode_ms_per_1k_output=per_1k))
+        ref = rows[0]
+        for r in rows[1:]:
+            q = lambda k: r[k] / ref[k] if r[k] is not None and ref[k] else None
+            r["ratio_to_reference"] = dict(
+                dispatches_per_step=q("decode_dispatches_per_step"), us_per_dispatch=q("decode_us_per_dispatch"),
+                tokens_per_step_inverse=(ref["output_tokens_per_rank_step"] / r["output_tokens_per_rank_step"]
+                                         if r["output_tokens_per_rank_step"] and ref["output_tokens_per_rank_step"] else None),
+                ms_per_1k=q("decode_ms_per_1k_output"))
+        out.append(dict(part=part, sides=rows))
+    return out
+
+
+def compare_kernels_markdown(ck):
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    L = []
+    for c in ck:
+        L += [f"### {c['part']}", "", "| side | step type | kernel | dispatches | per rank-step | total ms | us/dispatch |",
+              "|---|---|---|---|---|---|---|"]
+        for r in c["sides"]:
+            for k in r["kernels"]:
+                name = re.sub(r"\(.*", "", k["kernel"])[:90]
+                L.append(f"| {r['label']} | {k['step_type']} | `{name}` | {k['dispatches']} | {f(k['per_rank_step'])} | "
+                         f"{k['total_ms']:.1f} | {k['us_per_dispatch']:.1f} |")
+        L += ["", "| side | decode-only dispatches per rank-step | us per dispatch | ms per decode-only rank-step | "
+              "output tokens per rank-step | decode ms per 1k output |", "|---|---|---|---|---|---|"]
+        for r in c["sides"]:
+            L.append(f"| {r['label']} | {f(r['decode_dispatches_per_step'])} | {f(r['decode_us_per_dispatch'])} | "
+                     f"{f(r['decode_ms_per_step'], 3)} | {f(r['output_tokens_per_rank_step'])} | {f(r['decode_ms_per_1k_output'])} |")
+        for r in c["sides"][1:]:
+            q = r["ratio_to_reference"]
+            L.append(f"\n{r['label']} / {c['sides'][0]['label']}: dispatches per step x{f(q['dispatches_per_step'], 3)}, "
+                     f"us per dispatch x{f(q['us_per_dispatch'], 3)}, 1 / tokens per step x{f(q['tokens_per_step_inverse'], 3)}"
+                     f" = ms per 1k x{f(q['ms_per_1k'], 3)}")
+        L.append("")
+    return L
+
+
 def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only", "prefill-carrying")):
     """sides: [(label, --trace-json result)], the first the reference REF. Per part (merged by groups; "(idle)" is the
     steps' host gaps; OVERLAP_ROW minus the kernels' overlap on concurrent streams, so the rows add up to the wall) and
@@ -2712,6 +2788,8 @@ def main():
                     "(compare_verdict): holds when the change in its excess share is within max(the last side's window "
                     "spread, --verdict-min-pp) and its rank among the top three is unchanged, else changed")
     ap.add_argument("--verdict-min-pp", type=float, default=2.0, help="--compare-verdict: least tolerance (pp)")
+    ap.add_argument("--compare-kernels", metavar="PART[,PART]",
+                    help="--compare-traces: also each side's kernels of these parts per step type and the decode decomposition dispatches x us / tokens per step (compare_kernels)")
     ap.add_argument("--verdict-spread", choices=("sd", "range", "se"), default="sd",
                     help="--compare-verdict: the window spread used (population SD, default; max - min; or se, the "
                     "standard error of the window mean: SD / sqrt(the windows --compare-windows kept))")
@@ -2799,6 +2877,9 @@ def main():
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
             cmp["steps"] = compare_steps(sides, shares, groups, floors)
             out += ["", "## per rank-step by step type (compare_steps)", ""] + compare_steps_markdown(cmp["steps"])
+        if a.compare_kernels:
+            cmp["kernels"] = compare_kernels(sides, [x for x in a.compare_kernels.split(",") if x])
+            out += ["", "## kernels of the named parts (compare_kernels)", ""] + compare_kernels_markdown(cmp["kernels"])
         if a.compare_verdict and not a.compare_windows:
             ap.error("--compare-verdict needs --compare-windows")
         if a.compare_windows:

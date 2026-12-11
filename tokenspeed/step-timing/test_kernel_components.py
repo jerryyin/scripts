@@ -1674,3 +1674,34 @@ def test_ts_dp8ep8_main_head_before_draft_norm():
     assert {r["component"] for r in rows[n0:n0 + 4]} == {"head + sampling/accept glue"}
     assert [r["part"] for r in rows[n0 + 2:n0 + 4]] == ["sampling+verification"] * 2
     assert [r["part"] for r in rows[n0 + 4:]] == ["DSpark draft"] * (len(draft) - 1)
+
+
+def test_compare_kernels_decode_decomposition():
+    """--compare-kernels: a part's kernels per step type with dispatches per rank-step, and its decode ms per 1k output
+    tokens decomposed into decode-only dispatches per rank-step x us per dispatch / output tokens per rank-step, the
+    later side's factors as ratios to the reference's that multiply to the per-1k ratio."""
+    def side(dec_steps, pre_steps, out_tok, syms):
+        return {"aggregate": {"by_type": {"decode-only": {"steps": dec_steps}, "prefill-carrying": {"steps": pre_steps}},
+                              "attribution": {"decode_steps": dec_steps, "prefill_steps": pre_steps,
+                                              "output_tokens": out_tok, "rows": []},
+                              "symbols": [dict(step_type=t, part=p, kernel=k, dispatches=n, total_ms=ms,
+                                               us_per_dispatch=1e3 * ms / n) for t, p, k, n, ms in syms]}}
+    # reference: 10 decode-only steps of 4 calls (3 at 50 us, 1 at 20 us), 10 prefill-carrying steps, 2,000 tokens
+    ref = side(10, 10, 2000.0, [("decode-only", "attention", "a_x", 30, 1.5), ("decode-only", "attention", "a", 10, 0.2),
+                                ("prefill-carrying", "attention", "p", 5, 5.0), ("decode-only", "other", "o", 9, 9.0)])
+    # x: 20 decode-only steps of 4 calls at 400 us, 5 prefill-carrying steps, 2,500 tokens
+    x = side(20, 5, 2500.0, [("decode-only", "attention", "sel", 80, 32.0)])
+    ck = kc.compare_kernels([("ref", ref), ("x", x)], ["attention"])
+    r, s = ck[0]["sides"]
+    assert [k["kernel"] for k in r["kernels"]] == ["a_x", "a", "p"]
+    assert r["kernels"][0]["per_rank_step"] == pytest.approx(3.0) and r["kernels"][2]["per_rank_step"] == pytest.approx(0.5)
+    assert r["decode_dispatches_per_step"] == pytest.approx(4.0) and r["decode_us_per_dispatch"] == pytest.approx(42.5)
+    assert r["decode_ms_per_step"] == pytest.approx(0.17) and r["output_tokens_per_rank_step"] == pytest.approx(100.0)
+    assert r["decode_ms_per_1k_output"] == pytest.approx(1.7)
+    assert s["decode_ms_per_step"] == pytest.approx(1.6) and s["output_tokens_per_rank_step"] == pytest.approx(100.0)
+    q = s["ratio_to_reference"]
+    assert q["dispatches_per_step"] == pytest.approx(1.0) and q["us_per_dispatch"] == pytest.approx(400 / 42.5)
+    assert q["tokens_per_step_inverse"] == pytest.approx(1.0)
+    assert q["ms_per_1k"] == pytest.approx(q["dispatches_per_step"] * q["us_per_dispatch"] * q["tokens_per_step_inverse"])
+    md = "\n".join(kc.compare_kernels_markdown(ck))
+    assert "| ref | decode-only | `a_x` | 30 | 3.00 | 1.5 | 50.0 |" in md and "ms per 1k x9.412" in md
