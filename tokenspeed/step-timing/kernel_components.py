@@ -1697,6 +1697,71 @@ def _attribution_row(name, dv, pv, d_steps, p_steps, out_tok, pre_tok):
                 prefill_ms_per_1k_prefill=1e3 * exc / pre_tok if pre_tok else None)
 
 
+def part_roles(sides, part, roles, decode="decode-only", prefill="prefill-carrying"):
+    """sides: [(label, --trace-json result with "aggregate")]; part: a part name; roles: [(role, regex)], the first
+    regex that searches a kernel name gives its role ("other" when none does). Per side, PART's kernels (the aggregate's
+    symbols) with dispatches per rank-step of their step type, and per role the decode and prefill shares by
+    trace_attribution's convention applied per kernel (decode share = decode-only ms + prefill-carrying steps x the
+    decode-only mean per step; prefill share = the rest of the prefill-carrying ms, not clamped at 0, so the roles add
+    up to the part's row up to that clamp), as ms per rank-step and ms per 1k output / computed prefill tokens."""
+    rx = [(r, re.compile(x)) for r, x in roles]
+    role_of = lambda k: next((r for r, x in rx if x.search(k)), "other")
+    out = []
+    for label, res in sides:
+        ag = res["aggregate"]
+        at = attribution_with_overlap(ag, decode, prefill)
+        if not at:
+            raise ValueError(f"{label}: the --trace-json has no decode / prefill attribution (--aggregate-phase)")
+        steps = {t: b["steps"] for t, b in ag["by_type"].items()}
+        ds, ps = at["decode_steps"], at["prefill_steps"]
+        kernels, acc = [], {}
+        for s in ag["symbols"]:
+            if s["part"] != part:
+                continue
+            role = role_of(s["kernel"])
+            kernels.append(dict(step_type=s["step_type"], kernel=s["kernel"], role=role, dispatches=s["dispatches"],
+                                per_rank_step=s["dispatches"] / steps[s["step_type"]] if steps.get(s["step_type"]) else None,
+                                total_ms=s["total_ms"], us_per_dispatch=s["us_per_dispatch"]))
+            a_ = acc.setdefault(role, dict(dec=0.0, pc=0.0, other=0.0))
+            key = "dec" if s["step_type"] == decode else "pc" if s["step_type"] == prefill else "other"
+            a_[key] += s["total_ms"]
+        rows = []
+        for role in [r for r, _ in roles] + ["other"]:
+            if role not in acc:
+                continue
+            v = acc[role]
+            base = v["dec"] / ds
+            dec, pre = v["dec"] + ps * base, v["pc"] - ps * base + v["other"]
+            rows.append(dict(role=role, decode_ms_per_step=base, decode_share_ms=dec, prefill_share_ms=pre,
+                             decode_ms_per_1k_output=1e3 * dec / at["output_tokens"] if at["output_tokens"] else None,
+                             prefill_ms_per_1k_prefill=1e3 * pre / at["prefill_tokens"] if at["prefill_tokens"] else None))
+        kernels.sort(key=lambda k: (k["step_type"], -k["total_ms"]))
+        out.append(dict(label=label, decode_steps=ds, prefill_steps=ps, output_tokens=at["output_tokens"],
+                        prefill_tokens=at["prefill_tokens"], kernels=kernels, roles=rows))
+    return dict(part=part, sides=out)
+
+
+def part_roles_markdown(pr, name_width=90):
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    L = []
+    for s in pr["sides"]:
+        L += [f"### {s['label']}: {pr['part']} kernels ({s['decode_steps']} decode-only and {s['prefill_steps']} "
+              f"prefill-carrying rank-steps; {s['output_tokens']:.0f} output, {s['prefill_tokens']:.0f} prefill tokens)",
+              "", "| step type | role | kernel | dispatches | per rank-step | total ms | us/dispatch |",
+              "|---|---|---|---|---|---|---|"]
+        for k in s["kernels"]:
+            L.append(f"| {k['step_type']} | {k['role']} | `{k['kernel'][:name_width]}` | {k['dispatches']} | "
+                     f"{f(k['per_rank_step'])} | {f(k['total_ms'], 1)} | {f(k['us_per_dispatch'], 1)} |")
+        L += ["", "| role | decode ms/rank-step | decode share ms | prefill share ms | decode ms per 1k output | "
+              "prefill ms per 1k prefill |", "|---|---|---|---|---|---|"]
+        for r in s["roles"]:
+            L.append(f"| {r['role']} | {f(r['decode_ms_per_step'], 4)} | {f(r['decode_share_ms'], 1)} | "
+                     f"{f(r['prefill_share_ms'], 1)} | {f(r['decode_ms_per_1k_output'], 3)} | "
+                     f"{f(r['prefill_ms_per_1k_prefill'], 3)} |")
+        L.append("")
+    return L
+
+
 def _overlap_ms(b):
     """A step type's concurrent kernels' overlap row value: -(kernel ms - busy ms), None without both."""
     return -(b["kernel_ms"] - b["busy_ms"]) if "kernel_ms" in b and "busy_ms" in b else None
@@ -2779,6 +2844,11 @@ def main():
                     help="--compare-traces: decode_floor.py --extend-tokens --out-json and its new tokens per rank: "
                     "floor ms per 1k computed prefill tokens per part")
     ap.add_argument("--compare-json", help="--compare-traces: result JSON")
+    ap.add_argument("--part-roles", metavar="PART",
+                    help="--compare-traces: also list PART's kernels per side (dispatches per rank-step, us/dispatch) "
+                    "and its decode / prefill shares per --role (part_roles)")
+    ap.add_argument("--role", action="append", default=[], metavar="ROLE=KERNEL_REGEX",
+                    help="--part-roles: a role and the kernels it holds, in order; the first match wins, else 'other'")
     ap.add_argument("--compare-windows", action="store_true",
                     help="--compare-traces: also the last side's excess share per part in each of its windows alone "
                     "(compare_windows; the last side a full --trace-json with --work-source client-log): the "
@@ -2872,6 +2942,12 @@ def main():
         fp = floor_per_1k(*a.floor_prefill.rsplit(":", 1)[:1], float(a.floor_prefill.rsplit(":", 1)[1])) if a.floor_prefill else None
         cmp = compare_traces(sides, groups, fd, fp)
         out = compare_markdown(cmp)
+        if a.role and not a.part_roles:
+            ap.error("--role needs --part-roles")
+        if a.part_roles:
+            roles = [(x.split("=", 1)[0], x.split("=", 1)[1]) for x in a.role]
+            cmp["part_roles"] = part_roles(sides, a.part_roles, roles)
+            out += ["", f"## {a.part_roles} by kernel and role (part_roles)", ""] + part_roles_markdown(cmp["part_roles"])
         if a.compare_steps:
             shares = type_shares(a.compare_steps)
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
