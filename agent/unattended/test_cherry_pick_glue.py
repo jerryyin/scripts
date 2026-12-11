@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Tests for cherry_pick_list.sh, cherry_pick_continue.sh and resolve_conflicts.py (standard library unittest; no
+GPU, no network). In this directory:
+
+  python3 -m unittest test_cherry_pick_glue.py
+
+Each test builds a scratch git repository in a temporary directory (no global or system git configuration, a fixed
+identity): a base on main, an upstream branch whose commits are listed with `git cherry -v`, and runs the scripts
+on main as a campaign worker would.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PICK = HERE / "cherry_pick_list.sh"
+CONT = HERE / "cherry_pick_continue.sh"
+RESOLVE = HERE / "resolve_conflicts.py"
+REQ = "r9-test"
+
+
+class GitRepo(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.env = dict(os.environ, HOME=self.tmp.name, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="A U Thor", GIT_AUTHOR_EMAIL="author@example.com",
+                        GIT_COMMITTER_NAME="C O Mitter", GIT_COMMITTER_EMAIL="committer@example.com",
+                        CAMPAIGN_REQUEST=REQ, PYTHONDONTWRITEBYTECODE="1")
+        for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+            self.env.pop(k, None)
+        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.tmp.name)
+        self.t = 1_800_000_000
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def git(self, *a, cwd=None, inp=None, check=True):
+        return subprocess.run(["git", *a], cwd=cwd or self.repo, env=self.env, input=inp, text=True,
+                              capture_output=True, check=check).stdout
+
+    def commit(self, path, text, message):
+        """Write text to path and commit with message; distinct dates."""
+        f = self.repo / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        self.git("add", path)
+        self.t += 60
+        self.env["GIT_AUTHOR_DATE"] = self.env["GIT_COMMITTER_DATE"] = f"{self.t} +0000"
+        self.git("commit", "-q", "-F", "-", inp=message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def run_tool(self, *a, env=None):
+        cmd = [sys.executable, str(a[0]), *a[1:]] if str(a[0]).endswith(".py") else ["bash", str(a[0]), *a[1:]]
+        return subprocess.run(cmd, cwd=self.repo, env=env or self.env, text=True, capture_output=True)
+
+    def write_list(self, upstream):
+        lst = Path(self.tmp.name) / "cherry.txt"
+        lst.write_text(self.git("cherry", "-v", "main", upstream))
+        return lst
+
+    def patch_id(self, rev):
+        return self.git("patch-id", "--stable", inp=self.git("show", rev)).split()[0]
+
+    def message(self, rev="HEAD"):
+        return self.git("log", "-1", "--format=%B", rev)
+
+
+class CherryPickListTest(GitRepo):
+    def build(self):
+        """main: base, then a copy of upstream's u2 (so git cherry marks u2 "-"). up: u1, u2, u3 on base."""
+        self.commit("a.txt", "a\n", "base\n")
+        self.git("checkout", "-q", "-b", "up")
+        u1 = self.commit("b.txt", "b1\n", "up: one\n\nBody one.\n")
+        u2 = self.commit("c.txt", "c1\n", "up: two\n")
+        u3 = self.commit("d.txt", "d1\n", "up: three\n")
+        self.git("checkout", "-q", "main")
+        self.git("cherry-pick", u2)
+        return u1, u2, u3
+
+    def test_picks_only_plus_lines_with_x_line_and_trailer(self) -> None:
+        u1, u2, u3 = self.build()
+        lst = self.write_list("up")
+        self.assertEqual([l.split()[:2] for l in lst.read_text().splitlines()], [["+", u1], ["-", u2], ["+", u3]])
+        before = self.git("rev-parse", "HEAD").strip()
+        r = self.run_tool(PICK, lst, "0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"skip {u2} (already in base by patch)", r.stdout)
+        self.assertIn(f"1 ok {u1} -> ", r.stdout)
+        self.assertIn(f"3 ok {u3} -> ", r.stdout)
+        self.assertEqual(r.stdout.splitlines()[-1], "done")
+        picked = self.git("rev-list", "--reverse", f"{before}..HEAD").split()
+        self.assertEqual(len(picked), 2)
+        for new, old in zip(picked, (u1, u3)):
+            msg = self.message(new)
+            self.assertEqual(self.git("log", "-1", "--format=%s", new), self.git("log", "-1", "--format=%s", old))
+            self.assertIn(f"(cherry picked from commit {old})", msg)
+            self.assertEqual(msg.rstrip("\n").splitlines()[-1], f"Campaign-Request: {REQ}")
+            self.assertEqual(self.patch_id(new), self.patch_id(old))
+        self.assertIn("Body one.", self.message(picked[0]))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_start_index_skips_earlier_lines(self) -> None:
+        u1, u2, u3 = self.build()
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        r = self.run_tool(PICK, lst, "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn(u1, r.stdout)
+        self.assertEqual(self.git("rev-list", f"{before}..HEAD").split(), [self.git("rev-parse", "HEAD").strip()])
+        self.assertIn(f"(cherry picked from commit {u3})", self.message())
+
+    def test_conflict_stops_with_exit_1_naming_the_commit(self) -> None:
+        self.commit("a.txt", "a\n", "base\n")
+        self.git("checkout", "-q", "-b", "up")
+        u1 = self.commit("a.txt", "a upstream\n", "up: change a\n")
+        u2 = self.commit("e.txt", "e\n", "up: after\n")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "a campaign\n", "main: change a\n")
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        r = self.run_tool(PICK, lst)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"1 CONFLICT {u1} up: change a", r.stdout)
+        self.assertIn("UU a.txt", r.stdout)
+        self.assertNotIn(u2, r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(self.git("rev-parse", "CHERRY_PICK_HEAD").strip(), u1)
+
+    def test_refuses_without_campaign_request(self) -> None:
+        self.build()
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        for value in (None, ""):
+            env = dict(self.env)
+            if value is None:
+                env.pop("CAMPAIGN_REQUEST")
+            else:
+                env["CAMPAIGN_REQUEST"] = value
+            r = self.run_tool(PICK, lst, env=env)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("CAMPAIGN_REQUEST", r.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+
+
+class CherryPickContinueTest(GitRepo):
+    def conflicted(self):
+        """main and up both change a.txt's second line; pick up's commit; returns its SHA (the pick stopped)."""
+        self.commit("a.txt", "one\ntwo\nthree\n", "base\n")
+        self.git("checkout", "-q", "-b", "up")
+        u = self.commit("a.txt", "one\ntwo upstream\nthree\n", "up: change two\n\nWhy upstream changed it.\n")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "one\ntwo campaign\nthree\n", "main: change two\n")
+        r = self.run_tool(PICK, self.write_list("up"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        return u
+
+    def test_writes_note_x_line_and_trailer(self) -> None:
+        u = self.conflicted()
+        before = self.git("rev-parse", "HEAD").strip()
+        r = self.run_tool(RESOLVE, self.repo / "a.txt", "ot")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.repo / "a.txt").read_text(), "one\ntwo campaign\ntwo upstream\nthree\n")
+        r = self.run_tool(CONT, u, "kept both lines")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD~1").strip(), before)
+        self.assertEqual(self.message().rstrip("\n").splitlines(), [
+            "up: change two", "", "Why upstream changed it.", "",
+            f"Adapted to the campaign branch ({REQ}): kept both lines", "",
+            f"(cherry picked from commit {u})", f"Campaign-Request: {REQ}"])
+        self.assertEqual(self.git("show", "HEAD:a.txt"), "one\ntwo campaign\ntwo upstream\nthree\n")
+        self.assertIn("up: change two", r.stdout)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_exit_3_on_an_empty_resolution(self) -> None:
+        u = self.conflicted()
+        before = self.git("rev-parse", "HEAD").strip()
+        r = self.run_tool(RESOLVE, self.repo / "a.txt", "o")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_tool(CONT, u, "nothing left")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("empty after resolution", r.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(self.git("rev-parse", "CHERRY_PICK_HEAD").strip(), u)
+
+    def test_refuses_without_campaign_request(self) -> None:
+        u = self.conflicted()
+        self.run_tool(RESOLVE, self.repo / "a.txt", "t")
+        env = dict(self.env)
+        env.pop("CAMPAIGN_REQUEST")
+        r = self.run_tool(CONT, u, "note", env=env)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("CAMPAIGN_REQUEST", r.stderr)
+        self.assertEqual(self.git("rev-parse", "CHERRY_PICK_HEAD").strip(), u)
+
+
+TWO_BLOCKS = ("head\n<<<<<<< HEAD\nours 1\n=======\ntheirs 1\n>>>>>>> 1234567 (pick)\nmiddle\n"
+              "<<<<<<< HEAD\nours 2a\nours 2b\n=======\ntheirs 2\n>>>>>>> 1234567 (pick)\ntail\n")
+TWO_BLOCKS_DIFF3 = ("head\n<<<<<<< HEAD\nours 1\n||||||| parent of 1234567 (pick)\nbase 1\n=======\ntheirs 1\n"
+                    ">>>>>>> 1234567 (pick)\nmiddle\n<<<<<<< HEAD\nours 2a\nours 2b\n||||||| parent of 1234567 (pick)\n"
+                    "base 2\n=======\ntheirs 2\n>>>>>>> 1234567 (pick)\ntail\n")
+
+
+class ResolveConflictsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "f.txt"
+        self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def resolve(self, text, *choices):
+        self.path.write_text(text)
+        return subprocess.run([sys.executable, str(RESOLVE), str(self.path), *choices], text=True,
+                              capture_output=True, env=self.env)
+
+    def test_each_choice_with_and_without_diff3_base(self) -> None:
+        block1 = {"o": ["ours 1"], "t": ["theirs 1"], "ot": ["ours 1", "theirs 1"], "to": ["theirs 1", "ours 1"]}
+        block2 = {"o": ["ours 2a", "ours 2b"], "t": ["theirs 2"], "ot": ["ours 2a", "ours 2b", "theirs 2"],
+                  "to": ["theirs 2", "ours 2a", "ours 2b"]}
+        for text in (TWO_BLOCKS, TWO_BLOCKS_DIFF3):
+            for c1, c2 in (("o", "t"), ("t", "o"), ("ot", "to"), ("to", "ot")):
+                with self.subTest(diff3="|||||||" in text, choices=(c1, c2)):
+                    r = self.resolve(text, c1, c2)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    want = "\n".join(["head", *block1[c1], "middle", *block2[c2], "tail", ""])
+                    self.assertEqual(self.path.read_text(), want)
+                    self.assertNotIn("base", self.path.read_text())
+                    self.assertEqual(r.stdout.splitlines(), [f"block 1: {c1} (1 ours, 1 theirs lines)",
+                                                             f"block 2: {c2} (2 ours, 1 theirs lines)"])
+
+    def test_refuses_a_wrong_number_of_choices(self) -> None:
+        for text in (TWO_BLOCKS, TWO_BLOCKS_DIFF3):
+            for choices in (["o"], ["o", "t", "o"]):
+                with self.subTest(diff3="|||||||" in text, choices=choices):
+                    r = self.resolve(text, *choices)
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("nothing written", r.stderr)
+                    self.assertEqual(self.path.read_text(), text)
+
+    def test_refuses_an_unknown_choice_and_an_unterminated_block(self) -> None:
+        r = self.resolve(TWO_BLOCKS, "o", "x")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.path.read_text(), TWO_BLOCKS)
+        cut = TWO_BLOCKS.split(">>>>>>> 1234567 (pick)\ntail")[0]
+        r = self.resolve(cut, "o", "t")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("end marker", r.stderr)
+        self.assertEqual(self.path.read_text(), cut)
+
+
+if __name__ == "__main__":
+    unittest.main()
