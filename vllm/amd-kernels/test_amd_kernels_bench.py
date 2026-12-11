@@ -102,3 +102,38 @@ def test_indexer_entries_list_pages_and_new_modes(tmp_path) -> None:
         bench.parse_args(["indexer", "--mode", "walk", "--entries-list", "600000", "--max-ctx", "524288"])
     with pytest.raises(SystemExit):
         bench.parse_args(["indexer", "--mode", "walk", "--entries", "1", "--entries-list", "1", "--max-ctx", "8"])
+
+
+def test_result_json_names_the_amd_kernels_entry_and_mode(tmp_path, monkeypatch) -> None:
+    """The --out JSON's "kernel" is the amd_kernels entry timed (the indexer's with its mode), not the subcommand,
+    which is "subcommand" (the subcommand's argparse key, also "kernel", once overwrote the entry); main() runs
+    with stand-ins for torch, dist_timing and the call."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name)
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    monkeypatch.setattr(bench, "indexer_call", lambda a, torch, dev: (lambda: None))
+    monkeypatch.setattr(bench, "sparse_mla_call", lambda a, torch, dev: (lambda: None))
+    cases = [(["indexer", "--mode", "walk", "--entries-list", "100,700", "--max-ctx", "524288"],
+              "amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (walk)", "indexer"),
+             (["indexer", "--mode", "consumer-scores", "--entries", "64", "--max-ctx", "64"],
+              "amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (consumer-scores)", "indexer"),
+             (["sparse-mla", "--requests", "90", "--live-rows", "539", "--launched-rows", "676"],
+              "amd_kernels.attention.sparse_mla_decode", "sparse-mla")]
+    for argv, entry, sub in cases:
+        out = tmp_path / "res.json"
+        assert bench.main([*argv, "--samples", "3", "--warmup", "0", "--out", str(out)]) == 0
+        res = json.loads(out.read_text())
+        assert res["kernel"] == entry and res["subcommand"] == sub, res
+        assert list(res)[:2] == ["kernel", "subcommand"] and "out" not in res and "cache_dir" not in res
+        if sub == "indexer":
+            assert res["mode"] == argv[2] and "case" not in res
+        else:
+            assert res["case"] == "r2-l539-q676" and res["layout"]["rows"] == 676
+    head = bench.describe(bench.parse_args(["sparse-mla"]))
+    assert head["kernel"] == "amd_kernels.attention.sparse_mla_decode" and head["case"] == "r2-l498-q498"

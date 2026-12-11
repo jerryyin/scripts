@@ -31,7 +31,8 @@ times at a stated decode shape; the image ships the package without its benchmar
 
 Timing (profiling/dist_timing.py): --warmup eager calls, each after an L2 flush, then the call captured as a graph
 (graph_capture) and --samples replays, each after an untimed --flush-mib MiB flush (time_calls before=l2_flush()),
-CUDA/HIP events; prints (and with --out writes) JSON with p50 (the sample at rank n // 2), min, max, every sample
+CUDA/HIP events; prints (and with --out writes) JSON (describe()): "kernel" the amd_kernels entry timed (the
+indexer's with its mode), "subcommand", the arguments, p50 (the sample at rank n // 2), min, max, every sample
 (us), the shape and the runtime (torch, HIP, amd_kernels version, HIP_VISIBLE_DEVICES). --cache-dir points HOME,
 XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR below DIR before torch or amd_kernels is imported
 (FlyDSL compiles and autotunes into HOME's caches); without it the environment's values are used. Run it with the
@@ -191,6 +192,18 @@ def case_name(a) -> str:
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
+def describe(a) -> dict:
+    """The result JSON's head: "kernel" the amd_kernels entry timed (the indexer's with its --mode), "subcommand"
+    the subcommand, the arguments (but --out, --cache-dir), "case" for sparse-mla, and the layout. The subcommand's
+    argparse key is also named "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
+    entry = ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
+             f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
+    args = {k: v for k, v in vars(a).items() if k not in ("kernel", "out", "cache_dir", "layout")}
+    if a.kernel == "sparse-mla":
+        args["case"] = case_name(a)
+    return {"kernel": entry, "subcommand": a.kernel, **args, "layout": a.layout}
+
+
 def cache_env(cache_dir):
     """The variables --cache-dir sets (before torch and amd_kernels are imported)."""
     if not cache_dir:
@@ -314,12 +327,7 @@ def main(argv=None):
         ak = version("amd_kernels")
     except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
         ak = f"unknown ({type(error).__name__})"
-    shape = {k: v for k, v in vars(a).items() if k not in ("out", "cache_dir", "layout")}
-    if a.kernel == "sparse-mla":
-        shape["case"] = case_name(a)
-    res = {"kernel": ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
-                      f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})"),
-           **shape, "layout": a.layout, "timing": "graph replay, L2 flush before each, CUDA/HIP events",
+    res = {**describe(a), "timing": "graph replay, L2 flush before each, CUDA/HIP events",
            "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak,
                        "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
            **dist_timing.samples_us(samples)}
