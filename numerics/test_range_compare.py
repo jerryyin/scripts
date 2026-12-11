@@ -502,3 +502,43 @@ def test_jsonl_rows_are_one_object_a_line(tmp_path):
         raise AssertionError("--rows-field read a .jsonl file")
     except ValueError as error:
         assert "--rows-field does not apply" in str(error)
+
+
+def test_fit_lines_per_group_from_case_ids(tmp_path) -> None:
+    """fit: a least-squares line of a summary's medians against a number read from the key, one per group."""
+    import subprocess
+    import sys
+
+    HERE = Path(__file__).resolve().parent
+    rows = [{"id": f"x/prefill-r{r}-s{s}", "k_median": 10.0 * r + 0.5 * s / 1000} for r in (1, 2)
+            for s in (0, 32768, 147456)]
+    rows.append({"id": "x/prefill-r2-s294912", "k_median": 20.0 + 0.5 * 294.912 + 3.0})
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(rows))
+    out = rc.fit_groups(rc.read_rows(path), "k", ("id", r"-s(\d+)$"), ("id", r"/(.*)-s\d+$"), [121934.0])
+    assert [o["group"] for o in out] == ["prefill-r1", "prefill-r2"]
+    one, two = out
+    assert one["n"] == 3 and abs(one["intercept"] - 10.0) < 1e-9 and abs(one["slope"] - 0.0005) < 1e-12
+    assert abs(one["r2"] - 1.0) < 1e-12 and one["max_abs_residual"] < 1e-9 and one["x"] == "0,32768,147456"
+    assert abs(one["at_121934"] - (10.0 + 0.5 * 121.934)) < 1e-9
+    assert two["n"] == 4 and two["slope"] > 0.0005 and two["r2"] < 1.0
+    try:
+        rc.fit_line([1.0, 1.0], [2.0, 3.0])
+        raise AssertionError("one distinct x fitted")
+    except ValueError:
+        pass
+    r = subprocess.run([sys.executable, str(HERE / "range_compare.py"), "fit", str(path), "--metric", "k",
+                        "--x", r"id~-s(\d+)$", "--group", r"id~/(.*)-s\d+$", "--predict", "0", "--format", "json"],
+                       capture_output=True, text=True, check=True)
+    assert [o["group"] for o in json.loads(r.stdout)] == ["prefill-r1", "prefill-r2"]
+    bad = subprocess.run([sys.executable, str(HERE / "range_compare.py"), "fit", str(path), "--metric", "k",
+                          "--x", "id~-s\\d+$"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "needs a group" in bad.stderr
+    one_x = tmp_path / "one.json"
+    one_x.write_text(json.dumps([{"id": "x/a-s0", "k_median": 1.0}, {"id": "x/b-s0", "k_median": 2.0},
+                                 {"id": "x/b-s8", "k_median": 3.0}]))
+    try:
+        rc.fit_groups(rc.read_rows(one_x), "k", ("id", r"-s(\d+)$"), ("id", r"/(.*)-s\d+$"), [])
+        raise AssertionError("a group with one distinct x fitted")
+    except ValueError as error:
+        assert "fit group 'a'" in str(error)

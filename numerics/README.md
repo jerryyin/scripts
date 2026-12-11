@@ -73,7 +73,11 @@ several configurations and the question is which is faster.
   `overlap` or they differ (one overlap among disjoint ratios is `no verdict`), `-` when none is
   present; a ratio whose table lacks the row's key is left out (JSON: `consensus.NAME` =
   `{verdict, n}`, `n` the ratios present). Use it to compare layouts by the pooled ratio and every
-  start-pair ratio at once. Without it the output is unchanged. Tests: `test_range_compare.py`.
+  start-pair ratio at once. Without it the output is unchanged. `fit` fits, per group of a
+  summary's rows (`--group FIELD~REGEX`), the least-squares line of a metric's median against a
+  number read from a field (`--x FIELD~REGEX`, e.g. a prefill chunk's start position in a case
+  id): n, intercept, slope, r2, the largest residual and the line's value at each `--predict X`;
+  a group with fewer than two distinct x is refused by name. Tests: `test_range_compare.py`.
 
   Over per-repetition tables (`load_reps`: one row per repetition, `{key: {repetition index:
   value}}`, read with the same `--rows-field`/`--where` as above) the module gives an interval of
