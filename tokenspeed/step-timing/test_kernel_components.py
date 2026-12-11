@@ -2194,3 +2194,119 @@ def test_prefill_index_calls_cli_windows_agents_and_refusals(tmp_path):
     nope = subprocess.run([sys.executable, tool, "--prefill-index-calls"], capture_output=True, text=True)
     assert nope.returncode == 2 and "--prefill-index-calls needs --trace" in nope.stderr
 
+
+def _metrics_export(ep="http://h:1/metrics"):
+    """An AIPerf server_metrics_export.json of two engines on one endpoint (and a second endpoint to be ignored): 1 s
+    timeslices from t = 100 s, the iteration records (count = steps, sum = tokens) and the three token counters."""
+    ns = lambda t: int(t * 1e9)
+    def series(engine, url, slices, stat):
+        return dict(endpoint_url=url, labels={"engine": engine}, stats=stat,
+                    timeslices=[dict(start_ns=ns(100 + i), end_ns=ns(101 + i), **x) for i, x in enumerate(slices)])
+    it = lambda c, s_: dict(count=c, sum=s_)
+    ctr = lambda v: dict(total=v, rate=v)
+    m = {"vllm:iteration_tokens_total": [it(2, 300.0), it(4, 600.0), it(1, 100.0)],
+         "vllm:prompt_tokens": [ctr(1000.0), ctr(2000.0), ctr(0.0)],
+         "vllm:prompt_tokens_cached": [ctr(900.0), ctr(1800.0), ctr(0.0)],
+         "vllm:generation_tokens": [ctr(200.0), ctr(400.0), ctr(100.0)]}
+    metrics = {}
+    for name, sl in m.items():
+        hist = name.endswith("_total")
+        stat = (dict(count=sum(x["count"] for x in sl), sum=sum(x["sum"] for x in sl)) if hist
+                else dict(total=sum(x["total"] for x in sl)))
+        metrics[name] = dict(type="histogram" if hist else "counter", series=[
+            series(e, url, sl, stat) for url in (ep, "http://router:0/metrics") for e in ("0", "1")])
+    return dict(metrics=metrics, input_config=dict(server_metrics=dict(urls=[ep])),
+                summary=dict(phase_time_ranges=dict(profiling=dict(start_ns=ns(100), end_ns=ns(103)))))
+
+
+def test_prefill_work_counts_both_ways_and_the_iteration_records():
+    """--work-prefill / --work-metrics: per window the server log's and the trace's computed prefill tokens, their paired
+    difference (mean, sample SD, SE) and rates; with an AIPerf export, the window's iteration records and counters summed
+    over the configured endpoint's engines, each 1 s timeslice prorated by its overlap, and the whole profiling phase's
+    computed prompt rate (prompt - cached over the phase) beside the trace's window mean rate."""
+    ex = _metrics_export()
+    # window [100.5, 102.0]: half of slice 0 and all of slice 1, two engines
+    w = kc.server_metrics_window(ex, 100.5, 102.0)
+    assert w["endpoint"] == "http://h:1/metrics"
+    assert w["iteration_steps"] == pytest.approx(2 * (1.0 + 4.0)) and w["iteration_tokens"] == pytest.approx(2 * (150.0 + 600.0))
+    assert w["computed_prompt"] == pytest.approx(2 * (50.0 + 200.0))
+    assert w["iteration_minus_generation"] == pytest.approx(2 * (750.0 - 100.0 - 400.0))
+    ph = kc.server_metrics_window(ex)
+    assert ph["seconds"] == pytest.approx(3.0) and ph["computed_prompt"] == pytest.approx(2 * 300.0)
+    assert kc.server_metrics_window(ex, 100.5, 102.0, "http://router:0/metrics")["endpoint"] == "http://router:0/metrics"
+    res = {"aggregate": {"windows": [0, 1]},
+           "window_table": [dict(window_index=0, utc_start=100.0, span_s=1.0, log_prompt_tokens=100.0, trace_prefill_tokens=150.0),
+                            dict(window_index=1, utc_start=101.0, span_s=2.0, log_prompt_tokens=200.0, trace_prefill_tokens=230.0)]}
+    pw = kc.prefill_work(res)
+    assert [r["trace_minus_log"] for r in pw["windows"]] == pytest.approx([50.0, 30.0])
+    assert pw["total"]["trace_over_log"] == pytest.approx(380.0 / 300.0)
+    d = pw["summary"]["trace_minus_log"]
+    assert d["mean"] == pytest.approx(40.0) and d["sd"] == pytest.approx(200 ** 0.5) and d["se"] == pytest.approx(10.0)
+    assert pw["summary"]["trace_rate"]["mean"] == pytest.approx((150.0 + 115.0) / 2)
+    assert "metrics" not in pw["windows"][0] and "profile" not in pw["summary"]
+    pm = kc.prefill_work(res, ex)
+    assert pm["windows"][0]["metrics"]["computed_prompt"] == pytest.approx(2 * 100.0)
+    assert pm["total"]["metrics"]["computed_prompt"] == pytest.approx(2 * 100.0 + 2 * 200.0)
+    assert pm["summary"]["profile_rate"] == pytest.approx(200.0)
+    assert pm["summary"]["trace_rate_over_profile"] == pytest.approx(132.5 / 200.0)
+    md = "\n".join(kc.prefill_work_markdown("v", pm))
+    assert "| all | 3.00 | 300 | 380 | 80 | 1.267 |" in md and "= 200 per s" in md
+
+
+def test_excess_units_both_windows_combines_the_two_sides_window_se():
+    """--excess-both-windows: the reference's own window SE (its windows against the last side's whole trace) beside
+    the last side's, combined as sqrt(SE_last^2 + SE_ref^2), and z = the whole excess / combined SE per unit; two equal
+    traces give excess 0 and the same SE on both sides (combined = sqrt(2) x it); without cw_ref nothing changes."""
+    w = lambda i, am, bm: (i, 1000.0, 1000.0, {"decode-only": (10, am + bm, {"a": am, "b": bm}),
+                                              "prefill-carrying": (10, 2 * am + bm, {"a": 2 * am, "b": bm})})
+    ref = _windows_side([w(0, 100.0, 50.0), w(1, 110.0, 50.0)])
+    x = _windows_side([w(0, 100.0, 50.0), w(1, 140.0, 50.0)])
+    sides = [("ref", ref), ("x", x)]
+    cmp = kc.compare_traces(sides)
+    s = cmp["sides"][-1]
+    basis = (s["out"], s["pre_tok"], s["wall"])
+    cw = kc.compare_windows(sides, None, basis)
+    cw_ref = kc.compare_windows([sides[-1], sides[0]], None, basis)
+    plain = kc.excess_units(cmp, cw, basis)
+    both = kc.excess_units(cmp, cw, basis, cw_ref=cw_ref)
+    assert "both_windows" not in plain["rows"][0] and "reference_windows" not in plain
+    a = {r["part"]: r for r in both["rows"]}["a"]["both_windows"]["decode_excess_ms_per_1k"]
+    # a's decode share per window = decode-only ms + 10 prefill-carrying steps x the decode-only step's a: x 200 and
+    # 280 ms/1k (population SD 40, SE 40 / sqrt(2)), ref 200 and 220 (SD 10, SE 10 / sqrt(2)); whole excess 240 - 210
+    assert a["se_last"] == pytest.approx(40 / 2 ** 0.5) and a["se_reference"] == pytest.approx(10 / 2 ** 0.5)
+    assert a["se_combined"] == pytest.approx((1600 / 2 + 100 / 2) ** 0.5)
+    assert a["z"] == pytest.approx(30.0 / (1600 / 2 + 100 / 2) ** 0.5)
+    assert both["reference_windows"] == [0, 1]
+    same = kc.compare_traces([("ref", ref), ("r2", ref)])
+    cs = kc.excess_units(same, kc.compare_windows([("ref", ref), ("r2", ref)], None, basis), basis,
+                         cw_ref=kc.compare_windows([("r2", ref), ("ref", ref)], None, basis))
+    sa = {r["part"]: r for r in cs["rows"]}["a"]["both_windows"]["fixed_mix_share"]
+    assert sa["z"] == pytest.approx(0.0) and sa["se_combined"] == pytest.approx(2 ** 0.5 * sa["se_last"])
+    assert "both sides' window spread" in "\n".join(kc.excess_units_markdown(both))
+
+
+def test_both_windows_and_work_prefill_options_on_the_command_line(tmp_path):
+    """The command line: --excess-both-windows adds its table to --excess-units' and leaves the rest of the output as
+    without it; it needs --excess-units; --work-prefill / --work-metrics need --work-table; --work-metrics names a
+    side as LABEL=EXPORT; --work-metrics-endpoint needs --work-metrics (each a usage error, exit 2)."""
+    w = lambda i, am, bm: (i, 1000.0, 1000.0, {"decode-only": (10, am + bm, {"a": am, "b": bm}),
+                                              "prefill-carrying": (10, 2 * am + bm, {"a": 2 * am, "b": bm})})
+    ref, x = tmp_path / "ref.json", tmp_path / "x.json"
+    ref.write_text(json.dumps(_windows_side([w(0, 100.0, 50.0), w(1, 110.0, 50.0)])))
+    x.write_text(json.dumps(_windows_side([w(0, 100.0, 50.0), w(1, 140.0, 50.0)])))
+    tool = os.path.join(HERE, "kernel_components.py")
+    run = lambda *extra: subprocess.run([sys.executable, tool, "--compare-traces", f"ref={ref}", "--compare-traces",
+                                         f"x={x}", "--compare-windows", *extra], capture_output=True, text=True)
+    plain, both = run("--excess-units"), run("--excess-units", "--excess-both-windows")
+    assert plain.returncode == 0 and both.returncode == 0, both.stderr
+    assert "both sides' window spread" in both.stdout and "both sides' window spread" not in plain.stdout
+    cut = lambda t: re.sub(r"\n\nboth sides' window spread.*?\n\ntolerance", "\n\ntolerance", t, flags=re.S)
+    assert cut(both.stdout) == plain.stdout
+    for extra, msg in ((["--excess-both-windows"], "--excess-both-windows needs --excess-units"),
+                       (["--work-prefill"], "need --work-table"),
+                       (["--work-metrics", f"x={x}"], "need --work-table"),
+                       (["--work-table", "--work-metrics", f"nope={x}"], "nope is not LABEL=EXPORT"),
+                       (["--work-table", "--work-metrics-endpoint", "http://h:1/metrics"],
+                        "--work-metrics-endpoint needs --work-metrics")):
+        done = run(*extra)
+        assert done.returncode == 2 and msg in done.stderr, (extra, done.stderr)
