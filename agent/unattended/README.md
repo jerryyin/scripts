@@ -62,7 +62,10 @@ agent/unattended/
   line `Adapted to the campaign branch ($CAMPAIGN_REQUEST): NOTE`, the `-x` line and the trailer; it exits 3 when
   the resolution leaves nothing to commit (`git cherry-pick --skip` that pick). Rerun `cherry_pick_list.sh` with
   START_INDEX the conflicted line's number. From r1-build2's `pick.sh`, `cont.sh` and `resolve.py`
-  (dsv41-mi355-dep8-main-baseline round 0001).
+  (dsv41-mi355-dep8-main-baseline round 0001). `cherry_pick_list.sh --trial LISTFILE` (scoping a port; needs a
+  clean tree, no `CAMPAIGN_REQUEST`) tries each `+` line alone on the commit checked out at the start and keeps
+  nothing: per line `clean` or `conflict regions=R lines=N` (conflict blocks, lines inside their markers) with the
+  commit's size and its unmerged paths, the tree reset to the start after each (dsv41-mi355-dep8-top3 r1-idx).
 
   ```bash
   git cherry -v main "$PR_HEAD" > list.txt

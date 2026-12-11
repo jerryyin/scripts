@@ -132,6 +132,41 @@ class CherryPickListTest(GitRepo):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
         self.assertEqual(self.git("rev-parse", "CHERRY_PICK_HEAD").strip(), u1)
 
+    def test_trial_tries_each_plus_line_alone_and_keeps_nothing(self) -> None:
+        """--trial: each "+" line alone on the starting commit, clean or conflict with its blocks and lines inside
+        the markers, the tree reset after each; CAMPAIGN_REQUEST is not needed."""
+        self.commit("a.txt", "a\nb\nc\n", "base\n")
+        self.git("checkout", "-q", "-b", "up")
+        u1 = self.commit("a.txt", "a upstream\nb\nc\n", "up: change a\n")
+        u2 = self.commit("e.txt", "e\n", "up: add e\n")
+        u3 = self.commit("a.txt", "a upstream\nb\nc upstream\n", "up: change c\n")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "a campaign\nb\nc\n", "main: change a\n")
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        env = dict(self.env)
+        env.pop("CAMPAIGN_REQUEST")
+        r = self.run_tool(PICK, "--trial", lst, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], f"1 conflict {u1} regions=1 lines=3 1 files +1 -1 up: change a")
+        self.assertEqual(out[1], "  unmerged: a.txt")
+        self.assertEqual(out[2], f"2 clean {u2} 1 files +1 -0 up: add e")
+        # u3 alone merges three-way: its hunk's context ("b") is unchanged on main
+        self.assertEqual(out[3], f"3 clean {u3} 1 files +1 -1 up: change c")
+        self.assertEqual(out[-1], "done")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertNotIn("CHERRY_PICK_HEAD", os.listdir(self.repo / ".git"))
+
+    def test_trial_refuses_a_dirty_tree(self) -> None:
+        self.build()
+        lst = self.write_list("up")
+        (self.repo / "a.txt").write_text("dirty\n")
+        r = self.run_tool(PICK, "--trial", lst)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("not clean", r.stderr)
+
     def test_refuses_without_campaign_request(self) -> None:
         self.build()
         lst = self.write_list("up")
