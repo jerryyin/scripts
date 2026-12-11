@@ -1828,3 +1828,50 @@ def test_part_roles_and_compare_kernels_name_the_unlisted_time():
     assert x["decode_unlisted_ms"] == pytest.approx(10.0) and x["decode_ms_per_step"] == pytest.approx(10.0)
     md = "\n".join(kc.compare_kernels_markdown(ck))
     assert "x: 10.0 ms of idx's decode-only time (9.09 %) is in kernels below the trace's per-window kernel list" in md
+
+
+def test_rounds_in_window_decode_line_tokens_and_accept():
+    """rounds_in_window: a Decode line's committed tokens are its gen throughput x the gap to its rank's previous Decode
+    line (TokenSpeed batch_log.rs log_decode); a line reporting avg_accept_len 0.00 (only Mix rounds since the rank's
+    previous line) is not an acceptance and is left out of the mean."""
+    import datetime
+    epoch = datetime.datetime(2026, 12, 10, tzinfo=datetime.timezone.utc).timestamp()
+    log = tmp = None
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    log = os.path.join(tmp, "server.stderr.log")
+    lines = [(0.0, "Decode", 0.0, 0.0), (1.0, "Decode", 350.0, 3.5), (1.5, "Mix", None, None), (2.0, "Decode", 0.0, 0.0),
+             (3.0, "Decode", 700.0, 3.5)]
+    with open(log, "w") as g:
+        for t, kind, tput, acc in lines:
+            ts = datetime.datetime.fromtimestamp(epoch + t, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+            if kind == "Mix":
+                g.write(f"[ts] {ts}  INFO ts_control::batch_log: Mix batch. #dp-rank: 0, #new-seq: 1, #new-token: 1060, "
+                        f"#cached-token: 0, #running-req: 11, #queue-req: 0\n")
+            else:
+                g.write(f"[ts] {ts}  INFO ts_control::batch_log: Decode batch. #dp-rank: 0, #running-req: 100, "
+                        f"avg_seq_len: 5.0, gen throughput (token/s): {tput:.2f}, avg_accept_len: {acc:.2f}, "
+                        f"accept_rate: 0.50, #queue-req: 0\n")
+    kc._round_lines.cache_clear()
+    r = kc.rounds_in_window(log, epoch + 0.5, epoch + 3.5)["0"]
+    assert r["decode_lines"] == 3 and r["mix_lines"] == 1
+    assert r["decode_generated_tokens"] == pytest.approx(350.0 + 0.0 + 700.0)
+    assert r["decode_accept_mean"] == pytest.approx(3.5)
+    # the Mix line's decode rows: (#running-req - #new-seq) x 6 verify tokens; 1060 - 60 = 1000 prefill tokens
+    assert r["prefill_tokens_est"] == pytest.approx(1000.0)
+
+
+def test_step_work_mix_rounds_beside_a_few_traced_steps():
+    """step_work: a prefill-carrying type whose steps are Mix rounds but for a few decode-only rounds typed
+    prefill-carrying by their peers (which carry the traced shape) counts the Mix rounds at the logged Mix lines' mean,
+    not the few traced steps' mean for all (the baseline's 410 steps: 2 traced of 73 rows, 36.5 a step, against the
+    log's 88.9)."""
+    by = {"decode-only": dict(steps=10, wall_ms=100.0, busy_ms=100.0, idle_ms=0.0, kernel_ms=100.0, parts={"a": 100.0},
+                              shape={"decode_requests": dict(steps=10, sum=900.0)}),
+          "prefill-carrying": dict(steps=10, wall_ms=500.0, busy_ms=500.0, idle_ms=0.0, kernel_ms=500.0, parts={"a": 500.0},
+                                   shape={"decode_requests": dict(steps=2, sum=73.0)})}
+    res = {"aggregate": {"windows": [0], "by_type": by, "attribution": {"prefill_tokens": 1000.0}},
+           "windows": [{"window_index": 0, "agent": "Agent 2",
+                        "rounds": {"0": {"mix_lines": 8, "extend_tokens": 1000 + 6 * 720, "prefill_tokens_est": 1000}}}]}
+    w = kc.step_work(res)["prefill-carrying"]
+    assert w["decode_requests"] == pytest.approx((73.0 + 8 * 90.0) / 10) and w["decode_requests_source"] == "trace + log Mix lines"
