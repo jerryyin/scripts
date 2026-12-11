@@ -5,15 +5,18 @@ fold_fixups.py seq-editor TODO
     GIT_SEQUENCE_EDITOR for `git rebase -i --autosquash BASE`: keeps git's autosquashed todo and, after
     every pick followed by fixup lines, inserts an exec line running this file's carry-trailers mode on the
     group's fixup SHAs, so the folded commit keeps the trailers of its fixups (git's fixup drops the fixup's
-    message).
+    message). When the group holds an amend! commit (git's `fixup -C` line) the pick's own SHA comes first, so
+    the target's trailers survive the amend's message too.
 fold_fixups.py carry-trailers SHA [SHA]
     Amend HEAD's message (author and tree kept): append each trailer line of the SHAs' messages
     (`git interpret-trailers --parse`, plus the lines starting "(cherry picked from commit") that HEAD's
     message does not hold yet, in order. One or more SHAs.
 fold_fixups.py check REPO BASE OLD NEW
     Prove a fold of BASE..OLD into BASE..NEW and print a Markdown map. Checks: NEW's tree equals OLD's;
-    no commit of BASE..NEW has a subject starting with "fixup!"; every one has a Campaign-Request trailer;
-    no merges; the non-fixup commits of BASE..OLD map one to one, in order, to BASE..NEW by subject; every
+    no commit of BASE..NEW has a subject starting with "fixup!" or "amend!"; every one has a Campaign-Request
+    trailer; no merges; the non-fixup commits of BASE..OLD map one to one, in order, to BASE..NEW by subject; every
+    new commit's message starts with its old commit's, or, when amend! commits folded into it, with the last
+    amend's message after its first line (leading blank lines aside); every
     trailer line of an old commit (and of the fixups folded into it) is in its new commit's message. A new commit
     whose tree differs from its old commit's, or that has fixups moved before it, must differ from its old commit by
     exactly the net added and removed lines of those fixups (a line one fixup adds and a later one removes cancels;
@@ -32,20 +35,44 @@ fold_fixups.py fold REPO BASE
     `git rebase -i --autosquash BASE` with this file as the sequence editor (stops at a conflict, exit 1),
     then `check REPO BASE OLD HEAD` with OLD the branch's head before the rebase.
 
-A fixup! commit targets the commit whose subject is its own with every leading "fixup! " removed, or starts with
-it (target_subject, targets), as git's autosquash places it. Tests: test_fold_fixups.py (a scratch repository).
+A fixup! commit targets the commit whose subject is its own with every leading "fixup! " and "amend! " removed, or
+starts with it (target_subject, targets), as git's autosquash places it. Tests: test_fold_fixups.py (a scratch
+repository).
+
+amend! commits carry a corrected message into the fold (git's own convention, `git commit --fixup=amend:TARGET`):
+an amend! commit's message is "amend! <target subject>", a blank line, then the whole message the folded commit is
+to have (subject included); its changes fold like a fixup's. The folded commit's message is the last amend!'s
+message after its first line (git's `fixup -C`), then every trailer of the target and of its fixups and amends that
+message does not hold, appended in order (carry-trailers). Write the target's trailers into the amend's message
+(`--fixup=amend:` starts from the target's whole message) to keep their order. Everything else in this file treats
+an amend! commit as a fixup! commit (is_fixup).
 """
 import os, subprocess, sys
 
 FIXUP = "fixup! "
+AMEND = "amend! "
+
+
+def is_fixup(subject):
+    """Whether a subject is a fixup! or amend! commit's: both fold into their target."""
+    return subject.startswith((FIXUP, AMEND))
 
 
 def target_subject(subject):
-    """The subject a fixup! commit targets: its own with every leading "fixup! " removed (a fixup of a fixup
-    targets the same commit, as git's autosquash places it)."""
-    while subject.startswith(FIXUP):
-        subject = subject[len(FIXUP):]
+    """The subject a fixup! (or amend!) commit targets: its own with every leading "fixup! " and "amend! " removed
+    (a fixup of a fixup targets the same commit, as git's autosquash places it)."""
+    while is_fixup(subject):
+        subject = subject[len(AMEND if subject.startswith(AMEND) else FIXUP):]
     return subject
+
+
+def amended_message(msg):
+    """The message an amend! commit gives its target: its own after the first line, leading blank lines dropped
+    (as git's fixup -C takes it)."""
+    lines = msg.split("\n")[1:]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    return "\n".join(lines)
 
 
 def targets(fixup, commit):
@@ -67,20 +94,25 @@ def trailers(msg, repo=None):
 
 
 def seq_editor(todo):
-    out, pending = [], []
+    out, pending, pick, amend = [], [], [None], [False]
     lines = open(todo).read().splitlines()
     def flush():
         if pending:
+            # an amend (fixup -C) replaces the target's message: carry the target's own trailers first
+            shas = ([pick[0]] if amend[0] and pick[0] else []) + pending
             out.append("exec " + " ".join([sys.executable, os.path.abspath(__file__), "carry-trailers"] +
-                                          [git("rev-parse", s).strip() for s in pending]))
+                                          [git("rev-parse", s).strip() for s in shas]))
             pending.clear()
+        amend[0] = False
     for l in lines:
         w = l.split()
         if w and w[0] in ("fixup", "f") and len(w) > 1:
             sha = w[2] if w[1].startswith("-") else w[1]
+            amend[0] = amend[0] or w[1] in ("-C", "-c")
             out.append(l); pending.append(sha); continue
         if w and not l.startswith("#"):
             flush()
+            pick[0] = w[1] if w[0] in ("pick", "p") and len(w) > 1 else None
         out.append(l)
     flush()
     open(todo, "w").write("\n".join(out) + "\n")
@@ -140,7 +172,7 @@ def net(d):
 
 def split(oc):
     """BASE..OLD's commits as (kept, fix): the non-fixup commits and the fixup! commits, each in order."""
-    return [c for c in oc if not c["s"].startswith(FIXUP)], [c for c in oc if c["s"].startswith(FIXUP)]
+    return [c for c in oc if not is_fixup(c["s"])], [c for c in oc if is_fixup(c["s"])]
 
 
 def moved_fixups(oc, kept, fix, i):
@@ -174,7 +206,7 @@ def check(repo, base, old, new):
         fail.append(f"tree of NEW {nt} != tree of OLD {ot}")
     oc, nc = commits(repo, base, old), commits(repo, base, new)
     for c in nc:
-        if c["s"].startswith(FIXUP):
+        if is_fixup(c["s"]):
             fail.append(f"fixup! left: {c['h']}")
         if not any(t.startswith("Campaign-Request:") for t in trailers(c["b"], repo)):
             fail.append(f"no Campaign-Request trailer: {c['h']}")
@@ -193,9 +225,12 @@ def check(repo, base, old, new):
         miss = [t for t in need if t not in have]
         if miss:
             fail.append(f"{n['h']}: trailers missing {miss}")
-        body_o = o["b"].rstrip("\n").splitlines()
+        amends = [f for f in folded if f["s"].startswith(AMEND)]
+        source = amends[-1] if amends else o
+        body_o = (amended_message(source["b"]) if amends else o["b"]).rstrip("\n").splitlines()
         if n["b"].rstrip("\n").splitlines()[:len(body_o)] != body_o:
-            fail.append(f"{n['h']}: message does not start with old {o['h']}'s message")
+            fail.append(f"{n['h']}: message does not start with " + (
+                f"amend! {source['h']}'s message after its first line" if amends else f"old {o['h']}'s message"))
         same = ", ".join(f"`{c['h']}`" for c in oc if c["t"] == n["t"]) or "none"
         # the new commit holds every fixup whose target is it or before it and that came after it in OLD
         # (its own folded fixups included): its tree must differ from the old commit's by exactly those, also when
@@ -254,7 +289,7 @@ def heads(repo, base, old, new, shas):
         if not idx:
             print(f"| `{h}` | not in BASE..OLD | | | |"); bad += 1; continue
         i = idx[0]
-        k = [c for c in oc[:i + 1] if not c["s"].startswith(FIXUP)]
+        k = [c for c in oc[:i + 1] if not is_fixup(c["s"])]
         if not k:
             print(f"| `{h}` | no non-fixup commit at or before it | | | |"); bad += 1; continue
         n = newof[k[-1]["h"]]

@@ -4,8 +4,8 @@
   python3 -m unittest test_fold_fixups.py
 
 Each test builds a scratch git repository in a temporary directory (no global or system git configuration, a fixed
-identity): a base commit, then campaign commits with Campaign-Request trailers and fixup! commits of them, and runs
-the tool's fold (git rebase -i --autosquash with seq-editor and carry-trailers) and check modes on it.
+identity): a base commit, then campaign commits with Campaign-Request trailers and fixup! (or amend!) commits of them,
+and runs the tool's fold (git rebase -i --autosquash with seq-editor and carry-trailers) and check modes on it.
 """
 from __future__ import annotations
 
@@ -194,6 +194,67 @@ class FoldFixupsTest(unittest.TestCase):
         self.assertEqual(self.git("log", "-1", "--format=%B").rstrip("\n").splitlines(),
                          ["plain subject", "", "plain body line", "", "Campaign-Request: r1-x"])
         self.assertIn("Campaign-Request: r1-x", self.git("log", "-1", "--format=%(trailers)"))
+
+    def test_fold_carries_an_amend_message_and_the_trailers(self) -> None:
+        # an amend! commit's message after its first line replaces the target's (git's fixup -C), its changes fold
+        # like a fixup's, and every trailer of the target, the fixup and the amend is in the folded message
+        for keep_target_trailer in (True, False):
+            with self.subTest(keep_target_trailer=keep_target_trailer):
+                self.tearDown(); self.setUp()
+                base = self.commit("README", "base\n", "base\n")
+                a = self.commit("a.txt", "a1\n", "tool a: first\n\nIts 12 tests.\n\nCampaign-Request: r1-a\n")
+                b = self.commit("b.txt", "b1\n", "tool b: second\n\nCampaign-Request: r1-b\n")
+                fa = self.commit("a.txt", "a2\n", "fixup! tool a: first\n\nCampaign-Request: r2-fix\n")
+                am = self.commit("a.txt", "a3\n", "amend! tool a: first\n\ntool a: first\n\nIts 13 tests.\n\n"
+                                 + ("Campaign-Request: r1-a\n" if keep_target_trailer else "")
+                                 + "Campaign-Request: r3-amend\n")
+                old = self.commit("c.txt", "c1\n", "tool c: third\n\nCampaign-Request: r2-c\n")
+                r = self.tool("fold", str(self.repo), base)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("check: PASS", r.stdout)
+                self.assertIn("old 5 (2 fixup!), new 3", r.stdout)
+                self.assertIn(f"`{fa}`, `{am}`", r.stdout)
+                trailer_lines = (["Campaign-Request: r1-a", "Campaign-Request: r3-amend", "Campaign-Request: r2-fix"]
+                                 if keep_target_trailer else
+                                 ["Campaign-Request: r3-amend", "Campaign-Request: r1-a", "Campaign-Request: r2-fix"])
+                self.assertEqual(self.git("log", "-1", "--format=%B", "HEAD~2").rstrip("\n").splitlines(),
+                                 ["tool a: first", "", "Its 13 tests.", ""] + trailer_lines)
+                self.assertEqual(self.git("show", "HEAD~2:a.txt"), "a1\na2\na3\n")
+                self.assertEqual(self.git("log", "-1", "--format=%B", "HEAD~1"), self.git("log", "-1", "--format=%B", b))
+                self.assertEqual(self.git("rev-parse", "HEAD^{tree}"), self.git("rev-parse", f"{old}^{{tree}}"))
+                self.assertEqual(self.git("log", "-1", "--format=%an %ae %ad", "--date=raw", "HEAD~2"),
+                                 self.git("log", "-1", "--format=%an %ae %ad", "--date=raw", a))
+
+    def test_check_fails_a_fold_that_drops_an_amend_message(self) -> None:
+        # OLD: tool a, tool b, an amend of tool a; NEW built by hand with the right trees and every trailer, once with
+        # the old message (fails) and once with the amend's (passes)
+        for message, ok in (("tool a: first\n\nIts 12 tests.\n", False), ("tool a: first\n\nIts 13 tests.\n", True)):
+            with self.subTest(ok=ok):
+                self.tearDown(); self.setUp()
+                base = self.commit("README", "base\n", "base\n")
+                a = self.commit("a.txt", "a1\n", "tool a: first\n\nIts 12 tests.\n\nCampaign-Request: r1-a\n")
+                b = self.commit("b.txt", "b1\n", "tool b: second\n\nCampaign-Request: r1-b\n")
+                old = self.commit("a.txt", "a2\n", "amend! tool a: first\n\ntool a: first\n\nIts 13 tests.\n\n"
+                                  "Campaign-Request: r1-a\nCampaign-Request: r3-amend\n")
+                self.git("checkout", "-q", "-b", "hand", base)
+                (self.repo / "a.txt").write_text("a1\na2\n")
+                self.commit("a.txt", "", message + "\nCampaign-Request: r1-a\nCampaign-Request: r3-amend\n")
+                self.keep_author(a)
+                self.commit("b.txt", "b1\n", "tool b: second\n\nCampaign-Request: r1-b\n")
+                self.keep_author(b)
+                r = self.tool("check", str(self.repo), base, old, "HEAD")
+                self.assertEqual(r.returncode, 0 if ok else 1, r.stdout)
+                self.assertEqual("message does not start with amend!" in r.stdout, not ok, r.stdout)
+
+    def test_target_subject_strips_fixup_and_amend_prefixes(self) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fold_fixups", TOOL)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        self.assertEqual(m.target_subject("amend! fixup! tool a: first"), "tool a: first")
+        self.assertEqual(m.target_subject("fixup! amend! tool a: first"), "tool a: first")
+        self.assertTrue(m.is_fixup("amend! x") and m.is_fixup("fixup! x") and not m.is_fixup("squash! x"))
+        self.assertEqual(m.amended_message("amend! x\n\n\nx\n\nbody\n"), "x\n\nbody\n")
 
     def test_usage(self) -> None:
         r = self.tool("nonsense")
