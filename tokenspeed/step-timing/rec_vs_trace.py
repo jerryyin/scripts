@@ -3,6 +3,12 @@
 r10-eplb's proxy records and r11-trace's per-layer late ranks (kernel_components.py --collective-skew --skew-json).
 
   rec_vs_trace.py --hour-json H.json --hour-records DIR --proxy-json P.json --proxy-records DIR --skew-json S.json
+  rec_vs_trace.py --late-only --hour-records DIR --skew-json S.json [--eval-plan LABEL=PLAN.pt] (repeatable)
+
+--late-only (r1-wait, dsv41-mi355-dep8-top3): records against another build's late ranks without the CLI's JSON or a
+proxy: each layer's busiest rank and busiest/mean come from the records' rank loads under the trivial placement, and
+the output gives the match counts per step type and the share of each step type's Combine peer wait that sits in the
+layers whose late rank is the records' busiest rank.
 
 Rank loads under the trivial placement (rank = physical slot // (slots / ep_size)) come from the summed records'
 physical_count. Prints markdown: per layer the hour's busiest/mean and busiest rank, the plan's after and bound, the
@@ -35,11 +41,17 @@ def pearson(a, b):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--late-only", action="store_true",
+                    help="only --hour-records and --skew-json: busiest rank per layer from the records against the late ranks")
     for k in ("hour-json", "hour-records", "proxy-json", "proxy-records", "skew-json"):
-        ap.add_argument("--" + k, required=True)
+        ap.add_argument("--" + k, required=k in ("hour-records", "skew-json"))
     ap.add_argument("--eval-plan", action="append", default=[], metavar="LABEL=PLAN.pt",
                     help="also give each plan's busiest/mean on the hour's load (logical counts of the hour records)")
     a = ap.parse_args()
+    if a.late_only:
+        return late_only(a)
+    if not (a.hour_json and a.proxy_json and a.proxy_records):
+        ap.error("--hour-json, --proxy-json and --proxy-records are required without --late-only")
     H = json.load(open(a.hour_json))["rows"]; P = json.load(open(a.proxy_json))["rows"]
     hl, hn = rank_loads(a.hour_records); pl, pn = rank_loads(a.proxy_records)
     sk = json.load(open(a.skew_json)); agents = sk["agents"]
@@ -77,6 +89,49 @@ def main():
         R = sum(wi * ri for wi, ri in zip(w, rem)) / sum(w)
         print(f"plan's removed excess weighted by r11-trace's {st} Combine peer wait per layer: {R:.4f} "
               f"(unweighted mean of per-layer removed shares {sum(rem) / n:.4f})")
+    eval_plans(a.hour_records, a.eval_plan)
+
+
+def skew_late(path):
+    sk = json.load(open(path)); agents = sk["agents"]
+    late = {}; wait = {}
+    for x in sk["launches"]:
+        if x["collective"] != "MegaMoECombine" or x["layer"] < 0:
+            continue
+        late[(x["step_type"], x["layer"])] = (agents[x["most_often_late"]], x["most_often_late_share"])
+        wait[(x["step_type"], x["layer"])] = x["peer_wait_min_duration_us"]
+    return agents, late, wait
+
+
+def late_only(a):
+    hl, hn = rank_loads(a.hour_records)
+    agents, late, wait = skew_late(a.skew_json)
+    ratio = hl.max(-1).values / hl.mean(-1)
+    busiest = hl.argmax(-1)
+    print(f"records: {hn}; agents -> DP ranks {agents}")
+    print("| layer | records busiest/mean | records busiest rank | late rank, decode (share) | late rank, Mix (share) "
+          "| Combine peer wait us decode / Mix |")
+    print("|---|---|---|---|---|---|")
+    st = ("decode-only", "prefill-carrying")
+    m = {s: [0, 0, 0.0, 0.0, 0, 0] for s in st}  # match, layers, matched wait, all wait, strong match, strong layers
+    for l in range(hl.shape[0]):
+        b = int(busiest[l]); cells = []
+        for s in st:
+            d = late.get((s, l))
+            if d is None:
+                cells.append("-"); continue
+            w = wait[(s, l)]; ok = d[0] == b
+            m[s][0] += ok; m[s][1] += 1; m[s][2] += w if ok else 0.0; m[s][3] += w
+            if d[1] >= 0.9:
+                m[s][5] += 1; m[s][4] += ok
+            cells.append(f"{d[0]} ({d[1]:.2f}){' =' if ok else ''}")
+        print(f"| {l} | {float(ratio[l]):.4f} | {b} | {cells[0]} | {cells[1]} | "
+              f"{wait.get((st[0], l), 0.0):.1f} / {wait.get((st[1], l), 0.0):.1f} |")
+    print(f"\nrecords busiest/mean, mean over {hl.shape[0]} layers: {float(ratio.mean()):.4f} (max {float(ratio.max()):.4f})")
+    for s in st:
+        k, n, mw, aw, ks, ns = m[s]
+        print(f"{s}: records' busiest rank = late rank in {k}/{n} layers (late share >= 0.9: {ks}/{ns}); "
+              f"those layers hold {mw / aw if aw else 0.0:.4f} of the Combine peer wait")
     eval_plans(a.hour_records, a.eval_plan)
 
 
