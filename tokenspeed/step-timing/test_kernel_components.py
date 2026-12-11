@@ -1687,6 +1687,54 @@ def test_compare_verdict_spread_se():
     assert row_a.endswith("**changed** |")
 
 
+def test_compare_verdict_against_the_reference(tmp_path):
+    """--compare-verdict naming the reference: each part of the last side holds when its own excess share is within
+    max(window spread, min pp), with no rank condition (rank_prev and same_rank None); its within flags, tolerances and
+    excess shares are those of naming the reference's trace twice (a middle side "ref0") and judging against that copy,
+    its verdict that copy's within flag. The markdown has no reference columns. The CLI takes the reference as PREV,
+    with two sides too, and still refuses a label that is not a side before the last."""
+    ref = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"a": 50.0, "b": 50.0, "c": 10.0}),
+                                               "prefill-carrying": (10, 200.0, {"a": 100.0, "b": 100.0, "c": 10.0})})])
+    w = lambda i, am, bm: (i, 1000.0, 1000.0, {"decode-only": (10, am + bm + 10.0, {"a": am, "b": bm, "c": 10.0}),
+                                              "prefill-carrying": (10, 2 * am + bm + 10.0, {"a": 2 * am, "b": bm, "c": 10.0})})
+    x = _windows_side([w(0, 100.0, 50.5), w(1, 120.0, 51.0), w(2, 90.0, 50.0)])
+    for spread in ("sd", "range", "se"):
+        cmp = kc.compare_traces([("ref", ref), ("x", x)])
+        cw = kc.compare_windows([("ref", ref), ("x", x)])
+        v = kc.compare_verdict(cmp, cw, "ref", "x", min_pp=2.0, spread=spread)
+        twice = [("ref", ref), ("ref0", ref), ("x", x)]
+        cmp0, cw0 = kc.compare_traces(twice), kc.compare_windows(twice)
+        v0 = kc.compare_verdict(cmp0, cw0, "ref0", "x", min_pp=2.0, spread=spread)
+        assert v["against_reference"] and "against_reference" not in v0
+        rows, rows0 = {r["part"]: r for r in v["rows"]}, {r["part"]: r for r in v0["rows"]}
+        assert set(rows) == set(rows0) and kc.TOTAL_ROW in rows
+        for p, r in rows.items():
+            r0 = rows0[p]
+            assert r["within"] == r0["within"] and r["tolerance"] == pytest.approx(r0["tolerance"])
+            assert r["delta"] == pytest.approx(r0["delta"]) and r["delta"] == pytest.approx(r["last"]["share"])
+            assert r["prev"] == dict(decode_share=0.0, prefill_share=0.0, share=0.0)
+            assert r["same_rank"] is None and r["rank_prev"] is None
+            assert r["verdict"] == ("holds" if r["within"] else "changed")
+        # the copy's ranks are all ties, so its rank condition could only flip parts by sort order
+        assert {r["verdict"] for r in rows.values()} == {"holds", "changed"}
+        md = kc.compare_verdict_markdown(v)
+        assert md[0].startswith("x against the reference ref: holds = |excess share| within max(")
+        assert "no rank condition" in md[0] and "| ref " not in md[2] and md[3].count("---|") == md[2].count("|") - 1
+        assert all(line.count("|") == md[2].count("|") for line in md[4:])
+    # the CLI: the reference as PREV with two sides; a label that is not a side before the last is refused
+    rp, xp = tmp_path / "ref.json", tmp_path / "x.json"
+    rp.write_text(json.dumps(ref))
+    xp.write_text(json.dumps(x))
+    run = lambda *extra: subprocess.run(
+        [sys.executable, os.path.join(HERE, "kernel_components.py"), "--compare-traces", f"ref={rp}",
+         "--compare-traces", f"x={xp}", "--compare-windows", *extra], capture_output=True, text=True)
+    done = run("--compare-verdict", "ref")
+    assert done.returncode == 0, done.stderr
+    assert "x against the reference ref: holds = |excess share|" in done.stdout
+    bad = run("--compare-verdict", "x")
+    assert bad.returncode == 2 and "not the reference or a side between it and the last" in bad.stderr
+
+
 def test_excess_units_fixed_basis():
     """--excess-units: each part's excess as (side - reference) ms per 1k of each kind with its window mean, SD and SE,
     and the fixed-mix share at a basis: at the last side's own basis the fixed-mix share is compare_traces' excess

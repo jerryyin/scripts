@@ -69,7 +69,7 @@ the last side's full --trace-json one window at a time against the reference (co
 excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
 part of the last side holds or changed against side PREV (compare_verdict: |change| within max(window SD, range or, with
 --verdict-spread se, the standard error of the window mean = SD / sqrt(windows), --verdict-min-pp) and the same rank
-among the top three). --excess-units (with --compare-windows) states each part's excess in units that do not move
+among the top three; PREV the reference itself: |excess share| within that tolerance, no rank condition). --excess-units (with --compare-windows) states each part's excess in units that do not move
 when other parts change (excess_units): the whole trace's and each window's (side - reference) decode ms per 1k output
 and prefill ms per 1k prefill tokens with their window mean, SD and SE, the "fixed-mix share" (that per-1k excess x a
 fixed basis's output and prefill tokens / the basis's rank time; --units-basis OUT,PRE,WALL_MS, default the last side's
@@ -2496,19 +2496,27 @@ def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
     that SD / sqrt(the number of windows it is over, compare_windows' n: the windows kept)), min_pp percentage points)
     and its rank among the top `top` parts (by excess share; None below them) is the same on both sides; changed
     otherwise. The total over every part is judged by the first rule alone. With spread="se" each row also carries
-    `sd` and `windows` (the SE is its `spread`)."""
+    `sd` and `windows` (the SE is its `spread`).
+    `prev` the reference itself (cmp["reference"], whose excess over itself is 0): each part of `last` is judged by its
+    own excess share against the reference, holds when |excess share| <= the same tolerance; the rank condition is not
+    applied there (every part of the reference ranks alike), so rows carry same_rank None and rank_prev None, and the
+    result `against_reference` True. The within flags are those of naming the reference twice (a middle side that is
+    the reference's trace again) and judging against that copy."""
     rows = cmp["rows"]
-    rank = lambda lab: {r["part"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -(r["excess_by_side"][lab]["share"] or 0.0)))
+    against_ref = prev == cmp.get("reference")
+    keys = ("decode_share", "prefill_share", "share")
+    excess = lambda r, lab: dict.fromkeys(keys, 0.0) if against_ref and lab == prev else r["excess_by_side"][lab]
+    rank = lambda lab: {r["part"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -(excess(r, lab)["share"] or 0.0)))
                         if i < top}
-    rp, rl = rank(prev), rank(last)
+    rp, rl = ({} if against_ref else rank(prev)), rank(last)
     out = []
     for r in rows + [None]:
         if r is None:
             p = TOTAL_ROW
-            a = {k: sum((x["excess_by_side"][prev][k] or 0.0) for x in rows) for k in ("decode_share", "prefill_share", "share")}
-            b = {k: sum((x["excess_by_side"][last][k] or 0.0) for x in rows) for k in ("decode_share", "prefill_share", "share")}
+            a = {k: sum((excess(x, prev)[k] or 0.0) for x in rows) for k in keys}
+            b = {k: sum((excess(x, last)[k] or 0.0) for x in rows) for k in keys}
         else:
-            p, a, b = r["part"], r["excess_by_side"][prev], r["excess_by_side"][last]
+            p, a, b = r["part"], excess(r, prev), excess(r, last)
         st = ((cw["parts"].get(p) or {}).get("share") or {}) if cw else {}
         if spread == "se":
             sd, n = st.get("sd"), st.get("n") or 0
@@ -2517,16 +2525,19 @@ def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
             sp = st.get(spread)
         tol = max(sp or 0.0, min_pp / 100.0)
         d = (b["share"] or 0.0) - (a["share"] or 0.0)
-        same_rank = True if r is None else rp.get(p) == rl.get(p)
+        same_rank = None if against_ref else True if r is None else rp.get(p) == rl.get(p)
         row = dict(part=p, prev=a, last=b, delta=d, spread=sp, tolerance=tol,
                    rank_prev=None if r is None else rp.get(p), rank_last=None if r is None else rl.get(p),
                    within=abs(d) <= tol, same_rank=same_rank,
-                   verdict="holds" if abs(d) <= tol and same_rank else "changed")
+                   verdict="holds" if abs(d) <= tol and same_rank is not False else "changed")
         if spread == "se":
             row.update(sd=st.get("sd"), windows=st.get("n") or 0)
         out.append(row)
     out.sort(key=lambda v: (v["part"] == TOTAL_ROW, -(v["last"]["share"] or 0.0)))
-    return dict(prev=prev, last=last, min_pp=min_pp, spread=spread, top=top, rows=out)
+    res = dict(prev=prev, last=last, min_pp=min_pp, spread=spread, top=top, rows=out)
+    if against_ref:
+        res["against_reference"] = True
+    return res
 
 
 def compare_verdict_markdown(v):
@@ -2537,6 +2548,16 @@ def compare_verdict_markdown(v):
     else:
         rule, cols = f"window {v['spread']}", f"window {v['spread']} (pp)"
         cell = lambda r: f(r["spread"])
+    if v.get("against_reference"):
+        L = [f"{v['last']} against the reference {v['prev']}: holds = |excess share| within max({rule}, "
+             f"{v['min_pp']} pp) (no rank condition against the reference itself)", "",
+             f"| part | {v['last']} excess decode / prefill / total % | {cols} | tolerance (pp) | rank {v['last']} | "
+             f"verdict |", "|---|---|" + "---|" * cols.count("|") + "---|---|---|---|"]
+        for r in v["rows"]:
+            b = r["last"]
+            L.append(f"| {r['part']} | {f(b['decode_share'])} / {f(b['prefill_share'])} / {f(b['share'])} | "
+                     f"{cell(r)} | {100 * r['tolerance']:.1f} | {r['rank_last'] or '-'} | **{r['verdict']}** |")
+        return L
     L = [f"{v['last']} against {v['prev']}: holds = |change| within max({rule}, {v['min_pp']} pp) and the "
          f"same rank among the top {v['top']}", "",
          f"| part | {v['prev']} decode / prefill / total % | {v['last']} decode / prefill / total % | change (pp) | "
@@ -3201,7 +3222,9 @@ def main():
     ap.add_argument("--compare-verdict", metavar="PREV",
                     help="--compare-traces with --compare-windows: judge each part of the last side against side PREV "
                     "(compare_verdict): holds when the change in its excess share is within max(the last side's window "
-                    "spread, --verdict-min-pp) and its rank among the top three is unchanged, else changed")
+                    "spread, --verdict-min-pp) and its rank among the top three is unchanged, else changed; PREV the "
+                    "reference (the first side): holds when the last side's excess share itself is within that "
+                    "tolerance, no rank condition")
     ap.add_argument("--verdict-min-pp", type=float, default=2.0, help="--compare-verdict: least tolerance (pp)")
     ap.add_argument("--compare-kernels", metavar="PART[,PART]",
                     help="--compare-traces: also each side's kernels of these parts per step type and the decode decomposition dispatches x us / tokens per step (compare_kernels)")
@@ -3361,8 +3384,8 @@ def main():
             out += ["", "## the last side's excess share per window (compare_windows)", ""]
             out += compare_windows_markdown(cmp["windows_excess"])
         if a.compare_verdict:
-            if a.compare_verdict not in [s_[0] for s_ in sides[1:-1]]:
-                ap.error(f"--compare-verdict {a.compare_verdict}: not a side between the reference and the last")
+            if a.compare_verdict not in [s_[0] for s_ in sides[:-1]]:
+                ap.error(f"--compare-verdict {a.compare_verdict}: not the reference or a side between it and the last")
             cmp["verdict"] = compare_verdict(cmp, cmp["windows_excess"], a.compare_verdict, sides[-1][0],
                                              a.verdict_min_pp, a.verdict_spread)
             out += ["", "## holds or changed (compare_verdict)", ""] + compare_verdict_markdown(cmp["verdict"])
