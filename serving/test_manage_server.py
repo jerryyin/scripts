@@ -1173,6 +1173,17 @@ class ManageServerPortTest(unittest.TestCase):
         done = subprocess.run([sys.executable, str(PORT), "--help"], env=env, text=True, capture_output=True)
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("set AMD_TRACKING_ROOT", done.stderr)
+        # run --print-argv needs it too, and both the refusal and run's help say so
+        done = subprocess.run([sys.executable, str(PORT), "run", "--config", str(CONFIGS / "agentic-vllm-tp2-c64.json"),
+                               "--model-path", "/m", "--print-argv"], env=env, text=True, capture_output=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("set AMD_TRACKING_ROOT", done.stderr)
+        self.assertIn("run --print-argv included", done.stderr)
+        env = {**env, "AMD_TRACKING_ROOT": str(AMD), "COLUMNS": "400"}
+        done = subprocess.run([sys.executable, str(PORT), "run", "--help"], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        line = next(x for x in done.stdout.splitlines() if x.lstrip().startswith("--print-argv"))
+        self.assertIn("needs --config and --model-path, and AMD_TRACKING_ROOT in the environment", line)
 
     @unittest.skipUnless(os.environ.get("SERVING_PORT_ORIGINAL_TESTS") == "1",
                          "SERVING_PORT_ORIGINAL_TESTS=1 runs amd-tracking's manage_server tests (about 8 minutes)")

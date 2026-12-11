@@ -147,7 +147,8 @@ def amd_tracking_root() -> Path:
     else:
         raise SystemExit(
             "manage_server.py: set AMD_TRACKING_ROOT to the amd-tracking checkout it uses "
-            "(apps/shared/gpu_admission.py, measurement_record.py, the EvalScope matrix, config/)"
+            "(apps/shared/gpu_admission.py, measurement_record.py, the EvalScope matrix, config/); every command "
+            "needs it, --help and run --print-argv included"
         )
     if not (root / "apps/shared/gpu_admission.py").is_file():
         raise SystemExit(
@@ -376,8 +377,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--print-argv",
         action="store_true",
         help="print the configuration's recipe record (the recipe's own --print-argv JSON: argv, env, variant), "
-        "as --emit-job records it in recipe_argv, and run nothing; needs only --config and --model-path "
-        "(--recipe-root, --recipe-env, --server-port and --server-env act as for a run)",
+        "as --emit-job records it in recipe_argv, and run nothing; needs --config and --model-path, and "
+        "AMD_TRACKING_ROOT in the environment as every command of this script does (the amd-tracking checkout: its "
+        "config/ and the default --recipe-root) (--recipe-root, --recipe-env, --server-port and --server-env act as "
+        "for a run)",
     )
     config.add_argument(
         "--recipe-root",
