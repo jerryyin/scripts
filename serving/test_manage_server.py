@@ -380,6 +380,70 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertNotIn("--kv-layout", job)
             self.assertNotIn(str(table_path), job)
 
+    def test_the_rendezvous_follows_the_effective_server_port(self) -> None:
+        """An attention-DP recipe's DIST_INIT_ADDR is 127.0.0.1:<effective port - 90> whenever the effective server
+        port (--server-port, else the configuration's) is not the recipes' default 31980: a DP8 configuration at
+        26250 gets 127.0.0.1:26160 emitted without --server-port and with --server-port 26250 alike, not the recipes'
+        127.0.0.1:31890. At 31980 the recipes' default stays; a configured DIST_INIT_ADDR or the job's
+        RECIPE_DIST_INIT_ADDR is kept."""
+        layout = "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16"
+        entry = json.loads((HERE / "config/kv-capacity/deepseek-v4.1-flash.json").read_text())["layouts"][layout]
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+
+        def config_at(tmp: Path, port: int, server_env: dict | None = None) -> Path:
+            config = tmp / f"dp8-{port}{'-env' if server_env else ''}.json"
+            config.write_text(json.dumps({
+                "schema_version": 1, "model": "deepseek-v4.1-flash", "gpu_count": 8, "recipe": entry["recipe"],
+                "recipe_env": entry["recipe_env"], **({"server_env": server_env} if server_env else {}),
+                "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+                "server": {"port": port, "health_path": "/readiness", "gpu_attribution": "placement"},
+                "clients": [{"name": "smoke", "kind": "smoke"}]}))
+            return config
+
+        def emitted(tmp: Path, config: Path, *extra: str) -> tuple[dict, str]:
+            done = subprocess.run(
+                [sys.executable, str(PORT), "run", "--config", str(config), "--recipe-root", str(HERE / "recipes"),
+                 "--model-path", "/m", "--tokenspeed-source", str(AMD), "--run-dir", str(tmp / "run"),
+                 "--emit-job", str(tmp / "job.sh"), "--client", "smoke", *extra],
+                env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            record = json.loads(done.stdout)
+            argv = record["recipe_argv"]["argv"]
+            return record, argv[argv.index("--dist-init-addr") + 1]
+
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            at_26250, at_31980 = config_at(tmp, 26250), config_at(tmp, 31980)
+            cases = [
+                (at_26250, [], 26250, "127.0.0.1:26160", "127.0.0.1:26160"),
+                (at_26250, ["--server-port", "26250"], 26250, "127.0.0.1:26160", "127.0.0.1:26160"),
+                (at_26250, ["--server-port", "27450"], 27450, "127.0.0.1:27360", "127.0.0.1:27360"),
+                (at_26250, ["--server-port", "31980"], 31980, None, "127.0.0.1:31890"),
+                (at_31980, [], 31980, None, "127.0.0.1:31890"),
+                (at_31980, ["--server-port", "31980"], 31980, None, "127.0.0.1:31890"),
+                (at_31980, ["--server-port", "26250"], 26250, "127.0.0.1:26160", "127.0.0.1:26160"),
+                (at_26250, ["--recipe-env", "RECIPE_DIST_INIT_ADDR=127.0.0.1:26300"], 26250, None, "127.0.0.1:26300"),
+                (config_at(tmp, 26250, {"DIST_INIT_ADDR": "127.0.0.1:26170"}), [], 26250, "127.0.0.1:26170",
+                 "127.0.0.1:26170"),
+            ]
+            for config, extra, port, server_env, argv in cases:
+                with self.subTest(config=config.name, extra=extra):
+                    record, address = emitted(tmp, config, *extra)
+                    self.assertEqual(record["server_port"], port)
+                    self.assertEqual(record["server_env"].get("DIST_INIT_ADDR"), server_env)
+                    self.assertEqual(address, argv)
+                    job = (tmp / "job.sh").read_text()
+                    self.assertEqual("--server-env DIST_INIT_ADDR=" in job, server_env is not None)
+                    if server_env is not None:
+                        self.assertIn(f"--server-env DIST_INIT_ADDR={server_env} ", job)
+            # --print-argv resolves the same record at the configuration's own port
+            printed = subprocess.run(
+                [sys.executable, str(PORT), "run", "--config", str(at_26250), "--recipe-root", str(HERE / "recipes"),
+                 "--model-path", "/m", "--print-argv"], env=env, text=True, capture_output=True, cwd=tmp)
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            argv = json.loads(printed.stdout)["argv"]
+            self.assertEqual(argv[argv.index("--dist-init-addr") + 1], "127.0.0.1:26160")
+
     def test_amd_trackings_tokenspeed_dp2tp2_configurations_emit_jobs(self) -> None:
         """The port emits a TokenSpeed job for amd-tracking's DP2TP2 configurations (default recipe root), whose
         SMG_ZMQ_SOCKET_DIR is below the job's TMPDIR unless the environment sets one."""

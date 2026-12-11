@@ -423,8 +423,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config.add_argument(
         "--server-port",
         type=int,
-        help="override the configuration's server port; an attention-DP recipe's DIST_INIT_ADDR moves with it "
-        "(127.0.0.1:<port - 90>) unless the configuration sets DIST_INIT_ADDR",
+        help="override the configuration's server port. An attention-DP recipe's DIST_INIT_ADDR follows the "
+        "effective port (this one, else the configuration's): 127.0.0.1:<port - 90> whenever that port is not the "
+        "recipes' default 31980, unless the configuration sets DIST_INIT_ADDR or the run sets RECIPE_DIST_INIT_ADDR",
     )
     config.add_argument(
         "--client",
@@ -2937,13 +2938,16 @@ RESERVED_SERVER_ENV = {
     "HIP_VISIBLE_DEVICES",
     "TS_BIN",
 }
-# A --server-port override moves the attention-DP rendezvous with it. Every recipe that sets --dist-init-addr
-# reads DIST_INIT_ADDR with the default 127.0.0.1:31890, and the engine derives its control-plane port cluster
-# upward from that port (TokenSpeed server_args.py PortArgs.init_new: about a dozen ports above it at DP8), so
-# two jobs on disjoint GPUs at different server ports would still share the rendezvous. With an override, and
-# when the configuration does not set DIST_INIT_ADDR itself, the job's server env gets
-# DIST_INIT_ADDR=127.0.0.1:<server port + DIST_INIT_PORT_OFFSET>: the recipes' default at the default port
-# 31980, below the server port and its metrics port (+1). Without an override nothing changes.
+# The attention-DP rendezvous follows the job's effective server port (--server-port, else the configuration's).
+# Every recipe that sets --dist-init-addr reads DIST_INIT_ADDR with the default 127.0.0.1:31890, the rendezvous of
+# the recipes' default server port RECIPE_DEFAULT_PORT (31980), and the engine derives its control-plane port
+# cluster upward from that port (TokenSpeed server_args.py PortArgs.init_new: about a dozen ports above it at DP8),
+# so two jobs on disjoint GPUs at different server ports would still share the rendezvous. Whenever the effective
+# port is not RECIPE_DEFAULT_PORT, and neither the configuration sets DIST_INIT_ADDR nor the job sets
+# RECIPE_DIST_INIT_ADDR, the job's server env gets DIST_INIT_ADDR=127.0.0.1:<port + DIST_INIT_PORT_OFFSET>, below
+# the server port and its metrics port (+1): a configuration whose own port is away from 31980 gets it with or
+# without --server-port. At 31980 nothing changes (the recipes' default is that address).
+RECIPE_DEFAULT_PORT = 31980
 DIST_INIT_PORT_OFFSET = -90
 SERVER_DEFAULTS = {
     "port": 31980,
@@ -3454,23 +3458,25 @@ def recipe_path(config: dict, root: Path | None = None) -> Path:
 
 
 def derived_dist_init_addr(
-    server_port: int | None, default_port: int, server_env: dict[str, str], resolved: dict
+    server_port: int | None, config_port: int, server_env: dict[str, str], resolved: dict
 ) -> str | None:
-    """The DIST_INIT_ADDR a --server-port override gives the job (DIST_INIT_PORT_OFFSET), or None: no override,
-    the override equals the configuration's port, the configuration sets DIST_INIT_ADDR, the job names the
-    rendezvous itself (RECIPE_DIST_INIT_ADDR=HOST:PORT, which the toolkit's TokenSpeed recipes take in place of
-    DIST_INIT_ADDR: so a port block above the server port holds it, where port - 90 may lie outside the block),
-    or the recipe's argv has no --dist-init-addr (no attention DP)."""
-    if server_port is None or server_port == default_port or "DIST_INIT_ADDR" in server_env:
+    """The DIST_INIT_ADDR the job's effective server port (server_port, the --server-port override, else
+    config_port) gives it (DIST_INIT_PORT_OFFSET), or None: the effective port is the recipes' default
+    RECIPE_DEFAULT_PORT (whose rendezvous is the recipes' default address), the configuration sets DIST_INIT_ADDR,
+    the job names the rendezvous itself (RECIPE_DIST_INIT_ADDR=HOST:PORT, which the toolkit's TokenSpeed recipes
+    take in place of DIST_INIT_ADDR: so a port block above the server port holds it, where port - 90 may lie
+    outside the block), or the recipe's argv has no --dist-init-addr (no attention DP)."""
+    effective = server_port or config_port
+    if effective == RECIPE_DEFAULT_PORT or "DIST_INIT_ADDR" in server_env:
         return None
     if server_env.get("RECIPE_DIST_INIT_ADDR", "default") != "default":
         return None
     if "--dist-init-addr" not in (resolved.get("argv") or []):
         return None
-    port = server_port + DIST_INIT_PORT_OFFSET
+    port = effective + DIST_INIT_PORT_OFFSET
     if not 1024 <= port <= 65535:
         raise ValueError(
-            f"--server-port {server_port}: the derived rendezvous port {port} (server port "
+            f"server port {effective}: the derived rendezvous port {port} (server port "
             f"{DIST_INIT_PORT_OFFSET:+d}) is outside 1024-65535"
         )
     return f"127.0.0.1:{port}"
@@ -3613,8 +3619,8 @@ def config_server_env(args: argparse.Namespace, config: dict, config_path: Path,
 
 def moved_dist_init(args: argparse.Namespace, recipe: Path, config_port: int, server_env: dict[str, str],
                     resolved: dict) -> dict:
-    """The recipe record again when --server-port moves an attention-DP recipe's DIST_INIT_ADDR (server_env
-    gains it); else `resolved` unchanged."""
+    """The recipe record again when the effective server port moves an attention-DP recipe's DIST_INIT_ADDR
+    (server_env gains it; derived_dist_init_addr); else `resolved` unchanged."""
     dist_init_addr = derived_dist_init_addr(args.server_port, config_port, server_env, resolved)
     if dist_init_addr is None:
         return resolved
@@ -3623,7 +3629,8 @@ def moved_dist_init(args: argparse.Namespace, recipe: Path, config_port: int, se
     words = resolved.get("argv") or []
     if words[words.index("--dist-init-addr") + 1] != dist_init_addr:
         raise ValueError(
-            f"recipe {recipe.name} ignores DIST_INIT_ADDR={dist_init_addr} (--server-port {args.server_port})"
+            f"recipe {recipe.name} ignores DIST_INIT_ADDR={dist_init_addr} (server port "
+            f"{args.server_port or config_port})"
         )
     return resolved
 
