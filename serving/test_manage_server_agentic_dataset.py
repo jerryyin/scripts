@@ -60,7 +60,9 @@ class AgentxDatasetPinTest(unittest.TestCase):
     def test_the_pin_points_the_cache_main_at_the_revision_and_refuses_another(self) -> None:
         for main, code, written in ((None, 0, True), (REV, 0, False), (OTHER, 4, None)):
             with self.subTest(main=main), tempfile.TemporaryDirectory() as name:
-                tmp = Path(name)
+                # resolved: the pin records the snapshot's real path, and TMPDIR may be a symlink (an unattended
+                # worker's /tmp/lrl-<id> -> its workspace's .tmp)
+                tmp = Path(name).resolve()
                 repo = self.cache(tmp, main)
                 done = self.pin(tmp, self.checkout(tmp))
                 self.assertEqual(done.returncode, code, done.stderr)
