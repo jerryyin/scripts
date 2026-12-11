@@ -131,12 +131,21 @@ peer wait into causes A-D (skew_cause_split): A expert-load imbalance (Combine w
 Stage1 end, Stage1's after-arrival excess), B the prefill indexer's position cost (ratio-2 full-scan layers of
 prefill-carrying steps), C uneven decode rows (the late rank's other pre-Stage1 work), D host gaps, per step type and
 as an hour share weighted by the step types' shares.
+--prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
+(PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
+its compress ratio from a block_max launch, its width from the qtile grid, so its chunk start and the keys its rows
+see), per ratio: calls, tiles, rows, the rows' token-weighted mean position, key-rows, traced qtile and select ms; a
+bench's per-key model applied to them: --ps-per-keyrow RATIO=PS (the qtile ms it predicts and traced / model),
+--index-model NAME=RATIO:PS:US_ROW, --index-fit-model NAME=RATIO:C:A_US:B_US_PER_1K (a range_compare.py fit of a C-row
+call's time against its start, PINDEX_FIT_MODEL_RULE); --index-layers RATIO=N (default 2=3) also every ms per 1k
+computed tokens; --index-windows TRACE_JSON (a --trace-json result; --aggregate-windows picks) keeps the kernels inside
+its windows; --prefill-index-json the result.
 With --aggregate-phase the output adds the decode / prefill shares (trace_attribution; --work-source client-log divides by
 the AgentX output tokens and the server log's computed prefill tokens, the same work for every engine), per window the reconciliation
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
 and step type.
 """
-import argparse, bisect, csv, functools, json, os, re, statistics, sys
+import argparse, bisect, csv, functools, gzip, json, os, re, statistics, sys
 from collections import defaultdict
 
 # DeepSeek V4.1 Flash's layer types, the one block of model values: the target layers with an indexer, by
@@ -696,14 +705,15 @@ def _trace_pid(path, row=None):
 
 
 def load_rocprof(paths):
-    """Kernels of rocprofv3 kernel-trace CSVs grouped by GPU agent: {agent: [dict(start, end, kernel, grid_wg,
-    wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream, corr, pid)]} sorted by start (ns, the trace
-    clock); the LDS is the trace's static size (analyze_trace.py LDS_RULE); corr (Correlation_Id, 0 when absent) and
-    pid (_trace_pid) join a kernel to the HIP API call that launched it (--host-gaps)."""
+    """Kernels of rocprofv3 kernel-trace CSVs (a .gz one read as such) grouped by GPU agent: {agent: [dict(start, end,
+    kernel, grid_x, grid_wg, wg_x, wg_y, wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream, corr,
+    pid)]} sorted by start (ns, the trace clock); grid_wg is the workgroups of the launch, wg_x / wg_y its workgroups
+    along x and y; the LDS is the trace's static size (analyze_trace.py LDS_RULE); corr (Correlation_Id, 0 when
+    absent) and pid (_trace_pid) join a kernel to the HIP API call that launched it (--host-gaps)."""
     by = defaultdict(list)
     for path in paths:
         fpid = _trace_pid(path)
-        with open(path, newline="") as f:
+        with (gzip.open(path, "rt", newline="") if str(path).endswith(".gz") else open(path, newline="")) as f:
             for r in csv.DictReader(f):
                 if r.get("Kind", "KERNEL_DISPATCH") != "KERNEL_DISPATCH":
                     continue
@@ -711,7 +721,8 @@ def load_rocprof(paths):
                 wx, wy, wz = (max(1, int(r.get(k) or 1)) for k in ("Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z"))
                 by[r["Agent_Id"]].append(dict(
                     start=int(r["Start_Timestamp"]), end=int(r["End_Timestamp"]), kernel=r["Kernel_Name"], grid_x=gx,
-                    grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_size=wx * wy * wz,
+                    grid_wg=-(-gx // wx) * -(-gy // wy) * -(-gz // wz), wg_x=-(-gx // wx), wg_y=-(-gy // wy),
+                    wg_size=wx * wy * wz,
                     vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
                     lds_static_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
                     stream=r.get("Stream_Id", ""), corr=int(r.get("Correlation_Id") or 0),
@@ -2837,6 +2848,182 @@ def step_floor(path):
     return {p["part"]: p["floor_ms"] for p in json.load(open(path))["parts"]}
 
 
+# --prefill-index-calls: TokenSpeed's gfx950 prefill indexer calls in a kernel trace, and per-key models of them
+PINDEX_PACK = "_pack_index_queries_padded"
+PINDEX_QTILE = "gluon_dsv41_index_qtile_gfx950"
+PINDEX_SELECT = "gluon_dsv41_index_topk_select_gfx950"
+PINDEX_BLOCK_MAX = "gluon_dsv41_index_block_max_gfx950"
+PINDEX_PER_ROW = "gluon_dsv41_index_topk_gfx950"
+PINDEX_CALL_RULE = (
+    "a prefill indexer call (tokenspeed_kernel ops/attention/dsv41/_gluon/indexer.py run_dsv41_csa2_index_topk on a "
+    "prefill window: one request's rows sharing a page-table row) launches _pack_index_queries_padded (grid x = the "
+    "window's rows R), then per logits tile one gluon_dsv41_index_qtile_gfx950 (grid (cdiv(rows, 4), cdiv(width, "
+    "256)) workgroups) and one gluon_dsv41_index_topk_select_gfx950 a row; the candidate-source layer (ratio 1) adds "
+    "gluon_dsv41_index_block_max_gfx950 and a second select. A call is one GPU agent's dispatches from one pack to "
+    "the next; a call with a gluon_dsv41_index_topk_gfx950 (the per-row scorer: decode rows, candidate consumers) is "
+    "not a prefill window and is left out. R = the pack's workgroups along x; the ratio is 1 with a block_max "
+    "dispatch, else 2; the width W = 256 x the first qtile's workgroups along y less 128 (the midpoint of the "
+    "256-column rounding); the start S = max(0, ratio x W - R) (rows at positions S .. S + R - 1, row j seeing "
+    "(S + j + 1) // ratio keys); key-rows = R (S + (R + 1) / 2) / ratio; qtile us and select us (select + block_max) "
+    "the summed dispatch durations.")
+PINDEX_FIT_MODEL_RULE = (
+    "a C-row call at start S scores C (S + (C + 1) / 2) / R key-rows, so a bench fit T = A + B S / 1000 us "
+    "(numerics/range_compare.py fit, B in us per 1k position tokens) gives PS = 1e6 B R / (1000 C) ps per key-row and "
+    "US_ROW = (A - PS 1e-6 C (C + 1) / (2 R)) / C us per row")
+
+
+def pindex_fit_model(ratio, chunk, a_us, b_us_per_1k):
+    """PINDEX_FIT_MODEL_RULE: (ps per key-row, us per row) of a fit T = A + B S / 1000 of a C-row call at ratio R."""
+    ps = 1e3 * b_us_per_1k * ratio / chunk
+    return ps, (a_us - ps * 1e-6 * chunk * (chunk + 1) / (2 * ratio)) / chunk
+
+
+def pindex_calls(kernels):
+    """PINDEX_CALL_RULE over one GPU agent's kernels (load_rocprof dicts, start order): one dict a prefill call with
+    rows, ratio, width, start, tiles, qtile_us, select_us and keyrows."""
+    out, cur = [], None
+
+    def close():
+        if cur and cur["qtile"] and not cur["per_row"]:
+            out.append(cur)
+    for k in kernels:
+        name, us = k["kernel"], (k["end"] - k["start"]) / 1e3
+        if name == PINDEX_PACK:
+            close()
+            cur = {"rows": k["wg_x"], "qtile": [], "select_us": 0.0, "block_max": False, "per_row": False}
+        elif cur is None:
+            continue
+        elif name == PINDEX_QTILE:
+            cur["qtile"].append((k["wg_x"], k["wg_y"], us))
+        elif name in (PINDEX_SELECT, PINDEX_BLOCK_MAX):
+            cur["select_us"] += us
+            cur["block_max"] |= name == PINDEX_BLOCK_MAX
+        elif name == PINDEX_PER_ROW:
+            cur["per_row"] = True
+    close()
+    for c in out:
+        r = 1 if c["block_max"] else 2
+        width = 256 * c["qtile"][0][1] - 128
+        rows = c["rows"]
+        start = max(0, r * width - rows)
+        c.update(ratio=r, width=width, start=start, tiles=len(c["qtile"]), qtile_us=sum(t[2] for t in c["qtile"]),
+                 keyrows=rows * (start + (rows + 1) / 2) / r)
+        del c["qtile"], c["per_row"], c["block_max"]
+    return out
+
+
+def pindex_summary(calls, ps=None, models=None, layers=None):
+    """Per ratio: calls, tiles, rows, the rows' token-weighted mean position (sum R (S + R / 2) / sum R), key-rows,
+    traced qtile / select ms; with ps {ratio: ps per key-row} the model's qtile ms and traced / model; with models
+    {name: (ratio, ps, us_row)} each model's ms; with layers {ratio: N} the computed tokens (rows / N) and every ms
+    per 1k of them."""
+    res = {}
+    for r in sorted({c["ratio"] for c in calls}):
+        g = [c for c in calls if c["ratio"] == r]
+        rows = sum(c["rows"] for c in g)
+        d = {"calls": len(g), "tiles": sum(c["tiles"] for c in g), "rows": rows,
+             "mean_position": sum(c["rows"] * (c["start"] + c["rows"] / 2) for c in g) / rows if rows else None,
+             "keyrows": sum(c["keyrows"] for c in g), "qtile_ms": sum(c["qtile_us"] for c in g) / 1e3,
+             "select_ms": sum(c["select_us"] for c in g) / 1e3}
+        if ps and r in ps:
+            d["model_qtile_ms"] = ps[r] * d["keyrows"] / 1e9
+            d["traced_over_model"] = d["qtile_ms"] / d["model_qtile_ms"] if d["model_qtile_ms"] else None
+        for name, (mr, mps, urow) in (models or {}).items():
+            if mr == r:
+                d.setdefault("models_ms", {})[name] = (mps * d["keyrows"] / 1e6 + urow * rows) / 1e3
+        n = (layers or {}).get(r)
+        if n and rows:
+            d["tokens"] = rows / n
+            per = 1e3 / d["tokens"]
+            d["per_1k_tokens_ms"] = {"qtile": d["qtile_ms"] * per, "select": d["select_ms"] * per,
+                                     **{k: v * per for k, v in d.get("models_ms", {}).items()}}
+            if "model_qtile_ms" in d:
+                d["per_1k_tokens_ms"]["model_qtile"] = d["model_qtile_ms"] * per
+        res[str(r)] = d
+    return res
+
+
+def prefill_index_calls(paths, windows=None, ps=None, models=None, layers=None):
+    """--prefill-index-calls: the prefill indexer calls of rocprofv3 kernel traces (PINDEX_CALL_RULE), cut per GPU
+    agent and pooled; windows {agent: [(start_ns, end_ns)]} (a --trace-json result's windows) keeps only the kernels
+    starting inside one of their agent's; per ratio pindex_summary."""
+    names = {PINDEX_PACK, PINDEX_QTILE, PINDEX_SELECT, PINDEX_BLOCK_MAX, PINDEX_PER_ROW}
+    calls = []
+    for agent, ks in sorted(load_rocprof(paths).items()):
+        ks = [k for k in ks if k["kernel"] in names]
+        if windows is not None:
+            ks = [k for k in ks if any(a <= k["start"] < b for a, b in windows.get(agent, ()))]
+        calls += [dict(c, agent=agent) for c in pindex_calls(ks)]
+    return {"rule": PINDEX_CALL_RULE, "fit_model_rule": PINDEX_FIT_MODEL_RULE, "traces": len(paths),
+            "agents": len({c["agent"] for c in calls}),
+            "models": {k: {"ratio": v[0], "ps_per_keyrow": v[1], "us_per_row": v[2]} for k, v in (models or {}).items()},
+            "layers": {str(k): v for k, v in (layers or {}).items()},
+            "per_ratio": pindex_summary(calls, ps, models, layers)}
+
+
+def prefill_index_markdown(res):
+    out = ["| ratio | calls | tiles | rows | mean position of a row | key-rows (1e9) | traced qtile ms | "
+           "traced select ms | model qtile ms | traced / model |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for r, d in res["per_ratio"].items():
+        m, t, mp = d.get("model_qtile_ms"), d.get("traced_over_model"), d["mean_position"]
+        out.append(f"| {r} | {d['calls']} | {d['tiles']} | {d['rows']} | {'-' if mp is None else f'{mp:,.0f}'} | "
+                   f"{d['keyrows'] / 1e9:.2f} | {d['qtile_ms']:.1f} | {d['select_ms']:.1f} | "
+                   f"{'-' if m is None else f'{m:.1f}'} | {'-' if t is None else f'{t:.3f}'} |")
+    for r, d in res["per_ratio"].items():
+        if "per_1k_tokens_ms" in d:
+            out.append(f"ratio {r}: {d['tokens']:,.0f} tokens (rows / {res['layers'][r]}); ms per 1k tokens: "
+                       + ", ".join(f"{k} {v:.4f}" for k, v in d["per_1k_tokens_ms"].items()))
+        for k, v in d.get("models_ms", {}).items():
+            m = res["models"][k]
+            out.append(f"ratio {r}: model {k} ({m['ps_per_keyrow']:.4f} ps a key-row, {m['us_per_row']:.5f} us a row): "
+                       f"{v:.1f} ms")
+    return out
+
+
+def prefill_index_args(ap, a):
+    """--prefill-index-calls' options as (windows, ps, models, layers); a malformed one is a usage error."""
+    ps, models, layers = {}, {}, {2: 3}
+    for spec in a.ps_per_keyrow:
+        k, sep, v = spec.partition("=")
+        try:
+            if not sep or k not in ("1", "2"):
+                raise ValueError
+            ps[int(k)] = float(v)
+        except ValueError:
+            ap.error(f"--ps-per-keyrow {spec!r}: RATIO=PS with RATIO 1 or 2")
+    for flag, specs, n in (("--index-model", a.index_model, 3), ("--index-fit-model", a.index_fit_model, 4)):
+        for spec in specs:
+            name, sep, rest = spec.partition("=")
+            parts = rest.split(":")
+            try:
+                if not sep or not name or len(parts) != n or parts[0] not in ("1", "2"):
+                    raise ValueError
+                vals = [float(x) for x in parts[1:]]
+            except ValueError:
+                ap.error(f"{flag} {spec!r}: NAME=RATIO:" + ("PS:US_ROW" if n == 3 else "C:A_US:B_US_PER_1K")
+                         + " with RATIO 1 or 2")
+            r = int(parts[0])
+            if n == 3:
+                models[name] = (r, vals[0], vals[1])
+            else:
+                if vals[0] < 1:
+                    ap.error(f"{flag} {spec!r}: C >= 1 rows")
+                models[name] = (r, *pindex_fit_model(r, int(vals[0]), vals[1], vals[2]))
+    for spec in a.index_layers:
+        k, sep, v = spec.partition("=")
+        if not sep or k not in ("1", "2") or not v.isdigit() or int(v) < 1:
+            ap.error(f"--index-layers {spec!r}: RATIO=N with RATIO 1 or 2 and N >= 1")
+        layers[int(k)] = int(v)
+    windows = None
+    if a.index_windows:
+        keep = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        windows = {}
+        for w in json.load(open(a.index_windows))["windows"]:
+            if keep is None or w.get("window_index") in keep:
+                windows.setdefault(w["agent"], []).append((w["steps_start_ns"], w["steps_end_ns"]))
+    return windows, ps, models, layers
+
+
 # --skew-shares: collective_skew's peer wait of Gluon Petit's MegaMoE split into its causes A-D, weighted by step-type shares
 SKEW_CAUSE_A = (("MegaMoECombine", "routed experts"), ("MegaMoECombine", "previous collective ends later"),
                 ("MegaMoECombine", "DSpark draft"), ("MegaMoEStage1", "after-arrival excess (peer wait minus arrival wait)"))
@@ -3338,6 +3525,23 @@ def main():
                     "function, ROCTx range, position and next kernel; the forward thread's HIP calls per step); "
                     "--aggregate-windows picks windows")
     ap.add_argument("--host-gap-min-us", type=float, default=10.0, help="--host-gaps: shortest gap counted (us)")
+    ap.add_argument("--prefill-index-calls", action="store_true",
+                    help="with --trace: the prefill indexer calls (PINDEX_CALL_RULE) per compress ratio, their rows, "
+                         "mean position and key-rows, traced qtile and select ms, and per-key models of them")
+    ap.add_argument("--index-windows", metavar="TRACE_JSON",
+                    help="--prefill-index-calls: only kernels inside this --trace-json result's windows (per agent, "
+                         "steps_start_ns..steps_end_ns; --aggregate-windows picks windows)")
+    ap.add_argument("--ps-per-keyrow", action="append", default=[], metavar="RATIO=PS",
+                    help="--prefill-index-calls: the qtile model's ps per key-row at ratio RATIO (repeatable)")
+    ap.add_argument("--index-model", action="append", default=[], metavar="NAME=RATIO:PS:US_ROW",
+                    help="--prefill-index-calls: a per-key model, PS ps a key-row + US_ROW us a row (repeatable)")
+    ap.add_argument("--index-fit-model", action="append", default=[], metavar="NAME=RATIO:C:A_US:B_US_PER_1K",
+                    help="--prefill-index-calls: the model of a bench fit T = A + B S / 1000 of a C-row call "
+                         "(PINDEX_FIT_MODEL_RULE; repeatable)")
+    ap.add_argument("--index-layers", action="append", default=[], metavar="RATIO=N",
+                    help="--prefill-index-calls: ratio-RATIO calls a computed token (default 2=3: the three ratio-2 "
+                         "full-scan layers); every ms also per 1k computed tokens")
+    ap.add_argument("--prefill-index-json", metavar="FILE", help="--prefill-index-calls: result JSON")
     ap.add_argument("--host-gaps-json", help="--host-gaps: result JSON")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
@@ -3444,6 +3648,15 @@ def main():
             ap.error("--skew-in needs --skew-shares")
         sp = skew_cause_split(json.load(open(a.skew_in)), type_shares(a.skew_shares))
         print("\n".join(skew_cause_markdown(sp)))
+        return
+    if a.prefill_index_calls:
+        if not a.trace:
+            ap.error("--prefill-index-calls needs --trace")
+        windows, ps, models, layers = prefill_index_args(ap, a)
+        res = prefill_index_calls(a.trace, windows, ps, models, layers)
+        if a.prefill_index_json:
+            json.dump(res, open(a.prefill_index_json, "w"), indent=1)
+        print("\n".join(prefill_index_markdown(res)))
         return
     if a.trace and a.part_overlap:
         if not a.parts:
