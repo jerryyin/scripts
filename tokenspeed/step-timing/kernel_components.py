@@ -843,7 +843,7 @@ def aiperf_window_tokens(path, lo_s, hi_s):
     return dict(output_tokens=out, requests_active=active, output_tokens_by_phase=dict(phases))
 
 
-ROUND_FIELDS = ("kind", "ts", "dp_rank", "new_token", "cached_token", "running", "new_seq", "avg_accept_len")
+ROUND_FIELDS = ("kind", "ts", "dp_rank", "new_token", "cached_token", "running", "new_seq", "avg_accept_len", "gen_tput")
 
 
 @functools.lru_cache(maxsize=4)
@@ -861,17 +861,30 @@ def _round_lines(key):
                 continue
             out.append({k: e[k] for k in ROUND_FIELDS if k in e})
     out.sort(key=lambda e: e["ts"])
+    # a Decode line's gen throughput is the tokens its rank's decode rounds committed since the rank's previous Decode
+    # line over the time between them (TokenSpeed ts-control batch_log.rs log_decode): gen_tokens = throughput x gap
+    prev = {}
+    for e in out:
+        if e["kind"] != "Decode":
+            continue
+        q = e.get("dp_rank", 0)
+        if q in prev and e.get("gen_tput") is not None:
+            e["gen_tokens"] = e["gen_tput"] * (e["ts"] - prev[q])
+        prev[q] = e["ts"]
     return [e["ts"] for e in out], out
 
 
 def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
     """TokenSpeed rounds logged in [lo_s, hi_s] (epoch s) per DP rank, from batch_log.py's parser: lines per kind,
     extend tokens (#new-token of Prefill and Mix lines), cached tokens, the median #running-req of the Decode lines
-    and of the Mix lines, and the mean avg_accept_len of the Decode lines. The log is read once per file
+    and of the Mix lines, the mean avg_accept_len of the Decode lines that report one (a line after only Mix rounds
+    reports 0.00: no decode round committed since the rank's previous line), and the tokens the Decode lines report
+    committed (decode_generated_tokens: gen throughput x the gap to the rank's previous Decode line; decode-only rounds
+    only, a Mix round's decode rows are not counted by the server's batch log). The log is read once per file
     (_round_lines)."""
     ranks = defaultdict(lambda: dict(Prefill=0, Mix=0, Decode=0, new_token=0, cached_token=0, mix_running=[],
                                      decode_running=[], accept=[], prefill_new_token=0, mix_new_token=0,
-                                     mix_decode_tokens=0.0, mix_lines=[]))
+                                     mix_decode_tokens=0.0, mix_lines=[], gen_tokens=0.0))
     stamps, lines = _round_lines(_file_key(log))
     for e in lines[bisect.bisect_left(stamps, lo_s):bisect.bisect_right(stamps, hi_s)]:
         r = ranks[e.get("dp_rank", 0)]
@@ -887,8 +900,9 @@ def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
         else:
             if e.get("running") is not None:
                 r["decode_running"].append(e["running"])
-            if e.get("avg_accept_len") is not None:
+            if e.get("avg_accept_len"):
                 r["accept"].append(e["avg_accept_len"])
+            r["gen_tokens"] += e.get("gen_tokens") or 0.0
     out = {}
     for q, r in sorted(ranks.items()):
         med = lambda v: statistics.median(v) if v else None
@@ -901,7 +915,8 @@ def rounds_in_window(log, lo_s, hi_s, verify_tokens_per_row=6):
                            prefill_tokens_est=r["prefill_new_token"] + max(0.0, r["mix_new_token"] - r["mix_decode_tokens"]),
                            extend_tokens=r["new_token"], cached_tokens=r["cached_token"],
                            mix_running_median=med(r["mix_running"]), decode_running_median=med(r["decode_running"]),
-                           decode_accept_mean=(sum(r["accept"]) / len(r["accept"])) if r["accept"] else None)
+                           decode_accept_mean=(sum(r["accept"]) / len(r["accept"])) if r["accept"] else None,
+                           decode_generated_tokens=r["gen_tokens"])
     return out
 
 
@@ -2349,7 +2364,8 @@ def step_work(res, verify_rows=6):
     """Per step type of a --trace-json result's aggregate: rank-steps, wall ms per rank-step and the work of a rank-step:
     decode requests (the step's traced decode_requests shape; for a TokenSpeed Mix round, whose decode rows are not in
     its trace shapes, the logged Mix lines' decode rows = (extend tokens - prefill tokens) / verify_rows over the Mix
-    lines of the aggregated windows) and computed prefill tokens (the attribution's prefill tokens, the server log's
+    lines of the aggregated windows, also when a few of the type's steps carry the shape: e.g. a decode-only round
+    typed prefill-carrying by its peers') and computed prefill tokens (the attribution's prefill tokens, the server log's
     under --work-source client-log, spread over the prefill-carrying rank-steps); overlap_ms = kernel time - GPU busy
     time per rank-step (kernels on concurrent streams), so parts - overlap + idle = wall."""
     ag = res["aggregate"]
@@ -2370,10 +2386,12 @@ def step_work(res, verify_rows=6):
         if not n:
             continue
         sh = (b.get("shape") or {}).get("decode_requests") or {}
-        if sh.get("steps") and sh.get("sum"):
+        if t != "decode-only" and mix_lines and sh.get("steps", 0) < n:
+            # the steps without the traced shape (Mix rounds) at the logged Mix lines' mean, beside the traced ones
+            dec = (sh.get("sum", 0.0) + (n - sh.get("steps", 0)) * mix_rows / mix_lines) / n
+            src = "log Mix lines" if not sh.get("steps") else "trace + log Mix lines"
+        elif sh.get("steps") and sh.get("sum"):
             dec, src = sh["sum"] / sh["steps"], "trace"
-        elif t != "decode-only" and mix_lines:
-            dec, src = mix_rows / mix_lines, "log Mix lines"
         else:
             dec, src = 0.0, "none"
         pre = 0.0 if t == "decode-only" else (at.get("prefill_tokens") or 0.0) / pre_steps if pre_steps else 0.0
