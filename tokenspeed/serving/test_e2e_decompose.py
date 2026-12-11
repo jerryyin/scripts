@@ -1545,3 +1545,27 @@ def test_prefill_rounds_from_lines_reads_a_gated_32k_window() -> None:
         done = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--gap-table", f"ref={paths[0]}",
                                "--gap-acceptance", "ref=x"], capture_output=True, text=True)
         assert done.returncode == 2 and "A is a number" in done.stderr
+
+
+def test_decode_context_quantiles_weights_requests_by_osl(tmp_path) -> None:
+    """--decode-contexts: a request spans ISL .. ISL + OSL in decode, weighted by OSL; warmup, errors and OSL < 2
+    are left out; representative contexts are the weighted quantiles at (k + 0.5) / n."""
+    e2e = load("e2e_decompose.py")
+    pe = tmp_path / "profile_export.jsonl"
+    rec = lambda isl, osl, phase="profiling", **kw: json.dumps(dict(  # noqa: E731
+        metadata={"benchmark_phase": phase}, metrics={"input_sequence_length": {"value": isl},
+                                                      "output_sequence_length": {"value": osl}}, **kw))
+    pe.write_text("\n".join([rec(1000, 100), rec(3000, 300), rec(9000, 900, "warmup"), rec(5000, 1),
+                             rec(7000, 50, error="x")]) + "\n")
+    x = e2e.decode_context_quantiles(str(pe), 4, points=100)
+    assert x["requests"] == 2 and x["decode_tokens"] == 400
+    # weights 100 and 300 over [1000, 1100) and [3000, 3300): mean = (100 * 1050 + 300 * 3150) / 400
+    assert abs(x["mean"] - 2625.0) < 1e-6
+    assert x["representative"][0] < 1100 and all(3000 <= c < 3300 for c in x["representative"][1:])
+    assert x["max"] < 3300 and x["p10"] < 1100 <= 3000 <= x["p50"]
+    # the command line: --decode-contexts alone (no server log), its JSON printed and written to --out-json
+    out = tmp_path / "contexts.json"
+    done = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--decode-contexts", str(pe),
+                           "--decode-context-quantiles", "4", "--out-json", str(out)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == json.loads(out.read_text()) == e2e.decode_context_quantiles(str(pe), 4)
