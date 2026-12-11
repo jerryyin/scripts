@@ -69,3 +69,32 @@ def test_rank_loads_trivial_placement(tmp_path):
                    tmp_path / f"r{i}.expert-load.pt")
     loads, n = rv.rank_loads(tmp_path)
     assert n == 2 and loads.tolist() == [[3 * (0 + 1 + 2 + 3), 3 * (4 + 5 + 6 + 7)]]
+
+
+def test_late_only_records_against_late_ranks(inputs, tmp_path):
+    """--late-only: no expert-placement JSON or proxy; each layer's busiest rank and busiest/mean from the records,
+    the match counts per step type and the share of each step type's Combine peer wait in the matching layers."""
+    out = run("--late-only", "--hour-records", inputs["hour_records"], "--skew-json", inputs["skew"])
+    lines = out.splitlines()
+    assert "| 0 | 1.3702 | 0 | 0 (1.00) = | 0 (1.00) = | 213.7 / 406.0 |" in lines
+    assert "| 1 | 1.3384 | 6 | 6 (1.00) = | 6 (1.00) = | 194.1 / 354.9 |" in lines
+    assert ("decode-only: records' busiest rank = late rank in 2/2 layers (late share >= 0.9: 2/2); "
+            "those layers hold 1.0000 of the Combine peer wait") in lines
+    # another build late on rank 1 at layer 1's decode Combine, 0.5 of the time: one match left, holding layer 0's wait
+    sk = json.loads(Path(inputs["skew"]).read_text())
+    for x in sk["launches"]:
+        if x["step_type"] == "decode-only" and x["layer"] == 1:
+            x["most_often_late"], x["most_often_late_share"] = "Agent 3", 0.5
+    other = tmp_path / "other-skew.json"
+    other.write_text(json.dumps(sk))
+    lines = run("--late-only", "--hour-records", inputs["hour_records"], "--skew-json", other).splitlines()
+    assert "| 1 | 1.3384 | 6 | 1 (0.50) | 6 (1.00) = | 194.1 / 354.9 |" in lines
+    w0, w1 = 213.72143055555557, 194.06459675925927
+    assert (f"decode-only: records' busiest rank = late rank in 1/2 layers (late share >= 0.9: 1/1); "
+            f"those layers hold {w0 / (w0 + w1):.4f} of the Combine peer wait") in lines
+
+
+def test_join_needs_the_placement_json_without_late_only(inputs):
+    done = subprocess.run([sys.executable, str(TOOL), "--hour-records", str(inputs["hour_records"]),
+                           "--skew-json", str(inputs["skew"])], capture_output=True, text=True)
+    assert done.returncode == 2 and "required without --late-only" in done.stderr
