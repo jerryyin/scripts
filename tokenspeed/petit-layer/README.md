@@ -79,7 +79,10 @@ of TokenSpeed expert load records (`*.expert-load.pt` of an `EXPERT_LOAD` profil
 `physical_to_logical_map`, `tokenspeed expert-placement --out`) routes each drawn expert to the slot
 holding it, as the served router does: the same recorded load timed under the trivial and the planned
 placement (rows `routing` `counts-L<L>` and `counts-L<L>-placed`; the output's `routing_inputs` holds the
-SHA-256 of every record and of the plan). The records and the plan come from a TokenSpeed with expert-load
+SHA-256 of every record and of the plan). `--count-kind decode|prefill` draws one step kind of records split
+by it (`logical_count_by_step_kind`, written by TokenSpeed's recorder without `--enable-eplb`: decode-only
+steps, or steps carrying prefill; rows `counts-L<L>-decode`, `counts-L<L>-prefill-placed`); `all` (default)
+draws the total. The records and the plan come from a TokenSpeed with expert-load
 recording and `tokenspeed expert-placement` (not every build has them); the timed layer itself is the
 `--ts-src` tree's. A stage-1 tile sweep (Gluon Petit EP4 thresholds, triton-investigations
 `investigations/tokenspeed-dsv41-four-gpu-layouts/review-3317/`) uses:

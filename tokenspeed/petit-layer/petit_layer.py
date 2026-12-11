@@ -60,6 +60,9 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 STAGE2_TILES = ("petit", "n256", "n128")
 PRODUCER_BLOCKS = {"cta56": 56, "cta64": 64, "cta128": 128, "cta192": 192}
 SKEW_PERMUTATION_SEED = 12345  # fixed: the same experts are popular on every rank
+# --count-kind: the records' total, or one step kind of records split by it (TokenSpeed's
+# EXPERT_LOAD record: step_kinds ["decode", "prefill"], logical_count_by_step_kind [2, layers, experts]).
+COUNT_KINDS = ("all", "decode", "prefill")
 ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ranks", "candidate", "launched",
               "layers", "repetition",
               "max_over_ranks_median_ms", "max_over_ranks_min_ms", "max_over_ranks_max_ms",
@@ -102,11 +105,14 @@ STEP_TIMING_DIFF = HERE.parent / "step-timing" / "instrumentation.diff"
 
 
 def routing_label(args: dict) -> str:
-    """The rows' routing: the --routing name, and for counts the recorded layer and whether a placement routed it
-    (counts-L12, counts-L12-placed), so a trivial and a planned run of one load are separate keys."""
+    """The rows' routing: the --routing name, and for counts the recorded layer, the step kind drawn when not
+    all and whether a placement routed it (counts-L12, counts-L12-decode, counts-L12-prefill-placed), so a
+    trivial and a planned run of one load, and its decode and prefill loads, are separate keys."""
     routing = args.get("routing", "test")
     if routing == "counts":
-        return f"counts-L{args.get('count_layer')}" + ("-placed" if args.get("placement") else "")
+        kind = args.get("count_kind") or "all"
+        return (f"counts-L{args.get('count_layer')}" + ("" if kind == "all" else f"-{kind}")
+                + ("-placed" if args.get("placement") else ""))
     return routing
 
 
@@ -496,6 +502,11 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "EXPERT_LOAD profile, or directories of them; every rank's, summed)")
     ap.add_argument("--count-layer", type=int, default=None,
                     help="with --routing counts: the MoE layer whose recorded load is drawn")
+    ap.add_argument("--count-kind", choices=COUNT_KINDS, default="all",
+                    help="with --routing counts: the step kind whose recorded load is drawn, from records split "
+                         "by step kind (logical_count_by_step_kind, TokenSpeed's recorder without "
+                         "--enable-eplb): decode (decode-only steps) or prefill (steps carrying prefill); all "
+                         "(default) draws the records' total")
     ap.add_argument("--placement", default=None,
                     help="with --routing counts: a .pt holding a permutation physical_to_logical_map "
                          "[layers, experts] (tokenspeed expert-placement --out); each drawn expert is "
@@ -555,6 +566,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--routing counts needs --counts and --count-layer, which apply to it only")
     if a.placement is not None and a.routing != "counts":
         ap.error("--placement needs --routing counts")
+    if a.count_kind != "all" and a.routing != "counts":
+        ap.error("--count-kind needs --routing counts")
     if a.marker_us is not None and (not a.stages or a.marker_us < 0):
         ap.error("--marker-us needs --stages and must be >= 0")
     if a.candidates is not None and a.candidates != "all":
@@ -683,14 +696,23 @@ def count_files(paths: list[str]) -> list[Path]:
     return files
 
 
-def load_counts(paths: list[str]):
+def load_counts(paths: list[str], kind: str = "all"):
     """[layers, experts] int64 routes, summed over TokenSpeed expert load records (files or directories
-    of *.expert-load.pt). Every rank's record counts its own tokens under attention DP."""
+    of *.expert-load.pt). Every rank's record counts its own tokens under attention DP. kind (COUNT_KINDS)
+    other than all takes that step kind's row of the records' logical_count_by_step_kind, whose kinds the
+    record names in step_kinds."""
     import torch
     files = count_files(paths)
     total = None
     for f in files:
-        count = torch.load(f, weights_only=True)["logical_count"].to(torch.int64)
+        record = torch.load(f, weights_only=True)
+        if kind == "all":
+            count = record["logical_count"].to(torch.int64)
+        else:
+            if "logical_count_by_step_kind" not in record:
+                raise ValueError(f"{f} is not split by step kind (no logical_count_by_step_kind): "
+                                 "--count-kind all draws its total")
+            count = record["logical_count_by_step_kind"][list(record["step_kinds"]).index(kind)].to(torch.int64)
         if total is not None and count.shape != total.shape:
             raise ValueError(f"{f}: logical_count {tuple(count.shape)} != {tuple(total.shape)}")
         total = count if total is None else total + count
@@ -1113,8 +1135,9 @@ def main(argv=None) -> int:
     recorded = slots = None
     routing_inputs = {}
     if a.routing == "counts":
-        recorded = count_weight(load_counts(a.counts), a.count_layer, profile.experts)
+        recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, profile.experts)
         routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
+        routing_inputs["count_kind"] = a.count_kind
         if a.placement is not None:
             slots = placement_slots(a.placement, a.count_layer, profile.experts)
             routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}

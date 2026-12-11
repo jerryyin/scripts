@@ -205,6 +205,39 @@ def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
     assert petit_layer.routing_label({"routing": "skew"}) == "skew" and petit_layer.routing_label({}) == "test"
 
 
+def test_counts_routing_draws_one_step_kind_of_split_records(tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+    base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
+    for rank in (0, 1):
+        decode = torch.ones((2, 8), dtype=torch.int64)
+        decode[1, 3] = 50  # decode steps load expert 3, prefill steps expert 6
+        prefill = torch.ones((2, 8), dtype=torch.int64)
+        prefill[1, 6] = 70
+        torch.save({"logical_count": decode + prefill, "step_kinds": ["decode", "prefill"],
+                    "logical_count_by_step_kind": torch.stack([decode, prefill]), "ep_rank": rank},
+                   tmp_path / f"r-DP{rank}.expert-load.pt")
+    a = petit_layer.parse_args(base + ["--routing", "counts", "--counts", str(tmp_path), "--count-layer", "1",
+                                       "--count-kind", "decode"])
+    assert a.count_kind == "decode"
+    assert petit_layer.load_counts(a.counts, "decode")[1].tolist() == [2, 2, 2, 100, 2, 2, 2, 2]
+    assert petit_layer.load_counts(a.counts, "prefill")[1].tolist() == [2, 2, 2, 2, 2, 2, 140, 2]
+    assert petit_layer.load_counts(a.counts)[1].tolist() == [4, 4, 4, 102, 4, 4, 142, 4]
+    assert petit_layer.parse_args(base).count_kind == "all"
+    # rows of each kind, trivial and planned, are separate keys; all keeps the earlier labels
+    assert petit_layer.routing_label(vars(a)) == "counts-L1-decode"
+    assert petit_layer.routing_label({"routing": "counts", "count_layer": 1, "count_kind": "prefill",
+                                      "placement": "plan.pt"}) == "counts-L1-prefill-placed"
+    assert petit_layer.routing_label({"routing": "counts", "count_layer": 1, "count_kind": "all",
+                                      "placement": None}) == "counts-L1"
+    torch.save({"logical_count": torch.ones((2, 8), dtype=torch.int64)}, tmp_path / "total.pt")
+    with pytest.raises(ValueError, match="not split by step kind"):
+        petit_layer.load_counts([str(tmp_path / "total.pt")], "decode")
+    for bad in (["--count-kind", "decode"], ["--routing", "uniform", "--count-kind", "prefill"],
+                ["--routing", "counts", "--counts", "x", "--count-layer", "0", "--count-kind", "mixed"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(base + bad)
+
+
 def test_candidate_names_and_expected_launch() -> None:
     assert petit_layer.candidate_names(None, 384) is None
     flash = petit_layer.candidate_names("all", 384)
