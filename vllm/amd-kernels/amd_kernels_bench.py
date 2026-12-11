@@ -27,6 +27,23 @@ times at a stated decode shape; the image ships the package without its benchmar
       consumer = indexer_candidate_topk on a source call's candidates, walk = indexer_block_scores (the dense and
       source layers' block-maxima walk alone), consumer-scores = the consumer's candidate scorer
       (kernel_cand_logits) alone, as the consumer launches it.
+  amd_kernels_bench.py prefill-indexer --chunk C --start S [--ratio 2] [--page-entries 64|128] [--part logits|topk|both]
+                       [--source] [--topk 512] [common options]
+      vLLM's dense prefill indexer for one request's prefill chunk (vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py
+      _dense_prefill, the calls a chunk of the served image launches), not amd_kernels: aiter's Gluon
+      paged_mxfp4_mqa_logits over the chunk's C rows at positions S .. S + C - 1 (varlen: query_start_loc [0, C], row
+      r's exclusive compressed key bound row_ends[r] = (S + r + 1) // ratio, FP32 logits [C, (S + C) // ratio],
+      clean_logits off, the preshuffled MXFP4 cache read in place in --page-entries pages: vLLM serves 64 at ratio 2,
+      128 at ratio 1), then the per-row top-k vLLM's _topk picks (aiter's top_k_per_row_decode from 128 rows and a
+      width of at least k, else vLLM's torch.ops._C.top_k_per_row_decode). --part times the logits launch, the
+      top-k over its logits, or both in one call; --source is the candidate-source layer: the same launch also
+      writes the 8-token block maxima (calc_block_scores) and the top-k part adds the candidate top-2,048 over them
+      before the top-k; --start and --part take comma lists, timed in one process (--out: a JSON list, one object
+      a case). Random MXFP4 bytes with e8m0 scales near 1 (timing only, no reference). The JSON's "case"
+      names the shape r<ratio>-c<chunk>-s<start>[-source] and "layout" its sizes (indexer_prefill_layout: rows,
+      logits width, pages, keys scored = sum of row_ends, rows a launch within --logits-mb [512,
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime cache go below it too
+      (aiter_private_dirs), so the image's package is never written.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
 
 Timing (profiling/dist_timing.py): --warmup eager calls, each after an L2 flush, then the call captured as a graph
@@ -127,6 +144,33 @@ def indexer_layout(requests: int, next_n: int, entries, max_ctx: int, page: int 
             "topk_out_shape": [rows, INDEXER_TOPK], "candidates_shape": [rows, INDEXER_CANDIDATES]}
 
 
+def prefill_launch_rows(width: int, logits_mb: int) -> int:
+    """Rows of one logits launch: vLLM's split_prefill_chunks max_rows, the FP32 [rows, width] logits within
+    VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (512 served, the default); a request wider than that is cut on its rows."""
+    return max(1, (logits_mb << 20) // (4 * max(width, 1)))
+
+
+def indexer_prefill_layout(chunk: int, start: int, ratio: int, page: int, source: bool = False,
+                           logits_mb: int = 512) -> dict:
+    """Sizes of one request's dense prefill indexer chunk (prefill-indexer): C rows at positions start .. start +
+    C - 1, row r bounded by (start + r + 1) // ratio compressed keys; the logits width (start + C) // ratio (vLLM's
+    plan.width for one request), the pages that cover it, the keys scored (sum of the rows' bounds), the rows a
+    launch takes within the logits budget and the launches; --source adds the 8-token block maxima's width."""
+    if min(chunk, ratio, page, logits_mb) < 1 or start < 0 or (start + chunk) // ratio < 1:
+        raise ValueError("chunk, ratio, page entries and logits MiB must be >= 1, start >= 0, and the chunk must see "
+                         "a key")
+    width = (start + chunk) // ratio
+    # sum over r of (start + r + 1) // ratio, exactly
+    keys = sum((start + r + 1) // ratio for r in range(chunk))
+    step = min(chunk, prefill_launch_rows(width, logits_mb))
+    out = {"rows": chunk, "start": start, "ratio": ratio, "width": width, "page_entries": page,
+           "pages": math.ceil(width / page), "keys_scored": keys, "logits_mb": logits_mb, "rows_per_launch": step,
+           "launches": math.ceil(chunk / step)}
+    if source:
+        out["block_width"] = math.ceil(width / 8)
+    return out
+
+
 def entries_list(text: str) -> list[int]:
     """--entries-list: a comma list of integers, or a file holding a JSON list of them."""
     if os.path.isfile(text):
@@ -172,11 +216,40 @@ def parse_args(argv=None):
                    help="entries a cache page (vLLM: 64 at ratio 2, 128 at ratio 1)")
     i.add_argument("--max-ctx", type=int, required=True, help="the launch's static bound (max model len // ratio)")
     common(i, 7101)
+    pf = sub.add_parser("prefill-indexer", help="vLLM's dense prefill indexer chunk: aiter paged_mxfp4_mqa_logits + "
+                                                "top_k_per_row_decode")
+    pf.add_argument("--chunk", type=int, required=True, help="the request's rows in the chunk")
+    pf.add_argument("--start", type=entries_list, required=True,
+                    help="the chunk's first position in its request; a comma list times each in one process")
+    pf.add_argument("--ratio", type=int, choices=(1, 2), default=2, help="the layer's compression ratio")
+    pf.add_argument("--page-entries", type=int, choices=(64, 128), help="entries a cache page (default 64 at ratio 2, "
+                                                                         "128 at ratio 1, as vLLM serves)")
+    pf.add_argument("--part", type=lambda t: [x for x in t.split(",") if x], default=["both"],
+                    help="logits, topk or both; a comma list times each in one process")
+    pf.add_argument("--source", action="store_true", help="the candidate-source layer (block maxima + top-2,048)")
+    pf.add_argument("--topk", type=int, default=INDEXER_TOPK)
+    pf.add_argument("--logits-mb", type=int, default=512, help="VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (default 512, as "
+                                                               "served): rows a launch takes")
+    common(pf, 7301)
     a = ap.parse_args(argv)
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
     if a.kernel == "indexer" and a.entries_list is not None:
         a.requests = len(a.entries_list)
+    if a.kernel == "prefill-indexer":
+        if a.page_entries is None:
+            a.page_entries = 64 if a.ratio == 2 else 128
+        bad = [x for x in a.part if x not in ("logits", "topk", "both")]
+        if bad or not a.part or not a.start:
+            ap.error(f"--part takes logits, topk or both (got {bad or a.part}); --start at least one position")
+        a.starts, a.parts = list(a.start), list(a.part)
+        try:
+            a.layouts = {s: indexer_prefill_layout(a.chunk, s, a.ratio, a.page_entries, a.source, a.logits_mb)
+                         for s in a.starts}
+        except ValueError as e:
+            ap.error(str(e))
+        a.start, a.part, a.layout = a.starts[0], a.parts[0], a.layouts[a.starts[0]]
+        return a
     try:
         a.layout = (mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
                                a.live_rows, a.launched_rows)
@@ -188,7 +261,10 @@ def parse_args(argv=None):
 
 
 def case_name(a) -> str:
-    """The sparse-mla shape as one key: r<ratio>-l<live rows>-q<launched rows>."""
+    """The sparse-mla shape as one key: r<ratio>-l<live rows>-q<launched rows>; prefill-indexer's
+    r<ratio>-c<chunk>-s<start>[-source]."""
+    if a.kernel == "prefill-indexer":
+        return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
@@ -197,11 +273,51 @@ def describe(a) -> dict:
     the subcommand, the arguments (but --out, --cache-dir), "case" for sparse-mla, and the layout. The subcommand's
     argparse key is also named "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
     entry = ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
+             f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
-    args = {k: v for k, v in vars(a).items() if k not in ("kernel", "out", "cache_dir", "layout")}
-    if a.kernel == "sparse-mla":
+    args = {k: v for k, v in vars(a).items() if k not in ("kernel", "out", "cache_dir", "layout", "layouts", "starts",
+                                                           "parts")}
+    if a.kernel in ("sparse-mla", "prefill-indexer"):
         args["case"] = case_name(a)
     return {"kernel": entry, "subcommand": a.kernel, **args, "layout": a.layout}
+
+
+def aiter_private_dirs(cache_dir):
+    """aiter writes beside its package unless told otherwise: at import it makes <aiter>/jit/build (its JIT dir is the
+    package's own when writable) and points FlyDSL's runtime cache at <aiter>/jit/flydsl_cache. A runtime unpacked
+    from an image is read only to its users, so with --cache-dir prefill-indexer gives aiter its own: AITER_JIT_DIR
+    = DIR/aiter-jit holding symlinks to the image's prebuilt modules (<aiter>/jit/*.so, found without importing
+    aiter) and FLYDSL_RUNTIME_CACHE_DIR = DIR/flydsl-runtime (empty: FlyDSL compiles what the run needs there, not
+    a copy of the image's 200 MB cache). aiter's Triton kernels build Triton's launcher with the image's gcc, which
+    looks for the image's multiarch Python headers in the host's /usr/include: a runtime prepared before
+    prepare_runtime.py wrote its include shim has none on CPATH, so with RT_ROOTFS set and no shim on CPATH one is
+    built below DIR (prepare_runtime.build_include_shim) and put first on CPATH. Returns the variables (empty
+    without a cache dir or an aiter package)."""
+    import importlib.util
+    if not cache_dir:
+        return {}
+    spec = importlib.util.find_spec("aiter")
+    if spec is None or not spec.submodule_search_locations:
+        return {}
+    jit = os.path.join(list(spec.submodule_search_locations)[0], "jit")
+    d = os.path.abspath(cache_dir)
+    own, fly = os.path.join(d, "aiter-jit"), os.path.join(d, "flydsl-runtime")
+    os.makedirs(own, exist_ok=True)
+    for name in os.listdir(jit):
+        link = os.path.join(own, name)
+        if name.endswith(".so") and not os.path.lexists(link):
+            os.symlink(os.path.join(jit, name), link)
+    os.makedirs(fly, exist_ok=True)
+    env = {"AITER_JIT_DIR": own, "FLYDSL_RUNTIME_CACHE_DIR": fly}
+    rootfs = os.environ.get("RT_ROOTFS")
+    cpath = os.environ.get("CPATH", "")
+    if rootfs and "include-shim" not in cpath:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "serving"))
+        from pathlib import Path
+        from prepare_runtime import build_include_shim
+        if build_include_shim(Path(rootfs), Path(d)):
+            env["CPATH"] = os.path.join(d, "include-shim") + (":" + cpath if cpath else "")
+    return env
 
 
 def cache_env(cache_dir):
@@ -308,34 +424,133 @@ def indexer_call(a, torch, dev):
     return call
 
 
-def main(argv=None):
-    a = parse_args(argv)
-    os.environ.update(cache_env(a.cache_dir))
-    sys.path.insert(0, PROFILING)
-    import dist_timing
-    import torch
-    dev = torch.device("cuda")
-    call = sparse_mla_call(a, torch, dev) if a.kernel == "sparse-mla" else indexer_call(a, torch, dev)
+def prefill_indexer_call(a, torch, dev):
+    """vLLM's _dense_prefill for one request's chunk, cut into launches of layout["rows_per_launch"] rows as
+    split_prefill_chunks cuts a request wider than the logits budget (module docstring, prefill-indexer). --part
+    topk runs every launch's top-k over one logits buffer that one untimed scorer launch filled for all its rows to
+    the full width (row bounds = width, so every column a launch's top-k reads holds a score; with --source the
+    block maxima likewise), timed after an L2 flush: the select alone, its input read from memory."""
+    from aiter.ops.triton.attention import pa_mqa_logits_mxfp4 as pa
+    from aiter.ops.topk import top_k_per_row_decode
+    L = a.layout
+    T, width, page, pages, step = L["rows"], L["width"], L["page_entries"], L["pages"], L["rows_per_launch"]
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    heads, dim = 32, 128
+
+    def rbytes(shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, device=dev, dtype=torch.int32, generator=g).to(torch.uint8)
+
+    q = rbytes((T, heads, dim // 2))
+    q_scale = rbytes((T, heads, dim // 32), 124, 128)            # e8m0 2^-3 .. 2^0
+    weights = torch.randn((T, heads), device=dev, generator=g, dtype=torch.float32)
+    # [pages, page entries, 1, 64 B values + 4 B scales], values then scales within a page (pa._split_cache)
+    flat = torch.empty((pages, page * (dim // 2 + dim // 32)), dtype=torch.uint8, device=dev)
+    flat[:, :page * dim // 2] = rbytes((pages, page * dim // 2))
+    flat[:, page * dim // 2:] = rbytes((pages, page * dim // 32), 124, 128)
+    kv = flat.view(pages, page, 1, dim // 2 + dim // 32)
+    block_table = torch.randperm(pages, device=dev, generator=g).to(torch.int32)[None, :].contiguous()
+    context_lens = torch.tensor([width], dtype=torch.int32, device=dev)
+    row_ends = ((a.start + torch.arange(T, device=dev) + 1) // a.ratio).to(torch.int32)
+    logits = torch.empty((step, width), dtype=torch.float32, device=dev)
+    out = torch.empty((T, a.topk), dtype=torch.int32, device=dev)
+    pieces = [(lo, min(lo + step, T)) for lo in range(0, T, step)]
+    qsl = {n: torch.tensor([0, n], dtype=torch.int32, device=dev) for n in {hi - lo for lo, hi in pieces}}
+    scores = block_ends = cand = None
+    if a.source:
+        scores = torch.empty((step, L["block_width"]), dtype=torch.float32, device=dev)
+        block_ends = ((row_ends + 7) // 8).to(torch.int32)
+        cand = torch.empty((T, INDEXER_CANDIDATES), dtype=torch.int32, device=dev)
+
+    def vtopk(x, lengths, dst, k):   # vLLM's _topk (rocm_paged_mxfp4_indexer.py)
+        rows = x.shape[0]
+        if x.shape[1] >= k and not (rows < 128 and k < 2048):
+            top_k_per_row_decode(x, 1, lengths.reshape(-1), dst, rows, x.stride(0), x.stride(1), k=k)
+        else:
+            import vllm._C  # noqa: F401
+            import vllm._C_stable_libtorch  # noqa: F401  (registers torch.ops._C.top_k_per_row_decode)
+            torch.ops._C.top_k_per_row_decode(x, 1, lengths, dst, rows, x.stride(0), x.stride(1), k)
+
+    def scores_call(lo, hi, ends=None):
+        n = hi - lo
+        extra = {} if scores is None else dict(calc_block_scores=True, block_scores=scores[:n], candidate_block_size=8)
+        pa.paged_mxfp4_mqa_logits(q[lo:hi], q_scale[lo:hi], kv, weights[lo:hi], context_lens, block_table, width,
+                                  out_logits=logits[:n], clean_logits=False,
+                                  row_ends=row_ends[lo:hi] if ends is None else ends,
+                                  query_start_loc=qsl[n], **extra)
+
+    def topk_call(lo, hi):
+        n = hi - lo
+        if scores is not None:
+            vtopk(scores[:n], block_ends[lo:hi], cand[lo:hi], INDEXER_CANDIDATES)
+        vtopk(logits[:n], row_ends[lo:hi], out[lo:hi], a.topk)
+
+    if a.part == "topk":
+        full = torch.full((step,), width, dtype=torch.int32, device=dev)
+        qsl.setdefault(step, torch.tensor([0, step], dtype=torch.int32, device=dev))
+        scores_call(0, step, full)  # every row scored to the full width: no unwritten column is read
+        torch.cuda.synchronize()
+        return lambda: [topk_call(lo, hi) for lo, hi in pieces]
+    if a.part == "logits":
+        return lambda: [scores_call(lo, hi) for lo, hi in pieces]
+    return lambda: [(scores_call(lo, hi), topk_call(lo, hi)) for lo, hi in pieces]
+
+
+def time_one(a, torch, dev, dist_timing):
+    """One case of a: its call, --warmup eager calls, then graph replays (a prefill-indexer call that cannot be
+    captured runs eagerly, and its "timing" says so); the result dict."""
+    call = (sparse_mla_call(a, torch, dev) if a.kernel == "sparse-mla" else
+            prefill_indexer_call(a, torch, dev) if a.kernel == "prefill-indexer" else indexer_call(a, torch, dev))
     flush = dist_timing.l2_flush(a.flush_mib << 20)
     for _ in range(a.warmup):
         flush()
         call()
-    graph = dist_timing.graph_capture(call)
-    samples = dist_timing.time_calls(graph.replay, a.samples, before=flush)
+    timing = "graph replay, L2 flush before each, CUDA/HIP events"
+    try:
+        graph = dist_timing.graph_capture(call)
+        replay = graph.replay
+    except Exception as error:  # noqa: BLE001 - a launcher that cannot be captured is timed eagerly, and said so
+        if a.kernel != "prefill-indexer":
+            raise
+        torch.cuda.synchronize()
+        replay = call
+        timing = f"eager calls (graph capture failed: {type(error).__name__}), L2 flush before each, CUDA/HIP events"
+    samples = dist_timing.time_calls(replay, a.samples, before=flush)
     try:
         from importlib.metadata import version
         ak = version("amd_kernels")
     except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
         ak = f"unknown ({type(error).__name__})"
-    res = {**describe(a), "timing": "graph replay, L2 flush before each, CUDA/HIP events",
-           "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak,
-                       "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
-           **dist_timing.samples_us(samples)}
-    text = json.dumps(res)
+    return {**describe(a), "timing": timing,
+            "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak,
+                        "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
+            **dist_timing.samples_us(samples)}
+
+
+def main(argv=None):
+    """One JSON object a case; prefill-indexer with several --start or --part values times each (starts outer,
+    parts inner) in this process, prints one line a case and writes --out as a JSON list of them (one case: the
+    object itself), which numerics/range_compare.py reads whatever the file's suffix."""
+    a = parse_args(argv)
+    os.environ.update(cache_env(a.cache_dir))
+    if a.kernel == "prefill-indexer":
+        os.environ.update(aiter_private_dirs(a.cache_dir))
+    sys.path.insert(0, PROFILING)
+    import dist_timing
+    import torch
+    dev = torch.device("cuda")
+    cases = ([(s, p) for s in a.starts for p in a.parts] if a.kernel == "prefill-indexer" else [None])
+    lines = []
+    for case in cases:
+        if case is not None:
+            a.start, a.part = case
+            a.layout = a.layouts[a.start]
+        lines.append(json.dumps(time_one(a, torch, dev, dist_timing)))
+        print(lines[-1], flush=True)
+        if len(cases) > 1:
+            torch.cuda.empty_cache()
     if a.out:
         with open(a.out, "w") as fh:
-            fh.write(text + "\n")
-    print(text)
+            fh.write((lines[0] if len(lines) == 1 else "[" + ",\n".join(lines) + "]") + "\n")
     return 0
 
 
