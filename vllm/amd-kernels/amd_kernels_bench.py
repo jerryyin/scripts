@@ -17,6 +17,28 @@ times at a stated decode shape; the image ships the package without its benchmar
       such as 539 live rows launched as 676 is timed as such (TokenSpeed's live_rows / query_rows). The JSON's
       "case" names the shape r<ratio>-l<live>-q<launched> (one key column for numerics/range_compare.py, which
       reads the --out files of several runs concatenated as JSON Lines).
+  amd_kernels_bench.py sparse-mla-prefill --requests PREFIX:TOKENS[,PREFIX:TOKENS...] [--ratio 2] [--window 128]
+                       [--topk 512] [--block 64] [--pool-gib 2.5] [--selection spread|shared] [--q-dtype fp8|bf16]
+                       [common options]
+      aiter's sparse MLA (aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd) as vLLM's DeepSeek V4.1 ROCm prefill
+      calls it (models/deepseek_v4/amd/rocm.py _forward_prefill_aiter -> _plain_fp8_sparse_mla: per-tensor E4M3 q and
+      both caches at unit scale, dot_precision fp8, qk_rope_head_dim 0, has_invalid False, the attention sink, plain
+      BF16 store), which launches the Gluon _sparse_mla_fp8 kernel: one served prefill step of requests each with
+      PREFIX cached tokens and a TOKENS chunk (positions PREFIX .. PREFIX + TOKENS - 1). Each query reads its window
+      of min(position + 1, --window) SWA rows (the request's rows from max(0, PREFIX - window + 1), page aligned in
+      the SWA cache) and min((position + 1) // ratio, --topk) compressed rows spread evenly over its visible history
+      (spread_rows; (PREFIX + TOKENS) // ratio rows a request, page aligned), as ragged slot lists without holes;
+      --selection shared instead gives every query of a request the rows spread over the history visible to its
+      chunk's first query (the full reuse of a chunk whose queries select alike; spread, the default, reuses none
+      once the history outgrows --topk), as TokenSpeed's dsv41_dense_prefill `selection` does. --q-dtype bf16 (a
+      diagnostic, not vLLM's call) passes BF16 q, which the kernel quantizes in its prologue with one E4M3 scale per
+      head (Program.q_bf16), as TokenSpeed's BF16 q would need; the case name then ends in -qbf16.
+      --ratio 0 is an SWA-only layer (no extra list). Both caches are views of one --pool-gib GiB allocation (the
+      compressed one placed at its end) under one scale, as vLLM's KV pool is: aiter then reads both lists in one
+      loop with 64-bit addressing (ADDR64), the kernel vLLM's trace shows
+      (_sparse_mla_fp8_BLOCK_H_64_ROPE_TAIL_0_LAZY_LOG2_8_ADDR64_1_HEAD_BLOCKS_1). The JSON's "case" is
+      p<ratio>-t<tokens>-n<requests>[-shared][-qbf16] and its runtime names aiter's version. With --cache-dir aiter's
+      JIT dir and FlyDSL runtime cache go below it (aiter_private_dirs, as for prefill-indexer).
   amd_kernels_bench.py indexer --mode dense|source|consumer|walk|consumer-scores (--entries N | --entries-list L)
                        --max-ctx N [--requests 83] [--next-n 6] [--page-entries 64|128] [common options]
       amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (MXFP4, 32 heads x 128, top-512) on the package's own
@@ -42,8 +64,8 @@ times at a stated decode shape; the image ships the package without its benchmar
       a case). Random MXFP4 bytes with e8m0 scales near 1 (timing only, no reference). The JSON's "case"
       names the shape r<ratio>-c<chunk>-s<start>[-source] and "layout" its sizes (indexer_prefill_layout: rows,
       logits width, pages, keys scored = sum of row_ends, rows a launch within --logits-mb [512,
-      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime cache go below it too
-      (aiter_private_dirs), so the image's package is never written.
+      VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime
+      cache go below it too (aiter_private_dirs), so the image's package is never written.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
 
 Timing (profiling/dist_timing.py): --warmup eager calls, each after an L2 flush, then the call captured as a graph
@@ -131,6 +153,42 @@ def mla_layout(requests: int, rows_per_request: int, context: int, ratio: int, w
             "extra_cache_bytes": requests * hist * HEAD_DIM}
 
 
+def prefill_requests(text: str) -> list[tuple[int, int]]:
+    """--requests: PREFIX:TOKENS pairs, comma separated (PREFIX >= 0 cached tokens, TOKENS >= 1 chunk tokens)."""
+    pairs = []
+    for item in text.split(","):
+        prefix, tokens = (int(x) for x in item.split(":"))
+        if prefix < 0 or tokens < 1:
+            raise ValueError("--requests needs PREFIX >= 0 and TOKENS >= 1")
+        pairs.append((prefix, tokens))
+    if not pairs:
+        raise ValueError("--requests needs at least one PREFIX:TOKENS")
+    return pairs
+
+
+def mla_prefill_layout(requests: list, ratio: int, window: int, topk: int, block: int,
+                       selection: str = "spread") -> dict:
+    """Every size of the prefill call: tokens, per request the SWA rows held (window prefix + chunk, page aligned)
+    and compressed rows ((prefix + tokens) // ratio, page aligned), cache pages, and the window and selected keys
+    summed over the tokens (the lengths of the two ragged lists)."""
+    if min(window, topk, block) < 1 or ratio < 0:
+        raise ValueError("window, topk and block must be >= 1, ratio >= 0")
+    swa_rows, hist_rows, main, extra = [], [], 0, 0
+    for prefix, tokens in requests:
+        begin = max(0, prefix - window + 1)
+        swa_rows.append(math.ceil((prefix - begin + tokens) / block) * block)
+        hist_rows.append(math.ceil((prefix + tokens) // ratio / block) * block if ratio else 0)
+        for p in range(prefix, prefix + tokens):
+            main += min(p + 1, window)
+            seen = prefix if selection == "shared" else p
+            extra += min((seen + 1) // ratio, topk) if ratio else 0
+    return {"tokens": sum(t for _, t in requests), "requests": len(requests), "swa_rows": swa_rows,
+            "history_rows": hist_rows, "main_cache_pages": sum(swa_rows) // block,
+            "extra_cache_pages": sum(hist_rows) // block, "main_indices": main, "extra_indices": extra,
+            "q_bytes": sum(t for _, t in requests) * HEADS * HEAD_DIM,
+            "main_cache_bytes": sum(swa_rows) * HEAD_DIM, "extra_cache_bytes": sum(hist_rows) * HEAD_DIM}
+
+
 def indexer_layout(requests: int, next_n: int, entries, max_ctx: int, page: int = INDEXER_PAGE) -> dict:
     """Sizes of the indexer call: rows, pages per request, the top-k output and the candidate blocks; ``entries``
     one count for every request or a list of one a request."""
@@ -204,6 +262,19 @@ def parse_args(argv=None):
     m.add_argument("--live-rows", type=int, help="live rows (default requests x rows per request)")
     m.add_argument("--launched-rows", type=int, help="launched rows, >= live (default max(R x Q, live))")
     common(m, 7001)
+    pf = sub.add_parser("sparse-mla-prefill", help="aiter sparse_mla_fwd (Gluon _sparse_mla_fp8), vLLM's prefill")
+    pf.add_argument("--requests", type=prefill_requests, required=True, help="PREFIX:TOKENS[,PREFIX:TOKENS...]")
+    pf.add_argument("--ratio", type=int, default=2, help="compression ratio of the selected field (0: SWA-only)")
+    pf.add_argument("--window", type=int, default=128)
+    pf.add_argument("--topk", type=int, default=512)
+    pf.add_argument("--block", type=int, default=64)
+    pf.add_argument("--selection", choices=("spread", "shared"), default="spread",
+                    help="spread: each query over its own visible history; shared: its chunk's first query's rows")
+    pf.add_argument("--q-dtype", choices=("fp8", "bf16"), default="fp8",
+                    help="fp8: vLLM's per-tensor E4M3 q; bf16: quantized in the kernel's prologue (diagnostic)")
+    pf.add_argument("--pool-gib", type=float, default=2.5,
+                    help="the one allocation holding both caches (>= 2 GiB: 64-bit addressing, as served)")
+    common(pf, 7201)
     i = sub.add_parser("indexer", help="amd_kernels.indexer.indexer_mxfp4_h32_d128_top512")
     i.add_argument("--mode", choices=("dense", "source", "consumer", "walk", "consumer-scores"), required=True)
     i.add_argument("--requests", type=int, default=83)
@@ -251,10 +322,16 @@ def parse_args(argv=None):
         a.start, a.part, a.layout = a.starts[0], a.parts[0], a.layouts[a.starts[0]]
         return a
     try:
-        a.layout = (mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
-                               a.live_rows, a.launched_rows)
-                    if a.kernel == "sparse-mla" else
-                    indexer_layout(a.requests, a.next_n, a.entries_list or a.entries, a.max_ctx, a.page_entries))
+        if a.kernel == "sparse-mla":
+            a.layout = mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
+                                  a.live_rows, a.launched_rows)
+        elif a.kernel == "sparse-mla-prefill":
+            a.layout = mla_prefill_layout(a.requests, a.ratio, a.window, a.topk, a.block, a.selection)
+            need = (a.layout["main_cache_bytes"] + a.layout["extra_cache_bytes"]) / 2**30
+            if a.pool_gib < need:
+                raise ValueError(f"--pool-gib {a.pool_gib} is below the caches' {need:.3f} GiB")
+        else:
+            a.layout = indexer_layout(a.requests, a.next_n, a.entries_list or a.entries, a.max_ctx, a.page_entries)
     except ValueError as e:
         ap.error(str(e))
     return a
@@ -262,9 +339,13 @@ def parse_args(argv=None):
 
 def case_name(a) -> str:
     """The sparse-mla shape as one key: r<ratio>-l<live rows>-q<launched rows>; prefill-indexer's
-    r<ratio>-c<chunk>-s<start>[-source]."""
+    r<ratio>-c<chunk>-s<start>[-source]; sparse-mla-prefill's p<ratio>-t<tokens>-n<requests>[-shared][-qbf16]."""
     if a.kernel == "prefill-indexer":
         return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
+    if a.kernel == "sparse-mla-prefill":
+        shared = "-shared" if a.selection == "shared" else ""
+        qbf16 = "-qbf16" if a.q_dtype == "bf16" else ""
+        return f"p{a.ratio}-t{a.layout['tokens']}-n{a.layout['requests']}{shared}{qbf16}"
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
@@ -274,25 +355,28 @@ def describe(a) -> dict:
     argparse key is also named "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
     entry = ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
-             f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
+             "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
+             else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
     args = {k: v for k, v in vars(a).items() if k not in ("kernel", "out", "cache_dir", "layout", "layouts", "starts",
                                                            "parts")}
-    if a.kernel in ("sparse-mla", "prefill-indexer"):
+    if a.kernel == "sparse-mla-prefill":
+        args["requests"] = ",".join(f"{p}:{t}" for p, t in a.requests)
+    if a.kernel in ("sparse-mla", "prefill-indexer", "sparse-mla-prefill"):
         args["case"] = case_name(a)
     return {"kernel": entry, "subcommand": a.kernel, **args, "layout": a.layout}
 
 
 def aiter_private_dirs(cache_dir):
     """aiter writes beside its package unless told otherwise: at import it makes <aiter>/jit/build (its JIT dir is the
-    package's own when writable) and points FlyDSL's runtime cache at <aiter>/jit/flydsl_cache. A runtime unpacked
-    from an image is read only to its users, so with --cache-dir prefill-indexer gives aiter its own: AITER_JIT_DIR
-    = DIR/aiter-jit holding symlinks to the image's prebuilt modules (<aiter>/jit/*.so, found without importing
-    aiter) and FLYDSL_RUNTIME_CACHE_DIR = DIR/flydsl-runtime (empty: FlyDSL compiles what the run needs there, not
-    a copy of the image's 200 MB cache). aiter's Triton kernels build Triton's launcher with the image's gcc, which
+    package's own when writable) and points FlyDSL's runtime cache at <aiter>/jit/flydsl_cache. A runtime unpacked from
+    an image is read only to its users, so with --cache-dir prefill-indexer and sparse-mla-prefill give aiter its own:
+    AITER_JIT_DIR = DIR/aiter-jit holding symlinks to the image's prebuilt modules (<aiter>/jit/*.so, found without
+    importing aiter) and FLYDSL_RUNTIME_CACHE_DIR = DIR/flydsl-runtime (empty: FlyDSL compiles what the run needs there,
+    not a copy of the image's 200 MB cache). aiter's Triton kernels build Triton's launcher with the image's gcc, which
     looks for the image's multiarch Python headers in the host's /usr/include: a runtime prepared before
-    prepare_runtime.py wrote its include shim has none on CPATH, so with RT_ROOTFS set and no shim on CPATH one is
-    built below DIR (prepare_runtime.build_include_shim) and put first on CPATH. Returns the variables (empty
-    without a cache dir or an aiter package)."""
+    prepare_runtime.py wrote its include shim has none on CPATH, so with RT_ROOTFS set and no shim on CPATH one is built
+    below DIR (prepare_runtime.build_include_shim) and put first on CPATH. Returns the variables (empty without a cache
+    dir or an aiter package)."""
     import importlib.util
     if not cache_dir:
         return {}
@@ -389,6 +473,78 @@ def sparse_mla_call(a, torch, dev):
     args = (q, main_cache, main_indptr, main_indices, extra_cache, extra_indptr, extra_indices, sink,
             HEAD_DIM ** -0.5, one, one, pos, cos_sin, out_codes, out_scales)
     return lambda: sparse_mla_decode(*args)
+
+
+def sparse_mla_prefill_call(a, torch, dev):
+    """vLLM's prefill call (_plain_fp8_sparse_mla) on a step of a.requests; see the header."""
+    from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    L, B = a.layout, a.block
+    pool = torch.empty(int(a.pool_gib * 2**30), dtype=torch.uint8, device=dev)
+    main_bytes, extra_bytes = L["main_cache_bytes"], L["extra_cache_bytes"]
+
+    def fill(t):
+        flat = t.view(-1)
+        step = 1 << 26
+        for s in range(0, flat.numel(), step):
+            n = min(step, flat.numel() - s)
+            flat[s:s + n] = torch.randn(n, device=dev, generator=g).to(torch.float8_e4m3fn).view(torch.uint8)
+
+    main_cache = pool[:main_bytes].view(-1, B, HEAD_DIM)
+    fill(main_cache)
+    main_cache = main_cache.view(torch.float8_e4m3fn)
+    extra_cache = None
+    if a.ratio:
+        off = (pool.numel() - extra_bytes) // HEAD_DIM * HEAD_DIM  # at the pool's end: past 2 GiB
+        extra_cache = pool[off:off + extra_bytes].view(-1, B, HEAD_DIM)
+        fill(extra_cache)
+        extra_cache = extra_cache.view(torch.float8_e4m3fn)
+    main_idx, main_len, extra_idx, extra_len = [], [], [], []
+    swa_base = hist_base = 0
+    for (prefix, tokens), swa_rows, hist_rows in zip(a.requests, L["swa_rows"], L["history_rows"]):
+        begin = max(0, prefix - a.window + 1)
+        pos = torch.arange(prefix, prefix + tokens, device=dev)
+        wl = (pos + 1).clamp_max(a.window)
+        col = torch.arange(a.window, device=dev)
+        rows = (pos - wl + 1)[:, None] + col[None, :]
+        main_idx.append((swa_base + rows - begin)[col[None, :] < wl[:, None]])
+        main_len.append(wl)
+        if a.ratio:
+            visible = (pos + 1) // a.ratio
+            if a.selection == "shared":
+                visible = visible[:1].expand_as(visible)
+            lens = visible.clamp_max(a.topk)
+            sc = torch.arange(a.topk, device=dev)
+            sel = sc[None, :] * visible[:, None] // lens.clamp_min(1)[:, None]  # spread_rows
+            extra_idx.append((hist_base + sel)[sc[None, :] < lens[:, None]])
+            extra_len.append(lens)
+        swa_base += swa_rows
+        hist_base += hist_rows
+
+    def ragged(idx, lens):
+        indptr = torch.zeros(L["tokens"] + 1, dtype=torch.int32, device=dev)
+        indptr[1:] = torch.cumsum(torch.cat(lens), 0).to(torch.int32)
+        return indptr, torch.cat(idx).to(torch.int32).contiguous()
+
+    main_indptr, main_indices = ragged(main_idx, main_len)
+    extra_indptr = extra_indices = None
+    if a.ratio:
+        extra_indptr, extra_indices = ragged(extra_idx, extra_len)
+    assert main_indices.numel() == L["main_indices"]
+    assert (extra_indices.numel() if a.ratio else 0) == L["extra_indices"]
+    T = L["tokens"]
+    q = torch.randn((T, HEADS, HEAD_DIM), device=dev, generator=g).to(
+        torch.bfloat16 if a.q_dtype == "bf16" else torch.float8_e4m3fn)
+    sink = torch.randn(HEADS, device=dev, generator=g, dtype=torch.float32)
+    one = torch.ones(1, device=dev, dtype=torch.float32)
+    out = torch.empty((T, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=dev)
+
+    def call():
+        sparse_mla_fwd(q, main_cache, main_indptr, main_indices, HEAD_DIM ** -0.5, kv_scale=one,
+                       kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0, has_invalid=False, dot_precision="fp8",
+                       q_scale=one, out=out, attn_sink=sink, extra_kv=extra_cache, extra_indptr=extra_indptr,
+                       extra_indices=extra_indices)
+    return call
 
 
 def indexer_call(a, torch, dev):
@@ -499,6 +655,7 @@ def time_one(a, torch, dev, dist_timing):
     """One case of a: its call, --warmup eager calls, then graph replays (a prefill-indexer call that cannot be
     captured runs eagerly, and its "timing" says so); the result dict."""
     call = (sparse_mla_call(a, torch, dev) if a.kernel == "sparse-mla" else
+            sparse_mla_prefill_call(a, torch, dev) if a.kernel == "sparse-mla-prefill" else
             prefill_indexer_call(a, torch, dev) if a.kernel == "prefill-indexer" else indexer_call(a, torch, dev))
     flush = dist_timing.l2_flush(a.flush_mib << 20)
     for _ in range(a.warmup):
@@ -520,8 +677,13 @@ def time_one(a, torch, dev, dist_timing):
         ak = version("amd_kernels")
     except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
         ak = f"unknown ({type(error).__name__})"
+    try:
+        from importlib.metadata import version
+        aiter_version = version("amd-aiter")
+    except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
+        aiter_version = f"unknown ({type(error).__name__})"
     return {**describe(a), "timing": timing,
-            "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak,
+            "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak, "aiter": aiter_version,
                         "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
             **dist_timing.samples_us(samples)}
 
@@ -532,7 +694,7 @@ def main(argv=None):
     object itself), which numerics/range_compare.py reads whatever the file's suffix."""
     a = parse_args(argv)
     os.environ.update(cache_env(a.cache_dir))
-    if a.kernel == "prefill-indexer":
+    if a.kernel in ("prefill-indexer", "sparse-mla-prefill"):
         os.environ.update(aiter_private_dirs(a.cache_dir))
     sys.path.insert(0, PROFILING)
     import dist_timing
