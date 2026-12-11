@@ -94,7 +94,9 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=296
 ```
 
 `--rows ROWS.csv OUT.json [OUT.json ...]` writes one CSV row per profile x routing x mode x tokens x
-candidate x repetition (the repetition's max-over-ranks median, min and max over its calls, per-rank medians),
+candidate x repetition (the repetition's max-over-ranks median, min and max over its calls, per-rank medians
+and their slowest/fastest ratio `per_rank_spread`; for `--routing counts` also `count_layer`, `count_kind` and
+`placement_sha256`, `none` without `--placement`, which key one layer's load across plans),
 from output JSONs of any version, so `numerics/range_compare.py summarize` gives the median and range
 over repetitions (add `candidate` to `--key` for a candidate sweep, and `--where candidate=NAME` to
 pull one candidate's summary for `compare`); `--summary` prints a markdown table of one JSON.

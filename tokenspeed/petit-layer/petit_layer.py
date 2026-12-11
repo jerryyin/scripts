@@ -70,7 +70,8 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "distinct_local_experts", "distinct_local_experts_max",
               "prep_ms", "s1_ms", "s2_ms", "comb_ms", "post_ms", "marked_call_ms", "marker_cost_ms",
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
-              "closure_ratio", "petit_switches", "post", "stage2_tile")
+              "closure_ratio", "petit_switches", "post", "stage2_tile",
+              "count_layer", "count_kind", "placement_sha256", "per_rank_spread")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
@@ -142,8 +143,26 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     **expert_columns(r), **stage_columns(r.get("stages_ms", {}).get(mode), k),
                     "petit_switches": run_label(record.get("petit_switches", {}), args.get("stage2_tile", "petit"),
                                                 args.get("post") or "none"),
-                    "post": (args.get("post") or "none").removeprefix("fused-")})
+                    "post": (args.get("post") or "none").removeprefix("fused-"),
+                    **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"])})
     return rows
+
+
+def counts_columns(record: dict) -> dict:
+    """--routing counts runs: the recorded layer, the step kind drawn and the SHA-256 of the --placement plan
+    ("none" without one), so range_compare.py can key a layer's load across placements (summarize --key
+    count_layer,count_kind,mode,tokens_per_gpu --where placement_sha256=SHA); '' for other routings."""
+    args = record["args"]
+    if args.get("routing") != "counts":
+        return {"count_layer": "", "count_kind": "", "placement_sha256": ""}
+    plan = (record.get("routing_inputs") or {}).get("placement") or {}
+    return {"count_layer": args.get("count_layer"), "count_kind": args.get("count_kind") or "all",
+            "placement_sha256": next(iter(plan.values()), "none") if args.get("placement") else "none"}
+
+
+def rank_spread(per_rank: list) -> float | str:
+    """Slowest over fastest rank's median time of one repetition ('' when a rank has none)."""
+    return max(per_rank) / min(per_rank) if per_rank and min(per_rank) > 0 else ""
 
 
 def expert_columns(result: dict) -> dict:
