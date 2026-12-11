@@ -797,6 +797,20 @@ def test_parts_at_neighbour_rule():
         "dense projections", "shared expert", "shared expert", "shared expert", "dense projections"]
 
 
+def test_parts_between_rule():
+    """A rule's "between" markers: a generic kernel is the router only where the nearest marker before it is the top-k
+    and the nearest after it the dispatch, however many other launches interleave; before any top-k, after the
+    dispatch, before a second top-k or with no dispatch after it, it keeps the next rule's part."""
+    spec = {"classifier": "symbol", "parts": [
+        {"part": "router", "kernel": "^x$", "between": {"after": "^topk$", "before": "^quant$|^stage1$"}},
+        {"part": "glue", "kernel": "^x$"}], "rows": [], "default": "other"}
+    rules, default, _ = kc.load_parts(spec)
+    names = ["x", "topk", "x", "aux", "x", "quant", "x", "topk", "x", "topk", "aux", "x", "stage1", "x", "topk", "x"]
+    rows = [dict(kernel=k, component="symbol only") for k in names]
+    got = [r["part"] for r in kc.assign_parts(rows, rules, default) if r["kernel"] == "x"]
+    assert got == ["glue", "router", "router", "glue", "glue", "router", "glue", "glue"]
+
+
 def test_trace_attribution():
     """Decode share = decode-only + prefill-carrying steps x the mean decode-only step's part; prefill share the rest."""
     ag = {"output_tokens": 1000.0, "prefill_tokens": 0.0, "trace_work": {"prefill_tokens": 2000.0},
@@ -1264,6 +1278,54 @@ def test_ts_dp8ep8_parts_selected_attention_by_name():
         others = [(r["component"], r["part"]) for r in rows if r["kernel"] not in names]
         assert others == [x for x, r in zip(reference, parts(SELECTED_DEFAULT)) if r["kernel"] not in names], attention
         assert "other" not in [r["part"] for r in rows]
+
+
+# One decode-only round of r2-trace2's traced start (TokenSpeed d7f09666 with --init-expert-location, DP8EP8 Gluon Petit,
+# AgentX C=1024; its kept rocprofv3 trace 269772_kernel_trace.csv.gz, SHA-256
+# 9e5f393036b3a1f82ae26b7f9184765c6c66e31c03953361846b2b7dacabdbf6), cut to its samples: the round's preparation (with
+# the prep's clamp), _mhc_init_kernel and target layer 0 through its MoE (router GEMM, top-k, the placement map's clamp,
+# int-to-long copy and gather, the shared expert's launches interleaved, Petit's dispatch, experts and combine), the stop
+# conditions and the DSpark draft's clamp, one draft MoE (top-k to dispatch, no map) and the draft tail's clamps, and the
+# next round's opening launch: its header and data lines (1-based after the header, the file's dispatch order) 432108,
+# 432110-432111, 432130-432132, 432134-432135, 432137-432173, 433714-433721, 433755-433757, 433762-433763,
+# 433855-433859, 433861 and 433872, verbatim
+PLACEMENT_FIXTURE = os.path.join(HERE, "fixtures", "placement-map-gather", "269772_kernel_trace.csv")
+
+
+def test_ts_dp8ep8_placement_map_gather_is_router():
+    """parts-ts-dp8ep8.json on a traced round of a static expert placement: the map from the router's ids to the rank's
+    dispatch ids (DeepseekV4MoE's partial_logical_to_rank_dispatch_physical_map[topk_ids], clamped: three PyTorch
+    launches) is router, where the layer state machine alone booked it by position as indexer+topk; only those three
+    launches change part, the same symbols in the prep and the draft keep theirs (no top-k-to-dispatch stretch holds
+    them), and no kernel is "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    without = dict(spec, parts=[r for r in spec["parts"] if "between" not in r])
+    [rule] = [r for r in spec["parts"] if "between" in r]
+
+    def step(s):
+        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([PLACEMENT_FIXTURE]), s, min_steps=1)[0]
+        [st] = ss
+        assert st["type"] == "decode-only"
+        return st["rows"]
+
+    rows, old = step(spec), step(without)
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    short = [re.search(r"launch_clamp_scalar|converting_copy_kernel_cuda<int, long>|index_kernel_impl", rows[i]["kernel"])
+             for i in moved]
+    assert [m.group(0) if m else rows[i]["kernel"] for m, i in zip(short, moved)] == [
+        "launch_clamp_scalar", "converting_copy_kernel_cuda<int, long>", "index_kernel_impl"]
+    assert {old[i]["part"] for i in moved} == {"indexer+topk"} and {rows[i]["part"] for i in moved} == {"router"}
+    assert rows[moved[0] - 1]["kernel"] == "_sqrt_softplus_topk_kernel" and {rows[i]["layer"] for i in moved} == {0}
+    assert rows[moved[-1] + 2]["kernel"] == "MegaMoEQuantizeMxFp4Kernel"  # the shared expert's quantize in between
+    rx = re.compile(rule["kernel"])
+    after, before = re.compile(rule["between"]["after"]), re.compile(rule["between"]["before"])
+    outside = [i for i, r in enumerate(rows) if rx.search(r["kernel"]) and i not in moved]
+    assert [rows[i]["part"] for i in outside] == ["glue", "DSpark draft", "DSpark draft", "DSpark draft"]
+    assert not any(kc._between(rows, i, after, before) for i in outside)
+    assert "other" not in {r["part"] for r in rows}
+    router = sum(r["dur_us"] for r in rows if r["part"] == "router") - sum(r["dur_us"] for r in old if r["part"] == "router")
+    assert router == pytest.approx(8.0 + 5.641 + 5.96)
 
 
 def test_step_type_shape_min():
