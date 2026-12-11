@@ -369,17 +369,22 @@
 #                          (--port + rand(100, 1000)) stays the engine's. Named dist_init_addr in variant only
 #   Expert-placement variants (toolkit port only; the Gluon Petit layouts, whose DeepSeek V4.1 MoE takes a static
 #   permutation of its 384 experts over the EP ranks: TokenSpeed "feat(dsv41): serve a static expert permutation
-#   under Gluon Petit" and "feat(moe): count a rank's own routed rows for an expert-owned exchange" (0e7a94d2 and
-#   e15d3914 on users/jerryyin/dsv41-mi355-c64-384); a TokenSpeed without them refuses either flag set for DeepSeek
-#   V4). Applied last; off (the default) adds no flag, so the argv, env and variant_id are unchanged; a set value is
-#   named at the end of variant and variant_id:
+#   under Gluon Petit" and "feat(moe): count the expert load of decode-only and prefill-carrying steps apart" on
+#   users/jerryyin/dsv41-dep8-top3 (on users/jerryyin/dsv41-mi355-c64-384, the earlier "serve a static expert
+#   permutation under Gluon Petit" and "count a rank's own routed rows for an expert-owned exchange"); a TokenSpeed
+#   without them refuses either flag set under Gluon Petit). Applied last; off (the default) adds no flag, so the
+#   argv, env and variant_id are unchanged; a set value is named at the end of variant and variant_id:
 #   RECIPE_EXPERT_LOAD_RECORD off (default) | on -> --expert-distribution-recorder-mode stat (per-layer, per-expert
 #                          routed-row counters; an EXPERT_LOAD profile, the gateway's POST /start_profile
 #                          {"activities": ["EXPERT_LOAD"], "output_dir": DIR} then /stop_profile, writes one
-#                          *.expert-load.pt a rank). Named expert_load_record=on
+#                          *.expert-load.pt a rank; with the step-kind commit each record also holds the
+#                          counts of decode-only and prefill-carrying steps apart, logical_count_by_step_kind,
+#                          and a DSpark draft's record goes beside it as *.draft-expert-load.pt). Named
+#                          expert_load_record=on
 #   RECIPE_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-expert-location FILE.pt: a pinned permutation
 #                          (physical_to_logical_map, `tokenspeed expert-placement --records DIR --algorithm
-#                          deepseek_refined --out FILE.pt`). Named expert_placement=sha256:<the file's SHA-256>
+#                          vector_lpt --objectives 2d --out FILE.pt`, decode and prefill load as two objectives;
+#                          deepseek_refined plans the total). Named expert_placement=sha256:<the file's SHA-256>
 #                          (the path is per host)
 #                          Either adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
 #                          placement and DeepSeek V4 takes static only), all after --ep-size's value; refused unless the
