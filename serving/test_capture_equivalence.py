@@ -188,8 +188,10 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                 if verdict == "same":
                     self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
-            self.assertEqual(len(obs), 4 * (21 + 7))  # 21 observability records and 7 of the prefill cap a layout
+            # 21 observability records, 7 of the prefill cap and 3 of the Engram storage variant a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 3))
             self.assertEqual(sum("-obs-cap-" in n for n in obs), 4 * 7)
+            self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 3)
             self.assertEqual(set(compare(tmp / "a", tmp / "b", *obs)[1].values()), {"only-b"})
 
 
