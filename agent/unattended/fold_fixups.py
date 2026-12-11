@@ -34,6 +34,17 @@ fold_fixups.py fold REPO BASE
     The whole fold of REPO's current branch: refuse a dirty worktree or a rebase in progress, run
     `git rebase -i --autosquash BASE` with this file as the sequence editor (stops at a conflict, exit 1),
     then `check REPO BASE OLD HEAD` with OLD the branch's head before the rebase.
+fold_fixups.py mark REPO BASE OLD BRANCH FIX=TARGET [FIX=TARGET...]
+    Mark plain fix commits as fixups, for a fix committed without "fixup!": write a new branch BRANCH (refused
+    when it exists, the current branch included; HEAD, the index and the worktree are not touched) holding
+    BASE..OLD with each FIX's message reworded to "fixup! <TARGET's subject>", a blank line, then FIX's whole
+    message (its subject kept in the body, its trailers last). Only messages change: every commit keeps its tree
+    and its author and committer (name, e-mail, date), the commits before the first FIX keep their hashes, the
+    later ones get new parents. Refused (exit 1, nothing written): a FIX or TARGET not in BASE..OLD, a merge in
+    BASE..OLD, a FIX or TARGET that is already a fixup! or amend!, a FIX at or before its TARGET, a FIX named
+    twice, and a TARGET whose subject the new fixup! subject would also match on another commit of BASE..OLD
+    (targets). Prints the map (old commit, new commit, tree equal, subject) and the new branch's head; fold it
+    with `fold` on a checkout of BRANCH.
 
 A fixup! commit targets the commit whose subject is its own with every leading "fixup! " and "amend! " removed, or
 starts with it (target_subject, targets), as git's autosquash places it. Tests: test_fold_fixups.py (a scratch
@@ -321,6 +332,71 @@ def fold(repo, base):
     return check(repo, base, old, "HEAD")
 
 
+def mark(repo, base, old, branch, pairs):
+    def refuse(why):
+        print(f"mark: {why}; nothing written", file=sys.stderr)
+        return 1
+    if subprocess.run(["git", "-C", repo, "check-ref-format", "--branch", branch], capture_output=True).returncode:
+        return refuse(f"{branch!r} is not a branch name")
+    if subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                      capture_output=True).returncode == 0:
+        return refuse(f"branch {branch} exists (mark writes a new branch, never an existing or the current one)")
+    oc = commits(repo, base, old)
+    pos = {c["h"]: i for i, c in enumerate(oc)}
+    if any(len(c["parents"]) != 1 for c in oc):
+        return refuse("BASE..OLD holds a merge")
+    rew = {}
+    for pair in pairs:
+        fix, sep, target = pair.partition("=")
+        if not sep or not fix or not target:
+            return refuse(f"{pair!r} is not FIX=TARGET")
+        r = [subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", f"{x}^{{commit}}"], capture_output=True,
+                            text=True).stdout.strip() for x in (fix, target)]
+        for name, h in zip((fix, target), r):
+            if h not in pos:
+                return refuse(f"{name} is not a commit of {base}..{old}")
+        f, t = (oc[pos[h]] for h in r)
+        if is_fixup(f["s"]) or is_fixup(t["s"]):
+            return refuse(f"{f['h'] if is_fixup(f['s']) else t['h']} is already a fixup! or amend! commit")
+        if pos[f["h"]] <= pos[t["h"]]:
+            return refuse(f"fix {f['h']} is not after its target {t['h']}")
+        if f["h"] in rew:
+            return refuse(f"fix {f['h']} named twice")
+        rew[f["h"]] = (t, "fixup! " + t["s"])
+    for h, (t, subject) in rew.items():
+        hit = [c["h"] for c in oc if c["h"] not in rew and not is_fixup(c["s"]) and targets({"s": subject}, c)]
+        if hit != [t["h"]]:
+            return refuse(f"'{subject}' would target {', '.join(hit)}, not only {t['h']}")
+    first = min(pos[h] for h in rew)
+    parent = oc[first - 1]["h"] if first else git("rev-parse", f"{oc[0]['h']}^", repo=repo).strip()
+    rows, new_head = [], parent
+    for i, c in enumerate(oc):
+        if i < first:
+            new_head = c["h"]
+            rows.append((c, c["h"], c["s"]))
+            continue
+        msg = (rew[c["h"]][1] + "\n\n" + c["b"]) if c["h"] in rew else c["b"]
+        who = git("log", "-1", "--date=raw", "--format=%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd", c["h"], repo=repo)
+        an, ae, ad, cn, ce, cd = who.rstrip("\n").split("\x00")
+        env = dict(os.environ, GIT_AUTHOR_NAME=an, GIT_AUTHOR_EMAIL=ae, GIT_AUTHOR_DATE=ad, GIT_COMMITTER_NAME=cn,
+                   GIT_COMMITTER_EMAIL=ce, GIT_COMMITTER_DATE=cd)
+        new_head = subprocess.run(["git", "-C", repo, "commit-tree", c["t"], "-p", new_head, "-F", "-"], input=msg,
+                                  text=True, capture_output=True, check=True, env=env).stdout.strip()
+        rows.append((c, new_head, msg.split("\n", 1)[0]))
+    nc = commits(repo, base, new_head)
+    bad = [c["h"] for c, n in zip(oc, nc) if c["t"] != n["t"]] + ([] if len(nc) == len(oc) else ["count"])
+    if bad:
+        return refuse(f"the reworded commits' trees differ ({bad}); not writing {branch}")
+    git("branch", branch, new_head, repo=repo)
+    print(f"mark: branch {branch} at {new_head} (old {git('rev-parse', old, repo=repo).strip()}), "
+          f"{len(rew)} commit(s) marked, {len(oc) - first} rewritten, {first} kept")
+    print("\n| old commit | new commit | tree | subject |\n|---|---|---|---|")
+    for c, n, subject in rows:
+        shown = subject if subject == c["s"] else f"{c['s']} -> {subject}"
+        print(f"| `{c['h']}` | `{n}` | equal | {shown[:160].replace('|', '/')} |")
+    return 0
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[:1] == ["seq-editor"] and len(a) == 2:
@@ -333,5 +409,7 @@ if __name__ == "__main__":
         sys.exit(heads(a[1], a[2], a[3], a[4], a[5:]))
     elif a[:1] == ["fold"] and len(a) == 3:
         sys.exit(fold(*a[1:]))
+    elif a[:1] == ["mark"] and len(a) >= 6:
+        sys.exit(mark(a[1], a[2], a[3], a[4], a[5:]))
     else:
         sys.exit(__doc__)
