@@ -16,10 +16,10 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 PORT = HERE / "manage_server.py"
@@ -27,6 +27,24 @@ AMD = os.environ.get("AMD_TRACKING_ROOT")
 GB = 10**9
 # DeepSeek-V4.1-Flash-1017's Engram tables (model.safetensors shard headers): layer 1 and layer 14
 ROWS = {"layers.1.engram.embed": 384006168, "layers.14.engram.embed": 384016682}
+
+
+class FakeClock:
+    """A stand-in for the time module of a polling loop: monotonic() reads the fake time, sleep(s) advances it by s
+    and then runs each event whose time has come, once, in the caller's thread. Times and steps are binary
+    fractions, so the sums are exact."""
+
+    def __init__(self, events: dict) -> None:
+        self.now, self.sleeps, self.events = 0.0, [], dict(events)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+        for at in sorted(t for t in self.events if t <= self.now):
+            self.events.pop(at)()
 
 
 def load_port():
@@ -299,6 +317,10 @@ class HostMemoryTest(unittest.TestCase):
         self.assertIn(zone["utc_offset"], ("-05:00", "-04:00"))
 
     def test_stop_waits_until_our_kfd_pid_frees_its_vram(self) -> None:
+        # The wait runs on a fake clock (wait_vram_released's time.monotonic and time.sleep): the server frees its
+        # VRAM when the clock reaches 1 s, written between two polls in the polling thread. A thread's timer and
+        # wall-clock bounds made this timing-sensitive under load: the release came late, or a poll read vram_1006
+        # between the timer's truncate and write (released None, "ValueError: invalid literal for int()").
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
             topology, processes = tmp / "topology", tmp / "processes"
@@ -309,17 +331,22 @@ class HostMemoryTest(unittest.TestCase):
             state = {"gpu_ids": [6], "gpu_count": 8, "gpu_topology_root": str(topology),
                      "gpu_process_root": str(processes), "proc_root": str(tmp)}
             own = {"pids": {"4242": {"6": 279 * GB}}, "own": {"4242": 1}}
-            timer = threading.Timer(1.0, lambda: (kfd / "vram_1006").write_text("0\n"))
-            timer.start()
-            started = time.monotonic()
-            record = self.m.wait_vram_released(state, own, 10.0, poll=0.1)
-            timer.join()
+            clock = FakeClock({1.0: lambda: (kfd / "vram_1006").write_text("0\n")})
+            with mock.patch.object(self.m, "time", clock):
+                record = self.m.wait_vram_released(state, own, 10.0, poll=0.25)
             self.assertTrue(record["released"])
-            self.assertGreaterEqual(record["waited_seconds"], 0.9)
-            self.assertLess(time.monotonic() - started, 5)
+            # polled at 0, 0.25, 0.5 and 0.75 s with the VRAM held, saw it free at the first poll after 1 s and
+            # stopped there, well inside the 10 s bound
+            self.assertEqual(record["waited_seconds"], 1.0)
+            self.assertEqual(clock.sleeps, [0.25] * 4)
+            self.assertEqual(record["left"], {})
             (kfd / "vram_1006").write_text(f"{279 * GB}\n")
-            record = self.m.wait_vram_released(state, own, 0.3, poll=0.1)
+            clock = FakeClock({})
+            with mock.patch.object(self.m, "time", clock):
+                record = self.m.wait_vram_released(state, own, 0.75, poll=0.25)
             self.assertFalse(record["released"])
+            self.assertEqual(record["waited_seconds"], 0.75)  # gave up at the bound, not before
+            self.assertEqual(clock.sleeps, [0.25] * 3)
             self.assertEqual(record["left"], {"4242": {"6": 279 * GB}})
 
     def test_a_configuration_carries_the_need(self) -> None:
