@@ -62,7 +62,9 @@ profiling/
   kernel's decode grid with its prefill grid. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
   every rank's analysed steps, its dispatches (and per rank-step), total time, per-dispatch duration
   distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
-  VGPRs, LDS), sorted by total time: two engines' kernels side by side. `--queue-stats` writes `queue_stats.csv`
+  VGPRs, LDS; `grid_wg_total` the workgroups of every dispatch with a geometry and `ns_per_wg` their time per
+  workgroup, e.g. ns per query token of a kernel launching one workgroup a token), sorted by total time: two
+  engines' kernels side by side. `--queue-stats` writes `queue_stats.csv`
   (per rank, hardware queue and category over the analysed steps: dispatches and total us; the queue is rocprofv3's
   `Queue_Id`, a Chrome trace's kernel `args.stream`) and a report section with each rank's queue count and, per
   category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one hardware queue or
