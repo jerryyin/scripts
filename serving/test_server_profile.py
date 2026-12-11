@@ -108,8 +108,12 @@ def test_start_and_stop_through_a_partial_success_gateway(tmp_path) -> None:
                 Path(calls[0][1]["output_dir"], "p-DP0.expert-load.pt").write_bytes(b"x")
             self.send_response(206)
             self.end_headers()
+            # the gateway's body for 8 DP workers (each failure repeats the message for 8 ranks) is ~13 KB,
+            # longer than the record keeps: the call is judged on the whole body
+            failed = [{"worker": f"w@{i}", "error": " | ".join([f"Profiling is {dup}. Call it first."] * 8)}
+                      for i in range(2, 9)] * 8
             self.wfile.write(json.dumps({"status": "partial_success", "successful": ["w@1"],
-                                         "failed": [{"worker": "w@2", "error": f"Profiling is {dup}."}]}).encode())
+                                         "failed": failed}).encode())
 
         def log_message(self, *a):
             pass
@@ -124,3 +128,4 @@ def test_start_and_stop_through_a_partial_success_gateway(tmp_path) -> None:
         srv.shutdown()
     assert start["ok"] and start["partial"] and stop["ok"] and stop["partial"]
     assert stop["files"] == ["p-DP0.expert-load.pt"]
+    assert stop["response_bytes"] > server_profile.RECORD_BODY_BYTES == len(stop["response"])
