@@ -67,3 +67,20 @@ def test_cache_dir_points_every_cache_below_it(tmp_path) -> None:
     assert all(v.startswith(str(tmp_path)) for v in env.values())
     assert set(env) == {"HOME", "XDG_CACHE_HOME", "FLYDSL_AUTOTUNE_CACHE_DIR", "TRITON_CACHE_DIR"}
     assert bench.cache_env(None) == {}
+
+
+def test_live_and_launched_rows_and_swa_only() -> None:
+    a = bench.parse_args(["sparse-mla", "--requests", "90", "--live-rows", "539", "--launched-rows", "676"])
+    L = a.layout
+    assert (L["rows"], L["live_rows"]) == (676, 539) and L["q_bytes"] == 676 * 64 * 512
+    assert L["main_indices"] == 539 * 128 and L["extra_indices"] == 539 * 512
+    L0 = bench.parse_args(["sparse-mla", "--requests", "43", "--live-rows", "256", "--launched-rows", "256",
+                           "--ratio", "0"]).layout
+    assert (L0["rows"], L0["live_rows"], L0["history_rows"], L0["extra_cache_pages"]) == (256, 256, 0, 0)
+    assert L0["main_indices"] == 256 * 128 and L0["extra_indices"] == 0
+    assert bench.served_rows(90, 6) == (540, 540) and bench.served_rows(90, 6, 539) == (539, 540)
+    assert bench.case_name(a) == "r2-l539-q676" and bench.case_name(bench.parse_args(["sparse-mla"])) == "r2-l498-q498"
+    for argv in (["--requests", "90", "--live-rows", "534"], ["--requests", "90", "--live-rows", "541"],
+                 ["--requests", "90", "--live-rows", "539", "--launched-rows", "538"], ["--ratio", "-1"]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(["sparse-mla", *argv])
