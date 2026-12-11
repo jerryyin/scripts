@@ -558,6 +558,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     acceptance.add_argument("--inferencex", type=Path, required=True, help="InferenceX checkout")
     acceptance.add_argument("--engine", default="tokenspeed", help="InferenceX spec_decode READERS key")
     acceptance.add_argument("--output", type=Path, required=True)
+    pin = subparsers.add_parser(
+        "infx-dataset-pin",
+        help="fetch an infx-agentic client's trace corpus at a commit and point the cache's main at it",
+    )
+    pin.add_argument("--inferencex", type=Path, required=True, help="InferenceX checkout")
+    pin.add_argument("--revision", required=True, help="the corpus's full 40-hex commit")
+    pin.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.fast_warmup_measure:
         measured = {step["name"] for step in args.steps if step["measure"]}
@@ -3073,6 +3080,7 @@ INFX_AGENTIC_FIELDS = {
     "dp_attention",
     "spec_decoding",
     "env",
+    "dataset_revision",
 }
 SMOKE_TIMEOUT_SECONDS = 120  # a smoke client's curl -m without its own timeout_seconds
 # Matrix prompt sources: run_evalscope_matrix.py's random-token prompts (the canonical workload of
@@ -3280,8 +3288,12 @@ def load_serving_config(path: Path) -> dict:
         if client["kind"] == "smoke" and not (isinstance(timeout, int) and timeout > 0):
             raise ValueError(f"{path}: {client['name']}: timeout_seconds is a positive integer")
         revision = client.get("dataset_revision")
-        if revision is not None and (client["kind"] != "gsm8k" or not re.fullmatch(r"[0-9a-f]{40}", str(revision))):
-            raise ValueError(f"{path}: {client['name']}: dataset_revision is a gsm8k client's full 40-hex dataset commit")
+        if revision is not None and (
+            client["kind"] not in ("gsm8k", "infx-agentic") or not re.fullmatch(r"[0-9a-f]{40}", str(revision))
+        ):
+            raise ValueError(
+                f"{path}: {client['name']}: dataset_revision is a gsm8k or infx-agentic client's full 40-hex dataset commit"
+            )
         if client["kind"] in ("matrix", "gsm8k") and not client.get("measure", True):
             raise ValueError(f"{path}: {client['name']}: matrix and gsm8k clients are measured")
     return config
@@ -3332,6 +3344,11 @@ def infx_agentic_command(
     (infx/bench/agentic/venv.py Runtime.active). The job instead runs the client in the python3 that runs
     this script, with agentx-harness installed into it: AIPERF_RUNTIME_DIR/venv/bin holds links named
     python, agentx and hf to those executables, and the runner is started through that python link.
+
+    With the client's "dataset_revision" the trace corpus is read at that commit: `infx-dataset-pin` first
+    fetches it into the job's Hugging Face cache and points the cache's `main` at it (<name>.dataset.json
+    records it), and the client runs with HF_HUB_OFFLINE=1, so InferenceX's `hf download` and AIPerf's
+    loader, which both read `main`, read that commit. Without it they read the Hub's `main` of the day.
     """
     runtime = out / "runtime"
     env = {
@@ -3372,9 +3389,18 @@ def infx_agentic_command(
         for tool in ("agentx", "hf")
     )
     assignments = " ".join(f"{name}={q(value)}" for name, value in sorted(env.items()))
+    pin = offline = ""
+    revision = client.get("dataset_revision")
+    if revision:
+        pin = (
+            f"env {assignments} {q(sys.executable)} {q(str(Path(__file__).resolve()))} infx-dataset-pin"
+            f" --inferencex {q(str(inferencex))} --revision {revision}"
+            f" --output {q(str(out / (client['name'] + '.dataset.json')))} && "
+        )
+        offline = " HF_HUB_OFFLINE=1"
     command = (
-        f"mkdir -p {q(str(venv_bin))} && {links} && cd {q(str(inferencex / 'inferencex-e2e'))} && "
-        f'env {assignments} AIPERF_SERVER_URL="$SERVER_BASE_URL" '
+        f"mkdir -p {q(str(venv_bin))} && {links} && cd {q(str(inferencex / 'inferencex-e2e'))} && {pin}"
+        f'env {assignments}{offline} AIPERF_SERVER_URL="$SERVER_BASE_URL" '
         f"{q(str(venv_bin / 'python'))} -m infx.bench agentic"
     )
     if metrics_url:
@@ -3385,6 +3411,46 @@ def infx_agentic_command(
             f" --engine {q(env['FRAMEWORK'])} --output {q(str(out / (client['name'] + '.acceptance.json')))}"
         )
     return command, env
+
+
+def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | None = None) -> dict:
+    """Fetch the AgentX trace corpus an infx-agentic client replays at `revision` into the Hugging Face cache
+    in use and point that cache's `main` at it, so a client run with HF_HUB_OFFLINE=1 reads that commit.
+
+    The corpus is InferenceX's choice for MODEL_PREFIX and WEKA_LOADER_OVERRIDE (infx/bench/agentic/traces.py
+    resolve, imported from the checkout). A cache whose `main` already names another commit is refused rather
+    than rewritten (a shared cache: give the job its own HF_HOME). Raises ValueError with the reason.
+    """
+    from huggingface_hub import constants, snapshot_download
+
+    environ = os.environ if environ is None else environ
+    sys.path.insert(0, str(inferencex / "inferencex-e2e"))
+    try:
+        from infx.bench.agentic import traces
+    finally:
+        sys.path.pop(0)
+    loader, dataset = traces.resolve(environ.get("MODEL_PREFIX", ""), environ.get("WEKA_LOADER_OVERRIDE") or None)
+    # online the download completes the snapshot; under HF_HUB_OFFLINE only a cached one is read
+    try:
+        snapshot = Path(snapshot_download(dataset, repo_type="dataset", revision=revision,
+                                          local_files_only=constants.HF_HUB_OFFLINE))
+    except Exception as error:  # the hub's errors (not found, offline, network) as one refusal
+        raise ValueError(f"{dataset} at {revision}: {type(error).__name__}: {error}") from None
+    main = snapshot.parent.parent / "refs" / "main"
+    held = main.read_text().strip() if main.is_file() else None
+    if held is None:
+        main.parent.mkdir(parents=True, exist_ok=True)
+        main.write_text(revision)
+    elif held != revision:
+        raise ValueError(
+            f"{dataset}: the cache's main ({main}) names {held}, not {revision}; "
+            "run the client with its own HF_HOME"
+        )
+    offline = Path(snapshot_download(dataset, repo_type="dataset", local_files_only=True))
+    if offline.name != revision:
+        raise ValueError(f"{dataset}: offline main resolves to {offline.name}, not {revision}")
+    return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
+            "snapshot": str(offline), "main_written": held is None}
 
 
 def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspeed") -> dict:
@@ -4099,7 +4165,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             argv += ["--client-max-seconds", f"{name}={cut_by_measure[name]:g}"]
         entry = {"name": name, "kind": kind, "measured": kind in ("matrix", "gsm8k", "infx-agentic")}
         if kind == "infx-agentic":
-            entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env)
+            entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env,
+                         dataset_revision=client.get("dataset_revision"))
         if kind == "gsm8k":
             entry["dataset_dir"] = str(gsm8k_dataset_dir(gsm8k_temp))
             entry["dataset_revision"] = client.get("dataset_revision", GSM8K_DATASET_REVISION)
@@ -4375,6 +4442,13 @@ def main() -> None:
         result = guard_server(args)
     elif args.command == "status":
         result = server_status(args)
+    elif args.command == "infx-dataset-pin":
+        try:
+            result = infx_dataset_pin(args.inferencex.resolve(), args.revision)
+        except ValueError as error:
+            print(f"infx-dataset-pin: {error}", file=sys.stderr)
+            raise SystemExit(4) from None
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     elif args.command == "infx-acceptance":
         result = infx_acceptance(args.result_dir.resolve(), args.inferencex.resolve(), args.engine)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
