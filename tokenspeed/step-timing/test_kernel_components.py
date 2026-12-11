@@ -1643,6 +1643,61 @@ def test_compare_verdict_spread_se():
     assert row_a.endswith("**changed** |")
 
 
+def test_excess_units_fixed_basis():
+    """--excess-units: each part's excess as (side - reference) ms per 1k of each kind with its window mean, SD and SE,
+    and the fixed-mix share at a basis: at the last side's own basis the fixed-mix share is compare_traces' excess
+    share; at another basis it is that excess re-weighted by the basis's work over the basis's rank time, not moved by
+    the side's other parts. The min_pp tolerance in ms per 1k is min_pp x rank time / tokens, scaled by F; a part above
+    it scaled to it keeps its decode / prefill split. compare_windows without a basis is unchanged."""
+    ref = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"a": 50.0, "b": 50.0}),
+                                               "prefill-carrying": (10, 200.0, {"a": 100.0, "b": 100.0})})])
+    w = lambda i, am, bm: (i, 1000.0, 1000.0, {"decode-only": (10, am + bm, {"a": am, "b": bm}),
+                                              "prefill-carrying": (10, 2 * am + bm, {"a": 2 * am, "b": bm})})
+    x = _windows_side([w(0, 100.0, 50.0), w(1, 120.0, 50.0)])
+    # the same part a, with b three times slower: a's per-1k excess is unchanged, its own-rank-time share falls
+    y = _windows_side([w(0, 100.0, 150.0), w(1, 120.0, 150.0)])
+    sides_x, sides_y = [("ref", ref), ("x", x)], [("ref", ref), ("y", y)]
+    cx, cy = kc.compare_traces(sides_x), kc.compare_traces(sides_y)
+    sx = cx["sides"][-1]
+    basis = (sx["out"], sx["pre_tok"], sx["wall"])
+    plain = kc.compare_windows(sides_x)
+    assert "fixed_mix_share" not in plain["parts"]["a"] and "fixed_mix_share" not in plain["parts"]["a"]["per_window"]["0"]
+    cwx, cwy = kc.compare_windows(sides_x, None, basis), kc.compare_windows(sides_y, None, basis)
+    assert cwx["parts"]["a"]["share"] == plain["parts"]["a"]["share"]
+    ux = kc.excess_units(cx, cwx, basis, min_pp=2.0, scales=(1.0, 0.5))
+    uy = kc.excess_units(cy, cwy, basis, min_pp=2.0, scales=(1.0, 0.5))
+    rx = {r["part"]: r for r in ux["rows"]}
+    ry = {r["part"]: r for r in uy["rows"]}
+    ax = {r["part"]: r for r in cx["rows"]}["a"]
+    ay = {r["part"]: r for r in cy["rows"]}["a"]
+    assert rx["a"]["units"]["fixed_mix_share"] == pytest.approx(ax["excess_share"])
+    # y's a: the same per-1k excess, so the same fixed-mix share at x's basis, while its own share is smaller
+    for k in kc.UNIT_KEYS:
+        assert ry["a"]["units"][k] == pytest.approx(rx["a"]["units"][k])
+    assert ay["excess_share"] < ax["excess_share"]
+    d = rx["a"]["units"]["decode_excess_ms_per_1k"]
+    assert d == pytest.approx(ax["x"]["decode_ms_per_1k_output"] - ax["ref"]["decode_ms_per_1k_output"])
+    # per window: the window's per-1k figure minus the reference's; SE = SD / sqrt(2)
+    pw = cwx["parts"]["a"]["per_window"]
+    win = rx["a"]["window"]["decode_excess_ms_per_1k"]
+    vals = [pw["0"]["decode_excess_ms_per_1k"], pw["1"]["decode_excess_ms_per_1k"]]
+    assert win["mean"] == pytest.approx(sum(vals) / 2) and win["sd"] == pytest.approx(abs(vals[1] - vals[0]) / 2)
+    assert win["se"] == pytest.approx(win["sd"] / 2 ** 0.5)
+    t = ux["tolerance"]
+    assert t[1.0]["decode_ms_per_1k"] == pytest.approx(0.02 * sx["wall"] / sx["out"] * 1e3)
+    assert t[0.5]["prefill_ms_per_1k"] == pytest.approx(0.5 * 0.02 * sx["wall"] / sx["pre_tok"] * 1e3)
+    a = rx["a"]["at_tolerance"]
+    fm = rx["a"]["units"]["fixed_mix_share"]
+    assert fm > 0.02
+    assert a["decode_excess_ms_per_1k"] == pytest.approx(d * 0.02 / fm)
+    assert a["decode_target_ms_per_1k"] == pytest.approx(ax["ref"]["decode_ms_per_1k_output"] + d * 0.02 / fm)
+    assert (a["decode_excess_ms_per_1k"] * basis[0] + a["prefill_excess_ms_per_1k"] * basis[1]) / 1e3 / basis[2] == pytest.approx(0.02)
+    tot = rx[kc.TOTAL_ROW]["units"]["fixed_mix_share"]
+    assert tot == pytest.approx(sum(r["excess_share"] for r in cx["rows"]))
+    md = "\n".join(kc.excess_units_markdown(ux))
+    assert "fixed-mix share %" in md and "| 0.5000 |" in md and "last side decode target" in md
+
+
 def test_ts_dp8ep8_main_head_before_draft_norm():
     """TokenSpeed main (traced at 4bd8be75): the target's final norm is fused into its last mHC collapse, so the LM head,
     argmax, chain verify and _apply_stop_conditions_kernel run inside the target region and _reference_rmsnorm_kernel

@@ -69,7 +69,12 @@ the last side's full --trace-json one window at a time against the reference (co
 excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
 part of the last side holds or changed against side PREV (compare_verdict: |change| within max(window SD, range or, with
 --verdict-spread se, the standard error of the window mean = SD / sqrt(windows), --verdict-min-pp) and the same rank
-among the top three).
+among the top three). --excess-units (with --compare-windows) states each part's excess in units that do not move
+when other parts change (excess_units): the whole trace's and each window's (side - reference) decode ms per 1k output
+and prefill ms per 1k prefill tokens with their window mean, SD and SE, the "fixed-mix share" (that per-1k excess x a
+fixed basis's output and prefill tokens / the basis's rank time; --units-basis OUT,PRE,WALL_MS, default the last side's
+own), the --verdict-min-pp tolerance in ms per 1k of each kind at the basis, and that tolerance when the rank time per
+unit of work is --tolerance-scale F[,F] times the basis's (a share criterion's threshold in ms tightens with it).
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
 own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
@@ -2087,13 +2092,16 @@ def compare_markdown(cmp):
     return L
 
 
-def compare_windows(sides, groups=None):
+def compare_windows(sides, groups=None, units_basis=None):
     """--compare-windows: the last side's excess share per part in each of its aggregate's windows alone. The last
     side must be a full --trace-json (its "windows"); each window is re-aggregated (trace_aggregate, the same work
     source; client-log: AgentX output tokens and the log's computed prefill tokens of that window) and compared with the
     reference's whole aggregate (compare_traces). A window without a decode-only step has no decode / prefill split
     and is listed as skipped. Per part (and the total over every part): the per-window excess shares, their mean,
-    population SD, min, max and range: the window-to-window spread a whole-trace value is judged with."""
+    population SD, min, max and range: the window-to-window spread a whole-trace value is judged with. With
+    units_basis (out, pre_tok, wall_ms: excess_units' fixed basis) each window also carries decode_excess_ms_per_1k and
+    prefill_excess_ms_per_1k (the window side's per-1k figures minus the reference's whole ones) and fixed_mix_share
+    (those x the basis's tokens / 1e3 / the basis's wall), with their statistics; without it the result is unchanged."""
     label, res = sides[-1]
     ag0 = res.get("aggregate") or {}
     if "windows" not in res or not isinstance(res["windows"], list):
@@ -2112,8 +2120,12 @@ def compare_windows(sides, groups=None):
         used.append(w)
         cmp = compare_traces([sides[0], (f"{label}@{w}", {"aggregate": ag})], groups)
         tot = dict(share=0.0, decode_share=0.0, prefill_share=0.0)
+        if units_basis:
+            tot.update(decode_excess_ms_per_1k=0.0, prefill_excess_ms_per_1k=0.0, fixed_mix_share=0.0)
         for r in cmp["rows"]:
             e = r["excess_by_side"][f"{label}@{w}"]
+            if units_basis:
+                e = dict(e, **_units_excess(r[sides[0][0]], r[f"{label}@{w}"], units_basis))
             vals[r["part"]][w] = e
             for k in tot:
                 tot[k] += e[k] or 0.0
@@ -2125,12 +2137,112 @@ def compare_windows(sides, groups=None):
         m = sum(xs) / len(xs)
         return dict(n=len(xs), mean=m, sd=(sum((x - m) ** 2 for x in xs) / len(xs)) ** 0.5, min=min(xs), max=max(xs),
                     range=max(xs) - min(xs))
+    keys = ("share", "decode_share", "prefill_share") + (UNIT_KEYS if units_basis else ())
     parts = {}
     for p, byw in vals.items():
         parts[p] = dict(per_window={str(w): v for w, v in byw.items()},
-                        **{k: stats([v[k] for v in byw.values() if v[k] is not None])
-                           for k in ("share", "decode_share", "prefill_share")})
+                        **{k: stats([v[k] for v in byw.values() if v.get(k) is not None]) for k in keys})
     return dict(engine=label, reference=sides[0][0], windows=used, skipped=skipped, parts=parts)
+
+
+UNIT_KEYS = ("decode_excess_ms_per_1k", "prefill_excess_ms_per_1k", "fixed_mix_share")
+
+
+def _units_excess(ref, side, basis):
+    """ref, side: compare_traces' per-side cells of one part; basis (out, pre_tok, wall_ms): the per-1k excess of each
+    kind (side - ref; None where either side has no figure) and the fixed-mix share, that excess at the basis's work
+    over the basis's rank time."""
+    out, pre, wall = basis
+    d = (side["decode_ms_per_1k_output"] - ref["decode_ms_per_1k_output"]
+         if side["decode_ms_per_1k_output"] is not None and ref["decode_ms_per_1k_output"] is not None else None)
+    q = (side["prefill_ms_per_1k_prefill"] - ref["prefill_ms_per_1k_prefill"]
+         if side["prefill_ms_per_1k_prefill"] is not None and ref["prefill_ms_per_1k_prefill"] is not None else None)
+    return dict(decode_excess_ms_per_1k=d, prefill_excess_ms_per_1k=q,
+                fixed_mix_share=((d or 0.0) * out + (q or 0.0) * pre) / 1e3 / wall if wall else None)
+
+
+def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,)):
+    """--excess-units: per part (and the total) of the last side against the reference, in units that do not move
+    when other parts change: the whole trace's decode excess ms per 1k output tokens and prefill excess ms per 1k
+    computed prefill tokens (side - reference, compare_traces), their window mean, SD and SE (cw: compare_windows with
+    the same basis), and the fixed-mix share = (decode excess x basis output + prefill excess x basis prefill tokens) /
+    1e3 / basis rank time with its window SD and SE (pp of the basis's rank time). basis (out, pre_tok, wall_ms): the
+    work and rank time a criterion is fixed at (e.g. a baseline trace's). The tolerance min_pp of the basis's rank
+    time is min_pp/100 x wall / out x 1e3 ms per 1k output tokens if all of it is decode excess, or min_pp/100 x wall /
+    pre x 1e3 ms per 1k prefill tokens if all of it is prefill; scales: those two when the rank time per unit of work
+    is F x the basis's (a share criterion of min_pp at a smaller rank time is a smaller excess in ms)."""
+    ref, last = cmp["reference"], cmp["engine"]
+    out, pre, wall = basis
+    rows = []
+    for r in cmp["rows"] + [None]:
+        p = TOTAL_ROW if r is None else r["part"]
+        if r is None:
+            u = {k: sum((x["units"][k] or 0.0) for x in rows) for k in UNIT_KEYS}
+        else:
+            u = _units_excess(r[ref], r[last], basis)
+        st = (cw["parts"].get(p) or {}) if cw else {}
+        se = lambda k: (st[k]["sd"] / st[k]["n"] ** 0.5) if st.get(k) and st[k].get("sd") is not None and st[k]["n"] else None
+        # the part's excess scaled down to min_pp of the basis's rank time, its decode / prefill split kept, and the
+        # last side's per-1k figures that would put it there (reference + that excess)
+        k = (min_pp / 100.0 / u["fixed_mix_share"]) if u["fixed_mix_share"] and u["fixed_mix_share"] > min_pp / 100.0 else None
+        rf = None if r is None else r[ref]
+        at = dict(decode_excess_ms_per_1k=None if k is None or u["decode_excess_ms_per_1k"] is None else k * u["decode_excess_ms_per_1k"],
+                  prefill_excess_ms_per_1k=None if k is None or u["prefill_excess_ms_per_1k"] is None else k * u["prefill_excess_ms_per_1k"])
+        at.update(decode_target_ms_per_1k=None if rf is None or at["decode_excess_ms_per_1k"] is None
+                  else rf["decode_ms_per_1k_output"] + at["decode_excess_ms_per_1k"],
+                  prefill_target_ms_per_1k=None if rf is None or at["prefill_excess_ms_per_1k"] is None
+                  else rf["prefill_ms_per_1k_prefill"] + at["prefill_excess_ms_per_1k"])
+        rows.append(dict(part=p, units=u, at_tolerance=at, reference_decode_ms_per_1k=None if rf is None else rf["decode_ms_per_1k_output"],
+                         reference_prefill_ms_per_1k=None if rf is None else rf["prefill_ms_per_1k_prefill"],
+                         window={k_: dict(st.get(k_) or {}, se=se(k_)) for k_ in UNIT_KEYS}))
+    tol = {f: dict(decode_ms_per_1k=min_pp / 100.0 * wall * f / out * 1e3 if out else None,
+                   prefill_ms_per_1k=min_pp / 100.0 * wall * f / pre * 1e3 if pre else None,
+                   basis_gpu_ms=min_pp / 100.0 * wall * f) for f in scales}
+    rows[:-1] = sorted(rows[:-1], key=lambda x: -(x["units"]["fixed_mix_share"] or 0.0))
+    return dict(reference=ref, engine=last, basis=dict(out=out, pre_tok=pre, wall_ms=wall), min_pp=min_pp,
+                tolerance=tol, rows=rows)
+
+
+def excess_units_markdown(x):
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    b = x["basis"]
+    L = [f"{x['engine']} against {x['reference']} at a fixed basis: {b['out']:.0f} output tokens, {b['pre_tok']:.0f} "
+         f"computed prefill tokens, rank time {b['wall_ms']:.0f} ms; fixed-mix share = (decode excess x output + "
+         f"prefill excess x prefill tokens) / 1e3 / rank time; window SD population, SE = SD / sqrt(windows)", "",
+         "| part | decode excess ms/1k out | window mean | SD | SE | prefill excess ms/1k prefill | window mean | SD | SE "
+         "| fixed-mix share % | window mean % | SD (pp) | SE (pp) | decode excess / tolerance | prefill excess / tolerance |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    t1 = x["tolerance"].get(1.0) or next(iter(x["tolerance"].values()))
+    for r in x["rows"]:
+        u, w = r["units"], r["window"]
+        g = lambda k, s: w[k].get(s)
+        pc = lambda v: None if v is None else 100 * v
+        L.append(f"| {r['part']} | {f(u['decode_excess_ms_per_1k'])} | {f(g('decode_excess_ms_per_1k', 'mean'))} | "
+                 f"{f(g('decode_excess_ms_per_1k', 'sd'))} | {f(g('decode_excess_ms_per_1k', 'se'))} | "
+                 f"{f(u['prefill_excess_ms_per_1k'], 3)} | {f(g('prefill_excess_ms_per_1k', 'mean'), 3)} | "
+                 f"{f(g('prefill_excess_ms_per_1k', 'sd'), 3)} | {f(g('prefill_excess_ms_per_1k', 'se'), 3)} | "
+                 f"{f(pc(u['fixed_mix_share']))} | {f(pc(g('fixed_mix_share', 'mean')))} | "
+                 f"{f(pc(g('fixed_mix_share', 'sd')))} | {f(pc(g('fixed_mix_share', 'se')))} | "
+                 f"{f(None if u['decode_excess_ms_per_1k'] is None or not t1['decode_ms_per_1k'] else u['decode_excess_ms_per_1k'] / t1['decode_ms_per_1k'])} | "
+                 f"{f(None if u['prefill_excess_ms_per_1k'] is None or not t1['prefill_ms_per_1k'] else u['prefill_excess_ms_per_1k'] / t1['prefill_ms_per_1k'])} |")
+    L += ["", f"a part above {x['min_pp']} pp scaled to it, its decode / prefill split kept: the excess and the last side's "
+          f"per-1k figures (reference + excess) at the tolerance", "",
+          "| part | reference decode ms/1k out | decode excess at tolerance | last side decode target | reference prefill "
+          "ms/1k prefill | prefill excess at tolerance | last side prefill target |", "|---|---|---|---|---|---|---|"]
+    for r in x["rows"]:
+        a = r["at_tolerance"]
+        if a["decode_excess_ms_per_1k"] is None and a["prefill_excess_ms_per_1k"] is None or r["part"] == TOTAL_ROW:
+            continue
+        L.append(f"| {r['part']} | {f(r['reference_decode_ms_per_1k'])} | {f(a['decode_excess_ms_per_1k'])} | "
+                 f"{f(a['decode_target_ms_per_1k'])} | {f(r['reference_prefill_ms_per_1k'], 3)} | "
+                 f"{f(a['prefill_excess_ms_per_1k'], 3)} | {f(a['prefill_target_ms_per_1k'], 3)} |")
+    L += ["", f"tolerance {x['min_pp']} pp of the rank time, as excess at the basis's work (all decode or all prefill), "
+          f"when the rank time per unit of work is F x the basis's:", "",
+          "| F | rank time ms | tolerance GPU ms | decode ms/1k out | prefill ms/1k prefill |", "|---|---|---|---|---|"]
+    for sc, t in x["tolerance"].items():
+        L.append(f"| {sc:.4f} | {b['wall_ms'] * sc:.0f} | {t['basis_gpu_ms']:.0f} | {f(t['decode_ms_per_1k'], 3)} | "
+                 f"{f(t['prefill_ms_per_1k'], 4)} |")
+    return L
 
 
 TOTAL_ROW = "total (every part)"
@@ -2863,6 +2975,15 @@ def main():
     ap.add_argument("--verdict-spread", choices=("sd", "range", "se"), default="sd",
                     help="--compare-verdict: the window spread used (population SD, default; max - min; or se, the "
                     "standard error of the window mean: SD / sqrt(the windows --compare-windows kept))")
+    ap.add_argument("--excess-units", action="store_true",
+                    help="--compare-traces with --compare-windows: also each part's excess in units that do not move "
+                    "when other parts change (excess_units): decode / prefill excess ms per 1k with window SD and SE, "
+                    "the fixed-mix share at --units-basis, and --verdict-min-pp as ms per 1k")
+    ap.add_argument("--units-basis", metavar="OUT,PRE,WALL_MS",
+                    help="--excess-units: the fixed basis (output tokens, computed prefill tokens, rank time ms), "
+                    "e.g. a baseline trace's; default the last side's own")
+    ap.add_argument("--tolerance-scale", metavar="F[,F]", default="1",
+                    help="--excess-units: rank time per unit of work as fractions of the basis's (default 1)")
     ap.add_argument("--compare-steps", metavar="TYPE=SHARE,...",
                     help="--compare-traces: also per rank-step of each step type (compare_steps): every side's GPU ms "
                     "per part per decode-only and prefill-carrying step, each later side's excess over the first's cost "
@@ -2958,8 +3079,17 @@ def main():
             out += ["", "## kernels of the named parts (compare_kernels)", ""] + compare_kernels_markdown(cmp["kernels"])
         if a.compare_verdict and not a.compare_windows:
             ap.error("--compare-verdict needs --compare-windows")
+        if a.excess_units and not a.compare_windows:
+            ap.error("--excess-units needs --compare-windows")
+        basis = None
+        if a.excess_units:
+            ls = cmp["sides"][-1]
+            basis = (tuple(float(v) for v in a.units_basis.split(",")) if a.units_basis
+                     else (ls["out"], ls["pre_tok"], ls["wall"]))
+            if len(basis) != 3:
+                ap.error("--units-basis OUT,PRE,WALL_MS")
         if a.compare_windows:
-            cmp["windows_excess"] = compare_windows(sides, groups)
+            cmp["windows_excess"] = compare_windows(sides, groups, basis)
             out += ["", "## the last side's excess share per window (compare_windows)", ""]
             out += compare_windows_markdown(cmp["windows_excess"])
         if a.compare_verdict:
@@ -2968,6 +3098,10 @@ def main():
             cmp["verdict"] = compare_verdict(cmp, cmp["windows_excess"], a.compare_verdict, sides[-1][0],
                                              a.verdict_min_pp, a.verdict_spread)
             out += ["", "## holds or changed (compare_verdict)", ""] + compare_verdict_markdown(cmp["verdict"])
+        if a.excess_units:
+            cmp["excess_units"] = excess_units(cmp, cmp["windows_excess"], basis, a.verdict_min_pp,
+                                               tuple(float(v) for v in a.tolerance_scale.split(",")))
+            out += ["", "## excess in fixed units (excess_units)", ""] + excess_units_markdown(cmp["excess_units"])
         if a.compare_json:
             json.dump(cmp, open(a.compare_json, "w"), indent=1)
         print("\n".join(out))
