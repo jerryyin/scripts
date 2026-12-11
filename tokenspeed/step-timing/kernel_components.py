@@ -1702,13 +1702,19 @@ def _attribution_row(name, dv, pv, d_steps, p_steps, out_tok, pre_tok):
                 prefill_ms_per_1k_prefill=1e3 * exc / pre_tok if pre_tok else None)
 
 
+UNLISTED_ROLE = "(below the per-window kernel list)"
+
+
 def part_roles(sides, part, roles, decode="decode-only", prefill="prefill-carrying"):
     """sides: [(label, --trace-json result with "aggregate")]; part: a part name; roles: [(role, regex)], the first
     regex that searches a kernel name gives its role ("other" when none does). Per side, PART's kernels (the aggregate's
     symbols) with dispatches per rank-step of their step type, and per role the decode and prefill shares by
     trace_attribution's convention applied per kernel (decode share = decode-only ms + prefill-carrying steps x the
-    decode-only mean per step; prefill share = the rest of the prefill-carrying ms, not clamped at 0, so the roles add
-    up to the part's row up to that clamp), as ms per rank-step and ms per 1k output / computed prefill tokens."""
+    decode-only mean per step; prefill share = the rest of the prefill-carrying ms, not clamped at 0), as ms per
+    rank-step and ms per 1k output / computed prefill tokens. Kernels of other step types (prefill-only) are listed but,
+    as in trace_attribution, in no share. The aggregate keeps only each window's largest kernels per step type, so the
+    part's time outside that list (the step types' part ms minus its listed kernels') is the role UNLISTED_ROLE, given
+    when it is not 0: the roles then add up to the part's trace_attribution row."""
     rx = [(r, re.compile(x)) for r, x in roles]
     role_of = lambda k: next((r for r, x in rx if x.search(k)), "other")
     out = []
@@ -1727,16 +1733,20 @@ def part_roles(sides, part, roles, decode="decode-only", prefill="prefill-carryi
             kernels.append(dict(step_type=s["step_type"], kernel=s["kernel"], role=role, dispatches=s["dispatches"],
                                 per_rank_step=s["dispatches"] / steps[s["step_type"]] if steps.get(s["step_type"]) else None,
                                 total_ms=s["total_ms"], us_per_dispatch=s["us_per_dispatch"]))
-            a_ = acc.setdefault(role, dict(dec=0.0, pc=0.0, other=0.0))
-            key = "dec" if s["step_type"] == decode else "pc" if s["step_type"] == prefill else "other"
-            a_[key] += s["total_ms"]
+            if s["step_type"] in (decode, prefill):
+                a_ = acc.setdefault(role, dict(dec=0.0, pc=0.0))
+                a_["dec" if s["step_type"] == decode else "pc"] += s["total_ms"]
+        unlisted = {k: ag["by_type"][t].get("parts", {}).get(part, 0.0) - sum(v[k] for v in acc.values())
+                    for k, t in (("dec", decode), ("pc", prefill))}
+        if any(abs(v) > 1e-9 for v in unlisted.values()):
+            acc[UNLISTED_ROLE] = unlisted
         rows = []
-        for role in [r for r, _ in roles] + ["other"]:
+        for role in [r for r, _ in roles] + ["other", UNLISTED_ROLE]:
             if role not in acc:
                 continue
             v = acc[role]
             base = v["dec"] / ds
-            dec, pre = v["dec"] + ps * base, v["pc"] - ps * base + v["other"]
+            dec, pre = v["dec"] + ps * base, v["pc"] - ps * base
             rows.append(dict(role=role, decode_ms_per_step=base, decode_share_ms=dec, prefill_share_ms=pre,
                              decode_ms_per_1k_output=1e3 * dec / at["output_tokens"] if at["output_tokens"] else None,
                              prefill_ms_per_1k_prefill=1e3 * pre / at["prefill_tokens"] if at["prefill_tokens"] else None))
@@ -2382,7 +2392,10 @@ def compare_kernels(sides, parts, decode="decode-only", prefill="prefill-carryin
     rank-step x their mean us per dispatch = ms per decode-only rank-step; output tokens per rank-step = the
     attribution's output tokens / (decode-only + prefill-carrying rank-steps); ms per 1k = ms per step / tokens per
     step x 1000 (the attribution's decode share: decode-only steps plus prefill-carrying steps at the decode-only mean).
-    Each later side's factors are divided by the reference's (ratios multiply to the per-1k ratio)."""
+    Each later side's factors are divided by the reference's (ratios multiply to the per-1k ratio). The aggregate
+    keeps only each window's largest kernels per step type: decode_unlisted_ms is the part's decode-only ms outside that
+    list (the step type's part ms minus its listed kernels'; None without the step type's parts), which these figures
+    leave out."""
     out = []
     for part in parts:
         rows = []
@@ -2408,8 +2421,11 @@ def compare_kernels(sides, parts, decode="decode-only", prefill="prefill-carryin
             tok = at["output_tokens"] / n_all if at.get("output_tokens") and n_all else None
             step_ms = ms / n_dec if n_dec else None
             per_1k = 1e3 * step_ms / tok if step_ms is not None and tok else None
+            bd = ag["by_type"].get(decode) or {}
+            unl = bd["parts"].get(part, 0.0) - ms if "parts" in bd else None
             rows.append(dict(label=label, kernels=kern, decode_dispatches_per_step=disp, decode_us_per_dispatch=us,
-                             decode_ms_per_step=step_ms, output_tokens_per_rank_step=tok, decode_ms_per_1k_output=per_1k))
+                             decode_ms_per_step=step_ms, output_tokens_per_rank_step=tok, decode_ms_per_1k_output=per_1k,
+                             decode_steps=n_dec, decode_unlisted_ms=unl))
         ref = rows[0]
         for r in rows[1:]:
             q = lambda k: r[k] / ref[k] if r[k] is not None and ref[k] else None
@@ -2443,6 +2459,12 @@ def compare_kernels_markdown(ck):
             L.append(f"\n{r['label']} / {c['sides'][0]['label']}: dispatches per step x{f(q['dispatches_per_step'], 3)}, "
                      f"us per dispatch x{f(q['us_per_dispatch'], 3)}, 1 / tokens per step x{f(q['tokens_per_step_inverse'], 3)}"
                      f" = ms per 1k x{f(q['ms_per_1k'], 3)}")
+        for r in c["sides"]:
+            u = r.get("decode_unlisted_ms")
+            if u is not None and abs(u) > 1e-9:
+                tot = u + (r["decode_ms_per_step"] or 0.0) * r["decode_steps"]
+                L.append(f"\n{r['label']}: {u:.1f} ms of {c['part']}'s decode-only time ({f(100 * u / tot if tot else None)} %) "
+                         f"is in kernels below the trace's per-window kernel list, outside these figures")
         L.append("")
     return L
 
