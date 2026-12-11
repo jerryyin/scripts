@@ -3,6 +3,7 @@
 the shape arithmetic at the DEP8 C=1024 decode shape (83 requests x 6 rows, context 196,608)."""
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
@@ -216,3 +217,56 @@ def test_aiter_private_dirs_link_the_image_modules(tmp_path, monkeypatch) -> Non
     assert (shim / "x86_64-linux-gnu" / "python3.14" / "pyconfig.h").is_file()
     monkeypatch.setenv("CPATH", f"{shim}:/x")
     assert "CPATH" not in bench.aiter_private_dirs(str(tmp_path / "cache"))
+
+
+def test_sparse_mla_prefill_layout_and_case() -> None:
+    a = bench.parse_args(["sparse-mla-prefill", "--requests", "100000:2048"])
+    assert (a.ratio, a.window, a.topk, a.block, a.pool_gib, a.seed) == (2, 128, 512, 64, 2.5, 7201)
+    L = a.layout
+    assert L["tokens"] == 2048 and L["requests"] == 1
+    assert L["swa_rows"] == [math.ceil((127 + 2048) / 64) * 64]
+    assert L["history_rows"] == [math.ceil(102048 // 2 / 64) * 64]
+    assert L["main_indices"] == 2048 * 128 and L["extra_indices"] == 2048 * 512
+    assert bench.describe(a)["case"] == "p2-t2048-n1" and bench.describe(a)["requests"] == "100000:2048"
+    short = bench.mla_prefill_layout([(0, 130)], 1, 128, 512, 64)
+    assert short["main_indices"] == sum(min(p + 1, 128) for p in range(130))
+    assert short["extra_indices"] == sum(min(p + 1, 512) for p in range(130))
+    assert bench.mla_prefill_layout([(5, 3)], 0, 128, 512, 64)["extra_indices"] == 0
+    shared = bench.parse_args(["sparse-mla-prefill", "--requests", "0:130", "--ratio", "1", "--selection", "shared"])
+    assert shared.layout["extra_indices"] == 130 * 1 and bench.describe(shared)["case"] == "p1-t130-n1-shared"
+    qbf16 = bench.parse_args(["sparse-mla-prefill", "--requests", "0:130", "--q-dtype", "bf16"])
+    assert bench.describe(qbf16)["case"] == "p2-t130-n1-qbf16" and a.q_dtype == "fp8"
+
+
+def test_sparse_mla_prefill_refusals() -> None:
+    for argv in (["sparse-mla-prefill", "--requests", "1:0"], ["sparse-mla-prefill", "--requests", "x"],
+                 ["sparse-mla-prefill", "--requests", "100000:2048", "--pool-gib", "0.01"]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(argv)
+
+
+def test_sparse_mla_prefill_main_gives_aiter_its_dirs_and_records_it(tmp_path, monkeypatch) -> None:
+    """sparse-mla-prefill imports aiter too: with --cache-dir it gets aiter_private_dirs' variables before the call,
+    one JSON object (the case and the layout), and the runtime names aiter's version."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(empty_cache=lambda: None))
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    dirs, seen = [], []
+    monkeypatch.setattr(bench, "aiter_private_dirs", lambda d: dirs.append(d) or {"AITER_JIT_DIR": str(tmp_path / "j")})
+    monkeypatch.setattr(bench, "sparse_mla_prefill_call",
+                        lambda a, torch, dev: seen.append((os.environ.get("AITER_JIT_DIR"), a.layout["tokens"]))
+                        or (lambda: None))
+    monkeypatch.delenv("AITER_JIT_DIR", raising=False)
+    out = tmp_path / "res.json"
+    assert bench.main(["sparse-mla-prefill", "--requests", "0:130,64:2", "--samples", "2", "--warmup", "0",
+                       "--cache-dir", str(tmp_path / "cache"), "--out", str(out)]) == 0
+    res = json.loads(out.read_text())
+    assert dirs == [str(tmp_path / "cache")] and seen == [(str(tmp_path / "j"), 132)]
+    assert res["case"] == "p2-t132-n2" and res["requests"] == "0:130,64:2" and "aiter" in res["runtime"]
+    assert res["kernel"] == "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)"
