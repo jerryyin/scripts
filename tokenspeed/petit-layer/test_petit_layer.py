@@ -898,3 +898,22 @@ def test_hop_summary_columns():
     out = petit_hops.hop_summary([("a 6/1", h)]).splitlines()
     assert out[0] == "| interval | a 6/1 |"
     assert "| call | 1.00 |" in out and "| site7_to_9 | 2.50 |" in out and "| X | 0.50 |" in out
+
+
+def test_rows_name_the_recorded_layer_kind_and_plan() -> None:
+    """--rows (r2-place-rec): count_layer, count_kind and placement_sha256 key one layer's load across plans, and
+    per_rank_spread is the slowest over the fastest rank of a repetition."""
+    timing = {"graph": {"per_repetition": [{"max_over_ranks_median_ms": 2.0, "max_over_ranks_min_ms": 1.9,
+                                            "max_over_ranks_max_ms": 2.1, "per_rank_median_ms": [1.0, 2.0]}]}}
+    base = {"profile": {"name": "dsv41_flash"}, "tokenspeed": {"commit": "c", "test": {"sha256": "t"}},
+            "results": [{"tokens_per_gpu": 960, "pass": True, "timing_ms": timing}]}
+    placed = dict(base, args={"routing": "counts", "count_layer": 10, "count_kind": "decode", "placement": "p.pt"},
+                  routing_inputs={"placement": {"p.pt": "ab" * 32}})
+    row = petit_layer.record_rows(placed, "x.json")[0]
+    assert (row["count_layer"], row["count_kind"], row["placement_sha256"]) == (10, "decode", "ab" * 32)
+    assert row["routing"] == "counts-L10-decode-placed" and row["per_rank_spread"] == 2.0
+    trivial = petit_layer.record_rows(dict(base, args={"routing": "counts", "count_layer": 10}))[0]
+    assert (trivial["count_kind"], trivial["placement_sha256"]) == ("all", "none")
+    other = petit_layer.record_rows(dict(base, args={"routing": "uniform"}))[0]
+    assert (other["count_layer"], other["placement_sha256"]) == ("", "")
+    assert set(row) <= set(petit_layer.ROW_FIELDS)
