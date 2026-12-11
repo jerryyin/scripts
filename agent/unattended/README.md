@@ -12,6 +12,10 @@ agent/unattended/
 ├── heartbeat.py                     # status file where every field carries its own vintage
 ├── fold_fixups.py                   # fold a run's fixup! commits at a round boundary and prove the fold
 ├── test_fold_fixups.py
+├── cherry_pick_list.sh              # cherry-pick a `git cherry -v` list with -x and the Campaign-Request trailer
+├── cherry_pick_continue.sh          # finish a conflicted pick with an adaptation note, -x line and trailer
+├── resolve_conflicts.py             # resolve a file's conflict blocks in order: ours, theirs or both
+├── test_cherry_pick_glue.py
 ├── loop_revive.py                   # restart a local-round-loop run whose supervisor died (host reboot)
 └── verdict_run_correspondence.py    # is this go/no-go verdict from the LATEST check, or an old one?
 ```
@@ -42,6 +46,31 @@ agent/unattended/
 
   ```bash
   python3 -m unittest test_fold_fixups.py     # scratch repositories only, no network
+  ```
+
+- `cherry_pick_list.sh LISTFILE [START_INDEX]`, `cherry_pick_continue.sh SHA "NOTE"`, `resolve_conflicts.py FILE
+  CHOICE...` — for a worker that builds a campaign branch from upstream commits (the other end of
+  `fold_fixups.py`'s job), each commit entering by `git cherry-pick -x` with the worker's
+  `Campaign-Request: $CAMPAIGN_REQUEST` trailer. `CAMPAIGN_REQUEST` is required by both shell scripts (exit 2 when
+  unset or empty). `cherry_pick_list.sh` picks, in the current repository, each `+` line of a
+  `git cherry -v UPSTREAM HEAD` list from line START_INDEX+1 (default 0: all), skips `-` lines (already in the base
+  by patch), and at a conflict prints `<line> CONFLICT <sha> <subject>` and the unmerged paths and exits 1 with the
+  pick in progress. Resolve it (`resolve_conflicts.py FILE CHOICE...` takes one choice per conflict block in order:
+  `o` ours, `t` theirs, `ot` ours then theirs, `to` theirs then ours; a diff3 base section is dropped; a wrong
+  number of choices, an unknown one or an unterminated block exits 2 with FILE unchanged), then
+  `cherry_pick_continue.sh SHA "NOTE"` stages the tracked files, continues the pick and writes SHA's message, the
+  line `Adapted to the campaign branch ($CAMPAIGN_REQUEST): NOTE`, the `-x` line and the trailer; it exits 3 when
+  the resolution leaves nothing to commit (`git cherry-pick --skip` that pick). Rerun `cherry_pick_list.sh` with
+  START_INDEX the conflicted line's number. From r1-build2's `pick.sh`, `cont.sh` and `resolve.py`
+  (dsv41-mi355-dep8-main-baseline round 0001).
+
+  ```bash
+  git cherry -v main "$PR_HEAD" > list.txt
+  CAMPAIGN_REQUEST=r2-build bash cherry_pick_list.sh list.txt          # exit 1 at a conflict on line 3
+  python3 resolve_conflicts.py path/to/file.py o ot                    # two blocks
+  CAMPAIGN_REQUEST=r2-build bash cherry_pick_continue.sh "$SHA" "kept main's alias"
+  CAMPAIGN_REQUEST=r2-build bash cherry_pick_list.sh list.txt 3
+  python3 -m unittest test_cherry_pick_glue.py # scratch repositories only, no network
   ```
 
 ## The shared idea: a stale field must not be able to wear a fresh field's clothes
