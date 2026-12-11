@@ -274,6 +274,33 @@ class EmitCaptureTest(unittest.TestCase):
             self.assertIn('-log "run on GPUs $GPUS"', detail)
             self.assertIn('+log "run on the GPUs $GPUS"', detail)
 
+    def test_emit_server_port_config_emits_at_each_configurations_own_port(self) -> None:
+        """--emit passes --server-port EMIT_SERVER_PORT (default 32600); EMIT_SERVER_PORT=config passes none, so the
+        job serves at the configuration's own server.port."""
+        config = HERE / "config" / "deepseek-v4.1-flash" / "agentic-sglang-dp2tp2-c64.json"
+        own = json.loads(config.read_text())["server"]["port"]
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            ts = tmp / "ts"
+            ts.mkdir()
+            git = ["git", "-C", str(ts), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+            env = {"TS_SRC": str(ts), "TS_COMMIT": head, "EMIT_RECIPE_ROOT": str(HERE / "recipes")}
+            for port, want in ((None, 32600), ("31000", 31000), ("config", own)):
+                with self.subTest(EMIT_SERVER_PORT=port):
+                    out = tmp / f"out-{port}"
+                    done = run("--emit", str(HERE / "manage_server.py"), str(out), str(config),
+                               env={**env, **({"EMIT_SERVER_PORT": port} if port else {})})
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    text = (out / "emit" / f"deepseek-v4.1-flash__{config.stem}.out").read_text()
+                    self.assertTrue(text.endswith("rc=0\n"), text[-2000:])
+                    record = json.loads(text.rsplit("rc=", 1)[0])
+                    self.assertEqual(record["server_port"], want)
+                    self.assertIn(f"--health-url http://127.0.0.1:{want}/readiness",
+                                  (out / "emit" / f"deepseek-v4.1-flash__{config.stem}.job").read_text())
+
 
 class DecomposeCaptureTest(unittest.TestCase):
     def test_same_tree_same_and_changed_fixture_reported(self) -> None:

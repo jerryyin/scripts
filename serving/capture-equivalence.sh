@@ -67,7 +67,8 @@
 # each serving configuration, all clients and each client alone (OUT_DIR/emit/<model>__<config>[__<client>].{job,out},
 # <model> the configuration's directory), with the fixed dummy inputs of the amd-tracking-tree mode (--model-path
 # /dummy/model, --client-venv /dummy/venv, --inferencex /dummy/inferencex, --run-dir /dummy/run/<model>/<config>,
-# --require-tokenspeed-commit TS_COMMIT --require-clean-tokenspeed, --server-port EMIT_SERVER_PORT, default 32600)
+# --require-tokenspeed-commit TS_COMMIT --require-clean-tokenspeed, --server-port EMIT_SERVER_PORT, default 32600;
+# EMIT_SERVER_PORT=config leaves --server-port out, so each configuration emits at its own server.port)
 # and --token-corpus /dummy/token-corpus where a matrix client reads one (EMIT_RECIPE_ROOT: --recipe-root). Capture the same configurations with two
 # manage_server.py files, e.g. amd-tracking's (skills/inference_engine/benchmark/scripts/, in a `git archive`
 # extraction) and this toolkit's port (serving/, with AMD_TRACKING_ROOT that extraction), and --compare them: every
@@ -205,8 +206,10 @@ emit_clients() {
 }
 # emit MANAGE_SERVER OUT_DIR CONFIG...: the --emit capture (header)
 emit() {
-  local MS OUT c extra
+  local MS OUT c extra port
   MS="$(realpath "$1")"; OUT="$2"; shift 2
+  port=(--server-port "${EMIT_SERVER_PORT:-32600}")
+  [[ ${EMIT_SERVER_PORT:-} != config ]] || port=()  # each configuration's own server.port
   : "${TS_SRC:?TS_SRC: the clean TokenSpeed checkout the emitted jobs record}"
   : "${TS_COMMIT:?TS_COMMIT: its full commit, required by the emitted jobs}"
   mkdir -p "$OUT/emit"
@@ -216,7 +219,7 @@ emit() {
     grep -q '"prompt_source": *"random"' "$c" || extra+=(--token-corpus /dummy/token-corpus)
     emit_clients "$MS" "$c" "$OUT/emit" "$OUT" --model-path /dummy/model --tokenspeed-source "$TS_SRC" \
       --require-tokenspeed-commit "$TS_COMMIT" --require-clean-tokenspeed --client-venv /dummy/venv \
-      --inferencex /dummy/inferencex --server-port "${EMIT_SERVER_PORT:-32600}" \
+      --inferencex /dummy/inferencex "${port[@]}" \
       ${EMIT_RECIPE_ROOT:+--recipe-root "$EMIT_RECIPE_ROOT"} "${extra[@]}"
   done
 }
