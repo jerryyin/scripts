@@ -32,6 +32,8 @@ import time
 import urllib.parse
 
 CONTROL_TIMEOUT_SECONDS = 600.0  # a stop that writes a record a rank, under load
+CONTROL_BODY_BYTES = 1 << 20  # the body read for judging a call (call_ok); a gateway's 206 for 8 DP workers is ~13 KB
+RECORD_BODY_BYTES = 2000  # the body kept in a call's record
 
 
 def _utc(t: float) -> str:
@@ -50,7 +52,7 @@ def control(base_url: str, path: str, payload: dict | None = None,
         data = r.read()
     finally:
         c.close()
-    return r.status, data[:2000].decode(errors="replace")
+    return r.status, data[:CONTROL_BODY_BYTES].decode(errors="replace")
 
 
 def _call(base_url: str, path: str, payload: dict | None, timeout: float) -> dict:
@@ -60,8 +62,11 @@ def _call(base_url: str, path: str, payload: dict | None, timeout: float) -> dic
     except (OSError, http.client.HTTPException) as exc:
         status, body = None, f"{type(exc).__name__}: {exc}"
     t1 = time.time()
-    return {"call": path, "payload": payload if payload is not None else {}, "requested_at": _utc(t0),
-            "answered_at": _utc(t1), "seconds": round(t1 - t0, 3), "status": status, "response": body}
+    record = {"call": path, "payload": payload if payload is not None else {}, "requested_at": _utc(t0),
+              "answered_at": _utc(t1), "seconds": round(t1 - t0, 3), "status": status,
+              "response": body[:RECORD_BODY_BYTES], "response_bytes": len(body)}
+    record["ok"] = call_ok(record, body)
+    return record
 
 
 PARTIAL_RULE = ("HTTP 206 partial_success counts as ok when at least one worker succeeded and every failure is the "
@@ -70,16 +75,17 @@ PARTIAL_RULE = ("HTTP 206 partial_success counts as ok when at least one worker 
 DUPLICATE_ERRORS = {"/start_profile": "Profiling is already in progress", "/stop_profile": "Profiling is not in progress"}
 
 
-def call_ok(record: dict) -> bool:
-    """PARTIAL_RULE: whether a control call's record (status, response) succeeded; marks a duplicate-only 206
-    partial success with record["partial"] = True."""
+def call_ok(record: dict, body: str | None = None) -> bool:
+    """PARTIAL_RULE: whether a control call's record (status, response) succeeded, judged on its whole body (body,
+    else the record's response, which is kept to RECORD_BODY_BYTES); marks a duplicate-only 206 partial success
+    with record["partial"] = True."""
     if record.get("status") == 200:
         return True
     if record.get("status") != 206:
         return False
     try:
-        body = json.loads(record.get("response") or "")
-    except ValueError:  # the body is kept to 2000 bytes; a cut body is not judged
+        body = json.loads((record.get("response") if body is None else body) or "")
+    except ValueError:  # a cut or non-JSON body is not judged
         return False
     duplicate = DUPLICATE_ERRORS.get(record.get("call"))
     failed = body.get("failed") or []
@@ -104,7 +110,7 @@ def start(base_url: str, activities: str | list[str], output_dir: str,
     os.makedirs(out, exist_ok=True)
     acts = activity_list(activities)
     record = _call(base_url, "/start_profile", {"activities": acts, "output_dir": out}, timeout)
-    record.update(activities=acts, output_dir=out, ok=call_ok(record))
+    record.update(activities=acts, output_dir=out)
     return record
 
 
@@ -112,6 +118,5 @@ def stop(base_url: str, output_dir: str, timeout: float = CONTROL_TIMEOUT_SECOND
     """POST /stop_profile and list what the profile wrote to output_dir."""
     out = os.path.abspath(output_dir)
     record = _call(base_url, "/stop_profile", None, timeout)
-    record.update(output_dir=out, files=sorted(os.listdir(out)) if os.path.isdir(out) else [],
-                  ok=call_ok(record))
+    record.update(output_dir=out, files=sorted(os.listdir(out)) if os.path.isdir(out) else [])
     return record
