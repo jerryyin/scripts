@@ -29,6 +29,15 @@ JSON results concatenated; --rows-field does not apply to it):
              'higher' or 'lower' when every listed ratio present in the row has that verdict,
              'no verdict' when any is 'overlap' or they differ, '-' when none is present
 
+  fit        per group of a summary table's rows, the least-squares line <metric>_median = intercept + slope x
+             (fit_line), x a number read from a field: --x FIELD~REGEX (the regex's first group, e.g. a chunk's
+             start position from a case id) and the group the regex --group FIELD~REGEX's first group (rows with
+             the same group are one line; default every row one group); per group n, intercept, slope, r2,
+             the largest |residual| and, for each --predict X, the line's value at X; a row whose x or metric
+             is not a number is left out. E.g. a per-call cost against the position of a prefill chunk:
+             range_compare.py fit summary.csv --metric qtile --x 'id~-s(\\d+)$' --group 'id~/(.*)-s\\d+$'
+                 --predict 121934
+
 Per-repetition tables (load_reps: one row per repetition, {key: {repetition index: value}}) give an
 interval of a ratio of medians: bootstrap_ratio (percentile bootstrap, each side resampled on its own)
 or bootstrap_ratio_paired (repetition indices drawn jointly), both refusing fewer than MIN_REPETITIONS
@@ -499,6 +508,58 @@ def write_compare(results: dict[str, tuple[list[str], list[dict]]], key: list[st
                          for m, (labels, rows) in results.items()))
 
 
+# ---------------------------------------------------------------- fit: a line through a summary's medians
+
+def fit_line(xs: list[float], ys: list[float]) -> dict:
+    """Least squares y = intercept + slope x: n, intercept, slope, r2 (1 when y is constant, so fitted exactly) and
+    the largest |residual|; ValueError with fewer than two distinct x."""
+    n = len(xs)
+    if n != len(ys) or n < 2 or len(set(xs)) < 2:
+        raise ValueError("fit needs at least two distinct x")
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    syy = sum((y - my) ** 2 for y in ys)
+    slope = sxy / sxx
+    intercept = my - slope * mx
+    resid = [y - intercept - slope * x for x, y in zip(xs, ys)]
+    ss = sum(r * r for r in resid)
+    return {"n": n, "intercept": intercept, "slope": slope, "r2": 1.0 - ss / syy if syy else 1.0,
+            "max_abs_residual": max(abs(r) for r in resid)}
+
+
+def fit_groups(rows: list[dict], metric: str, x_spec: tuple[str, str], group_spec: tuple[str, str] | None,
+               predict: list[float]) -> list[dict]:
+    """fit: one line a group (module docstring)."""
+    col = metric + "_median" if any(metric + "_median" in r for r in rows) else metric
+    xf, xr = x_spec[0], re.compile(x_spec[1])
+    pts: dict[str, list[tuple[float, float]]] = {}
+    for row in rows:
+        m = xr.search(str(field(row, xf)))
+        y = number(field(row, col))
+        if not m or y is None or number(m.group(1)) is None:
+            continue
+        g = ""
+        if group_spec:
+            gm = re.search(group_spec[1], str(field(row, group_spec[0])))
+            if not gm:
+                continue
+            g = gm.group(1)
+        pts.setdefault(g, []).append((number(m.group(1)), y))
+    out = []
+    for g in sorted(pts):
+        xs, ys = zip(*sorted(pts[g]))
+        try:
+            line = fit_line(list(xs), list(ys))
+        except ValueError as exc:
+            raise ValueError(f"fit group {g!r}: {exc} (x {sorted(set(xs))})") from None
+        rec = {"group": g, "metric": col, "x": ",".join(f"{x:g}" for x in xs), **line}
+        for x in predict:
+            rec[f"at_{x:g}"] = rec["intercept"] + rec["slope"] * x
+        out.append(rec)
+    return out
+
+
 # ---------------------------------------------------------------- intervals of a ratio of medians over repetitions
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -634,6 +695,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="leave out --metric values above this (not --product or --list-sum ones) and count them "
                         "in <metric>_dropped")
     s.add_argument("--format", choices=["csv", "json"], default="csv")
+    f = sub.add_parser("fit")
+    f.add_argument("inputs", nargs="+", help="summary tables (summarize's output), pooled")
+    f.add_argument("--metric", required=True, help="the metric (its _median column when present)")
+    f.add_argument("--x", required=True, help="FIELD~REGEX: x is the number REGEX's first group reads from FIELD")
+    f.add_argument("--group", help="FIELD~REGEX: rows whose REGEX first group is equal share one line")
+    f.add_argument("--predict", action="append", type=float, default=[], help="X: the line's value at X (repeatable)")
+    f.add_argument("--rows-field")
+    f.add_argument("--where", action="append", default=[], help="NAME=VALUE or NAME~REGEX row filter (repeatable)")
+    f.add_argument("--format", choices=["csv", "json"], default="csv")
     c = sub.add_parser("compare")
     c.add_argument("--table", action="append", required=True, help="LABEL=PATH")
     c.add_argument("--key", required=True)
@@ -655,6 +725,29 @@ def main(argv: list[str] | None = None) -> int:
                         "('higher'/'lower'), else 'no verdict' (repeatable)")
     c.add_argument("--format", choices=["md", "json"], default="md")
     a = ap.parse_args(argv)
+    if a.cmd == "fit":
+        specs = []
+        for name, spec in (("--x", a.x), ("--group", a.group)):
+            if spec is None:
+                specs.append(None)
+                continue
+            fld, sep, rx = spec.partition("~")
+            if not sep or not fld or not rx:
+                ap.error(f"{name} {spec!r}: expected FIELD~REGEX")
+            try:
+                if re.compile(rx).groups < 1:
+                    ap.error(f"{name} {spec!r}: the regex needs a group")
+            except re.error as exc:
+                ap.error(f"{name} {spec!r}: {exc}")
+            specs.append((fld, rx))
+        try:
+            where = parse_where(a.where)
+            rows = [r for p in a.inputs for r in read_rows(p, a.rows_field) if keep(r, where)]
+            out = fit_groups(rows, a.metric, specs[0], specs[1], a.predict)
+        except ValueError as exc:
+            ap.error(str(exc))
+        write_rows(out, a.format, sys.stdout)
+        return 0
     key = [k for k in a.key.split(",") if k]
     try:
         where = parse_where(a.where)
