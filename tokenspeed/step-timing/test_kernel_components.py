@@ -1705,3 +1705,37 @@ def test_compare_kernels_decode_decomposition():
     assert q["ms_per_1k"] == pytest.approx(q["dispatches_per_step"] * q["us_per_dispatch"] * q["tokens_per_step_inverse"])
     md = "\n".join(kc.compare_kernels_markdown(ck))
     assert "| ref | decode-only | `a_x` | 30 | 3.00 | 1.5 | 50.0 |" in md and "ms per 1k x9.412" in md
+
+
+def test_part_roles_per_kernel_and_role_shares():
+    """--part-roles: a part's kernels per side with dispatches per rank-step of their step type, and per --role
+    (first match wins, else 'other') the decode share (decode-only ms + prefill-carrying steps x the decode-only mean)
+    and the prefill share (the rest, not clamped) per 1k output / prefill tokens; the roles add up to the part."""
+    by = {"decode-only": dict(steps=10, wall_ms=1000.0, idle_ms=0.0, parts={"idx": 100.0}),
+          "prefill-carrying": dict(steps=5, wall_ms=1000.0, idle_ms=0.0, parts={"idx": 300.0})}
+    syms = [dict(step_type="decode-only", part="idx", kernel="score_a", dispatches=40, total_ms=60.0, us_per_dispatch=1500.0),
+            dict(step_type="decode-only", part="idx", kernel="select_b", dispatches=20, total_ms=30.0, us_per_dispatch=1500.0),
+            dict(step_type="decode-only", part="idx", kernel="misc", dispatches=10, total_ms=10.0, us_per_dispatch=1000.0),
+            dict(step_type="prefill-carrying", part="idx", kernel="score_a", dispatches=5, total_ms=250.0, us_per_dispatch=50000.0),
+            dict(step_type="prefill-carrying", part="idx", kernel="select_b", dispatches=5, total_ms=50.0, us_per_dispatch=10000.0),
+            dict(step_type="decode-only", part="attention", kernel="attn", dispatches=10, total_ms=5.0, us_per_dispatch=500.0)]
+    ag = {"windows": [0], "by_type": by, "output_tokens": 1000.0, "prefill_tokens": 10000.0, "symbols": syms,
+          "work_source": "client-log"}
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=10000.0)
+    pr = kc.part_roles([("x", {"aggregate": ag})], "idx", [("scoring", "^score"), ("select", "select")])
+    s = pr["sides"][0]
+    assert [k["kernel"] for k in s["kernels"]] == ["score_a", "select_b", "misc", "score_a", "select_b"]
+    assert s["kernels"][0]["per_rank_step"] == pytest.approx(4.0) and s["kernels"][3]["per_rank_step"] == pytest.approx(1.0)
+    r = {x["role"]: x for x in s["roles"]}
+    assert list(r) == ["scoring", "select", "other"]
+    # scoring: 6 ms per decode step; decode share 60 + 5 x 6 = 90 ms -> 90 ms per 1k output; prefill 250 - 30 = 220
+    assert r["scoring"]["decode_ms_per_step"] == pytest.approx(6.0)
+    assert r["scoring"]["decode_ms_per_1k_output"] == pytest.approx(90.0)
+    assert r["scoring"]["prefill_ms_per_1k_prefill"] == pytest.approx(22.0)
+    assert r["other"]["prefill_share_ms"] == pytest.approx(-5.0)  # not clamped
+    part = {x["part"]: x for x in ag["attribution"]["rows"]}["idx"]
+    assert sum(x["decode_share_ms"] for x in s["roles"]) == pytest.approx(part["decode_share_ms"])
+    assert sum(x["prefill_share_ms"] for x in s["roles"]) == pytest.approx(part["prefill_share_ms"])
+    md = "\n".join(kc.part_roles_markdown(pr))
+    assert "| decode-only | scoring | `score_a` | 40 | 4.00 | 60.0 | 1500.0 |" in md
+    assert "| scoring | 6.0000 | 90.0 | 220.0 | 90.000 | 22.000 |" in md
