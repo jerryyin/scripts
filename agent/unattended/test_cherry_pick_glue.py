@@ -149,7 +149,8 @@ class CherryPickListTest(GitRepo):
         r = self.run_tool(PICK, "--trial", lst, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         out = r.stdout.splitlines()
-        self.assertEqual(out[0], f"1 conflict {u1} regions=1 lines=3 1 files +1 -1 up: change a")
+        # one line of each side inside the block; the "=======" separator is not counted
+        self.assertEqual(out[0], f"1 conflict {u1} regions=1 lines=2 1 files +1 -1 up: change a")
         self.assertEqual(out[1], "  unmerged: a.txt")
         self.assertEqual(out[2], f"2 clean {u2} 1 files +1 -0 up: add e")
         # u3 alone merges three-way: its hunk's context ("b") is unchanged on main
@@ -158,6 +159,27 @@ class CherryPickListTest(GitRepo):
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertNotIn("CHERRY_PICK_HEAD", os.listdir(self.repo / ".git"))
+
+    def test_trial_counts_diff3_blocks_without_the_base_and_names_a_failed_pick(self) -> None:
+        """--trial under merge.conflictStyle diff3 counts each side's lines, not the base section's; a pick that fails
+        without a conflict (here a commit already in the base: an empty pick) is "failed" with git's message."""
+        self.commit("a.txt", "a\nb\nc\n", "base\n")
+        inb = self.commit("b.txt", "b\n", "add b\n")
+        self.git("checkout", "-q", "-b", "up")
+        u1 = self.commit("a.txt", "a upstream\nb\nc\n", "up: change a\n")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "a campaign\nb\nc\n", "main: change a\n")
+        self.git("config", "merge.conflictStyle", "diff3")
+        lst = Path(self.tmp.name) / "trial.txt"
+        lst.write_text(f"+ {u1} up: change a\n+ {inb} add b\n")
+        r = self.run_tool(PICK, "--trial", str(lst))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], f"1 conflict {u1} regions=1 lines=2 1 files +1 -1 up: change a")
+        self.assertEqual(out[2], f"2 failed {inb} 1 files +1 -0 add b")
+        self.assertTrue(out[3].startswith("  git: "), out[3])
+        self.assertEqual(out[-1], "done")
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_trial_refuses_a_dirty_tree(self) -> None:
         self.build()

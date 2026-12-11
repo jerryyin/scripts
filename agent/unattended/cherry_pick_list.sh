@@ -11,8 +11,10 @@
 #   Try each "+" line alone on the commit checked out at the start (the base) and keep nothing: prints
 #   "<line> clean <sha> <files> files +<added> -<deleted> <subject>" or "<line> conflict <sha> regions=<R>
 #   lines=<N> <files> files +<added> -<deleted> <subject>" followed by "  unmerged: <paths>" (R conflict blocks and N
-#   lines inside their markers, both sides, over the unmerged files the tree holds; a modify/delete conflict counts
-#   its path, no block), then resets to the base. Needs a clean tree; CAMPAIGN_REQUEST is not read. Exits 0.
+#   lines inside their markers, both sides, without the "=======" separator and a diff3 base section, over the
+#   unmerged files the tree holds; a modify/delete conflict counts its path, no block), or, when the pick fails with no
+#   unmerged path (an empty pick, a merge commit), "<line> failed <sha> <size> <subject>" and "  git: <its first
+#   message line>"; then resets to the base. Needs a clean tree; CAMPAIGN_REQUEST is not read. Exits 0.
 # Tests: test_cherry_pick_glue.py. From r1-build2's pick.sh (dsv41-mi355-dep8-main-baseline round 0001).
 set -uo pipefail
 if [ "${1:-}" = "--trial" ]; then
@@ -23,17 +25,26 @@ if [ "${1:-}" = "--trial" ]; then
     i=$((i+1))
     [ "$sign" = "+" ] || { echo "skip $sha (already in base by patch)"; continue; }
     size=$(git show --format= --numstat "$sha" | awk '{a+=$1; d+=$2; n++} END {printf "%d files +%d -%d", n, a, d}')
-    if git cherry-pick -x "$sha" >/dev/null 2>&1; then
+    if msg=$(git cherry-pick -x "$sha" 2>&1); then
       echo "$i clean $sha $size $rest"
     else
       regions=0; lines=0; paths=$(git diff --name-only --diff-filter=U)
       for f in $paths; do
         [ -f "$f" ] || continue
-        r=$(awk '/^<<<<<<< /{inb=1; n=0; next} /^>>>>>>> /{if(inb){c++; t+=n}; inb=0; next} {if(inb) n++} END{print c+0, t+0}' "$f")
+        r=$(awk '/^<<<<<<< /{inb=1; bs=0; n=0; next}
+                 inb && index($0, "||||||| ") == 1 {bs=1; next}
+                 inb && $0 == "=======" {bs=0; next}
+                 /^>>>>>>> /{if(inb){c++; t+=n}; inb=0; next}
+                 {if(inb && !bs) n++} END{print c+0, t+0}' "$f")
         regions=$((regions + ${r% *})); lines=$((lines + ${r#* }))
       done
-      echo "$i conflict $sha regions=$regions lines=$lines $size $rest"
-      echo "  unmerged: $(echo $paths)"
+      if [ -n "$paths" ]; then
+        echo "$i conflict $sha regions=$regions lines=$lines $size $rest"
+        echo "  unmerged: $(echo $paths)"
+      else
+        echo "$i failed $sha $size $rest"
+        echo "  git: $(printf '%s\n' "$msg" | head -n 1)"
+      fi
       git cherry-pick --abort >/dev/null 2>&1 || true
     fi
     git reset -q --hard "$base"; git clean -qfd

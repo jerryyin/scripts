@@ -64,8 +64,9 @@ agent/unattended/
   START_INDEX the conflicted line's number. From r1-build2's `pick.sh`, `cont.sh` and `resolve.py`
   (dsv41-mi355-dep8-main-baseline round 0001). `cherry_pick_list.sh --trial LISTFILE` (scoping a port; needs a
   clean tree, no `CAMPAIGN_REQUEST`) tries each `+` line alone on the commit checked out at the start and keeps
-  nothing: per line `clean` or `conflict regions=R lines=N` (conflict blocks, lines inside their markers) with the
-  commit's size and its unmerged paths, the tree reset to the start after each (dsv41-mi355-dep8-top3 r1-idx).
+  nothing: per line `clean`, `conflict regions=R lines=N` (conflict blocks, each side's lines inside their markers)
+  with the commit's size and its unmerged paths, or `failed` with git's message when the pick fails without a
+  conflict (an empty pick, a merge commit), the tree reset to the start after each (dsv41-mi355-dep8-top3 r1-idx).
 
   ```bash
   git cherry -v main "$PR_HEAD" > list.txt
