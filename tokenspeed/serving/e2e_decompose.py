@@ -1131,6 +1131,51 @@ def _metric(rec, key):
     return v.get("value") if isinstance(v, dict) else v
 
 
+def decode_context_quantiles(export, n, phase="profiling", points=64):
+    """--decode-contexts: the context-length distribution of decode request-steps from an AIPerf profile_export.jsonl.
+
+    Request i (a record of ``phase`` without error, OSL >= 2) is in decode at contexts ISL_i .. ISL_i + OSL_i; at a
+    constant acceptance its decode request-steps are proportional to OSL_i and spread evenly over that range, so it
+    contributes ``min(OSL_i, points)`` contexts ISL_i + (j + 0.5) OSL_i / m with weight OSL_i / m each. Returns the
+    weighted mean, p10 / p50 / p90 / p99 / max, and ``n`` representative contexts: the weighted quantiles at
+    (k + 0.5) / n, k = 0 .. n - 1 (a step of ``n`` decode requests drawn evenly from that distribution)."""
+    recs = []
+    with open(export) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            x = json.loads(line)
+            md = x.get("metadata", {})
+            if x.get("error") or md.get("benchmark_phase", "profiling") != phase:
+                continue
+            osl, isl = _metric(x, "output_sequence_length"), _metric(x, "input_sequence_length")
+            if osl and isl and osl >= 2:
+                recs.append((isl, osl))
+    if not recs:
+        raise SystemExit(f"{export}: no {phase} request with OSL >= 2")
+    pts = []
+    for isl, osl in recs:
+        m = min(int(osl), points)
+        pts += [(isl + (j + 0.5) * osl / m, osl / m) for j in range(m)]
+    pts.sort()
+    total = sum(w for _, w in pts)
+    mean = sum(c * w for c, w in pts) / total
+
+    def quantiles(qs):
+        out, acc, i = [], 0.0, 0
+        for q in qs:
+            while i < len(pts) - 1 and acc + pts[i][1] < q * total:
+                acc += pts[i][1]
+                i += 1
+            out.append(pts[i][0])
+        return out
+    p10, p50, p90, p99 = quantiles([0.10, 0.50, 0.90, 0.99])
+    reps = quantiles([(k + 0.5) / n for k in range(n)]) if n else []
+    return {"export": export, "phase": phase, "requests": len(recs), "decode_tokens": sum(o for _, o in recs),
+            "mean": mean, "p10": p10, "p50": p50, "p90": p90, "p99": p99, "max": pts[-1][0],
+            "representative": [int(round(c)) for c in reps]}
+
+
 def predict_intvty(st, export, rank=None, min_bin_n=3):
     """--predict-intvty: median and P90 interactivity (1 / percentile of per-request ITL, InferenceX's AgentX
     definition) predicted from a step table (step_table) and the AIPerf profile_export.jsonl's requests.
@@ -2798,6 +2843,11 @@ def main():
     eg.add_argument("--metrics-endpoint", help="substring of the scraped endpoint URL to read (default: engine_logs rule)")
     eg.add_argument("--parts-table", action="store_true",
                     help="print which breakdown parts each engine's records give (exact / approximate / missing) and exit")
+    ap.add_argument("--decode-contexts", metavar="PROFILE_EXPORT_JSONL",
+                    help="the decode request-steps' context distribution of an AIPerf export (decode_context_quantiles): "
+                    "JSON with its mean and percentiles and --decode-context-quantiles representative contexts")
+    ap.add_argument("--decode-context-quantiles", type=int, default=0, metavar="N",
+                    help="--decode-contexts: N representative contexts (weighted quantiles at (k + 0.5) / N)")
     ap.add_argument("--predict-intvty", action="store_true",
                     help="with --step-table: predict median and P90 interactivity from the step table and the "
                          "achieved acceptance (batch-1 step by context bucket, batch-2 term for decode overlap) over "
@@ -2919,6 +2969,13 @@ def main():
     a = ap.parse_args()
     from batch_log import apply_record_time_zone
     apply_record_time_zone(a, a.log or a.server_log)
+    if a.decode_contexts:
+        res = decode_context_quantiles(a.decode_contexts, a.decode_context_quantiles)
+        if a.out_json:
+            with open(a.out_json, "w") as fh:
+                json.dump(res, fh, indent=1)
+        print(json.dumps(res))
+        return
     if a.parts_table:
         import engine_logs
         print(engine_logs.parts_markdown(), end="")
