@@ -117,7 +117,10 @@ occupancy and MFMA count. `--waves` compiles the opt-in eight-wave kernel instea
 `gluon_dsv41_selected_attention_waves_gfx950`, the launch with `waves=True`; a tree without it says so and exits),
 and the printed `name=` says which kernel was compiled (the eight-wave one also when TokenSpeed's
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
-does not admit the shape). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+does not admit the shape). `--waves --persistent` compiles that kernel's persistent work-list mode
+(`gluon_dsv41_selected_attention_persistent_gfx950`, the launch with `persistent=True` too, a 256-program grid) on a tree
+whose `selected.py` has `use_selected_persistent` (an opt-in not on the campaign branch at `f7dfbf6b`; a tree without it
+says so and exits; `--persistent` alone is refused). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
 `launch_gluon_dsv41_dense_prefill_gfx950` (legacy: `launch_gluon_dsv4_prefill_gfx950`) launches it at `--rows R`
@@ -137,7 +140,9 @@ to show a switch-off kernel is unchanged between two trees, and exits 1 when the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
 `mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
 options apply to them only (and their defaults), that `dsv41_dense_prefill` runs the tree's own launcher under
-either the dsv41 or the legacy dsv4 names (a fake tree of each), and the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
+either the dsv41 or the legacy dsv4 names (a fake tree of each), with `COMPILE_CHECK_TS_SRC=<TokenSpeed tree>` that the
+tree's persistent mode compiles under `no-gpu-run` (the persistent kernel, grid 256), or, for a tree without the mode,
+that the tool refuses it, the test then skipped (skipped without the variable), and the Petit options: both `_megamoe_config` forms, the stage-1 tiles, and `--ep`/`--capacity`/`--stage1-tile` refused
 on the other kernels.
 
 ```bash

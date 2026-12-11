@@ -1,4 +1,7 @@
 import importlib.util
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -137,7 +140,41 @@ def test_dsv41_selected_options_apply_to_it_only(tmp_path):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--heads", "-1"])
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--waves"])
+    with pytest.raises(SystemExit):  # the persistent mode is the eight-wave kernel's
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_selected", "--persistent"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--waves", "--persistent"])
 
+
+
+
+SELECTED_TREE = os.environ.get("COMPILE_CHECK_TS_SRC")
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its selected "
+                    "attention's persistent eight-wave mode")
+def test_dsv41_selected_persistent_compiles_on_the_tree_given(tmp_path):
+    """--waves --persistent on the TokenSpeed tree COMPILE_CHECK_TS_SRC names (a checkout or an export), compiled under
+    board/no-gpu/no-gpu-run: a tree with the persistent mode (selected.py defines use_selected_persistent) reports
+    the persistent kernel on its 256-program grid; a tree without it (or without selected_waves.py) is refused with
+    the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    sel = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/selected.py"
+    assert sel.is_file(), f"COMPILE_CHECK_TS_SRC={tree} has no {sel.relative_to(tree)}"
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "dsv41_selected", "--rows", "768", "--heads", "64", "--waves",
+                           "--persistent", "--asm-out", str(tmp_path / "persistent.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
+    if not (sel.parent / "selected_waves.py").is_file():
+        assert done.returncode == 1 and "--waves needs a TokenSpeed with selected_waves.py" in done.stderr
+        pytest.skip(f"{tree} has no eight-wave kernel: the tool refused --waves")
+    if "def use_selected_persistent" not in sel.read_text():
+        assert done.returncode == 1 and "--persistent needs a TokenSpeed whose selected.py has" in done.stderr
+        pytest.skip(f"{tree} has no persistent mode: the tool refused --persistent")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "name=gluon_dsv41_selected_attention_persistent_gfx950 " in done.stdout and " grid=256 " in done.stdout
+    assert "gluon_dsv41_selected_attention_persistent_gfx950" in (tmp_path / "persistent.s").read_text()
 
 
 def test_dsv41_dense_prefill_options_apply_to_it_only(tmp_path):
