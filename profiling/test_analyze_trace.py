@@ -234,6 +234,8 @@ def test_kernel_stats(tmp_path):
     assert (g["mean_us"], g["p10_us"], g["p50_us"], g["p90_us"], g["max_us"]) == ("2.50", "1.00", "2.00", "4.00", "4.00")
     assert (g["grid_wg_min"], g["grid_wg_median"], g["grid_wg_max"], g["wg_size"], g["vgpr"], g["lds_static_bytes"],
             g["lds_bytes"]) == ("10", "20", "40", "256", "128", "65536", "")
+    # 2 x (10 + 20 + 30 + 40) workgroups in 20 us: 100 ns a workgroup
+    assert (g["grid_wg_total"], g["ns_per_wg"]) == ("200", "100.00")
     assert list(ks)[0] == "g_gemm"  # sorted by total time
 
 

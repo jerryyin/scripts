@@ -32,8 +32,9 @@ first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activi
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
 --kernel-stats writes kernel_stats.csv: per kernel symbol over the analysed steps of every rank, the ranks, dispatches,
 dispatches per rank-step, total us, the duration distribution per dispatch (mean, p10, p50, p90, max us) and the launch
-geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape), sorted by total time
-(two engines' kernels side by side, e.g. the kernels that differ most between them).
+geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape; grid_wg_total the
+workgroups of every dispatch with a geometry and ns_per_wg their time per workgroup), sorted by total time (two
+engines' kernels side by side, e.g. the kernels that differ most between them).
 --queue-stats writes queue_stats.csv: per rank, hardware queue (a rocprofv3 trace's Queue_Id; a Chrome trace's
 kernel args.stream, else 0) and category over the analysed steps, the dispatches and their total us, and adds a report section with each rank's
 queue count and, per category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one
@@ -387,7 +388,8 @@ def main():
     per_rank = {}  # rank -> list of step dicts
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
-    kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set()})  # --kernel-stats: symbol -> dispatches
+    # --kernel-stats: symbol -> dispatches (geo_us: the time of the dispatches with a geometry)
+    kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set(), "geo_us": 0.0})
     qstats = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))  # --queue-stats: rank -> (queue, category) -> n, us
     for i, p in enumerate(a.traces):
         data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
@@ -439,6 +441,7 @@ def main():
                         e["ranks"].add(rk)
                         if geom(k):
                             e["geo"].append(geom(k))
+                            e["geo_us"] += k[1]
                     if c in ("collective_comm", "moe_dispatch", "moe_combine"):
                         coll.append((c, k[2], k[1]))
                 out.append(dict(step=idx, start_us=t0, gpu_span_us=ge - gs, busy_us=busy,
@@ -545,13 +548,15 @@ def pct(sorted_vals, q):
 
 KERNEL_STATS_FIELDS = ["kernel", "ranks", "dispatches", "dispatches_per_rank_step", "total_us", "mean_us", "p10_us",
                        "p50_us", "p90_us", "max_us", "grid_wg_min", "grid_wg_median", "grid_wg_max", "wg_size", "vgpr",
-                       "lds_static_bytes", "lds_bytes"]
+                       "lds_static_bytes", "lds_bytes", "grid_wg_total", "ns_per_wg"]
 
 
 def write_kernel_stats(path, kstats, rank_steps, lds=None):
     """--kernel-stats: per kernel symbol over the analysed steps of every rank (rank_steps = their number): dispatches,
     total and per-dispatch duration distribution, and the launch geometry (workgroups min/median/max; workgroup size,
-    VGPRs and LDS of the most frequent geometry), sorted by total time."""
+    VGPRs and LDS of the most frequent geometry), sorted by total time; grid_wg_total sums the workgroups of every
+    dispatch with a geometry and ns_per_wg is those dispatches' time per workgroup (e.g. ns per query token of a
+    kernel launching one workgroup a token)."""
     rows = []
     for name, e in kstats.items():
         d = sorted(e["dur"])
@@ -560,7 +565,8 @@ def write_kernel_stats(path, kstats, rank_steps, lds=None):
         rows.append([name, len(e["ranks"]), len(d), f"{len(d) / max(1, rank_steps):.3f}", f"{sum(d):.1f}",
                      f"{sum(d) / len(d):.2f}", f"{pct(d, 0.1):.2f}", f"{pct(d, 0.5):.2f}", f"{pct(d, 0.9):.2f}",
                      f"{d[-1]:.2f}", wg[0] if wg else "", pct(wg, 0.5) if wg else "", wg[-1] if wg else "",
-                     top[1] if top else "", top[2] if top else "", top[5] if top else "", lds_of(name, lds)])
+                     top[1] if top else "", top[2] if top else "", top[5] if top else "", lds_of(name, lds),
+                     sum(wg) if wg else "", f"{1000 * e['geo_us'] / sum(wg):.2f}" if wg and sum(wg) else ""])
     rows.sort(key=lambda r: -float(r[4]))
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
