@@ -63,8 +63,9 @@ FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--comp
 Every later side's excess is also split into decode and prefill shares (excess_by_side). --compare-windows re-aggregates
 the last side's full --trace-json one window at a time against the reference (compare_windows: per part the per-window
 excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
-part of the last side holds or changed against side PREV (compare_verdict: |change| within max(window SD or range,
---verdict-min-pp) and the same rank among the top three).
+part of the last side holds or changed against side PREV (compare_verdict: |change| within max(window SD, range or, with
+--verdict-spread se, the standard error of the window mean = SD / sqrt(windows), --verdict-min-pp) and the same rank
+among the top three).
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
 own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
@@ -2084,9 +2085,11 @@ def compare_windows_markdown(cw):
 def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
     """--compare-verdict: each part's excess share in side `last` against side `prev` (both over the same reference,
     compare_traces' excess_by_side): holds when |last - prev| <= max(the part's window-to-window spread in `last`
-    (compare_windows' SD, or its range with spread="range"), min_pp percentage points) and its rank among the top
-    `top` parts (by excess share; None below them) is the same on both sides; changed otherwise. The total over every
-    part is judged by the first rule alone."""
+    (compare_windows' SD, its range with spread="range", or with spread="se" the standard error of the window mean:
+    that SD / sqrt(the number of windows it is over, compare_windows' n: the windows kept)), min_pp percentage points)
+    and its rank among the top `top` parts (by excess share; None below them) is the same on both sides; changed
+    otherwise. The total over every part is judged by the first rule alone. With spread="se" each row also carries
+    `sd` and `windows` (the SE is its `spread`)."""
     rows = cmp["rows"]
     rank = lambda lab: {r["part"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -(r["excess_by_side"][lab]["share"] or 0.0)))
                         if i < top}
@@ -2099,29 +2102,44 @@ def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
             b = {k: sum((x["excess_by_side"][last][k] or 0.0) for x in rows) for k in ("decode_share", "prefill_share", "share")}
         else:
             p, a, b = r["part"], r["excess_by_side"][prev], r["excess_by_side"][last]
-        sp = ((cw["parts"].get(p) or {}).get("share") or {}).get(spread) if cw else None
+        st = ((cw["parts"].get(p) or {}).get("share") or {}) if cw else {}
+        if spread == "se":
+            sd, n = st.get("sd"), st.get("n") or 0
+            sp = sd / n ** 0.5 if sd is not None and n else None
+        else:
+            sp = st.get(spread)
         tol = max(sp or 0.0, min_pp / 100.0)
         d = (b["share"] or 0.0) - (a["share"] or 0.0)
         same_rank = True if r is None else rp.get(p) == rl.get(p)
-        out.append(dict(part=p, prev=a, last=b, delta=d, spread=sp, tolerance=tol, rank_prev=None if r is None else rp.get(p),
-                        rank_last=None if r is None else rl.get(p), within=abs(d) <= tol, same_rank=same_rank,
-                        verdict="holds" if abs(d) <= tol and same_rank else "changed"))
+        row = dict(part=p, prev=a, last=b, delta=d, spread=sp, tolerance=tol,
+                   rank_prev=None if r is None else rp.get(p), rank_last=None if r is None else rl.get(p),
+                   within=abs(d) <= tol, same_rank=same_rank,
+                   verdict="holds" if abs(d) <= tol and same_rank else "changed")
+        if spread == "se":
+            row.update(sd=st.get("sd"), windows=st.get("n") or 0)
+        out.append(row)
     out.sort(key=lambda v: (v["part"] == TOTAL_ROW, -(v["last"]["share"] or 0.0)))
     return dict(prev=prev, last=last, min_pp=min_pp, spread=spread, top=top, rows=out)
 
 
 def compare_verdict_markdown(v):
     f = lambda x: "-" if x is None else f"{100 * x:.1f}"
-    L = [f"{v['last']} against {v['prev']}: holds = |change| within max(window {v['spread']}, {v['min_pp']} pp) and the "
+    if v["spread"] == "se":
+        rule, cols = "the window mean's SE = window SD / sqrt(windows)", "window SD (pp) | windows | SE (pp)"
+        cell = lambda r: f"{f(r['sd'])} | {r['windows']} | {f(r['spread'])}"
+    else:
+        rule, cols = f"window {v['spread']}", f"window {v['spread']} (pp)"
+        cell = lambda r: f(r["spread"])
+    L = [f"{v['last']} against {v['prev']}: holds = |change| within max({rule}, {v['min_pp']} pp) and the "
          f"same rank among the top {v['top']}", "",
          f"| part | {v['prev']} decode / prefill / total % | {v['last']} decode / prefill / total % | change (pp) | "
-         f"window {v['spread']} (pp) | tolerance (pp) | rank {v['prev']} / {v['last']} | verdict |",
-         "|---|---|---|---|---|---|---|---|"]
+         f"{cols} | tolerance (pp) | rank {v['prev']} / {v['last']} | verdict |",
+         "|---|---|---|---|" + "---|" * cols.count("|") + "---|---|---|---|"]
     for r in v["rows"]:
         a, b = r["prev"], r["last"]
         L.append(f"| {r['part']} | {f(a['decode_share'])} / {f(a['prefill_share'])} / {f(a['share'])} | "
                  f"{f(b['decode_share'])} / {f(b['prefill_share'])} / {f(b['share'])} | {100 * r['delta']:+.1f} | "
-                 f"{f(r['spread'])} | {100 * r['tolerance']:.1f} | {r['rank_prev'] or '-'} / {r['rank_last'] or '-'} | "
+                 f"{cell(r)} | {100 * r['tolerance']:.1f} | {r['rank_prev'] or '-'} / {r['rank_last'] or '-'} | "
                  f"**{r['verdict']}** |")
     return L
 
@@ -2694,8 +2712,9 @@ def main():
                     "(compare_verdict): holds when the change in its excess share is within max(the last side's window "
                     "spread, --verdict-min-pp) and its rank among the top three is unchanged, else changed")
     ap.add_argument("--verdict-min-pp", type=float, default=2.0, help="--compare-verdict: least tolerance (pp)")
-    ap.add_argument("--verdict-spread", choices=("sd", "range"), default="sd",
-                    help="--compare-verdict: the window spread used (population SD, default, or max - min)")
+    ap.add_argument("--verdict-spread", choices=("sd", "range", "se"), default="sd",
+                    help="--compare-verdict: the window spread used (population SD, default; max - min; or se, the "
+                    "standard error of the window mean: SD / sqrt(the windows --compare-windows kept))")
     ap.add_argument("--compare-steps", metavar="TYPE=SHARE,...",
                     help="--compare-traces: also per rank-step of each step type (compare_steps): every side's GPU ms "
                     "per part per decode-only and prefill-carrying step, each later side's excess over the first's cost "

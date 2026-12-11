@@ -1594,6 +1594,55 @@ def test_compare_windows_and_verdict():
     assert "**" in "\n".join(kc.compare_verdict_markdown(v)) and "w0" in "\n".join(kc.compare_windows_markdown(cw))
 
 
+def test_compare_verdict_spread_se():
+    """--verdict-spread se: the tolerance is the standard error of the window mean (the window SD / sqrt(the windows
+    compare_windows kept)); a change above the SE but within the SD is changed under se and holds under sd. The sd
+    markdown keeps its columns; the se markdown adds the SD and the window count."""
+    ref = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"a": 50.0, "b": 50.0}),
+                                               "prefill-carrying": (10, 100.0, {"a": 50.0, "b": 50.0})})])
+    # one window: a's decode-only ms over 10 steps beside b's 50 ms, and a Mix round without a (a's prefill below ref's)
+    w = lambda i, ms: (i, 1000.0, 1000.0, {"decode-only": (10, 50.0 + ms, {"a": ms, "b": 50.0}),
+                                          "prefill-carrying": (10, 50.0, {"a": 0.0, "b": 50.0})})
+    # mid: one window, a's excess share -25.0 %; x: windows of a's excess share -25.0 / -11.1 / -25.0 / -11.1 % (SD
+    # 6.9 pp, SE over 4 windows 3.5 pp) and window 4 without a decode-only step (skipped, not counted); the whole of x
+    # (window 4's prefill included) is -30.1 %: a change of -5.1 pp
+    mid = _windows_side([w(0, 60.0)])
+    x = _windows_side([w(0, 60.0), w(1, 80.0), w(2, 60.0), w(3, 80.0),
+                       (4, 1000.0, 1000.0, {"prefill-carrying": (10, 50.0, {"a": 0.0, "b": 50.0})})])
+    sides = [("ref", ref), ("mid", mid), ("x", x)]
+    cmp = kc.compare_traces(sides)
+    cw = kc.compare_windows(sides)
+    assert cw["windows"] == [0, 1, 2, 3] and cw["skipped"] == [4]
+    st = cw["parts"]["a"]["share"]
+    assert st["n"] == 4
+    sd = kc.compare_verdict(cmp, cw, "mid", "x", min_pp=0.0, spread="sd")
+    se = kc.compare_verdict(cmp, cw, "mid", "x", min_pp=0.0, spread="se")
+    rsd = {r["part"]: r for r in sd["rows"]}
+    rse = {r["part"]: r for r in se["rows"]}
+    a_sd, a_se = rsd["a"], rse["a"]
+    assert a_se["spread"] == pytest.approx(st["sd"] / 2.0) and a_se["sd"] == pytest.approx(st["sd"])
+    assert a_se["windows"] == 4 and a_se["tolerance"] == pytest.approx(st["sd"] / 2.0)
+    assert a_sd["spread"] == pytest.approx(st["sd"]) and "windows" not in a_sd and "sd" not in a_sd
+    # the change exceeds the SE but not the SD, at the same rank
+    assert a_se["delta"] == pytest.approx(-0.3013698630136986 + 0.25) and st["sd"] == pytest.approx(0.25 / 3.6)
+    assert a_se["spread"] < abs(a_se["delta"]) <= st["sd"] and a_se["same_rank"]
+    assert a_sd["verdict"] == "holds" and a_se["verdict"] == "changed"
+    # the total row is judged with its own SE over the same windows
+    tot = cw["parts"][kc.TOTAL_ROW]["share"]
+    assert rse[kc.TOTAL_ROW]["windows"] == 4
+    assert rse[kc.TOTAL_ROW]["spread"] == pytest.approx(tot["sd"] / 2.0)
+    # min_pp still floors the tolerance
+    se2 = {r["part"]: r for r in kc.compare_verdict(cmp, cw, "mid", "x", min_pp=100.0, spread="se")["rows"]}
+    assert se2["a"]["tolerance"] == pytest.approx(1.0) and se2["a"]["verdict"] == "holds"
+    md_sd, md_se = kc.compare_verdict_markdown(sd), kc.compare_verdict_markdown(se)
+    assert "| window sd (pp) | tolerance (pp) |" in md_sd[2] and md_sd[3] == "|" + "---|" * 8
+    assert "| window SD (pp) | windows | SE (pp) | tolerance (pp) |" in md_se[2] and md_se[3] == "|" + "---|" * 10
+    assert "SE = window SD / sqrt(windows)" in md_se[0]
+    row_a = next(line for line in md_se if line.startswith("| a |"))
+    assert row_a.count("|") == 11 and f"| {100 * st['sd']:.1f} | 4 | {100 * st['sd'] / 2.0:.1f} |" in row_a
+    assert row_a.endswith("**changed** |")
+
+
 def test_ts_dp8ep8_main_head_before_draft_norm():
     """TokenSpeed main (traced at 4bd8be75): the target's final norm is fused into its last mHC collapse, so the LM head,
     argmax, chain verify and _apply_stop_conditions_kernel run inside the target region and _reference_rmsnorm_kernel
