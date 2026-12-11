@@ -1861,6 +1861,79 @@ def test_rounds_in_window_decode_line_tokens_and_accept():
     assert r["prefill_tokens_est"] == pytest.approx(1000.0)
 
 
+def _work_side(out, pre, d_steps, d_rows, d_ms, p_steps, p_rows, p_ms, mix=None):
+    """One window on one agent, aggregated as --work-source client-log: decode-only and prefill-carrying steps with part
+    "a", the traced decode_requests shape (p_rows None: a TokenSpeed Mix round, no shape) and AgentX tokens out;
+    mix = (Mix lines, Mix decode rows) logged in the window."""
+    def by(steps, rows, ms):
+        b = dict(steps=steps, wall_ms=2 * ms, busy_ms=2 * ms, idle_ms=0.0, kernel_ms=2 * ms, parts={"a": ms, "b": ms})
+        b["shape"] = {"decode_requests": dict(steps=steps, sum=float(rows), median=rows / steps)} if rows is not None else {}
+        return b
+    rounds = {"0": dict(prefill_tokens_est=pre, mix_lines=0, extend_tokens=pre)}
+    if mix:
+        rounds["0"].update(mix_lines=mix[0], extend_tokens=pre + 6 * mix[1])
+    w = dict(agent="Agent 1", window_index=0, steps_span_s=1.0, symbols={},
+             by_type={"decode-only": by(d_steps, d_rows, d_ms), "prefill-carrying": by(p_steps, p_rows, p_ms)},
+             aiperf=dict(output_tokens=out, output_tokens_by_phase={"profiling": out}), rounds=rounds)
+    res = {"windows": [w]}
+    ag = res["aggregate"] = kc.trace_aggregate(res, "profiling")
+    ag["work_source"] = "client-log"
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+    return res
+
+
+def test_compare_work_rows_counts_decode_request_steps():
+    """--compare-work rows: each side's output tokens are its traced decode request-steps (a TokenSpeed Mix round's from
+    its logged Mix lines) x its acceptance, not the AgentX tokens the client log credits the window; decode-only-rows:
+    the decode-only steps' mean x both step types' steps. Prefill tokens stay the saved attribution's; client-log (the
+    default) is the saved attribution unchanged."""
+    # ref (vLLM-like): 10 decode-only steps of 10 rows, 5 prefill-carrying steps of 12 rows; AgentX credits 1000 tokens
+    ref = _work_side(1000.0, 1000.0, 10, 100, 50.0, 5, 60, 100.0)
+    # x (TokenSpeed-like): 10 decode-only steps of 10 rows; 5 Mix rounds, 50 decode rows in the log's 5 Mix lines
+    x = _work_side(525.0, 1000.0, 10, 100, 100.0, 5, None, 150.0, mix=(5, 50))
+    dr = kc.decode_request_steps(x, mode="rows")
+    assert dr["rows"] == pytest.approx(150.0) and dr["prefill_rows_log"] == pytest.approx(50.0) and dr["mix_rows_per_line"] == 10.0
+    assert kc.decode_request_steps(ref, mode="rows")["rows"] == pytest.approx(160.0)
+    assert kc.decode_request_steps(ref, mode="decode-only-rows")["rows"] == pytest.approx(150.0)
+    sides = [("ref", ref), ("x", x)]
+    base = kc.compare_traces(sides)
+    work = {"ref": dict(mode="rows", acceptance=3.5), "x": dict(mode="rows", acceptance=3.5)}
+    cmp = kc.compare_traces(sides, work=work)
+    a0 = {r["part"]: r for r in base["rows"]}["a"]
+    a = {r["part"]: r for r in cmp["rows"]}["a"]
+    # decode share of a: ref 50 + 5 x 5 = 75 ms, x 100 + 5 x 10 = 150 ms
+    assert a0["ref"]["decode_ms_per_1k_output"] == pytest.approx(75.0)
+    assert a["ref"]["decode_ms_per_1k_output"] == pytest.approx(75.0 / 0.560)
+    assert a["x"]["decode_ms_per_1k_output"] == pytest.approx(150.0 / 0.525)
+    # x wall: 2 x 100 + 2 x 150 ms
+    assert a["excess_by_side"]["x"]["decode_share"] == pytest.approx((150.0 - 75.0 / 0.560 * 0.525) / 500.0)
+    assert a["ref"]["prefill_ms_per_1k_prefill"] == pytest.approx(a0["ref"]["prefill_ms_per_1k_prefill"])
+    s = {d["label"]: d for d in cmp["sides"]}
+    assert s["x"]["work_source"].startswith("rows x 3.5000") and s["x"]["work"]["agentx_output_tokens"] == 525.0
+    md = "\n".join(kc.compare_markdown(cmp))
+    assert "AgentX credited 1000, 6.250 per request-step" in md and "AgentX credited 525, 3.500 per request-step" in md
+    # decode-only-rows: ref 15 steps x 10 rows (its prefill-carrying steps' 12 rows not counted), x 15 x 10
+    cmp2 = kc.compare_traces(sides, work={k: dict(v, mode="decode-only-rows") for k, v in work.items()})
+    a2 = {r["part"]: r for r in cmp2["rows"]}["a"]
+    assert a2["ref"]["decode_ms_per_1k_output"] == pytest.approx(75.0 / 0.525)
+    # one window: compare_windows under the same work equals the whole
+    cw = kc.compare_windows(sides, work=work)
+    assert cw["parts"]["a"]["per_window"]["0"]["decode_share"] == pytest.approx(a["excess_by_side"]["x"]["decode_share"])
+    # client-log work is the saved attribution: byte for byte the default
+    assert kc.compare_traces(sides, work={"ref": dict(mode="client-log"), "x": dict(mode="client-log")}) == base
+    # the work table: AgentX tokens, request-steps and their product with the acceptance, per window and in total
+    wt = kc.work_table(x, 3.5)
+    assert wt["total"]["rows"] == pytest.approx(150.0) and wt["total"]["rows_x_acceptance"] == pytest.approx(525.0)
+    assert wt["windows"][0]["agentx_per_row"] == pytest.approx(3.5)
+    assert "| all |" in "\n".join(kc.work_table_markdown("x", wt))
+    # a part's decode ms per 1k per window both ways: ref's 75 ms over 1000 AgentX tokens or over 160 rows x 3.5
+    wr = kc.work_table(ref, 3.5, parts=("a",))
+    assert wr["windows"][0]["decode_ms_per_1k_client_log"]["a"] == pytest.approx(75.0)
+    assert wr["windows"][0]["decode_ms_per_1k_rows"]["a"] == pytest.approx(75.0 / 0.560)
+    assert wr["total"]["decode_ms_per_1k_rows"]["a"] == pytest.approx(75.0 / 0.560)
+    assert "| 0 | 75.00 / 133.93 |" in "\n".join(kc.work_table_markdown("ref", wr))
+
+
 def test_step_work_mix_rounds_beside_a_few_traced_steps():
     """step_work: a prefill-carrying type whose steps are Mix rounds but for a few decode-only rounds typed
     prefill-carrying by their peers (which carry the traced shape) counts the Mix rounds at the logged Mix lines' mean,
@@ -1875,3 +1948,4 @@ def test_step_work_mix_rounds_beside_a_few_traced_steps():
                         "rounds": {"0": {"mix_lines": 8, "extend_tokens": 1000 + 6 * 720, "prefill_tokens_est": 1000}}}]}
     w = kc.step_work(res)["prefill-carrying"]
     assert w["decode_requests"] == pytest.approx((73.0 + 8 * 90.0) / 10) and w["decode_requests_source"] == "trace + log Mix lines"
+    assert kc.decode_request_steps(res, mode="rows")["rows"] == pytest.approx(900.0 + 73.0 + 8 * 90.0)

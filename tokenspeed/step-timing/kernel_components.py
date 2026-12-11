@@ -75,6 +75,12 @@ and prefill ms per 1k prefill tokens with their window mean, SD and SE, the "fix
 fixed basis's output and prefill tokens / the basis's rank time; --units-basis OUT,PRE,WALL_MS, default the last side's
 own), the --verdict-min-pp tolerance in ms per 1k of each kind at the basis, and that tolerance when the rank time per
 unit of work is --tolerance-scale F[,F] times the basis's (a share criterion's threshold in ms tightens with it).
+--compare-work rows (with --acceptance LABEL=AL for every side) divides every side's decode share by its traced
+decode request-steps x its acceptance instead of its saved attribution's output tokens (work_attribution;
+decode-only-rows: the decode-only steps' mean x both step types' steps), in the whole, per window and so in the
+verdict; --compare-prefill trace divides the prefill share by the trace's derived prefill tokens where the parts file
+gives them; --work-table (--work-log, --work-table-part) adds every side's work per window counted every way
+(work_table). The defaults (client-log, log) leave every output unchanged.
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
 own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
@@ -2032,20 +2038,196 @@ def trace_markdown(res, top=12):
 
 
 # --compare-traces: two engines' --trace aggregates (--trace-json) side by side per part, ranked by X's excess over REF
-def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None):
+# --compare-work: the output tokens a side's decode share is divided by, counted the same way for every engine
+
+
+WORK_MODES = ("client-log", "rows", "decode-only-rows")
+
+
+def log_mix_rows(res, windows=None, verify_rows=6):
+    """TokenSpeed's Mix-round decode rows in a --trace-json result's windows (each window once, every rank's lines;
+    only windows in `windows` when given): (rows, Mix lines), rows = (extend tokens - prefill tokens) / verify_rows
+    per rank as rounds_in_window estimates them (step_work and decode_request_steps count them so). (0, 0) without
+    --rounds-log data."""
+    rows = lines = 0.0
+    seen = set()
+    for w in res.get("windows", []):
+        wi = w["window_index"]
+        if (windows is not None and wi not in windows) or wi in seen or not w.get("rounds"):
+            continue
+        seen.add(wi)
+        for r in w["rounds"].values():
+            lines += r.get("mix_lines") or 0
+            rows += max(0.0, (r.get("extend_tokens") or 0) - (r.get("prefill_tokens_est") or 0)) / verify_rows
+    return rows, lines
+
+
+def decode_request_steps(res, ag=None, mode="rows", decode="decode-only", prefill="prefill-carrying", verify_rows=6):
+    """The decode request-steps (verify rows, every rank) of the steps trace_attribution splits, from a --trace-json
+    result res and its aggregate ag (default res["aggregate"]; another trace_aggregate of res, e.g. one window, may be
+    given). mode "rows": the traced decode_requests shape of the decode-only and prefill-carrying steps (vLLM: the
+    _rejection_kernel's workgroups; TokenSpeed: fused_decode_input_prep_kernel's), and a prefill-carrying step without
+    the shape (a TokenSpeed Mix round, whose decode rows are not in its trace shapes) at the logged Mix lines' mean
+    decode rows (log_mix_rows over ag's windows); "decode-only-rows": the decode-only steps' mean rows x the decode-only
+    and prefill-carrying steps, the decode work trace_attribution's decode share assumes (a prefill-carrying step's
+    decode share is the mean decode-only step's; None without decode-only steps with the traced shape)."""
+    ag = ag or res["aggregate"]
+    d, p = ag["by_type"].get(decode) or {}, ag["by_type"].get(prefill) or {}
+    dsh = (d.get("shape") or {}).get("decode_requests") or {}
+    psh = (p.get("shape") or {}).get("decode_requests") or {}
+    out = dict(mode=mode, decode_only_steps=d.get("steps", 0), prefill_steps=p.get("steps", 0),
+               decode_only_rows=dsh.get("sum", 0.0), prefill_rows_traced=psh.get("sum", 0.0),
+               prefill_steps_traced=psh.get("steps", 0), prefill_rows_log=0.0, mix_rows_per_line=None)
+    if mode == "decode-only-rows":
+        if not dsh.get("steps"):
+            return None
+        out["rows"] = (out["decode_only_steps"] + out["prefill_steps"]) * dsh["sum"] / dsh["steps"]
+        return out
+    if mode != "rows":
+        raise ValueError(f"decode_request_steps: mode {mode!r} (rows or decode-only-rows)")
+    mix, lines = log_mix_rows(res, set(ag["windows"]), verify_rows)
+    missing = out["prefill_steps"] - out["prefill_steps_traced"]
+    if lines and missing > 0:
+        out["mix_rows_per_line"] = mix / lines
+        out["prefill_rows_log"] = missing * mix / lines
+    out["rows"] = out["decode_only_rows"] + out["prefill_rows_traced"] + out["prefill_rows_log"]
+    return out
+
+
+def work_attribution(res, ag, mode="client-log", acceptance=None, prefill="log"):
+    """trace_attribution of ag (a --trace-json aggregate of res) with its work counted as asked. mode "rows" /
+    "decode-only-rows": output tokens = decode_request_steps(mode) x acceptance (the run's measured tokens per verify
+    row, e.g. its agentic-c1024.acceptance.json acceptance_length; "work" holds the count); "client-log": the saved
+    attribution's output tokens (the AgentX tokens under --work-source client-log). prefill "log": the saved
+    attribution's computed prefill tokens (else ag's); "trace": the trace's step_shape_derived prefill_tokens where the
+    parts file gives them (vLLM: query tokens - 6 x decode requests of a prefill-carrying step), else as "log". mode
+    "client-log" with prefill "log" is the saved attribution (attribution_with_overlap)."""
+    if mode == "client-log" and prefill == "log":
+        return attribution_with_overlap(ag)
+    saved = ag.get("attribution") or {}
+    pre = saved.get("prefill_tokens")
+    pre = pre if pre is not None else ag["prefill_tokens"]
+    pre_src = "log"
+    if prefill == "trace" and (ag.get("trace_work") or {}).get("prefill_tokens"):
+        pre, pre_src = ag["trace_work"]["prefill_tokens"], "trace"
+    dr = None
+    if mode == "client-log":
+        out = saved.get("output_tokens", ag["output_tokens"])
+    else:
+        dr = decode_request_steps(res, ag, mode)
+        if dr is None:
+            raise ValueError("--compare-work decode-only-rows: the aggregate has no traced decode_requests shape on its "
+                             "decode-only steps")
+        out = dr["rows"] * acceptance
+    at = trace_attribution(ag, prefill_tokens=pre, output_tokens=out)
+    if at:
+        at["prefill_source"] = pre_src
+        if dr is not None:
+            at["work"] = dict(dr, acceptance=acceptance, output_tokens=out, agentx_output_tokens=ag.get("output_tokens"))
+    return at
+
+
+def work_table(res, acceptance=None, rounds_log=None, verify_rows=6, parts=(), groups=None):
+    """--work-table: per window of a --trace-json result's aggregate (and in total) the output work counted every way
+    the tool can: the AgentX output tokens it credits (--aiperf, client-log), the traced decode request-steps of the
+    decode-only and prefill-carrying steps (decode_request_steps "rows": traced, and a TokenSpeed Mix round's from its
+    logged Mix lines), rows x acceptance, the server log's generated tokens (vLLM: its stats lines' generation tokens and
+    SpecDecoding accepted / drafted; TokenSpeed with rounds_log: its Decode lines' committed tokens of decode-only
+    rounds, rounds_in_window) and the AgentX tokens per request-step; for each of `parts` (names after `groups`, as
+    compare_traces merges them) the window's decode GPU ms per 1k output tokens with the AgentX tokens (client-log) and
+    with request-steps x acceptance (rows)."""
+    ag = res["aggregate"]
+    member = {q: g for g, ps in (groups or {}).items() for q in ps}
+
+    def per_1k(at):
+        dec = defaultdict(float)
+        for r in at["rows"]:
+            dec[member.get(r["part"], r["part"])] += r["decode_share_ms"]
+        return {q: 1e3 * dec.get(q, 0.0) / at["output_tokens"] if at["output_tokens"] else None for q in parts}
+    rows = []
+    for wi in ag["windows"]:
+        w0 = next(w for w in res["windows"] if w["window_index"] == wi)
+        a1 = trace_aggregate(res, None, {wi})
+        dr = decode_request_steps(res, a1, "rows", verify_rows=verify_rows) or {}
+        vs = (w0.get("vllm_stats") or {}).get("all") or {}
+        sp = vs.get("spec") or {}
+        row = dict(window_index=wi, span_s=w0["steps_span_s"], agentx_output_tokens=(w0.get("aiperf") or {}).get("output_tokens"),
+                   decode_only_steps=dr.get("decode_only_steps"), prefill_steps=dr.get("prefill_steps"),
+                   decode_only_rows=dr.get("decode_only_rows"), prefill_rows_traced=dr.get("prefill_rows_traced"),
+                   prefill_rows_log=dr.get("prefill_rows_log"), rows=dr.get("rows"),
+                   log_generation_tokens=vs.get("generation_tokens"), log_spec_accepted=sp.get("accepted"),
+                   log_spec_drafted=sp.get("drafted"), log_decode_line_tokens=None, log_decode_accept_mean=None)
+        if parts:
+            at = trace_attribution(a1, prefill_tokens=a1["prefill_tokens"])
+            row["decode_ms_per_1k_client_log"] = per_1k(at) if at else None
+            row["decode_ms_per_1k_rows"] = (per_1k(trace_attribution(a1, prefill_tokens=a1["prefill_tokens"],
+                                                                     output_tokens=dr["rows"] * acceptance))
+                                            if at and acceptance and dr.get("rows") else None)
+        if rounds_log and w0.get("steps_start_utc_epoch") is not None:
+            rl = rounds_in_window(rounds_log, w0["steps_start_utc_epoch"], w0["steps_end_utc_epoch"], verify_rows)
+            row["log_decode_line_tokens"] = sum(r["decode_generated_tokens"] for r in rl.values())
+            acc = [r["decode_accept_mean"] for r in rl.values() if r.get("decode_accept_mean")]
+            row["log_decode_accept_mean"] = sum(acc) / len(acc) if acc else None
+        rows.append(row)
+    tot = dict(window_index="all", span_s=sum(r["span_s"] for r in rows))
+    for k in ("agentx_output_tokens", "decode_only_steps", "prefill_steps", "decode_only_rows", "prefill_rows_traced",
+              "prefill_rows_log", "rows", "log_generation_tokens", "log_spec_accepted", "log_spec_drafted",
+              "log_decode_line_tokens"):
+        vals = [r[k] for r in rows]
+        tot[k] = None if any(v is None for v in vals) else sum(vals)
+    tot["log_decode_accept_mean"] = None
+    for r in rows + [tot]:
+        r["rows_x_acceptance"] = r["rows"] * acceptance if acceptance and r.get("rows") is not None else None
+        r["agentx_per_row"] = r["agentx_output_tokens"] / r["rows"] if r.get("rows") and r.get("agentx_output_tokens") is not None else None
+    if parts:
+        at = attribution_with_overlap(ag)
+        tot["decode_ms_per_1k_client_log"] = per_1k(at) if at else None
+        dr = decode_request_steps(res, ag, "rows", verify_rows=verify_rows)
+        tot["decode_ms_per_1k_rows"] = (per_1k(trace_attribution(ag, prefill_tokens=at["prefill_tokens"],
+                                                                 output_tokens=dr["rows"] * acceptance))
+                                        if at and acceptance and dr and dr.get("rows") else None)
+    return dict(acceptance=acceptance, windows=rows, total=tot, parts=list(parts))
+
+
+def work_table_markdown(label, wt):
+    g = lambda v, nd=0: "-" if v is None else f"{v:.{nd}f}"
+    L = [f"{label}: output work per window (acceptance {g(wt['acceptance'], 4)})", "",
+         "| window | span s | AgentX tokens | decode-only steps / rows | prefill-carrying steps / traced rows / log Mix rows "
+         "| request-steps | x acceptance | log generation tokens | log spec accepted / drafted | log Decode-line tokens "
+         "(AL) | AgentX per request-step |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in wt["windows"] + [wt["total"]]:
+        L.append(f"| {r['window_index']} | {r['span_s']:.2f} | {g(r['agentx_output_tokens'])} | {g(r['decode_only_steps'])} / "
+                 f"{g(r['decode_only_rows'])} | {g(r['prefill_steps'])} / {g(r['prefill_rows_traced'])} / {g(r['prefill_rows_log'])} | "
+                 f"{g(r['rows'])} | {g(r['rows_x_acceptance'])} | {g(r['log_generation_tokens'])} | "
+                 f"{g(r['log_spec_accepted'])} / {g(r['log_spec_drafted'])} | {g(r['log_decode_line_tokens'])} "
+                 f"({g(r['log_decode_accept_mean'], 3)}) | {g(r['agentx_per_row'], 3)} |")
+    if wt.get("parts"):
+        L += ["", f"{label}: decode GPU ms per 1k output tokens per window, client-log (AgentX tokens) / rows (request-steps "
+              f"x acceptance)", "", "| window | " + " | ".join(wt["parts"]) + " |", "|---|" + "---|" * len(wt["parts"])]
+        for r in wt["windows"] + [wt["total"]]:
+            c, w_ = r.get("decode_ms_per_1k_client_log") or {}, r.get("decode_ms_per_1k_rows") or {}
+            L.append(f"| {r['window_index']} | " + " | ".join(f"{g(c.get(q), 2)} / {g(w_.get(q), 2)}" for q in wt["parts"]) + " |")
+    return L
+
+
+def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None, work=None):
     """sides: [(label, --trace-json result with "aggregate")], the first the reference REF, the last the engine X ranked
     against it. Per part (parts merged by groups {row: [parts]}, e.g. a fused MoE launch with the parts it holds): each
     side's decode GPU ms per 1k output tokens and prefill GPU ms per 1k computed prefill tokens (trace_attribution's
     shares over its own work), its GPU ms summed over both step types and its share of the side's traced rank-time (the
     steps' wall summed over the ranks); X's excess = (X - REF) per-1k figures x X's own work, in GPU ms and as a share of
     X's traced rank-time (the time X would not spend at its own work if the part cost REF's per token); floors
-    ({part: floor ms per 1k tokens}, decode and prefill) beside them. Rows sorted by X's excess."""
+    ({part: floor ms per 1k tokens}, decode and prefill) beside them. Rows sorted by X's excess. work {label: dict(mode,
+    acceptance, prefill)} (--compare-work, --acceptance, --compare-prefill): that side's work counted by
+    work_attribution instead of its saved attribution's (its work source then reads e.g. "rows x 3.5100")."""
     groups = groups or {}
     member = {p: g for g, ps in groups.items() for p in ps}
     data = []
     for label, res in sides:
         ag = res["aggregate"]
-        at = attribution_with_overlap(ag)
+        wk = (work or {}).get(label) or {}
+        mode, acc = wk.get("mode", "client-log"), wk.get("acceptance")
+        at = work_attribution(res, ag, mode, acc, wk.get("prefill", "log"))
         if not at:
             raise ValueError(f"{label}: the --trace-json has no decode / prefill attribution (--aggregate-phase)")
         wall = sum(b["wall_ms"] for b in ag["by_type"].values())
@@ -2055,8 +2237,11 @@ def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None):
             rows[k]["dec"] += r["decode_share_ms"]
             rows[k]["pre"] += r["prefill_share_ms"]
             rows[k]["gpu"] += r["decode_share_ms"] + r["prefill_share_ms"]
+        src = ag.get("work_source", "trace") if mode == "client-log" else f"{mode} x {acc:.4f}"
+        if at.get("prefill_source"):
+            src += f", prefill tokens from the {at['prefill_source']}"
         data.append(dict(label=label, out=at["output_tokens"], pre_tok=at["prefill_tokens"], wall=wall, rows=rows,
-                         work_source=ag.get("work_source", "trace"), windows=ag["windows"]))
+                         work_source=src, windows=ag["windows"], **({"work": at["work"]} if "work" in at else {})))
     ref, x = data[0], data[-1]
     fl = lambda f, k: sum(v for p, v in (f or {}).items() if member.get(p, p) == k) if f else None
     out = []
@@ -2114,10 +2299,19 @@ def compare_markdown(cmp):
     for s in cmp["sides"]:
         L.append(f"{s['label']}: windows {s['windows']}, work source {s['work_source']}, {s['out']:.0f} output tokens, "
                  f"{s['pre_tok']:.0f} computed prefill tokens, traced rank-time {s['wall']:.0f} ms")
+        if s.get("work"):
+            k = s["work"]
+            how = (f"{k['decode_only_rows']:.0f} on {k['decode_only_steps']} decode-only steps, "
+                   f"{k['prefill_rows_traced'] + k['prefill_rows_log']:.0f} on {k['prefill_steps']} prefill-carrying steps "
+                   f"({k['prefill_rows_log']:.0f} from the log's Mix lines)" if k["mode"] == "rows" else
+                   f"{k['decode_only_steps'] + k['prefill_steps']} decode-only and prefill-carrying steps x the decode-only "
+                   f"steps' mean {k['decode_only_rows'] / k['decode_only_steps']:.2f}")
+            L.append(f"  ({k['rows']:.0f} decode request-steps: {how}; x {k['acceptance']:.4f}; AgentX credited "
+                     f"{k['agentx_output_tokens']:.0f}, {k['agentx_output_tokens'] / k['rows']:.3f} per request-step)")
     return L
 
 
-def compare_windows(sides, groups=None, units_basis=None):
+def compare_windows(sides, groups=None, units_basis=None, work=None):
     """--compare-windows: the last side's excess share per part in each of its aggregate's windows alone. The last
     side must be a full --trace-json (its "windows"); each window is re-aggregated (trace_aggregate, the same work
     source; client-log: AgentX output tokens and the log's computed prefill tokens of that window) and compared with the
@@ -2126,7 +2320,9 @@ def compare_windows(sides, groups=None, units_basis=None):
     population SD, min, max and range: the window-to-window spread a whole-trace value is judged with. With
     units_basis (out, pre_tok, wall_ms: excess_units' fixed basis) each window also carries decode_excess_ms_per_1k and
     prefill_excess_ms_per_1k (the window side's per-1k figures minus the reference's whole ones) and fixed_mix_share
-    (those x the basis's tokens / 1e3 / the basis's wall), with their statistics; without it the result is unchanged."""
+    (those x the basis's tokens / 1e3 / the basis's wall), with their statistics; without it the result is unchanged.
+    work (see compare_traces): a side's output tokens per window by work_attribution (decode request-steps of that
+    window x the side's acceptance)."""
     label, res = sides[-1]
     ag0 = res.get("aggregate") or {}
     if "windows" not in res or not isinstance(res["windows"], list):
@@ -2135,15 +2331,20 @@ def compare_windows(sides, groups=None, units_basis=None):
     if src != "client-log":
         raise ValueError(f"{label}: --compare-windows needs a --work-source client-log aggregate (got {src})")
     vals, used, skipped = defaultdict(dict), [], []
+    wl = (work or {}).get(label) or {}
     for w in ag0["windows"]:
         ag = trace_aggregate(res, None, {w})
         ag["work_source"] = src
         ag["attribution"] = trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+        if ag["attribution"] and wl:
+            ag["attribution"] = work_attribution(res, ag, wl.get("mode", "client-log"), wl.get("acceptance"),
+                                                 wl.get("prefill", "log"))
         if not ag["attribution"]:
             skipped.append(w)
             continue
         used.append(w)
-        cmp = compare_traces([sides[0], (f"{label}@{w}", {"aggregate": ag})], groups)
+        wk = {k: v for k, v in (work or {}).items() if k == sides[0][0]}
+        cmp = compare_traces([sides[0], (f"{label}@{w}", {"aggregate": ag})], groups, work=wk)
         tot = dict(share=0.0, decode_share=0.0, prefill_share=0.0)
         if units_basis:
             tot.update(decode_excess_ms_per_1k=0.0, prefill_excess_ms_per_1k=0.0, fixed_mix_share=0.0)
@@ -2370,15 +2571,7 @@ def step_work(res, verify_rows=6):
     time per rank-step (kernels on concurrent streams), so parts - overlap + idle = wall."""
     ag = res["aggregate"]
     at = ag.get("attribution") or {}
-    mix_rows = mix_lines = 0.0
-    seen = set()
-    for w in res.get("windows", []):
-        if w["window_index"] not in ag["windows"] or w["window_index"] in seen or not w.get("rounds"):
-            continue
-        seen.add(w["window_index"])
-        for r in w["rounds"].values():
-            mix_lines += r.get("mix_lines") or 0
-            mix_rows += max(0.0, (r.get("extend_tokens") or 0) - (r.get("prefill_tokens_est") or 0)) / verify_rows
+    mix_rows, mix_lines = log_mix_rows(res, set(ag["windows"]), verify_rows)
     out = {}
     pre_steps = sum(b["steps"] for t, b in ag["by_type"].items() if t != "decode-only")
     for t, b in ag["by_type"].items():
@@ -3039,6 +3232,27 @@ def main():
                     "trace gives them (else the server log's); client-log: the AgentX output tokens and the server log's "
                     "computed prefill tokens, for every engine alike (two engines' tables on one footing: a TokenSpeed "
                     "Mix round's decode rows are not in its trace shapes)")
+    ap.add_argument("--compare-work", choices=WORK_MODES, default="client-log",
+                    help="--compare-traces: the output tokens every side's decode share is divided by. client-log "
+                    "(default): each side's saved attribution (its --work-source); rows: its traced decode request-steps "
+                    "(decode-only and prefill-carrying steps; a TokenSpeed Mix round's from its logged Mix lines) x "
+                    "--acceptance; decode-only-rows: the decode-only steps' mean request-steps x both step types' steps "
+                    "x --acceptance (decode_request_steps). Prefill tokens stay the saved attribution's")
+    ap.add_argument("--compare-prefill", choices=("log", "trace"), default="log",
+                    help="--compare-traces: the computed prefill tokens every side's prefill share is divided by: log "
+                    "(default, the saved attribution's) or trace (the trace's step_shape_derived prefill_tokens where the "
+                    "parts file gives them, e.g. vLLM's; else the log's)")
+    ap.add_argument("--acceptance", action="append", default=[], metavar="LABEL=AL",
+                    help="--compare-work rows / decode-only-rows: a side's tokens per verify row (e.g. its traced run's "
+                    "agentic-c1024.acceptance.json acceptance_length); one per side")
+    ap.add_argument("--work-table", action="store_true",
+                    help="--compare-traces: also every side's output work per window (work_table): AgentX tokens, traced "
+                    "request-steps, x acceptance, the server log's generated tokens and the AgentX tokens per request-step")
+    ap.add_argument("--work-table-part", action="append", default=[], metavar="PART",
+                    help="--work-table: also this part's (or --group row's) decode ms per 1k output tokens per window, "
+                    "with the AgentX tokens and with request-steps x acceptance (repeatable)")
+    ap.add_argument("--work-log", action="append", default=[], metavar="LABEL=TS_SERVER_LOG",
+                    help="--work-table: a TokenSpeed side's server log (its Decode lines' committed tokens per window)")
     ap.add_argument("--collective-skew", action="store_true",
                     help="--trace: instead of the parts tables, the arrival skew of the collectives across the ranks' "
                     "traces (collective_skew): per step type, collective and layer group the arrival skew, each rank's "
@@ -3101,7 +3315,14 @@ def main():
         groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
         fd = floor_per_1k(*a.floor_decode.rsplit(":", 1)[:1], float(a.floor_decode.rsplit(":", 1)[1])) if a.floor_decode else None
         fp = floor_per_1k(*a.floor_prefill.rsplit(":", 1)[:1], float(a.floor_prefill.rsplit(":", 1)[1])) if a.floor_prefill else None
-        cmp = compare_traces(sides, groups, fd, fp)
+        accs = {x.split("=", 1)[0]: float(x.split("=", 1)[1]) for x in a.acceptance}
+        work = None
+        if a.compare_work != "client-log" or a.compare_prefill != "log":
+            miss = [s_[0] for s_ in sides if s_[0] not in accs]
+            if a.compare_work != "client-log" and miss:
+                ap.error(f"--compare-work {a.compare_work} needs --acceptance for {', '.join(miss)}")
+            work = {s_[0]: dict(mode=a.compare_work, acceptance=accs.get(s_[0]), prefill=a.compare_prefill) for s_ in sides}
+        cmp = compare_traces(sides, groups, fd, fp, work=work)
         out = compare_markdown(cmp)
         if a.role and not a.part_roles:
             ap.error("--role needs --part-roles")
@@ -3109,6 +3330,13 @@ def main():
             roles = [(x.split("=", 1)[0], x.split("=", 1)[1]) for x in a.role]
             cmp["part_roles"] = part_roles(sides, a.part_roles, roles)
             out += ["", f"## {a.part_roles} by kernel and role (part_roles)", ""] + part_roles_markdown(cmp["part_roles"])
+        if a.work_table:
+            logs = dict(x.split("=", 1) for x in a.work_log)
+            cmp["work_table"] = {}
+            for lab, res in sides:
+                wt = cmp["work_table"][lab] = work_table(res, accs.get(lab), logs.get(lab), parts=a.work_table_part,
+                                                         groups=groups)
+                out += [""] + work_table_markdown(lab, wt)
         if a.compare_steps:
             shares = type_shares(a.compare_steps)
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
@@ -3129,7 +3357,7 @@ def main():
             if len(basis) != 3:
                 ap.error("--units-basis OUT,PRE,WALL_MS")
         if a.compare_windows:
-            cmp["windows_excess"] = compare_windows(sides, groups, basis)
+            cmp["windows_excess"] = compare_windows(sides, groups, basis, work=work)
             out += ["", "## the last side's excess share per window (compare_windows)", ""]
             out += compare_windows_markdown(cmp["windows_excess"])
         if a.compare_verdict:
