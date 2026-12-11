@@ -42,7 +42,10 @@ agent/unattended/
   trailers into the folded commit, and proves the fold (`check REPO BASE OLD NEW`: equal trees, no
   `fixup!` left, every commit trailered, one-to-one in order, each folded commit differing from its old
   one by exactly the net lines of the fixups moved into it); `heads REPO BASE OLD NEW [SHA...]` maps
-  measured pre-fold heads to the folded commits. The module docstring states every mode and check.
+  measured pre-fold heads to the folded commits. An `amend! <subject>` commit (`git commit
+  --fixup=amend:TARGET`) folds like a fixup and its message after the first line replaces the target's,
+  the trailers still carried, so a fix can correct its target's message. The module docstring states
+  every mode and check.
 
   ```bash
   python3 -m unittest test_fold_fixups.py     # scratch repositories only, no network
