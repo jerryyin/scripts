@@ -5,11 +5,18 @@ vLLM's deepseek_v41 ROCm backend (models/deepseek_v41/amd/akr_kernels.py) calls 
 times at a stated decode shape; the image ships the package without its benchmark scripts:
 
   amd_kernels_bench.py sparse-mla [--requests 83] [--rows-per-request 6] [--context 196608] [--ratio 2]
-                       [--window 128] [--topk 512] [--block 64] [common options]
+                       [--window 128] [--topk 512] [--block 64] [--live-rows L] [--launched-rows N]
+                       [common options]
       amd_kernels.attention.sparse_mla_decode on R requests x Q rows (T = R x Q), 64 heads x 512, per-tensor E4M3 q
       and KV: each row attends a sliding window of --window rows (a ring of ring_rows() per request, page aligned)
       and --topk compressed rows (context // ratio per request, page aligned) spread evenly over its visible
       history (spread_rows); the shape TokenSpeed's dep8_decode suite times (mla_layout() gives every size).
+      --ratio 0 is an SWA-only layer: no extra list (extra_cache None, the kernel without `_x`). --live-rows L
+      (default R x Q) keeps only the first L rows live and --launched-rows N (default max(R x Q, L)) launches N rows
+      (cut or padded): rows past L have empty lists, as a captured decode graph's padded rows do, so a served mean
+      such as 539 live rows launched as 676 is timed as such (TokenSpeed's live_rows / query_rows). The JSON's
+      "case" names the shape r<ratio>-l<live>-q<launched> (one key column for numerics/range_compare.py, which
+      reads the --out files of several runs concatenated as JSON Lines).
   amd_kernels_bench.py indexer --mode dense|source|consumer --entries N --max-ctx N [--requests 83] [--next-n 6]
                        [common options]
       amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (MXFP4, 32 heads x 128, top-512) on the package's own
@@ -66,23 +73,39 @@ def row_positions(context: int, rows_per_request: int) -> list[int]:
     return [context - rows_per_request + i for i in range(rows_per_request)]
 
 
+def served_rows(requests: int, rows_per_request: int, live_rows=None, launched_rows=None) -> tuple[int, int]:
+    """(live, launched) rows: live defaults to every row of the requests and must leave each request a live row;
+    launched defaults to max(requests x rows, live) and must be >= live."""
+    tokens = requests * rows_per_request
+    live = tokens if live_rows is None else live_rows
+    if not (requests - 1) * rows_per_request < live <= tokens:
+        raise ValueError("live rows must be in ((requests - 1) x rows per request, requests x rows per request]")
+    launched = max(tokens, live) if launched_rows is None else launched_rows
+    if launched < live:
+        raise ValueError("launched rows must be >= live rows")
+    return live, launched
+
+
 def mla_layout(requests: int, rows_per_request: int, context: int, ratio: int, window: int, topk: int,
-               block: int) -> dict:
-    """Every size of the sparse-mla call: rows, ring and history rows per request, cache pages, the window and
-    selected rows per decode row and in total, and the bytes of q and the two E4M3 caches."""
-    if min(requests, rows_per_request, ratio, window, topk, block) < 1 or context < rows_per_request:
-        raise ValueError("requests, rows per request, ratio, window, topk and block must be >= 1, "
+               block: int, live_rows=None, launched_rows=None) -> dict:
+    """Every size of the sparse-mla call: rows (launched; live), ring and history rows per request, cache pages,
+    the window and selected rows per decode row of a request and in total over the live rows, and the bytes of q
+    and the two E4M3 caches. Ratio 0: no extra list (SWA-only)."""
+    if min(requests, rows_per_request, window, topk, block) < 1 or ratio < 0 or context < rows_per_request:
+        raise ValueError("requests, rows per request, window, topk and block must be >= 1, ratio >= 0, "
                          "context >= rows per request")
+    live, launched = served_rows(requests, rows_per_request, live_rows, launched_rows)
     pos = row_positions(context, rows_per_request)
-    ring, hist = ring_rows(window, rows_per_request, block), history_rows(context, ratio, block)
+    ring = ring_rows(window, rows_per_request, block)
+    hist = history_rows(context, ratio, block) if ratio else 0
     swa = [min(p + 1, window) for p in pos]
-    sel = [min((p + 1) // ratio, topk) for p in pos]
-    rows = requests * rows_per_request
-    return {"rows": rows, "ring_rows": ring, "history_rows": hist,
+    sel = [min((p + 1) // ratio, topk) for p in pos] if ratio else [0] * rows_per_request
+    per_row = [i % rows_per_request for i in range(live)]
+    return {"rows": launched, "live_rows": live, "ring_rows": ring, "history_rows": hist,
             "main_cache_pages": requests * ring // block, "extra_cache_pages": requests * hist // block,
             "window_rows_per_row": swa, "selected_rows_per_row": sel,
-            "main_indices": requests * sum(swa), "extra_indices": requests * sum(sel),
-            "q_bytes": rows * HEADS * HEAD_DIM, "main_cache_bytes": requests * ring * HEAD_DIM,
+            "main_indices": sum(swa[i] for i in per_row), "extra_indices": sum(sel[i] for i in per_row),
+            "q_bytes": launched * HEADS * HEAD_DIM, "main_cache_bytes": requests * ring * HEAD_DIM,
             "extra_cache_bytes": requests * hist * HEAD_DIM}
 
 
@@ -113,10 +136,12 @@ def parse_args(argv=None):
     m.add_argument("--requests", type=int, default=83)
     m.add_argument("--rows-per-request", type=int, default=6, help="decode rows a request feeds (1 + DSpark 5)")
     m.add_argument("--context", type=int, default=196608)
-    m.add_argument("--ratio", type=int, default=2, help="compression ratio of the selected field")
+    m.add_argument("--ratio", type=int, default=2, help="compression ratio of the selected field (0: SWA-only)")
     m.add_argument("--window", type=int, default=128)
     m.add_argument("--topk", type=int, default=512)
     m.add_argument("--block", type=int, default=64)
+    m.add_argument("--live-rows", type=int, help="live rows (default requests x rows per request)")
+    m.add_argument("--launched-rows", type=int, help="launched rows, >= live (default max(R x Q, live))")
     common(m, 7001)
     i = sub.add_parser("indexer", help="amd_kernels.indexer.indexer_mxfp4_h32_d128_top512")
     i.add_argument("--mode", choices=("dense", "source", "consumer"), required=True)
@@ -129,11 +154,17 @@ def parse_args(argv=None):
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
     try:
-        a.layout = (mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block)
+        a.layout = (mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
+                               a.live_rows, a.launched_rows)
                     if a.kernel == "sparse-mla" else indexer_layout(a.requests, a.next_n, a.entries, a.max_ctx))
     except ValueError as e:
         ap.error(str(e))
     return a
+
+
+def case_name(a) -> str:
+    """The sparse-mla shape as one key: r<ratio>-l<live rows>-q<launched rows>."""
+    return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
 def cache_env(cache_dir):
@@ -151,9 +182,19 @@ def sparse_mla_call(a, torch, dev):
     from amd_kernels.attention import sparse_mla_decode
     g = torch.Generator(device=dev).manual_seed(a.seed)
     R, Q, L = a.requests, a.rows_per_request, a.layout
-    T = R * Q
-    req = torch.arange(R, device=dev).repeat_interleave(Q)
-    pos = (a.context - Q + torch.arange(Q, device=dev)).repeat(R)
+    T, live = L["rows"], L["live_rows"]
+
+    def fit(x, fill):
+        """Rows past the live ones set to fill, then cut or padded to the launched rows."""
+        x = x.clone()
+        x[live:] = fill
+        if T <= x.shape[0]:
+            return x[:T].contiguous()
+        return torch.cat((x, x.new_full((T - x.shape[0], *x.shape[1:]), fill)))
+
+    req = fit(torch.arange(R, device=dev).repeat_interleave(Q), 0)
+    pos = fit((a.context - Q + torch.arange(Q, device=dev)).repeat(R), 0)
+    is_live = torch.arange(T, device=dev) < live
 
     def fp8(shape):
         out = torch.empty(shape, dtype=torch.float8_e4m3fn, device=dev)
@@ -166,23 +207,26 @@ def sparse_mla_call(a, torch, dev):
 
     ring, hist = L["ring_rows"], L["history_rows"]
     main_cache = fp8((L["main_cache_pages"], a.block, HEAD_DIM))
-    swa_len = (pos + 1).clamp_max(a.window)
+    swa_len = (pos + 1).clamp_max(a.window) * is_live
     col = torch.arange(a.window, device=dev)
     wpos = (pos - swa_len + 1)[:, None] + col[None, :]
     main_idx = req[:, None] * ring + wpos.remainder(ring)
     main_indices = main_idx[col[None, :] < swa_len[:, None]].to(torch.int32).contiguous()
     main_indptr = torch.zeros(T + 1, dtype=torch.int32, device=dev)
     main_indptr[1:] = torch.cumsum(swa_len, 0).to(torch.int32)
-    extra_cache = fp8((L["extra_cache_pages"], a.block, HEAD_DIM))
-    visible = (pos + 1) // a.ratio
-    lens = visible.clamp_max(a.topk)
-    sc = torch.arange(a.topk, dtype=torch.int64, device=dev)
-    rows = sc[None, :] * visible[:, None] // lens.clamp_min(1)[:, None]     # spread_rows, every row at once
-    keep = sc[None, :] < lens[:, None]
-    extra_indices = (rows + (req * hist)[:, None])[keep].to(torch.int32).contiguous()
-    extra_indptr = torch.zeros(T + 1, dtype=torch.int32, device=dev)
-    extra_indptr[1:] = torch.cumsum(lens, 0).to(torch.int32)
-    assert main_indices.numel() == L["main_indices"] and extra_indices.numel() == L["extra_indices"]
+    extra_cache = extra_indptr = extra_indices = None
+    if a.ratio:
+        extra_cache = fp8((L["extra_cache_pages"], a.block, HEAD_DIM))
+        visible = (pos + 1) // a.ratio
+        lens = visible.clamp_max(a.topk) * is_live
+        sc = torch.arange(a.topk, dtype=torch.int64, device=dev)
+        rows = sc[None, :] * visible[:, None] // lens.clamp_min(1)[:, None]  # spread_rows, every row at once
+        keep = sc[None, :] < lens[:, None]
+        extra_indices = (rows + (req * hist)[:, None])[keep].to(torch.int32).contiguous()
+        extra_indptr = torch.zeros(T + 1, dtype=torch.int32, device=dev)
+        extra_indptr[1:] = torch.cumsum(lens, 0).to(torch.int32)
+    assert main_indices.numel() == L["main_indices"]
+    assert (extra_indices.numel() if a.ratio else 0) == L["extra_indices"]
     q = fp8((T, HEADS, HEAD_DIM))
     sink = torch.randn(HEADS, device=dev, generator=g, dtype=torch.float32)
     one = torch.ones(1, device=dev, dtype=torch.float32)
@@ -236,6 +280,8 @@ def main(argv=None):
     except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
         ak = f"unknown ({type(error).__name__})"
     shape = {k: v for k, v in vars(a).items() if k not in ("out", "cache_dir", "layout")}
+    if a.kernel == "sparse-mla":
+        shape["case"] = case_name(a)
     res = {"kernel": ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
                       f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})"),
            **shape, "layout": a.layout, "timing": "graph replay, L2 flush before each, CUDA/HIP events",
