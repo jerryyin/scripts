@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Summarize repeated measurements and compare configurations by median ratio and range overlap.
 
-Two subcommands over keyed tables (CSV, a JSON list of objects, or a JSON object holding such a
-list under --rows-field):
+Two subcommands over keyed tables (CSV, a JSON list of objects, a JSON object holding such a
+list under --rows-field, or JSON Lines, a .jsonl file of one object a line, such as several runs' one-line
+JSON results concatenated; --rows-field does not apply to it):
 
   summarize  group rows by --key (comma list; "" = all rows one group) and write
              <metric>_median/_min/_max/_n per group (a metric field holding a list of numbers, such
@@ -77,6 +78,11 @@ def read_rows(path: str | Path, rows_field: str | None = None) -> list[dict]:
     if path.suffix == ".csv":
         with path.open(newline="") as fh:
             return list(csv.DictReader(fh))
+    if path.suffix == ".jsonl":  # one JSON object a line (e.g. several runs' one-object results, concatenated)
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        if rows_field:
+            raise ValueError(f"{path}: --rows-field does not apply to JSON lines")
+        return rows
     data = json.loads(path.read_text())
     if rows_field:
         for part in rows_field.split("."):

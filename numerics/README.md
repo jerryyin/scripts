@@ -33,7 +33,7 @@ several configurations and the question is which is faster.
 
 ## Files
 
-- `range_compare.py` — standard library only. `summarize` groups rows of CSV or JSON tables by
+- `range_compare.py` — standard library only. `summarize` groups rows of CSV, JSON or JSON-lines (`.jsonl`, one row a line; not with `--rows-field`) tables by
   key columns and writes `<metric>_median/_min/_max/_n` (dotted names reach into nested JSON; a key
   holding dots, such as EvalScope's `Spec. Accept Rate` in `summary.Spec. Accept Rate`, is matched
   when splitting at every dot finds nothing;
