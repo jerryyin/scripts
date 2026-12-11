@@ -1794,3 +1794,37 @@ def test_part_roles_per_kernel_and_role_shares():
     md = "\n".join(kc.part_roles_markdown(pr))
     assert "| decode-only | scoring | `score_a` | 40 | 4.00 | 60.0 | 1500.0 |" in md
     assert "| scoring | 6.0000 | 90.0 | 220.0 | 90.000 | 22.000 |" in md
+
+
+def test_part_roles_and_compare_kernels_name_the_unlisted_time():
+    """The aggregate keeps each window's largest kernels only: --part-roles gives the part's time outside that list as
+    its own role, so the roles add up to the part's attribution row, and leaves a prefill-only step's kernels out of the
+    shares as trace_attribution does; --compare-kernels states the decode-only ms its figures leave out."""
+    by = {"decode-only": dict(steps=10, wall_ms=1000.0, idle_ms=0.0, parts={"idx": 110.0}),
+          "prefill-carrying": dict(steps=5, wall_ms=1000.0, idle_ms=0.0, parts={"idx": 320.0}),
+          "prefill-only": dict(steps=2, wall_ms=500.0, idle_ms=0.0, parts={"idx": 40.0})}
+    syms = [dict(step_type="decode-only", part="idx", kernel="score_a", dispatches=40, total_ms=60.0, us_per_dispatch=1500.0),
+            dict(step_type="decode-only", part="idx", kernel="select_b", dispatches=20, total_ms=40.0, us_per_dispatch=2000.0),
+            dict(step_type="prefill-carrying", part="idx", kernel="score_a", dispatches=5, total_ms=300.0, us_per_dispatch=60000.0),
+            dict(step_type="prefill-only", part="idx", kernel="score_a", dispatches=2, total_ms=40.0, us_per_dispatch=20000.0)]
+    ag = {"windows": [0], "by_type": by, "output_tokens": 1000.0, "prefill_tokens": 10000.0, "symbols": syms,
+          "work_source": "client-log"}
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=10000.0)
+    pr = kc.part_roles([("x", {"aggregate": ag})], "idx", [("scoring", "^score")])
+    s = pr["sides"][0]
+    assert [k["step_type"] for k in s["kernels"]] == ["decode-only", "decode-only", "prefill-carrying", "prefill-only"]
+    r = {x["role"]: x for x in s["roles"]}
+    assert list(r) == ["scoring", "other", kc.UNLISTED_ROLE]
+    # 10 ms of decode-only and 20 ms of prefill-carrying time below the list: 1 ms a decode step, 20 - 5 x 1 prefill
+    assert r[kc.UNLISTED_ROLE]["decode_ms_per_step"] == pytest.approx(1.0)
+    assert r[kc.UNLISTED_ROLE]["prefill_share_ms"] == pytest.approx(15.0)
+    # scoring: 6 ms a decode step, prefill share 300 - 5 x 6 (the prefill-only kernel in no share)
+    assert r["scoring"]["prefill_share_ms"] == pytest.approx(270.0)
+    part = {x["part"]: x for x in ag["attribution"]["rows"]}["idx"]
+    assert sum(x["decode_share_ms"] for x in s["roles"]) == pytest.approx(part["decode_share_ms"])
+    assert sum(x["prefill_share_ms"] for x in s["roles"]) == pytest.approx(part["prefill_share_ms"])
+    ck = kc.compare_kernels([("x", {"aggregate": ag}), ("y", {"aggregate": ag})], ["idx"])
+    x = ck[0]["sides"][0]
+    assert x["decode_unlisted_ms"] == pytest.approx(10.0) and x["decode_ms_per_step"] == pytest.approx(10.0)
+    md = "\n".join(kc.compare_kernels_markdown(ck))
+    assert "x: 10.0 ms of idx's decode-only time (9.09 %) is in kernels below the trace's per-window kernel list" in md
