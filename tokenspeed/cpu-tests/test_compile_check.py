@@ -184,7 +184,8 @@ def test_dsv41_dense_prefill_options_apply_to_it_only(tmp_path):
                  ["dsv41_dense_prefill", "--no-rope"], ["dsv41_dense_prefill", "--swa-only"],
                  ["dsv41_dense_prefill", "--width", "0"], ["dsv41_dense_prefill", "--kv-rows", "-1"],
                  ["dsv41_dense_prefill", "--rows", "0"], ["dsv41_dense_prefill", "--ep", "8"],
-                 ["dsv41_dense_prefill", "--mnk", "6,5120,4096"]):
+                 ["dsv41_dense_prefill", "--mnk", "6,5120,4096"], ["dsv41_selected", "--kv-fp8"],
+                 ["stage1", "--kv-fp8"]):
         with pytest.raises(SystemExit):
             pcc.main(base + argv)
 
@@ -199,9 +200,14 @@ def test_dsv41_dense_prefill_defaults_reach_the_compile(tmp_path, monkeypatch, c
     base = ["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_dense_prefill"]
     assert pcc.main(base) == 0
     assert pcc.main(base + ["--rows", "8192", "--heads", "16", "--width", "128", "--kv-rows", "2097152"]) == 0
-    assert seen == [("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096}),
-                    ("dsv41_dense_prefill", None, {"rows": 8192, "heads": 16, "width": 128, "kv_rows": 2097152})]
-    assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 2
+    assert pcc.main(base + ["--kv-fp8"]) == 0
+    assert seen == [("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096,
+                                                   "kv_fp8": False}),
+                    ("dsv41_dense_prefill", None, {"rows": 8192, "heads": 16, "width": 128, "kv_rows": 2097152,
+                                                   "kv_fp8": False}),
+                    ("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096,
+                                                   "kv_fp8": True})]
+    assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 3
 
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
@@ -267,6 +273,82 @@ def test_dsv41_dense_prefill_runs_the_trees_launcher(tmp_path, monkeypatch, lega
     assert asm == ASM_A and len(warmed) == 1
     assert info["name"] == names[kernel] and info["lds_bytes"] == 1024
     assert all(isinstance(getattr(m, n), Kernel) for m, n in ((dp, names["dense"]), (sp, names["k64"])))
+
+
+FAKE_FP8 = """\
+gluon_dsv41_dense_prefill_fp8_kernel = None
+
+
+def fp8_launch(q, kv, out):
+    gluon_dsv41_dense_prefill_fp8_kernel[(q.shape[0], 2)](q, kv, out)
+"""
+
+
+@pytest.mark.parametrize("with_fp8", [True, False])
+def test_dsv41_dense_prefill_kv_fp8_takes_the_trees_fp8_kernel(tmp_path, monkeypatch, with_fp8):
+    """--kv-fp8 hands the launcher an E4M3 workspace: a tree with dense_prefill_fp8.py launches (and reports) its
+    FP8-dot kernel and still the BF16 kernel without the option; a tree without it is refused with the reason."""
+    torch = pytest.importorskip("torch")
+    import importlib
+    import sys
+    from types import SimpleNamespace
+    names = fake_dense_prefill_tree(tmp_path, False)
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    if with_fp8:
+        (pkg / "dense_prefill_fp8.py").write_text(FAKE_FP8)
+        launcher = (pkg / "dense_prefill.py").read_text().replace(
+            "    assert q.is_cuda and out.is_cuda  # the tool's CPU tensors pass the device check\n",
+            "    assert q.is_cuda and out.is_cuda  # the tool's CPU tensors pass the device check\n"
+            "    import torch\n"
+            "    if kv.dtype == torch.float8_e4m3fn:\n"
+            "        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_fp8 import fp8_launch\n"
+            "        return fp8_launch(q, kv, out)\n")
+        (pkg / "dense_prefill.py").write_text(launcher)
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    warmed = []
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            warmed.append((grid, args[1].dtype))
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=2048))
+    dp = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill")
+    sp = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_sparse")
+    for m, n in ((dp, names["dense"]), (sp, names["k64"]), (sp, names["k32"])):
+        setattr(m, n, Kernel())
+    if not with_fp8:
+        with pytest.raises(SystemExit, match="--kv-fp8 needs a TokenSpeed with attention/dsv41/dense_prefill_fp8.py"):
+            pcc._compile_dsv41_dense_prefill(rows=4, heads=64, width=640, kv_rows=8, kv_fp8=True)
+        return
+    fp = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.dense_prefill_fp8")
+    fp.gluon_dsv41_dense_prefill_fp8_kernel = Kernel()
+    _, info = pcc._compile_dsv41_dense_prefill(rows=4, heads=64, width=640, kv_rows=8, kv_fp8=True)
+    assert info["name"] == "gluon_dsv41_dense_prefill_fp8_kernel" and info["kv_dtype"] == "fp8"
+    assert info["grid"] == "4x2" and warmed == [((4, 2), torch.float8_e4m3fn)]
+    assert isinstance(fp.gluon_dsv41_dense_prefill_fp8_kernel, Kernel)  # restored after the compile
+    _, info = pcc._compile_dsv41_dense_prefill(rows=4, heads=16, width=640, kv_rows=8)
+    assert info["name"] == names["dense"] and info["kv_dtype"] == "bf16" and warmed[-1][1] == torch.bfloat16
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its FP8-dot "
+                    "dense prefill kernel")
+def test_dsv41_dense_prefill_kv_fp8_compiles_on_the_tree_given(tmp_path):
+    """--kv-fp8 on the TokenSpeed tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree with
+    attention/dsv41/dense_prefill_fp8.py reports gluon_dsv41_dense_prefill_fp8_kernel; one without it is refused
+    with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    fp8 = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/dense_prefill_fp8.py"
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "dsv41_dense_prefill", "--kv-fp8", "--asm-out", str(tmp_path / "f.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
+    if not fp8.is_file():
+        assert done.returncode == 1 and "--kv-fp8 needs a TokenSpeed with" in done.stderr, done.stderr[-2000:]
+        pytest.skip(f"{tree} has no dense_prefill_fp8.py: the tool refused --kv-fp8")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "name=gluon_dsv41_dense_prefill_fp8_kernel " in done.stdout and " kv_dtype=fp8 " in done.stdout
+    assert "gluon_dsv41_dense_prefill_fp8_kernel" in (tmp_path / "f.s").read_text()
 
 
 ASM_FACTS = """\t.text

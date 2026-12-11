@@ -8,7 +8,7 @@ resources and instruction mix per source region.
                            [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128 only)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent]]   (dsv41_selected only)
-                           [--rows R] [--heads H] [--width W] [--kv-rows N]   (dsv41_dense_prefill only)
+                           [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8]   (dsv41_dense_prefill only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
@@ -56,7 +56,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                above width 128 the 64-head sparse kernel it hands off to (dense_prefill_sparse.py, its
                                K64 tile up to 256 workgroups, else K32, by the launcher's choice); CPU tensors (zero
                                pages, never touched) that the launcher's device checks see as device tensors. Prints
-                               the kernel name and the same resources as dsv41_selected
+                               the kernel name and the same resources as dsv41_selected. --kv-fp8: an E4M3
+                               workspace instead, which a tree with dense_prefill_fp8.py hands to its FP8-dot kernel
+                               (gluon_dsv41_dense_prefill_fp8_kernel; a tree without it says so and exits)
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4, with a petit_kernel first argument; upstream main from #4071, a04b9012, on,
 without it; compile says so and exits when the owner test has none), the opt-in kernels the commits that add
@@ -368,19 +370,28 @@ def dense_prefill_kernels():
         return dp.launch_gluon_dsv4_prefill_gfx950, [
             (dp, "gluon_dsv4_prefill_gfx950"), (sp, "gluon_dsv4_prefill_sparse_k64_gfx950"),
             (sp, "gluon_dsv4_prefill_sparse_k32_gfx950")]
-    return dp.launch_gluon_dsv41_dense_prefill_gfx950, [
-        (dp, "gluon_dsv41_dense_prefill_gfx950"), (sp, "gluon_dsv41_dense_prefill_sparse_k64_gfx950"),
-        (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
+    names = [(dp, "gluon_dsv41_dense_prefill_gfx950"), (sp, "gluon_dsv41_dense_prefill_sparse_k64_gfx950"),
+             (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
+    try:  # the opt-in E4M3 workspace's FP8-dot kernel, where the tree has it
+        from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8 as fp
+        names.append((fp, "gluon_dsv41_dense_prefill_fp8_kernel"))
+    except ImportError as error:
+        if not (error.name or "").startswith("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41"):
+            raise
+    return dp.launch_gluon_dsv41_dense_prefill_gfx950, names
 
 
-def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int = 640, kv_rows: int = 4096):
+def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int = 640, kv_rows: int = 4096,
+                                 kv_fp8: bool = False):
     """The dense-workspace prefill attention as its launcher launches it, every JIT launch replaced by warmup()
     (compile only), with CPU tensors the launcher's device checks see as device tensors: q [rows, heads, 512], a
     ``kv_rows``-row BF16 workspace (zero pages, not touched), int32 indices [rows, width], full lengths and the
     output. Reports the one kernel the launcher picks (the 16-head-group kernel, or the sparse K64/K32 kernel for
-    64/128 heads and widths above 128)."""
+    64/128 heads and widths above 128). ``kv_fp8``: an E4M3 workspace, the FP8-dot kernel's call."""
     import torch
     launch, names = dense_prefill_kernels()
+    if kv_fp8 and not any(n == "gluon_dsv41_dense_prefill_fp8_kernel" for _, n in names):
+        raise SystemExit("compile_check.py --kv-fp8 needs a TokenSpeed with attention/dsv41/dense_prefill_fp8.py")
     compiled = {}
 
     class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
@@ -401,7 +412,7 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
         return t.as_subclass(_Cpu)
 
     q = cpu(torch.zeros((rows, heads, 512), dtype=torch.bfloat16))
-    kv = cpu(torch.zeros((kv_rows, 512), dtype=torch.bfloat16))
+    kv = cpu(torch.zeros((kv_rows, 512), dtype=torch.float8_e4m3fn if kv_fp8 else torch.bfloat16))
     indices = cpu(torch.zeros((rows, width), dtype=torch.int32))
     lens = cpu(torch.full((rows,), width, dtype=torch.int32))
     sink = cpu(torch.zeros((heads,), dtype=torch.float32))
@@ -419,7 +430,8 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
     asm = k_.asm["amdgcn"]
     res = _resources(asm)
     return asm, {"kernel": "dsv41_dense_prefill", "name": name, "rows": rows, "heads": heads, "width": width,
-                 "kv_rows": kv_rows, "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1),
+                 "kv_rows": kv_rows, "kv_dtype": "fp8" if kv_fp8 else "bf16", "grid": "x".join(map(str, grid)),
+                 "compile_s": round(time.time() - t0, 1),
                  **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
                                         "scratch_bytes", "occupancy_waves_per_simd")},
                  "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm)),
@@ -554,6 +566,8 @@ def main(argv=None) -> int:
     c.add_argument("--width", type=int, default=None,
                    help="dsv41_dense_prefill: selected rows a token (default 640)")
     c.add_argument("--kv-rows", type=int, default=None, help="dsv41_dense_prefill: workspace rows (default 4096)")
+    c.add_argument("--kv-fp8", action="store_true",
+                   help="dsv41_dense_prefill: an E4M3 workspace (the opt-in FP8-dot kernel)")
     c.add_argument("--no-rope", action="store_true", help="dsv41_selected: no RoPE epilogue")
     c.add_argument("--swa-only", action="store_true", help="dsv41_selected: no global reader")
     c.add_argument("--waves", action="store_true", help="dsv41_selected: the opt-in eight-wave kernel")
@@ -617,8 +631,8 @@ def main(argv=None) -> int:
                  f"not {a.kernel}")
     if a.persistent and not a.waves:
         ap.error("--persistent is a mode of the eight-wave kernel: give --waves too")
-    if a.kernel != "dsv41_dense_prefill" and (a.width is not None or a.kv_rows is not None):
-        ap.error(f"--width and --kv-rows apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel != "dsv41_dense_prefill" and (a.width is not None or a.kv_rows is not None or a.kv_fp8):
+        ap.error(f"--width, --kv-rows and --kv-fp8 apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
     if (a.width is not None and a.width < 1) or (a.kv_rows is not None and a.kv_rows < 1):
@@ -633,7 +647,8 @@ def main(argv=None) -> int:
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  "waves": a.waves, "persistent": a.persistent} if a.kernel == "dsv41_selected" else None)
     dense_prefill = ({"rows": a.rows or 2560, "heads": a.heads or 64, "width": a.width or 640,
-                      "kv_rows": a.kv_rows or 4096} if a.kernel == "dsv41_dense_prefill" else None)
+                      "kv_rows": a.kv_rows or 4096, "kv_fp8": a.kv_fp8}
+                     if a.kernel == "dsv41_dense_prefill" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill)
     if a.asm_out:

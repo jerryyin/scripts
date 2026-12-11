@@ -129,7 +129,10 @@ query tokens (default 2560) x `--heads H` (default 64) x `--width W` selected ro
 with the 64-bit row gather compiles it); CPU tensors (zero pages, never touched) pass its device checks, and it
 prints the kernel the launcher picked (`name=`: the 16-head-group `gluon_dsv41_dense_prefill_gfx950`, or for 64
 or 128 heads above width 128 the sparse kernel's K64 tile up to 256 workgroups, else K32) with the same resources
-as `dsv41_selected`.
+as `dsv41_selected`. `--kv-fp8` makes the workspace E4M3, which a tree with `attention/dsv41/dense_prefill_fp8.py`
+(the opt-in FP8-dot prefill, TokenSpeed `9a7eded27` on the campaign branch) hands to
+`gluon_dsv41_dense_prefill_fp8_kernel` (64 or 128 heads; the line adds `kv_dtype=fp8`); a tree without it says so
+and exits.
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
