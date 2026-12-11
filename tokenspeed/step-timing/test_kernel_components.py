@@ -1222,6 +1222,50 @@ def test_ts_dp8ep8_parts_main_names():
     assert parts[-2:] == ["DSpark draft", "DSpark draft"]
 
 
+# The decode selected attention's launches as rocprofv3 records them (TokenSpeed gfx950,
+# ops/gfx950/attention/dsv41/selected.py and selected_waves.py): the one-pass kernel keeps the four-pass kernel's
+# name, the opt-in eight-wave kernel (TOKENSPEED_DSV41_SELECTED_WAVES=1) launches its own, and either is followed by
+# the split reduce when the launcher splits the KV width
+SELECTED_DEFAULT = ["gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950"]
+SELECTED_WAVES = ["gluon_dsv41_selected_attention_waves_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950"]
+
+
+def test_ts_dp8ep8_parts_selected_attention_by_name():
+    """parts-ts-dp8ep8.json on a decode-only round (fused_decode_input_prep_kernel) of two layers whose attention is the
+    decode selected attention, default (one pass) or eight-wave, split or not: the layer state machine names every
+    selected-attention launch sparse MLA by its symbol (RX["mla"]), not by its position in the layer, so the part is
+    attention; no other rule (the communication rule's all_?reduce, the collective kernels) takes the reduce, and
+    the layer's other kernels keep the parts they have with the default kernel."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    head = ["fused_decode_input_prep_kernel", "_prep_tape_kernel", "_mhc_init_kernel"]
+    names = sorted(set(SELECTED_DEFAULT + SELECTED_WAVES))
+    for name in names:
+        assert kc.RX["mla"].search(name), name
+        assert not re.search(spec["collective_kernel"], name), name
+
+    def layer(attention):
+        base = ts_dp8ep8_main_layer("PREFILL")
+        at = base.index("PREFILL")
+        return base[:at] + attention + base[at + 2:]  # in place of the prefill attention and the SWA window
+
+    def parts(attention):
+        names = (head + layer(attention) + ["gluon_mhc_post_gfx950"] + layer(attention)
+                 + ["_apply_stop_conditions_kernel"])
+        return kc.assign_parts(kc.classify_by_parts(_rows(names), spec), rules, default)
+
+    reference = [(r["component"], r["part"]) for r in parts(SELECTED_DEFAULT)]
+    for attention in (SELECTED_DEFAULT, SELECTED_DEFAULT[:1], SELECTED_WAVES, SELECTED_WAVES[:1]):
+        rows = parts(attention)
+        mla = [r for r in rows if r["kernel"] in names]
+        assert len(mla) == 2 * len(attention), attention
+        assert {(r["component"], r["part"]) for r in mla} == {("sparse MLA", "attention")}, attention
+        assert sorted({r["layer"] for r in mla}) == [0, 1]
+        others = [(r["component"], r["part"]) for r in rows if r["kernel"] not in names]
+        assert others == [x for x, r in zip(reference, parts(SELECTED_DEFAULT)) if r["kernel"] not in names], attention
+        assert "other" not in [r["part"] for r in rows]
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]
