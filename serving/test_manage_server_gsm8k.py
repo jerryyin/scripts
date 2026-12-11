@@ -9,6 +9,8 @@ import importlib.util
 import json
 import os
 import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +81,36 @@ class Gsm8kRevisionTest(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, "dataset_revision"):
                             self.m.load_serving_config(path)
+
+    def test_a_gsm8k_client_whose_eval_config_is_missing_is_refused_by_name(self) -> None:
+        """--emit-job of a GSM8K client whose eval_config is not under --tokenspeed-source ends in a ValueError
+        naming the client and the path (round 0002 of dsv41-mi355-dep8-main-baseline: 408 capture emissions ended
+        in open()'s FileNotFoundError traceback); with the file there the job is emitted."""
+        config = (Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash/tp4-fp8.json")
+        relative = next(c["eval_config"] for c in json.loads(config.read_text())["clients"] if c["name"] == "gsm8k-1")
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+            tmp = Path(name)
+            argv = [sys.executable, str(HERE / "manage_server.py"), "run", "--config", str(config), "--model-path",
+                    "/m", "--tokenspeed-source", str(tmp / "ts"), "--inferencex", str(tmp / "infx"), "--run-dir",
+                    str(tmp / "run"), "--emit-job", str(tmp / "job.sh"), "--server-port", "32300", "--client-venv",
+                    str(tmp / "venv"), "--client", "gsm8k-1"]
+            (tmp / "ts").mkdir()
+            done = subprocess.run(argv, env=env, text=True, capture_output=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertEqual(done.stderr.strip().splitlines()[-1],
+                             f"ValueError: client gsm8k-1: eval_config {relative} is not a file under "
+                             f"--tokenspeed-source {tmp / 'ts'}")
+            self.assertNotIn("FileNotFoundError", done.stderr)
+            (tmp / "ts" / relative).parent.mkdir(parents=True)
+            (tmp / "ts" / relative).write_text(EVAL_CONFIG)
+            # the emitted job records the source's commit: a one-commit repository stands in for TokenSpeed
+            git = ["git", "-C", str(tmp / "ts"), "-c", "user.name=t", "-c", "user.email=t@t"]
+            for words in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "eval config"]):
+                subprocess.run(git + words, check=True, capture_output=True)
+            done = subprocess.run(argv, env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"--measure-tool {tmp / 'ts' / relative}", (tmp / "job.sh").read_text())
 
 
 if __name__ == "__main__":

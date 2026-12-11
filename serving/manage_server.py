@@ -4078,6 +4078,11 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 argv += ["--record", record, "--measure-repo", f"inferencex={inferencex}"]
         else:
             eval_config = source / client["eval_config"]
+            if not eval_config.is_file():
+                # A refusal naming the client, as the other --config refusals do, not open()'s traceback.
+                raise ValueError(
+                    f"client {name}: eval_config {client['eval_config']} is not a file under --tokenspeed-source {source}"
+                )
             revision = client.get("dataset_revision", GSM8K_DATASET_REVISION)
             command = f"mkdir -p {shlex.quote(str(out))} && " + gsm8k_command(
                 eval_config, evalscope, served, out, gsm8k_temp, revision
