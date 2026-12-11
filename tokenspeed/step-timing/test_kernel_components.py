@@ -2103,3 +2103,94 @@ def test_step_work_mix_rounds_beside_a_few_traced_steps():
     w = kc.step_work(res)["prefill-carrying"]
     assert w["decode_requests"] == pytest.approx((73.0 + 8 * 90.0) / 10) and w["decode_requests_source"] == "trace + log Mix lines"
     assert kc.decode_request_steps(res, mode="rows")["rows"] == pytest.approx(900.0 + 73.0 + 8 * 90.0)
+
+
+PINDEX_COLS = ["Kind", "Agent_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp", "Workgroup_Size_X",
+               "Workgroup_Size_Y", "Grid_Size_X", "Grid_Size_Y"]
+
+
+def write_pindex_trace(path, rows, agent="Agent 2", t0=0):
+    """A rocprofv3 kernel trace of (name, workgroups x, workgroups y, us) dispatches 1 ms apart."""
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(PINDEX_COLS)
+        for i, (name, wx, wy, us) in enumerate(rows):
+            s = t0 + 1_000_000 * (i + 1)
+            wg = 128 if "qtile" in name else 256
+            w.writerow(["KERNEL_DISPATCH", agent, name, s, s + int(us * 1000), wg, 1, wx * wg, wy])
+
+
+PINDEX_ROWS = [
+    (kc.PINDEX_PACK, 8192, 8, 70.0),                 # a ratio-2 window: 8,192 rows, 2 tiles, width 698 x 256
+    (kc.PINDEX_QTILE, 1024, 698, 1500.0), (kc.PINDEX_SELECT, 4096, 1, 400.0),
+    (kc.PINDEX_QTILE, 1024, 698, 1500.0), (kc.PINDEX_SELECT, 4096, 1, 400.0),
+    (kc.PINDEX_PACK, 600, 8, 9.0),                   # decode rows on the per-row scorer: left out
+    (kc.PINDEX_PER_ROW, 600, 23, 380.0), (kc.PINDEX_SELECT, 600, 1, 90.0),
+    (kc.PINDEX_PACK, 2048, 8, 20.0),                 # a ratio-1 source window (block max)
+    (kc.PINDEX_QTILE, 512, 100, 300.0), (kc.PINDEX_SELECT, 2048, 1, 100.0), (kc.PINDEX_BLOCK_MAX, 2048, 4, 10.0),
+    (kc.PINDEX_SELECT, 2048, 1, 50.0),
+]
+
+
+def test_prefill_index_calls_ratio_start_and_model(tmp_path):
+    """--prefill-index-calls (r2-idx-prefill's prefill_index_trace.py): a call per pack on an agent, the per-row
+    scorer's calls left out, the ratio from block_max, width / start / key-rows from the grids, the models."""
+    p = tmp_path / "1_kernel_trace.csv"
+    write_pindex_trace(p, PINDEX_ROWS)
+    cs = kc.pindex_calls(kc.load_rocprof([str(p)])["Agent 2"])
+    assert [(c["ratio"], c["rows"], c["tiles"]) for c in cs] == [(2, 8192, 2), (1, 2048, 1)]
+    two, one = cs
+    assert two["width"] == 256 * 698 - 128 and two["start"] == 2 * (256 * 698 - 128) - 8192
+    assert two["keyrows"] == pytest.approx(8192 * (two["start"] + 8193 / 2) / 2)
+    assert one["start"] == 256 * 100 - 128 - 2048 and one["select_us"] == pytest.approx(160.0)
+    res = kc.pindex_summary(cs, {2: 10.0, 1: 10.0})
+    assert res["2"]["qtile_ms"] == pytest.approx(3.0) and res["2"]["select_ms"] == pytest.approx(0.8)
+    assert res["2"]["model_qtile_ms"] == pytest.approx(10.0 * two["keyrows"] / 1e9)
+    assert res["2"]["mean_position"] == pytest.approx(two["start"] + 4096)
+    res = kc.pindex_summary(cs, None, {"m": (2, 5.0, 0.01)}, {2: 2})
+    assert res["2"]["models_ms"]["m"] == pytest.approx((5.0 * two["keyrows"] / 1e6 + 0.01 * 8192) / 1e3)
+    assert res["2"]["tokens"] == pytest.approx(4096) and "tokens" not in res["1"]
+    assert res["2"]["per_1k_tokens_ms"]["qtile"] == pytest.approx(3.0 * 1e3 / 4096)
+    ps, urow = kc.pindex_fit_model(2, 8192, 216.1, 44.086)
+    assert ps == pytest.approx(44.086 * 2 / 8192 * 1e3)
+    assert urow * 8192 + ps * 1e-6 * 8192 * 8193 / 4 == pytest.approx(216.1)
+
+
+def test_prefill_index_calls_cli_windows_agents_and_refusals(tmp_path):
+    """The CLI: --index-windows keeps an agent's kernels inside its windows (--aggregate-windows picks them), calls
+    are cut per agent (two agents' traces, a .gz one), the JSON and the table; malformed options are usage errors."""
+    import gzip
+    a = tmp_path / "1_kernel_trace.csv"
+    write_pindex_trace(a, PINDEX_ROWS)
+    b = tmp_path / "2_kernel_trace.csv.gz"
+    plain = tmp_path / "plain.csv"
+    write_pindex_trace(plain, PINDEX_ROWS[:5], agent="Agent 3")
+    with open(plain, "rb") as src, gzip.open(b, "wb") as dst:
+        dst.write(src.read())
+    win = tmp_path / "trace.json"
+    win.write_text(json.dumps({"windows": [
+        {"agent": "Agent 2", "window_index": 0, "steps_start_ns": 0, "steps_end_ns": 5_500_000},
+        {"agent": "Agent 3", "window_index": 0, "steps_start_ns": 0, "steps_end_ns": 10_000_000},
+        {"agent": "Agent 2", "window_index": 1, "steps_start_ns": 8_500_000, "steps_end_ns": 20_000_000}]}))
+    tool = os.path.join(HERE, "kernel_components.py")
+
+    def run(*args):
+        return subprocess.run([sys.executable, tool, "--trace", str(a), str(b), "--prefill-index-calls", *args],
+                              capture_output=True, text=True)
+    out = tmp_path / "pi.json"
+    done = run("--index-windows", str(win), "--aggregate-windows", "0", "--ps-per-keyrow", "2=10",
+               "--index-fit-model", "fit=2:8192:216.1:44.086", "--prefill-index-json", str(out))
+    assert done.returncode == 0, done.stderr
+    res = json.loads(out.read_text())
+    assert res["agents"] == 2 and list(res["per_ratio"]) == ["2"] and res["per_ratio"]["2"]["calls"] == 2
+    assert res["models"]["fit"]["ratio"] == 2 and "models_ms" in res["per_ratio"]["2"]
+    assert "| 2 | 2 | 4 | 16384 |" in done.stdout and "ratio 2: model fit" in done.stdout
+    every = run("--index-windows", str(win))
+    assert every.returncode == 0 and "| 1 | 1 | 1 | 2048 |" in every.stdout
+    for bad in (["--ps-per-keyrow", "3=1"], ["--index-model", "m=2:1"], ["--index-fit-model", "f=2:0:1:1"],
+                ["--index-layers", "2=0"]):
+        done = run(*bad)
+        assert done.returncode == 2 and bad[0] in done.stderr, done.stderr
+    nope = subprocess.run([sys.executable, tool, "--prefill-index-calls"], capture_output=True, text=True)
+    assert nope.returncode == 2 and "--prefill-index-calls needs --trace" in nope.stderr
+
