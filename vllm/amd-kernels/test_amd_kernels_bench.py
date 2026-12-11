@@ -52,7 +52,8 @@ def test_short_context_selects_its_visible_rows_and_spreads_them() -> None:
 
 def test_indexer_layout_and_refusals() -> None:
     a = bench.parse_args(["indexer", "--mode", "consumer", "--entries", "196608", "--max-ctx", "1048576"])
-    assert a.seed == 7101 and a.layout == {"rows": 498, "pages_per_request": 3072, "topk_out_shape": [498, 512],
+    assert a.seed == 7101 and a.layout == {"rows": 498, "pages_per_request": 3072, "entries_total": 83 * 196608,
+                                           "entries_max": 196608, "page_entries": 64, "topk_out_shape": [498, 512],
                                            "candidates_shape": [498, 2048]}
     for argv in (["indexer", "--mode", "dense", "--entries", "600000", "--max-ctx", "524288"],
                  ["indexer", "--mode", "other", "--entries", "1", "--max-ctx", "1"],
@@ -84,3 +85,20 @@ def test_live_and_launched_rows_and_swa_only() -> None:
                  ["--requests", "90", "--live-rows", "539", "--launched-rows", "538"], ["--ratio", "-1"]):
         with pytest.raises(SystemExit):
             bench.parse_args(["sparse-mla", *argv])
+
+
+def test_indexer_entries_list_pages_and_new_modes(tmp_path) -> None:
+    """--entries-list (comma list or JSON file) sets one entry count a request and --requests; --page-entries sizes
+    the pages; walk and consumer-scores parse."""
+    a = bench.parse_args(["indexer", "--mode", "walk", "--entries-list", "100,700,64", "--max-ctx", "524288"])
+    assert a.requests == 3 and a.layout["rows"] == 18 and a.layout["pages_per_request"] == [2, 11, 1]
+    assert a.layout["entries_total"] == 864 and a.layout["entries_max"] == 700
+    f = tmp_path / "entries.json"
+    f.write_text("[1000, 3000]")
+    a = bench.parse_args(["indexer", "--mode", "consumer-scores", "--entries-list", str(f), "--page-entries", "128",
+                          "--max-ctx", "1048576"])
+    assert a.requests == 2 and a.layout["pages_per_request"] == [8, 24] and a.layout["page_entries"] == 128
+    with pytest.raises(SystemExit):
+        bench.parse_args(["indexer", "--mode", "walk", "--entries-list", "600000", "--max-ctx", "524288"])
+    with pytest.raises(SystemExit):
+        bench.parse_args(["indexer", "--mode", "walk", "--entries", "1", "--entries-list", "1", "--max-ctx", "8"])
