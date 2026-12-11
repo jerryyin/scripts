@@ -175,6 +175,17 @@ def test_only_runs_the_named_paths_per_set_and_directory(tmp_path):
     assert "kernel CPU set" not in r.stdout
 
 
+def test_only_reads_every_line_of_a_multi_line_list(tmp_path):
+    """CPU_TESTS_ONLY's words split at newlines too: a list written one path a line runs every path and option, as
+    the same list on one line does (`read -a` alone read only the first line)."""
+    r = run(tmp_path, "OFF", only=f"{KERNEL_FILE}\ntest/runtime/test_deepseek_v4_config.py\n  {NODE}\n-rs\n")
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 0 and len(lines) == 2, r.stdout + r.stderr
+    assert lines[0].startswith(f"[OFF] {KERNEL_FILE}: 3 passed")
+    assert lines[1].startswith(f"[OFF] test/runtime/test_deepseek_v4_config.py {NODE}: 2 passed")
+    r = run(tmp_path, "OFF", only=f"test/runtime/test_deepseek_v4_config.py\ntest/runtime/test_nope.py")
+    assert r.returncode == 2 and "test/runtime/test_nope.py not in" in r.stderr
+
 def test_per_file_runs_each_named_path_in_its_own_pytest(tmp_path):
     """CPU_TESTS_PER_FILE=1: one pytest and one summary line per set and named path (round 0012's r12-ct-ts ran the
     script 26 times per tree for per-file counts)."""
@@ -338,6 +349,18 @@ def test_script_runs_a_file_per_set_from_its_directory(tmp_path):
     r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
     assert r.returncode == 2 and "not in" in r.stderr
 
+
+def test_script_reads_every_line_of_its_words(tmp_path):
+    """CPU_TESTS_SCRIPT's path and arguments split at newlines too, as on one line."""
+    tree = fake_tree(tmp_path / "tree")
+    rel = "tokenspeed-kernel/test/amd/ops/moe/script_mode.py"
+    (tree / rel).write_text(SCRIPT)
+    out = tmp_path / "out.txt"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_SCRIPT=f"{rel}\n{out}\n--flag\nvalue\n")
+    r = subprocess.run([str(RUN), str(tree), "TOKENSPEED_X=1"], capture_output=True, text=True, env=env,
+                       cwd=tmp_path)
+    assert r.returncode == 0 and r.stdout.strip() == f"[TOKENSPEED_X=1] {rel} {out} --flag value: exit 0", r.stdout
+    assert out.read_text() == f"{(tree / rel).parent} 1 --flag value"
 
 def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
     tree = fake_tree(tmp_path / "tree")

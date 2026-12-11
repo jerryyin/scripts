@@ -42,8 +42,8 @@ tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF "TOKENSPEED_PETIT_TRACE=1"
 
 `CPU_TESTS_ONLY="PATH[::NODE] ..."` runs only the named tests instead of the sets above, under the
 same `no-gpu-run` and platform plugin, each once per switch set given (pass `OFF` alone for a file
-the switches do not affect). Paths are relative to `TREE`, separated by whitespace and never
-globbed, so a node ID keeps its `[param]`; a word starting with `-` is a pytest option given to
+the switches do not affect). Paths are relative to `TREE`, separated by whitespace (spaces, tabs or
+newlines: a list written one path a line works) and never globbed, so a node ID keeps its `[param]`; a word starting with `-` is a pytest option given to
 every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-kernel/` run in one
 pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
