@@ -565,7 +565,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     acceptance.add_argument("--output", type=Path, required=True)
     pin = subparsers.add_parser(
         "infx-dataset-pin",
-        help="fetch an infx-agentic client's trace corpus at a commit and point the cache's main at it",
+        help="fetch an infx-agentic client's trace corpus at a commit, point the cache's main at it and build "
+             "its datasets cache (online)",
     )
     pin.add_argument("--inferencex", type=Path, required=True, help="InferenceX checkout")
     pin.add_argument("--revision", required=True, help="the corpus's full 40-hex commit")
@@ -3351,9 +3352,10 @@ def infx_agentic_command(
     python, agentx and hf to those executables, and the runner is started through that python link.
 
     With the client's "dataset_revision" the trace corpus is read at that commit: `infx-dataset-pin` first
-    fetches it into the job's Hugging Face cache and points the cache's `main` at it (<name>.dataset.json
-    records it), and the client runs with HF_HUB_OFFLINE=1, so InferenceX's `hf download` and AIPerf's
-    loader, which both read `main`, read that commit. Without it they read the Hub's `main` of the day.
+    fetches it into the job's Hugging Face cache, points the cache's `main` at it and builds the datasets
+    library's cache of it (HF_DATASETS_CACHE, which AIPerf's loader reads offline; <name>.dataset.json records
+    both), and the client runs with HF_HUB_OFFLINE=1, so InferenceX's `hf download` and AIPerf's loader, which
+    both read `main`, read that commit. Without it they read the Hub's `main` of the day.
     """
     runtime = out / "runtime"
     env = {
@@ -3454,8 +3456,33 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
     offline = Path(snapshot_download(dataset, repo_type="dataset", local_files_only=True))
     if offline.name != revision:
         raise ValueError(f"{dataset}: offline main resolves to {offline.name}, not {revision}")
+    # AIPerf's loader reads the corpus through datasets.load_dataset, which under HF_HUB_OFFLINE reads only the
+    # datasets cache (HF_DATASETS_CACHE), never the hub snapshot above: build it at the revision while online
+    # (r2-trace: without it every pinned client failed: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
+    cache = None if constants.HF_HUB_OFFLINE else infx_datasets_cache(dataset, revision)
     return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
-            "snapshot": str(offline), "main_written": held is None}
+            "snapshot": str(offline), "main_written": held is None, "datasets_cache": cache}
+
+
+def infx_datasets_cache(dataset: str, revision: str, load=None) -> str:
+    """Build the datasets library's cache of `dataset` at `revision` (the train split, as AIPerf's Hugging Face
+    loader reads it: datasets.load_dataset(name, split="train")) in the HF_DATASETS_CACHE in use, so the
+    client's later load under HF_HUB_OFFLINE=1 finds it; returns the cache directory, which datasets names after
+    the hub commit it read. A directory named otherwise is refused (ValueError). `load` stands in for
+    datasets.load_dataset in tests."""
+    if load is None:
+        from datasets import load_dataset as load
+    try:
+        built = load(dataset, split="train", revision=revision)
+    except Exception as error:  # the library's and the hub's errors as one refusal
+        raise ValueError(f"{dataset} at {revision}: datasets cache: {type(error).__name__}: {error}") from None
+    files = [Path(f["filename"]) for f in getattr(built, "cache_files", None) or []]
+    if not files:
+        raise ValueError(f"{dataset} at {revision}: datasets cache: the load wrote no cache file")
+    directory = files[0].parent
+    if directory.name != revision:
+        raise ValueError(f"{dataset}: the datasets cache {directory} is not the revision {revision}'s")
+    return str(directory)
 
 
 def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspeed") -> dict:

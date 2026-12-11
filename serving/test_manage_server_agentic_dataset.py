@@ -8,6 +8,7 @@ skipped.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -105,10 +106,48 @@ class AgentxDatasetPinTest(unittest.TestCase):
             self.assertNotIn("infx-dataset-pin", job)
             self.assertNotIn("HF_HUB_OFFLINE", job)
 
-    def test_only_a_full_commit_is_a_revision(self) -> None:
-        spec = __import__("importlib.util").util.spec_from_file_location("manage_server_port", PORT)
-        m = __import__("importlib.util").util.module_from_spec(spec)
+    def module(self):
+        """manage_server.py imported as a module (its functions called directly, no subprocess)."""
+        spec = importlib.util.spec_from_file_location("manage_server_port", PORT)
+        m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
+        return m
+
+    def test_the_pin_builds_the_datasets_cache_at_the_revision(self) -> None:
+        """AIPerf loads the corpus with datasets.load_dataset, which offline reads only the datasets cache: the pin
+        builds it at the revision (the train split) and refuses a cache of another commit or no cache file."""
+        m = self.module()
+        calls = []
+
+        class Built:
+            def __init__(self, directory):
+                self.cache_files = [{"filename": f"{directory}/cc-traces-weka-062126-train-00000-of-00004.arrow"}]
+
+        def load(name, split, revision):
+            calls.append((name, split, revision))
+            return Built(f"/c/semianalysisai___cc-traces-weka-062126/default/0.0.0/{revision}")
+
+        self.assertEqual(m.infx_datasets_cache(DATASET, REV, load=load),
+                         f"/c/semianalysisai___cc-traces-weka-062126/default/0.0.0/{REV}")
+        self.assertEqual(calls, [(DATASET, "train", REV)])
+        for stub, reason in ((lambda name, split, revision: Built(f"/c/x/default/0.0.0/{OTHER}"),
+                              f"is not the revision {REV}'s"),
+                             (lambda name, split, revision: type("Empty", (), {"cache_files": []})(), "no cache file"),
+                             (lambda name, split, revision: (_ for _ in ()).throw(ConnectionError("offline")),
+                              "datasets cache: ConnectionError: offline")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                m.infx_datasets_cache(DATASET, REV, load=stub)
+
+    def test_the_pin_record_offline_has_no_datasets_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            self.cache(tmp, None)
+            done = self.pin(tmp, self.checkout(tmp))  # HF_HUB_OFFLINE=1: nothing to build from
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIsNone(json.loads((tmp / "pin.json").read_text())["datasets_cache"])
+
+    def test_only_a_full_commit_is_a_revision(self) -> None:
+        m = self.module()
         config = json.loads(CONFIG.read_text())
         with tempfile.TemporaryDirectory() as name:
             path = Path(name) / "c.json"
