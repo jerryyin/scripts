@@ -111,7 +111,8 @@ extend tokens, running requests); --vllm-log VLLM_SERVER_LOG (with --log-utc-off
 --copies CSV [CSV ...] (rocprofv3 --memory-copy-trace) adds each window's copies of its GPU per direction (count,
 bytes, summed and union ms). Parts files may also give step_types a "shape_min" (a step whose raw derived shape
 reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
-that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols).
+that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols) or
+"between" (the nearest marker launches before and after: load_parts).
 --collective-skew (with --trace) replaces the parts tables by the collectives' arrival skew across the ranks (collective_skew,
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
@@ -422,35 +423,60 @@ def classify_symbols(rows, regions=()):
 
 def load_parts(parts):
     """(rules, default part, row order) of a parts file (a path or read_parts' dict). A rule is (part, component regex,
-    kernel regex[, at]): at = ((offset, regex), ...) from the rule's optional "at" {"offset": regex}, the kernels at
-    those offsets in the step (e.g. "1": the next one, "-1": the one before) must match too (a GEMM symbol that serves
-    several parts, told apart by its neighbours)."""
+    kernel regex, at, between): at = ((offset, regex), ...) from the rule's optional "at" {"offset": regex}, the kernels
+    at those offsets in the step (e.g. "1": the next one, "-1": the one before) must match too (a GEMM symbol that
+    serves several parts, told apart by its neighbours); between = (after regex, before regex) from the optional
+    "between" {"after": regex, "before": regex}: of the step's kernels matching either, the nearest one before the
+    kernel must match "after" and the nearest one after it "before" (a generic kernel that serves a part only inside
+    one stretch of the layer, however many launches of another stream interleave there, e.g. the PyTorch gather of a
+    static expert placement's dispatch map between the router's top-k and Gluon Petit's dispatch)."""
     d = read_parts(parts)
     rules = []
     for r in d["parts"]:
-        rule = (r["part"], re.compile(r["component"]) if "component" in r else None,
-                re.compile(r["kernel"]) if "kernel" in r else None)
-        if r.get("at"):
-            rule += (tuple((int(o), re.compile(x)) for o, x in r["at"].items()),)
-        rules.append(rule)
+        between = None
+        if r.get("between"):
+            between = (re.compile(r["between"]["after"]), re.compile(r["between"]["before"]))
+        rules.append((r["part"], re.compile(r["component"]) if "component" in r else None,
+                      re.compile(r["kernel"]) if "kernel" in r else None,
+                      tuple((int(o), re.compile(x)) for o, x in r.get("at", {}).items()), between))
     return rules, d.get("default", "other"), d.get("rows", [])
 
 
+def _between(rows, i, after, before):
+    """Whether rows[i] lies between an "after" launch and a "before" launch of its step: the nearest kernel before it
+    matching either regex matches after (checked first), the nearest one after it matching either matches before."""
+    for j in range(i - 1, -1, -1):
+        n = rows[j]["kernel"]
+        if after.search(n):
+            break
+        if before.search(n):
+            return False
+    else:
+        return False
+    for j in range(i + 1, len(rows)):
+        n = rows[j]["kernel"]
+        if before.search(n):
+            return True
+        if after.search(n):
+            return False
+    return False
+
+
 def _rule_holds(rule, rows, i):
-    p, c, k = rule[:3]
+    p, c, k, at, between = rule
     r = rows[i]
     if not ((c is None or c.search(r["component"])) and (k is None or k.search(r["kernel"]))):
         return False
-    for o, rx in (rule[3] if len(rule) > 3 else ()):
+    for o, rx in at:
         j = i + o
         if not (0 <= j < len(rows) and rx.search(rows[j]["kernel"])):
             return False
-    return True
+    return between is None or _between(rows, i, *between)
 
 
 def assign_parts(rows, rules, default):
     """Adds 'part' to each classified row: the first rule matching its component, its kernel symbol and (rules with
-    "at") its neighbours' symbols."""
+    "at" or "between") its neighbours' symbols."""
     for i, r in enumerate(rows):
         r["part"] = next((rule[0] for rule in rules if _rule_holds(rule, rows, i)), default)
     return rows
