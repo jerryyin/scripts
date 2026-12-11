@@ -75,12 +75,20 @@ and prefill ms per 1k prefill tokens with their window mean, SD and SE, the "fix
 fixed basis's output and prefill tokens / the basis's rank time; --units-basis OUT,PRE,WALL_MS, default the last side's
 own), the --verdict-min-pp tolerance in ms per 1k of each kind at the basis, and that tolerance when the rank time per
 unit of work is --tolerance-scale F[,F] times the basis's (a share criterion's threshold in ms tightens with it).
+--excess-both-windows (with --excess-units) adds the reference's own window SE (its windows against the last side's
+whole trace) and per part the combined SE sqrt(SE_last^2 + SE_reference^2) with z = the whole excess / combined SE
+(excess_units both_windows): two traces of one engine (a drift test) or two builds against both traces' window spread.
 --compare-work rows (with --acceptance LABEL=AL for every side) divides every side's decode share by its traced
 decode request-steps x its acceptance instead of its saved attribution's output tokens (work_attribution;
 decode-only-rows: the decode-only steps' mean x both step types' steps), in the whole, per window and so in the
 verdict; --compare-prefill trace divides the prefill share by the trace's derived prefill tokens where the parts file
 gives them; --work-table (--work-log, --work-table-part) adds every side's work per window counted every way
-(work_table). The defaults (client-log, log) leave every output unchanged.
+(work_table). The defaults (client-log, log) leave every output unchanged. --work-prefill (with --work-table) adds
+each side's computed prefill tokens per window counted both ways, the server log's (vLLM: its stats lines, counted when
+a request's prefill completes) and the trace's (step_shape_derived), with their paired difference and window rates
+(prefill_work); --work-metrics LABEL=EXPORT adds that side's AIPerf server_metrics_export.json per window (vLLM's
+Prometheus iteration records, vllm:iteration_tokens_total, and prompt, cached and generation token counters, from
+AIPerf's 1 s timeslices of the engine endpoint) and over the whole profiling phase (server_metrics_window).
 --compare-steps TYPE=SHARE,... adds the same sides per rank-step (compare_steps): each side's GPU ms per part per
 decode-only and prefill-carrying step (a TokenSpeed Mix round), each later side's excess over the reference's cost at its
 own work per step (the reference's decode-only ms per decode request x the step's decode requests + its prefill share
@@ -2226,6 +2234,162 @@ def work_table(res, acceptance=None, rounds_log=None, verify_rows=6, parts=(), g
     return dict(acceptance=acceptance, windows=rows, total=tot, parts=list(parts))
 
 
+METRICS_COUNTERS = {"prompt": "vllm:prompt_tokens", "cached": "vllm:prompt_tokens_cached",
+                    "generation": "vllm:generation_tokens"}
+METRICS_ITERATION = "vllm:iteration_tokens_total"
+
+
+def metrics_endpoint(export, endpoint=None):
+    """The endpoint an AIPerf server_metrics_export.json's engine series are read from: `endpoint`, else the configured
+    server-metrics URL (input_config.server_metrics.urls, the engine's Prometheus port), else the first series'."""
+    if endpoint:
+        return endpoint
+    urls = ((export.get("input_config") or {}).get("server_metrics") or {}).get("urls") or []
+    if urls:
+        return urls[0]
+    for m in (export.get("metrics") or {}).values():
+        for s in m.get("series") or []:
+            return s.get("endpoint_url")
+    return None
+
+
+def server_metrics_window(export, t0=None, t1=None, endpoint=None):
+    """AIPerf's scraped Prometheus series of vLLM over [t0, t1] (UTC epoch s), summed over the engines of one endpoint
+    (metrics_endpoint): the iteration records (vllm:iteration_tokens_total, one observation per non-empty engine step of
+    its computed prompt and generated tokens: count = steps, sum = tokens) and the prompt, cached-prompt and generation
+    token counters, each 1 s timeslice prorated by its overlap with the window. t0 None: the stats of the whole profiling
+    phase (the series' totals) and its duration. Returns {iteration_steps, iteration_tokens, prompt, cached,
+    generation, computed_prompt = prompt - cached, iteration_minus_generation, seconds, endpoint}; a missing metric
+    gives None."""
+    ep = metrics_endpoint(export, endpoint)
+    ms = export.get("metrics") or {}
+
+    def total(name, field, stat):
+        m = ms.get(name)
+        if not m:
+            return None
+        v = 0.0
+        for srs in m.get("series") or []:
+            if srs.get("endpoint_url") != ep:
+                continue
+            if t0 is None:
+                v += (srs.get("stats") or {}).get(stat) or 0.0
+                continue
+            for ts in srs.get("timeslices") or []:
+                a, b = ts["start_ns"] / 1e9, ts["end_ns"] / 1e9
+                ov = min(b, t1) - max(a, t0)
+                if ov > 0 and b > a and ts.get(field) is not None:
+                    v += ts[field] * ov / (b - a)
+        return v
+    out = dict(endpoint=ep, iteration_steps=total(METRICS_ITERATION, "count", "count"),
+               iteration_tokens=total(METRICS_ITERATION, "sum", "sum"),
+               **{k: total(n, "total", "total") for k, n in METRICS_COUNTERS.items()})
+    out["computed_prompt"] = (out["prompt"] - out["cached"] if out["prompt"] is not None and out["cached"] is not None
+                              else None)
+    out["iteration_minus_generation"] = (out["iteration_tokens"] - out["generation"]
+                                         if out["iteration_tokens"] is not None and out["generation"] is not None else None)
+    if t0 is None:
+        pr = ((export.get("summary") or {}).get("phase_time_ranges") or {}).get("profiling") or {}
+        out["seconds"] = (pr["end_ns"] - pr["start_ns"]) / 1e9 if pr.get("end_ns") and pr.get("start_ns") else None
+    else:
+        out["seconds"] = t1 - t0
+    return out
+
+
+def _mean_sd_se(xs):
+    xs = [x for x in xs if x is not None]
+    if not xs:
+        return dict(n=0, mean=None, sd=None, se=None)
+    mean = sum(xs) / len(xs)
+    sd = statistics.stdev(xs) if len(xs) > 1 else None
+    return dict(n=len(xs), mean=mean, sd=sd, se=sd / len(xs) ** 0.5 if sd is not None else None)
+
+
+def prefill_work(res, export=None, endpoint=None):
+    """--work-prefill / --work-metrics: per window of a --trace-json result's aggregate the computed prefill tokens two
+    ways, the server log's (window_table log_prompt_tokens; vLLM's stats lines count a request's prompt less its cached
+    tokens when its prefill completes) and the trace's (trace_prefill_tokens: the parts file's step_shape_derived
+    prefill_tokens of the window's steps, computed then), with export (an AIPerf server_metrics_export.json) the same
+    window's Prometheus iteration records and counters (server_metrics_window). Summary: the sums and their ratio, the
+    paired per-window difference trace - log (mean, sample SD, SE = SD / sqrt(windows)), each count's window rate
+    (tokens / steps span s: mean, SD, SE) and, with export, the whole profiling phase's computed prompt rate the
+    counters give (prompt - cached over the phase's seconds), against which the trace's window mean rate is set
+    ((trace - profile) / SE of the trace's window rates)."""
+    wt = {r["window_index"]: r for r in res.get("window_table") or []}
+    rows = []
+    for wi in res["aggregate"]["windows"]:
+        r = wt.get(wi) or {}
+        span = r.get("span_s")
+        row = dict(window_index=wi, utc_start=r.get("utc_start"), span_s=span, log_prefill_tokens=r.get("log_prompt_tokens"),
+                   trace_prefill_tokens=r.get("trace_prefill_tokens"))
+        if export is not None and r.get("utc_start") is not None and span:
+            row["metrics"] = server_metrics_window(export, r["utc_start"], r["utc_start"] + span, endpoint)
+        lp, tp = row["log_prefill_tokens"], row["trace_prefill_tokens"]
+        row["trace_minus_log"] = tp - lp if lp is not None and tp is not None else None
+        row["trace_over_log"] = tp / lp if lp and tp is not None else None
+        rows.append(row)
+    sm = lambda k: None if any(r.get(k) is None for r in rows) else sum(r[k] for r in rows)
+    tot = dict(window_index="all", span_s=sm("span_s"), log_prefill_tokens=sm("log_prefill_tokens"),
+               trace_prefill_tokens=sm("trace_prefill_tokens"), trace_minus_log=sm("trace_minus_log"))
+    tot["trace_over_log"] = (tot["trace_prefill_tokens"] / tot["log_prefill_tokens"]
+                             if tot["log_prefill_tokens"] and tot["trace_prefill_tokens"] is not None else None)
+    rate = lambda k: [r[k] / r["span_s"] if r.get(k) is not None and r.get("span_s") else None for r in rows]
+    summary = dict(windows=len(rows), trace_minus_log=_mean_sd_se([r["trace_minus_log"] for r in rows]),
+                   trace_rate=_mean_sd_se(rate("trace_prefill_tokens")), log_rate=_mean_sd_se(rate("log_prefill_tokens")))
+    if export is not None:
+        for k in ("iteration_steps", "iteration_tokens", "prompt", "cached", "generation", "computed_prompt",
+                  "iteration_minus_generation"):
+            vals = [(r.get("metrics") or {}).get(k) for r in rows]
+            tot.setdefault("metrics", {})[k] = None if any(v is None for v in vals) else sum(vals)
+        summary["metrics_rate"] = _mean_sd_se([(r.get("metrics") or {}).get("computed_prompt") / r["span_s"]
+                                               if (r.get("metrics") or {}).get("computed_prompt") is not None
+                                               and r.get("span_s") else None for r in rows])
+        ph = server_metrics_window(export, endpoint=endpoint)
+        summary["profile"] = ph
+        pr = ph["computed_prompt"] / ph["seconds"] if ph.get("computed_prompt") is not None and ph.get("seconds") else None
+        summary["profile_rate"] = pr
+        tr = summary["trace_rate"]
+        summary["trace_rate_over_profile"] = tr["mean"] / pr if pr and tr["mean"] is not None else None
+        summary["trace_rate_minus_profile_in_se"] = ((tr["mean"] - pr) / tr["se"] if pr is not None and tr["mean"] is not None
+                                                     and tr["se"] else None)
+    return dict(windows=rows, total=tot, summary=summary)
+
+
+def prefill_work_markdown(label, pw):
+    g = lambda v, nd=0: "-" if v is None else f"{v:,.{nd}f}"
+    met = any("metrics" in r for r in pw["windows"])
+    head = "| window | span s | log prefill tokens | trace prefill tokens | trace - log | trace / log |"
+    sep = "|---|---|---|---|---|---|"
+    if met:
+        head += (" iteration steps | iteration tokens | generation | prompt | cached | prompt - cached | "
+                 "iteration - generation |")
+        sep += "---|---|---|---|---|---|---|"
+    L = [f"{label}: computed prefill tokens per window (prefill_work; log: the server log's, trace: step_shape_derived"
+         + ("; iteration records and counters: AIPerf's server metrics, prorated 1 s timeslices" if met else "") + ")",
+         "", head, sep]
+    for r in pw["windows"] + [pw["total"]]:
+        line = (f"| {r['window_index']} | {g(r['span_s'], 2)} | {g(r['log_prefill_tokens'])} | {g(r['trace_prefill_tokens'])} | "
+                f"{g(r['trace_minus_log'])} | {g(r['trace_over_log'], 3)} |")
+        if met:
+            m = r.get("metrics") or {}
+            line += " " + " | ".join(g(m.get(k)) for k in ("iteration_steps", "iteration_tokens", "generation", "prompt",
+                                                          "cached", "computed_prompt", "iteration_minus_generation")) + " |"
+        L.append(line)
+    s = pw["summary"]
+    f = lambda d: f"mean {g(d['mean'])}, SD {g(d['sd'])}, SE {g(d['se'])} over {d['n']} windows"
+    L += ["", f"- trace - log per window: {f(s['trace_minus_log'])}",
+          f"- trace prefill tokens per s: {f(s['trace_rate'])}", f"- log prefill tokens per s: {f(s['log_rate'])}"]
+    if "metrics_rate" in s:
+        ph = s["profile"]
+        L += [f"- counters' prompt - cached per s in the windows: {f(s['metrics_rate'])}",
+              f"- whole profiling phase ({g(ph.get('seconds'), 1)} s, endpoint {ph.get('endpoint')}): prompt - cached "
+              f"{g(ph.get('computed_prompt'))} = {g(s['profile_rate'])} per s; iteration tokens - generation "
+              f"{g(ph.get('iteration_minus_generation'))}; iteration steps {g(ph.get('iteration_steps'))}",
+              f"- trace window mean rate / profile rate: {g(s['trace_rate_over_profile'], 3)} "
+              f"((trace - profile) / SE = {g(s['trace_rate_minus_profile_in_se'], 2)})"]
+    return L
+
+
 def work_table_markdown(label, wt):
     g = lambda v, nd=0: "-" if v is None else f"{v:.{nd}f}"
     L = [f"{label}: output work per window (acceptance {g(wt['acceptance'], 4)})", "",
@@ -2424,7 +2588,7 @@ def _units_excess(ref, side, basis):
                 fixed_mix_share=((d or 0.0) * out + (q or 0.0) * pre) / 1e3 / wall if wall else None)
 
 
-def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,)):
+def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,), cw_ref=None):
     """--excess-units: per part (and the total) of the last side against the reference, in units that do not move
     when other parts change: the whole trace's decode excess ms per 1k output tokens and prefill excess ms per 1k
     computed prefill tokens (side - reference, compare_traces), their window mean, SD and SE (cw: compare_windows with
@@ -2433,7 +2597,11 @@ def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,)):
     work and rank time a criterion is fixed at (e.g. a baseline trace's). The tolerance min_pp of the basis's rank
     time is min_pp/100 x wall / out x 1e3 ms per 1k output tokens if all of it is decode excess, or min_pp/100 x wall /
     pre x 1e3 ms per 1k prefill tokens if all of it is prefill; scales: those two when the rank time per unit of work
-    is F x the basis's (a share criterion of min_pp at a smaller rank time is a smaller excess in ms)."""
+    is F x the basis's (a share criterion of min_pp at a smaller rank time is a smaller excess in ms). cw_ref
+    (--excess-both-windows: compare_windows of the reference's own windows against the last side's whole trace, the
+    same basis) adds each part's reference window SE and the two sides' combined SE = sqrt(SE_last^2 + SE_ref^2) with
+    z = the whole excess / combined SE, per unit (row "both_windows"): whether two traces of one engine (a drift test)
+    or two builds differ beyond both traces' own window spread."""
     ref, last = cmp["reference"], cmp["engine"]
     out, pre, wall = basis
     rows = []
@@ -2458,12 +2626,22 @@ def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,)):
         rows.append(dict(part=p, units=u, at_tolerance=at, reference_decode_ms_per_1k=None if rf is None else rf["decode_ms_per_1k_output"],
                          reference_prefill_ms_per_1k=None if rf is None else rf["prefill_ms_per_1k_prefill"],
                          window={k_: dict(st.get(k_) or {}, se=se(k_)) for k_ in UNIT_KEYS}))
+        if cw_ref is not None:
+            sr = cw_ref["parts"].get(p) or {}
+            se_r = lambda k: (sr[k]["sd"] / sr[k]["n"] ** 0.5) if sr.get(k) and sr[k].get("sd") is not None and sr[k]["n"] else None
+            both = {}
+            for k_ in UNIT_KEYS:
+                a_, b_ = se(k_), se_r(k_)
+                c_ = (a_ ** 2 + b_ ** 2) ** 0.5 if a_ is not None and b_ is not None else None
+                both[k_] = dict(se_last=a_, se_reference=b_, se_combined=c_,
+                                z=u[k_] / c_ if c_ and u[k_] is not None else None)
+            rows[-1]["both_windows"] = both
     tol = {f: dict(decode_ms_per_1k=min_pp / 100.0 * wall * f / out * 1e3 if out else None,
                    prefill_ms_per_1k=min_pp / 100.0 * wall * f / pre * 1e3 if pre else None,
                    basis_gpu_ms=min_pp / 100.0 * wall * f) for f in scales}
     rows[:-1] = sorted(rows[:-1], key=lambda x: -(x["units"]["fixed_mix_share"] or 0.0))
     return dict(reference=ref, engine=last, basis=dict(out=out, pre_tok=pre, wall_ms=wall), min_pp=min_pp,
-                tolerance=tol, rows=rows)
+                tolerance=tol, rows=rows, **({"reference_windows": cw_ref["windows"]} if cw_ref is not None else {}))
 
 
 def excess_units_markdown(x):
@@ -2499,6 +2677,22 @@ def excess_units_markdown(x):
         L.append(f"| {r['part']} | {f(r['reference_decode_ms_per_1k'])} | {f(a['decode_excess_ms_per_1k'])} | "
                  f"{f(a['decode_target_ms_per_1k'])} | {f(r['reference_prefill_ms_per_1k'], 3)} | "
                  f"{f(a['prefill_excess_ms_per_1k'], 3)} | {f(a['prefill_target_ms_per_1k'], 3)} |")
+    if "reference_windows" in x:
+        L += ["", f"both sides' window spread (excess_units both_windows): {x['engine']} - {x['reference']} whole, each "
+              f"side's window SE ({x['reference']}'s windows {x['reference_windows']}), combined SE = sqrt(SE^2 + SE^2), "
+              f"z = excess / combined SE", "",
+              "| part | decode excess ms/1k out | SE last / reference / combined | z | prefill excess ms/1k prefill | "
+              "SE last / reference / combined | z | fixed-mix share % | SE (pp) last / reference / combined | z |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in x["rows"]:
+            u, b2 = r["units"], r.get("both_windows") or {}
+            def cell(k, nd, sc=1.0):
+                d = b2.get(k) or {}
+                v = lambda q: None if d.get(q) is None else sc * d[q]
+                return (f"{f(None if u[k] is None else sc * u[k], nd)} | {f(v('se_last'), nd)} / {f(v('se_reference'), nd)} / "
+                        f"{f(v('se_combined'), nd)} | {f(d.get('z'))}")
+            L.append(f"| {r['part']} | {cell('decode_excess_ms_per_1k', 2)} | {cell('prefill_excess_ms_per_1k', 3)} | "
+                     f"{cell('fixed_mix_share', 2, 100.0)} |")
     L += ["", f"tolerance {x['min_pp']} pp of the rank time, as excess at the basis's work (all decode or all prefill), "
           f"when the rank time per unit of work is F x the basis's:", "",
           "| F | rank time ms | tolerance GPU ms | decode ms/1k out | prefill ms/1k prefill |", "|---|---|---|---|---|"]
@@ -3444,6 +3638,10 @@ def main():
     ap.add_argument("--verdict-spread", choices=("sd", "range", "se"), default="sd",
                     help="--compare-verdict: the window spread used (population SD, default; max - min; or se, the "
                     "standard error of the window mean: SD / sqrt(the windows --compare-windows kept))")
+    ap.add_argument("--excess-both-windows", action="store_true",
+                    help="--excess-units: also the reference's own window SE (its windows against the last side's whole "
+                    "trace) and per part the combined SE sqrt(SE_last^2 + SE_reference^2) with z = excess / combined SE "
+                    "(two traces of one engine: a drift test; needs two full --trace-json sides of two sides only)")
     ap.add_argument("--excess-units", action="store_true",
                     help="--compare-traces with --compare-windows: also each part's excess in units that do not move "
                     "when other parts change (excess_units): decode / prefill excess ms per 1k with window SD and SE, "
@@ -3489,6 +3687,16 @@ def main():
                     "with the AgentX tokens and with request-steps x acceptance (repeatable)")
     ap.add_argument("--work-log", action="append", default=[], metavar="LABEL=TS_SERVER_LOG",
                     help="--work-table: a TokenSpeed side's server log (its Decode lines' committed tokens per window)")
+    ap.add_argument("--work-prefill", action="store_true",
+                    help="--work-table: also every side's computed prefill tokens per window, the server log's and the "
+                    "trace's, their paired difference and window rates (prefill_work)")
+    ap.add_argument("--work-metrics", action="append", default=[], metavar="LABEL=SERVER_METRICS_EXPORT",
+                    help="--work-table: a vLLM side's AIPerf server_metrics_export.json: its Prometheus iteration records "
+                    "(vllm:iteration_tokens_total) and prompt / cached / generation counters per window and over the "
+                    "profiling phase beside the prefill counts (implies --work-prefill)")
+    ap.add_argument("--work-metrics-endpoint", default=None, metavar="URL",
+                    help="--work-metrics: the endpoint whose engine series are read (default the export's configured "
+                    "server-metrics URL)")
     ap.add_argument("--collective-skew", action="store_true",
                     help="--trace: instead of the parts tables, the arrival skew of the collectives across the ranks' "
                     "traces (collective_skew): per step type, collective and layer group the arrival skew, each rank's "
@@ -3583,6 +3791,14 @@ def main():
             roles = [(x.split("=", 1)[0], x.split("=", 1)[1]) for x in a.role]
             cmp["part_roles"] = part_roles(sides, a.part_roles, roles)
             out += ["", f"## {a.part_roles} by kernel and role (part_roles)", ""] + part_roles_markdown(cmp["part_roles"])
+        if (a.work_prefill or a.work_metrics) and not a.work_table:
+            ap.error("--work-prefill / --work-metrics need --work-table")
+        if a.work_metrics_endpoint and not a.work_metrics:
+            ap.error("--work-metrics-endpoint needs --work-metrics")
+        unknown = [x.split("=", 1)[0] for x in a.work_metrics
+                   if "=" not in x or x.split("=", 1)[0] not in {lab for lab, _ in sides}]
+        if unknown:
+            ap.error(f"--work-metrics: {', '.join(unknown)} is not LABEL=EXPORT of a --compare-traces side")
         if a.work_table:
             logs = dict(x.split("=", 1) for x in a.work_log)
             cmp["work_table"] = {}
@@ -3590,6 +3806,16 @@ def main():
                 wt = cmp["work_table"][lab] = work_table(res, accs.get(lab), logs.get(lab), parts=a.work_table_part,
                                                          groups=groups)
                 out += [""] + work_table_markdown(lab, wt)
+            exports = dict(x.split("=", 1) for x in a.work_metrics)
+            if a.work_prefill or exports:
+                cmp["prefill_work"] = {}
+                for lab, res in sides:
+                    ex = None
+                    if lab in exports:
+                        with open(exports[lab]) as fh:
+                            ex = json.load(fh)
+                    pw = cmp["prefill_work"][lab] = prefill_work(res, ex, a.work_metrics_endpoint)
+                    out += [""] + prefill_work_markdown(lab, pw)
         if a.compare_steps:
             shares = type_shares(a.compare_steps)
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
@@ -3600,6 +3826,8 @@ def main():
             out += ["", "## kernels of the named parts (compare_kernels)", ""] + compare_kernels_markdown(cmp["kernels"])
         if a.compare_verdict and not a.compare_windows:
             ap.error("--compare-verdict needs --compare-windows")
+        if a.excess_both_windows and not a.excess_units:
+            ap.error("--excess-both-windows needs --excess-units")
         if a.excess_units and not a.compare_windows:
             ap.error("--excess-units needs --compare-windows")
         basis = None
@@ -3620,8 +3848,9 @@ def main():
                                              a.verdict_min_pp, a.verdict_spread)
             out += ["", "## holds or changed (compare_verdict)", ""] + compare_verdict_markdown(cmp["verdict"])
         if a.excess_units:
+            cw_ref = (compare_windows([sides[-1], sides[0]], groups, basis, work=work) if a.excess_both_windows else None)
             cmp["excess_units"] = excess_units(cmp, cmp["windows_excess"], basis, a.verdict_min_pp,
-                                               tuple(float(v) for v in a.tolerance_scale.split(",")))
+                                               tuple(float(v) for v in a.tolerance_scale.split(",")), cw_ref=cw_ref)
             out += ["", "## excess in fixed units (excess_units)", ""] + excess_units_markdown(cmp["excess_units"])
         if a.compare_json:
             json.dump(cmp, open(a.compare_json, "w"), indent=1)
