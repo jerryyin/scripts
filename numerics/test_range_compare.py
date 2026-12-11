@@ -481,3 +481,24 @@ def test_summarize_list_metric_list_sum_and_weighted_sum() -> None:
     # without the options the output is that of the tool before them for a scalar metric
     assert run_summarize([str(path), "--rows-field", "cases", "--key", "id", "--metric", "result.status"]).startswith(
         "id,result.status_n,")
+
+
+def test_read_rows_reads_json_lines(tmp_path) -> None:
+    """A .jsonl input is one row a line (concatenated one-object results)."""
+    p = tmp_path / "runs.jsonl"
+    p.write_text('{"mode": "walk", "p50_us": 10.0}\n\n{"mode": "walk", "p50_us": 12.0}\n')
+    rows = rc.read_rows(p)
+    assert [r["p50_us"] for r in rows] == [10.0, 12.0]
+    out = rc.summarize(rows, ["mode"], ["p50_us"])
+    assert out[0]["p50_us_median"] == 11.0 and out[0]["p50_us_n"] == 2
+
+
+def test_jsonl_rows_are_one_object_a_line(tmp_path):
+    p = tmp_path / "runs.jsonl"
+    p.write_text('{"case": "a", "p50_us": 2.0}\n\n{"case": "b", "p50_us": 3.0}\n')
+    assert rc.read_rows(p) == [{"case": "a", "p50_us": 2.0}, {"case": "b", "p50_us": 3.0}]
+    try:  # a JSON line is one row: --rows-field has nothing to descend into
+        rc.read_rows(p, "cases")
+        raise AssertionError("--rows-field read a .jsonl file")
+    except ValueError as error:
+        assert "--rows-field does not apply" in str(error)
