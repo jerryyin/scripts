@@ -44,8 +44,11 @@ agent/unattended/
   one by exactly the net lines of the fixups moved into it); `heads REPO BASE OLD NEW [SHA...]` maps
   measured pre-fold heads to the folded commits. An `amend! <subject>` commit (`git commit
   --fixup=amend:TARGET`) folds like a fixup and its message after the first line replaces the target's,
-  the trailers still carried, so a fix can correct its target's message. The module docstring states
-  every mode and check.
+  the trailers still carried, so a fix can correct its target's message. `mark REPO BASE OLD BRANCH
+  FIX=TARGET...` marks fixes committed without `fixup!`: it writes a new branch with each FIX reworded to
+  `fixup! <TARGET's subject>` (trees, authors and committers kept; never an existing or the current
+  branch) and prints the old-to-new map, ready for `fold`. The module docstring states every mode and
+  check.
 
   ```bash
   python3 -m unittest test_fold_fixups.py     # scratch repositories only, no network

@@ -5,7 +5,7 @@
 
 Each test builds a scratch git repository in a temporary directory (no global or system git configuration, a fixed
 identity): a base commit, then campaign commits with Campaign-Request trailers and fixup! (or amend!) commits of them,
-and runs the tool's fold (git rebase -i --autosquash with seq-editor and carry-trailers) and check modes on it.
+and runs the tool's fold (git rebase -i --autosquash with seq-editor and carry-trailers), check and mark modes on it.
 """
 from __future__ import annotations
 
@@ -255,6 +255,74 @@ class FoldFixupsTest(unittest.TestCase):
         self.assertEqual(m.target_subject("fixup! amend! tool a: first"), "tool a: first")
         self.assertTrue(m.is_fixup("amend! x") and m.is_fixup("fixup! x") and not m.is_fixup("squash! x"))
         self.assertEqual(m.amended_message("amend! x\n\n\nx\n\nbody\n"), "x\n\nbody\n")
+
+    def plain_fix(self):
+        """tool a, tool b, a plain fix of tool a (no fixup! subject), tool c."""
+        base = self.commit("README", "base\n", "base\n")
+        a = self.commit("a.txt", "a1\n", "tool a: first\n\nCampaign-Request: r1-a\n")
+        b = self.commit("b.txt", "b1\n", "tool b: second\n\nCampaign-Request: r1-b\n")
+        fix = self.commit("a.txt", "a2\n", "tool a: count the 13th test\n\nCampaign-Request: r2-fix\n")
+        c = self.commit("c.txt", "c1\n", "tool c: third\n\nCampaign-Request: r2-c\n")
+        return base, a, b, fix, c
+
+    def test_mark_rewords_a_fix_on_a_new_branch_and_the_fold_takes_it(self) -> None:
+        base, a, b, fix, old = self.plain_fix()
+        r = self.tool("mark", str(self.repo), base, old, "marked", f"{fix}={a}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # the current branch, HEAD and the worktree are untouched
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD").strip(), "main")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), old)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        new = self.git("rev-parse", "marked").strip()
+        self.assertIn(f"mark: branch marked at {new} (old {old}), 1 commit(s) marked, 2 rewritten, 2 kept", r.stdout)
+        self.assertEqual(self.git("log", "--reverse", "--format=%s", f"{base}..marked").splitlines(),
+                         ["tool a: first", "tool b: second", "fixup! tool a: first", "tool c: third"])
+        self.assertEqual(self.git("log", "--reverse", "--format=%H", f"{base}..marked~2").split(), [a, b])
+        self.assertEqual(self.git("log", "-1", "--format=%B", "marked~1").rstrip("\n").splitlines(),
+                         ["fixup! tool a: first", "", "tool a: count the 13th test", "", "Campaign-Request: r2-fix"])
+        fmt = "--format=%T %an %ae %ad %cn %ce %cd"
+        self.assertEqual(self.git("log", "--date=raw", fmt, f"{base}..marked"),
+                         self.git("log", "--date=raw", fmt, f"{base}..{old}"))
+        self.assertIn(f"| `{fix}` | `{self.git('rev-parse', 'marked~1').strip()}` | equal | "
+                      "tool a: count the 13th test -> fixup! tool a: first |", r.stdout)
+        self.assertIn(f"| `{a}` | `{a}` | equal | tool a: first |", r.stdout)
+        # the same rewording again gives the same commits (authors, committers and dates kept)
+        self.assertEqual(self.tool("mark", str(self.repo), base, old, "again", f"{fix}={a}").returncode, 0)
+        self.assertEqual(self.git("rev-parse", "again").strip(), new)
+        # the marked branch folds: tool a holds the fix and its trailer
+        self.git("checkout", "-q", "marked")
+        r = self.tool("fold", str(self.repo), base)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("check: PASS", r.stdout)
+        self.assertEqual(self.git("log", "--reverse", "--format=%s", f"{base}..HEAD").splitlines(),
+                         ["tool a: first", "tool b: second", "tool c: third"])
+        self.assertEqual(self.git("show", "HEAD~2:a.txt"), "a1\na2\n")
+        self.assertIn("Campaign-Request: r2-fix", self.git("log", "-1", "--format=%B", "HEAD~2"))
+
+    def test_mark_refuses_and_writes_nothing(self) -> None:
+        base, a, b, fix, old = self.plain_fix()
+        self.commit("d.txt", "d1\n", "tool a: first, part two\n\nCampaign-Request: r3-d\n")
+        fixup = self.commit("b.txt", "b2\n", "fixup! tool b: second\n\nCampaign-Request: r3-fix\n")
+        branches = self.git("branch", "--format=%(refname)")
+        for head, args, why in ((b, (f"{fix}={a}",), "is not a commit of"),  # OLD = b leaves the fix out
+                                (fixup, (f"{fix}={base}",), "is not a commit of"),  # the base is not above it
+                                (fixup, (f"{a}={fix}",), "is not after its target"),
+                                (fixup, (f"{fixup}={b}",), "already a fixup! or amend!"),
+                                (fixup, (f"{fix}={b}", f"{fix}={a}"), "named twice"),
+                                (fixup, (f"{fix}",), "is not FIX=TARGET"),
+                                # "fixup! tool a: first" would also target "tool a: first, part two"
+                                (fixup, (f"{fix}={a}",), "would target")):
+            with self.subTest(why=why, args=args):
+                r = self.tool("mark", str(self.repo), base, head, "marked", *args)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(why, r.stderr)
+                self.assertEqual(r.stdout, "")
+        for branch, why in (("main", "exists"), ("bad..name", "is not a branch name")):
+            r = self.tool("mark", str(self.repo), base, fixup, branch, f"{fix}={b}")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn(why, r.stderr)
+        self.assertEqual(self.git("branch", "--format=%(refname)"), branches)
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), fixup)
 
     def test_usage(self) -> None:
         r = self.tool("nonsense")
