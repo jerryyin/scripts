@@ -17,12 +17,16 @@ times at a stated decode shape; the image ships the package without its benchmar
       such as 539 live rows launched as 676 is timed as such (TokenSpeed's live_rows / query_rows). The JSON's
       "case" names the shape r<ratio>-l<live>-q<launched> (one key column for numerics/range_compare.py, which
       reads the --out files of several runs concatenated as JSON Lines).
-  amd_kernels_bench.py indexer --mode dense|source|consumer --entries N --max-ctx N [--requests 83] [--next-n 6]
-                       [common options]
+  amd_kernels_bench.py indexer --mode dense|source|consumer|walk|consumer-scores (--entries N | --entries-list L)
+                       --max-ctx N [--requests 83] [--next-n 6] [--page-entries 64|128] [common options]
       amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (MXFP4, 32 heads x 128, top-512) on the package's own
-      random_inputs, every request at N compressed index entries, 64-entry pages, --max-ctx the launch's static
-      bound (vLLM's: max model length // compression ratio): dense = indexer_topk, source = indexer_topk with the
-      2,048 candidate blocks written, consumer = indexer_candidate_topk on a source call's candidates.
+      random_inputs, every request at N compressed index entries (--entries-list: request i at the i-th of a comma
+      list or a JSON list file of entries, which sets --requests), --page-entries entries a page (vLLM serves 64 at
+      compression ratio 2, 128 at ratio 1), --max-ctx the launch's static bound (vLLM's: max model length //
+      compression ratio): dense = indexer_topk, source = indexer_topk with the 2,048 candidate blocks written,
+      consumer = indexer_candidate_topk on a source call's candidates, walk = indexer_block_scores (the dense and
+      source layers' block-maxima walk alone), consumer-scores = the consumer's candidate scorer
+      (kernel_cand_logits) alone, as the consumer launches it.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
 
 Timing (profiling/dist_timing.py): --warmup eager calls, each after an L2 flush, then the call captured as a graph
@@ -109,13 +113,25 @@ def mla_layout(requests: int, rows_per_request: int, context: int, ratio: int, w
             "extra_cache_bytes": requests * hist * HEAD_DIM}
 
 
-def indexer_layout(requests: int, next_n: int, entries: int, max_ctx: int) -> dict:
-    """Sizes of the indexer call: rows, pages per request, the top-k output and the candidate blocks."""
-    if min(requests, next_n, entries) < 1 or entries > max_ctx:
-        raise ValueError("requests, next_n and entries must be >= 1 and entries <= max_ctx")
+def indexer_layout(requests: int, next_n: int, entries, max_ctx: int, page: int = INDEXER_PAGE) -> dict:
+    """Sizes of the indexer call: rows, pages per request, the top-k output and the candidate blocks; ``entries``
+    one count for every request or a list of one a request."""
+    per = list(entries) if isinstance(entries, (list, tuple)) else [entries] * requests
+    if min([requests, next_n] + per) < 1 or max(per) > max_ctx or len(per) != requests:
+        raise ValueError("requests, next_n and entries must be >= 1, entries <= max_ctx, one entry count a request")
     rows = requests * next_n
-    return {"rows": rows, "pages_per_request": math.ceil(entries / INDEXER_PAGE),
+    pages = [math.ceil(e / page) for e in per]
+    return {"rows": rows, "pages_per_request": pages[0] if len(set(pages)) == 1 else pages,
+            "entries_total": sum(per), "entries_max": max(per), "page_entries": page,
             "topk_out_shape": [rows, INDEXER_TOPK], "candidates_shape": [rows, INDEXER_CANDIDATES]}
+
+
+def entries_list(text: str) -> list[int]:
+    """--entries-list: a comma list of integers, or a file holding a JSON list of them."""
+    if os.path.isfile(text):
+        with open(text) as fh:
+            return [int(x) for x in json.load(fh)]
+    return [int(x) for x in text.split(",") if x.strip()]
 
 
 # --------------------------------------------------------------------------------------------------- arguments
@@ -144,19 +160,27 @@ def parse_args(argv=None):
     m.add_argument("--launched-rows", type=int, help="launched rows, >= live (default max(R x Q, live))")
     common(m, 7001)
     i = sub.add_parser("indexer", help="amd_kernels.indexer.indexer_mxfp4_h32_d128_top512")
-    i.add_argument("--mode", choices=("dense", "source", "consumer"), required=True)
+    i.add_argument("--mode", choices=("dense", "source", "consumer", "walk", "consumer-scores"), required=True)
     i.add_argument("--requests", type=int, default=83)
     i.add_argument("--next-n", type=int, default=6)
-    i.add_argument("--entries", type=int, required=True, help="compressed index entries of every request")
+    e = i.add_mutually_exclusive_group(required=True)
+    e.add_argument("--entries", type=int, help="compressed index entries of every request")
+    e.add_argument("--entries-list", type=entries_list,
+                   help="entries of each request: a comma list or a JSON list file (sets --requests)")
+    i.add_argument("--page-entries", type=int, choices=(64, 128), default=INDEXER_PAGE,
+                   help="entries a cache page (vLLM: 64 at ratio 2, 128 at ratio 1)")
     i.add_argument("--max-ctx", type=int, required=True, help="the launch's static bound (max model len // ratio)")
     common(i, 7101)
     a = ap.parse_args(argv)
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
+    if a.kernel == "indexer" and a.entries_list is not None:
+        a.requests = len(a.entries_list)
     try:
         a.layout = (mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
                                a.live_rows, a.launched_rows)
-                    if a.kernel == "sparse-mla" else indexer_layout(a.requests, a.next_n, a.entries, a.max_ctx))
+                    if a.kernel == "sparse-mla" else
+                    indexer_layout(a.requests, a.next_n, a.entries_list or a.entries, a.max_ctx, a.page_entries))
     except ValueError as e:
         ap.error(str(e))
     return a
@@ -239,22 +263,33 @@ def sparse_mla_call(a, torch, dev):
 
 
 def indexer_call(a, torch, dev):
-    from amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 import (indexer_candidate_topk, indexer_topk,
+    from amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 import (host, indexer_block_scores,
+                                                                     indexer_candidate_topk, indexer_topk,
                                                                      random_inputs)
-    q, qs, w, cache, bt, ends = random_inputs([a.entries] * a.requests, a.next_n, INDEXER_PAGE, dev, seed=a.seed)
+    lengths = a.entries_list or [a.entries] * a.requests
+    q, qs, w, cache, bt, ends = random_inputs(lengths, a.next_n, a.page_entries, dev, seed=a.seed)
     rows = q.shape[0]
     assert rows == a.layout["rows"]
     out = torch.empty(rows, INDEXER_TOPK, dtype=torch.int32, device=dev)
     cand = torch.empty(rows, INDEXER_CANDIDATES, dtype=torch.int32, device=dev)
-    if a.mode == "consumer":
+    if a.mode in ("consumer", "consumer-scores"):
         indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx, candidates_out=cand)
         torch.cuda.synchronize()
+    if a.mode == "consumer-scores":  # the scorer _select_from_candidates launches (min_end 0: every row)
+        logits = host._workspace(q.device, rows, INDEXER_CANDIDATES * host.BLOCK, True)  # tokens per block
+        exe = host._cand_logits_exe(a.next_n, a.page_entries, 0, INDEXER_CANDIDATES)
 
     def call():
         if a.mode == "dense":
             indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx)
         elif a.mode == "source":
             indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx, candidates_out=cand)
+        elif a.mode == "walk":
+            indexer_block_scores(q, qs, w, cache, bt, ends, next_n=a.next_n, max_ctx=a.max_ctx)
+        elif a.mode == "consumer-scores":
+            host._run(exe, q.data_ptr(), qs.data_ptr(), w.data_ptr(), cache.data_ptr(), bt.data_ptr(),
+                      ends.data_ptr(), cand.data_ptr(), logits.data_ptr(), cache.stride(0), bt.stride(0),
+                      logits.stride(0), rows, torch.cuda.current_stream())
         else:
             indexer_candidate_topk(q, qs, w, cache, bt, ends, cand, out, next_n=a.next_n, max_ctx=a.max_ctx)
     return call
