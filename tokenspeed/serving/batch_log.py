@@ -119,7 +119,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            cache use (median/max), mean prefix-cache hit rate and prompt / generation throughput, and the
            SpecDecoding lines' tokens (engine_logs.vllm_log_summary), e.g. over agentx_probe.py settle --windows-out
            bins.
-       batch_log.py step-makeup LOG --window START,END [--verify-rows N] [--threshold T] [--no-memory] [--json]
+       batch_log.py step-makeup LOG --window START,END [--verify-rows N] [--threshold T] [--no-memory]
+                    [--chunk-positions CAP] [--json]
        batch_log.py step-makeup --engine vllm --server-metrics EXPORT [--threshold T] [--prefill-step-min-tokens M]
            what a prefill-carrying step holds, per rank and over all ranks (step_makeup, STEP_MAKEUP_RULE): steps and
            a second, prompt tokens a step (mean, p10, median, p90, max), requests with prompt tokens a step (#new-seq:
@@ -127,6 +128,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            log's #capped-req, and at --threshold T the steps a per-request cap would have capped (STEP_CAP_RULE: exact
            where the line decides, else bounds); the window's MemoryStep records (--memory-log) are checked against
            the lines. --engine vllm: the same from vLLM's Prometheus histograms (engine_logs.vllm_step_makeup).
+           --chunk-positions CAP adds the computed prefill chunks' positions in their requests (CHUNK_POSITIONS_RULE:
+           finished-request lines split at the per-request cap; token-weighted start percentiles, the mean
+           position of a computed token, chunk sizes): the position sweep of a prefill indexer bench.
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -3398,6 +3402,84 @@ def step_makeup(events, start, end, verify_rows=0, threshold=None, memory=None):
     return res
 
 
+CHUNK_POSITIONS_RULE = (
+    "every request finished in [START, END) (ts-control's event=ts_request_finished line: prompt_tokens P, "
+    "cached_tokens K) computed positions [K, P) in chunks of at most CAP tokens (the per-request prefill cap, "
+    "--long-prefill-token-threshold) starting at K: chunk i covers [K + i CAP, min(K + (i + 1) CAP, P)); a chunk's "
+    "start S is its position in its request, C its tokens. Token-weighted: each chunk counts C times (the share of "
+    "computed prefill tokens). mean_mid = sum C (S + C/2) / sum C, the mean position of a computed token, which a "
+    "per-row cost linear in the row's visible history multiplies; requests whose prompt was fully cached (K >= P) "
+    "compute nothing. first_chunk_after_prefix: the first chunk (min(CAP, P - K) tokens) of every request with a "
+    "prefix-cache hit (K > 0) that computed tokens: count, mean, median and the K-weighted mean of its size, the rows "
+    "a step adds at the position the log's #cached-token names. size_by_kib: chunks by size in 1 KiB-token bins "
+    "('<Nk': N - 1 to N x 1024 tokens, the last bin holding the cap).")
+
+
+def chunk_positions(requests, start, end, cap):
+    """CHUNK_POSITIONS_RULE over request_lines output: the computed prefill chunks' starts S and sizes C."""
+    chunks = []
+    firsts = []
+    n = 0
+    for e in requests:
+        if e.get("kind") != "finished" or e.get("ts") is None or not start <= e["ts"] < end:
+            continue
+        p, k = e.get("prompt_tokens") or 0, e.get("cached_tokens") or 0
+        n += 1
+        if 0 < k < p:
+            firsts.append((min(cap, p - k), k))
+        s = k
+        while s < p:
+            c = min(cap, p - s)
+            chunks.append((s, c))
+            s += c
+    chunks.sort()
+    total = sum(c for _, c in chunks)
+
+    def wq(q):
+        acc = 0
+        for s, c in chunks:
+            acc += c
+            if acc >= q * total:
+                return s
+        return None
+
+    sizes = collections.Counter(c for _, c in chunks)
+    return {"rule": CHUNK_POSITIONS_RULE, "cap": cap, "requests_finished": n, "chunks": len(chunks),
+            "computed_tokens": total,
+            "start_token_weighted": {f"p{int(q * 100)}": wq(q) for q in (0.1, 0.25, 0.5, 0.75, 0.9, 0.99)},
+            "start_max": chunks[-1][0] if chunks else None,
+            "mean_mid": sum(c * (s + c / 2) for s, c in chunks) / total if total else None,
+            "full_cap_chunks": sizes.get(cap, 0),
+            "full_cap_token_share": sizes.get(cap, 0) * cap / total if total else None,
+            "size_by_kib": {f"<{(b + 1)}k": sum(n_ for c, n_ in sizes.items() if b * 1024 <= c < (b + 1) * 1024)
+                            for b in range(-(-cap // 1024))},
+            "first_chunk_after_prefix": {
+                "requests": len(firsts),
+                "mean_tokens": sum(c for c, _ in firsts) / len(firsts) if firsts else None,
+                "median_tokens": statistics.median(c for c, _ in firsts) if firsts else None,
+                "prefix_weighted_mean_tokens": (sum(c * k for c, k in firsts) / sum(k for _, k in firsts)
+                                                if firsts else None)}}
+
+
+def render_chunk_positions(res):
+    f = lambda x: "-" if x is None else f"{x:,.0f}"  # noqa: E731
+    q = res["start_token_weighted"]
+    return "\n".join([
+        f"## prefill chunk positions (cap {res['cap']}): {res['requests_finished']} requests finished, "
+        f"{res['chunks']} chunks, {f(res['computed_tokens'])} computed tokens",
+        "| token-weighted chunk start p10 / p25 / p50 / p75 / p90 / p99 / max | mean position of a computed token "
+        "(mean_mid) | full-cap chunks (token share) |", "|---|---|---|",
+        f"| {' / '.join(f(q[k]) for k in ('p10', 'p25', 'p50', 'p75', 'p90', 'p99'))} / {f(res['start_max'])} | "
+        f"{f(res['mean_mid'])} | {res['full_cap_chunks']} ("
+        f"{'-' if res['full_cap_token_share'] is None else format(res['full_cap_token_share'], '.3f')}) |",
+        f"chunks by size: {res['size_by_kib']}",
+        "first chunk after a prefix-cache hit: {requests} requests, mean {m} / median {d} tokens, prefix-weighted "
+        "mean {w}".format(requests=res["first_chunk_after_prefix"]["requests"],
+                          m=f(res["first_chunk_after_prefix"]["mean_tokens"]),
+                          d=f(res["first_chunk_after_prefix"]["median_tokens"]),
+                          w=f(res["first_chunk_after_prefix"]["prefix_weighted_mean_tokens"]))])
+
+
 def render_step_makeup(res, name=""):
     f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
     out = [f"## {name} step makeup over {res['seconds']:.1f} s, verify rows {res['verify_rows']}",
@@ -3469,6 +3551,9 @@ def step_makeup_main(argv):
                     help="tokens a decode row feeds a step (1 + speculative tokens; DSpark 5 drafts: 6); default 0")
     ap.add_argument("--threshold", type=int, metavar="T", help="the per-request cap's T (STEP_CAP_RULE)")
     ap.add_argument("--no-memory", action="store_true", help="skip the MemoryStep comparison")
+    ap.add_argument("--chunk-positions", type=int, metavar="CAP",
+                    help="also the computed prefill chunks' positions in their requests from the finished-request "
+                         "lines, split at the per-request cap CAP (CHUNK_POSITIONS_RULE)")
     ap.add_argument("--server-metrics", metavar="EXPORT", help="--engine vllm: AIPerf's server_metrics_export.json")
     ap.add_argument("--metrics-endpoint", help="--engine vllm: the scraped endpoint to keep (a substring)")
     ap.add_argument("--prefill-step-min-tokens", type=float, default=2048.0, metavar="M",
@@ -3486,10 +3571,14 @@ def step_makeup_main(argv):
     if a.window and a.window_from_aiperf:
         ap.error("give --window or --window-from-aiperf, not both")
     aiperf_win = aiperf_window(a.window_from_aiperf) if a.window_from_aiperf else None
+    if a.chunk_positions is not None and a.chunk_positions < 1:
+        ap.error(f"--chunk-positions {a.chunk_positions}: expected the per-request cap, a positive number of tokens")
     if a.engine == "vllm":
         import engine_logs
         if not a.server_metrics or a.log:
             ap.error("--engine vllm reads --server-metrics EXPORT and no LOG")
+        if a.chunk_positions:
+            ap.error("--chunk-positions reads a TokenSpeed log's finished-request lines, not --engine vllm")
         seconds = None
         if a.window:
             _, start, end = closed_window(ap, "w=" + a.window)
@@ -3513,7 +3602,13 @@ def step_makeup_main(argv):
     events = engine_events(a, [a.log])
     memory = None if a.no_memory else load_memory_records([a.log])
     res = step_makeup(events, start, end, a.verify_rows, a.threshold, memory)
-    print(json.dumps(res, indent=1) if a.json else render_step_makeup(res, a.name))
+    if a.chunk_positions:
+        with open(a.log, errors="replace") as fh:
+            res["chunk_positions"] = chunk_positions(request_lines(fh), start, end, a.chunk_positions)
+    text = render_step_makeup(res, a.name)
+    if a.chunk_positions:
+        text += "\n" + render_chunk_positions(res["chunk_positions"])
+    print(json.dumps(res, indent=1) if a.json else text)
     return 0
 
 

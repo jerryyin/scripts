@@ -1910,6 +1910,69 @@ def test_itl_budget_rebuilds_the_itl_of_a_round_budget() -> None:
         assert "prediction half" in full and "| mixed | 3 |" in full
 
 
+def test_chunk_positions_split_finished_requests_at_the_cap() -> None:
+    """step-makeup --chunk-positions: each finished request computes [cached, prompt) in chunks of at most CAP
+    starting at its cached tokens; percentiles are token-weighted, mean_mid the mean position of a computed token."""
+    lines = [
+        '[ts] 2026-12-11T10:00:00.000000Z  INFO ts_control::output: event=ts_request_finished rid="a" role=Plain '
+        'prompt_tokens=20000 completion_tokens=5 finish_reason="stop" cached_tokens=0',
+        '[ts] 2026-12-11T10:00:01.000000Z  INFO ts_control::output: event=ts_request_finished rid="b" role=Plain '
+        'prompt_tokens=100000 completion_tokens=5 finish_reason="stop" cached_tokens=96000',
+        '[ts] 2026-12-11T10:00:02.000000Z  INFO ts_control::output: event=ts_request_finished rid="c" role=Plain '
+        'prompt_tokens=500 completion_tokens=5 finish_reason="stop" cached_tokens=500',
+        '[ts] 2026-12-11T11:00:02.000000Z  INFO ts_control::output: event=ts_request_finished rid="d" role=Plain '
+        'prompt_tokens=9000 completion_tokens=5 finish_reason="stop" cached_tokens=0']
+    reqs = batch_log.request_lines(lines)
+    start = batch_log.request_lines(lines[:1])[0]["ts"]
+    res = batch_log.chunk_positions(reqs, start, start + 60, 8192)
+    # a: [0, 8192) [8192, 16384) [16384, 20000); b: [96000, 100000); c: fully cached; d: outside the window
+    assert res["requests_finished"] == 3 and res["chunks"] == 4 and res["computed_tokens"] == 24000
+    assert res["full_cap_chunks"] == 2 and res["start_max"] == 96000
+    assert res["start_token_weighted"]["p10"] == 0 and res["start_token_weighted"]["p50"] == 8192
+    assert res["start_token_weighted"]["p90"] == 96000
+    mid = (8192 * 4096 + 8192 * (8192 + 4096) + 3616 * (16384 + 1808) + 4000 * (96000 + 2000)) / 24000
+    assert abs(res["mean_mid"] - mid) < 1e-6
+    assert res["size_by_kib"]["<4k"] == 2 and res["size_by_kib"]["<8k"] == 0
+    fc = res["first_chunk_after_prefix"]
+    assert fc["requests"] == 1 and fc["mean_tokens"] == 4000 and fc["prefix_weighted_mean_tokens"] == 4000
+    assert "chunk positions" in batch_log.render_chunk_positions(res)
+    assert res["size_by_kib"]["<1k"] == 0 and len(res["size_by_kib"]) == 8
+    empty = batch_log.chunk_positions(reqs, start + 3600, start + 3601, 8192)
+    assert empty["chunks"] == 0 and empty["mean_mid"] is None and empty["full_cap_token_share"] is None
+    assert "0 chunks" in batch_log.render_chunk_positions(empty)
+    assert len(batch_log.chunk_positions(reqs, start, start + 60, 5000)["size_by_kib"]) == 5
+
+
+def test_step_makeup_cli_adds_chunk_positions() -> None:
+    """step-makeup LOG --window ... --chunk-positions CAP: the step table as before, then the chunk-position table
+    of the finished-request lines inside the window (ts_control's UTC stamps against the window's)."""
+    fin = ('[ts] 2026-12-09T03:30:{s}.000000Z  INFO ts_control::output: event=ts_request_finished rid="{r}" '
+           'role=Plain prompt_tokens={p} completion_tokens=5 finish_reason="stop" cached_tokens={k}')
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text(STEPS_FIXTURE.read_text() + "\n".join([
+            fin.format(s="06", r="a", p=20000, k=0), fin.format(s="07", r="b", p=100000, k=96000),
+            fin.format(s="09", r="c", p=9000, k=0)]) + "\n")
+        base = [sys.executable, str(HERE / "batch_log.py"), "step-makeup", str(log), "--window", STEPS_WINDOW,
+                "--verify-rows", "6", "--log-utc-offset=-05:00"]
+        plain = subprocess.run(base, capture_output=True, text=True, check=True).stdout
+        out = subprocess.run(base + ["--chunk-positions", "8192"], capture_output=True, text=True, check=True).stdout
+        assert out.startswith(plain.rstrip("\n")) and "chunk positions" not in plain
+        assert "## prefill chunk positions (cap 8192): 2 requests finished, 4 chunks, 24,000 computed tokens" in out
+        res = json.loads(subprocess.run(base + ["--chunk-positions", "8192", "--json"], capture_output=True, text=True,
+                                        check=True).stdout)
+        assert res["chunk_positions"]["start_max"] == 96000 and res["chunk_positions"]["cap"] == 8192
+
+
+def test_chunk_positions_refusals() -> None:
+    """--chunk-positions CAP: a positive cap, and only on a TokenSpeed log."""
+    for args in (["--chunk-positions", "0"], ["--engine", "vllm", "--server-metrics", "x.json", "--chunk-positions",
+                                              "8192"]):
+        done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "step-makeup", *args],
+                              capture_output=True, text=True)
+        assert done.returncode == 2 and "--chunk-positions" in done.stderr, done.stderr
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
