@@ -15,7 +15,7 @@
 # answers two device queries with no device (cpu_standin.py): ServerArgs' GPU memory (MI355X, 288 GiB;
 # CPU_TESTS_GPU_MEMORY_MIB) and torch.cuda.is_current_stream_capturing (False).
 # Extra pytest arguments for the kernel set: CPU_TESTS_KERNEL_ARGS. Timeout per pytest: CPU_TESTS_TIMEOUT (900 s).
-# CPU_TESTS_ONLY="PATH[::NODE] ..." (TREE-relative, whitespace-separated, never globbed; a word starting
+# CPU_TESTS_ONLY="PATH[::NODE] ..." (TREE-relative, whitespace- or newline-separated, never globbed; a word starting
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
 # switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
@@ -24,7 +24,7 @@
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
 # CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
-# CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace-separated, never globbed) instead runs
+# CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace- or newline-separated, never globbed) instead runs
 # `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
 # in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
 # line "[SET] PATH ARG...: exit N": a test file's script modes, e.g. test_deepseek_v41_attn_compile.py
@@ -70,7 +70,7 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   return $rc
 }
 if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
-  read -r -a words <<<"$CPU_TESTS_SCRIPT"
+  read -r -d '' -a words <<<"$CPU_TESTS_SCRIPT" || true  # every line's words, never globbed
   path=${words[0]}
   [[ -f $TREE/$path ]] || { echo "run_cpu_tests.sh: CPU_TESTS_SCRIPT: $path not in $TREE" >&2; exit 2; }
   args=()
@@ -88,7 +88,8 @@ if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
   exit $status
 fi
 if [[ -n ${CPU_TESTS_ONLY:-} ]]; then
-  read -r -a words <<<"$CPU_TESTS_ONLY"  # read splits without globbing: node IDs keep their [params]
+  # read splits without globbing (node IDs keep their [params]); -d '' reads every line, not the first only
+  read -r -d '' -a words <<<"$CPU_TESTS_ONLY" || true
   opts=() kern=() top=()
   for w in "${words[@]}"; do
     case $w in
