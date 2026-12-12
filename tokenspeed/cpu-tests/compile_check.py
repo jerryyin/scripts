@@ -5,7 +5,7 @@ resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
                            [--ep 4|8] [--capacity N]   (Petit kernels only)
-                           [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128 only)
+                           [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128, stage1_bf16 only)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -118,6 +118,14 @@ KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage2", "stage2_n128", "sta
            "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected",
            "dsv41_dense_prefill")
 PETIT_KERNELS = KERNELS[:9]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
+# A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
+# header's KERNEL list); the plain stage1, stage2 and combine take none
+PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},
+                  "stage2_n128": {"stage2_n128": True}, "stage2_m64": {"stage2_m64": True},
+                  "combine_residual": {"add_residual": True}}
+# dsv41_selected's launch switches (--waves, --persistent, --fp8, --query-rope, --kv-e4m3), _compile_dsv41_selected's
+# keywords; with --no-rope and --swa-only the options that apply to dsv41_selected only
+SELECTED_SWITCHES = ("waves", "persistent", "fp8", "query_rope", "kv_e4m3")
 
 
 def instructions(asm: str) -> list[str]:
@@ -199,31 +207,30 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     hidden = adapter.Config.kHiddenSize
     u8 = lambda n: torch.empty(n, dtype=torch.uint8)  # noqa: E731
     bf = lambda *s: torch.empty(*s, dtype=torch.bfloat16)  # noqa: E731
+    # a tree whose Stage1 and Combine read the (live, padded) row pair (MegaMoELiveRows) take it before Kernel
+    live = lambda jit: (u8(64),) if "live_rows" in jit.arg_names else ()  # noqa: E731
+    variant = PETIT_VARIANTS.get(kernel, {})
     t0 = time.time()
     if kernel.startswith("stage1"):
-        s1_kw = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True}}.get(kernel, {})
-        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True, **s1_kw)
-        # a tree whose Stage1 reads the (live, padded) row pair (MegaMoELiveRows) takes it before Kernel
-        live = (u8(64),) if "live_rows" in K.MegaMoEStage1.arg_names else ()
+        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True, **variant)
         tokens = bf(4, hidden) if kernel == "stage1_bf16" else u8(64)  # stage1_bf16: the BF16 rows it quantizes
-        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64), *live, s1,
-                                   num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
+        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64),
+                                   *live(K.MegaMoEStage1), s1, num_warps=s1.kNumWarps, enable_fp_fusion=False,
+                                   grid=(s1.kNumSMs,))
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
         ping = K.MegaMoETracePingKernel(adapter.Config)
         k = K.MegaMoETracePing.warmup(u8(64), 0, 0, 0, ping, num_warps=1, grid=(1,))
     elif kernel.startswith("stage2"):
-        s2_kw = {"stage2_n128": {"stage2_n128": True}, "stage2_m64": {"stage2_m64": True}}.get(kernel, {})
-        _, s2, _ = adapter.Kernels(True, False, False, True, **s2_kw)
+        _, s2, _ = adapter.Kernels(True, False, False, True, **variant)
         k = K.MegaMoEStage2.warmup(u8(64), u8(64), None, u8(64), 0, s2, num_warps=s2.kNumWarps,
                                    enable_fp_fusion=False, grid=(s2.kStage2GridBlocks,))
     elif kernel == "combine_residual":
-        _, _, comb = adapter.Kernels(True, False, False, True, add_residual=True)
+        _, _, comb = adapter.Kernels(True, False, False, True, **variant)
         k = K.MegaMoECombineResidual.warmup(bf(4, hidden), 4, hidden, bf(4, hidden), hidden, u8(64), 0, comb,
                                             num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     else:
         _, _, comb = adapter.Kernels(True, False, False, True)
-        live = (u8(64),) if "live_rows" in K.MegaMoECombine.arg_names else ()
-        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live, comb,
+        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live(K.MegaMoECombine), comb,
                                     num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     asm = k.asm["amdgcn"]
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
@@ -341,9 +348,20 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     def cpu(t):
         return t.as_subclass(_Cpu)
 
-    if kv_e4m3 and getattr(sel, "_E4M3_ROW_BYTES", None) != 512:
-        raise SystemExit("compile_check.py --kv-e4m3 needs a TokenSpeed whose selected.py reads 512-byte E4M3 cache "
-                         "rows (_E4M3_ROW_BYTES)")
+    # each switch set needs its tree to have it: refused with the reason, in this order, before anything compiles
+    for lacking, why in (
+            (kv_e4m3 and getattr(sel, "_E4M3_ROW_BYTES", None) != 512,
+             "--kv-e4m3 needs a TokenSpeed whose selected.py reads 512-byte E4M3 cache rows (_E4M3_ROW_BYTES)"),
+            (fp8 and not hasattr(sel, "use_selected_fp8"),
+             "--fp8 needs a TokenSpeed whose selected.py has use_selected_fp8"),
+            (query_rope and "query_cos_sin" not in inspect.signature(
+                sel.launch_gluon_dsv41_selected_attention_gfx950).parameters,
+             "--query-rope needs a TokenSpeed whose selected-attention launcher takes query_cos_sin"),
+            (persistent and not hasattr(sel, "use_selected_persistent"),
+             "--persistent needs a TokenSpeed whose selected.py has use_selected_persistent (the eight-wave kernel's "
+             "persistent mode)")):
+        if lacking:
+            raise SystemExit("compile_check.py " + why)
     q = cpu(torch.zeros((rows, heads, 512), dtype=torch.bfloat16))
     swa_width, global_width = (512, 512) if kv_e4m3 else (528, 288)
     swa = cpu(torch.zeros((16, 64, swa_width), dtype=torch.uint8))
@@ -353,19 +371,12 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     g_slots = cpu(torch.zeros((rows, 512), dtype=torch.int32)) if has_global else None
     g_lens = cpu(torch.zeros((rows,), dtype=torch.int32)) if has_global else None
     sink = cpu(torch.zeros((heads,), dtype=torch.float32))
-    positions = cpu(torch.zeros((rows,), dtype=torch.int64)) if rope else None
+    positions = cpu(torch.zeros((rows,), dtype=torch.int64)) if rope or query_rope else None
     cos_sin = cpu(torch.zeros((4096, 64), dtype=torch.float32)) if rope else None
-    if fp8 and not hasattr(sel, "use_selected_fp8"):
-        raise SystemExit("compile_check.py --fp8 needs a TokenSpeed whose selected.py has use_selected_fp8")
-    if query_rope and "query_cos_sin" not in inspect.signature(
-            sel.launch_gluon_dsv41_selected_attention_gfx950).parameters:
-        raise SystemExit("compile_check.py --query-rope needs a TokenSpeed whose selected-attention launcher takes "
-                         "query_cos_sin")
-    if query_rope and positions is None:
-        positions = cpu(torch.zeros((rows,), dtype=torch.int64))
-    if persistent and not hasattr(sel, "use_selected_persistent"):
-        raise SystemExit("compile_check.py --persistent needs a TokenSpeed whose selected.py has "
-                         "use_selected_persistent (the eight-wave kernel's persistent mode)")
+    # the launcher's keywords of the switches set (kv_e4m3 is the caches' format above, not a keyword)
+    switches = {k: True for k, on in (("waves", waves), ("persistent", persistent), ("fp8", fp8)) if on}
+    if query_rope:
+        switches["query_cos_sin"] = cpu(torch.zeros((4096, 64), dtype=torch.float32))
     # the FP8 mode's work list (TOKENSPEED_DSV41_SELECTED_LIST=1 with the FP8 and eight-wave switches) launches a
     # plan kernel, the list kernel and the tail reduce: the list kernel is the main one where the tree has it; the
     # FP8 mode's row loop (TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1 with the FP8 and eight-wave switches) is the main
@@ -385,9 +396,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     try:
         sel.launch_gluon_dsv41_selected_attention_gfx950(
             q, swa, swa_slots, swa_lens, glob, g_slots, g_lens, sink, 512 ** -0.5, None, 256, None, None, None,
-            rope_positions=positions, rope_cos_sin=cos_sin, **({"waves": True} if waves else {}),
-            **({"persistent": True} if persistent else {}), **({"fp8": True} if fp8 else {}),
-            **({"query_cos_sin": cpu(torch.zeros((4096, 64), dtype=torch.float32))} if query_rope else {}))
+            rope_positions=positions, rope_cos_sin=cos_sin, **switches)
     finally:
         for (m, n), k in saved.items():
             setattr(m, n, k)
@@ -698,10 +707,10 @@ def main(argv=None) -> int:
         ap.error("--config takes 8 ints")
     if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and (a.rows is not None or a.heads is not None):
         ap.error(f"--rows and --heads apply to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
-    if a.kernel != "dsv41_selected" and (a.no_rope or a.swa_only or a.waves or a.persistent or a.fp8
-                                         or a.query_rope or a.kv_e4m3):
-        ap.error(f"--no-rope, --swa-only, --waves, --persistent, --fp8, --query-rope and --kv-e4m3 apply to --kernel "
-                 f"dsv41_selected only, not {a.kernel}")
+    selected_only = ("no_rope", "swa_only") + SELECTED_SWITCHES
+    if a.kernel != "dsv41_selected" and any(getattr(a, k) for k in selected_only):
+        flags = ["--" + k.replace("_", "-") for k in selected_only]
+        ap.error(f"{', '.join(flags[:-1])} and {flags[-1]} apply to --kernel dsv41_selected only, not {a.kernel}")
     if (a.persistent or a.fp8) and not a.waves:
         ap.error("--persistent and --fp8 are modes of the eight-wave kernel: give --waves too")
     if a.persistent and a.fp8:
@@ -719,14 +728,12 @@ def main(argv=None) -> int:
     if a.kernel not in PETIT_KERNELS and (a.ep is not None or a.capacity is not None):
         ap.error(f"--ep and --capacity apply to the Petit kernels ({', '.join(PETIT_KERNELS)}) only, not {a.kernel}")
     if not a.kernel.startswith("stage1") and a.stage1_tile is not None:
-        ap.error(f"--stage1-tile applies to --kernel stage1 or stage1_n128 only, not {a.kernel}")
+        ap.error(f"--stage1-tile applies to --kernel stage1, stage1_n128 or stage1_bf16 only, not {a.kernel}")
     if a.capacity is not None and a.capacity < 1:
         ap.error("--capacity must be positive")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
-                 "waves": a.waves, "persistent": a.persistent, "fp8": a.fp8, "query_rope": a.query_rope,
-                 "kv_e4m3": a.kv_e4m3}
-                if a.kernel == "dsv41_selected" else None)
+                 **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
     dense_prefill = ({"rows": a.rows or 2560, "heads": a.heads or 64, "width": a.width or 640,
                       "kv_rows": a.kv_rows or 4096, "kv_fp8": a.kv_fp8, "qo_rope": a.qo_rope}
                      if a.kernel == "dsv41_dense_prefill" else None)
