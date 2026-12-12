@@ -2332,6 +2332,59 @@ def test_excess_units_both_windows_combines_the_two_sides_window_se():
     assert "both sides' window spread" in "\n".join(kc.excess_units_markdown(both))
 
 
+def test_pool_windows_each_reference_alone_and_pooled(tmp_path):
+    """--pool-windows: each reference's windows against the anchor's whole trace give that reference's own window SE
+    (the same as --excess-both-windows' se_reference), every reference's windows pooled give one sample (its SD holds
+    the two references' difference), and met_below = min_pp - the fixed-mix SE; the anchor does not move the spread;
+    on the command line the section is added, and a lone side is a usage error."""
+    w = lambda i, am, bm: (i, 1000.0, 1000.0, {"decode-only": (10, am + bm, {"a": am, "b": bm}),
+                                              "prefill-carrying": (10, 2 * am + bm, {"a": 2 * am, "b": bm})})
+    x = _windows_side([w(0, 100.0, 50.0), w(1, 140.0, 50.0)])
+    r1 = _windows_side([w(0, 100.0, 50.0), w(1, 110.0, 50.0)])
+    r2 = _windows_side([w(0, 120.0, 50.0), w(1, 120.0, 50.0), w(2, 130.0, 50.0)])
+    basis = (1000.0, 1000.0, 1000.0)
+    pw = kc.pool_windows([("x", x), ("r1", r1), ("r2", r2)], None, basis)
+    assert pw["references"] == ["r1", "r2"] and pw["windows"] == {"r1": [0, 1], "r2": [0, 1, 2]}
+    a = {r["part"]: r for r in pw["rows"]}["a"]["by_reference"]
+    # a's decode ms/1k per window = (decode-only ms + 10 prefill-carrying steps x the step's a) / 1k output: 2 x am
+    d1, d2 = [200.0, 220.0], [240.0, 240.0, 260.0]
+    sd = lambda xs: (sum((v - sum(xs) / len(xs)) ** 2 for v in xs) / len(xs)) ** 0.5
+    assert a["r1"]["decode_excess_ms_per_1k"]["se"] == pytest.approx(sd(d1) / 2 ** 0.5)
+    assert a["r2"]["decode_excess_ms_per_1k"]["se"] == pytest.approx(sd(d2) / 3 ** 0.5)
+    assert a["pooled"]["decode_excess_ms_per_1k"]["n"] == 5
+    assert a["pooled"]["decode_excess_ms_per_1k"]["se"] == pytest.approx(sd(d1 + d2) / 5 ** 0.5)
+    fm = a["r1"]["fixed_mix_share"]
+    assert a["r1"]["met_below"] == pytest.approx(0.02 - fm["se"])
+    # the same SE as --excess-both-windows' reference side
+    cmp = kc.compare_traces([("r1", r1), ("x", x)])
+    both = kc.excess_units(cmp, kc.compare_windows([("r1", r1), ("x", x)], None, basis), basis,
+                           cw_ref=kc.compare_windows([("x", x), ("r1", r1)], None, basis))
+    ref_se = {r["part"]: r for r in both["rows"]}["a"]["both_windows"]["fixed_mix_share"]["se_reference"]
+    assert fm["se"] == pytest.approx(ref_se)
+    # another anchor: the same spread
+    other = kc.pool_windows([("r2", r2), ("r1", r1), ("r2b", r2)], None, basis)
+    oa = {r["part"]: r for r in other["rows"]}["a"]["by_reference"]
+    assert oa["r1"]["fixed_mix_share"]["se"] == pytest.approx(fm["se"])
+    assert pw["rows"][-1]["part"] == kc.TOTAL_ROW
+    assert "met below" in "\n".join(kc.pool_windows_markdown(pw))
+    files = {}
+    for lab, res in (("x", x), ("r1", r1), ("r2", r2)):
+        files[lab] = tmp_path / f"{lab}.json"
+        files[lab].write_text(json.dumps(res))
+    tool = os.path.join(HERE, "kernel_components.py")
+    run = lambda *labs: subprocess.run([sys.executable, tool, *[a_ for lab in labs for a_ in
+                                        ("--compare-traces", f"{lab}={files[lab]}")], "--pool-windows",
+                                        "--units-basis", "1000,1000,1000", "--compare-json", str(tmp_path / "pw.json")],
+                                       capture_output=True, text=True)
+    done = run("x", "r1", "r2")
+    assert done.returncode == 0, done.stderr
+    assert "(pool_windows)" in done.stdout
+    got = json.loads((tmp_path / "pw.json").read_text())["pool_windows"]
+    assert got["rows"][0]["by_reference"]["pooled"]["fixed_mix_share"]["n"] == 5
+    lone = run("x")
+    assert lone.returncode == 2 and "--pool-windows needs" in lone.stderr
+
+
 def test_both_windows_and_work_prefill_options_on_the_command_line(tmp_path):
     """The command line: --excess-both-windows adds its table to --excess-units' and leaves the rest of the output as
     without it; it needs --excess-units; --work-prefill / --work-metrics need --work-table; --work-metrics names a

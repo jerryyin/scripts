@@ -2720,6 +2720,72 @@ def compare_windows_markdown(cw):
     return L
 
 
+def pool_windows(sides, groups=None, basis=None, min_pp=2.0):
+    """--pool-windows: the references' own window spread, each alone and all pooled. sides[0] is any full trace (a
+    build) whose whole aggregate anchors each window (a window's spread does not depend on it: every window's value is
+    the window's per-1k figure less the anchor's); each later side is a reference whose windows are re-aggregated one
+    at a time (compare_windows with the fixed basis, as --excess-units --excess-both-windows reads the reference's
+    windows). Per part (and the total over every part) and per reference, then for every reference's windows as one
+    sample ("pooled"; two traces of one engine whose means differ add that difference to the pooled SD): the window
+    count, mean, population SD and SE = SD / sqrt(n) of the decode excess ms per 1k output, the prefill excess ms per
+    1k prefill and the fixed-mix share at the basis; and met_below = min_pp - the fixed-mix SE (fractions): under a
+    resolution rule that calls an E_P within the reference's SE of min_pp not resolved, the E_P below which a part
+    judged against that reference can be called met (and above min_pp + SE, not met)."""
+    if len(sides) < 2:
+        raise ValueError("--pool-windows needs an anchor side and at least one reference side")
+    per = {lab: compare_windows([sides[0], (lab, res)], groups, basis) for lab, res in sides[1:]}
+
+    def stats(xs):
+        if not xs:
+            return dict(n=0, mean=None, sd=None, se=None)
+        m = sum(xs) / len(xs)
+        sd = (sum((x - m) ** 2 for x in xs) / len(xs)) ** 0.5
+        return dict(n=len(xs), mean=m, sd=sd, se=sd / len(xs) ** 0.5)
+    parts = []
+    for cw in per.values():
+        parts += [p for p in cw["parts"] if p not in parts]
+    parts = [p for p in parts if p != TOTAL_ROW] + [TOTAL_ROW]
+    rows = []
+    for p in parts:
+        cells, pooled = {}, defaultdict(list)
+        for lab, cw in per.items():
+            pw = (cw["parts"].get(p) or {}).get("per_window") or {}
+            cell = {}
+            for k in UNIT_KEYS:
+                xs = [v[k] for v in pw.values() if v.get(k) is not None]
+                cell[k] = stats(xs)
+                pooled[k] += xs
+            cells[lab] = cell
+        cells["pooled"] = {k: stats(pooled[k]) for k in UNIT_KEYS}
+        for c in cells.values():
+            se = c["fixed_mix_share"]["se"]
+            c["met_below"] = None if se is None else min_pp / 100.0 - se
+        rows.append(dict(part=p, by_reference=cells))
+    return dict(anchor=sides[0][0], references=list(per), windows={lab: cw["windows"] for lab, cw in per.items()},
+                min_pp=min_pp, basis=dict(zip(("out", "pre_tok", "wall_ms"), basis)) if basis else None, rows=rows)
+
+
+def pool_windows_markdown(pw):
+    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    pc = lambda v: None if v is None else 100 * v
+    labs = pw["references"] + ["pooled"]
+    L = [f"the references' own window spread (pool_windows): each reference's windows against {pw['anchor']}'s whole "
+         f"trace, alone and pooled ({'; '.join(f'{k} windows {v}' for k, v in pw['windows'].items())}); SD population, "
+         f"SE = SD / sqrt(windows); met below = {pw['min_pp']} pp - the fixed-mix SE", "",
+         "| part | " + " | ".join(f"{lab} n | {lab} decode SE ms/1k | {lab} prefill SE ms/1k | {lab} fixed-mix SD (pp) | "
+                                  f"{lab} fixed-mix SE (pp) | {lab} met below E_P %" for lab in labs) + " |",
+         "|---|" + "---|---|---|---|---|---|" * len(labs)]
+    for r in pw["rows"]:
+        cells = []
+        for lab in labs:
+            c = r["by_reference"][lab]
+            cells.append(f"{c['fixed_mix_share']['n']} | {f(c['decode_excess_ms_per_1k']['se'])} | "
+                         f"{f(c['prefill_excess_ms_per_1k']['se'], 3)} | {f(pc(c['fixed_mix_share']['sd']))} | "
+                         f"{f(pc(c['fixed_mix_share']['se']))} | {f(pc(c['met_below']))}")
+        L.append(f"| {r['part']} | " + " | ".join(cells) + " |")
+    return L
+
+
 def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
     """--compare-verdict: each part's excess share in side `last` against side `prev` (both over the same reference,
     compare_traces' excess_by_side): holds when |last - prev| <= max(the part's window-to-window spread in `last`
@@ -3642,6 +3708,11 @@ def main():
                     help="--excess-units: also the reference's own window SE (its windows against the last side's whole "
                     "trace) and per part the combined SE sqrt(SE_last^2 + SE_reference^2) with z = excess / combined SE "
                     "(two traces of one engine: a drift test; needs two full --trace-json sides of two sides only)")
+    ap.add_argument("--pool-windows", action="store_true",
+                    help="--compare-traces ANCHOR REF [REF ...]: each reference's own window spread against the "
+                    "anchor's whole trace, alone and every reference's windows pooled (pool_windows): per part the "
+                    "window n, decode / prefill excess SE ms per 1k, fixed-mix SD and SE at --units-basis (default the "
+                    "anchor's) and the E_P below which a part can be called met (--verdict-min-pp - the fixed-mix SE)")
     ap.add_argument("--excess-units", action="store_true",
                     help="--compare-traces with --compare-windows: also each part's excess in units that do not move "
                     "when other parts change (excess_units): decode / prefill excess ms per 1k with window SD and SE, "
@@ -3852,6 +3923,20 @@ def main():
             cmp["excess_units"] = excess_units(cmp, cmp["windows_excess"], basis, a.verdict_min_pp,
                                                tuple(float(v) for v in a.tolerance_scale.split(",")), cw_ref=cw_ref)
             out += ["", "## excess in fixed units (excess_units)", ""] + excess_units_markdown(cmp["excess_units"])
+        if a.pool_windows:
+            if len(sides) < 2:
+                ap.error("--pool-windows needs --compare-traces ANCHOR REF [REF ...]")
+            s0 = cmp["sides"][0]
+            pb = (tuple(float(v) for v in a.units_basis.split(",")) if a.units_basis
+                  else (s0["out"], s0["pre_tok"], s0["wall"]))
+            if len(pb) != 3:
+                ap.error("--units-basis OUT,PRE,WALL_MS")
+            try:
+                cmp["pool_windows"] = pool_windows(sides, groups, pb, a.verdict_min_pp)
+            except ValueError as e:
+                ap.error(str(e))
+            out += ["", "## the references' window spread, alone and pooled (pool_windows)", ""]
+            out += pool_windows_markdown(cmp["pool_windows"])
         if a.compare_json:
             json.dump(cmp, open(a.compare_json, "w"), indent=1)
         print("\n".join(out))
