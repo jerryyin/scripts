@@ -393,8 +393,8 @@ def test_interval_fit_single_rank_is_not_valid() -> None:
     assert not f["valid"] and not f["lockstep"] and "1 rank(s)" in f["invalid_reasons"][0]
 
 
-def _check_lockstep(interval: int) -> None:
-    lines, truth = lockstep_engine_log(T, rounds=8000, interval=interval)
+def _check_lockstep(interval: int, lag: int = 0) -> None:
+    lines, truth = lockstep_engine_log(T, rounds=8000, interval=interval, lag=lag)
     events = batch_log.parse_lines(lines)
     end = max(e["ts"] for e in events) + 1
     f = batch_log.interval_fit(events, T - 1, end, interval=interval)
@@ -421,8 +421,18 @@ def test_interval_fit_splits_dp_ranks_into_own_prefill_peer_wait_and_decode() ->
 
 def test_interval_fit_at_interval_one_is_exact_per_round() -> None:
     """Every decode round logged: two consecutive Decode lines enclose the own prefill rounds and one round (k = p+1),
-    the round opening the interval being a peer's prefill round when one ran in it."""
-    _check_lockstep(1)
+    the round opening the interval being a peer's prefill round when one ran in it. The lines are written as
+    TokenSpeed's overlap scheduler writes them (one round early, ROUND_LAG), so each interval is timed by dp_rounds;
+    the line-to-line gaps of the same log (the fit before the lag) fail the fit."""
+    _check_lockstep(1, lag=1)
+    lines, _ = lockstep_engine_log(T, rounds=8000, interval=1, lag=1)
+    events = batch_log.parse_lines(lines)
+    end = max(e["ts"] for e in events) + 1
+    f = batch_log.interval_fit(events, T - 1, end, interval=1)
+    assert f["round_lag"] == 1 and batch_log.interval_fit(events, T - 1, end, interval=40)["round_lag"] is None
+    unlagged = batch_log.interval_fit(events, T - 1, end, interval=1, lag=0)
+    assert f["valid"] and not unlagged["valid"], unlagged["invalid_reasons"]
+    assert any("kept intervals cover" in why for why in unlagged["invalid_reasons"])
 
 
 def test_interval_fit_and_round_sizes_cli() -> None:

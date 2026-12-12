@@ -1182,7 +1182,8 @@ def prefill_round_clusters(lines, tol_s):
     return [tuple(c) for c in out]
 
 
-def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True, count_rule="tokenspeed"):
+def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True, count_rule="tokenspeed",
+                 lag=ROUND_LAG):
     """Exact-count fit of prefill round cost from the round counter behind Decode lines. The engine counts every
     dispatched round and writes a Decode line only on a decode round whose count is a multiple of `interval`
     (tokenspeed-engine/crates/ts-control/src/batch_log.rs log_dispatch); Prefill/Mix rounds are always logged. So
@@ -1199,9 +1200,21 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
     [start, end] epoch seconds per rank), and the verdict of INTERVAL_FIT_VALID (valid, invalid_reasons).
     count_rule "sglang": SGLang counts decode rounds only (forward_ct_decode) and logs every `interval`-th, so two
     consecutive Decode lines enclose exactly `interval` decode rounds plus the rank's p own prefill rounds (k = 1);
-    under lockstep q of those decode rounds last a peer's prefill round, so nd = interval - q."""
+    under lockstep q of those decode rounds last a peer's prefill round, so nd = interval - q.
+    At interval 1 (count_rule "tokenspeed") every round is logged, and an interval's time is that of its rounds
+    [a, b) as dp_rounds times them (each at ROUND_LAG: TokenSpeed writes a line at dispatch and its overlap scheduler
+    dispatches round i+1 once round i-1's results are in, so the gap from line a to line b is the rounds [a-1, b-1));
+    k is then the dp_rounds count from a to b, and an interval whose rounds have no time (the log ends) is left out
+    (lag 0: the line-to-line gaps, the fit before the lag was known)."""
     import math, bisect, numpy as np
     ev = batch_lines(events, start, end)
+    lagged = interval == 1 and count_rule == "tokenspeed" and lag > 0
+    if lagged:
+        dpr = dp_rounds(events, lag=lag)
+        round_of = {id(line): i for i, r in enumerate(dpr) for line in r["lines"].values()}
+        cum_ms = [0.0]
+        for r in dpr:
+            cum_ms.append(cum_ms[-1] + r["ms"] if r["ms"] is not None and cum_ms[-1] is not None else None)
     ranks = sorted({e["dp_rank"] for e in ev})
     multi = lockstep and len(ranks) > 1
     clusters = prefill_round_clusters([e for e in ev if e["kind"] in ("Prefill", "Mix")], peer_tol_s) if multi else []
@@ -1234,7 +1247,26 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
                     x += row(e)
             p = len(own)
             k_lo, k_hi = (1, 1) if count_rule == "sglang" else (max(1, math.ceil((p + q) / interval)), p + 1)
-            rows.append({"rank": r, "t0": a["ts"], "t1": b["ts"], "T": b["ts"] - a["ts"], "p": p, "q": q,
+            T = b["ts"] - a["ts"]
+            if lagged:
+                # the rounds [a, b) of dp_rounds: their times, own prefill rounds (r's line extends) and peer-only ones
+                # (r decodes while a peer extends), each at its widest extending line, as prefill_round_clusters takes
+                ia, ib = round_of.get(id(a)), round_of.get(id(b))
+                if ia is None or ib is None or cum_ms[ib] is None:
+                    continue
+                T, k_lo, k_hi = (cum_ms[ib] - cum_ms[ia]) / 1e3, ib - ia, ib - ia
+                x, xp, q = np.zeros(4), np.zeros(4), 0
+                for rd in dpr[ia:ib]:
+                    ext = [e for e in rd["lines"].values() if e["kind"] != "Decode"]
+                    if not ext:
+                        continue
+                    wide = max(ext, key=lambda e: e.get("new_token", 0))
+                    if rd["lines"].get(r) is not None and rd["lines"][r]["kind"] != "Decode":
+                        x += row(wide)
+                    elif multi:
+                        q += 1
+                        xp += row(wide)
+            rows.append({"rank": r, "t0": a["ts"], "t1": b["ts"], "T": T, "p": p, "q": q,
                          "x_own": x, "x_peer": xp, "running": a.get("running", 0),
                          "ks": list(range(k_lo, max(k_lo, k_hi) + 1)), "count_conflict": k_lo > k_hi})
     if len(rows) < 10:
@@ -1279,7 +1311,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
         spans.setdefault(str(w["rank"]), []).append([w["t0"], w["t1"]])
     ss = float(((yk - yk.mean()) ** 2).sum())
     out = {"n": int(keep.sum()), "dropped_by_trim": int((~keep).sum()), "interval": interval, "lockstep": multi,
-           "count_rule": count_rule,
+           "count_rule": count_rule, "round_lag": lag if lagged else None,
            "ranks": len(ranks), "window_s": end - start,
            "count_conflicts": sum(w["count_conflict"] for w in rows),
            "coef_s": {n: float(c) for n, c in zip(IFIT_NAMES, coef)}, "r2": 1 - float((res ** 2).sum()) / ss if ss else None,

@@ -157,7 +157,12 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   window, and the fit is physical (a one-request prefill round, the cost per new token and the decode
   round between 0 and the largest batch all positive; no negative split term); `invalid_reasons` says
   which failed. `e2e_decompose.py --decode-log-interval N` (N > 1) uses a valid fit (below). At N = 1 the
-  count is exact (k = p + 1).
+  count is exact (k = p + 1) but the line-to-line gap is not the interval's time: TokenSpeed writes a round's line
+  when it dispatches it, one round ahead under the overlap scheduler, so at N = 1 (`--engine tokenspeed`) each
+  interval is its rounds as `dp_rounds` times them at `ROUND_LAG`, and its own and peer prefill rounds are those
+  rounds' extending lines (`round_lag` in the JSON; toolkit `75933f8d` and earlier fitted the line-to-line gaps,
+  which on a DEP8 hour fail the fit). Above 1 the gaps are still line-to-line (one round's shift at each end of an
+  interval of N x k rounds).
 - `round-sizes LOG --window NAME=START,END` gives per rank how big prefill rounds are (share at the
   largest `#new-token`, under 1024 and 4096 tokens, `#new-seq` and tokens per request, queue after the
   round) and the Prefill -> Prefill gap envelope (p10, median, p90) by `#new-token` bin, whose p10 bounds

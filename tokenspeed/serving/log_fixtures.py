@@ -162,12 +162,14 @@ def hidden_decode_log(T, finish_in_gap=False):
     return lines
 
 
-def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill=0.12, gen=700.0, jitter=0.002):
+def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill=0.12, gen=700.0, jitter=0.002, lag=0):
     """Attention-DP ranks as the engine logs them (batch_log.py interval-fit, e2e_decompose.py --decode-log-interval):
     every round all ranks dispatch together and the round lasts its slowest rank; each rank counts every round, logs a
     Prefill line per prefill round and a Decode line only on a decode round whose count is a multiple of `interval`.
     Prefill round = 60 ms + 20 ms/request + 25 us/new token + 100 ns/cached token, decode round = 30 ms (10 running),
-    each round +-`jitter` s of dispatch jitter (none at 0).
+    each round +-`jitter` s of dispatch jitter (none at 0). lag 1 writes each round's lines when the previous round
+    starts (TokenSpeed's overlap scheduler, batch_log.ROUND_LAG: the gap after round i+1's line is round i's time; the
+    first round's lines 30 ms before it starts); lag 0 when the round itself starts.
     Returns (lines, truth): truth per rank the seconds of own prefill, peer-wait (its decode rounds lasting a peer's
     prefill) and decode, and the time from its first to its last Decode line, and over the whole log its rounds by
     kind (rounds_prefill, rounds_decode_only)."""
@@ -176,23 +178,26 @@ def lockstep_engine_log(T, rounds=6000, interval=40, ranks=2, seed=11, p_prefill
     t, lines = T, []
     hist, dec = [], {r: [] for r in range(ranks)}  # (t, dur, {rank: prefilled}) per round; Decode-line times
     kinds = {r: {"rounds_prefill": 0, "rounds_decode_only": 0} for r in range(ranks)}
+    prev_t = T - 0.030
     for step in range(1, rounds + 1):
         cost = {}
+        line_t = prev_t if lag else t
         for r in range(ranks):
             if rng.random() < p_prefill:
                 seq = rng.choice([1, 1, 1, 2, 3]); tok = rng.choice([200, 900, 2500, 4000, 8192])
                 cached = rng.choice([0, 0, 40_000, 120_000])
-                lines.append(batch(t + 0.0005 * r, "Prefill", r, new_seq=seq, new_token=tok, cached_token=cached,
+                lines.append(batch(line_t + 0.0005 * r, "Prefill", r, new_seq=seq, new_token=tok, cached_token=cached,
                                    running_req=10))
                 cost[r] = 0.060 + 0.020 * seq + 25e-6 * tok + 100e-9 * cached
                 kinds[r]["rounds_prefill"] += 1
                 continue
             kinds[r]["rounds_decode_only"] += 1
             if step % interval == 0:
-                lines.append(batch(t + 0.0005 * r, "Decode", r, running_req=10, gen=gen))
-                dec[r].append(t)
+                lines.append(batch(line_t + 0.0005 * r, "Decode", r, running_req=10, gen=gen))
+                dec[r].append(t)  # the round's start: truth spans the rounds [first, last Decode line's round)
         dur = max([0.030] + list(cost.values())) + (rng.uniform(-jitter, jitter) if jitter else 0.0)
         hist.append((t, dur, cost))
+        prev_t = t
         t += dur
     truth = {}
     for r in range(ranks):
