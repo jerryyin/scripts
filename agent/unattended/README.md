@@ -16,6 +16,8 @@ agent/unattended/
 ├── cherry_pick_continue.sh          # finish a conflicted pick with an adaptation note, -x line and trailer
 ├── resolve_conflicts.py             # resolve a file's conflict blocks in order: ours, theirs or both
 ├── test_cherry_pick_glue.py
+├── series_files_check.sh            # check a promotion of patch series file by file against each series and their merge
+├── test_series_files_check.py
 ├── loop_revive.py                   # restart a local-round-loop run whose supervisor died (host reboot)
 └── verdict_run_correspondence.py    # is this go/no-go verdict from the LATEST check, or an old one?
 ```
@@ -81,6 +83,21 @@ agent/unattended/
   CAMPAIGN_REQUEST=r2-build bash cherry_pick_continue.sh "$SHA" "kept main's alias"
   CAMPAIGN_REQUEST=r2-build bash cherry_pick_list.sh list.txt 3
   python3 -m unittest test_cherry_pick_glue.py # scratch repositories only, no network
+  ```
+
+- `series_files_check.sh REPO BASE FINAL SIDE [SIDE...]` — the check after a promotion of several patch series
+  (each SIDE a commit or tree of REPO holding one series, or the branch's own commits, on BASE; FINAL the promoted
+  result): for every path a SIDE or FINAL changes against BASE, one Markdown row naming the sides that change it and
+  what FINAL's blob equals: `its side` (one side changes it), `the same blob` (several sides change it alike), `the
+  clean 3-way merge` (`git merge-file` of the sides in order, a path a side adds merged against an empty base), or
+  `conflict (resolved)` (the sides conflict, a modify/delete included: resolved by hand, not judged); `DIFFERS ...`
+  when FINAL matches none of them, and for a path FINAL changes that no side changes. A summary line follows; exit 1
+  when anything DIFFERS, 2 on a usage error or an unknown revision. Read-only on REPO. From r3-ts-promote
+  (dsv41-mi355-dep8-top3 round 0003), which checked its 3-series promotion with it.
+
+  ```bash
+  bash series_files_check.sh "$TS" "$BASE" "$PROMOTED" "$SERIES1_HEAD" "$SERIES2_TREE"
+  python3 -m unittest test_series_files_check.py   # scratch repositories only, no network
   ```
 
 ## The shared idea: a stale field must not be able to wear a fresh field's clothes
