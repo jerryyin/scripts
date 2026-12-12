@@ -168,7 +168,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   interval is its rounds as `dp_rounds` times them at `ROUND_LAG`, and its own and peer prefill rounds are those
   rounds' extending lines (`round_lag` in the JSON; toolkit `75933f8d` and earlier fitted the line-to-line gaps,
   which on a DEP8 hour fail the fit). Above 1 the gaps are still line-to-line (one round's shift at each end of an
-  interval of N x k rounds).
+  interval of N x k rounds). On a DEP8 hour under the 14/14 gate (r1-hours-h1) the lagged fit reaches R2 0.996 yet
+  stays invalid (kept intervals cover 0.63-0.68 of the window, a negative fixed term): its prefill term is linear in
+  the widest line's tokens, which a gated round's time is not (`itl-budget`'s Mix-round fit on the same hour: by the
+  largest rank's prompt tokens R2 0.479 with a -198.6 ms intercept, by their sum over ranks R2 0.677); read such a
+  window's Mix rounds with `itl-budget`.
 - `round-sizes LOG --window NAME=START,END` gives per rank how big prefill rounds are (share at the
   largest `#new-token`, under 1024 and 4096 tokens, `#new-seq` and tokens per request, queue after the
   round) and the Prefill -> Prefill gap envelope (p10, median, p90) by `#new-token` bin, whose p10 bounds
