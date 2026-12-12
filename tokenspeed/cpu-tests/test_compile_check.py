@@ -103,7 +103,7 @@ def test_petit_options_apply_to_petit_kernels_only(tmp_path):
                  ["stage1", "--stage1-tile", "m64"]):
         with pytest.raises(SystemExit):
             pcc.main(base + argv)
-    assert set(pcc.PETIT_KERNELS) == {"stage1", "stage1_n128", "stage2", "stage2_n128", "combine",
+    assert set(pcc.PETIT_KERNELS) == {"stage1", "stage1_n128", "stage1_bf16", "stage2", "stage2_n128", "stage2_m64", "combine",
                                       "combine_residual", "trace_ping"}
 
 def test_asm_field_reads_amdhsa_metadata():
