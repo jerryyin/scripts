@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--json]
+"""emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--env REF_ENV RECORD_ENV ...] [--env-beside] [--json]
 
 What each emitted job runs beside a reference job: REF and every RECORD are emit records of `manage_server.py run
 --config C --emit-job` (its stdout, or the `<job>.emit.json` that `keep_point.sh` keeps). For each RECORD it prints
@@ -8,7 +8,19 @@ names whose values differ, and the measured clients with the AgentX settings a c
 AIPERF_EXTRA_INPUTS, AIPERF_EXPERIMENTAL_FAST, WARMUP_REQUESTS). A per-run path such as the memory watchdog's
 directory differs by construction: --mask-env VAR replaces each record's own server_env VAR value with <VAR> in its
 argv and server_env before the comparison (repeatable). Exit 0 when every RECORD's argv and server_env equal REF's
-after masking, 1 when one differs, 2 on a usage error or a file that is no emit record.
+after masking (and every env-file pair's variables, below), 1 when one differs, 2 on a usage error, a file that is
+no emit record or an env file that does not source.
+
+Job env files (ENV_FILE_RULE): the job sources its env files (`--env-file`, e.g. the TOKENSPEED_DSV41_* switches and
+TS_BIN of an emitted `<job>.env`) before it starts the server, so they are part of what the job runs but not of the
+emit record. --env REF_ENV RECORD_ENV (repeatable) compares two such files; --env-beside compares the `<job>.env`
+beside REF's `<job>.emit.json` with the one beside each RECORD's (a missing one is exit 2). Each file is sourced
+as the job sources it, `set -a; . FILE` in a clean `env -i PATH=/usr/bin:/bin bash --noprofile --norc`, and the
+variables it leaves (less PWD, SHLVL, _ and an unchanged PATH) are compared: added, removed and changed variables
+with their values. --mask-env VAR applies here too: the file's own VAR value, and with --env-beside the paired
+record's server_env VAR value, become <VAR> in every value. With an env-file comparison --json prints
+{"records": {RECORD: ...}, "env_files": [{"ref", "record", "added", "removed", "changed", "same"}, ...]};
+without one its output is unchanged ({RECORD: ...}).
 
 Promoted from round 16's r16-confirm argv-diff.py (dsv41-mi355-c64-384), which checked that a short run, its fix
 and the confirming hour ran r16-hour1's argv but for the watchdog directory."""
@@ -17,9 +29,15 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
+import subprocess
 import sys
 
 CLIENT_ENV = ("DURATION", "AIPERF_EXTRA_INPUTS", "AIPERF_EXPERIMENTAL_FAST", "WARMUP_REQUESTS")
+ENV_FILE_RULE = ("a job env file's variables: `set -a; . FILE` in `env -i PATH=/usr/bin:/bin bash --noprofile "
+                 "--norc`, then `env -0`, less PWD, SHLVL, _ and PATH when it stays /usr/bin:/bin")
+CLEAN_PATH = "/usr/bin:/bin"
+SHELL_VARS = ("PWD", "SHLVL", "_")
 
 
 def load(path: str, masks: list[str]) -> dict:
@@ -31,6 +49,7 @@ def load(path: str, masks: list[str]) -> dict:
         env = dict(record["server_env"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"{path}: not an emit record ({type(error).__name__}: {error})") from None
+    raw = dict(env)
     for var in masks:
         value = env.get(var)
         if value:
@@ -39,7 +58,7 @@ def load(path: str, masks: list[str]) -> dict:
     clients = [{"name": c.get("name"),
                 "env": {k: c["env"][k] for k in CLIENT_ENV if k in (c.get("env") or {})}}
                for c in record.get("clients") or []]
-    return {"argv": argv, "server_env": env, "clients": clients}
+    return {"argv": argv, "server_env": env, "clients": clients, "raw_server_env": raw}
 
 
 def compare(ref: dict, other: dict) -> dict:
@@ -50,28 +69,91 @@ def compare(ref: dict, other: dict) -> dict:
             "same": not words and not names}
 
 
+def source_env(path: str, masks: list[str], mask_values: dict | None = None) -> dict:
+    """ENV_FILE_RULE: the variables PATH leaves after `set -a; . PATH` in a clean shell, masked: each VAR of masks
+    whose value (the file's own, else mask_values[VAR]) is non-empty is replaced by <VAR> in every value."""
+    if not os.path.isfile(path):
+        raise ValueError(f"{path}: no env file")
+    done = subprocess.run(["env", "-i", f"PATH={CLEAN_PATH}", "bash", "--noprofile", "--norc", "-c",
+                           'set -a; . "$1" || exit 3; env -0', "_", path], capture_output=True)
+    if done.returncode != 0:
+        raise ValueError(f"{path}: sourcing it failed (exit {done.returncode}): "
+                         f"{done.stderr.decode(errors='replace').strip()}")
+    env = {}
+    for item in done.stdout.decode(errors="surrogateescape").split("\0"):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+    for k in SHELL_VARS:
+        env.pop(k, None)
+    if env.get("PATH") == CLEAN_PATH:
+        del env["PATH"]
+    for var in masks:
+        value = env.get(var) or (mask_values or {}).get(var)
+        if value:
+            env = {k: v.replace(value, f"<{var}>") for k, v in env.items()}
+    return env
+
+
+def compare_env(ref_path: str, ref: dict, rec_path: str, rec: dict) -> dict:
+    added = {k: rec[k] for k in sorted(set(rec) - set(ref))}
+    removed = {k: ref[k] for k in sorted(set(ref) - set(rec))}
+    changed = {k: [ref[k], rec[k]] for k in sorted(set(ref) & set(rec)) if ref[k] != rec[k]}
+    return {"ref": ref_path, "record": rec_path, "added": added, "removed": removed, "changed": changed,
+            "same": not (added or removed or changed)}
+
+
+def beside(record_path: str) -> str:
+    """The `<job>.env` an emission wrote beside `<job>.emit.json`."""
+    if not record_path.endswith(".emit.json"):
+        raise ValueError(f"{record_path}: --env-beside needs a <job>.emit.json")
+    return record_path[:-len(".emit.json")] + ".env"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="emit_record_diff.py", description=__doc__.split("\n\n")[1])
     ap.add_argument("ref")
     ap.add_argument("record", nargs="+")
     ap.add_argument("--mask-env", action="append", default=[], metavar="VAR")
+    ap.add_argument("--env", nargs=2, action="append", default=[], metavar=("REF_ENV", "RECORD_ENV"),
+                    help="compare two job env files (ENV_FILE_RULE), repeatable")
+    ap.add_argument("--env-beside", action="store_true",
+                    help="compare the <job>.env beside REF's <job>.emit.json with the one beside each RECORD's")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         ref = load(a.ref, a.mask_env)
-        results = {path: compare(ref, load(path, a.mask_env)) for path in a.record}
+        loaded = {path: load(path, a.mask_env) for path in a.record}
+        results = {path: compare(ref, rec) for path, rec in loaded.items()}
+        envs = []
+        pairs = [(r, o, None, None) for r, o in a.env]
+        if a.env_beside:
+            pairs += [(beside(a.ref), beside(p), ref["raw_server_env"], loaded[p]["raw_server_env"]) for p in a.record]
+        for ref_env, rec_env, ref_vals, rec_vals in pairs:
+            envs.append(compare_env(ref_env, source_env(ref_env, a.mask_env, ref_vals),
+                                    rec_env, source_env(rec_env, a.mask_env, rec_vals)))
     except ValueError as error:
         print(f"emit_record_diff.py: {error}", file=sys.stderr)
         return 2
     if a.json:
-        print(json.dumps(results, indent=1))
+        print(json.dumps({"records": results, "env_files": envs} if pairs else results, indent=1))
     else:
         for path, res in results.items():
             print(f"== {path}: {'same as' if res['same'] else 'differs from'} {a.ref}")
             print("  argv changes:", res["argv_changes"] or "none")
             print("  server_env differs in:", res["server_env_differs"] or "none")
             print("  clients:", ", ".join(c["name"] + (f" {c['env']}" if c["env"] else "") for c in res["clients"]))
-    return 0 if all(res["same"] for res in results.values()) else 1
+        for res in envs:
+            print(f"== env {res['record']}: {'same as' if res['same'] else 'differs from'} {res['ref']}")
+            for kind in ("added", "removed"):
+                print(f"  {kind}:" + ("" if res[kind] else " none"))
+                for k, v in res[kind].items():
+                    print(f"    {k}={v}")
+            print("  changed:" + ("" if res["changed"] else " none"))
+            for k, (old, new) in res["changed"].items():
+                print(f"    {k}: {old} -> {new}")
+    same = all(res["same"] for res in results.values()) and all(res["same"] for res in envs)
+    return 0 if same else 1
 
 
 if __name__ == "__main__":

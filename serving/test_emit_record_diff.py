@@ -58,5 +58,45 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(run(ref).returncode, 2)  # no RECORD
 
 
+    def test_env_files_that_differ_by_one_switch(self) -> None:
+        """Two job env files that differ by one TOKENSPEED_DSV41_* switch: --env names it (exit 1); the same file
+        twice is exit 0; --env-beside reads the <job>.env beside each <job>.emit.json; --mask-env masks a per-run
+        path in the files; a file that does not source is exit 2; without an env flag the output is unchanged."""
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            ref = record(d / "ref.emit.json", "/runs/a/wd")
+            rec = record(d / "rec.emit.json", "/runs/a/wd")
+            common = "TMPDIR=/runs/a/tmp\nexport TS_BIN=/envs/x/bin/ts\nexport PATH=/envs/x/bin:$PATH\nTOKENSPEED_DSV41_SELECTED_FP8=1\n"
+            (d / "ref.env").write_text(common + "TOKENSPEED_DSV41_KV_E4M3=1\n")
+            (d / "rec.env").write_text(common.replace("/runs/a/", "/runs/b/") + "TOKENSPEED_DSV41_PREFILL_FP8=1\n")
+            plain = run(ref, rec)
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            self.assertNotIn("env", plain.stdout.replace("server_env", ""))
+            self.assertEqual(json.loads(run(ref, rec, "--json").stdout), {rec: {
+                "argv_changes": [], "server_env_differs": [], "clients": [{"name": "smoke", "env": {}}], "same": True}})
+            same = run(ref, rec, "--env", str(d / "ref.env"), str(d / "ref.env"))
+            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+            self.assertIn("added: none\n  removed: none\n  changed: none", same.stdout)
+            done = run(ref, rec, "--env-beside", "--mask-env", "TMPDIR", "--json")
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            env = json.loads(done.stdout)["env_files"]
+            self.assertEqual(env, [{"ref": str(d / "ref.env"), "record": str(d / "rec.env"),
+                                    "added": {"TOKENSPEED_DSV41_PREFILL_FP8": "1"},
+                                    "removed": {"TOKENSPEED_DSV41_KV_E4M3": "1"}, "changed": {}, "same": False}])
+            text = run(ref, rec, "--env", str(d / "ref.env"), str(d / "rec.env"))
+            self.assertEqual(text.returncode, 1)
+            self.assertIn("    TMPDIR: /runs/a/tmp -> /runs/b/tmp", text.stdout)
+            self.assertIn("  added:\n    TOKENSPEED_DSV41_PREFILL_FP8=1", text.stdout)
+            (d / "empty.env").write_text("")
+            added = run(ref, rec, "--env", str(d / "empty.env"), str(d / "ref.env")).stdout  # an exported PATH is kept
+            self.assertIn("    TS_BIN=/envs/x/bin/ts\n", added)
+            self.assertIn("    PATH=/envs/x/bin:/usr/bin:/bin\n", added)
+            (d / "bad.env").write_text("exit 5\n")
+            self.assertEqual(run(ref, rec, "--env", str(d / "ref.env"), str(d / "bad.env")).returncode, 2)
+            self.assertEqual(run(ref, rec, "--env", str(d / "ref.env"), str(d / "none.env")).returncode, 2)
+            (d / "rec.env").unlink()
+            self.assertEqual(run(ref, rec, "--env-beside").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
