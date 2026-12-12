@@ -8,7 +8,7 @@ format, and the packings the layout planner accepts near a number of SWA pages.
 TREE is a TokenSpeed checkout or `git archive` export with the V4.1 cache recipe tests
 (test/runtime/test_deepseek_v41_cache.py's fixture recipe `_recipe`) and the layout planner
 (tokenspeed.runtime.layers.attention.kv_cache.recipes.plan.pack); FORMAT a cache_format of its DeepseekV41Config
-(`v41`, or `v41_e4m3` on a tree with r3-attn-e4m3's TOKENSPEED_DSV41_KV_E4M3 format). The recipe is that fixture's,
+(`v41`, or `v41_e4m3` on a tree with the TOKENSPEED_DSV41_KV_E4M3 format). The recipe is that fixture's,
 with the format, and with --dspark three DSpark draft stages (the served speculative configuration). The import
 goes through this directory's stand-in (cpu_standin.install: the owner fixture's gfx950 platform, the stub Triton
 driver, MI355X's memory for ServerArgs), so nothing opens a device.
@@ -22,8 +22,6 @@ packings: for each --swa-pages N (default 1 2 3 4), every pinned packing {SWA N,
   (parent / (R2 x 128) + parent / (R1 x 64)); prints the count and the best five.
 Exit 2 on a usage error or a tree without the recipe or the format.
 Tests: test_v41_layout_probe.py (V41_LAYOUT_TS_SRC=TREE adds the run on a tree).
-From r3-attn-e4m3 (dsv41-mi355-dep8-top3 round 0003), which sized the E4M3 format's packing and its writer benches'
-strides with it.
 """
 from __future__ import annotations
 

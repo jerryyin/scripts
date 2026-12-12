@@ -18,7 +18,7 @@ error as response, never an exception, so a caller exiting on another failure st
 call already done on every rank: TokenSpeed's smg gateway posts the call to each of its N DP workers, the first
 worker's call reaches every rank, and the other N - 1 answer "Profiling is already in progress" (start) or
 "Profiling is not in progress" (stop), so a profile that did start (and stop) read as failed and manage_server.py
-never posted the stop (r2-place-rec: "Profile start: 1 succeeded, 7 failed"); such a record has "partial": true.
+never posted the stop (with 8 DP workers: "Profile start: 1 succeeded, 7 failed"); such a record has "partial": true.
 Tests: serving/test_server_profile.py.
 """
 

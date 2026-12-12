@@ -56,7 +56,7 @@ several configurations and the question is which is faster.
   `compare --format json` rows as Markdown grids, one per group of a (group, row, column) key (the key's three
   fields or `--split`'s three regex groups), each cell `LABEL`'s median and every ratio of medians (`!` when
   'higher'), a last column each ratio's largest over the row, then each ratio's verdict counts and range per
-  group (r2-idx-route's `route_grid_tables.py`, promoted by r3-tk-final; test `test_pivot_grids_of_a_compare`).
+  group (test `test_pivot_grids_of_a_compare`).
   `--weighted-sum NAME=KEY_REGEX*COUNT` (repeatable; the terms of one `NAME` add up; a one-column `--key`) appends
   a group `NAME` whose every metric is the sum of `COUNT` x that metric of the one group `KEY_REGEX` matches
   (medians, mins and maxes each summed; `_n` the smallest), refusing a regex that matches no group or several.

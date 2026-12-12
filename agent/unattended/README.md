@@ -74,7 +74,7 @@ agent/unattended/
   clean tree, no `CAMPAIGN_REQUEST`) tries each `+` line alone on the commit checked out at the start and keeps
   nothing: per line `clean`, `conflict regions=R lines=N` (conflict blocks, each side's lines inside their markers)
   with the commit's size and its unmerged paths, or `failed` with git's message when the pick fails without a
-  conflict (an empty pick, a merge commit), the tree reset to the start after each (dsv41-mi355-dep8-top3 r1-idx).
+  conflict (an empty pick, a merge commit), the tree reset to the start after each.
 
   ```bash
   git cherry -v main "$PR_HEAD" > list.txt
@@ -92,8 +92,7 @@ agent/unattended/
   clean 3-way merge` (`git merge-file` of the sides in order, a path a side adds merged against an empty base), or
   `conflict (resolved)` (the sides conflict, a modify/delete included: resolved by hand, not judged); `DIFFERS ...`
   when FINAL matches none of them, and for a path FINAL changes that no side changes. A summary line follows; exit 1
-  when anything DIFFERS, 2 on a usage error or an unknown revision. Read-only on REPO. From r3-ts-promote
-  (dsv41-mi355-dep8-top3 round 0003), which checked its 3-series promotion with it.
+  when anything DIFFERS, 2 on a usage error or an unknown revision. Read-only on REPO.
 
   ```bash
   bash series_files_check.sh "$TS" "$BASE" "$PROMOTED" "$SERIES1_HEAD" "$SERIES2_TREE"

@@ -368,12 +368,11 @@
 #                          it the engine derives them from its own random --port, PortArgs.init_new). The NCCL port
 #                          (--port + rand(100, 1000)) stays the engine's. Named dist_init_addr in variant only
 #   Expert-placement variants (toolkit port only; the Gluon Petit layouts, whose DeepSeek V4.1 MoE takes a static
-#   permutation of its 384 experts over the EP ranks: TokenSpeed "feat(dsv41): serve a static expert permutation
-#   under Gluon Petit" and "feat(moe): count the expert load of decode-only and prefill-carrying steps apart" on
-#   users/jerryyin/dsv41-dep8-top3 (on users/jerryyin/dsv41-mi355-c64-384, the earlier "serve a static expert
-#   permutation under Gluon Petit" and "count a rank's own routed rows for an expert-owned exchange"); a TokenSpeed
-#   without them refuses either flag set under Gluon Petit). Applied last; off (the default) adds no flag, so the
-#   argv, env and variant_id are unchanged; a set value is named at the end of variant and variant_id:
+#   permutation of its 384 experts over the EP ranks: TokenSpeed's "serve a static expert permutation under Gluon
+#   Petit", and for the per-step-kind counts "count the expert load of decode-only and prefill-carrying steps
+#   apart"; a TokenSpeed without them refuses either flag set under Gluon Petit). Applied last; off (the default)
+#   adds no flag, so the argv, env and variant_id are unchanged; a set value is named at the end of variant and
+#   variant_id:
 #   RECIPE_EXPERT_LOAD_RECORD off (default) | on -> --expert-distribution-recorder-mode stat (per-layer, per-expert
 #                          routed-row counters; an EXPERT_LOAD profile, the gateway's POST /start_profile
 #                          {"activities": ["EXPERT_LOAD"], "output_dir": DIR} then /stop_profile, writes one

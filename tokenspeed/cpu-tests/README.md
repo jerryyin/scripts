@@ -121,21 +121,20 @@ and the printed `name=` says which kernel was compiled (the eight-wave one also 
 `TOKENSPEED_DSV41_SELECTED_WAVES=1` selects it without `--waves`, the four-wave one when the launcher's plan
 does not admit the shape). `--waves --persistent` compiles that kernel's persistent work-list mode
 (`gluon_dsv41_selected_attention_persistent_gfx950`, the launch with `persistent=True` too, a 256-program grid) on a tree
-whose `selected.py` has `use_selected_persistent` (an opt-in not on the campaign branch at `f7dfbf6b`; a tree without it
+whose `selected.py` has `use_selected_persistent` (an opt-in; a tree without it
 says so and exits; `--persistent` alone is refused). `--waves --fp8` compiles the eight-wave kernel's FP8 operand
 mode (the launch with `fp8=True`, on a tree whose `selected.py` has `use_selected_fp8`; `TOKENSPEED_DSV41_SELECTED_FP8=1`
 selects it as well; refused with `--persistent`), and `--waves --query-rope` the launch with `query_cos_sin` (a
 64-dim forward table: the kernel rotates the query's RoPE tail in its prologue, `TOKENSPEED_DSV41_FUSED_ATTN_ROPE`;
-a tree whose launcher lacks it says so and exits; the line adds `fp8=True` / `query_rope=True`) (r3-rope,
-dsv41-mi355-dep8-top3 round 0003). A tree whose FP8 mode runs a work list (r3-attn-2b's rejected
-`TOKENSPEED_DSV41_SELECTED_LIST=1`: a plan kernel, `gluon_dsv41_selected_attention_list_gfx950` and the tail
-reduce) reports the list kernel, never the plan or the reduce; a tree whose FP8 mode has the row loop (r3-attn-loop's
-`TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1` with the FP8 switch and `--waves`: `gluon_dsv41_selected_attention_loop_gfx950`,
+a tree whose launcher lacks it says so and exits; the line adds `fp8=True` / `query_rope=True`). A tree whose FP8 mode runs a work list
+(`TOKENSPEED_DSV41_SELECTED_LIST=1`: a plan kernel, `gluon_dsv41_selected_attention_list_gfx950` and the tail
+reduce) reports the list kernel, never the plan or the reduce; a tree whose FP8 mode has the row loop
+(`TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1` with the FP8 switch and `--waves`: `gluon_dsv41_selected_attention_loop_gfx950`,
 `min(rows, 256)` programs) reports the loop kernel where the launch takes it. `--kv-e4m3` gives both caches 512-byte
-E4M3 rows at unit scale (r3-attn-e4m3's `TOKENSPEED_DSV41_KV_E4M3=1` format) instead of the 528-byte SWA and 288-byte
+E4M3 rows at unit scale (the `TOKENSPEED_DSV41_KV_E4M3=1` format) instead of the 528-byte SWA and 288-byte
 global rows; a tree with that format (`selected.py`'s `_E4M3_ROW_BYTES`) reads them in the eight-wave kernel's FP8 mode
-in place whatever `--waves` and `--fp8` say, a tree without it says so and exits; the line adds `kv=e4m3`
-(dsv41-mi355-dep8-top3 round 0003). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+in place whatever `--waves` and `--fp8` say, a tree without it says so and exits; the line adds `kv=e4m3`.
+`dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
 `launch_gluon_dsv41_dense_prefill_gfx950` (legacy: `launch_gluon_dsv4_prefill_gfx950`) launches it at `--rows R`
@@ -145,7 +144,7 @@ with the 64-bit row gather compiles it); CPU tensors (zero pages, never touched)
 prints the kernel the launcher picked (`name=`: the 16-head-group `gluon_dsv41_dense_prefill_gfx950`, or for 64
 or 128 heads above width 128 the sparse kernel's K64 tile up to 256 workgroups, else K32) with the same resources
 as `dsv41_selected`. `--kv-fp8` makes the workspace E4M3, which a tree with `attention/dsv41/dense_prefill_fp8.py`
-(the opt-in FP8-dot prefill, TokenSpeed `9a7eded27` on the campaign branch) hands to
+(the opt-in FP8-dot prefill) hands to
 `gluon_dsv41_dense_prefill_fp8_kernel` (64 or 128 heads; the line adds `kv_dtype=fp8`); a tree without it says so
 and exits. `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call launches it (positions and the 64-dim
 query and output tables: the query rotated in the prologue, the output rotated back in the epilogue; a tree whose
@@ -154,8 +153,7 @@ TokenSpeed's switches in the environment apply as at a server's import. The Peti
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
 with none. A tree whose `MegaMoEStage1` / `MegaMoECombine` take the `(live, padded)` row pair (`live_rows`, before
-the `Kernel` constexpr; e.g. the dsv41-dep8-top3 campaign branch at `4c64cf071852ec4790dd36b250948eb73497e76c`) gets
-it passed (r3-a2, dsv41-mi355-dep8-top3 round 0003); without it those compiles failed with `missing 1 required
+the `Kernel` constexpr) gets it passed; without it those compiles failed with `missing 1 required
 positional argument: 'Kernel'`. `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
@@ -229,16 +227,16 @@ python3 tokenspeed/cpu-tests/decode_config_diff.py old_decode.py new_decode.py -
 `v41_layout_probe.py TREE strides|packings FORMAT [--dspark] [--swa-pages N ...] [--span K]` reads DeepSeek V4.1's
 KV-cache layout from a TokenSpeed tree's own planner without a GPU (under `board/no-gpu/no-gpu-run`; the import goes
 through `cpu_standin.install()`): the recipe is `test/runtime/test_deepseek_v41_cache.py`'s fixture recipe `_recipe`
-with cache format FORMAT (`v41`, or `v41_e4m3` where the tree has r3-attn-e4m3's E4M3 rows) and, with `--dspark`, three
+with cache format FORMAT (`v41`, or `v41_e4m3` where the tree has the E4M3 rows) and, with `--dspark`, three
 DSpark draft stages (the served configuration). `strides` prints the page strides of layer 0's SWA field and the
 ratio-2 (layer 2) and ratio-1 (layer 20) global fields in the recipe's own packing, the numbers a cache writer's bench
 case needs to match the served arena (a bench suite holds them as constants; nothing in TokenSpeed checks them);
 `packings` searches the pinned packings {SWA N, ratio-2, ratio-1, tail} that `recipes.plan.pack()` accepts at the
 recipe's padding bound near N SWA pages a parent, ranked by the parent bytes a global token costs, and prints the
 count and the best five. The pool's token capacity per format is TokenSpeed's own test
-(`test_served_pool_token_capacity_by_cache_format` on r3-attn-e4m3's series), not this tool.
+(`test_served_pool_token_capacity_by_cache_format` where the tree has the E4M3 rows), not this tool.
 `test_v41_layout_probe.py` tests the search and the stride report on a stand-in planner, and with
-`V41_LAYOUT_TS_SRC=TREE` runs `strides` on that tree (dsv41-mi355-dep8-top3 round 0003, from r3-attn-e4m3).
+`V41_LAYOUT_TS_SRC=TREE` runs `strides` on that tree.
 
 ```bash
 board/no-gpu/no-gpu-run python3 tokenspeed/cpu-tests/v41_layout_probe.py "$TREE" strides v41_e4m3 --dspark

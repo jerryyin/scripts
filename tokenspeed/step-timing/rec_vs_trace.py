@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""r11-rec's join (dsv41-mi355-c64-384 round 11): an hour's expert-load records (and `tokenspeed expert-placement --json` of them) against
-r10-eplb's proxy records and r11-trace's per-layer late ranks (kernel_components.py --collective-skew --skew-json).
+"""An hour's expert-load records (and `tokenspeed expert-placement --json` of them) against a proxy's records and a
+trace's per-layer late ranks (kernel_components.py --collective-skew --skew-json).
 
   rec_vs_trace.py --hour-json H.json --hour-records DIR --proxy-json P.json --proxy-records DIR --skew-json S.json
   rec_vs_trace.py --late-only --hour-records DIR --skew-json S.json [--eval-plan LABEL=PLAN.pt] (repeatable)
 
---late-only (r1-wait, dsv41-mi355-dep8-top3): records against another build's late ranks without the CLI's JSON or a
+--late-only: records against another build's late ranks without the CLI's JSON or a
 proxy: each layer's busiest rank and busiest/mean come from the records' rank loads under the trivial placement, and
 the output gives the match counts per step type and the share of each step type's Combine peer wait that sits in the
 layers whose late rank is the records' busiest rank.
 
 Rank loads under the trivial placement (rank = physical slot // (slots / ep_size)) come from the summed records'
 physical_count. Prints markdown: per layer the hour's busiest/mean and busiest rank, the plan's after and bound, the
-proxy's busiest/mean and busiest rank, the Pearson r of the 8 rank loads (hour vs proxy), r11-trace's most-often-late
+proxy's busiest/mean and busiest rank, the Pearson r of the 8 rank loads (hour vs proxy), the trace's most-often-late
 rank at MegaMoECombine (decode-only and prefill-carrying steps, agents mapped by the skew JSON's own "agents"), and the
-match counts; then the plan's removed excess weighted by r11-trace's per-layer Combine peer wait. Torch only (CPU).
+match counts; then the plan's removed excess weighted by the trace's per-layer Combine peer wait (the printed line
+still names it "r11-trace's", as the test's recorded rows do). Torch only (CPU).
 Tests: test_rec_vs_trace.py (no device).
 """
 import argparse, json

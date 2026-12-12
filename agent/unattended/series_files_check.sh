@@ -13,7 +13,7 @@
 #   then one summary line "paths N, its side S, merged M, same B, conflicts C, differ D". Exit 0 when nothing
 #   DIFFERS, 1 when something does, 2 on a usage error or a revision REPO does not have. Read-only: the merges
 #   run on temporary files (git merge-file, git hash-object without -w); nothing is written to REPO.
-# Tests: test_series_files_check.py. From r3-ts-promote's series_files_check.sh (dsv41-mi355-dep8-top3 round 0003).
+# Tests: test_series_files_check.py.
 set -euo pipefail
 if [ $# -lt 4 ]; then
   echo "usage: series_files_check.sh REPO BASE FINAL SIDE [SIDE...]" >&2; exit 2
