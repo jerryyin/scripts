@@ -236,6 +236,30 @@ def test_an_all_skipped_file_keeps_its_summary(tmp_path):
     assert r.stdout.startswith("[OFF] test/runtime/test_all_skipped.py: 1 skipped"), r.stdout
 
 
+def test_a_module_level_skip_is_no_tests_ran_not_a_failure(tmp_path):
+    """A file that skips itself at module level (pytest status 5, e.g. TokenSpeed 2e1079b7's
+    test_gluon_petit_live_rows.py without a CDNA4 GPU) passes with "(no tests ran)", alone and in its own pytest
+    (CPU_TESTS_PER_FILE=1); status 5 with every test deselected or none collected still fails the run."""
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "test/runtime/test_module_skip.py").write_text(
+        "import pytest\n\npytest.skip('needs a CDNA4 GPU', allow_module_level=True)\n\n\ndef test_x():\n    pass\n")
+    (tree / "test/runtime/test_empty.py").write_text("")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"),
+               CPU_TESTS_ONLY="test/runtime/test_module_skip.py test/runtime/test_deepseek_v4_config.py",
+               CPU_TESTS_PER_FILE="1")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 0 and len(lines) == 2, r.stdout + r.stderr
+    assert lines[0].startswith("[OFF] test/runtime/test_module_skip.py: 1 skipped")
+    assert lines[0].rstrip().endswith("(no tests ran)") and "exit" not in lines[0], lines[0]
+    assert lines[1].startswith("[OFF] test/runtime/test_deepseek_v4_config.py: 1 passed")
+    for only in ("test/runtime/test_deepseek_v4_config.py -knothing", "test/runtime/test_empty.py"):
+        env.update(CPU_TESTS_ONLY=only, CPU_TESTS_PER_FILE="0")
+        r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+        assert r.returncode == 1 and r.stdout.rstrip().endswith("(exit 5)"), r.stdout + r.stderr
+        assert "no tests ran)" not in r.stdout.replace("(exit 5)", "")
+
+
 def test_an_all_xfailed_file_keeps_its_summary(tmp_path):
     tree = fake_tree(tmp_path / "tree")
     (tree / "test/runtime/test_all_xfailed.py").write_text(

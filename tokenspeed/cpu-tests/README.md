@@ -49,7 +49,9 @@ pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
 directory (`(exit N)` appended when pytest fails); with `CPU_TESTS_PER_FILE=1`, one pytest and one line per
 set and named path, for per-file counts from one invocation; exit 1 if any failed, 2 before running anything
-when a named file is not in `TREE`. With `--collect-only` among the options, the line instead lists
+when a named file is not in `TREE`. A pytest whose files all skip themselves at module level (status 5, "no tests
+ran", e.g. TokenSpeed `2e1079b7`'s `test_gluon_petit_live_rows.py` without a CDNA4 GPU) is not a failure: its line
+ends `(no tests ran)` instead of `(exit 5)`; status 5 with every test deselected or none collected still fails. With `--collect-only` among the options, the line instead lists
 each collected node ID on its own line, then pytest's count; give no extra `-q` (the runner already
 passes one, and a second makes pytest print per-file counts instead of IDs). The stand-in covers the platform and Triton target probes in
 child processes too, and nothing else about the device. A test that needs more still fails here and
