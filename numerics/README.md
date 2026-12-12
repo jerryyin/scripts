@@ -52,6 +52,11 @@ several configurations and the question is which is faster.
   `--drop-above VALUE` leaves out every value of a `--metric` above `VALUE` (a sample stalled by something outside
   the measured work, such as a device-wide queue eviction; not the `--product` or `--list-sum` values) and writes
   `<metric>_dropped`, their count per group (a `--weighted-sum` group: its terms' counts added).
+  `pivot CMP.json --value LABEL [--split REGEX] [--axes TEXT] [--value-name TEXT] [--metric M]` lays out
+  `compare --format json` rows as Markdown grids, one per group of a (group, row, column) key (the key's three
+  fields or `--split`'s three regex groups), each cell `LABEL`'s median and every ratio of medians (`!` when
+  'higher'), a last column each ratio's largest over the row, then each ratio's verdict counts and range per
+  group (r2-idx-route's `route_grid_tables.py`, promoted by r3-tk-final; test `test_pivot_grids_of_a_compare`).
   `--weighted-sum NAME=KEY_REGEX*COUNT` (repeatable; the terms of one `NAME` add up; a one-column `--key`) appends
   a group `NAME` whose every metric is the sum of `COUNT` x that metric of the one group `KEY_REGEX` matches
   (medians, mins and maxes each summed; `_n` the smallest), refusing a regex that matches no group or several.

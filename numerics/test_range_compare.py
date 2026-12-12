@@ -542,3 +542,72 @@ def test_fit_lines_per_group_from_case_ids(tmp_path) -> None:
         raise AssertionError("a group with one distinct x fitted")
     except ValueError as error:
         assert "fit group 'a'" in str(error)
+
+
+def test_pivot_grids_of_a_compare(tmp_path, capsys) -> None:
+    """pivot: compare --format json rows laid out as grids, r2-idx-route's route_grid_tables.py layouts byte for byte
+    (its `decode` output on this fixture, a grid point missing; its `prefill` layout by --split), '-' for a missing
+    ratio, and the refusals."""
+    def table(name, key, rows):
+        p = tmp_path / f"{name}.csv"
+        with open(p, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(key + ["us_median", "us_min", "us_max"])
+            w.writerows(rows)
+        return p
+    one, two = [], []
+    for sel in ("dense", "source"):
+        for b in (1, 2, 12):
+            for ctx in (1024, 65536):
+                if sel == "source" and b == 12 and ctx == 65536:
+                    continue  # a point the grid lacks
+                base = 30.0 + b * (ctx / 1024) ** 0.5
+                one.append([sel, b, ctx, base, base * 0.98, base * 1.02])
+                f = 1.6 if b == 2 else 0.6
+                two.append([sel, b, ctx, base * f, base * f * 0.99, base * f * 1.01])
+    key = ["selection", "batch", "context_length"]
+    t1, t2 = table("one", key, one), table("two", key, two)
+    assert rc.main(["compare", "--key", ",".join(key), "--metric", "us", "--table", f"one={t1}", "--table",
+                    f"two={t2}", "--ratio", "two/one", "--ratio", "one/one", "--format", "json"]) == 0
+    cmp = tmp_path / "decode.json"
+    cmp.write_text(capsys.readouterr().out)
+    assert rc.main(["pivot", str(cmp), "--value", "one", "--axes", "requests \\ context",
+                    "--value-name", "one-level us"]) == 0
+    block = ("| requests \\ context | 1024 | 65536 | largest two/one, one/one |\n|---|---|---|---|\n"
+             "| 1 | 31 0.60 1.00 | 38 0.60 1.00 | 0.60 1.00 |\n| 2 | 32 1.60! 1.00 | 46 1.60! 1.00 | 1.60 1.00 |\n")
+    assert capsys.readouterr().out == (
+        "\n#### dense: one-level us, two/one, one/one\n\n" + block
+        + "| 12 | 42 0.60 1.00 | 126 0.60 1.00 | 0.60 1.00 |\n\n"
+        "dense two/one: 6 points, verdicts {'higher': 2, 'lower': 4}, ratio of medians 0.600 .. 1.600\n\n"
+        "dense one/one: 6 points, verdicts {'overlap': 6}, ratio of medians 1.000 .. 1.000\n\n"
+        "#### source: one-level us, two/one, one/one\n\n" + block
+        + "| 12 | 42 0.60 1.00 |  | 0.60 1.00 |\n\n"
+        "source two/one: 5 points, verdicts {'higher': 2, 'lower': 3}, ratio of medians 0.600 .. 1.600\n\n"
+        "source one/one: 5 points, verdicts {'overlap': 5}, ratio of medians 1.000 .. 1.000\n")
+    # the prefill layout: one key field split by a regex; numeric axes in numeric order; a missing ratio is '-'
+    rows = [{"key": [f"prefill-csa2-r{r}-s{s}"], "values": {"one": [100.0 + s, 99.0, 101.0 + s],
+                                                           "p2l": [50.0, 49.0, 51.0] if s else None},
+             "ratios": {"p2l/one": {"ratio": 50.0 / (100.0 + s), "lo": 0.4, "hi": 0.6, "verdict": "lower"} if s else None}}
+            for r in (8192, 4096) for s in (32768, 0)]
+    pre = tmp_path / "prefill.json"
+    pre.write_text(json.dumps(rows))
+    out = rc.pivot_tables(json.loads(pre.read_text()), "one", r"prefill-(.*)-r(\d+)-s(\d+)$", "rows \\ start")
+    assert out.splitlines()[1:5] == ["#### csa2: one median, p2l/one", "", "| rows \\ start | 0 | 32768 | largest p2l/one |",
+                                     "|---|---|---|---|"]
+    assert out.splitlines()[5:7] == ["| 4096 | 100 - | 32868 0.00 | 0.00 |", "| 8192 | 100 - | 32868 0.00 | 0.00 |"]
+    assert out.splitlines()[-1] == "csa2 p2l/one: 2 points, verdicts {'lower': 2}, ratio of medians 0.002 .. 0.002"
+    for args, why in ((["--value", "nope"], "is not a table"), (["--value", "one", "--split", "(a)(b)"], "three groups"),
+                      (["--value", "one", "--metric", "us"], "one-metric compare")):
+        try:
+            rc.main(["pivot", str(cmp), *args])
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError(args)
+        assert why in capsys.readouterr().err
+    try:
+        rc.main(["pivot", str(pre), "--value", "one"])
+    except SystemExit as exc:
+        assert exc.code == 2 and "give --split" in capsys.readouterr().err
+    else:
+        raise AssertionError("a one-field key without --split")
