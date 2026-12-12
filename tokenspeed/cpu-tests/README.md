@@ -129,7 +129,9 @@ selects it as well; refused with `--persistent`), and `--waves --query-rope` the
 a tree whose launcher lacks it says so and exits; the line adds `fp8=True` / `query_rope=True`) (r3-rope,
 dsv41-mi355-dep8-top3 round 0003). A tree whose FP8 mode runs a work list (r3-attn-2b's rejected
 `TOKENSPEED_DSV41_SELECTED_LIST=1`: a plan kernel, `gluon_dsv41_selected_attention_list_gfx950` and the tail
-reduce) reports the list kernel, never the plan or the reduce. `--kv-e4m3` gives both caches 512-byte
+reduce) reports the list kernel, never the plan or the reduce; a tree whose FP8 mode has the row loop (r3-attn-loop's
+`TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1` with the FP8 switch and `--waves`: `gluon_dsv41_selected_attention_loop_gfx950`,
+`min(rows, 256)` programs) reports the loop kernel where the launch takes it. `--kv-e4m3` gives both caches 512-byte
 E4M3 rows at unit scale (r3-attn-e4m3's `TOKENSPEED_DSV41_KV_E4M3=1` format) instead of the 528-byte SWA and 288-byte
 global rows; a tree with that format (`selected.py`'s `_E4M3_ROW_BYTES`) reads them in the eight-wave kernel's FP8 mode
 in place whatever `--waves` and `--fp8` say, a tree without it says so and exits; the line adds `kv=e4m3`

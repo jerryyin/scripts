@@ -52,7 +52,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                caches of 512-byte E4M3 rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format), which
                                a tree with that format (selected.py's _E4M3_ROW_BYTES) reads in the eight-wave
                                kernel's FP8 mode in place whatever --waves/--fp8 say (a tree without it: the tool
-                               says so and exits)
+                               says so and exits). The reported kernel is the main one the launch ran: the FP8 row
+                               loop (gluon_dsv41_selected_attention_loop_gfx950, TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1
+                               with the FP8 switch and --waves) or the work list's list kernel where the tree has
+                               them, else the persistent, eight-wave or four-wave kernel
   dsv41_dense_prefill          not MoE: the gfx950 DeepSeek V4.1 dense-workspace prefill attention
                                (attention/dsv41/dense_prefill.py; in a tree before upstream #4211, 072033cca, the same
                                kernels under the legacy attention/dsv4/prefill.py and sparse_prefill.py names, as on
@@ -357,8 +360,11 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
         raise SystemExit("compile_check.py --persistent needs a TokenSpeed whose selected.py has "
                          "use_selected_persistent (the eight-wave kernel's persistent mode)")
     # the FP8 mode's work list (TOKENSPEED_DSV41_SELECTED_LIST=1 with the FP8 and eight-wave switches) launches a
-    # plan kernel, the list kernel and the tail reduce: the list kernel is the main one where the tree has it
-    names = ["gluon_dsv41_selected_attention_list_gfx950", "gluon_dsv41_selected_attention_persistent_gfx950",
+    # plan kernel, the list kernel and the tail reduce: the list kernel is the main one where the tree has it; the
+    # FP8 mode's row loop (TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1 with the FP8 and eight-wave switches) is the main
+    # kernel where the tree has it and the launch takes it
+    names = ["gluon_dsv41_selected_attention_list_gfx950", "gluon_dsv41_selected_attention_loop_gfx950",
+             "gluon_dsv41_selected_attention_persistent_gfx950",
              "gluon_dsv41_selected_attention_waves_gfx950",
              "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
              "gluon_dsv41_selected_attention_tail_reduce_gfx950", "gluon_dsv41_selected_attention_plan_gfx950"]
