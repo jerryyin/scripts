@@ -208,21 +208,27 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   round made); `--calls-summary` prints instead, per `petit_calls` value, the rounds, their Mix and Prefill lines,
   the lines (and Mix lines) above N prompt tokens, and the largest prompt tokens (any line, Mix lines) and
   `#new-token` of a line (`petit_calls_summary`).
-- `gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N] [--max-batch N]
+- `gate LOG --window START,END [--attempt 10] [--any 16] [--single-round] [--verify-rows N] [--budget N] [--max-batch N]
   [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--name NAME] [--json]` replays TokenSpeed's attention-DP
-  prefill-delay gate (`--prefill-attempt-interval` / `--prefill-any-attempt-interval`, `docs/design/prefill-delay.md`)
-  over the `dp_rounds` of a log written with `--decode-log-interval 1` (`gate_rounds`). The counter is the rounds
-  since the last round in which any rank extended; round c is an ALL point when c % attempt == 0 (it opens when every
-  decoding rank wants prefill) and an ANY point when c != 0 and c % any == 0 (it opens when any rank does). The vote
+  prefill-delay gate (`--prefill-attempt-interval` / `--prefill-any-attempt-interval` / `--prefill-single-round`,
+  `docs/design/prefill-delay.md`) over the `dp_rounds` of a log written with `--decode-log-interval 1`
+  (`gate_rounds`). The counter is the rounds since the last round in which any rank extended; round c is an ANY point
+  when c != 0 and c % any == 0 (it opens when any rank wants prefill) and an ALL point when c % attempt == 0 (it opens
+  when every decoding rank does), except with `--single-round` (give it when the server ran with
+  `--prefill-single-round`) the round after an extend (c == 0) while a rank decodes; a round that is both reads the
+  ANY rule (ts-control `PrefillDelay::attempt_points`, `EventLoop::prefill_allowed`). The vote
   of round t is read from each rank's line of round t-1: a rank wants prefill with `#queue-req` > 0 while its last
   `page ratio` is at most the watermark, or with a resident chunk (a Prefill/Mix line at the full `#new-token`
   budget). Every decode-only round (no rank extends) gets one cause (`GATE_CAUSES`): `no-prefill-work`,
-  `all-blocked-empty-queue` (a decoding rank without work fails the ALL vote), `interval-wait` (every decoding rank
-  has work, the round is no attempt point), `kv-watermark`, `batch-full` (a rank at `--max-batch`) or
-  `opened-no-extend`. Per window and per `--parts` slice: rounds and seconds of mixed, decode-only and stall
+  `interval-wait` (some rank has work, the round is no attempt point), and at an attempt point
+  `all-blocked-empty-queue` (an ALL point only: a decoding rank without work fails the ALL vote), `kv-watermark`,
+  `batch-full` (a rank at `--max-batch`) or `opened-no-extend` (toolkit `75933f8d` and earlier labelled a round
+  between points that a decoding rank without work would have blocked `all-blocked-empty-queue`, and counted such a
+  rank as a blocker in every decode-only round). Per window and per `--parts` slice: rounds and seconds of mixed,
+  decode-only and stall
   (`--stall-ms`, default 1000; at a large prefill chunk a full-budget round itself takes over 1 s, so set it above that)
   rounds, decode-only time per cause, decode-only runs (length histogram, ended at an ALL or ANY point), per rank the
-  share of rounds it decoded without prefill work, the decode-only rounds it (alone) blocked, medians of
+  share of rounds it decoded without prefill work, the decode-only rounds it (alone) blocked at an ALL point, medians of
   `#queue-req`, present requests (`#running-req + #queue-req`) and `#running-req`, first chunks with a prefix hit
   and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix round, `#new-token` less
   `--verify-rows` per decode row, the `rounds` mode's decode rows and prompt tokens). Markdown, or JSON with `--json`.

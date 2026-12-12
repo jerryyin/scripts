@@ -1777,8 +1777,10 @@ def trace_steps_main(argv):
 # The prefill-delay gate (TokenSpeed docs/design/prefill-delay.md, tokenspeed-engine/crates/ts-control/src/event_loop.rs
 # PrefillDelay::attempt_points / EventLoop::prefill_allowed, tokenspeed-scheduler/csrc/scheduler/scheduler.cpp
 # Scheduler::ProbePrefillGate): the counter is the rounds since the last round in which any rank extended; round c is an
-# ALL point when c % attempt == 0 (it opens when every rank that would decode wants prefill) and an ANY point when
-# c != 0 and c % any == 0 (it opens when any rank wants prefill); every other round plans decode only. A rank wants
+# ANY point when c != 0 and c % any == 0 (it opens when any rank wants prefill) and an ALL point when c % attempt == 0,
+# except with --prefill-single-round the round right after an extend (c == 0) while any rank would decode (it opens
+# when every rank that would decode wants prefill; PrefillDelay::attempt_points); a round that is both reads the ANY
+# rule (EventLoop::prefill_allowed); every other round plans decode only, whatever the ranks want. A rank wants
 # prefill when it holds a resident prompt chunk, or a waiting prompt (#queue-req counts Submitted, Prefetching,
 # PeerLooking, Retracted and Restoring requests) while its KV pool is at most 0.9 full (kPrefillWatermark). The vote of
 # round t reads the probes every rank published in round t-1's batch all-gather, so the log line of round t-1 (its
@@ -1786,11 +1788,13 @@ def trace_steps_main(argv):
 GATE_CAUSES = (
     ("no-prefill-work", "no rank had prefill work (every queue empty, no resident chunk): decode-only with or "
                         "without the gate"),
-    ("all-blocked-empty-queue", "some rank had prefill work but a decoding rank had none (empty queue, no resident "
-                                "chunk): the ALL condition fails, prefill waits for an ANY point"),
-    ("interval-wait", "every decoding rank had prefill work, but the round was no attempt point (the gate's interval "
-                      "between points)"),
-    ("kv-watermark", "a decoding rank's only work was waiting prompts above the 0.9 KV watermark"),
+    ("all-blocked-empty-queue", "an ALL point (no ANY point) where some rank had prefill work but a decoding rank had "
+                                "none (empty queue, no resident chunk): the ALL condition fails, prefill waits for the "
+                                "next point"),
+    ("interval-wait", "some rank had prefill work, but the round was neither an ANY point nor an (effective) ALL "
+                      "point: the gate's interval between points holds it"),
+    ("kv-watermark", "no rank had prefill work but waiting prompts above the 0.9 KV watermark, or at an ALL point a "
+                     "decoding rank's only work was such prompts"),
     ("batch-full", "a rank with work was at its batch-size cap (--max-num-seqs / DP)"),
     ("opened-no-extend", "an attempt point the vote passes (from the previous round's lines), yet no rank extended "
                          "(stale probe, a prompt still prefetching, an admission refusal)"),
@@ -1798,13 +1802,16 @@ GATE_CAUSES = (
 
 
 def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=None, budget=None, max_batch=None,
-                watermark=0.9, parts=3, peer_tol_s=0.02, lag=ROUND_LAG, stall_ms=1000.0):
+                watermark=0.9, parts=3, peer_tol_s=0.02, lag=ROUND_LAG, stall_ms=1000.0, single_round=False):
     """Replay the attention-DP prefill-delay gate over the rounds of [start, end) (dp_rounds over all of events, every
     round logged: --decode-log-interval 1) and classify every decode-only round (no rank extends) by cause, GATE_CAUSES:
     the probe of round t is read from each rank's line of round t-1 (want = #queue-req > 0 and the rank's last page
     ratio <= watermark, or a resident chunk = a Prefill/Mix line whose #new-token reached the budget; decodes = decode
-    rows > 0), the counter c from the rounds since the last round with an extend. A decode-only round with a rank whose
-    batch is at max_batch counts as batch-full, one whose blocker's queue waits above the watermark as kv-watermark.
+    rows > 0), the counter c from the rounds since the last round with an extend, its attempt points by TokenSpeed's
+    rule (single_round: --prefill-single-round, no ALL point at c == 0 while a rank decodes). With prefill work, a
+    decode-only round that is no attempt point is interval-wait; at an attempt point one with a rank at max_batch and no
+    blocker counts as batch-full, at an ALL point (no ANY point) one whose blocker's queue waits above the watermark as
+    kv-watermark, one with another blocker as all-blocked-empty-queue; every other attempt point as opened-no-extend.
     Time is the rounds' step ms (dp_rounds; a round without a time counts its kind's median). Returns per window and per
     part (parts equal slices of [start, end)): rounds and seconds by class (mixed: some rank extends; decode-only;
     stall: a round of stall_ms or more, default 1 s), decode-only rounds and seconds per cause with shares, decode-only runs (length histogram,
@@ -1859,25 +1866,25 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
     def classify(row):
         p = probe(row)
         c = row["c"]
+        decoding = any(p[k][1] for k in ranks)
         any_point = c != 0 and c % any_interval == 0
-        all_point = c % attempt == 0
+        all_point = c % attempt == 0 and not (single_round and c == 0 and decoding)
         wants = [k for k in ranks if p[k][0]]
         blockers = [k for k in ranks if p[k][1] and not p[k][0]]
+        # the blockers returned are the ranks that held the round: decoding ranks without work at an ALL point
         if not wants:
             if any(p[k][4] for k in ranks):
-                return "kv-watermark", blockers
-            return "no-prefill-work", blockers
+                return "kv-watermark", []
+            return "no-prefill-work", []
+        if not any_point and not all_point:
+            return "interval-wait", []
         if any(p[k][3] for k in wants) and not blockers:
-            return "batch-full", blockers
-        if blockers:
+            return "batch-full", []
+        if blockers and not any_point:  # an ALL point; at an ANY point one want opens the gate
             if any(p[k][4] for k in blockers):
                 return "kv-watermark", blockers
-            if any_point:
-                return "opened-no-extend", blockers
             return "all-blocked-empty-queue", blockers
-        if any_point or all_point:
-            return "opened-no-extend", blockers
-        return "interval-wait", blockers
+        return "opened-no-extend", []
 
     def ms(row):
         return row["ms"] if row["ms"] is not None else med[row["extends"]]
@@ -1955,7 +1962,8 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
                                  } if pres else None
         return out
 
-    res = {"window": [start, end], "attempt": attempt, "any": any_interval, "budget": budget, "ranks": ranks,
+    res = {"window": [start, end], "attempt": attempt, "any": any_interval, "single_round": single_round,
+           "budget": budget, "ranks": ranks,
            "max_batch": max_batch, "watermark": watermark, "stall_ms": stall_ms,
            "medians_ms": {"mixed": med[True], "decode_only": med[False]},
            "all": summarize(rows, end - start), "parts": []}
@@ -2004,7 +2012,8 @@ def render_gate(res, name=""):
             out.append(f"  present requests a rank (median): min {ps['min']}, max {ps['max']}, max/mean "
                        f"{ps['max_over_mean']:.3f}")
 
-    out.append(f"## {name} gate {res['attempt']}/{res['any']}, budget {res['budget']}, medians mixed "
+    out.append(f"## {name} gate {res['attempt']}/{res['any']}{' single-round' if res.get('single_round') else ''}, "
+               f"budget {res['budget']}, medians mixed "
                f"{res['medians_ms']['mixed']:.1f} ms / decode-only {res['medians_ms']['decode_only']:.1f} ms")
     block("window", a)
     for i, p in enumerate(res["parts"]):
@@ -2020,6 +2029,8 @@ def gate_main(argv):
     ap.add_argument("--window", required=True, help="START,END (ISO 8601; UTC without an offset)")
     ap.add_argument("--attempt", type=int, default=10, help="--prefill-attempt-interval (ALL points)")
     ap.add_argument("--any", type=int, default=16, dest="any_interval", help="--prefill-any-attempt-interval")
+    ap.add_argument("--single-round", action="store_true", help="--prefill-single-round: the round after an extend "
+                    "round is no ALL point while any rank would decode")
     ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (speculative verify rows)")
     ap.add_argument("--budget", type=int, help="tokens a round may hold a rank (default: the largest #new-token)")
     ap.add_argument("--max-batch", type=int, help="requests a rank may run (--max-num-seqs / DP); default no check")
@@ -2038,7 +2049,8 @@ def gate_main(argv):
     apply_record_time_zone(a, [a.log])
     _, start, end = closed_window(ap, "gate=" + a.window)
     res = gate_rounds(engine_events(a, [a.log]), start, end, a.attempt, a.any_interval, a.verify_rows, a.budget,
-                      a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3, stall_ms=a.stall_ms)
+                      a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3, stall_ms=a.stall_ms,
+                      single_round=a.single_round)
     print(json.dumps(res, indent=1) if a.json else render_gate(res, a.name))
     return 0
 

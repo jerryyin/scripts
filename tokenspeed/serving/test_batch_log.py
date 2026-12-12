@@ -864,12 +864,13 @@ def test_gate_stall_ms_sets_the_stall_class_threshold() -> None:
 
 def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds() -> None:
     """Two ranks under the 10/16 gate. Round 0 is a Mix round in which rank 1's last prompt ends in a partial chunk and
-    its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so rounds 1-4 vote
-    from a blocker: all-blocked-empty-queue; from round 5 both ranks have work but the counter is no attempt point:
-    interval-wait) until the ALL point at counter 10 opens. The next drain keeps rank 1 empty for 16 rounds (every round
-    all-blocked, the ALL point at 10 failing) until the ANY point at 16. The last round follows a full-budget chunk on
-    both ranks (a resident chunk), so the ALL point at counter 0 passes from the lines, yet nobody extends:
-    opened-no-extend. Prompt tokens a Mix round: #new-token less 6 verify rows per decode row."""
+    its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so round 1, the ALL
+    point at counter 0, votes from a blocker: all-blocked-empty-queue; rounds 2-10, counters 1-9, are no attempt point
+    whoever has work: interval-wait) until the ALL point at counter 10 opens. The next drain keeps rank 1 empty for 16
+    rounds (the ALL points at 0 and 10 all-blocked, the 14 rounds between them interval-wait) until the ANY point at 16.
+    The last round follows a full-budget chunk on both ranks (a resident chunk), so the ALL point at counter 0 passes
+    from the lines, yet nobody extends: opened-no-extend. With --single-round the counter-0 rounds while ranks decode
+    are no ALL point: interval-wait. Prompt tokens a Mix round: #new-token less 6 verify rows per decode row."""
     lines, t, k = [], T, 0
 
     def rnd(kinds, q1, tok1=2560, q0=5):
@@ -900,26 +901,61 @@ def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds()
         text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window",
                                f"{ts(T)},{ts(t + 1)}", "--verify-rows", "6"], capture_output=True, text=True,
                               check=True).stdout
+        single = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window",
+                                 f"{ts(T)},{ts(t + 1)}", "--verify-rows", "6", "--parts", "1", "--single-round",
+                                 "--json"], capture_output=True, text=True, check=True)
     res = json.loads(out.stdout)
     a = res["all"]
     assert res["budget"] == 2560 and res["parts"] == []
     assert a["rounds"] == 30 and a["classes"]["mixed"]["rounds"] == 3 and a["classes"]["decode_only"]["rounds"] == 27
     causes = {name: v["rounds"] for name, v in a["causes"].items()}
-    assert causes == {"no-prefill-work": 0, "all-blocked-empty-queue": 4 + 16, "interval-wait": 6, "kv-watermark": 0,
+    assert causes == {"no-prefill-work": 0, "all-blocked-empty-queue": 1 + 2, "interval-wait": 9 + 14, "kv-watermark": 0,
                       "batch-full": 0, "opened-no-extend": 1}
+    one = json.loads(single.stdout)
+    assert one["single_round"] is True and res["single_round"] is False
+    assert {name: v["rounds"] for name, v in one["all"]["causes"].items()} == {
+        "no-prefill-work": 0, "all-blocked-empty-queue": 1, "interval-wait": 10 + 15 + 1, "kv-watermark": 0,
+        "batch-full": 0, "opened-no-extend": 0}
     runs = a["decode_only_runs"]
     assert runs["n"] == 2 and runs["ended_at"] == {"all": 1, "any": 1} and runs["length_hist"] == {"10": 1, "16": 1}
-    assert a["per_rank"]["1"]["sole_blocker_rounds"] == 20 and a["per_rank"]["0"]["blocked_decode_only_rounds"] == 0
+    assert a["per_rank"]["1"]["sole_blocker_rounds"] == 3 and a["per_rank"]["0"]["blocked_decode_only_rounds"] == 0
     pe = a["prompt_entry"]
     assert pe["mix_decode_rows_median"] == 10
     assert abs(pe["prompt_tokens_per_rank_per_mix_round"] - ((2560 - 60) * 3 + (1000 - 60) + (900 - 60) + (2560 - 60)) / 6) < 1e-9
     assert a["per_rank"]["0"]["first_chunks_with_hit"] == 3 and a["per_rank"]["1"]["first_chunks_with_hit"] == 0
-    assert "| all-blocked-empty-queue | 20 |" in text and "ended at {'all': 1, 'any': 1}" in text
+    assert "| all-blocked-empty-queue | 3 |" in text and "ended at {'all': 1, 'any': 1}" in text
     # waiting prompts above the 0.9 KV watermark do not vote: kv-watermark (the first round has no previous lines)
     hi = [batch(T + 0.1 * i + 0.001 * r, "Decode", r, running_req=10, queue_req=2).replace(
         "#queue-req", "page ratio: 0.95, #queue-req") for i in range(3) for r in (0, 1)]
     kv = batch_log.gate_rounds(batch_log.parse_lines(hi), T, T + 1, parts=1)["all"]["causes"]
     assert kv["kv-watermark"]["rounds"] == 2 and kv["no-prefill-work"]["rounds"] == 1
+
+
+def test_gate_between_attempt_points_is_interval_wait() -> None:
+    """ALL = ANY = 14 (r3-trace3's gate): after a Mix round rank 1 decodes with an empty queue while rank 0 holds
+    waiting prompts, for 14 decode-only rounds (counters 0-13) until the ANY point at 14 opens. Rounds 1-13 are no
+    attempt point: interval-wait, whoever blocks; the round at counter 0 is the ALL point the blocker fails
+    (all-blocked-empty-queue), and with --single-round it is no ALL point while the ranks decode (interval-wait). The
+    run ends at the counter-14 round, both ALL and ANY point, which reads the ANY rule."""
+    lines, t = [], T
+    for i in range(16):
+        kind = "Mix" if i in (0, 15) else "Decode"
+        for rank in (0, 1):
+            if kind == "Mix":
+                lines.append(batch(t + 0.001 * rank, "Mix", rank, new_seq=1, new_token=900, running_req=11,
+                                   queue_req=4 if rank == 0 else 0))
+            else:
+                lines.append(batch(t + 0.001 * rank, "Decode", rank, running_req=10, queue_req=4 if rank == 0 else 0))
+        t += 0.1
+    events = batch_log.parse_lines(lines)
+    plain = batch_log.gate_rounds(events, T, t, attempt=14, any_interval=14, budget=2560, parts=1)["all"]
+    one = batch_log.gate_rounds(events, T, t, attempt=14, any_interval=14, budget=2560, parts=1, single_round=True)["all"]
+    assert plain["classes"]["decode_only"]["rounds"] == 14
+    nonzero = lambda r: {k: v["rounds"] for k, v in r["causes"].items() if v["rounds"]}  # noqa: E731
+    assert nonzero(plain) == {"all-blocked-empty-queue": 1, "interval-wait": 13}
+    assert nonzero(one) == {"interval-wait": 14}
+    assert plain["decode_only_runs"]["ended_at"] == {"any": 1} and plain["decode_only_runs"]["length_hist"] == {"14": 1}
+    assert plain["per_rank"]["1"]["sole_blocker_rounds"] == 1 and one["per_rank"]["1"]["sole_blocker_rounds"] == 0
 
 
 MEMORY_FIXTURE = HERE / "fixtures" / "memory-log" / "tp2-dump-cut.log"
