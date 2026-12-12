@@ -476,6 +476,28 @@ def test_pressure_counts_kinds_slots_queue_and_kv_per_rank() -> None:
     assert res[1]["mix_decode_rows"] == {"median": 4, "max": 4}
 
 
+def test_pressure_kv_percentiles_and_pool_tokens_against_another_pool() -> None:
+    """The KV shares' median and 99th percentile over Decode lines; with pool_tokens the peaks as tokens, and with
+    other_pool_tokens the held and active tokens over that pool (0 when never above), the share of lines above it
+    and the first such line."""
+    lines = [_decode_pages(T + 1 + i, 0, 4, 10 + i, 20 + 2 * i) for i in range(11)]  # held 30 to 60 of 100, in steps of 3
+    res = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 20)])["w"]["ranks"][0]["kv"]
+    assert "tokens" not in res
+    assert abs(res["held_share_median"] - 0.45) < 1e-12 and abs(res["held_share_p99"] - 0.597) < 1e-12
+    assert abs(res["active_share_p99"] - 0.199) < 1e-12
+    kv = batch_log.pressure(batch_log.parse_lines(lines), [("w", T, T + 20)], pool_tokens=1000,
+                            other_pool_tokens=500)["w"]["ranks"][0]["kv"]
+    tok = kv["tokens"]
+    assert (tok["pool"], tok["active_max"], tok["held_max"], tok["held_p99"]) == (1000, 200, 600, 597)
+    assert (tok["other_pool"], tok["held_over_other_max"], tok["held_over_other_p99"]) == (500, 100, 97)
+    assert tok["active_over_other_max"] == 0 and tok["active_over_other_p99"] == 0
+    # held 51, 54, 57, 60 % of 1000 tokens exceed 500: 4 of 11 lines, the first at T + 8
+    assert abs(tok["held_over_other_lines_share"] - 4 / 11) < 1e-12 and tok["held_over_other_first_utc"] == ts(T + 8)
+    table = batch_log.render_pressure(batch_log.pressure(
+        batch_log.parse_lines(lines), [("w", T, T + 20)], pool_tokens=1000, other_pool_tokens=2000))
+    assert "| w | 0 | 1000 | 200 / 199 | 600 / 597 | 2000 | 0 / 0 | 0 | 0.0000 | - |" in table
+
+
 def test_pressure_mix_decode_rows_slots_and_full_budget_rounds() -> None:
     """Decode rows per Mix line, rows and queue maxima, and full-budget round times (two
     consecutive extend lines both at the budget; the next line's kind does not matter)."""
