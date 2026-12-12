@@ -125,7 +125,7 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    full points as evidence (--json FILE, for --evidence), its bands and A/B limits as
                                    tables
   evidence --evidence FILE         an evidence file's bands and A/B limits as tables (--json FILE writes it again)
-  requests [--pair-key conversation_id,turn_index] POINT [POINT]
+  requests [--pair-key conversation_id,turn_index] [--loop] POINT [POINT]
                                    what the client sent and got per point (REQUESTS_RULE): the agentx argv's
                                    --extra-inputs words (benchmark_command.txt) and AIPerf's scenario injections
                                    (aiperf.log "Scenario NAME: injecting" lines), and per phase the records, those with
@@ -134,6 +134,9 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    by the trace under ignore_eos); with two points, the profiling records of the same
                                    trace turn (first record per key) side by side: ISL difference B - A (mean, share
                                    within +-5 tokens, most common values), OSL equality and mean reasoning tokens
+                                   --loop adds each point's closed-loop accounting (LOOP_RULE, loop_accounting()): request
+                                   rate, time in the server W, TTFT and decode, in flight L = X x mean W, the client's gap Z
+                                   between a session's turns, idle sessions, lanes = L + idle and mean W / (W + Z)
 
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
@@ -1915,6 +1918,79 @@ def request_pairs(a: dict, b: dict) -> dict:
     }
 
 
+LOOP_RULE = ("closed-loop accounting of the profiling records without an error that have request_start_ns and "
+             "request_end_ns, over the window [first start, last end] (T): rate X = records / T; per record the time "
+             "in the server W = end - start, its time to first token and W - TTFT (decode); in flight L = sum W / T "
+             "(Little's law, L = X x mean W); per session (x_correlation_id) the client's gap Z = start - the end of "
+             "the session's previous record of any phase (first records have none); idle = sum Z inside T / T; "
+             "lanes = L + idle (sessions busy or between turns); share of a session's cycle in the server = "
+             "mean W / (mean W + mean Z)")
+
+
+def loop_accounting(export: Path) -> dict:
+    """LOOP_RULE over one export (requests --loop): how a closed-loop client's population divides between time in the
+    server and the client's own gaps, the inputs of a Little's-law model of TTFT against throughput."""
+    recs = []
+    with export.open() as f:
+        for line in f:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            meta, x = d.get("metadata") or {}, d.get("metrics") or {}
+            start, end = meta.get("request_start_ns"), meta.get("request_end_ns")
+            if not start or not end:
+                continue
+            ttft = _metric(x, "time_to_first_token")
+            recs.append((str(meta.get("x_correlation_id")), start / 1e9, end / 1e9,
+                         None if ttft is None else ttft / 1e3,
+                         (meta.get("benchmark_phase") or "profiling") == "profiling" and not d.get("error")))
+    recs.sort(key=lambda r: r[1])
+    prof = [r for r in recs if r[4]]
+    if not prof:
+        return {"rule": LOOP_RULE, "records": 0}
+    t0, t1 = min(r[1] for r in prof), max(r[2] for r in prof)
+    span = t1 - t0
+    last_end: dict[str, float] = {}
+    gaps, idle = [], 0.0
+    for cid, start, end, _, counted in recs:
+        prev = last_end.get(cid)
+        if counted and prev is not None:
+            gaps.append(start - prev)
+            idle += max(0.0, min(start, t1) - max(prev, t0))
+        last_end[cid] = max(end, prev or end)
+    w = [r[2] - r[1] for r in prof]
+    tt = [r[3] for r in prof if r[3] is not None]
+    dec = [r[2] - r[1] - r[3] for r in prof if r[3] is not None]
+
+    def st(xs):
+        xs = sorted(xs)
+        q = lambda p: xs[min(len(xs) - 1, int(round(p * (len(xs) - 1))))] if xs else None  # noqa: E731
+        return {"n": len(xs), "mean": statistics.fmean(xs) if xs else None, "p50": q(.5), "p90": q(.9)}
+    in_flight = sum(w) / span
+    zs = st(gaps)
+    return {"rule": LOOP_RULE, "records": len(prof), "window_s": span, "rate_per_s": len(prof) / span,
+            "sessions": len({r[0] for r in prof}), "w_s": st(w), "ttft_s": st(tt), "decode_s": st(dec), "gap_s": zs,
+            "in_flight": in_flight, "idle": idle / span, "lanes": in_flight + idle / span,
+            "server_share_of_cycle": (statistics.fmean(w) / (statistics.fmean(w) + zs["mean"])) if zs["n"] else None}
+
+
+def markdown_loop(points: list[dict]) -> str:
+    rows = ["", "Closed loop (LOOP_RULE; s): rate X, in flight L = X x mean W, idle sessions, lanes = L + idle, W = in "
+            "server, Z = client gap", "| point | records | T s | X req/s | sessions | W mean / p50 / p90 | TTFT mean / p50 / p90 | "
+            "decode mean | Z mean / p50 / p90 (n) | L in flight | idle | lanes | W / (W + Z) |", "|" + "---|" * 13]
+    f = lambda v, fmt=".2f": "-" if v is None else format(v, fmt)  # noqa: E731
+    for p in points:
+        lp = p.get("loop")
+        if not lp or not lp.get("records"):
+            continue
+        w, t, z = lp["w_s"], lp["ttft_s"], lp["gap_s"]
+        rows.append(f"| {p['name']} | {lp['records']:,} | {lp['window_s']:.1f} | {lp['rate_per_s']:.3f} | {lp['sessions']:,} | "
+                    f"{f(w['mean'])} / {f(w['p50'])} / {f(w['p90'])} | {f(t['mean'])} / {f(t['p50'])} / {f(t['p90'])} | "
+                    f"{f(lp['decode_s']['mean'])} | {f(z['mean'])} / {f(z['p50'])} / {f(z['p90'])} ({z['n']:,}) | "
+                    f"{lp['in_flight']:.1f} | {lp['idle']:.1f} | {lp['lanes']:.1f} | {f(lp['server_share_of_cycle'], '.3f')} |")
+    return "\n".join(rows)
+
+
 def markdown_requests(points: list[dict], pairs: dict | None) -> str:
     rows = ["| point | --extra-inputs | scenario injections |", "|---|---|---|"]
     for p in points:
@@ -2089,6 +2165,8 @@ def main(argv: list[str] | None = None) -> int:
     rq = sub.add_parser("requests", help="what the client sent and got per point; two points: the same trace turns")
     rq.add_argument("--pair-key", default="conversation_id,turn_index",
                     help="metadata fields naming one trace turn (default %(default)s)")
+    rq.add_argument("--loop", action="store_true", help="also the closed-loop accounting of each point (LOOP_RULE: rate, "
+                    "time in the server, in flight, the client's gaps between a session's turns)")
     rq.add_argument("points", nargs="+", metavar="POINT")
     args = ap.parse_args(argv)
     status = 0
@@ -2118,11 +2196,11 @@ def main(argv: list[str] | None = None) -> int:
             content = request_content(export, key if len(args.points) == 2 else None)
             points.append({"name": p["name"], "aggregate": p["aggregate"], "export": str(export),
                            "settings": request_settings(export), "phases": content["phases"],
-                           "_pairs": content["pairs"]})
+                           "_pairs": content["pairs"], **({"loop": loop_accounting(export)} if args.loop else {})})
         pairs = request_pairs(points[0]["_pairs"], points[1]["_pairs"]) if len(points) == 2 else None
         for p in points:
             del p["_pairs"]
-        print(markdown_requests(points, pairs))
+        print(markdown_requests(points, pairs) + (markdown_loop(points) if args.loop else ""))
         if args.json:
             args.json.write_text(json.dumps({"rule": REQUESTS_RULE, "points": points, "pairs": pairs}, indent=1,
                                             sort_keys=True, default=str) + "\n")

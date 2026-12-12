@@ -842,5 +842,36 @@ class RequestsModeTest(unittest.TestCase):
                 AP.main(["requests", str(a), str(b), str(a)])
 
 
+    def test_requests_loop_accounts_the_closed_loop(self) -> None:
+        """--loop: two sessions over the window [100, 120] s: c1's warm-up turn ends at 99 and its profiling turns run
+        [100, 104] and [106, 112] (gaps 1 and 2 s), c2's [101, 120] with no earlier turn; an errored record is not counted.
+        X = 3 / 20, mean W = (4 + 6 + 19) / 3, L = 29 / 20, idle = the gap inside the window (2 s) / 20."""
+        def rec(phase, cid, start, end, ttft, error=False):
+            d = {"metadata": {"benchmark_phase": phase, "x_correlation_id": cid, "conversation_id": cid, "turn_index": 0,
+                              "request_start_ns": int(start * 1e9), "request_end_ns": int(end * 1e9)},
+                 "metrics": {"time_to_first_token": {"value": ttft * 1e3, "unit": "ms"}}}
+            if error:
+                d["error"] = {"code": 500}
+            return json.dumps(d)
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            a = self.point(tmp, "a", [rec("warmup", "c1", 90, 99, 9), rec("profiling", "c1", 100, 104, 1),
+                                      rec("profiling", "c2", 101, 120, 3), rec("profiling", "c1", 106, 112, 2),
+                                      rec("profiling", "c3", 105, 106, 1, error=True)], None)
+            out = tmp / "r.json"
+            run = subprocess.run([sys.executable, str(TOOL), "--json", str(out), "requests", "--loop", str(a)],
+                                 capture_output=True, text=True, check=True)
+            lp = json.loads(out.read_text())["points"][0]["loop"]
+        self.assertIn("Closed loop (LOOP_RULE", run.stdout)
+        self.assertEqual((lp["records"], lp["sessions"], lp["window_s"]), (3, 2, 20.0))
+        self.assertAlmostEqual(lp["rate_per_s"], 3 / 20)
+        self.assertAlmostEqual(lp["w_s"]["mean"], 29 / 3)
+        self.assertAlmostEqual(lp["in_flight"], 29 / 20)
+        self.assertEqual(lp["gap_s"]["n"], 2)
+        self.assertAlmostEqual(lp["gap_s"]["mean"], 1.5)
+        self.assertAlmostEqual(lp["idle"], 2 / 20)
+        self.assertAlmostEqual(lp["decode_s"]["mean"], (3 + 16 + 4) / 3)
+        self.assertAlmostEqual(lp["server_share_of_cycle"], (29 / 3) / (29 / 3 + 1.5))
+
 if __name__ == "__main__":
     unittest.main()
