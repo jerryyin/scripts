@@ -998,7 +998,7 @@ def stage_balance_main(argv) -> int:
     ap.add_argument("--predict", action="append", default=[], metavar="NAME=PLAN",
                     help="PLAN: none (identity), a .pt with physical_to_logical_map (any slots a layer), or "
                          "replicas:N (TokenSpeed vector_lpt over the records' decode and prefill counts, 384 + N slots)")
-    ap.add_argument("--predict-tokens", type=int, default=960, help="rows a rank of the predicted steps")
+    ap.add_argument("--predict-tokens", type=int, help="rows a rank of the predicted steps (required with --predict)")
     ap.add_argument("--predict-steps", type=int, default=0, help="drawn steps a layer (0: expected loads only)")
     ap.add_argument("--replica-choice", default="route", choices=("route", "source"))
     ap.add_argument("--seed", type=int, default=0)
@@ -1006,6 +1006,8 @@ def stage_balance_main(argv) -> int:
     ap.add_argument("--json-out", help="the runs, fits and predictions as JSON")
     ap.add_argument("--per-layer", action="store_true", help="also each prediction's per-layer table")
     a = ap.parse_args(argv)
+    if a.predict and a.predict_tokens is None:
+        ap.error("--predict needs --predict-tokens (the rows a rank of the predicted steps)")
     counts = load_counts(a.counts, a.count_kind) if a.counts else None
     runs, points = [], {"s1": [], "s2": []}
     world, topk = 8, 6
