@@ -148,6 +148,9 @@ bench's per-key model applied to them: --ps-per-keyrow RATIO=PS (the qtile ms it
 call's time against its start, PINDEX_FIT_MODEL_RULE); --index-layers RATIO=N (default 2=3) also every ms per 1k
 computed tokens; --index-windows TRACE_JSON (a --trace-json result; --aggregate-windows picks) keeps the kernels inside
 its windows; --prefill-index-json the result.
+--aggregate-until-utc TIME (with --aggregate-phase) keeps only the phase's windows whose steps end by TIME, the timed
+phase's end, so a window in AIPerf's cancel grace (its requests cancelled, the client log crediting them nothing) is
+left out; the result then equals --aggregate-windows of the windows kept (phase_windows_until).
 With --aggregate-phase the output adds the decode / prefill shares (trace_attribution; --work-source client-log divides by
 the AgentX output tokens and the server log's computed prefill tokens, the same work for every engine), per window the reconciliation
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
@@ -2114,6 +2117,33 @@ def aggregate_markdown(ag, top=20):
     return out
 
 
+def phase_windows_until(rows, phase, until_epoch):
+    """--aggregate-until-utc: of a window table (window_table's rows), the windows whose AgentX tokens are all of
+    `phase` (trace_aggregate's rule) split by whether their steps end (utc_start + span_s, the first rank's) by
+    `until_epoch` (UTC seconds; e.g. the timed profile's end): (kept, dropped) window indices. AIPerf completes a
+    timed phase after a grace period in which the requests still running are cancelled and the client log credits
+    them no tokens, so a window there divides the work it traced by a few client tokens: a phase window past the
+    timed end is left out."""
+    kept, dropped = [], []
+    for r in rows:
+        ph = r.get("phase") or {}
+        if set(ph) - {phase} or phase not in ph:
+            continue
+        if r.get("utc_start") is None or r.get("span_s") is None:
+            raise ValueError(f"window {r['window_index']} has no UTC start (--clock-offset is needed)")
+        (kept if r["utc_start"] + r["span_s"] <= until_epoch else dropped).append(r["window_index"])
+    return kept, dropped
+
+
+def utc_epoch(text):
+    """An ISO 8601 time with a zone (Z or +HH:MM) as UTC epoch seconds."""
+    import datetime as _dt
+    t = _dt.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        raise ValueError(f"{text}: no time zone (end it in Z for UTC)")
+    return t.timestamp()
+
+
 def window_table(res, drafts=5):
     """Per window and rank: steps by (joint) type, wall / busy / idle, step ms median per type, decode requests and
     computed prefill tokens per step (step_shape), and per window the work three ways: the trace's verify rows x the
@@ -3921,6 +3951,11 @@ def main():
     ap.add_argument("--aggregate-phase", help="--trace: also sum the windows whose AgentX tokens are all of this phase "
                     "(e.g. profiling) into one table (trace_aggregate)")
     ap.add_argument("--aggregate-windows", help="--trace: comma-separated window indices to sum instead")
+    ap.add_argument("--aggregate-until-utc", metavar="TIME",
+                    help="--trace with --aggregate-phase: only the phase's windows whose steps end by TIME (ISO 8601, "
+                    "e.g. 2026-12-12T13:14:13.616Z, the timed profile's end that trace-verdicts.sh window derives); a "
+                    "window past it (AIPerf's cancel grace) is left out and named on stderr, and the result is the "
+                    "--aggregate-windows one of the windows kept (phase_windows_until)")
     ap.add_argument("--compare-traces", action="append", default=[], metavar="LABEL=TRACE_JSON",
                     help="instead of a trace: two or more --trace-json results (with --aggregate-phase) side by side per "
                     "part, the first the reference, ranked by the last one's excess over it (compare_traces)")
@@ -4105,6 +4140,13 @@ def main():
                          "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
+    if a.aggregate_until_utc:
+        if not (a.trace and a.aggregate_phase) or a.aggregate_windows:
+            ap.error("--aggregate-until-utc needs --trace and --aggregate-phase, and not --aggregate-windows")
+        try:
+            until_epoch = utc_epoch(a.aggregate_until_utc)
+        except ValueError as error:
+            ap.error(f"--aggregate-until-utc: {error}")
     if a.compare_traces:
         sides = [(x.split("=", 1)[0], json.load(open(x.split("=", 1)[1]))) for x in a.compare_traces]
         groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
@@ -4294,6 +4336,16 @@ def main():
                             copies=load_copies(a.copies) if a.copies else None)
         md_lines = []
         res["window_table"] = window_table(res)
+        if a.aggregate_until_utc:
+            try:
+                kept, dropped = phase_windows_until(res["window_table"], a.aggregate_phase, until_epoch)
+            except ValueError as error:
+                sys.exit(f"--aggregate-until-utc: {error}")
+            if not kept:
+                sys.exit(f"--aggregate-until-utc {a.aggregate_until_utc}: no {a.aggregate_phase} window ends by it")
+            print(f"--aggregate-until-utc {a.aggregate_until_utc}: {a.aggregate_phase} windows {kept}"
+                  + (f"; left out, ending after it: {dropped}" if dropped else ""), file=sys.stderr)
+            a.aggregate_windows, a.aggregate_phase = ",".join(map(str, kept)), None
         if a.aggregate_phase or a.aggregate_windows:
             wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
             ag = res["aggregate"] = trace_aggregate(res, a.aggregate_phase, wins)

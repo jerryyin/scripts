@@ -857,6 +857,71 @@ def test_trace_work_source_client_log(tmp_path):
     assert json.load(open(out["trace"]))["aggregate"]["work_source"] == "trace"
 
 
+def test_phase_windows_until_leaves_out_a_window_past_the_timed_end():
+    """phase_windows_until on a stub window table: the profiling windows whose steps end (utc_start + span_s) by the
+    timed phase's end are kept, one ending after it (AIPerf's cancel grace: r3-trace3's window 30, 26.2 s after the
+    2,400 s profile, 3,964 client tokens against 66,201 traced) is dropped; warm-up and mixed-phase windows are in
+    neither list; a window without a UTC start (no --clock-offset) is refused."""
+    end = kc.utc_epoch("2026-12-12T13:14:13.616Z")
+    assert end == pytest.approx(1797081253.616)
+    rows = [dict(window_index=5, utc_start=end - 2500.0, span_s=4.6, phase={"warmup": 46.0}),
+            dict(window_index=6, utc_start=end - 2373.8, span_s=5.0, phase={"warmup": 2.0, "profiling": 41511.4}),
+            dict(window_index=7, utc_start=end - 2273.8, span_s=5.0, phase={"profiling": 120000.0}),
+            dict(window_index=29, utc_start=end - 73.2, span_s=4.4, phase={"profiling": 111546.2}),
+            dict(window_index=30, utc_start=end + 26.2, span_s=3.9, phase={"profiling": 3963.6}),
+            dict(window_index=31, utc_start=end - 1.0, span_s=2.0, phase={"profiling": 10.0})]
+    assert kc.phase_windows_until(rows, "profiling", end) == ([7, 29], [30, 31])
+    assert kc.phase_windows_until(rows, "profiling", end + 60) == ([7, 29, 30, 31], [])
+    with pytest.raises(ValueError, match="no UTC start"):
+        kc.phase_windows_until([dict(window_index=1, utc_start=None, span_s=1.0, phase={"profiling": 1.0})], "profiling", end)
+    with pytest.raises(ValueError, match="no time zone"):
+        kc.utc_epoch("2026-12-12T13:14:13")
+
+
+def test_aggregate_until_utc_equals_aggregate_windows_of_the_kept(tmp_path):
+    """--aggregate-until-utc on the command line: of two profiling windows the one ending after TIME is left out (named
+    on stderr), and the --trace-json and --trace-md are byte-identical to --aggregate-windows of the window kept;
+    with --aggregate-windows, without --aggregate-phase, or with a TIME no window ends by, it is refused."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "attn"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "glue"], "default": "other", "anchor": "^prep$"}
+    ks = []
+    for w0, n in ((0, 4), (10_000_000_000, 5)):  # window 0 at 0 s, window 1 at 10 s (more than --window-gap apart)
+        t = w0
+        for _ in range(n):
+            ks += [(t, t + 1000, "prep", "Agent 1"), (t + 1000, t + 4000 + w0 // 10**7, "attn", "Agent 1")]
+            t += 10_000
+    trace = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(trace, ks)
+    rec = {"metadata": {"request_start_ns": 0, "request_end_ns": 11_000_000_000, "benchmark_phase": "profiling"},
+           "metrics": {"time_to_first_token": {"value": 0.0}, "output_sequence_length": {"value": 1101}}}
+    aiperf = tmp_path / "p.jsonl"
+    aiperf.write_text(json.dumps(rec) + "\n")
+    base = [sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(trace), "--parts",
+            _spec_file(tmp_path, spec), "--clock-offset", "0", "--aiperf", str(aiperf), "--work-source", "client-log"]
+
+    def run(tag, *extra, check=True):
+        return subprocess.run(base + list(extra) + ["--trace-json", str(tmp_path / f"{tag}.json"), "--trace-md",
+                                                    str(tmp_path / f"{tag}.md")], capture_output=True, text=True,
+                              check=check)
+    phase = run("phase", "--aggregate-phase", "profiling")
+    assert json.load(open(tmp_path / "phase.json"))["aggregate"]["windows"] == [0, 1]
+    until = run("until", "--aggregate-phase", "profiling", "--aggregate-until-utc", "1970-01-01T00:00:05Z")
+    assert "profiling windows [0]; left out, ending after it: [1]" in until.stderr
+    run("windows", "--aggregate-windows", "0")
+    assert json.load(open(tmp_path / "until.json"))["aggregate"]["windows"] == [0]
+    for ext in ("json", "md"):
+        assert (tmp_path / f"until.{ext}").read_bytes() == (tmp_path / f"windows.{ext}").read_bytes()
+    assert phase.returncode == 0
+    run("all", "--aggregate-phase", "profiling", "--aggregate-until-utc", "1970-01-01T00:01:00+00:00")
+    assert json.load(open(tmp_path / "all.json"))["aggregate"]["windows"] == [0, 1]
+    for extra in (["--aggregate-windows", "0", "--aggregate-phase", "profiling"], []):
+        bad = run("bad", *extra, "--aggregate-until-utc", "1970-01-01T00:00:05Z", check=False)
+        assert bad.returncode == 2 and "needs --trace and --aggregate-phase" in bad.stderr
+    none = run("none", "--aggregate-phase", "profiling", "--aggregate-until-utc", "1969-12-31T23:59:00Z", check=False)
+    assert none.returncode == 1 and "no profiling window ends by it" in none.stderr
+
+
 def test_compare_traces_ranked_excess(tmp_path):
     """--compare-traces: per part each side's decode ms per 1k output and prefill ms per 1k prefill tokens, merged groups,
     floors per 1k tokens, and the last side's excess over the first at its own work, ranked."""
