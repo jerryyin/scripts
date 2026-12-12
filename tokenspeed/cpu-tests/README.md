@@ -225,3 +225,22 @@ git -C "$TREE" show "$OLD_REV:$F" > old_decode.py
 git -C "$TREE" show "$NEW_REV:$F" > new_decode.py
 python3 tokenspeed/cpu-tests/decode_config_diff.py old_decode.py new_decode.py --extra 5120,1152
 ```
+
+`v41_layout_probe.py TREE strides|packings FORMAT [--dspark] [--swa-pages N ...] [--span K]` reads DeepSeek V4.1's
+KV-cache layout from a TokenSpeed tree's own planner without a GPU (under `board/no-gpu/no-gpu-run`; the import goes
+through `cpu_standin.install()`): the recipe is `test/runtime/test_deepseek_v41_cache.py`'s fixture recipe `_recipe`
+with cache format FORMAT (`v41`, or `v41_e4m3` where the tree has r3-attn-e4m3's E4M3 rows) and, with `--dspark`, three
+DSpark draft stages (the served configuration). `strides` prints the page strides of layer 0's SWA field and the
+ratio-2 (layer 2) and ratio-1 (layer 20) global fields in the recipe's own packing, the numbers a cache writer's bench
+case needs to match the served arena (a bench suite holds them as constants; nothing in TokenSpeed checks them);
+`packings` searches the pinned packings {SWA N, ratio-2, ratio-1, tail} that `recipes.plan.pack()` accepts at the
+recipe's padding bound near N SWA pages a parent, ranked by the parent bytes a global token costs, and prints the
+count and the best five. The pool's token capacity per format is TokenSpeed's own test
+(`test_served_pool_token_capacity_by_cache_format` on r3-attn-e4m3's series), not this tool.
+`test_v41_layout_probe.py` tests the search and the stride report on a stand-in planner, and with
+`V41_LAYOUT_TS_SRC=TREE` runs `strides` on that tree (dsv41-mi355-dep8-top3 round 0003, from r3-attn-e4m3).
+
+```bash
+board/no-gpu/no-gpu-run python3 tokenspeed/cpu-tests/v41_layout_probe.py "$TREE" strides v41_e4m3 --dspark
+board/no-gpu/no-gpu-run python3 tokenspeed/cpu-tests/v41_layout_probe.py "$TREE" packings v41_e4m3 --dspark --swa-pages 2 3
+```
