@@ -177,6 +177,17 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   over ranks: each stage's net time (us) as median [min, max] over repetitions of
   `closure_per_repetition`, the net stage sum, the unmarked whole call and the median `closure_ratio`,
   with the result's `distinct_local_experts`.
+- **Balance:** `petit_layer.py --stage-balance OUT.json [...]` (no GPU; r3-a2, dsv41-mi355-dep8-top3 round
+  0003) gives, per run of `--stages` JSONs, each rank's routes received and net s1, s2, comb (median over
+  repetitions), its own compute s1 + s2, the slowest rank's against the mean rank's (the imbalance) and the
+  balanced call (the call minus the imbalance), with sums per placement; `--counts REC... --count-kind K`
+  (`--placement-dir DIR` to find each run's plan) adds a per-rank least-squares fit of s1 and s2 on routes
+  received and the rank's busiest expert's expected rows (records of one result each); `--predict
+  NAME=none|PLAN.pt|replicas:N` (repeatable; `replicas:N` plans with TokenSpeed's `vector_lpt` loaded by path
+  from `--ts-src`) sums that fit over the records' layers for another placement at `--predict-tokens` rows a
+  rank, from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick
+  a replica per route or by source rank (`--replica-choice route|source`); `--per-layer`, `--json-out`. Test
+  `test_stage_balance_runs_fit_and_prediction`.
 
 **0 rows.** `--tokens 0` is accepted: every rank calls with 0 rows (the ranks outside `--active-ranks`
 always do), Petit's skeleton (its apply skips the prep kernels; Stage1, Stage2 and Combine still launch and
