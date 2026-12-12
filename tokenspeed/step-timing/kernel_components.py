@@ -1763,15 +1763,16 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                              peer_wait_min_duration_us=b["peer_wait"] / b["instances"] / 1e3,
                              most_often_late=top[0], most_often_late_share=top[1] / b["instances"],
                              late_rank=dict(sorted(b["late"].items()))))
-    dp_padding = [dict(step_type=t, collective=name, layer_group=grp, **_dp_padding_summary(v))
-                  for (t, name, grp), v in sorted(pads.items())] if pad_ladder else None
-    return dict(groups=out, causes=causes, chains=chains, launches=launches, work_vs_lateness=work_rel,
-                dp_padding=dp_padding, pad_ladder=sorted(pad_ladder) if pad_ladder else None,
-                agents={a: ranks.get(a) for a in names},
-                log_lag=log_lag if lines is not None else None,
-                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
-                                   steps=v[0], line_kind_matches_step_type=v[1]) for a, v in sorted(kind_check.items())},
-                collectives=list(collectives), tol_us=tol_us)
+    res = dict(groups=out, causes=causes, chains=chains, launches=launches, work_vs_lateness=work_rel)
+    if pad_ladder:  # only then: a result without --pad-ladder stays the one it was, key for key
+        res.update(dp_padding=[dict(step_type=t, collective=name, layer_group=grp, **_dp_padding_summary(v))
+                               for (t, name, grp), v in sorted(pads.items())], pad_ladder=sorted(pad_ladder))
+    res.update(agents={a: ranks.get(a) for a in names},
+               log_lag=log_lag if lines is not None else None,
+               log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
+                                  steps=v[0], line_kind_matches_step_type=v[1]) for a, v in sorted(kind_check.items())},
+               collectives=list(collectives), tol_us=tol_us)
+    return res
 
 
 def skew_markdown(res):

@@ -2494,8 +2494,11 @@ def test_collective_skew_pad_ladder_filler_against_wait(tmp_path):
                     "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
         for i, (s, e, n, a, gx) in enumerate(rows):
             w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, gx, 1, 1])
+    plain = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"))
+    assert "dp_padding" not in plain and "pad_ladder" not in plain   # without the ladder: the result as before
     res = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"), pad_ladder=[16, 4, 8])
     assert res["pad_ladder"] == [4, 8, 16]
+    assert [k for k in res if k not in ("dp_padding", "pad_ladder")] == list(plain)
     d = {(x["collective"]): x for x in res["dp_padding"]}["coll2"]
     # maxima 4, 6, 9 -> padded 4, 8, 16; filler 1, 6, 21 requests over the two ranks; waits 2, 7, 22 us
     assert d["steps"] == 3 and d["above_ladder"] == 0 and d["ranks"] == 2
