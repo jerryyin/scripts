@@ -504,6 +504,16 @@ def test_jsonl_rows_are_one_object_a_line(tmp_path):
         assert "--rows-field does not apply" in str(error)
 
 
+def test_fit_plane_recovers_an_exact_plane_and_refuses_too_few_or_singular_points() -> None:
+    """fit_plane: y = a + b x1 + c x2 by least squares (kernel_components.py's dp_padding fits and petit_layer.py
+    --stage-balance's per-rank stage fits use it); None below 4 points or when x2 is a multiple of x1."""
+    pts = [(x1, x2, 5.0 + 2.0 * x1 + 3.0 * x2) for x1, x2 in ((1, 0), (2, 1), (3, 5), (4, 2), (7, 3))]
+    a, b, c = rc.fit_plane(pts)
+    assert abs(a - 5.0) < 1e-9 and abs(b - 2.0) < 1e-9 and abs(c - 3.0) < 1e-9
+    assert rc.fit_plane(pts[:3]) is None
+    assert rc.fit_plane([(x, 2 * x, float(x)) for x in range(6)]) is None
+
+
 def test_fit_lines_per_group_from_case_ids(tmp_path) -> None:
     """fit: a least-squares line of a summary's medians against a number read from the key, one per group."""
     import subprocess
