@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -313,6 +314,50 @@ def test_wave_stage_cycles_cover_each_wave_lifetime() -> None:
     summary = att_analyze.wave_stage_summary(stages, waves)
     assert summary["split"]["first_start"] == 10 and summary["body"]["last_end"] == 310
     assert len(waves) == 2
+
+
+def test_wave_timeline_runs_in_time_order_with_merge_and_min() -> None:
+    rules_path, _ = _stage_fixture()
+    src = rules_path.with_name("kern.py")
+    ui = rules_path.with_name("ui")
+    ui.mkdir()
+    code = [
+        ["global_load_dword", 0, 0, f"{src}:6 -> {src}:10", 1, 4, 1, 0, 0, 0],
+        ["s_waitcnt vmcnt(0)", 0, 1, f"{src}:2 -> {src}:11", 1, 16, 1, 0, 0, 0],
+        ["s_endpgm", 0, 2, f"{src}:10", 1, 24, 1, 0, 0, 0],
+    ]
+    (ui / "code.json").write_text(json.dumps({"code": code}), encoding="utf-8")
+    # split 110-150, body 150-152 (short), split 152-160, body 160-400, end 410
+    times, idx = (110, 150, 152, 160, 400), (0, 1, 0, 1, 2)
+    wave = {"begin": 100, "end": 410, "instructions": [[t, 0, 0, 4, i] for t, i in zip(times, idx)]}
+    (ui / "se0_sm0_sl0_wv0.json").write_text(json.dumps({"wave": wave}), encoding="utf-8")
+    rules = att_analyze.load_stage_rules(rules_path)
+    resolver = att_analyze.DefResolver()
+    runs, lifetime = att_analyze.wave_timeline(ui, "se0_sm0_sl0_wv0", rules, resolver)
+    assert lifetime == 310
+    assert runs == [("split", 10, 40), ("body", 50, 2), ("split", 52, 8), ("body", 60, 250)]
+    assert sum(r[2] for r in runs) == 300  # from the first issue to the wave's end
+    runs, _ = att_analyze.wave_timeline(ui, "se0_sm0_sl0_wv0", rules, resolver, min_cycles=5)
+    assert runs == [("split", 10, 50), ("body", 60, 250)]  # the 2-cycle body run joins the split run before it
+    runs, _ = att_analyze.wave_timeline(ui, "se0_sm0_sl0_wv0", rules, resolver, merge=[("all", {"split", "body"})])
+    assert runs == [("all", 10, 300)]
+
+
+def test_timeline_options_are_checked() -> None:
+    rules_path, csv_path = _stage_fixture()
+    for argv in (["--timeline", "se0_sm0_sl0_wv0"], ["--timeline-min-us", "1"],
+                 ["--waves", str(rules_path.parent), "--timeline", "se0_sm0_sl0_wv0", "--timeline-merge", "x"],
+                 ["--waves", str(rules_path.parent), "--timeline", "nowave"]):
+        saved = sys.argv
+        sys.argv = ["att_analyze.py", str(csv_path), "--stages", str(rules_path), *argv]
+        try:
+            att_analyze.main()
+        except SystemExit as exit_:
+            assert exit_.code == 2
+        else:
+            raise AssertionError(f"accepted {argv}")
+        finally:
+            sys.argv = saved
 
 
 def main() -> None:
