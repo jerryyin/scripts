@@ -25,6 +25,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                64-row tile with 4 or 8 warps)
   stage1_n128, stage2_n128     Petit's 32x128 stage-1 / stage-2 tiles (Kernels(n128=True) of
                                TOKENSPEED_PETIT_STAGE1_N128, Kernels(stage2_n128=True) of TOKENSPEED_PETIT_STAGE2_N128)
+  stage1_bf16                  Petit's stage 1 whose producer blocks quantize BF16 rows (Kernels(input_bf16=True)
+                               of TOKENSPEED_PETIT_FUSED_QUANT)
+  stage2_m64                   Petit's stage 2 pairing an expert's adjacent 32-row blocks (Kernels(stage2_m64=True)
+                               of TOKENSPEED_PETIT_STAGE2_M64)
   combine_residual             Petit's combine with the post add (MegaMoECombineResidual, TOKENSPEED_PETIT_FUSE_POST)
   trace_ping                   Petit's trace clock-alignment kernel (MegaMoETracePing; needs TOKENSPEED_PETIT_TRACE=1)
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
@@ -110,9 +114,10 @@ import sys
 import time
 from pathlib import Path
 
-KERNELS = ("stage1", "stage1_n128", "stage2", "stage2_n128", "combine", "combine_residual", "trace_ping",
-           "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected", "dsv41_dense_prefill")
-PETIT_KERNELS = KERNELS[:7]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
+KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage2", "stage2_n128", "stage2_m64", "combine",
+           "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected",
+           "dsv41_dense_prefill")
+PETIT_KERNELS = KERNELS[:9]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 
 
 def instructions(asm: str) -> list[str]:
@@ -196,17 +201,19 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     bf = lambda *s: torch.empty(*s, dtype=torch.bfloat16)  # noqa: E731
     t0 = time.time()
     if kernel.startswith("stage1"):
-        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True,
-                                   **({"n128": True} if kernel == "stage1_n128" else {}))
+        s1_kw = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True}}.get(kernel, {})
+        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True, **s1_kw)
         # a tree whose Stage1 reads the (live, padded) row pair (MegaMoELiveRows) takes it before Kernel
         live = (u8(64),) if "live_rows" in K.MegaMoEStage1.arg_names else ()
-        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, u8(64), u8(64), u8(64), *live, s1,
+        tokens = bf(4, hidden) if kernel == "stage1_bf16" else u8(64)  # stage1_bf16: the BF16 rows it quantizes
+        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64), *live, s1,
                                    num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
         ping = K.MegaMoETracePingKernel(adapter.Config)
         k = K.MegaMoETracePing.warmup(u8(64), 0, 0, 0, ping, num_warps=1, grid=(1,))
     elif kernel.startswith("stage2"):
-        _, s2, _ = adapter.Kernels(True, False, False, True, **({"stage2_n128": True} if kernel == "stage2_n128" else {}))
+        s2_kw = {"stage2_n128": {"stage2_n128": True}, "stage2_m64": {"stage2_m64": True}}.get(kernel, {})
+        _, s2, _ = adapter.Kernels(True, False, False, True, **s2_kw)
         k = K.MegaMoEStage2.warmup(u8(64), u8(64), None, u8(64), 0, s2, num_warps=s2.kNumWarps,
                                    enable_fp_fusion=False, grid=(s2.kStage2GridBlocks,))
     elif kernel == "combine_residual":
