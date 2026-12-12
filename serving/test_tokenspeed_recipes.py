@@ -21,6 +21,9 @@ no server, no TokenSpeed import.
 - RECIPE_LONG_PREFILL_TOKEN_THRESHOLD adds --long-prefill-token-threshold N and long_prefill_threshold=N after the
   other scheduler variants; unset or default, every layout's record is byte for byte the same; 0, a non-integer and N
   above the step budget are refused.
+- RECIPE_SHORT_PREFILL_AGING (with RECIPE_SHORT_PREFILL_FIRST=on) and RECIPE_PREFILL_INTERVAL_MIN_DECODING (with
+  RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS) add their flag and item right after their prerequisite's; unset or default,
+  every layout's record is byte for byte the same; without the prerequisite, bypass and a bad value are refused.
 - RECIPE_ENGRAM_HOST_TABLE=off drops --engram-host-table --engram-host-table-layout sharded and adds
   engram_host_table=off last, on the attention-DP layouts of at least four ranks; unset or on, every layout's record is
   byte for byte the same; off without attention DP or at DP2, and any other value, are refused.
@@ -1052,6 +1055,74 @@ class LongPrefillThresholdVariantTest(unittest.TestCase):
         for value in ("-1", "8k", "8192.0", "08192", "on"):
             cases.append(({"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": value},
                           f"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD={value}: expected 'default' or a positive integer"))
+        for env, says in cases:
+            assert_refused(self, petit, env, says)
+
+
+class SchedulerAgingAndMinDecodingVariantTest(unittest.TestCase):
+    """RECIPE_SHORT_PREFILL_AGING and RECIPE_PREFILL_INTERVAL_MIN_DECODING (the port's own scheduler variants; no
+    amd-tracking needed): unset or default changes no byte of any layout's record; wait-rounds or none with
+    RECIPE_SHORT_PREFILL_FIRST=on adds --short-prefill-aging X right after --enable-short-prefill-first and
+    short_prefill_aging=X right after short_prefill_first=on; N with RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS adds
+    --prefill-interval-min-decoding N right after --max-consecutive-prefill-rounds M and prefill_interval_min_decoding=N
+    right after its item; each without its prerequisite, bypass, and a bad value are refused."""
+
+    SHORT = {"RECIPE_SHORT_PREFILL_FIRST": "on"}
+    ROUNDS = {"RECIPE_PREFILL_DECODE_INTERVAL": "4", "RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS": "2"}
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in ({}, self.SHORT, self.ROUNDS):
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_SHORT_PREFILL_AGING": "default",
+                                              "RECIPE_PREFILL_INTERVAL_MIN_DECODING": "default"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def assert_inserted(self, base: dict, got: dict, after: list[str], flag: list[str], item_after: str,
+                        item: str) -> None:
+        at = next(i for i in range(len(base["argv"])) if base["argv"][i:i + len(after)] == after) + len(after)
+        self.assertEqual(got["argv"], base["argv"][:at] + flag + base["argv"][at:])
+        self.assertEqual(got["env"], base["env"])
+        key, _, value = item.partition("=")
+        self.assertEqual(got["variant"], {**base["variant"], key: value})
+        self.assertEqual(got["variant_id"], base["variant_id"].replace(item_after, f"{item_after},{item}"))
+
+    def test_aging_follows_short_prefill_first(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for aging in ("wait-rounds", "none"):
+                with self.subTest(layout=layout, aging=aging):
+                    base = record(print_argv(recipe, self.SHORT))
+                    got = record(print_argv(recipe, {**self.SHORT, "RECIPE_SHORT_PREFILL_AGING": aging}))
+                    self.assert_inserted(base, got, ["--enable-short-prefill-first"], ["--short-prefill-aging", aging],
+                                         "short_prefill_first=on", f"short_prefill_aging={aging}")
+
+    def test_min_decoding_follows_the_round_cap(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            with self.subTest(layout=layout):
+                base = record(print_argv(recipe, self.ROUNDS))
+                got = record(print_argv(recipe, {**self.ROUNDS, "RECIPE_PREFILL_INTERVAL_MIN_DECODING": "64"}))
+                self.assert_inserted(base, got, ["--max-consecutive-prefill-rounds", "2"],
+                                     ["--prefill-interval-min-decoding", "64"], "max_consecutive_prefill_rounds=2",
+                                     "prefill_interval_min_decoding=64")
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = [({"RECIPE_SHORT_PREFILL_AGING": "wait-rounds"},
+                  "RECIPE_SHORT_PREFILL_AGING=wait-rounds: needs RECIPE_SHORT_PREFILL_FIRST=on"),
+                 ({**self.SHORT, "RECIPE_SHORT_PREFILL_AGING": "bypass"},
+                  "RECIPE_SHORT_PREFILL_AGING=bypass: bypass is the server's default"),
+                 ({**self.SHORT, "RECIPE_SHORT_PREFILL_AGING": "aged"},
+                  "RECIPE_SHORT_PREFILL_AGING=aged: expected default, wait-rounds or none"),
+                 ({"RECIPE_PREFILL_DECODE_INTERVAL": "4", "RECIPE_PREFILL_INTERVAL_MIN_DECODING": "64"},
+                  "RECIPE_PREFILL_INTERVAL_MIN_DECODING=64: needs RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS")]
+        for value in ("0", "-1", "8k"):
+            cases.append(({**self.ROUNDS, "RECIPE_PREFILL_INTERVAL_MIN_DECODING": value},
+                          f"RECIPE_PREFILL_INTERVAL_MIN_DECODING={value}: expected 'default' or a positive integer"))
         for env, says in cases:
             assert_refused(self, petit, env, says)
 

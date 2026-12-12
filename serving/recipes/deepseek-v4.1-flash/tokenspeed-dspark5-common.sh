@@ -136,6 +136,12 @@
 #                          default 0 = unbounded): the most back-to-back prefill rounds an overdue prompt
 #                          may suspend the interval for; refused without RECIPE_PREFILL_DECODE_INTERVAL
 #                          (ServerArgs.validate)
+#   RECIPE_PREFILL_INTERVAL_MIN_DECODING default | N (toolkit port only) -> --prefill-interval-min-decoding N
+#                          (int, server default 0 = always owed): the decode interval is owed only while at least N
+#                          requests are ready to decode; below it the round cap still ends a run of prefill rounds
+#                          that hold a decode back. Refused without RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS (the server
+#                          refuses it without --max-consecutive-prefill-rounds, ServerArgs.validate). Named
+#                          prefill_interval_min_decoding=N after max_consecutive_prefill_rounds
 #   RECIPE_PREFILL_ATTEMPT_INTERVAL default | R, RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL default | R2 ->
 #                          --prefill-attempt-interval R --prefill-any-attempt-interval R2 (int, default
 #                          None = prefill planned every round): the attention-DP prefill-delay gate
@@ -150,6 +156,15 @@
 #   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
 #                          default False): new prompts with less uncached work first, with
 #                          oldest-request starvation protection
+#   RECIPE_SHORT_PREFILL_AGING default | wait-rounds | none (toolkit port only) -> --short-prefill-aging X
+#                          (server default bypass: the oldest prompt promoted after eight later admissions;
+#                          wait-rounds: from its fourth eligible prefill round a waiting prompt ranks at no more than
+#                          one chunk of work; none: no aging). Refused without RECIPE_SHORT_PREFILL_FIRST=on (the
+#                          server refuses aging without short-prefill-first scheduling, ServerArgs.validate); bypass
+#                          is refused as the server's default (leave the variable unset). The legacy
+#                          --enable-short-prefill-first is --prefill-scheduling-policy short-prefill-first
+#                          (tokenspeed-scheduler scheduler.cpp MakePrefillPolicy), so the policy flag has no variable
+#                          of its own. Named short_prefill_aging=X after short_prefill_first=on
 #   RECIPE_DECODE_LOG_INTERVAL default | N -> --decode-log-interval N (int, default 40): a decode
 #                          batch line every N decode rounds (diagnostic; the engine reads it as u64,
 #                          tokenspeed-engine/crates/ts-host BatchLogConfig decode_log_interval)
@@ -782,7 +797,7 @@ recipe_apply_scheduler_variant() {
   RECIPE_VARIANT_SCHED=()
   for name in RECIPE_PREFILL_DECODE_MIN_INTERVAL RECIPE_PREFILL_DECODE_INTERVAL \
     RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS RECIPE_PREFILL_ATTEMPT_INTERVAL \
-    RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL RECIPE_DECODE_LOG_INTERVAL; do
+    RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL RECIPE_DECODE_LOG_INTERVAL RECIPE_PREFILL_INTERVAL_MIN_DECODING; do
     recipe_positive_or_default "${name}" "${!name:-default}"
   done
   local min="${RECIPE_PREFILL_DECODE_MIN_INTERVAL:-default}"
@@ -791,6 +806,7 @@ recipe_apply_scheduler_variant() {
   local attempt="${RECIPE_PREFILL_ATTEMPT_INTERVAL:-default}"
   local any="${RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL:-default}"
   local logn="${RECIPE_DECODE_LOG_INTERVAL:-default}"
+  local mindec="${RECIPE_PREFILL_INTERVAL_MIN_DECODING:-default}" aging="${RECIPE_SHORT_PREFILL_AGING:-default}"
   case "${mixed}" in
     off) ;;
     on) flags+=(--enable-mixed-batch); RECIPE_VARIANT_SCHED+=("mixed_batch=on") ;;
@@ -811,6 +827,12 @@ recipe_apply_scheduler_variant() {
       recipe_die "RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS=${rounds}: needs RECIPE_PREFILL_DECODE_INTERVAL (the server refuses --max-consecutive-prefill-rounds without --prefill-decode-interval, server_args.py:3331)"
     flags+=(--max-consecutive-prefill-rounds "${rounds}")
     RECIPE_VARIANT_SCHED+=("max_consecutive_prefill_rounds=${rounds}")
+  fi
+  if [[ "${mindec}" != default ]]; then
+    [[ "${rounds}" != default ]] ||
+      recipe_die "RECIPE_PREFILL_INTERVAL_MIN_DECODING=${mindec}: needs RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS (the server refuses --prefill-interval-min-decoding without --max-consecutive-prefill-rounds, ServerArgs.validate)"
+    flags+=(--prefill-interval-min-decoding "${mindec}")
+    RECIPE_VARIANT_SCHED+=("prefill_interval_min_decoding=${mindec}")
   fi
   [[ "${attempt}" == default && "${any}" == default && "${single}" == off ]] || gate=1
   if ((gate)); then
@@ -833,6 +855,17 @@ recipe_apply_scheduler_variant() {
     flags+=(--enable-short-prefill-first)
     RECIPE_VARIANT_SCHED+=("short_prefill_first=on")
   fi
+  case "${aging}" in
+    default) ;;
+    wait-rounds | none)
+      [[ "${short}" == on ]] ||
+        recipe_die "RECIPE_SHORT_PREFILL_AGING=${aging}: needs RECIPE_SHORT_PREFILL_FIRST=on (the server refuses --short-prefill-aging without short-prefill-first scheduling, ServerArgs.validate)"
+      flags+=(--short-prefill-aging "${aging}")
+      RECIPE_VARIANT_SCHED+=("short_prefill_aging=${aging}")
+      ;;
+    bypass) recipe_die "RECIPE_SHORT_PREFILL_AGING=bypass: bypass is the server's default; leave the variable unset (default) instead" ;;
+    *) recipe_die "RECIPE_SHORT_PREFILL_AGING=${aging}: expected default, wait-rounds or none" ;;
+  esac
   if [[ "${logn}" != default ]]; then
     flags+=(--decode-log-interval "${logn}")
     RECIPE_VARIANT_SCHED+=("decode_log_interval=${logn}")
