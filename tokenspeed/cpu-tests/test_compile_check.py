@@ -201,13 +201,38 @@ def test_dsv41_dense_prefill_defaults_reach_the_compile(tmp_path, monkeypatch, c
     assert pcc.main(base) == 0
     assert pcc.main(base + ["--rows", "8192", "--heads", "16", "--width", "128", "--kv-rows", "2097152"]) == 0
     assert pcc.main(base + ["--kv-fp8"]) == 0
+    assert pcc.main(base + ["--kv-fp8", "--qo-rope"]) == 0
     assert seen == [("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096,
-                                                   "kv_fp8": False}),
+                                                   "kv_fp8": False, "qo_rope": False}),
                     ("dsv41_dense_prefill", None, {"rows": 8192, "heads": 16, "width": 128, "kv_rows": 2097152,
-                                                   "kv_fp8": False}),
+                                                   "kv_fp8": False, "qo_rope": False}),
                     ("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096,
-                                                   "kv_fp8": True})]
-    assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 3
+                                                   "kv_fp8": True, "qo_rope": False}),
+                    ("dsv41_dense_prefill", None, {"rows": 2560, "heads": 64, "width": 640, "kv_rows": 4096,
+                                                   "kv_fp8": True, "qo_rope": True})]
+    assert capsys.readouterr().out == "kernel=dsv41_dense_prefill\n" * 4
+
+
+def test_dsv41_fp8_and_rope_fusion_options(tmp_path, monkeypatch, capsys):
+    """--fp8 and --query-rope are modes of dsv41_selected's eight-wave grid kernel, --qo-rope of the E4M3 prefill;
+    each reaches the compile, and every other combination is refused."""
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["dsv41_selected", "--fp8"], ["dsv41_selected", "--waves", "--persistent", "--fp8"],
+                 ["dsv41_selected", "--query-rope"], ["dsv41_selected", "--waves", "--persistent", "--query-rope"],
+                 ["dsv41_dense_prefill", "--fp8"], ["dsv41_dense_prefill", "--query-rope"],
+                 ["dsv41_dense_prefill", "--qo-rope"], ["dsv41_selected", "--waves", "--qo-rope"],
+                 ["stage1", "--qo-rope"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+    seen = []
+
+    def fake_compile(ts_src, kernel, profile, mnk, config, selected, stage1_tile, ep, capacity, dense_prefill):
+        seen.append(selected)
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    assert pcc.main(base + ["dsv41_selected", "--waves", "--fp8", "--query-rope"]) == 0
+    assert pcc.main(base + ["dsv41_selected", "--waves"]) == 0
+    assert [(s["waves"], s["fp8"], s["query_rope"]) for s in seen] == [(True, True, True), (True, False, False)]
 
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
