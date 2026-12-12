@@ -35,6 +35,12 @@ dispatches per rank-step, total us, the duration distribution per dispatch (mean
 geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape; grid_wg_total the
 workgroups of every dispatch with a geometry and ns_per_wg their time per workgroup), sorted by total time (two
 engines' kernels side by side, e.g. the kernels that differ most between them).
+--stats-context REGEX (with --kernel-stats) splits the row of every symbol matching REGEX by the kernels launched
+before and after it on the same hardware queue in the step ("SYMBOL | prev=PREV | next=NEXT"; "-" at the step's
+start or end), so one symbol that serves several tensors (an in-place RoPE launched before the attention, before the
+indexer, after the output) gets one row per call site; --stats-step-mark REGEX (with --kernel-stats) splits every row by whether its step holds a kernel matching
+REGEX (" | step=marked" / " | step=unmarked", e.g. prefill-carrying against decode-only steps), and each row's
+dispatches_per_rank_step then counts only the rank-steps of its kind.
 --queue-stats writes queue_stats.csv: per rank, hardware queue (a rocprofv3 trace's Queue_Id; a Chrome trace's
 kernel args.stream, else 0) and category over the analysed steps, the dispatches and their total us, and adds a report section with each rank's
 queue count and, per category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one
@@ -367,6 +373,12 @@ def main():
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
+    ap.add_argument("--stats-context", metavar="REGEX",
+                    help="with --kernel-stats: split the rows of symbols matching REGEX by the previous and next "
+                         "kernels on the same hardware queue in the step ('SYMBOL | prev=PREV | next=NEXT')")
+    ap.add_argument("--stats-step-mark", metavar="REGEX",
+                    help="with --kernel-stats: split every row by whether its step holds a kernel matching REGEX "
+                         "(' | step=marked' / ' | step=unmarked'); dispatches per rank-step count that kind's steps")
     ap.add_argument("--queue-stats", action="store_true",
                     help="write queue_stats.csv: dispatches and us per rank, hardware queue and category")
     ap.add_argument("--kernel-lds", action="append", default=[], metavar="PATH",
@@ -379,8 +391,13 @@ def main():
     a.lds = kernel_lds(a.kernel_lds)
     if a.step_mode == "anchor" and not a.anchor:
         ap.error("--step-mode anchor needs --anchor")
+    if (a.stats_context or a.stats_step_mark) and not a.kernel_stats:
+        ap.error("--stats-context and --stats-step-mark split --kernel-stats rows: give --kernel-stats too")
     anchor_rx = re.compile(a.anchor) if a.anchor else None
     layer_rx = re.compile(a.layer_anchor) if a.layer_anchor else None
+    context_rx = re.compile(a.stats_context) if a.stats_context else None
+    mark_rx = re.compile(a.stats_step_mark) if a.stats_step_mark else None
+    mark_steps = {"marked": 0, "unmarked": 0}
     pats, default = load_categories(a.categories)
     cats = [c for c, _ in pats] + [default]
     os.makedirs(a.out, exist_ok=True)
@@ -421,12 +438,15 @@ def main():
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
             for idx, (t0, ks) in enumerate(steps):
+                keys = stats_keys(ks, context_rx, mark_rx) if a.kernel_stats else None
+                if a.kernel_stats and mark_rx:
+                    mark_steps["marked" if any(mark_rx.search(k[2]) for k in ks) else "unmarked"] += 1
                 gs = min(k[0] for k in ks)
                 ge = max(k[0] + k[1] for k in ks)
                 busy = busy_union([(k[0], k[0] + k[1]) for k in ks])
                 cat_t = defaultdict(float)
                 coll = []
-                for k in ks:
+                for ki, k in enumerate(ks):
                     c = categorize(k[2], pats, default, cache)
                     cat_t[c] += k[1]
                     kern_tot[rk][k[2]][0] += k[1]
@@ -436,7 +456,7 @@ def main():
                         q[0] += 1
                         q[1] += k[1]
                     if a.kernel_stats:
-                        e = kstats[k[2]]
+                        e = kstats[keys[ki]]
                         e["dur"].append(k[1])
                         e["ranks"].add(rk)
                         if geom(k):
@@ -530,7 +550,7 @@ def main():
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if a.kernel_stats:
         write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
-                           a.lds)
+                           a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))
     if a.queue_stats:
         L += write_queue_stats(os.path.join(a.out, "queue_stats.csv"), qstats, ranks, cats)
     if a.detail:
@@ -551,21 +571,52 @@ KERNEL_STATS_FIELDS = ["kernel", "ranks", "dispatches", "dispatches_per_rank_ste
                        "lds_static_bytes", "lds_bytes", "grid_wg_total", "ns_per_wg"]
 
 
-def write_kernel_stats(path, kstats, rank_steps, lds=None):
+def stats_keys(ks, context_rx, mark_rx):
+    """The --kernel-stats row key of each kernel of one step (ks): its symbol, with --stats-context REGEX the previous
+    and next kernels on its hardware queue for a symbol matching REGEX (" | prev=PREV | next=NEXT", "-" when it is
+    the queue's first or last in the step), with --stats-step-mark REGEX whether the step holds a kernel matching
+    that REGEX."""
+    order = sorted(range(len(ks)), key=lambda i: ks[i][0])
+    nxt, prv = {}, {}
+    last = {}
+    for i in order:
+        q = str(ks[i][3]) if len(ks[i]) > 3 else "0"
+        if q in last:
+            nxt[last[q]] = ks[i][2]
+            prv[i] = ks[last[q]][2]
+        last[q] = i
+    suffix = ""
+    if mark_rx:
+        suffix = " | step=" + ("marked" if any(mark_rx.search(k[2]) for k in ks) else "unmarked")
+    keys = []
+    for i, k in enumerate(ks):
+        key = k[2]
+        if context_rx and context_rx.search(k[2]):
+            key += " | prev=" + prv.get(i, "-") + " | next=" + nxt.get(i, "-")
+        keys.append(key + suffix)
+    return keys
+
+
+def write_kernel_stats(path, kstats, rank_steps, lds=None, mark_steps=None, suffixed=False):
     """--kernel-stats: per kernel symbol over the analysed steps of every rank (rank_steps = their number): dispatches,
     total and per-dispatch duration distribution, and the launch geometry (workgroups min/median/max; workgroup size,
     VGPRs and LDS of the most frequent geometry), sorted by total time; grid_wg_total sums the workgroups of every
     dispatch with a geometry and ns_per_wg is those dispatches' time per workgroup (e.g. ns per query token of a
-    kernel launching one workgroup a token)."""
+    kernel launching one workgroup a token). mark_steps ({"marked": n, "unmarked": n}, --stats-step-mark) replaces
+    rank_steps by the count of the row's step kind; suffixed (--stats-context or --stats-step-mark): a row's LDS is
+    its symbol's, the key before the first " | "."""
     rows = []
     for name, e in kstats.items():
+        if mark_steps is not None:
+            rank_steps = mark_steps["marked" if name.endswith(" | step=marked") else "unmarked"]
         d = sorted(e["dur"])
         wg = sorted(g[0] for g in e["geo"])
         top = max(set(e["geo"]), key=e["geo"].count) if e["geo"] else ()
         rows.append([name, len(e["ranks"]), len(d), f"{len(d) / max(1, rank_steps):.3f}", f"{sum(d):.1f}",
                      f"{sum(d) / len(d):.2f}", f"{pct(d, 0.1):.2f}", f"{pct(d, 0.5):.2f}", f"{pct(d, 0.9):.2f}",
                      f"{d[-1]:.2f}", wg[0] if wg else "", pct(wg, 0.5) if wg else "", wg[-1] if wg else "",
-                     top[1] if top else "", top[2] if top else "", top[5] if top else "", lds_of(name, lds),
+                     top[1] if top else "", top[2] if top else "", top[5] if top else "",
+                     lds_of(name.split(" | ", 1)[0] if suffixed else name, lds),
                      sum(wg) if wg else "", f"{1000 * e['geo_us'] / sum(wg):.2f}" if wg and sum(wg) else ""])
     rows.sort(key=lambda r: -float(r[4]))
     with open(path, "w", newline="") as f:

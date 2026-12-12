@@ -64,7 +64,14 @@ profiling/
   distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
   VGPRs, LDS; `grid_wg_total` the workgroups of every dispatch with a geometry and `ns_per_wg` their time per
   workgroup, e.g. ns per query token of a kernel launching one workgroup a token), sorted by total time: two
-  engines' kernels side by side. `--queue-stats` writes `queue_stats.csv`
+  engines' kernels side by side. With it, `--stats-context REGEX` splits the row of every symbol matching REGEX
+  by the kernels before and after it on the same hardware queue in the step (`SYMBOL | prev=PREV | next=NEXT`,
+  `-` at the queue's first or last kernel of the step), so one symbol that serves several tensors (an in-place
+  RoPE before the attention, before the indexer, after the output) gets a row per call site, and
+  `--stats-step-mark REGEX` splits every row by whether its step holds a kernel matching REGEX (` | step=marked` /
+  ` | step=unmarked`, e.g. prefill-carrying against decode-only steps), each row's `dispatches_per_rank_step`
+  then counting only the rank-steps of its kind (r3-rope, dsv41-mi355-dep8-top3 round 0003); a split row's
+  `lds_bytes` is its symbol's. `--queue-stats` writes `queue_stats.csv`
   (per rank, hardware queue and category over the analysed steps: dispatches and total us; the queue is rocprofv3's
   `Queue_Id`, a Chrome trace's kernel `args.stream`) and a report section with each rank's queue count and, per
   category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one hardware queue or
