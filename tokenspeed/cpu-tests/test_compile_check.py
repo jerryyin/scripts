@@ -288,6 +288,59 @@ def test_dsv41_selected_reports_the_work_lists_list_kernel(tmp_path, monkeypatch
     assert info["name"] == "gluon_dsv41_selected_attention_gfx950" and info["grid"] == "6x1"
 
 
+FAKE_SELECTED_E4M3 = """\
+_E4M3_ROW_BYTES = 512
+gluon_dsv41_selected_attention_waves_gfx950 = None
+gluon_dsv41_selected_attention_gfx950 = None
+seen_widths = []
+
+
+def launch_gluon_dsv41_selected_attention_gfx950(q, swa, swa_slots, swa_lens, glob, *args, waves=None, **kwargs):
+    assert q.is_cuda  # the tool's CPU tensors pass the device check
+    seen_widths.append((swa.shape[2], None if glob is None else glob.shape[2]))
+    if swa.shape[2] == _E4M3_ROW_BYTES or waves:  # E4M3 rows: the FP8 mode in place
+        gluon_dsv41_selected_attention_waves_gfx950[(q.shape[0],)](q)
+    else:
+        gluon_dsv41_selected_attention_gfx950[(q.shape[0], 1)](q)
+"""
+
+
+def test_dsv41_selected_kv_e4m3(tmp_path, monkeypatch):
+    """--kv-e4m3 hands the launcher 512-byte rows in both caches (528 / 288 without it) and the line says kv=e4m3; a
+    tree without _E4M3_ROW_BYTES is refused; the option is dsv41_selected's only."""
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "dsv41_dense_prefill", "--kv-e4m3"])
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "selected.py").write_text(FAKE_SELECTED_E4M3)
+    (pkg / "selected_waves.py").write_text("")
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096))
+    sel = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected")
+    for n in ("waves_", ""):
+        setattr(sel, f"gluon_dsv41_selected_attention_{n}gfx950", Kernel())
+    _, info = pcc._compile_dsv41_selected(rows=705, heads=64, kv_e4m3=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and info["grid"] == "705"
+    assert info["kv"] == "e4m3" and sel.seen_widths[-1] == (512, 512)
+    _, info = pcc._compile_dsv41_selected(rows=128, heads=64, kv_e4m3=True, has_global=False)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and sel.seen_widths[-1] == (512, None)
+    _, info = pcc._compile_dsv41_selected(rows=6, heads=64)
+    assert info["name"] == "gluon_dsv41_selected_attention_gfx950" and "kv" not in info
+    assert sel.seen_widths[-1] == (528, 288)
+    del sel._E4M3_ROW_BYTES
+    with pytest.raises(SystemExit, match="_E4M3_ROW_BYTES"):
+        pcc._compile_dsv41_selected(rows=6, heads=64, kv_e4m3=True)
+
+
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
 
