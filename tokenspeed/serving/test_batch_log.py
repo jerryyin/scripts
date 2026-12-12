@@ -1729,6 +1729,8 @@ def test_ttft_parts_splits_each_request_at_the_gate_openings_with_spans() -> Non
         ("S1", "0"): ("0", "session"), ("S2", "0"): ("1", "round"), ("S3", "0"): ("0", "round"), ("S1", "1"): ("0", "round"),
         ("S4", "0"): ("1", "round")}
     assert rows[("S2", "0")]["chunks"] == "2" and rows[("S1", "0")]["chunks"] == "1"
+    assert (float(rows[("S2", "0")]["chunk_span"]), float(rows[("S2", "0")]["last_to_token"])) == (2.0, 1.0)
+    assert (float(r["chunk_span"]), float(r["last_to_token"])) == (0.0, 1.0)
     assert res["tail"]["n"] == 1 and res["tail"]["composition"]["rank"]["0"] == {
         "all": 3, "tail": 1, "tail_rate": 1 / 3, "share_of_all": 0.6, "share_of_tail": 1.0}
     assert res["parts"]["behind"]["tail"]["p50"] == 2.0 and res["parts"]["to_open"]["tail"]["p50"] == 0.5

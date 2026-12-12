@@ -3856,7 +3856,8 @@ TTFT_PARTS_RULE = (
     "prefill = first token - first chunk (span first_token, else AIPerf start + TTFT); post = AIPerf start + TTFT - "
     "the span's first_token (stream to the client; 0 without spans); pre + to_open + behind + prefill + post = TTFT. "
     "passed = prefill rounds in [accepted, first chunk) on which the request's rank extended other rows; chunks = "
-    "the rank's Prefill/Mix lines in [first chunk, prefill_done) (the rounds its prompt took). Tail: TTFT at or above "
+    "the rank's Prefill/Mix lines in [first chunk, prefill_done) (the rounds its prompt took), prefill = chunk_span (first "
+    "to last of those lines) + last_to_token (the last chunk's dispatch to the first token). Tail: TTFT at or above "
     "the --tail-q quantile (linear, numerics/range_compare.py percentile)")
 RANK_JOIN_RULE = (
     "each request's attention-DP rank: a span's scheduled time names its first-chunk round; in that round each "
@@ -3874,7 +3875,8 @@ FIRST_CHUNK_ESTIMATE_RULE = (
 TTFT_NEW_TOKEN_EDGES = (0, 1024, 8192, 32768, 131072)
 TTFT_CHUNK_EDGES = (1, 2, 3, 5, 9)
 TTFT_QUEUE_EDGES = (0, 10, 25, 50, 100)
-TTFT_PART_KEYS = ("ttft", "queue", "pre", "to_open", "behind", "prefill", "post", "passed", "chunks")
+TTFT_PART_KEYS = ("ttft", "queue", "pre", "to_open", "behind", "prefill", "chunk_span", "last_to_token", "post", "passed",
+                  "chunks")
 
 
 def span_events(path):
@@ -4068,6 +4070,7 @@ def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0,
         first_open = cts[i] if i < len(cts) else None
         if fc is None:
             r["queue"] = r["to_open"] = r["behind"] = r["prefill"] = r["passed"] = r["chunks"] = None
+            r["chunk_span"] = r["last_to_token"] = None
             continue
         r["queue"] = fc - r["start"]
         if first_open is None or fc < first_open:
@@ -4079,9 +4082,13 @@ def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0,
             ts_k = rank_pm[k]
             r["passed"] = bisect.bisect_left(ts_k, fc - 0.002) - bisect.bisect_left(ts_k, acc)
             end = r["prefill_done"] if r["prefill_done"] is not None else ft
-            r["chunks"] = bisect.bisect_left(ts_k, end) - bisect.bisect_left(ts_k, fc - 0.002)
+            hi = bisect.bisect_left(ts_k, end)
+            r["chunks"] = hi - bisect.bisect_left(ts_k, fc - 0.002)
+            last = ts_k[hi - 1] if r["chunks"] > 0 else None
+            r["chunk_span"] = None if last is None else max(0.0, last - fc)
+            r["last_to_token"] = None if last is None else ft - last
         else:
-            r["passed"] = r["chunks"] = None
+            r["passed"] = r["chunks"] = r["chunk_span"] = r["last_to_token"] = None
     thr = percentile([r["ttft"] for r in counted], tail_q)
     tail = [r for r in counted if r["ttft"] >= thr]
     parts = {key: {"all": _q_stats([r.get(key) for r in counted]), "tail": _q_stats([r.get(key) for r in tail])}
@@ -4201,7 +4208,8 @@ def render_ttft_parts(res):
 
 
 TTFT_ROW_FIELDS = ("rid", "cid", "conversation_id", "turn_index", "agent_depth", "class", "start", "accepted", "first_chunk",
-                   "prefill_done", "first_token_server", "ttft", "queue", "pre", "to_open", "behind", "prefill", "post",
+                   "prefill_done", "first_token_server", "ttft", "queue", "pre", "to_open", "behind", "prefill", "chunk_span",
+                   "last_to_token", "post",
                    "passed", "chunks", "prompt", "cached", "new", "rank", "rank_source", "rank_queue", "rank_running", "bin")
 
 
