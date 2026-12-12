@@ -120,7 +120,12 @@ and the printed `name=` says which kernel was compiled (the eight-wave one also 
 does not admit the shape). `--waves --persistent` compiles that kernel's persistent work-list mode
 (`gluon_dsv41_selected_attention_persistent_gfx950`, the launch with `persistent=True` too, a 256-program grid) on a tree
 whose `selected.py` has `use_selected_persistent` (an opt-in not on the campaign branch at `f7dfbf6b`; a tree without it
-says so and exits; `--persistent` alone is refused). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+says so and exits; `--persistent` alone is refused). `--waves --fp8` compiles the eight-wave kernel's FP8 operand
+mode (the launch with `fp8=True`, on a tree whose `selected.py` has `use_selected_fp8`; `TOKENSPEED_DSV41_SELECTED_FP8=1`
+selects it as well; refused with `--persistent`), and `--waves --query-rope` the launch with `query_cos_sin` (a
+64-dim forward table: the kernel rotates the query's RoPE tail in its prologue, `TOKENSPEED_DSV41_FUSED_ATTN_ROPE`;
+a tree whose launcher lacks it says so and exits; the line adds `fp8=True` / `query_rope=True`) (r3-rope,
+dsv41-mi355-dep8-top3 round 0003). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
 `launch_gluon_dsv41_dense_prefill_gfx950` (legacy: `launch_gluon_dsv4_prefill_gfx950`) launches it at `--rows R`
@@ -132,7 +137,9 @@ or 128 heads above width 128 the sparse kernel's K64 tile up to 256 workgroups, 
 as `dsv41_selected`. `--kv-fp8` makes the workspace E4M3, which a tree with `attention/dsv41/dense_prefill_fp8.py`
 (the opt-in FP8-dot prefill, TokenSpeed `9a7eded27` on the campaign branch) hands to
 `gluon_dsv41_dense_prefill_fp8_kernel` (64 or 128 heads; the line adds `kv_dtype=fp8`); a tree without it says so
-and exits.
+and exits. `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call launches it (positions and the 64-dim
+query and output tables: the query rotated in the prologue, the output rotated back in the epilogue; a tree whose
+`gluon_dsv41_dense_prefill_fp8_gfx950` lacks `rotate_output` says so and exits; the line adds `qo_rope=True`).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
