@@ -234,6 +234,60 @@ def test_dsv41_fp8_and_rope_fusion_options(tmp_path, monkeypatch, capsys):
     assert pcc.main(base + ["dsv41_selected", "--waves"]) == 0
     assert [(s["waves"], s["fp8"], s["query_rope"]) for s in seen] == [(True, True, True), (True, False, False)]
 
+FAKE_SELECTED_LIST = """\
+gluon_dsv41_selected_attention_plan_gfx950 = None
+gluon_dsv41_selected_attention_list_gfx950 = None
+gluon_dsv41_selected_attention_tail_reduce_gfx950 = None
+gluon_dsv41_selected_attention_gfx950 = None
+
+
+def launch_gluon_dsv41_selected_attention_gfx950(q, *args, waves=None, **kwargs):
+    assert q.is_cuda  # the tool's CPU tensors pass the device check
+    if waves:  # the FP8 mode's work list: the plan, the list kernel, the tail reduce
+        gluon_dsv41_selected_attention_plan_gfx950[(1,)](q)
+        gluon_dsv41_selected_attention_list_gfx950[(256,)](q)
+        gluon_dsv41_selected_attention_tail_reduce_gfx950[(q.shape[0],)](q)
+    else:
+        gluon_dsv41_selected_attention_gfx950[(q.shape[0], 1)](q)
+"""
+
+
+def test_dsv41_selected_reports_the_work_lists_list_kernel(tmp_path, monkeypatch):
+    """A launch that runs the work list's plan kernel, list kernel and tail reduce (r3-attn-2b's
+    TOKENSPEED_DSV41_SELECTED_LIST=1 tree) reports the list kernel, neither the plan nor the reduce; a launch of
+    one kernel reports it as before; the tree's kernels are restored afterwards."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "selected.py").write_text(FAKE_SELECTED_LIST)
+    (pkg / "selected_waves.py").write_text("")
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    warmed = []
+
+    class Kernel:
+        def __init__(self, name):
+            self.name = name
+
+        def warmup(self, *args, grid, **kwargs):
+            warmed.append((self.name, grid))
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096))
+    sel = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected")
+    kernels = {n: Kernel(n) for n in ("plan", "list", "tail_reduce", "")}
+    for n, k in kernels.items():
+        setattr(sel, "gluon_dsv41_selected_attention_" + (n + "_" if n else "") + "gfx950", k)
+    _, info = pcc._compile_dsv41_selected(rows=6, heads=64, waves=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_list_gfx950" and info["grid"] == "256"
+    assert warmed == [("plan", (1,)), ("list", (256,)), ("tail_reduce", (6,))] and info["lds_bytes"] == 4096
+    assert sel.gluon_dsv41_selected_attention_list_gfx950 is kernels["list"]
+    _, info = pcc._compile_dsv41_selected(rows=6, heads=64)
+    assert info["name"] == "gluon_dsv41_selected_attention_gfx950" and info["grid"] == "6x1"
+
+
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
 
