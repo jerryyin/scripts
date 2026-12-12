@@ -226,6 +226,25 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `#queue-req`, present requests (`#running-req + #queue-req`) and `#running-req`, first chunks with a prefix hit
   and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix round, `#new-token` less
   `--verify-rows` per decode row, the `rounds` mode's decode rows and prompt tokens). Markdown, or JSON with `--json`.
+- `itl-budget [LOG --window START,END] [--aiperf PROFILE_EXPORT] [--acceptance A] [--verify-rows 6] [--stall-ms 1000]
+  [--host-factor 2] [--long-gap-ms 250] [--fit-max-ms 3000] [--fit-bin 4096] [--predict-tokens 8192,16384,32768]
+  [--scale-gaps LABEL=DECODE:MIXED] [--scale-from LABEL=JSON[:decode|:mixed]] [--json] [--out-json PATH]`
+  (`itl_budget`, `ITL_BUDGET_RULE`; a log written with `--decode-log-interval 1`) is the inter-token latency a decoding
+  request sees as a budget of attention-DP rounds (`dp_rounds`, each timed at `ROUND_LAG`): decode-only and mixed
+  (any rank extends) rounds per second, p10/p50/p90/mean ms, seconds and window share; stalls of `--stall-ms` or more
+  and host gaps (decode-only rounds of `--host-factor` x their median or more, with the excess); per rank its
+  decode-only, peer-held (it decodes while a peer extends) and own-extend rounds, its own line-to-line gap in each (the
+  lockstep evidence, beside the dispatch spread within a round and the light and heavy ranks' own gaps in unbalanced
+  mixed rounds), its decode batch and the Decode lines' acceptance; the mixed-round time fitted on the largest rank's
+  prompt tokens and on the round's prompt tokens summed over ranks, binned, with predicted times at a step budget a
+  rank. The rebuilt mean ITL is the mean round over the acceptance (decode-only and mixed parts). With `--aiperf`, per
+  profiling request: its rounds in [start + TTFT, end), rebuilt ITL (their mean / acceptance) against AIPerf's
+  `inter_token_latency` (p50, p90, P90 interactivity = 1000 / p90 ms, InferenceX's definition), realized tokens and
+  chunks a round, Mix rounds a request; each `inter_chunk_latency` gap classed mixed when mixed rounds' run time covers
+  half of it, with its share of gaps and of decode time and ms a token; the no-Mix prediction (mixed gaps at the
+  decode median) and the what-ifs of `--scale-gaps` / `--scale-from` (another run's chunk-gap medians over this one's,
+  e.g. another build's or engine's); and `chunk_gaps` (gaps by length, `--long-gap-ms`). Without LOG, `--aiperf` alone
+  gives `chunk_gaps` for any engine (vLLM: no round lines). Test `test_itl_budget_rebuilds_the_itl_of_a_round_budget`.
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP

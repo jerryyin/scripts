@@ -2044,6 +2044,531 @@ def gate_main(argv):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# itl-budget: the inter-token latency a decoding request sees, as a budget of attention-DP rounds
+
+ITL_BUDGET_RULE = (
+    "Rounds are dp_rounds (every rank's lines paired within --peer-tol-ms, each timed at ROUND_LAG: round i runs from the "
+    "dispatch of round i+lag to that of round i+lag+1), over a log written with --decode-log-interval 1. A round is "
+    "mixed when any rank's line extends (Prefill/Mix), decode-only otherwise; a round of --stall-ms or more is also "
+    "counted as a stall, and a decode-only round of --host-factor x the decode-only median or more as a host gap (its "
+    "excess over the median is time outside the decode step). Per rank: own-extend rounds (its line is Prefill/Mix), "
+    "peer-held rounds (its line is Decode in a mixed round) and decode-only rounds, each at the round's time; its own "
+    "gap (its line of round i+lag+1 less its line of round i+lag) shows whether a rank that only decodes waits for a "
+    "peer's prefill. A decoding request gets ACCEPTANCE tokens a round, so the rebuilt ITL is the mean round over "
+    "ACCEPTANCE; per request (AIPerf profiling records without error and with an inter_token_latency) the rounds "
+    "dispatched in its decode window [start + TTFT, end) give its rebuilt ITL (their mean time / ACCEPTANCE), its "
+    "realized tokens a round ((OSL - 1) / rounds) and its Mix rounds. Each inter-chunk gap (inter_chunk_latency, "
+    "arrival times start + TTFT + cumulative gaps) is a mixed gap when mixed rounds' run time covers half of it or "
+    "more; its tokens are the request's (OSL - 1) / chunks. The no-Mix counterfactual (a prediction) replaces each "
+    "mixed gap by the decode gaps' median. The Mix-round fits are least squares of a mixed round's time (below "
+    "--fit-max-ms) on its largest rank's prompt tokens (#new-token less --verify-rows per decode row) and on the "
+    "prompt tokens summed over its ranks (the MoE exchange carries every rank's rows), each with its round-time bins.")
+
+
+def aiperf_chunk_records(export, phase="profiling"):
+    """AIPerf profile_export.jsonl records (aiperf_request_records with chunks) of `phase` without error that have a
+    start, an end and a time to first token, as {"start", "end" (epoch s), "ttft_s", "osl", "itl_ms" (None when absent:
+    OSL < 2), "icl_ms" ([] when absent)}, for itl_budget."""
+    return [{k: r[k] for k in ("start", "end", "ttft_s", "osl", "itl_ms", "icl_ms")}
+            for r in aiperf_request_records(export, chunks=True)
+            if r["phase"] == phase and not r["error"] and r["start"] and r["end"] and r["ttft_s"] is not None]
+
+
+def _stats_ms(xs):
+    """n, p10, median, p90, mean of xs (milliseconds already)."""
+    return {"n": len(xs), "p10": percentile(xs, .1), "p50": percentile(xs, .5), "p90": percentile(xs, .9),
+            "mean": (sum(xs) / len(xs)) if xs else None}
+
+
+def _line_fit(xs, ys):
+    """Least squares y = a + b x: a, b, r2, n (None when fewer than 3 points or no spread in x)."""
+    n = len(xs)
+    if n < 3:
+        return {"n": n, "a": None, "b": None, "r2": None}
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return {"n": n, "a": None, "b": None, "r2": None}
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    a = my - b * mx
+    ss = sum((y - my) ** 2 for y in ys)
+    res = sum((y - a - b * x) ** 2 for x, y in zip(xs, ys))
+    return {"n": n, "a": a, "b": b, "r2": (1 - res / ss) if ss else None}
+
+
+def chunk_gaps(records, long_gap_ms=250.0):
+    """Any engine's per-request ITL from AIPerf records alone (aiperf_chunk_records), with each inter-chunk gap
+    classed by its length: long (>= long_gap_ms) or short. Per class: gaps, share of gaps and of decode time, p10 /
+    p50 / p90 ms; the requests with a long gap; and the short-only counterfactual (a prediction: each long gap replaced
+    by the short gaps' median) as per-request ITL p50 / p90 and P90 interactivity (1000 / p90 ITL ms)."""
+    measured, cls, per_req = [], {"long": [], "short": []}, []
+    tokens = 0.0
+    for r in records:
+        if r["itl_ms"] is None or r["osl"] < 2:
+            continue
+        measured.append(r["itl_ms"])
+        if r["icl_ms"]:
+            for g in r["icl_ms"]:
+                cls["long" if g >= long_gap_ms else "short"].append(g)
+            per_req.append((r["osl"] - 1, r["icl_ms"]))
+            tokens += r["osl"] - 1
+    smed = percentile(cls["short"], .5)
+    alt = [sum(g if g < long_gap_ms else smed for g in icl) / toks for toks, icl in per_req] if smed is not None else []
+    n = len(cls["long"]) + len(cls["short"])
+    tot = sum(cls["long"]) + sum(cls["short"])
+    return {"long_gap_ms": long_gap_ms, "requests": len(measured), "aiperf_itl_ms": _stats_ms(measured),
+            "aiperf_p90_interactivity": 1e3 / percentile(measured, .9) if measured else None,
+            "requests_with_long_gap": sum(1 for _, icl in per_req if any(g >= long_gap_ms for g in icl)),
+            "requests_with_chunks": len(per_req),
+            "pooled_itl_ms": tot / tokens if tokens else None,
+            "classes": {k: dict(_stats_ms(v), share_of_gaps=len(v) / n if n else None,
+                                share_of_decode_time=sum(v) / tot if tot else None,
+                                ms_per_token_of_all=sum(v) / tokens if tokens else None) for k, v in cls.items()},
+            "short_only_prediction_itl_ms": _stats_ms(alt),
+            "short_only_prediction_p90_interactivity": 1e3 / percentile(alt, .9) if alt else None}
+
+
+def render_chunk_gaps(cg, name=""):
+    f1 = lambda v, d=1: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    a, so = cg["aiperf_itl_ms"], cg["short_only_prediction_itl_ms"]
+    out = [f"## {name} chunk gaps (long >= {cg['long_gap_ms']:g} ms): requests {cg['requests']}, AIPerf ITL mean/p50/p90 "
+           f"{f1(a['mean'], 2)}/{f1(a['p50'], 2)}/{f1(a['p90'], 2)} ms (P90 interactivity "
+           f"{f1(cg['aiperf_p90_interactivity'], 2)}); requests with a long gap {cg['requests_with_long_gap']} of "
+           f"{cg['requests_with_chunks']}; short-only prediction {f1(so['mean'], 2)}/{f1(so['p50'], 2)}/{f1(so['p90'], 2)} "
+           f"ms ({f1(cg['short_only_prediction_p90_interactivity'], 2)})",
+           f"pooled ITL (all gaps / all tokens after the first chunk) {f1(cg['pooled_itl_ms'], 2)} ms",
+           "| gap class | n | share of gaps | share of decode time | p10 ms | p50 ms | p90 ms | mean ms | ms of pooled ITL |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for k, v in cg["classes"].items():
+        out.append(f"| {k} | {v['n']} | {f1(v['share_of_gaps'], 4)} | {f1(v['share_of_decode_time'], 4)} | {f1(v['p10'])} | "
+                   f"{f1(v['p50'])} | {f1(v['p90'])} | {f1(v['mean'])} | {f1(v['ms_per_token_of_all'], 2)} |")
+    return "\n".join(out)
+
+
+def itl_budget(events, start, end, records=None, acceptance=None, verify_rows=6, stall_ms=1000.0, host_factor=2.0,
+               peer_tol_s=0.02, lag=ROUND_LAG, fit_max_ms=3000.0, fit_bin=4096, predict_tokens=(8192, 16384, 32768),
+               long_gap_ms=250.0, scales=()):
+    """The round budget of [start, end) and the ITL it rebuilds (ITL_BUDGET_RULE). records: aiperf_chunk_records;
+    scales: (label, decode factor, mixed factor) what-ifs, each request's chunk gaps of a class times its factor (a
+    prediction at the same rounds and cadence, e.g. another build's round times over this one's);
+    with records also chunk_gaps (gaps classed by length, as for an engine without rounds)."""
+    import bisect
+    rounds = dp_rounds(events, peer_tol_s, lag)
+    starts = [r["ts"] for r in rounds]
+    sel = [i for i, r in enumerate(rounds) if start <= r["ts"] < end and r["ms"] is not None]
+    ranks = sorted({k for i in sel for k in rounds[i]["lines"]})
+    span = end - start
+    mixed = {i for i in sel if any(e["kind"] != "Decode" for e in rounds[i]["lines"].values())}
+    ms_of = {i: rounds[i]["ms"] for i in sel}
+    dec_ms = [ms_of[i] for i in sel if i not in mixed]
+    mix_ms = [ms_of[i] for i in sel if i in mixed]
+    dec_med = percentile(dec_ms, .5) or 0.0
+    covered = sum(ms_of.values()) / 1e3
+
+    def cls(ms_list):
+        s = sum(ms_list) / 1e3
+        return dict(_stats_ms(ms_list), per_s=len(ms_list) / span, s=s, share=s / span)
+
+    host = [m for m in dec_ms if m >= host_factor * dec_med]
+    budget = {"window_s": span, "rounds": len(sel), "rounds_per_s": len(sel) / span, "covered_s": covered,
+              "outside_rounds_s": span - covered, "mean_round_ms": 1e3 * covered / len(sel) if sel else None,
+              "decode_only": cls(dec_ms), "mixed": cls(mix_ms),
+              "stall": {"stall_ms": stall_ms,
+                        "mixed": {"n": sum(1 for m in mix_ms if m >= stall_ms),
+                                  "s": sum(m for m in mix_ms if m >= stall_ms) / 1e3},
+                        "decode_only": {"n": sum(1 for m in dec_ms if m >= stall_ms),
+                                        "s": sum(m for m in dec_ms if m >= stall_ms) / 1e3}},
+              "host_gaps": {"factor": host_factor, "decode_median_ms": dec_med, "n": len(host),
+                            "s": sum(host) / 1e3, "excess_s": sum(m - dec_med for m in host) / 1e3,
+                            "max_ms": max(host) if host else None}}
+    # lockstep: dispatch spread within a round and each rank's own gap
+    pos = {}
+    for i, r in enumerate(rounds):
+        for k, e in r["lines"].items():
+            pos[(k, i)] = e["ts"]
+    present = collections.Counter(len(rounds[i]["lines"]) for i in sel)
+    spread = {True: [], False: []}
+    own_spread = {True: [], False: []}
+    own = {k: {"decode-only": [], "peer-held": [], "own-extend": []} for k in ranks}
+    light_heavy = {"light": [], "heavy": [], "rounds": 0}
+    for i in sel:
+        L = rounds[i]["lines"]
+        m = i in mixed
+        spread[m].append(1e3 * (max(e["ts"] for e in L.values()) - min(e["ts"] for e in L.values())))
+        gaps = {}
+        for k in L:
+            a, b = pos.get((k, i + lag)), pos.get((k, i + lag + 1))
+            if a is not None and b is not None:
+                gaps[k] = 1e3 * (b - a)
+        if len(gaps) > 1:
+            own_spread[m].append(max(gaps.values()) - min(gaps.values()))
+        for k, e in L.items():
+            if k not in gaps:
+                continue
+            kind = "own-extend" if e["kind"] != "Decode" else ("peer-held" if m else "decode-only")
+            own[k][kind].append(gaps[k])
+        if m and len(L) == len(ranks):
+            toks = {k: line_prompt_tokens(e, verify_rows) for k, e in L.items()}
+            hi, lo = max(toks, key=toks.get), min(toks, key=toks.get)
+            if toks[lo] <= 0.25 * toks[hi] and hi in gaps and lo in gaps:
+                light_heavy["rounds"] += 1
+                light_heavy["light"].append(gaps[lo])
+                light_heavy["heavy"].append(gaps[hi])
+    lockstep = {"ranks_per_round": dict(sorted(present.items())),
+                "dispatch_spread_ms": {"mixed": _stats_ms(spread[True]), "decode_only": _stats_ms(spread[False])},
+                "own_gap_spread_ms": {"mixed": _stats_ms(own_spread[True]), "decode_only": _stats_ms(own_spread[False])},
+                "unbalanced_mixed_rounds": {"rounds": light_heavy["rounds"],
+                                            "light_rank_own_gap_ms": _stats_ms(light_heavy["light"]),
+                                            "heavy_rank_own_gap_ms": _stats_ms(light_heavy["heavy"])}}
+    # per rank
+    per_rank = {}
+    for k in ranks:
+        groups = {"decode-only": [], "peer-held": [], "own-extend": [], "absent": []}
+        running, mix_rows, acc = [], [], []
+        for i in sel:
+            e = rounds[i]["lines"].get(k)
+            if e is None:
+                groups["absent"].append(ms_of[i])
+                continue
+            groups["own-extend" if e["kind"] != "Decode" else ("peer-held" if i in mixed else "decode-only")].append(
+                ms_of[i])
+            if e["kind"] == "Decode":
+                running.append(e.get("running") or 0)
+                if e.get("avg_accept_len") and (e.get("running") or 0) > 0:
+                    acc.append((e["avg_accept_len"], e["running"]))
+            else:
+                mix_rows.append(line_decode_rows(e))
+        wsum = sum(w for _, w in acc)
+        per_rank[str(k)] = {
+            **{g: cls(v) for g, v in groups.items()},
+            "own_gap_ms": {g: _stats_ms(v) for g, v in own[k].items()},
+            "decode_batch": dict(_stats_ms([float(x) for x in running]), max=max(running) if running else None),
+            "mix_decode_rows": _stats_ms([float(x) for x in mix_rows]),
+            "decode_line_acceptance": (sum(a * w for a, w in acc) / wsum) if wsum else None}
+    # Mix-round time against prompt tokens
+    xs, xsum, ys = [], [], []
+    for i in sorted(mixed):
+        if ms_of[i] < fit_max_ms:
+            toks = [line_prompt_tokens(e, verify_rows) for e in rounds[i]["lines"].values()]
+            xs.append(max(toks))
+            xsum.append(sum(toks))
+            ys.append(ms_of[i])
+    nr = max(len(ranks), 1)
+    fit = {"fit_max_ms": fit_max_ms, "decode_only_median_ms": dec_med, "ranks": nr}
+    for key, xv, width in (("by_max", xs, fit_bin), ("by_sum", xsum, fit_bin * nr)):
+        f = _line_fit(xv, ys)
+        bins = collections.defaultdict(list)
+        for x, y in zip(xv, ys):
+            bins[int(x // width)].append(y)
+        f["x"] = ("the largest rank's prompt tokens in the round" if key == "by_max"
+                  else "the round's prompt tokens summed over its ranks")
+        f["bins"] = [{"lo": b * width, "hi": (b + 1) * width, **_stats_ms(v)} for b, v in sorted(bins.items())]
+        # a step budget of T tokens a rank with every rank full: T (by_max) or T x ranks (by_sum)
+        f["predicted_ms"] = {str(t): (f["a"] + f["b"] * t * (1 if key == "by_max" else nr)) if f["b"] is not None
+                             else None for t in predict_tokens}
+        fit[key] = f
+    res = {"rule": ITL_BUDGET_RULE, "window": [start, end], "ranks": ranks, "verify_rows": verify_rows,
+           "budget": budget, "lockstep": lockstep, "per_rank": per_rank, "mix_fit": fit}
+    if acceptance is None:
+        ws = [(v["decode_line_acceptance"], v["decode_batch"]["n"]) for v in per_rank.values()
+              if v["decode_line_acceptance"]]
+        acceptance = sum(a * n for a, n in ws) / sum(n for _, n in ws) if ws else None
+        acc_source = "Decode lines (running-weighted avg_accept_len)"
+    else:
+        acc_source = "given"
+    A = acceptance
+    itl = {"acceptance": A, "acceptance_source": acc_source}
+    if A:
+        n = len(sel) or 1
+        itl["rebuilt_mean_itl_ms"] = budget["mean_round_ms"] / A if budget["mean_round_ms"] else None
+        itl["rebuilt_parts_ms"] = {"decode_only": budget["decode_only"]["s"] * 1e3 / n / A,
+                                   "mixed": budget["mixed"]["s"] * 1e3 / n / A}
+        itl["rebuilt_no_mix_ms"] = dec_med / A
+    res["itl"] = itl
+    if records is None:
+        return res
+    # per request: rounds in the decode window
+    sel_ts = [starts[i] for i in sel]
+    sel_ms = [ms_of[i] for i in sel]
+    sel_mix = [1 if i in mixed else 0 for i in sel]
+    cum_ms, cum_mix = [0.0], [0]
+    for m, x in zip(sel_ms, sel_mix):
+        cum_ms.append(cum_ms[-1] + m)
+        cum_mix.append(cum_mix[-1] + x)
+    # mixed rounds' run time as a cumulative function of wall time (run interval [start i+lag, start i+lag+1))
+    knots_t, knots_v = [], []
+    acc_v = 0.0
+    for i in sorted(mixed):
+        j = i + lag
+        if j + 1 >= len(starts):
+            continue
+        a, b = starts[j], starts[j + 1]
+        if knots_t and a < knots_t[-1]:
+            a = knots_t[-1]
+        if b <= a:
+            continue
+        knots_t += [a, b]
+        knots_v += [acc_v, acc_v + (b - a)]
+        acc_v += b - a
+
+    def M(t):
+        p = bisect.bisect_right(knots_t, t)
+        if p == 0:
+            return 0.0
+        if p >= len(knots_t):
+            return knots_v[-1]
+        t0, t1, v0, v1 = knots_t[p - 1], knots_t[p], knots_v[p - 1], knots_v[p]
+        return v0 if t1 == t0 else v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+
+    measured, rebuilt, realized, chunks_per_round, mix_rounds, noplain = [], [], [], [], [], []
+    gaps = {"mixed": [], "decode": []}
+    tokens = {"mixed": 0.0, "decode": 0.0}
+    per_req_gaps = []
+    for r in records:
+        if r["itl_ms"] is None or r["osl"] < 2:
+            continue
+        t0, t1 = r["start"] + r["ttft_s"], r["end"]
+        lo, hi = bisect.bisect_left(sel_ts, t0), bisect.bisect_left(sel_ts, t1)
+        nr = hi - lo
+        measured.append(r["itl_ms"])
+        if nr > 0:
+            rebuilt.append((cum_ms[hi] - cum_ms[lo]) / nr / A if A else None)
+            mix_rounds.append(cum_mix[hi] - cum_mix[lo])
+            if nr >= 10:
+                realized.append((r["osl"] - 1) / nr)
+                if r["icl_ms"]:
+                    chunks_per_round.append(len(r["icl_ms"]) / nr)
+        icl = r["icl_ms"]
+        if not icl:
+            continue
+        tpc = (r["osl"] - 1) / len(icl)
+        t = t0
+        mine = []
+        for g in icl:
+            b = t + g / 1e3
+            kind = "mixed" if (M(b) - M(t)) >= 0.5 * (b - t) and b > t else "decode"
+            gaps[kind].append(g)
+            tokens[kind] += tpc
+            mine.append((kind, g))
+            t = b
+        per_req_gaps.append((r["osl"] - 1, mine))
+    dmed = percentile(gaps["decode"], .5)
+    mmed = percentile(gaps["mixed"], .5)
+    scales = [scale_factors(sc, dmed, mmed) for sc in scales]
+    scaled = {lab: [] for lab, _, _ in scales}
+    for toks, mine in per_req_gaps:
+        if dmed is not None:  # without a decode gap there is no decode median to put the mixed gaps at
+            noplain.append(sum(g if k == "decode" else dmed for k, g in mine) / toks)
+        for lab, fd, fm in scales:
+            scaled[lab].append(sum(g * (fd if k == "decode" else fm) for k, g in mine) / toks)
+    rebuilt = [x for x in rebuilt if x is not None]
+    nall = len(gaps["mixed"]) + len(gaps["decode"])
+    sall = sum(gaps["mixed"]) + sum(gaps["decode"])
+    itl.update({
+        "requests": len(measured),
+        "aiperf_itl_ms": _stats_ms(measured),
+        "aiperf_p90_interactivity": 1e3 / percentile(measured, .9) if measured else None,
+        "rebuilt_request_itl_ms": _stats_ms(rebuilt),
+        "rebuilt_p90_interactivity": 1e3 / percentile(rebuilt, .9) if rebuilt else None,
+        "realized_tokens_per_round": _stats_ms(realized),
+        "chunks_per_round": _stats_ms(chunks_per_round),
+        "mix_rounds_per_request": dict(_stats_ms([float(x) for x in mix_rounds]),
+                                       share_with_one_or_more=(sum(1 for x in mix_rounds if x) / len(mix_rounds))
+                                       if mix_rounds else None),
+        "chunk_gaps": {k: dict(_stats_ms(v), share_of_gaps=len(v) / nall if nall else None,
+                               share_of_decode_time=sum(v) / sall if sall else None,
+                               ms_per_token=(sum(v) / tokens[k]) if tokens[k] else None)
+                       for k, v in gaps.items()},
+        "no_mix_prediction_itl_ms": _stats_ms(noplain),
+        "no_mix_prediction_p90_interactivity": 1e3 / percentile(noplain, .9) if noplain else None})
+    itl["scaled_predictions"] = {lab: dict(_stats_ms(scaled[lab]), decode_factor=fd, mixed_factor=fm,
+                                           p90_interactivity=1e3 / percentile(scaled[lab], .9) if scaled[lab] else None)
+                                 for lab, fd, fm in scales}
+    res["chunk_gaps"] = chunk_gaps(records, long_gap_ms)
+    return res
+
+
+def render_itl_budget(res, name=""):
+    out = []
+    f1 = lambda v, d=1: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    b = res["budget"]
+    out.append(f"## {name} itl-budget: window {b['window_s']:.1f} s, {b['rounds']} rounds ({b['rounds_per_s']:.3f}/s), "
+               f"mean round {f1(b['mean_round_ms'])} ms, outside rounds {b['outside_rounds_s']:.2f} s")
+    out.append("| class | rounds | per s | p10 ms | p50 ms | p90 ms | mean ms | s | share of window |")
+    out.append("|---|---|---|---|---|---|---|---|---|")
+    for c in ("decode_only", "mixed"):
+        v = b[c]
+        out.append(f"| {c} | {v['n']} | {v['per_s']:.3f} | {f1(v['p10'])} | {f1(v['p50'])} | {f1(v['p90'])} | "
+                   f"{f1(v['mean'])} | {v['s']:.1f} | {v['share']:.4f} |")
+    st, hg = b["stall"], b["host_gaps"]
+    out.append(f"stalls >= {st['stall_ms']:g} ms: mixed {st['mixed']['n']} ({st['mixed']['s']:.1f} s), decode-only "
+               f"{st['decode_only']['n']} ({st['decode_only']['s']:.1f} s); host gaps (decode-only >= {hg['factor']:g} x "
+               f"{hg['decode_median_ms']:.1f} ms): {hg['n']} ({hg['s']:.1f} s, excess {hg['excess_s']:.1f} s, max "
+               f"{f1(hg['max_ms'])} ms)")
+    ls = res["lockstep"]
+    out.append(f"lockstep: ranks per round {ls['ranks_per_round']}; dispatch spread ms p50/p90 mixed "
+               f"{f1(ls['dispatch_spread_ms']['mixed']['p50'], 2)}/{f1(ls['dispatch_spread_ms']['mixed']['p90'], 2)}, "
+               f"decode-only {f1(ls['dispatch_spread_ms']['decode_only']['p50'], 2)}/"
+               f"{f1(ls['dispatch_spread_ms']['decode_only']['p90'], 2)}; own-gap spread across ranks ms p50/p90 mixed "
+               f"{f1(ls['own_gap_spread_ms']['mixed']['p50'], 2)}/{f1(ls['own_gap_spread_ms']['mixed']['p90'], 2)}, "
+               f"decode-only {f1(ls['own_gap_spread_ms']['decode_only']['p50'], 2)}/"
+               f"{f1(ls['own_gap_spread_ms']['decode_only']['p90'], 2)}")
+    ub = ls["unbalanced_mixed_rounds"]
+    out.append(f"unbalanced mixed rounds (lightest rank <= 1/4 of the heaviest's prompt tokens): {ub['rounds']}; own gap "
+               f"p50 light {f1(ub['light_rank_own_gap_ms']['p50'])} ms, heavy {f1(ub['heavy_rank_own_gap_ms']['p50'])} ms")
+    out.append("| rank | decode-only n / p50 / p90 ms / share | peer-held n / p50 ms / share | own-extend n / p50 / p90 ms "
+               "/ share | absent n | own gap p50 ms: decode-only / peer-held / own-extend | decode batch p50 / p90 / max "
+               "| Mix decode rows p50 | Decode-line acceptance |")
+    out.append("|---|---|---|---|---|---|---|---|---|")
+    for k, v in res["per_rank"].items():
+        d, p, o, g = v["decode-only"], v["peer-held"], v["own-extend"], v["own_gap_ms"]
+        db = v["decode_batch"]
+        out.append(f"| {k} | {d['n']} / {f1(d['p50'])} / {f1(d['p90'])} / {d['share']:.4f} | {p['n']} / {f1(p['p50'])} / "
+                   f"{p['share']:.4f} | {o['n']} / {f1(o['p50'])} / {f1(o['p90'])} / {o['share']:.4f} | "
+                   f"{v['absent']['n']} | {f1(g['decode-only']['p50'])} / {f1(g['peer-held']['p50'])} / "
+                   f"{f1(g['own-extend']['p50'])} | {f1(db['p50'], 0)} / {f1(db['p90'], 0)} / {db['max']} | "
+                   f"{f1(v['mix_decode_rows']['p50'], 0)} | {f1(v['decode_line_acceptance'], 3)} |")
+    ft = res["mix_fit"]
+    for key in ("by_max", "by_sum"):
+        f = ft[key]
+        slope = "-" if f["b"] is None else f"{f['b'] * 1e3:.3f}"
+        out.append(f"Mix-round fit {key} (rounds below {ft['fit_max_ms']:g} ms, x = {f['x']}): ms = {f1(f['a'])} + "
+                   f"{slope} us x tokens, R2 {f1(f['r2'], 3)}, n {f['n']}; predicted ms at a step budget a rank "
+                   f"(every rank full) {', '.join(f'{k}: {f1(v)}' for k, v in f['predicted_ms'].items())}; "
+                   f"decode-only median {f1(ft['decode_only_median_ms'])}")
+        out.append("| prompt tokens | rounds | p10 ms | p50 ms | p90 ms |")
+        out.append("|---|---|---|---|---|")
+        for x in f["bins"]:
+            out.append(f"| [{x['lo']}, {x['hi']}) | {x['n']} | {f1(x['p10'])} | {f1(x['p50'])} | {f1(x['p90'])} |")
+    it = res["itl"]
+    out.append(f"ITL: acceptance {f1(it['acceptance'], 4)} ({it['acceptance_source']}); rebuilt mean "
+               f"{f1(it.get('rebuilt_mean_itl_ms'), 2)} ms = decode-only {f1((it.get('rebuilt_parts_ms') or {}).get('decode_only'), 2)}"
+               f" + mixed {f1((it.get('rebuilt_parts_ms') or {}).get('mixed'), 2)}; decode-only median / acceptance "
+               f"{f1(it.get('rebuilt_no_mix_ms'), 2)} ms")
+    if "requests" in it:
+        a, r, n = it["aiperf_itl_ms"], it["rebuilt_request_itl_ms"], it["no_mix_prediction_itl_ms"]
+        out.append(f"requests {it['requests']}: AIPerf ITL mean/p50/p90 {f1(a['mean'], 2)}/{f1(a['p50'], 2)}/"
+                   f"{f1(a['p90'], 2)} ms (P90 interactivity {f1(it['aiperf_p90_interactivity'], 2)}); rebuilt "
+                   f"{f1(r['mean'], 2)}/{f1(r['p50'], 2)}/{f1(r['p90'], 2)} ms ({f1(it['rebuilt_p90_interactivity'], 2)}); "
+                   f"no-Mix prediction {f1(n['mean'], 2)}/{f1(n['p50'], 2)}/{f1(n['p90'], 2)} ms "
+                   f"({f1(it['no_mix_prediction_p90_interactivity'], 2)})")
+        rt, cr, mr = it["realized_tokens_per_round"], it["chunks_per_round"], it["mix_rounds_per_request"]
+        out.append(f"realized tokens a round p10/p50/p90 {f1(rt['p10'], 3)}/{f1(rt['p50'], 3)}/{f1(rt['p90'], 3)}; chunks a "
+                   f"round p50 {f1(cr['p50'], 3)}; Mix rounds a request mean/p50/p90 {f1(mr['mean'], 2)}/{f1(mr['p50'], 0)}/"
+                   f"{f1(mr['p90'], 0)}, share with one or more {f1(mr['share_with_one_or_more'], 4)}")
+        out.append("| chunk gap | n | share of gaps | share of decode time | p10 ms | p50 ms | p90 ms | ms a token |")
+        out.append("|---|---|---|---|---|---|---|---|")
+        for k, v in it["chunk_gaps"].items():
+            out.append(f"| {k} | {v['n']} | {f1(v['share_of_gaps'], 4)} | {f1(v['share_of_decode_time'], 4)} | "
+                       f"{f1(v['p10'])} | {f1(v['p50'])} | {f1(v['p90'])} | {f1(v['ms_per_token'], 2)} |")
+        for lab, v in (it.get("scaled_predictions") or {}).items():
+            out.append(f"prediction {lab} (decode gaps x {v['decode_factor']:g}, mixed gaps x {v['mixed_factor']:g}): ITL "
+                       f"mean/p50/p90 {f1(v['mean'], 2)}/{f1(v['p50'], 2)}/{f1(v['p90'], 2)} ms, P90 interactivity "
+                       f"{f1(v['p90_interactivity'], 2)}")
+    if "chunk_gaps" in res:
+        out.append(render_chunk_gaps(res["chunk_gaps"], name))
+    return "\n".join(out)
+
+
+def scale_factors(scale, decode_p50, mixed_p50):
+    """(label, decode factor, mixed factor) of a what-if: given as numbers, or from another run's JSON (`ref`: an
+    itl-budget JSON's chunk-gap medians, decode and mixed, or a chunk_gaps JSON's short and long medians) over this
+    window's chunk-gap medians; `which` "decode" scales the decode gaps only (mixed factor 1), "mixed" the mixed gaps
+    only (decode factor 1)."""
+    label, ref, which = scale
+    if not isinstance(ref, dict):
+        return scale
+    if "itl" in ref:
+        od, om = ref["itl"]["chunk_gaps"]["decode"]["p50"], ref["itl"]["chunk_gaps"]["mixed"]["p50"]
+    else:
+        od, om = ref["classes"]["short"]["p50"], ref["classes"]["long"]["p50"]
+    fd = 1.0 if which == "mixed" else od / decode_p50
+    fm = 1.0 if which == "decode" else om / mixed_p50
+    return label, fd, fm
+
+
+def parse_scale_gaps(ap, text):
+    """LABEL=DECODE:MIXED -> (label, decode factor, mixed factor); argparse error otherwise."""
+    label, _, f = text.partition("=")
+    try:
+        d, m = (float(x) for x in f.split(":"))
+    except ValueError:
+        ap.error(f"--scale-gaps {text!r}: expected LABEL=DECODE:MIXED")
+    if not label or d <= 0 or m <= 0:
+        ap.error(f"--scale-gaps {text!r}: expected LABEL=DECODE:MIXED with positive factors")
+    return label, d, m
+
+
+def parse_scale_from(ap, text):
+    """LABEL=JSON[:decode|:mixed] -> (label, the JSON, "decode", "mixed" or "both"); argparse error otherwise."""
+    import json
+    label, _, rest = text.partition("=")
+    path, which = rest, "both"
+    for suffix in (":decode", ":mixed"):
+        if rest.endswith(suffix):
+            path, which = rest[: -len(suffix)], suffix[1:]
+    if not label or not os.path.exists(path):
+        ap.error(f"--scale-from {text!r}: expected LABEL=JSON[:decode|:mixed] with an existing JSON")
+    with open(path) as fh:
+        return label, json.load(fh), which
+
+
+def itl_budget_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py itl-budget", description="the inter-token latency a decoding "
+                                 "request sees as a budget of attention-DP rounds (itl_budget, ITL_BUDGET_RULE)")
+    ap.add_argument("log", nargs="?", help="the TokenSpeed server log (written with --decode-log-interval 1); "
+                    "without it only --aiperf's chunk gaps (chunk_gaps), e.g. for an engine without round lines")
+    ap.add_argument("--window", help="START,END (ISO 8601; UTC without an offset); needed with LOG")
+    ap.add_argument("--aiperf", metavar="PROFILE_EXPORT", help="AIPerf profile_export.jsonl: per-request and per-chunk "
+                    "ITL against the rounds")
+    ap.add_argument("--long-gap-ms", type=float, default=250.0, help="chunk_gaps: a gap of this many ms or more is long")
+    ap.add_argument("--scale-gaps", action="append", default=[], metavar="LABEL=DECODE:MIXED",
+                    help="a what-if (prediction): each request's decode chunk gaps x DECODE and mixed ones x MIXED "
+                         "(repeatable)")
+    ap.add_argument("--scale-from", action="append", default=[], metavar="LABEL=JSON[:decode|:mixed]",
+                    help="a what-if (prediction) whose factors are another run's chunk-gap medians (an itl-budget "
+                         "--out-json: decode, mixed; a chunk-gaps-only --out-json: short, long) over this window's; "
+                         ":decode scales the decode gaps only, :mixed the mixed ones only (repeatable)")
+    ap.add_argument("--acceptance", type=float, help="tokens a decoding request gets a round (default: the Decode "
+                    "lines' running-weighted avg_accept_len)")
+    ap.add_argument("--verify-rows", type=int, default=6)
+    ap.add_argument("--stall-ms", type=float, default=1000.0)
+    ap.add_argument("--host-factor", type=float, default=2.0)
+    ap.add_argument("--peer-tol-ms", type=float, default=20.0)
+    ap.add_argument("--fit-max-ms", type=float, default=3000.0)
+    ap.add_argument("--fit-bin", type=int, default=4096)
+    ap.add_argument("--predict-tokens", default="8192,16384,32768")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--out-json")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    records = aiperf_chunk_records(a.aiperf) if a.aiperf else None
+    if a.log is None:
+        if records is None:
+            ap.error("give LOG --window, or --aiperf alone")
+        res = chunk_gaps(records, a.long_gap_ms)
+        text = render_chunk_gaps(res, a.name)
+    else:
+        if not a.window:
+            ap.error("LOG needs --window")
+        apply_record_time_zone(a, [a.log])
+        _, start, end = closed_window(ap, "itl=" + a.window)
+        res = itl_budget(engine_events(a, [a.log]), start, end, records, a.acceptance, a.verify_rows, a.stall_ms,
+                         a.host_factor, a.peer_tol_ms / 1e3, fit_max_ms=a.fit_max_ms, fit_bin=a.fit_bin,
+                         predict_tokens=tuple(int(x) for x in a.predict_tokens.split(",")), long_gap_ms=a.long_gap_ms,
+                         scales=tuple(parse_scale_gaps(ap, x) for x in a.scale_gaps)
+                         + tuple(parse_scale_from(ap, x) for x in a.scale_from))
+        text = render_itl_budget(res, a.name)
+    if a.out_json:
+        with open(a.out_json, "w") as fh:
+            json.dump(res, fh, indent=1)
+    print(json.dumps(res, indent=1) if a.json else text)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # memory: TokenSpeed's --memory-log records (execution/memory_delta.py)
 
 MEMORY_RECORD_RE = re.compile(r"(MemoryStep:|MemoryStatic:|MemoryWatchdog: dump|MemoryWatchdog: status)((?: \S+=\S*)+)")
@@ -3256,12 +3781,14 @@ POOL_GAUGES = ("kv_cache_resident_usage_perc", "num_resident_kv_tokens", "num_us
 POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
 
 
-def aiperf_request_records(export):
+def aiperf_request_records(export, chunks=False):
     """The one reader of an AIPerf profile_export.jsonl's records (e2e_decompose.aiperf_window takes its window from it), all
     phases, as {"x_request_id", "cid" (x_correlation_id, a session; subagents carry their own), "conversation_id",
     "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when absent), "error" (the record has one),
     "start" / "end" (epoch seconds, None when absent), "ttft_s" (time_to_first_token, None when absent), "isl"
-    (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order."""
+    (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order; with `chunks` also "osl"
+    (output_sequence_length, 0 when absent), "itl_ms" (inter_token_latency, None when absent: OSL < 2) and "icl_ms"
+    (inter_chunk_latency, [] when absent), for aiperf_chunk_records."""
     import json
     out = []
     with open(export) as fh:
@@ -3280,6 +3807,9 @@ def aiperf_request_records(export):
                         "end": md["request_end_ns"] / 1e9 if md.get("request_end_ns") else None,
                         "ttft_s": None if ttft is None else ttft / 1e3, "isl": val("input_sequence_length"),
                         "cache_read": val("usage_prompt_cache_read_tokens")})
+            if chunks:
+                out[-1].update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
+                                "icl_ms": val("inter_chunk_latency") or []})
     return out
 
 
@@ -4392,6 +4922,8 @@ if __name__ == "__main__":
         sys.exit(memory_main(sys.argv[2:]))
     if sys.argv[1:2] == ["gate"]:
         sys.exit(gate_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["itl-budget"]:
+        sys.exit(itl_budget_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-share"]:
         sys.exit(prefix_share_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-misses"]:

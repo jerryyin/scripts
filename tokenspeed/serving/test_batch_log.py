@@ -1695,12 +1695,6 @@ def test_memory_predict_utilization_refusals() -> None:
         assert done.returncode == 1 and "lacks t0_gib, utilization, graph_reserve_bytes" in done.stderr
 
 
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print("PASS", name)
-
 
 def _ttft_parts(name, spans=True):
     """ttft-parts --json over write_ttft_parts_hour (with or without its span file), and its --rows-out rows by (session, turn)."""
@@ -1769,3 +1763,92 @@ def test_ttft_parts_text_and_refusals() -> None:
     assert "| behind | 5 |" in text and "tail by rank" in text and "per bin of the window" in text
     assert "first chunk known for" not in text
     assert bad.returncode != 0 and "--tail-q" in bad.stderr
+
+
+def _itl_budget_fixture(tmp: Path):
+    """Two lockstep ranks, 20 rounds: decode-only rounds of 0.1 s and Mix rounds at 4, 9 and 14 (rank 0 extends 8,000,
+    4,000 and 12,000 #new-token with 10 decode rows; at round 9 rank 1 only decodes, a peer-held round) taking 1.0, 0.6
+    and 1.4 s. Lines are written at dispatch and round i runs from the dispatch of round i+1 to that of i+2
+    (ROUND_LAG). One AIPerf request decodes through rounds 0-15: its first chunk at the end of round 0, then one chunk
+    at the end of each later round, 53 tokens (52 after the first chunk over 15 gaps)."""
+    dur = {4: 1.0, 9: 0.6, 14: 1.4}
+    tokens = {4: 8000, 9: 4000, 14: 12000}
+    t = [T, T + 0.1]
+    for i in range(1, 21):
+        t.append(t[-1] + dur.get(i - 1, 0.1))
+    lines = []
+    for i in range(20):
+        for rank in (0, 1):
+            if i in dur and (rank == 0 or i != 9):
+                lines.append(batch(t[i] + 0.0005 * rank, "Mix", rank, new_seq=1, new_token=tokens[i] + 60,
+                                   running_req=11, queue_req=2))
+            else:
+                lines.append(batch(t[i] + 0.0005 * rank, "Decode", rank, running_req=10, queue_req=0, acc=3.5))
+    log = tmp / "server.stderr.log"
+    log.write_text("".join(lines))
+    gaps = [1e3 * dur.get(i, 0.1) for i in range(1, 16)]
+    first = t[2] + 0.005
+    start = T - 0.5
+    rec = {"metadata": {"benchmark_phase": "profiling", "request_start_ns": int(start * 1e9),
+                        "request_end_ns": int((first + sum(gaps) / 1e3) * 1e9)},
+           "metrics": {"time_to_first_token": {"value": (first - start) * 1e3}, "output_sequence_length": {"value": 53},
+                       "inter_token_latency": {"value": sum(gaps) / 52}, "inter_chunk_latency": {"value": gaps}}}
+    warm = dict(rec, metadata=dict(rec["metadata"], benchmark_phase="warmup"))
+    export = tmp / "profile_export.jsonl"
+    export.write_text(json.dumps(warm) + "\n" + json.dumps(rec) + "\n")
+    return log, export, t
+
+
+def test_itl_budget_rebuilds_the_itl_of_a_round_budget() -> None:
+    """The round budget (decode-only and Mix rounds, per-rank own-extend and peer-held rounds, lockstep own gaps), the
+    Mix-round fit (0.1 ms a prompt token over 200 ms), the rebuilt ITL (mean round / acceptance) and the request's
+    chunk gaps: 3 mixed of 1.0, 0.6, 1.4 s and 12 decode of 0.1 s over 52 tokens; the no-Mix prediction puts each
+    mixed gap at the decode median; a what-if halves every gap; the CLI's chunk-gaps-only mode reads the export alone."""
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        events = batch_log.parse_lines(open(log).read().splitlines(True))
+        records = batch_log.aiperf_chunk_records(str(export))
+        assert len(records) == 1 and records[0]["osl"] == 53 and len(records[0]["icl_ms"]) == 15  # warm-up left out
+        assert "icl_ms" not in batch_log.aiperf_request_records(str(export))[0]  # the reader's default rows unchanged
+        res = batch_log.itl_budget(events, T, t[18], records, acceptance=3.5, scales=(("half", 0.5, 0.5),))
+        b = res["budget"]
+        assert b["rounds"] == 18 and b["mixed"]["n"] == 3 and b["decode_only"]["n"] == 15
+        assert abs(b["mixed"]["p50"] - 1000) < 1 and abs(b["decode_only"]["p50"] - 100) < 1
+        assert abs(b["mean_round_ms"] - (15 * 100 + 3000) / 18) < 1
+        r0, r1 = res["per_rank"]["0"], res["per_rank"]["1"]
+        assert r0["own-extend"]["n"] == 3 and r1["own-extend"]["n"] == 2 and r1["peer-held"]["n"] == 1
+        assert abs(r1["own_gap_ms"]["peer-held"]["p50"] - 600) < 1  # rank 1 decodes alone yet waits rank 0's round
+        assert res["lockstep"]["ranks_per_round"] == {2: 18}
+        f = res["mix_fit"]["by_max"]
+        assert abs(f["b"] - 0.1) < 1e-3 and abs(f["a"] - 200) < 0.5 and f["r2"] > 0.999
+        it = res["itl"]
+        assert abs(it["rebuilt_mean_itl_ms"] - b["mean_round_ms"] / 3.5) < 1e-6
+        assert it["requests"] == 1 and abs(it["aiperf_itl_ms"]["p50"] - 4200 / 52) < 1e-6
+        g = it["chunk_gaps"]
+        assert g["mixed"]["n"] == 3 and g["decode"]["n"] == 12
+        assert abs(g["mixed"]["share_of_decode_time"] - 3000 / 4200) < 1e-9
+        assert abs(it["no_mix_prediction_itl_ms"]["p50"] - 1500 / 52) < 1e-6
+        assert abs(it["scaled_predictions"]["half"]["p50"] - 2100 / 52) < 1e-6
+        assert it["mix_rounds_per_request"]["p50"] == 3 and abs(it["chunks_per_round"]["p50"] - 1.0) < 0.1
+        cg = res["chunk_gaps"]
+        assert cg["classes"]["long"]["n"] == 3 and abs(cg["pooled_itl_ms"] - 4200 / 52) < 1e-6
+        ref = {"classes": {"short": {"p50": 50.0}, "long": {"p50": 500.0}}}
+        lab, fd, fm = batch_log.scale_factors(("ref", ref, "decode"), 100.0, 1000.0)
+        assert (lab, fd, fm) == ("ref", 0.5, 1.0)
+        assert batch_log.scale_factors(("ref", ref, "mixed"), 100.0, 1000.0) == ("ref", 1.0, 0.5)
+        assert batch_log.scale_factors(("ref", ref, "both"), 100.0, 1000.0) == ("ref", 0.5, 0.5)
+        cli = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", "--aiperf", str(export),
+                              "--long-gap-ms", "250", "--json"], capture_output=True, text=True, check=True)
+        only = json.loads(cli.stdout)
+        assert only["classes"]["long"]["n"] == 3 and only["requests"] == 1
+        full = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window",
+                               f"{ts(T)},{ts(t[18])}", "--aiperf", str(export), "--acceptance", "3.5",
+                               "--scale-gaps", "half=0.5:0.5"], capture_output=True, text=True, check=True).stdout
+        assert "prediction half" in full and "| mixed | 3 |" in full
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("PASS", name)
