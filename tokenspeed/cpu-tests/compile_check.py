@@ -8,7 +8,7 @@ resources and instruction mix per source region.
                            [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128 only)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
-                           [--query-rope]   (dsv41_selected only)
+                           [--query-rope] [--kv-e4m3]   (dsv41_selected only)
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope]]
                            (dsv41_dense_prefill only)
   compile_check.py compare A.s B.s
@@ -48,7 +48,11 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                grid 256) where the tree has it; --fp8 with it: the kernel's FP8 operand mode
                                (launched with fp8=True, where the launcher takes it); --query-rope: the launch with
                                query_cos_sin (a 64-dim forward table), the kernel rotating the query's RoPE tail in
-                               its prologue (TOKENSPEED_DSV41_FUSED_ATTN_ROPE) where the tree has it
+                               its prologue (TOKENSPEED_DSV41_FUSED_ATTN_ROPE) where the tree has it; --kv-e4m3: both
+                               caches of 512-byte E4M3 rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format), which
+                               a tree with that format (selected.py's _E4M3_ROW_BYTES) reads in the eight-wave
+                               kernel's FP8 mode in place whatever --waves/--fp8 say (a tree without it: the tool
+                               says so and exits)
   dsv41_dense_prefill          not MoE: the gfx950 DeepSeek V4.1 dense-workspace prefill attention
                                (attention/dsv41/dense_prefill.py; in a tree before upstream #4211, 072033cca, the same
                                kernels under the legacy attention/dsv4/prefill.py and sparse_prefill.py names, as on
@@ -286,7 +290,7 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
 
 def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True, has_global: bool = True,
                             waves: bool = False, persistent: bool = False, fp8: bool = False,
-                            query_rope: bool = False):
+                            query_rope: bool = False, kv_e4m3: bool = False):
     """The selected attention as its launcher launches it, with every JIT launch replaced by warmup() (compile
     only) and the launcher's CUDA-device check bypassed: CPU tensors of the decode shape (128 SWA + 512 global
     slots a row, page-planar caches of 16 pages). Reports the main kernel (the split reduce, when the shape
@@ -296,7 +300,9 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     reported name says which kernel ran. ``persistent`` (with ``waves``): launch with persistent=True too, the
     eight-wave kernel's persistent work-list mode where the tree has it (the reported name says whether it ran).
     ``fp8`` (with ``waves``): launch with fp8=True, the FP8 operand mode. ``query_rope``: launch with query_cos_sin,
-    the query's RoPE in the kernel's prologue."""
+    the query's RoPE in the kernel's prologue. ``kv_e4m3``: both caches hold 512-byte E4M3 rows at unit scale
+    (TOKENSPEED_DSV41_KV_E4M3=1's format), which a tree with that format reads in the eight-wave kernel's FP8 mode in
+    place."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
     modules = [sel]
@@ -325,9 +331,13 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     def cpu(t):
         return t.as_subclass(_Cpu)
 
+    if kv_e4m3 and getattr(sel, "_E4M3_ROW_BYTES", None) != 512:
+        raise SystemExit("compile_check.py --kv-e4m3 needs a TokenSpeed whose selected.py reads 512-byte E4M3 cache "
+                         "rows (_E4M3_ROW_BYTES)")
     q = cpu(torch.zeros((rows, heads, 512), dtype=torch.bfloat16))
-    swa = cpu(torch.zeros((16, 64, 528), dtype=torch.uint8))
-    glob = cpu(torch.zeros((16, 64, 288), dtype=torch.uint8)) if has_global else None
+    swa_width, global_width = (512, 512) if kv_e4m3 else (528, 288)
+    swa = cpu(torch.zeros((16, 64, swa_width), dtype=torch.uint8))
+    glob = cpu(torch.zeros((16, 64, global_width), dtype=torch.uint8)) if has_global else None
     swa_slots = cpu(torch.zeros((rows, 128), dtype=torch.int32))
     swa_lens = cpu(torch.zeros((rows,), dtype=torch.int32))
     g_slots = cpu(torch.zeros((rows, 512), dtype=torch.int32)) if has_global else None
@@ -374,7 +384,8 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     res = _resources(asm)
     return asm, {"kernel": "dsv41_selected", "name": main, "rows": rows, "heads": heads, "rope": rope,
                  "global": has_global, **({"fp8": True} if fp8 else {}),
-                 **({"query_rope": True} if query_rope else {}), "grid": "x".join(map(str, grid)),
+                 **({"query_rope": True} if query_rope else {}), **({"kv": "e4m3"} if kv_e4m3 else {}),
+                 "grid": "x".join(map(str, grid)),
                  "compile_s": round(time.time() - t0, 1),
                  **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
                                         "scratch_bytes", "occupancy_waves_per_simd")},
@@ -615,6 +626,8 @@ def main(argv=None) -> int:
     c.add_argument("--fp8", action="store_true", help="dsv41_selected (with --waves): the FP8 operand mode")
     c.add_argument("--query-rope", action="store_true",
                    help="dsv41_selected: the query's RoPE in the kernel (the launcher's query_cos_sin)")
+    c.add_argument("--kv-e4m3", action="store_true",
+                   help="dsv41_selected: 512-byte E4M3 cache rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format)")
     c.add_argument("--qo-rope", action="store_true",
                    help="dsv41_dense_prefill (with --kv-fp8): the FP8 kernel's fused query and output RoPE")
     c.add_argument("--persistent", action="store_true",
@@ -673,8 +686,8 @@ def main(argv=None) -> int:
     if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and (a.rows is not None or a.heads is not None):
         ap.error(f"--rows and --heads apply to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
     if a.kernel != "dsv41_selected" and (a.no_rope or a.swa_only or a.waves or a.persistent or a.fp8
-                                         or a.query_rope):
-        ap.error(f"--no-rope, --swa-only, --waves, --persistent, --fp8 and --query-rope apply to --kernel "
+                                         or a.query_rope or a.kv_e4m3):
+        ap.error(f"--no-rope, --swa-only, --waves, --persistent, --fp8, --query-rope and --kv-e4m3 apply to --kernel "
                  f"dsv41_selected only, not {a.kernel}")
     if (a.persistent or a.fp8) and not a.waves:
         ap.error("--persistent and --fp8 are modes of the eight-wave kernel: give --waves too")
@@ -698,7 +711,8 @@ def main(argv=None) -> int:
         ap.error("--capacity must be positive")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
-                 "waves": a.waves, "persistent": a.persistent, "fp8": a.fp8, "query_rope": a.query_rope}
+                 "waves": a.waves, "persistent": a.persistent, "fp8": a.fp8, "query_rope": a.query_rope,
+                 "kv_e4m3": a.kv_e4m3}
                 if a.kernel == "dsv41_selected" else None)
     dense_prefill = ({"rows": a.rows or 2560, "heads": a.heads or 64, "width": a.width or 640,
                       "kv_rows": a.kv_rows or 4096, "kv_fp8": a.kv_fp8, "qo_rope": a.qo_rope}
