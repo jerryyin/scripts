@@ -29,6 +29,21 @@ JSON results concatenated; --rows-field does not apply to it):
              'higher' or 'lower' when every listed ratio present in the row has that verdict,
              'no verdict' when any is 'overlap' or they differ, '-' when none is present
 
+  pivot      lay out compare --format json output as grids (pivot_tables): each row's key gives a (group, row,
+             column) cell, the key's three fields or --split REGEX's three groups on the key's fields joined by
+             ","; per group one Markdown table, rows and columns sorted (numerically when all are integers),
+             each cell the --value table's median (--value-digits, default 0) then each ratio of medians
+             (--ratio-digits, default 2) with '!' when its verdict is 'higher', a cell '' when the grid lacks the
+             point and '-' for a missing value or ratio; a last column each ratio's largest over the row; then
+             per group and ratio the points, the count of each verdict and the smallest and largest ratio.
+             --metric picks a metric of a several-metric compare; --axes TEXT heads the row labels (default
+             'row \\ column'), --value-name TEXT names the cell value in each group's heading (default
+             '<value> median'). Promoted from r2-idx-route's route_grid_tables.py (round 0002 of
+             dsv41-mi355-dep8-top3), whose `decode` and `prefill` layouts are
+             --value one --axes 'requests \\ context' --value-name 'one-level us' and the same with
+             --split 'prefill-(.*)-r(\\d+)-s(\\d+)$' --axes 'rows \\ start':
+             range_compare.py pivot decode-grid.json --value one --axes 'requests \\ context' --value-name 'one-level us'
+
   fit        per group of a summary table's rows, the least-squares line <metric>_median = intercept + slope x
              (fit_line), x a number read from a field: --x FIELD~REGEX (the regex's first group, e.g. a chunk's
              start position from a case id) and the group the regex --group FIELD~REGEX's first group (rows with
@@ -508,6 +523,84 @@ def write_compare(results: dict[str, tuple[list[str], list[dict]]], key: list[st
                          for m, (labels, rows) in results.items()))
 
 
+# ---------------------------------------------------------------- pivot: compare rows as grids
+
+def _sorted_axis(values) -> list:
+    """An axis's labels, as integers in numeric order when every label is one, else as text in text order."""
+    vals = list(dict.fromkeys(values))
+    try:
+        return sorted(vals, key=lambda v: int(str(v)))
+    except ValueError:
+        return sorted(vals, key=str)
+
+
+def pivot_tables(rows: list[dict], value: str, split: str | None = None, axes: str = "row \\ column",
+                 value_name: str | None = None, value_digits: int = 0, ratio_digits: int = 2) -> str:
+    """Markdown grids of compare_tables rows (compare --format json): see the pivot subcommand."""
+    if not rows:
+        raise ValueError("pivot: no compare rows")
+    ratios = list(rows[0].get("ratios") or {})
+    rx = re.compile(split) if split else None
+    if rx is not None and rx.groups != 3:
+        raise ValueError(f"--split {split!r}: the regex needs three groups (group, row, column)")
+    cells: dict[tuple, dict] = {}
+    for r in rows:
+        key = list(r["key"])
+        if rx is not None:
+            m = rx.search(",".join(str(k) for k in key))
+            if not m:
+                raise ValueError(f"--split {split!r} does not match key {key!r}")
+            coord = m.groups()
+        elif len(key) == 3:
+            coord = tuple(str(k) for k in key)
+        else:
+            raise ValueError(f"key {key!r} has {len(key)} fields: give --split REGEX with three groups")
+        if value not in (r.get("values") or {}):
+            raise ValueError(f"--value {value!r} is not a table of the compare (labels {sorted(r.get('values') or {})})")
+        if coord in cells:
+            raise ValueError(f"two compare rows give the cell {coord!r}")
+        cells[coord] = r
+    name = value_name or f"{value} median"
+    out = []
+    for group in sorted({c[0] for c in cells}):
+        mine = {c: r for c, r in cells.items() if c[0] == group}
+        a_vals = _sorted_axis(c[1] for c in mine)
+        b_vals = _sorted_axis(c[2] for c in mine)
+        out += ["", f"#### {group}: {name}, " + ", ".join(ratios), ""]
+        out.append(f"| {axes} | " + " | ".join(str(b) for b in b_vals) + " | largest " + ", ".join(ratios) + " |")
+        out.append("|---" * (len(b_vals) + 2) + "|")
+        for a in a_vals:
+            row_cells, present = [], []
+            for b in b_vals:
+                r = mine.get((group, a, b))
+                if r is None:
+                    row_cells.append("")
+                    continue
+                present.append(r)
+                v = r["values"].get(value)
+                txt = f"{v[0]:.{value_digits}f}" if v else "-"
+                for q in ratios:
+                    c = r["ratios"].get(q)
+                    txt += " -" if not c else f" {c['ratio']:.{ratio_digits}f}" + ("!" if c["verdict"] == "higher" else "")
+                row_cells.append(txt)
+            top = []
+            for q in ratios:
+                got = [r["ratios"][q]["ratio"] for r in present if r["ratios"].get(q)]
+                top.append(f"{max(got):.{ratio_digits}f}" if got else "-")
+            out.append(f"| {a} | " + " | ".join(row_cells) + f" | {' '.join(top)} |")
+        for q in ratios:
+            rs = [r["ratios"][q] for r in mine.values() if r["ratios"].get(q)]
+            if not rs:
+                out += ["", f"{group} {q}: 0 points"]
+                continue
+            cnt: dict[str, int] = {}
+            for c in rs:
+                cnt[c["verdict"]] = cnt.get(c["verdict"], 0) + 1
+            out += ["", f"{group} {q}: {len(rs)} points, verdicts {dict(sorted(cnt.items()))}, ratio of medians "
+                        f"{min(c['ratio'] for c in rs):.3f} .. {max(c['ratio'] for c in rs):.3f}"]
+    return "\n".join(out) + "\n"
+
+
 # ---------------------------------------------------------------- fit: a line through a summary's medians
 
 def fit_line(xs: list[float], ys: list[float]) -> dict:
@@ -704,6 +797,16 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--rows-field")
     f.add_argument("--where", action="append", default=[], help="NAME=VALUE or NAME~REGEX row filter (repeatable)")
     f.add_argument("--format", choices=["csv", "json"], default="csv")
+    pv = sub.add_parser("pivot")
+    pv.add_argument("input", help="compare --format json output")
+    pv.add_argument("--value", required=True, help="the table label whose median each cell shows first")
+    pv.add_argument("--metric", help="with a several-metric compare (a JSON object): the metric to lay out")
+    pv.add_argument("--split", help="REGEX with three groups (group, row, column) searched in the key's fields "
+                                    "joined by ','; default the key's three fields")
+    pv.add_argument("--axes", default="row \\ column", help="the row-label column's heading")
+    pv.add_argument("--value-name", help="the cell value's name in each group's heading (default '<value> median')")
+    pv.add_argument("--value-digits", type=int, default=0)
+    pv.add_argument("--ratio-digits", type=int, default=2)
     c = sub.add_parser("compare")
     c.add_argument("--table", action="append", required=True, help="LABEL=PATH")
     c.add_argument("--key", required=True)
@@ -725,6 +828,20 @@ def main(argv: list[str] | None = None) -> int:
                         "('higher'/'lower'), else 'no verdict' (repeatable)")
     c.add_argument("--format", choices=["md", "json"], default="md")
     a = ap.parse_args(argv)
+    if a.cmd == "pivot":
+        try:
+            with open(a.input, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                if not a.metric or a.metric not in data:
+                    raise ValueError(f"{a.input} holds metrics {sorted(data)}: give --metric")
+                data = data[a.metric]
+            elif a.metric:
+                raise ValueError(f"{a.input} is a one-metric compare: no --metric")
+            sys.stdout.write(pivot_tables(data, a.value, a.split, a.axes, a.value_name, a.value_digits, a.ratio_digits))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            ap.error(str(exc))
+        return 0
     if a.cmd == "fit":
         specs = []
         for name, spec in (("--x", a.x), ("--group", a.group)):
