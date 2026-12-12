@@ -328,3 +328,58 @@ def write_gateway_snapshots(d):
         name, text = gateway_snapshot(*args)
         (d / name).write_text(text)
     return d
+
+
+# ttft_parts_hour: (session, turn, accepted offset s, cached tokens, rank, first-chunk offset, first-token offset): S1's cold
+# first turn and S2 start in the prefill round at +10, S3 in the round at +12, S1's second turn is passed over at +12 (its rank
+# extends S3) and starts at +14 beside S4; S2's prompt takes the rounds at +10 and +12.
+TTFT_REQUESTS = (("S1", 0, 9.5, 0, 0, 10.0, 11.0), ("S2", 0, 9.8, 512, 1, 10.0, 13.0), ("S3", 0, 11.9, 256, 0, 12.0, 13.0),
+                 ("S1", 1, 11.5, 1024, 0, 14.0, 15.0), ("S4", 0, 13.9, 768, 1, 14.0, 15.0))
+
+
+def ttft_parts_hour(T):
+    """A synthetic run for `batch_log.py ttft-parts` on 2 attention-DP ranks: TTFT_REQUESTS (AIPerf start 10 ms before the server
+    accepts it, TTFT = first token + 2 ms - start), prefill rounds at T+10, T+12 and T+14 whose #cached-token per rank is the
+    sum of (cached - 128) of the requests whose first chunk it holds, Decode lines between them (rank 0's #queue-req 3 at T+11)
+    and one OTLP span per request as serving/otlp_sink.py writes it. Returns (log lines, AIPerf records, span lines)."""
+    ns = lambda t: int(round(t * 1e9))  # noqa: E731
+    lines = [batch(T + 10, "Prefill", 0, new_seq=1, new_token=4000), batch(T + 10, "Prefill", 1, new_seq=1, new_token=8192, cached_token=384),
+             batch(T + 11, "Decode", 0, running_req=1, queue_req=3), batch(T + 11, "Decode", 1, running_req=1),
+             batch(T + 12, "Mix", 0, new_seq=1, new_token=2000, cached_token=128, running_req=2, queue_req=2),
+             batch(T + 12, "Mix", 1, new_seq=1, new_token=3000, running_req=1),
+             batch(T + 13, "Decode", 0, running_req=2, queue_req=1), batch(T + 13, "Decode", 1, running_req=1),
+             batch(T + 14, "Mix", 0, new_seq=1, new_token=1000, cached_token=896, running_req=2),
+             batch(T + 14, "Mix", 1, new_seq=1, new_token=500, cached_token=640, running_req=2),
+             batch(T + 16, "Decode", 0, running_req=2), batch(T + 16, "Decode", 1, running_req=2)]
+    recs, spans = [], []
+    for i, (sid, turn, acc, cached, rank, chunk, first) in enumerate(TTFT_REQUESTS):
+        xid = f"{i:08d}-0000-4000-8000-000000000000"
+        rid = f"{xid}-{i:08d}-1111-4111-8111-111111111111"
+        prompt = cached + 4000
+        lines.append(request_accepted(T + acc, rid, prompt))
+        lines.append(request_finished(T + first + 5, rid, prompt, cached))
+        start = T + acc - 0.01
+        recs.append({"metadata": {"x_request_id": xid, "x_correlation_id": sid, "conversation_id": sid, "turn_index": turn,
+                                  "agent_depth": 0, "benchmark_phase": "profiling", "request_start_ns": ns(start),
+                                  "request_end_ns": ns(T + first + 5)},
+                     "metrics": {"input_sequence_length": {"value": prompt}, "usage_prompt_cache_read_tokens": {"value": cached},
+                                 "time_to_first_token": {"value": (T + first + 0.002 - start) * 1e3}}})
+        attrs = [{"key": "gen_ai.response.id", "value": {"stringValue": rid}},
+                 {"key": "tokenspeed.prompt_cached_tokens", "value": {"intValue": str(cached)}}]
+        events = [{"name": f"tokenspeed.request.{k}", "timeUnixNano": str(ns(T + t))}
+                  for k, t in (("scheduled", chunk), ("prefill_done", first), ("first_token", first))]
+        spans.append(json.dumps({"received_ns": ns(T + first + 6), "post": i + 1, "span": {
+            "attributes": attrs, "events": events, "endTimeUnixNano": str(ns(T + first + 5))}}) + "\n")
+    lines.sort(key=lambda x: x[5:32])
+    return lines, recs, spans
+
+
+def write_ttft_parts_hour(d, T=1_800_000_000.0):
+    """ttft_parts_hour()'s server.log, aiperf/profile_export.jsonl and otlp-traces.jsonl in d. Returns (log, aiperf dir, spans)."""
+    d = Path(d)
+    lines, recs, spans = ttft_parts_hour(T)
+    (d / "aiperf").mkdir(parents=True, exist_ok=True)
+    (d / "server.log").write_text("".join(lines))
+    (d / "aiperf" / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+    (d / "otlp-traces.jsonl").write_text("".join(spans))
+    return d / "server.log", d / "aiperf", d / "otlp-traces.jsonl"

@@ -16,7 +16,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import batch_log  # noqa: E402
 from log_fixtures import (batch, finish, finish_acc, gateway_snapshot, lockstep_engine_log, prefix_share_hour,  # noqa: E402
-                          request_finished, ts, write_gateway_snapshots, write_prefix_misses_hour, write_prefix_share_hour)
+                          request_finished, ts, write_gateway_snapshots, write_prefix_misses_hour, write_prefix_share_hour,
+                          write_ttft_parts_hour)
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -1699,3 +1700,61 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("PASS", name)
+
+
+def _ttft_parts(name, spans=True):
+    """ttft-parts --json over write_ttft_parts_hour (with or without its span file), and its --rows-out rows by (session, turn)."""
+    import csv
+    log, art, span_file = write_ttft_parts_hour(name, T)
+    cmd = [sys.executable, str(HERE / "batch_log.py"), "ttft-parts", str(log), "--aiperf-dir", str(art), "--page", "256",
+           "--budget", "8192", "--json", "--rows-out", str(Path(name) / "rows.csv")] + (["--spans", str(span_file)] if spans else [])
+    out = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
+    with open(Path(name) / "rows.csv") as fh:
+        rows = {(r["cid"], r["turn_index"]): r for r in csv.DictReader(fh)}
+    return out, rows
+
+
+def test_ttft_parts_splits_each_request_at_the_gate_openings_with_spans() -> None:
+    """S1's second turn is accepted at +11.5: the next prefill round opens at +12 (to_open 0.5 s), its rank extends S3 there
+    (passed 1), its first chunk is at +14 (behind 2.0 s), its first token at +15 (prefill 1.0 s, 1 chunk); pre 10 ms, post 2 ms
+    sum to AIPerf's TTFT 3.512 s. Every request's rank comes from its round's only partition of #cached-token, S1's cold first
+    turn from its session; S2's prompt took 2 rounds; the tail (TTFT >= p90) is S1's second turn alone."""
+    with tempfile.TemporaryDirectory() as name:
+        res, rows = _ttft_parts(name)
+    r = rows[("S1", "1")]
+    got = {k: round(float(r[k]), 3) for k in ("pre", "to_open", "behind", "prefill", "post", "ttft", "queue")}
+    assert got == {"pre": 0.01, "to_open": 0.5, "behind": 2.0, "prefill": 1.0, "post": 0.002, "ttft": 3.512, "queue": 2.51}
+    assert (r["passed"], r["chunks"], r["rank"], r["rank_source"], r["rank_queue"], r["new"]) == ("1", "1", "0", "round", "3", "4000")
+    assert {k: (v["rank"], v["rank_source"]) for k, v in rows.items()} == {
+        ("S1", "0"): ("0", "session"), ("S2", "0"): ("1", "round"), ("S3", "0"): ("0", "round"), ("S1", "1"): ("0", "round"),
+        ("S4", "0"): ("1", "round")}
+    assert rows[("S2", "0")]["chunks"] == "2" and rows[("S1", "0")]["chunks"] == "1"
+    assert res["tail"]["n"] == 1 and res["tail"]["composition"]["rank"]["0"] == {
+        "all": 3, "tail": 1, "tail_rate": 1 / 3, "share_of_all": 0.6, "share_of_tail": 1.0}
+    assert res["parts"]["behind"]["tail"]["p50"] == 2.0 and res["parts"]["to_open"]["tail"]["p50"] == 0.5
+    assert res["rank_join"]["ranked"] == {"round": 4, "session": 1}
+    assert res["gate"]["openings"] == 3 and res["gate"]["budget_tokens"] == 8192
+    assert res["ranks"]["0"]["requests"] == 3 and res["ranks"]["1"]["new_tokens"] == 8000
+
+
+def test_ttft_parts_without_spans_takes_first_chunks_from_the_cached_key() -> None:
+    """Without spans each cached request's first chunk is its one line with #cached-token = cached - 128 (miss_ranks): the
+    same parts for S1's second turn; S1's cold first turn has its session's rank but no first chunk (its parts are empty)."""
+    with tempfile.TemporaryDirectory() as name:
+        res, rows = _ttft_parts(name, spans=False)
+    r = rows[("S1", "1")]
+    assert {k: round(float(r[k]), 3) for k in ("to_open", "behind", "prefill", "post")} == {
+        "to_open": 0.5, "behind": 2.0, "prefill": 1.002, "post": 0.0}
+    assert (rows[("S1", "0")]["rank"], rows[("S1", "0")]["rank_source"], rows[("S1", "0")]["queue"]) == ("0", "session", "")
+    assert res["spans"] is False and res["parts"]["queue"]["all"]["n"] == 4
+
+
+def test_ttft_parts_text_and_refusals() -> None:
+    with tempfile.TemporaryDirectory() as name:
+        log, art, spans = write_ttft_parts_hour(name, T)
+        text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "ttft-parts", str(log), "--aiperf-dir", str(art),
+                               "--page", "256", "--spans", str(spans)], capture_output=True, text=True, check=True).stdout
+        bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "ttft-parts", str(log), "--aiperf-dir", str(art),
+                              "--tail-q", "1.5"], capture_output=True, text=True)
+    assert "| behind |" in text and "tail by rank" in text and "per bin of the window" in text
+    assert bad.returncode != 0 and "--tail-q" in bad.stderr

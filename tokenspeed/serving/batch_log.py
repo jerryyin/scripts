@@ -246,6 +246,18 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            where that window's recomputed prompt tokens are, per request, by class, agent depth and turn, with the attention-DP
            rank join and the KV pool against the misses. Definition: the prefix_misses, miss_requests, miss_ranks and
            miss_pool docstrings (--help).
+       batch_log.py ttft-parts LOG [LOG ...] --aiperf-dir DIR [--spans OTLP_JSONL] [--bin-s 300] [--tail-q 0.9]
+                    [--verify-rows N] [--budget N] [--page N] [--join-passes 6] [--join-budget 20000] [--rows-out CSV] [--json]
+           where each profiling request's time to first token goes (ttft_parts, TTFT_PARTS_RULE): pre (client to server
+           accept), to_open (to the next attention-DP prefill round), behind (the openings that passed it over), prefill
+           (first chunk to first token) and post, with the rounds it was passed over and the chunk rounds its prompt took;
+           p50/p90/p99 and mean per part over all requests and over the tail (TTFT >= the --tail-q quantile); what the tail
+           holds (class, new tokens, chunks, rank, the rank's #queue-req at accept, time bin: tail rate and share); per
+           attention-DP rank (round_rank_join, RANK_JOIN_RULE: from the spans' first-chunk rounds, else miss_ranks) the
+           requests and new prompt tokens routed to it against the prompt tokens it computed, its #queue-req and TTFT;
+           per --bin-s bin TTFT, the parts, offered against computed prompt tokens, prefill openings and each rank's
+           median #queue-req; and the prefill openings a second against the budget (admissible prompt tokens a rank).
+           Without --spans the first chunk is known only where miss_ranks finds the request's one first-chunk line.
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
@@ -3436,6 +3448,7 @@ def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
         cands[i] = c
         ranks = {e["dp_rank"] for e in c}
         r["rank_status"] = "none" if not c else "ambiguous" if len(ranks) > 1 else "resolved"
+        r["rank_line_ts"] = c[0]["ts"] if len(c) == 1 else None  # the first chunk's line, when only one line has the key
         if len(ranks) == 1:
             r["rank"] = next(iter(ranks))
     # competitors: other requests whose window holds a line this request's candidates include
@@ -3828,6 +3841,418 @@ def prefix_misses_main(argv):
     return 0
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# ttft-parts: where each request's time to first token goes, per request, from the server log and AIPerf's records
+# (and, when the run exported them, the per-request OTLP spans: serving/otlp_sink.py's span file).
+
+TTFT_PARTS_RULE = (
+    "per AIPerf profiling record without an error, joined to the log's request lines on x_request_id = rid[:36]: pre = "
+    "server accepted - AIPerf request start (HTTP, gateway, tokenization); the request's first chunk = the span's "
+    "scheduled event (the round's Prefill/Mix line time, within 0.1 ms) or, without spans, the one first-chunk line "
+    "miss_ranks finds; to_open = the first attention-DP prefill round (a Prefill/Mix line of any rank, "
+    "prefill_round_clusters) dispatched at or after accepted, minus accepted (waiting for the gate's next opening); "
+    "behind = first chunk - that round (the openings that passed it over: waiting behind other requests' chunks); "
+    "prefill = first token - first chunk (span first_token, else AIPerf start + TTFT); post = AIPerf start + TTFT - "
+    "the span's first_token (stream to the client; 0 without spans); pre + to_open + behind + prefill + post = TTFT. "
+    "passed = prefill rounds in [accepted, first chunk) on which the request's rank extended other rows; chunks = "
+    "the rank's Prefill/Mix lines in [first chunk, prefill_done) (the rounds its prompt took). Tail: TTFT at or above "
+    "the --tail-q quantile (linear, numerics/range_compare.py percentile)")
+RANK_JOIN_RULE = (
+    "each request's attention-DP rank: a span's scheduled time names its first-chunk round; in that round each "
+    "rank's #cached-token is the sum over the requests whose first chunk it holds of (cached_tokens - 128) (0 for a "
+    "request without cached tokens), so the round's cached requests partition exactly over its ranks' lines; a "
+    "partition that is the round's only one (depth-first search, at most --join-budget nodes a round) gives each "
+    "cached request its rank, and a session (x_correlation_id: the gateway's consistent-hashing key) whose ranked "
+    "requests agree (at least 4 to 1) fixes the rank of its other requests, which pins them in the next pass "
+    "(--join-passes). Without spans: miss_ranks' cached-key rule, and the session's agreeing rank the same way")
+TTFT_NEW_TOKEN_EDGES = (0, 1024, 8192, 32768, 131072)
+TTFT_CHUNK_EDGES = (1, 2, 3, 5, 9)
+TTFT_QUEUE_EDGES = (0, 10, 25, 50, 100)
+TTFT_PART_KEYS = ("ttft", "queue", "pre", "to_open", "behind", "prefill", "post", "passed", "chunks")
+
+
+def span_events(path):
+    """{rid: {"scheduled", "prefill_done", "first_token"} (epoch s)} of an OTLP span file, read by serving/otlp_sink.py
+    span_records (the toolkit's one span reader)."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if os.path.join(root, "serving") not in sys.path:
+        sys.path.insert(0, os.path.join(root, "serving"))
+    import otlp_sink
+    spans, _ = otlp_sink.span_records(__import__("pathlib").Path(path))
+    return {s["rid"]: {k: v / 1e9 for k, v in s["events"].items()} for s in spans if s["rid"]}
+
+
+def _partition(items, bins, budget, limit=2):
+    """The exact partitions of items' "need" over bins ({rank: target}), a rank fixed where an item has "fixed": up to
+    `limit` solutions, each a rank per item (items in the order returned), and whether the search ran out of budget."""
+    items = sorted(items, key=lambda r: -r["need"])
+    ranks = sorted(bins)
+    rem = [bins[k] for k in ranks]
+    suffix = [0] * (len(items) + 1)
+    for j in range(len(items) - 1, -1, -1):
+        suffix[j] = suffix[j + 1] + items[j]["need"]
+    if sum(rem) != suffix[0]:
+        return items, [], "total"
+    sols, assign, nodes, smallest = [], [None] * len(items), [0], (items[-1]["need"] if items else 0)
+
+    def dfs(j):
+        nodes[0] += 1
+        if nodes[0] > budget or len(sols) >= limit:
+            return
+        if j == len(items):
+            sols.append(list(assign))
+            return
+        need, fixed = items[j]["need"], items[j].get("fixed")
+        for b, rank in enumerate(ranks):
+            if (fixed is not None and rank != fixed) or rem[b] < need:
+                continue
+            rem[b] -= need
+            assign[j] = rank
+            if max(rem) <= suffix[j + 1] and all(x == 0 or x >= smallest for x in rem):
+                dfs(j + 1)
+            rem[b] += need
+    dfs(0)
+    return items, sols, ("budget" if nodes[0] > budget else "ok")
+
+
+def round_rank_join(reqs, clusters, passes=6, budget=20000, block=LINE_CACHED_BLOCK):
+    """RANK_JOIN_RULE over reqs [{"rid", "cid", "round" (index into clusters, prefill_round_clusters' rounds, or None),
+    "cached"}]. Sets each req's "rank" and "rank_source" ("round": its round's only partition; "session": its session's
+    agreeing rank; None) and returns the join's summary: per pass the rounds by outcome (unique, multi, none, budget,
+    total: the round's sums disagree before any choice) and requests ranked by their own round."""
+    by_round = collections.defaultdict(list)
+    for r in reqs:
+        r["need"] = r["cached"] - block if r["cached"] > 0 else 0
+        if r["round"] is not None and r["need"] > 0:
+            by_round[r["round"]].append(r)
+    fixed, history, own = {}, [], {}
+    for p in range(passes):
+        outcome, own = collections.Counter(), {}
+        for i, items in by_round.items():
+            for r in items:
+                r["fixed"] = fixed.get(r["cid"])
+            bins = {k: (e.get("cached_token") or 0) for k, e in clusters[i][1].items()}
+            ordered, sols, status = _partition(items, bins, budget)
+            outcome["unique" if status == "ok" and len(sols) == 1 else "multi" if status == "ok" and sols else
+                    "none" if status == "ok" else status] += 1
+            if status == "ok" and len(sols) == 1:
+                for j, r in enumerate(ordered):
+                    own[r["rid"]] = sols[0][j]
+        votes = collections.defaultdict(collections.Counter)
+        for r in reqs:
+            if r["rid"] in own:
+                votes[r["cid"]][own[r["rid"]]] += 1
+        new_fixed = {}
+        for cid, v in votes.items():
+            top = v.most_common(2)
+            if len(top) == 1 or top[1][1] * 4 <= top[0][1]:
+                new_fixed[cid] = top[0][0]
+        history.append({"pass": p + 1, "rounds": dict(outcome), "ranked_by_round": len(own),
+                        "sessions_fixed": len(new_fixed),
+                        "sessions_disagreeing": sum(1 for v in votes.values() if len(v) > 1)})
+        if new_fixed == fixed:
+            break
+        fixed = new_fixed
+    for r in reqs:
+        if r["rid"] in own:
+            r["rank"], r["rank_source"] = own[r["rid"]], "round"
+        elif r["cid"] in fixed:
+            r["rank"], r["rank_source"] = fixed[r["cid"]], "session"
+        else:
+            r["rank"], r["rank_source"] = None, None
+        r.pop("fixed", None)
+    agree = sum(1 for r in reqs if r["rank_source"] == "round" and r["cid"] in fixed and fixed[r["cid"]] == r["rank"])
+    return {"rule": RANK_JOIN_RULE, "passes": history, "requests": len(reqs),
+            "ranked": collections.Counter(str(r["rank_source"]) for r in reqs),
+            "round_ranked_agreeing_with_session": agree}
+
+
+def _q_stats(xs):
+    xs = [x for x in xs if x is not None]
+    return {"n": len(xs), "mean": sum(xs) / len(xs) if xs else None,
+            **{k: (percentile(xs, q) if xs else None) for k, q in (("p50", .5), ("p90", .9), ("p99", .99))}}
+
+
+def _edge_label(edges, v):
+    i = sum(1 for e in edges if v >= e) - 1
+    return f">={edges[-1]}" if i == len(edges) - 1 else f"{edges[i]}-{edges[i + 1] - 1}" if i >= 0 else f"<{edges[0]}"
+
+
+def _composition(rows, tail, key):
+    """Per category of key(row): all n, tail n, the category's tail rate (tail / all) and its share of the tail."""
+    a = collections.Counter(key(r) for r in rows)
+    t = collections.Counter(key(r) for r in tail)
+    return {str(k): {"all": a[k], "tail": t[k], "tail_rate": t[k] / a[k] if a[k] else None,
+                     "share_of_all": a[k] / len(rows) if rows else None, "share_of_tail": t[k] / len(tail) if tail else None}
+            for k in sorted(a, key=lambda x: (str(type(x)), x))}
+
+
+def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0, budget_tokens=None, passes=6,
+               join_budget=20000, window=None):
+    """TTFT_PARTS_RULE over miss_requests rows (all phases; the counted ones are summarized), the log's batch events and
+    the spans (span_events, or None). Returns {"rule", "rank_join", "window", "gate", "parts", "tail", "ranks", "bins"}
+    and sets each counted row's parts (seconds) and rank."""
+    lines = sorted((e for e in events if e["kind"] in ("Prefill", "Mix", "Decode") and e["ts"] is not None),
+                   key=lambda e: e["ts"])
+    pm = [e for e in lines if e["kind"] in ("Prefill", "Mix")]
+    clusters = prefill_round_clusters(pm, 0.02)
+    cts = [c[0] for c in clusters]
+    import bisect
+    # ranks
+    if spans is not None:
+        reqs = []
+        for r in rows:
+            sp = spans.get(r["rid"])
+            t = sp.get("scheduled") if sp else None
+            i = bisect.bisect_right(cts, t + 0.002) - 1 if t is not None else -1
+            reqs.append({"rid": r["rid"], "cid": r["cid"] or r["rid"], "cached": r["cached"],
+                         "round": i if i >= 0 and t - cts[i] <= 0.02 else None})
+        join = round_rank_join(reqs, clusters, passes, join_budget)
+        for r, q in zip(rows, reqs):
+            r["rank"], r["rank_source"] = q["rank"], q["rank_source"]
+            sp = spans.get(r["rid"]) or {}
+            r["first_chunk"], r["prefill_done"], r["first_token_server"] = (sp.get("scheduled"), sp.get("prefill_done"),
+                                                                           sp.get("first_token"))
+    else:
+        mr = miss_ranks(rows, events)
+        votes = collections.defaultdict(collections.Counter)
+        for r in rows:
+            if r["rank_status"] == "resolved_exclusive":
+                votes[r["cid"]][r["rank"]] += 1
+        fixed = {}
+        for cid, v in votes.items():
+            top = v.most_common(2)
+            if len(top) == 1 or top[1][1] * 4 <= top[0][1]:
+                fixed[cid] = top[0][0]
+        for r in rows:
+            own = r["rank_status"] == "resolved_exclusive"
+            r["rank"] = r["rank"] if own else fixed.get(r["cid"])
+            r["rank_source"] = "round" if own else "session" if r["rank"] is not None else None
+            r["first_chunk"] = r.get("rank_line_ts") if own else None
+            r["prefill_done"] = None
+            r["first_token_server"] = None
+        join = {"rule": RANK_JOIN_RULE, "miss_ranks": {"status": mr["status"]}, "sessions_fixed": len(fixed),
+                "ranked": collections.Counter(str(r["rank_source"]) for r in rows if r["counted"])}
+    rank_pm = collections.defaultdict(list)
+    rank_lines = collections.defaultdict(list)
+    for e in lines:
+        rank_lines[e["dp_rank"]].append(e)
+        if e["kind"] in ("Prefill", "Mix"):
+            rank_pm[e["dp_rank"]].append(e["ts"])
+    rank_line_ts = {k: [e["ts"] for e in v] for k, v in rank_lines.items()}
+    counted = [r for r in rows if r["counted"] and r.get("ttft_s") is not None]
+    t0 = window[0] if window else min(r["start"] for r in counted)
+    t1 = window[1] if window else max(r["end"] or r["start"] for r in counted)
+    for r in counted:
+        acc = r["accepted"] if r["accepted"] is not None else r["start"]
+        ttft_end = r["start"] + r["ttft_s"]
+        r["ttft"], r["pre"] = r["ttft_s"], acc - r["start"]
+        r["bin"] = int((r["start"] - t0) // bin_s)
+        k = r["rank"]
+        if k is not None and rank_line_ts.get(k):
+            i = bisect.bisect_right(rank_line_ts[k], acc) - 1
+            e = rank_lines[k][i] if i >= 0 else None
+            r["rank_queue"], r["rank_running"] = (e.get("queue"), e.get("running")) if e else (None, None)
+        else:
+            r["rank_queue"] = r["rank_running"] = None
+        fc = r["first_chunk"]
+        ft = r["first_token_server"] if r["first_token_server"] is not None else ttft_end
+        r["post"] = ttft_end - r["first_token_server"] if r["first_token_server"] is not None else 0.0
+        i = bisect.bisect_left(cts, acc)
+        first_open = cts[i] if i < len(cts) else None
+        if fc is None:
+            r["queue"] = r["to_open"] = r["behind"] = r["prefill"] = r["passed"] = r["chunks"] = None
+            continue
+        r["queue"] = fc - r["start"]
+        if first_open is None or fc < first_open:
+            r["to_open"], r["behind"] = fc - acc, 0.0
+        else:
+            r["to_open"], r["behind"] = first_open - acc, fc - first_open
+        r["prefill"] = ft - fc
+        if k is not None and rank_pm.get(k):
+            ts_k = rank_pm[k]
+            r["passed"] = bisect.bisect_left(ts_k, fc - 0.002) - bisect.bisect_left(ts_k, acc)
+            end = r["prefill_done"] if r["prefill_done"] is not None else ft
+            r["chunks"] = bisect.bisect_left(ts_k, end) - bisect.bisect_left(ts_k, fc - 0.002)
+        else:
+            r["passed"] = r["chunks"] = None
+    thr = percentile([r["ttft"] for r in counted], tail_q)
+    tail = [r for r in counted if r["ttft"] >= thr]
+    parts = {key: {"all": _q_stats([r.get(key) for r in counted]), "tail": _q_stats([r.get(key) for r in tail])}
+             for key in TTFT_PART_KEYS}
+    mean_ttft = {"all": parts["ttft"]["all"]["mean"], "tail": parts["ttft"]["tail"]["mean"]}
+    for key in ("pre", "to_open", "behind", "prefill", "post"):
+        for side in ("all", "tail"):
+            grp = counted if side == "all" else tail
+            sub = [r for r in grp if r.get(key) is not None]
+            parts[key][side]["share_of_ttft_sum"] = (sum(r[key] for r in sub) / sum(r["ttft"] for r in sub)) if sub else None
+    nt = lambda r: _edge_label(TTFT_NEW_TOKEN_EDGES, r["new"])  # noqa: E731
+    comp = {
+        "class": _composition(counted, tail, lambda r: r["class"]),
+        "new_tokens": _composition(counted, tail, nt),
+        "chunks": _composition(counted, tail, lambda r: "-" if r.get("chunks") is None else _edge_label(TTFT_CHUNK_EDGES, r["chunks"])),
+        "rank": _composition(counted, tail, lambda r: "-" if r["rank"] is None else r["rank"]),
+        "rank_queue_at_accept": _composition(counted, tail, lambda r: "-" if r.get("rank_queue") is None
+                                             else _edge_label(TTFT_QUEUE_EDGES, r["rank_queue"])),
+        "bin": _composition(counted, tail, lambda r: r["bin"]),
+    }
+    tail_doc = {"q": tail_q, "threshold_s": thr, "n": len(tail), "composition": comp,
+                "new_tokens": {"all": _q_stats([r["new"] for r in counted]), "tail": _q_stats([r["new"] for r in tail])},
+                "rank_queue_at_accept": {"all": _q_stats([r.get("rank_queue") for r in counted]),
+                                         "tail": _q_stats([r.get("rank_queue") for r in tail])}}
+    span = t1 - t0
+    win = [c for c in clusters if t0 <= c[0] < t1]
+    budget = budget_tokens if budget_tokens else (max((e.get("new_token") or 0) for e in pm) if pm else None)
+    gaps = [b[0] - a[0] for a, b in zip(win, win[1:])]
+    gate = {"window_s": span, "openings": len(win), "openings_per_s": len(win) / span if span > 0 else None,
+            "opening_interval_s": _q_stats(gaps), "budget_tokens": budget,
+            "admissible_tokens_per_s_per_rank": (len(win) / span * budget) if span > 0 and budget else None}
+    ranks = {}
+    for k in sorted({e["dp_rank"] for e in pm}):
+        mine = [r for r in counted if r["rank"] == k]
+        kl = [e for e in rank_lines[k] if t0 <= e["ts"] < t1]
+        kpm = [e for e in kl if e["kind"] in ("Prefill", "Mix")]
+        computed = sum(line_prompt_tokens(e, verify_rows) for e in kpm)
+        offered = sum(r["new"] for r in mine)
+        ranks[str(k)] = {"requests": len(mine), "new_tokens": offered,
+                         "offered_new_tokens_per_s": offered / span if span > 0 else None,
+                         "computed_prompt_tokens_per_s": computed / span if span > 0 else None,
+                         "prefill_lines": len(kpm), "full_budget_lines": sum(1 for e in kpm if budget and (e.get("new_token") or 0) >= budget),
+                         "queue_req": _q_stats([e.get("queue") for e in kl if e.get("queue") is not None]),
+                         "ttft": _q_stats([r["ttft"] for r in mine]), "queue": _q_stats([r.get("queue") for r in mine]),
+                         "tail": sum(1 for r in mine if r["ttft"] >= thr)}
+    unranked = [r for r in counted if r["rank"] is None]
+    ranks["-"] = {"requests": len(unranked), "new_tokens": sum(r["new"] for r in unranked),
+                  "ttft": _q_stats([r["ttft"] for r in unranked]), "tail": sum(1 for r in unranked if r["ttft"] >= thr)}
+    bins = {}
+    for b in sorted({r["bin"] for r in counted}):
+        lo, hi = t0 + b * bin_s, t0 + (b + 1) * bin_s
+        mine = [r for r in counted if r["bin"] == b]
+        bl = [e for e in lines if lo <= e["ts"] < hi]
+        per_rank_q = {}
+        for k in sorted(rank_lines):
+            qs = [e.get("queue") for e in bl if e["dp_rank"] == k and e.get("queue") is not None]
+            per_rank_q[str(k)] = percentile(qs, .5) if qs else None
+        dur = min(hi, t1) - lo
+        bins[str(b)] = {"start_s": b * bin_s, "requests": len(mine), "ttft": _q_stats([r["ttft"] for r in mine]),
+                        "to_open": _q_stats([r.get("to_open") for r in mine]), "behind": _q_stats([r.get("behind") for r in mine]),
+                        "tail": sum(1 for r in mine if r["ttft"] >= thr),
+                        "offered_new_tokens_per_s": sum(r["new"] for r in mine) / dur if dur > 0 else None,
+                        "computed_prompt_tokens_per_s": (sum(line_prompt_tokens(e, verify_rows) for e in bl if e["kind"] in ("Prefill", "Mix"))
+                                                         / dur if dur > 0 else None),
+                        "openings": sum(1 for c in clusters if lo <= c[0] < hi),
+                        "queue_req_median_by_rank": per_rank_q}
+    return {"rule": TTFT_PARTS_RULE, "rank_join": join, "window": {"start": _utc(t0), "end": _utc(t1), "seconds": span},
+            "requests": len(counted), "spans": spans is not None, "gate": gate, "parts": parts, "mean_ttft_s": mean_ttft,
+            "tail": tail_doc, "ranks": ranks, "bins": bins}
+
+
+def _f(v, spec=".2f"):
+    return "-" if v is None else format(v, spec)
+
+
+def render_ttft_parts(res):
+    out = [f"ttft-parts: {res['requests']} profiling requests, window {res['window']['start']} - {res['window']['end']} "
+           f"({res['window']['seconds']:.1f} s), spans {'yes' if res['spans'] else 'no'}"]
+    j = res["rank_join"]
+    out.append("rank join: " + ", ".join(f"{k} {v}" for k, v in sorted(j["ranked"].items()))
+               + "".join(f"; pass {p['pass']}: rounds {p['rounds']}, by round {p['ranked_by_round']}, sessions fixed "
+                         f"{p['sessions_fixed']} ({p['sessions_disagreeing']} disagreeing)" for p in j.get("passes", [])))
+    g = res["gate"]
+    out.append(f"prefill openings (attention-DP rounds with a Prefill/Mix line): {g['openings']} = {_f(g['openings_per_s'], '.3f')}/s, "
+               f"interval median {_f(g['opening_interval_s']['p50'], '.3f')} s p90 {_f(g['opening_interval_s']['p90'], '.3f')} s; "
+               f"budget {g['budget_tokens']} -> admissible {_f(g['admissible_tokens_per_s_per_rank'], ',.0f')} prompt tok/s a rank")
+    t = res["tail"]
+    out += ["", f"parts (s; chunks and passed in rounds); tail = TTFT >= p{round(t['q'] * 100)} = {t['threshold_s']:.2f} s, n {t['n']}",
+            "| part | all p50 | all p90 | all p99 | all mean | share of TTFT | tail p50 | tail p90 | tail p99 | tail mean | tail share |",
+            "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, v in res["parts"].items():
+        a, b = v["all"], v["tail"]
+        out.append(f"| {k} | {_f(a['p50'])} | {_f(a['p90'])} | {_f(a['p99'])} | {_f(a['mean'])} | {_f(a.get('share_of_ttft_sum'), '.3f')} "
+                   f"| {_f(b['p50'])} | {_f(b['p90'])} | {_f(b['p99'])} | {_f(b['mean'])} | {_f(b.get('share_of_ttft_sum'), '.3f')} |")
+    for name, comp in t["composition"].items():
+        out += ["", f"tail by {name}", "| category | all | tail | tail rate | share of all | share of tail |", "|---|---|---|---|---|---|"]
+        for k, v in comp.items():
+            out.append(f"| {k} | {v['all']} | {v['tail']} | {_f(v['tail_rate'], '.3f')} | {_f(v['share_of_all'], '.3f')} | {_f(v['share_of_tail'], '.3f')} |")
+    out += ["", "per rank (offered: the new prompt tokens of the requests routed to it; computed: its Prefill/Mix lines' prompt tokens)",
+            "| rank | requests | new tokens | offered tok/s | computed tok/s | prefill lines (full budget) | #queue-req p50/p90/p99 | TTFT p50/p90 s | queue p50/p90 s | tail |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for k, v in res["ranks"].items():
+        qr = v.get("queue_req") or {}
+        out.append(f"| {k} | {v['requests']} | {v['new_tokens']:,} | {_f(v.get('offered_new_tokens_per_s'), ',.0f')} | "
+                   f"{_f(v.get('computed_prompt_tokens_per_s'), ',.0f')} | {v.get('prefill_lines', '-')} ({v.get('full_budget_lines', '-')}) | "
+                   f"{_f(qr.get('p50'), '.0f')}/{_f(qr.get('p90'), '.0f')}/{_f(qr.get('p99'), '.0f')} | {_f(v['ttft']['p50'])}/{_f(v['ttft']['p90'])} | "
+                   f"{_f((v.get('queue') or {}).get('p50'))}/{_f((v.get('queue') or {}).get('p90'))} | {v['tail']} |")
+    out += ["", "per bin of the window (requests by AIPerf start; offered = their new tokens / bin; computed = all ranks' Prefill/Mix prompt tokens / bin)",
+            "| bin start s | requests | TTFT p50/p90 s | to_open p50 s | behind p50/p90 s | tail | offered tok/s | computed tok/s | openings | #queue-req median by rank 0..N |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for k, v in res["bins"].items():
+        out.append(f"| {v['start_s']:.0f} | {v['requests']} | {_f(v['ttft']['p50'])}/{_f(v['ttft']['p90'])} | {_f(v['to_open']['p50'])} | "
+                   f"{_f(v['behind']['p50'])}/{_f(v['behind']['p90'])} | {v['tail']} | {_f(v['offered_new_tokens_per_s'], ',.0f')} | "
+                   f"{_f(v['computed_prompt_tokens_per_s'], ',.0f')} | {v['openings']} | "
+                   + " ".join(_f(x, '.0f') for x in v["queue_req_median_by_rank"].values()) + " |")
+    return "\n".join(out)
+
+
+TTFT_ROW_FIELDS = ("rid", "cid", "conversation_id", "turn_index", "agent_depth", "class", "start", "accepted", "first_chunk",
+                   "prefill_done", "first_token_server", "ttft", "queue", "pre", "to_open", "behind", "prefill", "post",
+                   "passed", "chunks", "prompt", "cached", "new", "rank", "rank_source", "rank_queue", "rank_running", "bin")
+
+
+def ttft_parts_main(argv):
+    import argparse, csv, json
+    ap = argparse.ArgumentParser(prog="batch_log.py ttft-parts", description=TTFT_PARTS_RULE + "\n\n" + RANK_JOIN_RULE,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("log", nargs="+", help="TokenSpeed server log(s) of the run (--decode-log-interval 1: every round's line)")
+    ap.add_argument("--aiperf-dir", required=True, metavar="DIR", help="AIPerf artifacts: profile_export.jsonl")
+    ap.add_argument("--spans", metavar="OTLP_JSONL", help="the run's OTLP span file (serving/otlp_sink.py run): exact first chunks")
+    ap.add_argument("--bin-s", type=float, default=300.0, help="time bins from the profiling window's start (default 300)")
+    ap.add_argument("--tail-q", type=float, default=0.9, help="the tail: TTFT at or above this quantile (default 0.9)")
+    ap.add_argument("--verify-rows", type=int, default=0, help="verify tokens a decode row adds to a Mix line's #new-token (dspark 5: 6)")
+    ap.add_argument("--budget", type=int, help="prefill tokens a round (default: the largest #new-token in the log)")
+    ap.add_argument("--page", type=int, metavar="N", help="prefix-cache page in tokens (default: the logs' Cache profile lines)")
+    ap.add_argument("--join-passes", type=int, default=6, help="rank-join passes (default 6; stops when the sessions settle)")
+    ap.add_argument("--join-budget", type=int, default=20000, help="search nodes a round in the rank join (default 20000)")
+    ap.add_argument("--rows-out", metavar="CSV", help="also write one row per profiling request (TTFT_ROW_FIELDS)")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON")
+    add_engine_args(ap)
+    a = ap.parse_args(argv)
+    if not 0 < a.tail_q < 1 or a.bin_s <= 0:
+        ap.error("--tail-q needs a fraction between 0 and 1 and --bin-s a positive number")
+    apply_record_time_zone(a, a.log)
+    export = os.path.join(a.aiperf_dir, "profile_export.jsonl")
+    if not os.path.isfile(export):
+        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: no profile_export.jsonl")
+    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
+    window = aiperf_window(export)
+    events, requests, plines = [], [], []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            ls = fh.readlines()
+        events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
+        requests += request_lines(ls)
+        plines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
+        del ls
+    pages = {p["page_tokens"] for p in cache_profiles(plines)}
+    if a.page is None and len(pages) != 1:
+        raise SystemExit("the logs' Cache profile lines " + (f"give pages {sorted(pages)}" if pages else "are absent") + ": give --page N")
+    rows, notes = miss_requests(aiperf_request_records(export), requests, a.page if a.page is not None else pages.pop())
+    for n in notes:
+        print("WARNING: " + n, file=sys.stderr)
+    spans = span_events(a.spans) if a.spans else None
+    res = ttft_parts(rows, events, spans, a.bin_s, a.tail_q, a.verify_rows, a.budget, a.join_passes, a.join_budget, window)
+    res["notes"] = notes
+    if a.rows_out:
+        with open(a.rows_out, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(TTFT_ROW_FIELDS)
+            for r in rows:
+                if r["counted"] and "ttft" in r:
+                    w.writerow(["" if r.get(k) is None else r.get(k) for k in TTFT_ROW_FIELDS])
+    print(json.dumps(res, indent=1, default=str) if a.json else render_ttft_parts(res))
+    return 0
+
+
 GATEWAY_SERIES = ("smg_worker_requests_total", "smg_worker_requests_active", "smg_worker_selection_total", "smg_workers_overloaded",
                   "smg_worker_state", "smg_worker_overload_fallback_total", "smg_worker_overload_shed_total",
                   "smg_worker_liveness_fallback_total")
@@ -3948,6 +4373,8 @@ if __name__ == "__main__":
         sys.exit(prefix_share_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-misses"]:
         sys.exit(prefix_misses_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["ttft-parts"]:
+        sys.exit(ttft_parts_main(sys.argv[2:]))
     if sys.argv[1:2] == ["gateway-workers"]:
         sys.exit(gateway_workers_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:
