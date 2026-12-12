@@ -4177,12 +4177,18 @@ def render_ttft_parts(res):
                f"budget {g['budget_tokens']} -> admissible {_f(g['admissible_tokens_per_s_per_rank'], ',.0f')} prompt tok/s a rank")
     t = res["tail"]
     out += ["", f"parts (s; chunks and passed in rounds); tail = TTFT >= p{round(t['q'] * 100)} = {t['threshold_s']:.2f} s, n {t['n']}",
-            "| part | all p50 | all p90 | all p99 | all mean | share of TTFT | tail p50 | tail p90 | tail p99 | tail mean | tail share |",
-            "|---|---|---|---|---|---|---|---|---|---|---|"]
+            "| part | all n | all p50 | all p90 | all p99 | all mean | share of TTFT | tail n | tail p50 | tail p90 | tail p99 | tail mean "
+            "| tail share |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for k, v in res["parts"].items():
         a, b = v["all"], v["tail"]
-        out.append(f"| {k} | {_f(a['p50'])} | {_f(a['p90'])} | {_f(a['p99'])} | {_f(a['mean'])} | {_f(a.get('share_of_ttft_sum'), '.3f')} "
-                   f"| {_f(b['p50'])} | {_f(b['p90'])} | {_f(b['p99'])} | {_f(b['mean'])} | {_f(b.get('share_of_ttft_sum'), '.3f')} |")
+        out.append(f"| {k} | {a['n']} | {_f(a['p50'])} | {_f(a['p90'])} | {_f(a['p99'])} | {_f(a['mean'])} | "
+                   f"{_f(a.get('share_of_ttft_sum'), '.3f')} | {b['n']} | {_f(b['p50'])} | {_f(b['p90'])} | {_f(b['p99'])} | "
+                   f"{_f(b['mean'])} | {_f(b.get('share_of_ttft_sum'), '.3f')} |")
+    known, n = res["parts"]["queue"]["all"]["n"], res["requests"]
+    if known < n:
+        out.append(f"first chunk known for {known} of {n} requests: the parts other than ttft and pre are over those only"
+                   + ("" if res["spans"] else " (without spans: the requests whose estimated round the join confirmed, "
+                      "rounds whose every request it placed, a sample that need not stand for the rest)"))
     for name, comp in t["composition"].items():
         out += ["", f"tail by {name}", "| category | all | tail | tail rate | share of all | share of tail |", "|---|---|---|---|---|---|"]
         for k, v in comp.items():

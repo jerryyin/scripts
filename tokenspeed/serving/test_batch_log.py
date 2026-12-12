@@ -1755,6 +1755,8 @@ def test_ttft_parts_without_spans_estimates_first_chunks_from_the_first_token() 
         ("S4", "0"): ("1", "round")}
     assert rows[("S1", "0")]["queue"] == "" and res["spans"] is False and res["parts"]["queue"]["all"]["n"] == 2
     assert res["rank_join"]["passes"][0]["rounds"] == {"unique": 1, "total": 1}
+    from batch_log import render_ttft_parts
+    assert "first chunk known for 2 of 5 requests" in render_ttft_parts(res)
 
 
 def test_ttft_parts_text_and_refusals() -> None:
@@ -1764,5 +1766,6 @@ def test_ttft_parts_text_and_refusals() -> None:
                                "--page", "256", "--spans", str(spans)], capture_output=True, text=True, check=True).stdout
         bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "ttft-parts", str(log), "--aiperf-dir", str(art),
                               "--tail-q", "1.5"], capture_output=True, text=True)
-    assert "| behind |" in text and "tail by rank" in text and "per bin of the window" in text
+    assert "| behind | 5 |" in text and "tail by rank" in text and "per bin of the window" in text
+    assert "first chunk known for" not in text
     assert bad.returncode != 0 and "--tail-q" in bad.stderr
