@@ -47,6 +47,44 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(res[other]["argv_changes"], ["+ --torch-memory-reserve-gib", "+ 20"])
             self.assertEqual(res[other]["server_env_differs"], ["RECIPE_TORCH_MEMORY_RESERVE_GIB"])
 
+    def test_mask_path_and_regex_then_text_diffs_of_env_and_job(self) -> None:
+        """Two requests' records differ only by their directories and TMPDIR links: --mask-path and --mask-re make
+        argv, server_env and client env equal; --text-diff compares the .env and job.job companions after the same
+        masks, and a real change there is a unified-diff line and exit 1."""
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            ref = record(d / "ref.json", "/cache/r2-trace5/wd", ["--log", "/tmp/lrl-0a1b/x"],
+                         clients=[{"name": "agentic-c1024", "env": {"AIPERF_EXTRA_INPUTS": "/cache/r2-trace5/in"}}])
+            new = record(d / "new.json", "/cache/r3-trace3/trace/wd", ["--log", "/tmp/lrl-ff99/x"],
+                         clients=[{"name": "agentic-c1024", "env": {"AIPERF_EXTRA_INPUTS": "/cache/r3-trace3/trace/in"}}])
+            masks = ["--mask-path", "/cache/r2-trace5/=<REQ>/", "--mask-path", "/cache/r3-trace3/trace/=<REQ>/",
+                     "--mask-re", "/tmp/lrl-[0-9a-f]*=<TMP>"]
+            self.assertEqual(run(ref, new).returncode, 1)
+            done = run(ref, new, *masks, "--json")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            res = json.loads(done.stdout)[new]
+            self.assertTrue(res["same"])
+            self.assertEqual(res["clients"][0]["env"], {"AIPERF_EXTRA_INPUTS": "<REQ>/in"})
+            (d / "ref.env").write_text("A=/cache/r2-trace5/x\nT=/tmp/lrl-0a1b\nTOKENSPEED_X=1\n")
+            (d / "new.env").write_text("A=/cache/r3-trace3/trace/x\nT=/tmp/lrl-ff99\nTOKENSPEED_X=1\n")
+            (d / "ref.job").write_text("#!/bin/bash\ncd /cache/r2-trace5/job\nrun --port 29300\n")
+            (d / "new.job").write_text("#!/bin/bash\ncd /cache/r3-trace3/trace/job\nrun --port 29380\n")
+            pairs = ["--text-diff", str(d / "ref.env"), str(d / "new.env"),
+                     "--text-diff", str(d / "ref.job"), str(d / "new.job")]
+            done = run(ref, new, *masks, *pairs)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn(f"== text {d / 'ref.env'} -> {d / 'new.env'}: same", done.stdout)
+            self.assertIn(f"== text {d / 'ref.job'} -> {d / 'new.job'}: differs", done.stdout)
+            self.assertIn("  -run --port 29300\n  +run --port 29380\n", done.stdout)
+            self.assertNotIn("cd ", done.stdout)  # the masked directory line is equal
+            js = json.loads(run(ref, new, *masks, *pairs, "--json").stdout)
+            self.assertEqual(js["text_diffs"][f"{d / 'ref.env'} -> {d / 'new.env'}"], [])
+            self.assertEqual(js["text_diffs"][f"{d / 'ref.job'} -> {d / 'new.job'}"][2:],
+                             ["@@ -3 +3 @@", "-run --port 29300", "+run --port 29380"])
+            self.assertEqual(run(ref, new, "--mask-path", "nothing").returncode, 2)
+            self.assertEqual(run(ref, new, "--mask-re", "(=x").returncode, 2)
+            self.assertEqual(run(ref, new, "--text-diff", str(d / "ref.env"), str(d / "missing.env")).returncode, 2)
+
     def test_refuses_a_file_that_is_no_emit_record(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)

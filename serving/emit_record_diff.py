@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--env REF_ENV RECORD_ENV ...] [--env-beside]
+"""emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--mask-path OLD=NEW ...] [--mask-re REGEX=NEW ...]
+                     [--text-diff REF_FILE NEW_FILE ...] [--env REF_ENV RECORD_ENV ...] [--env-beside]
                      [--effective-env] [--variant-id] [--json]
 
 What each emitted job runs beside a reference job: REF and every RECORD are emit records of `manage_server.py run
@@ -8,9 +9,15 @@ the words of the recipe argv (recipe_argv.argv) added and removed against REF's,
 names whose values differ, and the measured clients with the AgentX settings a client env overrides (DURATION,
 AIPERF_EXTRA_INPUTS, AIPERF_EXPERIMENTAL_FAST, WARMUP_REQUESTS). A per-run path such as the memory watchdog's
 directory differs by construction: --mask-env VAR replaces each record's own server_env VAR value with <VAR> in its
-argv and server_env before the comparison (repeatable). Exit 0 when every RECORD's argv and server_env equal REF's
-after masking (and every env-file pair's variables, below), 1 when one differs, 2 on a usage error, a file that is
-no emit record or an env file that does not source.
+argv and server_env before the comparison (repeatable). Records emitted into different directories differ in every
+path below them: --mask-path OLD=NEW replaces the literal OLD with NEW, and --mask-re REGEX=NEW each match of the
+Python regular expression REGEX (e.g. '/tmp/lrl-[0-9a-f]*=<TMP>' for a worker's TMPDIR link), in every argv word,
+server_env value and client env value of REF and each RECORD (both repeatable, applied in the order given, the
+--mask-path ones first, after --mask-env). --text-diff REF_FILE NEW_FILE (repeatable) also compares two plain-text
+companions of the records, such as the emitted <job>.env and job.job, line by line after the same path masks:
+a unified diff of the changed lines. Exit 0 when every RECORD's argv and server_env equal REF's after masking, every
+--text-diff pair is equal after masking and every env-file pair's variables are (below), 1 when one differs, 2 on a
+usage error, an unreadable file, a file that is no emit record or an env file that does not source.
 
 Job env files (ENV_FILE_RULE): the job sources its env files (`--env-file`, e.g. the TOKENSPEED_DSV41_* switches and
 TS_BIN of an emitted `<job>.env`) before it starts the server, so they are part of what the job runs but not of the
@@ -42,6 +49,7 @@ import argparse
 import difflib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -54,8 +62,41 @@ EFFECTIVE_ENV_RULE = ("the server's environment as the records define it: the <j
                       "overlaid by the record's server_env, overlaid by the recipe's recipe_argv.env (null: unset)")
 
 
-def load(path: str, masks: list[str]) -> dict:
-    """An emit record's argv, server_env and clients, each masked variable's value as <VAR>."""
+def path_masks(mask_path: list[str], mask_re: list[str]) -> list[tuple[re.Pattern, str]]:
+    """--mask-path OLD=NEW (literal) and --mask-re REGEX=NEW as (compiled pattern, replacement), in that order."""
+    out = []
+    for flag, items, literal in (("--mask-path", mask_path, True), ("--mask-re", mask_re, False)):
+        for item in items:
+            old, sep, new = item.partition("=")
+            if not sep or not old:
+                raise ValueError(f"{flag} {item!r} is not OLD=NEW")
+            try:
+                out.append((re.compile(re.escape(old) if literal else old), new))
+            except re.error as error:
+                raise ValueError(f"{flag} {item!r}: {error}") from None
+    return out
+
+
+def masked(text: str, paths: list[tuple[re.Pattern, str]]) -> str:
+    for pattern, new in paths:
+        text = pattern.sub(lambda _m: new, text)
+    return text
+
+
+def text_diff(ref_path: str, new_path: str, paths: list[tuple[re.Pattern, str]]) -> list[str]:
+    """The unified diff (no context) of two text files after the path masks; [] when equal."""
+    try:
+        with open(ref_path, encoding="utf-8") as fh:
+            ref = [masked(line, paths) for line in fh.read().splitlines()]
+        with open(new_path, encoding="utf-8") as fh:
+            new = [masked(line, paths) for line in fh.read().splitlines()]
+    except (OSError, UnicodeDecodeError) as error:
+        raise ValueError(f"--text-diff: {type(error).__name__}: {error}") from None
+    return list(difflib.unified_diff(ref, new, ref_path, new_path, n=0, lineterm=""))
+
+
+def load(path: str, masks: list[str], paths: list[tuple[re.Pattern, str]] = ()) -> dict:
+    """An emit record's argv, server_env and clients, each masked variable's value as <VAR>, then each path mask."""
     try:
         with open(path, encoding="utf-8") as fh:
             record = json.load(fh)
@@ -69,8 +110,12 @@ def load(path: str, masks: list[str]) -> dict:
         if value:
             argv = [word.replace(value, f"<{var}>") for word in argv]
             env = {k: v.replace(value, f"<{var}>") if isinstance(v, str) else v for k, v in env.items()}
+    if paths:
+        argv = [masked(word, paths) for word in argv]
+        env = {k: masked(v, paths) if isinstance(v, str) else v for k, v in env.items()}
     clients = [{"name": c.get("name"),
-                "env": {k: c["env"][k] for k in CLIENT_ENV if k in (c.get("env") or {})}}
+                "env": {k: masked(c["env"][k], paths) if isinstance(c["env"][k], str) else c["env"][k]
+                        for k in CLIENT_ENV if k in (c.get("env") or {})}}
                for c in record.get("clients") or []]
     recipe_env = record["recipe_argv"].get("env") or {}
     variant_id = record["recipe_argv"].get("variant_id") or ""
@@ -158,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("ref")
     ap.add_argument("record", nargs="+")
     ap.add_argument("--mask-env", action="append", default=[], metavar="VAR")
+    ap.add_argument("--mask-path", action="append", default=[], metavar="OLD=NEW")
+    ap.add_argument("--mask-re", action="append", default=[], metavar="REGEX=NEW")
+    ap.add_argument("--text-diff", action="append", nargs=2, default=[], metavar=("REF_FILE", "NEW_FILE"))
     ap.add_argument("--env", nargs=2, action="append", default=[], metavar=("REF_ENV", "RECORD_ENV"),
                     help="compare two job env files (ENV_FILE_RULE), repeatable")
     ap.add_argument("--env-beside", action="store_true",
@@ -168,9 +216,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
-        ref = load(a.ref, a.mask_env)
-        loaded = {path: load(path, a.mask_env) for path in a.record}
+        paths = path_masks(a.mask_path, a.mask_re)
+        ref = load(a.ref, a.mask_env, paths)
+        loaded = {path: load(path, a.mask_env, paths) for path in a.record}
         results = {path: compare(ref, rec) for path, rec in loaded.items()}
+        texts = {f"{r} -> {n}": text_diff(r, n, paths) for r, n in a.text_diff}
         envs = []
         pairs = [(r, o, None, None) for r, o in a.env]
         if a.env_beside or a.effective_env:
@@ -194,7 +244,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"emit_record_diff.py: {error}", file=sys.stderr)
         return 2
     if a.json:
-        print(json.dumps({"records": results, "env_files": envs} if pairs else results, indent=1))
+        out = {"records": results, "env_files": envs} if pairs else dict(results)
+        if a.text_diff:
+            out["text_diffs"] = texts
+        print(json.dumps(out, indent=1))
     else:
         for path, res in results.items():
             print(f"== {path}: {'same as' if res['same'] else 'differs from'} {a.ref}")
@@ -207,7 +260,11 @@ def main(argv: list[str] | None = None) -> int:
                 print_env_diff(res["effective_env"], "  effective server env (EFFECTIVE_ENV_RULE)")
         for res in envs:
             print_env_diff(res, f"== env {res['record']}: {'same as' if res['same'] else 'differs from'} {res['ref']}")
-    same = all(res["same"] for res in results.values()) and all(res["same"] for res in envs)
+        for pair, lines in texts.items():
+            print(f"== text {pair}: {'differs' if lines else 'same'}")
+            print("".join(f"  {line}\n" for line in lines[2:]), end="")
+    same = (all(res["same"] for res in results.values()) and all(res["same"] for res in envs)
+            and not any(texts.values()))
     return 0 if same else 1
 
 
