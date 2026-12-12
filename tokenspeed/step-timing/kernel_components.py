@@ -2859,7 +2859,7 @@ def new_symbols_markdown(ns, name_width=110):
          "|---|---|---|---|---|---|---|---|"]
     for r in ns["rows"]:
         L.append(f"| {r['step_type']} | {r['part']} | {f(r['total_ms'])} | {r['dispatches']} | {f(r['per_step'], 3)} | "
-                 f"{r['booked_by']} | {r['rule']} | `{r['kernel'][:name_width]}` |")
+                 f"{r['booked_by']} | {r['rule'].replace('|', '&#124;')} | `{r['kernel'][:name_width]}` |")
     return L
 
 
