@@ -25,6 +25,10 @@
 # $HOME) before any package is installed. That install needs RUSTUP_HOME set as well (else exit 1, since
 # rustup would put its toolchains in ~/.rustup), plus curl and network access. Without CARGO_HOME, cargo
 # is whatever PATH holds, and the engine step installs Rust itself when cargo is missing.
+#
+# Check only: INSTALL_CHECK_ONLY=1 installs and stamps nothing and runs only the check on what the first python3
+# on PATH already has (e.g. a per-build venv made earlier), printing the stamp first (so a failing check still
+# shows what the environment was built from) and then where each package resolves.
 
 set -euo pipefail
 
@@ -53,6 +57,7 @@ cargo_home_rust() {
     [ -x "$CARGO_HOME/bin/cargo" ] || { echo "error: rustup left no $CARGO_HOME/bin/cargo" >&2; return 1; }
     "$CARGO_HOME/bin/cargo" --version >&2
 }
+if [ "${INSTALL_CHECK_ONLY:-0}" != 1 ]; then  # the install and its stamp (not indented: the original's lines)
 cargo_home_rust "$checkout" || exit 1
 # The engine step installs Rust when cargo is missing, but not when it is present and broken.
 if [ -f "$checkout/test/ci_system/install_tokenspeed_engine.sh" ] && command -v cargo > /dev/null &&
@@ -93,6 +98,11 @@ stamp.write_text(json.dumps({"schema_version": 1, "checkout": checkout, "head": 
                             indent=1) + "\n")
 print(f"stamped {stamp}: {rev}, {len(status)} changed path(s) in {', '.join(compiled) or 'no compiled package'}")
 STAMP
+else  # the stamp first, so that a failing check below still shows what the environment was built from
+    stamp=$("$python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/tokenspeed-build.json
+    echo "stamp $stamp:"
+    cat "$stamp" 2>/dev/null || echo "(no stamp)"
+fi
 
 # Run from / so the checkout's directories cannot satisfy the lookups. Without INSTALL_IMPORT_CHECK=1
 # nothing is imported (no GPU); with it, every package is imported too (under the caller's GPU lease).
@@ -105,13 +115,21 @@ for name in ("tokenspeed", "tokenspeed_kernel", "tokenspeed_kernel_amd", "tokens
     if spec is None or spec.origin is None:
         sys.exit(f'{name} is not installed')
     source = Path(spec.origin).resolve()
+    print(f"{name}: {source}")
     if name != "tokenspeed_scheduler" and checkout not in source.parents:
         sys.exit(f'{name} resolves to {source}, not into {checkout}')
     if imports:
         module = importlib.import_module(name)
         if name != "tokenspeed_scheduler" and checkout not in Path(module.__file__).resolve().parents:
             sys.exit(f'{name} loads from {module.__file__}, not from {checkout}')
+engine = importlib.util.find_spec("tokenspeed_engine")  # older checkouts have none
+print(f"tokenspeed_engine: {Path(engine.origin).resolve() if engine and engine.origin else 'absent'}")
+print(f"interpreter: {sys.executable} (prefix {sys.prefix})")
 print("packages resolve into the checkout" + (" and import" if imports else " (INSTALL_IMPORT_CHECK=1 also imports them)"))
 EOF
 )
-echo "TokenSpeed $rev from $checkout installed into $(command -v "$python")"
+if [ "${INSTALL_CHECK_ONLY:-0}" = 1 ]; then
+    echo "checked $(command -v "$python") against $checkout ($rev)"
+else
+    echo "TokenSpeed $rev from $checkout installed into $(command -v "$python")"
+fi

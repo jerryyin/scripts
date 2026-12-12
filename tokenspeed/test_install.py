@@ -179,5 +179,56 @@ class CargoHomeTest(unittest.TestCase):
             self.assertFalse(cargo.exists())
 
 
+class CheckOnlyTest(unittest.TestCase):
+    """INSTALL_CHECK_ONLY=1 runs install.sh's check alone on an environment built before (a per-build venv): no pip,
+    no Rust, no stamp written; it prints where each package resolves, without importing any, and the stamp."""
+
+    def test_check_only_installs_nothing_and_prints_each_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            checkout, purelib, stub = root / "ts", root / "purelib", root / "stub-bin"
+            for d, package in (("python", "tokenspeed"), ("tokenspeed-kernel/python", "tokenspeed_kernel"),
+                               ("tokenspeed-kernel-amd/python", "tokenspeed_kernel_amd"), ("sched", "tokenspeed_scheduler")):
+                (checkout / d / package).mkdir(parents=True)
+                (checkout / d / package / "__init__.py").write_text(f"raise RuntimeError('{package} imported')\n")
+            (checkout / "test" / "ci_system").mkdir(parents=True)
+            (checkout / "test" / "ci_system" / "install_tokenspeed_engine.sh").write_text("exit 1\n")
+            git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+            purelib.mkdir()
+            (purelib / "tokenspeed-build.json").write_text('{"head": "stamped"}\n')
+            (purelib / "sitecustomize.py").write_text(  # sysconfig's purelib pointed at the temporary directory
+                f"import sysconfig\n_p = sysconfig.get_paths\n"
+                f"sysconfig.get_paths = lambda *a, **k: {{**_p(*a, **k), 'purelib': {str(purelib)!r}}}\n")
+            stub.mkdir()
+            # python3 records each call, so a pip call shows; cargo and curl must not run at all
+            (stub / "python3").write_text(f'#!/bin/bash\necho "python3 $*" >> {root / "calls"}\nexec {sys.executable} "$@"\n')
+            for tool in ("cargo", "curl"):
+                (stub / tool).write_text(f'#!/bin/bash\necho "{tool} $*" >> {root / "calls"}\nexit 1\n')
+            for tool in ("python3", "cargo", "curl"):
+                (stub / tool).chmod(0o755)
+            pythonpath = os.pathsep.join([str(purelib), *(str(checkout / d) for d in (
+                "python", "tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "sched"))])
+            env = {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root / "home"), "PYTHONPATH": pythonpath,
+                   "INSTALL_CHECK_ONLY": "1", "CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup")}
+            done = subprocess.run(["bash", str(HERE / "install.sh"), str(checkout)], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(f"tokenspeed: {checkout / 'python' / 'tokenspeed' / '__init__.py'}", done.stdout)
+            self.assertIn(f"tokenspeed_scheduler: {checkout / 'sched' / 'tokenspeed_scheduler' / '__init__.py'}",
+                          done.stdout)
+            self.assertRegex(done.stdout, r"\ntokenspeed_engine: (absent|/\S+)\ninterpreter: ")  # the host's, if any
+            self.assertIn("packages resolve into the checkout", done.stdout)
+            self.assertIn('{"head": "stamped"}', done.stdout)
+            self.assertLess(done.stdout.index('{"head": "stamped"}'), done.stdout.index("tokenspeed: "))  # stamp first
+            self.assertNotIn("imported", done.stdout + done.stderr)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertFalse([c for c in calls if not c.startswith("python3 ") or " pip " in f" {c} "], calls)
+            self.assertFalse((root / "cargo").exists() or (root / "rustup").exists())
+            self.assertEqual((purelib / "tokenspeed-build.json").read_text(), '{"head": "stamped"}\n')
+
+
 if __name__ == "__main__":
     unittest.main()
