@@ -917,3 +917,83 @@ def test_rows_name_the_recorded_layer_kind_and_plan() -> None:
     other = petit_layer.record_rows(dict(base, args={"routing": "uniform"}))[0]
     assert (other["count_layer"], other["placement_sha256"]) == ("", "")
     assert set(row) <= set(petit_layer.ROW_FIELDS)
+
+
+def _balance_record(s1, s2, comb, dest, call_ms, layer=0, placement=None):
+    """A one-repetition --stages record of len(s1) ranks (us) with its routing summary."""
+    def cell(i):
+        net = {"prep": 0.0, "s1": s1[i] * 1e-3, "s2": s2[i] * 1e-3, "comb": comb[i] * 1e-3, "post": 0.0}
+        return {"stage_net_ms": net, "stage_sum_net_ms": sum(net.values()), "unmarked_call_ms": call_ms,
+                "closure_ratio": 1.0}
+    reps = [{"per_rank": [cell(i) for i in range(len(s1))], "max_over_ranks": cell(0)}]
+    return {"args": {"count_layer": layer, "count_kind": "decode", "placement": placement}, "world_size": len(s1),
+            "profile": {"top_k": 1},
+            "results": [{"tokens_per_gpu": 2, "routing": {"routes_by_source_rank_to_destination_rank": dest},
+                         "timing_ms": {"graph": {"max_over_ranks_ms": {"median": call_ms}}},
+                         "stages_ms": {"graph": {"closure_per_repetition": reps}}}]}
+
+
+def test_stage_balance_runs_fit_and_prediction(tmp_path, capsys) -> None:
+    # two ranks: rank 1 does 30 us more s2 and waits 0 in Combine; rank 0 waits 30 us
+    rec = _balance_record([100.0, 100.0], [50.0, 80.0], [40.0, 10.0], [[1, 3], [1, 3]], 0.190)
+    (r,) = petit_layer.stage_balance_runs(rec, hot_rows=[1.0, 3.0])
+    assert r["routes"] == [2, 6] and r["w"] == [150.0, 180.0] and r["slowest"] == 1
+    assert r["imbalance_us"] == pytest.approx(15.0) and r["comb_own"] == pytest.approx(10.0)
+    assert r["call_us"] == pytest.approx(190.0) and r["balanced_us"] == pytest.approx(175.0)
+    # expected loads: expert 0 holds half the routes on two slots (replicas), the others a quarter each
+    routes, hot = petit_layer.rank_loads([0.5, 0.25, 0.25], [0, 1, 0, 2], 2, 8.0)
+    assert routes == [4.0, 4.0] and hot == [2.0, 2.0]
+    routes, hot = petit_layer.rank_loads([0.5, 0.25, 0.25], [0, 1, 2], 1, 8.0)   # one slot a rank: no replica
+    assert routes == [4.0, 2.0, 2.0] and hot == [4.0, 2.0, 2.0]
+    # the fit recovers y = 5 + 2 routes + 3 hot exactly; the prediction sums the stages' fits per rank
+    pts = [(x, h, 5 + 2 * x + 3 * h) for x, h in ((1, 0), (2, 1), (4, 1), (3, 5), (7, 2))]
+    ft = petit_layer.fit_stage(pts)
+    assert (ft["a"], ft["b"], ft["c"], ft["r2"], ft["n"]) == pytest.approx((5.0, 2.0, 3.0, 1.0, 5))
+    assert petit_layer.fit_stage(pts[:3]) is None
+    pb = petit_layer.predict_balance([ft, ft], [1.0, 3.0], [0.0, 0.0])
+    assert (pb["w_max"], pb["w_mean"], pb["imbalance_us"]) == pytest.approx((22.0, 18.0, 4.0))
+    # drawn steps: with every route on one expert, its two replicas split them per route (about half each) or by
+    # source rank (each source to its own replica: exactly half)
+    torch = pytest.importorskip("torch")
+    w = torch.tensor([1.0, 1e-9, 1e-9])
+    gen = torch.Generator().manual_seed(0)
+    routes, hot = petit_layer.step_draw_loads(w, [0, 1, 0, 2], 2, 500, 2, 1, gen, "source")
+    assert routes == [500, 500] and hot == [500, 500]
+    routes, hot = petit_layer.step_draw_loads(w, [0, 1, 0, 2], 2, 500, 2, 1, gen, "route")
+    assert sum(routes) == 1000 and abs(routes[0] - 500) < 100
+    # the command line over a record and its counts
+    count = torch.ones((1, 2), dtype=torch.int64)
+    count[0, 1] = 3
+    torch.save({"logical_count": count, "step_kinds": ["decode", "prefill"],
+                "logical_count_by_step_kind": torch.stack([count, count])}, tmp_path / "r-DP0.expert-load.pt")
+    paths = []
+    dests = ([[1, 3], [1, 3]], [[2, 2], [1, 3]], [[1, 3], [2, 2]], [[0, 4], [2, 2]])
+    for i, ((a2, b2), dest) in enumerate(zip(((50.0, 80.0), (60.0, 70.0), (40.0, 90.0), (55.0, 75.0)), dests)):
+        p = tmp_path / f"L{i}.json"
+        p.write_text(json.dumps(_balance_record([100.0, 100.0 + i], [a2, b2], [40.0, 10.0], dest, 0.190)))
+        paths.append(str(p))
+    out_json = tmp_path / "bal.json"
+    assert petit_layer.main(["--stage-balance", *paths, "--counts", str(tmp_path), "--count-kind", "decode",
+                             "--json-out", str(out_json)]) == 0
+    text = capsys.readouterr().out
+    assert "| none | graph | 2 | 4 |" in text and "| s2 | 8 |" in text
+    doc = json.loads(out_json.read_text())
+    assert len(doc["runs"]) == 4 and doc["runs"][0]["hot"] == [1.0, 3.0] and set(doc["fits"]) == {"s1", "s2"}
+    # predictions: the identity and a swapped permutation, expected and drawn, with the per-layer table
+    torch.save({"physical_to_logical_map": torch.tensor([[1, 0]])}, tmp_path / "swap.pt")
+    assert petit_layer.main(["--stage-balance", *paths, "--counts", str(tmp_path), "--count-kind", "decode",
+                             "--predict", "id=none", "--predict", f"swap={tmp_path / 'swap.pt'}", "--predict-tokens", "8",
+                             "--predict-steps", "2", "--per-layer", "--json-out", str(out_json)]) == 0
+    text = capsys.readouterr().out
+    pred = {p["name"]: p for p in json.loads(out_json.read_text())["predictions"]}
+    # one slot a rank: rank loads 0.25 / 0.75 of 8 x 2 x 1 routes -> busiest/mean 1.5 either way round
+    assert pred["id"]["per_layer"][0]["expected_busiest_over_mean"] == pytest.approx(1.5)
+    assert pred["swap"]["slots"] == 2 and "drawn_busiest_over_mean" in pred["swap"]["per_layer"][0]
+    assert "| layer | id | swap |" in text
+    # a record of two token counts: the busiest-expert rows would be one count's, so --counts refuses it
+    two = json.loads(Path(paths[0]).read_text())
+    two["results"] = two["results"] * 2
+    (tmp_path / "two.json").write_text(json.dumps(two))
+    with pytest.raises(SystemExit):
+        petit_layer.main(["--stage-balance", str(tmp_path / "two.json"), "--counts", str(tmp_path)])
+    assert "one result" in capsys.readouterr().err
