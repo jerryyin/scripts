@@ -82,7 +82,10 @@ several configurations and the question is which is faster.
   summary's rows (`--group FIELD~REGEX`), the least-squares line of a metric's median against a
   number read from a field (`--x FIELD~REGEX`, e.g. a prefill chunk's start position in a case
   id): n, intercept, slope, r2, the largest residual and the line's value at each `--predict X`;
-  a group with fewer than two distinct x is refused by name. Tests: `test_range_compare.py`.
+  a group with fewer than two distinct x is refused by name. For code to import, `fit_plane(points)` is the
+  least-squares plane y = a + b x1 + c x2 over (x1, x2, y) points (None below 4 points or when singular), the fit
+  of `tokenspeed/step-timing/kernel_components.py`'s `--pad-ladder` and `tokenspeed/petit-layer/petit_layer.py
+  --stage-balance`. Tests: `test_range_compare.py`.
 
   Over per-repetition tables (`load_reps`: one row per repetition, `{key: {repetition index:
   value}}`, read with the same `--rows-field`/`--where` as above) the module gives an interval of
