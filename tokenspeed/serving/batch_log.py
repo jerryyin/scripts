@@ -257,7 +257,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            attention-DP rank (round_rank_join, RANK_JOIN_RULE: from the spans' first-chunk rounds, else miss_ranks) the
            requests and new prompt tokens routed to it against the prompt tokens it computed, its #queue-req and TTFT;
            per --bin-s bin TTFT, the parts, offered against computed prompt tokens, prefill openings and each rank's
-           median #queue-req; and the prefill openings a second against the budget (admissible prompt tokens a rank).
+           median #queue-req; the prefill openings a second against the budget (admissible prompt tokens a rank); and
+           each rank's utilization, its computed prompt tokens / (prefill openings x budget), over the window and per
+           bin with the bin's full-budget Prefill/Mix lines (by_rank).
            Without --spans the first chunk is estimated from the first token (FIRST_CHUNK_ESTIMATE_RULE, --request-cap N: the
            server's --long-prefill-token-threshold) and kept where the rank join confirms its round.
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
@@ -4736,6 +4738,7 @@ def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0,
                          "offered_new_tokens_per_s": offered / span if span > 0 else None,
                          "computed_prompt_tokens_per_s": computed / span if span > 0 else None,
                          "prefill_lines": len(kpm), "full_budget_lines": sum(1 for e in kpm if budget and (e.get("new_token") or 0) >= budget),
+                         "utilization": computed / (len(win) * budget) if win and budget else None,
                          "queue_req": _q_stats([e.get("queue") for e in kl if e.get("queue") is not None]),
                          "ttft": _q_stats([r["ttft"] for r in mine]), "queue": _q_stats([r.get("queue") for r in mine]),
                          "tail": sum(1 for r in mine if r["ttft"] >= thr)}
@@ -4752,14 +4755,24 @@ def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0,
             qs = [e.get("queue") for e in bl if e["dp_rank"] == k and e.get("queue") is not None]
             per_rank_q[str(k)] = percentile(qs, .5) if qs else None
         dur = min(hi, t1) - lo
+        n_open = sum(1 for c in clusters if lo <= c[0] < hi)
+        by_rank = {}
+        for k in sorted(rank_lines):
+            kpm = [e for e in bl if e["dp_rank"] == k and e["kind"] in ("Prefill", "Mix")]
+            comp_k = sum(line_prompt_tokens(e, verify_rows) for e in kpm)
+            by_rank[str(k)] = {"computed_prompt_tokens": comp_k,
+                               "computed_prompt_tokens_per_s": comp_k / dur if dur > 0 else None,
+                               "prefill_lines": len(kpm),
+                               "full_budget_lines": sum(1 for e in kpm if budget and (e.get("new_token") or 0) >= budget),
+                               "utilization": comp_k / (n_open * budget) if n_open and budget else None}
         bins[str(b)] = {"start_s": b * bin_s, "requests": len(mine), "ttft": _q_stats([r["ttft"] for r in mine]),
                         "to_open": _q_stats([r.get("to_open") for r in mine]), "behind": _q_stats([r.get("behind") for r in mine]),
                         "tail": sum(1 for r in mine if r["ttft"] >= thr),
                         "offered_new_tokens_per_s": sum(r["new"] for r in mine) / dur if dur > 0 else None,
                         "computed_prompt_tokens_per_s": (sum(line_prompt_tokens(e, verify_rows) for e in bl if e["kind"] in ("Prefill", "Mix"))
                                                          / dur if dur > 0 else None),
-                        "openings": sum(1 for c in clusters if lo <= c[0] < hi),
-                        "queue_req_median_by_rank": per_rank_q}
+                        "openings": n_open,
+                        "queue_req_median_by_rank": per_rank_q, "by_rank": by_rank}
     return {"rule": TTFT_PARTS_RULE, "rank_join": join, "window": {"start": _utc(t0), "end": _utc(t1), "seconds": span},
             "requests": len(counted), "spans": spans is not None, "gate": gate, "parts": parts, "mean_ttft_s": mean_ttft,
             "tail": tail_doc, "ranks": ranks, "bins": bins}
@@ -4798,13 +4811,15 @@ def render_ttft_parts(res):
         out += ["", f"tail by {name}", "| category | all | tail | tail rate | share of all | share of tail |", "|---|---|---|---|---|---|"]
         for k, v in comp.items():
             out.append(f"| {k} | {v['all']} | {v['tail']} | {_f(v['tail_rate'], '.3f')} | {_f(v['share_of_all'], '.3f')} | {_f(v['share_of_tail'], '.3f')} |")
-    out += ["", "per rank (offered: the new prompt tokens of the requests routed to it; computed: its Prefill/Mix lines' prompt tokens)",
-            "| rank | requests | new tokens | offered tok/s | computed tok/s | prefill lines (full budget) | #queue-req p50/p90/p99 | TTFT p50/p90 s | queue p50/p90 s | tail |",
-            "|---|---|---|---|---|---|---|---|---|---|"]
+    out += ["", "per rank (offered: the new prompt tokens of the requests routed to it; computed: its Prefill/Mix lines' prompt tokens; "
+            "utilization: computed / (openings x budget))",
+            "| rank | requests | new tokens | offered tok/s | computed tok/s | utilization | prefill lines (full budget) | #queue-req p50/p90/p99 | TTFT p50/p90 s | queue p50/p90 s | tail |",
+            "|---|---|---|---|---|---|---|---|---|---|---|"]
     for k, v in res["ranks"].items():
         qr = v.get("queue_req") or {}
         out.append(f"| {k} | {v['requests']} | {v['new_tokens']:,} | {_f(v.get('offered_new_tokens_per_s'), ',.0f')} | "
-                   f"{_f(v.get('computed_prompt_tokens_per_s'), ',.0f')} | {v.get('prefill_lines', '-')} ({v.get('full_budget_lines', '-')}) | "
+                   f"{_f(v.get('computed_prompt_tokens_per_s'), ',.0f')} | {_f(v.get('utilization'), '.3f')} | "
+                   f"{v.get('prefill_lines', '-')} ({v.get('full_budget_lines', '-')}) | "
                    f"{_f(qr.get('p50'), '.0f')}/{_f(qr.get('p90'), '.0f')}/{_f(qr.get('p99'), '.0f')} | {_f(v['ttft']['p50'])}/{_f(v['ttft']['p90'])} | "
                    f"{_f((v.get('queue') or {}).get('p50'))}/{_f((v.get('queue') or {}).get('p90'))} | {v['tail']} |")
     out += ["", "per bin of the window (requests by AIPerf start; offered = their new tokens / bin; computed = all ranks' Prefill/Mix prompt tokens / bin)",
@@ -4815,6 +4830,19 @@ def render_ttft_parts(res):
                    f"{_f(v['behind']['p50'])}/{_f(v['behind']['p90'])} | {v['tail']} | {_f(v['offered_new_tokens_per_s'], ',.0f')} | "
                    f"{_f(v['computed_prompt_tokens_per_s'], ',.0f')} | {v['openings']} | "
                    + " ".join(_f(x, '.0f') for x in v["queue_req_median_by_rank"].values()) + " |")
+    rk = sorted({k for v in res["bins"].values() for k in v.get("by_rank", {})}, key=lambda s: int(s))
+    if rk:
+        out += ["", "per bin and rank: utilization = the rank's computed prompt tokens / (the bin's openings x budget), "
+                "full = its Prefill/Mix lines with #new-token >= budget / its Prefill/Mix lines, computed prompt tok/s",
+                "| bin start s | openings | " + " | ".join(f"rank {k} util (full/lines) tok/s" for k in rk) + " |",
+                "|---|---|" + "---|" * len(rk)]
+        for v in res["bins"].values():
+            cells = []
+            for k in rk:
+                c = v.get("by_rank", {}).get(k)
+                cells.append("-" if c is None else f"{_f(c['utilization'], '.3f')} ({c['full_budget_lines']}/{c['prefill_lines']}) "
+                             f"{_f(c['computed_prompt_tokens_per_s'], ',.0f')}")
+            out.append(f"| {v['start_s']:.0f} | {v['openings']} | " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 

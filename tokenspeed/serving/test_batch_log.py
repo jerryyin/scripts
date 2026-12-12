@@ -1779,6 +1779,23 @@ def test_ttft_parts_splits_each_request_at_the_gate_openings_with_spans() -> Non
     assert res["ranks"]["0"]["requests"] == 3 and res["ranks"]["1"]["new_tokens"] == 8000
 
 
+def test_ttft_parts_utilization_by_rank_and_bin() -> None:
+    """Each rank's utilization is its computed prompt tokens over the openings x budget: three openings of 8192 tokens; rank 0
+    computed 4000 + 2000 + 1000, rank 1 8192 + 3000 + 500 (its T+10 line the only full-budget one); the one bin holds every
+    opening, so its per-rank utilization equals the window's."""
+    with tempfile.TemporaryDirectory() as name:
+        res, _ = _ttft_parts(name)
+    assert res["ranks"]["0"]["utilization"] == 7000 / (3 * 8192)
+    assert res["ranks"]["1"]["utilization"] == 11692 / (3 * 8192)
+    b = res["bins"]["0"]["by_rank"]
+    assert {k: (v["computed_prompt_tokens"], v["prefill_lines"], v["full_budget_lines"]) for k, v in b.items()} == {
+        "0": (7000, 3, 0), "1": (11692, 3, 1)}
+    assert b["1"]["utilization"] == res["ranks"]["1"]["utilization"]
+    from batch_log import render_ttft_parts
+    text = render_ttft_parts(res)
+    assert "per bin and rank" in text and "| 0 | 3 | 0.285 (0/3) " in text and " 0.476 (1/3) " in text
+
+
 def test_ttft_parts_without_spans_estimates_first_chunks_from_the_first_token() -> None:
     """Without spans a request's first chunk is the last prefill round before its first token, less ceil(new / cap) - 1
     rounds, kept where that round's partition is unique: S1's second turn and S4 (round +14) get the same parts as with spans

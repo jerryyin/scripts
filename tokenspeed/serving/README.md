@@ -100,7 +100,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   post; p50/p90/p99 and the mean share of TTFT over all requests and over the tail (TTFT at or above `--tail-q`); the tail's
   makeup by class, new tokens, chunks, rank, the rank's `#queue-req` at accept and time bin; per rank the requests and new
   prompt tokens routed to it against the prompt tokens it computed and its queue; per `--bin-s` bin TTFT, the parts, offered
-  against computed prompt tokens and each rank's median `#queue-req`. With `--spans` (`serving/otlp_sink.py`'s span file) the
+  against computed prompt tokens and each rank's median `#queue-req`; each rank's utilization (its computed prompt tokens /
+  (openings x budget)) over the window and per bin, with its full-budget lines per bin (`by_rank`). With `--spans` (`serving/otlp_sink.py`'s span file) the
   first chunk is the span's `scheduled` event and each request's rank comes from that round (`round_rank_join`,
   `RANK_JOIN_RULE`: the round's only exact partition of its ranks' `#cached-token` over its new cached requests, sessions
   pinning the rest); without it the first chunk is estimated from the first token (`FIRST_CHUNK_ESTIMATE_RULE`: the last prefill round before it, less ceil(new / `--request-cap`) - 1 rounds) and kept only where the same join confirms that round. `otlp_sink.py join --parts / --wait`
