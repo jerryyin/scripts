@@ -2463,3 +2463,86 @@ def test_both_windows_and_work_prefill_options_on_the_command_line(tmp_path):
                         "--work-metrics-endpoint needs --work-metrics")):
         done = run(*extra)
         assert done.returncode == 2 and msg in done.stderr, (extra, done.stderr)
+
+
+def test_collective_skew_pad_ladder_filler_against_wait(tmp_path):
+    """--collective-skew --pad-ladder: each decode-only step's DP maximum of the traced decode requests (the step shape)
+    rounded up to the next capture size is the padded batch; the filler (padded - live, summed over the ranks), its
+    share of the padded rows, the padded-batch histogram and the arrival wait against the filler."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "expert dispatch", "kernel": "^coll1$"}, {"part": "routed experts", "kernel": "^st2$"},
+                      {"part": "expert combine", "kernel": "^coll2$"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["expert dispatch", "routed experts", "expert combine", "glue"], "default": "other",
+            "anchor": "^prep$", "step_shape": {"decode_requests": {"kernel": "^prep$", "from": "grid_wg"}}}
+    live = [(3, 4), (4, 6), (2, 9), (1, 1)]   # requests of Agent 1, Agent 2 per step; the 4th step is not closed
+    skew = [4, 14, 44, 0]                      # us by which Agent 2 enters coll2 late: arrival wait skew / 2
+    rows = []
+    t0 = 1_000_000_000
+    for step in range(4):
+        t = t0 + step * 100_000
+        for agent, n in zip((1, 2), live[step]):
+            late = skew[step] if agent == 2 else 0
+            rows += [(t, t + 1000, "prep", agent, 256 * n), (t + 10_000, t + 20_000, "coll1", agent, 256),
+                     (t + 20_000, t + 30_000 + late * 1000, "st2", agent, 256),
+                     (t + 30_000 + late * 1000, t + 90_000, "coll2", agent, 256)]
+    p = tmp_path / "1_kernel_trace.csv"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id", "Kernel_Name",
+                    "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size", "Scratch_Size", "VGPR_Count",
+                    "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z",
+                    "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
+        for i, (s, e, n, a, gx) in enumerate(rows):
+            w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, gx, 1, 1])
+    plain = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"))
+    assert "dp_padding" not in plain and "pad_ladder" not in plain   # without the ladder: the result as before
+    res = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"), pad_ladder=[16, 4, 8])
+    assert res["pad_ladder"] == [4, 8, 16]
+    assert [k for k in res if k not in ("dp_padding", "pad_ladder")] == list(plain)
+    d = {(x["collective"]): x for x in res["dp_padding"]}["coll2"]
+    # maxima 4, 6, 9 -> padded 4, 8, 16; filler 1, 6, 21 requests over the two ranks; waits 2, 7, 22 us
+    assert d["steps"] == 3 and d["above_ladder"] == 0 and d["ranks"] == 2
+    assert d["live_per_rank"] == pytest.approx(28 / 6) and d["dp_max"] == pytest.approx(19 / 3)
+    assert d["padded"] == pytest.approx(28 / 3) and d["filler_per_rank"] == pytest.approx(28 / 6)
+    assert d["filler_share"] == pytest.approx(28 / 56) and d["arrival_wait_us"] == pytest.approx(31 / 3)
+    assert {k: v["steps"] for k, v in d["padded_hist"].items()} == {"4": 1, "8": 1, "16": 1}
+    assert d["padded_hist"]["16"]["arrival_wait_us"] == pytest.approx(22.0)
+    assert d["pearson_filler_wait"] == pytest.approx(1.0) and d["us_wait_per_filler_request"] == pytest.approx(1.0)
+    assert d["fit"] is None   # fewer than 4 steps
+    # coll2 runs from Agent 2's late start to 90 us on both: mean duration 60 - skew / 2, after the last arrival 60 - skew
+    assert d["duration_us"] == pytest.approx(60 - 31 / 3) and d["after_last_arrival_us"] == pytest.approx(60 - 62 / 3)
+    assert d["duration_fit"] is None
+    # quartiles of 3 steps by filler (1, 6, 21 requests over two ranks): an empty first group, then one step each
+    qs = d["filler_quartiles"]
+    assert [x["steps"] for x in qs] == [1, 1, 1] and [x["filler_per_rank"] for x in qs] == pytest.approx([0.5, 3, 10.5])
+    assert [x["arrival_wait_us"] for x in qs] == pytest.approx([2.0, 7.0, 22.0])
+    # a step above the ladder counts apart; the least squares with enough steps recovers wait = 1 + filler
+    s = kc._dp_padding_summary([(4, [3, 4], 2.0, 12.0, 5.0), (8, [4, 6], 7.0, 22.0, 5.0), (16, [2, 9], 22.0, 52.0, 5.0),
+                                (8, [8, 8], 1.0, 10.0, 5.0), (None, [20, 1], 9.0, 0.0, 0.0)])
+    # duration = 10 + 2 x filler: 2 us per filler request, nothing per live request; the tail is flat
+    assert s["duration_fit"]["us_per_filler_request"] == pytest.approx(2.0)
+    assert s["duration_fit"]["us_per_live_request"] == pytest.approx(0.0, abs=1e-9)
+    assert s["after_last_arrival_fit"]["us_per_filler_request"] == pytest.approx(0.0, abs=1e-9)
+    assert s["above_ladder"] == 1 and s["fit"]["us_per_filler_request"] == pytest.approx(1.0)
+    assert s["fit"]["a_us"] == pytest.approx(1.0) and s["fit"]["us_per_live_request"] == pytest.approx(0.0, abs=1e-9)
+    # attribution: coll2's wait fit gives 1 us per filler request; 28 / 3 filler requests a step, one instance a step
+    att = {r["collective"]: r for r in kc.dp_padding_attribution(res)}
+    assert att["coll2"]["layers"] == "target" and att["coll2"]["instances"] == pytest.approx(1.0)
+    assert att["coll2"]["wait_ms"] == pytest.approx(0.0)   # fewer than 4 steps: no fit, nothing attributed
+    res2 = dict(res, dp_padding=[dict(res["dp_padding"][1], fit=dict(a_us=1.0, us_per_filler_request=1.0,
+                                                                         us_per_live_request=0.0))])
+    att2 = kc.dp_padding_attribution(res2)
+    assert att2[0]["wait_ms"] == pytest.approx(28 / 3 / 1e3)
+    sj = tmp_path / "skew-pad.json"
+    sj.write_text(json.dumps(res2))
+    txt = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--skew-in", str(sj),
+                          "--pad-attribution"], check=True, capture_output=True, text=True).stdout
+    assert "Filler-attributable" in txt and "| decode-only | coll2 | target | 1.0 | 9.3 | 0.009 |" in txt
+    md = "\n".join(kc.dp_padding_markdown(res))
+    assert "| decode-only | coll2 |" in md and "16 (1: 22.0)" in md
+    sp = tmp_path / "parts.json"
+    sp.write_text(json.dumps(spec))
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts", str(sp),
+                          "--collective-skew", "--skew-collective", "coll1=^coll1$", "--skew-collective", "coll2=^coll2$",
+                          "--pad-ladder", "4,8,16"], check=True, capture_output=True, text=True).stdout
+    assert "filler share" in out and "| decode-only | coll2 |" in out
