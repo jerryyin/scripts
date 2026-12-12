@@ -136,7 +136,10 @@ and exits.
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
-with none. `compile_check.py compare A.s B.s` is generic: it compares the
+with none. A tree whose `MegaMoEStage1` / `MegaMoECombine` take the `(live, padded)` row pair (`live_rows`, before
+the `Kernel` constexpr; e.g. the dsv41-dep8-top3 campaign branch at `4c64cf071852ec4790dd36b250948eb73497e76c`) gets
+it passed (r3-a2, dsv41-mi355-dep8-top3 round 0003); without it those compiles failed with `missing 1 required
+positional argument: 'Kernel'`. `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
