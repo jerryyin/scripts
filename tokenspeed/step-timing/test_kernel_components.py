@@ -1299,8 +1299,8 @@ def test_ts_dp8ep8_placement_map_gather_is_router():
     launches change part, the same symbols in the prep and the draft keep theirs (no top-k-to-dispatch stretch holds
     them), and no kernel is "other"."""
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    without = dict(spec, parts=[r for r in spec["parts"] if "between" not in r])
-    [rule] = [r for r in spec["parts"] if "between" in r]
+    [rule] = [r for r in spec["parts"] if "between" in r and r["part"] == "router"]
+    without = dict(spec, parts=[r for r in spec["parts"] if r is not rule])
 
     def step(s):
         [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([PLACEMENT_FIXTURE]), s, min_steps=1)[0]
@@ -1373,6 +1373,105 @@ def test_ts_dp8ep8_fp8_prefill_key_cast_is_attention():
     assert "other" not in {r["part"] for r in rows}
     gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
     assert gain == pytest.approx(16.2 + 17.24)
+
+
+# r2-trace5's kept rank trace 1598482_kernel_trace.csv.gz (TokenSpeed 3cbe45aa with TOKENSPEED_DSV41_PREFILL_FP8=1), cut
+# to its data lines 1179800, 1179801, 1179848, 1179849, 1179986-1179990, 1180171-1180208 and 1182620 (header kept): one
+# prefill-carrying round's anchor and tape, the embedding and _mhc_init_kernel, layer 2's opening (mHC seam, qkv_a and the
+# Q norm) and its stretch from the SWA prefix gathers through the SWA insert, the history gather, the key cast, the FP8
+# dense prefill, the decode rows' attention and the router's map gather to MegaMoEQuantizeMxFp4Kernel, and the next
+# round's anchor (layers 0-1 and layer 2's index stretch left out: the state machine reads the cut layer as layer 0)
+FP8_GATHER_FIXTURE = os.path.join(HERE, "fixtures", "fp8-prefill-history-gather", "1598482_kernel_trace.csv")
+
+
+def _ts_dp8ep8_without(match):
+    """parts-ts-dp8ep8.json, and the same without its one rule whose kernel regex contains `match`."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    [rule] = [r for r in spec["parts"] if match in r.get("kernel", "")]
+    return spec, dict(spec, parts=[r for r in spec["parts"] if r is not rule]), rule
+
+
+def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
+    """parts-ts-dp8ep8.json on a traced prefill-carrying round of the FP8 dense prefill: the gather of the batch's
+    histories into the E4M3 workspace (_gather_kernel, after the SWA insert and the workspace copy, before the key cast
+    and gluon_dsv41_dense_prefill_fp8_kernel) is attention by its 'between' rule, where the layer state machine alone
+    booked it by position to the indexer chain (indexer+topk); the same symbol's SWA prefix gathers before the SWA
+    insert keep their part (norms+elementwise), only that one launch changes part, and no kernel is "other"."""
+    spec, without, rule = _ts_dp8ep8_without("_gather_unit_rows_kernel")
+    assert rule["part"] == "attention" and rule.get("between")
+
+    def step(s):
+        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([FP8_GATHER_FIXTURE]), s, min_steps=1)[0]
+        [st] = ss
+        assert st["type"] == "prefill-carrying"
+        return st["rows"]
+
+    rows, old = step(spec), step(without)
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    gathers = [i for i, r in enumerate(rows) if r["kernel"] == "_gather_kernel"]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert len(gathers) == 5 and moved == gathers[-1:]
+    [m] = moved
+    assert old[m]["part"] == "indexer+topk" and old[m]["component"] == "aux: compressor + indexer chain"
+    assert rows[m]["part"] == "attention" and rows[m]["layer"] == 0
+    assert rows[m]["dur_us"] == pytest.approx(628.646)
+    # the SWA insert and the workspace copy before it; the key cast, the indices and the FP8 dense prefill after it
+    assert rows[m - 2]["kernel"] == "_swa_rope_insert" and "index_copy_kernel_impl" in rows[m - 1]["kernel"]
+    assert "launch_clamp_scalar" in rows[m + 1]["kernel"] and "ConvertToFloat8E4M3fnOp" in rows[m + 2]["kernel"]
+    assert rows[m + 3]["kernel"] == "_prefill_indices_kernel" and "FillFunctor<int>" in rows[m + 4]["kernel"]
+    assert rows[m + 5]["kernel"] == "gluon_dsv41_dense_prefill_fp8_kernel" and rows[m + 5]["part"] == "attention"
+    # the four SWA prefix gathers (cache_gather into the BF16 workspace, before the SWA insert) keep their part
+    assert [rows[i]["part"] for i in gathers[:4]] == ["norms+elementwise"] * 4 == [old[i]["part"] for i in gathers[:4]]
+    assert {rows[i]["component"] for i in gathers[:4]} == {"q proj + rope"}
+    assert "other" not in {r["part"] for r in rows}
+    gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
+    assert gain == pytest.approx(628.646)
+
+
+def test_ts_dp8ep8_unit_rows_history_gather_is_attention():
+    """parts-ts-dp8ep8.json on a synthetic FP8 prefill layer over E4M3 cache rows (TOKENSPEED_DSV41_KV_E4M3=1, TokenSpeed
+    fbe1cb54: cache_gather launches _gather_unit_rows_kernel instead of _gather_kernel): each batch's history gather, the
+    first after the SWA insert and the second after the first batch's gluon_dsv41_dense_prefill_fp8_kernel, is attention;
+    the SWA prefix gathers before the SWA insert keep the state machine's part; and in the BF16 prefill
+    (gluon_dsv41_dense_prefill_gfx950, no key cast: the baseline's layer) no gather of either name moves."""
+    spec, without, rule = _ts_dp8ep8_without("_gather_unit_rows_kernel")
+    rules, default, _ = kc.load_parts(spec)
+    rules0, _, _ = kc.load_parts(without)
+    clamp = "void at::native::vectorized_elementwise_kernel<8, launch_clamp_scalar(x)::{lambda(c10::BFloat16)#1}>"
+    cast = "void at::native::vectorized_elementwise_kernel<8, at::native::ConvertToFloat8E4M3fnOp<c10::BFloat16>, x>"
+    copy = "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<2> >>"
+    fill = "void at::native::vectorized_elementwise_kernel<4, at::native::FillFunctor<int>, x>"
+    head = ["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel",
+            "gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "gluon_rmsnorm_fp8_group32_ue8m0_gfx950"]
+    tail = ["_swa_rope_insert", "gluon_dsv41_selected_attention_waves_gfx950", "gluon_mm_mxfp8_gfx950",
+            "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_sqrt_softplus_topk_kernel",
+            "MegaMoEQuantizeMxFp4Kernel", "MegaMoEStage1", "MegaMoEStage2", "MegaMoECombine"]
+
+    def layer(g, prefill, key_cast):
+        batch = [copy, g] + ([clamp, cast] if key_cast else []) + ["_prefill_indices_kernel", fill, prefill]
+        return [g, g, "_swa_rope_insert"] + batch + batch + tail
+
+    def parts(names, r):
+        return [x["part"] for x in kc.assign_parts(kc.classify_by_parts(_rows(names), spec), r, default)]
+
+    for g in ("_gather_unit_rows_kernel", "_gather_kernel"):
+        names = head + layer(g, "gluon_dsv41_dense_prefill_fp8_kernel", True) * 2
+        new, old = parts(names, rules), parts(names, rules0)
+        at = [i for i, n in enumerate(names) if n == g]
+        history = [i for i in at if names[i - 1] == copy]
+        assert len(at) == 8 and len(history) == 4
+        # the state machine alone: the first batch's gather in the indexer chain, the second's after the attention
+        assert [new[i] for i in history] == ["attention"] * 4 and "attention" not in {old[i] for i in history}
+        assert [old[i] for i in history[::2]] == ["indexer+topk"] * 2
+        assert [new[i] for i in at if i not in history] == [old[i] for i in at if i not in history]
+        assert "attention" not in {new[i] for i in at if i not in history}
+        assert [i for i, (a, b) in enumerate(zip(new, old)) if a != b] == history
+        # the BF16 prefill's layer: nothing moves
+        bf16 = head + layer(g, "gluon_dsv41_dense_prefill_gfx950", False) * 2
+        assert parts(bf16, rules) == parts(bf16, rules0)
+        assert "attention" not in {parts(bf16, rules)[i] for i, n in enumerate(bf16) if n == g}
+    assert re.search(rule["kernel"], "_gather_unit_rows_kernel") and not re.search(rule["kernel"], "_deepep_gather_kernel")
+    assert not re.search(rule["kernel"], "_iris_mxfp8_row_gather_kernel")
 
 
 def test_step_type_shape_min():
