@@ -520,17 +520,18 @@ def _lds(r, lds=None):
     return static, total
 
 
-def _load_analyze_trace():
-    """profiling/analyze_trace.py (the owner of rocprofv3 rows and of LDS_RULE), loaded by path."""
+def _load_owner(subject, name):
+    """The toolkit's SUBJECT/NAME.py, loaded by path."""
     import importlib.util
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, "profiling", "analyze_trace.py")
-    spec = importlib.util.spec_from_file_location("analyze_trace", path)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, subject, name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-ANALYZE_TRACE = _load_analyze_trace()
+ANALYZE_TRACE = _load_owner("profiling", "analyze_trace")  # the owner of rocprofv3 rows and of LDS_RULE
+RANGE_COMPARE = _load_owner("numerics", "range_compare")  # the owner of fits (fit_plane)
 
 
 def part_tables(rows, order, tax, cus, wall_us=None, lds=None):
@@ -1295,30 +1296,6 @@ def _pearson(xs, ys):
     return sxy / (sxx * syy) ** 0.5, sxy / sxx
 
 
-def _lstsq2(rows):
-    """Least squares y = a + b x1 + c x2 over rows (x1, x2, y): (a, b, c), or None when singular."""
-    n = len(rows)
-    if n < 4:
-        return None
-    m = [[0.0] * 4 for _ in range(3)]
-    for x1, x2, y in rows:
-        v = (1.0, x1, x2)
-        for i in range(3):
-            for j in range(3):
-                m[i][j] += v[i] * v[j]
-            m[i][3] += v[i] * y
-    for c in range(3):   # Gauss-Jordan with partial pivoting
-        p = max(range(c, 3), key=lambda r: abs(m[r][c]))
-        if abs(m[p][c]) < 1e-12:
-            return None
-        m[c], m[p] = m[p], m[c]
-        for r in range(3):
-            if r != c:
-                f = m[r][c] / m[c][c]
-                m[r] = [a - f * b for a, b in zip(m[r], m[c])]
-    return tuple(m[i][3] / m[i][i] for i in range(3))
-
-
 def _dp_padding_summary(rows):
     """rows: per decode-only step (padded batch or None above the ladder, [each rank's decode requests], mean arrival
     wait us per instance[, mean duration us, mean time after the last arrival us]). The steps, mean live requests a
@@ -1341,7 +1318,7 @@ def _dp_padding_summary(rows):
     for (p, _, aw) in ok:
         hist[p].append(aw)
     r, slope = _pearson(filler, aws)
-    fit = _lstsq2([(f, l, aw) for f, l, aw in zip(filler, tot, aws)])
+    fit = RANGE_COMPARE.fit_plane([(f, l, aw) for f, l, aw in zip(filler, tot, aws)])
     out.update(ranks=n, live_per_rank=sum(tot) / len(ok) / n, dp_max=sum(max(live) for _, live, _ in ok) / len(ok),
                padded=sum(p for p, _, _ in ok) / len(ok), filler_per_rank=sum(filler) / len(ok) / n,
                filler_share=sum(filler) / sum(n * p for p, _, _ in ok), arrival_wait_us=sum(aws) / len(aws),
@@ -1364,7 +1341,7 @@ def _dp_padding_summary(rows):
         if not extra:
             break
         pts = [(sum(p - x for x in live), sum(live), e[k]) for e in extra for p, live in [(e[0], e[1])]]
-        ft = _lstsq2(pts)
+        ft = RANGE_COMPARE.fit_plane(pts)
         out[key + "_us"] = sum(y for _, _, y in pts) / len(pts)
         out[key + "_fit"] = None if ft is None else dict(a_us=ft[0], us_per_filler_request=ft[1], us_per_live_request=ft[2])
     return out

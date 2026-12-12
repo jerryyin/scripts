@@ -862,28 +862,22 @@ def rank_loads(share, phys2log, slots_per_rank: int, routes_total: float):
     return routes, hot
 
 
+def _range_compare():
+    """numerics/range_compare.py (the owner of fits), loaded by path."""
+    spec = importlib.util.spec_from_file_location("range_compare", HERE.parent.parent / "numerics" / "range_compare.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def fit_stage(points):
-    """Least squares y = a + b x routes + c x hot over points (routes, hot, y): dict(a, b, c, r2, n), or None."""
-    n = len(points)
-    if n < 4:
+    """Least squares y = a + b x routes + c x hot over points (routes, hot, y) (range_compare.py's fit_plane):
+    dict(a, b, c, r2, n), or None."""
+    fit = _range_compare().fit_plane(points)
+    if fit is None:
         return None
-    m = [[0.0] * 4 for _ in range(3)]
-    for x1, x2, y in points:
-        v = (1.0, x1, x2)
-        for i in range(3):
-            for j in range(3):
-                m[i][j] += v[i] * v[j]
-            m[i][3] += v[i] * y
-    for c in range(3):
-        p = max(range(c, 3), key=lambda q: abs(m[q][c]))
-        if abs(m[p][c]) < 1e-12:
-            return None
-        m[c], m[p] = m[p], m[c]
-        for q in range(3):
-            if q != c:
-                f = m[q][c] / m[c][c]
-                m[q] = [x - f * y for x, y in zip(m[q], m[c])]
-    a, b, c = (m[i][3] / m[i][i] for i in range(3))
+    n = len(points)
+    a, b, c = fit
     ys = [y for _, _, y in points]
     my = sum(ys) / n
     sst = sum((y - my) ** 2 for y in ys)

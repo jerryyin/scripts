@@ -620,6 +620,32 @@ def fit_line(xs: list[float], ys: list[float]) -> dict:
             "max_abs_residual": max(abs(r) for r in resid)}
 
 
+def fit_plane(points) -> tuple[float, float, float] | None:
+    """Least squares y = a + b x1 + c x2 over points (x1, x2, y) by Gauss-Jordan elimination of the normal equations
+    with partial pivoting: (a, b, c), or None with fewer than 4 points or a singular system. The importable fit of
+    kernel_components.py's dp_padding and petit_layer.py --stage-balance."""
+    n = len(points)
+    if n < 4:
+        return None
+    m = [[0.0] * 4 for _ in range(3)]
+    for x1, x2, y in points:
+        v = (1.0, x1, x2)
+        for i in range(3):
+            for j in range(3):
+                m[i][j] += v[i] * v[j]
+            m[i][3] += v[i] * y
+    for c in range(3):
+        p = max(range(c, 3), key=lambda r: abs(m[r][c]))
+        if abs(m[p][c]) < 1e-12:
+            return None
+        m[c], m[p] = m[p], m[c]
+        for r in range(3):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                m[r] = [a - f * b for a, b in zip(m[r], m[c])]
+    return tuple(m[i][3] / m[i][i] for i in range(3))
+
+
 def fit_groups(rows: list[dict], metric: str, x_spec: tuple[str, str], group_spec: tuple[str, str] | None,
                predict: list[float]) -> list[dict]:
     """fit: one line a group (module docstring)."""
