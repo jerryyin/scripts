@@ -208,7 +208,7 @@ import argparse, bisect, collections, csv, datetime as dt, hashlib, itertools, j
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "profiling"))
-from batch_log import acceptance_by_rid, aiperf_request_records, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
+from batch_log import acceptance_by_rid, aiperf_window, interval_fit, parse_lines, parse_ts, percentile  # noqa: E402
 from gpu_activity import (load_samples, own_kfd_pids, parse_iso, window_activity, window_state,  # noqa: E402
                           window_timeline)
 
@@ -980,19 +980,6 @@ def ctx_bucket(n):
         if lo <= n < hi:
             return f"{lo // 1024}k-{hi // 1024}k"
     return "other"
-
-
-def aiperf_window(path, phase="profiling"):
-    """(t0, t1) epoch seconds of an AIPerf profile_export.jsonl phase: first request_start_ns to last request_end_ns.
-
-    Records are counted as InferenceX's agentic aggregate counts them (infx/results/agentic/artifacts.py
-    load_records_with_accounting, request_metrics.py compute_throughput_stats): a record without
-    metadata.benchmark_phase is profiling, a record with an error is dropped, so the window is the one its
-    throughput is divided by."""
-    kept = [r for r in aiperf_request_records(path) if r["phase"] == phase and not r["error"] and r["start"] and r["end"]]
-    if not kept:
-        raise SystemExit(f"{path}: no {phase} records with request_start_ns/request_end_ns")
-    return min(r["start"] for r in kept), max(r["end"] for r in kept)
 
 
 def step_table(log, interval, window=None, long_factor=1.5, events=None, prefill_rounds_from_lines=False):

@@ -35,7 +35,8 @@ What the batch-line fields count (TokenSpeed `ts-control/src/batch_log.rs`): `#n
 extend rows, so a prompt chunked over k rounds counts k times and a request prefilled only in Mix rounds
 (beside decode rows) not at all; the lines carry no request id to count requests exactly.
 
-- `step-makeup LOG --window START,END [--verify-rows 6] [--threshold T]` (`step_makeup`, `STEP_MAKEUP_RULE`,
+- `step-makeup LOG (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--verify-rows 6] [--threshold T]`
+  (`step_makeup`, `STEP_MAKEUP_RULE`,
   `STEP_CAP_RULE`): per rank and over all ranks, the prefill-carrying steps (Prefill and Mix lines; a second per
   rank), their prompt tokens (`#new-token` less the verify rows of each decode row: mean, p10, median, p90, max),
   their requests with prompt tokens (`#new-seq`, every extend row: a running request's next chunk and a new admission
@@ -49,7 +50,12 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `VLLM_STEP_MAKEUP_RULE`): `iteration_tokens_total` records the prefill-completing requests' whole computed prompt
   plus the generated tokens a step (its sum is `local_compute` plus `generation_tokens`), so records above M are a
   lower bound of the prefill-carrying steps and the prompt tokens per such record an upper bound of the mean;
-  requests with prompt tokens a step and capped steps are not in vLLM's records.
+  requests with prompt tokens a step and capped steps are not in vLLM's records. Its per-second rates divide by the
+  export's phase span unless `--window` gives the seconds or `--window-from-aiperf PROFILE_EXPORT` the AIPerf
+  profiling window (`aiperf_window`, first request start to last request end, the window `e2e_decompose.py
+  --window-from-aiperf` divides by; the phase span also holds AIPerf's cancel wait: 3,640.0 s against 3,629.85 s on
+  r9-c-vllm-c1024); the JSON then names it (`window_from_aiperf`). `aiperf_window` moved here from `e2e_decompose.py`,
+  which imports it.
 
 - `dp-spread LOG --window NAME=START[,END] ...` sums `#new-seq` of the Prefill lines per attention-DP
   rank in each time window: how evenly data-parallel placement spread a run's prefill work, in prefill

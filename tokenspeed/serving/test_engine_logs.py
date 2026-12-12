@@ -291,3 +291,32 @@ def test_vllm_step_makeup_on_two_dep8_engines() -> None:
               "8192", "--prefill-step-min-tokens", "1024")
     assert "| 0 | 65282 (17.93) | 2,853 (0.784) | 22.88 | 75,258,142 | 26,379 |" in out
     assert "not in vLLM's records: capped_steps" in out
+
+
+def test_vllm_step_makeup_window_from_aiperf() -> None:
+    """--window-from-aiperf PROFILE_EXPORT divides by the profiling phase's first request start to last request end
+    (aiperf_window, e2e_decompose.py --window-from-aiperf's window: warm-up and errored records left out) instead of the
+    server-metrics export's phase span; without it the output is unchanged; --window with it is refused."""
+    n = EL.read_aiperf_server_metrics(str(VLL_STEPS))
+    span = (n["phase_ns"]["end_ns"] - n["phase_ns"]["start_ns"]) / 1e9
+    with tempfile.TemporaryDirectory() as d:
+        pe = Path(d) / "profile_export.jsonl"
+        recs = [("warmup", 0, 50, None), ("profiling", 100, 700, None), ("profiling", 300, 3000.5, None),
+                ("profiling", 200, 3500, "boom"), ("profiling", 2000, 3200, None)]
+        pe.write_text("".join(json.dumps({"metadata": {"benchmark_phase": ph, "request_start_ns": int((1e9 + s0) * 1e9),
+                                                       "request_end_ns": int((1e9 + s1) * 1e9)},
+                                          "metrics": {}, **({"error": err} if err else {})}) + "\n"
+                              for ph, s0, s1, err in recs))
+        args = ["batch_log.py", "step-makeup", "--engine", "vllm", "--server-metrics", str(VLL_STEPS), "--threshold",
+                "8192", "--prefill-step-min-tokens", "1024"]
+        got = json.loads(run(*args, "--window-from-aiperf", str(pe), "--json"))
+        plain = json.loads(run(*args, "--json"))
+        text = run(*args, "--window-from-aiperf", str(pe))
+        bad = subprocess.run([sys.executable, "batch_log.py", *args[1:], "--window-from-aiperf", str(pe), "--window",
+                              "2026-01-01T00:00:00Z,2026-01-01T01:00:00Z"], cwd=HERE, capture_output=True, text=True)
+    assert got["seconds"] == 3100.0 and plain["seconds"] == span and "window_from_aiperf" not in plain
+    assert got["window_from_aiperf"]["path"] == str(pe) and got["window_from_aiperf"]["end"] - got["window_from_aiperf"]["start"] == 3100.0
+    assert abs(got["ranks"]["0"]["steps_per_s"] - 65282 / 3100.0) < 1e-9
+    assert abs(got["ranks"]["0"]["steps_per_s"] * 3100.0 - plain["ranks"]["0"]["steps_per_s"] * span) < 1e-6
+    assert "s (the AIPerf profiling window), records above M = 1024 tokens" in text
+    assert bad.returncode == 2 and "not both" in bad.stderr

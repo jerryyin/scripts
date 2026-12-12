@@ -3425,7 +3425,9 @@ def render_step_makeup(res, name=""):
 def render_vllm_step_makeup(res, name=""):
     f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
     b2 = lambda v, d=1: "-" if not v else f"[{f(v[0], d)}, {f(v[1], d)}]"  # noqa: E731
-    out = [f"## {name} vLLM step makeup over {f(res['seconds'])} s, records above M = {res['min_tokens']:g} tokens "
+    wa = res.get("window_from_aiperf")
+    out = [f"## {name} vLLM step makeup over {f(res['seconds'])} s"
+           + (" (the AIPerf profiling window)" if wa else "") + f", records above M = {res['min_tokens']:g} tokens "
            "(prefill-completing steps: engine_logs.VLLM_STEP_MAKEUP_RULE)",
            "| engine | steps (a second) | records above M (a second) | steps per such record | prompt tokens computed "
            "| per record above M | record tokens mean bounds | p10 / median / p90 bounds | sum = computed + generated | "
@@ -3456,6 +3458,11 @@ def step_makeup_main(argv):
     ap.add_argument("log", nargs="?", help="TokenSpeed server log (not with --engine vllm)")
     ap.add_argument("--window", help="START,END (ISO 8601; UTC without an offset); --engine vllm: the seconds only "
                     "(default the export's phase span)")
+    ap.add_argument("--window-from-aiperf", metavar="PROFILE_EXPORT",
+                    help="in place of --window: AIPerf profile_export.jsonl's profiling phase, first request start to "
+                         "last request end (aiperf_window, as e2e_decompose.py --window-from-aiperf); with --engine "
+                         "vllm the per-second rates then use the window e2e_decompose divides by rather than the "
+                         "server-metrics export's phase span, which holds AIPerf's cancel wait")
     ap.add_argument("--verify-rows", type=int, default=0,
                     help="tokens a decode row feeds a step (1 + speculative tokens; DSpark 5 drafts: 6); default 0")
     ap.add_argument("--threshold", type=int, metavar="T", help="the per-request cap's T (STEP_CAP_RULE)")
@@ -3474,6 +3481,9 @@ def step_makeup_main(argv):
     a = ap.parse_args(argv)
     if a.threshold is not None and a.threshold < 1:
         ap.error(f"--threshold {a.threshold}: expected a positive number of tokens")
+    if a.window and a.window_from_aiperf:
+        ap.error("give --window or --window-from-aiperf, not both")
+    aiperf_win = aiperf_window(a.window_from_aiperf) if a.window_from_aiperf else None
     if a.engine == "vllm":
         import engine_logs
         if not a.server_metrics or a.log:
@@ -3482,15 +3492,22 @@ def step_makeup_main(argv):
         if a.window:
             _, start, end = closed_window(ap, "w=" + a.window)
             seconds = end - start
+        elif aiperf_win:
+            seconds = aiperf_win[1] - aiperf_win[0]
         res = engine_logs.vllm_step_makeup(engine_logs.read_aiperf_server_metrics(a.server_metrics, a.metrics_endpoint),
                                            a.threshold, a.prefill_step_min_tokens, seconds)
+        if aiperf_win:  # only then, so that a command without it prints what it printed before
+            res["window_from_aiperf"] = {"path": a.window_from_aiperf, "start": aiperf_win[0], "end": aiperf_win[1]}
         print(json.dumps(res, indent=1) if a.json else render_vllm_step_makeup(res, a.name))
         return 0
-    if not a.log or not a.window or a.server_metrics:
-        ap.error("--engine tokenspeed needs LOG and --window (and no --server-metrics)")
+    if not a.log or not (a.window or aiperf_win) or a.server_metrics:
+        ap.error("--engine tokenspeed needs LOG and --window or --window-from-aiperf (and no --server-metrics)")
     a.decode_log_interval = 40
     apply_record_time_zone(a, [a.log])
-    _, start, end = closed_window(ap, "step-makeup=" + a.window)
+    if aiperf_win:
+        start, end = aiperf_win
+    else:
+        _, start, end = closed_window(ap, "step-makeup=" + a.window)
     events = engine_events(a, [a.log])
     memory = None if a.no_memory else load_memory_records([a.log])
     res = step_makeup(events, start, end, a.verify_rows, a.threshold, memory)
@@ -3537,7 +3554,7 @@ def _rate(tokens, seconds, gpus):
 
 def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), theoretical=None):
     """The prefix-cache share a window reached, from the Prefill and Mix lines of `events` (parse_lines output)
-    timestamped in window = (start, end) epoch seconds as in_windows does, [start, end) (e2e_decompose.aiperf_window
+    timestamped in window = (start, end) epoch seconds as in_windows does, [start, end) (aiperf_window
     gives the AIPerf profiling window); Decode lines are not read.
 
     headline: new = sum of #new-token (the tokens the rounds computed), cached =
@@ -3826,7 +3843,7 @@ POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
 
 
 def aiperf_request_records(export, chunks=False):
-    """The one reader of an AIPerf profile_export.jsonl's records (e2e_decompose.aiperf_window takes its window from it), all
+    """The one reader of an AIPerf profile_export.jsonl's records (aiperf_window takes its window from it), all
     phases, as {"x_request_id", "cid" (x_correlation_id, a session; subagents carry their own), "conversation_id",
     "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when absent), "error" (the record has one),
     "start" / "end" (epoch seconds, None when absent), "ttft_s" (time_to_first_token, None when absent), "isl"
@@ -3855,6 +3872,20 @@ def aiperf_request_records(export, chunks=False):
                 out[-1].update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
                                 "icl_ms": val("inter_chunk_latency") or []})
     return out
+
+
+def aiperf_window(path, phase="profiling"):
+    """(t0, t1) epoch seconds of an AIPerf profile_export.jsonl phase: first request_start_ns to last request_end_ns
+    (e2e_decompose.py --window-from-aiperf, step-makeup --window-from-aiperf).
+
+    Records are counted as InferenceX's agentic aggregate counts them (infx/results/agentic/artifacts.py
+    load_records_with_accounting, request_metrics.py compute_throughput_stats): a record without
+    metadata.benchmark_phase is profiling, a record with an error is dropped, so the window is the one its
+    throughput is divided by."""
+    kept = [r for r in aiperf_request_records(path) if r["phase"] == phase and not r["error"] and r["start"] and r["end"]]
+    if not kept:
+        raise SystemExit(f"{path}: no {phase} records with request_start_ns/request_end_ns")
+    return min(r["start"] for r in kept), max(r["end"] for r in kept)
 
 
 def miss_requests(records, requests, page, low_hit=MISS_LOW_HIT):
