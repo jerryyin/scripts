@@ -23,6 +23,8 @@
 # path, so each file's counts come from one invocation (a consolidation proof's per-file counts).
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
+# A pytest that ends with status 5 ("no tests ran") because every file it ran skipped itself at module level counts
+# as passed, its line ending "(no tests ran)"; status 5 with nothing collected or everything deselected fails.
 # CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
 # CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace- or newline-separated, never globbed) instead runs
 # `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
@@ -35,7 +37,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,34p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,36p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -55,6 +57,14 @@ status=0
 summary() { grep -E "^FAILED|^ERROR|[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|rerun)|no tests ran" | sed 's/ - .*//' | tr '\n' ' '; }
 # --collect-only: one collected node ID a line (pytest -q prints them), then its count or errors
 collected() { grep -E '^[^ ]+::[^ ]|[0-9]+ tests? collected|^ERROR|[0-9]+ errors?' | awk '!seen[$0]++'; }
+# pytest's status 5 ("no tests ran") is success where its last summary line counts skipped tests and nothing else:
+# every named file skipped itself at module level (pytest.skip(allow_module_level=True), e.g. a file that needs a
+# CDNA4 GPU); with none collected or every test deselected it stays a failure
+only_skipped() {  # PYTEST-OUTPUT
+  local last
+  last=$(printf '%s\n' "$1" | grep -E "[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|rerun)" | tail -1)
+  [[ $last =~ [0-9]+\ skipped ]] && ! [[ $last =~ (passed|failed|error|deselected|xfailed|xpassed|rerun) ]]
+}
 run() {  # DIR SWITCHES PYTEST-ARGS...
   local dir=$1 sw=$2; shift 2
   local out rc=0 filter=summary
@@ -67,6 +77,7 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
     printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw ${dir#"$TREE"} $*" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
   fi
   printf '%s\n' "$out" | $filter
+  if (( rc == 5 )) && [[ $filter == summary ]] && only_skipped "$out"; then printf '(no tests ran) '; rc=0; fi
   return $rc
 }
 if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
