@@ -214,6 +214,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `#queue-req`, present requests (`#running-req + #queue-req`) and `#running-req`, first chunks with a prefix hit
   and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix round, `#new-token` less
   `--verify-rows` per decode row, the `rounds` mode's decode rows and prompt tokens). Markdown, or JSON with `--json`.
+  A window that holds no round exits 3 with one line naming the window and the span of the log's round lines
+  (e.g. a local clock read as UTC; test `test_gate_window_without_rounds_is_an_error_naming_it`).
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP

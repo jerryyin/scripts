@@ -2027,8 +2027,18 @@ def gate_main(argv):
         ap.error(f"--stall-ms {a.stall_ms:g}: expected a positive number of milliseconds")
     apply_record_time_zone(a, [a.log])
     _, start, end = closed_window(ap, "gate=" + a.window)
-    res = gate_rounds(engine_events(a, [a.log]), start, end, a.attempt, a.any_interval, a.verify_rows, a.budget,
+    events = engine_events(a, [a.log])
+    res = gate_rounds(events, start, end, a.attempt, a.any_interval, a.verify_rows, a.budget,
                       a.max_batch, a.watermark, a.parts, a.peer_tol_ms / 1e3, stall_ms=a.stall_ms)
+    if not res["all"]["rounds"]:
+        # nothing to replay: say which window was empty and where the log's rounds are (e.g. a window read in the
+        # wrong time zone) instead of rendering None shares
+        ts = [e["ts"] for e in events if e.get("kind") in ROUND_LINE_KINDS and e.get("ts") is not None]
+        where = (f"its {len(ts)} Prefill/Mix/Decode lines run {_utc(min(ts))} to {_utc(max(ts))}" if ts
+                 else "it has no Prefill/Mix/Decode line")
+        print(f"batch_log.py gate: window {_utc(start)},{_utc(end)} holds no rounds of {a.log}; {where}",
+              file=sys.stderr)
+        return 3
     print(json.dumps(res, indent=1) if a.json else render_gate(res, a.name))
     return 0
 
