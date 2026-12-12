@@ -591,6 +591,11 @@ def add_prefill_geometry(table, path, rank=None):
     return table
 
 
+def _dash(v, nd=2):
+    """A markdown cell: "-" for None, else the number with nd decimals."""
+    return "-" if v is None else f"{v:.{nd}f}"
+
+
 def _fmt(v, nd=4):
     return "" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else v)
 
@@ -2000,7 +2005,7 @@ def part_roles(sides, part, roles, decode="decode-only", prefill="prefill-carryi
 
 
 def part_roles_markdown(pr, name_width=90):
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     L = []
     for s in pr["sides"]:
         L += [f"### {s['label']}: {pr['part']} kernels ({s['decode_steps']} decode-only and {s['prefill_steps']} "
@@ -2133,6 +2138,11 @@ def phase_windows_until(rows, phase, until_epoch):
             raise ValueError(f"window {r['window_index']} has no UTC start (--clock-offset is needed)")
         (kept if r["utc_start"] + r["span_s"] <= until_epoch else dropped).append(r["window_index"])
     return kept, dropped
+
+
+def window_set(text):
+    """--aggregate-windows' comma-separated window indices as a set; None when not given."""
+    return {int(x) for x in text.split(",")} if text else None
 
 
 def utc_epoch(text):
@@ -2687,7 +2697,7 @@ def compare_traces(sides, groups=None, floor_decode=None, floor_prefill=None, wo
 
 def compare_markdown(cmp):
     labels = [s["label"] for s in cmp["sides"]]
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     L = ["| rank | part | " + " | ".join(f"{l} decode ms/1k out" for l in labels) + " | floor decode ms/1k out | "
          + " | ".join(f"{l} prefill ms/1k prefill" for l in labels) + " | floor prefill ms/1k prefill | "
          + " | ".join(f"{l} share of rank-time" for l in labels) + f" | {cmp['engine']} excess GPU ms | excess share |",
@@ -2849,7 +2859,7 @@ def excess_units(cmp, cw, basis, min_pp=2.0, scales=(1.0,), cw_ref=None):
 
 
 def excess_units_markdown(x):
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     b = x["basis"]
     L = [f"{x['engine']} against {x['reference']} at a fixed basis: {b['out']:.0f} output tokens, {b['pre_tok']:.0f} "
          f"computed prefill tokens, rank time {b['wall_ms']:.0f} ms; fixed-mix share = (decode excess x output + "
@@ -2970,7 +2980,7 @@ def pool_windows(sides, groups=None, basis=None, min_pp=2.0):
 
 
 def pool_windows_markdown(pw):
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     pc = lambda v: None if v is None else 100 * v
     labs = pw["references"] + ["pooled"]
     L = [f"the references' own window spread (pool_windows): each reference's windows against {pw['anchor']}'s whole "
@@ -3249,7 +3259,7 @@ def compare_kernels(sides, parts, decode="decode-only", prefill="prefill-carryin
 
 
 def compare_kernels_markdown(ck):
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     L = []
     for c in ck:
         L += [f"### {c['part']}", "", "| side | step type | kernel | dispatches | per rank-step | total ms | us/dispatch |",
@@ -3341,7 +3351,7 @@ def compare_steps_markdown(cs):
     labels = list(cs["work"])
     ref, others, types = labels[0], labels[1:], cs["types"]
     short = {"decode-only": "D", "prefill-carrying": "P"}
-    f = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+    f = _dash
     L = ["| side | step type | rank-steps | wall ms/step | host gaps ms/step | concurrent overlap ms/step | decode requests/step "
          "(source) | computed prefill tokens/step |", "|---|---|---|---|---|---|---|---|"]
     for lab, w in cs["work"].items():
@@ -3557,7 +3567,7 @@ def prefill_index_args(ap, a):
         layers[int(k)] = int(v)
     windows = None
     if a.index_windows:
-        keep = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        keep = window_set(a.aggregate_windows)
         windows = {}
         for w in json.load(open(a.index_windows))["windows"]:
             if keep is None or w.get("window_index") in keep:
@@ -3921,6 +3931,16 @@ def host_gaps_markdown(hg):
     return L
 
 
+def units_basis(ap, text, side):
+    """--units-basis OUT,PRE,WALL_MS (output tokens, computed prefill tokens, rank time ms) as floats; without it the
+    given compare side's own (its out, pre_tok and wall): --excess-units takes the last side's, --pool-windows the
+    anchor's."""
+    basis = tuple(float(v) for v in text.split(",")) if text else (side["out"], side["pre_tok"], side["wall"])
+    if len(basis) != 3:
+        ap.error("--units-basis OUT,PRE,WALL_MS")
+    return basis
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("step_kernels", nargs="*",
@@ -4208,11 +4228,7 @@ def main():
             ap.error("--excess-units needs --compare-windows")
         basis = None
         if a.excess_units:
-            ls = cmp["sides"][-1]
-            basis = (tuple(float(v) for v in a.units_basis.split(",")) if a.units_basis
-                     else (ls["out"], ls["pre_tok"], ls["wall"]))
-            if len(basis) != 3:
-                ap.error("--units-basis OUT,PRE,WALL_MS")
+            basis = units_basis(ap, a.units_basis, cmp["sides"][-1])
         if a.compare_windows:
             cmp["windows_excess"] = compare_windows(sides, groups, basis, work=work)
             out += ["", "## the last side's excess share per window (compare_windows)", ""]
@@ -4237,11 +4253,7 @@ def main():
         if a.pool_windows:
             if len(sides) < 2:
                 ap.error("--pool-windows needs --compare-traces ANCHOR REF [REF ...]")
-            s0 = cmp["sides"][0]
-            pb = (tuple(float(v) for v in a.units_basis.split(",")) if a.units_basis
-                  else (s0["out"], s0["pre_tok"], s0["wall"]))
-            if len(pb) != 3:
-                ap.error("--units-basis OUT,PRE,WALL_MS")
+            pb = units_basis(ap, a.units_basis, cmp["sides"][0])
             try:
                 cmp["pool_windows"] = pool_windows(sides, groups, pb, a.verdict_min_pp)
             except ValueError as e:
@@ -4292,14 +4304,14 @@ def main():
     if a.trace and a.part_overlap:
         if not a.parts:
             ap.error("--part-overlap needs --parts")
-        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        wins = window_set(a.aggregate_windows)
         pa, rx = a.part_overlap.split("=", 1)
         print("\n".join(part_overlap_markdown(part_overlap(a.trace, spec, pa, rx, a.anchor, a.window_gap, a.min_steps, wins))))
         return
     if a.trace and a.host_gaps:
         if not a.parts:
             ap.error("--host-gaps needs --parts")
-        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        wins = window_set(a.aggregate_windows)
         hg = host_gaps(a.trace, spec, a.host_gaps, a.anchor, a.window_gap, a.min_steps, wins, a.host_gap_min_us, a.top)
         if a.host_gaps_json:
             with open(a.host_gaps_json, "w") as f:
@@ -4309,7 +4321,7 @@ def main():
     if a.trace and a.collective_skew:
         if not a.parts:
             ap.error("--collective-skew needs --parts")
-        wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+        wins = window_set(a.aggregate_windows)
         ar = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")} if a.agent_ranks else None
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
@@ -4347,7 +4359,7 @@ def main():
                   + (f"; left out, ending after it: {dropped}" if dropped else ""), file=sys.stderr)
             a.aggregate_windows, a.aggregate_phase = ",".join(map(str, kept)), None
         if a.aggregate_phase or a.aggregate_windows:
-            wins = {int(x) for x in a.aggregate_windows.split(",")} if a.aggregate_windows else None
+            wins = window_set(a.aggregate_windows)
             ag = res["aggregate"] = trace_aggregate(res, a.aggregate_phase, wins)
             gen = [r["trace_generated_tokens"] for r in res["window_table"] if r["window_index"] in ag["windows"]]
             # the work the server did in the windows: verify rows x acceptance (the AgentX count misses requests still
