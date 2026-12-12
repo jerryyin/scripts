@@ -185,7 +185,7 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   received and the rank's busiest expert's expected rows (records of one result each); `--predict
   NAME=none|PLAN.pt|replicas:N` (repeatable; `replicas:N` plans with TokenSpeed's `vector_lpt` loaded by path
   from `--ts-src`) sums that fit over the records' layers for another placement at `--predict-tokens` rows a
-  rank, from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick
+  rank (required with `--predict`), from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick
   a replica per route or by source rank (`--replica-choice route|source`); `--per-layer`, `--json-out`. Test
   `test_stage_balance_runs_fit_and_prediction`.
 

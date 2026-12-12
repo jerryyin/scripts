@@ -997,3 +997,7 @@ def test_stage_balance_runs_fit_and_prediction(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit):
         petit_layer.main(["--stage-balance", str(tmp_path / "two.json"), "--counts", str(tmp_path)])
     assert "one result" in capsys.readouterr().err
+    # the predicted steps' rows a rank are an input, not a default
+    with pytest.raises(SystemExit):
+        petit_layer.main(["--stage-balance", *paths, "--counts", str(tmp_path), "--predict", "id=none"])
+    assert "--predict needs --predict-tokens" in capsys.readouterr().err
