@@ -70,7 +70,7 @@ profiling/
   RoPE before the attention, before the indexer, after the output) gets a row per call site, and
   `--stats-step-mark REGEX` splits every row by whether its step holds a kernel matching REGEX (` | step=marked` /
   ` | step=unmarked`, e.g. prefill-carrying against decode-only steps), each row's `dispatches_per_rank_step`
-  then counting only the rank-steps of its kind (r3-rope, dsv41-mi355-dep8-top3 round 0003); a split row's
+  then counting only the rank-steps of its kind; a split row's
   `lds_bytes` is its symbol's. `--queue-stats` writes `queue_stats.csv`
   (per rank, hardware queue and category over the analysed steps: dispatches and total us; the queue is rocprofv3's
   `Queue_Id`, a Chrome trace's kernel `args.stream`) and a report section with each rank's queue count and, per
@@ -219,8 +219,7 @@ profiling/
   order: each run of consecutive instructions of one stage with its start from the wave's begin and
   its length in µs; `--timeline-merge NAME=STAGE|STAGE...` (repeatable) counts those stages as one
   phase NAME (a tile loop's stages, say), and `--timeline-min-us U` joins a run shorter than U to the
-  run before it, so a phase interrupted by a short other stage stays one run (r3-attn-loop,
-  dsv41-mi355-dep8-top3 round 0003). Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  run before it, so a phase interrupted by a short other stage stays one run. Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
 

@@ -38,8 +38,7 @@ JSON results concatenated; --rows-field does not apply to it):
              per group and ratio the points, the count of each verdict and the smallest and largest ratio.
              --metric picks a metric of a several-metric compare; --axes TEXT heads the row labels (default
              'row \\ column'), --value-name TEXT names the cell value in each group's heading (default
-             '<value> median'). Promoted from r2-idx-route's route_grid_tables.py (round 0002 of
-             dsv41-mi355-dep8-top3), whose `decode` and `prefill` layouts are
+             '<value> median'). For example, a route sweep's `decode` and `prefill` grids are
              --value one --axes 'requests \\ context' --value-name 'one-level us' and the same with
              --split 'prefill-(.*)-r(\\d+)-s(\\d+)$' --axes 'rows \\ start':
              range_compare.py pivot decode-grid.json --value one --axes 'requests \\ context' --value-name 'one-level us'

@@ -177,8 +177,7 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   over ranks: each stage's net time (us) as median [min, max] over repetitions of
   `closure_per_repetition`, the net stage sum, the unmarked whole call and the median `closure_ratio`,
   with the result's `distinct_local_experts`.
-- **Balance:** `petit_layer.py --stage-balance OUT.json [...]` (no GPU; r3-a2, dsv41-mi355-dep8-top3 round
-  0003) gives, per run of `--stages` JSONs, each rank's routes received and net s1, s2, comb (median over
+- **Balance:** `petit_layer.py --stage-balance OUT.json [...]` (no GPU) gives, per run of `--stages` JSONs, each rank's routes received and net s1, s2, comb (median over
   repetitions), its own compute s1 + s2, the slowest rank's against the mean rank's (the imbalance) and the
   balanced call (the call minus the imbalance), with sums per placement; `--counts REC... --count-kind K`
   (`--placement-dir DIR` to find each run's plan) adds a per-rank least-squares fit of s1 and s2 on routes

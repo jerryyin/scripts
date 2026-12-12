@@ -3458,7 +3458,7 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
         raise ValueError(f"{dataset}: offline main resolves to {offline.name}, not {revision}")
     # AIPerf's loader reads the corpus through datasets.load_dataset, which under HF_HUB_OFFLINE reads only the
     # datasets cache (HF_DATASETS_CACHE), never the hub snapshot above: build it at the revision while online
-    # (r2-trace: without it every pinned client failed: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
+    # (without it every pinned client fails: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
     cache = None if constants.HF_HUB_OFFLINE else infx_datasets_cache(dataset, revision)
     return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
             "snapshot": str(offline), "main_written": held is None, "datasets_cache": cache}
