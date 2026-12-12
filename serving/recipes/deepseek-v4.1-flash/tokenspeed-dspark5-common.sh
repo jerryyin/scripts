@@ -15,7 +15,8 @@
 # recipe_apply_host_variant, its own header group, and its item in recipe_json), the eight-wave selected
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
 # recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
-# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json) and the device-memory
+# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json), the E4M3 KV rows
+# (RECIPE_KV_E4M3; recipe_apply_kv_e4m3_variant, its own header group, and its item in recipe_json) and the device-memory
 # variants (RECIPE_GPU_MEMORY_UTILIZATION, RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
 # RECIPE_PYTORCH_ALLOC_CONF; recipe_apply_memory_variant, its own header group, and their items in
 # recipe_json), the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
@@ -424,6 +425,21 @@
 #                          so the widest row's last CTAs wait half as long; the same logits bits. Read once at import
 #                          (same file, "perf(dsv41): opt-in balanced gfx950 CSA2 Full scoring for decode rows").
 #                          Named index_balanced_score=on, after index_balanced_select
+#   KV row format variant (toolkit port only; a server-environment variant on every layout: no flag changes,
+#   --print-argv reports it under "env"):
+#   RECIPE_KV_E4M3         off (default) | on -> TOKENSPEED_DSV41_KV_E4M3=1: the SWA and global KV rows are 512 E4M3
+#                          codes at unit scale (vLLM's per-tensor FP8 rows) in place of the V4.1 rows, read once at
+#                          server start (the format sizes the cache): a global token costs 1,480 parent bytes
+#                          instead of 920 with DSpark, so the same pool holds about 38 % fewer tokens (DP8 C=1024:
+#                          token_capacity 92,487,680 a rank against 148,467,840). TokenSpeed
+#                          python/tokenspeed/runtime/layers/attention/configs/deepseek_v41.py v41_e4m3_cache_format,
+#                          "feat(dsv41): opt-in E4M3 unit-scale attention KV rows (TOKENSPEED_DSV41_KV_E4M3=1)"
+#                          (ea43704e0e0e229b803a32ac6ca295496a9478ef); the server refuses it off gfx950 and with KV
+#                          parallelism; a TokenSpeed without the commit ignores it. Not pool-neutral, so it is a
+#                          RECIPE_* variable: the KV-capacity table (serving/config/kv-capacity) keys on recipe_env.
+#                          off with TOKENSPEED_DSV41_KV_E4M3 in the caller's environment is refused (set
+#                          RECIPE_KV_E4M3=on instead), so a job's own environment cannot change the pool behind a
+#                          recipe_env that does not say so. Named kv_e4m3=on, after the indexer balance variants
 #   Device-memory variants (toolkit port only; on every layout; named last, in this order):
 #   RECIPE_GPU_MEMORY_UTILIZATION default | F -> --gpu-memory-utilization F in place of the baseline's 0.9: the
 #                          fraction of each GPU's memory the server may take, model weights and KV pool included,
@@ -717,6 +733,7 @@ recipe_apply_variant() {
   recipe_apply_host_variant
   recipe_apply_selected_waves_variant
   recipe_apply_index_balanced_variant
+  recipe_apply_kv_e4m3_variant
   recipe_apply_memory_variant
   recipe_apply_engram_variant
 }
@@ -1267,6 +1284,17 @@ recipe_apply_index_balanced_variant() {
     RECIPE_VARIANT_INDEX_BALANCE
 }
 
+# KV row format variant (see the header): RECIPE_VARIANT_KV_E4M3 holds its item, named last; its variable is appended
+# to RECIPE_SERVER_ENV. Off refuses the variable in the caller's environment rather than unsetting it, so a job that
+# set it by hand learns that its recipe_env must name it.
+recipe_apply_kv_e4m3_variant() {
+  RECIPE_VARIANT_KV_E4M3=()
+  if [[ "${RECIPE_KV_E4M3:-off}" == off && -n "${TOKENSPEED_DSV41_KV_E4M3+set}" ]]; then
+    recipe_die "TOKENSPEED_DSV41_KV_E4M3=${TOKENSPEED_DSV41_KV_E4M3} is set in the caller's environment: it sizes the KV pool, so set RECIPE_KV_E4M3=on instead (or unset it)"
+  fi
+  recipe_env_switch RECIPE_KV_E4M3 TOKENSPEED_DSV41_KV_E4M3 kv_e4m3=on RECIPE_VARIANT_KV_E4M3
+}
+
 # Device-memory variants (see the header): RECIPE_VARIANT_MEMORY holds their items, named last; the runtime and
 # allocator variables are appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets them on start.
 RECIPE_UNSET_ENV+=(HSA_NO_SCRATCH_RECLAIM PYTORCH_HIP_ALLOC_CONF)
@@ -1360,7 +1388,8 @@ recipe_json() {
       "${RECIPE_VARIANT_SCHED[@]}" "${RECIPE_VARIANT_PGRAPH[@]}" "${RECIPE_VARIANT_GRAPH[@]}" \
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
-      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_MEMORY[@]}" "${RECIPE_VARIANT_ENGRAM[@]}")" \
+      "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_KV_E4M3[@]}" "${RECIPE_VARIANT_MEMORY[@]}" \
+      "${RECIPE_VARIANT_ENGRAM[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
