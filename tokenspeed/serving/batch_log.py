@@ -97,6 +97,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            attention-DP rounds by kind, one letter per rank (P: every row extends, M: decode rows ride along, -: no
            Prefill/Mix line), and the kind of the round after each all-Prefill round (dp_transitions), as JSON.
        batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
+                    [--pool-tokens N [--other-pool-tokens M]]
            per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
            Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held; in a
            prefill-bound window, Decode lines x --decode-log-interval < Prefill + Mix lines, the Decode lines sample
@@ -105,7 +106,14 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            (#queue-req median/max and the share of lines with a queue); decode rows per Mix line (#running-req -
            #new-seq, median/max); the KV pool from the Decode lines' #pages(active/cached/total) (peak pages held by
            running requests and with the prefix cache's own pages, as pages, shares of the pool and log times,
-           active share median); the full-budget round time by kind (gap from a Prefill or Mix line with
+           active share median and 99th percentile, active+cached ("held") share median and 99th percentile over
+           the Decode lines; with --pool-tokens N, the pool's token capacity a rank such as server-capacity.json's
+           token_capacity_per_rank, the peaks and 99th percentiles as tokens, share x N; with --other-pool-tokens M,
+           another pool's token capacity for the same content such as a cache format whose rows cost more bytes a
+           token, how far the held and active tokens exceed M at peak and 99th percentile, 0 when they never do,
+           the share of Decode lines whose held tokens exceed M and the first such line's time: what that pool
+           would have had to evict from its prefix cache, or retract, under the same load); the full-budget round
+           time by kind (gap from a Prefill or Mix line with
            #new-token >= the budget to the rank's next batch line when that is one too: back-to-back full rounds,
            n/p10/median/p90 ms; budget = --budget, default the rank's largest #new-token in the window). Per window
            (lines without a DP rank): scheduler retractions (`[Scheduler] retract: suspended request` and `forced
@@ -1493,7 +1501,7 @@ def finished_token_sums(events, windows, kind):
     return out
 
 
-def pressure(events, windows, extra=(), budget=None):
+def pressure(events, windows, extra=(), budget=None, pool_tokens=None, other_pool_tokens=None):
     """{window name: {"ranks": {dp_rank: stats}, "all": stats}} for `pressure` (module docstring). `events` are
     parse_lines output, `extra` pressure_events output; both are windowed by in_windows. Decode lines are written
     every --decode-log-interval rounds, so with an interval above 1 the Decode-line peaks are lower bounds."""
@@ -1517,13 +1525,14 @@ def pressure(events, windows, extra=(), budget=None):
                  "mix_decode_rows": {"median": percentile(rows, .5), "max": max(rows, default=None)}}
             kv = {"pages_total": None, "decode_lines_with_pages": 0, "active_max": None, "active_max_utc": None,
                   "held_max": None, "held_max_utc": None}
-            act = []
+            act, held = [], []
             for e in dec:
                 pages = decode_pages(e)
                 if pages is None:
                     continue
                 a, c, t = pages
                 kv["pages_total"] = t; kv["decode_lines_with_pages"] += 1; act.append(a / t)
+                held.append(((a + c) / t, e["ts"]))
                 if kv["active_max"] is None or a > kv["active_max"]:
                     kv["active_max"], kv["active_max_utc"] = a, _utc(e["ts"])
                 if kv["held_max"] is None or a + c > kv["held_max"]:
@@ -1532,6 +1541,23 @@ def pressure(events, windows, extra=(), budget=None):
             kv["active_share_max"] = kv["active_max"] / t if t else None
             kv["active_share_median"] = percentile(act, .5)
             kv["held_share_max"] = kv["held_max"] / t if t else None
+            kv["active_share_p99"] = percentile(act, .99)
+            kv["held_share_median"] = percentile([h for h, _ in held], .5)
+            kv["held_share_p99"] = percentile([h for h, _ in held], .99)
+            if pool_tokens:
+                tok = {"pool": pool_tokens}
+                for k in ("active_share_max", "active_share_p99", "held_share_max", "held_share_p99"):
+                    tok[k.replace("_share", "")] = None if kv[k] is None else round(kv[k] * pool_tokens)
+                if other_pool_tokens:
+                    lim = other_pool_tokens / pool_tokens  # the other pool as a share of this one
+                    over = [(h, when) for h, when in held if h > lim]
+                    tok["other_pool"] = other_pool_tokens
+                    for k in ("active_max", "active_p99", "held_max", "held_p99"):
+                        tok[k[:-4] + "_over_other" + k[-4:]] = (
+                            None if tok[k] is None else max(0, tok[k] - other_pool_tokens))
+                    tok["held_over_other_lines_share"] = len(over) / len(held) if held else None
+                    tok["held_over_other_first_utc"] = _utc(min(w for _, w in over)) if over else None
+                kv["tokens"] = tok
             r["kv"] = kv
             tu = [(e["token_usage"], e["ts"]) for e in ev if isinstance(e.get("token_usage"), (int, float))]
             if tu:  # SGLang lines (--engine sglang) carry the KV pool's use as "full token usage" instead of pages
@@ -1597,6 +1623,18 @@ def render_pressure(res):
                        f"{f(kv['active_max'])} ({f(kv['active_share_max'], '.4f')}) | {f(kv['held_max'])} "
                        f"({f(kv['held_share_max'], '.4f')}) | {f(kv['pages_total'])} | {f(r['full_budget']['budget'])} | "
                        f"{g(r['full_budget']['prefill'])} | {g(r['full_budget']['mix'])} |")
+    rows = [(name, rank, r["kv"]["tokens"]) for name, w in res.items() for rank, r in w["ranks"].items()
+            if "tokens" in r["kv"]]
+    if rows:
+        out += ["", "| window | rank | pool tokens | active tokens peak / p99 | held tokens peak / p99 | other pool tokens | "
+                "held over other peak / p99 | active over other peak | Decode lines held over other | first over other |",
+                "|---|---|---|---|---|---|---|---|---|---|"]
+        for name, rank, k in rows:
+            out.append(f"| {name} | {rank} | {k['pool']} | {f(k['active_max'])} / {f(k['active_p99'])} | "
+                       f"{f(k['held_max'])} / {f(k['held_p99'])} | {f(k.get('other_pool'))} | "
+                       f"{f(k.get('held_over_other_max'))} / {f(k.get('held_over_other_p99'))} | "
+                       f"{f(k.get('active_over_other_max'))} | {f(k.get('held_over_other_lines_share'), '.4f')} | "
+                       f"{f(k.get('held_over_other_first_utc'))} |")
     for name, w in res.items():
         a = w["all"]
         out.append(f"{name} all: retract={a['retract']} retract_refused={a['retract_refused']} "
@@ -1615,9 +1653,20 @@ def pressure_main(argv):
     ap.add_argument("--window", action="append", required=True, metavar="NAME=START[,END]")
     ap.add_argument("--budget", type=int, help="round token budget for the full-budget round times (default: the "
                                                "rank's largest #new-token in the window)")
+    ap.add_argument("--pool-tokens", type=int, help="the KV pool's token capacity a rank (server-capacity.json's "
+                                                    "token_capacity_per_rank): the KV peaks and 99th percentiles as tokens")
+    ap.add_argument("--other-pool-tokens", type=int,
+                    help="with --pool-tokens: another pool's token capacity for the same content (e.g. a cache format "
+                         "whose rows cost more bytes a token); how far the held and active tokens exceed it")
     ap.add_argument("--json", action="store_true", help="print the result as JSON instead of a table")
     add_engine_args(ap, vllm=True)
     a = ap.parse_args(argv)
+    if a.other_pool_tokens is not None and a.pool_tokens is None:
+        ap.error("--other-pool-tokens needs --pool-tokens")
+    if any(x is not None and x <= 0 for x in (a.pool_tokens, a.other_pool_tokens)):
+        ap.error("--pool-tokens and --other-pool-tokens must be positive")
+    if a.engine == "vllm" and a.pool_tokens is not None:
+        ap.error("--pool-tokens reads TokenSpeed's #pages(active/cached/total); not with --engine vllm")
     apply_record_time_zone(a, a.log)
     windows = [parse_window(w) for w in a.window]
     with open(a.log, errors="replace") as fh:
@@ -1627,7 +1676,7 @@ def pressure_main(argv):
         print(json.dumps(res, indent=1) if a.json else render_vllm_pressure(res))
         return 0
     events = parse_lines(lines, a.engine, a.log_utc_offset, a.decode_log_interval)
-    res = pressure(events, windows, pressure_events(lines), a.budget)
+    res = pressure(events, windows, pressure_events(lines), a.budget, a.pool_tokens, a.other_pool_tokens)
     for note in pressure_running_notes(res, events, windows, a.decode_log_interval):
         print(note, file=sys.stderr)
     if a.json:
