@@ -1357,23 +1357,30 @@ def test_ts_dp8ep8_parts_selected_attention_by_name():
 PLACEMENT_FIXTURE = os.path.join(HERE, "fixtures", "placement-map-gather", "269772_kernel_trace.csv")
 
 
+def _ts_dp8ep8_without(match):
+    """parts-ts-dp8ep8.json, and the same without its one rule whose kernel regex contains `match`."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    [rule] = [r for r in spec["parts"] if match in r.get("kernel", "")]
+    return spec, dict(spec, parts=[r for r in spec["parts"] if r is not rule]), rule
+
+
+def _fixture_step(fixture, spec, step_type):
+    """The rows of a one-round trace fixture's only step, parted by spec; the step's type must be step_type."""
+    [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([fixture]), spec, min_steps=1)[0]
+    [st] = ss
+    assert st["type"] == step_type
+    return st["rows"]
+
+
 def test_ts_dp8ep8_placement_map_gather_is_router():
     """parts-ts-dp8ep8.json on a traced round of a static expert placement: the map from the router's ids to the rank's
     dispatch ids (DeepseekV4MoE's partial_logical_to_rank_dispatch_physical_map[topk_ids], clamped: three PyTorch
     launches) is router, where the layer state machine alone booked it by position as indexer+topk; only those three
     launches change part, the same symbols in the prep and the draft keep theirs (no top-k-to-dispatch stretch holds
     them), and no kernel is "other"."""
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    [rule] = [r for r in spec["parts"] if "between" in r and r["part"] == "router"]
-    without = dict(spec, parts=[r for r in spec["parts"] if r is not rule])
-
-    def step(s):
-        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([PLACEMENT_FIXTURE]), s, min_steps=1)[0]
-        [st] = ss
-        assert st["type"] == "decode-only"
-        return st["rows"]
-
-    rows, old = step(spec), step(without)
+    spec, without, rule = _ts_dp8ep8_without("index_kernel_impl")
+    assert rule["part"] == "router" and rule.get("between")
+    rows, old = (_fixture_step(PLACEMENT_FIXTURE, s, "decode-only") for s in (spec, without))
     assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
     moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
     short = [re.search(r"launch_clamp_scalar|converting_copy_kernel_cuda<int, long>|index_kernel_impl", rows[i]["kernel"])
@@ -1406,17 +1413,8 @@ def test_ts_dp8ep8_fp8_prefill_key_cast_is_attention():
     gluon_dsv41_dense_prefill_fp8_kernel) is attention by symbol, where the layer state machine alone booked it by
     position to the indexer chain (indexer+topk); only those two launches change part, the int clamps of the prep
     and of the placement map keep theirs, and no kernel is "other"."""
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    [rule] = [r for r in spec["parts"] if "ConvertToFloat8E4M3fnOp" in r.get("kernel", "")]
-    without = dict(spec, parts=[r for r in spec["parts"] if r is not rule])
-
-    def step(s):
-        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([FP8_CAST_FIXTURE]), s, min_steps=1)[0]
-        [st] = ss
-        assert st["type"] == "prefill-carrying"
-        return st["rows"]
-
-    rows, old = step(spec), step(without)
+    spec, without, rule = _ts_dp8ep8_without("ConvertToFloat8E4M3fnOp")
+    rows, old = (_fixture_step(FP8_CAST_FIXTURE, s, "prefill-carrying") for s in (spec, without))
     assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
     moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
     assert len(moved) == 2 and moved[1] == moved[0] + 1
@@ -1449,13 +1447,6 @@ def test_ts_dp8ep8_fp8_prefill_key_cast_is_attention():
 FP8_GATHER_FIXTURE = os.path.join(HERE, "fixtures", "fp8-prefill-history-gather", "1598482_kernel_trace.csv")
 
 
-def _ts_dp8ep8_without(match):
-    """parts-ts-dp8ep8.json, and the same without its one rule whose kernel regex contains `match`."""
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    [rule] = [r for r in spec["parts"] if match in r.get("kernel", "")]
-    return spec, dict(spec, parts=[r for r in spec["parts"] if r is not rule]), rule
-
-
 def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
     """parts-ts-dp8ep8.json on a traced prefill-carrying round of the FP8 dense prefill: the gather of the batch's
     histories into the E4M3 workspace (_gather_kernel, after the SWA insert and the workspace copy, before the key cast
@@ -1465,13 +1456,7 @@ def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
     spec, without, rule = _ts_dp8ep8_without("_gather_unit_rows_kernel")
     assert rule["part"] == "attention" and rule.get("between")
 
-    def step(s):
-        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([FP8_GATHER_FIXTURE]), s, min_steps=1)[0]
-        [st] = ss
-        assert st["type"] == "prefill-carrying"
-        return st["rows"]
-
-    rows, old = step(spec), step(without)
+    rows, old = (_fixture_step(FP8_GATHER_FIXTURE, s, "prefill-carrying") for s in (spec, without))
     assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
     gathers = [i for i, r in enumerate(rows) if r["kernel"] == "_gather_kernel"]
     moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
