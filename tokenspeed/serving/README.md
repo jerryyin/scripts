@@ -97,7 +97,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   against computed prompt tokens and each rank's median `#queue-req`. With `--spans` (`serving/otlp_sink.py`'s span file) the
   first chunk is the span's `scheduled` event and each request's rank comes from that round (`round_rank_join`,
   `RANK_JOIN_RULE`: the round's only exact partition of its ranks' `#cached-token` over its new cached requests, sessions
-  pinning the rest); without it only the requests `miss_ranks` places have a first chunk. `otlp_sink.py join --parts / --wait`
+  pinning the rest); without it the first chunk is estimated from the first token (`FIRST_CHUNK_ESTIMATE_RULE`: the last prefill round before it, less ceil(new / `--request-cap`) - 1 rounds) and kept only where the same join confirms that round. `otlp_sink.py join --parts / --wait`
   stays the check of the spans against the log and AIPerf.
 - `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]` is the one reader of where an
   AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`). DIR holds

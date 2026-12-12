@@ -1737,16 +1737,22 @@ def test_ttft_parts_splits_each_request_at_the_gate_openings_with_spans() -> Non
     assert res["ranks"]["0"]["requests"] == 3 and res["ranks"]["1"]["new_tokens"] == 8000
 
 
-def test_ttft_parts_without_spans_takes_first_chunks_from_the_cached_key() -> None:
-    """Without spans each cached request's first chunk is its one line with #cached-token = cached - 128 (miss_ranks): the
-    same parts for S1's second turn; S1's cold first turn has its session's rank but no first chunk (its parts are empty)."""
+def test_ttft_parts_without_spans_estimates_first_chunks_from_the_first_token() -> None:
+    """Without spans a request's first chunk is the last prefill round before its first token, less ceil(new / cap) - 1
+    rounds, kept where that round's partition is unique: S1's second turn and S4 (round +14) get the same parts as with spans
+    (prefill now runs to AIPerf's first token, post 0); S2's prompt took two rounds though it is under the cap, so its estimate
+    (+12, with S3) breaks that round's #cached-token sum: both stay unranked rather than misplaced; S1's cold first turn has
+    its session's rank and no first chunk."""
     with tempfile.TemporaryDirectory() as name:
         res, rows = _ttft_parts(name, spans=False)
     r = rows[("S1", "1")]
     assert {k: round(float(r[k]), 3) for k in ("to_open", "behind", "prefill", "post")} == {
         "to_open": 0.5, "behind": 2.0, "prefill": 1.002, "post": 0.0}
-    assert (rows[("S1", "0")]["rank"], rows[("S1", "0")]["rank_source"], rows[("S1", "0")]["queue"]) == ("0", "session", "")
-    assert res["spans"] is False and res["parts"]["queue"]["all"]["n"] == 4
+    assert {k: (v["rank"], v["rank_source"]) for k, v in rows.items()} == {
+        ("S1", "0"): ("0", "session"), ("S2", "0"): ("", ""), ("S3", "0"): ("", ""), ("S1", "1"): ("0", "round"),
+        ("S4", "0"): ("1", "round")}
+    assert rows[("S1", "0")]["queue"] == "" and res["spans"] is False and res["parts"]["queue"]["all"]["n"] == 2
+    assert res["rank_join"]["passes"][0]["rounds"] == {"unique": 1, "total": 1}
 
 
 def test_ttft_parts_text_and_refusals() -> None:

@@ -247,7 +247,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            rank join and the KV pool against the misses. Definition: the prefix_misses, miss_requests, miss_ranks and
            miss_pool docstrings (--help).
        batch_log.py ttft-parts LOG [LOG ...] --aiperf-dir DIR [--spans OTLP_JSONL] [--bin-s 300] [--tail-q 0.9]
-                    [--verify-rows N] [--budget N] [--page N] [--join-passes 6] [--join-budget 20000] [--rows-out CSV] [--json]
+                    [--verify-rows N] [--budget N] [--request-cap N] [--page N] [--join-passes 6] [--join-budget 20000]
+                    [--rows-out CSV] [--json]
            where each profiling request's time to first token goes (ttft_parts, TTFT_PARTS_RULE): pre (client to server
            accept), to_open (to the next attention-DP prefill round), behind (the openings that passed it over), prefill
            (first chunk to first token) and post, with the rounds it was passed over and the chunk rounds its prompt took;
@@ -257,7 +258,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            requests and new prompt tokens routed to it against the prompt tokens it computed, its #queue-req and TTFT;
            per --bin-s bin TTFT, the parts, offered against computed prompt tokens, prefill openings and each rank's
            median #queue-req; and the prefill openings a second against the budget (admissible prompt tokens a rank).
-           Without --spans the first chunk is known only where miss_ranks finds the request's one first-chunk line.
+           Without --spans the first chunk is estimated from the first token (FIRST_CHUNK_ESTIMATE_RULE, --request-cap N: the
+           server's --long-prefill-token-threshold) and kept where the rank join confirms its round.
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
@@ -3448,7 +3450,6 @@ def miss_ranks(rows, events, block=LINE_CACHED_BLOCK, slack_s=0.05):
         cands[i] = c
         ranks = {e["dp_rank"] for e in c}
         r["rank_status"] = "none" if not c else "ambiguous" if len(ranks) > 1 else "resolved"
-        r["rank_line_ts"] = c[0]["ts"] if len(c) == 1 else None  # the first chunk's line, when only one line has the key
         if len(ranks) == 1:
             r["rank"] = next(iter(ranks))
     # competitors: other requests whose window holds a line this request's candidates include
@@ -3848,8 +3849,8 @@ def prefix_misses_main(argv):
 TTFT_PARTS_RULE = (
     "per AIPerf profiling record without an error, joined to the log's request lines on x_request_id = rid[:36]: pre = "
     "server accepted - AIPerf request start (HTTP, gateway, tokenization); the request's first chunk = the span's "
-    "scheduled event (the round's Prefill/Mix line time, within 0.1 ms) or, without spans, the one first-chunk line "
-    "miss_ranks finds; to_open = the first attention-DP prefill round (a Prefill/Mix line of any rank, "
+    "scheduled event (the round's Prefill/Mix line time, within 0.1 ms) or, without spans, FIRST_CHUNK_ESTIMATE_RULE's "
+    "round where the rank join confirms it; to_open = the first attention-DP prefill round (a Prefill/Mix line of any rank, "
     "prefill_round_clusters) dispatched at or after accepted, minus accepted (waiting for the gate's next opening); "
     "behind = first chunk - that round (the openings that passed it over: waiting behind other requests' chunks); "
     "prefill = first token - first chunk (span first_token, else AIPerf start + TTFT); post = AIPerf start + TTFT - "
@@ -3864,7 +3865,12 @@ RANK_JOIN_RULE = (
     "partition that is the round's only one (depth-first search, at most --join-budget nodes a round) gives each "
     "cached request its rank, and a session (x_correlation_id: the gateway's consistent-hashing key) whose ranked "
     "requests agree (at least 4 to 1) fixes the rank of its other requests, which pins them in the next pass "
-    "(--join-passes). Without spans: miss_ranks' cached-key rule, and the session's agreeing rank the same way")
+    "(--join-passes). Without spans the same join over FIRST_CHUNK_ESTIMATE_RULE's rounds")
+FIRST_CHUNK_ESTIMATE_RULE = (
+    "without spans a request's first-chunk round is estimated: the last attention-DP prefill round dispatched before "
+    "AIPerf start + TTFT is its last chunk, and its first is ceil(new tokens / --request-cap) - 1 prefill rounds earlier "
+    "(not before its accept); the estimate is kept only where that round's exact #cached-token partition is unique "
+    "(round_rank_join): on dsv41-mi355-c64-384 round 17's hour it names the span's round for 90 % of requests")
 TTFT_NEW_TOKEN_EDGES = (0, 1024, 8192, 32768, 131072)
 TTFT_CHUNK_EDGES = (1, 2, 3, 5, 9)
 TTFT_QUEUE_EDGES = (0, 10, 25, 50, 100)
@@ -3988,7 +3994,7 @@ def _composition(rows, tail, key):
 
 
 def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0, budget_tokens=None, passes=6,
-               join_budget=20000, window=None):
+               join_budget=20000, window=None, request_cap=None):
     """TTFT_PARTS_RULE over miss_requests rows (all phases; the counted ones are summarized), the log's batch events and
     the spans (span_events, or None). Returns {"rule", "rank_join", "window", "gate", "parts", "tail", "ranks", "bins"}
     and sets each counted row's parts (seconds) and rank."""
@@ -4014,25 +4020,25 @@ def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0,
             r["first_chunk"], r["prefill_done"], r["first_token_server"] = (sp.get("scheduled"), sp.get("prefill_done"),
                                                                            sp.get("first_token"))
     else:
-        mr = miss_ranks(rows, events)
-        votes = collections.defaultdict(collections.Counter)
+        # FIRST_CHUNK_ESTIMATE_RULE: the last prefill round dispatched before the first token is the prompt's last chunk;
+        # its first chunk is ceil(new / cap) - 1 openings earlier (a capped prompt takes cap tokens a round)
+        cap = request_cap or budget_tokens or (max((e.get("new_token") or 0) for e in pm) if pm else 1)
+        reqs = []
         for r in rows:
-            if r["rank_status"] == "resolved_exclusive":
-                votes[r["cid"]][r["rank"]] += 1
-        fixed = {}
-        for cid, v in votes.items():
-            top = v.most_common(2)
-            if len(top) == 1 or top[1][1] * 4 <= top[0][1]:
-                fixed[cid] = top[0][0]
-        for r in rows:
-            own = r["rank_status"] == "resolved_exclusive"
-            r["rank"] = r["rank"] if own else fixed.get(r["cid"])
-            r["rank_source"] = "round" if own else "session" if r["rank"] is not None else None
-            r["first_chunk"] = r.get("rank_line_ts") if own else None
-            r["prefill_done"] = None
-            r["first_token_server"] = None
-        join = {"rule": RANK_JOIN_RULE, "miss_ranks": {"status": mr["status"]}, "sessions_fixed": len(fixed),
-                "ranked": collections.Counter(str(r["rank_source"]) for r in rows if r["counted"])}
+            i = None
+            if r.get("ttft_s") is not None and r["start"] is not None:
+                j = bisect.bisect_right(cts, r["start"] + r["ttft_s"]) - 1
+                i = j - (max(1, -(-r["new"] // cap)) - 1)
+                acc = r["accepted"] if r["accepted"] is not None else r["start"]
+                i = i if i >= 0 and cts[i] >= acc - 0.02 else None
+            reqs.append({"rid": r["rid"], "cid": r["cid"] or r["rid"], "cached": r["cached"], "round": i})
+        join = round_rank_join(reqs, clusters, passes, join_budget)
+        join["first_chunk_rule"] = FIRST_CHUNK_ESTIMATE_RULE
+        for r, q in zip(rows, reqs):
+            r["rank"], r["rank_source"] = q["rank"], q["rank_source"]
+            # a first chunk only where the round's unique partition placed the request (the estimate held)
+            r["first_chunk"] = cts[q["round"]] if q["rank_source"] == "round" else None
+            r["prefill_done"] = r["first_token_server"] = None
     rank_pm = collections.defaultdict(list)
     rank_lines = collections.defaultdict(list)
     for e in lines:
@@ -4211,6 +4217,8 @@ def ttft_parts_main(argv):
     ap.add_argument("--verify-rows", type=int, default=0, help="verify tokens a decode row adds to a Mix line's #new-token (dspark 5: 6)")
     ap.add_argument("--budget", type=int, help="prefill tokens a round (default: the largest #new-token in the log)")
     ap.add_argument("--page", type=int, metavar="N", help="prefix-cache page in tokens (default: the logs' Cache profile lines)")
+    ap.add_argument("--request-cap", type=int, metavar="N", help="without --spans: prompt tokens a request takes a round, the "
+                    "server's --long-prefill-token-threshold (default: the budget)")
     ap.add_argument("--join-passes", type=int, default=6, help="rank-join passes (default 6; stops when the sessions settle)")
     ap.add_argument("--join-budget", type=int, default=20000, help="search nodes a round in the rank join (default 20000)")
     ap.add_argument("--rows-out", metavar="CSV", help="also write one row per profiling request (TTFT_ROW_FIELDS)")
@@ -4240,7 +4248,8 @@ def ttft_parts_main(argv):
     for n in notes:
         print("WARNING: " + n, file=sys.stderr)
     spans = span_events(a.spans) if a.spans else None
-    res = ttft_parts(rows, events, spans, a.bin_s, a.tail_q, a.verify_rows, a.budget, a.join_passes, a.join_budget, window)
+    res = ttft_parts(rows, events, spans, a.bin_s, a.tail_q, a.verify_rows, a.budget, a.join_passes, a.join_budget, window,
+                     a.request_cap)
     res["notes"] = notes
     if a.rows_out:
         with open(a.rows_out, "w", newline="") as fh:
