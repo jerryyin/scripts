@@ -98,5 +98,43 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(run(ref, rec, "--env-beside").returncode, 2)
 
 
+    def test_effective_env_sees_a_switch_moved_into_a_recipe_variable(self) -> None:
+        """REF's job sets TOKENSPEED_DSV41_KV_E4M3=1 in its env file; RECORD's sets RECIPE_KV_E4M3=on, whose recipe
+        exports it (recipe_argv.env). The env files differ, the server environment only by RECIPE_KV_E4M3 itself;
+        a null recipe value unsets an env-file variable; --variant-id names the added item."""
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+
+            def rec(stem, server_env, recipe_env, variant_id, env_text):
+                path = d / f"{stem}.emit.json"
+                path.write_text(json.dumps({
+                    "recipe_argv": {"argv": ["ts", "serve", "--port", "1"], "env": recipe_env, "variant_id": variant_id},
+                    "server_env": {"MODEL_PATH": "/m", **server_env}, "clients": [{"name": "smoke"}]}))
+                (d / f"{stem}.env").write_text(env_text)
+                return str(path)
+
+            common = "export TS_BIN=/e/bin/ts\nHIP_VISIBLE_DEVICES=0\nTOKENSPEED_DSV41_SELECTED_FP8=1\n"
+            ref = rec("ref", {}, {"HIP_VISIBLE_DEVICES": None, "X": "1"}, "kv=fp8,waves=on", common + "TOKENSPEED_DSV41_KV_E4M3=1\n")
+            new = rec("new", {"RECIPE_KV_E4M3": "on"}, {"HIP_VISIBLE_DEVICES": None, "X": "1", "TOKENSPEED_DSV41_KV_E4M3": "1"},
+                      "kv=fp8,waves=on,kv_e4m3=on", common)
+            done = run(ref, new, "--effective-env", "--variant-id", "--json")
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            res = json.loads(done.stdout)
+            self.assertEqual(res["env_files"][0]["removed"], {"TOKENSPEED_DSV41_KV_E4M3": "1"})
+            eff = res["records"][new]["effective_env"]
+            self.assertEqual((eff["added"], eff["removed"], eff["changed"]), ({"RECIPE_KV_E4M3": "on"}, {}, {}))
+            self.assertEqual(res["records"][new]["variant_id_changes"], ["+ kv_e4m3=on"])
+            self.assertEqual(res["records"][new]["server_env_differs"], ["RECIPE_KV_E4M3"])
+            text = run(ref, new, "--effective-env", "--variant-id").stdout
+            self.assertIn("  variant_id changes: ['+ kv_e4m3=on']\n  effective server env (EFFECTIVE_ENV_RULE)\n"
+                          "  added:\n    RECIPE_KV_E4M3=on\n  removed: none\n  changed: none\n", text)
+            same = run(ref, ref, "--effective-env")
+            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+            self.assertNotIn("HIP_VISIBLE_DEVICES", run(ref, ref, "--effective-env", "--json").stdout)  # unset by the recipe
+            plain = run(ref, new, "--variant-id")
+            self.assertEqual(plain.returncode, 1)  # server_env differs; the variant id itself decides nothing
+            self.assertNotIn("== env", plain.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
