@@ -18,6 +18,11 @@ Analysis modes (no GPU):
   petit_layer.py --project ROWS.csv [...] --target-profile P --target-layers N --draft-layers M
                  [--draft-profile P --draft-active-ranks R --draft-tokens T] [--baseline off] [--where NAME=VALUE]
   petit_layer.py --stage-table OUT.json [OUT.json ...]     --stages net times per rank and max over ranks (us)
+  petit_layer.py --stage-balance OUT.json [...] [--counts REC ... --count-kind K] [--predict NAME=PLAN ...]
+                 [--predict-tokens T] [--predict-steps N] [--replica-choice route|source] [--ts-src TS]
+                 per run the ranks' own compute (s1 + s2) against the slowest rank's, a fit of each stage per rank
+                 on its routes and its busiest expert's rows, and that fit's prediction for other placements
+                 (permutations, replicas from TokenSpeed's vector_lpt) at served rows, with per-step draws
   petit_layer.py --hop-table OUT.json [OUT.json ...]       the --hops chain per rank and max over ranks (us)
   petit_layer.py --hop-summary OUT.json [OUT.json ...]     max over ranks of every interval, one column per run
 
@@ -808,6 +813,298 @@ def stage_table(record: dict) -> str:
     return "\n".join(rows)
 
 
+def _median_stage(reps, who, name):
+    """Median over repetitions of one rank's (or "max") net stage time, us."""
+    cells = [x["max_over_ranks"] if who == "max" else x["per_rank"][who] for x in reps]
+    return statistics.median(c["stage_net_ms"][name] for c in cells) * 1e3
+
+
+def stage_balance_runs(record: dict, hot_rows=None) -> list[dict]:
+    """Per (result, mode) of one --stages JSON: each rank's routes received (routing summary), net s1, s2 and comb
+    (median over repetitions, us), its own compute w = s1 + s2 and, given hot_rows (per rank, the expected rows of
+    its busiest expert), those too. Derived: the call (max-over-ranks unmarked median, us), max and mean of w, the
+    own Combine (the smallest comb: the last rank's, which waits for no one), imbalance = max w - mean w, and the
+    balanced call = call - imbalance (every rank's compute at the mean)."""
+    out = []
+    a = record.get("args", {})
+    for r in record["results"]:
+        dest = r.get("routing", {}).get("routes_by_source_rank_to_destination_rank")
+        routes = [sum(col) for col in zip(*dest)] if dest else None
+        for mode, st in sorted(r.get("stages_ms", {}).items()):
+            reps = st["closure_per_repetition"]
+            n = len(reps[0]["per_rank"])
+            s1 = [_median_stage(reps, k, "s1") for k in range(n)]
+            s2 = [_median_stage(reps, k, "s2") for k in range(n)]
+            comb = [_median_stage(reps, k, "comb") for k in range(n)]
+            w = [x + y for x, y in zip(s1, s2)]
+            call = r["timing_ms"][mode]["max_over_ranks_ms"]["median"] * 1e3
+            imb = max(w) - sum(w) / n
+            out.append(dict(layer=a.get("count_layer"), kind=a.get("count_kind"),
+                            placement=Path(a["placement"]).name if a.get("placement") else "none",
+                            mode=mode, tokens=r["tokens_per_gpu"], routes=routes, hot=hot_rows, s1=s1, s2=s2, comb=comb,
+                            w=w, call_us=call, w_max=max(w), w_mean=sum(w) / n, comb_own=min(comb), imbalance_us=imb,
+                            balanced_us=call - imb, slowest=w.index(max(w))))
+    return out
+
+
+def rank_loads(share, phys2log, slots_per_rank: int, routes_total: float):
+    """Expected routes of every rank and the expected rows of its busiest slot when a layer's routes_total routes
+    follow the logical shares ``share`` and an expert's routes split evenly over its replicas (phys2log: the logical
+    expert of every slot, rank-major)."""
+    nrep = {}
+    for e in phys2log:
+        nrep[e] = nrep.get(e, 0) + 1
+    routes, hot = [], []
+    for r in range(len(phys2log) // slots_per_rank):
+        loads = [routes_total * share[e] / nrep[e] for e in phys2log[r * slots_per_rank:(r + 1) * slots_per_rank]]
+        routes.append(sum(loads))
+        hot.append(max(loads))
+    return routes, hot
+
+
+def fit_stage(points):
+    """Least squares y = a + b x routes + c x hot over points (routes, hot, y): dict(a, b, c, r2, n), or None."""
+    n = len(points)
+    if n < 4:
+        return None
+    m = [[0.0] * 4 for _ in range(3)]
+    for x1, x2, y in points:
+        v = (1.0, x1, x2)
+        for i in range(3):
+            for j in range(3):
+                m[i][j] += v[i] * v[j]
+            m[i][3] += v[i] * y
+    for c in range(3):
+        p = max(range(c, 3), key=lambda q: abs(m[q][c]))
+        if abs(m[p][c]) < 1e-12:
+            return None
+        m[c], m[p] = m[p], m[c]
+        for q in range(3):
+            if q != c:
+                f = m[q][c] / m[c][c]
+                m[q] = [x - f * y for x, y in zip(m[q], m[c])]
+    a, b, c = (m[i][3] / m[i][i] for i in range(3))
+    ys = [y for _, _, y in points]
+    my = sum(ys) / n
+    sst = sum((y - my) ** 2 for y in ys)
+    sse = sum((y - (a + b * x1 + c * x2)) ** 2 for x1, x2, y in points)
+    return dict(a=a, b=b, c=c, r2=1 - sse / sst if sst else None, n=n)
+
+
+def predict_balance(fits, routes, hot) -> dict:
+    """The fitted s1 + s2 of every rank at (routes, hot): max, mean and imbalance (max - mean), us."""
+    w = [sum(f["a"] + f["b"] * x + f["c"] * h for f in fits) for x, h in zip(routes, hot)]
+    return dict(w_max=max(w), w_mean=sum(w) / len(w), imbalance_us=max(w) - sum(w) / len(w))
+
+
+def step_draw_loads(weight, phys2log, slots_per_rank, tokens_per_rank, ranks, top_k, gen, choice="route"):
+    """One drawn step: tokens_per_rank x ranks tokens each take top_k distinct logical experts drawn with ``weight``
+    (draw_counts); a route to a replicated expert takes a replica uniformly at random (choice "route", vLLM's hash and
+    TokenSpeed's per-route alternation alike) or its source rank's own replica, else one fixed by the source rank
+    (choice "source", TokenSpeed's static all-to-all dispatch). Per rank: routes and its busiest slot's rows."""
+    import torch
+    reps = {}
+    for slot, e in enumerate(phys2log):
+        reps.setdefault(e, []).append(slot)
+    ids = draw_counts(weight, None, tokens_per_rank * ranks, top_k, gen)
+    src = torch.arange(tokens_per_rank * ranks).div(tokens_per_rank, rounding_mode="floor")
+    slot_rows = [0] * len(phys2log)
+    flat, srcs = ids.flatten().tolist(), src.repeat_interleave(top_k).tolist()
+    rnd = torch.rand(len(flat), generator=gen).tolist()
+    for e, s, u in zip(flat, srcs, rnd):
+        r = reps[e]
+        if len(r) == 1:
+            slot_rows[r[0]] += 1
+        elif choice == "route":
+            slot_rows[r[int(u * len(r))]] += 1
+        else:
+            own = [x for x in r if x // slots_per_rank == s]
+            slot_rows[own[0] if own else r[s % len(r)]] += 1
+    routes, hot = [], []
+    for k in range(ranks):
+        rows = slot_rows[k * slots_per_rank:(k + 1) * slots_per_rank]
+        routes.append(sum(rows))
+        hot.append(max(rows))
+    return routes, hot
+
+
+def stage_balance_markdown(runs, fits, predictions) -> str:
+    """Tables of --stage-balance: the runs, their sums per placement, the fits and the predictions."""
+    f = lambda v, nd=1: "-" if v is None else f"{v:,.{nd}f}"
+    out = ["| layer | kind | placement | mode | tokens/GPU | routes min/max | busiest expert rows max | s1 max/mean us | "
+           "s2 max/mean us | own comb us | call us | max w - mean w us | balanced call us | slowest rank |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in runs:
+        rt = "-" if r["routes"] is None else f"{min(r['routes'])}/{max(r['routes'])}"
+        out.append(f"| {r['layer']} | {r['kind']} | {r['placement']} | {r['mode']} | {r['tokens']} | {rt} | "
+                   f"{f(max(r['hot']) if r['hot'] else None, 0)} | {f(max(r['s1']))}/{f(sum(r['s1']) / len(r['s1']))} | "
+                   f"{f(max(r['s2']))}/{f(sum(r['s2']) / len(r['s2']))} | {f(r['comb_own'])} | {f(r['call_us'])} | "
+                   f"{f(r['imbalance_us'])} | {f(r['balanced_us'])} | {r['slowest']} |")
+    sums = {}
+    for r in runs:
+        k = (r["placement"], r["mode"], r["tokens"])
+        s = sums.setdefault(k, dict(n=0, call=0.0, w_max=0.0, w_mean=0.0, imb=0.0, bal=0.0, own=0.0))
+        s["n"] += 1
+        for a, b in (("call", "call_us"), ("w_max", "w_max"), ("w_mean", "w_mean"), ("imb", "imbalance_us"),
+                     ("bal", "balanced_us"), ("own", "comb_own")):
+            s[a] += r[b]
+    out += ["", "Sums over the runs (ms; one call a layer):", "",
+            "| placement | mode | tokens/GPU | runs | call | max w (slowest rank's s1 + s2) | mean w (s1 + s2 at the mean "
+            "rank) | imbalance (max w - mean w) | own comb | balanced call |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for (pl, mode, tok), s in sorted(sums.items()):
+        out.append(f"| {pl} | {mode} | {tok} | {s['n']} | {s['call'] / 1e3:.3f} | {s['w_max'] / 1e3:.3f} | "
+                   f"{s['w_mean'] / 1e3:.3f} | {s['imb'] / 1e3:.3f} | {s['own'] / 1e3:.3f} | {s['bal'] / 1e3:.3f} |")
+    if fits:
+        out += ["", "Per-rank fit over the runs' ranks: stage us = a + b x routes received + c x the rank's busiest "
+                "expert's expected rows:", "", "| stage | points | a us | b us per route | c us per busiest-expert row | R2 |",
+                "|---|---|---|---|---|---|"]
+        for name, ft in fits.items():
+            out.append(f"| {name} | {ft['n']} | {ft['a']:.2f} | {ft['b']:.5f} | {ft['c']:.5f} | {f(ft['r2'], 3)} |")
+    if predictions:
+        out += ["", "Predicted s1 + s2 (the fits) summed over the layers, ms a step: expected loads (even replica "
+                "split) and the mean over drawn steps:", "",
+                "| placement | slots | tokens/GPU | layers | expected max w | expected mean w | expected imbalance | "
+                "drawn steps | drawn max w | drawn imbalance | drawn busiest/mean routes |",
+                "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for p in predictions:
+            out.append(f"| {p['name']} | {p['slots']} | {p['tokens']} | {p['layers']} | {p['w_max'] / 1e3:.3f} | "
+                       f"{p['w_mean'] / 1e3:.3f} | {p['imbalance_us'] / 1e3:.3f} | {p['steps']} | "
+                       f"{f(None if p['drawn'] is None else p['drawn']['w_max'] / 1e3, 3)} | "
+                       f"{f(None if p['drawn'] is None else p['drawn']['imbalance_us'] / 1e3, 3)} | "
+                       f"{f(None if p['drawn'] is None else p['drawn']['busiest_over_mean'], 4)} |")
+    return "\n".join(out)
+
+
+def vector_lpt_module(ts_src: str):
+    """TokenSpeed's vector_lpt planner (python/tokenspeed/runtime/moe/eplb_algorithms/vector_lpt.py in ts_src), loaded
+    by path: pure torch, no TokenSpeed import, so no GPU runtime."""
+    path = Path(ts_src) / "python/tokenspeed/runtime/moe/eplb_algorithms/vector_lpt.py"
+    spec = importlib.util.spec_from_file_location("ts_vector_lpt", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def stage_balance_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="petit_layer.py --stage-balance", description=(
+        "Per --stages run the slowest rank's s1 + s2 against the mean rank's (stage_balance_runs); with --counts a "
+        "per-rank fit of s1 and s2 on routes received and the busiest expert's expected rows (fit_stage, from the "
+        "records' shares and the run's placement), and with --predict that fit summed over the records' layers for "
+        "other placements at --predict-tokens rows a rank: expected loads and --predict-steps drawn steps."))
+    ap.add_argument("json", nargs="+")
+    ap.add_argument("--counts", nargs="+", help="TokenSpeed expert load records (files or directories)")
+    ap.add_argument("--count-kind", default="decode", choices=("all", "decode", "prefill"))
+    ap.add_argument("--placement-dir", help="look up each run's placement file name here (the runs record their path)")
+    ap.add_argument("--predict", action="append", default=[], metavar="NAME=PLAN",
+                    help="PLAN: none (identity), a .pt with physical_to_logical_map (any slots a layer), or "
+                         "replicas:N (TokenSpeed vector_lpt over the records' decode and prefill counts, 384 + N slots)")
+    ap.add_argument("--predict-tokens", type=int, default=960, help="rows a rank of the predicted steps")
+    ap.add_argument("--predict-steps", type=int, default=0, help="drawn steps a layer (0: expected loads only)")
+    ap.add_argument("--replica-choice", default="route", choices=("route", "source"))
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ts-src", default=os.environ.get("TS_SRC"), help="TokenSpeed tree for replicas:N")
+    ap.add_argument("--json-out", help="the runs, fits and predictions as JSON")
+    ap.add_argument("--per-layer", action="store_true", help="also each prediction's per-layer table")
+    a = ap.parse_args(argv)
+    counts = load_counts(a.counts, a.count_kind) if a.counts else None
+    runs, points = [], {"s1": [], "s2": []}
+    world, topk = 8, 6
+    for path in a.json:
+        record = json.loads(Path(path).read_text())
+        world, topk = record.get("world_size", world), record.get("profile", {}).get("top_k", topk)
+        hot = None
+        args = record.get("args", {})
+        if counts is not None and args.get("count_layer") is not None:
+            if len(record["results"]) != 1:  # the busiest-expert rows are one token count's
+                ap.error(f"{path}: --counts reads records of one result (one --tokens-per-gpu), not "
+                         f"{len(record['results'])}")
+            import torch
+            L = args["count_layer"]
+            share = (counts[L].double() / counts[L].sum()).tolist()
+            pl = args.get("placement")
+            if pl and a.placement_dir:
+                pl = str(Path(a.placement_dir) / Path(pl).name)
+            e = len(share)
+            p2l = (torch.load(pl, weights_only=True)["physical_to_logical_map"][L].tolist() if pl else list(range(e)))
+            ws = record.get("world_size", 8)
+            for r in record["results"]:
+                total = r["tokens_per_gpu"] * ws * record["profile"]["top_k"]
+                hot = rank_loads(share, p2l, len(p2l) // ws, total)[1]
+        for run in stage_balance_runs(record, hot):
+            runs.append(run)
+            if run["hot"] and run["routes"]:
+                for k in range(len(run["routes"])):
+                    points["s1"].append((run["routes"][k], run["hot"][k], run["s1"][k]))
+                    points["s2"].append((run["routes"][k], run["hot"][k], run["s2"][k]))
+    fits = {k: fit_stage(v) for k, v in points.items() if v} if counts is not None else {}
+    fits = {k: v for k, v in fits.items() if v}
+    predictions = []
+    if a.predict:
+        if counts is None or len(fits) != 2:
+            ap.error("--predict needs --counts and runs to fit s1 and s2")
+        import torch
+        ws, top_k = world, topk   # the runs' EP size and top-k
+        for item in a.predict:
+            name, _, plan = item.partition("=")
+            layers = counts.shape[0]
+            if plan == "none":
+                p2l = [list(range(counts.shape[1]))] * layers
+            elif plan.startswith("replicas:"):
+                if not a.ts_src:
+                    ap.error("replicas:N needs --ts-src")
+                both = torch.stack([load_counts(a.counts, "decode"), load_counts(a.counts, "prefill")])
+                p2l = vector_lpt_module(a.ts_src).rebalance_experts(
+                    both, counts.shape[1] + int(plan.split(":", 1)[1]), ws)[0].tolist()
+            else:
+                p2l = torch.load(plan, weights_only=True)["physical_to_logical_map"].tolist()
+            spr = len(p2l[0]) // ws
+            gen = torch.Generator().manual_seed(a.seed)
+            tot = dict(w_max=0.0, w_mean=0.0, imbalance_us=0.0)
+            drawn = dict(w_max=0.0, imbalance_us=0.0, busiest_over_mean=0.0) if a.predict_steps else None
+            per_layer = []
+            for L in range(layers):
+                share = (counts[L].double() / counts[L].sum()).tolist()
+                routes, hot = rank_loads(share, p2l[L], spr, a.predict_tokens * ws * top_k)
+                pb = predict_balance(list(fits.values()), routes, hot)
+                for k in tot:
+                    tot[k] += pb[k]
+                row = dict(layer=L, expected_busiest_over_mean=max(routes) / (sum(routes) / ws),
+                           expected_imbalance_us=pb["imbalance_us"])
+                if a.predict_steps:
+                    weight = count_weight(counts, L, counts.shape[1])
+                    bm = im = 0.0
+                    for _ in range(a.predict_steps):
+                        rt, ht = step_draw_loads(weight, p2l[L], spr, a.predict_tokens, ws, top_k, gen, a.replica_choice)
+                        q = predict_balance(list(fits.values()), rt, ht)
+                        drawn["w_max"] += q["w_max"] / a.predict_steps
+                        drawn["imbalance_us"] += q["imbalance_us"] / a.predict_steps
+                        drawn["busiest_over_mean"] += max(rt) / (sum(rt) / ws) / a.predict_steps / layers
+                        bm += max(rt) / (sum(rt) / ws) / a.predict_steps
+                        im += q["imbalance_us"] / a.predict_steps
+                    row.update(drawn_busiest_over_mean=bm, drawn_imbalance_us=im)
+                per_layer.append(row)
+            predictions.append(dict(name=name, plan=plan, slots=len(p2l[0]), tokens=a.predict_tokens, layers=layers,
+                                    steps=a.predict_steps, choice=a.replica_choice, drawn=drawn, per_layer=per_layer,
+                                    **tot))
+    print(stage_balance_markdown(runs, fits, predictions))
+    if a.per_layer and predictions:
+        print("\nPer layer, busiest/mean routes expected / drawn (mean over steps) and predicted imbalance us expected / "
+              "drawn:\n")
+        print("| layer | " + " | ".join(p["name"] for p in predictions) + " |")
+        print("|---|" + "---|" * len(predictions))
+        for L in range(len(predictions[0]["per_layer"])):
+            cells = []
+            for p in predictions:
+                r = p["per_layer"][L]
+                d = (f" / {r['drawn_busiest_over_mean']:.4f}" if "drawn_busiest_over_mean" in r else "")
+                e = (f" / {r['drawn_imbalance_us']:.1f}" if "drawn_imbalance_us" in r else "")
+                cells.append(f"{r['expected_busiest_over_mean']:.4f}{d}; {r['expected_imbalance_us']:.1f}{e} us")
+            print(f"| {L} | " + " | ".join(cells) + " |")
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps(dict(runs=runs, fits=fits, predictions=predictions), indent=1))
+    return 0
+
+
 def summary_table(record: dict) -> str:
     """Markdown table of one output JSON: verdicts and max-over-ranks / per-rank timings (ms)."""
     modes = [m for m in ("eager", "graph") if m in record["results"][0]["timing_ms"]]
@@ -975,6 +1272,8 @@ def main(argv=None) -> int:
         for r in res:
             print("| " + " | ".join("" if r.get(c) is None else str(r.get(c)) for c in cols) + " |")
         return 0
+    if argv and argv[0] == "--stage-balance":  # petit_layer.py --stage-balance OUT.json [...] [options]
+        return stage_balance_main(argv[1:])
     if argv and argv[0] == "--stage-table":  # petit_layer.py --stage-table OUT.json [OUT.json ...]
         for path in argv[1:]:
             record = json.loads(Path(path).read_text())
