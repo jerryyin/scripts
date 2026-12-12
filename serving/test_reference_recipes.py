@@ -323,7 +323,8 @@ def free_port() -> int:
 
 
 # A stand-in for the engine runtime's Python: the vLLM engine answers HTTP 200 on its port, the router and the
-# UMBP server log a line and sleep, `-c` prints the fake mori directory.
+# UMBP server log a line and sleep, `-c` prints the fake mori directory. A line names LD_PRELOAD only when the recipe
+# set it: the test's own (FAKE_CALLER_PRELOAD, e.g. board/no-gpu/no-gpu-run's guard library) is not logged.
 FAKE_PYTHON = textwrap.dedent(
     """\
     #!/usr/bin/env bash
@@ -331,6 +332,7 @@ FAKE_PYTHON = textwrap.dedent(
     log=$FAKE_LOG
     if [[ $1 == -c ]]; then echo "$FAKE_MORI"; exit 0; fi
     port=""; prev=""; for a in "$@"; do [[ $prev == --port ]] && port=$a; prev=$a; done
+    preload=${LD_PRELOAD:-}; [[ $preload == "${FAKE_CALLER_PRELOAD:-}" ]] && preload=""
     serve() {  # answer every GET and POST with 200 on $port
       exec python3 -c 'import http.server, sys
     class H(http.server.BaseHTTPRequestHandler):
@@ -342,12 +344,12 @@ FAKE_PYTHON = textwrap.dedent(
     http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$port"
     }
     if [[ $2 == vllm.entrypoints.cli.main ]]; then
-      echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES${LD_PRELOAD:+ LD_PRELOAD=$LD_PRELOAD}" >> "$log"
+      echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES${preload:+ LD_PRELOAD=$preload}" >> "$log"
       [[ -n ${FAKE_ENGINE_EXIT:-} ]] && { sleep 1; exit "$FAKE_ENGINE_EXIT"; }
       serve
     fi
     if [[ $2 == vllm_router.launch_router ]]; then
-      echo "router PYTHONPATH=${PYTHONPATH:-}${LD_PRELOAD:+ LD_PRELOAD=$LD_PRELOAD}${LISTEN_BACKLOG_MIN:+ LISTEN_BACKLOG_MIN=$LISTEN_BACKLOG_MIN}" >> "$log"
+      echo "router PYTHONPATH=${PYTHONPATH:-}${preload:+ LD_PRELOAD=$preload}${LISTEN_BACKLOG_MIN:+ LISTEN_BACKLOG_MIN=$LISTEN_BACKLOG_MIN}" >> "$log"
       serve
     fi
     echo "unknown $*" >> "$log"; exit 9
@@ -610,7 +612,8 @@ class SupervisorTest(unittest.TestCase):
         env = {**os.environ, "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": str(self.port),
                "RECIPE_ENGINE_PORT": str(free_port()), "GPU_IDS": "6,7", "RECIPE_CONC": "256",
                "RECIPE_UMBP_DIR": str(tmp / "u"), "RECIPE_UMBP_DRAM_BYTES": "4096", "VLLM_PYTHON": str(python),
-               "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"), "FAKE_MORI": str(mori), **extra}
+               "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"), "FAKE_MORI": str(mori),
+               "FAKE_CALLER_PRELOAD": os.environ.get("LD_PRELOAD", ""), **extra}
         if "RT_ROOTFS" not in extra:
             env.pop("RT_ROOTFS", None)
         return subprocess.Popen(["bash", str(RECIPES / script)], env=env, start_new_session=True,
