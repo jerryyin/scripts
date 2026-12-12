@@ -1328,6 +1328,53 @@ def test_ts_dp8ep8_placement_map_gather_is_router():
     assert router == pytest.approx(8.0 + 5.641 + 5.96)
 
 
+# r2-trace5's kept rank trace 1598482_kernel_trace.csv.gz (TokenSpeed 3cbe45aa with TOKENSPEED_DSV41_PREFILL_FP8=1),
+# cut to its data lines 1179800, 1179801, 1179816, 1179848-1179924 and 1182620 (header kept): one prefill-carrying
+# round's anchor, tape and prep clamp, the embedding and layer 0 from _mhc_init_kernel through the FP8 dense prefill and
+# the router's map gather to MegaMoEQuantizeMxFp4Kernel, and the next round's anchor
+FP8_CAST_FIXTURE = os.path.join(HERE, "fixtures", "fp8-prefill-key-cast", "1598482_kernel_trace.csv")
+
+
+def test_ts_dp8ep8_fp8_prefill_key_cast_is_attention():
+    """parts-ts-dp8ep8.json on a traced prefill-carrying round of the FP8 dense prefill: the cast of the batch's SWA
+    keys into the E4M3 workspace (the BF16 clamp and the BF16-to-E4M3 copy, right before
+    gluon_dsv41_dense_prefill_fp8_kernel) is attention by symbol, where the layer state machine alone booked it by
+    position to the indexer chain (indexer+topk); only those two launches change part, the int clamps of the prep
+    and of the placement map keep theirs, and no kernel is "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    [rule] = [r for r in spec["parts"] if "ConvertToFloat8E4M3fnOp" in r.get("kernel", "")]
+    without = dict(spec, parts=[r for r in spec["parts"] if r is not rule])
+
+    def step(s):
+        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([FP8_CAST_FIXTURE]), s, min_steps=1)[0]
+        [st] = ss
+        assert st["type"] == "prefill-carrying"
+        return st["rows"]
+
+    rows, old = step(spec), step(without)
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert len(moved) == 2 and moved[1] == moved[0] + 1
+    assert "launch_clamp_scalar" in rows[moved[0]]["kernel"] and "lambda(c10::BFloat16)" in rows[moved[0]]["kernel"]
+    assert "ConvertToFloat8E4M3fnOp<c10::BFloat16>" in rows[moved[1]]["kernel"]
+    assert {old[i]["part"] for i in moved} == {"indexer+topk"} and {rows[i]["part"] for i in moved} == {"attention"}
+    assert {old[i]["component"] for i in moved} == {"aux: compressor + indexer chain"}
+    assert {rows[i]["layer"] for i in moved} == {0}
+    # the SWA insert and the workspace copy before, the indices fill and the FP8 dense prefill after
+    assert rows[moved[0] - 2]["kernel"] == "_swa_rope_insert" and "index_copy_kernel_impl" in rows[moved[0] - 1]["kernel"]
+    assert "FillFunctor<int>" in rows[moved[1] + 1]["kernel"]
+    assert rows[moved[1] + 2]["kernel"] == "gluon_dsv41_dense_prefill_fp8_kernel"
+    assert rows[moved[1] + 2]["part"] == "attention"
+    # every other clamp of the round (prep, index stretch, placement map) is int or long and keeps its part
+    clamps = [i for i, r in enumerate(rows) if "launch_clamp_scalar" in r["kernel"] and i not in moved]
+    assert [rows[i]["part"] for i in clamps] == ["glue", "norms+elementwise", "router"]
+    assert [rows[i]["part"] for i in clamps] == [old[i]["part"] for i in clamps]
+    assert not any(re.search(rule["kernel"], rows[i]["kernel"]) for i in clamps)
+    assert "other" not in {r["part"] for r in rows}
+    gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
+    assert gain == pytest.approx(16.2 + 17.24)
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]
