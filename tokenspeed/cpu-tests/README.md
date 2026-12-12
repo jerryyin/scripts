@@ -125,7 +125,9 @@ mode (the launch with `fp8=True`, on a tree whose `selected.py` has `use_selecte
 selects it as well; refused with `--persistent`), and `--waves --query-rope` the launch with `query_cos_sin` (a
 64-dim forward table: the kernel rotates the query's RoPE tail in its prologue, `TOKENSPEED_DSV41_FUSED_ATTN_ROPE`;
 a tree whose launcher lacks it says so and exits; the line adds `fp8=True` / `query_rope=True`) (r3-rope,
-dsv41-mi355-dep8-top3 round 0003). `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
+dsv41-mi355-dep8-top3 round 0003). A tree whose FP8 mode runs a work list (r3-attn-2b's rejected
+`TOKENSPEED_DSV41_SELECTED_LIST=1`: a plan kernel, `gluon_dsv41_selected_attention_list_gfx950` and the tail
+reduce) reports the list kernel, never the plan or the reduce. `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
 `launch_gluon_dsv41_dense_prefill_gfx950` (legacy: `launch_gluon_dsv4_prefill_gfx950`) launches it at `--rows R`

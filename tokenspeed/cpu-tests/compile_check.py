@@ -346,9 +346,12 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     if persistent and not hasattr(sel, "use_selected_persistent"):
         raise SystemExit("compile_check.py --persistent needs a TokenSpeed whose selected.py has "
                          "use_selected_persistent (the eight-wave kernel's persistent mode)")
-    names = ["gluon_dsv41_selected_attention_persistent_gfx950", "gluon_dsv41_selected_attention_waves_gfx950",
+    # the FP8 mode's work list (TOKENSPEED_DSV41_SELECTED_LIST=1 with the FP8 and eight-wave switches) launches a
+    # plan kernel, the list kernel and the tail reduce: the list kernel is the main one where the tree has it
+    names = ["gluon_dsv41_selected_attention_list_gfx950", "gluon_dsv41_selected_attention_persistent_gfx950",
+             "gluon_dsv41_selected_attention_waves_gfx950",
              "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
-             "gluon_dsv41_selected_attention_tail_reduce_gfx950"]
+             "gluon_dsv41_selected_attention_tail_reduce_gfx950", "gluon_dsv41_selected_attention_plan_gfx950"]
     saved = {}
     for m in modules:
         for n in names:
@@ -365,7 +368,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     finally:
         for (m, n), k in saved.items():
             setattr(m, n, k)
-    main = next(n for n in names if n in compiled and "reduce" not in n)
+    main = next(n for n in names if n in compiled and "reduce" not in n and "plan" not in n)
     k_, grid = compiled[main]
     asm = k_.asm["amdgcn"]
     res = _resources(asm)
