@@ -679,6 +679,43 @@ def wave_stage_cycles(ui_dir, rules, resolver):
     return in_rule_order(stages, rules), waves
 
 
+def wave_timeline(ui_dir, wave_name, rules, resolver, merge=(), min_cycles=0):
+    """One wave's stages in time order: runs of consecutive instructions of one stage (after ``merge``, a list
+    of (name, set of stages) that count as one phase), each ``(phase, start, cycles)`` with start from the
+    wave's begin; a run shorter than ``min_cycles`` joins the run before it (so a phase interrupted by a short
+    other stage stays one run). Instruction cycles as wave_stage_cycles: issue to the next issue."""
+    ui_dir = Path(ui_dir)
+    code = json.loads((ui_dir / "code.json").read_text(encoding="utf-8"))["code"]
+    phase_of = {}
+    for entry in code:
+        stage = stage_of(frame_labels(entry[3], resolver), rules)
+        phase_of[entry[2]] = next((name for name, members in merge if stage in members), stage)
+    wave = json.loads((ui_dir / f"{wave_name}.json").read_text(encoding="utf-8"))["wave"]
+    instructions = wave.get("instructions") or []
+    runs = []
+    for i, inst in enumerate(instructions):
+        following = instructions[i + 1][0] if i + 1 < len(instructions) else wave["end"]
+        phase = phase_of.get(inst[4], "unmapped")
+        cycles = max(0, following - inst[0])
+        if runs and runs[-1][0] == phase:
+            runs[-1][2] += cycles
+        else:
+            runs.append([phase, inst[0] - wave["begin"], cycles])
+    merged = []
+    for run in runs:
+        if merged and (run[2] < min_cycles or merged[-1][0] == run[0]):
+            merged[-1][2] += run[2]
+        else:
+            merged.append(list(run))
+    return [tuple(r) for r in merged], wave["end"] - wave["begin"]
+
+
+def print_wave_timeline(runs, lifetime, clock_mhz, label=""):
+    print(f"\n  {label}: stage timeline (start us from the wave's begin, us), lifetime {lifetime / clock_mhz:.2f} us")
+    for phase, start, cycles in runs:
+        print(f"  {start / clock_mhz:9.2f} {cycles / clock_mhz:8.2f}  {phase}")
+
+
 def wave_span(waves):
     """Trace cycles from the first wave's begin to the last wave's end (0 without waves)."""
     return max(w["end"] for w in waves) - min(w["begin"] for w in waves) if waves else 0
@@ -757,6 +794,19 @@ def main():
         help="--stages: decoded ui_output directories (one per CSV, same order) for per-wave stage time",
     )
     parser.add_argument("--clock-mhz", type=float, default=2400.0, help="--waves: shader clock for us")
+    parser.add_argument(
+        "--timeline", default=None, metavar="WAVE",
+        help="--stages with --waves: also one wave's stage timeline (WAVE: a wave file's stem in each ui_output "
+             "directory, e.g. se0_sm0_sl0_wv0)",
+    )
+    parser.add_argument(
+        "--timeline-merge", action="append", default=[], metavar="NAME=STAGE|STAGE...",
+        help="--timeline: count these stages as one phase NAME (repeatable)",
+    )
+    parser.add_argument(
+        "--timeline-min-us", type=float, default=0.0,
+        help="--timeline: a run shorter than this joins the run before it",
+    )
     parser.add_argument(
         "--source-remap", action="append", default=[], metavar="OLD=NEW",
         help="--stages: read Source paths starting with OLD under NEW to name their defs",
@@ -851,6 +901,16 @@ def stages_main(parser, args):
         remap.append((old, new))
     if args.waves is not None and len(args.waves) not in (0, len(args.csv_files)):
         parser.error("--waves takes one ui_output directory per CSV")
+    if (args.timeline_merge or args.timeline_min_us) and not args.timeline:
+        parser.error("--timeline-merge and --timeline-min-us apply to --timeline")
+    if args.timeline and not args.waves:
+        parser.error("--timeline WAVE needs --waves (the ui_output directory holding WAVE.json)")
+    merge = []
+    for item in args.timeline_merge:
+        name, sep, members = item.partition("=")
+        if not sep or not name or not members:
+            parser.error("--timeline-merge takes NAME=STAGE|STAGE...")
+        merge.append((name, set(members.split("|"))))
     resolver = DefResolver(remap)
     summaries = []
     for i, path in enumerate(args.csv_files):
@@ -865,6 +925,13 @@ def stages_main(parser, args):
             "schema_version": 1, "path": str(Path(path).resolve()), "label": label,
             "code_object_id": code_object_id, "stages": stages,
         }
+        if args.timeline:
+            if not (Path(args.waves[i]) / f"{args.timeline}.json").is_file():
+                parser.error(f"--timeline: {args.waves[i]} has no {args.timeline}.json")
+            runs, lifetime = wave_timeline(
+                args.waves[i], args.timeline, rules, resolver, merge, args.timeline_min_us * args.clock_mhz
+            )
+            print_wave_timeline(runs, lifetime, args.clock_mhz, f"{label} {args.timeline}")
         if args.waves:
             wave_stages, waves = wave_stage_cycles(args.waves[i], rules, resolver)
             print_wave_report(wave_stages, waves, args.clock_mhz, label)

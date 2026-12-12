@@ -214,8 +214,13 @@ profiling/
   `top_mnemonics` in `--json-out`), for example to see whether a stage's time is in waterfall
   code (`v_readfirstlane_b32`, `s_and_saveexec_b64`) or in its loads and waits.
   `--waves UI_DIR` (the decoded `ui_output_agent_*_dispatch_*` directory, one per CSV) adds
-  per-wave wall time of each stage and when it ran, in µs at `--clock-mhz`. Rule format in the
-  module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  per-wave wall time of each stage and when it ran, in µs at `--clock-mhz`. `--timeline WAVE`
+  (with `--waves`; WAVE a wave file's stem such as `se0_sm0_sl0_wv0`) adds that wave's stages in time
+  order: each run of consecutive instructions of one stage with its start from the wave's begin and
+  its length in µs; `--timeline-merge NAME=STAGE|STAGE...` (repeatable) counts those stages as one
+  phase NAME (a tile loop's stages, say), and `--timeline-min-us U` joins a run shorter than U to the
+  run before it, so a phase interrupted by a short other stage stays one run (r3-attn-loop,
+  dsv41-mi355-dep8-top3 round 0003). Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
 
