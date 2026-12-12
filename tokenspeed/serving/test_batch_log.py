@@ -872,6 +872,33 @@ def test_gate_stall_ms_sets_the_stall_class_threshold() -> None:
     assert refused.returncode == 2 and "--stall-ms 0" in refused.stderr
 
 
+def test_gate_window_without_rounds_is_an_error_naming_it() -> None:
+    """A window that holds none of the log's rounds (e.g. a local clock read as UTC) exits 3 with one line naming the
+    window and the span of the log's round lines, not a TypeError from formatting a None share; JSON alike."""
+    lines, t = [], T
+    for i in range(4):
+        for rank in (0, 1):
+            lines.append(batch(t + 0.001 * rank, "Mix" if i == 0 else "Decode", rank, new_seq=1 if i == 0 else 0,
+                               new_token=2560 if i == 0 else 0, running_req=10, queue_req=0))
+        t += 0.1
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "server.stderr.log"
+        log.write_text("".join(lines))
+        argv = [sys.executable, str(HERE / "batch_log.py"), "gate", str(log), "--window",
+                f"{ts(T - 7200)},{ts(T - 3600)}", "--parts", "1"]
+        text = subprocess.run(argv, capture_output=True, text=True)
+        js = subprocess.run(argv + ["--json"], capture_output=True, text=True)
+        ok = subprocess.run(argv[:-4] + ["--window", f"{ts(T)},{ts(t + 1)}", "--parts", "1"], capture_output=True,
+                            text=True, check=True)
+    for r in (text, js):
+        assert r.returncode == 3 and r.stdout == "" and "Traceback" not in r.stderr
+        [line] = r.stderr.splitlines()
+        assert line == (f"batch_log.py gate: window {batch_log._utc(T - 7200)},{batch_log._utc(T - 3600)} holds no "
+                        f"rounds of {log}; its 8 Prefill/Mix/Decode lines run {batch_log._utc(T)} to "
+                        f"{batch_log._utc(T + 0.301)}")
+    assert "decode-only time share" in ok.stdout
+
+
 def test_gate_replays_the_prefill_delay_gate_and_classifies_decode_only_rounds() -> None:
     """Two ranks under the 10/16 gate. Round 0 is a Mix round in which rank 1's last prompt ends in a partial chunk and
     its queue is empty; the next 10 rounds decode only (rank 1's queue stays empty through round 3, so round 1, the ALL

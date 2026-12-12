@@ -268,6 +268,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   decode median) and the what-ifs of `--scale-gaps` / `--scale-from` (another run's chunk-gap medians over this one's,
   e.g. another build's or engine's); and `chunk_gaps` (gaps by length, `--long-gap-ms`). Without LOG, `--aiperf` alone
   gives `chunk_gaps` for any engine (vLLM: no round lines). Test `test_itl_budget_rebuilds_the_itl_of_a_round_budget`.
+  A window that holds no round exits 3 with one line naming the window and the span of the log's round lines
+  (e.g. a local clock read as UTC; test `test_gate_window_without_rounds_is_an_error_naming_it`).
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP
