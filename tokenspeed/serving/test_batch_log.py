@@ -429,7 +429,7 @@ def test_interval_fit_at_interval_one_is_exact_per_round() -> None:
     events = batch_log.parse_lines(lines)
     end = max(e["ts"] for e in events) + 1
     f = batch_log.interval_fit(events, T - 1, end, interval=1)
-    assert f["round_lag"] == 1 and batch_log.interval_fit(events, T - 1, end, interval=40)["round_lag"] is None
+    assert f["round_lag"] == 1 and "round_lag" not in batch_log.interval_fit(events, T - 1, end, interval=40)
     unlagged = batch_log.interval_fit(events, T - 1, end, interval=1, lag=0)
     assert f["valid"] and not unlagged["valid"], unlagged["invalid_reasons"]
     assert any("kept intervals cover" in why for why in unlagged["invalid_reasons"])

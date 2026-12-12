@@ -1311,7 +1311,7 @@ def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0,
         spans.setdefault(str(w["rank"]), []).append([w["t0"], w["t1"]])
     ss = float(((yk - yk.mean()) ** 2).sum())
     out = {"n": int(keep.sum()), "dropped_by_trim": int((~keep).sum()), "interval": interval, "lockstep": multi,
-           "count_rule": count_rule, "round_lag": lag if lagged else None,
+           "count_rule": count_rule, **({"round_lag": lag} if lagged else {}),
            "ranks": len(ranks), "window_s": end - start,
            "count_conflicts": sum(w["count_conflict"] for w in rows),
            "coef_s": {n: float(c) for n, c in zip(IFIT_NAMES, coef)}, "r2": 1 - float((res ** 2).sum()) / ss if ss else None,
