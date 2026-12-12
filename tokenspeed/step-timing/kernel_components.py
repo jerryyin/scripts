@@ -2786,6 +2786,83 @@ def pool_windows_markdown(pw):
     return L
 
 
+# the layer state machine's components (classify) that it gives by the kernel's own symbol, with the RX key (or
+# regex) it reads; every other component it gives by position (the phase the layer is in, or the region: prep, head,
+# draft). A component given by name and phase (shared expert, post-MoE add) counts as by name.
+COMPONENT_NAME_RX = {
+    "Engram": ("engram_open", "engram"), K1_MONO: ("k1",), K2_MONO: ("k2",), "sparse MLA": ("mla",),
+    "aux: compressor + indexer chain": ("index",), "KV write (SWA insert)": (r"^_swa_rope_insert",),
+    "router / top-k": ("router",), PETIT_DISPATCH: ("petit_pre", "petit_dispatch"),
+    "routed MoE": ("petit_stage2", "moe", "moe_aux"), PETIT_COMBINE: ("petit_combine",),
+    "post-MoE add + all-reduce": ("add", "ar"), "shared expert": ("shared",),
+    "mHC seam pre-attention": ("mhc",), "mHC seam pre-FFN": ("mhc",),
+    "qkv_a (+q/kv norm)": (r"^(_rmsnorm_fp8|gluon_rmsnorm_fp8)",),
+}
+
+
+def symbol_booking(kernel, part, spec):
+    """How a parts file books a symbol to part: ("name", why) when a rule of that part names the symbol (its "kernel"
+    regex matches; "+ at" / "+ between" when the rule also reads neighbours), or when no rule of the part names it but
+    a component the part's component-only rules take is one the layer state machine gives by this symbol
+    (COMPONENT_NAME_RX); else ("position", why): the part's components hold the symbol by the layer's phase or the
+    step's region (prep, head, draft), or the part file's default. A symbol may sit in several parts (one rule per
+    step context); this reads one (part, symbol) pair as the reduction booked it."""
+    rules = spec.get("parts", [])
+    for i, r in enumerate(rules):
+        if r["part"] != part or "kernel" not in r or not re.search(r["kernel"], kernel):
+            continue
+        how = f"parts rule {i} ({r['kernel'][:60]})"
+        how += " + at" if r.get("at") else ""
+        how += " + between" if r.get("between") else ""
+        return "name", how
+    comps = []
+    for r in rules:
+        if r["part"] == part and "kernel" not in r and "component" in r:
+            rx = re.compile(r["component"])
+            comps += [c for c in COMPONENTS if rx.search(c) and c not in comps]
+            comps += [g["region"] for g in spec.get("regions", []) if rx.search(g["region"]) and g["region"] not in comps]
+    for c in comps:
+        for key in COMPONENT_NAME_RX.get(c, ()):
+            if (RX[key] if key in RX else re.compile(key)).search(kernel):
+                return "name", f"state machine: {c} ({key})"
+    if not comps:
+        return "position", "default part" if part == spec.get("default", "other") else "no rule"
+    return "position", "state machine phase or region: " + ", ".join(comps)
+
+
+def new_symbols(sides, spec):
+    """--symbol-booking: every (step type, part, symbol) of the last side's aggregate whose symbol no earlier side has
+    (a build's new kernels against a reference build), with its dispatches per rank-step, ms and how the parts file
+    books it (symbol_booking), largest first."""
+    have = set()
+    for _, res in sides[:-1]:
+        have |= {x["kernel"] for x in (res.get("aggregate") or {}).get("symbols", [])}
+    ag = sides[-1][1]["aggregate"]
+    steps = {t: b["steps"] for t, b in ag["by_type"].items()}
+    rows = []
+    for x in ag.get("symbols", []):
+        if x["kernel"] in have:
+            continue
+        by, why = symbol_booking(x["kernel"], x["part"], spec)
+        rows.append(dict(step_type=x["step_type"], part=x["part"], kernel=x["kernel"], dispatches=x["dispatches"],
+                         per_step=x["dispatches"] / steps[x["step_type"]] if steps.get(x["step_type"]) else None,
+                         total_ms=x["total_ms"], booked_by=by, rule=why))
+    rows.sort(key=lambda r: -r["total_ms"])
+    return dict(side=sides[-1][0], against=[lab for lab, _ in sides[:-1]], rows=rows)
+
+
+def new_symbols_markdown(ns, name_width=110):
+    f = lambda v, nd=1: "-" if v is None else f"{v:.{nd}f}"
+    L = [f"{ns['side']}'s symbols that {', '.join(ns['against'])} have not, and how the parts file books each "
+         f"(symbol_booking)", "",
+         "| step type | part | ms | dispatches | per rank-step | booked by | rule | symbol |",
+         "|---|---|---|---|---|---|---|---|"]
+    for r in ns["rows"]:
+        L.append(f"| {r['step_type']} | {r['part']} | {f(r['total_ms'])} | {r['dispatches']} | {f(r['per_step'], 3)} | "
+                 f"{r['booked_by']} | {r['rule']} | `{r['kernel'][:name_width]}` |")
+    return L
+
+
 def compare_verdict(cmp, cw, prev, last, min_pp=2.0, spread="sd", top=3):
     """--compare-verdict: each part's excess share in side `last` against side `prev` (both over the same reference,
     compare_traces' excess_by_side): holds when |last - prev| <= max(the part's window-to-window spread in `last`
@@ -3708,6 +3785,11 @@ def main():
                     help="--excess-units: also the reference's own window SE (its windows against the last side's whole "
                     "trace) and per part the combined SE sqrt(SE_last^2 + SE_reference^2) with z = excess / combined SE "
                     "(two traces of one engine: a drift test; needs two full --trace-json sides of two sides only)")
+    ap.add_argument("--symbol-booking", action="store_true",
+                    help="--compare-traces REF [REF ...] BUILD with --parts: BUILD's symbols that no earlier side has, "
+                    "per step type and part with dispatches per rank-step and ms, and whether the parts file books each "
+                    "by name (a rule naming the symbol, or a component the state machine gives by symbol) or by "
+                    "position (new_symbols, symbol_booking)")
     ap.add_argument("--pool-windows", action="store_true",
                     help="--compare-traces ANCHOR REF [REF ...]: each reference's own window spread against the "
                     "anchor's whole trace, alone and every reference's windows pooled (pool_windows): per part the "
@@ -3923,6 +4005,12 @@ def main():
             cmp["excess_units"] = excess_units(cmp, cmp["windows_excess"], basis, a.verdict_min_pp,
                                                tuple(float(v) for v in a.tolerance_scale.split(",")), cw_ref=cw_ref)
             out += ["", "## excess in fixed units (excess_units)", ""] + excess_units_markdown(cmp["excess_units"])
+        if a.symbol_booking:
+            if len(sides) < 2 or not a.parts:
+                ap.error("--symbol-booking needs --compare-traces REF [REF ...] BUILD and --parts")
+            cmp["new_symbols"] = new_symbols(sides, read_parts(a.parts))
+            out += ["", "## new symbols and how they are booked (new_symbols)", ""]
+            out += new_symbols_markdown(cmp["new_symbols"])
         if a.pool_windows:
             if len(sides) < 2:
                 ap.error("--pool-windows needs --compare-traces ANCHOR REF [REF ...]")
