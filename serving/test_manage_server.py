@@ -296,7 +296,8 @@ class ManageServerPortTest(unittest.TestCase):
             env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(tmp),
                    "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
                    "VLLM_PYTHON": str(python), "VLLM_ROUTER_PATH": "/opt/router", "FAKE_LOG": str(tmp / "log"),
-                   "FAKE_MORI": str(mori), "RECIPE_ENGINE_PORT": str(free_port())}
+                   "FAKE_MORI": str(mori), "RECIPE_ENGINE_PORT": str(free_port()),
+                   "FAKE_CALLER_PRELOAD": os.environ.get("LD_PRELOAD", "")}
             done = subprocess.run(
                 [sys.executable, str(PORT), "run", "--config", str(CONFIGS / "agentic-vllm-dp2-umbp-c256.json"),
                  "--recipe-root", str(HERE / "recipes"), "--recipe-env", "RECIPE_UMBP_DRAM_BYTES=4096",
