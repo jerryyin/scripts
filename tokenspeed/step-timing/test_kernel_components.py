@@ -1474,6 +1474,54 @@ def test_ts_dp8ep8_unit_rows_history_gather_is_attention():
     assert not re.search(rule["kernel"], "_iris_mxfp8_row_gather_kernel")
 
 
+# r2-trace's kept rank trace 3932468_kernel_trace.csv.gz (TokenSpeed 03d37960, the one-level select), cut to its data
+# lines 1756406, 1756408, 1756433, 1756434, 1756505-1756547 and 1758125 (header kept): one decode-only round's anchor,
+# tape, embedding and _mhc_init_kernel, layer 2 from its mHC seam through the indexer chain (with the split select's
+# _select_gather_gfx950 between two gluon_dsv41_index_topk_select_gfx950), the SWA insert, the selected attention and
+# wo, and the next round's anchor (layers 0-1 left out: the state machine reads the cut layer as layer 0)
+SELECT_GATHER_FIXTURE = os.path.join(HERE, "fixtures", "split-select-gather", "3932468_kernel_trace.csv")
+
+
+def test_ts_dp8ep8_select_gather_is_indexer(monkeypatch):
+    """parts-ts-dp8ep8.json on a traced decode-only round of the one-level select: the split select's gather
+    (_select_gather_gfx950, between the chunks' and the merge's gluon_dsv41_index_topk_select_gfx950) is the state
+    machine's indexer chain by name (RX["index"]), so indexer+topk, where without its name the state machine booked it
+    by position to the q-projection phase (norms+elementwise); only that launch changes part, and no kernel is
+    "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+
+    def step():
+        [(_, _, _, _, ss)] = kc.typed_steps(kc.load_rocprof([SELECT_GATHER_FIXTURE]), spec, min_steps=1)[0]
+        [st] = ss
+        assert st["type"] == "decode-only"
+        return st["rows"]
+
+    rows = step()
+    pattern = kc.RX["index"].pattern
+    assert pattern.endswith("|^_select_gather_gfx950$")
+    monkeypatch.setitem(kc.RX, "index", re.compile(pattern[:-len("|^_select_gather_gfx950$")]))
+    old = step()
+    monkeypatch.undo()
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if (r["part"], r["component"]) != (o["part"], o["component"])]
+    assert [rows[i]["kernel"] for i in moved] == ["_select_gather_gfx950"]
+    [m] = moved
+    assert (old[m]["component"], old[m]["part"]) == ("q proj + rope", "norms+elementwise")
+    assert (rows[m]["component"], rows[m]["part"]) == ("aux: compressor + indexer chain", "indexer+topk")
+    assert rows[m]["layer"] == 0 and rows[m]["dur_us"] == pytest.approx(7.64)
+    # between the chunks' select and the merge's select of the same call
+    assert rows[m - 1]["kernel"] == rows[m + 1]["kernel"] == "gluon_dsv41_index_topk_select_gfx950"
+    assert rows[m + 2]["kernel"] == "_global_slots_kernel"
+    assert "gluon_dsv41_selected_attention_waves_gfx950" in [r["kernel"] for r in rows[m:]]
+    assert "other" not in {r["part"] for r in rows}
+    gain = sum(r["dur_us"] for r in rows if r["part"] == "indexer+topk") - sum(r["dur_us"] for r in old if r["part"] == "indexer+topk")
+    assert gain == pytest.approx(7.64)
+    # --symbol-booking reads it as booked by name; the name is anchored
+    assert kc.symbol_booking("_select_gather_gfx950", "indexer+topk", spec) == (
+        "name", "state machine: aux: compressor + indexer chain (index)")
+    assert not kc.RX["index"].search("_select_gather_gfx950_v2") and not kc.RX["index"].search("x_select_gather_gfx950")
+
+
 def test_step_type_shape_min():
     """A step without the prefill marker whose query tokens exceed its decode rows by shape_min is a prefill step."""
     types = [("prefill-carrying", re.compile("^pf$"), None, {"prefill_tokens": 64})]
