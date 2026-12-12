@@ -226,15 +226,10 @@ RX = {k: re.compile(v) for k, v in {
     # block select); the query tile and block select ran in the q-projection phase and were counted as its norms.
     # Upstream main 0eb81a54's indexer kernels _gather_index_k_workspace_kernel (ops/attention/dsa/_triton/topk.py),
     # _index_k_layernorm_rope_fp8_scatter_kernel and _rotate_index_query_heads (ops/kvcache/triton.py) are the chain too,
-    # and TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950 takes _rope_inplace_kernel's place (and its part).
-    # _select_gather_gfx950 is the split one-level select's gather (TokenSpeed indexer.py, launched only from
-    # launch_gluon_dsv41_index_topk_select_gfx950 when _select_chunks splits a row: at most 6 rows over more than 65,536
-    # columns), between the chunks' and the merge's gluon_dsv41_index_topk_select_gfx950; the state machine booked it
-    # by position to the q-projection phase (norms+elementwise)
+    # and TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950 takes _rope_inplace_kernel's place (and its part)
     "index": r"_compressor_|_pack_index_queries|gluon_dsv41_index_|index_topk|index_block_max|_global_slots"
              r"|_group_slots|^_pack_kernel|gemv_a16w16|_rope_inplace_kernel|_gather_index_k_workspace_kernel"
-             r"|_index_k_layernorm_rope_fp8_scatter_kernel|_rotate_index_query_heads|gluon_dsv41_rope_inplace"
-             r"|^_select_gather_gfx950$",
+             r"|_index_k_layernorm_rope_fp8_scatter_kernel|_rotate_index_query_heads|gluon_dsv41_rope_inplace",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
     "moe": r"_mxfp4_quantize|_stage1_mxfp4|_stage2_mxfp4|_pipelined_moe|moe",
     # the sorted MoE path TokenSpeed 8245acc9 runs at batch 16 (moe_sorting stages, then these two between the
