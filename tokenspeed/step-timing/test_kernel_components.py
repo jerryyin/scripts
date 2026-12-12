@@ -2385,6 +2385,56 @@ def test_pool_windows_each_reference_alone_and_pooled(tmp_path):
     assert lone.returncode == 2 and "--pool-windows needs" in lone.stderr
 
 
+def test_symbol_booking_by_name_or_position(tmp_path):
+    """--symbol-booking: a build's symbols that the reference has not, with how parts-ts-dp8ep8.json books each: by name
+    when a rule of the part names the symbol (with "between" noted) or the state machine gives the part's component by
+    this symbol (an indexer kernel), by position when only the layer's phase or the region puts it there (the FP8 cast
+    in the indexer chain without its rule, a GEMM in the draft) or the default part takes it; the CLI needs --parts."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    cast = "void at::native::vectorized_elementwise_kernel<8, at::native::ConvertToFloat8E4M3fnOp<c10::BFloat16>, x>"
+    gather = "void at::native::index_elementwise_kernel<128, 4, index_kernel_impl<at::native::OpaqueType<4> >>"
+    assert kc.symbol_booking("gluon_dsv41_index_walk32_gfx950", "indexer+topk", spec) == (
+        "name", "state machine: aux: compressor + indexer chain (index)")
+    by, why = kc.symbol_booking(cast, "attention", spec)
+    assert by == "name" and why.startswith("parts rule ") and not why.endswith("between")
+    by, why = kc.symbol_booking(cast, "indexer+topk", spec)
+    assert by == "position" and "aux: compressor + indexer chain" in why
+    by, why = kc.symbol_booking(gather, "router", spec)
+    assert by == "name" and why.endswith(" + between")
+    by, why = kc.symbol_booking("Cijk_Alik_Bljk_MT16x16x256", "DSpark draft", spec)
+    assert by == "position" and "DSpark draft (+tail)" in why
+    assert kc.symbol_booking("mystery_kernel", "other", spec) == ("position", "default part")
+    by, why = kc.symbol_booking("_prep_thing", "glue", spec)
+    assert by == "position" and "prep" in why
+
+    def side(symbols):
+        res = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"indexer+topk": 50.0}),
+                                                   "prefill-carrying": (4, 100.0, {"indexer+topk": 50.0})})])
+        res["aggregate"]["symbols"] = [dict(step_type=t, part=p, kernel=k, dispatches=d, total_ms=ms,
+                                            us_per_dispatch=1e3 * ms / d) for t, p, k, d, ms in symbols]
+        return res
+    ref = side([("decode-only", "indexer+topk", "gluon_dsv41_index_qtile_gfx950", 40, 4.0)])
+    new = side([("decode-only", "indexer+topk", "gluon_dsv41_index_qtile_gfx950", 40, 4.0),
+                ("prefill-carrying", "indexer+topk", cast, 160, 1.5),
+                ("decode-only", "router", gather, 400, 2.0)])
+    ns = kc.new_symbols([("ref", ref), ("new", new)], spec)
+    assert [(r["kernel"], r["booked_by"]) for r in ns["rows"]] == [(gather, "name"), (cast, "position")]
+    assert ns["rows"][1]["per_step"] == pytest.approx(40.0) and ns["against"] == ["ref"]
+    assert "| position |" in "\n".join(kc.new_symbols_markdown(ns))
+    f_ref, f_new = tmp_path / "ref.json", tmp_path / "new.json"
+    f_ref.write_text(json.dumps(ref))
+    f_new.write_text(json.dumps(new))
+    tool = os.path.join(HERE, "kernel_components.py")
+    argv = [sys.executable, tool, "--compare-traces", f"ref={f_ref}", "--compare-traces", f"new={f_new}",
+            "--symbol-booking"]
+    done = subprocess.run(argv + ["--parts", os.path.join(HERE, "parts-ts-dp8ep8.json")], capture_output=True,
+                          text=True)
+    assert done.returncode == 0, done.stderr
+    assert "(new_symbols)" in done.stdout and "| prefill-carrying | indexer+topk | 1.5 | 160 | 40.000 | position |" in done.stdout
+    refused = subprocess.run(argv, capture_output=True, text=True)
+    assert refused.returncode == 2 and "--symbol-booking needs" in refused.stderr
+
+
 def test_both_windows_and_work_prefill_options_on_the_command_line(tmp_path):
     """The command line: --excess-both-windows adds its table to --excess-units' and leaves the rest of the output as
     without it; it needs --excess-units; --work-prefill / --work-metrics need --work-table; --work-metrics names a
