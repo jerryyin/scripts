@@ -3565,6 +3565,45 @@ def recipe_print_argv(recipe: Path, server_env: dict[str, str]) -> dict:
     return resolved
 
 
+# Variables bash itself sets or moves while sourcing a file; not the file's exports.
+_SOURCING_NOISE = frozenset({"_", "SHLVL", "PWD", "OLDPWD"})
+
+
+def env_file_exports(env_files: list[Path]) -> dict[str, str] | None:
+    """The variables the job's `set -a; . FILE; set +a` of each --env-file adds or changes over this process's
+    environment, in order, as the emitted job sources them; None when bash cannot source them here."""
+    if not env_files:
+        return {}
+    done = subprocess.run(
+        ["bash", "-c", 'for f in "$@"; do set -a; . "$f" || exit; set +a; done; env -0', "env-files",
+         *(str(path) for path in env_files)],
+        env=dict(os.environ), capture_output=True,
+    )
+    if done.returncode != 0:
+        return None
+    sourced = dict(item.partition("=")[::2] for item in done.stdout.decode("utf-8", "replace").split("\0") if item)
+    return {name: value for name, value in sourced.items()
+            if name not in _SOURCING_NOISE and os.environ.get(name) != value}
+
+
+def env_file_refusal(recipe: Path, server_env: dict[str, str], env_files: list[Path]) -> None:
+    """Refuse at emission an --env-file the recipe would refuse at job start: the job sources every --env-file before
+    the recipe runs, so the recipe is resolved once more with their exports (a check only; the recorded recipe_argv
+    is the plain resolution's). Called after the plain resolution succeeded, so a refusal here is the files'."""
+    exports = env_file_exports(env_files)
+    if not exports:
+        return
+    try:
+        recipe_print_argv(recipe, {**exports, **server_env})
+    except ValueError as error:
+        reason = re.sub(r" refused \{.*?\}: ", " refused: ", str(error), count=1, flags=re.S)
+        raise ValueError(
+            f"--env-file {' '.join(str(path) for path in env_files)}: the job sources it before its recipe, and "
+            f"{reason} (a recipe variant is a --recipe-env RECIPE_*=VALUE, e.g. RECIPE_KV_E4M3=on for "
+            "TOKENSPEED_DSV41_KV_E4M3=1, not an --env-file export)"
+        ) from None
+
+
 def _matrix_argv(flags: dict) -> list[str]:
     argv: list[str] = []
     for key, value in flags.items():
@@ -3895,6 +3934,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     python, evalscope = venv / "bin/python", venv / "bin/evalscope"
     server_env = config_server_env(args, config, config_path, model_path, port)
     resolved = recipe_print_argv(recipe, server_env)
+    env_file_refusal(recipe, server_env,
+                     [Path(path) for path in getattr(args, "env_file", None) or [] if Path(path).is_file()])
     if sink_listen is not None and (resolved.get("variant") or {}).get("otlp_traces_endpoint") != \
             overrides["RECIPE_OTLP_TRACES_ENDPOINT"]:
         raise ValueError(f"--otlp-sink: recipe {recipe} does not name RECIPE_OTLP_TRACES_ENDPOINT in its record (no "
