@@ -1287,9 +1287,160 @@ def _pearson(xs, ys):
     return sxy / (sxx * syy) ** 0.5, sxy / sxx
 
 
+def _lstsq2(rows):
+    """Least squares y = a + b x1 + c x2 over rows (x1, x2, y): (a, b, c), or None when singular."""
+    n = len(rows)
+    if n < 4:
+        return None
+    m = [[0.0] * 4 for _ in range(3)]
+    for x1, x2, y in rows:
+        v = (1.0, x1, x2)
+        for i in range(3):
+            for j in range(3):
+                m[i][j] += v[i] * v[j]
+            m[i][3] += v[i] * y
+    for c in range(3):   # Gauss-Jordan with partial pivoting
+        p = max(range(c, 3), key=lambda r: abs(m[r][c]))
+        if abs(m[p][c]) < 1e-12:
+            return None
+        m[c], m[p] = m[p], m[c]
+        for r in range(3):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                m[r] = [a - f * b for a, b in zip(m[r], m[c])]
+    return tuple(m[i][3] / m[i][i] for i in range(3))
+
+
+def _dp_padding_summary(rows):
+    """rows: per decode-only step (padded batch or None above the ladder, [each rank's decode requests], mean arrival
+    wait us per instance[, mean duration us, mean time after the last arrival us]). The steps, mean live requests a
+    rank, mean DP maximum, mean padded batch, filler requests a rank (padded - live) and their share of the padded
+    rows, the padded batches' histogram with the mean arrival wait at each, the Pearson r of a step's filler (summed
+    over the ranks) against its arrival wait, and the least squares wait = a + b x filler + c x live (both summed over
+    the ranks; us per instance, us per request); the same fits of the duration and of the time after the last arrival
+    (the collective's own work once every rank is in) when the rows carry them."""
+    rows = [tuple(r) + (None,) * (5 - len(r)) for r in rows]
+    ok = [(p, live, aw) for p, live, aw, _, _ in rows if p is not None]
+    extra = [(p, live, d, tl) for p, live, _, d, tl in rows if p is not None and d is not None]
+    out = dict(steps=len(rows), above_ladder=len(rows) - len(ok))
+    if not ok:
+        return out
+    n = len(ok[0][1])
+    filler = [sum(p - x for x in live) for p, live, _ in ok]
+    tot = [sum(live) for _, live, _ in ok]
+    aws = [aw for _, _, aw in ok]
+    hist = defaultdict(list)
+    for (p, _, aw) in ok:
+        hist[p].append(aw)
+    r, slope = _pearson(filler, aws)
+    fit = _lstsq2([(f, l, aw) for f, l, aw in zip(filler, tot, aws)])
+    out.update(ranks=n, live_per_rank=sum(tot) / len(ok) / n, dp_max=sum(max(live) for _, live, _ in ok) / len(ok),
+               padded=sum(p for p, _, _ in ok) / len(ok), filler_per_rank=sum(filler) / len(ok) / n,
+               filler_share=sum(filler) / sum(n * p for p, _, _ in ok), arrival_wait_us=sum(aws) / len(aws),
+               padded_hist={str(p): dict(steps=len(v), arrival_wait_us=sum(v) / len(v)) for p, v in sorted(hist.items())},
+               pearson_filler_wait=r, us_wait_per_filler_request=slope,
+               fit=None if fit is None else dict(a_us=fit[0], us_per_filler_request=fit[1], us_per_live_request=fit[2]))
+    # the steps in four equal groups by their filler: each group's filler and live requests a rank and its means
+    full = sorted([(sum(p - x for x in live), sum(live), aw, d, tl) for p, live, aw, d, tl in rows if p is not None],
+                  key=lambda r: r[0])
+    q = []
+    for i in range(4):
+        part = full[i * len(full) // 4:(i + 1) * len(full) // 4]
+        if not part:
+            continue
+        m = lambda j: (sum(r[j] for r in part) / len(part)) if all(r[j] is not None for r in part) else None
+        q.append(dict(steps=len(part), filler_per_rank=m(0) / n, live_per_rank=m(1) / n, arrival_wait_us=m(2),
+                      duration_us=m(3), after_last_arrival_us=m(4)))
+    out["filler_quartiles"] = q
+    for key, k in (("duration", 2), ("after_last_arrival", 3)):
+        if not extra:
+            break
+        pts = [(sum(p - x for x in live), sum(live), e[k]) for e in extra for p, live in [(e[0], e[1])]]
+        ft = _lstsq2(pts)
+        out[key + "_us"] = sum(y for _, _, y in pts) / len(pts)
+        out[key + "_fit"] = None if ft is None else dict(a_us=ft[0], us_per_filler_request=ft[1], us_per_live_request=ft[2])
+    return out
+
+
+def dp_padding_attribution(res, outside="outside the target layers"):
+    """Per collective of the decode-only steps: the filler's share of each instance's arrival wait, duration and time
+    after the last arrival by dp_padding's fits (b us per filler request x the steps' mean filler summed over the
+    ranks), times the layer group's instances a step (collective_skew's groups), summed over the target layers' groups
+    and apart over the groups outside them (a draft): ms a rank-step the step's filler accounts for, if the fit holds."""
+    inst = {(g["step_type"], g["collective"], g["layer_group"]): g["per_step_instances"] or 0.0 for g in res["groups"]}
+    out = {}
+    for d in res.get("dp_padding") or []:
+        if "padded" not in d:
+            continue
+        filler = d["filler_per_rank"] * d["ranks"]
+        n = inst.get((d["step_type"], d["collective"], d["layer_group"]), 0.0)
+        side = "outside" if d["layer_group"].startswith(outside) else "target"
+        o = out.setdefault((d["step_type"], d["collective"], side), dict(instances=0.0, wait_ms=0.0, duration_ms=0.0,
+                                                                         after_last_arrival_ms=0.0, filler=filler))
+        o["instances"] += n
+        for key, fit in (("wait_ms", d.get("fit")), ("duration_ms", d.get("duration_fit")),
+                         ("after_last_arrival_ms", d.get("after_last_arrival_fit"))):
+            if fit is not None:
+                o[key] += n * fit["us_per_filler_request"] * filler / 1e3
+    return [dict(step_type=t, collective=c, layers=side, **v) for (t, c, side), v in sorted(out.items())]
+
+
+def dp_padding_attribution_markdown(rows):
+    out = ["Filler-attributable time a rank-step (ms; each layer group's fitted us per filler request x the mean filler "
+           "summed over the ranks x its instances a step), over the target layers and outside them:", "",
+           "| step type | collective | layers | instances a step | filler requests (all ranks) | arrival wait | duration | "
+           "after the last arrival |", "|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        out.append(f"| {r['step_type']} | {r['collective']} | {r['layers']} | {r['instances']:.1f} | {r['filler']:.1f} | "
+                   f"{r['wait_ms']:.3f} | {r['duration_ms']:.3f} | {r['after_last_arrival_ms']:.3f} |")
+    return out
+
+
+def dp_padding_markdown(res):
+    """The dp_padding table of collective_skew's result (pad_ladder)."""
+    f = lambda v, nd=2: "-" if v is None else f"{v:,.{nd}f}"
+    out = [f"Decode-only steps padded to the decode graphs' capture sizes {res['pad_ladder']} (the DP maximum of the "
+           "traced decode requests rounded up): live and filler requests a rank, the filler's share of the padded rows, "
+           "and the mean arrival wait per instance against the step's filler (summed over the ranks):", "",
+           "| step type | collective | layer group | steps (above ladder) | live a rank | DP max | padded | filler a rank "
+           "| filler share | arrival wait us | wait by padded batch (steps: us) | r(filler, wait) | fit: a us + b us per filler "
+           "+ c us per live request | duration us (fit) | after last arrival us (fit) |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for d in res.get("dp_padding") or []:
+        if "padded" not in d:
+            continue
+        h = "; ".join(f"{p} ({v['steps']}: {f(v['arrival_wait_us'], 1)})" for p, v in d["padded_hist"].items())
+        ft = d["fit"]
+        fit = "-" if ft is None else f"{f(ft['a_us'], 1)} + {f(ft['us_per_filler_request'], 3)} + {f(ft['us_per_live_request'], 3)}"
+        ex = []
+        for key in ("duration", "after_last_arrival"):
+            e = d.get(key + "_fit")
+            ex.append("-" if key + "_us" not in d else f"{f(d[key + '_us'], 1)} (" + ("-" if e is None else
+                      f"{f(e['a_us'], 1)} + {f(e['us_per_filler_request'], 3)} + {f(e['us_per_live_request'], 3)}") + ")")
+        out.append(f"| {d['step_type']} | {d['collective']} | {d['layer_group']} | {d['steps']} ({d['above_ladder']}) | "
+                   f"{f(d['live_per_rank'], 1)} | {f(d['dp_max'], 1)} | {f(d['padded'], 1)} | {f(d['filler_per_rank'], 1)} | "
+                   f"{f(d['filler_share'], 3)} | {f(d['arrival_wait_us'], 1)} | {h} | {f(d['pearson_filler_wait'], 3)} | {fit} | "
+                   f"{ex[0]} | {ex[1]} |")
+    q = [(d, x) for d in res.get("dp_padding") or [] for x in d.get("filler_quartiles") or []]
+    if q:
+        out += ["", "The same steps in four equal groups by their filler (lowest first): filler and live requests a rank, "
+                "mean arrival wait, duration and time after the last arrival per instance (us):", "",
+                "| step type | collective | layer group | quartile | steps | filler a rank | live a rank | arrival wait | "
+                "duration | after last arrival |", "|---|---|---|---|---|---|---|---|---|---|"]
+        last = None
+        for d, x in q:
+            key = (d["step_type"], d["collective"], d["layer_group"])
+            i = 1 if key != last else i + 1
+            last = key
+            out.append(f"| {key[0]} | {key[1]} | {key[2]} | {i} | {x['steps']} | {f(x['filler_per_rank'], 1)} | "
+                       f"{f(x['live_per_rank'], 1)} | {f(x['arrival_wait_us'], 1)} | {f(x['duration_us'], 1)} | "
+                       f"{f(x['after_last_arrival_us'], 1)} |")
+    return out
+
+
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
-                    verify_rows=6, chunk=None):
+                    verify_rows=6, chunk=None, pad_ladder=None):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
     collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
@@ -1301,7 +1452,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     collective, layer group) as ms per rank-step. With rounds_log (TokenSpeed) each rank's step is joined to its
     batch line (log_lag lines before the one written last before the step's GPU start; agent_ranks maps agents to DP
     ranks, default sorted order) and the late rank's lateness is set against its decode requests, prompt tokens and
-    the extend chunk's position in its request (_skew_log_lines; chunk: the chunked-prefill size)."""
+    the extend chunk's position in its request (_skew_log_lines; chunk: the chunked-prefill size). pad_ladder (the
+    decode graphs' capture sizes, ascending) adds dp_padding (_dp_padding_summary): per decode-only step the ranks'
+    traced decode requests, their maximum rounded up to the next capture size (the batch a padded graph replay feeds
+    every rank's MoE), the filler requests that adds, and the step's mean arrival wait per instance against them."""
     agents = load_rocprof(paths)
     # pass 1, typed_steps: every rank's windows and steps, parted and typed, jointly over the ranks by the parts file
     typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
@@ -1335,6 +1489,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                     occ[c] += 1
         per[wi][agent] = dict(steps=ss, ks=flat)
     groups, by_launch = {}, {}
+    stepdur = defaultdict(lambda: [0.0, 0.0, 0])   # (type, collective, group, window, step) -> duration, tail, n
     step_wall = defaultdict(dict)   # step type -> (window, reference step) -> wall ns
     chain = defaultdict(dict)   # (window, step, launch) -> {collective: (first start, last start, last end, ...)}
     steps_seen = defaultdict(set)
@@ -1465,8 +1620,13 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                         g["decomp_syms"][key] += seg[late]["syms"].get(key, 0.0) - mean(lambda a: seg[a]["syms"].get(key, 0.0))
                 ms = mean(lambda a: S[a])
                 lateness[(t, name, grp)][(wi, c["step"])].append({a: S[a] - ms for a in ags})
+                sd = stepdur[(t, name, grp, wi, c["step"])]
+                sd[0] += mean(lambda a: dur[a])
+                sd[1] += mean(lambda a: E[a] - sL)
+                sd[2] += 1
     # per step: each rank's mean lateness against its work (trace decode requests; log decode requests, prompt tokens)
     work_rel = {}
+    pads = defaultdict(list)
     for (t, name, grp), bystep in sorted(lateness.items()):
         xs = defaultdict(list)
         late_is_max = defaultdict(lambda: [0, 0])
@@ -1504,6 +1664,15 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                 lt = max(ags, key=lambda a: lat[a])
                 late_is_max[key][0] += 1
                 late_is_max[key][1] += int(w[lt] == w[top])
+            if pad_ladder and t == tdefault:
+                live = [st[a]["shape"].get("decode_requests") for a in ags]
+                if None not in live:
+                    mx = max(live)
+                    padded = next((b for b in sorted(pad_ladder) if b >= mx), None)
+                    aw = sum(max(x.values()) for x in insts) / len(insts) / 1e3
+                    sd = stepdur.get((t, name, grp, wi, si))
+                    pads[(t, name, grp)].append((padded, live, aw, sd[0] / sd[2] / 1e3 if sd else None,
+                                                 sd[1] / sd[2] / 1e3 if sd else None))
         rel = {}
         for key, v in xs.items():
             r, slope = _pearson([x for x, _ in v], [y for _, y in v])
@@ -1594,7 +1763,11 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                              peer_wait_min_duration_us=b["peer_wait"] / b["instances"] / 1e3,
                              most_often_late=top[0], most_often_late_share=top[1] / b["instances"],
                              late_rank=dict(sorted(b["late"].items()))))
-    return dict(groups=out, causes=causes, chains=chains, launches=launches, work_vs_lateness=work_rel, agents={a: ranks.get(a) for a in names},
+    dp_padding = [dict(step_type=t, collective=name, layer_group=grp, **_dp_padding_summary(v))
+                  for (t, name, grp), v in sorted(pads.items())] if pad_ladder else None
+    return dict(groups=out, causes=causes, chains=chains, launches=launches, work_vs_lateness=work_rel,
+                dp_padding=dp_padding, pad_ladder=sorted(pad_ladder) if pad_ladder else None,
+                agents={a: ranks.get(a) for a in names},
                 log_lag=log_lag if lines is not None else None,
                 log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
                                    steps=v[0], line_kind_matches_step_type=v[1]) for a, v in sorted(kind_check.items())},
@@ -3869,10 +4042,17 @@ def main():
     ap.add_argument("--agent-ranks", help="--collective-skew --rounds-log: AGENT=DP_RANK,... (default: agents in sorted "
                     "order are DP ranks 0, 1, ...)")
     ap.add_argument("--skew-json", help="--collective-skew: result JSON")
+    ap.add_argument("--pad-ladder", help="--collective-skew: the decode graphs' capture sizes, comma-separated (the server "
+                    "log's 'Capturing batches' list): each decode-only step's DP maximum of the traced decode requests "
+                    "rounded up to the next size is the batch a padded replay feeds every rank's MoE; adds the filler "
+                    "requests and the arrival wait against them (dp_padding)")
     ap.add_argument("--skew-shares", metavar="TYPE=SHARE,...",
                     help="--collective-skew (or --skew-in): also split Petit's peer wait into causes A-D "
                     "(skew_cause_split: expert-load imbalance, the prefill indexer's position, uneven decode rows, host "
                     "gaps) in ms per rank-step and as hour share weighted by these step-type shares")
+    ap.add_argument("--pad-attribution", action="store_true",
+                    help="with --skew-in: the saved result's dp_padding tables and the filler-attributable ms a "
+                         "rank-step (dp_padding_attribution)")
     ap.add_argument("--skew-in", metavar="SKEW_JSON",
                     help="instead of a trace: a --skew-json result to split with --skew-shares")
     ap.add_argument("--part-overlap", metavar="PART=KERNEL_REGEX",
@@ -4045,6 +4225,12 @@ def main():
             spec = region_parts_spec(spec, dict(x.split("=", 1) for x in a.region_part))
         except ValueError as e:
             ap.error(str(e))
+    if a.skew_in and a.pad_attribution:
+        res = json.load(open(a.skew_in))
+        if not res.get("dp_padding"):
+            ap.error("--pad-attribution: the --skew-in result has no dp_padding (--pad-ladder)")
+        print("\n".join(dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(dp_padding_attribution(res))))
+        return
     if a.skew_in:
         if not a.skew_shares:
             ap.error("--skew-in needs --skew-shares")
@@ -4084,8 +4270,12 @@ def main():
         ar = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")} if a.agent_ranks else None
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
-                              chunk=a.chunk)
+                              chunk=a.chunk,
+                              pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None)
         out = skew_markdown(res)
+        if a.pad_ladder:
+            res["dp_padding_attribution"] = dp_padding_attribution(res)
+            out += [""] + dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(res["dp_padding_attribution"])
         if a.skew_shares:
             res["cause_split"] = skew_cause_split(res, type_shares(a.skew_shares))
             out += [""] + skew_cause_markdown(res["cause_split"])
