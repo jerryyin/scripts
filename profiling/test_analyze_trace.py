@@ -310,3 +310,55 @@ def test_kernel_lds_leaves_a_symbol_cached_with_two_sizes_unknown(tmp_path):
     (tmp_path / "C" / "k_one.amdgcn").write_text("    .group_segment_fixed_size: 256\n")
     assert analyze_trace.kernel_lds([str(tmp_path)]) == {"k_two": None, "k_one": 768}
     assert analyze_trace.lds_of("k_one(int, float)", {"k_one": 768}) == 768
+
+
+def test_kernel_stats_context_and_step_mark(tmp_path):
+    """--stats-context splits a symbol's row by the next kernel on its queue; --stats-step-mark splits every row by
+    whether the step holds a marked kernel and counts dispatches per step of that kind."""
+    rows = []
+    t = 1_000_000
+    # step 0 and 1: decode (r before q_attn on queue 0, r before idx on queue 1); step 2: prefill (P marks it,
+    # r before q_attn and r after P at the queue's end)
+    steps = [[("A", 0), ("r", 0), ("idx", 1), ("r", 1), ("q_attn", 0)],
+             [("A", 0), ("r", 0), ("r", 1), ("idx", 1), ("q_attn", 0)],
+             [("A", 0), ("r", 0), ("q_attn", 0), ("P", 0), ("r", 0)]]
+    for step in steps:
+        for name, queue in step:
+            rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + 1000, "Agent_Id": "1",
+                         "Queue_Id": str(queue)})
+            t += 1100
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A$", "--skip-steps", "0", "--kernel-stats",
+                    "--stats-context", "^r$", "--stats-step-mark", "^P$", str(trace)], check=True, capture_output=True)
+    ks = {r["kernel"]: (r["dispatches"], r["dispatches_per_rank_step"]) for r in csv.DictReader(open(out / "kernel_stats.csv"))}
+    assert ks["r | prev=A | next=q_attn | step=unmarked"] == ("2", "1.000")
+    # step 0's queue-1 r follows idx and ends queue 1; step 1's starts queue 1 and precedes idx (same queue),
+    # not q_attn
+    assert ks["r | prev=idx | next=- | step=unmarked"] == ("1", "0.500")
+    assert ks["r | prev=- | next=idx | step=unmarked"] == ("1", "0.500")
+    assert ks["r | prev=A | next=q_attn | step=marked"] == ("1", "1.000")
+    assert ks["r | prev=P | next=- | step=marked"] == ("1", "1.000")
+    assert ks["q_attn | step=marked"] == ("1", "1.000")
+    assert ks["A | step=unmarked"] == ("2", "1.000")
+    # a split row keeps its symbol's LDS; the options split --kernel-stats rows only
+    sys.path.insert(0, HERE)
+    try:
+        import analyze_trace
+    finally:
+        sys.path.pop(0)
+    lds_out = tmp_path / "lds.csv"
+    analyze_trace.write_kernel_stats(str(lds_out), {"r | prev=A | next=- | step=marked": {
+        "dur": [1.0], "ranks": {"0"}, "geo": [], "geo_us": 0.0}}, 1, {"r": 512}, {"marked": 1, "unmarked": 0},
+        suffixed=True)
+    assert next(csv.DictReader(open(lds_out)))["lds_bytes"] == "512"
+    r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(out), "--stats-context", "^r$", str(trace)], capture_output=True, text=True)
+    assert r.returncode == 2 and "give --kernel-stats too" in r.stderr
