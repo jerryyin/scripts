@@ -183,7 +183,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     if kernel.startswith("stage1"):
         s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True,
                                    **({"n128": True} if kernel == "stage1_n128" else {}))
-        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, u8(64), u8(64), u8(64), s1,
+        # a tree whose Stage1 reads the (live, padded) row pair (MegaMoELiveRows) takes it before Kernel
+        live = (u8(64),) if "live_rows" in K.MegaMoEStage1.arg_names else ()
+        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, u8(64), u8(64), u8(64), *live, s1,
                                    num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
         ping = K.MegaMoETracePingKernel(adapter.Config)
@@ -198,7 +200,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                                             num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     else:
         _, _, comb = adapter.Kernels(True, False, False, True)
-        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, comb,
+        live = (u8(64),) if "live_rows" in K.MegaMoECombine.arg_names else ()
+        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live, comb,
                                     num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     asm = k.asm["amdgcn"]
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
