@@ -29,6 +29,12 @@
 #                      reaches the job as HIP_VISIBLE_DEVICES. Unset: the one set HIP_VISIBLE_DEVICES (which is
 #                      checked as below either way)
 #   GPU_LEASE_POLL     with GPU_LEASE_SETS, seconds between checks for a claimed set (default 2)
+#   GPU_LEASE_WAIT_STATUS_EVERY_S   N (whole seconds; default 0: off) samples `gpu-lease status` every N s while the
+#                      job waits, from the request until gpu-job.sh starts (the lease and the lock granted) or
+#                      gpu-lease exits without starting it, into lease-status-waiting.txt (below): who holds the
+#                      GPUs while this job queues, which gpu-job.sh's GPU_JOB_LEASE_STATUS_EVERY_S cannot record
+#                      because gpu-job.sh starts only at the grant. Each sample is one `gpu-lease status` (a
+#                      non-blocking probe of every GPU's lock, as any status call)
 #   GPU_LEASE_LOCK     a lock command run inside the lease, before gpu-job.sh, such as board/gpu-lock (the
 #                      single-file lock the user's other containers take); empty or unset: none
 #   GPU_LEASE_BIN      default /data/lock/gpu-lease: amd-tracking's gpu-lease beside the host's per-GPU
@@ -49,9 +55,14 @@
 #                        130 stopped by `gpu-lease stop` or a signal; with GPU_LEASE_SETS, the granted set's
 #                        gpu-lease, or with none granted 75 unless a candidate exited with another status
 #                        than 0 or 75 (then the last such)
+#   lease-status-waiting.txt   with GPU_LEASE_WAIT_STATUS_EVERY_S=N only: every N s while the job waits a
+#                        `=== <UTC>` line and `gpu-lease status` (`gpu-lease status exit <n>` after it when it
+#                        fails; `no gpu-lease at <path>` without one), checked each second for the start; then, once
+#                        gpu-lease has exited, one `=== <UTC> ended: gpu-job.sh started <lock_acquired_utc>` or
+#                        `=== <UTC> ended: gpu-lease exited <rc> before gpu-job.sh started` line
 # Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, or when
 # HIP_VISIBLE_DEVICES or a GPU_LEASE_SETS set is not a comma list such as 0,1,2,3: gpu-lease takes a range
-# but HIP does not).
+# but HIP does not, or GPU_LEASE_WAIT_STATUS_EVERY_S is not whole seconds).
 set -euo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
@@ -70,6 +81,9 @@ if [ "$#" -lt 2 ]; then
     exit 2
 fi
 [ -n "${GPU_LEASE_PREFIX:-}" ] || { echo "leased-job.sh: set GPU_LEASE_PREFIX, the lease name prefix (<user>-<project>-)" >&2; exit 2; }
+wait_every=${GPU_LEASE_WAIT_STATUS_EVERY_S:-0}
+case "$wait_every" in ''|*[!0-9]*) echo "leased-job.sh: GPU_LEASE_WAIT_STATUS_EVERY_S must be whole seconds, got '$wait_every'" >&2; exit 2 ;; esac
+wait_every=$((10#$wait_every))
 here=$(cd "$(dirname "$0")" && pwd)
 rec=$1; shift
 mkdir -p "$rec"
@@ -97,9 +111,39 @@ lease_dir="$rec/lease-$(date -u +%Y%m%dT%H%M%S%N)"
 echo "$lease_dir" > "$rec/lease-dir"
 echo "leased-job: GPUs ${GPU_LEASE_SETS:-$hip} requested $requested ($lease_bin, then $lock_label)" >&2
 
+# GPU_LEASE_WAIT_STATUS_EVERY_S: who holds the GPUs while this job waits (header)
+started() {  # gpu-job.sh started this job: times.txt has a lock_acquired_utc at or after the request (not a stale one)
+    local a a_ns
+    a=$(awk '$1 == "lock_acquired_utc" {print $2; exit}' "$rec/times.txt" 2>/dev/null) || return 1
+    [ -n "$a" ] && a_ns=$(date -u -d "$a" +%s%N 2>/dev/null) && [ "$a_ns" -ge "$((requested_ns / 1000000 * 1000000))" ]
+}
+wait_status() {  # in the background from the request until the job starts or this script is gone
+    local out="$rec/lease-status-waiting.txt" i
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # the status call or sleep in flight too
+    while kill -0 "$$" 2>/dev/null && ! started; do
+        echo "=== $(stamp_ns)" >> "$out"
+        if [ -x "$lease_bin" ]; then
+            "$lease_bin" status >> "$out" 2>&1 & wait "$!" || echo "gpu-lease status exit $?" >> "$out"
+        else
+            echo "no gpu-lease at $lease_bin" >> "$out"
+        fi
+        for ((i = 0; i < wait_every; i++)); do
+            ! started || break
+            sleep 1 & wait "$!" || true
+        done
+    done
+}
+sampler=""
+start_wait_status() {  # started just before gpu-lease is invoked; its stdio is not the job's
+    [ "$wait_every" -gt 0 ] || return 0
+    wait_status </dev/null >/dev/null 2>>"$rec/lease-status-waiting.txt" &
+    sampler=$!
+}
+
 rc=0
 if [ -z "${GPU_LEASE_SETS:-}" ]; then
     echo "$hip" > "$rec/gpus"
+    start_wait_status
     "$lease_bin" run --gpus "$hip" --name "$GPU_LEASE_PREFIX$lease_name" --wait "$lease_wait" \
         --job-dir "$lease_dir" -- \
         "${lock[@]}" env HIP_VISIBLE_DEVICES="$hip" "$here/gpu-job.sh" "$rec" "$@" || rc=$?
@@ -114,6 +158,7 @@ else
     rm -rf "$win"
     declare -A set_of=() dir_of=()
     pids=()
+    start_wait_status
     for s in "${sets[@]}"; do
         d="$lease_dir-g${s//,/-}"
         "$lease_bin" run --gpus "$s" --name "$GPU_LEASE_PREFIX$lease_name-g${s//,/}" --wait "$lease_wait" \
@@ -144,6 +189,16 @@ else
         for p in "${pids[@]}"; do st=0; wait "$p" || st=$?; [ "$st" = 75 ] || [ "$st" = 0 ] || rc=$st; done
     fi
     trap - TERM INT HUP
+fi
+if [ -n "$sampler" ]; then
+    kill "$sampler" 2>/dev/null || true
+    wait "$sampler" 2>/dev/null || true
+    if started; then
+        ended="gpu-job.sh started $(awk '$1 == "lock_acquired_utc" {print $2; exit}' "$rec/times.txt")"
+    else
+        ended="gpu-lease exited $rc before gpu-job.sh started"
+    fi
+    echo "=== $(stamp_ns) ended: $ended" >> "$rec/lease-status-waiting.txt"
 fi
 
 stamp_ns > "$rec/lock-released-utc"

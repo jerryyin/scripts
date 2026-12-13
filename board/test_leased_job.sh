@@ -26,9 +26,11 @@ cat > "$t/fake-lease" <<'S'
 # stands in for gpu-lease: record its arguments, refuse when FAKE_LEASE_REFUSE is set (exit 75), else
 # export HIP_VISIBLE_DEVICES from --gpus and GPU_LEASE_GRACE_FILE, and run the command after "--".
 # With FAKE_FREE set (the GPU_LEASE_SETS cases) only the sets it lists are granted; any other set waits
-# FAKE_WAIT seconds (default 30) and exits 75, or at once on SIGTERM, as a waiting gpu-lease does
+# FAKE_WAIT seconds (default 30) and exits 75, or at once on SIGTERM, as a waiting gpu-lease does. A granted
+# set waits FAKE_LEASE_DELAY seconds (default 0) first; `status` prints one line
 set -euo pipefail
 echo "$*" >> "$FAKE_LEASE_LOG"
+[ "${1:-}" = status ] && { echo "fake-lease status: GPU 0 locked by pid 1 (other-user)"; exit 0; }
 [ -n "${FAKE_LEASE_REFUSE:-}" ] && exit 75
 gpus=""
 while [ "$1" != -- ]; do
@@ -44,13 +46,14 @@ if [ -n "${FAKE_FREE+set}" ]; then
        exit 75 ;;
   esac
 fi
+sleep "${FAKE_LEASE_DELAY:-0}"
 export HIP_VISIBLE_DEVICES=$gpus; exec "$@"
 S
 chmod +x "$t/fake-smi" "$t/fake-lock" "$t/broken-lock" "$t/fake-lease"
 export GPU_JOB_AMD_SMI=$t/fake-smi GPU_JOB_ROCM_SMI=$t/fake-smi GPU_JOB_DF_PATH=$t GPU_JOB_MIN_FREE_GB=0
 export GPU_LEASE_BIN=$t/fake-lease FAKE_LEASE_LOG=$t/lease.log GPU_LEASE_PREFIX=me-proj-
 # the cases set these themselves; the caller's would change the defaults under test
-unset HIP_VISIBLE_DEVICES GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_LOCK GPU_LEASE_SETS FAKE_FREE
+unset HIP_VISIBLE_DEVICES GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_LOCK GPU_LEASE_SETS FAKE_FREE GPU_LEASE_WAIT_STATUS_EVERY_S
 ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z$'
 
 # 1. waits ~1 s for the lock; default HIP_VISIBLE_DEVICES; gpu-job.sh ran (core dumps off); status passed through
@@ -115,6 +118,28 @@ rc=0; HIP_VISIBLE_DEVICES=0-3 "$here/leased-job.sh" "$t/rec8" touch "$t/ran8" 2>
 for s in leased-job.sh gpu-job.sh; do
   [ "$(tail -n 1 "$here/$s")" = 'main "$@"; exit' ] || fail "$s does not end with main \"\$@\"; exit"
 done
+# 7. GPU_LEASE_WAIT_STATUS_EVERY_S: unset, no sampler ran (cases 1 and 2); =1 samples `gpu-lease status` each second
+#    while the lease waits (FAKE_LEASE_DELAY 2.5 s) and stops at the grant, before the command starts
+[ ! -e "$t/rec1/lease-status-waiting.txt" ] && [ ! -e "$t/rec2/lease-status-waiting.txt" ] || fail "W1 a sampler ran unset"
+GPU_LEASE_WAIT_STATUS_EVERY_S=1 FAKE_LEASE_DELAY=2.5 "$here/leased-job.sh" "$t/rec9" sleep 2 2> /dev/null || fail "W1 job failed"
+f=$t/rec9/lease-status-waiting.txt stamp_re='^=== [0-9T:.-]*Z$'
+n=$(grep -c "$stamp_re" "$f" || true)
+[ "$n" -ge 2 ] && [ "$n" -le 4 ] || fail "W1 $n samples during a 2.5 s wait: $(cat "$f")"
+[ "$(grep -c '^fake-lease status: ' "$f")" -eq "$n" ] || fail "W1 one status per sample: $(cat "$f")"
+acq=$(awk '$1 == "lock_acquired_utc" {print $2}' "$t/rec9/times.txt")
+tail -n 1 "$f" | grep -Eq "^=== [0-9T:.-]+Z ended: gpu-job.sh started $acq\$" || fail "W1 end line: $(tail -n 1 "$f")"
+last=$(grep "$stamp_re" "$f" | tail -n 1 | cut -d' ' -f2); start=$(awk '$1 == "start_utc" {print $2}' "$t/rec9/times.txt")
+[ "$(date -u -d "$last" +%s%N)" -lt "$(date -u -d "$start" +%s%N)" ] || fail "W1 sampled after the start ($last, $start)"
+# W2. a refused lease: the end line names gpu-lease's status and that the job never started
+rc=0; FAKE_LEASE_REFUSE=1 GPU_LEASE_WAIT_STATUS_EVERY_S=1 "$here/leased-job.sh" "$t/rec10" true 2> /dev/null || rc=$?
+[ "$rc" -eq 75 ] || fail "W2 exit status $rc, expected 75"
+tail -n 1 "$t/rec10/lease-status-waiting.txt" | grep -Eq '^=== [0-9T:.-]+Z ended: gpu-lease exited 75 before gpu-job.sh started$' \
+  || fail "W2 end line: $(cat "$t/rec10/lease-status-waiting.txt")"
+# W3. not whole seconds: usage error 2, nothing created, no lease requested
+lines=$(wc -l < "$t/lease.log"); rc=0
+GPU_LEASE_WAIT_STATUS_EVERY_S=1s "$here/leased-job.sh" "$t/rec11" true 2> /dev/null || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/rec11" ] && [ "$(wc -l < "$t/lease.log")" -eq "$lines" ] || fail "W3 '1s' was not refused (exit $rc)"
+
 # candidate sets (GPU_LEASE_SETS): the fake gpu-lease grants only the sets in FAKE_FREE
 # S1. two candidate sets, only 2,3 free: the job runs once on 2,3, the waiting 0,1 request is stopped
 : > "$t/lease.log"; rc=0
@@ -156,5 +181,14 @@ FAKE_FREE="2,3" GPU_LEASE_SETS="2,3 0,1 2,3" GPU_LEASE_POLL=0.2 \
 [ "$rc" -eq 4 ] || fail "S5 exit status $rc, expected 4: $(cat "$t/errs5")"
 [ "$(wc -l < "$t/s5out")" -eq 1 ] || fail "S5 ran $(wc -l < "$t/s5out") times"
 grep -q 'GPUs 2,3 granted (candidates: 2,3 0,1)' "$t/errs5" || fail "S5 candidates: $(cat "$t/errs5")"
+
+# S7. the waiting sampler with candidate sets: it samples until the granted set's gpu-job.sh starts
+rc=0
+FAKE_FREE="2,3" FAKE_LEASE_DELAY=1.5 GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 GPU_LEASE_WAIT_STATUS_EVERY_S=1 \
+  "$here/leased-job.sh" "$t/recs7" bash -c 'echo run >> "$0/s7out"' "$t" 2> "$t/errs7" || rc=$?
+[ "$rc" -eq 0 ] && [ "$(wc -l < "$t/s7out")" -eq 1 ] || fail "S7 exit status $rc: $(cat "$t/errs7")"
+f=$t/recs7/lease-status-waiting.txt
+[ "$(grep -c '^fake-lease status: ' "$f")" -ge 1 ] || fail "S7 no sample: $(cat "$f")"
+tail -n 1 "$f" | grep -q ' ended: gpu-job.sh started ' || fail "S7 end line: $(tail -n 1 "$f")"
 
 echo "test_leased_job.sh: all passed"
