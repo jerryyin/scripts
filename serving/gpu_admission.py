@@ -723,7 +723,8 @@ ADMISSIBILITY_RULE = (
     "the window attributes the KFD PIDs the first left unmatched in the same way within the larger of the "
     "match tolerance and 1 GiB (drm-vram-near: small own processes whose KFD and DRM VRAM differ by a fixed "
     "few hundred MiB), and drops that attribution from every KFD PID present in a sample that has more own KFD "
-    "PIDs than own processes (of that sample and the one before); a third pass (drm-vram-importer) gives an own "
+    "PIDs than own processes (of that sample and of every sample up to 5 s before it, at least the one before: an "
+    "exited rank's KFD entry outlives its process until the driver reaps it); a third pass (drm-vram-importer) gives an own "
     "process that maps memory our own GPU processes exported (its DRM VRAM above 1 GiB, more than the KFD VRAM "
     "of its candidate by no more than the VRAM our attributed KFD PIDs hold on the measured GPUs, as the "
     "UMBP KV-offload server once vLLM registers its KV cache with it) the KFD PID left unmatched in that "
@@ -1153,21 +1154,39 @@ PLACEMENT_RULE = (
 PLACEMENT_PEER_MAX_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
 
 
-def own_counts(samples: list[dict], min_drm_vram: int | None = None) -> list[int]:
+# A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it: 4.5 s for a DEP8 rank that
+# aborted out of device memory, and 2 samples (1.0 s) for 1 to 8 of r5-trace's EP8 Petit layer ranks at the end of
+# 7 of its 129 bench windows (torchrun, 0.5 s samples): their KFD PIDs, attributed drm-vram-near, were 8 in the
+# window's next-to-last sample against 5 to 7 own processes in it and the sample before, so the drop rule took
+# every attribution and called the job's own ranks foreign (232 violations a window). drm-vram's drop rule counts
+# the own processes of the samples up to this lag before (own_counts lag_s).
+KFD_REAP_LAG_S = 5.0
+
+
+def own_counts(samples: list[dict], min_drm_vram: int | None = None, lag_s: float | None = None) -> list[int]:
     """Per sample, our processes with /dev/kfd open (and, with ``min_drm_vram``, at least that DRM VRAM) in that
     sample or the one before: a sample reads KFD before /proc, and a process that has just closed /dev/kfd or
-    exited keeps its KFD entry until the driver reaps it, so it is counted once more. The count every "no more
-    own KFD PIDs than own processes" check of the attribution compares with (drm-vram's drop rule, placement's
-    newcomers and its more-owners check)."""
+    exited keeps its KFD entry until the driver reaps it, so it is counted once more. With ``lag_s``, also those
+    of every earlier sample at most ``lag_s`` seconds before it (KFD_REAP_LAG_S: an entry can outlive its process
+    by more than one sample). The count every "no more own KFD PIDs than own processes" check of the attribution
+    compares with (drm-vram's drop rule, with lag_s; placement's newcomers and its more-owners check)."""
     counts: list[int] = []
     previous: set = set()
+    recent: list[tuple[float, set]] = []  # (time, holders) of the samples before, within lag_s
     for sample in samples:
         holders = {
             pid
             for pid, info in sample["own"].items()
             if info["kfd_open"] and (min_drm_vram is None or info["drm_vram"] >= min_drm_vram)
         }
-        counts.append(len(holders | previous))
+        counted = holders | previous
+        if lag_s is not None:
+            now = float(sample["t"])
+            recent = [(t, pids) for t, pids in recent if now - t <= lag_s]
+            for _, pids in recent:
+                counted |= pids
+            recent.append((now, holders))
+        counts.append(len(counted))
         previous = holders
     return counts
 
@@ -1425,8 +1444,9 @@ def window_verdict(
         # one sample could let another take it in the next. A sample with more own KFD PIDs than own processes
         # holding VRAM therefore holds a foreign one: no PID present there keeps a drm-vram-near attribution.
         # A sample reads KFD before /proc, so a rank exiting in between is in its KFD rows but not its own
-        # processes: the own processes counted are those of this sample and the one before (own_counts()).
-        counted = own_counts(samples, OWN_MIN_DRM_VRAM_BYTES)
+        # processes, and the driver reaps an exited rank's KFD entry up to seconds later: the own processes
+        # counted are those of this sample and of the samples up to KFD_REAP_LAG_S before it (own_counts()).
+        counted = own_counts(samples, OWN_MIN_DRM_VRAM_BYTES, KFD_REAP_LAG_S)
         for sample, count in zip(samples, counted):
             present = [pid for pid in sample["kfd"] if pid in own_kfd]
             if len(present) > count:
