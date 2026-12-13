@@ -2881,3 +2881,32 @@ def test_collective_skew_rows_spread_cause_c_per_extra_row(tmp_path):
                           "--collective-skew", "--skew-collective", "coll1=^coll1$", "--skew-collective", "coll2=^coll2$",
                           "--skew-rows"], check=True, capture_output=True, text=True).stdout
     assert "Decode rows across the DP ranks per decode-only step (4 steps, 2 ranks" in out
+
+
+def test_aligned_window_indices_drops_a_stray_record_of_one_rank():
+    k = lambda t: dict(start=int(t * 1e9), end=int(t * 1e9) + 1000, kernel="x")
+    win = lambda t0: [k(t0 + 0.01 * j) for j in range(5)]
+    # in step: each rank's own order
+    same = {"A": [win(0), win(100)], "B": [win(0.2), win(100.3)]}
+    num, dropped = kc.aligned_window_indices(same, 1.0)
+    assert num == {"A": [0, 1], "B": [0, 1]} and dropped == []
+    # rank B has one stray kernel record 13 s after window 0: no index, and its later windows keep the joint index
+    stray = {"A": [win(0), win(100), win(200)], "B": [win(0.2), [k(13.0)], win(100.3), win(200.1)],
+             "C": [win(0.1), win(100.1), win(200.2)]}
+    num, dropped = kc.aligned_window_indices(stray, 1.0)
+    assert num == {"A": [0, 1, 2], "B": [0, None, 1, 2], "C": [0, 1, 2]}
+    assert [(a, i, n) for a, i, n, _ in dropped] == [("B", 1, 1)]
+    # a rank's window split in two inside one collection window: the larger keeps the index
+    long = lambda t0: [k(t0 + 0.5 * j) for j in range(7)]   # a 3 s window, kernels 0.5 s apart
+    split = {"A": [win(0), long(100)], "B": [win(0.2), [k(100.0)], long(101.5)], "C": [win(0.1), long(100.1)]}
+    num, dropped = kc.aligned_window_indices(split, 1.0)
+    assert num == {"A": [0, 1], "B": [0, None, 1], "C": [0, 1]} and dropped[0][:3] == ("B", 1, 1)
+
+
+def test_rows_spread_skips_a_window_without_every_rank():
+    st = lambda t, n: dict(start=t, shape=dict(decode_requests=n), line=None)
+    per = {0: {"A": dict(steps=[st(0, 10)]), "B": dict(steps=[st(0, 14)])},
+           1: {"A": dict(steps=[st(10**9, 12)])}}
+    rs = lambda: dict(type="decode-only", n=1, late={"A": 1.0, "B": 2.0}, c=0.0, cn=0, aw=1e6)
+    out = kc._rows_spread_summary({(0, 0): rs(), (1, 0): rs()}, per, "decode-only", "MegaMoEStage1")
+    assert out["steps"] == 1 and out["ranks"] == 2 and out["per_rank"]["B"]["live_mean"] == 14
