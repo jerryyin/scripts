@@ -110,7 +110,10 @@ total and per-dispatch time (--trace-json, --trace-md). Launches of the parts fi
 RCCL's, the MoE all-gather / reduce-scatter of attention-DP ranks) are split into transfer and "peer wait (in
 collectives)": a collective ends
 together on every rank, so the shortest of the ranks' paired launches is the transfer and the rest is waiting for the
-slowest rank (split_collective_wait). --clock-offset S (CLOCK_REALTIME minus the trace clock,
+slowest rank (split_collective_wait); a launch of the parts file's "collective_per_rank_end" symbols ends per rank
+(Gluon Petit's fused MegaMoEStage12 ends after the rank's own stage two), so its peer wait is its arrival wait (the
+last paired start minus its own) and the rest stays in its own part (PER_RANK_END_RULE; --collective-skew books it the
+same way). --clock-offset S (CLOCK_REALTIME minus the trace clock,
 rocprofv3's boot-time ns) places each window in UTC; --aiperf PROFILE_EXPORT_JSONL adds the AgentX output tokens of
 each window (every record's output tokens spread evenly over its first-token-to-end span; its phase named) and
 --rounds-log TS_SERVER_LOG the TokenSpeed rounds logged inside it (batch_log.py: Prefill/Mix/Decode lines per rank,
@@ -1172,6 +1175,7 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
     _, _, order = load_parts(spec)
     per, anchor, types = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--trace")
     coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
+    own_end_rx = re.compile(spec["collective_per_rank_end"]) if spec.get("collective_per_rank_end") else None
     tdefault = spec.get("step_type_default", "decode-only")
     joint = spec.get("step_type_scope", "rank") == "dp"
     # pass 2: per window and rank, per (joint) step type
@@ -1203,7 +1207,7 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
             a["kernels"] += len(rows)
             for r, k in zip(rows, ks):
                 if coll_rx is not None and coll_rx.search(r["kernel"]):
-                    colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t))
+                    colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t, kernel=r["kernel"]))
                 a["parts"][r["part"]] += r["dur_us"] / 1e3
                 a["part_kernels"][r["part"]] += 1
                 a["kernel_ms"] += r["dur_us"] / 1e3
@@ -1238,21 +1242,36 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
             entry["copies"] = copies_in_window(copies, agent, lo, hi)
         entry["_colls"] = colls
         result.append(entry)
-    split_collective_wait(result, peer_tol_us)
+    split_collective_wait(result, peer_tol_us, own_end_rx)
     return dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
 
 
 PEER_WAIT = "peer wait (in collectives)"
+# The parts file's "collective_per_rank_end" (split_collective_wait, collective_skew): the min-duration split (a rank's
+# duration minus the shortest rank's) assumes a collective ends together on every rank. A launch that runs the rank's
+# own compute after the exchange and then ends, without waiting for the peers again, ends per rank: Gluon Petit's fused
+# MegaMoEStage12 (TOKENSPEED_PETIT_FUSED_STAGE2) ends after the rank's own stage two, so the min-duration split would book
+# the busiest expert rank's extra stage-two compute as its peer wait. Such a launch's peer wait is its arrival wait (the
+# last start of the paired launches minus its own start, at most its duration) and the rest, its after-arrival excess
+# included, stays in the launch's own part. Where the ends are together the two rules give the same wait.
+PER_RANK_END_RULE = ("collective_per_rank_end: a collective symbol that ends per rank books arrival wait as peer wait "
+                     "and its after-arrival excess to its own part")
 # kernel time minus GPU busy time (kernels on concurrent streams), as a negative row: parts + idle + this row = wall
 OVERLAP_ROW = "concurrent kernels' overlap (minus)"
 
 
-def split_collective_wait(entries, tol_us=1000.0):
+def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
     """Splits the collective launches (the parts file's "collective_kernel" symbols) of windows traced on several ranks into the
     transfer and the wait for the slowest peer: a collective ends together on every rank, so each rank's launch is
     paired with the other ranks' launch of the same part whose end lies within tol_us of its own; the shortest
     duration of the pair is the transfer and the rest of each rank's duration moves to the part PEER_WAIT (per step
-    type). A launch without a partner keeps its whole duration. Removes the entries' "_colls" lists."""
+    type). A launch without a partner keeps its whole duration. Removes the entries' "_colls" lists.
+    per_rank_end (a compiled regex, the parts file's "collective_per_rank_end"; PER_RANK_END_RULE): a launch whose
+    symbol matches it ends per rank (it runs the rank's own compute after the exchange, e.g. Gluon Petit's fused
+    MegaMoEStage12), so its peer wait is its arrival wait, the latest start of the paired launches minus its own start
+    (at most its duration), and the rest of its duration (the after-arrival excess included) stays in its own part.
+    For a collective that does end together the two rules agree: duration - shortest duration = last start - own
+    start."""
     by_win = defaultdict(list)
     for e in entries:
         by_win[e["window_index"]].append(e)
@@ -1266,6 +1285,7 @@ def split_collective_wait(entries, tol_us=1000.0):
             waits = defaultdict(float)
             for c in e["_colls"]:
                 durs = [c["end"] - c["start"]]
+                last_start = c["start"]
                 for f in es:
                     if f is e:
                         continue
@@ -1279,8 +1299,12 @@ def split_collective_wait(entries, tol_us=1000.0):
                         j += 1
                     if best is not None:
                         durs.append(best["end"] - best["start"])
+                        last_start = max(last_start, best["start"])
                 if len(durs) > 1:
-                    waits[(c["type"], c["part"])] += (durs[0] - min(durs)) / 1e6
+                    if per_rank_end is not None and per_rank_end.search(c.get("kernel", "")):
+                        waits[(c["type"], c["part"])] += min(last_start - c["start"], durs[0]) / 1e6
+                    else:
+                        waits[(c["type"], c["part"])] += (durs[0] - min(durs)) / 1e6
             for (t, part), w in waits.items():
                 a = e["by_type"].get(t)
                 if a is None:
@@ -1660,7 +1684,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
     error), then per instance: arrival skew (last start - first start), each rank's wait for the last arriver (last
     start - own start), its time after the last arrival (own end - last start), split_collective_wait's peer wait
-    (own duration - shortest duration) = arrival wait + (time after last arrival - shortest duration), and the last
+    (own duration - shortest duration) = arrival wait + (time after last arrival - shortest duration; for an instance
+    whose launches all match the parts file's "collective_per_rank_end", PER_RANK_END_RULE, the arrival wait, at most
+    the duration, with the rest per group as per_rank_end's own_part_excess; the keys peer_wait_min_duration hold this
+    peer wait), and the last
     arriver's pre-segment (its time since its previous collective ended) against the ranks' mean, by part, idle (no
     kernel: host launch gaps) and overlap, which add up to the mean arrival wait exactly. Sums them per (step type,
     collective, layer group) as ms per rank-step. With rounds_log (TokenSpeed) each rank's step is joined to its
@@ -1680,6 +1707,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     positional = parts_classifier(spec) in ("position", "hybrid")
     tdefault = spec.get("step_type_default", "decode-only")
     colls = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in collectives]
+    own_end_rx = re.compile(spec["collective_per_rank_end"]) if spec.get("collective_per_rank_end") else None
     tol = tol_us * 1e3
     names = sorted(agents)
     ranks = agent_ranks or {a: i for i, a in enumerate(names)}
@@ -1810,7 +1838,13 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                     late=defaultdict(int), decomp=defaultdict(float), decomp_n=0, decomp_syms=defaultdict(float)))
                 g["instances"] += 1
                 g["dur"] += mean(lambda a: dur[a])
-                g["peer_wait"] += mean(lambda a: dur[a] - mind)
+                # PER_RANK_END_RULE: a launch that ends per rank waits for its peers only until the last one arrives
+                own_end = own_end_rx is not None and all(own_end_rx.search(K[a]["kernel"]) for a in ags)
+                pw = mean(lambda a: min(sL - S[a], dur[a])) if own_end else mean(lambda a: dur[a] - mind)
+                g["peer_wait"] += pw
+                if own_end:
+                    g["own_end_instances"] = g.get("own_end_instances", 0) + 1
+                    g["own_part_excess"] = g.get("own_part_excess", 0.0) + mean(lambda a: dur[a] - mind) - pw
                 aw = mean(lambda a: sL - S[a])
                 g["arrival_wait"] += aw
                 g["tail"] += mean(lambda a: E[a] - sL)
@@ -1824,7 +1858,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                                                                      late=defaultdict(int), layer=c["layer"]))
                 b["instances"] += 1
                 b["arrival_wait"] += mean(lambda a: sL - S[a])
-                b["peer_wait"] += mean(lambda a: dur[a] - mind)
+                b["peer_wait"] += pw
                 b["late"][late] += 1
                 if seg:
                     g["decomp_n"] += 1
@@ -1939,6 +1973,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                         late_symbols_us_per_instance=[dict(part=k[0], kernel=k[1], us=v / dn / 1e3) for k, v in
                                                       sorted(g["decomp_syms"].items(), key=lambda kv: -abs(kv[1]))[:8]],
                         decomposed_instances=g["decomp_n"]))
+        if g.get("own_end_instances"):   # only then: a result without per-rank-ending launches stays key for key
+            out[-1]["per_rank_end"] = dict(instances=g["own_end_instances"],
+                                           own_part_excess_ms_per_rank_step=per_step(g["own_part_excess"]),
+                                           own_part_excess_us_per_instance=g["own_part_excess"] / g["own_end_instances"] / 1e3)
     # the chain from the first collective's last arrival to the last collective's last end, per layer launch (e.g.
     # Petit's Stage1 .. Combine: the whole MoE exchange of the layer once every rank has arrived)
     first, last = colls[0][0], colls[-1][0]
@@ -1979,6 +2017,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                              ("last_arriver_duration", g["late_dur"]), ("last_arrival_to_last_end", g["span_aligned"])):
                     x[k] += v / 1e6 / nst
                 x["launches"] += g["instances"] / nst
+                if g.get("own_end_instances"):
+                    x["own_part_excess"] = x.get("own_part_excess", 0.0) + g["own_part_excess"] / 1e6 / nst
         causes[t] = dict(steps=nst, wall_ms_per_step=sum(walls.values()) / nst / 1e6, collectives_ms_per_step=per_coll,
                          peer_wait_ms_per_step=sum(g["peer_wait"] for (tt, _, _), g in groups.items() if tt == t) / 1e6 / nst,
                          rows=[dict(collective=n, cause=r, ms_per_step=v) for (n, r), v in
@@ -2018,6 +2058,17 @@ def skew_markdown(res):
                    f"{f(g['per_step_instances'], 1)} | {f(m['duration'])} | {f(m['peer_wait_min_duration'])} | "
                    f"{f(m['arrival_wait'])} | {f(m['peer_wait_after_arrival'])} | {f(s['p10'], 0)}/{f(s['p50'], 0)}/"
                    f"{f(s['p90'], 0)}/{f(s['max'], 0)} | {f(y['p1'], 1)}/{f(y['p50'], 1)} ({f(y['negative_share'], 3)}) | {late} |")
+    own = [g for g in res["groups"] if g.get("per_rank_end")]
+    if own:   # only then: the tables of a result without per-rank-ending launches are unchanged line for line
+        out += ["", "Per-rank-ending launches (the parts file's collective_per_rank_end): their peer wait is the arrival wait "
+                "(at most the launch's duration), and the after-arrival excess the min-duration split would add stays in "
+                "the launch's own part, not peer wait:", "",
+                "| step type | collective | layer group | per-rank-ending instances | excess to own part ms/rank-step | "
+                "us per instance |", "|---|---|---|---|---|---|"]
+        for g in own:
+            x = g["per_rank_end"]
+            out.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {x['instances']} | "
+                       f"{f(x['own_part_excess_ms_per_rank_step'])} | {x['own_part_excess_us_per_instance']:.1f} |")
     if res.get("causes"):
         tot_wall = sum(c["steps"] * c["wall_ms_per_step"] for c in res["causes"].values())
         out += ["", "Peer wait (min-duration split) by cause, ms per rank-step and share of the traced steps' rank time "
@@ -2040,6 +2091,11 @@ def skew_markdown(res):
             for n, x in sorted(c["collectives_ms_per_step"].items()):
                 out.append(f"| {t} | {n} | {x['launches']:.1f} | {x['duration']:.3f} | {x['peer_wait']:.3f} | "
                            f"{x['arrival_wait']:.3f} | {x['last_arriver_duration']:.3f} | {x['last_arrival_to_last_end']:.3f} |")
+        moved = [(t, n, x["own_part_excess"]) for t, c in res["causes"].items()
+                 for n, x in sorted(c["collectives_ms_per_step"].items()) if "own_part_excess" in x]
+        if moved:
+            out += ["", "Of those durations, booked to the per-rank-ending launch's own part instead of peer wait (its "
+                    "after-arrival excess), ms per rank-step: " + "; ".join(f"{t} {n} {v:.3f}" for t, n, v in moved)]
     out += ["", "Per instance (us, mean over the ranks): duration, arrival wait, peer wait (min-duration split), time after "
             "the last arrival, and the last arriver's own duration (the collective with aligned arrivals):", "",
             "| step type | collective | layer group | duration | arrival wait | peer wait | after last arrival | last arriver's duration "
@@ -3836,7 +3892,15 @@ def skew_cause_split(res, shares, default_type="decode-only"):
         tot = c["peer_wait_ms_per_step"]
         out["types"][t] = dict(steps=c["steps"], wall_ms_per_step=c["wall_ms_per_step"], peer_wait=tot, A=a, B=b, C=cc, D=d,
                                other=tot - a - b - cc - d)
-    for k in ("A", "B", "C", "D", "other", "peer_wait"):
+        own = [x["own_part_excess"] for x in c.get("collectives_ms_per_step", {}).values() if "own_part_excess" in x]
+        if own:   # PER_RANK_END_RULE: the after-arrival excess of per-rank-ending launches, booked to their own part
+            out["types"][t]["own_part_excess"] = sum(own)
+    keys = ["A", "B", "C", "D", "other", "peer_wait"]
+    if any("own_part_excess" in v for v in out["types"].values()):   # only then: otherwise the result is unchanged key for key
+        for v in out["types"].values():
+            v.setdefault("own_part_excess", 0.0)
+        keys.append("own_part_excess")
+    for k in keys:
         out["hour_share"][k] = type_weighted_share(shares, {t: (v[k], v["wall_ms_per_step"]) for t, v in out["types"].items()})
     return out
 
@@ -3847,11 +3911,12 @@ def skew_cause_markdown(sp):
                  B="B prefill indexer at the chunk's position (ratio-2 full-scan layers, prefill-carrying steps)",
                  C="C uneven decode rows (the late rank's other pre-Stage1 work, less B)",
                  D="D host gaps before Stage1 (GPU idle on the late rank)", other="other (draft, sampling, glue, overlap)",
-                 peer_wait="peer wait (sum)")
+                 peer_wait="peer wait (sum)",
+                 own_part_excess="not peer wait: per-rank-ending launches' after-arrival excess, booked to their own part")
     L = [f"Peer wait by cause, ms per rank-step; hour share = sum of share x ms / wall per step, shares {json.dumps(sp['shares'])}", "",
          "| cause | " + " | ".join(f"{t} ms/step ({sp['types'][t]['steps']} steps, wall {sp['types'][t]['wall_ms_per_step']:.2f})"
                                     for t in types) + " | hour share |", "|---|" + "---|" * (len(types) + 1)]
-    for k in ("A", "B", "C", "D", "other", "peer_wait"):
+    for k in ("A", "B", "C", "D", "other", "peer_wait") + (("own_part_excess",) if "own_part_excess" in sp["hour_share"] else ()):
         L.append(f"| {names[k]} | " + " | ".join(f"{sp['types'][t][k]:.3f}" for t in types) + f" | {sp['hour_share'][k]:.4f} |")
     return L
 

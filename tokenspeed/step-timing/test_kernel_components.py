@@ -1929,6 +1929,78 @@ def test_collective_skew_arrival_wait_and_causes(tmp_path):
     assert "| decode-only | coll1 |" in out
 
 
+def test_per_rank_ending_collective_books_its_excess_to_its_own_part(tmp_path):
+    """PER_RANK_END_RULE: a fused launch that ends per rank ('fused', the parts file's collective_per_rank_end, as Gluon
+    Petit's MegaMoEStage12 after the rank's own stage two) books only its arrival wait as peer wait and its after-arrival
+    excess (the late, busy rank's longer own compute) to its own part, in --trace and --collective-skew alike; a
+    collective that ends together ('comb', as MegaMoECombine) keeps the min-duration split, which there equals the
+    arrival wait; part + peer wait is unchanged per rank. parts-ts-dp8ep8.json flags MegaMoEStage12 only;
+    parts-vllm-dep8.json flags nothing (moe_fused_ep combines in its own launch and ends together)."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "expert dispatch", "kernel": "^fused$"},
+                      {"part": "expert combine", "kernel": "^comb$"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "expert dispatch", "expert combine", "glue"], "default": "other", "anchor": "^prep$",
+            "collective_kernel": "^fused$|^comb$", "collective_per_rank_end": "^fused$"}
+    # us in the step: Agent 2 arrives 10 us late at 'fused' and its own stage two runs 20 us longer; both meet at 'comb',
+    # which ends together at 81
+    lay = {"Agent 1": [("prep", 0, 1), ("attn", 1, 11), ("fused", 11, 41), ("comb", 41, 81)],
+           "Agent 2": [("prep", 0, 1), ("attn", 1, 21), ("fused", 21, 71), ("comb", 71, 81)]}
+    ks = []
+    t0 = 1_000_000_000
+    for step in range(4):
+        for agent, rows in lay.items():
+            ks += [(t0 + step * 100_000 + a * 1000, t0 + step * 100_000 + b * 1000, n, agent) for n, a, b in rows]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    parts = {}
+    for label, sp in (("per rank", spec), ("min duration", {k: v for k, v in spec.items() if k != "collective_per_rank_end"})):
+        res = kc.trace_windows([str(p)], sp)
+        parts[label] = {w["agent"]: w["by_type"]["decode-only"]["parts"] for w in res["windows"]}
+    # 3 closed steps. Per rank: fused arrival wait 10 / 0 us, its min-duration wait 0 / 20 us; comb's wait 30 / 0 us both ways
+    a1, a2 = parts["per rank"]["Agent 1"], parts["per rank"]["Agent 2"]
+    assert a1[kc.PEER_WAIT] == pytest.approx(3 * 0.040) and a1["expert dispatch"] == pytest.approx(3 * 0.020)
+    assert a2.get(kc.PEER_WAIT, 0.0) == pytest.approx(0.0) and a2["expert dispatch"] == pytest.approx(3 * 0.050)
+    assert a1["expert combine"] == a2["expert combine"] == pytest.approx(3 * 0.010)
+    b1, b2 = parts["min duration"]["Agent 1"], parts["min duration"]["Agent 2"]
+    assert b1[kc.PEER_WAIT] == pytest.approx(3 * 0.030) and b2[kc.PEER_WAIT] == pytest.approx(3 * 0.020)
+    assert b2["expert dispatch"] == pytest.approx(3 * 0.030)
+    for agent in ("Agent 1", "Agent 2"):
+        x, y = parts["per rank"][agent], parts["min duration"][agent]
+        assert x["expert dispatch"] + x.get(kc.PEER_WAIT, 0.0) == pytest.approx(y["expert dispatch"] + y.get(kc.PEER_WAIT, 0.0))
+        assert x["expert combine"] == pytest.approx(y["expert combine"])
+    # the skew: per instance fused's min-duration wait (0 + 20) / 2 = 10 us, its arrival wait (10 + 0) / 2 = 5 us booked,
+    # 5 us to its own part; comb's (30 + 0) / 2 = 15 us either way and no per-rank-ending key
+    res = kc.collective_skew([str(p)], spec, ("fused=^fused$", "comb=^comb$"))
+    g = {x["collective"]: x for x in res["groups"]}
+    f, c = g["fused"], g["comb"]
+    assert f["instances"] == 3 and f["us_per_instance"]["arrival_wait"] == pytest.approx(5.0)
+    assert f["us_per_instance"]["peer_wait_min_duration"] == pytest.approx(5.0)
+    assert f["ms_per_rank_step"]["peer_wait_after_arrival"] == pytest.approx(0.0)
+    assert f["per_rank_end"] == dict(instances=3, own_part_excess_ms_per_rank_step=pytest.approx(0.005),
+                                     own_part_excess_us_per_instance=pytest.approx(5.0))
+    assert "per_rank_end" not in c and c["us_per_instance"]["peer_wait_min_duration"] == pytest.approx(15.0)
+    cs = res["causes"]["decode-only"]
+    assert cs["peer_wait_ms_per_step"] == pytest.approx(0.020)
+    assert cs["collectives_ms_per_step"]["fused"]["own_part_excess"] == pytest.approx(0.005)
+    assert "own_part_excess" not in cs["collectives_ms_per_step"]["comb"]
+    sp = kc.skew_cause_split(res, {"decode-only": 1.0})
+    assert sp["types"]["decode-only"]["own_part_excess"] == pytest.approx(0.005) and sp["types"]["decode-only"]["peer_wait"] == pytest.approx(0.020)
+    md = "\n".join(kc.skew_markdown(res) + kc.skew_cause_markdown(sp))
+    assert "Per-rank-ending launches" in md and "| decode-only | fused |" in md and "own part" in md
+    old = kc.collective_skew([str(p)], {k: v for k, v in spec.items() if k != "collective_per_rank_end"},
+                             ("fused=^fused$", "comb=^comb$"))
+    og = {x["collective"]: x for x in old["groups"]}
+    assert og["fused"]["us_per_instance"]["peer_wait_min_duration"] == pytest.approx(10.0) and "per_rank_end" not in og["fused"]
+    assert old["causes"]["decode-only"]["peer_wait_ms_per_step"] == pytest.approx(0.025)
+    assert "Per-rank-ending" not in "\n".join(kc.skew_markdown(old))
+    assert "own_part_excess" not in kc.skew_cause_split(old, {"decode-only": 1.0})["hour_share"]
+    # the parts files: TokenSpeed's MegaMoEStage12 alone ends per rank; vLLM's fused launch ends together
+    ts = re.compile(kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))["collective_per_rank_end"])
+    assert ts.search("MegaMoEStage12")
+    assert not any(ts.search(n) for n in ("MegaMoEStage1", "MegaMoEStage12Combine", "MegaMoECombine", "MegaMoECombineResidual"))
+    assert "collective_per_rank_end" not in kc.read_parts(os.path.join(HERE, "parts-vllm-dep8.json"))
+
+
 def test_part_tables_show_the_traced_lds_as_static_and_the_joined_total():
     """analyze_trace.py LDS_RULE: a trace row's LDS is the descriptor's static size (0 for the Gluon selected attention,
     whose 100,352 B are dynamic); the table shows the joined total when --kernel-lds names the kernel, else the static
