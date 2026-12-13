@@ -469,8 +469,6 @@ affinity-off RECIPE_SESSION_AFFINITY=off
 affinity-corr RECIPE_SESSION_AFFINITY=correlation-id
 affinity-bad RECIPE_SESSION_AFFINITY=hash
 affinity-corr-seqs RECIPE_SESSION_AFFINITY=correlation-id RECIPE_MAX_NUM_SEQS=32 RECIPE_CUDAGRAPH_MAX_BS=32
-affinity-minload RECIPE_SESSION_AFFINITY=correlation-id-min-load
-affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
 sched-off RECIPE_MIXED_BATCH=off RECIPE_PREFILL_SINGLE_ROUND=off RECIPE_SHORT_PREFILL_FIRST=off RECIPE_PREFILL_DECODE_MIN_INTERVAL=default RECIPE_PREFILL_DECODE_INTERVAL=default RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS=default RECIPE_PREFILL_ATTEMPT_INTERVAL=default RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=default RECIPE_DECODE_LOG_INTERVAL=default
 mixed-on RECIPE_MIXED_BATCH=on
 mixed-bad RECIPE_MIXED_BATCH=1
@@ -549,8 +547,9 @@ done
 # recipe_apply_observability_variant) on each ported layout under the caller's R, every knob off, on and refused
 # (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking), and the port's
 # per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
-# the step budget, 0 and a non-integer) and Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
-# on, off and a refused value)
+# the step budget, 0 and a non-integer), Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
+# on, off and a refused value) and own RECIPE_SESSION_AFFINITY values (ds-<layout>-obs-affinity-{minload,p2c}:
+# correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps amd-tracking's values of that variable)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -591,6 +590,8 @@ cap-bad RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=8k
 engram-on RECIPE_ENGRAM_HOST_TABLE=on
 engram-off RECIPE_ENGRAM_HOST_TABLE=off
 engram-bad RECIPE_ENGRAM_HOST_TABLE=sharded
+affinity-minload RECIPE_SESSION_AFFINITY=correlation-id-min-load
+affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
 CASES
   done
 }

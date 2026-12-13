@@ -155,7 +155,8 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
         """--toolkit's ds-<layout>-* records (ds_records, the amd-tracking-tree mode's list and host dummies) of
         amd-tracking's TokenSpeed recipes and of this checkout's port (trimmed trees: the recipes only, no
         configuration): every record of a ported layout is same-port with its exit status, and the port alone has its
-        ds-<layout>-obs-* records."""
+        ds-<layout>-obs-* records. The port accepts two more RECIPE_SESSION_AFFINITY values (its obs-affinity records),
+        so its refusal of another value (affinity-bad) names them: the one reason that differs, and only by that list."""
         original = Path(os.environ["AMD_TRACKING_ROOT"]) / "apps" / "inference_engine_benchmark" / "recipes"
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
@@ -186,12 +187,18 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                 text, err = ((tmp / side / "argv" / f"{stem}.{ext}").read_text() for side in ("a",) for ext in ("txt", "err"))
                 self.assertEqual(verdict == "same", text == "", record)
                 if verdict == "same":
+                    if stem.endswith("-affinity-bad"):
+                        self.assertIn("expected off or correlation-id\n", err, record)
+                        err = err.replace("expected off or correlation-id\n", "expected off, correlation-id, "
+                                          "correlation-id-min-load or correlation-id-p2c-tokens\n")
                     self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
-            # 21 observability records, 7 of the prefill cap and 3 of the Engram storage variant a layout
-            self.assertEqual(len(obs), 4 * (21 + 7 + 3))
+            # 21 observability records, 7 of the prefill cap, 3 of the Engram storage variant and 2 session-affinity
+            # values a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 3 + 2))
             self.assertEqual(sum("-obs-cap-" in n for n in obs), 4 * 7)
             self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 3)
+            self.assertEqual(sum("-obs-affinity-" in n for n in obs), 4 * 2)
             self.assertEqual(set(compare(tmp / "a", tmp / "b", *obs)[1].values()), {"only-b"})
 
 

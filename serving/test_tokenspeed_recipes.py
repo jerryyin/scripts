@@ -27,6 +27,9 @@ no server, no TokenSpeed import.
 - RECIPE_ENGRAM_HOST_TABLE=off drops --engram-host-table --engram-host-table-layout sharded and adds
   engram_host_table=off last, on the attention-DP layouts of at least four ranks; unset or on, every layout's record is
   byte for byte the same; off without attention DP or at DP2, and any other value, are refused.
+- RECIPE_SESSION_AFFINITY's port-only values correlation-id-min-load and correlation-id-p2c-tokens keep a session's
+  pin but place a new session by load (--policy manual / power_of_two with SMG's assignment flags); amd-tracking's
+  values give its records, and the port's refusal of any other value names all four.
 AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking e152d753a10439aa59da424e11bc0bcfea554f2e on
 users/jerryyin/dsv41-mi355-vs-inferencex-consolidated, the port's original since its session-affinity change; at the
 earlier 312e8f3099daeebd3105280acee3369d1f104b16 38 of the 47 tests fail); without it every test is skipped.
