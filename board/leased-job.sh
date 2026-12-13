@@ -57,7 +57,8 @@
 #                        than 0 or 75 (then the last such)
 #   lease-status-waiting.txt   with GPU_LEASE_WAIT_STATUS_EVERY_S=N only: every N s while the job waits a
 #                        `=== <UTC>` line and `gpu-lease status` (`gpu-lease status exit <n>` after it when it
-#                        fails; `no gpu-lease at <path>` without one), checked each second for the start; then, once
+#                        fails; `no gpu-lease at <path>` without one), each sample appended whole (one cut short by
+#                        the stop is dropped), checked each second for the start; then, once
 #                        gpu-lease has exited, one `=== <UTC> ended: gpu-job.sh started <lock_acquired_utc>` or
 #                        `=== <UTC> ended: gpu-lease exited <rc> before gpu-job.sh started` line
 # Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, or when
@@ -118,20 +119,23 @@ started() {  # gpu-job.sh started this job: times.txt has a lock_acquired_utc at
     [ -n "$a" ] && a_ns=$(date -u -d "$a" +%s%N 2>/dev/null) && [ "$a_ns" -ge "$((requested_ns / 1000000 * 1000000))" ]
 }
 wait_status() {  # in the background from the request until the job starts or this script is gone
-    local out="$rec/lease-status-waiting.txt" i
-    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM  # the status call or sleep in flight too
+    local out="$rec/lease-status-waiting.txt" part="$rec/.lease-status-waiting.part" i
+    # stopped (TERM) with the status call or sleep in flight: those end too, and the partial sample is dropped
+    trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$part"; exit 0' TERM  # errexit: kill fails without a job
     while kill -0 "$$" 2>/dev/null && ! started; do
-        echo "=== $(stamp_ns)" >> "$out"
+        echo "=== $(stamp_ns)" > "$part"
         if [ -x "$lease_bin" ]; then
-            "$lease_bin" status >> "$out" 2>&1 & wait "$!" || echo "gpu-lease status exit $?" >> "$out"
+            "$lease_bin" status >> "$part" 2>&1 & wait "$!" || echo "gpu-lease status exit $?" >> "$part"
         else
-            echo "no gpu-lease at $lease_bin" >> "$out"
+            echo "no gpu-lease at $lease_bin" >> "$part"
         fi
+        cat "$part" >> "$out"  # a whole sample (a TERM waits for cat)
         for ((i = 0; i < wait_every; i++)); do
             ! started || break
             sleep 1 & wait "$!" || true
         done
     done
+    rm -f "$part"
 }
 sampler=""
 start_wait_status() {  # started just before gpu-lease is invoked; its stdio is not the job's
@@ -193,6 +197,7 @@ fi
 if [ -n "$sampler" ]; then
     kill "$sampler" 2>/dev/null || true
     wait "$sampler" 2>/dev/null || true
+    rm -f "$rec/.lease-status-waiting.part"  # the sampler removes it; this also covers a sampler stopped before its trap
     if started; then
         ended="gpu-job.sh started $(awk '$1 == "lock_acquired_utc" {print $2; exit}' "$rec/times.txt")"
     else

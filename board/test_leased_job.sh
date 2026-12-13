@@ -133,8 +133,11 @@ last=$(grep "$stamp_re" "$f" | tail -n 1 | cut -d' ' -f2); start=$(awk '$1 == "s
 # W2. a refused lease: the end line names gpu-lease's status and that the job never started
 rc=0; FAKE_LEASE_REFUSE=1 GPU_LEASE_WAIT_STATUS_EVERY_S=1 "$here/leased-job.sh" "$t/rec10" true 2> /dev/null || rc=$?
 [ "$rc" -eq 75 ] || fail "W2 exit status $rc, expected 75"
-tail -n 1 "$t/rec10/lease-status-waiting.txt" | grep -Eq '^=== [0-9T:.-]+Z ended: gpu-lease exited 75 before gpu-job.sh started$' \
-  || fail "W2 end line: $(cat "$t/rec10/lease-status-waiting.txt")"
+f=$t/rec10/lease-status-waiting.txt
+tail -n 1 "$f" | grep -Eq '^=== [0-9T:.-]+Z ended: gpu-lease exited 75 before gpu-job.sh started$' || fail "W2 end line: $(cat "$f")"
+# a sample cut short by the stop is dropped whole, and its scratch file with it
+[ "$(grep -c "$stamp_re" "$f" || true)" -eq "$(grep -c '^fake-lease status: ' "$f" || true)" ] || fail "W2 partial sample: $(cat "$f")"
+[ ! -e "$t/rec10/.lease-status-waiting.part" ] && [ ! -e "$t/rec9/.lease-status-waiting.part" ] || fail "W2 a .part file was left"
 # W3. not whole seconds: usage error 2, nothing created, no lease requested
 lines=$(wc -l < "$t/lease.log"); rc=0
 GPU_LEASE_WAIT_STATUS_EVERY_S=1s "$here/leased-job.sh" "$t/rec11" true 2> /dev/null || rc=$?
