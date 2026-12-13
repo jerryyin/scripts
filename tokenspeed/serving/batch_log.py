@@ -96,7 +96,27 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py dp-transitions LOG [LOG ...] --window NAME=START,END [--tol-s 0.02] [--ranks N]
            attention-DP rounds by kind, one letter per rank (P: every row extends, M: decode rows ride along, -: no
            Prefill/Mix line), and the kind of the round after each all-Prefill round (dp_transitions), as JSON.
-       batch_log.py pressure LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
+       batch_log.py dp-rows LOG --window NAME=START,END [--tol-s 0.02] [--ranks N] [--bin-s S] [--caps N,N,...]
+                    [--json]
+       batch_log.py dp-rows --server-metrics EXPORT [--engine vllm|tokenspeed] [--metric M] [--phase profiling|warmup]
+                    [--endpoint URL_SUBSTRING] [--json]
+       batch_log.py dp-rows --route-sim PROFILE_EXPORT --ranks N [--policy hash|min_load|min_group|min_tokens|p2c_tokens]
+                    [--seeds K] [--step-s 1] [--json]
+           decode rows across the attention-DP ranks (dp_rows, dp_rows_summary): per round of the batch lines (every
+           rank's line paired within --tol-s; decode-only when every line is a Decode line, else mix; rows =
+           #running-req, less #new-seq on a Prefill/Mix line; needs --decode-log-interval 1) the DP maximum, mean,
+           max / mean, the padding to the maximum a rank, the most loaded rank's extra rows (percentiles, bins), the
+           max - min, which rank holds the most rows and whether the next round keeps it, per rank its rows, share as
+           the maximum and its Decode lines' #running-req and #queue-req, and the contexts (#running-req x avg_seq_len)
+           of decode-only rounds; --bin-s S the same over each rank's rows averaged in S-second bins. With
+           --server-metrics the same per time slice of AIPerf's running-requests gauge per rank (vLLM's engine label,
+           TokenSpeed's dp_rank; dp_rows_metrics), the like-for-like view of an engine without per-round lines.
+           --caps N,N,... (per-rank running caps) adds the decode-only rounds' rows clipped at each cap and the share
+           of rows above it (a static what-if on the logged timeline). --route-sim replays an AIPerf profile export's
+           sessions over N ranks under a session-affine placement (dp_rows_route_sim: a session placed at its first
+           request and kept; hash, or min_load / min_group / min_tokens / p2c_tokens by the ranks' load then) and gives
+           the same summary per --step-s sample, one row per seed (--seeds, hash and p2c_tokens). A model: the
+           replay holds the request timeline fixed. LOG --window NAME=START[,END] [--window ...] [--budget N] [--json]
                     [--pool-tokens N [--other-pool-tokens M]]
            per window and attention-DP rank, what bounds the scheduler (pressure): line counts by kind (Prefill, Mix,
            Decode); request slots (#running-req of Decode lines, median/max; the most rows any round held; in a
@@ -1396,6 +1416,363 @@ def dp_transitions_main(argv):
     name, s, e = closed_window(ap, a.window)
     res = dp_transitions(engine_events(a, a.log), s, e, a.tol_s, None if a.ranks is None else tuple(range(a.ranks)))
     print(json.dumps({"window": name, **res}, sort_keys=True))
+    return 0
+
+
+# dp-rows: decode rows across the attention-DP ranks, per round from the batch lines or per time slice from an engine's
+# Prometheus gauge (the one reader of either; kernel_components.py --skew-rows is the traced steps' form)
+DP_ROWS_BINS = (0, 5, 10, 15, 20, 30)
+
+
+def _q(xs, q):
+    v = sorted(xs)
+    return v[min(len(v) - 1, int(q * (len(v) - 1)))] if v else None
+
+
+def dp_rows_summary(samples, ranks, bins=DP_ROWS_BINS):
+    """samples: [(group, {rank: rows}, {rank: context or None} or None)] in time order, `group` breaking runs (a
+    window, a phase). Per sample the DP maximum, mean, max / mean, the padding to the maximum (max - rows, mean over
+    the ranks: the filler a padded graph feeds each rank), the extra rows of the most loaded rank (max - mean) and the
+    max - min; which rank holds the most rows (ties: the lowest rank) and whether the next sample keeps it; with
+    contexts, the most-context rank's extra context (k tokens) and whether it is a most-rows rank. Returns the means,
+    percentiles of the extra rows, samples by extra-row bins, persistence and per rank its mean rows and share of
+    samples as (a tied) maximum."""
+    S = [(g, r, c) for g, r, c in samples if len(r) == len(ranks)]
+    out = dict(samples=len(S), ranks=list(ranks))
+    if not S:
+        return out
+    n = len(ranks)
+    mx = [max(r.values()) for _, r, _ in S]
+    mn = [sum(r.values()) / n for _, r, _ in S]
+    ex = [a - b for a, b in zip(mx, mn)]
+    sp = [max(r.values()) - min(r.values()) for _, r, _ in S]
+    top = [min(k for k in ranks if r[k] == m) for (_, r, _), m in zip(S, mx)]
+    same = pairs = 0
+    runs, run = [], 1
+    for i in range(len(S) - 1):
+        if S[i + 1][0] != S[i][0]:
+            runs.append(run)
+            run = 1
+            continue
+        pairs += 1
+        if top[i + 1] == top[i]:
+            same += 1
+            run += 1
+        else:
+            runs.append(run)
+            run = 1
+    runs.append(run)
+    out.update(rows_per_rank=sum(mn) / len(S), dp_max=sum(mx) / len(S),
+               max_over_mean=sum(mx) / sum(mn) if sum(mn) else None,
+               max_over_mean_sample_mean=(lambda v: sum(v) / len(v) if v else None)([a / b for a, b in zip(mx, mn) if b]),
+               padding_per_rank=sum(ex) / len(S), padding_share=sum(ex) / sum(mx) if sum(mx) else None,
+               extra_rows=dict(mean=sum(ex) / len(ex), p10=_q(ex, .1), p50=_q(ex, .5), p90=_q(ex, .9), p99=_q(ex, .99),
+                               max=max(ex)),
+               max_minus_min=dict(mean=sum(sp) / len(sp), p50=_q(sp, .5), p90=_q(sp, .9)),
+               consecutive_pairs=pairs, same_top_rank_next=same / pairs if pairs else None,
+               top_rank_run_mean=sum(runs) / len(runs))
+    edges = list(bins) + [float("inf")]
+    out["by_extra_rows"] = [dict(lo=lo, hi=None if hi == float("inf") else hi,
+                                 share=sum(1 for x in ex if lo <= x < hi) / len(ex)) for lo, hi in zip(edges, edges[1:])]
+    cx = [(c, r) for _, r, c in S if c and None not in c.values() and len(c) == n]
+    if cx:
+        cex = [max(c.values()) - sum(c.values()) / n for c, _ in cx]
+        out["context"] = dict(samples=len(cx), k_tokens_per_rank=sum(sum(c.values()) / n for c, _ in cx) / len(cx),
+                              extra_k_tokens=dict(mean=sum(cex) / len(cex), p50=_q(cex, .5), p90=_q(cex, .9)),
+                              max_over_mean=sum(max(c.values()) for c, _ in cx) / sum(sum(c.values()) / n for c, _ in cx),
+                              context_top_is_rows_top=sum(r[max(ranks, key=lambda k: c[k])] == max(r.values())
+                                                          for c, r in cx) / len(cx))
+    out["per_rank"] = {str(k): dict(rows_mean=sum(r[k] for _, r, _ in S) / len(S),
+                                    top_share=sum(r[k] == m for (_, r, _), m in zip(S, mx)) / len(S)) for k in ranks}
+    if cx:
+        for k in ranks:
+            out["per_rank"][str(k)].update(context_k_mean=sum(c[k] for c, _ in cx) / len(cx),
+                                           context_top_share=sum(max(ranks, key=lambda j: c[j]) == k for c, _ in cx) / len(cx))
+    return out
+
+
+def dp_rows(events, start, end, tol_s=0.02, ranks=None, bin_s=None, caps=()):
+    """Decode rows per attention-DP rank per round from TokenSpeed's batch lines in [start, end) (every round is seen
+    only at --decode-log-interval 1): rounds pair the ranks' Prefill/Mix/Decode lines (prefill_round_clusters, tol_s);
+    a round with a line from every rank of `ranks` (default: every rank with a batch line in the window) is
+    decode-only when every line is a Decode line, else mix; its rows are line_decode_rows (#running-req on a Decode
+    line, less #new-seq on a Prefill/Mix line) and, in a decode-only round, each rank's context #running-req x
+    avg_seq_len (k tokens). dp_rows_summary per kind; per rank also its Decode lines' mean #running-req and
+    #queue-req; with bin_s, each rank's rows averaged over its decode-only rounds in bin_s-second bins (the slow part of
+    the spread, as a 1 s gauge sees it) and summarised the same way ("bins"); each cap in `caps` (a per-rank running
+    limit, e.g. --max-num-seqs / DP size) clips the decode-only rounds' rows at it ("caps": the DP maximum, padding
+    and extra rows of the clipped rounds, and the share of rows above the cap, which would wait instead: a static
+    what-if on this timeline, not a prediction of the queueing it adds)."""
+    ev = batch_lines(events, start, end)
+    if ranks is None:
+        ranks = sorted({e["dp_rank"] for e in ev})
+    rounds = prefill_round_clusters(ev, tol_s)
+    kinds = {"decode-only": [], "mix": []}
+    incomplete = 0
+    binned = collections.defaultdict(lambda: collections.defaultdict(list))
+    for ts, by, _ in rounds:
+        if any(r not in by for r in ranks):
+            incomplete += 1
+            continue
+        dec = all(by[r]["kind"] == "Decode" for r in ranks)
+        rows = {r: line_decode_rows(by[r]) for r in ranks}
+        ctx = ({r: rows[r] * by[r]["avg_seq_len"] / 1e3 if by[r].get("avg_seq_len") is not None else None for r in ranks}
+               if dec else None)
+        kinds["decode-only" if dec else "mix"].append((0, rows, ctx))
+        if bin_s and dec:
+            for r in ranks:
+                binned[int((ts - start) // bin_s)][r].append(rows[r])
+    res = {"ranks": list(ranks), "rounds": len(rounds), "rounds_without_every_rank": incomplete,
+           "kinds": {k: dp_rows_summary(v, ranks) for k, v in kinds.items()}}
+    dl = [e for e in ev if e["kind"] == "Decode"]
+    res["decode_lines"] = {str(r): dict(lines=sum(1 for e in dl if e["dp_rank"] == r),
+                                        running_mean=(lambda v: sum(v) / len(v) if v else None)(
+                                            [e.get("running") or 0 for e in dl if e["dp_rank"] == r]),
+                                        queue_mean=(lambda v: sum(v) / len(v) if v else None)(
+                                            [e.get("queue") or 0 for e in dl if e["dp_rank"] == r])) for r in ranks}
+    if caps:
+        dec = kinds["decode-only"]
+        tot = sum(sum(r.values()) for _, r, _ in dec) or 1
+        res["caps"] = {str(c): dict(dp_rows_summary([(g, {k: min(v, c) for k, v in r.items()}, None) for g, r, _ in dec],
+                                                     ranks),
+                                    rows_above_cap_share=sum(max(0, v - c) for _, r, _ in dec for v in r.values()) / tot)
+                       for c in caps}
+    if bin_s:
+        res["bin_s"] = bin_s
+        res["bins"] = dp_rows_summary([(0, {r: sum(v[r]) / len(v[r]) for r in ranks if v.get(r)}, None)
+                                       for _, v in sorted(binned.items())], ranks)
+    return res
+
+
+def dp_rows_route_sim(records, ranks, policy, seed=0, step_s=1.0, window=None):
+    """What a gateway policy would have done to the decode rows across the ranks with one AgentX point's sessions,
+    holding its request timeline fixed (records: aiperf_request_records, every phase, so the warm-up's placements
+    carry into the profile). A session (x_correlation_id) is placed on its first request and kept (session affinity):
+    policy "hash" on a hash of the id and seed (uniform, as a consistent-hash ring owner; not the gateway's own ring),
+    "min_load" on the rank with the fewest requests in flight (started, not ended) at that moment, "min_group" on the
+    rank with the fewest sessions placed so far (ties: the lowest rank), "min_tokens" on the rank whose in-flight
+    requests hold the fewest input tokens (isl), "p2c_tokens" on the one of two ranks drawn by seed with the fewer
+    in-flight input tokens. Each request then counts as a decode row of its rank, and its isl as that row's context,
+    from its first token (start + TTFT) to its end. Every step_s seconds of `window` (default: the profiling
+    records' first start to that plus the span to their last end) each rank's rows are sampled: dp_rows_summary over
+    the samples, beside the placements' requests and sessions per rank. A model: under another placement the timeline
+    itself would change (queueing on a loaded rank, TTFT), which this does not follow."""
+    import hashlib, heapq, random
+    recs = sorted((r for r in records if r["start"] is not None and r["end"] is not None and r["cid"]),
+                  key=lambda r: r["start"])
+    n = len(ranks)
+    place, keys, live, ends = {}, [0] * n, [0] * n, []
+    reqs, toks = [0] * n, [0.0] * n
+    rng = random.Random(seed)
+    for r in recs:
+        while ends and ends[0][0] <= r["start"]:
+            _, k, w = heapq.heappop(ends)
+            live[k] -= 1
+            toks[k] -= w
+        k = place.get(r["cid"])
+        if k is None:
+            if policy == "hash":
+                k = int(hashlib.sha256(f"{seed}:{r['cid']}".encode()).hexdigest(), 16) % n
+            elif policy == "min_load":
+                k = min(range(n), key=lambda i: (live[i], i))
+            elif policy == "min_group":
+                k = min(range(n), key=lambda i: (keys[i], i))
+            elif policy == "min_tokens":
+                k = min(range(n), key=lambda i: (toks[i], i))
+            elif policy == "p2c_tokens":
+                k = min(rng.sample(range(n), 2), key=lambda i: (toks[i], i))
+            else:
+                raise ValueError(f"route-sim policy {policy!r}: hash, min_load, min_group, min_tokens or p2c_tokens")
+            place[r["cid"]] = k
+            keys[k] += 1
+        w = float(r.get("isl") or 0)
+        live[k] += 1
+        toks[k] += w
+        reqs[k] += 1
+        heapq.heappush(ends, (r["end"], k, w))
+        r["_rank"] = k
+    prof = [r for r in recs if r["phase"] == "profiling"]
+    if window is None:
+        if not prof:
+            raise ValueError("route-sim: no profiling records (give a window)")
+        w0 = min(r["start"] for r in prof)
+        window = (w0, max(r["end"] for r in prof))
+    t0, t1 = window
+    nb = int((t1 - t0) // step_s) + 1
+    diff = [[0] * (nb + 1) for _ in range(n)]
+    cdiff = [[0.0] * (nb + 1) for _ in range(n)]
+    for r in recs:
+        a = r["start"] + (r["ttft_s"] or 0.0)
+        b = r["end"]
+        if b <= t0 or a >= t1:
+            continue
+        i0 = max(0, int(-(-(a - t0) // step_s)))
+        i1 = min(nb, int(-(-(b - t0) // step_s)))
+        if i1 > i0:
+            diff[r["_rank"]][i0] += 1
+            diff[r["_rank"]][i1] -= 1
+            w = float(r.get("isl") or 0) / 1e3
+            cdiff[r["_rank"]][i0] += w
+            cdiff[r["_rank"]][i1] -= w
+    cur, ccur = [0] * n, [0.0] * n
+    samples = []
+    for i in range(nb):
+        for k in range(n):
+            cur[k] += diff[k][i]
+            ccur[k] += cdiff[k][i]
+        samples.append((0, {ranks[k]: cur[k] for k in range(n)}, {ranks[k]: ccur[k] for k in range(n)}))
+    res = dp_rows_summary(samples, ranks)
+    res.update(policy=policy, seed=seed, step_s=step_s, window=[t0, t1], sessions=len(place),
+               placed={str(ranks[k]): dict(sessions=keys[k], requests=reqs[k]) for k in range(n)})
+    return res
+
+
+def dp_rows_metrics(path, metric, label, phase="profiling", endpoint=None):
+    """Per time slice of an AIPerf server_metrics_export.json gauge (e.g. vllm:num_requests_running by `engine`,
+    tokenspeed:num_requests_running by `dp_rank`), each rank's slice average: dp_rows_summary over the slices of
+    `phase` ("profiling": the export's metrics; "warmup": its warmup_metrics), from one endpoint (`endpoint`, a
+    substring, or the first whose series carry `label`)."""
+    import json
+    with open(path) as fh:
+        d = json.load(fh)
+    m = d.get("metrics" if phase == "profiling" else "warmup_metrics") or {}
+    ser = [x for x in (m.get(metric) or {}).get("series", []) if label in (x.get("labels") or {})]
+    eps = sorted({x.get("endpoint_url") for x in ser}, key=lambda u: (endpoint is not None and endpoint not in (u or ""), u or ""))
+    if not eps:
+        raise SystemExit(f"{path}: no {metric} series with label {label!r} in {phase}")
+    ep = eps[0]
+    by = collections.defaultdict(dict)
+    ranks = []
+    for x in ser:
+        if x.get("endpoint_url") != ep:
+            continue
+        r = int(x["labels"][label])
+        ranks.append(r)
+        for t in x.get("timeslices", []):
+            if t.get("avg") is not None:
+                by[t["start_ns"]][r] = t["avg"]
+    ranks = sorted(set(ranks))
+    res = dp_rows_summary([(0, by[t], None) for t in sorted(by)], ranks)
+    res.update(metric=metric, label=label, phase=phase, endpoint=ep,
+               slice_s=(lambda ts: (ts[1] - ts[0]) / 1e9 if len(ts) > 1 else None)(sorted(by)))
+    return res
+
+
+def render_dp_rows(name, s):
+    f = lambda v, nd=2: "-" if v is None else f"{v:,.{nd}f}"
+    if not s.get("samples"):
+        return [f"| {name} | 0 | - | - | - | - | - | - | - | - |"]
+    e, m = s["extra_rows"], s["max_minus_min"]
+    return [f"| {name} | {s['samples']} | {f(s['rows_per_rank'], 1)} | {f(s['dp_max'], 1)} | {f(s['max_over_mean'], 3)} "
+            f"({f(s['max_over_mean_sample_mean'], 3)}) | {f(s['padding_per_rank'], 1)} ({f(s['padding_share'], 3)}) | "
+            f"{f(e['p10'], 1)} / {f(e['p50'], 1)} / {f(e['p90'], 1)} / {f(e['p99'], 1)} / {f(e['max'], 1)} | "
+            f"{f(m['mean'], 1)} / {f(m['p50'], 1)} | {f(s['same_top_rank_next'], 3)} | {f(s['top_rank_run_mean'], 2)} |"]
+
+
+def dp_rows_markdown(res):
+    head = ["| kind | samples | rows a rank | DP max | max / mean (sample mean) | padding a rank (share of max) | "
+            "extra rows of the most loaded rank p10 / p50 / p90 / p99 / max | max - min mean / p50 | same most-loaded rank "
+            "next sample | its run, samples |", "|---|---|---|---|---|---|---|---|---|---|"]
+    out = list(head)
+    if "kinds" in res:
+        parts = list(res["kinds"].items())
+    else:
+        sl = "-" if res.get("slice_s") is None else f"{res['slice_s']:.2f}"
+        parts = [(f"{res['metric']} ({res['phase']}, {sl} s slices)", res)]
+    for k, s in parts:
+        out += render_dp_rows(k, s)
+    if res.get("bins"):
+        out += render_dp_rows(f"decode-only, {res['bin_s']:g} s bins", res["bins"])
+    for c, x in (res.get("caps") or {}).items():
+        out += render_dp_rows(f"decode-only, rows capped at {c} a rank ({x['rows_above_cap_share']:.4f} of rows above)", x)
+    for k, s in parts:
+        if s.get("context"):
+            c = s["context"]
+            out += ["", f"{k}: context (rows x avg_seq_len) {c['k_tokens_per_rank']:,.1f} k tokens a rank, max / mean "
+                    f"{c['max_over_mean']:.3f}, extra of the most-context rank mean / p50 / p90 {c['extra_k_tokens']['mean']:,.1f} / "
+                    f"{c['extra_k_tokens']['p50']:,.1f} / {c['extra_k_tokens']['p90']:,.1f} k; the most-context rank is a "
+                    f"most-rows rank in {c['context_top_is_rows_top']:.3f} of {c['samples']} rounds"]
+        if s.get("by_extra_rows"):
+            out += ["", f"{k}: share of samples by the most loaded rank's extra rows: " + ", ".join(
+                f"[{b['lo']}, {'inf' if b['hi'] is None else b['hi']}) {b['share']:.3f}" for b in s["by_extra_rows"])]
+    rows = list(parts)
+    if rows and rows[0][1].get("per_rank"):
+        out += ["", "| rank | " + " | ".join(f"{k}: rows mean, most-rows share" for k, _ in rows) +
+                (" | Decode lines: #running-req mean, #queue-req mean |" if res.get("decode_lines") else " |"),
+                "|---|" + "---|" * (len(rows) + (1 if res.get("decode_lines") else 0))]
+        for r in rows[0][1]["per_rank"]:
+            cells = [f"{s['per_rank'][r]['rows_mean']:.1f}, {s['per_rank'][r]['top_share']:.3f}"
+                     + (f"; context {s['per_rank'][r]['context_k_mean']:,.0f} k, most-context share "
+                        f"{s['per_rank'][r]['context_top_share']:.3f}" if "context_k_mean" in s["per_rank"][r] else "")
+                     if s.get("per_rank") else "-" for _, s in rows]
+            if res.get("decode_lines"):
+                dl = res["decode_lines"][r]
+                cells.append(f"{dl['running_mean']:.1f}, {dl['queue_mean']:.2f}" if dl["lines"] else "-")
+            out.append(f"| {r} | " + " | ".join(cells) + " |")
+    return out
+
+
+def dp_rows_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py dp-rows", description="decode rows across the attention-DP ranks: "
+                                 "per round from TokenSpeed's batch lines (dp_rows) or per time slice from an AIPerf "
+                                 "server-metrics export's running-requests gauge (dp_rows_metrics)")
+    ap.add_argument("log", nargs="*")
+    ap.add_argument("--window", metavar="NAME=START,END", help="the log's window (needed with a log)")
+    ap.add_argument("--tol-s", type=float, default=0.02, help="pairing tolerance of the ranks' lines in a round (s)")
+    ap.add_argument("--ranks", type=int, help="ranks 0..N-1 (default: the ranks with a batch line in the window)")
+    ap.add_argument("--bin-s", type=float, help="also each rank's rows averaged over BIN_S-second bins of decode-only rounds")
+    ap.add_argument("--caps", default="", help="comma-separated per-rank running caps: the decode-only rounds' rows clipped at each")
+    ap.add_argument("--server-metrics", metavar="EXPORT", help="instead of a log: AIPerf's server_metrics_export.json")
+    ap.add_argument("--metric", help="the gauge (default ENGINE:num_requests_running)")
+    ap.add_argument("--phase", default="profiling", choices=("profiling", "warmup"))
+    ap.add_argument("--endpoint", help="the scraped endpoint (a substring; default the first carrying the rank label)")
+    ap.add_argument("--route-sim", metavar="PROFILE_EXPORT",
+                    help="instead of a log: AIPerf's profile_export.jsonl, the decode rows a session-affine policy would "
+                         "give (dp_rows_route_sim; --policy, --seeds, --step-s; --ranks N required: the ranks 0..N-1)")
+    ap.add_argument("--policy", default="hash", choices=("hash", "min_load", "min_group", "min_tokens", "p2c_tokens"))
+    ap.add_argument("--seeds", type=int, default=1,
+                    help="--route-sim --policy hash or p2c_tokens: seeds 0..SEEDS-1, each summarised")
+    ap.add_argument("--step-s", type=float, default=1.0, help="--route-sim: sample interval (s)")
+    ap.add_argument("--json", action="store_true")
+    add_engine_args(ap, vllm=True)
+    a = ap.parse_args(argv)
+    if a.route_sim:
+        if not a.ranks:
+            ap.error("--route-sim needs --ranks N (the attention-DP ranks to place sessions on)")
+        recs = aiperf_request_records(a.route_sim)
+        rk = list(range(a.ranks))
+        sims = [dp_rows_route_sim([dict(r) for r in recs], rk, a.policy, sd, a.step_s)
+                for sd in range(a.seeds if a.policy in ("hash", "p2c_tokens") else 1)]
+        if a.json:
+            print(json.dumps(sims, indent=1, sort_keys=True))
+        else:
+            out = []
+            for i, x in enumerate(sims):
+                x = dict(x, metric=f"route-sim {x['policy']} seed {x['seed']}", phase="profiling", slice_s=x["step_s"])
+                md = dp_rows_markdown(x)
+                out += [md[0] + " context max / mean, most-context rank's extra k tokens |", md[1] + "---|"] if i == 0 else []
+                c = x.get("context") or {}
+                out += [md[2] + (f" {c['max_over_mean']:.3f}, {c['extra_k_tokens']['mean']:,.1f} |" if c else " - |")]
+            print("\n".join(out))
+        return 0
+    if a.server_metrics:
+        eng = a.engine or "tokenspeed"
+        if eng not in ("vllm", "tokenspeed"):
+            ap.error("--server-metrics reads vllm or tokenspeed gauges")
+        res = dp_rows_metrics(a.server_metrics, a.metric or f"{eng}:num_requests_running",
+                              "engine" if eng == "vllm" else "dp_rank", a.phase, a.endpoint)
+    else:
+        if not a.log or not a.window:
+            ap.error("a log needs --window NAME=START,END (or give --server-metrics)")
+        if a.engine == "vllm":
+            ap.error("a vLLM log has no per-round batch line per rank: give --server-metrics with --engine vllm")
+        apply_record_time_zone(a, a.log)
+        name, st, en = closed_window(ap, a.window)
+        res = dict(window=name, **dp_rows(engine_events(a, a.log), st, en, a.tol_s,
+                                          None if a.ranks is None else tuple(range(a.ranks)), a.bin_s,
+                                          tuple(int(x) for x in a.caps.split(",") if x)))
+    print(json.dumps(res, indent=1, sort_keys=True) if a.json else "\n".join(dp_rows_markdown(res)))
     return 0
 
 
@@ -4120,6 +4497,8 @@ if __name__ == "__main__":
         sys.exit(prefill_main(sys.argv[2:]))
     if sys.argv[1:2] == ["dp-transitions"]:
         sys.exit(dp_transitions_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["dp-rows"]:
+        sys.exit(dp_rows_main(sys.argv[2:]))
     if sys.argv[1:2] == ["line-gaps"]:
         sys.exit(line_gaps_main(sys.argv[2:]))
     if len(sys.argv) != 2 or sys.argv[1] in ("-h", "--help"):
