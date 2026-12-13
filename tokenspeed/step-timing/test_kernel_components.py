@@ -1,6 +1,7 @@
 """Non-GPU tests of kernel_components.py: position-based component assignment of a traced decode step (pytest)."""
 import csv
 import json
+import math
 import os
 import re
 import subprocess
@@ -3010,3 +3011,76 @@ def test_rows_spread_skips_a_window_without_every_rank():
     rs = lambda: dict(type="decode-only", n=1, late={"A": 1.0, "B": 2.0}, c=0.0, cn=0, aw=1e6)
     out = kc._rows_spread_summary({(0, 0): rs(), (1, 0): rs()}, per, "decode-only", "MegaMoEStage1")
     assert out["steps"] == 1 and out["ranks"] == 2 and out["per_rank"]["B"]["live_mean"] == 14
+
+
+def _gap_res(out, d_steps, d_rows, d_parts, p_steps, p_rows, p_parts, syms, mix=None):
+    """One window on one agent for --decompose-gap: decode-only and prefill-carrying steps with their booked part ms,
+    the traced decode_requests shape (p_rows None: a TokenSpeed Mix round, its rows from mix = (lines, rows)), the
+    decode-only kernels syms [(part, kernel, dispatches, total_ms)] and AgentX tokens out."""
+    def by(steps, rows, parts):
+        ms = sum(parts.values())
+        b = dict(steps=steps, wall_ms=ms, busy_ms=ms, idle_ms=0.0, kernel_ms=ms, parts=dict(parts))
+        b["shape"] = {"decode_requests": dict(steps=steps, sum=float(rows), median=rows / steps)} if rows is not None else {}
+        return b
+    rounds = {"0": dict(prefill_tokens_est=100.0, mix_lines=0, extend_tokens=100.0)}
+    if mix:
+        rounds["0"].update(mix_lines=mix[0], extend_tokens=100.0 + 6 * mix[1])
+    w = dict(agent="Agent 1", window_index=0, steps_span_s=1.0, rounds=rounds,
+             symbols={"decode-only": [dict(part=p, kernel=k, dispatches=n, total_ms=ms) for p, k, n, ms in syms]},
+             by_type={"decode-only": by(d_steps, d_rows, d_parts), "prefill-carrying": by(p_steps, p_rows, p_parts)},
+             aiperf=dict(output_tokens=out, output_tokens_by_phase={"profiling": out}))
+    res = {"windows": [w]}
+    ag = res["aggregate"] = kc.trace_aggregate(res, "profiling")
+    ag["work_source"] = "client-log"
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=ag["prefill_tokens"])
+    return res
+
+
+def test_decompose_gap_kernel_and_normalization_terms_add_up():
+    """--decompose-gap: the last side's decode ms per 1k of a row (a --group) minus each reference's is split exactly
+    into kernel terms by symbol (with each part's booked-minus-listed time, the paired-end split to peer wait) and the
+    normalization factors r_d, m, a, c of n = 1000 (decode-only + prefill-carrying rank-steps) / output tokens;
+    --gap-rows-fit adds the kernel at equal rows from two references' line."""
+    # vLLM-like references: one fused launch, 40 a step; 2 ms a step of it moved to peer wait
+    v1 = _gap_res(1146.4, 10, 790, {"fused": 135.0, "peer": 6.0}, 1, 80, {"fused": 20.0},
+                  [("fused", "moe_fused_bm128", 400, 141.0)])
+    v2 = _gap_res(1000.0, 10, 560, {"fused": 110.0}, 1, 58, {"fused": 15.0}, [("fused", "moe_fused_bm64", 400, 110.0)])
+    # TokenSpeed-like: dispatch + combine + zeroing, Mix rounds' rows from the log
+    ts = _gap_res(1000.0, 10, 760, {"disp": 122.0, "comb": 8.0, "zero": 3.0, "peer": 40.0}, 1, None, {"disp": 30.0},
+                  [("disp", "MegaMoEStage12", 400, 144.0), ("comb", "MegaMoECombine", 400, 27.0),
+                   ("zero", "_zero_padded_moe_rows_kernel", 400, 3.0)], mix=(1, 75))
+    groups = {"MoE": ["fused", "disp", "comb", "zero"]}
+    acc = {"v1": 3.51, "v2": 3.51, "ts": 3.505}
+    dg = kc.decompose_gap([("v1", v1), ("v2", v2), ("ts", ts)], "MoE", groups, acc, rows_fit=("v1", "v2"))
+    s = {x["label"]: x for x in dg["sides"]}
+    # b = booked ms a decode-only rank-step; n = 1000 x 11 steps / tokens; V = b x n = the attribution's decode figure
+    assert s["v1"]["b"] == pytest.approx(13.5) and s["ts"]["b"] == pytest.approx(13.3)
+    assert s["v1"]["n"] == pytest.approx(11000 / 1146.4) and s["ts"]["decode_ms_per_1k"] == pytest.approx(13.3 * 11.0)
+    for x in dg["sides"]:
+        q = x["factors"]
+        assert x["closure"] == pytest.approx(0.0, abs=1e-9)
+        assert x["n"] == pytest.approx(1000.0 / (q["r_d"] * q["m"] * q["a"] * q["c"]))
+    # ts: 760 rows over 10 decode-only steps + 75 Mix rows; m = 835 / (76 x 11)
+    assert s["ts"]["factors"]["r_d"] == pytest.approx(76.0) and s["ts"]["factors"]["m"] == pytest.approx(835 / 836)
+    assert s["ts"]["factors"]["c"] == pytest.approx(1000.0 / (835 * 3.505))
+    for c in dg["comparisons"]:
+        assert c["kernel_total"] + c["normalization_total"] == pytest.approx(c["gap"])
+        assert abs(c["residual"]) < 1e-9
+        lv = kc._log_mean(s["ts"]["decode_ms_per_1k"], s[c["reference"]]["decode_ms_per_1k"])
+        assert c["kernel_total"] == pytest.approx(lv * math.log(s["ts"]["b"] / s[c["reference"]]["b"]))
+        t = {(x["part"], x["kernel"]): x for x in c["kernel_terms"]}
+        # the dispatch's split: 122 booked - 144 listed = -2.2 ms a step, scaled like every kernel term
+        assert t[("disp", "")]["last"]["ms_per_step"] == pytest.approx(-2.2)
+        assert t[("disp", "")]["ms_per_1k"] == pytest.approx(-2.2 * c["kernel_scale"])
+        assert t[("zero", "_zero_padded_moe_rows_kernel")]["ms_per_1k"] == pytest.approx(0.3 * c["kernel_scale"])
+        eq = c["equal_rows"]
+        assert sum(x["ms_per_1k"] for x in eq["terms"]) == pytest.approx(c["gap"])
+        # the line through v1 (79, 13.5) and v2 (56, 11.0): 2.5 / 23 ms a row
+        assert eq["slope"] == pytest.approx(2.5 / 23)
+        assert eq["b_ref_at_last_rows"] == pytest.approx(s[c["reference"]]["b"] + 2.5 / 23 * (76.0 - s[c["reference"]]["factors"]["r_d"]))
+    assert kc._log_mean(2.0, 2.0) == 2.0
+    md = "\n".join(kc.decompose_gap_markdown(dg))
+    assert "#### ts minus v1" in md and "| booked minus listed (to peer wait; below the list) | disp |" in md
+    assert "At equal rows (the line through v1 and v2" in md
+    with pytest.raises(ValueError, match="needs --acceptance"):
+        kc.decompose_gap([("v1", v1), ("ts", ts)], "MoE", groups, {"v1": 3.51})

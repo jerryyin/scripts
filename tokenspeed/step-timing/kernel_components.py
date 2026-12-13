@@ -64,6 +64,11 @@ FLOOR_JSON:TOKENS put decode_floor.py's floors per 1k tokens beside them (--comp
 total ms, us per dispatch) and the decode decomposition of each part's ms per 1k output tokens into decode-only
 dispatches per rank-step x us per dispatch / output tokens per rank-step (decode-only + prefill-carrying steps), with
 each later side's ratio to the reference factor by factor (compare_kernels).
+--decompose-gap ROW (with --acceptance LABEL=AL for every side) splits the last side's decode ms per 1k output tokens
+of ROW (a part or a --group) minus each earlier side's into terms that add up to it exactly (logarithmic-mean index):
+kernel terms by symbol in ms per decode-only rank-step (and per part the booked ms minus its listed kernels', the
+paired-end split to peer wait) and normalization terms of the rank-steps per 1k output tokens (rows a decode-only
+rank-step, prefill-carrying steps' rows, acceptance, client-log closure) (decompose_gap).
 Every later side's excess is also split into decode and prefill shares (excess_by_side). --compare-windows re-aggregates
 the last side's full --trace-json one window at a time against the reference (compare_windows: per part the per-window
 excess shares, their SD and range; a window without a decode-only step is skipped), and --compare-verdict PREV marks each
@@ -171,7 +176,7 @@ the AgentX output tokens and the server log's computed prefill tokens, the same 
 of the trace's steps, rows and tokens with the server log and AgentX (window_table), and every part per window, rank
 and step type.
 """
-import argparse, bisect, csv, functools, gzip, json, os, re, statistics, sys
+import argparse, bisect, csv, functools, gzip, json, math, os, re, statistics, sys
 from collections import defaultdict
 
 # DeepSeek V4.1 Flash's layer types, the one block of model values: the target layers with an indexer, by
@@ -3573,6 +3578,178 @@ def compare_kernels_markdown(ck):
     return L
 
 
+def _log_mean(x, y):
+    """The logarithmic mean L(x, y) = (x - y) / ln(x / y) (x when x == y), of two positive numbers."""
+    if x <= 0 or y <= 0:
+        raise ValueError(f"the logarithmic mean needs positive values, got {x} and {y}")
+    return x if abs(x - y) <= 1e-12 * max(x, y) else (x - y) / math.log(x / y)
+
+
+DECOMPOSE_FACTORS = (
+    ("rows a decode-only rank-step", "r_d",
+     "decode request-steps (verify rows) a decode-only rank-step, from the trace's decode_requests shape"),
+    ("prefill-carrying steps' rows against decode-only steps'", "m",
+     "all decode request-steps / (r_d x every decode-only and prefill-carrying rank-step): above 1 when a "
+     "prefill-carrying step carries more decode rows than a decode-only one (decode_request_steps rows)"),
+    ("acceptance (tokens a verify row)", "a", "the run's measured acceptance length (--acceptance)"),
+    ("output tokens credited a generated token (client-log closure)", "c",
+     "the output tokens the attribution divides by / (request-steps x acceptance): 1 when the client log credits the "
+     "windows exactly the tokens their traced rows generated"),
+)
+
+
+def _gap_side(label, res, parts, acceptance, verify_rows=6, decode="decode-only", prefill="prefill-carrying"):
+    """decompose_gap's figures of one side: the parts' decode ms per 1k output tokens V = b x n, b their booked ms per
+    decode-only rank-step (per symbol from the aggregate's list, and per part the booked ms minus its listed kernels':
+    the paired-end split to peer wait, split_collective_wait's min-duration split or, for a launch of the parts file's
+    collective_per_rank_end, its arrival wait (PER_RANK_END_RULE), and any kernels below the list), n = 1000 x
+    (decode-only + prefill-carrying rank-steps) / output tokens = 1000 / (r_d x m x a x c) (DECOMPOSE_FACTORS)."""
+    ag = res["aggregate"]
+    at = ag.get("attribution") or {}
+    d_steps, p_steps, out = at.get("decode_steps") or 0, at.get("prefill_steps") or 0, at.get("output_tokens")
+    if not d_steps or not out:
+        raise ValueError(f"{label}: no decode-only steps or output tokens in the saved attribution")
+    if not acceptance:
+        raise ValueError(f"{label}: --decompose-gap needs --acceptance {label}=AL")
+    booked = (ag["by_type"].get(decode) or {}).get("parts") or {}
+    v = sum(r["decode_share_ms"] for r in at["rows"] if r["part"] in parts) * 1e3 / out
+    terms = {}
+    listed = defaultdict(float)
+    for sym in ag.get("symbols", []):
+        if sym["step_type"] != decode or sym["part"] not in parts:
+            continue
+        terms[("kernel", sym["part"], sym["kernel"])] = dict(
+            ms_per_step=sym["total_ms"] / d_steps, per_step=sym["dispatches"] / d_steps, us=sym["us_per_dispatch"])
+        listed[sym["part"]] += sym["total_ms"]
+    for p in sorted(parts):
+        if p in booked or listed.get(p):
+            terms[("split", p, "")] = dict(ms_per_step=(booked.get(p, 0.0) - listed.get(p, 0.0)) / d_steps,
+                                           per_step=None, us=None)
+    b = sum(booked.get(p, 0.0) for p in parts) / d_steps
+    dr = decode_request_steps(res, ag, "rows", decode, prefill, verify_rows)
+    dsh = ((ag["by_type"].get(decode) or {}).get("shape") or {}).get("decode_requests") or {}
+    if not dsh.get("steps") or not dr or not dr.get("rows"):
+        raise ValueError(f"{label}: no traced decode_requests shape of its decode-only steps")
+    r_d = dsh["sum"] / dsh["steps"]
+    rows = dr["rows"]
+    m = rows / (r_d * (d_steps + p_steps))
+    c = out / (rows * acceptance)
+    n = 1e3 * (d_steps + p_steps) / out
+    return dict(label=label, decode_ms_per_1k=v, b=b, n=n, decode_steps=d_steps, prefill_steps=p_steps,
+                output_tokens=out, request_steps=rows, factors=dict(r_d=r_d, m=m, a=acceptance, c=c),
+                terms=[dict(t, kind=k[0], part=k[1], kernel=k[2]) for k, t in terms.items()], closure=v - b * n)
+
+
+def decompose_gap(sides, row, groups=None, acceptance=None, verify_rows=6, decode="decode-only",
+                  prefill="prefill-carrying", rows_fit=None):
+    """--decompose-gap ROW: the last side's decode ms per 1k output tokens of ROW (a part, or a --group of parts) minus
+    each earlier side's, split into terms that add up to it exactly. A side's figure is V = b x n (trace_attribution's
+    decode share: every decode-only and prefill-carrying rank-step at the decode-only step's mean), with b the parts'
+    booked ms per decode-only rank-step and n = 1000 / (r_d x m x a x c) rank-steps per 1k output tokens
+    (DECOMPOSE_FACTORS). The difference is split by the logarithmic mean (LMDI): with L = L(V_last, V_ref), a factor
+    x contributes L x ln(x_last / x_ref) (n's factors with a minus sign), and b's contribution L x ln(b_last / b_ref)
+    is shared among its terms in proportion to their change, each term t giving (t_last - t_ref) x L / L(b_last,
+    b_ref): the kernels by symbol (ms per decode-only rank-step) and per part its booked ms minus its listed kernels'
+    (the paired-end split to "peer wait (in collectives)", and kernels below the per-window list). The terms add up
+    to V_last - V_ref; the residual (that difference minus the terms) is rounding.
+
+    rows_fit (LABEL_A, LABEL_B), two sides of one engine at different rows a decode-only rank-step: the line through
+    their (r_d, b) gives each reference its b at the last side's r_d, b' = b_ref + slope x (r_d,last - r_d,ref), and the
+    same difference is also split as: kernel at equal rows L ln(b_last / b'), the reference's own b change with rows
+    L ln(b' / b_ref), and r_d, m, a, c as above (equal_rows)."""
+    parts = set((groups or {}).get(row, [row]))
+    acc = acceptance or {}
+    gs = [_gap_side(label, res, parts, acc.get(label), verify_rows, decode, prefill) for label, res in sides]
+    last = gs[-1]
+    slope = None
+    if rows_fit:
+        fa, fb = (next((g for g in gs if g["label"] == x), None) for x in rows_fit)
+        if fa is None or fb is None or fa["factors"]["r_d"] == fb["factors"]["r_d"]:
+            raise ValueError(f"rows_fit {rows_fit}: two sides of different rows a decode-only rank-step")
+        slope = (fa["b"] - fb["b"]) / (fa["factors"]["r_d"] - fb["factors"]["r_d"])
+    comps = []
+    for ref in gs[:-1]:
+        lv = _log_mean(last["decode_ms_per_1k"], ref["decode_ms_per_1k"])
+        kb = lv / _log_mean(last["b"], ref["b"])
+        terms = []
+        key_of = lambda t: (t["kind"], t["part"], t["kernel"])
+        rt, lt = ({key_of(t): t for t in g["terms"]} for g in (ref, last))
+        for key in list(rt) + [k for k in lt if k not in rt]:
+            tr, tl = rt.get(key), lt.get(key)
+            vr, vl = (tr or {}).get("ms_per_step", 0.0), (tl or {}).get("ms_per_step", 0.0)
+            terms.append(dict(kind=key[0], part=key[1], kernel=key[2], ref=tr, last=tl, ms_per_1k=(vl - vr) * kb))
+        norm = []
+        for name, key, _doc in DECOMPOSE_FACTORS:
+            xr, xl = ref["factors"][key], last["factors"][key]
+            norm.append(dict(factor=name, key=key, ref=xr, last=xl, ms_per_1k=-lv * math.log(xl / xr)))
+        gap = last["decode_ms_per_1k"] - ref["decode_ms_per_1k"]
+        kern = sum(t["ms_per_1k"] for t in terms)
+        nsum = sum(t["ms_per_1k"] for t in norm)
+        eq = None
+        if slope is not None:
+            b_eq = ref["b"] + slope * (last["factors"]["r_d"] - ref["factors"]["r_d"])
+            eq = dict(slope=slope, b_ref_at_last_rows=b_eq,
+                      terms=[dict(term="kernel at equal rows", ms_per_1k=lv * math.log(last["b"] / b_eq)),
+                             dict(term="the reference's b from its rows to the last side's (the fit)",
+                                  ms_per_1k=lv * math.log(b_eq / ref["b"]))] +
+                      [dict(term=t["factor"], ms_per_1k=t["ms_per_1k"]) for t in norm])
+            eq["residual"] = gap - sum(t["ms_per_1k"] for t in eq["terms"])
+        comps.append(dict(reference=ref["label"], last=last["label"], gap=gap, log_mean=lv, kernel_scale=kb,
+                          kernel_terms=terms, kernel_total=kern, normalization_terms=norm, normalization_total=nsum,
+                          residual=gap - kern - nsum, equal_rows=eq))
+    return dict(row=row, parts=sorted(parts), sides=gs, comparisons=comps, rows_fit=list(rows_fit) if rows_fit else None,
+                rows_fit_slope=slope)
+
+
+def decompose_gap_markdown(dg):
+    f = _dash
+    L = [f"### {dg['row']}: decode ms per 1k output tokens = b x n (parts: {', '.join(dg['parts'])})", "",
+         "| side | decode ms per 1k | b: ms per decode-only rank-step | n: rank-steps per 1k output | decode-only / "
+         "prefill-carrying rank-steps | output tokens | request-steps | r_d | m | a | c |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for s in dg["sides"]:
+        q = s["factors"]
+        L.append(f"| {s['label']} | {s['decode_ms_per_1k']:.3f} | {s['b']:.4f} | {s['n']:.4f} | {s['decode_steps']} / "
+                 f"{s['prefill_steps']} | {s['output_tokens']:.0f} | {s['request_steps']:.0f} | {q['r_d']:.3f} | "
+                 f"{q['m']:.4f} | {q['a']:.4f} | {q['c']:.4f} |")
+    L.append("")
+    for name, key, doc in DECOMPOSE_FACTORS:
+        L.append(f"- {key}: {name}: {doc}")
+    for c in dg["comparisons"]:
+        L += ["", f"#### {c['last']} minus {c['reference']}: {c['gap']:+.3f} ms per 1k (L = {c['log_mean']:.3f}, "
+              f"a kernel ms per decode-only rank-step is {c['kernel_scale']:.4f} ms per 1k)", "",
+              "| term | part | kernel | " + c["reference"] + ": per rank-step, us each, ms per rank-step | " + c["last"]
+              + ": per rank-step, us each, ms per rank-step | ms per 1k |", "|---|---|---|---|---|---|"]
+
+        def cell(t):
+            if t is None:
+                return "-"
+            if t["per_step"] is None:
+                return f"{t['ms_per_step']:.4f}"
+            return f"{t['per_step']:.3f}, {t['us']:.1f}, {t['ms_per_step']:.4f}"
+        for t in c["kernel_terms"]:
+            what = "kernel" if t["kind"] == "kernel" else "booked minus listed (to peer wait; below the list)"
+            name = re.sub(r"\(.*", "", t["kernel"])[:90]
+            L.append(f"| {what} | {t['part']} | {'`' + name + '`' if name else ''} | {cell(t['ref'])} | {cell(t['last'])} | "
+                     f"{t['ms_per_1k']:+.3f} |")
+        L.append(f"| **kernel time a decode-only rank-step** | | | | | **{c['kernel_total']:+.3f}** |")
+        for t in c["normalization_terms"]:
+            L.append(f"| normalization: {t['factor']} ({t['key']}) | | | {t['ref']:.4f} | {t['last']:.4f} | "
+                     f"{t['ms_per_1k']:+.3f} |")
+        L.append(f"| **normalization (rank-steps per 1k output)** | | | | | **{c['normalization_total']:+.3f}** |")
+        L.append(f"| **sum of the terms** | | | | | **{c['kernel_total'] + c['normalization_total']:+.3f}** |")
+        L.append(f"| gap, residual | | | | | {c['gap']:+.3f}, {c['residual']:+.2e} |")
+        eq = c.get("equal_rows")
+        if eq:
+            L += ["", f"At equal rows (the line through {' and '.join(dg['rows_fit'])}: {eq['slope']:.5f} ms per decode-only "
+                  f"rank-step a row; {c['reference']} at {c['last']}'s rows: b' = {eq['b_ref_at_last_rows']:.4f}):", "",
+                  "| term | ms per 1k |", "|---|---|"]
+            L += [f"| {t['term']} | {t['ms_per_1k']:+.3f} |" for t in eq["terms"]]
+            L.append(f"| residual | {eq['residual']:+.2e} |")
+    L.append("")
+    return L
+
+
 def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only", "prefill-carrying")):
     """sides: [(label, --trace-json result)], the first the reference REF. Per part (merged by groups; "(idle)" is the
     steps' host gaps; OVERLAP_ROW minus the kernels' overlap on concurrent streams, so the rows add up to the wall) and
@@ -4489,6 +4666,15 @@ def main():
                     "reference (the first side): holds when the last side's excess share itself is within that "
                     "tolerance, no rank condition")
     ap.add_argument("--verdict-min-pp", type=float, default=2.0, help="--compare-verdict: least tolerance (pp)")
+    ap.add_argument("--decompose-gap", metavar="ROW",
+                    help="--compare-traces REF [REF ...] LAST with --acceptance for every side: LAST's decode ms per "
+                    "1k output tokens of ROW (a part or a --group) minus each REF's, split exactly into kernel terms "
+                    "by symbol (ms per decode-only rank-step) and normalization terms (rows a decode-only rank-step, "
+                    "prefill-carrying steps' rows, acceptance, client-log closure) (decompose_gap)")
+    ap.add_argument("--gap-rows-fit", metavar="LABEL_A,LABEL_B",
+                    help="--decompose-gap: two sides of one engine at different rows a decode-only rank-step; the line "
+                    "through their (rows, ms a step) puts each reference at the last side's rows: kernel at equal "
+                    "rows, and the reference's own change with rows, as terms beside the normalization ones")
     ap.add_argument("--compare-kernels", metavar="PART[,PART]",
                     help="--compare-traces: also each side's kernels of these parts per step type and the decode decomposition dispatches x us / tokens per step (compare_kernels)")
     ap.add_argument("--verdict-spread", choices=("sd", "range", "se"), default="sd",
@@ -4715,6 +4901,12 @@ def main():
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
             cmp["steps"] = compare_steps(sides, shares, groups, floors)
             out += ["", "## per rank-step by step type (compare_steps)", ""] + compare_steps_markdown(cmp["steps"])
+        if a.decompose_gap:
+            fit = tuple(a.gap_rows_fit.split(",")) if a.gap_rows_fit else None
+            if fit is not None and len(fit) != 2:
+                ap.error("--gap-rows-fit takes two side labels, LABEL_A,LABEL_B")
+            cmp["decompose_gap"] = decompose_gap(sides, a.decompose_gap, groups, accs, rows_fit=fit)
+            out += ["", "## decode ms per 1k decomposed (decompose_gap)", ""] + decompose_gap_markdown(cmp["decompose_gap"])
         if a.compare_kernels:
             cmp["kernels"] = compare_kernels(sides, [x for x in a.compare_kernels.split(",") if x])
             out += ["", "## kernels of the named parts (compare_kernels)", ""] + compare_kernels_markdown(cmp["kernels"])
