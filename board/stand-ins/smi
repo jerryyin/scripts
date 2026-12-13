@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# stands in for amd-smi and rocm-smi (and, in test_gpu_job.sh, gpu-lease): one line naming its arguments
+echo "fake-smi $*"

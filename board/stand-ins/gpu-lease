@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# stands in for gpu-lease (board/test_leased_job.sh, capture-equivalence.sh --board): record its arguments in
+# FAKE_LEASE_LOG, refuse when FAKE_LEASE_REFUSE is set (exit 75), else export HIP_VISIBLE_DEVICES from --gpus and
+# GPU_LEASE_GRACE_FILE, and run the command after "--".
+# With FAKE_FREE set (the GPU_LEASE_SETS cases) only the sets it lists are granted; any other set waits
+# FAKE_WAIT seconds (default 30) and exits 75, or at once on SIGTERM, as a waiting gpu-lease does. A granted
+# set waits FAKE_LEASE_DELAY seconds (default 0) first; `status` prints one line
+set -euo pipefail
+echo "$*" >> "$FAKE_LEASE_LOG"
+[ "${1:-}" = status ] && { echo "fake-lease status: GPU 0 locked by pid 1 (other-user)"; exit 0; }
+[ -n "${FAKE_LEASE_REFUSE:-}" ] && exit 75
+gpus=""
+while [ "$1" != -- ]; do
+  case $1 in --gpus) gpus=$2;; --job-dir) mkdir "$2"; export GPU_LEASE_GRACE_FILE=$2/grace;; esac
+  shift
+done
+shift
+if [ -n "${FAKE_FREE+set}" ]; then
+  case " $FAKE_FREE " in
+    *" $gpus "*) ;;
+    *) trap 'echo "stopped $gpus" >> "$FAKE_LEASE_LOG"; exit 75' TERM
+       sleep "${FAKE_WAIT:-30}" & wait $!
+       exit 75 ;;
+  esac
+fi
+sleep "${FAKE_LEASE_DELAY:-0}"
+export HIP_VISIBLE_DEVICES=$gpus; exec "$@"

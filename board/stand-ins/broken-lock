@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# stands in for a lock command that fails before granting (exit 2)
+echo "lock file missing" >&2; exit 2

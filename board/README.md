@@ -12,6 +12,7 @@ board/
 ├── gpu-job.sh             # its inner step: core dumps off, disk floor, snapshots before and after
 ├── test_leased_job.sh     # their tests (no GPU needed)
 ├── test_gpu_job.sh
+├── stand-ins/             # their stand-ins of gpu-lease, the lock and amd-smi/rocm-smi (also serving/capture-equivalence.sh --board's)
 ├── gpu-contention.sh      # who else holds /dev/kfd right now, from the HOST namespaces
 ├── gpu-wait.py            # wait until N GPUs are idle; or snapshot who is on them
 ├── test_gpu_wait.py       # its tests (no GPU needed)
@@ -156,7 +157,8 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   Variables, defaults and recorded files
   are in their headers. Both are one `main` function run by their last line, so a checkout that
   rewrites one while a job runs does not change that job. Tests: `test_leased_job.sh`,
-  `test_gpu_job.sh`.
+  `test_gpu_job.sh`, with the stand-ins in `stand-ins/`; `serving/capture-equivalence.sh --board` captures both
+  scripts' records under the same stand-ins, so two trees' records compare byte for byte.
 - `gpu-contention.sh` — reports how many processes hold `/dev/kfd`, split into *ours* and
   *foreign*. `--selftest` drives every branch against synthetic `/proc` fixtures and needs
   no GPU, no docker and no privileges.

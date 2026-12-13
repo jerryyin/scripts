@@ -370,5 +370,75 @@ class DecomposeCaptureTest(unittest.TestCase):
             self.assertLessEqual(ratios, {"1.000", "-"}, ratios)
 
 
+class BoardCaptureTest(unittest.TestCase):
+    def test_same_tree_same_a_message_differs_and_the_waiting_sampler_only_adds(self) -> None:
+        """--board of a trimmed tree (board/leased-job.sh and board/gpu-job.sh) twice: byte-equal, the four cases
+        with their exit statuses; a changed stderr message differs in each case's stderr only; with
+        GPU_LEASE_WAIT_STATUS_EVERY_S=1 each case gains lease-status-waiting.txt and calls.log only `status` lines."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            (tmp / "tree" / "board").mkdir(parents=True)
+            for f in ("leased-job.sh", "gpu-job.sh"):
+                shutil.copy2(ROOT / "board" / f, tmp / "tree" / "board")
+            env = {"GPU_LEASE_WAIT_STATUS_EVERY_S": "", "GPU_JOB_LEASE_STATUS_EVERY_S": ""}  # the defaults, off
+            for out in ("a", "b"):
+                done = run("--board", str(tmp / "tree"), str(tmp / out), env=env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+            board = tmp / "a" / "board"
+            files = sorted(p for p in board.rglob("*") if p.is_file())
+            rc, verdicts, counts = compare(tmp / "a", tmp / "b")
+            self.assertEqual((rc, verdicts, counts), (0, {}, f"counts same={len(files)}"))
+            cases = {"one": "7", "refused": "75", "lockfail": "2", "sets": "3"}
+            self.assertEqual({p.name for p in board.iterdir()}, set(cases))
+            for case, status in cases.items():
+                self.assertEqual(((board / case / "rc").read_text(), (board / case / "rec" / "rc").read_text()),
+                                 (status + "\n",) * 2, case)
+                self.assertEqual((board / case / "rec" / "pgid").read_text(), "<PGID>\n")
+            self.assertEqual((board / "one" / "stdout").read_text(), "hip=0,1,2,3,4,5,6,7 c=0\n")
+            self.assertEqual((board / "sets" / "stdout").read_text(), "hip=2,3\n")
+            calls = (board / "one" / "calls.log").read_text().splitlines()
+            self.assertTrue(calls[0].startswith("run --gpus 0,1,2,3,4,5,6,7 --name capture-one-rec --wait 31536000 "
+                                                "--job-dir <WORK>/one/rec/lease-20270115T080000000000000 -- "
+                                                "<WORK>/bin/gpu-lock env HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 "
+                                                "<TREE>/board/gpu-job.sh <WORK>/one/rec bash -c "), calls)
+            self.assertEqual(calls[1:], ["lock " + calls[0].split(" <WORK>/bin/gpu-lock ", 1)[1], "status", "status"])
+            self.assertIn("stopped 0,1", (board / "sets" / "calls.log").read_text().splitlines())
+            self.assertEqual((board / "one" / "rec" / "times.txt").read_text().splitlines(),
+                             [f"{k} 2027-01-15T08:00:00.000Z" for k in ("lock_acquired_utc", "start_utc", "end_utc")]
+                             + ["exit_status 7"])
+            self.assertEqual(run("--board", str(tmp / "tree"), str(tmp / "a"), env=env).returncode, 2)  # exists
+            # one stderr message of leased-job.sh changed: each case's stderr differs, nothing else
+            script = tmp / "tree" / "board" / "leased-job.sh"
+            text = script.read_text()
+            self.assertEqual(text.count('"leased-job: lock wait '), 1)
+            script.write_text(text.replace('"leased-job: lock wait ', '"leased-job: lease wait '))
+            done = run("--board", str(tmp / "tree"), str(tmp / "c"), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rc, verdicts, counts = compare(tmp / "a", tmp / "c")
+            self.assertEqual((rc, verdicts), (1, {f"board/{c}/stderr": "differ" for c in cases}))
+            self.assertEqual(counts, f"counts differ=4 same={len(files) - 4}")
+            # the waiting sampler on, where the tree has it: the four lease-status-waiting.txt records are new and
+            # a calls.log differs only by the sampler's `status` calls (their number depends on timing)
+            script.write_text(text)
+            if "GPU_LEASE_WAIT_STATUS_EVERY_S" not in text:
+                self.skipTest("this tree's leased-job.sh has no GPU_LEASE_WAIT_STATUS_EVERY_S")
+            done = run("--board", str(tmp / "tree"), str(tmp / "d"), env={**env, "GPU_LEASE_WAIT_STATUS_EVERY_S": "1"})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rc, verdicts, _ = compare(tmp / "a", tmp / "d")
+            self.assertEqual(rc, 1)
+            self.assertEqual({r for r, v in verdicts.items() if v == "only-b"},
+                             {f"board/{c}/rec/lease-status-waiting.txt" for c in cases})
+            self.assertLessEqual({r for r, v in verdicts.items() if v != "only-b"},
+                                 {f"board/{c}/calls.log" for c in cases})
+            for case in cases:
+                before = (tmp / "a" / "board" / case / "calls.log").read_text().splitlines()
+                after = (tmp / "d" / "board" / case / "calls.log").read_text().splitlines()
+                self.assertEqual([line for line in after if line != "status"],
+                                 [line for line in before if line != "status"], case)
+                self.assertGreaterEqual(after.count("status"), before.count("status"), case)
+                waiting = (tmp / "d" / "board" / case / "rec" / "lease-status-waiting.txt").read_text()
+                self.assertIn(" ended: ", waiting.splitlines()[-1], case)
+
+
 if __name__ == "__main__":
     unittest.main()

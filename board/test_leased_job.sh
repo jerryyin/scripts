@@ -5,60 +5,17 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-cat > "$t/fake-smi" <<'S'
-#!/usr/bin/env bash
-echo "fake-smi $*"
-S
-cat > "$t/fake-lock" <<'S'
-#!/usr/bin/env bash
-# stands in for board/gpu-lock: "wait" FAKE_LOCK_WAIT seconds for the lock, then exec the command
-set -euo pipefail
-[ -n "${FAKE_LOCK_LOG:-}" ] && echo "lock" >> "$FAKE_LOCK_LOG"
-sleep "${FAKE_LOCK_WAIT:-0}"
-exec "$@"
-S
-cat > "$t/broken-lock" <<'S'
-#!/usr/bin/env bash
-echo "lock file missing" >&2; exit 2
-S
-cat > "$t/fake-lease" <<'S'
-#!/usr/bin/env bash
-# stands in for gpu-lease: record its arguments, refuse when FAKE_LEASE_REFUSE is set (exit 75), else
-# export HIP_VISIBLE_DEVICES from --gpus and GPU_LEASE_GRACE_FILE, and run the command after "--".
-# With FAKE_FREE set (the GPU_LEASE_SETS cases) only the sets it lists are granted; any other set waits
-# FAKE_WAIT seconds (default 30) and exits 75, or at once on SIGTERM, as a waiting gpu-lease does. A granted
-# set waits FAKE_LEASE_DELAY seconds (default 0) first; `status` prints one line
-set -euo pipefail
-echo "$*" >> "$FAKE_LEASE_LOG"
-[ "${1:-}" = status ] && { echo "fake-lease status: GPU 0 locked by pid 1 (other-user)"; exit 0; }
-[ -n "${FAKE_LEASE_REFUSE:-}" ] && exit 75
-gpus=""
-while [ "$1" != -- ]; do
-  case $1 in --gpus) gpus=$2;; --job-dir) mkdir "$2"; export GPU_LEASE_GRACE_FILE=$2/grace;; esac
-  shift
-done
-shift
-if [ -n "${FAKE_FREE+set}" ]; then
-  case " $FAKE_FREE " in
-    *" $gpus "*) ;;
-    *) trap 'echo "stopped $gpus" >> "$FAKE_LEASE_LOG"; exit 75' TERM
-       sleep "${FAKE_WAIT:-30}" & wait $!
-       exit 75 ;;
-  esac
-fi
-sleep "${FAKE_LEASE_DELAY:-0}"
-export HIP_VISIBLE_DEVICES=$gpus; exec "$@"
-S
-chmod +x "$t/fake-smi" "$t/fake-lock" "$t/broken-lock" "$t/fake-lease"
-export GPU_JOB_AMD_SMI=$t/fake-smi GPU_JOB_ROCM_SMI=$t/fake-smi GPU_JOB_DF_PATH=$t GPU_JOB_MIN_FREE_GB=0
-export GPU_LEASE_BIN=$t/fake-lease FAKE_LEASE_LOG=$t/lease.log GPU_LEASE_PREFIX=me-proj-
+# the stand-ins of gpu-lease, the lock and amd-smi/rocm-smi (their headers say what each does)
+S=$here/stand-ins
+export GPU_JOB_AMD_SMI=$S/smi GPU_JOB_ROCM_SMI=$S/smi GPU_JOB_DF_PATH=$t GPU_JOB_MIN_FREE_GB=0
+export GPU_LEASE_BIN=$S/gpu-lease FAKE_LEASE_LOG=$t/lease.log GPU_LEASE_PREFIX=me-proj-
 # the cases set these themselves; the caller's would change the defaults under test
 unset HIP_VISIBLE_DEVICES GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_LOCK GPU_LEASE_SETS FAKE_FREE GPU_LEASE_WAIT_STATUS_EVERY_S
 ts_re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z$'
 
 # 1. waits ~1 s for the lock; default HIP_VISIBLE_DEVICES; gpu-job.sh ran (core dumps off); status passed through
 rc=0
-GPU_LEASE_LOCK=$t/fake-lock FAKE_LOCK_WAIT=1 "$here/leased-job.sh" "$t/rec1" bash -c 'echo "hip=$HIP_VISIBLE_DEVICES c=$(ulimit -c)" > "$0/out"; exit 7' "$t" 2> "$t/err1" || rc=$?
+GPU_LEASE_LOCK=$S/gpu-lock FAKE_LOCK_WAIT=1 "$here/leased-job.sh" "$t/rec1" bash -c 'echo "hip=$HIP_VISIBLE_DEVICES c=$(ulimit -c)" > "$0/out"; exit 7' "$t" 2> "$t/err1" || rc=$?
 [ "$rc" -eq 7 ] || fail "exit status $rc, expected 7"
 grep -q '^hip=0,1,2,3,4,5,6,7 c=0$' "$t/out" || fail "command env: $(cat "$t/out")"
 grep -Eq "$ts_re" "$t/rec1/lock-requested-utc" || fail "lock-requested-utc: $(cat "$t/rec1/lock-requested-utc")"
@@ -67,7 +24,7 @@ grep -Eq "$ts_re" "$t/rec1/lock-released-utc" || fail "lock-released-utc: $(cat 
 w=$(cat "$t/rec1/lock-wait-seconds")
 awk -v w="$w" 'BEGIN { exit !(w >= 0.9 && w < 5) }' || fail "lock wait $w, expected about 1 s"
 grep -q "lock wait $w s" "$t/err1" || fail "wait not printed: $(cat "$t/err1")"
-grep -q "then $t/fake-lock)" "$t/err1" || fail "lock not named: $(cat "$t/err1")"
+grep -q "then $S/gpu-lock)" "$t/err1" || fail "lock not named: $(cat "$t/err1")"
 grep -q '^exit_status 7' "$t/rec1/times.txt" || fail "gpu-job.sh times.txt missing"
 [ -s "$t/rec1/amd-smi-before.txt" ] || fail "gpu-job.sh snapshots missing"
 req=$(date -u -d "$(cat "$t/rec1/lock-requested-utc")" +%s%N); rel=$(date -u -d "$(cat "$t/rec1/lock-released-utc")" +%s%N)
@@ -84,7 +41,7 @@ awk -v w="$(cat "$t/rec2/lock-wait-seconds")" 'BEGIN { exit !(w >= 0 && w < 0.9)
 # 3. the lock fails before granting: its status is returned, the command never ran, wait is NA (a stale
 #    times.txt from an earlier job in the same record dir is not used)
 rc=0
-GPU_LEASE_LOCK=$t/broken-lock "$here/leased-job.sh" "$t/rec1" touch "$t/ran" 2>/dev/null || rc=$?
+GPU_LEASE_LOCK=$S/broken-lock "$here/leased-job.sh" "$t/rec1" touch "$t/ran" 2>/dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "broken lock exit $rc, expected 2"
 [ ! -e "$t/ran" ] || fail "command ran without the lock"
 [ "$(cat "$t/rec1/lock-wait-seconds")" = NA ] || fail "wait without lock: $(cat "$t/rec1/lock-wait-seconds")"
