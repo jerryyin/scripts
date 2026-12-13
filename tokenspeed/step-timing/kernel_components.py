@@ -3176,7 +3176,7 @@ def pool_windows_markdown(pw):
 COMPONENT_NAME_RX = {
     "Engram": ("engram_open", "engram"), K1_MONO: ("k1",), K2_MONO: ("k2",), "sparse MLA": ("mla",),
     "aux: compressor + indexer chain": ("index",), "KV write (SWA insert)": (r"^_swa_rope_insert",),
-    "router / top-k": ("router",), PETIT_DISPATCH: ("petit_pre", "petit_dispatch"),
+    "router / top-k": ("router",), PETIT_DISPATCH: ("petit_pre", "petit_dispatch", "petit_fused_moe"),
     "routed MoE": ("petit_stage2", "moe", "moe_aux"), PETIT_COMBINE: ("petit_combine",),
     "post-MoE add + all-reduce": ("add", "ar"), "shared expert": ("shared",),
     "mHC seam pre-attention": ("mhc",), "mHC seam pre-FFN": ("mhc",),
