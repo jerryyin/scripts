@@ -2695,3 +2695,64 @@ def test_collective_skew_pad_ladder_filler_against_wait(tmp_path):
                           "--collective-skew", "--skew-collective", "coll1=^coll1$", "--skew-collective", "coll2=^coll2$",
                           "--pad-ladder", "4,8,16"], check=True, capture_output=True, text=True).stdout
     assert "filler share" in out and "| decode-only | coll2 |" in out
+
+
+def test_collective_skew_rows_spread_cause_c_per_extra_row(tmp_path):
+    """--collective-skew --skew-rows: per decode-only step the ranks' traced decode requests against the first
+    collective's arrival wait and cause C (the late rank's extra pre-segment in C's parts): here attention lasts 1 us a
+    request, so the late rank's extra attention is 1 us per extra row; the first step has no previous collective (no
+    pre-segment, no C); persistence of the late and most-rows rank; per rank."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "expert dispatch", "kernel": "^coll1$"},
+                      {"part": "routed experts", "kernel": "^st2$"}, {"part": "expert combine", "kernel": "^coll2$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "expert dispatch", "routed experts", "expert combine", "glue"], "default": "other",
+            "anchor": "^prep$", "step_shape": {"decode_requests": {"kernel": "^prep$", "from": "grid_wg"}}}
+    live = [(3, 4), (4, 6), (2, 9), (5, 5), (1, 1)]   # Agent 1, Agent 2 requests per step; the 5th step is not closed
+    rows = []
+    t0 = 1_000_000_000
+    for step, pair in enumerate(live):
+        t = t0 + step * 100_000
+        for agent, n in zip((1, 2), pair):
+            rows += [(t, t + 1000, "prep", agent, 256 * n), (t + 2000, t + 2000 + n * 1000, "attn", agent, 256),
+                     (t + 2000 + n * 1000, t + 40_000, "coll1", agent, 256), (t + 40_000, t + 50_000, "st2", agent, 256),
+                     (t + 50_000, t + 90_000, "coll2", agent, 256)]
+    p = tmp_path / "1_kernel_trace.csv"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id", "Kernel_Name",
+                    "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size", "Scratch_Size", "VGPR_Count",
+                    "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z",
+                    "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
+        for i, (s, e, n, a, gx) in enumerate(rows):
+            w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, gx, 1, 1])
+    plain = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"))
+    assert "rows_spread" not in plain   # without --skew-rows: the result as before
+    res = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"), rows_spread=True)
+    assert [k for k in res if k != "rows_spread"] == list(plain)
+    r = res["rows_spread"]
+    # four closed steps: maxima 4, 6, 9, 5 over means 3.5, 5, 5.5, 5; extra rows 0.5, 1, 3.5, 0
+    assert r["collective"] == "coll1" and r["steps"] == 4 and r["ranks"] == 2
+    assert r["dp_max"] == pytest.approx(6.0) and r["live_per_rank"] == pytest.approx(4.75)
+    assert r["extra_rows"]["mean"] == pytest.approx(1.25) and r["extra_rows"]["max"] == pytest.approx(3.5)
+    # arrival wait = half the attention difference (two ranks): 0.5, 1, 3.5, 0 us a step
+    assert r["arrival_wait_ms"] == pytest.approx(5e-3 / 4)
+    # C from step 2 on (1, 3.5, 0 us): exactly 1 us (0.001 ms) per extra row, intercept 0
+    assert r["c_ms"] == pytest.approx(4.5e-3 / 3)
+    assert r["c_vs_extra_rows"]["points"] == 3 and r["c_vs_extra_rows"]["pearson"] == pytest.approx(1.0)
+    assert r["c_vs_extra_rows"]["slope"] == pytest.approx(1e-3) and r["c_vs_extra_rows"]["intercept"] == pytest.approx(0, abs=1e-12)
+    assert r["late_has_most_share"] == 1.0 and r["top_tied_share"] == 0.25
+    # late: Agent 2, 2, 2, then Agent 1 on the tie; most rows: Agent 2 throughout (the tie to the higher name)
+    assert r["consecutive_pairs"] == 3 and r["same_late_rank_next_step"] == pytest.approx(2 / 3)
+    assert r["same_top_rank_next_step"] == 1.0 and r["top_rank_run_steps_mean"] == 4.0
+    assert r["per_rank"]["2"]["top_share"] == 1.0 and r["per_rank"]["1"]["late_share"] == 0.25
+    assert [b["steps"] for b in r["by_extra_rows"]] == [4, 0, 0, 0, 0, 0]
+    md = "\n".join(kc.rows_spread_markdown(r))
+    assert "| cause C | 3 | 1.000 | 0.0010 | 0.000 |" in md and "Persistence over 3 consecutive step pairs" in md
+    assert "most-rows rank's extra rows" in md and "late rank's extra rows" not in md   # extra rows are max - mean
+    sp = tmp_path / "parts.json"
+    sp.write_text(json.dumps(spec))
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts", str(sp),
+                          "--collective-skew", "--skew-collective", "coll1=^coll1$", "--skew-collective", "coll2=^coll2$",
+                          "--skew-rows"], check=True, capture_output=True, text=True).stdout
+    assert "Decode rows across the DP ranks per decode-only step (4 steps, 2 ranks" in out

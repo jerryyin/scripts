@@ -139,6 +139,12 @@ peer wait into causes A-D (skew_cause_split): A expert-load imbalance (Combine w
 Stage1 end, Stage1's after-arrival excess), B the prefill indexer's position cost (ratio-2 full-scan layers of
 prefill-carrying steps), C uneven decode rows (the late rank's other pre-Stage1 work), D host gaps, per step type and
 as an hour share weighted by the step types' shares.
+--skew-rows (with --collective-skew) adds rows_spread (_rows_spread_summary, rows_spread_markdown): per decode-only step
+with every rank's own step found, the ranks' traced decode requests (and, with --rounds-log, their contexts, the joined
+Decode line's #running-req x avg_seq_len) against the first collective's arrival wait and cause C (the late rank's
+extra pre-segment in C's parts): the DP maximum, max / mean, the most-rows rank's extra rows, fits of C on the extra
+rows and the extra context (alone and both, numerics/range_compare.py fit_plane), C by extra-row bins, which rank is
+late and whether it holds the most rows, persistence and per rank. Without it the result is unchanged key for key.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
 its compress ratio from a block_max launch, its width from the qtile grid, so its chunk start and the keys its rows
@@ -1273,11 +1279,11 @@ def _skew_log_lines(log, chunk=None):
 
 def _skew_line_work(e, verify_rows=6):
     """A batch line's work on its rank: decode requests and prompt tokens computed (#new-token minus the decode
-    rows' verify tokens on a Mix line)."""
+    rows' verify tokens on a Mix line); a Decode line also its avg_seq_len (seq, for --skew-rows' context)."""
     if e is None:
         return None
     if e["kind"] == "Decode":
-        return dict(kind="Decode", decode=e.get("running") or 0, prompt=0)
+        return dict(kind="Decode", decode=e.get("running") or 0, prompt=0, seq=e.get("avg_seq_len"))
     dec = max(0, (e.get("running") or 0) - (e.get("new_seq") or 0)) if e["kind"] == "Mix" else 0
     return dict(kind=e["kind"], decode=dec, prompt=max(0, (e.get("new_token") or 0) - verify_rows * dec),
                 prefill_pos=e.get("prefill_pos"), cached=e.get("cached_token") or 0)
@@ -1423,9 +1429,171 @@ def dp_padding_markdown(res):
     return out
 
 
+ROWS_SPREAD_BINS = (0, 5, 10, 15, 20, 30)
+
+
+def _rows_spread_summary(rowstep, per, tdefault, coll):
+    """--skew-rows: the default-type (decode-only) steps of collective_skew with every rank's own step found (within 5 ms
+    of the reference's), per step: each rank's traced decode requests (live rows), the DP maximum, the most-rows rank's
+    extra rows (max - mean), the filler a rank (max - own, mean over the ranks), each rank's context (joined Decode line's
+    #running-req x avg_seq_len, when the log is joined), and at the first collective `coll` the step's arrival wait
+    (sum over its instances of the ranks' mean wait for the last arriver, ms per rank-step) and its cause-C time (sum
+    over the decomposed instances of the late rank's extra pre-segment in SKEW_CAUSE_C's parts, scaled to all
+    instances: skew_cause_split's C per step). Returns the means, the extra rows' percentiles, the fits of C and of the
+    arrival wait against the extra rows (and the extra context), C by extra-row bins (ROWS_SPREAD_BINS), which rank is
+    late at `coll` most often in a step and whether it holds the most rows, how often the next step (same window)
+    keeps the same late rank and the same most-loaded rank, and per rank its mean rows and those shares."""
+    pts = []
+    for (wi, si), rs in sorted(rowstep.items()):
+        if rs["type"] != tdefault or not rs["n"]:
+            continue
+        d = per[wi]
+        ags = sorted(d)
+        ref_start = d[ags[0]]["steps"][si]["start"]
+        live, ctx = {}, {}
+        for a in ags:
+            cand = min(d[a]["steps"], key=lambda s_: abs(s_["start"] - ref_start))
+            if abs(cand["start"] - ref_start) > 5e6:
+                break
+            live[a] = cand["shape"].get("decode_requests")
+            ln = cand.get("line") or {}
+            ctx[a] = (ln["decode"] * ln["seq"] / 1e3 if ln.get("kind") == "Decode" and ln.get("seq") is not None
+                      and ln["decode"] == live[a] else None)
+        if len(live) < len(ags) or None in live.values():
+            continue
+        n = len(ags)
+        mx, mn = max(live.values()), sum(live.values()) / n
+        top = max(ags, key=lambda a: (live[a], a))
+        late = max(rs["late"].items(), key=lambda kv: (kv[1], kv[0]))[0]
+        c = rs["c"] * rs["n"] / rs["cn"] / 1e6 if rs["cn"] else None
+        cx = None if None in ctx.values() else ctx
+        pts.append(dict(window=wi, step=si, live=live, max=mx, mean=mn, extra=mx - mn, filler=mx - mn,
+                        ratio=mx / mn if mn else None, top=top, top_n=sum(1 for a in ags if live[a] == mx), late=late,
+                        late_has_most=live[late] == mx, aw_ms=rs["aw"] / 1e6, c_ms=c,
+                        ctx_extra=None if cx is None else max(cx.values()) - sum(cx.values()) / n,
+                        ctx_top_is_rows_top=None if cx is None else live[max(ags, key=lambda a: cx[a])] == mx))
+    out = dict(collective=coll, step_type=tdefault, steps=len(pts))
+    if not pts:
+        return out
+    ags = sorted(pts[0]["live"])
+    q = lambda v, x: sorted(v)[min(len(v) - 1, int(x * (len(v) - 1)))]
+    ex = [p["extra"] for p in pts]
+    cs = [p for p in pts if p["c_ms"] is not None]
+    fit = lambda key, sel: (lambda r: dict(points=len(sel), pearson=r[0], slope=r[1],
+                                           intercept=(sum(p[key] for p in sel) / len(sel) - (r[1] or 0) *
+                                                      sum(p["extra"] for p in sel) / len(sel)) if r[1] is not None else None)
+                            )(_pearson([p["extra"] for p in sel], [p[key] for p in sel]))
+    out.update(ranks=len(ags), live_per_rank=sum(p["mean"] for p in pts) / len(pts),
+               dp_max=sum(p["max"] for p in pts) / len(pts),
+               max_over_mean=sum(p["max"] for p in pts) / sum(p["mean"] for p in pts),
+               max_over_mean_step_mean=sum(p["ratio"] for p in pts if p["ratio"]) / len(pts),
+               filler_per_rank=sum(p["filler"] for p in pts) / len(pts),
+               extra_rows=dict(mean=sum(ex) / len(ex), p10=q(ex, 0.1), p50=q(ex, 0.5), p90=q(ex, 0.9), max=max(ex)),
+               arrival_wait_ms=sum(p["aw_ms"] for p in pts) / len(pts),
+               c_ms=sum(p["c_ms"] for p in cs) / len(cs) if cs else None,
+               c_ms_sd=statistics.pstdev([p["c_ms"] for p in cs]) if len(cs) > 1 else None,
+               arrival_wait_ms_sd=statistics.pstdev([p["aw_ms"] for p in pts]) if len(pts) > 1 else None,
+               c_vs_extra_rows=fit("c_ms", cs) if len(cs) > 2 else None,
+               arrival_wait_vs_extra_rows=fit("aw_ms", pts) if len(pts) > 2 else None,
+               late_has_most_share=sum(p["late_has_most"] for p in pts) / len(pts),
+               top_tied_share=sum(p["top_n"] > 1 for p in pts) / len(pts))
+    cx = [p for p in pts if p["ctx_extra"] is not None and p["c_ms"] is not None]
+    if len(cx) > 2:
+        r, b = _pearson([p["ctx_extra"] for p in cx], [p["c_ms"] for p in cx])
+        mcx = sum(p["ctx_extra"] for p in cx) / len(cx)
+        out["c_vs_extra_context"] = dict(points=len(cx), pearson=r, ms_per_k_tokens=b,
+                                         intercept=None if b is None else sum(p["c_ms"] for p in cx) / len(cx) - b * mcx,
+                                         extra_context_k_mean=mcx,
+                                         context_top_is_rows_top_share=sum(p["ctx_top_is_rows_top"] for p in cx) / len(cx))
+        pl = RANGE_COMPARE.fit_plane([(p["extra"], p["ctx_extra"], p["c_ms"]) for p in cx])
+        out["c_fit_rows_context"] = None if pl is None else dict(intercept=pl[0], ms_per_extra_row=pl[1],
+                                                                 ms_per_k_tokens=pl[2])
+    edges = list(ROWS_SPREAD_BINS) + [float("inf")]
+    out["by_extra_rows"] = []
+    for lo, hi in zip(edges, edges[1:]):
+        sel = [p for p in pts if lo <= p["extra"] < hi]
+        sc = [p["c_ms"] for p in sel if p["c_ms"] is not None]
+        out["by_extra_rows"].append(dict(lo=lo, hi=None if hi == float("inf") else hi, steps=len(sel),
+                                         extra_rows=sum(p["extra"] for p in sel) / len(sel) if sel else None,
+                                         c_ms=sum(sc) / len(sc) if sc else None,
+                                         arrival_wait_ms=sum(p["aw_ms"] for p in sel) / len(sel) if sel else None))
+    nxt = {(p["window"], p["step"]): p for p in pts}
+    same_late = same_top = pairs = 0
+    runs, run = [], 1
+    for p in pts:
+        b = nxt.get((p["window"], p["step"] + 1))
+        if b is None:
+            runs.append(run)
+            run = 1
+            continue
+        pairs += 1
+        same_late += b["late"] == p["late"]
+        same_top += b["top"] == p["top"]
+        if b["top"] == p["top"]:
+            run += 1
+        else:
+            runs.append(run)
+            run = 1
+    out.update(consecutive_pairs=pairs, same_late_rank_next_step=same_late / pairs if pairs else None,
+               same_top_rank_next_step=same_top / pairs if pairs else None,
+               top_rank_run_steps_mean=sum(runs) / len(runs) if runs else None,
+               per_rank={a: dict(live_mean=sum(p["live"][a] for p in pts) / len(pts),
+                                 top_share=sum(p["top"] == a for p in pts) / len(pts),
+                                 late_share=sum(p["late"] == a for p in pts) / len(pts)) for a in ags})
+    return out
+
+
+def rows_spread_markdown(rs):
+    """Markdown of collective_skew's rows_spread (--skew-rows)."""
+    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
+    if not rs.get("steps"):
+        return [f"Rows spread: no {rs.get('step_type')} step with every rank's traced decode requests."]
+    e = rs["extra_rows"]
+    out = [f"Decode rows across the DP ranks per {rs['step_type']} step ({rs['steps']} steps, {rs['ranks']} ranks; "
+           f"traced decode requests), against `{rs['collective']}`'s arrival wait and cause C (the late rank's extra "
+           "pre-segment time in attention, indexer+topk, dense projections, norms+elementwise, shared expert, router, "
+           "expert dispatch and KV cache writes), ms per rank-step:", "",
+           "| live a rank | DP max | max / mean (of means; mean of steps) | filler a rank | most-rows rank's extra rows mean / "
+           "p10 / p50 / p90 / max | arrival wait ms | cause C ms | late rank holds the most rows | steps with a tied max |",
+           "|---|---|---|---|---|---|---|---|---|",
+           f"| {f(rs['live_per_rank'], 1)} | {f(rs['dp_max'], 1)} | {f(rs['max_over_mean'])}; "
+           f"{f(rs['max_over_mean_step_mean'])} | {f(rs['filler_per_rank'], 1)} | {f(e['mean'], 1)} / {f(e['p10'], 1)} / "
+           f"{f(e['p50'], 1)} / {f(e['p90'], 1)} / {f(e['max'], 1)} | {f(rs['arrival_wait_ms'])} | {f(rs['c_ms'])} | "
+           f"{f(rs['late_has_most_share'])} | {f(rs['top_tied_share'])} |", "",
+           f"Per-step standard deviation: cause C {f(rs.get('c_ms_sd'))} ms, arrival wait {f(rs.get('arrival_wait_ms_sd'))} ms.", "",
+           "| fit against the most-rows rank's extra rows | points | Pearson r | ms per extra row | intercept ms |",
+           "|---|---|---|---|---|"]
+    for k, lab in (("c_vs_extra_rows", "cause C"), ("arrival_wait_vs_extra_rows", "arrival wait")):
+        v = rs.get(k)
+        if v:
+            out.append(f"| {lab} | {v['points']} | {f(v['pearson'])} | {f(v['slope'], 4)} | {f(v['intercept'])} |")
+    v = rs.get("c_vs_extra_context")
+    if v:
+        out += ["", f"Against the most-context rank's extra context (#running-req x avg_seq_len of the joined Decode lines, max - "
+                f"mean, k tokens; {v['points']} steps): mean {f(v['extra_context_k_mean'], 1)} k, Pearson r with cause C "
+                f"{f(v['pearson'])}, {f(v['ms_per_k_tokens'], 6)} ms per 1k tokens (intercept {f(v.get('intercept'))} ms); "
+                f"the most-context rank is a most-rows rank in {f(v['context_top_is_rows_top_share'])} of the steps."]
+        pl = rs.get("c_fit_rows_context")
+        if pl:
+            out += ["", f"Both at once (least squares): cause C = {f(pl['intercept'])} ms + {f(pl['ms_per_extra_row'], 4)} ms "
+                    f"per extra row + {f(pl['ms_per_k_tokens'], 6)} ms per 1k extra context tokens."]
+    out += ["", "| most-rows rank's extra rows | steps | mean extra rows | cause C ms | arrival wait ms |", "|---|---|---|---|---|"]
+    for b in rs["by_extra_rows"]:
+        out.append(f"| [{b['lo']}, {'inf' if b['hi'] is None else b['hi']}) | {b['steps']} | {f(b['extra_rows'], 1)} | "
+                   f"{f(b['c_ms'])} | {f(b['arrival_wait_ms'])} |")
+    out += ["", f"Persistence over {rs['consecutive_pairs']} consecutive step pairs: the same late rank in "
+            f"{f(rs['same_late_rank_next_step'])}, the same most-rows rank in {f(rs['same_top_rank_next_step'])}; "
+            f"a most-rows rank keeps it for {f(rs['top_rank_run_steps_mean'], 2)} steps on average.", "",
+            "| rank | live rows mean | most rows (share of steps) | late at the collective (share of steps) |",
+            "|---|---|---|---|"]
+    for a, v in rs["per_rank"].items():
+        out.append(f"| {a} | {f(v['live_mean'], 1)} | {f(v['top_share'])} | {f(v['late_share'])} |")
+    return out
+
+
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
-                    verify_rows=6, chunk=None, pad_ladder=None):
+                    verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
     collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
@@ -1440,7 +1608,11 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     the extend chunk's position in its request (_skew_log_lines; chunk: the chunked-prefill size). pad_ladder (the
     decode graphs' capture sizes, ascending) adds dp_padding (_dp_padding_summary): per decode-only step the ranks'
     traced decode requests, their maximum rounded up to the next capture size (the batch a padded graph replay feeds
-    every rank's MoE), the filler requests that adds, and the step's mean arrival wait per instance against them."""
+    every rank's MoE), the filler requests that adds, and the step's mean arrival wait per instance against them.
+    rows_spread (--skew-rows) adds rows_spread (_rows_spread_summary): per default-type step the ranks' traced decode requests
+    (and, with rounds_log, their contexts: #running-req x avg_seq_len of the joined Decode line) against the first
+    collective's arrival wait and the late rank's extra pre-segment time in SKEW_CAUSE_C's parts (cause C's per-step
+    form), which rank is late and how often the same rank stays late or holds the most requests."""
     agents = load_rocprof(paths)
     # pass 1, typed_steps: every rank's windows and steps, parted and typed, jointly over the ranks by the parts file
     typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
@@ -1480,6 +1652,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     steps_seen = defaultdict(set)
     lateness = defaultdict(lambda: defaultdict(list))   # (type, coll) -> (wi, ref step) -> [(agent, S - mean S)]
     log_check, kind_check = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
+    rowstep = {}   # --skew-rows: (window, reference step) -> the first collective's per-step sums
     for wi, d in sorted(per.items()):
         ags = sorted(d)
         if len(ags) < 2:
@@ -1603,6 +1776,15 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                     dd["(sum = mean arrival wait)"] += aw
                     for key in set().union(*(seg[a]["syms"] for a in ags)):
                         g["decomp_syms"][key] += seg[late]["syms"].get(key, 0.0) - mean(lambda a: seg[a]["syms"].get(key, 0.0))
+                if rows_spread and name == colls[0][0]:
+                    rs = rowstep.setdefault((wi, c["step"]), dict(type=t, aw=0.0, c=0.0, n=0, cn=0, late=defaultdict(int)))
+                    rs["aw"] += aw
+                    rs["n"] += 1
+                    rs["late"][late] += 1
+                    if seg:
+                        rs["cn"] += 1
+                        rs["c"] += sum(seg[late]["parts"].get(p_, 0.0) - mean(lambda a: seg[a]["parts"].get(p_, 0.0))
+                                       for p_ in SKEW_CAUSE_C)
                 ms = mean(lambda a: S[a])
                 lateness[(t, name, grp)][(wi, c["step"])].append({a: S[a] - ms for a in ags})
                 sd = stepdur[(t, name, grp, wi, c["step"])]
@@ -1752,6 +1934,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     if pad_ladder:  # only then: a result without --pad-ladder stays the one it was, key for key
         res.update(dp_padding=[dict(step_type=t, collective=name, layer_group=grp, **_dp_padding_summary(v))
                                for (t, name, grp), v in sorted(pads.items())], pad_ladder=sorted(pad_ladder))
+    if rows_spread:   # only then: a result without --skew-rows stays the one it was, key for key
+        res["rows_spread"] = _rows_spread_summary(rowstep, per, tdefault, colls[0][0])
     res.update(agents={a: ranks.get(a) for a in names},
                log_lag=log_lag if lines is not None else None,
                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
@@ -4079,6 +4263,11 @@ def main():
                     "log's 'Capturing batches' list): each decode-only step's DP maximum of the traced decode requests "
                     "rounded up to the next size is the batch a padded replay feeds every rank's MoE; adds the filler "
                     "requests and the arrival wait against them (dp_padding)")
+    ap.add_argument("--skew-rows", action="store_true",
+                    help="--collective-skew: also the decode rows across the ranks per decode-only step against the "
+                         "first collective's arrival wait and cause C (rows_spread: the most-rows rank's extra rows, "
+                         "C's cost per row and per 1k context tokens, by bins, persistence of the late and most-loaded "
+                         "rank, per rank)")
     ap.add_argument("--skew-shares", metavar="TYPE=SHARE,...",
                     help="--collective-skew (or --skew-in): also split Petit's peer wait into causes A-D "
                     "(skew_cause_split: expert-load imbalance, the prefill indexer's position, uneven decode rows, host "
@@ -4303,8 +4492,11 @@ def main():
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
                               chunk=a.chunk,
-                              pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None)
+                              pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None,
+                              rows_spread=a.skew_rows)
         out = skew_markdown(res)
+        if a.skew_rows:
+            out += [""] + rows_spread_markdown(res["rows_spread"])
         if a.pad_ladder:
             res["dp_padding_attribution"] = dp_padding_attribution(res)
             out += [""] + dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(res["dp_padding_attribution"])
