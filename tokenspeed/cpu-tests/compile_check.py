@@ -7,6 +7,8 @@ resources and instruction mix per source region.
                            [--ep 4|8] [--capacity N]   (Petit kernels only)
                            [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128, stage1_bf16, stage1_fused,
                                                               stage1_fused_combine)
+                           [--pipelined-dispatch]   (the stage1 kernels: Kernels(pipelined_dispatch=True) of
+                                                 TOKENSPEED_PETIT_PIPELINED_DISPATCH, where the tree has it)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -185,7 +187,8 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
-                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None):
+                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
+                   pipelined_dispatch: bool = False):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -217,6 +220,10 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     # a tree whose Stage1 and Combine read the (live, padded) row pair (MegaMoELiveRows) take it before Kernel
     live = lambda jit: (u8(64),) if "live_rows" in jit.arg_names else ()  # noqa: E731
     variant = PETIT_VARIANTS.get(kernel, {})
+    if pipelined_dispatch:  # TOKENSPEED_PETIT_PIPELINED_DISPATCH's dispatch, where Kernels takes it
+        if "pipelined_dispatch" not in inspect.signature(adapter.Kernels).parameters:
+            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_PIPELINED_DISPATCH (Kernels(pipelined_dispatch=))")
+        variant = {**variant, "pipelined_dispatch": True}
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
@@ -259,6 +266,7 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
     return asm, {"kernel": kernel, "ep": ep, "capacity": capacity,
                  **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}),
+                 **({"pipelined_dispatch": True} if pipelined_dispatch else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -649,6 +657,9 @@ def main(argv=None) -> int:
     c.add_argument("--stage1-tile", choices=tuple(STAGE1_TILES),
                    default=None, help="stage1, stage1_n128: the stage-one tile (Kernels' m64, w8): m32 (default), "
                    "m64w4 or m64w8")
+    c.add_argument("--pipelined-dispatch", action="store_true",
+                   help="stage1 kernels: the dispatch of TOKENSPEED_PETIT_PIPELINED_DISPATCH "
+                   "(Kernels(pipelined_dispatch=True), where the tree has it)")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -755,6 +766,8 @@ def main(argv=None) -> int:
                  f"stage1_fused_combine only, not {a.kernel}")
     if a.capacity is not None and a.capacity < 1:
         ap.error("--capacity must be positive")
+    if a.pipelined_dispatch and not a.kernel.startswith("stage1"):
+        ap.error(f"--pipelined-dispatch applies to the stage1 kernels only, not {a.kernel}")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
@@ -762,7 +775,9 @@ def main(argv=None) -> int:
                       "kv_rows": a.kv_rows or 4096, "kv_fp8": a.kv_fp8, "qo_rope": a.qo_rope}
                      if a.kernel == "dsv41_dense_prefill" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
-                               a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill)
+                               a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
+                               # passed only when given: a call without it keeps compile_kernel's earlier signature
+                               **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
