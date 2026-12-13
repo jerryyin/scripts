@@ -324,7 +324,8 @@ class _MarkedLaunch:
     """A Petit launch object whose launch kernel[grid](...) first records a timing point (and after it,
     for Combine); warmup (compile only) and every other attribute pass through unchanged."""
 
-    def __init__(self, kernel, before: str, after: str | None = None):
+    def __init__(self, kernel, before: str, after: str | tuple | None = None):
+        # after: one timing point, or a tuple of them recorded in order (a fused launch's stages)
         self._kernel, self._before, self._after = kernel, before, after
 
     def __getitem__(self, grid):
@@ -335,7 +336,8 @@ class _MarkedLaunch:
                 Stages.mark(self._before)
             out = launch(*args, **kwargs)
             if self._after is not None and Stages.mark is not None:
-                Stages.mark(self._after)
+                for name in (self._after,) if isinstance(self._after, str) else self._after:
+                    Stages.mark(name)
             return out
         return call
 
@@ -350,6 +352,12 @@ def install_stage_marks() -> None:
     # own module; Invoke resolves the launch objects in that module's globals, so patch them there.
     mega_moe = sys.modules[package.MegaMoESolutionAdapter.__module__]
     for name, before, after in (("MegaMoEStage1", "petit.s1", None), ("MegaMoEStage2", "petit.s2", None),
+                                # stage 1 with stage 2 inside (TOKENSPEED_PETIT_FUSED_STAGE2), in a TokenSpeed that
+                                # has it: s1 is the fused launch and s2 holds only the marks between it and Combine;
+                                # with the combine inside too (TOKENSPEED_PETIT_FUSED_COMBINE) s1 is the whole layer
+                                # and s2 and comb hold only marks
+                                ("MegaMoEStage12", "petit.s1", "petit.s2"),
+                                ("MegaMoEStage12Combine", "petit.s1", ("petit.s2", "petit.comb", "petit.comb_end")),
                                 ("MegaMoECombine", "petit.comb", "petit.comb_end"),
                                 # the fused-post combine (--post fused-*), in a TokenSpeed that has it
                                 ("MegaMoECombineResidual", "petit.comb", "petit.comb_end")):
@@ -822,9 +830,10 @@ def _median_stage(reps, who, name):
 def stage_balance_runs(record: dict, hot_rows=None) -> list[dict]:
     """Per (result, mode) of one --stages JSON: each rank's routes received (routing summary), net s1, s2 and comb
     (median over repetitions, us), its own compute w = s1 + s2 and, given hot_rows (per rank, the expected rows of
-    its busiest expert), those too. Derived: the call (max-over-ranks unmarked median, us), max and mean of w, the
-    own Combine (the smallest comb: the last rank's, which waits for no one), imbalance = max w - mean w, and the
-    balanced call = call - imbalance (every rank's compute at the mean)."""
+    its busiest expert; or a dict of such lists by tokens_per_gpu, for a record of several token counts), those
+    too. Derived: the call (max-over-ranks unmarked median, us), max and mean of w, the own Combine (the smallest
+    comb: the last rank's, which waits for no one), imbalance = max w - mean w, and the balanced call = call -
+    imbalance (every rank's compute at the mean)."""
     out = []
     a = record.get("args", {})
     for r in record["results"]:
@@ -841,7 +850,9 @@ def stage_balance_runs(record: dict, hot_rows=None) -> list[dict]:
             imb = max(w) - sum(w) / n
             out.append(dict(layer=a.get("count_layer"), kind=a.get("count_kind"),
                             placement=Path(a["placement"]).name if a.get("placement") else "none",
-                            mode=mode, tokens=r["tokens_per_gpu"], routes=routes, hot=hot_rows, s1=s1, s2=s2, comb=comb,
+                            mode=mode, tokens=r["tokens_per_gpu"], routes=routes,
+                            hot=hot_rows.get(r["tokens_per_gpu"]) if isinstance(hot_rows, dict) else hot_rows,
+                            s1=s1, s2=s2, comb=comb,
                             w=w, call_us=call, w_max=max(w), w_mean=sum(w) / n, comb_own=min(comb), imbalance_us=imb,
                             balanced_us=call - imb, slowest=w.index(max(w))))
     return out
@@ -1011,9 +1022,6 @@ def stage_balance_main(argv) -> int:
         hot = None
         args = record.get("args", {})
         if counts is not None and args.get("count_layer") is not None:
-            if len(record["results"]) != 1:  # the busiest-expert rows are one token count's
-                ap.error(f"{path}: --counts reads records of one result (one --tokens-per-gpu), not "
-                         f"{len(record['results'])}")
             import torch
             L = args["count_layer"]
             share = (counts[L].double() / counts[L].sum()).tolist()
@@ -1023,9 +1031,10 @@ def stage_balance_main(argv) -> int:
             e = len(share)
             p2l = (torch.load(pl, weights_only=True)["physical_to_logical_map"][L].tolist() if pl else list(range(e)))
             ws = record.get("world_size", 8)
+            hot = {}  # the busiest-expert rows of each result's token count
             for r in record["results"]:
                 total = r["tokens_per_gpu"] * ws * record["profile"]["top_k"]
-                hot = rank_loads(share, p2l, len(p2l) // ws, total)[1]
+                hot[r["tokens_per_gpu"]] = rank_loads(share, p2l, len(p2l) // ws, total)[1]
         for run in stage_balance_runs(record, hot):
             runs.append(run)
             if run["hot"] and run["routes"]:
