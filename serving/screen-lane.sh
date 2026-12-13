@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# screen-lane.sh (--gpus SET | --gpu-count N) --jobs-dir DIR --lease-prefix NAME --toolkit TREE --amd-tracking TREE
+# screen-lane.sh (--gpus SET | --gpu-count N) --jobs-dir DIR --lease-prefix NAME --toolkit TREE [--amd-tracking TREE]
 #                [--locked-job PATH] [--cutoff-utc TIME] [--require-head REPO=COMMIT ...]
 #                [--deadline-utc TIME --wall JOB=SECONDS ... [--reserve SECONDS]]
 #                [--job-env JOB=VAR=VALUE ...] [--retry JOB=RETRY ...] [--stop-after-failure] JOB [JOB ...]
-# screen-lane.sh --in-lease --jobs-dir DIR --toolkit TREE --amd-tracking TREE [--cutoff-utc TIME]
+# screen-lane.sh --in-lease --jobs-dir DIR --toolkit TREE [--amd-tracking TREE] [--cutoff-utc TIME]
 #                [--require-head REPO=COMMIT ...] [--deadline-utc TIME --wall JOB=SECONDS ... [--reserve SECONDS]]
 #                [--job-env JOB=VAR=VALUE ...] [--retry JOB=RETRY ...] [--stop-after-failure] JOB [JOB ...]
 #
 # Run emitted amd-tracking server jobs (manage_server.py run ... --emit-job) in order, one lane: each JOB is
 # DIR/JOB.job and runs as
 #   HIP_VISIBLE_DEVICES=SET GPU_LEASE_NAME=NAME-JOB TOOLKIT_DIR=TREE \
-#     LOCKED DIR/JOB-rec <amd-tracking>/skills/inference_engine/benchmark/scripts/server-job.sh DIR/JOB.job DIR/JOB
+#     LOCKED DIR/JOB-rec TREE/serving/server-job.sh DIR/JOB.job DIR/JOB
 # (lease, lock policy and records: LOCKED, the caller's locked-job.sh, a project's thin wrapper of the toolkit's
-# board/leased-job.sh; fault watchdog and lease grace: server-job.sh), stdin from /dev/null, its output in
-# DIR/JOB.job.log. JOB may name a subdirectory (A/job).
+# board/leased-job.sh; fault watchdog, lease grace and stall dump: server-job.sh, the toolkit's port of amd-tracking's
+# skills/inference_engine/benchmark/scripts/server-job.sh in --toolkit TREE), stdin from /dev/null, its output in
+# DIR/JOB.job.log. JOB may name a subdirectory (A/job). --amd-tracking TREE is accepted and unused (the lane ran
+# amd-tracking's server-job.sh from it before the port; an emitted job carries its own AMD_TRACKING_ROOT).
 #   --gpus SET        every job on that fixed set (HIP_VISIBLE_DEVICES=SET, GPU_LEASE_COUNT unset)
 #   --gpu-count N     instead of --gpus: every job queues with GPU_LEASE_COUNT=N (1, 2, 4 or 8; HIP_VISIBLE_DEVICES
 #                     unset) for the first free aligned group of N GPUs; the set it was granted (the record
@@ -49,7 +51,7 @@
 #   --in-lease        the lane takes no lease: it runs inside the caller's one lease (started as
 #                       LOCKED REC screen-lane.sh --in-lease ...
 #                     with the caller's locked-job.sh), and every JOB runs as
-#                       TOOLKIT_DIR=TREE <amd-tracking>/.../server-job.sh DIR/JOB.job DIR/JOB
+#                       TOOLKIT_DIR=TREE TREE/serving/server-job.sh DIR/JOB.job DIR/JOB
 #                     on the caller's HIP_VISIBLE_DEVICES, with no locked-job.sh of its own (no nested lease), so no
 #                     other user can take the GPUs between two JOBs. It touches $GPU_LEASE_GRACE_FILE at the lane's
 #                     start and before and after each JOB (server-job.sh touches it while a server loads). It refuses
@@ -112,9 +114,9 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-server_job=$amdt/skills/inference_engine/benchmark/scripts/server-job.sh
+server_job=$toolkit/serving/server-job.sh
 if [ "$in_lease" -eq 1 ]; then
-  [ -n "$jobs" ] && [ -n "$toolkit" ] && [ -n "$amdt" ] && [ $# -ge 1 ] || usage
+  [ -n "$jobs" ] && [ -n "$toolkit" ] && [ $# -ge 1 ] || usage
   [ -z "$gpus$count" ] || die "--in-lease runs on the caller's lease (HIP_VISIBLE_DEVICES): no --gpus or --gpu-count"
   [ -z "$prefix" ] || die "--in-lease takes no lease of its own: no --lease-prefix"
   [ -z "$locked_option" ] || die "--in-lease runs no locked-job.sh (no nested lease): no --locked-job"
@@ -123,7 +125,7 @@ if [ "$in_lease" -eq 1 ]; then
   [ -f "$server_job" ] && [ -x "$server_job" ] || die "no executable $server_job"
   touch "$GPU_LEASE_GRACE_FILE" 2>/dev/null || die "cannot touch GPU_LEASE_GRACE_FILE $GPU_LEASE_GRACE_FILE"
 else
-[ -n "$jobs" ] && [ -n "$prefix" ] && [ -n "$toolkit" ] && [ -n "$amdt" ] && [ $# -ge 1 ] || usage
+[ -n "$jobs" ] && [ -n "$prefix" ] && [ -n "$toolkit" ] && [ $# -ge 1 ] || usage
 if [ -n "$gpus" ] && [ -n "$count" ]; then die "--gpus and --gpu-count exclude each other"; fi
 [ -n "$gpus" ] || [ -n "$count" ] || usage
 case $count in ''|1|2|4|8) ;; *) die "--gpu-count must be 1, 2, 4 or 8, got $count" ;; esac

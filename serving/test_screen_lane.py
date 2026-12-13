@@ -4,7 +4,7 @@
   python3 -m unittest test_screen_lane.py
 
 Lane: one lease per JOB, each JOB under a fake locked-job.sh (leases nothing, writes the record's gpus file)
-and a fake amd-tracking server-job.sh, with fake gpu-lease and amd-smi snapshot commands (SCREEN_LANE_GPU_LEASE,
+and a fake serving/server-job.sh in the --toolkit tree, with fake gpu-lease and amd-smi snapshot commands (SCREEN_LANE_GPU_LEASE,
 SCREEN_LANE_AMD_SMI) and a scratch git repository for --require-head.
 
 InLease: --in-lease, the lane run inside the caller's one lease. Every fake records its calls in one file: the
@@ -84,8 +84,9 @@ class _LaneCase(unittest.TestCase):
         self.jobs.mkdir()
         self.calls = d / "calls.txt"
         self.locked = _exe(d / "locked-job.sh", FAKE_LOCKED)
-        self.amdt = d / "amdt"
-        self.server_job = _exe(self.amdt / "skills/inference_engine/benchmark/scripts/server-job.sh", FAKE_SERVER_JOB)
+        self.amdt = d / "amdt"  # --amd-tracking: accepted, unused (the lane runs the toolkit's server-job.sh)
+        self.toolkit = d / "toolkit"
+        self.server_job = _exe(self.toolkit / "serving/server-job.sh", FAKE_SERVER_JOB)
         self.snap = {"SCREEN_LANE_GPU_LEASE": str(_exe(d / "gpu-lease", FAKE_LEASE)),
                      "SCREEN_LANE_AMD_SMI": str(_exe(d / "amd-smi", FAKE_SMI))}
         stub = d / "stub-bin"  # nothing of the host's: gpu-lease, amd-smi, locked-job.sh on PATH are the fakes
@@ -129,7 +130,7 @@ class Lane(_LaneCase):
 
     def lane(self, *argv, cutoff=None, gpus=("--gpus", "4,5"), env=None, locked_env=True):
         cmd = ["bash", str(LANE), *gpus, "--jobs-dir", str(self.jobs),
-               "--lease-prefix", "test", "--toolkit", "/toolkit", "--amd-tracking", str(self.amdt)]
+               "--lease-prefix", "test", "--toolkit", str(self.toolkit)]
         if cutoff:
             cmd += ["--cutoff-utc", cutoff]
         e = self.base_env()
@@ -147,11 +148,14 @@ class Lane(_LaneCase):
                           "lane done: ran=3 failed=1 skipped=0"])
         self.assertIn("start a lease=test-a", log)
         self.assertEqual((self.jobs / "a-rec/env.txt").read_text().strip(),
-                         "HIP_VISIBLE_DEVICES=4,5 GPU_LEASE_NAME=test-a TOOLKIT_DIR=/toolkit")
+                         f"HIP_VISIBLE_DEVICES=4,5 GPU_LEASE_NAME=test-a TOOLKIT_DIR={self.toolkit}")
         self.assertEqual((self.jobs / "b.job.log").read_text().strip(), "ran-b")
         self.assertTrue((self.jobs / "c").is_dir() and (self.jobs / "c.meminfo-before.txt").read_text().startswith("Mem"))
         self.assertEqual(p.stdout, log)
         self.assertEqual(len([c for c in self.call_lines() if c.startswith("locked-job.sh ")]), 3)
+        # each job runs under the toolkit's server-job.sh (--toolkit TREE/serving/), not amd-tracking's
+        self.assertEqual([c.split()[2] for c in self.call_lines() if c.startswith("locked-job.sh ")],
+                         [str(self.server_job)] * 3)
 
     def test_later_job_after_cutoff_is_skipped_first_always_runs(self):
         p = self.lane("a", "b", "c", cutoff="@%d" % (time.time() + 1))
@@ -250,7 +254,7 @@ class InLease(_LaneCase):
         self.grace = self.d / "lease-grace"
 
     def lane(self, *argv, env=None, drop=()):
-        cmd = ["bash", str(LANE), "--in-lease", "--jobs-dir", str(self.jobs), "--toolkit", "/toolkit",
+        cmd = ["bash", str(LANE), "--in-lease", "--jobs-dir", str(self.jobs), "--toolkit", str(self.toolkit),
                "--amd-tracking", str(self.amdt)]
         e = self.base_env()
         # the caller's lease, as locked-job.sh sets it; a locked-job.sh a nested lease would find
@@ -283,7 +287,7 @@ class InLease(_LaneCase):
         # each job ran once, in order, on the caller's GPUs, with the grace file touched after the before-snapshot
         self.assertEqual([c for c in calls if c.startswith("server-job.sh ")],
                          [f"server-job.sh {self.jobs}/{j}.job grace=yes HIP_VISIBLE_DEVICES=0,1,2,3 "
-                          f"TOOLKIT_DIR=/toolkit" for j in "abc"])
+                          f"TOOLKIT_DIR={self.toolkit}" for j in "abc"])
         # the server job removed the grace file: every after-snapshot saw it touched again
         self.assertEqual([c for c in calls if ".amdsmi-after.txt" in c],
                          [f"amd-smi process {j}.amdsmi-after.txt grace=yes" for j in "abc"])

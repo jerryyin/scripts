@@ -188,8 +188,9 @@ profiling/
   `PROF_WRAP_MODE=att` makes it `prof.sh att <launcher> ARGS...` instead, an ATT capture of a serving
   process selected by the `ATT_*` variables below, into `ATT_OUT_BASE`, which this mode requires (exit 2
   without it; any other `PROF_WRAP_MODE` exits 2 too). rocprofv3 decodes each process's trace as that
-  process exits, so the server's stop must leave it the time (amd-tracking `server-job.sh` sends SIGTERM
-  to the group and SIGKILL after `SERVER_JOB_KILL_WAIT`, 40 s by default). rocprofv3
+  process exits, so the server's stop must leave it the time (`serving/server-job.sh` sends SIGTERM
+  to the group and SIGKILL after `SERVER_JOB_KILL_WAIT`, 40 s by default; its stall stop first sends each rank
+  SIGTERM, then SIGINT, and waits up to `SERVER_JOB_FINALIZE_WAIT`, 60 s, for the ranks to finalize). rocprofv3
   attach mode (`--attach PID`) does not work on a TokenSpeed rank: the scheduler process has no
   `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
   Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus
