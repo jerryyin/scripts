@@ -125,6 +125,12 @@ that step together), "step_shape_derived" (e.g. computed prefill tokens) and rul
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
 wait for it, and what the last arriver did longer since its previous collective (by part, kernel and GPU idle).
+--launch-overlap SYMBOL_REGEX=OTHER_REGEX (with --trace; repeatable) gives instead, per step type and symbol, the
+launches matching SYMBOL_REGEX against what ran beside them on the GPU's other lanes (stream and hardware queue):
+duration percentiles, alone and overlapped us, the beside kernels, whether each launch started behind a running
+OTHER launch, and the race lead to the nearest OTHER launch (launch_overlap, LAUNCH_OVERLAP_RULE; e.g. an mHC reduce on
+the HC stream that cannot get a CU while a persistent MegaMoEStage1 holds them); --launch-overlap-part PART keeps the
+launches booked to PART, --launch-overlap-split REGEX splits them by whether their step holds a matching kernel.
 --part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
 kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
 expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
@@ -736,10 +742,11 @@ def _trace_pid(path, row=None):
 
 def load_rocprof(paths):
     """Kernels of rocprofv3 kernel-trace CSVs (a .gz one read as such) grouped by GPU agent: {agent: [dict(start, end,
-    kernel, grid_x, grid_wg, wg_x, wg_y, wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream, corr,
-    pid)]} sorted by start (ns, the trace clock); grid_wg is the workgroups of the launch, wg_x / wg_y its workgroups
-    along x and y; the LDS is the trace's static size (analyze_trace.py LDS_RULE); corr (Correlation_Id, 0 when
-    absent) and pid (_trace_pid) join a kernel to the HIP API call that launched it (--host-gaps)."""
+    kernel, grid_x, grid_wg, wg_x, wg_y, wg_size, vgpr, accum_vgpr, lds_static_bytes, scratch_bytes, stream, queue,
+    corr, pid)]} sorted by start (ns, the trace clock); grid_wg is the workgroups of the launch, wg_x / wg_y its
+    workgroups along x and y; the LDS is the trace's static size (analyze_trace.py LDS_RULE); queue is the Queue_Id
+    ("" when absent; --launch-overlap's lane); corr (Correlation_Id, 0 when absent) and pid (_trace_pid) join a kernel
+    to the HIP API call that launched it (--host-gaps)."""
     by = defaultdict(list)
     for path in paths:
         fpid = _trace_pid(path)
@@ -755,7 +762,7 @@ def load_rocprof(paths):
                     wg_size=wx * wy * wz,
                     vgpr=int(r.get("VGPR_Count") or 0), accum_vgpr=int(r.get("Accum_VGPR_Count") or 0),
                     lds_static_bytes=int(r.get("LDS_Block_Size") or 0), scratch_bytes=int(r.get("Scratch_Size") or 0),
-                    stream=r.get("Stream_Id", ""), corr=int(r.get("Correlation_Id") or 0),
+                    stream=r.get("Stream_Id", ""), queue=r.get("Queue_Id", ""), corr=int(r.get("Correlation_Id") or 0),
                     pid=str(r["Process_Id"]) if r.get("Process_Id") else fpid))
     for k in by.values():
         k.sort(key=lambda x: x["start"])
@@ -3858,6 +3865,197 @@ def part_overlap_markdown(po):
     return L
 
 
+# --launch-overlap: one symbol's launches against what ran beside them on the GPU's other streams (e.g. a launch forked
+# onto a side stream that cannot get a CU while a persistent MoE launch holds them all)
+def _short(name, n=70):
+    """A kernel name cut to its first n characters (a C++ template's argument list dropped)."""
+    name = name.split("(")[0] if name.startswith("void ") else name
+    return name if len(name) <= n else name[:n] + "~"
+
+
+def _pctl(xs, q):
+    """The q-quantile (0..1) of xs by linear interpolation (None when empty)."""
+    if not xs:
+        return None
+    xs = sorted(xs)
+    f = q * (len(xs) - 1)
+    i = int(f)
+    return xs[i] if i + 1 >= len(xs) else xs[i] + (xs[i + 1] - xs[i]) * (f - i)
+
+
+def _lane(k):
+    """A kernel's lane: its (Stream_Id, Queue_Id); a captured graph's branches replay on one stream but other queues."""
+    return (k["stream"], k.get("queue", ""))
+
+
+def _other_stream_index(win):
+    """{lane: (kernels sorted by start, their starts, the longest duration)} of one window's kernels (_lane)."""
+    by = defaultdict(list)
+    for k in win:
+        by[_lane(k)].append(k)
+    out = {}
+    for st, ks in by.items():
+        ks.sort(key=lambda k: k["start"])
+        out[st] = (ks, [k["start"] for k in ks], max(k["end"] - k["start"] for k in ks))
+    return out
+
+
+def _beside(idx, k):
+    """The kernels of lanes other than k's that intersect k's [start, end] (LAUNCH_OVERLAP_RULE)."""
+    out = []
+    for st, (ks, starts, longest) in idx.items():
+        if st == _lane(k):
+            continue
+        j = bisect.bisect_left(starts, k["end"])
+        i = bisect.bisect_left(starts, k["start"] - longest)
+        out += [o for o in ks[i:j] if o["end"] > k["start"]]
+    return out
+
+
+LAUNCH_OVERLAP_RULE = (
+    "A launch's 'beside' kernels are those of its GPU's other lanes (rocprofv3 Stream_Id and Queue_Id: a captured "
+    "graph's branches replay on one stream but on other hardware queues) whose [start, end] intersects "
+    "its own; 'overlapped us' is the union of those intersections and 'alone us' the rest of its duration. Against the "
+    "OTHER regex a launch is 'behind OTHER' when an OTHER launch on another stream had started before it and was still "
+    "running at its start, 'OTHER starts during' when one began inside it and none was running at its start, else 'no "
+    "OTHER'; 'after OTHER ends' is the launch's end minus the last end of the OTHER launches beside it (a launch that "
+    "could not get a CU until OTHER left ends a few us after it). The race lead is the start of the OTHER launch on "
+    "another lane whose start is nearest the launch's (within the reach, 2,000 us by default) minus the launch's start: "
+    "at or below 0 OTHER started first. --launch-overlap-split REGEX splits the launches by whether their step holds a "
+    "kernel matching REGEX.")
+
+
+def _nearest_other_lead(idx, k, orx, reach_ns):
+    """OTHER's start minus k's start (ns) for the launch matching orx on another lane whose start is nearest k's,
+    within reach_ns either way; None when there is none (LAUNCH_OVERLAP_RULE's race lead)."""
+    best = None
+    for st, (ks, starts, _longest) in idx.items():
+        if st == _lane(k):
+            continue
+        i = bisect.bisect_left(starts, k["start"] - reach_ns)
+        j = bisect.bisect_right(starts, k["start"] + reach_ns)
+        for o in ks[i:j]:
+            if orx.search(o["kernel"]):
+                d = o["start"] - k["start"]
+                if best is None or abs(d) < abs(best):
+                    best = d
+    return best
+
+
+def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, window_gap_s=1.0, min_steps=3,
+                   windows=None, top=8, reach_us=2000.0):
+    """--launch-overlap SYMBOL_REGEX=OTHER_REGEX, one or more (with --trace; LAUNCH_OVERLAP_RULE): per item, step type, symbol
+    (and --launch-overlap-split class) the launches of the symbols matching SYMBOL_REGEX (only those the parts file
+    books to `part` when given): launches per rank-step, duration mean and p10/p50/p90, alone and overlapped us, the
+    beside kernels by symbol (us per launch), the classes against OTHER_REGEX (launches, mean duration, mean us after
+    OTHER ends), the workgroups and streams, and per rank (launches, mean duration, behind-OTHER share)."""
+    per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-overlap", windows)
+    comp = [(sym, oth, re.compile(sym), re.compile(oth)) for sym, oth in items]
+    srx = re.compile(split_rx) if split_rx else None
+    steps = defaultdict(int)
+    acc = {}
+    for agent, _wi, win, _st, ss in per:
+        idx = _other_stream_index(win)
+        for st in ss:
+            t = st["joint_type"]
+            steps[t] += 1
+            cls_split = None
+            if srx is not None:
+                cls_split = "with split" if any(srx.search(k["kernel"]) for k in st["ks"]) else "without split"
+            for k, r in zip(st["ks"], st["rows"]):
+                for sym, oth, rx, orx in comp:
+                    if not rx.search(k["kernel"]) or (part is not None and r.get("part") != part):
+                        continue
+                    key = (sym, oth, t, k["kernel"], cls_split)
+                    a = acc.setdefault(key, dict(durs=[], alone=0.0, beside=defaultdict(float), cls=defaultdict(
+                        lambda: [0, 0.0, 0.0]), wg=defaultdict(int), streams=defaultdict(int),
+                        rank=defaultdict(lambda: [0, 0.0, 0]), leads=[]))
+                    lead = _nearest_other_lead(idx, k, orx, reach_us * 1e3)
+                    if lead is not None:
+                        a["leads"].append(lead / 1e3)
+                    d = (k["end"] - k["start"]) / 1e3
+                    bes = _beside(idx, k)
+                    iv = union_intervals((max(o["start"], k["start"]), min(o["end"], k["end"])) for o in bes)
+                    ov = sum(e - s for s, e in iv) / 1e3
+                    for o in bes:
+                        a["beside"][o["kernel"]] += (min(o["end"], k["end"]) - max(o["start"], k["start"])) / 1e3
+                    om = [o for o in bes if orx.search(o["kernel"])]
+                    if any(o["start"] <= k["start"] < o["end"] for o in om):
+                        c = "behind OTHER"
+                    elif om:
+                        c = "OTHER starts during"
+                    else:
+                        c = "no OTHER"
+                    cc = a["cls"][c]
+                    cc[0] += 1
+                    cc[1] += d
+                    if om:
+                        cc[2] += (k["end"] - max(o["end"] for o in om)) / 1e3
+                    a["durs"].append(d)
+                    a["alone"] += d - ov
+                    a["wg"][k["grid_wg"]] += 1
+                    a["streams"]["/".join(_lane(k))] += 1
+                    rk = a["rank"][agent]
+                    rk[0] += 1
+                    rk[1] += d
+                    rk[2] += c == "behind OTHER"
+    rows = []
+    for (sym, oth, t, kern, cs), a in sorted(acc.items(), key=lambda x: (x[0][0], x[0][2], -sum(x[1]["durs"]))):
+        n = len(a["durs"])
+        tot = sum(a["durs"])
+        rows.append(dict(
+            symbol_regex=sym, other_regex=oth, step_type=t, kernel=kern, split=cs, rank_steps=steps[t], launches=n,
+            per_rank_step=n / steps[t], total_ms=tot / 1e3, mean_us=tot / n, p10_us=_pctl(a["durs"], 0.1),
+            p50_us=_pctl(a["durs"], 0.5), p90_us=_pctl(a["durs"], 0.9), alone_us=a["alone"] / n,
+            overlapped_us=(tot - a["alone"]) / n,
+            beside_us_per_launch={b: v / n for b, v in sorted(a["beside"].items(), key=lambda x: -x[1])[:top]},
+            classes={c: dict(launches=v[0], mean_us=v[1] / v[0], after_other_end_us=v[2] / v[0])
+                     for c, v in sorted(a["cls"].items())},
+            lead_launches=len(a["leads"]), lead_before_share=(sum(x <= 0 for x in a["leads"]) / len(a["leads"])
+                                                              if a["leads"] else None),
+            lead_us_p10_p25_p50_p75_p90=[_pctl(a["leads"], q) for q in (0.1, 0.25, 0.5, 0.75, 0.9)],
+            workgroups=dict(sorted(a["wg"].items(), key=lambda x: -x[1])[:4]), streams=dict(a["streams"]),
+            per_rank={r: dict(launches=v[0], mean_us=v[1] / v[0], behind_share=v[2] / v[0])
+                      for r, v in sorted(a["rank"].items())}))
+    return dict(rule=LAUNCH_OVERLAP_RULE, part=part, split=split_rx, steps=dict(steps), rows=rows, reach_us=reach_us)
+
+
+def launch_overlap_markdown(res, min_ms=0.0):
+    L = [f"Launch overlap ({res['rule']})", "", f"rank-steps by type: {json.dumps(res['steps'], sort_keys=True)}"
+         + (f"; launches booked to part `{res['part']}` only" if res["part"] else "")
+         + (f"; split by a step kernel matching `{res['split']}`" if res["split"] else ""), "",
+         "| symbols / OTHER | step type | kernel | split | launches | per rank-step | total ms | mean us | p10/p50/p90 us "
+         "| alone us | overlapped us | workgroups (launches) | stream/queue |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    keep = [r for r in res["rows"] if r["total_ms"] >= min_ms]
+    for r in keep:
+        L.append(f"| `{r['symbol_regex']}` / `{r['other_regex']}` | {r['step_type']} | `{_short(r['kernel'])}` | "
+                 f"{r['split'] or '-'} | {r['launches']} | {r['per_rank_step']:.3f} | {r['total_ms']:.1f} | "
+                 f"{r['mean_us']:.1f} | {r['p10_us']:.1f}/{r['p50_us']:.1f}/{r['p90_us']:.1f} | {r['alone_us']:.1f} | "
+                 f"{r['overlapped_us']:.1f} | {json.dumps(r['workgroups'])} | {json.dumps(r['streams'], sort_keys=True)} |")
+    L += ["", "Classes against OTHER (launches, mean us, mean us after the OTHER launches beside it end) and the beside "
+          "kernels (us per launch):", ""]
+    for r in keep:
+        cl = "; ".join(f"{c}: {v['launches']}, {v['mean_us']:.1f}, {v['after_other_end_us']:.1f}"
+                       for c, v in r["classes"].items())
+        bs = "; ".join(f"`{_short(b)}` {v:.1f}" for b, v in r["beside_us_per_launch"].items())
+        L.append(f"- {r['step_type']} `{_short(r['kernel'])}` {r['split'] or ''}: {cl}. Beside: {bs or '-'}")
+    L += ["", f"Race lead: the nearest OTHER launch's start minus the launch's start (us; within {res['reach_us']:.0f} us "
+          "either way, any other lane): launches with one, the share where OTHER started first (lead <= 0), and "
+          "p10/p25/p50/p75/p90:", ""]
+    for r in keep:
+        q = r["lead_us_p10_p25_p50_p75_p90"]
+        sh = "-" if r["lead_before_share"] is None else f"{r['lead_before_share']:.3f}"
+        qs = "-" if q[0] is None else "/".join(f"{x:.1f}" for x in q)
+        L.append(f"- {r['step_type']} `{_short(r['kernel'])}` {r['split'] or ''} against `{r['other_regex']}`: "
+                 f"{r['lead_launches']}, {sh}, {qs}")
+    L += ["", "Per rank (launches, mean us, behind-OTHER share):", ""]
+    for r in keep:
+        pr = "; ".join(f"{a}: {v['launches']}, {v['mean_us']:.1f}, {v['behind_share']:.3f}"
+                       for a, v in r["per_rank"].items())
+        L.append(f"- {r['step_type']} `{_short(r['kernel'])}` {r['split'] or ''}: {pr}")
+    return L
+
+
 # --host-gaps: what each rank's host was doing while its GPU sat idle (rocprofv3 --hip-runtime-trace and --marker-trace
 # beside the kernel trace). A gap is host-late when the kernel that ends it was enqueued (its launch call returned)
 # after the GPU went idle; else the kernel was already queued and the GPU waited on the device side (a stream wait, a
@@ -4290,6 +4488,15 @@ def main():
                     help="--trace: instead of the parts tables, how much of PART's kernel time runs concurrently with "
                     "kernels matching KERNEL_REGEX on the same GPU, per step type, with both kernels' streams "
                     "(part_overlap; e.g. 'shared expert=^MegaMoE'; --aggregate-windows picks windows)")
+    ap.add_argument("--launch-overlap", action="append", metavar="SYMBOL_REGEX=OTHER_REGEX",
+                    help="--trace: instead of the parts tables, the launches of the symbols matching SYMBOL_REGEX per "
+                    "step type against the kernels on the GPU's other streams beside them, classed against OTHER_REGEX "
+                    "(launch_overlap, LAUNCH_OVERLAP_RULE; repeatable; --aggregate-windows picks windows)")
+    ap.add_argument("--launch-overlap-part", metavar="PART",
+                    help="--launch-overlap: only the launches the parts file books to PART")
+    ap.add_argument("--launch-overlap-split", metavar="REGEX",
+                    help="--launch-overlap: split the launches by whether their step holds a kernel matching REGEX")
+    ap.add_argument("--launch-overlap-json", metavar="FILE", help="--launch-overlap: the result as JSON")
     ap.add_argument("--host-gaps", nargs="+", metavar="CSV",
                     help="--trace: instead of the parts tables, the GPU-idle gaps of every step and what each rank's host "
                     "did meanwhile, from these rocprofv3 --hip-runtime-trace / --marker-trace CSVs of the same processes "
@@ -4482,6 +4689,18 @@ def main():
         wins = window_set(a.aggregate_windows)
         pa, rx = a.part_overlap.split("=", 1)
         print("\n".join(part_overlap_markdown(part_overlap(a.trace, spec, pa, rx, a.anchor, a.window_gap, a.min_steps, wins))))
+        return
+    if a.trace and a.launch_overlap:
+        if not a.parts:
+            ap.error("--launch-overlap needs --parts")
+        items = [tuple(x.split("=", 1)) for x in a.launch_overlap]
+        if any(len(i) != 2 for i in items):
+            ap.error("--launch-overlap takes SYMBOL_REGEX=OTHER_REGEX")
+        res = launch_overlap(a.trace, spec, items, a.launch_overlap_part, a.launch_overlap_split, a.anchor,
+                             a.window_gap, a.min_steps, window_set(a.aggregate_windows))
+        if a.launch_overlap_json:
+            json.dump(res, open(a.launch_overlap_json, "w"), indent=1)
+        print("\n".join(launch_overlap_markdown(res)))
         return
     if a.trace and a.host_gaps:
         if not a.parts:
