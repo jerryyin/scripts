@@ -618,3 +618,36 @@ def test_pipelined_dispatch_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " pipelined_dispatch=True " in done.stdout
     assert "MegaMoEStage1" in (tmp_path / "pd.s").read_text()
+
+
+def test_compute_inter_applies_to_stage1_and_stage2_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--compute-inter", "2304", "--kernel"]
+    for kernel in ("combine", "combine_residual", "trace_ping", "mxfp8_decode --mnk 6,5120,4096"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + kernel.split())
+        assert f"--compute-inter applies to the stage1 and stage2 kernels only, not {kernel.split()[0]}" in \
+            capsys.readouterr().err
+    for bad in ("2300", "256"):
+        with pytest.raises(SystemExit):
+            pcc.main(["compile", "--ts-src", str(tmp_path), "--compute-inter", bad, "--kernel", "stage1"])
+        assert "--compute-inter must be a multiple of 256, at least 512" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "logical-intermediate kernels")
+def test_compute_inter_compiles_on_the_tree_given(tmp_path):
+    """--compute-inter 2304 on stage2 at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under
+    board/no-gpu/no-gpu-run: a tree whose Kernels takes compute_inter compiles it (the info line says so); a tree
+    without it is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "stage2", "--ep", "8", "--compute-inter", "2304",
+                           "--asm-out", str(tmp_path / "li.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if "has no TOKENSPEED_PETIT_LOGICAL_INTER" in done.stderr:
+        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_LOGICAL_INTER")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " compute_inter=2304 " in done.stdout
+    assert "MegaMoEStage2" in (tmp_path / "li.s").read_text()

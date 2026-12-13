@@ -108,7 +108,11 @@ the workspace `_megamoe_config` sizes at `--ep 4|8` (default 4) and per-rank cap
 1024), and stage 1 (also its `stage1_*` variants) with the tile `--stage1-tile m32|m64w4|m64w8` (default `m32`; `Kernels`' 64-row tile with 4 or
 8 warps) and, with `--pipelined-dispatch`, the dispatch of `TOKENSPEED_PETIT_PIPELINED_DISPATCH`
 (`Kernels(pipelined_dispatch=True)`; a tree without it is refused, and the other kernels refuse the flag; tests
-`test_pipelined_dispatch_applies_to_stage1_kernels_only`, `test_pipelined_dispatch_compiles_on_the_tree_given`), each
+`test_pipelined_dispatch_applies_to_stage1_kernels_only`, `test_pipelined_dispatch_compiles_on_the_tree_given`), and
+stage 1 and stage 2 (also their `stage1_*` / `stage2_*` variants), with `--compute-inter N`, computing only the first N
+intermediate columns as `TOKENSPEED_PETIT_LOGICAL_INTER` does (`Kernels(compute_inter=N)`, N a multiple of 256 from 512;
+a tree without it is refused, and the other kernels refuse the flag; tests
+`test_compute_inter_applies_to_stage1_and_stage2_kernels_only`, `test_compute_inter_compiles_on_the_tree_given`), each
 printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
