@@ -25,6 +25,10 @@
 #   DEST/server.stdout.log server.stderr.log client-<i>.stdout.log client-<i>.stderr.log
 #   DEST/otlp-traces.jsonl otlp-sink.json otlp-sink.log  the job's OTLP spans, the sink's counters and log
 #                                                    (manage_server.py run --otlp-sink), when the run has them
+#   DEST/smoke/smoke.json DEST/routing.txt           the start's smoke completion (the client named smoke) and
+#                                                    the gateway's routing counters (a routing_probe.sh client
+#                                                    step), when the run has them: a start check re-judges the
+#                                                    kept point from them (check_start.py reads both)
 #   DEST/load-window/{verdict,window}.json           load-window admission verdict, and its samples
 #                                                    as samples.jsonl.gz (gzip -n)
 #   DEST/measure/<MEASURE>/                          measurement record and admission verdict files; the
@@ -174,6 +178,9 @@ done
 for f in otlp-traces.jsonl otlp-sink.json otlp-sink.log; do
   [ ! -f "$run/$f" ] || cp -p "$run/$f" "$dest/"
 done
+# the start's smoke completion and routing counters, which a start check reads: only a run with those clients has them
+[ ! -f "$run/smoke/smoke.json" ] || { mkdir -p "$dest/smoke" && cp -p "$run/smoke/smoke.json" "$dest/smoke/"; }
+[ ! -f "$run/routing.txt" ] || cp -p "$run/routing.txt" "$dest/"
 for f in verdict.json window.json; do copy "$run/load-window/$f" "$dest/load-window"; done
 keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gzipped, when present
   if [ -f "$1/samples.jsonl" ]; then

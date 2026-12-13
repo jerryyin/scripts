@@ -510,6 +510,35 @@ class KeepPointEmitRecord(unittest.TestCase):
                 self.assertEqual((root / "traced" / file).read_text(), text)
                 self.assertIn(f"./{file}", sums)
 
+    def test_the_smoke_completion_and_routing_counters_are_kept_when_the_run_has_them(self):
+        """smoke/smoke.json (the smoke client's completion) and routing.txt (a routing probe client step) are kept
+        under the same names and summed, so a start check can re-judge the kept point; a run without them keeps
+        what it kept before, with no warning about them, and an EvalScope point keeps them alike."""
+        with scratch() as root:
+            run, rec = self.complete_run(root)
+            plain = self.keep(str(run), str(rec), "agentic-c64", str(root / "plain"))
+            self.assertNotIn("smoke", plain.stderr)
+            self.assertNotIn("routing", plain.stderr)
+            self.assertFalse((root / "plain" / "smoke").exists() or (root / "plain" / "routing.txt").exists())
+            files = {"smoke/smoke.json": '{"choices": [{"text": " Paris"}]}',
+                     "routing.txt": 'smg_worker_selection_total{policy="consistent_hashing"} 2640\n'}
+            for file, text in files.items():
+                (run / file).parent.mkdir(parents=True, exist_ok=True)
+                (run / file).write_text(text)
+            kept = self.keep(str(run), str(rec), "agentic-c64", str(root / "started"))
+            sums = (root / "started" / "SHA256SUMS").read_text()
+            self.assertEqual(len(sums.splitlines()), len((root / "plain" / "SHA256SUMS").read_text().splitlines()) + 2)
+            self.assertIn(f"{len(sums.splitlines())} files", kept.stdout)
+            for file, text in files.items():
+                self.assertEqual((root / "started" / file).read_text(), text)
+                self.assertIn(f"./{file}", sums)
+            (run / "gsm8k-1").mkdir()
+            (run / "measure" / "gsm8k-1").mkdir(parents=True)
+            (run / "measure" / "gsm8k-1" / "record.json").write_text("{}")
+            self.keep("--eval", str(run), str(rec), "gsm8k-1", str(root / "eval"))
+            for file, text in files.items():
+                self.assertEqual((root / "eval" / file).read_text(), text)
+
     def test_named_emit_json_kept_as_named_and_no_record_warns(self):
         with scratch() as root:
             run, rec = self.complete_run(root)
