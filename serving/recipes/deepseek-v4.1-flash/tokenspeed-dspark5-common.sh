@@ -91,7 +91,8 @@
 #                          [1, num_speculative_tokens + 1] = [1, 6] (server_args.py
 #                          --synthetic-acceptance-length, sampling/backends/base.py). Benchmark only:
 #                          the generated text is not valid output.
-#   RECIPE_SESSION_AFFINITY off (default) | correlation-id -> --policy consistent_hashing in place of
+#   RECIPE_SESSION_AFFINITY off (default) | correlation-id | correlation-id-min-load |
+#                          correlation-id-p2c-tokens; correlation-id -> --policy consistent_hashing in place of
 #                          round_robin, and --routing-key-headers x-correlation-id after it: the SMG
 #                          gateway keys every request carrying the same X-Correlation-ID to one
 #                          attention-DP rank (its consistent-hash ring owner), so later turns of one
@@ -110,6 +111,19 @@
 #                          SMG through cli/_argsplit.py's gateway fall-through (`smg launch --help`).
 #                          Refused without attention DP (--data-parallel-size > 1): one rank has nothing
 #                          to keep. Off keeps round_robin, which spreads requests evenly over the ranks.
+#                          correlation-id-min-load -> --policy manual --routing-key-headers x-correlation-id
+#                          --assignment-mode min_load --disable-worker-overload-protection: the same key
+#                          pins a session, but a new key goes to the rank with the fewest requests in
+#                          flight (SMG's assignment mode) instead of its ring owner, so the ranks' decode
+#                          rows follow load, not the hash; overload protection off keeps every pin (SMG
+#                          drops a manual or override pin once a rank queues
+#                          --worker-overload-waiting-requests, 8 by default, and DP8 ranks queue more).
+#                          correlation-id-p2c-tokens -> --policy power_of_two --power-of-two-load-metric
+#                          resident_tokens:1024 --routing-key-headers x-correlation-id --routing-key-override
+#                          --assignment-mode delegate --disable-worker-overload-protection: SMG's sticky-session
+#                          override pins every key, and a new key goes where power_of_two sends it: the one
+#                          of two ranks holding fewer resident context tokens (plus 1,024 a request), so the
+#                          placement follows the ranks' decode context, not their request count.
 #   Scheduler variants (how a prompt's prefill rounds share the engine with running decodes; every
 #   layout applies them identically, after its layout flags, inserted after --chunked-prefill-size's
 #   value). Each is an engine ServerArgs flag (server_args.py add_cli_args), so `ts serve` routes it to
@@ -948,7 +962,22 @@ recipe_apply_agentic_variant() {
       recipe_insert_after --policy --routing-key-headers x-correlation-id
       RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
       ;;
-    *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off or correlation-id" ;;
+    correlation-id-min-load | correlation-id-p2c-tokens)
+      (($(recipe_dp_size) > 1)) ||
+        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: keeps a session on one attention-DP rank; this layout has no --data-parallel-size > 1"
+      if [[ "${affinity}" == correlation-id-min-load ]]; then
+        recipe_set --policy manual
+        recipe_insert_after --policy --routing-key-headers x-correlation-id --assignment-mode min_load \
+          --disable-worker-overload-protection
+      else
+        recipe_set --policy power_of_two
+        recipe_insert_after --policy --power-of-two-load-metric resident_tokens:1024 \
+          --routing-key-headers x-correlation-id --routing-key-override --assignment-mode delegate \
+          --disable-worker-overload-protection
+      fi
+      RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
+      ;;
+    *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off, correlation-id, correlation-id-min-load or correlation-id-p2c-tokens" ;;
   esac
 }
 

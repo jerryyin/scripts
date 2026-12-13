@@ -196,6 +196,32 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                 expected[at:at + 1] = ["consistent_hashing", "--routing-key-headers", "x-correlation-id"]
                 self.assertEqual(record(print_argv(PORT / name, env))["argv"], expected)
 
+    def test_session_affinity_min_load_pins_new_keys_by_load(self) -> None:
+        """RECIPE_SESSION_AFFINITY=correlation-id-min-load gives --policy manual keyed on X-Correlation-ID with
+        --assignment-mode min_load and overload protection off; correlation-id-p2c-tokens pins keys with
+        --routing-key-override over power_of_two on resident tokens (delegate); a layout without attention DP refuses
+        both."""
+        tails = {"correlation-id-min-load": ["manual", "--routing-key-headers", "x-correlation-id", "--assignment-mode",
+                                             "min_load", "--disable-worker-overload-protection"],
+                 "correlation-id-p2c-tokens": ["power_of_two", "--power-of-two-load-metric", "resident_tokens:1024",
+                                               "--routing-key-headers", "x-correlation-id", "--routing-key-override",
+                                               "--assignment-mode", "delegate", "--disable-worker-overload-protection"]}
+        for layout in LAYOUTS:
+            name = f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(PORT / name, {}))
+            at = base["argv"].index("--policy") + 1
+            for value, tail in tails.items():
+                env = {"RECIPE_SESSION_AFFINITY": value}
+                if base["variant"]["data_parallel_size"] == 1:
+                    assert_refused(self, PORT / name, env, "no --data-parallel-size > 1")
+                    continue
+                with self.subTest(layout=layout, value=value):
+                    expected = list(base["argv"])
+                    expected[at:at + 1] = tail
+                    got = record(print_argv(PORT / name, env))
+                    self.assertEqual(got["argv"], expected)
+                    self.assertIn(f"session_affinity={value}", got["variant_id"])
+
     def test_each_knob_adds_its_flags_at_its_anchor_only_when_set(self) -> None:
         """Off (unset or the default word) adds nothing; set, each knob adds exactly its flags at its anchor, named in
         variant and variant_id (the endpoint URL and the dist-init address in variant only)."""
