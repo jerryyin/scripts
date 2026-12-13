@@ -528,6 +528,71 @@ def test_petit_ep_layers(tmp_path):
     assert "all-reduce/communication" not in by and "other" not in by
 
 
+# the same layer with Petit's fused stage 2 (TOKENSPEED_PETIT_FUSED_STAGE2, with TOKENSPEED_PETIT_DIRECT_ROUTES and
+# TOKENSPEED_PETIT_FUSED_QUANT): no preparation launches, stage 2 inside the stage-1 launch MegaMoEStage12, then Combine
+EP12_LAYER = (LAYER[:10] + LAYER[11:17] + [LAYER[17], LAYER[18], "MegaMoEStage12", "MegaMoECombineResidual"]
+              + LAYER[21:23] + LAYER[-3:])
+EP12_EXPECT = (EXPECT[:10] + EXPECT[11:17] + [EXPECT[17], EXPECT[18], kc.PETIT_DISPATCH, kc.PETIT_COMBINE]
+               + EXPECT[21:23] + EXPECT[-3:])
+
+
+def test_petit_ep_fused_stage2_layers(tmp_path):
+    """Petit EP with the fused stage 2: MegaMoEStage12 (stage 1 with stage 2 inside) is the dispatch, as MegaMoEStage1
+    is, not a kernel the state machine books by position to the indexer chain; Combine stays the combine."""
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + EP12_LAYER + EP12_LAYER[:-3]
+             + ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_reference_rmsnorm_kernel",
+                "Cijk_Alik_lm_head", "_apply_stop_conditions_kernel", "MegaMoEStage12"])
+    rows = kc.classify(_rows(names))
+    n = len(EP12_LAYER)
+    assert [r["component"] for r in rows[2:2 + n]] == EP12_EXPECT
+    assert [r["component"] for r in rows[2 + n:2 + 2 * n - 3]] == EP12_EXPECT[:-3]
+    assert rows[-1]["component"] == "DSpark draft (+tail)"
+    rows, rules, default, order = _parts(rows, os.path.join(HERE, "parts.json"))
+    by = {}
+    for r in rows:
+        by.setdefault(r["part"], []).append(r["kernel"])
+    assert by["expert dispatch"] == ["MegaMoEStage12"] * 2
+    assert "indexer+topk" not in by and "routed experts" not in by
+    assert by["expert combine"] == ["MegaMoECombineResidual"] * 2
+    assert "MegaMoEStage12" in by["DSpark draft"]
+    assert kc.RX["petit_dispatch"].search("MegaMoEStage1") and kc.RX["petit_dispatch"].search("MegaMoEStage12")
+    assert not kc.RX["petit_dispatch"].search("MegaMoEStage12Combine")  # the whole-MoE launch has its own rule
+
+
+# the same layer with the combine fused too (TOKENSPEED_PETIT_FUSED_COMBINE with TOKENSPEED_PETIT_FUSED_STAGE2): the
+# whole MoE in one launch, MegaMoEStage12Combine, then the shared expert's tail
+EP12C_LAYER = (LAYER[:10] + LAYER[11:17] + [LAYER[17], LAYER[18], "MegaMoEStage12Combine"] + LAYER[21:23] + LAYER[-3:])
+EP12C_EXPECT = (EXPECT[:10] + EXPECT[11:17] + [EXPECT[17], EXPECT[18], kc.PETIT_DISPATCH] + EXPECT[21:23]
+                + EXPECT[-3:])
+
+
+def test_petit_ep_fused_combine_layers(tmp_path):
+    """Petit EP with the fused combine: MegaMoEStage12Combine is the dispatch (the launch it grows from, as
+    MegaMoEStage12) and closes the layer as the combine does, so the next layer opens at the mHC post; no launch of
+    it is booked by position to the indexer chain; the skew's first Petit collective is that launch."""
+    names = (["fused_decode_input_prep_kernel", "_mhc_init_kernel"] + EP12C_LAYER + EP12C_LAYER[:-3]
+             + ["gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950", "_reference_rmsnorm_kernel",
+                "Cijk_Alik_lm_head", "_apply_stop_conditions_kernel", "MegaMoEStage12Combine"])
+    rows = kc.classify(_rows(names))
+    n = len(EP12C_LAYER)
+    layer0, layer1 = rows[2:2 + n], rows[2 + n:2 + 2 * n - 3]
+    assert [r["component"] for r in layer0] == EP12C_EXPECT
+    assert [r["component"] for r in layer1] == EP12C_EXPECT[:-3]
+    assert [r["layer"] for r in layer0] == [0] * (n - 3) + [1] * 3 and {r["layer"] for r in layer1} == {1}
+    assert rows[-1]["component"] == "DSpark draft (+tail)"
+    rows, rules, default, order = _parts(rows, os.path.join(HERE, "parts.json"))
+    by = {}
+    for r in rows:
+        by.setdefault(r["part"], []).append(r["kernel"])
+    assert by["expert dispatch"] == ["MegaMoEStage12Combine"] * 2
+    assert "indexer+topk" not in by and "routed experts" not in by and "expert combine" not in by
+    assert "MegaMoEStage12Combine" in by["DSpark draft"]
+    assert "all-reduce/communication" not in by and "other" not in by
+    stage1 = re.compile(dict(c.split("=", 1) for c in kc.SKEW_DEFAULT)["MegaMoEStage1"])
+    assert [bool(stage1.search(k)) for k in ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage12Combine",
+                                             "MegaMoEStage2", "MegaMoECombineResidual")] == [True] * 3 + [False] * 2
+
+
 def _write_rocprof(path, kernels):
     """kernels: (start_ns, end_ns, name, agent) as a rocprofv3 kernel_trace.csv."""
     with open(path, "w", newline="") as f:

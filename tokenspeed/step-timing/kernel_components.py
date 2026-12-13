@@ -184,6 +184,10 @@ INDEXER_LAYER_TYPES = (
 # __amd_rocclr_copyBuffer launches between it and MegaMoEStage1 prepare the dispatch and count as the dispatch (a
 # shared-expert kernel among them stays the shared expert). There is no post-MoE all-reduce:
 # after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
+# Petit's fused launches are booked as the dispatch launch they grow from: MegaMoEStage12
+# (TOKENSPEED_PETIT_FUSED_STAGE2, stage 2 inside the stage-1 launch) is the dispatch, the combine stays MegaMoECombine;
+# MegaMoEStage12Combine (TOKENSPEED_PETIT_FUSED_COMBINE, the combine inside too: the whole MoE in one launch) is the
+# dispatch and closes the layer as the combine does.
 PETIT_DISPATCH, PETIT_COMBINE = "expert dispatch (Petit stage 1)", "expert combine (Petit)"
 
 COMPONENTS = [
@@ -252,7 +256,8 @@ RX = {k: re.compile(v) for k, v in {
     "engram_close": r"_normalized_dot_gate_kernel",
     "engram": r"ngram",
     "petit_pre": r"^MegaMoEQuantize",
-    "petit_dispatch": r"^MegaMoEStage1\b",
+    "petit_dispatch": r"^MegaMoEStage1(?:2)?\b",  # MegaMoEStage1 or MegaMoEStage12
+    "petit_fused_moe": r"^MegaMoEStage12Combine\b",
     "petit_stage2": r"^MegaMoEStage2\b",
     "petit_combine": r"^MegaMoECombine",
 }.items()}
@@ -316,6 +321,8 @@ def classify(rows):
                 comp, phase = PETIT_DISPATCH, "petit_pre"
             elif phase == "petit_pre" and n.startswith("__amd_rocclr_copyBuffer"):
                 comp = PETIT_DISPATCH
+            elif RX["petit_fused_moe"].search(n):
+                comp, phase = PETIT_DISPATCH, "ep_combined"
             elif RX["petit_dispatch"].search(n):
                 comp, phase = PETIT_DISPATCH, "moe"
             elif RX["petit_stage2"].search(n):
@@ -1235,7 +1242,9 @@ def split_collective_wait(entries, tol_us=1000.0):
             e.pop("_colls", None)
 
 
-SKEW_DEFAULT = ("MegaMoEStage1=^MegaMoEStage1\\b", "MegaMoECombine=^MegaMoECombine")
+# Petit's first collective of a layer: MegaMoEStage1, or the fused launch that holds it (MegaMoEStage12,
+# MegaMoEStage12Combine; with the latter there is no MegaMoECombine launch)
+SKEW_DEFAULT = ("MegaMoEStage1=^MegaMoEStage1(?:2|2Combine)?\\b", "MegaMoECombine=^MegaMoECombine")
 SKEW_FIRST = "first of the step (after the step boundary)"
 
 
