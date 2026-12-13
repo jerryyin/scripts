@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""No-GPU tests of server-job.sh's stall path (standard library unittest). In this directory:
+
+  python3 -m unittest test_server_job.py
+
+Each test runs server-job.sh on an emitted-job stand-in: a job that starts a "server" in its own process group (the
+group recorded in RUN/server.json, as manage_server.py does) with three rank processes named as TokenSpeed's
+schedulers (`tokenspeed::scheduler_DP<i>`), and stand-ins for curl (the readiness URL answers), py-spy, rocgdb and
+dmesg first on PATH. The rocgdb stand-in prints an `info queues` listing in rocgdb's format (one HSA queue with 442
+packets pending at read index 1913631, as rank DP2's QID 3 in r5-trace2's dump; one empty HSA queue; one DMA queue)
+and answers `x/16xw ADDR` with the AQL packet of that ring slot (the read index's a BARRIER_AND waiting on signal
+0x7f0000001000, then KERNEL_DISPATCH packets) and `x/2gx ADDR` with a signal's kind and value. Each rank logs every
+signal it gets, with its time, and writes a "kernel trace" file when it finalizes, as rocprofv3 does at a process's
+exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it must be killed).
+
+- StallStop: a silent server (its log stops growing once ready) with SERVER_JOB_STALL_DUMP=2 SERVER_JOB_STALL_STOP=1:
+  the dump records, per rank, the 8 packets after the queue's read index decoded and the signal's value, and the
+  kernel log; the stop sends every rank SIGTERM, the two still alive SIGINT, waits SERVER_JOB_FINALIZE_WAIT s from
+  the SIGTERM (ranks 0 and 1 finalize: their trace files exist), and only then stops the server group (SIGTERM, then
+  SIGKILL for rank 2, which got both signals first).
+- LoggingServer: a server that keeps logging is never dumped nor stopped (no RUN.stall, no stall line, no rank
+  signalled by server-job.sh; the job ends on its own and its status is the script's).
+- FaultStop: a memory-fault line stops the server group as before, with no rank step (the fault watchdog's stop is
+  amd-tracking's).
+
+SERVER_JOB_UNDER_TEST names another server-job.sh to run instead (e.g. amd-tracking 312e8f30's, which fails the
+packet and finalization checks). No GPU, no lease, no server.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SERVER_JOB = Path(os.environ.get("SERVER_JOB_UNDER_TEST") or HERE / "server-job.sh")
+READ, PENDING, BASE, SLOTS = 1913631, 442, 0x70A714C00000, 1048576 // 64
+SIGNAL = 0x7F0000001000
+KERNEL_OBJECT, COMPLETION = 0x7F00DEAD0000, 0x7F0000002000
+
+
+def _exe(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+LISTING = f"""  Id   Target Id                            Type   Read     Write    Size     Address
+  1    AMDGPU Queue 1:1 (QID 6) DMA                        8388608  0x000070a36d800000
+  3    AMDGPU Queue 1:3 (QID 4) HSA          34654847 34654847 1048576  0x000070a714400000
+  4    AMDGPU Queue 1:4 (QID 3) HSA          {READ} {READ + PENDING} 1048576  {BASE:#018x}
+No dispatches are currently active.
+"""
+
+FAKE_ROCGDB = f"""#!/usr/bin/env python3
+# rocgdb stand-in: the listing for `info queues`, AQL packets for x/16xw, a signal for x/2gx
+import os, sys
+args = sys.argv[1:]
+exs = [args[i + 1] for i, a in enumerate(args) if a == "-ex"]
+with open(os.environ["FAKE_CALLS"], "a") as log:
+    log.write("rocgdb " + " ".join(args) + "\\n")
+READ, BASE, SLOTS = {READ}, {BASE}, {SLOTS}
+def packet(at):
+    slot = (at - BASE) // 64
+    i = (slot - READ % SLOTS) % SLOTS
+    w = [0] * 16
+    if i == 0:  # BARRIER_AND, barrier bit, one dependency signal
+        w[0] = 0x0103
+        w[2], w[3] = {SIGNAL} & 0xFFFFFFFF, {SIGNAL} >> 32
+    else:  # KERNEL_DISPATCH of grid 131072x1x1
+        w[0] = 0x00030102
+        w[3], w[4], w[5] = 131072, 1, 1
+        w[8], w[9] = {KERNEL_OBJECT} & 0xFFFFFFFF, {KERNEL_OBJECT} >> 32
+    w[14], w[15] = {COMPLETION} & 0xFFFFFFFF, {COMPLETION} >> 32
+    return w
+for e in exs:
+    if e == "info queues":
+        print(open(os.environ["FAKE_LISTING"]).read(), end="")
+    elif e.startswith("x/16xw "):
+        at = int(e.split()[1], 16)
+        w = packet(at)
+        for line in range(4):
+            print(f"{{at + 16 * line:#x}}:\\t" + "\\t".join(f"{{x:#010x}}" for x in w[4 * line:4 * line + 4]))
+    elif e.startswith("x/2gx "):
+        at = int(e.split()[1], 16)
+        print(f"{{at:#x}}:\\t0x0000000000000001\\t0x0000000000000001")
+    elif e.startswith("info "):
+        print(f"stand-in: {{e}}")
+"""
+
+FAKE_TOOL = """#!/usr/bin/env bash
+echo "{name} $*" >> "$FAKE_CALLS"
+echo "{out}"
+"""
+
+# a rank: logs each signal with its time; finalizes (writes its trace, exits) on FINALIZE_ON (TERM, INT or never)
+RANK = """import os, signal, sys, time
+index, finalize_on, events, traces = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+def log(text):
+    with open(events, "a") as f:
+        f.write(f"{time.time():.3f} rank{index} {os.getpid()} {text}\\n")
+def handler(number, frame):
+    name = signal.Signals(number).name
+    log(name)
+    if name == "SIG" + finalize_on:
+        time.sleep(1 if finalize_on == "INT" else 0)
+        with open(os.path.join(traces, f"rank{index}_kernel_trace.csv"), "w") as f:
+            f.write("finalized\\n")
+        log("finalized")
+        sys.exit(0)
+signal.signal(signal.SIGTERM, handler)
+signal.signal(signal.SIGINT, handler)
+log("started")
+while True:
+    time.sleep(0.1)
+"""
+
+# the server: its own group (setsid), server.json, three ranks; MODE logging writes a line every 0.3 s
+SERVER = """#!/usr/bin/env bash
+run=$1 mode=$2 here=$3
+python3 -c 'import json,os,sys;json.dump({"process_group": os.getpgid(0), "pid": os.getppid(), "health_url": "http://127.0.0.1:9/health"}, open(sys.argv[1], "w"))' "$run/server.json"
+i=0
+for fin in TERM INT never; do
+  (exec -a "tokenspeed::scheduler_DP${i}_TP0" python3 "$here/rank.py" "$i" "$fin" "$here/events.log" "$here/traces") &
+  i=$((i + 1))
+done
+echo "server started" >> "$run/server.stderr.log"
+case $mode in
+  fault) echo "Memory access fault by GPU node-2" >> "$run/server.stderr.log" ;;
+esac
+while true; do
+  [ "$mode" != logging ] || echo "decode round $(date +%s.%N)" >> "$run/server.stderr.log"
+  sleep 0.3
+done
+"""
+
+# the emitted job: starts the server group and waits for it to end (server died) or, LOGGING_SECONDS later, stops it
+# itself with SIGKILL (so every signal a rank logs is server-job.sh's) and exits 0
+JOB = """set -euo pipefail
+run={run} here={here}
+mkdir -p "$run"
+setsid bash "$here/server.sh" "$run" {mode} "$here" > /dev/null 2>&1 < /dev/null &
+until [ -s "$run/server.json" ]; do sleep 0.1; done
+pg=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["process_group"])' "$run/server.json")
+start=$(date +%s)
+while kill -0 -- "-$pg" 2>/dev/null; do
+  if [ {mode} = logging ] && [ $(( $(date +%s) - start )) -ge {seconds} ]; then
+    kill -KILL -- "-$pg"; sleep 0.5; echo "job stopped its server" >> "$here/job.log"; exit 0
+  fi
+  sleep 0.2
+done
+echo "server died" >> "$here/job.log"
+exit 1
+"""
+
+
+class _Case(unittest.TestCase):
+    mode = "silent"
+    seconds = 0
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.d = Path(self.tmp.name)
+        (d / "traces").mkdir()
+        self.calls = d / "calls.log"
+        self.events = d / "events.log"
+        self.run_dir = d / "run"
+        stub = d / "stub-bin"
+        _exe(stub / "rocgdb", FAKE_ROCGDB)
+        _exe(stub / "curl", "#!/usr/bin/env bash\nexit 0\n")
+        _exe(stub / "py-spy", FAKE_TOOL.format(name="py-spy", out="Thread MainThread: Event.synchronize (stand-in)"))
+        _exe(stub / "dmesg", FAKE_TOOL.format(name="dmesg", out="[stand-in] amdgpu 0000:05:00.0: kernel log line"))
+        _exe(stub / "journalctl", FAKE_TOOL.format(name="journalctl", out="[stand-in] journal"))
+        (d / "listing.txt").write_text(LISTING)
+        (d / "rank.py").write_text(RANK)
+        _exe(d / "server.sh", SERVER)
+        (d / "job.job").write_text(JOB.format(run=self.run_dir, here=d, mode=self.mode, seconds=self.seconds))
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SERVER_JOB_", "GPU_LEASE_"))}
+        self.env.update(PATH=f"{stub}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                        FAKE_CALLS=str(self.calls), FAKE_LISTING=str(d / "listing.txt"),
+                        SERVER_JOB_POLL="1", SERVER_JOB_FAULT_WAIT="1", SERVER_JOB_KILL_WAIT="2",
+                        SERVER_JOB_STALL_DUMP="2", SERVER_JOB_STALL_STOP="1",
+                        SERVER_JOB_RANK_TERM_WAIT="2", SERVER_JOB_FINALIZE_WAIT="6")
+
+    def tearDown(self):
+        server = self.run_dir / "server.json"
+        if server.is_file():  # never leave a stand-in behind, whatever the script did
+            try:
+                os.killpg(json.loads(server.read_text())["process_group"], 9)
+            except (ProcessLookupError, KeyError, ValueError):
+                pass
+        self.tmp.cleanup()
+
+    def run_job(self, timeout=90) -> subprocess.CompletedProcess:
+        started = time.time()
+        p = subprocess.run(["bash", str(SERVER_JOB), str(self.d / "job.job"), str(self.run_dir)], env=self.env,
+                           text=True, capture_output=True, timeout=timeout)
+        self.elapsed = time.time() - started
+        return p
+
+    def disk_log(self) -> list[str]:
+        path = Path(f"{self.run_dir}.disk.log")
+        return [line.split(" ", 1)[1] for line in path.read_text().splitlines() if " avail=" not in line]
+
+    def rank_events(self) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for line in self.events.read_text().splitlines() if self.events.exists() else []:
+            _, rank, pid, what = line.split(" ", 3)
+            out.setdefault(rank, []).append(what)
+            out.setdefault(f"{rank}-pid", [pid])
+        return out
+
+
+class StallStop(_Case):
+    def stalled(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 1, p.stderr)  # the job saw its server die
+        events = self.rank_events()
+        return Path(f"{self.run_dir}.stall"), events, [events[f"rank{i}-pid"][0] for i in range(3)]
+
+    def test_dump_records_the_packets_after_the_read_index(self):
+        stall, events, pids = self.stalled()
+        # the dump: per rank, rocgdb's listing and the packets after the read index, decoded
+        for pid in pids:
+            self.assertIn("AMDGPU Queue 1:4 (QID 3) HSA", (stall / f"rocgdb-{pid}.txt").read_text())
+            packets = (stall / f"rocgdb-packets-{pid}.txt").read_text().splitlines()
+            rows = [line for line in packets if line.startswith("queue ")]
+            self.assertEqual([r.split(":", 2)[1] for r in rows], [f"4 packet {READ + i}" for i in range(8)])
+            self.assertEqual(rows[0], f"queue 1:4 packet {READ}: BARRIER_AND barrier=1 deps ['{SIGNAL:#x}'] "
+                                      f"completion {COMPLETION:#x}")
+            for i, row in enumerate(rows[1:], 1):
+                self.assertEqual(row, f"queue 1:4 packet {READ + i}: KERNEL_DISPATCH barrier=1 grid 131072x1x1 "
+                                      f"kernel_object {KERNEL_OBJECT:#x} completion {COMPLETION:#x}")
+            self.assertIn("signals (kind, value):", packets)
+            self.assertIn(f"{SIGNAL:#x}:\t0x0000000000000001\t0x0000000000000001", packets)
+        # the packet reads address the ring slots of the read index onward (index mod size/64, 64 bytes a slot)
+        reads = [c for c in self.calls.read_text().splitlines() if "x/16xw" in c]
+        self.assertEqual(len(reads), 3)
+        addresses = re.findall(r"x/16xw (0x[0-9a-f]+)", reads[0])
+        self.assertEqual([int(a, 16) for a in addresses], [BASE + ((READ + i) % SLOTS) * 64 for i in range(8)])
+        self.assertIn("amdgpu 0000:05:00.0: kernel log line", (stall / "kernel-log.txt").read_text())
+
+    def test_stop_signals_every_rank_and_waits_before_killing(self):
+        stall, events, pids = self.stalled()
+        self.assertTrue((stall / "stall-detected.txt").is_file())
+        # the stop: SIGTERM to every rank, SIGINT to the two alive, the finalization wait, then the group
+        log = self.disk_log()
+        steps = [line for line in log if line.startswith(("server log still", "stall:", "SIGKILL"))]
+        self.assertEqual(len(steps), 6, log)
+        self.assertTrue(steps[0].startswith("server log still for 2 s: stall dump to"))
+        self.assertEqual(steps[1], f"stall: SIGTERM to our ranks {' '.join(sorted(pids, key=int))} ")
+        self.assertEqual(sorted(steps[2].split(": ", 1)[1].replace("SIGINT to our ranks still alive ", "").split()),
+                         sorted(pids[1:], key=int))
+        self.assertEqual(steps[3], f"stall: ranks still alive 6 s after SIGTERM: {pids[2]} ")
+        self.assertTrue(steps[4].startswith("stall: SIGTERM to our server group "))
+        self.assertTrue(steps[5].startswith("SIGKILL group "))
+        self.assertEqual(events["rank0"], ["started", "SIGTERM", "finalized"])
+        self.assertEqual(events["rank1"], ["started", "SIGTERM", "SIGINT", "finalized"])
+        # rank 2 ignores both; the group's SIGTERM reaches it too, then SIGKILL (no handler runs)
+        self.assertEqual(events["rank2"], ["started", "SIGTERM", "SIGINT", "SIGTERM"])
+        self.assertEqual(sorted(f.name for f in (self.d / "traces").iterdir()),
+                         ["rank0_kernel_trace.csv", "rank1_kernel_trace.csv"])
+        self.assertGreaterEqual(self.elapsed, 6 + 2)  # the finalization wait, then the group's kill wait
+
+
+class LoggingServer(_Case):
+    mode = "logging"
+    seconds = 7
+
+    def test_a_logging_server_is_not_stopped(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(Path(f"{self.run_dir}.stall").exists())
+        self.assertEqual([line for line in self.disk_log() if "stall" in line or "SIG" in line], [])
+        self.assertEqual({rank: e for rank, e in self.rank_events().items() if not rank.endswith("-pid")},
+                         {f"rank{i}": ["started"] for i in range(3)})
+        self.assertEqual((self.d / "job.log").read_text(), "job stopped its server\n")
+        self.assertEqual(list((self.d / "traces").iterdir()), [])
+
+
+class FaultStop(_Case):
+    mode = "fault"
+
+    def test_the_fault_stop_is_the_group_stop(self):
+        self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STOP="0")
+        p = self.run_job()
+        self.assertEqual(p.returncode, 1, p.stderr)
+        log = self.disk_log()
+        self.assertIn("fault seen in server log", log)
+        self.assertTrue(any(line.startswith("parent still alive 1 s after fault: SIGTERM to our server group")
+                            for line in log), log)
+        self.assertEqual([line for line in log if line.startswith("stall")], [])
+        events = self.rank_events()
+        self.assertEqual(events["rank0"], ["started", "SIGTERM", "finalized"])
+        self.assertEqual(events["rank1"][:2], ["started", "SIGTERM"])
+        self.assertNotIn("SIGINT", events["rank1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

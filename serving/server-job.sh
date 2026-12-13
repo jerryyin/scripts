@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# server-job.sh <emitted-job.sh> <run-dir> : run an emitted manage_server job and exit with its status.
+# A GPU job: run it inside the GPU lease, e.g. `<toolkit>/board/leased-job.sh <record-dir> server-job.sh ...`.
+# Every SERVER_JOB_POLL s it logs the free bytes on / to <run-dir>.disk.log. When <run-dir>/server.stderr.log
+# shows a GPU memory fault ("Memory access fault" or HSA_STATUS_ERROR) and the job is still alive
+# SERVER_JOB_FAULT_WAIT s later, it stops exactly the server's process group (from <run-dir>/server.json):
+# SIGTERM, then SIGKILL after SERVER_JOB_KILL_WAIT s; each step is logged to <run-dir>.disk.log.
+# Under gpu-lease (GPU_LEASE_GRACE_FILE set) it touches the grace file every SERVER_JOB_POLL s while the server does not
+# answer its readiness URL, so a weight load or a restart is not taken for an idle lease.
+# The job runs on the leased GPUs (HIP_VISIBLE_DEVICES), which must be as many as its recipe uses.
+# SERVER_JOB_STALL_DUMP=N (whole seconds; 0, the default, is off): once the server has answered its readiness URL,
+# when <run-dir>/server.stderr.log has not grown for N s while the job lives (a hang: no round, no request line), it
+# dumps once, into <run-dir>.stall/, every `tokenspeed::scheduler*` process of the server's process group (the
+# pgrep -f pattern SERVER_JOB_STALL_PATTERN, default '^tokenspeed::scheduler'; e.g. 'sglang::scheduler' for SGLang): `py-spy dump`
+# (Python, then --native) and `rocgdb -batch` 'info agents' / 'info queues' / 'info dispatches' (which kernel each
+# GPU queue runs; SERVER_JOB_STALL_ROCGDB=0 skips it), each bounded by 180 s, with the detection and finish times in
+# stall-detected.txt. The dump runs beside the polling loop (the fault watchdog keeps running) and the job's exit waits
+# for it. It stops nothing: each tool only attaches for its dump (stop a hung server through manage_server.py stop),
+# unless SERVER_JOB_STALL_STOP=1: then, once the dump is written, it stops the ranks (SIGTERM, SIGINT, a finalization
+# wait: below), then the server's process group as the fault watchdog does (SIGTERM, then SIGKILL), logging
+# "stall: SIGTERM to our server group", so a hang inside a collective
+# (no log line, GPUs busy) ends the job instead of holding the lease until the engine's own watchdog fires.
+# A SIGTERM, SIGINT or SIGHUP to this script (gpu-lease stop) sends the job one SIGTERM and waits for it (its
+# manage_server stops the server), then stops the server group from server.json if it is still alive (SIGTERM,
+# SIGKILL) and exits 143, so the lease is not released while the server runs.
+# SERVER_JOB_POLL (5 s), SERVER_JOB_FAULT_WAIT (45 s) and SERVER_JOB_KILL_WAIT (40 s, SIGTERM to SIGKILL) are for tests.
+#
+# The toolkit port of lightseekorg/amd-tracking skills/inference_engine/benchmark/scripts/server-job.sh at
+# 312e8f3099daeebd3105280acee3369d1f104b16, the owner of this job here (it runs the jobs serving/manage_server.py
+# emits; serving/screen-lane.sh runs it). Its differences from the original:
+# - The stall dump also reads what holds each HSA queue: for every `info queues` row of a scheduler process
+#   (rocgdb-<pid>.txt), the first 8 AQL packets after the queue's read index (type, barrier bit; a kernel
+#   dispatch's grid, kernel object and completion signal; a barrier's dependency signals), decoded, and those
+#   signals' values (amd_signal_t: kind at +0, value at +8), by two more rocgdb -batch passes, in
+#   rocgdb-packets-<pid>.txt (each pass bounded by 170 s, the whole by 360 s); and the host kernel log's last 400
+#   lines (dmesg -T, else journalctl -k) in kernel-log.txt.
+# - The stall stop (SERVER_JOB_STALL_STOP=1) lets a profiler finalize before it kills: once the dump is written it
+#   sends every rank (the SERVER_JOB_STALL_PATTERN processes of the server group) SIGTERM, the ranks still alive
+#   SERVER_JOB_RANK_TERM_WAIT s (10) later SIGINT, and waits until SERVER_JOB_FINALIZE_WAIT s (60) after the SIGTERM
+#   for them to exit (rocprofv3 writes a rank's kernel trace when that process finalizes: a hung rank stopped by
+#   SIGKILL leaves none), each step a "stall:" line in <run-dir>.disk.log; then it stops the server group as before
+#   (SIGTERM, SIGKILL after SERVER_JOB_KILL_WAIT s). The fault watchdog's and a signal's stop are unchanged.
+# Tests: serving/test_server_job.py (stand-ins for the server, rocgdb, py-spy, curl and the kernel log; no GPU).
+set -euo pipefail
+# The body is one function that the last line runs, so bash has read the whole file before any of it
+# runs: a checkout or commit that rewrites this file while a job runs does not change that job.
+main() {
+job=$1; run=$2
+poll=${SERVER_JOB_POLL:-5}; fault_wait=${SERVER_JOB_FAULT_WAIT:-45}; kill_wait=${SERVER_JOB_KILL_WAIT:-40}
+grace=${GPU_LEASE_GRACE_FILE:-}
+stall=${SERVER_JOB_STALL_DUMP:-0}; served=""; log_size=-1; grew_at=$(date +%s); dump_pid=""
+stall_stop=${SERVER_JOB_STALL_STOP:-0}
+stall_pattern=${SERVER_JOB_STALL_PATTERN:-^tokenspeed::scheduler}
+rank_term_wait=${SERVER_JOB_RANK_TERM_WAIT:-10}; finalize_wait=${SERVER_JOB_FINALIZE_WAIT:-60}
+case $stall in ''|*[!0-9]*) echo "server-job.sh: SERVER_JOB_STALL_DUMP must be whole seconds, got '$stall'" >&2; exit 2 ;; esac
+case $stall_stop in 0|1) ;; *) echo "server-job.sh: SERVER_JOB_STALL_STOP must be 0 or 1, got '$stall_stop'" >&2; exit 2 ;; esac
+if [ "$stall_stop" = 1 ] && [ "$stall" = 0 ]; then
+  echo "server-job.sh: SERVER_JOB_STALL_STOP=1 needs SERVER_JOB_STALL_DUMP=N" >&2; exit 2
+fi
+case $rank_term_wait$finalize_wait in *[!0-9]*)
+  echo "server-job.sh: SERVER_JOB_RANK_TERM_WAIT and SERVER_JOB_FINALIZE_WAIT must be whole seconds" >&2; exit 2 ;; esac
+server_pg() {  # the server's process group, from <run-dir>/server.json
+  python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["process_group"])' "$run/server.json"
+}
+stop_group() {  # REASON: SIGTERM, then SIGKILL after kill_wait, the server's process group from server.json
+  local pg
+  pg=$(server_pg)
+  echo "$(date -u +%FT%TZ) $1: SIGTERM to our server group $pg" >> "$run.disk.log"
+  kill -TERM -- "-$pg" 2>/dev/null || true; sleep "$kill_wait"
+  kill -0 -- "-$pg" 2>/dev/null && { echo "$(date -u +%FT%TZ) SIGKILL group $pg" >> "$run.disk.log"; kill -KILL -- "-$pg" 2>/dev/null || true; }
+  return 0
+}
+stall_dump() {  # one dump of the server group's scheduler processes into <run-dir>.stall/
+  local pg p out=$run.stall
+  mkdir -p "$out"; date -u +%FT%TZ > "$out/stall-detected.txt"
+  pg=$(server_pg) || return 0
+  for p in $(pgrep -g "$pg" -f "$stall_pattern" || true); do
+    timeout 180 py-spy dump --full-filenames --pid "$p" > "$out/pyspy-$p.txt" 2>&1 || true
+    timeout 180 py-spy dump --native --full-filenames --pid "$p" > "$out/pyspy-native-$p.txt" 2>&1 || true
+    if [ "${SERVER_JOB_STALL_ROCGDB:-1}" != 0 ]; then
+      timeout 180 rocgdb -p "$p" -batch -ex 'info agents' -ex 'info queues' -ex 'info dispatches' > "$out/rocgdb-$p.txt" 2>&1 || true
+      # what each HSA queue is held on: the first 8 AQL packets after its read index, decoded, and the values of the
+      # signals its barrier packets wait on (amd_signal_t: kind at +0, value at +8)
+      timeout 360 python3 - "$p" "$out/rocgdb-$p.txt" > "$out/rocgdb-packets-$p.txt" 2>&1 <<'PY' || true
+import re, subprocess, sys
+pid, listing = sys.argv[1], open(sys.argv[2], errors="replace").read()
+gdb = ["rocgdb", "-p", pid, "-batch", "-nx"]
+cmds, keys = [], []
+for name, read, write, size, addr in re.findall(
+        r"AMDGPU Queue (\S+) \(QID \d+\)\s+HSA\s+(\d+)\s+(\d+)\s+(\d+)\s+(0x[0-9a-f]+)", listing):
+    read, write, slots = int(read), int(write), int(size) // 64
+    for i in range(min(8, write - read)):
+        at = int(addr, 16) + ((read + i) % slots) * 64
+        cmds += ["-ex", f"x/16xw {at:#x}"]
+        keys.append((name, read + i, at))
+if not cmds:
+    print("no HSA queue with pending packets in the listing")
+    sys.exit(0)
+out = subprocess.run(gdb + cmds, capture_output=True, text=True, timeout=170).stdout
+memory = {}  # address -> 32-bit words of gdb's x/xw lines ("0xADDR <sym>:<TAB>0x...<TAB>0x...")
+for line in out.splitlines():
+    m = re.match(r"\s*(0x[0-9a-f]+)(?:\s+<[^>]*>)?:((?:\s+0x[0-9a-f]{8})+)\s*$", line)
+    if m:
+        for k, w in enumerate(m.group(2).split()):
+            memory[int(m.group(1), 16) + 4 * k] = int(w, 16)
+kinds = {1: "INVALID", 2: "KERNEL_DISPATCH", 3: "BARRIER_AND", 4: "AGENT_DISPATCH", 5: "BARRIER_OR"}
+signals = []
+for name, index, at in keys:
+    w = [memory.get(at + 4 * k) for k in range(16)]
+    if None in w:
+        print(f"queue {name} packet {index}: unread at {at:#x}")
+        continue
+    q = [w[2 * i] | (w[2 * i + 1] << 32) for i in range(8)]
+    kind = kinds.get(w[0] & 0xFF, f"type{w[0] & 0xFF}")
+    if kind == "KERNEL_DISPATCH":
+        detail = f"grid {w[3]}x{w[4]}x{w[5]} kernel_object {q[4]:#x} completion {q[7]:#x}"
+    elif kind.startswith("BARRIER"):
+        deps = [d for d in q[1:6] if d]
+        signals += [d for d in deps if d not in signals]
+        detail = f"deps {[hex(d) for d in deps]} completion {q[7]:#x}"
+    else:
+        detail = " ".join(f"{x:#010x}" for x in w)
+    print(f"queue {name} packet {index}: {kind} barrier={(w[0] >> 8) & 1} {detail}")
+if signals:
+    sig = subprocess.run(gdb + [a for s in signals for a in ("-ex", f"x/2gx {s:#x}")],
+                         capture_output=True, text=True, timeout=170).stdout
+    print("signals (kind, value):")
+    print(sig)
+PY
+    fi
+  done
+  # the host kernel log around the stall (amdgpu queue preemption, page faults, HWS hangs)
+  { dmesg -T 2>&1 || journalctl -k --no-pager -n 400 2>&1; } | tail -n 400 > "$out/kernel-log.txt" || true
+  date -u +%FT%TZ >> "$out/stall-detected.txt"
+}
+stop_ranks() {  # the stall stop's first step: SIGTERM, then SIGINT, to every rank, and wait for them to finalize
+  local pg ranks start p
+  pg=$(server_pg) || return 0
+  ranks=$(pgrep -g "$pg" -f "$stall_pattern" | tr '\n' ' ' || true)
+  if [ -z "${ranks// }" ]; then echo "$(date -u +%FT%TZ) stall: no rank in our server group $pg" >> "$run.disk.log"; return 0; fi
+  echo "$(date -u +%FT%TZ) stall: SIGTERM to our ranks $ranks" >> "$run.disk.log"
+  start=$(date +%s)
+  # shellcheck disable=SC2086
+  kill -TERM $ranks 2>/dev/null || true
+  alive() {  # the ranks not yet exited (a zombie has exited)
+    local q out=""
+    for q in $ranks; do case $(ps -o stat= -p "$q" 2>/dev/null) in ''|Z*) ;; *) out+="$q " ;; esac; done
+    echo "$out"
+  }
+  while [ -n "$(alive)" ] && [ $(( $(date +%s) - start )) -lt "$rank_term_wait" ]; do sleep 1; done
+  p=$(alive)
+  if [ -n "$p" ]; then
+    echo "$(date -u +%FT%TZ) stall: SIGINT to our ranks still alive $p" >> "$run.disk.log"
+    # shellcheck disable=SC2086
+    kill -INT $p 2>/dev/null || true
+  fi
+  while [ -n "$(alive)" ] && [ $(( $(date +%s) - start )) -lt "$finalize_wait" ]; do sleep 1; done
+  p=$(alive)
+  if [ -n "$p" ]; then
+    echo "$(date -u +%FT%TZ) stall: ranks still alive $finalize_wait s after SIGTERM: $p" >> "$run.disk.log"
+  else
+    echo "$(date -u +%FT%TZ) stall: every rank exited $(( $(date +%s) - start )) s after SIGTERM" >> "$run.disk.log"
+  fi
+  return 0
+}
+ready() {  # the server in <run-dir>/server.json answers its readiness URL
+  local url
+  url=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("health_url") or "")' "$run/server.json" 2>/dev/null) || return 1
+  [ -n "$url" ] && curl -sf -o /dev/null --max-time 3 "$url"
+}
+[ -n "$grace" ] && touch "$grace"
+bash "$job" & jpid=$!
+# A stop of this job (gpu-lease stop, a signal to this script) stops the server first: the job's manage_server
+# gets one SIGTERM (it stops its server and writes run.json) and is waited for, then the server group from
+# server.json is stopped if it outlived the job, so the lease is never released before the server.
+on_stop() {
+  trap '' TERM INT HUP
+  echo "$(date -u +%FT%TZ) $1: stopping the job and its server" >> "$run.disk.log"
+  kill -TERM "$jpid" 2>/dev/null || true
+  wait "$jpid" 2>/dev/null || true  # manage_server stops its server within its own grace
+  local pg
+  pg=$(server_pg 2>/dev/null) || pg=""
+  if [ -n "$pg" ] && kill -0 -- "-$pg" 2>/dev/null; then stop_group "$1, server group still alive after the job"; fi
+  [ -z "$dump_pid" ] || wait "$dump_pid" 2>/dev/null || true
+  echo "$(date -u +%FT%TZ) job stopped by $1" >> "$run.disk.log"
+  exit 143
+}
+trap 'on_stop SIGTERM' TERM; trap 'on_stop SIGINT' INT; trap 'on_stop SIGHUP' HUP
+fault_at=""
+while kill -0 "$jpid" 2>/dev/null; do
+  echo "$(date -u +%FT%TZ) avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')" >> "$run.disk.log"
+  if [ -n "$grace" ] && ! ready; then touch "$grace"; fi
+  if [ "$stall" -gt 0 ] && [ "$served" != dumped ]; then
+    size=$(stat -c %s "$run/server.stderr.log" 2>/dev/null || echo -1)
+    if [ "$size" != "$log_size" ]; then log_size=$size; grew_at=$(date +%s); fi
+    if [ -z "$served" ] && ready; then served=yes; grew_at=$(date +%s); fi
+    if [ "$served" = yes ] && [ $(( $(date +%s) - grew_at )) -ge "$stall" ]; then
+      echo "$(date -u +%FT%TZ) server log still for $stall s: stall dump to $run.stall" >> "$run.disk.log"
+      if [ "$stall_stop" = 1 ]; then
+        stall_dump; stop_ranks; stop_group "stall"
+      else
+        stall_dump & dump_pid=$!
+      fi
+      served=dumped
+    fi
+  fi
+  if [ -z "$fault_at" ] && grep -q 'Memory access fault\|HSA_STATUS_ERROR' "$run/server.stderr.log" 2>/dev/null; then
+    fault_at=$(date +%s); echo "$(date -u +%FT%TZ) fault seen in server log" >> "$run.disk.log"
+  fi
+  if [ -n "$fault_at" ] && [ $(( $(date +%s) - fault_at )) -ge "$fault_wait" ]; then
+    stop_group "parent still alive $fault_wait s after fault"
+    fault_at=999999999999
+  fi
+  sleep "$poll"
+done
+rc=0; wait "$jpid" || rc=$?
+if [ -n "$dump_pid" ]; then wait "$dump_pid" || true; fi
+echo "$(date -u +%FT%TZ) job rc=$rc" >> "$run.disk.log"
+exit "$rc"
+}
+main "$@"; exit
