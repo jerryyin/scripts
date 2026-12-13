@@ -103,8 +103,16 @@ def test_petit_options_apply_to_petit_kernels_only(tmp_path):
                  ["stage1", "--stage1-tile", "m64"]):
         with pytest.raises(SystemExit):
             pcc.main(base + argv)
-    assert set(pcc.PETIT_KERNELS) == {"stage1", "stage1_n128", "stage1_bf16", "stage2", "stage2_n128", "stage2_m64", "combine",
-                                      "combine_residual", "trace_ping"}
+    assert set(pcc.PETIT_KERNELS) == {"stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine",
+                                      "stage2", "stage2_n128", "stage2_m64", "combine", "combine_residual",
+                                      "trace_ping"}
+    # the fused launches are stage-1 kernels: they take --stage1-tile, and their Kernels switches are TokenSpeed's
+    assert pcc.PETIT_VARIANTS["stage1_fused"] == {"fuse_stage2": True}
+    assert pcc.PETIT_VARIANTS["stage1_fused_combine"] == {"fuse_stage2": True, "fuse_combine": True}
+    for kernel in ("stage1_fused", "stage1_fused_combine"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--stage1-tile", "m64"])
+
 
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
@@ -175,6 +183,32 @@ def test_dsv41_selected_persistent_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert "name=gluon_dsv41_selected_attention_persistent_gfx950 " in done.stdout and " grid=256 " in done.stdout
     assert "gluon_dsv41_selected_attention_persistent_gfx950" in (tmp_path / "persistent.s").read_text()
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its fused "
+                    "Petit launches")
+@pytest.mark.parametrize("kernel,launch", [("stage1_fused", "MegaMoEStage12"),
+                                           ("stage1_fused_combine", "MegaMoEStage12Combine")])
+def test_petit_fused_launch_compiles_on_the_tree_given(tmp_path, kernel, launch):
+    """stage1_fused / stage1_fused_combine at --ep 8 with the 64-row eight-warp tile on the TokenSpeed tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree with the launch (mega_moe_two_stage_kernel.py
+    defines it) compiles it; a tree without it is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    src = (tree / "tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/mega_moe/"
+           "mega_moe_two_stage_kernel.py")
+    assert src.is_file(), f"COMPILE_CHECK_TS_SRC={tree} has no {src.relative_to(tree)}"
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", kernel, "--ep", "8", "--stage1-tile", "m64w8", "--asm-out",
+                           str(tmp_path / "fused.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if f"def {launch}(" not in src.read_text():
+        assert done.returncode == 1 and f"has no {launch} " in done.stderr
+        pytest.skip(f"{tree} has no {launch}: the tool refused --kernel {kernel}")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert f"kernel={kernel} ep=8 " in done.stdout and " stage1_tile=m64w8 " in done.stdout
+    assert launch in (tmp_path / "fused.s").read_text()
 
 
 def test_dsv41_dense_prefill_options_apply_to_it_only(tmp_path):

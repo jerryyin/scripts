@@ -5,7 +5,8 @@ resources and instruction mix per source region.
 
   compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
                            [--ep 4|8] [--capacity N]   (Petit kernels only)
-                           [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128, stage1_bf16 only)
+                           [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128, stage1_bf16, stage1_fused,
+                                                              stage1_fused_combine)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -29,6 +30,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                of TOKENSPEED_PETIT_FUSED_QUANT)
   stage2_m64                   Petit's stage 2 pairing an expert's adjacent 32-row blocks (Kernels(stage2_m64=True)
                                of TOKENSPEED_PETIT_STAGE2_M64)
+  stage1_fused                 Petit's stage 1 running stage 2's tickets in the same launch (MegaMoEStage12,
+                               Kernels(fuse_stage2=True) of TOKENSPEED_PETIT_FUSED_STAGE2), where the tree has it
+  stage1_fused_combine         the same with the combine in the launch too (MegaMoEStage12Combine,
+                               Kernels(fuse_stage2=True, fuse_combine=True) of TOKENSPEED_PETIT_FUSED_COMBINE=1)
   combine_residual             Petit's combine with the post add (MegaMoECombineResidual, TOKENSPEED_PETIT_FUSE_POST)
   trace_ping                   Petit's trace clock-alignment kernel (MegaMoETracePing; needs TOKENSPEED_PETIT_TRACE=1)
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
@@ -114,13 +119,15 @@ import sys
 import time
 from pathlib import Path
 
-KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage2", "stage2_n128", "stage2_m64", "combine",
-           "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode", "dsv41_selected",
-           "dsv41_dense_prefill")
-PETIT_KERNELS = KERNELS[:9]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
+KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
+           "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
+           "dsv41_selected", "dsv41_dense_prefill")
+PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
 PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},
+                  "stage1_fused": {"fuse_stage2": True},
+                  "stage1_fused_combine": {"fuse_stage2": True, "fuse_combine": True},
                   "stage2_n128": {"stage2_n128": True}, "stage2_m64": {"stage2_m64": True},
                   "combine_residual": {"add_residual": True}}
 # dsv41_selected's launch switches (--waves, --persistent, --fp8, --query-rope, --kv-e4m3), _compile_dsv41_selected's
@@ -212,11 +219,27 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     variant = PETIT_VARIANTS.get(kernel, {})
     t0 = time.time()
     if kernel.startswith("stage1"):
+        # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
+        fused = {"stage1_fused": ("MegaMoEStage12", "TOKENSPEED_PETIT_FUSED_STAGE2"),
+                 "stage1_fused_combine": ("MegaMoEStage12Combine", "TOKENSPEED_PETIT_FUSED_COMBINE")}.get(kernel)
+        if fused and not hasattr(K, fused[0]):
+            raise SystemExit(f"{ts_src} has no {fused[0]} ({fused[1]})")
         s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True, **variant)
         tokens = bf(4, hidden) if kernel == "stage1_bf16" else u8(64)  # stage1_bf16: the BF16 rows it quantizes
-        k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64),
-                                   *live(K.MegaMoEStage1), s1, num_warps=s1.kNumWarps, enable_fp_fusion=False,
-                                   grid=(s1.kNumSMs,))
+        if kernel == "stage1_fused":
+            # MegaMoEStage1's arguments with MegaMoEStage2's weights after its own
+            k = K.MegaMoEStage12.warmup(u8(64), u8(64), 1, None, u8(64), u8(64), None, u8(64), 0, tokens, u8(64),
+                                        u8(64), *live(K.MegaMoEStage12), s1, num_warps=s1.kNumWarps,
+                                        enable_fp_fusion=False, grid=(s1.kNumSMs,))
+        elif kernel == "stage1_fused_combine":
+            # MegaMoEStage12's arguments with MegaMoECombine's output (4 rows) after the weights
+            k = K.MegaMoEStage12Combine.warmup(u8(64), u8(64), 1, None, u8(64), u8(64), None, bf(4, hidden), hidden,
+                                               u8(64), 0, tokens, u8(64), u8(64), *live(K.MegaMoEStage12Combine), s1,
+                                               num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
+        else:
+            k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64),
+                                       *live(K.MegaMoEStage1), s1, num_warps=s1.kNumWarps, enable_fp_fusion=False,
+                                       grid=(s1.kNumSMs,))
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
         ping = K.MegaMoETracePingKernel(adapter.Config)
         k = K.MegaMoETracePing.warmup(u8(64), 0, 0, 0, ping, num_warps=1, grid=(1,))
@@ -728,7 +751,8 @@ def main(argv=None) -> int:
     if a.kernel not in PETIT_KERNELS and (a.ep is not None or a.capacity is not None):
         ap.error(f"--ep and --capacity apply to the Petit kernels ({', '.join(PETIT_KERNELS)}) only, not {a.kernel}")
     if not a.kernel.startswith("stage1") and a.stage1_tile is not None:
-        ap.error(f"--stage1-tile applies to --kernel stage1, stage1_n128 or stage1_bf16 only, not {a.kernel}")
+        ap.error(f"--stage1-tile applies to --kernel stage1, stage1_n128, stage1_bf16, stage1_fused or "
+                 f"stage1_fused_combine only, not {a.kernel}")
     if a.capacity is not None and a.capacity < 1:
         ap.error("--capacity must be positive")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
