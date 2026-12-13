@@ -857,7 +857,9 @@ def test_hops_chain_reconstruction():
     assert h["sites_us_from_call_start"]["0"]["stage1"]["3"]["median"] == pytest.approx(4.1)
     json.dumps(h)  # the hops section is JSON as written
     table = petit_hops.hop_table(h)
-    assert table.count("\n") == len(petit_hops.CHAIN) + 2 and "| hop2_countdone | 1.00 [1.00, 1.00]" in table
+    # the chain, then push_chain_last (sites 3 and 5 are stamped here; sites 7 and 9 of one CTA are not)
+    assert table.count("\n") == len(petit_hops.CHAIN) + 3 and "| hop2_countdone | 1.00 [1.00, 1.00]" in table
+    assert "\n| push_chain_last | " in table
 
 
 def test_hops_refuses_without_the_switch(monkeypatch):
@@ -913,6 +915,22 @@ def test_hop_table_site_gap_row():
     hops.update({"chain_us": {k: [None, None, None] for k in petit_hops.CHAIN}, "x_us": None, "x_us_by_peer": [None]})
     row = [l for l in petit_hops.hop_table(hops).splitlines() if l.startswith("| site7_to_9 |")]
     assert row and row[0].startswith("| site7_to_9 | 2.50 |  | 2.50 |")
+
+
+def test_hop_table_push_chain_last_row():
+    """The busiest producer's push chain per rank from the site maxima (site 5 max - site 3 max)."""
+    import petit_hops
+    sites = {"0": {"stage1": {"3": {"median": 38.0, "max": 38.8}, "5": {"median": 58.4, "max": 133.5}}},
+             "1": {"stage1": {"3": {"median": 30.0, "max": 31.0}}}}
+    hops = {"ranks": 2, "sites_us_from_call_start": sites}
+    assert petit_hops.site_gap(hops, "stage1", 3, 5, "max") == [94.7, None]
+    assert petit_hops.site_gap(hops, "stage1", 3, 5) == [20.4, None]
+    with pytest.raises(ValueError):
+        petit_hops.site_gap(hops, "stage1", 3, 5, "min")
+    hops.update({"chain_us": {k: [None, None, None] for k in petit_hops.CHAIN}, "x_us": None, "x_us_by_peer": [None]})
+    row = [l for l in petit_hops.hop_table(hops).splitlines() if l.startswith("| push_chain_last |")]
+    assert row and row[0].startswith("| push_chain_last | 94.70 |  | 94.70 |")
+    assert "| push_chain_last | 94.70 |" in petit_hops.hop_summary([("a", hops)]).splitlines()
 
 
 def test_hop_summary_columns():

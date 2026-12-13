@@ -253,7 +253,11 @@ entry, and the chain of `petit_hops.CHAIN` per rank and max over ranks, median [
 last 8 of the `--layers` calls (the ring's 8 slots; stamps an older call left in CTAs the last call did not
 reach are dropped). `--hop-table OUT.json ...` prints the chain as Markdown. It ends with
 `site7_to_9` (stage 1 site 9 − site 7 medians per rank: recv sums → payload seen; at counts where a
-CTA takes several tiles site 9 is its last tile, so the gap is not the first payload's).
+CTA takes several tiles site 9 is its last tile, so the gap is not the first payload's) and
+`push_chain_last` (stage 1 site 5 max − site 3 max per rank: the last producer's "last arrival bits sent"
+after the last "PlanReady seen", a lower bound of the busiest producer's push chain, where the chain's
+`push_chain` is the median producer's; with several traced calls both maxima are over every call's stamps, so
+it is still a lower bound of the busiest producer's chain in any of them).
 `--hop-summary OUT.json ...` puts every run's and token count's max over ranks side by side, one
 column each. `--hop-clock-mhz` overrides the nominal 100 MHz `s_memrealtime` rate (the JSON keeps a
 host-timed check, `clock_check_mhz`).
