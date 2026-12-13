@@ -1268,8 +1268,9 @@ def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
     type). A launch without a partner keeps its whole duration. Removes the entries' "_colls" lists.
     per_rank_end (a compiled regex, the parts file's "collective_per_rank_end"; PER_RANK_END_RULE): a launch whose
     symbol matches it ends per rank (it runs the rank's own compute after the exchange, e.g. Gluon Petit's fused
-    MegaMoEStage12), so its peer wait is its arrival wait, the latest start of the paired launches minus its own start
-    (at most its duration), and the rest of its duration (the after-arrival excess included) stays in its own part.
+    MegaMoEStage12), so its peer wait is its arrival wait, the latest start of the paired launches (those of its own
+    symbol) minus its own start (at most its duration), and the rest of its duration (the after-arrival excess
+    included) stays in its own part.
     For a collective that does end together the two rules agree: duration - shortest duration = last start - own
     start."""
     by_win = defaultdict(list)
@@ -1286,6 +1287,10 @@ def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
             for c in e["_colls"]:
                 durs = [c["end"] - c["start"]]
                 last_start = c["start"]
+                # a per-rank-ending launch pairs only with the peers' launches of its own symbol: its ends are spread, so
+                # the nearest end of its part may be another collective's (the DSpark draft books MegaMoEStage12 and
+                # MegaMoECombine to one part, and a late rank's Stage12 ends nearer an early rank's Combine)
+                own = per_rank_end is not None and bool(per_rank_end.search(c.get("kernel", "")))
                 for f in es:
                     if f is e:
                         continue
@@ -1294,14 +1299,15 @@ def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
                     best = None
                     while j < len(lst) and lst[j][0] <= c["end"] + tol_us * 1e3:
                         g = f["_colls"][lst[j][1]]
-                        if g["part"] == c["part"] and (best is None or abs(g["end"] - c["end"]) < abs(best["end"] - c["end"])):
+                        if g["part"] == c["part"] and (not own or g["kernel"] == c["kernel"]) and \
+                                (best is None or abs(g["end"] - c["end"]) < abs(best["end"] - c["end"])):
                             best = g
                         j += 1
                     if best is not None:
                         durs.append(best["end"] - best["start"])
                         last_start = max(last_start, best["start"])
                 if len(durs) > 1:
-                    if per_rank_end is not None and per_rank_end.search(c.get("kernel", "")):
+                    if own:
                         waits[(c["type"], c["part"])] += min(last_start - c["start"], durs[0]) / 1e6
                     else:
                         waits[(c["type"], c["part"])] += (durs[0] - min(durs)) / 1e6
