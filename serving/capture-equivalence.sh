@@ -4,7 +4,7 @@
 # by field. Extract the two trees (`git archive`) at one path in turn, capture each, then compare. No GPU, no
 # server. The toolkit port of lightseekorg/amd-tracking skills/inference_engine/benchmark/scripts/
 # capture-equivalence.sh at 312e8f3099daeebd3105280acee3369d1f104b16: its mode for an amd-tracking tree
-# (AT_TREE) is unchanged; --toolkit and --decompose capture a jerryyin/scripts tree; --compare covers all three.
+# (AT_TREE) is unchanged; --toolkit, --decompose and --board capture a jerryyin/scripts tree; --compare covers them all.
 #
 # capture-equivalence.sh AT_TREE OUT_DIR: write, for an amd-tracking tree (a `git archive`
 # extraction or a worktree), every TokenSpeed recipe's --print-argv record over the layouts and
@@ -63,6 +63,21 @@
 # the tree's engine_logs SETTINGS and PARTS and the SHA-256 of each fixture, for --compare. TZ=America/New_York
 # and --log-utc-offset=-05:00 are fixed.
 #
+# capture-equivalence.sh --board TK_TREE OUT_DIR: the GPU job records of a jerryyin/scripts tree's board/leased-job.sh
+# and, inside its lease, board/gpu-job.sh, run under stand-ins, so a change to either is shown to leave its records
+# and its calls unchanged. Four cases, each OUT_DIR/board/<case>/ with rec/ (the record directory), calls.log (every
+# stand-in gpu-lease call's argv, `status` included, and the lock's `lock <argv>` line), stdout, stderr and rc: one
+# (all eight GPUs, with the lock, the command exits 7), refused (the lease refused, 75), lockfail (the lock fails, 2)
+# and sets (GPU_LEASE_SETS="0,1 2,3" with only 2,3 free, GPU_LEASE_POLL=0.2, the command exits 3; its calls.log
+# sorted, since the requests run at once). The stand-ins are this file's tree's board/stand-ins/ (gpu-lease, the
+# lock, broken-lock, smi for amd-smi and rocm-smi; board/test_leased_job.sh's), the lease granted after
+# BOARD_LEASE_DELAY s (default 1, the stand-in's FAKE_LEASE_DELAY), and the capture's own df (fixed numbers), date
+# (the clock fixed at @1800000000 unless -d is given), meminfo, NUMA node and vmstat files. TK_TREE's path, the
+# scratch path and the process group (rec/pgid) are masked as <TREE>, <WORK> and <PGID>, so two trees' captures are
+# byte-equal when their records are. Every other variable of the caller passes through, so a capture with an opt-in
+# switch set (GPU_LEASE_WAIT_STATUS_EVERY_S, GPU_JOB_LEASE_STATUS_EVERY_S) shows what it adds; their samples
+# depend on timing. Refused (exit 2) when OUT_DIR/board exists.
+#
 # capture-equivalence.sh --emit MANAGE_SERVER OUT_DIR CONFIG...: `MANAGE_SERVER run --config CONFIG --emit-job` of
 # each serving configuration, all clients and each client alone (OUT_DIR/emit/<model>__<config>[__<client>].{job,out},
 # <model> the configuration's directory), with the fixed dummy inputs of the amd-tracking-tree mode (--model-path
@@ -75,9 +90,10 @@
 # command the jobs run, server argv and environment included, is compared line by line. Needs TS_SRC and TS_COMMIT.
 #
 # capture-equivalence.sh --compare OUT_A OUT_B [NAME... | --all-records]: compare two captures field by field (no
-# TS_SRC needed). It compares every argv/*.txt record, emit/*.job, start/*.txt and decompose/* file of the two, or
-# only those named: a NAME is argv/NAME.txt, emit/<model>__<config> is emit/<model>__<config>.job, and
-# decompose/FILE is that file. An argv record is
+# TS_SRC needed). It compares every argv/*.txt record, emit/*.job, start/*.txt, decompose/* file and file below
+# board/ of the two, or only those named: a NAME is argv/NAME.txt, emit/<model>__<config> is
+# emit/<model>__<config>.job, and decompose/FILE and board/PATH are that file. A board/ file is `same` (bytes equal),
+# `differ` (followed by its first ten differing lines) or `only-a`/`only-b`. An argv record is
 # `same` (bytes equal), `same-run` (the JSON records differ only in recipe_sha256/common_sha256, the
 # digests of the recipe's scripts, so argv, env and variant are equal; for a record after argv and env lines,
 # the --toolkit reference recipes', those lines are equal too), `same-port` (they differ only in recipe and
@@ -104,7 +120,7 @@
 # argv records' verdicts (`differ:text` when a side has no such record: an .out that is not UTF-8, holds no
 # JSON object, or whose recipe_argv is not an object; `same-port` when the two records differ only in recipe,
 # common and their digests); it is compared only when named, or with --all-records
-# (in place of NAMEs), which compares every argv, emit, start, out and decompose record. A NAME
+# (in place of NAMEs), which compares every argv, emit, start, out, decompose and board record. A NAME
 # start/<model>__<config> compares start/<model>__<config>.txt (`same` or `differ`). A decompose/ file is `same`
 # (bytes equal), `same-text` (equal once the engine_logs SETTINGS values and PARTS cells that differ between the
 # two captures' decompose-meta.json are each replaced by one token, both raw and JSON-escaped, and the line
@@ -114,7 +130,7 @@
 # `subset-text` is followed by its first ten differing lines (masked), a `subset` by its field counts, and the
 # masked tokens are listed on a `masked texts:` line. It prints
 # `<verdict> argv/<name>.txt` or `<verdict> emit/<name>.job` per job and per named record, and per
-# unnamed argv, start or decompose record unless it is `same`; the last line is `counts <verdict>=<n>...`. Exit 0
+# unnamed argv, start, decompose or board record unless it is `same`; the last line is `counts <verdict>=<n>...`. Exit 0
 # when every compared record is same, same-run, same-port, same-text, subset or subset-text, 1 otherwise, 2 on a
 # usage error.
 # `diff -r` of two OUT_DIRs is enough only when no recipe or common script changed between the trees: after
@@ -122,7 +138,7 @@
 set -euo pipefail
 usage() {
   echo "usage: capture-equivalence.sh AT_TREE OUT_DIR | --toolkit TK_TREE OUT_DIR | --decompose TK_TREE OUT_DIR" \
-    "| --emit MANAGE_SERVER OUT_DIR CONFIG... | --compare OUT_A OUT_B [NAME... | --all-records]" >&2
+    "| --board TK_TREE OUT_DIR | --emit MANAGE_SERVER OUT_DIR CONFIG... | --compare OUT_A OUT_B [NAME... | --all-records]" >&2
   exit 2
 }
 # toolkit TK_TREE OUT_DIR: the --toolkit capture (header)
@@ -339,6 +355,55 @@ PY
   cap e2e-err-ts-metrics python3 e2e_decompose.py --log "$L/lockstep.log" --server-metrics x.json
   cap e2e-help python3 e2e_decompose.py --help
   for m in dp-spread line-gaps prefill round-sizes interval-fit dp-transitions pressure; do cap "help-$m" python3 batch_log.py "$m" --help; done
+)
+# board TK_TREE OUT_DIR: the --board capture (header); a subshell, as it sets the stand-ins' environment
+board() (
+  T="$(realpath "$1")"; O="$(realpath -m "$2")/board"
+  SI="$(cd "$(dirname "${BASH_SOURCE[0]}")/../board/stand-ins" && pwd)"  # this file's tree's, not T's
+  [[ ! -e $O ]] || { echo "capture-equivalence.sh --board: $O exists" >&2; exit 2; }
+  real_date="$(command -v date)"
+  W="$(realpath "$(mktemp -d)")"; trap 'rm -rf "$W"' EXIT  # its physical path, the one the records hold
+  B="$W/bin"; mkdir -p "$B" "$W/node/node0" "$W/node/node1"
+  cp "$SI/gpu-lease" "$SI/gpu-lock" "$SI/broken-lock" "$SI/smi" "$B/"
+  cat >"$B/df" <<'S'
+#!/usr/bin/env bash
+case " $* " in
+  *" --output=avail "*) printf 'Avail\n999999999999\n' ;;
+  *) printf 'Filesystem 1B-blocks Used Available Use%% Mounted on\nstand-in 1999999999999 1000000000000 999999999999 50%% /\n' ;;
+esac
+S
+  { echo '#!/usr/bin/env bash'
+    echo 'for a in "$@"; do case $a in -d|--date|--date=*) exec '"$(printf %q "$real_date")"' "$@" ;; esac; done'
+    echo 'exec '"$(printf %q "$real_date")"' -d @1800000000 "$@"'; } >"$B/date"
+  chmod +x "$B"/*
+  printf 'MemTotal: 100 kB\nMemFree: 50 kB\nMemAvailable: 60 kB\n' >"$W/meminfo"
+  for n in 0 1; do
+    printf 'Node %d MemFree: %d kB\nNode %d FilePages: %d kB\n' $n $((n + 10)) $n $((n + 20)) >"$W/node/node$n/meminfo"
+  done
+  printf 'pgscan_kswapd 1\ncompact_stall 2\nthp_fault_alloc 3\n' >"$W/vmstat"
+  export PATH="$B:$PATH" GPU_LEASE_BIN="$B/gpu-lease" GPU_LEASE_PREFIX=capture- GPU_JOB_AMD_SMI="$B/smi" \
+    GPU_JOB_ROCM_SMI="$B/smi" GPU_JOB_DF_PATH="$W" GPU_JOB_MIN_FREE_GB=0 GPU_JOB_MEMINFO="$W/meminfo" \
+    GPU_JOB_NUMA_NODES="$W/node" GPU_JOB_VMSTAT="$W/vmstat" FAKE_LEASE_DELAY="${BOARD_LEASE_DELAY:-1}"
+  unset HIP_VISIBLE_DEVICES GPU_LEASE_SETS GPU_LEASE_LOCK GPU_LEASE_NAME GPU_LEASE_WAIT GPU_LEASE_POLL \
+    FAKE_FREE FAKE_LEASE_REFUSE FAKE_WAIT FAKE_LOCK_WAIT
+  bcase() {  # bcase NAME [VAR=VAL]* -- COMMAND [ARG]*
+    local name="$1" rc=0 envs=(); shift
+    while [[ $1 != -- ]]; do envs+=("$1"); shift; done; shift
+    mkdir -p "$W/$name"
+    (cd "$W/$name" && env FAKE_LEASE_LOG="$W/$name/calls.log" FAKE_LOCK_LOG="$W/$name/calls.log" "${envs[@]}" \
+      "$T/board/leased-job.sh" "$W/$name/rec" "$@" >stdout 2>stderr) || rc=$?
+    echo "$rc" >"$W/$name/rc"
+  }
+  bcase one GPU_LEASE_LOCK="$B/gpu-lock" -- bash -c 'echo "hip=$HIP_VISIBLE_DEVICES c=$(ulimit -c)"; exit 7'
+  bcase refused FAKE_LEASE_REFUSE=1 -- true
+  bcase lockfail GPU_LEASE_LOCK="$B/broken-lock" -- true
+  bcase sets GPU_LEASE_SETS="0,1 2,3" FAKE_FREE="2,3" GPU_LEASE_POLL=0.2 -- bash -c 'echo "hip=$HIP_VISIBLE_DEVICES"; exit 3'
+  LC_ALL=C sort -o "$W/sets/calls.log" "$W/sets/calls.log"  # its requests run at once
+  rm -rf "$B" "$W/node" "$W/meminfo" "$W/vmstat"
+  for c in "$W"/*/; do [[ ! -f $c/rec/pgid ]] || echo "<PGID>" >"$c/rec/pgid"; done
+  find "$W" -type f -print0 | xargs -0 sed -i -e "s#$W#<WORK>#g" -e "s#$T#<TREE>#g"
+  mkdir -p "$O"; cp -a "$W"/. "$O"/
+  echo "capture-equivalence.sh --board: $(find "$O" -type f | wc -l) files in $O"
 )
 # rec NAME RECIPE [VAR=VAL...]: RECIPE's --print-argv record under the caller's R (a recipe root) in the caller's
 # OUT/argv/NAME.{txt,err,rc}, with the caller's exported host dummies; a recipe the tree does not have gets no
@@ -602,11 +667,20 @@ if all_records:
     named_out = sorted(f for f in rel("emit") if f.endswith(".out"))
 named_start = [n[len("start/"):] + ".txt" for n in names if n.startswith("start/")]
 named_dec = [n[len("decompose/"):] for n in names if n.startswith("decompose/")]
-named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/", "decompose/"))]
+named_board = [n[len("board/"):] for n in names if n.startswith("board/")]
+named_argv = [n + ".txt" for n in names if not n.startswith(("emit/", "out/", "start/", "decompose/", "board/"))]
 starts = named_start if names else sorted(f for f in rel("start") if f.endswith(".txt"))
 argv = named_argv if names else sorted(f for f in rel("argv") if f.endswith(".txt"))
 jobs = named_jobs if names else sorted(f for f in rel("emit") if f.endswith(".job"))
 decs = named_dec if names else sorted(rel("decompose"))
+def walk(sub):  # every file below sub/ of either capture, by its path relative to sub/
+    files = set()
+    for side in (a, b):
+        top = os.path.join(side, sub)
+        for d, _, fs in os.walk(top):
+            files |= {os.path.relpath(os.path.join(d, f), top) for f in fs}
+    return files
+boards = named_board if names else sorted(walk("board"))
 def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job stdout (.out)
     try:  # not UTF-8, no JSON value, or a last value that is not an object: no record
         text = raw.decode()
@@ -682,6 +756,9 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
         v = "same"
     elif sub == "decompose":
         return decompose_verdict(f, ra, rb)
+    elif sub == "board":  # a board record or stand-in call log: bytes, then its first ten differing lines
+        return "differ", list(difflib.unified_diff(ra.decode(errors="replace").splitlines(),
+                                                   rb.decode(errors="replace").splitlines(), lineterm="", n=0))[2:12]
     elif sub == "emit":
         if job_body(ra) == job_body(rb):
             v = "same-run"
@@ -712,7 +789,8 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
             v = "differ:rc"
     return v, []
 counts, bad = {}, False
-for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts), ("decompose", decs)):
+for sub, files in (("argv", argv), ("emit", jobs), ("out", named_out), ("start", starts), ("decompose", decs),
+                    ("board", boards)):
     for f in files:
         v, detail = verdict(sub, f)
         if names or sub == "emit" or v != "same":
@@ -731,6 +809,7 @@ fi
 case "${1:-}" in
   --toolkit) [[ $# -eq 3 ]] || usage; toolkit "$2" "$3"; return ;;
   --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
+  --board) [[ $# -eq 3 ]] || usage; board "$2" "$3"; return ;;
   --emit) [[ $# -ge 4 ]] || usage; shift; emit "$@"; return ;;
   -*|"") usage ;;
 esac

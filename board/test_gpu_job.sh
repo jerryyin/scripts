@@ -4,12 +4,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
-cat > "$t/fake-smi" <<'S'
-#!/usr/bin/env bash
-echo "fake-smi $*"
-S
-chmod +x "$t/fake-smi"
-export GPU_JOB_AMD_SMI=$t/fake-smi GPU_JOB_ROCM_SMI=$t/fake-smi GPU_JOB_DF_PATH=$t GPU_LEASE_BIN=$t/fake-smi
+smi=$here/stand-ins/smi  # the amd-smi/rocm-smi stand-in, here gpu-lease too (its status prints "fake-smi status")
+export GPU_JOB_AMD_SMI=$smi GPU_JOB_ROCM_SMI=$smi GPU_JOB_DF_PATH=$t GPU_LEASE_BIN=$smi
 unset GPU_JOB_LEASE_STATUS_EVERY_S  # the default (off) unless a test sets it
 
 # 1. the command sees core dumps disabled and its exit status is passed through

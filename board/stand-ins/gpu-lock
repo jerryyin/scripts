@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# stands in for board/gpu-lock: "wait" FAKE_LOCK_WAIT seconds for the lock, then exec the command; with
+# FAKE_LOCK_LOG set, append "lock <its arguments>" to it first
+set -euo pipefail
+[ -n "${FAKE_LOCK_LOG:-}" ] && echo "lock $*" >> "$FAKE_LOCK_LOG"
+sleep "${FAKE_LOCK_WAIT:-0}"
+exec "$@"
