@@ -140,7 +140,10 @@ launch carries the `comb` marks), with rows labelled `post=fused` and `post` = `
 `--project --baseline off` and `range_compare.py` compare it against the separate post op). The
 points before the launches come from thin wrappers around the three launch objects
 `MegaMoEStage1/MegaMoEStage2/MegaMoECombine`, which `MegaMoESolutionAdapter.Invoke` looks up per call
-(`kernel[grid](...)`; `warmup`, the compile-only path, passes through). `lib.moe.rocm.mega_moe` is a
+(`kernel[grid](...)`; `warmup`, the compile-only path, passes through). In a TokenSpeed that has the fused
+launches, `MegaMoEStage12` (stage two inside the stage-1 launch) is marked as `s1` with the `s2` point after it,
+and `MegaMoEStage12Combine` (the combine inside too) as `s1` with the `s2`, `comb` and `comb_end` points after
+it, so every interval still holds one point and the fused launch's time is all in `s1`. `lib.moe.rocm.mega_moe` is a
 package whose `__getattr__` forwards to the sibling `mega_moe.py`, loaded as its own module, so the
 wrappers are set in the globals of that module (`MegaMoESolutionAdapter.__module__`), the ones `Invoke`
 reads; they are installed in this process only, like `--candidates`, and TokenSpeed's files are unchanged.
@@ -181,7 +184,7 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   repetitions), its own compute s1 + s2, the slowest rank's against the mean rank's (the imbalance) and the
   balanced call (the call minus the imbalance), with sums per placement; `--counts REC... --count-kind K`
   (`--placement-dir DIR` to find each run's plan) adds a per-rank least-squares fit of s1 and s2 on routes
-  received and the rank's busiest expert's expected rows (records of one result each); `--predict
+  received and the rank's busiest expert's expected rows (each result's from its own token count); `--predict
   NAME=none|PLAN.pt|replicas:N` (repeatable; `replicas:N` plans with TokenSpeed's `vector_lpt` loaded by path
   from `--ts-src`) sums that fit over the records' layers for another placement at `--predict-tokens` rows a
   rank (required with `--predict`), from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick

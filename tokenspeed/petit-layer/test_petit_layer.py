@@ -732,6 +732,32 @@ def test_stage_marks_wrap_the_c3_combine_when_present(monkeypatch):
         assert hasattr(mod, "MegaMoECombineResidual") == with_c3
         if with_c3:
             assert isinstance(mod.MegaMoECombineResidual, petit_layer._MarkedLaunch)
+    # a TokenSpeed with the fused stage-1 + stage-2 launch: it is marked as s1 and closes s2
+    mod = types.ModuleType("fake_mega_moe_fused")
+
+    class FusedAdapter:
+        pass
+    FusedAdapter.__module__ = mod.__name__
+    mod.MegaMoESolutionAdapter = FusedAdapter
+    for name in ("MegaMoEStage1", "MegaMoEStage2", "MegaMoEStage12", "MegaMoEStage12Combine", "MegaMoECombine"):
+        setattr(mod, name, object())
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    sys.modules["lib.moe.rocm.mega_moe"].MegaMoESolutionAdapter = FusedAdapter
+    petit_layer.install_stage_marks()
+    fused = mod.MegaMoEStage12
+    assert isinstance(fused, petit_layer._MarkedLaunch)
+    assert (fused._before, fused._after) == ("petit.s1", "petit.s2")
+    one = mod.MegaMoEStage12Combine
+    assert (one._before, one._after) == ("petit.s1", ("petit.s2", "petit.comb", "petit.comb_end"))
+    # its launch records the four points in stream order
+    marks = []
+    monkeypatch.setattr(petit_layer.Stages, "mark", marks.append)
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *a, **k: marks.append("launch")
+    petit_layer._MarkedLaunch(Kernel(), "petit.s1", one._after)[(1,)]()
+    assert marks == ["petit.s1", "launch", "petit.s2", "petit.comb", "petit.comb_end"]
 
 
 # --- --hops / --hop-table (TOKENSPEED_PETIT_TRACE): synthetic traces, no GPU ---
@@ -990,13 +1016,17 @@ def test_stage_balance_runs_fit_and_prediction(tmp_path, capsys) -> None:
     assert pred["id"]["per_layer"][0]["expected_busiest_over_mean"] == pytest.approx(1.5)
     assert pred["swap"]["slots"] == 2 and "drawn_busiest_over_mean" in pred["swap"]["per_layer"][0]
     assert "| layer | id | swap |" in text
-    # a record of two token counts: the busiest-expert rows would be one count's, so --counts refuses it
+    # a record of two token counts: each result's busiest-expert rows are its own count's
     two = json.loads(Path(paths[0]).read_text())
-    two["results"] = two["results"] * 2
+    second = json.loads(json.dumps(two["results"][0]))
+    second["tokens_per_gpu"] = 2 * two["results"][0]["tokens_per_gpu"]
+    two["results"] = [two["results"][0], second]
     (tmp_path / "two.json").write_text(json.dumps(two))
-    with pytest.raises(SystemExit):
-        petit_layer.main(["--stage-balance", str(tmp_path / "two.json"), "--counts", str(tmp_path)])
-    assert "one result" in capsys.readouterr().err
+    assert petit_layer.main(["--stage-balance", str(tmp_path / "two.json"), "--counts", str(tmp_path),
+                             "--json-out", str(out_json)]) == 0
+    capsys.readouterr()
+    runs = json.loads(out_json.read_text())["runs"]
+    assert [r["tokens"] for r in runs] == [2, 4] and runs[1]["hot"] == [2 * h for h in runs[0]["hot"]]
     # the predicted steps' rows a rank are an input, not a default
     with pytest.raises(SystemExit):
         petit_layer.main(["--stage-balance", *paths, "--counts", str(tmp_path), "--predict", "id=none"])
