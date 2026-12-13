@@ -2001,6 +2001,34 @@ def test_per_rank_ending_collective_books_its_excess_to_its_own_part(tmp_path):
     assert "collective_per_rank_end" not in kc.read_parts(os.path.join(HERE, "parts-vllm-dep8.json"))
 
 
+def test_per_rank_ending_collective_pairs_with_its_own_symbol(tmp_path):
+    """PER_RANK_END_RULE in --trace: a per-rank-ending launch ('fused') pairs only with the peers' launches of its own
+    symbol. Here both collectives are one part (as the DSpark draft books MegaMoEStage12 and MegaMoECombine), and the
+    late rank's 'fused' ends 10 us from the early rank's 'comb' but 30 us from its 'fused': paired by the nearest end
+    of the part it would take the early rank's 'comb' start as the last arrival and book 20 us of its own compute as
+    peer wait."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "DSpark draft", "kernel": "^(fused|comb)$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "DSpark draft", "glue"], "default": "other", "anchor": "^prep$",
+            "collective_kernel": "^fused$|^comb$", "collective_per_rank_end": "^fused$"}
+    lay = {"Agent 1": [("prep", 0, 1), ("attn", 1, 11), ("fused", 11, 41), ("comb", 41, 81)],
+           "Agent 2": [("prep", 0, 1), ("attn", 1, 21), ("fused", 21, 71), ("comb", 71, 81)]}
+    ks = []
+    t0 = 1_000_000_000
+    for step in range(4):
+        for agent, rows in lay.items():
+            ks += [(t0 + step * 100_000 + a * 1000, t0 + step * 100_000 + b * 1000, n, agent) for n, a, b in rows]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], spec)
+    parts = {w["agent"]: w["by_type"]["decode-only"]["parts"] for w in res["windows"]}
+    # 3 closed steps: Agent 1 waits 10 us at 'fused' (arrival) and 30 us at 'comb'; Agent 2 arrives last and waits 0
+    assert parts["Agent 1"][kc.PEER_WAIT] == pytest.approx(3 * 0.040)
+    assert parts["Agent 2"].get(kc.PEER_WAIT, 0.0) == pytest.approx(0.0)
+    assert parts["Agent 2"]["DSpark draft"] == pytest.approx(3 * 0.060)
+
+
 def test_part_tables_show_the_traced_lds_as_static_and_the_joined_total():
     """analyze_trace.py LDS_RULE: a trace row's LDS is the descriptor's static size (0 for the Gluon selected attention,
     whose 100,352 B are dynamic); the table shows the joined total when --kernel-lds names the kernel, else the static
