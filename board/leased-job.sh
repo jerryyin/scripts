@@ -195,8 +195,11 @@ else
     trap - TERM INT HUP
 fi
 if [ -n "$sampler" ]; then
-    kill "$sampler" 2>/dev/null || true
-    wait "$sampler" 2>/dev/null || true
+    # it ends by itself at the grant, hours ago for a long job: signal its PID only while it is still our running job
+    if [[ $'\n'"$(jobs -rp)"$'\n' == *$'\n'"$sampler"$'\n'* ]]; then
+        kill "$sampler" 2>/dev/null || true
+        wait "$sampler" 2>/dev/null || true
+    fi
     rm -f "$rec/.lease-status-waiting.part"  # the sampler removes it; this also covers a sampler stopped before its trap
     if started; then
         ended="gpu-job.sh started $(awk '$1 == "lock_acquired_utc" {print $2; exit}' "$rec/times.txt")"
