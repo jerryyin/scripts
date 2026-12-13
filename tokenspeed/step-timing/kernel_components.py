@@ -815,6 +815,44 @@ def split_windows(kernels, gap_s=1.0):
     return out
 
 
+def aligned_window_indices(per_agent, gap_s=1.0):
+    """The ranks' windows (split_windows of each agent's kernels: {agent: [window kernels]}) numbered jointly over the
+    ranks by time: windows whose spans (first start to last end) lie within gap_s s of each other form one collection
+    window; collection windows on at least half of the ranks are numbered from 0 in time order; a stretch on fewer
+    ranks (a stray record outside the collection windows, e.g. one late kernel record of one rank between two of
+    them) gets no number, and of a rank's several windows in one collection window only its largest keeps the number.
+    With every rank's windows in step (the same count, one each per collection window) this is each rank's own
+    order. Returns ({agent: [index or None per window]}, [(agent, window, kernels, why) dropped])."""
+    items = sorted((w[0]["start"], max(k["end"] for k in w), a, i)
+                   for a, ws in per_agent.items() for i, w in enumerate(ws))
+    clusters, cur, end = [], [], None
+    for s0, e0, a, i in items:
+        if cur and s0 > end + gap_s * 1e9:
+            clusters.append(cur)
+            cur, end = [], None
+        cur.append((a, i))
+        end = e0 if end is None else max(end, e0)
+    if cur:
+        clusters.append(cur)
+    out = {a: [None] * len(ws) for a, ws in per_agent.items()}
+    dropped, n, k = [], len(per_agent), 0
+    for c in clusters:
+        if 2 * len({a for a, _ in c}) < n:
+            dropped += [(a, i, len(per_agent[a][i]), "on %d of %d ranks" % (len({x for x, _ in c}), n)) for a, i in c]
+            continue
+        best = {}
+        for a, i in c:
+            if a not in best or len(per_agent[a][i]) > len(per_agent[a][best[a]]):
+                best[a] = i
+        for a, i in c:
+            if best[a] == i:
+                out[a][i] = k
+            else:
+                dropped.append((a, i, len(per_agent[a][i]), "a smaller second window of the rank in window %d" % k))
+        k += 1
+    return out, dropped
+
+
 def split_steps(kernels, anchor, merge_us=0.0):
     """Steps of one window: each opens at a kernel matching the anchor regex and runs to the next one (kernels before
     the first anchor and the last, unclosed step are dropped); an anchor less than merge_us after the last accepted one
@@ -1094,9 +1132,13 @@ def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="
     derived = spec.get("step_shape_derived", {})
     tdefault = spec.get("step_type_default", "decode-only")
     per = []
-    for agent, kernels in sorted(agents.items()):
-        for wi, win in enumerate(split_windows(kernels, window_gap_s)):
-            if windows is not None and wi not in windows:
+    wins = {agent: split_windows(kernels, window_gap_s) for agent, kernels in sorted(agents.items())}
+    num, dropped = aligned_window_indices(wins, window_gap_s)
+    for a, i, nk, why in dropped:
+        print(f"{mode}: {a}'s window {i} ({nk} kernels) has no joint window index: {why}", file=sys.stderr)
+    for agent in sorted(wins):
+        for wi, win in zip(num[agent], wins[agent]):
+            if wi is None or (windows is not None and wi not in windows):
                 continue
             steps = split_steps(win, anchor, float(spec.get("anchor_merge_us", 0.0)))
             if len(steps) < min_steps:
@@ -1460,11 +1502,14 @@ def _rows_spread_summary(rowstep, per, tdefault, coll):
     late at `coll` most often in a step and whether it holds the most rows, how often the next step (same window)
     keeps the same late rank and the same most-loaded rank, and per rank its mean rows and those shares."""
     pts = []
+    nall = len({a for d in per.values() for a in d})   # a step counts only with every rank of the trace found
     for (wi, si), rs in sorted(rowstep.items()):
         if rs["type"] != tdefault or not rs["n"]:
             continue
         d = per[wi]
         ags = sorted(d)
+        if len(ags) < nall:
+            continue
         ref_start = d[ags[0]]["steps"][si]["start"]
         live, ctx = {}, {}
         for a in ags:
