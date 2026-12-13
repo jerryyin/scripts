@@ -190,6 +190,16 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   rank (required with `--predict`), from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick
   a replica per route or by source rank (`--replica-choice route|source`); `--per-layer`, `--json-out`. Test
   `test_stage_balance_runs_fit_and_prediction`.
+- **Dispatch push:** `petit_layer.py --push-chain --counts REC... --count-layer L... --case T:P:W [...]` (no GPU;
+  `--count-kind`, `--placement PLAN.pt`, `--ranks`, `--experts`, `--top-k`, `--steps`, `--seed`) draws `--steps`
+  steps of T rows on every rank from the records' load and, for P producer blocks (the call's cta geometry) of W
+  waves, assigns each source rank's (destination, expert) row lists to producers as Petit's `PushPayload` does
+  (`push_tasks`) and counts the busiest producer's serial row steps (`push_steps`): the default copy takes a
+  list of fewer than 2 W rows one row at a time, else one row a wave; the pipelined copy
+  (`TOKENSPEED_PETIT_PIPELINED_DISPATCH`) always one a wave, with an expert of 64 rows or more split over its
+  destination's producers at every P. Median over the steps of each step's maximum, per layer and case; row
+  steps, not time. Tests `test_push_tasks_follow_petit_producer_assignment`,
+  `test_push_steps_default_against_pipelined`, `test_push_chain_cli`.
 
 **0 rows.** `--tokens 0` is accepted: every rank calls with 0 rows (the ranks outside `--active-ranks`
 always do), Petit's skeleton (its apply skips the prep kernels; Stage1, Stage2 and Combine still launch and
@@ -235,7 +245,9 @@ refuses another value already set (the switch is read at import) or a TokenSpeed
 timed replays run as usual (so `--hops` runs time the instrumented kernels; compare a run without `--hops`
 and without the switch for the overhead). Then per token count it zeroes the trace region
 (`MegaMoEWorkspaceInfo.trace_offset`/`trace_bytes`), runs `MegaMoETracePingRun` (phase 0), one replay of
-the timed graph, the ping again (phase 1), gathers every rank's region and writes a `hops` section into
+the timed graph, the ping again (phase 1), gathers every rank's region (each rank's producer blocks from
+`call_producers`: `MegaMoeConfig.launch_choice`, or `variant_key` on trees without it such as TokenSpeed
+`14895901`; test `test_call_producers_from_launch_choice_or_variant_key`) and writes a `hops` section into
 each result: X from the ping, clock drift, every stamp site per rank relative to the call's first stage-1
 entry, and the chain of `petit_hops.CHAIN` per rank and max over ranks, median [min, max] over the
 last 8 of the `--layers` calls (the ring's 8 slots; stamps an older call left in CTAs the last call did not

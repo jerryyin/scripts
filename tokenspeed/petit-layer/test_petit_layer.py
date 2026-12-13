@@ -1031,3 +1031,59 @@ def test_stage_balance_runs_fit_and_prediction(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit):
         petit_layer.main(["--stage-balance", *paths, "--counts", str(tmp_path), "--predict", "id=none"])
     assert "--predict needs --predict-tokens" in capsys.readouterr().err
+
+
+def test_push_tasks_follow_petit_producer_assignment() -> None:
+    # 2 destinations x 4 local experts of one source rank
+    rows = [[3, 0, 70, 1], [5, 64, 2, 0]]
+    # generic geometry (not 56): producer p serves destination p % 2, tasks p, p + P, ... below 8
+    assert petit_layer.push_tasks(rows, 4) == [[3, 70], [5, 2], [0, 1], [64, 0]]
+    # the pipelined copy splits experts of 64 rows or more over the destination's 2 producers
+    assert petit_layer.push_tasks(rows, 4, split=True) == [[3, 35], [5, 32, 2], [0, 35, 1], [32, 0]]
+    # 56 producers always split; producer p is destination p % 2's worker p // 2 of 28
+    tasks = petit_layer.push_tasks(rows, 56)
+    assert len(tasks) == 56 and sum(map(sum, tasks)) == sum(map(sum, rows))
+    assert tasks[0] == [3, 2] and tasks[2] == [0, 3] and tasks[1] == [5, 2] and tasks[6] == [3, 1]
+    assert petit_layer.push_tasks(rows, 56, split=True) == tasks
+
+
+def test_push_steps_default_against_pipelined() -> None:
+    # 8 waves: lists below 16 rows go one row at a time by default, one a wave pipelined
+    assert petit_layer.push_steps([7, 0, 20, 249], 8) == dict(default=7 + 3 + 32, pipelined=1 + 3 + 32,
+                                                              lists=3, rows=276)
+    assert petit_layer.push_steps([], 4) == dict(default=0, pipelined=0, lists=0, rows=0)
+
+
+def test_push_chain_cli(tmp_path, capsys) -> None:
+    torch = pytest.importorskip("torch")
+    counts = torch.ones((2, 16), dtype=torch.int64)
+    counts[1, 5] = 1000  # one hot expert in layer 1
+    torch.save({"logical_count": counts, "step_kinds": ["decode", "prefill"],
+                "logical_count_by_step_kind": torch.stack([counts, counts * 0])}, tmp_path / "r-DP0.expert-load.pt")
+    argv = ["--push-chain", "--counts", str(tmp_path), "--count-kind", "decode", "--count-layer", "1",
+            "--case", "64:8:2", "--case", "64:56:2", "--ranks", "2", "--experts", "16", "--top-k", "2",
+            "--steps", "3", "--seed", "0"]
+    assert petit_layer.main(argv) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert len(out) == 4 and out[0].startswith("| layer | rows a rank | producers | waves |")
+    cells = [line.strip("|").split("|") for line in out[2:]]
+    assert [c[0].strip() for c in cells] == ["1", "1"]
+    assert [c[2].strip() for c in cells] == ["8", "56"]
+    # the hot expert's rows go one a wave in both copies at 8 producers, split over 4 producers pipelined
+    default, pipelined = int(cells[0][6]), int(cells[0][7])
+    assert pipelined < default
+    with pytest.raises(SystemExit):
+        petit_layer.main(argv[:-8] + ["--case", "64:7:2"])
+
+
+def test_call_producers_from_launch_choice_or_variant_key() -> None:
+    class Old:  # a tree with MegaMoeConfig.launch_choice
+        def launch_choice(self, count):
+            return ("cta56" if count >= 512 else "cta192", "m64w8")
+
+    class New:  # TokenSpeed 14895901: variant_key only
+        def variant_key(self, count):
+            return ("cta56" if count >= 512 else "cta192", "m64w8/f12", "i32", "i32")
+
+    for cfg in (Old(), New()):
+        assert petit_layer.call_producers(cfg, 466) == 192 and petit_layer.call_producers(cfg, 582) == 56
