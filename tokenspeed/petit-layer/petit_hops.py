@@ -234,19 +234,37 @@ def analyze(buffers: list[bytes], producers: list[int], clock_mhz: float = NOMIN
             "clock_drift_ppm_by_peer": drift, "chain_us": chain, "chain_doc": CHAIN, "sites_us_from_call_start": sites}
 
 
-# Gaps between two sites of one kernel, from the per-rank site medians (us from the call's first stage 1 entry).
+# Gaps between two sites of one kernel, from the per-rank site medians, or the statistic an entry's optional fifth
+# field names (median | max), of the site's stamps over CTAs and traced calls (us from the call's first stage 1 entry).
 # site7_to_9: at counts where a CTA takes several tiles site 9 is its last tile, so the gap is not the first payload's.
-SITE_GAPS = {"site7_to_9": ("stage1", 7, 9, "stage 1 site 9 - site 7 medians per rank (recv sums -> payload seen)")}
+# push_chain_last: the rank's last producer to finish its push, from the per-rank site maxima: the latest
+# "last arrival bits sent" (site 5) minus the latest "PlanReady(dest) seen" (site 3). Both maxima are producers'
+# (the owner's site 3 / 5, CountDone sent / PlanReady sent, precede every producer's), so this is a lower bound of
+# the busiest producer's push chain (exact when the last producer to see PlanReady is the last to finish), where
+# the chain's push_chain row is the median producer's.
+SITE_GAPS = {"site7_to_9": ("stage1", 7, 9, "stage 1 site 9 - site 7 medians per rank (recv sums -> payload seen)"),
+             "push_chain_last": ("stage1", 3, 5, "stage 1 site 5 max - site 3 max per rank (busiest producer's "
+                                 "push chain, lower bound)", "max")}
 
 
-def site_gap(hops: dict, kernel: str, a: int, b: int) -> list:
-    """Per rank: median(site b) - median(site a) of ``kernel`` (us), None where either site has no stamp."""
+def site_gap(hops: dict, kernel: str, a: int, b: int, stat: str = "median") -> list:
+    """Per rank: stat(site b) - stat(site a) of ``kernel`` (us; stat median or max of the site's stamps over CTAs
+    and traced calls), None where either site has no stamp."""
+    if stat not in ("median", "max"):
+        raise ValueError(f"site_gap: stat {stat!r} is not median or max")
     out = []
     for r in range(hops["ranks"]):
         s = (hops.get("sites_us_from_call_start") or {}).get(str(r), {}).get(kernel, {})
         sa, sb = s.get(str(a)), s.get(str(b))
-        out.append(None if not sa or not sb else round(sb["median"] - sa["median"], 3))
+        out.append(None if not sa or not sb else round(sb[stat] - sa[stat], 3))
     return out
+
+
+def _site_gap_of(hops: dict, name: str) -> list:
+    """site_gap for the SITE_GAPS entry ``name`` (its optional fifth field is the statistic, default median)."""
+    kernel, a, b = SITE_GAPS[name][:3]
+    stat = SITE_GAPS[name][4] if len(SITE_GAPS[name]) > 4 else "median"
+    return site_gap(hops, kernel, a, b, stat)
 
 
 def hop_table(hops: dict) -> str:
@@ -260,8 +278,9 @@ def hop_table(hops: dict) -> str:
     rows = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for k, doc in CHAIN.items():
         rows.append("| " + " | ".join([k] + [cell(a) for a in hops["chain_us"][k]] + [doc]) + " |")
-    for name, (kernel, a, b, doc) in SITE_GAPS.items():
-        gaps = site_gap(hops, kernel, a, b)
+    for name, spec in SITE_GAPS.items():
+        doc = spec[3]
+        gaps = _site_gap_of(hops, name)
         if any(g is not None for g in gaps):
             top = max((g for g in gaps if g is not None), default=None)
             rows.append("| " + " | ".join([name] + ["" if g is None else f"{g:.2f}" for g in gaps]
@@ -277,7 +296,7 @@ def hop_summary(columns: list) -> str:
     calls, us) and X; the side-by-side view of --hop-table across runs and token counts."""
     def top(hops, k):
         if k in SITE_GAPS:
-            gaps = [g for g in site_gap(hops, *SITE_GAPS[k][:3]) if g is not None]
+            gaps = [g for g in _site_gap_of(hops, k) if g is not None]
             return f"{max(gaps):.2f}" if gaps else ""
         if k == "X":
             x = hops.get("x_us")
