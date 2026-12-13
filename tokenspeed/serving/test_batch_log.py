@@ -2022,6 +2022,86 @@ def test_chunk_positions_refusals() -> None:
         assert done.returncode == 2 and "--chunk-positions" in done.stderr, done.stderr
 
 
+def test_dp_rows_per_round_bins_caps_and_route_sim() -> None:
+    # Four decode-only rounds 0.1 s apart over ranks 0-2 (rows 10/20/30, 10/20/30, 12/12/12, 30/0/0 with contexts), a
+    # Mix round (rank 2 extends 4 of its 10 running), a round without rank 2 (not counted), and lines outside the window.
+    plan = [(10, 20, 30), (10, 20, 30), (12, 12, 12), (30, 0, 0)]
+    lines = []
+    for i, rows in enumerate(plan):
+        for r, n in enumerate(rows):
+            lines.append(batch(T + 0.1 * i + 0.001 * r, "Decode", r, running_req=n, seq=1000.0, queue_req=r))
+    lines += [batch(T + 0.5, "Decode", 0, running_req=5), batch(T + 0.501, "Decode", 1, running_req=5),
+              batch(T + 0.502, "Mix", 2, running_req=10, new_seq=4, new_token=100)]
+    lines += [batch(T + 0.6, "Decode", 0, running_req=9), batch(T + 0.601, "Decode", 1, running_req=9)]
+    lines += [batch(T + 20, "Decode", r, running_req=99) for r in range(3)]
+    res = batch_log.dp_rows(batch_log.parse_lines(lines), T - 1, T + 10, bin_s=1.0, caps=(20,))
+    assert res["ranks"] == [0, 1, 2] and res["rounds_without_every_rank"] == 1
+    d, m = res["kinds"]["decode-only"], res["kinds"]["mix"]
+    assert d["samples"] == 4 and m["samples"] == 1 and m["dp_max"] == 6 and m["rows_per_rank"] == 16 / 3
+    # maxima 30, 30, 12, 30; means 20, 20, 12, 10; extra rows 10, 10, 0, 20
+    assert d["dp_max"] == 25.5 and d["rows_per_rank"] == 15.5 and d["max_over_mean"] == 102 / 62
+    assert d["padding_per_rank"] == 10.0 and d["extra_rows"]["max"] == 20 and d["max_minus_min"]["mean"] == 17.5
+    # most-rows rank 2, 2, 0 (tie: the lowest), 0: the same in 2 of 3 pairs, runs 2 and 2
+    assert d["same_top_rank_next"] == 2 / 3 and d["top_rank_run_mean"] == 2.0
+    assert d["per_rank"]["2"] == {"rows_mean": 18.0, "top_share": 0.75, "context_k_mean": 18.0, "context_top_share": 0.5}
+    assert d["context"]["samples"] == 4 and d["context"]["context_top_is_rows_top"] == 1.0
+    assert [b["share"] for b in d["by_extra_rows"]] == [0.25, 0.0, 0.5, 0.0, 0.25, 0.0]
+    assert res["decode_lines"]["2"]["queue_mean"] == 2.0 and res["decode_lines"]["0"]["lines"] == 6
+    assert res["bins"]["samples"] == 1 and res["bins"]["per_rank"]["2"]["rows_mean"] == 18.0
+    c = res["caps"]["20"]
+    assert c["dp_max"] == 18.0 and c["rows_above_cap_share"] == 30 / 186
+    md = "\n".join(batch_log.dp_rows_markdown(dict(window="w", **res)))
+    assert "| decode-only | 4 | 15.5 | 25.5 |" in md and "rows capped at 20" in md and "1 s bins" in md
+    # route-sim: two sessions of one request each and a third later; min_load places the second on rank 1 (rank 0
+    # has one in flight), hash keeps a session's requests together
+    recs = [dict(cid="a", start=T, end=T + 4, ttft_s=0.5, phase="profiling", isl=1000),
+            dict(cid="b", start=T + 1, end=T + 4, ttft_s=0.5, phase="profiling", isl=3000),
+            dict(cid="a", start=T + 5, end=T + 6, ttft_s=0.0, phase="profiling", isl=2000)]
+    sim = batch_log.dp_rows_route_sim([dict(r) for r in recs], [0, 1], "min_load")
+    assert sim["placed"] == {"0": {"sessions": 1, "requests": 2}, "1": {"sessions": 1, "requests": 1}}
+    assert sim["samples"] == 7 and sim["dp_max"] == 4 / 7   # rank maxima 0, 1, 1, 1, 0, 1, 0 at T..T+6
+    assert sim["context"]["samples"] == 7 and sim["per_rank"]["1"]["context_k_mean"] == 6 / 7
+    mt = batch_log.dp_rows_route_sim([dict(r) for r in recs], [0, 1], "min_tokens")
+    assert mt["placed"]["1"]["sessions"] == 1   # rank 0 holds 1000 tokens in flight when b arrives
+    h = batch_log.dp_rows_route_sim([dict(r) for r in recs], [0, 1], "hash", seed=3)
+    assert sum(v["sessions"] for v in h["placed"].values()) == 2
+    with tempfile.TemporaryDirectory() as tdir:
+        log = Path(tdir) / "server.log"
+        log.write_text("".join(lines))
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-rows", str(log), "--window",
+                              f"w={ts(T - 1)},{ts(T + 10)}", "--json"], capture_output=True, text=True, check=True)
+        assert json.loads(out.stdout)["kinds"]["decode-only"]["samples"] == 4
+        exp = Path(tdir) / "metrics.json"
+        exp.write_text(json.dumps({"metrics": {"vllm:num_requests_running": {"series": [
+            {"endpoint_url": "u", "labels": {"engine": str(e)},
+             "timeslices": [{"start_ns": 0, "avg": 10.0 * (e + 1)}, {"start_ns": 10**9, "avg": 5.0}]}
+            for e in range(2)]}}}))
+        g = batch_log.dp_rows_metrics(str(exp), "vllm:num_requests_running", "engine")
+        assert g["samples"] == 2 and g["slice_s"] == 1.0 and g["dp_max"] == 12.5 and g["per_rank"]["1"]["top_share"] == 1.0
+
+
+def test_dp_rows_route_sim_cli_needs_ranks_and_heads_its_context_column() -> None:
+    """dp-rows --route-sim: the ranks are given (no layout's DP size is a default), and the markdown's context column
+    has a header of its own."""
+    recs = [{"metadata": dict(x_correlation_id=c, benchmark_phase="profiling", request_start_ns=int((T + s0) * 1e9),
+                              request_end_ns=int((T + s1) * 1e9)),
+             "metrics": {"time_to_first_token": {"value": 500.0}, "input_sequence_length": {"value": 1000}}}
+            for c, s0, s1 in (("a", 0, 4), ("b", 1, 4), ("a", 5, 6))]
+    with tempfile.TemporaryDirectory() as tdir:
+        exp = Path(tdir) / "profile_export.jsonl"
+        exp.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        base = [sys.executable, str(HERE / "batch_log.py"), "dp-rows", "--route-sim", str(exp)]
+        done = subprocess.run(base, capture_output=True, text=True)
+        assert done.returncode == 2 and "--route-sim needs --ranks N" in done.stderr, done.stderr
+        out = subprocess.run(base + ["--ranks", "2", "--policy", "min_load"], capture_output=True, text=True,
+                             check=True).stdout.splitlines()
+        assert len(out) == 3 and out[0].endswith("| context max / mean, most-context rank's extra k tokens |")
+        assert out[1].count("---") == 11 and out[2].count("|") == out[0].count("|")
+        done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "dp-rows", str(exp), "--window",
+                               f"w={ts(T - 1)},{ts(T + 10)}", "--engine", "vllm"], capture_output=True, text=True)
+        assert done.returncode == 2 and "--server-metrics" in done.stderr, done.stderr
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
