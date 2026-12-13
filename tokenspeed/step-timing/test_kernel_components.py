@@ -635,6 +635,61 @@ def test_part_overlap_shared_expert_beside_moe(tmp_path):
     assert "| decode-only | 3 |" in "\n".join(kc.part_overlap_markdown(po))
 
 
+def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tmp_path):
+    """--launch-overlap: a side-stream reduce that starts while MegaMoEStage1 runs is 'behind OTHER' and ends just after
+    it; one that runs before Stage1 is 'no OTHER'; its overlapped and alone us, the beside kernels and the split by a
+    step kernel."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "norms", "kernel": "^reduce$"}, {"part": "moe", "kernel": "^MegaMoE"},
+                      {"part": "glue", "kernel": "^prep$|^route$"}],
+            "rows": ["norms", "moe", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    rows = []
+    for step in range(5):
+        t = 1_000_000_000 + step * 100_000
+        rows += [(t, t + 1000, "prep", 1), (t + 10_000, t + 30_000, "MegaMoEStage1", 1)]
+        if step % 2:  # behind Stage1: 12-31 us, its last us alone
+            rows += [(t + 12_000, t + 31_000, "reduce", 2), (t + 40_000, t + 41_000, "route", 1)]
+        else:  # before Stage1: 2-5 us
+            rows += [(t + 2_000, t + 5_000, "reduce", 2)]
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        for s_, e, n, st in sorted(rows):
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", st, n, s_, e, 256, 512])
+    res = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")])
+    (r,) = res["rows"]
+    assert res["steps"] == {"decode-only": 4} and r["launches"] == 4  # the last, unclosed step is dropped
+    assert r["classes"]["behind OTHER"]["launches"] == 2 and r["classes"]["no OTHER"]["launches"] == 2
+    assert r["classes"]["behind OTHER"]["mean_us"] == pytest.approx(19.0)
+    assert r["classes"]["behind OTHER"]["after_other_end_us"] == pytest.approx(1.0)
+    assert r["mean_us"] == pytest.approx(11.0) and r["overlapped_us"] == pytest.approx(9.0)
+    assert r["alone_us"] == pytest.approx(2.0) and r["beside_us_per_launch"] == {"MegaMoEStage1": pytest.approx(9.0)}
+    assert r["per_rank"]["Agent 1"]["behind_share"] == pytest.approx(0.5)
+    # the race lead: Stage1 starts 2 us before the behind launches (-2) and 8 us after the early ones (+8)
+    assert r["lead_launches"] == 4 and r["lead_before_share"] == pytest.approx(0.5)
+    assert r["lead_us_p10_p25_p50_p75_p90"][0] == pytest.approx(-2.0)
+    assert r["lead_us_p10_p25_p50_p75_p90"][-1] == pytest.approx(8.0)
+    sp = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], part="norms", split_rx="^route$")
+    by = {x["split"]: x for x in sp["rows"]}
+    assert by["with split"]["launches"] == 2 and by["with split"]["mean_us"] == pytest.approx(19.0)
+    assert by["without split"]["classes"] == {"no OTHER": {"launches": 2, "mean_us": pytest.approx(3.0),
+                                                            "after_other_end_us": 0.0}}
+    assert kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], part="moe")["rows"] == []
+    assert "| decode-only | `reduce` | - | 4 |" in "\n".join(kc.launch_overlap_markdown(res))
+    # one stream, two hardware queues (a captured graph's branch): the lanes differ, so the overlap is seen
+    q = tmp_path / "2_kernel_trace.csv"
+    with open(q, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        for s_, e, n, st in sorted(rows):
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", 1 if n.startswith("MegaMoE") else 4, 20, n, s_, e, 256, 512])
+    (g,) = kc.launch_overlap([str(q)], spec, [("^reduce$", "^MegaMoEStage1")])["rows"]
+    assert g["classes"]["behind OTHER"]["launches"] == 2 and g["streams"] == {"20/4": 4}
+
+
 def test_host_gaps_split_idle_by_host_activity(tmp_path):
     """--host-gaps: a gap whose next kernel was launched after the GPU went idle is host-late, split by the HIP calls
     on the launching thread (and the host code between them) and by the ROCTx range active; a gap whose kernel was
