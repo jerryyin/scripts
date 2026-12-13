@@ -589,3 +589,32 @@ def test_cli_facts_rejects_bad_region(tmp_path, capsys):
     assert "ug instructions=6" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         pcc.main(["facts", str(a), "--region", "nodelimiter"])
+
+
+def test_pipelined_dispatch_applies_to_stage1_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--pipelined-dispatch", "--kernel"]
+    for kernel in ("stage2", "stage2_m64", "combine", "trace_ping", "mxfp8_decode --mnk 6,5120,4096"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + kernel.split())
+        assert f"--pipelined-dispatch applies to the stage1 kernels only, not {kernel.split()[0]}" in \
+            capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "pipelined dispatch")
+def test_pipelined_dispatch_compiles_on_the_tree_given(tmp_path):
+    """--pipelined-dispatch on stage1 at --ep 8 (m64w8) on the tree COMPILE_CHECK_TS_SRC names, under
+    board/no-gpu/no-gpu-run: a tree whose Kernels takes pipelined_dispatch compiles it (the info line says so);
+    a tree without it is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "stage1", "--ep", "8", "--stage1-tile", "m64w8",
+                           "--pipelined-dispatch", "--asm-out", str(tmp_path / "pd.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if "has no TOKENSPEED_PETIT_PIPELINED_DISPATCH" in done.stderr:
+        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_PIPELINED_DISPATCH")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " pipelined_dispatch=True " in done.stdout
+    assert "MegaMoEStage1" in (tmp_path / "pd.s").read_text()
