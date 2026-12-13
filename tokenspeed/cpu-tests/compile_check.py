@@ -9,6 +9,8 @@ resources and instruction mix per source region.
                                                               stage1_fused_combine)
                            [--pipelined-dispatch]   (the stage1 kernels: Kernels(pipelined_dispatch=True) of
                                                  TOKENSPEED_PETIT_PIPELINED_DISPATCH, where the tree has it)
+                           [--compute-inter N]   (the stage1 and stage2 kernels: Kernels(compute_inter=N) of
+                                                 TOKENSPEED_PETIT_LOGICAL_INTER, where the tree has it)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -188,7 +190,7 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
-                   pipelined_dispatch: bool = False):
+                   pipelined_dispatch: bool = False, compute_inter: int = 0):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -224,6 +226,10 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         if "pipelined_dispatch" not in inspect.signature(adapter.Kernels).parameters:
             raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_PIPELINED_DISPATCH (Kernels(pipelined_dispatch=))")
         variant = {**variant, "pipelined_dispatch": True}
+    if compute_inter:  # TOKENSPEED_PETIT_LOGICAL_INTER's narrower stage 1 and 2, where Kernels takes it
+        if "compute_inter" not in inspect.signature(adapter.Kernels).parameters:
+            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_LOGICAL_INTER (Kernels(compute_inter=))")
+        variant = {**variant, "compute_inter": compute_inter}
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
@@ -267,6 +273,7 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     return asm, {"kernel": kernel, "ep": ep, "capacity": capacity,
                  **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}),
                  **({"pipelined_dispatch": True} if pipelined_dispatch else {}),
+                 **({"compute_inter": compute_inter} if compute_inter else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -660,6 +667,9 @@ def main(argv=None) -> int:
     c.add_argument("--pipelined-dispatch", action="store_true",
                    help="stage1 kernels: the dispatch of TOKENSPEED_PETIT_PIPELINED_DISPATCH "
                    "(Kernels(pipelined_dispatch=True), where the tree has it)")
+    c.add_argument("--compute-inter", type=int, default=None, metavar="N",
+                   help="the stage1 and stage2 kernels: TOKENSPEED_PETIT_LOGICAL_INTER's stage 1 and 2 computing "
+                   "only N intermediate columns (Kernels(compute_inter=N), where the tree has it)")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -768,6 +778,10 @@ def main(argv=None) -> int:
         ap.error("--capacity must be positive")
     if a.pipelined_dispatch and not a.kernel.startswith("stage1"):
         ap.error(f"--pipelined-dispatch applies to the stage1 kernels only, not {a.kernel}")
+    if a.compute_inter is not None and not a.kernel.startswith(("stage1", "stage2")):
+        ap.error(f"--compute-inter applies to the stage1 and stage2 kernels only, not {a.kernel}")
+    if a.compute_inter is not None and (a.compute_inter < 512 or a.compute_inter % 256):
+        ap.error("--compute-inter must be a multiple of 256, at least 512")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
@@ -777,7 +791,8 @@ def main(argv=None) -> int:
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without it keeps compile_kernel's earlier signature
-                               **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}))
+                               **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}),
+                               **({"compute_inter": a.compute_inter} if a.compute_inter else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
