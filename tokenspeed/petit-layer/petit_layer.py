@@ -23,6 +23,13 @@ Analysis modes (no GPU):
                  per run the ranks' own compute (s1 + s2) against the slowest rank's, a fit of each stage per rank
                  on its routes and its busiest expert's rows, and that fit's prediction for other placements
                  (permutations, replicas from TokenSpeed's vector_lpt) at served rows, with per-step draws
+  petit_layer.py --push-chain --counts REC ... --count-layer L [L ...] --case T:P:W [...] [--count-kind K]
+                 [--placement PLAN] [--ranks R] [--experts E] [--top-k K] [--steps N] [--seed S]
+                 Petit's dispatch push at T rows a rank with P producer blocks of W waves, on drawn steps of the
+                 records' load: per producer the serial row steps of the default copy (one row at a time when a
+                 (source, destination, expert) list has fewer than 2 W rows, else one a wave) and of the pipelined
+                 copy (TOKENSPEED_PETIT_PIPELINED_DISPATCH: always one a wave, an expert of 64 rows or more split
+                 over its destination's producers at every P), its lists with rows and rows
   petit_layer.py --hop-table OUT.json [OUT.json ...]       the --hops chain per rank and max over ranks (us)
   petit_layer.py --hop-summary OUT.json [OUT.json ...]     max over ranks of every interval, one column per run
 
@@ -990,6 +997,124 @@ def vector_lpt_module(ts_src: str):
     return mod
 
 
+def call_producers(config, count: int) -> int:
+    """The producer blocks of a Petit call of ``count`` rows a rank, from its MegaMoeConfig: the geometry is the first
+    field of ``launch_choice`` in the trees --hops was written on, of ``variant_key`` in later ones (TokenSpeed
+    14895901 has no launch_choice)."""
+    choice = config.launch_choice(count) if hasattr(config, "launch_choice") else config.variant_key(count)
+    return PRODUCER_BLOCKS[choice[0]]
+
+
+def push_tasks(rows, producers: int, split: bool = False) -> list[list[int]]:
+    """The row counts of each producer block's copy calls, in order, as Petit's PushPayload assigns them
+    (token_shuffle_direct_push.py): rows[d][e] are one source rank's routes to destination d's local expert e.
+    Producer p serves destination p % R. With 56 producers (kDispatchBlocks == 56) the 56 / R producers of a
+    destination take its experts in turn (expert e: producer e % (56 / R)), and an expert of 64 rows or more is
+    split over all of them (worker w: rows [n w / P, n (w + 1) / P)); otherwise producer p takes the tasks p,
+    p + producers, ... below R x E, task t being destination p % R's expert t // R. ``split`` (the pipelined
+    copy, TOKENSPEED_PETIT_PIPELINED_DISPATCH) takes the 56-producer assignment for any producer count."""
+    ranks, experts = len(rows), len(rows[0])
+    out = [[] for _ in range(producers)]
+    if (producers == 56 or split) and producers >= ranks:
+        per = producers // ranks
+        for p in range(producers):
+            d, dp = p % ranks, p // ranks
+            for e in range(experts):
+                n = rows[d][e]
+                if n < 64:
+                    if dp == e % per:
+                        out[p].append(n)
+                else:
+                    out[p].append(n * (dp + 1) // per - n * dp // per)
+    else:
+        for p in range(producers):
+            d = p % ranks
+            for t in range(p, ranks * experts, producers):
+                out[p].append(rows[d][t // ranks])
+    return out
+
+
+def push_steps(tasks: list[int], waves: int) -> dict:
+    """One producer's serial row steps: the default copy takes a list of n rows one row at a time (n < 2 waves)
+    or one row a wave (ceil(n / waves) rounds); the pipelined copy always one a wave."""
+    return dict(default=sum(n if n < 2 * waves else -(-n // waves) for n in tasks),
+                pipelined=sum(-(-n // waves) for n in tasks), lists=sum(1 for n in tasks if n), rows=sum(tasks))
+
+
+def push_chain_step(weight, slots, tokens: int, ranks: int, top_k: int, cases_pw, gen) -> dict:
+    """One drawn step of ``tokens`` rows on each of ``ranks`` source ranks: per source rank its routes to each
+    destination's local experts, and over sources and producers the busiest producer's steps for (P, W)."""
+    import torch
+    experts = weight.numel()
+    local = experts // ranks
+    ids = draw_counts(weight, slots, tokens * ranks, top_k, gen).view(ranks, tokens * top_k)
+    out = {"max_rows_source_expert": 0, "routes_per_source": tokens * top_k}
+    per = []
+    for s in range(ranks):
+        load = torch.bincount(ids[s].long(), minlength=experts).view(ranks, local).tolist()
+        out["max_rows_source_expert"] = max(out["max_rows_source_expert"], max(max(r) for r in load))
+        per.append(load)
+    for producers, waves in cases_pw:
+        base = [push_steps(t, waves) for load in per for t in push_tasks(load, producers)]
+        piped = [push_steps(t, waves) for load in per for t in push_tasks(load, producers, split=True)]
+        res = out[(producers, waves)] = {
+            "default": max(x["default"] for x in base), "pipelined": max(x["pipelined"] for x in piped),
+            "lists": max(x["lists"] for x in base), "rows": max(x["rows"] for x in base),
+            "pipelined_rows": max(x["rows"] for x in piped)}
+        res["mean_default"] = sum(x["default"] for x in base) / len(base)
+        res["mean_pipelined"] = sum(x["pipelined"] for x in piped) / len(piped)
+    return out
+
+
+def push_chain_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="petit_layer.py --push-chain", description=(
+        "Petit's dispatch push at served rows: per drawn step, the busiest producer block's serial row steps "
+        "under the default copy and the pipelined copy (TOKENSPEED_PETIT_PIPELINED_DISPATCH), from TokenSpeed "
+        "expert-load records (see push_tasks, push_steps). Median over --steps of each step's maximum."))
+    ap.add_argument("--counts", nargs="+", required=True, help="TokenSpeed *.expert-load.pt records")
+    ap.add_argument("--count-kind", choices=COUNT_KINDS, default="all")
+    ap.add_argument("--count-layer", type=int, nargs="+", required=True)
+    ap.add_argument("--placement", help="a permutation plan (physical_to_logical_map); default: trivial")
+    ap.add_argument("--case", action="append", required=True, metavar="T:P:W",
+                    help="rows a rank, producer blocks (the call's cta geometry) and waves of the stage-1 block")
+    ap.add_argument("--ranks", type=int, default=8)
+    ap.add_argument("--experts", type=int, default=384)
+    ap.add_argument("--top-k", type=int, default=6)
+    ap.add_argument("--steps", type=int, default=5, help="drawn steps per (layer, rows)")
+    ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args(argv)
+    import torch
+    cases = []
+    for c in a.case:
+        try:
+            t, p, w = (int(x) for x in c.split(":"))
+        except ValueError:
+            ap.error(f"--case {c}: give T:P:W")
+        if t < 0 or p < a.ranks or p % a.ranks or w < 1:
+            ap.error(f"--case {c}: P must be a positive multiple of --ranks, W positive")
+        cases.append((t, p, w))
+    if a.experts % a.ranks or a.steps < 1:
+        ap.error("--experts must divide by --ranks; --steps >= 1")
+    counts = load_counts(a.counts, a.count_kind)
+    cols = ["layer", "rows a rank", "producers", "waves", "routes a source", "max rows (source, expert)",
+            "busiest producer: default steps", "pipelined steps", "default lists with rows", "default rows",
+            "pipelined rows", "mean producer: default steps", "pipelined steps"]
+    print("| " + " | ".join(cols) + " |\n|" + "---|" * len(cols))
+    for layer in a.count_layer:
+        weight = count_weight(counts, layer, a.experts)
+        slots = placement_slots(a.placement, layer, a.experts) if a.placement else None
+        for t, p, w in cases:
+            gen = torch.Generator().manual_seed(a.seed * 1009 + layer)
+            draws = [push_chain_step(weight, slots, t, a.ranks, a.top_k, [(p, w)], gen) for _ in range(a.steps)]
+            med = lambda f: statistics.median(f(d) for d in draws)  # noqa: E731
+            row = [layer, t, p, w, t * a.top_k, med(lambda d: d["max_rows_source_expert"])]
+            row += [med(lambda d, k=k: d[(p, w)][k])
+                    for k in ("default", "pipelined", "lists", "rows", "pipelined_rows")]
+            row += ["%.1f" % med(lambda d, k=k: d[(p, w)][k]) for k in ("mean_default", "mean_pipelined")]
+            print("| " + " | ".join(str(x) for x in row) + " |")
+    return 0
+
+
 def stage_balance_main(argv) -> int:
     ap = argparse.ArgumentParser(prog="petit_layer.py --stage-balance", description=(
         "Per --stages run the slowest rank's s1 + s2 against the mean rank's (stage_balance_runs); with --counts a "
@@ -1279,6 +1404,8 @@ def main(argv=None) -> int:
         return 0
     if argv and argv[0] == "--stage-balance":  # petit_layer.py --stage-balance OUT.json [...] [options]
         return stage_balance_main(argv[1:])
+    if argv and argv[0] == "--push-chain":  # petit_layer.py --push-chain --counts REC ... --case T:P:W [...]
+        return push_chain_main(argv[1:])
     if argv and argv[0] == "--stage-table":  # petit_layer.py --stage-table OUT.json [OUT.json ...]
         for path in argv[1:]:
             record = json.loads(Path(path).read_text())
@@ -1441,7 +1568,7 @@ def main(argv=None) -> int:
         graph.replay()
         torch.cuda.synchronize()
         h1 = ping(1)
-        producers = PRODUCER_BLOCKS[w.config.launch_choice(count)[0]]
+        producers = call_producers(w.config, count)
         gathered, prods = [None] * ws, [None] * ws
         dist.all_gather_object(gathered, region.cpu().numpy().tobytes())
         dist.all_gather_object(prods, producers)
