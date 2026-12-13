@@ -2620,6 +2620,11 @@ def test_symbol_booking_by_name_or_position(tmp_path):
     assert kc.symbol_booking("mystery_kernel", "other", spec) == ("position", "default part")
     by, why = kc.symbol_booking("_prep_thing", "glue", spec)
     assert by == "position" and "prep" in why
+    # Petit's launches, the fused ones included, are the expert dispatch by their own symbols
+    for k, key in (("MegaMoEStage1", "petit_dispatch"), ("MegaMoEStage12", "petit_dispatch"),
+                   ("MegaMoEStage12Combine", "petit_fused_moe")):
+        assert kc.symbol_booking(k, "expert dispatch", spec) == (
+            "name", f"state machine: expert dispatch (Petit stage 1) ({key})")
 
     def side(symbols):
         res = _windows_side([(0, 1000.0, 1000.0, {"decode-only": (10, 100.0, {"indexer+topk": 50.0}),
