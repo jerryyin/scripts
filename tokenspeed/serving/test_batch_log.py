@@ -1772,6 +1772,25 @@ def test_memory_predict_utilization_gives_the_audits_ladder() -> None:
     assert "| 0.90 | 54312 (54311) | 163.16 | 35.19-36.06 | 251.92-252.79 | 11.89-17.56 |" in text
 
 
+def test_memory_predict_utilization_takes_added_weight_bytes() -> None:
+    """--weight-bytes W: the predicted start's KV pool loses W bytes (its parents at the same utilization drop by
+    W / parent_bytes for whole parents), free after start stays; 0 is the start itself."""
+    base = predict(START_075, "--predict-utilization", "0.75")["rows"][0]
+    same = predict(START_075, "--predict-utilization", "0.75", "--weight-bytes", 0)["rows"][0]
+    assert same == base
+    res = predict(START_075, "--predict-utilization", "0.75", "--weight-bytes", 3225600 * 101)
+    assert res["weight_bytes"] == 3225600 * 101
+    assert res["rows"][0]["parents"] == base["parents"] - 101
+    assert res["rows"][0]["free_after_start_gib"] == base["free_after_start_gib"]
+    text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(START_075),
+                           "--predict-utilization", "0.75", "--weight-bytes", "322560000"], capture_output=True,
+                          text=True, check=True).stdout
+    assert ", weights +322560000 B;" in text and f"| 0.75 | {base['parents'] - 100} " in text
+    done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "memory", str(START_075), "--weight-bytes",
+                           "1"], capture_output=True, text=True)
+    assert done.returncode == 2 and "--weight-bytes go with --predict-utilization" in done.stderr
+
+
 def test_memory_predict_utilization_refusals() -> None:
     """Bad fractions or draw, the record options with --predict-utilization and its options without it exit 2; a log
     without the start lines exits 1 naming what it lacks."""

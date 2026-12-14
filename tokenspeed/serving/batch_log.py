@@ -205,7 +205,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            logger's own cost (median and p99 of cost_us and prev_log_us, and the largest-free reads' cost).
            --window keeps records in [START, END] (ISO 8601, UTC without an offset); --json prints the whole result.
        batch_log.py memory LOG [LOG ...] --predict-utilization U1,U2,... [--utilization U] [--free-from LOG]
-                           [--graph-bytes R] [--workspace-bytes W] [--draw MIN,MAX] [--json]
+                           [--graph-bytes R] [--workspace-bytes W] [--draw MIN,MAX] [--weight-bytes B] [--json]
            a TokenSpeed DeepSeek V4.1 start's KV pool, free memory after start and (with --draw) hour minimum free at
            other --gpu-memory-utilization values, from the start's logged terms (no --memory-log needed):
            start_memory_terms reads T0 (the lowest `Init comm buff end. Avail mem=X GB`, the free memory the
@@ -215,7 +215,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            `Device memory summary`; predict_utilization applies START_PREDICT_RULE (dsv41-mi355-c64-384 round 16's
            code-only method). --free-from takes free after start (and its utilization) from another start's log,
            --graph-bytes / --workspace-bytes the predicted start's terms in place of LOG's, --draw an hour's free after
-           start minus its minimum free (GiB).
+           start minus its minimum free (GiB), --weight-bytes the device bytes the predicted start adds before its
+           cache profile (redundant experts' replicas), which its KV pool loses.
        batch_log.py memory-dump PICKLE [PICKLE ...] [--top 10] [--frames 4] [--json]
            a TokenSpeed memory watchdog dump (--memory-watchdog-gib: memwatch-*.pickle, torch's
            _dump_snapshot, read with pickle alone, no torch; its .json beside it when present): the trigger (time,
@@ -3392,7 +3393,10 @@ START_PREDICT_RULE = (
     "free after start(u') = free after start(u) - (u' - u) x T0 per rank (min and max over the ranks: the graph "
     "reserve, workspace and weights move the KV pool, not free memory), device used = device total - free; hour "
     "minimum free = free after start - the serving draw (a measured hour's free after start minus its minimum free). "
-    "Exact at the logged start; the free memory is the summary's, rounded to 0.01 GB (GiB).")
+    "Exact at the logged start; the free memory is the summary's, rounded to 0.01 GB (GiB). Weight bytes the predicted "
+    "start adds before its cache profile (--weight-bytes W, e.g. redundant experts' replicas and their larger Petit "
+    "heap) leave F: parents = floor(((F - (1 - u') x T0) x 2^30 - graph' - workspace' - W) / parent_bytes), free "
+    "after start unchanged.")
 INIT_COMM_RE = re.compile(r"Init comm buff end\. Avail mem=([0-9.]+) GB")
 GRAPH_RESERVE_RE = re.compile(r"CUDA-graph memory reserve: (\d+) bytes")
 CACHE_RESIDENT_RE = re.compile(r"Cache resident: .*?parent_bytes=(\d+), parents=(\d+),.*?arena_bytes=(\d+), "
@@ -3448,12 +3452,14 @@ def start_memory_terms(paths):
             "free_gib": dict(sorted(free.items())), "device_total_gib": total}
 
 
-def predict_utilization(terms, utilizations, graph_bytes=None, workspace_bytes=None, free_terms=None, draw=None):
+def predict_utilization(terms, utilizations, graph_bytes=None, workspace_bytes=None, free_terms=None, draw=None,
+                        weight_bytes=0):
     """START_PREDICT_RULE over `terms` (start_memory_terms of the reference start): per utilization u' its parents
     (counting the null parent), usable parents, KV GiB, free after start (min, max over the ranks), device used after
     start (min, max) and, with draw (min, max GiB), the hour's minimum free (min, max). graph_bytes / workspace_bytes
     replace the reference start's terms for the predicted start; free_terms (another start's start_memory_terms)
-    gives free after start and its utilization. The arithmetic is the r1-args-audit kv_ladder.py's, term for term."""
+    gives free after start and its utilization; weight_bytes the device bytes the predicted start adds before its cache
+    profile (its KV pool loses them). The arithmetic is the r1-args-audit kv_ladder.py's, term for term."""
     G = 1 << 30
     need = ("t0_gib", "utilization", "graph_reserve_bytes", "parent_bytes", "fixed_workspace_bytes", "budget_bytes")
     missing = [k for k in need if terms.get(k) is None]
@@ -3471,7 +3477,7 @@ def predict_utilization(terms, utilizations, graph_bytes=None, workspace_bytes=N
     total = ft.get("device_total_gib") or terms.get("device_total_gib")
     rows = []
     for up in utilizations:
-        n = (int((F - (1 - up) * t0) * G) - graph - work) // pb
+        n = (int((F - (1 - up) * t0) * G) - graph - work - weight_bytes) // pb
         fa = [f - (up - ft["utilization"]) * t0 for f in fr]
         row = {"utilization": up, "parents": n, "usable_parents": n - 1, "kv_gib": n * pb / G, "free_after_start_gib": fa,
                "device_used_after_start_gib": None if total is None else [total - fa[1], total - fa[0]],
@@ -3479,6 +3485,7 @@ def predict_utilization(terms, utilizations, graph_bytes=None, workspace_bytes=N
         rows.append(row)
     return {"rule": START_PREDICT_RULE, "F_gib": F, "t0_gib": t0, "reference_utilization": u,
             "free_reference_utilization": ft["utilization"], "graph_reserve_bytes": graph, "fixed_workspace_bytes": work,
+            "weight_bytes": weight_bytes,
             "parent_bytes": pb, "free_after_start_reference_gib": list(fr), "device_total_gib": total,
             "draw_gib": list(draw) if draw else None, "rows": rows}
 
@@ -3491,7 +3498,9 @@ def render_predict_utilization(res, terms):
            f"{terms['parents_logged']} usable (arena {terms['arena_bytes']} B), free after start "
            f"{rng(res['free_after_start_reference_gib'])} GiB at u {res['free_reference_utilization']}",
            f"F {res['F_gib']:.3f} GiB; predicted start: graph {res['graph_reserve_bytes']} B, workspace "
-           f"{res['fixed_workspace_bytes']} B; draw {rng(res['draw_gib'], 1)} GiB",
+           f"{res['fixed_workspace_bytes']} B"
+           + (f", weights +{res['weight_bytes']} B" if res.get("weight_bytes") else "")
+           + f"; draw {rng(res['draw_gib'], 1)} GiB",
            "| u | parents (usable) | KV GiB | free after start GiB | device used after start GiB | hour minimum free GiB |",
            "|---|---|---|---|---|---|"]
     for r in res["rows"]:
@@ -3525,7 +3534,7 @@ def predict_utilization_main(a, ap):
         terms["utilization"] = fractions(str(a.utilization), "--utilization")[0]
     free_terms = start_memory_terms([a.free_from]) if a.free_from else None
     try:
-        res = predict_utilization(terms, us, a.graph_bytes, a.workspace_bytes, free_terms, draw)
+        res = predict_utilization(terms, us, a.graph_bytes, a.workspace_bytes, free_terms, draw, a.weight_bytes or 0)
     except ValueError as exc:
         print(f"batch_log.py memory --predict-utilization: {' '.join(a.log)}: {exc}", file=sys.stderr)
         return 1
@@ -3562,13 +3571,17 @@ def memory_main(argv):
                     "(default LOG's)")
     ap.add_argument("--draw", metavar="MIN,MAX", help="--predict-utilization: the serving draw, an hour's free after "
                     "start minus its minimum free (GiB), for the hour-minimum column")
+    ap.add_argument("--weight-bytes", type=int, help="--predict-utilization: device bytes the predicted start adds "
+                    "before its cache profile over LOG's (e.g. redundant experts' replicas), which its KV pool loses")
     a = ap.parse_args(argv)
     if a.predict_utilization is not None:
         if a.table or a.window or a.rank:
             ap.error("--predict-utilization reads the start lines only: no --table, --window or --rank")
         return predict_utilization_main(a, ap)
-    if any(v is not None for v in (a.utilization, a.free_from, a.graph_bytes, a.workspace_bytes, a.draw)):
-        ap.error("--utilization, --free-from, --graph-bytes, --workspace-bytes and --draw go with --predict-utilization")
+    if any(v is not None for v in (a.utilization, a.free_from, a.graph_bytes, a.workspace_bytes, a.draw,
+                                   a.weight_bytes)):
+        ap.error("--utilization, --free-from, --graph-bytes, --workspace-bytes, --draw and --weight-bytes go with "
+                 "--predict-utilization")
     if a.bin_s <= 0:
         ap.error("--bin-s must be positive")
     start = end = None
