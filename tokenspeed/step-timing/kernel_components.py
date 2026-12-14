@@ -168,7 +168,8 @@ lateness at that launch, which a static placement can remove) and the dynamic pa
 the static late rank and how often it is the late one, the start and end spread and the last arriver's duration, per
 layer group, per rank and as ms per rank-step; --skew-static-loads JSON (tokenspeed expert-placement --json with per-rank
 loads, --skew-static-load-kind) fits the end lateness on the placement's rank loads and hottest experts (LOAD_FIT_RULE),
---skew-static-predict LABEL=JSON applies that fit to another placement (STATIC_PREDICT_RULE, a prediction), and
+--skew-static-predict LABEL=JSON applies that fit to another placement (STATIC_PREDICT_RULE, a prediction;
+--skew-static-hot-scale F scales its hottest-expert term; with --skew-in SKEW_JSON from a saved result), and
 --skew-static-launch-layers maps a launch to its layer by its index (vLLM). Without it the result is unchanged.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
@@ -1911,10 +1912,12 @@ STATIC_PREDICT_RULE = ("static prediction (a prediction, not a measurement): the
 STATIC_PREDICT_MIN_R2 = 0.3
 
 
-def static_predict(sd, label, loads, launch_layers=False):
+def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0):
     """--skew-static-predict: STATIC_PREDICT_RULE for every (step type, collective) of static_dynamic with a plane fit:
     per launch the predicted static wait under the measured placement's loads (sd's own, kept per launch as
-    load_x) and under loads ({layer: dict(loads, hottest)}); the totals as ms per rank-step."""
+    load_x) and under loads ({layer: dict(loads, hottest)}); the totals as ms per rank-step. hot_scale multiplies the
+    fit's hottest-expert coefficient under the predicted placement only (a kernel that streams a hot expert's weights
+    once per larger block)."""
     out = []
     for c in sd["collectives"]:
         pl = (c.get("load_fits") or {}).get("end_lateness_us_vs_load_excess_and_hottest")
@@ -1932,7 +1935,7 @@ def static_predict(sd, label, loads, launch_layers=False):
             if not lx or not lx.get("hottest"):
                 continue
             lm = sum(lx["loads"]) / len(lx["loads"])
-            pred = [a + b * (x / lm - 1) + k * h / lm for x, h in zip(lx["loads"], lx["hottest"])]
+            pred = [a + b * (x / lm - 1) + hot_scale * k * h / lm for x, h in zip(lx["loads"], lx["hottest"])]
             fit = [a + b * x1 + k * x2 for x1, x2 in L["load_x"]]
             sw = lambda v: max(v) - sum(v) / len(v)
             w = L["instances"] / nsteps / 1e3
@@ -1945,7 +1948,7 @@ def static_predict(sd, label, loads, launch_layers=False):
         ratio = new / base if base else None
         static = None if ratio is None else m.get("end_static_ms", 0.0) - covered + covered * ratio
         out.append(dict(label=label, step_type=c["step_type"], collective=c["collective"], launches=len(rows),
-                        fit_r2=pl["r2"], fit_static_wait_ms=base, predicted_static_wait_ms=new,
+                        hot_scale=hot_scale, fit_r2=pl["r2"], fit_static_wait_ms=base, predicted_static_wait_ms=new,
                         measured_end_static_ms=m.get("end_static_ms"), measured_end_static_covered_ms=covered,
                         measured_end_dynamic_ms=m.get("end_dynamic_ms"), measured_end_wait_ms=m.get("end_wait_ms"),
                         predicted_end_static_ms=static,
@@ -5164,7 +5167,13 @@ def main():
                     help="with --skew-in: the saved result's dp_padding tables and the filler-attributable ms a "
                          "rank-step (dp_padding_attribution)")
     ap.add_argument("--skew-in", metavar="SKEW_JSON",
-                    help="instead of a trace: a --skew-json result to split with --skew-shares")
+                    help="instead of a trace: a --skew-json result to split with --skew-shares, or (one with "
+                         "static_dynamic) to predict with --skew-static-predict")
+    ap.add_argument("--skew-static-hot-scale", type=float, default=1.0, metavar="F",
+                    help="--skew-static-predict: the hottest-expert term of the fit times F under the predicted "
+                         "placement (e.g. 0.5: a stage two that streams a hot expert's weights half as often)")
+    ap.add_argument("--skew-static-predict-json", metavar="FILE",
+                    help="--skew-in --skew-static-predict: the predictions as JSON")
     ap.add_argument("--part-overlap", metavar="PART=KERNEL_REGEX",
                     help="--trace: instead of the parts tables, how much of PART's kernel time runs concurrently with "
                     "kernels matching KERNEL_REGEX on the same GPU, per step type, with both kernels' streams "
@@ -5354,6 +5363,20 @@ def main():
         if not res.get("dp_padding"):
             ap.error("--pad-attribution: the --skew-in result has no dp_padding (--pad-ladder)")
         print("\n".join(dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(dp_padding_attribution(res))))
+        return
+    if a.skew_in and a.skew_static_predict:
+        sd = json.load(open(a.skew_in)).get("static_dynamic")
+        if not sd:
+            ap.error("--skew-static-predict: the --skew-in result has no static_dynamic (--skew-static)")
+        preds = []
+        for lp in a.skew_static_predict:
+            lab, path = lp.split("=", 1)
+            preds += static_predict(sd, lab, load_rank_loads(path, a.skew_static_load_kind), a.skew_static_launch_layers,
+                                    a.skew_static_hot_scale)
+        if a.skew_static_predict_json:
+            with open(a.skew_static_predict_json, "w") as f:
+                json.dump(preds, f, indent=1)
+        print("\n".join(static_predict_markdown(preds)))
         return
     if a.skew_in:
         if not a.skew_shares:

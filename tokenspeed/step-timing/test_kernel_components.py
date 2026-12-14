@@ -3068,6 +3068,9 @@ def test_static_dynamic_summary_per_rank_step_and_load_fits():
     assert pr2["measured_end_static_ms"] == pytest.approx(0.014)   # the draft launch: 2 us, all static
     assert pr2["predicted_end_static_ms"] == pytest.approx(0.002 + 0.006)
     del sdi[("decode-only", "c")][3]
+    # hot_scale: the hottest-expert term scaled under the predicted placement (its coefficient is about 0 here)
+    hs = kc.static_predict(sd, "same-loads-hot-half", loads, hot_scale=0.5)[0]
+    assert hs["hot_scale"] == 0.5 and hs["predicted_static_wait_ms"] <= hs["fit_static_wait_ms"] + 1e-12
     weak = json.loads(json.dumps(sd))
     weak["collectives"][0]["load_fits"]["end_lateness_us_vs_load_excess_and_hottest"]["r2"] = 0.1
     assert kc.static_predict(weak, "half", half) == []
@@ -3080,6 +3083,33 @@ def test_static_dynamic_summary_per_rank_step_and_load_fits():
     md = "\n".join(kc.static_dynamic_markdown(sd))
     assert "| decode-only | c | 3.0 | 0.002 / 0.002 / 0.000 / 0.002 | 0.012 / 0.012 / 0.000 / 0.012 |" in md
     assert "end_lateness_us_vs_rank_load_excess | 6 | 1.000 | 100.0 |" in md
+
+
+def test_skew_in_predicts_from_a_saved_static_dynamic(tmp_path):
+    """--skew-in SKEW_JSON --skew-static-predict LABEL=JSON: STATIC_PREDICT_RULE from a saved --skew-static result,
+    without the trace; refused for a result without static_dynamic."""
+    us = 1000
+    sdi = {("decode-only", "c"): {occ: dict(layer=occ, group="plain", rows=[
+        ({"A": 0, "B": 0}, {"A": 10 * us, "B": (10 + 2 * ex) * us}, "A") for _ in range(2)])
+        for occ, ex in enumerate((2, 4, 6))}}
+    loads = {L: dict(loads=[1.0 - x, 1.0 + x], hottest=[0.1, 0.1 + x]) for L, x in enumerate((0.02, 0.04, 0.06))}
+    sd = kc._static_dynamic_summary(sdi, {("decode-only", "c"): {(0, 0), (0, 1)}}, loads, {"A": 0, "B": 1})
+    saved = tmp_path / "skew.json"
+    saved.write_text(json.dumps({"static_dynamic": sd}))
+    half = tmp_path / "half.json"
+    half.write_text(json.dumps({"rows": [dict(layer=L, rank_loads_after=[1.0 - x / 2, 1.0 + x / 2],
+                                              rank_hottest_after=[0.1, 0.1 + x / 2])
+                                         for L, x in enumerate((0.02, 0.04, 0.06))]}))
+    out_json = tmp_path / "pred.json"
+    out = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--skew-in", str(saved),
+                          "--skew-static-predict", f"half={half}", "--skew-static-load-kind", "total",
+                          "--skew-static-predict-json", str(out_json)], check=True, capture_output=True, text=True).stdout
+    assert "| half | decode-only | c | 3 (1.000) |" in out
+    assert json.loads(out_json.read_text())[0]["predicted_end_static_ms"] == pytest.approx(0.006)
+    saved.write_text(json.dumps({"groups": []}))
+    bad = subprocess.run([sys.executable, os.path.join(HERE, "kernel_components.py"), "--skew-in", str(saved),
+                          "--skew-static-predict", f"half={half}"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "has no static_dynamic" in bad.stderr
 
 
 def test_collective_skew_static_split_leaves_the_result_unchanged_without_it(tmp_path):
