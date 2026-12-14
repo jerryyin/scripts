@@ -112,7 +112,13 @@ the workspace `_megamoe_config` sizes at `--ep 4|8` (default 4) and per-rank cap
 stage 1 and stage 2 (also their `stage1_*` / `stage2_*` variants), with `--compute-inter N`, computing only the first N
 intermediate columns as `TOKENSPEED_PETIT_LOGICAL_INTER` does (`Kernels(compute_inter=N)`, N a multiple of 256 from 512;
 a tree without it is refused, and the other kernels refuse the flag; tests
-`test_compute_inter_applies_to_stage1_and_stage2_kernels_only`, `test_compute_inter_compiles_on_the_tree_given`), each
+`test_compute_inter_applies_to_stage1_and_stage2_kernels_only`, `test_compute_inter_compiles_on_the_tree_given`), and
+`stage1_fused_combine` with `--finish-combine`, the fused combine with vLLM's finish handoff of
+`TOKENSPEED_PETIT_FUSED_COMBINE=2` (`Kernels(finish_combine=True)`), and `combine` and `stage1_fused_combine` with
+`--zero-filler`, the combine zeroing a padded replay's filler rows as `TOKENSPEED_PETIT_COMBINE_ZERO_FILLER` does
+(`Kernels(zero_filler=True)`; a tree without the keyword is refused, and the other kernels refuse the flags; tests
+`test_finish_combine_and_zero_filler_apply_to_their_kernels_only`,
+`test_finish_combine_and_zero_filler_compile_on_the_tree_given`), each
 printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config

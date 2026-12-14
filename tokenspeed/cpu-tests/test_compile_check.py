@@ -651,3 +651,40 @@ def test_compute_inter_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " compute_inter=2304 " in done.stdout
     assert "MegaMoEStage2" in (tmp_path / "li.s").read_text()
+
+
+def test_finish_combine_and_zero_filler_apply_to_their_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for kernel in ("stage1", "stage1_fused", "stage2", "combine", "combine_residual", "trace_ping"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--finish-combine"])
+        assert f"--finish-combine applies to stage1_fused_combine only, not {kernel}" in capsys.readouterr().err
+    for kernel in ("stage1", "stage1_fused", "stage2", "combine_residual", "trace_ping"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--zero-filler"])
+        assert f"--zero-filler applies to combine and stage1_fused_combine only, not {kernel}" in \
+            capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "finish-combine and zero-filler kernels")
+def test_finish_combine_and_zero_filler_compile_on_the_tree_given(tmp_path):
+    """--zero-filler on combine, and --finish-combine --zero-filler on stage1_fused_combine, at --ep 8 on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree whose Kernels takes the keywords compiles
+    them (the info line says so); a tree without them is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    for name, args, kernel_name, info in (
+            ("zf", ["--kernel", "combine", "--zero-filler"], "MegaMoECombine", " zero_filler=True "),
+            ("fc2", ["--kernel", "stage1_fused_combine", "--finish-combine", "--zero-filler"],
+             "MegaMoEStage12Combine", " finish_combine=True zero_filler=True ")):
+        done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), "--ep", "8", *args, "--asm-out", str(tmp_path / f"{name}.s")],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / f"tc-{name}")},
+                              capture_output=True, text=True)
+        if "has no TOKENSPEED_PETIT_" in done.stderr:
+            pytest.skip(f"{tree}: {done.stderr.strip().splitlines()[-1]}")
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert info in done.stdout
+        assert kernel_name in (tmp_path / f"{name}.s").read_text()
