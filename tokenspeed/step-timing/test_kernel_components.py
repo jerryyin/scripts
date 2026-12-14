@@ -691,6 +691,73 @@ def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tm
     assert g["classes"]["behind OTHER"]["launches"] == 2 and g["streams"] == {"20/4": 4}
 
 
+def _timeline_trace(path, agents, combine=False, ends=None):
+    """A Petit-shaped layer per step on two lanes: the fused MoE launch on queue 1, the shared expert (quantize, GEMM1,
+    its split-K reduce, GEMM2) on queue 4, then the add; agents: {agent: the MoE launch's start offset (ns)}."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        rows = []
+        for agent, moe_start in agents.items():
+            for step in range(5):
+                t = 1_000_000_000 + step * 100_000
+                rows += [(t, t + 1000, "prep", 4, agent), (t + 2000, t + 4000, "quant", 4, agent),
+                         (t + 5000, t + 12_000, "gemm1", 4, agent), (t + moe_start, t + (ends or {}).get(agent, 30_000), "MegaMoEStage12Combine", 1, agent),
+                         (t + 13_000, t + 31_000, "reduce", 4, agent), (t + 31_000, t + 35_000, "gemm2", 4, agent),
+                         (t + 36_000, t + 37_000, "add", 4, agent)]
+                if combine:
+                    rows.append((t + 30_000, t + 33_000, "MegaMoECombine", 1, agent))
+        for s_, e, n, q, a in sorted(rows):
+            w.writerow(["KERNEL_DISPATCH", a, q, 20, n, s_, e, 256, 512])
+
+
+def test_launch_timeline_places_the_shared_expert_on_the_launch_clock(tmp_path):
+    """--launch-timeline: each shared-expert kernel by position on the fused launch's clock, its alone time before,
+    during and after the launch, the tail past the launch and the resume gap, by the rank's arrival wait (the early
+    rank waits 4 us, the late one 0) and per rank; a mark (a separate combine) moves the resume point and covers the
+    tail."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "shared expert", "kernel": "^(quant|gemm1|reduce|gemm2)$"},
+                      {"part": "moe", "kernel": "^MegaMoE"}, {"part": "glue", "kernel": "^prep$|^add$"}],
+            "rows": ["shared expert", "moe", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    _timeline_trace(p, {"Agent 1": 10_000, "Agent 2": 14_000})
+    res = kc.launch_timeline([str(p)], spec, "^MegaMoEStage1")
+    v = res["types"]["decode-only"]
+    assert res["steps"] == {"decode-only": 8} and v["rank_steps"] == 8  # 4 closed steps a rank
+    by = {r["label"]: r for r in v["positions"]}
+    assert [r["label"] for r in v["positions"]] == ["quant#0", "gemm1#0", "reduce#0", "gemm2#0"]
+    assert by["quant#0"]["start_us"] == pytest.approx(-10.0)  # -8 on the early rank, -12 on the late one
+    assert by["reduce#0"]["end_after_anchor_end_us"] == pytest.approx(1.0)
+    assert by["gemm2#0"]["alone_after_us"] == pytest.approx(4.0) and by["gemm2#0"]["starts_after_anchor_end"] == 1.0
+    assert by["gemm1#0"]["alone_us"] == pytest.approx(6.0)  # 5 us alone on the early rank, 7 on the late one
+    c = v["classes"]
+    assert c["early 0-5 us"]["launches"] == 4 and c["last arriver"]["launches"] == 4
+    assert c["early 0-5 us"]["arrival_wait_us"] == pytest.approx(4.0) and c["last arriver"]["arrival_wait_us"] == 0.0
+    assert c["early 0-5 us"]["alone_before_us"] == pytest.approx(7.0) and c["last arriver"]["alone_before_us"] == pytest.approx(10.0)
+    assert c["all"]["end_wait_us"] == 0.0 and c["all"]["end_wait_hist_5us"] == {0: 8}  # the ranks end together
+    assert c["all"]["alone_after_us"] == pytest.approx(5.0) and c["all"]["alone_during_us"] == 0.0
+    assert c["all"]["tail_us"] == pytest.approx(5.0) and c["all"]["resume_gap_us"] == pytest.approx(6.0)
+    assert c["all"]["alone_after_ms_per_rank_step"] == pytest.approx(0.005)
+    assert v["per_rank"]["Agent 2"]["anchor_us"] == pytest.approx(16.0)
+    md = "\n".join(kc.launch_timeline_markdown(res))
+    assert "| `gemm2#0` | 1.000 |" in md and "| last arriver | 4 |" in md
+    q = tmp_path / "2_kernel_trace.csv"
+    _timeline_trace(q, {"Agent 1": 10_000}, combine=True)
+    m = kc.launch_timeline([str(q)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",))["types"]["decode-only"]
+    assert m["marks"] == [{"label": "MegaMoECombine#0", "launches": 4, "start_us": pytest.approx(20.0),
+                           "end_us": pytest.approx(23.0)}]
+    a = m["classes"]["all"]
+    assert a["resume_gap_us"] == pytest.approx(3.0) and a["alone_after_us"] == pytest.approx(2.0)  # 33-35 alone
+    assert a["arrival_wait_us"] is None and "unmatched" in m["classes"]
+    # ranks that end on their own (MegaMoEStage12): the early-ending rank's end wait is the last rank's end minus its own
+    r = tmp_path / "3_kernel_trace.csv"
+    _timeline_trace(r, {"Agent 1": 10_000, "Agent 2": 14_000}, ends={"Agent 1": 22_000})
+    e = kc.launch_timeline([str(r)], spec, "^MegaMoEStage1")["types"]["decode-only"]["per_rank"]
+    assert e["Agent 1"]["end_wait_us"] == pytest.approx(8.0) and e["Agent 2"]["end_wait_us"] == 0.0
+    assert e["Agent 1"]["end_wait_hist_5us"] == {5: 4}
+
 def test_host_gaps_split_idle_by_host_activity(tmp_path):
     """--host-gaps: a gap whose next kernel was launched after the GPU went idle is host-late, split by the HIP calls
     on the launching thread (and the host code between them) and by the ROCTx range active; a gap whose kernel was
