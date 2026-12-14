@@ -13,7 +13,9 @@
 # dumps once, into <run-dir>.stall/, every `tokenspeed::scheduler*` process of the server's process group (the
 # pgrep -f pattern SERVER_JOB_STALL_PATTERN, default '^tokenspeed::scheduler'; e.g. 'sglang::scheduler' for SGLang): `py-spy dump`
 # (Python, then --native) and `rocgdb -batch` 'info agents' / 'info queues' / 'info dispatches' (which kernel each
-# GPU queue runs; SERVER_JOB_STALL_ROCGDB=0 skips it), each bounded by 180 s, with the detection and finish times in
+# GPU queue runs; SERVER_JOB_STALL_ROCGDB=0 skips it; SERVER_JOB_STALL_WAVES=1 adds 'info threads', every resident wave
+# with its dispatch and program counter as kernel+offset, so a hang inside a collective kernel shows which wait each
+# wave spins in), each bounded by 180 s, with the detection and finish times in
 # stall-detected.txt. The dump runs beside the polling loop (the fault watchdog keeps running) and the job's exit waits
 # for it. It stops nothing: each tool only attaches for its dump (stop a hung server through manage_server.py stop),
 # unless SERVER_JOB_STALL_STOP=1: then, once the dump is written, it stops the ranks (SIGTERM, SIGINT, a finalization
@@ -78,7 +80,10 @@ stall_dump() {  # one dump of the server group's scheduler processes into <run-d
     timeout 180 py-spy dump --full-filenames --pid "$p" > "$out/pyspy-$p.txt" 2>&1 || true
     timeout 180 py-spy dump --native --full-filenames --pid "$p" > "$out/pyspy-native-$p.txt" 2>&1 || true
     if [ "${SERVER_JOB_STALL_ROCGDB:-1}" != 0 ]; then
-      timeout 180 rocgdb -p "$p" -batch -ex 'info agents' -ex 'info queues' -ex 'info dispatches' > "$out/rocgdb-$p.txt" 2>&1 || true
+      local waves=""
+      if [ "${SERVER_JOB_STALL_WAVES:-0}" = 1 ]; then waves="info threads"; fi
+      timeout 180 rocgdb -p "$p" -batch -ex 'info agents' -ex 'info queues' -ex 'info dispatches' \
+        ${waves:+-ex "$waves"} > "$out/rocgdb-$p.txt" 2>&1 || true
       # what each HSA queue is held on: the first 8 AQL packets after its read index, decoded, and the values of the
       # signals its barrier packets wait on (amd_signal_t: kind at +0, value at +8)
       timeout 360 python3 - "$p" "$out/rocgdb-$p.txt" > "$out/rocgdb-packets-$p.txt" 2>&1 <<'PY' || true
