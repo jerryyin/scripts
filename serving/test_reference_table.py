@@ -430,6 +430,38 @@ class FailedPoint(unittest.TestCase):
             self.assertEqual(gzip.decompress((dest / "measure/agentic-c64/admission/samples.jsonl.gz").read_bytes()),
                              b"{}\n")
             self.assertIn("./measure/agentic-c64/admission/samples.jsonl.gz", (dest / "SHA256SUMS").read_text())
+            # a run without snapshot clients keeps no snapshot directory
+            self.assertEqual(sorted(p.name for p in dest.glob("snapshot-*")), [])
+
+    def test_snapshot_windows_are_kept(self):
+        """An hour's snapshot clients (manage_server.py's kind "snapshot": snapshot-first and snapshot-last, each a
+        gpu_admission.py window) are kept as DEST/snapshot-<name>/ with verdict.json, window.json and the samples
+        gzipped, as the load window's are (r6-hour: points/r6-hour-h1 had no snapshot directory)."""
+        with scratch() as root:
+            run, rec = self.make_run(root)
+            (run / "agentic-c64" / "agentic-c64.json").write_text('{"request_metrics": {}}')
+            (run / "measure/agentic-c64").mkdir(parents=True)
+            (run / "measure/agentic-c64/record.json").write_text("{}")
+            for name in ("snapshot-first", "snapshot-last"):
+                (run / name).mkdir()
+                (run / name / "verdict.json").write_text(json.dumps({"admissible": True, "name": name}))
+                (run / name / "window.json").write_text("{}")
+                (run / name / "samples.jsonl").write_text(f'{{"t": 1, "name": "{name}"}}\n')
+            dest = root / "point"
+            self.keep(str(run), str(rec), "agentic-c64", str(dest))
+            sums = (dest / "SHA256SUMS").read_text()
+            for name in ("snapshot-first", "snapshot-last"):
+                self.assertEqual(json.loads((dest / name / "verdict.json").read_text()),
+                                 {"admissible": True, "name": name})
+                self.assertTrue((dest / name / "window.json").is_file())
+                self.assertFalse((dest / name / "samples.jsonl").exists())
+                self.assertEqual(gzip.decompress((dest / name / "samples.jsonl.gz").read_bytes()),
+                                 f'{{"t": 1, "name": "{name}"}}\n'.encode())
+                for f in ("verdict.json", "window.json", "samples.jsonl.gz"):
+                    self.assertIn(f"./{name}/{f}", sums)
+            # --failed keeps them too
+            self.keep("--failed", "x", str(run), str(rec), "agentic-c64", str(root / "failed"))
+            self.assertTrue((root / "failed" / "snapshot-last" / "samples.jsonl.gz").is_file())
 
     def test_point_without_aggregate_or_marker_still_errors(self):
         with scratch() as root:
