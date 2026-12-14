@@ -15,6 +15,7 @@ case "\$1:\$2" in  # tests-job.sh's imports record (FAKE_IMPORT_FAIL: the import
     echo "imports: /fake/ts/tokenspeed/__init__.py /fake/ts/tokenspeed-kernel/tokenspeed_kernel/__init__.py hip=\$HIP_VISIBLE_DEVICES cwd=\$(basename "\$PWD")"
     exit 0;;
   -c:*) exec "$real_python3" "\$@";;
+  -m:pytest) [ -z "\${REAL_PYTEST:-}" ] || exec "$real_python3" "\$@";;  # pytest itself, on the stand-in tests
 esac
 S
 cat >> "$t/bin/python3" <<'S'
@@ -40,6 +41,10 @@ echo "3 passed, 1 skipped in 0.20s"
 S
 cat > "$t/bin/torchrun" <<'S'
 #!/usr/bin/env bash
+if [ -n "${REAL_PYTEST:-}" ]; then  # two ranks of pytest itself, one after the other, into the one log
+  while [ "$1" != -m ]; do shift; done
+  for r in 0 1; do RANK=$r python3 "$@" || exit; done; exit 0
+fi
 echo "torchrun cwd=$(basename "$PWD") hip=$HIP_VISIBLE_DEVICES args=$*"
 case "${FAKE_TORCHRUN:-}" in  # glue: two ranks' summaries on one line; disagree: rank 1 fails one test
   glue) echo "x passed"; echo "[W1126 socket.cpp:764] warning"
@@ -238,6 +243,40 @@ TESTS_JOB_REPORT_CHARS=A "$here/tests-job.sh" "$t/rA" "$t/ts" test/test_one.py >
 grep -q -- ' -rA test/test_one.py$' "$t/rA/test_one.log" || fail "TESTS_JOB_REPORT_CHARS=A: $(cat "$t/rA/test_one.log")"
 rc=0; TESTS_JOB_REPORT_CHARS='s -x' "$here/tests-job.sh" "$t/rX" "$t/ts" test/test_one.py >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && [ ! -e "$t/rX" ] || fail "a bad TESTS_JOB_REPORT_CHARS was not refused (exit $rc)"
+# SOAK_REPORT_RULE: a graph soak's selection (--select naming graph_soak, not after a `not`, or a ::node naming it)
+# defaults to -rA; every other selection, --collect-only and a set TESTS_JOB_REPORT_CHARS keep their -r
+"$here/tests-job.sh" --torchrun 8 --select "graph_soak and pdc" "$t/sk" "$t/ts" test/test_dist.py >/dev/null
+grep -q -- ' -m pytest -q -p no:cacheprovider -rA -k graph_soak and pdc test/test_dist.py$' "$t/sk/test_dist.np8.log" || fail "soak select -rA: $(cat "$t/sk/test_dist.np8.log")"
+"$here/tests-job.sh" "$t/sk1" "$t/ts" 'test/test_one.py::test_distributed_petit_graph_soak[pdc]' >/dev/null
+sk1="$t/sk1/test_one.py::test_distributed_petit_graph_soak[pdc].log"  # the log is named by the file argument
+grep -q -- ' -rA test/test_one.py::test_distributed_petit_graph_soak\[pdc\]$' "$sk1" || fail "soak node -rA: $(cat "$t"/sk1/*.log)"
+for sel in "not graph_soak" "pdc and not graph_soak" "not (graph_soak or reference)" "reference" "graph"; do
+  rm -rf "$t/sk2"; "$here/tests-job.sh" --select "$sel" "$t/sk2" "$t/ts" test/test_one.py >/dev/null
+  grep -q -- " -rs -k $sel test/test_one.py\$" "$t/sk2/test_one.log" || fail "select '$sel' -rs: $(cat "$t/sk2/test_one.log")"
+done
+TESTS_JOB_REPORT_CHARS=s "$here/tests-job.sh" --select graph_soak "$t/sk3" "$t/ts" test/test_one.py >/dev/null
+grep -q -- ' -rs -k graph_soak test/test_one.py$' "$t/sk3/test_one.log" || fail "TESTS_JOB_REPORT_CHARS=s over the soak rule: $(cat "$t/sk3/test_one.log")"
+"$here/tests-job.sh" --collect-only --torchrun 8 --select graph_soak "$t/sk4" "$t/ts" test/test_dist.py >/dev/null
+grep -q -- ' -rs -k graph_soak test/test_dist.py$' "$t/sk4/test_dist.ws8.collect.log" || fail "collect keeps -rs: $(cat "$t/sk4/test_dist.ws8.collect.log")"
+# ... and with pytest itself, two ranks under torchrun: each rank's soak end line is in the log with the soak
+# selection, and not with -rs (the base default, r6-trace2's log); the results line is the same
+cat > "$t/ts/tokenspeed-kernel/test/test_soak_real.py" <<'P'
+import os
+def test_distributed_petit_graph_soak():
+    print(f"[soak] pdc rank {os.environ['RANK']} done 600s replays 1234 calls 53062 checks 24", flush=True)
+def test_other():
+    print("other-output")
+P
+REAL_PYTEST=1 "$here/tests-job.sh" --torchrun 2 --select graph_soak "$t/sr" "$t/ts" test/test_soak_real.py >/dev/null || fail "real soak run: $(cat "$t/sr/test_soak_real.np2.log")"
+for r in 0 1; do
+  grep -q "^\[soak\] pdc rank $r done 600s replays 1234 calls 53062 checks 24$" "$t/sr/test_soak_real.np2.log" || fail "rank $r end line not kept: $(cat "$t/sr/test_soak_real.np2.log")"
+done
+grep -Eq '^test/test_soak_real.py np=2 select="graph_soak" rc=0 [0-9]+s 1 passed, 1 deselected(, [0-9]+ warnings?)? in [0-9.]+s ' "$t/sr/results.txt" || fail "real soak results: $(cat "$t/sr/results.txt")"
+REAL_PYTEST=1 TESTS_JOB_REPORT_CHARS=s "$here/tests-job.sh" --torchrun 2 --select graph_soak "$t/sr2" "$t/ts" test/test_soak_real.py >/dev/null || fail "real soak -rs run"
+! grep -q '^\[soak\]' "$t/sr2/test_soak_real.np2.log" || fail "-rs kept the soak lines: $(cat "$t/sr2/test_soak_real.np2.log")"
+grep -Eq '^test/test_soak_real.py np=2 select="graph_soak" rc=0 [0-9]+s 1 passed, 1 deselected(, [0-9]+ warnings?)? in [0-9.]+s ' "$t/sr2/results.txt" || fail "real soak -rs results: $(cat "$t/sr2/results.txt")"
+REAL_PYTEST=1 "$here/tests-job.sh" --select other "$t/sr3" "$t/ts" test/test_soak_real.py >/dev/null || fail "real other run"
+! grep -q 'other-output' "$t/sr3/test_soak_real.log" || fail "another selection kept passing output: $(cat "$t/sr3/test_soak_real.log")"
 # --gpus N: one python3 -m pytest on the first N leased GPUs (a test that spawns its own ranks);
 # exclusive with --torchrun, and more GPUs than leased is a usage error
 HIP_VISIBLE_DEVICES=6,7 "$here/tests-job.sh" --gpus 2 "$t/g2" "$t/ts" test/test_dist.py >/dev/null

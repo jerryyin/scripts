@@ -46,7 +46,11 @@
 # --select EXPR: run (or collect) only the tests pytest's `-k EXPR` selects, in every mode.
 # pytest runs with `-r$TESTS_JOB_REPORT_CHARS` (default `s`: skip reasons). It comes after PYTEST_ADDOPTS, so
 # PYTEST_ADDOPTS=-rA is overridden; set TESTS_JOB_REPORT_CHARS=A to keep the output of passing tests (a
-# discriminator test that prints its numbers).
+# discriminator test that prints its numbers). SOAK_REPORT_RULE: when TESTS_JOB_REPORT_CHARS is unset and a run
+# (not --collect-only) selects a graph soak, i.e. the --select expression names `graph_soak` (not after a `not`) or
+# a <test-file>'s `::node` does, the default is `A`: a passing soak's captured output, each rank's end line
+# (`[soak] <set> rank <r> done <s>s replays <n> calls <n> checks <n> ...`) and rank 0's progress lines, is kept in
+# the file's log (`-rs` dropped it: r6-trace2's soak log held only pytest's dots). Other selections keep `s`.
 # A SIGTERM or SIGINT (the lease stopping the job) is passed to the running pytest; its results.txt line
 # then ends with "stopped by SIG<name>" and the log's last line, and the script exits 143 (TERM) or 130.
 # No process a file's pytest started outlives that file: pytest runs under a small python3 reaper (in this
@@ -102,6 +106,13 @@ done
 HIP_VISIBLE_DEVICES=$(IFS=,; echo "${leased[*]:0:need}")
 export HIP_VISIBLE_DEVICES
 logd=$1; ts=$2; shift 2
+# SOAK_REPORT_RULE (header): a graph soak's selection keeps its passing output by default
+if [ -z "${TESTS_JOB_REPORT_CHARS:-}" ] && [ "$collect" = 0 ]; then
+  soak=0
+  if [[ "$select" == *graph_soak* ]] && ! [[ "$select" =~ (^|[^A-Za-z0-9_])not[[:space:]]*\(?[[:space:]]*[A-Za-z0-9_]*graph_soak ]]; then soak=1; fi
+  for f in "$@"; do [[ "$f" == *::*graph_soak* ]] && soak=1; done
+  [ "$soak" = 0 ] || report=A
+fi
 # every test file exists relative to <tokenspeed-worktree>/tokenspeed-kernel (or is absolute) before any runs
 missing=0
 for f in "$@"; do
