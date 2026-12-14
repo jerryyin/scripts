@@ -748,3 +748,34 @@ def test_lists_ahead_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " lists_ahead=True " in done.stdout
     assert "MegaMoEStage1" in (tmp_path / "la.s").read_text()
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "replicated geometry and replica kernel")
+def test_replicated_profile_and_replica_hash_compile_on_the_tree_given(tmp_path):
+    """--profile dsv41_flash_r32 (416 slots at EP8) on stage1 and the replica_hash kernel, on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree that has them compiles both (the info lines
+    say so); a tree without them is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")}
+
+    def run(*args):
+        return subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), *args], env=env, capture_output=True, text=True)
+
+    done = run("--kernel", "stage1", "--profile", "dsv41_flash_r32", "--ep", "8", "--asm-out", str(tmp_path / "r.s"))
+    if "has no dsv41_flash_r32 profile" in done.stderr:
+        pytest.skip(f"{tree} has no dsv41_flash_r32 profile")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.startswith("kernel=stage1 ep=8 ") and "MegaMoEStage1" in (tmp_path / "r.s").read_text()
+    done = run("--kernel", "replica_hash", "--asm-out", str(tmp_path / "h.s"))
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.startswith("kernel=replica_hash ")
+    assert "_dispatch_topk_ids_hashed_kernel" in (tmp_path / "h.s").read_text()
+
+
+def test_replica_hash_takes_no_petit_options(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "replica_hash", "--ep", "8"])
+    assert "--ep and --capacity apply to the Petit kernels" in capsys.readouterr().err
