@@ -3116,6 +3116,62 @@ def test_skew_in_predicts_from_a_saved_static_dynamic(tmp_path):
     assert bad.returncode == 2 and "has no static_dynamic" in bad.stderr
 
 
+def test_static_predict_of_the_draft_launches_from_the_drafts_loads(tmp_path):
+    """STATIC_PREDICT_RULE over the DSpark draft's launches (layer < 0, the k-th draft layer k), given the draft's rank
+    loads under the measured and a predicted draft placement: the target layers' plane fit (here 100 us per unit of
+    load excess, intercept 0) applied to both; a draft placement that halves the excess halves the draft launch's
+    measured static part (2 us -> 1 us a step) and the target's prediction is unchanged; without the draft's loads the
+    draft keeps its measured part (as before); from the CLI with --skew-in, the measured side read as the JSON's before."""
+    us = 1000
+    sdi = {("decode-only", "c"): {}}
+    for occ, ex in enumerate((2, 4, 6)):
+        sdi[("decode-only", "c")][occ] = dict(layer=occ, group="plain", rows=[
+            ({"A": 1 * us, "B": 0}, {"A": 10 * us, "B": (10 + 2 * ex) * us}, "A") for _ in range(2)])
+    sdi[("decode-only", "c")][3] = dict(layer=-1, group="draft", rows=[
+        ({"A": 0, "B": 0}, {"A": 0, "B": 4 * us}, "A") for _ in range(2)])
+    steps = {("decode-only", "c"): {(0, 0), (0, 1)}}
+    loads = {L: dict(loads=[1.0 - x, 1.0 + x], hottest=[0.1, 0.1 + x]) for L, x in enumerate((0.02, 0.04, 0.06))}
+    sd = kc._static_dynamic_summary(sdi, steps, loads, {"A": 0, "B": 1})
+    half = {L: dict(loads=[1.0 - x / 2, 1.0 + x / 2], hottest=[0.1, 0.1 + x / 2]) for L, x in enumerate((0.02, 0.04, 0.06))}
+    measured = {0: dict(loads=[0.96, 1.04], hottest=[0.1, 0.14])}
+    halved = {0: dict(loads=[0.98, 1.02], hottest=[0.1, 0.12])}
+    without = kc.static_predict(sd, "half", half)[0]
+    assert without["predicted_end_static_ms"] == pytest.approx(0.002 + 0.006) and "draft_launches" not in without
+    pr = kc.static_predict(sd, "half", half, draft_loads=halved, draft_measured=measured)[0]
+    assert pr["launches"] == 3 and pr["draft_launches"] == 1
+    assert pr["draft_measured_end_static_ms"] == pytest.approx(0.002)
+    assert pr["draft_predicted_static_wait_ms"] == pytest.approx(pr["draft_fit_static_wait_ms"] / 2)
+    assert pr["draft_predicted_end_static_ms"] == pytest.approx(0.001)
+    assert pr["predicted_end_static_ms"] == pytest.approx(0.001 + 0.006)
+    assert [r.get("draft_layer") for r in pr["per_launch"]] == [None, None, None, 0]
+    assert "The DSpark draft's launches" in "\n".join(kc.static_predict_markdown([pr]))
+    same = kc.static_predict(sd, "same", loads, draft_loads=measured, draft_measured=measured)[0]
+    assert same["predicted_end_static_ms"] == pytest.approx(same["measured_end_static_ms"])
+    saved = tmp_path / "skew.json"
+    saved.write_text(json.dumps({"static_dynamic": sd}))
+    tgt = tmp_path / "half.json"
+    tgt.write_text(json.dumps({"rows": [dict(layer=L, rank_loads_after=v["loads"], rank_hottest_after=v["hottest"])
+                                        for L, v in half.items()]}))
+    drf = tmp_path / "draft.json"
+    drf.write_text(json.dumps({"rows": [dict(layer=0, rank_loads_before=measured[0]["loads"],
+                                             rank_hottest_before=measured[0]["hottest"],
+                                             rank_loads_after=halved[0]["loads"], rank_hottest_after=halved[0]["hottest"])]}))
+    cli = [sys.executable, os.path.join(HERE, "kernel_components.py"), "--skew-in", str(saved), "--skew-static-load-kind",
+           "total", "--skew-static-predict", f"half={tgt}"]
+    out_json = tmp_path / "pred.json"
+    subprocess.run(cli + ["--skew-static-draft-loads", str(drf), "--skew-static-predict-draft", f"half={drf}",
+                          "--skew-static-predict-json", str(out_json)], check=True, capture_output=True, text=True)
+    got = json.loads(out_json.read_text())[0]
+    assert got["draft_predicted_end_static_ms"] == pytest.approx(0.001)
+    assert got["predicted_end_static_ms"] == pytest.approx(0.007)
+    for extra, says in ((["--skew-static-predict-draft", f"half={drf}"], "needs --skew-static-draft-loads"),
+                        (["--skew-static-draft-loads", str(drf)], "no --skew-static-predict-draft"),
+                        (["--skew-static-draft-loads", str(drf), "--skew-static-predict-draft", f"other={drf}"],
+                         "no --skew-static-predict of that label")):
+        bad = subprocess.run(cli + extra, capture_output=True, text=True)
+        assert bad.returncode == 2 and says in bad.stderr, bad.stderr
+
+
 def test_collective_skew_static_split_leaves_the_result_unchanged_without_it(tmp_path):
     """--skew-static adds static_dynamic only: every other key of the result is the one without it; its start wait is
     the groups' arrival wait (STATIC_DYNAMIC_RULE: the mean of the latest lateness is the arrival wait)."""
