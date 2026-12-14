@@ -3,7 +3,9 @@
 device opened, nothing launched), compare two AMDGCN listings' instruction streams, and print one listing's
 resources and instruction mix per source region.
 
-  compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash] [--asm-out FILE]
+  compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash|dsv41_flash_dspark|dsv41_flash_r32]
+                           [--asm-out FILE]   (dsv41_flash_r32: the 416-slot replicated geometry, --ep 8, where
+                                              the tree registers it)
                            [--ep 4|8] [--capacity N]   (Petit kernels only)
                            [--stage1-tile m32|m64w4|m64w8]   (stage1, stage1_n128, stage1_bf16, stage1_fused,
                                                               stage1_fused_combine)
@@ -49,6 +51,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                Kernels(fuse_stage2=True, fuse_combine=True) of TOKENSPEED_PETIT_FUSED_COMBINE=1)
   combine_residual             Petit's combine with the post add (MegaMoECombineResidual, TOKENSPEED_PETIT_FUSE_POST)
   trace_ping                   Petit's trace clock-alignment kernel (MegaMoETracePing; needs TOKENSPEED_PETIT_TRACE=1)
+  replica_hash                 not Petit: the per-route hashed replica choice of redundant experts
+                               (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, dispatch_topk_ids_hashed) for
+                               int32 top-6 ids of 582 rows and a [384, 8] replica table, where the tree has it
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -134,7 +139,11 @@ from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
-           "dsv41_selected", "dsv41_dense_prefill")
+           "dsv41_selected", "dsv41_dense_prefill", "replica_hash")
+# --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
+# experts at EP8, where the tree registers it)
+PROFILES = {"dsv41_flash": "_DSV41_FLASH_PROFILE", "dsv41_flash_dspark": "_DSV41_FLASH_DSPARK_PROFILE",
+            "dsv41_flash_r32": "_DSV41_FLASH_R32_PROFILE"}
 PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
@@ -217,12 +226,16 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_dsv41_selected(**(selected or {}))
     if kernel == "dsv41_dense_prefill":
         return _compile_dsv41_dense_prefill(**(dense_prefill or {}))
+    if kernel == "replica_hash":
+        return _compile_replica_hash(ts_src)
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
     mod = sys.modules[fwd.MegaMoESolutionAdapter.__module__]
     from lib.moe.rocm.mega_moe import mega_moe_two_stage_kernel as K
-    prof = {"dsv41_flash": t._DSV41_FLASH_PROFILE, "dsv41_flash_dspark": t._DSV41_FLASH_DSPARK_PROFILE}[profile]
+    if not hasattr(t, PROFILES[profile]):
+        raise SystemExit(f"{ts_src} has no {profile} profile ({PROFILES[profile]} in the owner test)")
+    prof = getattr(t, PROFILES[profile])
     require_megamoe_config(t)
     config = megamoe_config(t, pk, prof, ep, capacity)
     adapter = mod._MegaMoESolution(config._solution_id_for_tokens(1))
@@ -297,6 +310,27 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"share_w2": True} if share_w2 else {}),
                  **({"lists_ahead": True} if lists_ahead else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
+                 "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_replica_hash(ts_src: Path):
+    """The per-route hashed replica choice's kernel (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, r7-rep's
+    series) as triton_dispatch_topk_ids_hashed launches it for DeepSeek V4.1 Flash with 32 redundant experts: int32
+    top-6 ids, a [384, 8] replica table (up to 8 replicas an expert), a 32-bit salt."""
+    import torch
+    try:
+        from tokenspeed_kernel.ops.moe._triton import replica_hash as R
+    except ImportError:
+        raise SystemExit(f"{ts_src} has no per-route replica kernel (tokenspeed_kernel/ops/moe/_triton/replica_hash.py)")
+    ids = torch.empty((582, 6), dtype=torch.int32)
+    t0 = time.time()
+    k = R._dispatch_topk_ids_hashed_kernel.warmup(
+        ids, torch.empty((384, 8), dtype=torch.int32), torch.empty(384, dtype=torch.int32), torch.empty_like(ids),
+        ids.numel(), 3888319358, 384, MAX_REPLICAS=8, BLOCK=R._BLOCK, num_warps=4,
+        grid=(-(-ids.numel() // R._BLOCK),))
+    asm = k.asm["amdgcn"]
+    return asm, {"kernel": "replica_hash", "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
 
@@ -681,7 +715,7 @@ def main(argv=None) -> int:
     c = sub.add_parser("compile")
     c.add_argument("--ts-src", required=True, type=Path)
     c.add_argument("--kernel", required=True, choices=KERNELS)
-    c.add_argument("--profile", default="dsv41_flash", choices=("dsv41_flash", "dsv41_flash_dspark"))
+    c.add_argument("--profile", default="dsv41_flash", choices=tuple(PROFILES))
     c.add_argument("--asm-out", default=None)
     c.add_argument("--stage1-tile", choices=tuple(STAGE1_TILES),
                    default=None, help="stage1, stage1_n128: the stage-one tile (Kernels' m64, w8): m32 (default), "
