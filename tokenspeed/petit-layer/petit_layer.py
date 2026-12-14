@@ -1687,6 +1687,8 @@ def main(argv=None) -> int:
                       f"active={r['active_ranks']} switches={switches_label(record.get('petit_switches', {}))} "
                       f"calls={h['calls']} clock={h['clock_mhz']} MHz (host check {h.get('clock_check_mhz')})\n")
                 print(petit_hops.hop_table(h) + "\n")
+                if h.get("combine_ctas"):  # the fused combine's CTAs: where each leaves or reduces
+                    print(petit_hops.combine_table(h) + "\n")
         return 0
     if argv and argv[0] == "--hop-summary":  # petit_layer.py --hop-summary OUT.json [OUT.json ...]
         cols = []
