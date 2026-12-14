@@ -565,29 +565,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="TRACED_STOP_RULE: the server runs under rocprofv3 writing DIR/<pid>_kernel_trace.csv: stop its ranks "
         "first and record per rank whether its trace was written (run finds it from PROF_TRACE_OUT)",
     )
-    for parser in (run, stop):
-        parser.add_argument(
+    for traced_parser in (run, stop):
+        traced_parser.add_argument(
             "--trace-stop-wait-seconds",
             type=float,
             help="TRACED_STOP_RULE: wait at most this long for every rank of a traced server to exit before the "
             "group stop (default 120; 0: the group stop alone)",
         )
-        parser.add_argument(
+        traced_parser.add_argument(
             "--trace-straggler-seconds",
             type=float,
             help="TRACED_STOP_RULE: a rank still alive without its trace file this long after its SIGINT gets the "
             "straggler signals (default 60)",
         )
-        parser.add_argument(
+        traced_parser.add_argument(
             "--trace-straggler-signals",
             help="TRACED_STOP_RULE: the straggler signals, comma-separated names, sent one by one (default TERM,INT)",
         )
-        parser.add_argument(
+        traced_parser.add_argument(
             "--trace-straggler-interval",
             type=float,
             help="TRACED_STOP_RULE: seconds between two straggler signals (default 10)",
         )
-        parser.add_argument(
+        traced_parser.add_argument(
             "--trace-rank-pattern",
             help="TRACED_STOP_RULE: regular expression on the cmdline of the group's processes that are ranks "
             "(default ^tokenspeed::scheduler)",

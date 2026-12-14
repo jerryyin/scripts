@@ -187,6 +187,12 @@ class TracedStopTest(unittest.TestCase):
                                                            trace_straggler_signals="TERM,NOPE"))
         self.assertIsNone(self.m._traced_stop_or_none(argparse.Namespace(
             command="stop", trace_dir=Path("/t"), trace_straggler_signals="NOPE")))
+        # the command line: stop --trace-dir and the options parse, and the other commands still do
+        parsed = self.m.parse_args(["stop", "--state-file", "/s.json", "--grace-seconds", "5", "--trace-dir", "/t",
+                                    "--trace-straggler-signals", "QUIT", "--trace-stop-wait-seconds", "30"])
+        self.assertEqual(self.m.traced_stop_settings(parsed)["straggler_signals"], "QUIT")
+        self.assertEqual(self.m.traced_stop_settings(parsed)["wait_seconds"], 30.0)
+        self.assertEqual(self.m.parse_args(["status", "--state-file", "/s.json"]).command, "status")
 
     def test_the_stop_command_records_the_traced_stop_in_its_result(self) -> None:
         with tempfile.TemporaryDirectory() as name:
