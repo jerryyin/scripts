@@ -70,6 +70,8 @@ compared within one process (absolute times differ by up to a few percent betwee
 `range_compare.py` measure the forced tile against the same switch set at Petit's own tile.
 `--layers N` times N calls per graph
 replay on N layers, as a decode step replays consecutive layers (reported time = replay / N);
+`--weights same` calls the test's layer itself on every one of the N calls (one set of weights, built once: a graph of N
+calls, e.g. N forks of `--shared-expert`, without N layers' setup; the timed inputs keep the test's reference);
 `--weights random` gives those layers distinct random MXFP4 weights (the test's check still runs on the
 test's weights, and the timed inputs then have no reference). `--routing skew --skew S` draws expert i
 of a fixed permutation with weight (i+1)^-S, the same hot experts on every rank. `--routing counts
