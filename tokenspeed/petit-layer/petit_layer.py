@@ -31,6 +31,10 @@ Analysis modes (no GPU):
                  (source, destination, expert) list has fewer than 2 W rows, else one a wave) and of the pipelined
                  copy (TOKENSPEED_PETIT_PIPELINED_DISPATCH: always one a wave, an expert of 64 rows or more split
                  over its destination's producers at every P), its lists with rows and rows
+  petit_layer.py --replica-balance --counts REC ... --placement PLAN [--count-kind K] [--layers L ...]
+                 [--choice hash|static] [--json-out F]
+                 a placement's expected destination-rank balance per layer under TokenSpeed's replica choices
+                 (the hashed per-route choice and the static all-to-all map), records read one source rank each
   petit_layer.py --hop-table OUT.json [OUT.json ...]       the --hops chain per rank and max over ranks (us)
   petit_layer.py --hop-summary OUT.json [OUT.json ...]     max over ranks of every interval, one column per run
 
@@ -1138,6 +1142,85 @@ def push_chain_step(weight, slots, tokens: int, ranks: int, top_k: int, cases_pw
     return out
 
 
+def replica_rank_loads(source_counts, row, experts: int, choice: str, layer: int, ranks: int, ts_ops):
+    """Expected routes of every destination rank and of its busiest slot for one layer of a placement row
+    (phys2log, placement_row) when source rank r sends source_counts[r][e] routes of each logical expert e and
+    TokenSpeed picks replicas by ``choice`` (replica_router): hash spreads each route uniformly over the expert's
+    replicas, so in expectation each replica takes 1/count of every source's routes; static sends a source's routes
+    of an expert to its rank's slot of the static all-to-all map. Returns (routes per rank, busiest slot per rank)."""
+    import torch
+    per_slot = torch.zeros(row.numel(), dtype=torch.float64)
+    count = torch.bincount(row, minlength=experts).to(torch.float64)
+    for r in range(ranks):
+        c = source_counts[r].to(torch.float64)
+        if choice == "hash":
+            per_slot += c[row] / count[row]
+        else:
+            slot = replica_router(row, experts, "static", layer, r, ranks, ts_ops)(torch.arange(experts))
+            per_slot.index_add_(0, slot, c)
+    by_rank = per_slot.view(ranks, -1)
+    return by_rank.sum(1).tolist(), by_rank.max(1).values.tolist()
+
+
+def replica_balance_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="petit_layer.py --replica-balance", description=(
+        "Per layer, a placement's expected destination-rank balance (busiest rank / mean rank routes, and the busiest "
+        "slot / mean rank routes) under each TokenSpeed replica choice, from expert-load records read one source "
+        "rank a record (every rank's own routes under attention DP): hash (dispatch_topk_ids_hashed, the per-route "
+        "choice Gluon Petit serves with redundant experts) and static (the static all-to-all map). TokenSpeed's "
+        "functions come from --ts-src's roots on sys.path (run it with no GPU: board/no-gpu/no-gpu-run and the "
+        "cpu-tests stand-in)."))
+    ap.add_argument("--counts", nargs="+", required=True,
+                    help="TokenSpeed *.expert-load.pt records, one per source rank (files or directories)")
+    ap.add_argument("--count-kind", choices=COUNT_KINDS, default="all")
+    ap.add_argument("--placement", required=True, help="a plan (physical_to_logical_map [layers, slots])")
+    ap.add_argument("--layers", type=int, nargs="+", default=None, help="the layers (default: all)")
+    ap.add_argument("--choice", choices=REPLICA_DISPATCHES, action="append", default=None,
+                    help="replica choices to weigh (repeatable; default both)")
+    ap.add_argument("--json-out", default=None)
+    a = ap.parse_args(argv)
+    import torch
+    files = count_files(a.counts)
+    sources = [load_counts([str(f)], a.count_kind) for f in files]
+    ranks = len(sources)
+    p2l = torch.load(a.placement, weights_only=True)["physical_to_logical_map"].to(torch.int64)
+    if p2l.shape[1] % ranks:
+        raise SystemExit(f"{a.placement}: {p2l.shape[1]} slots do not divide over the records' {ranks} source ranks")
+    choices = a.choice or list(REPLICA_DISPATCHES)
+    ts_ops = ts_replica_ops() if "static" in choices else None
+    layers = a.layers if a.layers is not None else list(range(p2l.shape[0]))
+    out = []
+    cols = ["layer", "replicated experts", "max replicas"] + [f"{c}: {m}" for c in choices
+                                                               for m in ("busiest/mean", "busiest rank", "hot slot/mean")]
+    print("| " + " | ".join(cols) + " |\n|" + "---|" * len(cols))
+    for layer in layers:
+        row, experts = placement_row(a.placement, layer, p2l.shape[1])
+        reps = torch.bincount(row, minlength=experts)
+        rec = {"layer": layer, "replicated_experts": int((reps > 1).sum()), "max_replicas": int(reps.max())}
+        cells = [str(layer), str(rec["replicated_experts"]), str(rec["max_replicas"])]
+        for c in choices:
+            routes, hot = replica_rank_loads([src[layer] for src in sources], row, experts, c, layer, ranks, ts_ops)
+            mean = sum(routes) / ranks
+            busiest = max(range(ranks), key=lambda k: routes[k])
+            rec[c] = {"routes": routes, "hot_slot": hot, "busiest_over_mean": routes[busiest] / mean,
+                      "busiest_rank": busiest, "hot_slot_over_mean": max(hot) / mean}
+            cells += [f"{rec[c]['busiest_over_mean']:.4f}", str(busiest), f"{rec[c]['hot_slot_over_mean']:.4f}"]
+        out.append(rec)
+        print("| " + " | ".join(cells) + " |")
+    summary = {c: {"mean_busiest_over_mean": sum(r[c]["busiest_over_mean"] for r in out) / len(out),
+                   "max_busiest_over_mean": max(r[c]["busiest_over_mean"] for r in out),
+                   "mean_hot_slot_over_mean": sum(r[c]["hot_slot_over_mean"] for r in out) / len(out)}
+               for c in choices}
+    for c, v in summary.items():
+        print(f"\n{c}: mean busiest/mean {v['mean_busiest_over_mean']:.4f}, max {v['max_busiest_over_mean']:.4f}, "
+              f"mean hot slot/mean {v['mean_hot_slot_over_mean']:.4f} over {len(out)} layers")
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps({"placement": a.placement, "count_kind": a.count_kind,
+                                                "records": [str(f) for f in files], "layers": out,
+                                                "summary": summary}, indent=1) + "\n")
+    return 0
+
+
 def push_chain_main(argv) -> int:
     ap = argparse.ArgumentParser(prog="petit_layer.py --push-chain", description=(
         "Petit's dispatch push at served rows: per drawn step, the busiest producer block's serial row steps "
@@ -1478,6 +1561,8 @@ def main(argv=None) -> int:
         return stage_balance_main(argv[1:])
     if argv and argv[0] == "--push-chain":  # petit_layer.py --push-chain --counts REC ... --case T:P:W [...]
         return push_chain_main(argv[1:])
+    if argv and argv[0] == "--replica-balance":  # petit_layer.py --replica-balance --counts REC ... --placement P
+        return replica_balance_main(argv[1:])
     if argv and argv[0] == "--stage-table":  # petit_layer.py --stage-table OUT.json [OUT.json ...]
         for path in argv[1:]:
             record = json.loads(Path(path).read_text())

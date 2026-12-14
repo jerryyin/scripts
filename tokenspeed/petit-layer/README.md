@@ -88,7 +88,10 @@ slots than the records' experts) needs a `--profile` with its slot count (the To
 by TokenSpeed's own choice in `--ts-src`: `--replica-dispatch hash` (default; `dispatch_topk_ids_hashed`,
 vLLM's per-route hash salted by the layer and the source rank, what Gluon Petit serves with redundant experts)
 or `static` (`compute_logical_to_rank_dispatch_physical_map`: a rank sends an expert's routes to its own
-replica, else the node's first); `routing_inputs` records the choice, slots and experts. The records and the
+replica, else the node's first); `routing_inputs` records the choice, slots and experts. Without a GPU, `--replica-balance --counts REC...
+--placement PLAN [--count-kind K]` weighs a plan's expected destination-rank balance per layer under both
+choices, the records read one source rank each (TokenSpeed's functions from `--ts-src`'s roots on `PYTHONPATH`,
+under `board/no-gpu/no-gpu-run` and the cpu-tests stand-in). The records and the
 plan come from a TokenSpeed with expert-load
 recording and `tokenspeed expert-placement` (not every build has them); the timed layer itself is the
 `--ts-src` tree's. A stage-1 tile sweep (Gluon Petit EP4 thresholds, triton-investigations

@@ -269,6 +269,43 @@ def test_counts_routing_takes_a_replica_per_route_under_redundant_experts(tmp_pa
             petit_layer.parse_args(base + bad)
 
 
+def test_replica_balance_weighs_each_choice_per_source_rank(tmp_path, monkeypatch, capsys) -> None:
+    """--replica-balance: per layer, the destination ranks' expected routes under each choice from one record a
+    source rank. Expert 2 sits in slots 2 (rank 0) and 7 (rank 1). hash: every source's routes of it split evenly
+    over both; static: a source sends them to its own replica (the stand-in map: own rank, else the first)."""
+    torch = pytest.importorskip("torch")
+    row = torch.tensor([0, 1, 2, 3, 5, 5, 4, 2, 6, 7])
+    torch.save({"physical_to_logical_map": torch.stack([row, row])}, tmp_path / "r.pt")
+    for rank, routes_of_2 in ((0, 100), (1, 20)):
+        count = torch.ones((2, 8), dtype=torch.int64)
+        count[:, 2] = routes_of_2
+        torch.save({"logical_count": count, "ep_rank": rank}, tmp_path / f"r-DP{rank}.expert-load.pt")
+
+    def static_map(*, logical_to_all_physical_map, num_physical_experts, ep_rank_nodes, ep_rank):
+        table = logical_to_all_physical_map[0].long()
+        own = [next((int(p) for p in r if p >= 0 and p // 5 == ep_rank), int(r[0])) for r in table]
+        return torch.tensor([own], dtype=torch.int32)
+
+    ops = {"compute_logical_to_rank_dispatch_physical_map": static_map}
+    sources = [torch.load(tmp_path / f"r-DP{r}.expert-load.pt")["logical_count"][1] for r in (0, 1)]
+    routes, hot = petit_layer.replica_rank_loads(sources, row, 8, "hash", 1, 2, ops)
+    # rank 0: experts 0, 1, 3 (2 routes each), half of expert 2's 120 and half of expert 5's 2; rank 1: the other
+    # halves and experts 4, 6, 7
+    assert routes == pytest.approx([6 + 60 + 1, 1 + 60 + 6]) and hot == pytest.approx([60, 60])
+    routes, hot = petit_layer.replica_rank_loads(sources, row, 8, "static", 1, 2, ops)
+    # each source keeps its own expert-2 and expert-5 routes
+    assert routes == pytest.approx([6 + 100 + 1, 20 + 1 + 6]) and hot == pytest.approx([100, 20])
+    monkeypatch.setattr(petit_layer, "ts_replica_ops", lambda: ops)
+    out = tmp_path / "b.json"
+    assert petit_layer.main(["--replica-balance", "--counts", str(tmp_path), "--placement", str(tmp_path / "r.pt"),
+                             "--layers", "1", "--json-out", str(out)]) == 0
+    got = json.loads(out.read_text())
+    assert got["layers"][0]["hash"]["busiest_over_mean"] == pytest.approx(1.0)
+    assert got["layers"][0]["static"]["busiest_over_mean"] == pytest.approx(107 / 67)
+    assert got["layers"][0]["static"]["busiest_rank"] == 0 and got["layers"][0]["max_replicas"] == 2
+    assert "static: mean busiest/mean 1.5970" in capsys.readouterr().out
+
+
 def test_counts_routing_draws_one_step_kind_of_split_records(tmp_path) -> None:
     torch = pytest.importorskip("torch")
     base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
