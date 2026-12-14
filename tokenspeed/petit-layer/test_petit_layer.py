@@ -1329,3 +1329,18 @@ def test_hops_combine_ctas_split_retired_from_reducers():
     table = petit_hops.combine_table({"combine_ctas": c})
     assert table.splitlines()[0].startswith("| rank | CTAs retired a call |") and table.count("\n") == 3
     assert "| 0 | 1 [1, 1] | 26.00 [26.00, 26.00] | 1 [1, 1] |" in table
+
+
+def test_weights_same_reuses_the_test_layer_for_every_call():
+    base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "1"]
+    assert petit_layer.parse_args(base + ["--weights", "same", "--layers", "40"]).weights == "same"
+    built = []
+
+    def build(i):
+        built.append(i)
+        return f"layer{i}"
+    assert petit_layer.timed_layer_set("same", 40, "test-layer", build) == ["test-layer"] * 40 and built == []
+    assert petit_layer.timed_layer_set("test", 1, "test-layer", build) == ["test-layer"] and built == []
+    assert petit_layer.timed_layer_set("test", 3, "test-layer", build) == ["layer0", "layer1", "layer2"]
+    assert petit_layer.timed_layer_set("random", 2, "test-layer", build) == ["layer0", "layer1"]
+    assert built == [0, 1, 2, 0, 1]

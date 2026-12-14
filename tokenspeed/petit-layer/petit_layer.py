@@ -575,9 +575,11 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "m64w4, m64w8); default: time Petit's own choice and record it")
     ap.add_argument("--layers", type=int, default=1,
                     help="calls per timed graph replay or eager block, on that many layers (time / N)")
-    ap.add_argument("--weights", choices=("test", "random"), default="test",
-                    help="timed layers' weights: the test's sparse exact-oracle weights, or distinct random "
-                         "MXFP4 codes per layer (no reference for the timed inputs)")
+    ap.add_argument("--weights", choices=WEIGHT_MODES, default="test",
+                    help="timed layers' weights: the test's sparse exact-oracle weights, distinct random "
+                         "MXFP4 codes per layer (no reference for the timed inputs), or same: the test's layer "
+                         "itself for every one of the --layers calls (one set of weights, built once; a graph "
+                         "of N calls, e.g. N forks of --shared-expert, without N layers' weights and setup)")
     ap.add_argument("--seed", type=int, default=0, help="routing seed (see --routing)")
     ap.add_argument("--capacity", type=int, default=PETIT_MAX_TOKENS_PER_RANK,
                     help="Petit's per-rank token capacity: set as plan['persistent_max_num_tokens_per_gpu'] "
@@ -652,6 +654,15 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 POST_MODES = ("none", "add", "copy-add", "fused-add", "fused-copy-add")
+WEIGHT_MODES = ("test", "random", "same")
+
+
+def timed_layer_set(mode: str, layers: int, layer, build):
+    """The --layers layers a timed replay calls: the test layer itself (same; test at one layer) or build(i) a
+    layer each (test: the test's weights again; random: distinct codes)."""
+    if mode == "same" or (mode == "test" and layers == 1):
+        return [layer] * layers
+    return [build(i) for i in range(layers)]
 # fused-*: the same post op folded into Petit's combine through TokenSpeed's gluon.petit_combine_post
 # (TOKENSPEED_PETIT_FUSE_POST in the model). Rows carry post=add / copy-add and the label 'post=fused',
 # so --project and range_compare compare it against the model's separate post op at the same switches.
@@ -1774,24 +1785,23 @@ def main(argv=None) -> int:
         return call
 
     def timed_layers():
-        """--layers layers for timing: the test layer itself, or distinct random MXFP4 weights."""
-        if a.weights == "test" and a.layers == 1:
-            return [layer]
-        out = []
-        for i in range(a.layers):
-            timed = mod._TestMoeLayer(profile, ws, device)
-            if a.weights == "test":
-                mod._weights(timed, profile, rank, ws)
-            else:
-                gen = torch.Generator(device=device).manual_seed(i * 101 + rank)
-                for wname in ("w13_weight", "w2_weight"):
-                    w = getattr(timed, wname)
-                    w.data.copy_(torch.randint(0, 256, w.shape, dtype=torch.uint8, device=device, generator=gen))
-                timed.w13_weight_scale.data.fill_(120)
-                timed.w2_weight_scale.data.fill_(120)
-            mod.kernel_moe_process_weights(plan, timed)
-            out.append(timed)
-        return out
+        """--layers layers for timing: the test layer itself (same), or a layer each (test, random)."""
+        return timed_layer_set(a.weights, a.layers, layer, build_layer)
+
+    def build_layer(i):
+        """One timed layer of --weights test (the test's weights) or random (distinct codes, layer i)."""
+        timed = mod._TestMoeLayer(profile, ws, device)
+        if a.weights == "test":
+            mod._weights(timed, profile, rank, ws)
+        else:
+            gen = torch.Generator(device=device).manual_seed(i * 101 + rank)
+            for wname in ("w13_weight", "w2_weight"):
+                w = getattr(timed, wname)
+                w.data.copy_(torch.randint(0, 256, w.shape, dtype=torch.uint8, device=device, generator=gen))
+            timed.w13_weight_scale.data.fill_(120)
+            timed.w2_weight_scale.data.fill_(120)
+        mod.kernel_moe_process_weights(plan, timed)
+        return timed
 
     layers = timed_layers()
     shared_mlps = shared_fork = None
@@ -1955,7 +1965,7 @@ def main(argv=None) -> int:
             timed_graph.replay()
             torch.cuda.synchronize()
             timed_check = None
-            if a.weights == "test":
+            if a.weights in ("test", "same"):  # the test's weights: its reference holds
                 timed_check = check(timed_out[0].clone(), mod._reference(x, ids, weights, profile))
                 timed_check["graph_equals_eager"] = bool(torch.equal(timed_out[0], runs[0]()))
             shared_check = None
