@@ -169,6 +169,13 @@ class TracedStopTest(unittest.TestCase):
             self.assertTrue((out / f"{pids[0]}_kernel_trace.csv").is_file())
             self.assertFalse((out / f"{pids[1]}_kernel_trace.csv").exists())
 
+    def test_the_port_compiles_without_a_warning(self) -> None:
+        """An invalid escape in the module (a SyntaxWarning) is printed into every emitted job's record."""
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(PORT.read_text(encoding="utf-8"), str(PORT), "exec")
+
     def test_the_default_pattern_finds_a_title_or_a_process_title_argument(self) -> None:
         pattern = self.m.TRACED_STOP_DEFAULTS["rank_pattern"]
         sleep = "import time; time.sleep(30)"

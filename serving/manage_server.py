@@ -108,7 +108,7 @@ owner of server start/stop and of the serving job. Its differences from that fil
   in the client's server_profile record and run.json server_profile; with --config they reach the emitted job.
 - Traced stop (TRACED_STOP_RULE): when the server runs under rocprofv3 (TS_BIN is profiling/prof.sh with
   PROF_TRACE_OUT, emit-trace-jobs.sh's traced jobs), run's stop and stop --trace-dir DIR first stop the ranks
-  (--trace-rank-pattern, default (^|\s)tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
+  (--trace-rank-pattern, default (^|\\s)tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
   until each has exited, at most --trace-stop-wait-seconds (120), before the group stop above (SIGINT, SIGTERM,
   SIGKILL). rocprofv3 writes a rank's DIR/<pid>_kernel_trace.csv when that process finalizes: at its normal exit, or
   with rocprofv3's signal handlers on, on SIGINT, SIGTERM, SIGQUIT or SIGABRT; emit-trace-jobs.sh runs TokenSpeed
