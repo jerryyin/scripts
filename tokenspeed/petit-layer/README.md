@@ -82,7 +82,14 @@ placement (rows `routing` `counts-L<L>` and `counts-L<L>-placed`; the output's `
 SHA-256 of every record and of the plan). `--count-kind decode|prefill` draws one step kind of records split
 by it (`logical_count_by_step_kind`, written by TokenSpeed's recorder without `--enable-eplb`: decode-only
 steps, or steps carrying prefill; rows `counts-L<L>-decode`, `counts-L<L>-prefill-placed`); `all` (default)
-draws the total. The records and the plan come from a TokenSpeed with expert-load
+draws the total. A plan with redundant experts (`tokenspeed expert-placement --redundant-experts R`: more
+slots than the records' experts) needs a `--profile` with its slot count (the TokenSpeed test's
+`dsv41_flash_r32`, 416 slots at EP8, where the tree registers it) and routes each drawn route to one replica
+by TokenSpeed's own choice in `--ts-src`: `--replica-dispatch hash` (default; `dispatch_topk_ids_hashed`,
+vLLM's per-route hash salted by the layer and the source rank, what Gluon Petit serves with redundant experts)
+or `static` (`compute_logical_to_rank_dispatch_physical_map`: a rank sends an expert's routes to its own
+replica, else the node's first); `routing_inputs` records the choice, slots and experts. The records and the
+plan come from a TokenSpeed with expert-load
 recording and `tokenspeed expert-placement` (not every build has them); the timed layer itself is the
 `--ts-src` tree's. A stage-1 tile sweep (Gluon Petit EP4 thresholds, triton-investigations
 `investigations/tokenspeed-dsv41-four-gpu-layouts/review-3317/`) uses:

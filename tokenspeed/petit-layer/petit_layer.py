@@ -9,7 +9,8 @@ Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 The layer, its reference and its tolerance come from TokenSpeed's distributed test
 (tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py in --ts-src), imported by
 path, never copied. Every token count passes the test's check before it is timed. --candidates,
---stage2-tile, --post, --stages and --hops are described in --help and in README.md.
+--stage2-tile, --post, --stages, --hops and --placement (a permutation, or redundant experts with
+--replica-dispatch hash|static) are described in --help and in README.md.
 
 Analysis modes (no GPU):
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
@@ -547,9 +548,19 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "--enable-eplb): decode (decode-only steps) or prefill (steps carrying prefill); all "
                          "(default) draws the records' total")
     ap.add_argument("--placement", default=None,
-                    help="with --routing counts: a .pt holding a permutation physical_to_logical_map "
-                         "[layers, experts] (tokenspeed expert-placement --out); each drawn expert is "
-                         "routed to the slot holding it in --count-layer, as the served router does")
+                    help="with --routing counts: a .pt holding a physical_to_logical_map [layers, slots] "
+                         "(tokenspeed expert-placement --out); each drawn expert is routed to the slot holding "
+                         "it in --count-layer, as the served router does. A permutation has the profile's "
+                         "experts as slots; a plan with redundant experts (--redundant-experts R) has more "
+                         "slots than the records' experts and needs a --profile with that many (e.g. "
+                         "dsv41_flash_r32, 416), each drawn route then taking one replica by --replica-dispatch")
+    ap.add_argument("--replica-dispatch", choices=REPLICA_DISPATCHES, default="hash",
+                    help="with a replicated --placement, how a route picks a replica, by TokenSpeed's own "
+                         "function in --ts-src: hash (default) = dispatch_topk_ids_hashed, vLLM's per-route "
+                         "hash salted by (--count-layer, rank), which Gluon Petit serves with redundant "
+                         "experts; static = the static all-to-all map (compute_logical_to_rank_dispatch_"
+                         "physical_map: a rank's routes of an expert all go to its own replica, else the "
+                         "node's first)")
     ap.add_argument("--stage2-tile", choices=STAGE2_TILES, default="petit",
                     help="force stage 2's tile: n256 or n128 (needs a TokenSpeed whose "
                          "MegaMoESolutionAdapter.Kernels takes stage2_n128); petit keeps Petit's own")
@@ -605,6 +616,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--routing counts needs --counts and --count-layer, which apply to it only")
     if a.placement is not None and a.routing != "counts":
         ap.error("--placement needs --routing counts")
+    if a.replica_dispatch != "hash" and a.placement is None:
+        ap.error("--replica-dispatch needs a --placement (with redundant experts)")
     if a.count_kind != "all" and a.routing != "counts":
         ap.error("--count-kind needs --routing counts")
     if a.marker_us is not None and (not a.stages or a.marker_us < 0):
@@ -783,6 +796,65 @@ def placement_slots(path: str, layer: int, experts: int):
     slots = torch.empty(experts, dtype=torch.int64)
     slots[row] = torch.arange(experts)
     return slots
+
+
+REPLICA_DISPATCHES = ("hash", "static")
+
+
+def placement_row(path: str, layer: int, slots: int):
+    """(phys2log [slots] int64, logical experts E) of one layer of a placement whose map has ``slots`` slots
+    a layer: a permutation (E == slots) or a plan with redundant experts (E < slots), every logical expert
+    in at least one slot."""
+    import torch
+    p2l = torch.load(path, weights_only=True)["physical_to_logical_map"].to(torch.int64)
+    if p2l.shape[1] != slots or not 0 <= layer < p2l.shape[0]:
+        raise ValueError(f"{path}: physical_to_logical_map {tuple(p2l.shape)} has no layer {layer} of {slots} "
+                         "slots (a plan with redundant experts needs a --profile with its slot count)")
+    row = p2l[layer]
+    experts = int(p2l.max()) + 1
+    if int(row.min()) < 0 or torch.unique(row).numel() != experts:
+        raise ValueError(f"{path}: layer {layer} does not place each of its {experts} experts in a slot")
+    return row, experts
+
+
+def replica_router(row, experts: int, choice: str, layer: int, rank: int, ranks: int, ts_ops):
+    """A function mapping [tokens, top_k] logical ids (int64, CPU) to the slots of a placement row (phys2log,
+    placement_row) as TokenSpeed routes them on source ``rank``: ``ts_ops`` gives TokenSpeed's own functions
+    (ts_replica_ops). hash: dispatch_topk_ids_hashed (its tensor-op form) with replica_hash_salt(layer, rank),
+    one replica per route; static: compute_logical_to_rank_dispatch_physical_map's slot for this rank, one
+    replica per (rank, expert). A permutation's single replicas make both the slot holding the expert."""
+    import torch
+    if choice not in REPLICA_DISPATCHES:
+        raise ValueError(f"replica dispatch {choice!r}: one of {REPLICA_DISPATCHES}")
+    count = torch.bincount(row, minlength=experts)
+    replicas = torch.full((experts, int(count.max())), -1, dtype=torch.int32)
+    for e in range(experts):
+        found = (row == e).nonzero().flatten()
+        replicas[e, :found.numel()] = found.to(torch.int32)
+    if choice == "hash":
+        tables = ts_ops["ExpertDispatch"](replicas.contiguous(), count.to(torch.int32))
+        salt = ts_ops["replica_hash_salt"](layer, rank)
+        return lambda ids: ts_ops["dispatch_topk_ids_hashed"](
+            ids.to(torch.int32), tables, salt, tensor_ops=True).to(torch.int64)
+    static = ts_ops["compute_logical_to_rank_dispatch_physical_map"](
+        logical_to_all_physical_map=replicas.unsqueeze(0), num_physical_experts=row.numel(),
+        ep_rank_nodes=(0,) * ranks, ep_rank=rank)[0].to(torch.int64)
+    return lambda ids: static[ids]
+
+
+def ts_replica_ops() -> dict:
+    """TokenSpeed's replica-choice functions, from the TokenSpeed on sys.path (--ts-src's roots): the hashed
+    per-route choice (tokenspeed_kernel.ops.moe, r7-rep's series) and the static all-to-all map
+    (tokenspeed.runtime.moe.expert_location)."""
+    try:
+        from tokenspeed_kernel.ops.moe import ExpertDispatch, dispatch_topk_ids_hashed, replica_hash_salt
+    except ImportError as error:
+        raise SystemExit(f"--placement with redundant experts: this TokenSpeed has no per-route replica choice "
+                         f"(tokenspeed_kernel.ops.moe.dispatch_topk_ids_hashed): {error}")
+    from tokenspeed.runtime.moe.expert_location import compute_logical_to_rank_dispatch_physical_map
+    return {"ExpertDispatch": ExpertDispatch, "dispatch_topk_ids_hashed": dispatch_topk_ids_hashed,
+            "replica_hash_salt": replica_hash_salt,
+            "compute_logical_to_rank_dispatch_physical_map": compute_logical_to_rank_dispatch_physical_map}
 
 
 def draw_counts(weight, slots, count: int, top_k: int, gen):
@@ -1582,15 +1654,24 @@ def main(argv=None) -> int:
         hops["producers_by_rank"] = prods
         return hops
 
-    recorded = slots = None
+    recorded = slots = to_slots = None
     routing_inputs = {}
     if a.routing == "counts":
-        recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, profile.experts)
+        logical = profile.experts
+        if a.placement is not None:
+            row, logical = placement_row(a.placement, a.count_layer, profile.experts)
+            routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
+            if logical == profile.experts:
+                slots = placement_slots(a.placement, a.count_layer, profile.experts)
+            else:  # redundant experts: each drawn route takes a replica as TokenSpeed serves it
+                to_slots = replica_router(row, logical, a.replica_dispatch, a.count_layer, rank, ws,
+                                          ts_replica_ops())
+                routing_inputs["replica_dispatch"] = a.replica_dispatch
+                routing_inputs["slots"] = profile.experts
+                routing_inputs["experts"] = logical
+        recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, logical)
         routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
         routing_inputs["count_kind"] = a.count_kind
-        if a.placement is not None:
-            slots = placement_slots(a.placement, a.count_layer, profile.experts)
-            routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
 
     def timed_routing(count):
         if a.routing == "test":
@@ -1606,6 +1687,8 @@ def main(argv=None) -> int:
             new_ids = torch.multinomial(weight.expand(count, -1), profile.top_k, replacement=False, generator=gen)
         elif a.routing == "counts":
             new_ids = draw_counts(recorded, slots, count, profile.top_k, gen)
+            if to_slots is not None:
+                new_ids = to_slots(new_ids)
         else:
             new_ids = torch.rand((count, profile.experts), generator=gen).argsort(dim=1)[:, :profile.top_k]
         new_w = torch.softmax(torch.rand((count, profile.top_k), generator=gen), dim=1)
