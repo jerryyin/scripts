@@ -15,6 +15,11 @@ resources and instruction mix per source region.
                                                  TOKENSPEED_PETIT_FUSED_COMBINE=2, where the tree has it)
                            [--zero-filler]   (combine and stage1_fused_combine: Kernels(zero_filler=True) of
                                               TOKENSPEED_PETIT_COMBINE_ZERO_FILLER, where the tree has it)
+                           [--share-w2]   (stage1_fused and stage1_fused_combine at --stage1-tile m64w8:
+                                           Kernels(share_w2=True) of TOKENSPEED_PETIT_STAGE2_SHARE_W2, where the
+                                           tree has it)
+                           [--lists-ahead]   (the stage1 kernels with --pipelined-dispatch: Kernels(lists_ahead=True)
+                                              of TOKENSPEED_PETIT_PUSH_LISTS_AHEAD, where the tree has it)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -195,7 +200,7 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
                    pipelined_dispatch: bool = False, compute_inter: int = 0, finish_combine: bool = False,
-                   zero_filler: bool = False):
+                   zero_filler: bool = False, share_w2: bool = False, lists_ahead: bool = False):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -236,7 +241,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
             raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_LOGICAL_INTER (Kernels(compute_inter=))")
         variant = {**variant, "compute_inter": compute_inter}
     for flag, on, switch in (("finish_combine", finish_combine, "TOKENSPEED_PETIT_FUSED_COMBINE=2"),
-                             ("zero_filler", zero_filler, "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER")):
+                             ("zero_filler", zero_filler, "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER"),
+                             ("share_w2", share_w2, "TOKENSPEED_PETIT_STAGE2_SHARE_W2"),
+                             ("lists_ahead", lists_ahead, "TOKENSPEED_PETIT_PUSH_LISTS_AHEAD")):
         if on:  # the fused combine's finish handoff / the combine's filler zeroing, where Kernels takes it
             if flag not in inspect.signature(adapter.Kernels).parameters:
                 raise SystemExit(f"{ts_src} has no {switch} (Kernels({flag}=))")
@@ -287,6 +294,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"compute_inter": compute_inter} if compute_inter else {}),
                  **({"finish_combine": True} if finish_combine else {}),
                  **({"zero_filler": True} if zero_filler else {}),
+                 **({"share_w2": True} if share_w2 else {}),
+                 **({"lists_ahead": True} if lists_ahead else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -689,6 +698,13 @@ def main(argv=None) -> int:
     c.add_argument("--zero-filler", action="store_true",
                    help="combine and stage1_fused_combine: the combine's filler-row zeroing of "
                    "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER (Kernels(zero_filler=True), where the tree has it)")
+    c.add_argument("--share-w2", action="store_true",
+                   help="stage1_fused and stage1_fused_combine at --stage1-tile m64w8: the fused stage two's "
+                   "tickets sharing W2 across two blocks of TOKENSPEED_PETIT_STAGE2_SHARE_W2 "
+                   "(Kernels(share_w2=True), where the tree has it)")
+    c.add_argument("--lists-ahead", action="store_true",
+                   help="the stage1 kernels with --pipelined-dispatch: the producers pushing their lists back to back "
+                   "of TOKENSPEED_PETIT_PUSH_LISTS_AHEAD (Kernels(lists_ahead=True), where the tree has it)")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -805,6 +821,12 @@ def main(argv=None) -> int:
         ap.error(f"--finish-combine applies to stage1_fused_combine only, not {a.kernel}")
     if a.zero_filler and a.kernel not in ("combine", "stage1_fused_combine"):
         ap.error(f"--zero-filler applies to combine and stage1_fused_combine only, not {a.kernel}")
+    if a.share_w2 and (a.kernel not in ("stage1_fused", "stage1_fused_combine") or a.stage1_tile != "m64w8"):
+        ap.error(f"--share-w2 applies to stage1_fused and stage1_fused_combine at --stage1-tile m64w8 only, not "
+                 f"{a.kernel} at {a.stage1_tile or 'm32'}")
+    if a.lists_ahead and (not a.kernel.startswith("stage1") or not a.pipelined_dispatch):
+        ap.error(f"--lists-ahead applies to the stage1 kernels with --pipelined-dispatch only, not {a.kernel}"
+                 f"{'' if a.pipelined_dispatch else ' without --pipelined-dispatch'}")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
@@ -817,7 +839,9 @@ def main(argv=None) -> int:
                                **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}),
                                **({"compute_inter": a.compute_inter} if a.compute_inter else {}),
                                **({"finish_combine": True} if a.finish_combine else {}),
-                               **({"zero_filler": True} if a.zero_filler else {}))
+                               **({"zero_filler": True} if a.zero_filler else {}),
+                               **({"share_w2": True} if a.share_w2 else {}),
+                               **({"lists_ahead": True} if a.lists_ahead else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
