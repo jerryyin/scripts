@@ -688,3 +688,63 @@ def test_finish_combine_and_zero_filler_compile_on_the_tree_given(tmp_path):
         assert done.returncode == 0, done.stderr[-2000:]
         assert info in done.stdout
         assert kernel_name in (tmp_path / f"{name}.s").read_text()
+
+
+def test_share_w2_applies_to_fused_m64w8_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for kernel, tile in (("stage1", "m64w8"), ("stage2", None), ("combine", None), ("stage1_fused", None),
+                         ("stage1_fused", "m64w4"), ("stage1_fused_combine", "m32")):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--share-w2"] + (["--stage1-tile", tile] if tile else []))
+        err = capsys.readouterr().err
+        assert "--share-w2 applies to stage1_fused and stage1_fused_combine at --stage1-tile m64w8 only" in err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "shared-W2 kernels")
+def test_share_w2_compiles_on_the_tree_given(tmp_path):
+    """--share-w2 on stage1_fused at --stage1-tile m64w8, at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under
+    board/no-gpu/no-gpu-run: a tree whose Kernels takes share_w2 compiles it (the info line says so); a tree without it
+    is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "stage1_fused", "--ep", "8", "--stage1-tile", "m64w8", "--share-w2",
+                           "--asm-out", str(tmp_path / "w2.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if "has no TOKENSPEED_PETIT_STAGE2_SHARE_W2" in done.stderr:
+        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_STAGE2_SHARE_W2")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " share_w2=True " in done.stdout
+    assert "MegaMoEStage12" in (tmp_path / "w2.s").read_text()
+
+
+def test_lists_ahead_applies_to_pipelined_stage1_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for args in (["stage2", "--lists-ahead"], ["combine", "--lists-ahead"], ["stage1", "--lists-ahead"],
+                 ["stage1_fused", "--stage1-tile", "m64w8", "--lists-ahead"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert "--lists-ahead applies to the stage1 kernels with --pipelined-dispatch only" in \
+            capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "lists-ahead kernels")
+def test_lists_ahead_compiles_on_the_tree_given(tmp_path):
+    """--pipelined-dispatch --lists-ahead on stage1, at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under
+    board/no-gpu/no-gpu-run: a tree whose Kernels takes lists_ahead compiles it (the info line says so); a tree
+    without it is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "stage1", "--ep", "8", "--pipelined-dispatch", "--lists-ahead",
+                           "--asm-out", str(tmp_path / "la.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if "has no TOKENSPEED_PETIT_PUSH_LISTS_AHEAD" in done.stderr:
+        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_PUSH_LISTS_AHEAD")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " lists_ahead=True " in done.stdout
+    assert "MegaMoEStage1" in (tmp_path / "la.s").read_text()

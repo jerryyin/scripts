@@ -118,7 +118,15 @@ a tree without it is refused, and the other kernels refuse the flag; tests
 `--zero-filler`, the combine zeroing a padded replay's filler rows as `TOKENSPEED_PETIT_COMBINE_ZERO_FILLER` does
 (`Kernels(zero_filler=True)`; a tree without the keyword is refused, and the other kernels refuse the flags; tests
 `test_finish_combine_and_zero_filler_apply_to_their_kernels_only`,
-`test_finish_combine_and_zero_filler_compile_on_the_tree_given`), each
+`test_finish_combine_and_zero_filler_compile_on_the_tree_given`), and `stage1_fused` and `stage1_fused_combine` at
+`--stage1-tile m64w8` with `--share-w2`, the fused stage two's tickets of two blocks of one expert sharing W2 as
+`TOKENSPEED_PETIT_STAGE2_SHARE_W2` does (`Kernels(share_w2=True)`; a tree without the keyword is refused, and the other
+kernels and tiles refuse the flag; tests `test_share_w2_applies_to_fused_m64w8_kernels_only`,
+`test_share_w2_compiles_on_the_tree_given`), and the stage 1 kernels with `--pipelined-dispatch --lists-ahead`, the
+pipelined dispatch's producers pushing their lists back to back as `TOKENSPEED_PETIT_PUSH_LISTS_AHEAD` does
+(`Kernels(lists_ahead=True)`; a tree without the keyword is refused, and the other kernels and a stage 1 without
+`--pipelined-dispatch` refuse the flag; tests `test_lists_ahead_applies_to_pipelined_stage1_kernels_only`,
+`test_lists_ahead_compiles_on_the_tree_given`), each
 printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
