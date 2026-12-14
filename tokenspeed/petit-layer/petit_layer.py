@@ -87,7 +87,7 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "distinct_local_experts", "distinct_local_experts_max",
               "prep_ms", "s1_ms", "s2_ms", "comb_ms", "post_ms", "marked_call_ms", "marker_cost_ms",
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
-              "closure_ratio", "petit_switches", "post", "stage2_tile",
+              "closure_ratio", "petit_switches", "post", "stage2_tile", "shared_expert",
               "count_layer", "count_kind", "placement_sha256", "per_rank_spread")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
@@ -105,12 +105,13 @@ def switches_label(switches: dict) -> str:
     return ";".join(f"{k[len(SWITCH_PREFIX):]}={v}" for k, v in sorted(switches.items())) or "off"
 
 
-def run_label(switches: dict, stage2_tile: str = "petit", post: str = "none") -> str:
-    """switches_label plus a forced --stage2-tile ('stage2_tile=n128') and a fused --post ('post=fused'),
-    so such a run keeps its own --rows / --project / range_compare key against the same switch set at
-    Petit's own tile and with the model's separate post op."""
+def run_label(switches: dict, stage2_tile: str = "petit", post: str = "none", shared: str = "none") -> str:
+    """switches_label plus a forced --stage2-tile ('stage2_tile=n128'), a fused --post ('post=fused') and a
+    --shared-expert chain ('shared=fork'), so such a run keeps its own --rows / --project / range_compare key
+    against the same switch set at Petit's own tile, with the model's separate post op and without the chain."""
     extra = ([f"stage2_tile={stage2_tile}"] if stage2_tile not in (None, "petit") else []) + \
-        (["post=fused"] if (post or "").startswith("fused-") else [])
+        (["post=fused"] if (post or "").startswith("fused-") else []) + \
+        ([f"shared={shared}"] if shared not in (None, "none") else [])
     label = switches_label(switches)
     if not extra:
         return label
@@ -159,7 +160,8 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     "test_sha256": record["tokenspeed"]["test"]["sha256"], "source": source,
                     **expert_columns(r), **stage_columns(r.get("stages_ms", {}).get(mode), k),
                     "petit_switches": run_label(record.get("petit_switches", {}), args.get("stage2_tile", "petit"),
-                                                args.get("post") or "none"),
+                                                args.get("post") or "none", args.get("shared_expert") or "none"),
+                    "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
                     **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"])})
     return rows
@@ -595,6 +597,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="the model's op after Petit's call, timed as the post stage (see post_geometry): "
                          "none; add = DP4's torch.add(routed, shared, out=out); copy-add = tp4ep4-petit's "
                          "out.copy_(shared) then out[start:end].add_(routed) over the replicated rows")
+    ap.add_argument("--shared-expert", choices=SHARED_EXPERT_MODES, default="none",
+                    help="DeepSeek V4.1 Flash's MXFP8 shared expert beside each timed call (see with_shared_expert): "
+                         "none; fork = on an auxiliary stream forked before Petit's call and joined before "
+                         "torch.add(routed, shared), as DeepseekV4MoE.forward_normal's early fork (TokenSpeed's "
+                         "StreamFork, forked in HIP graphs too); serial = after the call on the same stream "
+                         "(vLLM's placement). TokenSpeed's GatedMLP with the model's MXFP8 config, random weights "
+                         "per timed layer; dsv41_flash only, not with --post")
     ap.add_argument("--hops", action="store_true",
                     help="per-hop trace (TokenSpeed TOKENSPEED_PETIT_TRACE=1, set by this flag): after the timed "
                          "replays, one traced replay between two clock pings; writes a hops section per result")
@@ -626,6 +635,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--count-kind needs --routing counts")
     if a.marker_us is not None and (not a.stages or a.marker_us < 0):
         ap.error("--marker-us needs --stages and must be >= 0")
+    if a.shared_expert != "none" and a.post != "none":
+        ap.error("--shared-expert adds the shared expert itself: not with --post")
+    if a.shared_expert != "none" and a.profile != SHARED_EXPERT_PROFILE:
+        ap.error(f"--shared-expert: the shared expert's geometry is {SHARED_EXPERT_PROFILE}'s, not {a.profile}'s")
     if a.candidates is not None and a.candidates != "all":
         bad = [n for n in a.candidates.split(",") if n.count("/") != 1 or n.split("/")[0] not in GEOMETRIES
                or n.split("/")[1] not in STAGE1_TILES]
@@ -690,6 +703,99 @@ def with_post(fn, mode: str, shared, out, start: int, count: int, combine_post=N
         out[start:start + count].add_(routed)
         return out[start:start + count]
     return call
+
+
+SHARED_EXPERT_MODES = ("none", "fork", "serial")
+# DeepSeek V4.1 Flash's shared expert (config.json: moe_intermediate_size 2304, n_shared_experts 1, hidden_act
+# silu, swiglu_limit 10.0), dense TP1 under Petit's EP (DeepseekV4MoE builds it with mapping.dense).
+SHARED_EXPERT_PROFILE = "dsv41_flash"
+SHARED_EXPERT_INTERMEDIATE = 2304
+SHARED_EXPERT_SWIGLU_LIMIT = 10.0
+# The checkpoint's FP8 quantization block (config.json quantization_config); v41_mxfp8_config turns it into the
+# model's 1x32 E8M0 MXFP8 linear method, as the model loads it.
+SHARED_EXPERT_QUANT = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [32, 32],
+                       "scale_fmt": "ue8m0"}
+SHARED_EXPERT_SCALE_BYTE = 122  # E8M0 2**-5, as test_deepseek_v41_petit_shared_stream.py's weights
+
+
+def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int = 0) -> list:
+    """One TokenSpeed GatedMLP a timed layer, as DeepseekV4MoE builds its shared expert under Petit (dense TP1,
+    the model's MXFP8 config, no fusion), with random FP8 weights and 2**-5 block scales (distinct per layer and
+    rank), post-processed as the loader does."""
+    import torch
+    from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
+    from tokenspeed.runtime.layers.quantization import Fp8Config
+    from tokenspeed.runtime.models.deepseek_v41 import v41_mxfp8_config
+
+    quant = v41_mxfp8_config(Fp8Config.from_config(dict(SHARED_EXPERT_QUANT)))
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    mlps = []
+    try:
+        for i in range(layers):
+            with torch.device(device):
+                mlp = GatedMLP.tensor_parallel(
+                    hidden_size=hidden, intermediate_size=SHARED_EXPERT_INTERMEDIATE,
+                    activation=gated_activation("silu", SHARED_EXPERT_SWIGLU_LIMIT), tp_rank=0, tp_size=1,
+                    tp_group=None, reduce_results=False, fusions=(), quant_config=quant,
+                    prefix=f"model.layers.{i}.ffn.shared_experts")
+            gen = torch.Generator(device=device).manual_seed(1234 + 1009 * seed + 101 * i + rank)
+            for linear in (mlp.gate_up_proj, mlp.down_proj):
+                w = linear.weight
+                w.data.copy_((torch.randn(w.shape, device=device, generator=gen) * 0.5).to(w.dtype))
+                scales = linear.weight_scale_inv.data
+                if scales.element_size() != 1:
+                    raise RuntimeError(f"--shared-expert: {scales.dtype} scales, expected E8M0 bytes")
+                scales.view(torch.uint8).fill_(SHARED_EXPERT_SCALE_BYTE)
+                linear.quant_method.process_weights_after_loading(linear)
+            mlps.append(mlp)
+    finally:
+        torch.set_default_dtype(default)
+    return mlps
+
+
+def with_shared_expert(fn, mode: str, mlp, x, out, fork=None):
+    """fn (one Petit call, returning its routed rows) with the shared expert mlp(x) and the model's
+    torch.add(routed, shared, out=out); returns the routed rows, so the test's checks still compare Petit's
+    output with its reference (with_shared_expert_check compares out with one stream). fork: TokenSpeed's
+    StreamFork (an auxiliary stream), entered as DeepseekV4MoE.forward_normal does for a kernel that overlaps
+    the shared expert (scope(enable=True, fork_in_hip_graph=True), the shared expert in fork.branch() before the
+    routed call, joined at the scope's end); serial runs it after fn on the same stream. A rank with no rows
+    runs fn alone (the model's _forward_shared_experts returns None)."""
+    import torch
+    if mode == "none":
+        return fn
+    if mode not in ("fork", "serial"):
+        raise ValueError(f"--shared-expert {mode!r}")
+    if mode == "fork" and fork is None:
+        raise ValueError("--shared-expert fork needs a StreamFork")
+
+    def call():
+        if x.shape[0] == 0:
+            return fn()
+        if mode == "serial":
+            routed = fn()
+            torch.add(routed, mlp(x), out=out)
+            return routed
+        with fork.scope(enable=True, fork_in_hip_graph=True) as f:
+            with f.branch():
+                shared = mlp(x)
+            routed = fn()
+        torch.add(routed, shared, out=out)
+        return routed
+    return call
+
+
+def with_shared_expert_check(fn, mlp, x, out) -> dict:
+    """After a call of with_shared_expert's chain: out against fn() + mlp(x) on one stream, bit for bit. fn (a
+    collective) runs on every rank, a rank with no rows included."""
+    import torch
+    routed = fn()
+    if x.shape[0] == 0:
+        return {"rows": 0, "equals_one_stream": True, "finite": True}
+    expected = torch.add(routed, mlp(x))
+    return {"rows": int(x.shape[0]), "equals_one_stream": bool(torch.equal(out, expected)),
+            "finite": bool(torch.isfinite(out).all())}
 
 
 def extract_closures(test_source: str) -> str:
@@ -1686,6 +1792,7 @@ def main(argv=None) -> int:
         return out
 
     layers = timed_layers()
+    shared_mlps = shared_fork = None
     hop_seq = [0]
 
     def capture_hops(graph, count):
@@ -1798,6 +1905,15 @@ def main(argv=None) -> int:
                 combine_post = getattr(petit_ops, "petit_combine_post", None)
             runs = [with_post(fn, a.post, sh, o, post_start, count, combine_post)
                     for fn, (sh, o) in zip(runs, post_bufs)]
+        if a.shared_expert != "none":  # the shared expert beside every timed call (the test's check keeps run())
+            if shared_mlps is None:
+                shared_mlps = build_shared_experts(len(runs), profile.hidden, device, rank, a.seed)
+                from tokenspeed.runtime.utils.cuda_stream import StreamFork
+                shared_fork = StreamFork(torch.cuda.Stream(device)) if a.shared_expert == "fork" else None
+            shared_outs = [torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16) for _ in runs]
+            routed_runs = runs
+            runs = [with_shared_expert(fn, a.shared_expert, mlp, x, o, shared_fork)
+                    for fn, mlp, o in zip(routed_runs, shared_mlps, shared_outs)]
         per = {}  # candidate -> its graphs, checks and launch
         for name in names:
             Forcing.candidate, Forcing.launched = name, set()
@@ -1840,6 +1956,17 @@ def main(argv=None) -> int:
             if a.weights == "test":
                 timed_check = check(timed_out[0].clone(), mod._reference(x, ids, weights, profile))
                 timed_check["graph_equals_eager"] = bool(torch.equal(timed_out[0], runs[0]()))
+            shared_check = None
+            if a.shared_expert != "none":  # the replay's routed + shared rows of every layer against one stream
+                timed_graph.replay()
+                torch.cuda.synchronize()
+                got = [o.clone() for o in shared_outs]
+                checks_ = [with_shared_expert_check(fn, mlp, x, o)
+                           for fn, mlp, o in zip(routed_runs, shared_mlps, got)]
+                shared_check = {"mode": a.shared_expert, "layers": len(checks_), "rows": count,
+                                "equals_one_stream": all(c["equals_one_stream"] for c in checks_),
+                                "finite": all(c["finite"] for c in checks_)}
+                del got
             launched = sorted(Forcing.launched)
             if name is not None and launched != [expected_launch(name, profile.experts, Forcing.stage2)]:
                 raise RuntimeError(f"forcing {name} launched {launched}, expected "
@@ -1847,7 +1974,7 @@ def main(argv=None) -> int:
             if Forcing.stage2 is not None and any(("s2n128" in t) != (Forcing.stage2 == "n128") for t in launched):
                 raise RuntimeError(f"--stage2-tile {Forcing.stage2} launched {launched}")
             per[name] = {"graph": timed_graph, "steps": steps, "timed_check": timed_check, "first": first,
-                         "launched": launched}
+                         "launched": launched, "shared_check": shared_check}
             if a.stages and "graph" in modes:  # a second graph of the same calls with the timing points
                 torch.cuda.synchronize()
                 dist.barrier()
@@ -1970,10 +2097,15 @@ def main(argv=None) -> int:
             mine = per[name]
             verdicts = [None] * ws
             dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
-                                              "first_call": mine["first"], "launched": mine["launched"]})
+                                              "first_call": mine["first"], "launched": mine["launched"],
+                                              **({"shared_expert_check": mine["shared_check"]}
+                                                 if mine["shared_check"] else {})})
             checks = [s for v in verdicts for s in v["check_steps"] + ([v["timed_inputs_check"]]
                                                                       if v["timed_inputs_check"] else [])]
             ok = all(s["reference_pass"] and s["graph_equals_eager"] and s["finite"] for s in checks)
+            # --shared-expert: every rank's routed + shared rows equal one stream's, and are finite
+            ok = ok and all(v["shared_expert_check"]["equals_one_stream"] and v["shared_expert_check"]["finite"]
+                            for v in verdicts if v.get("shared_expert_check"))
             results.append({
                 "tokens_per_gpu": tokens, "active_ranks": active, "counts": counts,
                 "num_tokens_global": sum(counts), "candidate": name or "petit",

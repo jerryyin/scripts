@@ -12,7 +12,7 @@ exchange.
 | `petit_layer.py` | The tool (run under `torchrun --nproc-per-node=4`); writes one JSON per run from rank 0 |
 | `petit_hops.py` | `--hops` / `--hop-table`: decodes TokenSpeed's `TOKENSPEED_PETIT_TRACE=1` trace region (8-call ring of `s_memrealtime` stamps per kernel, CTA and site, plus `MegaMoETracePing` stamps), aligns ranks' clocks (X = ping RTT/2, offsets interpolated between the pings) and derives the hop chain (`CHAIN`: hop1..hop5, owner and producer local work, tile, epilogue, node gaps) per rank and max over ranks |
 | `petit_capacity_table.py` | No GPU (`board/no-gpu/no-gpu-run`, the `cpu-tests` stand-in): from a TokenSpeed tree's own workspace layout code (upstream `_megamoe_config`, #4071 on), per Petit profile and EP size the largest per-rank capacity (`_largest_max_tokens_per_rank`), what refuses one 32-token block above it (the workspace area, or the solution id's 11-bit block count at 65504), and the exchange's physical bytes per GPU (what `VmmSymmetricHeap.Allocate` backs: own control record and receive slot, padding, private area); `--capacity PROFILE:EP:TOKENS` adds a row with the parts, or `refused [...]` where the tree does not fit it. Test: `test_petit_capacity_table.py` |
-| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, Petit's 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, `--post fused-*` |
+| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, Petit's 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, `--post fused-*`, `--shared-expert` arguments, labels and the fork's order (fake stream fork) |
 
 The layer is the test's, never a copy: `petit_layer.py` imports
 `tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py` from `--ts-src` by path
@@ -147,7 +147,17 @@ tp4ep4-petit's `out.copy_(shared)` then `out[start:end].add_(routed)` over the r
 `--post fused-add|fused-copy-add` runs the same post op folded into Combine through TokenSpeed's
 `gluon.petit_combine_post`, the path of `TOKENSPEED_PETIT_FUSE_POST=1` (its `MegaMoECombineResidual`
 launch carries the `comb` marks), with rows labelled `post=fused` and `post` = `add`/`copy-add`, so
-`--project --baseline off` and `range_compare.py` compare it against the separate post op). The
+`--project --baseline off` and `range_compare.py` compare it against the separate post op;
+`--shared-expert fork` runs DeepSeek V4.1 Flash's real shared expert beside every timed call: TokenSpeed's
+`GatedMLP` with the model's MXFP8 config (`v41_mxfp8_config`; hidden 5120, intermediate 2304, SwiGLU limit 10;
+quantize, gate/up GEMM with its split-K reduce, SwiGLU, down GEMM), random FP8 weights with 2^-5 block scales,
+one per timed layer, on an auxiliary stream forked through TokenSpeed's `StreamFork` (`scope(enable=True,
+fork_in_hip_graph=True)`, the branch before Petit's call, joined at the scope's end) as
+`DeepseekV4MoE.forward_normal`'s early fork, then `torch.add(routed, shared, out=out)`; so `post` is the wait for
+the shared expert's tail after the call plus the add, and the timed call is the MoE section of a layer.
+`--shared-expert serial` runs the chain after the call on the same stream (vLLM's placement). Every replay's
+routed + shared rows must equal one stream's bit for bit (`shared_expert_check` per rank, in `pass`); the rows
+carry `shared_expert` and the label `shared=fork|serial`; `dsv41_flash` only, not with `--post`). The
 points before the launches come from thin wrappers around the three launch objects
 `MegaMoEStage1/MegaMoEStage2/MegaMoECombine`, which `MegaMoESolutionAdapter.Invoke` looks up per call
 (`kernel[grid](...)`; `warmup`, the compile-only path, passes through). In a TokenSpeed that has the fused
