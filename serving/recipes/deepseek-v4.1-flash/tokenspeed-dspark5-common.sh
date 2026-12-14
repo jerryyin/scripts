@@ -399,7 +399,14 @@
 #                          vector_lpt --objectives 2d --out FILE.pt`, decode and prefill load as two objectives;
 #                          deepseek_refined plans the total). Named expert_placement=sha256:<the file's SHA-256>
 #                          (the path is per host)
-#                          Either adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
+#   RECIPE_EP_REDUNDANT_EXPERTS off (default) | N -> --ep-num-redundant-experts N: the placement holds N redundant
+#                          experts (replicas of hot experts; `tokenspeed expert-placement ... --redundant-experts N
+#                          --out FILE.pt`), so it needs RECIPE_EXPERT_PLACEMENT, a plan of that many more slots.
+#                          Gluon Petit serves 32 at EP8 (416 slots, each route taking a replica by vLLM's per-route
+#                          hash) on a TokenSpeed with r7-rep's series; any other count or tree refuses it at start.
+#                          It costs device memory the KV pool loses (N / EP more experts a rank and layer). Named
+#                          ep_redundant_experts=N
+#                          Each adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
 #                          placement and DeepSeek V4 takes static only), all after --ep-size's value; refused unless the
 #                          recipe's --moe-backend is gluon_petit
 #   Petit sub-batch variant (toolkit port only; the Gluon Petit layouts: TokenSpeed "feat(moe): Gluon Petit splits a
@@ -1261,6 +1268,7 @@ recipe_memory_records_variant() {
 # Expert-placement variants (see the header): RECIPE_VARIANT_PLACEMENT holds the variant items, named last.
 recipe_apply_expert_placement_variant() {
   local record="${RECIPE_EXPERT_LOAD_RECORD:-off}" plan="${RECIPE_EXPERT_PLACEMENT:-trivial}" flags=() backend
+  local redundant="${RECIPE_EP_REDUNDANT_EXPERTS:-off}"
   RECIPE_VARIANT_PLACEMENT=()
   case "${record}" in
     off) ;;
@@ -1273,10 +1281,18 @@ recipe_apply_expert_placement_variant() {
     flags+=(--init-expert-location "${plan}")
     RECIPE_VARIANT_PLACEMENT+=("expert_placement=sha256:$(sha256sum "${plan}" | cut -d' ' -f1)")
   fi
+  if [[ "${redundant}" != off ]]; then
+    [[ "${redundant}" =~ ^[1-9][0-9]*$ ]] ||
+      recipe_die "RECIPE_EP_REDUNDANT_EXPERTS=${redundant}: expected off or a positive count of redundant experts"
+    [[ "${plan}" != trivial ]] ||
+      recipe_die "RECIPE_EP_REDUNDANT_EXPERTS=${redundant}: needs RECIPE_EXPERT_PLACEMENT, a placement with that many redundant experts (tokenspeed expert-placement --redundant-experts ${redundant} --out FILE.pt)"
+    flags+=(--ep-num-redundant-experts "${redundant}")
+    RECIPE_VARIANT_PLACEMENT+=("ep_redundant_experts=${redundant}")
+  fi
   ((${#flags[@]} > 0)) || return 0
   backend="$(recipe_get --moe-backend || true)"
   [[ "${backend}" == gluon_petit ]] ||
-    recipe_die "RECIPE_EXPERT_LOAD_RECORD and RECIPE_EXPERT_PLACEMENT: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
+    recipe_die "RECIPE_EXPERT_LOAD_RECORD, RECIPE_EXPERT_PLACEMENT and RECIPE_EP_REDUNDANT_EXPERTS: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
   recipe_insert_after --ep-size "${flags[@]}" --ep-dispatch-algorithm static
 }
 

@@ -367,9 +367,35 @@ class ExpertPlacementVariantTest(unittest.TestCase):
                                          + "".join(f",{k}={v}" for k, v in items.items()))
                         self.assertEqual(got["env"], base["env"])
 
+    def test_redundant_experts_follow_the_placement(self) -> None:
+        """RECIPE_EP_REDUNDANT_EXPERTS=32 with a placement adds --ep-num-redundant-experts 32 after the placement's
+        flags, named ep_redundant_experts=32 last; off is the default and adds nothing."""
+        with tempfile.TemporaryDirectory() as name:
+            plan = Path(name) / "plan-r32.pt"
+            plan.write_bytes(b"replicated placement")
+            digest = "sha256:" + __import__("hashlib").sha256(b"replicated placement").hexdigest()
+            recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+            base = record(print_argv(recipe, {}))
+            placed = record(print_argv(recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan)}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan),
+                                                        "RECIPE_EP_REDUNDANT_EXPERTS": "off"})), placed)
+            got = record(print_argv(recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan),
+                                             "RECIPE_EP_REDUNDANT_EXPERTS": "32"}))
+            at = base["argv"].index("--ep-size") + 2
+            self.assertEqual(got["argv"], base["argv"][:at] + [
+                "--init-expert-location", str(plan), "--ep-num-redundant-experts", "32",
+                "--ep-dispatch-algorithm", "static"] + base["argv"][at:])
+            items = {"expert_placement": digest, "ep_redundant_experts": "32"}
+            self.assertEqual(got["variant"], {**base["variant"], **items})
+            self.assertEqual(got["variant_id"], base["variant_id"] + "".join(f",{k}={v}" for k, v in items.items()))
+            self.assertEqual(got["env"], base["env"])
+
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
         cases = [
+            (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "32"}, "needs RECIPE_EXPERT_PLACEMENT"),
+            (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "0"}, "expected off or a positive count"),
+            (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "x"}, "expected off or a positive count"),
             (petit, {"RECIPE_EXPERT_LOAD_RECORD": "1"}, "RECIPE_EXPERT_LOAD_RECORD=1: expected off or on"),
             (petit, {"RECIPE_EXPERT_PLACEMENT": "/nonexistent/plan.pt"}, "an existing .pt placement file"),
             (petit, {"RECIPE_EXPERT_PLACEMENT": str(PORT)}, "an existing .pt placement file"),
