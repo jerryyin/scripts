@@ -142,6 +142,11 @@ duration percentiles, alone and overlapped us, the beside kernels, whether each 
 OTHER launch, and the race lead to the nearest OTHER launch (launch_overlap, LAUNCH_OVERLAP_RULE; e.g. an mHC reduce on
 the HC stream that cannot get a CU while a persistent MegaMoEStage1 holds them); --launch-overlap-part PART keeps the
 launches booked to PART, --launch-overlap-split REGEX splits them by whether their step holds a matching kernel.
+--launch-timeline ANCHOR_REGEX (with --trace) gives instead, per launch of a persistent kernel (e.g. Petit's fused MoE
+launch), the kernels of --launch-timeline-part (default the shared expert on the auxiliary stream) on the launch's own
+clock by position, their alone time before, during and after the launch, the tail they leave past its end and the
+resume gap, overall, by each rank's arrival wait at the launch and per rank (launch_timeline, LAUNCH_TIMELINE_RULE;
+--launch-timeline-mark REGEX places other kernels, e.g. a separate combine, on the same clock).
 --part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
 kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
 expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
@@ -4784,6 +4789,276 @@ def launch_overlap_markdown(res, min_ms=0.0):
     return L
 
 
+# --launch-timeline: per launch of a persistent MoE kernel, the side stream's part (e.g. the shared expert forked
+# beside Gluon Petit) placed on the launch's own clock, with each rank's arrival at the launch
+LAUNCH_TIMELINE_RULE = (
+    "Each launch matching ANCHOR_REGEX is a group; a kernel the parts file books to PART (and a kernel matching a "
+    "--launch-timeline-mark regex) belongs to the group of the latest anchor launch of its step that starts at most "
+    "the reach (--launch-timeline-reach-us, 100 us) after it starts, and is labelled by its symbol and its occurrence "
+    "in the group (name#0, name#1, ...). Times are us from the anchor's start (start, end) and from the anchor's end "
+    "(end - anchor end). A part kernel's 'alone' time is the part of its [start, end] no kernel of another lane "
+    "(stream and hardware queue, as --launch-overlap) runs beside, split into before the anchor's start, during it and "
+    "after its end; 'tail' is the group's last part end minus the anchor's end; 'resume gap' is the start of the "
+    "step's first kernel at or after the anchor's end that is neither the anchor, a part kernel nor a mark, minus the "
+    "later of the anchor's end and its marks' last end. The arrival wait pairs each launch with the other ranks' "
+    "launch it overlaps (widened by the tolerance, as --collective-skew) and is the last rank's start minus its own; "
+    "a launch is the 'last arriver' when that wait is 0, else 'early' in the bins of --launch-timeline-bins (us); its "
+    "end wait is the last rank's end minus its own (the time a rank that ends on its own, e.g. MegaMoEStage12, would "
+    "wait for the slowest rank at the next collective; about 0 for a launch whose ranks end together), with a 5-us "
+    "histogram in the JSON.")
+
+
+def _alone_segments(idx, k):
+    """The [start, end] segments (ns) of kernel k that no kernel of another lane of its GPU covers (_beside)."""
+    iv = union_intervals((max(o["start"], k["start"]), min(o["end"], k["end"])) for o in _beside(idx, k))
+    out, t = [], k["start"]
+    for s, e in iv:
+        if s > t:
+            out.append((t, s))
+        t = max(t, e)
+    if k["end"] > t:
+        out.append((t, k["end"]))
+    return out
+
+
+def _clip_sum(segs, lo=None, hi=None):
+    """Summed length (ns) of segments clipped to [lo, hi] (None: open)."""
+    tot = 0
+    for s, e in segs:
+        s2 = s if lo is None else max(s, lo)
+        e2 = e if hi is None else min(e, hi)
+        tot += max(0, e2 - s2)
+    return tot
+
+
+def _arrival_bin(wait_us, bins):
+    """'last arriver' at 0, else 'early <b' for the first bin edge b above the wait, else 'early >=last'."""
+    if wait_us is None:
+        return "unmatched"
+    if wait_us <= 0.0:
+        return "last arriver"
+    lo = 0.0
+    for b in bins:
+        if wait_us < b:
+            return f"early {lo:g}-{b:g} us"
+        lo = b
+    return f"early >={bins[-1]:g} us"
+
+
+def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anchor=None, window_gap_s=1.0,
+                    min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0)):
+    """--launch-timeline ANCHOR_REGEX (with --trace; LAUNCH_TIMELINE_RULE): per step type, the PART kernels of each
+    anchor launch by position (start and end on the anchor's clock, alone time before, during and after it), and per
+    launch the anchor's duration, the part's alone time, its tail past the anchor and the resume gap, overall, by the
+    rank's arrival at the launch and per rank."""
+    per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-timeline", windows)
+    arx = re.compile(anchor_rx)
+    mrx = [re.compile(m) for m in marks]
+    reach, tol = reach_us * 1e3, tol_us * 1e3
+    steps = defaultdict(int)
+    recs = []
+    by_win = defaultdict(lambda: defaultdict(list))
+    for agent, wi, win, _st, ss in per:
+        idx = _other_stream_index(win)
+        for st in ss:
+            t = st["joint_type"]
+            steps[t] += 1
+            ks, rows = st["ks"], st["rows"]
+            anc = [i for i, k in enumerate(ks) if arx.search(k["kernel"])]
+            if not anc:
+                continue
+            starts = [ks[i]["start"] for i in anc]
+            grp = [dict(agent=agent, wi=wi, type=t, start=ks[i]["start"], end=ks[i]["end"], part=[], marks=[],
+                        resume=None, wait=None, end_wait=None) for i in anc]
+            members = set(anc)
+            for i, (k, r) in enumerate(zip(ks, rows)):
+                if i in members:
+                    continue
+                is_part = r.get("part") == part
+                is_mark = any(m.search(k["kernel"]) for m in mrx)
+                if not (is_part or is_mark):
+                    continue
+                j = bisect.bisect_right(starts, k["start"] + reach) - 1
+                if j < 0:
+                    continue
+                g = grp[j]
+                if is_mark:
+                    g["marks"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"]))
+                else:
+                    members.add(i)
+                    g["part"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"],
+                                          alone=_alone_segments(idx, k)))
+            mark_ids = {i for i, k in enumerate(ks) if any(m.search(k["kernel"]) for m in mrx)}
+            kstarts = [k["start"] for k in ks]
+            for g in grp:
+                after = max([g["end"]] + [m["end"] for m in g["marks"]])
+                for i in range(bisect.bisect_left(kstarts, g["end"]), len(ks)):
+                    if i not in members and i not in mark_ids:
+                        g["resume"] = (ks[i]["start"] - after) / 1e3
+                        break
+                recs.append(g)
+                by_win[wi][agent].append(g)
+    # the arrival wait: each launch against the other ranks' overlapping launch (as --collective-skew pairs them)
+    for wi, d in by_win.items():
+        ags = sorted(d)
+        if len(ags) < 2:
+            continue
+        for a in ags:
+            d[a].sort(key=lambda g: g["start"])
+        st = {a: [g["start"] for g in d[a]] for a in ags}
+        used = {a: set() for a in ags}
+        ref = ags[0]
+        for i, c in enumerate(d[ref]):
+            mem = {ref: i}
+            for b in ags[1:]:
+                j = bisect.bisect_right(st[b], c["end"] + tol) - 1
+                best, bov = None, 0
+                while j >= 0:
+                    g = d[b][j]
+                    if g["end"] < c["start"] - tol:
+                        break
+                    ov = min(g["end"], c["end"]) + tol - max(g["start"], c["start"])
+                    if ov > bov and j not in used[b]:
+                        best, bov = j, ov
+                    j -= 1
+                if best is None:
+                    break
+                mem[b] = best
+            if len(mem) < len(ags):
+                continue
+            last = max(d[a][x]["start"] for a, x in mem.items())
+            last_end = max(d[a][x]["end"] for a, x in mem.items())
+            for a, x in mem.items():
+                used[a].add(x)
+                d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
+                d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
+    return _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins)
+
+
+def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_us, bins):
+    """launch_timeline's tables from its per-launch records (see launch_timeline)."""
+    pos = defaultdict(lambda: defaultdict(list))
+    mk = defaultdict(lambda: defaultdict(list))
+    cls = defaultdict(lambda: defaultdict(list))
+    rank = defaultdict(lambda: defaultdict(list))
+    no_part = defaultdict(int)
+    for g in recs:
+        t = g["type"]
+        if not g["part"]:
+            no_part[t] += 1
+            continue
+        a0, a1 = g["start"], g["end"]
+        occ = defaultdict(int)
+        alone_b = alone_d = alone_a = 0
+        for p in sorted(g["part"], key=lambda p: p["start"]):
+            lab = f"{p['kernel']}#{occ[p['kernel']]}"
+            occ[p["kernel"]] += 1
+            b, dd, aa = (_clip_sum(p["alone"], None, a0), _clip_sum(p["alone"], a0, a1), _clip_sum(p["alone"], a1, None))
+            alone_b, alone_d, alone_a = alone_b + b, alone_d + dd, alone_a + aa
+            pos[t][lab].append(((p["start"] - a0) / 1e3, (p["end"] - a0) / 1e3, (p["end"] - a1) / 1e3,
+                                (p["end"] - p["start"]) / 1e3, (b + dd + aa) / 1e3, aa / 1e3,
+                                float(p["start"] >= a1), float(p["end"] > a1)))
+        mo = defaultdict(int)
+        for m in sorted(g["marks"], key=lambda m: m["start"]):
+            mk[t][f"{m['kernel']}#{mo[m['kernel']]}"].append(((m["start"] - a0) / 1e3, (m["end"] - a0) / 1e3))
+            mo[m["kernel"]] += 1
+        tail = (max(p["end"] for p in g["part"]) - a1) / 1e3
+        row = ((a1 - a0) / 1e3, alone_b / 1e3, alone_d / 1e3, alone_a / 1e3, tail, g["resume"], g["wait"],
+               len(g["part"]), g["end_wait"])
+        cls[t]["all"].append(row)
+        cls[t][_arrival_bin(g["wait"], bins)].append(row)
+        rank[t][g["agent"]].append(row)
+
+    def _mean(xs):
+        xs = [x for x in xs if x is not None]
+        return sum(xs) / len(xs) if xs else None
+
+    def _launch_row(rows, n_steps):
+        n = len(rows)
+        col = list(zip(*rows))
+        res = [x for x in col[5] if x is not None]
+        tails = list(col[4])
+        ew = [x for x in col[8] if x is not None]
+        hist = defaultdict(int)
+        for x in ew:
+            hist[int(x // 5) * 5] += 1
+        alone = [b + dd + a for b, dd, a in zip(col[1], col[2], col[3])]
+        return dict(launches=n, per_rank_step=n / n_steps if n_steps else None, anchor_us=_mean(col[0]),
+                    arrival_wait_us=_mean(col[6]), part_kernels=_mean(col[7]), alone_before_us=_mean(col[1]),
+                    alone_during_us=_mean(col[2]), alone_after_us=_mean(col[3]), alone_us=_mean(alone),
+                    tail_us=_mean(tails), tail_us_p10_p50_p90=[_pctl(tails, q) for q in (0.1, 0.5, 0.9)],
+                    resume_gap_us=_mean(res), resume_gap_us_p10_p50_p90=[_pctl(res, q) for q in (0.1, 0.5, 0.9)],
+                    end_wait_us=_mean(ew), end_wait_us_p10_p50_p90=[_pctl(ew, q) for q in (0.1, 0.5, 0.9)],
+                    end_wait_hist_5us={k: hist[k] for k in sorted(hist)},
+                    alone_ms_per_rank_step=sum(alone) / 1e3 / n_steps if n_steps else None,
+                    alone_after_ms_per_rank_step=sum(col[3]) / 1e3 / n_steps if n_steps else None)
+
+    out = dict(rule=LAUNCH_TIMELINE_RULE, anchor=anchor_rx, part=part, marks=list(marks), reach_us=reach_us,
+               tol_us=tol_us, bins=list(bins), steps=steps, launches_without_part=dict(no_part), types={})
+    for t in sorted(cls):
+        n_steps = steps.get(t, 0)
+        positions = []
+        for lab, v in pos[t].items():
+            col = list(zip(*v))
+            positions.append(dict(label=lab, launches=len(v), per_rank_step=len(v) / n_steps,
+                                  start_us=_mean(col[0]), start_us_p10_p50_p90=[_pctl(list(col[0]), q)
+                                                                                for q in (0.1, 0.5, 0.9)],
+                                  end_us=_mean(col[1]), end_after_anchor_end_us=_mean(col[2]), dur_us=_mean(col[3]),
+                                  alone_us=_mean(col[4]), alone_after_us=_mean(col[5]),
+                                  starts_after_anchor_end=_mean(col[6]), ends_after_anchor_end=_mean(col[7]),
+                                  alone_ms_per_rank_step=sum(col[4]) / 1e3 / n_steps))
+        positions.sort(key=lambda r: (r["start_us"], r["label"]))
+        markrows = [dict(label=lab, launches=len(v), start_us=_mean([x[0] for x in v]), end_us=_mean([x[1] for x in v]))
+                    for lab, v in sorted(mk[t].items())]
+        out["types"][t] = dict(
+            rank_steps=n_steps, positions=positions, marks=markrows,
+            classes={c: _launch_row(v, n_steps) for c, v in sorted(cls[t].items())},
+            per_rank={a: _launch_row(v, n_steps) for a, v in sorted(rank[t].items())})
+    return out
+
+
+def _f(v, nd=1):
+    return "-" if v is None else f"{v:.{nd}f}"
+
+
+def launch_timeline_markdown(res):
+    L = [f"Launch timeline ({res['rule']})", "",
+         f"anchor `{res['anchor']}`, part `{res['part']}`, marks {json.dumps(res['marks'])}, reach {res['reach_us']:g} us, "
+         f"tolerance {res['tol_us']:g} us; rank-steps by type {json.dumps(res['steps'], sort_keys=True)}; anchor launches "
+         f"without a part kernel (not in the tables) {json.dumps(res['launches_without_part'], sort_keys=True)}"]
+    for t, v in res["types"].items():
+        L += ["", f"### {t} ({v['rank_steps']} rank-steps)", "",
+              "Part kernels by position (us; start and end from the anchor's start, 'end - A end' from its end):", "",
+              "| position | per rank-step | start | start p10/p50/p90 | end | end - A end | dur | alone | alone after A "
+              "| starts after A end | ends after A end | alone ms a rank-step |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in v["positions"]:
+            q = "/".join(_f(x) for x in r["start_us_p10_p50_p90"])
+            L.append(f"| `{_short(r['label'])}` | {r['per_rank_step']:.3f} | {_f(r['start_us'])} | {q} | {_f(r['end_us'])} | "
+                     f"{_f(r['end_after_anchor_end_us'])} | {_f(r['dur_us'])} | {_f(r['alone_us'])} | "
+                     f"{_f(r['alone_after_us'])} | {_f(r['starts_after_anchor_end'], 3)} | "
+                     f"{_f(r['ends_after_anchor_end'], 3)} | {_f(r['alone_ms_per_rank_step'], 3)} |")
+        if v["marks"]:
+            L += ["", "Marks (us from the anchor's start): " + "; ".join(
+                f"`{_short(m['label'])}` {m['launches']} launches, {_f(m['start_us'])} to {_f(m['end_us'])}"
+                for m in v["marks"])]
+        hdr = ("| {} | launches | per rank-step | anchor us | arrival wait us | end wait us (p10/p50/p90) | part kernels | "
+               "alone before / during / after A us | alone us | tail us (p10/p50/p90) | resume gap us (p10/p50/p90) | "
+               "alone ms a rank-step | alone after A ms a rank-step |")
+        for name, key in (("arrival class", "classes"), ("rank", "per_rank")):
+            L += ["", hdr.format(name), "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+            for c, r in v[key].items():
+                tq = "/".join(_f(x) for x in r["tail_us_p10_p50_p90"])
+                rq = "/".join(_f(x) for x in r["resume_gap_us_p10_p50_p90"])
+                eq = "/".join(_f(x) for x in r["end_wait_us_p10_p50_p90"])
+                L.append(f"| {c} | {r['launches']} | {_f(r['per_rank_step'], 3)} | {_f(r['anchor_us'])} | "
+                         f"{_f(r['arrival_wait_us'])} | {_f(r['end_wait_us'])} ({eq}) | {_f(r['part_kernels'], 2)} | "
+                         f"{_f(r['alone_before_us'])} / "
+                         f"{_f(r['alone_during_us'])} / {_f(r['alone_after_us'])} | {_f(r['alone_us'])} | "
+                         f"{_f(r['tail_us'])} ({tq}) | {_f(r['resume_gap_us'])} ({rq}) | "
+                         f"{_f(r['alone_ms_per_rank_step'], 3)} | {_f(r['alone_after_ms_per_rank_step'], 3)} |")
+    return L
+
+
 # --host-gaps: what each rank's host was doing while its GPU sat idle (rocprofv3 --hip-runtime-trace and --marker-trace
 # beside the kernel trace). A gap is host-late when the kernel that ends it was enqueued (its launch call returned)
 # after the GPU went idle; else the kernel was already queued and the GPU waited on the device side (a stream wait, a
@@ -5266,6 +5541,25 @@ def main():
     ap.add_argument("--launch-overlap-split", metavar="REGEX",
                     help="--launch-overlap: split the launches by whether their step holds a kernel matching REGEX")
     ap.add_argument("--launch-overlap-json", metavar="FILE", help="--launch-overlap: the result as JSON")
+    ap.add_argument("--launch-timeline", metavar="ANCHOR_REGEX",
+                    help="--trace: instead of the parts tables, per launch matching ANCHOR_REGEX (e.g. Petit's "
+                    "'^MegaMoEStage1') the kernels of --launch-timeline-part placed on the launch's clock by position, "
+                    "their alone time before, during and after it, the tail past it and the resume gap, by the rank's "
+                    "arrival at the launch and per rank (launch_timeline, LAUNCH_TIMELINE_RULE; --aggregate-windows "
+                    "picks windows)")
+    ap.add_argument("--launch-timeline-part", metavar="PART", default="shared expert",
+                    help="--launch-timeline: the part placed on the anchor's clock (default 'shared expert')")
+    ap.add_argument("--launch-timeline-mark", action="append", default=[], metavar="REGEX",
+                    help="--launch-timeline: kernels also placed on the anchor's clock (e.g. '^MegaMoECombine$'); "
+                    "repeatable")
+    ap.add_argument("--launch-timeline-reach-us", type=float, default=100.0,
+                    help="--launch-timeline: a kernel joins the latest anchor launch starting at most this long after "
+                    "it (us, default 100)")
+    ap.add_argument("--launch-timeline-tol-us", type=float, default=50.0,
+                    help="--launch-timeline: the cross-rank pairing tolerance (us, default 50)")
+    ap.add_argument("--launch-timeline-bins", default="5,20,50",
+                    help="--launch-timeline: the early arrivers' wait bins (us, comma list, default 5,20,50)")
+    ap.add_argument("--launch-timeline-json", metavar="FILE", help="--launch-timeline: the result as JSON")
     ap.add_argument("--host-gaps", nargs="+", metavar="CSV",
                     help="--trace: instead of the parts tables, the GPU-idle gaps of every step and what each rank's host "
                     "did meanwhile, from these rocprofv3 --hip-runtime-trace / --marker-trace CSVs of the same processes "
@@ -5492,6 +5786,18 @@ def main():
         if a.launch_overlap_json:
             json.dump(res, open(a.launch_overlap_json, "w"), indent=1)
         print("\n".join(launch_overlap_markdown(res)))
+        return
+    if a.trace and a.launch_timeline:
+        if not a.parts:
+            ap.error("--launch-timeline needs --parts")
+        bins = tuple(float(x) for x in a.launch_timeline_bins.split(",") if x)
+        res = launch_timeline(a.trace, spec, a.launch_timeline, a.launch_timeline_part, a.launch_timeline_mark,
+                              a.anchor, a.window_gap, a.min_steps, window_set(a.aggregate_windows),
+                              a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins)
+        if a.launch_timeline_json:
+            with open(a.launch_timeline_json, "w") as f:
+                json.dump(res, f, indent=1)
+        print("\n".join(launch_timeline_markdown(res)))
         return
     if a.trace and a.host_gaps:
         if not a.parts:
