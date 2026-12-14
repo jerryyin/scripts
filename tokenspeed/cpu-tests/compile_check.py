@@ -22,6 +22,9 @@ resources and instruction mix per source region.
                                            tree has it)
                            [--lists-ahead]   (the stage1 kernels with --pipelined-dispatch: Kernels(lists_ahead=True)
                                               of TOKENSPEED_PETIT_PUSH_LISTS_AHEAD, where the tree has it)
+                           [--combine-reducers R]   (stage1_fused_combine with --finish-combine:
+                                                     Kernels(combine_reducers=R) of
+                                                     TOKENSPEED_PETIT_COMBINE_REDUCERS, where the tree has it)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -209,7 +212,8 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
                    pipelined_dispatch: bool = False, compute_inter: int = 0, finish_combine: bool = False,
-                   zero_filler: bool = False, share_w2: bool = False, lists_ahead: bool = False):
+                   zero_filler: bool = False, share_w2: bool = False, lists_ahead: bool = False,
+                   combine_reducers: int = 0):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -261,6 +265,10 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
             if flag not in inspect.signature(adapter.Kernels).parameters:
                 raise SystemExit(f"{ts_src} has no {switch} (Kernels({flag}=))")
             variant = {**variant, flag: True}
+    if combine_reducers:  # TOKENSPEED_PETIT_COMBINE_REDUCERS' reducer CTAs, where Kernels takes it
+        if "combine_reducers" not in inspect.signature(adapter.Kernels).parameters:
+            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_COMBINE_REDUCERS (Kernels(combine_reducers=))")
+        variant = {**variant, "combine_reducers": combine_reducers}
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
@@ -309,6 +317,7 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"zero_filler": True} if zero_filler else {}),
                  **({"share_w2": True} if share_w2 else {}),
                  **({"lists_ahead": True} if lists_ahead else {}),
+                 **({"combine_reducers": combine_reducers} if combine_reducers else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -739,6 +748,10 @@ def main(argv=None) -> int:
     c.add_argument("--lists-ahead", action="store_true",
                    help="the stage1 kernels with --pipelined-dispatch: the producers pushing their lists back to back "
                    "of TOKENSPEED_PETIT_PUSH_LISTS_AHEAD (Kernels(lists_ahead=True), where the tree has it)")
+    c.add_argument("--combine-reducers", type=int, default=None, metavar="R",
+                   help="stage1_fused_combine with --finish-combine: only CTAs 0..R-1 wait and reduce, the others "
+                   "leave after their stage-two tickets, of TOKENSPEED_PETIT_COMBINE_REDUCERS "
+                   "(Kernels(combine_reducers=R), where the tree has it)")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -861,6 +874,11 @@ def main(argv=None) -> int:
     if a.lists_ahead and (not a.kernel.startswith("stage1") or not a.pipelined_dispatch):
         ap.error(f"--lists-ahead applies to the stage1 kernels with --pipelined-dispatch only, not {a.kernel}"
                  f"{'' if a.pipelined_dispatch else ' without --pipelined-dispatch'}")
+    if a.combine_reducers is not None and (a.kernel != "stage1_fused_combine" or not a.finish_combine):
+        ap.error(f"--combine-reducers applies to stage1_fused_combine with --finish-combine only, not {a.kernel}"
+                 f"{'' if a.finish_combine else ' without --finish-combine'}")
+    if a.combine_reducers is not None and (a.combine_reducers < 8 or a.combine_reducers % 8):
+        ap.error("--combine-reducers must be a positive multiple of 8")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
@@ -875,7 +893,8 @@ def main(argv=None) -> int:
                                **({"finish_combine": True} if a.finish_combine else {}),
                                **({"zero_filler": True} if a.zero_filler else {}),
                                **({"share_w2": True} if a.share_w2 else {}),
-                               **({"lists_ahead": True} if a.lists_ahead else {}))
+                               **({"lists_ahead": True} if a.lists_ahead else {}),
+                               **({"combine_reducers": a.combine_reducers} if a.combine_reducers else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))

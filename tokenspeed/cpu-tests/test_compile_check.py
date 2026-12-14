@@ -779,3 +779,38 @@ def test_replica_hash_takes_no_petit_options(tmp_path, capsys):
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "replica_hash", "--ep", "8"])
     assert "--ep and --capacity apply to the Petit kernels" in capsys.readouterr().err
+
+
+def test_combine_reducers_applies_to_the_finish_handoff_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for args in (["stage1_fused", "--stage1-tile", "m64w8", "--combine-reducers", "128"],
+                 ["combine", "--combine-reducers", "128"],
+                 ["stage1_fused_combine", "--combine-reducers", "128"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert "--combine-reducers applies to stage1_fused_combine with --finish-combine only" in \
+            capsys.readouterr().err
+    for value in ("0", "100", "-8"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + ["stage1_fused_combine", "--finish-combine", "--combine-reducers", value])
+        assert "--combine-reducers must be a positive multiple of 8" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "combine-reducers kernels")
+def test_combine_reducers_compiles_on_the_tree_given(tmp_path):
+    """--finish-combine --combine-reducers 128 on stage1_fused_combine at --stage1-tile m64w8, at --ep 8 on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree whose Kernels takes combine_reducers compiles it
+    (the info line says so); a tree without it is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "stage1_fused_combine", "--ep", "8", "--stage1-tile", "m64w8",
+                           "--finish-combine", "--combine-reducers", "128", "--asm-out", str(tmp_path / "r.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    if "has no TOKENSPEED_PETIT_COMBINE_REDUCERS" in done.stderr:
+        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_COMBINE_REDUCERS")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " combine_reducers=128 " in done.stdout
+    assert "MegaMoEStage12Combine" in (tmp_path / "r.s").read_text()
