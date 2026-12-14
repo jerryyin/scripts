@@ -1206,3 +1206,99 @@ def test_call_producers_from_launch_choice_or_variant_key() -> None:
 
     for cfg in (Old(), New()):
         assert petit_layer.call_producers(cfg, 466) == 192 and petit_layer.call_producers(cfg, 582) == 56
+
+
+def test_shared_expert_arguments_and_labels():
+    base = ["--ts-src", "/ts", "--out", "o.json", "--tokens", "1"]
+    assert petit_layer.parse_args(base + ["--profile", "x"]).shared_expert == "none"
+    assert petit_layer.parse_args(base + ["--profile", "dsv41_flash", "--shared-expert", "fork"]).shared_expert == "fork"
+    for bad in (["--profile", "dsv41_flash", "--shared-expert", "x"],
+                ["--profile", "dsv41_flash_dspark", "--shared-expert", "fork"],  # the target's shared expert only
+                ["--profile", "dsv41_flash", "--shared-expert", "serial", "--post", "add"]):  # it adds itself
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(base + bad)
+    assert "shared_expert" in petit_layer.ROW_FIELDS
+    sw = {"TOKENSPEED_PETIT_COMBINE_REDUCERS": "128"}
+    assert petit_layer.run_label(sw, shared="fork") == "COMBINE_REDUCERS=128;shared=fork"
+    assert petit_layer.run_label({}, shared="serial") == "shared=serial"
+    assert petit_layer.run_label(sw) == petit_layer.run_label(sw, shared="none") == "COMBINE_REDUCERS=128"
+    record = {"args": {"shared_expert": "fork"}, "profile": {"name": "p"}, "world_size": 8,
+              "petit_switches": sw, "tokenspeed": {"test": {"sha256": "s"}},
+              "results": [{"tokens_per_gpu": 466, "pass": True, "timing_ms": {"graph": {"per_repetition": [
+                  {"max_over_ranks_median_ms": 1.0, "max_over_ranks_min_ms": 1.0, "max_over_ranks_max_ms": 1.0,
+                   "per_rank_median_ms": [1.0]}]}}}]}
+    row = petit_layer.record_rows(record, "x.json")[0]
+    assert row["shared_expert"] == "fork" and row["petit_switches"] == "COMBINE_REDUCERS=128;shared=fork"
+    record["args"] = {}
+    assert petit_layer.record_rows(record, "x.json")[0]["shared_expert"] == "none"
+
+
+def test_shared_expert_chain_forks_before_the_call_and_adds_after_the_join():
+    torch = pytest.importorskip("torch")
+    events = []
+
+    class Fork:  # TokenSpeed's StreamFork protocol: scope(enable, fork_in_hip_graph) -> branch(); join at exit
+        class _Scope:
+            def __init__(self, kw):
+                self.kw = kw
+
+            def __enter__(self):
+                events.append(("scope", self.kw))
+                return self
+
+            def __exit__(self, *exc):
+                events.append("join")
+
+            def branch(self):
+                outer = self
+
+                class _Branch:
+                    def __enter__(self):
+                        events.append("branch")
+
+                    def __exit__(self, *exc):
+                        events.append("branch-end")
+                return _Branch()
+
+        def scope(self, **kw):
+            return Fork._Scope(kw)
+
+    routed = torch.randn(3, 8).to(torch.bfloat16)
+    x = torch.randn(3, 8).to(torch.bfloat16)
+
+    def fn():
+        events.append("petit")
+        return routed
+
+    def mlp(t):
+        events.append("shared")
+        return t * 2
+
+    out = torch.empty(3, 8, dtype=torch.bfloat16)
+    assert petit_layer.with_shared_expert(fn, "none", mlp, x, out) is fn
+    got = petit_layer.with_shared_expert(fn, "fork", mlp, x, out, Fork())()
+    assert got is routed and torch.equal(out, routed + x * 2)
+    assert events == [("scope", {"enable": True, "fork_in_hip_graph": True}), "branch", "shared", "branch-end",
+                      "petit", "join"]
+    events.clear()
+    out2 = torch.empty(3, 8, dtype=torch.bfloat16)
+    assert petit_layer.with_shared_expert(fn, "serial", mlp, x, out2)() is routed
+    assert events == ["petit", "shared"] and torch.equal(out2, out)
+    events.clear()
+    # a rank with no rows runs the call (a collective) alone, as the model's _forward_shared_experts returns None
+    empty = x[:0]
+    assert petit_layer.with_shared_expert(fn, "fork", mlp, empty, out[:0], Fork())() is routed
+    assert events == ["petit"]
+    events.clear()
+    check = petit_layer.with_shared_expert_check(fn, mlp, x, out)
+    assert check == {"rows": 3, "equals_one_stream": True, "finite": True} and events == ["petit", "shared"]
+    events.clear()
+    assert petit_layer.with_shared_expert_check(fn, mlp, empty, out[:0])["equals_one_stream"]
+    assert events == ["petit"]  # the collective still runs on a rank with no rows
+    bad = out.clone()
+    bad[0, 0] += 1
+    assert not petit_layer.with_shared_expert_check(fn, mlp, x, bad)["equals_one_stream"]
+    with pytest.raises(ValueError):
+        petit_layer.with_shared_expert(fn, "fork", mlp, x, out)  # fork needs a StreamFork
+    with pytest.raises(ValueError):
+        petit_layer.with_shared_expert(fn, "x", mlp, x, out)
