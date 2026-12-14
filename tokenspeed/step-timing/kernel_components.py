@@ -5059,6 +5059,82 @@ def launch_timeline_markdown(res):
     return L
 
 
+LAUNCH_TIMELINE_COMPARE_RULE = (
+    "Two --launch-timeline results (NEW against OLD, one step type): per position, launches a rank-step, alone us a "
+    "launch and alone ms a rank-step on each side and the change (the positions' sum closes the part's alone time a "
+    "rank-step); per side the anchor's mean duration, its marks' latest mean end, the resume gap and the section from "
+    "the anchor's start to the resume (the later of the anchor's and its marks' end plus the resume gap). With a tail "
+    "T (--launch-timeline-hide-us), the exposed tail a launch if a T-us tail could run in OLD's end wait plus a reduce "
+    "time R: the mean of max(0, T - end wait - R) over OLD's 5-us end-wait histogram at bin midpoints, and the share "
+    "of launches it fully hides (a prediction).")
+
+
+def launch_timeline_compare(new, old, step_type="decode-only", tail_us=None, reduce_us=(0.0, 10.0, 20.0)):
+    """--launch-timeline-compare NEW OLD (LAUNCH_TIMELINE_COMPARE_RULE): NEW's and OLD's launch_timeline results."""
+    a, b = new["types"][step_type], old["types"][step_type]
+    pa, pb = {r["label"]: r for r in a["positions"]}, {r["label"]: r for r in b["positions"]}
+    rows = []
+    for lab in sorted(set(pa) | set(pb), key=lambda x: ((pa.get(x) or pb.get(x))["start_us"], x)):
+        x, y = pa.get(lab), pb.get(lab)
+        xn, yn = (x["alone_ms_per_rank_step"] if x else 0.0), (y["alone_ms_per_rank_step"] if y else 0.0)
+        rows.append(dict(label=lab, new_per_rank_step=x["per_rank_step"] if x else 0.0,
+                         new_alone_us=x["alone_us"] if x else None, new_alone_ms_per_rank_step=xn,
+                         old_per_rank_step=y["per_rank_step"] if y else 0.0, old_alone_us=y["alone_us"] if y else None,
+                         old_alone_ms_per_rank_step=yn, change_ms_per_rank_step=xn - yn))
+
+    def section(v):
+        c = v["classes"]["all"]
+        end = max([c["anchor_us"]] + [m["end_us"] for m in v["marks"]])
+        return dict(anchor_us=c["anchor_us"], marks_end_us=end, resume_gap_us=c["resume_gap_us"],
+                    section_us=end + c["resume_gap_us"], per_rank_step=c["per_rank_step"],
+                    alone_after_us=c["alone_after_us"], alone_ms_per_rank_step=c["alone_ms_per_rank_step"])
+
+    out = dict(rule=LAUNCH_TIMELINE_COMPARE_RULE, step_type=step_type, rows=rows,
+               new_alone_ms_per_rank_step=sum(r["new_alone_ms_per_rank_step"] for r in rows),
+               old_alone_ms_per_rank_step=sum(r["old_alone_ms_per_rank_step"] for r in rows),
+               new=section(a), old=section(b), hide=[])
+    out["change_alone_ms_per_rank_step"] = out["new_alone_ms_per_rank_step"] - out["old_alone_ms_per_rank_step"]
+    out["change_section_us"] = out["new"]["section_us"] - out["old"]["section_us"]
+    if tail_us is not None:
+        h = {int(k): n for k, n in b["classes"]["all"]["end_wait_hist_5us"].items()}
+        n = sum(h.values())
+        for r in reduce_us:
+            out["hide"].append(dict(
+                tail_us=tail_us, reduce_us=r, launches=n,
+                exposed_us=sum(max(0.0, tail_us - (k + 2.5) - r) * m for k, m in h.items()) / n if n else None,
+                hidden_share=sum(m for k, m in h.items() if k + 2.5 + r >= tail_us) / n if n else None))
+    return out
+
+
+def launch_timeline_compare_markdown(res, min_ms=0.0005):
+    L = [f"Launch timeline compare ({res['rule']})", "", f"step type {res['step_type']}", "",
+         "| position | NEW per rank-step | NEW alone us | NEW alone ms a rank-step | OLD per rank-step | OLD alone us | "
+         "OLD alone ms a rank-step | change ms a rank-step |", "|---|---|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        if max(abs(r["new_alone_ms_per_rank_step"]), abs(r["old_alone_ms_per_rank_step"])) < min_ms:
+            continue
+        L.append(f"| `{_short(r['label'])}` | {r['new_per_rank_step']:.3f} | {_f(r['new_alone_us'])} | "
+                 f"{r['new_alone_ms_per_rank_step']:.3f} | {r['old_per_rank_step']:.3f} | {_f(r['old_alone_us'])} | "
+                 f"{r['old_alone_ms_per_rank_step']:.3f} | {r['change_ms_per_rank_step']:+.3f} |")
+    L.append(f"| sum | | | {res['new_alone_ms_per_rank_step']:.3f} | | | {res['old_alone_ms_per_rank_step']:.3f} | "
+             f"{res['change_alone_ms_per_rank_step']:+.3f} |")
+    L += ["", "| side | anchor us | marks end us | resume gap us | section us | launches a rank-step | alone after us | "
+          "alone ms a rank-step |", "|---|---|---|---|---|---|---|---|"]
+    for side in ("new", "old"):
+        s = res[side]
+        L.append(f"| {side.upper()} | {s['anchor_us']:.1f} | {s['marks_end_us']:.1f} | {_f(s['resume_gap_us'])} | "
+                 f"{_f(s['section_us'])} | {s['per_rank_step']:.3f} | {_f(s['alone_after_us'])} | "
+                 f"{s['alone_ms_per_rank_step']:.3f} |")
+    L.append(f"\nsection change {res['change_section_us']:+.1f} us a launch")
+    if res["hide"]:
+        L += ["", "| tail us | reduce us | OLD launches | exposed tail us a launch (prediction) | fully hidden share |",
+              "|---|---|---|---|---|"]
+        for h in res["hide"]:
+            L.append(f"| {h['tail_us']:g} | {h['reduce_us']:g} | {h['launches']} | {_f(h['exposed_us'])} | "
+                     f"{_f(h['hidden_share'], 3)} |")
+    return L
+
+
 # --host-gaps: what each rank's host was doing while its GPU sat idle (rocprofv3 --hip-runtime-trace and --marker-trace
 # beside the kernel trace). A gap is host-late when the kernel that ends it was enqueued (its launch call returned)
 # after the GPU went idle; else the kernel was already queued and the GPU waited on the device side (a stream wait, a
@@ -5560,6 +5636,17 @@ def main():
     ap.add_argument("--launch-timeline-bins", default="5,20,50",
                     help="--launch-timeline: the early arrivers' wait bins (us, comma list, default 5,20,50)")
     ap.add_argument("--launch-timeline-json", metavar="FILE", help="--launch-timeline: the result as JSON")
+    ap.add_argument("--launch-timeline-compare", nargs=2, metavar=("NEW_JSON", "OLD_JSON"),
+                    help="instead of a trace, two --launch-timeline-json results side by side: the part's alone time "
+                    "by position and its change, each side's section from the anchor's start to the resume, and with "
+                    "--launch-timeline-hide-us OLD's end-wait prediction (launch_timeline_compare, "
+                    "LAUNCH_TIMELINE_COMPARE_RULE)")
+    ap.add_argument("--launch-timeline-type", default="decode-only",
+                    help="--launch-timeline-compare: the step type (default decode-only)")
+    ap.add_argument("--launch-timeline-hide-us", type=float,
+                    help="--launch-timeline-compare: the tail (us) to place in OLD's end wait (a prediction)")
+    ap.add_argument("--launch-timeline-hide-reduce-us", default="0,10,20",
+                    help="--launch-timeline-compare: reduce times (us, comma list) added to the end wait")
     ap.add_argument("--host-gaps", nargs="+", metavar="CSV",
                     help="--trace: instead of the parts tables, the GPU-idle gaps of every step and what each rank's host "
                     "did meanwhile, from these rocprofv3 --hip-runtime-trace / --marker-trace CSVs of the same processes "
@@ -5786,6 +5873,15 @@ def main():
         if a.launch_overlap_json:
             json.dump(res, open(a.launch_overlap_json, "w"), indent=1)
         print("\n".join(launch_overlap_markdown(res)))
+        return
+    if a.launch_timeline_compare:
+        new, old = (json.load(open(x)) for x in a.launch_timeline_compare)
+        res = launch_timeline_compare(new, old, a.launch_timeline_type, a.launch_timeline_hide_us,
+                                      tuple(float(x) for x in a.launch_timeline_hide_reduce_us.split(",") if x))
+        if a.launch_timeline_json:
+            with open(a.launch_timeline_json, "w") as f:
+                json.dump(res, f, indent=1)
+        print("\n".join(launch_timeline_compare_markdown(res)))
         return
     if a.trace and a.launch_timeline:
         if not a.parts:
