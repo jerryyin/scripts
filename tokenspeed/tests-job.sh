@@ -44,6 +44,9 @@
 # first line and at the end of its results.txt line after " | ", recording which TokenSpeed tree the tests
 # imported (pytest's capture hides PYTHONVERBOSE). Readers split it on spaces: three paths after `imports:`.
 # --select EXPR: run (or collect) only the tests pytest's `-k EXPR` selects, in every mode.
+# TESTS_JOB_WRAP="CMD [ARG...]" (space-separated words, never globbed) runs each file's pytest (or torchrun) as
+# CMD ARG... <the run>, e.g. a kernel tracer's wrapper (profiling/prof.sh trace, whose rocprofv3 then traces every
+# rank torchrun starts); the log's line after the rendezvous line reads `wrapper: CMD ARG...`. Unset, nothing wraps.
 # pytest runs with `-r$TESTS_JOB_REPORT_CHARS` (default `s`: skip reasons). It comes after PYTEST_ADDOPTS, so
 # PYTEST_ADDOPTS=-rA is overridden; set TESTS_JOB_REPORT_CHARS=A to keep the output of passing tests (a
 # discriminator test that prints its numbers). SOAK_REPORT_RULE: when TESTS_JOB_REPORT_CHARS is unset and a run
@@ -278,6 +281,10 @@ for f in "$@"; do
     port=$(free_port) || { echo "tests-job.sh: no free loopback port" >&2; exit 2; }
     for i in "${!argv[@]}"; do [ "${argv[$i]}" = RDZV_ENDPOINT ] && argv[$i]="--rdzv-endpoint=127.0.0.1:$port"; done
     echo "rendezvous: c10d 127.0.0.1:$port local_addr=127.0.0.1 timeout=${rdzv_t}s" >> "$log"
+  fi
+  if [ -n "${TESTS_JOB_WRAP:-}" ]; then  # a wrapper command before the run (e.g. a kernel tracer)
+    read -r -a wrap <<<"$TESTS_JOB_WRAP"; argv=("${wrap[@]}" "${argv[@]}")
+    echo "wrapper: ${wrap[*]}" >> "$log"
   fi
   if [ -n "$stopped" ]; then true & else  # stopped during the import: run no pytest
     python3 -c "$reaper" "$reap_grace" timeout "$limit" "${argv[@]}" -q -p no:cacheprovider "-r$report" "${sel[@]}" "$f" >> "$log" 2>&1 <&0 &

@@ -333,4 +333,12 @@ grep -q "^torchrun cwd=tokenspeed-kernel hip=0,1,2,3 args=--nnodes=1 --nproc_per
 grep -q '^rendezvous: static 127.0.0.1:41017$' "$t/mp/test_dist.np4.log" || fail "master port log: $(cat "$t/mp/test_dist.np4.log")"
 rc=0; TESTS_JOB_MASTER_PORT=x "$here/tests-job.sh" --torchrun 4 "$t/mpx" "$t/ts" test/test_dist.py 2>/dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "a bad TESTS_JOB_MASTER_PORT was not refused (exit $rc)"
+# TESTS_JOB_WRAP: the run goes through the wrapper's words (here env, which runs the fake torchrun), logged
+TESTS_JOB_MASTER_PORT=41018 TESTS_JOB_WRAP="env WRAPPED=1" "$here/tests-job.sh" --torchrun 2 "$t/wr" "$t/ts" test/test_dist.py >/dev/null
+grep -q '^wrapper: env WRAPPED=1$' "$t/wr/test_dist.np2.log" || fail "wrapper log: $(cat "$t/wr/test_dist.np2.log")"
+grep -q "^torchrun cwd=tokenspeed-kernel hip=0,1 args=--nnodes=1 --nproc_per_node=2 --master-addr=127.0.0.1 --master-port=41018 -m pytest" "$t/wr/test_dist.np2.log" || fail "wrapped argv: $(cat "$t/wr/test_dist.np2.log")"
+# ... and a wrapped graph soak keeps SOAK_REPORT_RULE's -rA
+TESTS_JOB_MASTER_PORT=41019 TESTS_JOB_WRAP="env WRAPPED=1" "$here/tests-job.sh" --torchrun 8 --select "graph_soak and pdc" "$t/wrs" "$t/ts" test/test_dist.py >/dev/null
+grep -q '^wrapper: env WRAPPED=1$' "$t/wrs/test_dist.np8.log" || fail "wrapped soak log: $(cat "$t/wrs/test_dist.np8.log")"
+grep -q -- ' -m pytest -q -p no:cacheprovider -rA -k graph_soak and pdc test/test_dist.py$' "$t/wrs/test_dist.np8.log" || fail "wrapped soak -rA: $(cat "$t/wrs/test_dist.np8.log")"
 echo "test_tests_job.sh: all passed"
