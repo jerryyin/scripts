@@ -1901,11 +1901,14 @@ LOAD_FIT_RULE = ("load fits: x is a rank's routes over the layer's mean rank rou
 
 
 STATIC_PREDICT_RULE = ("static prediction (a prediction, not a measurement): the plane fit of the measured placement's "
-                       "(launch, rank) end lateness on load excess and hottest expert, applied to another placement's "
-                       "rank loads of the same layers; per launch the predicted static wait is the predicted lateness's "
-                       "max over the ranks minus its mean; the predicted end static part is the measured end static part "
-                       "times the predicted static wait summed over the launches over the same sum under the measured "
-                       "placement; the end wait is predicted as that plus the measured dynamic part (unchanged)")
+                       "(launch, rank) end lateness on load excess and hottest expert (only where its R2 reaches "
+                       "STATIC_PREDICT_MIN_R2), applied to another placement's rank loads of the same layers; per launch "
+                       "the predicted static wait is the predicted lateness's max over the ranks minus its mean; the "
+                       "launches with loads keep their measured end static part times the predicted static wait summed "
+                       "over them over the same sum under the measured placement, the other launches (no loads: the "
+                       "step's draft layers) their measured static part; the end wait is predicted as that plus the "
+                       "measured dynamic part (unchanged)")
+STATIC_PREDICT_MIN_R2 = 0.3
 
 
 def static_predict(sd, label, loads, launch_layers=False):
@@ -1915,11 +1918,11 @@ def static_predict(sd, label, loads, launch_layers=False):
     out = []
     for c in sd["collectives"]:
         pl = (c.get("load_fits") or {}).get("end_lateness_us_vs_load_excess_and_hottest")
-        if not pl:
+        if not pl or pl.get("r2") is None or pl["r2"] < STATIC_PREDICT_MIN_R2:
             continue
         a, b, k = pl["intercept_us"], pl["us_per_load_excess"], pl["us_per_hottest_over_mean"]
         nsteps = c["steps"]
-        base = new = 0.0
+        base = new = covered = 0.0
         rows = []
         for L in c["launches"]:
             if "load_x" not in L:
@@ -1935,17 +1938,18 @@ def static_predict(sd, label, loads, launch_layers=False):
             w = L["instances"] / nsteps / 1e3
             base += sw(fit) * w
             new += sw(pred) * w
+            covered += L["end"]["static_us"] * w
             rows.append(dict(launch=L["launch"], layer=L["layer"], fit_static_wait_us=sw(fit),
                              predicted_static_wait_us=sw(pred), measured_end_static_us=L["end"]["static_us"]))
         m = c["ms_per_rank_step"]
         ratio = new / base if base else None
+        static = None if ratio is None else m.get("end_static_ms", 0.0) - covered + covered * ratio
         out.append(dict(label=label, step_type=c["step_type"], collective=c["collective"], launches=len(rows),
-                        fit_static_wait_ms=base, predicted_static_wait_ms=new,
-                        measured_end_static_ms=m.get("end_static_ms"), measured_end_dynamic_ms=m.get("end_dynamic_ms"),
-                        measured_end_wait_ms=m.get("end_wait_ms"),
-                        predicted_end_static_ms=None if ratio is None else m.get("end_static_ms", 0.0) * ratio,
-                        predicted_end_wait_ms=None if ratio is None else
-                        m.get("end_static_ms", 0.0) * ratio + m.get("end_dynamic_ms", 0.0),
+                        fit_r2=pl["r2"], fit_static_wait_ms=base, predicted_static_wait_ms=new,
+                        measured_end_static_ms=m.get("end_static_ms"), measured_end_static_covered_ms=covered,
+                        measured_end_dynamic_ms=m.get("end_dynamic_ms"), measured_end_wait_ms=m.get("end_wait_ms"),
+                        predicted_end_static_ms=static,
+                        predicted_end_wait_ms=None if static is None else static + m.get("end_dynamic_ms", 0.0),
                         per_launch=rows))
     return out
 
@@ -1954,13 +1958,14 @@ def static_predict_markdown(preds):
     """Markdown of static_predict's results."""
     f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
     out = ["Predicted end lateness under other placements (" + STATIC_PREDICT_RULE + "), ms per rank-step:", "",
-           "| placement | step type | collective | launches | fit static wait, measured placement | predicted static "
-           "wait | measured end static / dynamic / wait | predicted end static | predicted end wait |",
-           "|---|---|---|---|---|---|---|---|---|"]
+           "| placement | step type | collective | launches (fit R2) | fit static wait, measured placement | predicted "
+           "static wait | measured end static (of it, the launches with loads) / dynamic / wait | predicted end static | "
+           "predicted end wait |", "|---|---|---|---|---|---|---|---|---|"]
     for p in preds:
-        out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} | {f(p['fit_static_wait_ms'])} | "
-                   f"{f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} / {f(p['measured_end_dynamic_ms'])} "
-                   f"/ {f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
+        out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} ({f(p['fit_r2'])}) | "
+                   f"{f(p['fit_static_wait_ms'])} | {f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} "
+                   f"({f(p['measured_end_static_covered_ms'])}) / {f(p['measured_end_dynamic_ms'])} / "
+                   f"{f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
     return out
 
 

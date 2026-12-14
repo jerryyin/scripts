@@ -3058,7 +3058,19 @@ def test_static_dynamic_summary_per_rank_step_and_load_fits():
     assert len(pr) == 1 and pr[0]["launches"] == 3 and pr[0]["label"] == "half"
     assert pr[0]["predicted_static_wait_ms"] == pytest.approx(pr[0]["fit_static_wait_ms"] / 2)
     assert pr[0]["predicted_end_static_ms"] == pytest.approx(0.006) and pr[0]["predicted_end_wait_ms"] == pytest.approx(0.006)
-    assert "| half | decode-only | c | 3 |" in "\n".join(kc.static_predict_markdown(pr))
+    assert pr[0]["measured_end_static_covered_ms"] == pytest.approx(0.012) and pr[0]["fit_r2"] == pytest.approx(1.0)
+    assert "| half | decode-only | c | 3 (1.000) |" in "\n".join(kc.static_predict_markdown(pr))
+    # a launch without loads (a draft layer) keeps its measured static part; a weak fit predicts nothing
+    sdi[("decode-only", "c")][3] = dict(layer=-1, group="draft", rows=[
+        ({"A": 0, "B": 0}, {"A": 0, "B": 4 * us}, "A") for _ in range(2)])
+    sd2 = kc._static_dynamic_summary(sdi, steps, loads, {"A": 0, "B": 1})
+    pr2 = kc.static_predict(sd2, "half", half)[0]
+    assert pr2["measured_end_static_ms"] == pytest.approx(0.014)   # the draft launch: 2 us, all static
+    assert pr2["predicted_end_static_ms"] == pytest.approx(0.002 + 0.006)
+    del sdi[("decode-only", "c")][3]
+    weak = json.loads(json.dumps(sd))
+    weak["collectives"][0]["load_fits"]["end_lateness_us_vs_load_excess_and_hottest"]["r2"] = 0.1
+    assert kc.static_predict(weak, "half", half) == []
     # a parts file that books no layer (-1, vLLM's): the launch index stands for the layer with launch_layers
     for L in sdi[("decode-only", "c")].values():
         L["layer"] = -1
