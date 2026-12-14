@@ -332,20 +332,24 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
 
 
 class ExpertPlacementVariantTest(unittest.TestCase):
-    """RECIPE_EXPERT_LOAD_RECORD and RECIPE_EXPERT_PLACEMENT (the port's own variants; no amd-tracking needed): off
-    changes nothing; set, the Gluon Petit layouts get the flags after --ep-size's value and the items last in
-    variant and variant_id; every other value and layout is refused."""
+    """RECIPE_EXPERT_LOAD_RECORD, RECIPE_EXPERT_PLACEMENT and RECIPE_DRAFT_EXPERT_PLACEMENT (the port's own variants; no
+    amd-tracking needed): off changes nothing; set, the Gluon Petit layouts get the flags after --ep-size's value and
+    the items last in variant and variant_id; every other value and layout is refused."""
 
     def test_off_adds_nothing_and_on_adds_the_flags_after_ep_size(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             plan = Path(name) / "plan.pt"
             plan.write_bytes(b"pinned placement")
             digest = "sha256:" + __import__("hashlib").sha256(b"pinned placement").hexdigest()
+            draft = Path(name) / "draft-plan.pt"
+            draft.write_bytes(b"pinned draft placement")
+            draft_digest = "sha256:" + __import__("hashlib").sha256(b"pinned draft placement").hexdigest()
             for layout in ("dp4ep4-petit", "dp8ep8-petit"):
                 recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
                 base = record(print_argv(recipe, {}))
                 off = record(print_argv(recipe, {"RECIPE_EXPERT_LOAD_RECORD": "off",
-                                                 "RECIPE_EXPERT_PLACEMENT": "trivial"}))
+                                                 "RECIPE_EXPERT_PLACEMENT": "trivial",
+                                                 "RECIPE_DRAFT_EXPERT_PLACEMENT": "trivial"}))
                 self.assertEqual(off, base, layout)
                 at = base["argv"].index("--ep-size") + 2
                 cases = [
@@ -356,6 +360,11 @@ class ExpertPlacementVariantTest(unittest.TestCase):
                     ({"RECIPE_EXPERT_LOAD_RECORD": "on", "RECIPE_EXPERT_PLACEMENT": str(plan)},
                      ["--expert-distribution-recorder-mode", "stat", "--init-expert-location", str(plan)],
                      {"expert_load_record": "on", "expert_placement": digest}),
+                    ({"RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)}, ["--init-draft-expert-location", str(draft)],
+                     {"draft_expert_placement": draft_digest}),
+                    ({"RECIPE_EXPERT_PLACEMENT": str(plan), "RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)},
+                     ["--init-expert-location", str(plan), "--init-draft-expert-location", str(draft)],
+                     {"expert_placement": digest, "draft_expert_placement": draft_digest}),
                 ]
                 for env, flags, items in cases:
                     with self.subTest(layout=layout, env=env):
@@ -366,6 +375,8 @@ class ExpertPlacementVariantTest(unittest.TestCase):
                         self.assertEqual(got["variant_id"], base["variant_id"]
                                          + "".join(f",{k}={v}" for k, v in items.items()))
                         self.assertEqual(got["env"], base["env"])
+            assert_refused(self, PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)},
+                           "only under --moe-backend gluon_petit; this recipe uses auto")
 
     def test_redundant_experts_follow_the_placement(self) -> None:
         """RECIPE_EP_REDUNDANT_EXPERTS=32 with a placement adds --ep-num-redundant-experts 32 after the placement's
@@ -389,6 +400,12 @@ class ExpertPlacementVariantTest(unittest.TestCase):
             self.assertEqual(got["variant"], {**base["variant"], **items})
             self.assertEqual(got["variant_id"], base["variant_id"] + "".join(f",{k}={v}" for k, v in items.items()))
             self.assertEqual(got["env"], base["env"])
+            # TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts; so does the recipe.
+            draft = Path(name) / "draft-plan.pt"
+            draft.write_bytes(b"pinned draft placement")
+            assert_refused(self, recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan), "RECIPE_EP_REDUNDANT_EXPERTS": "32",
+                                          "RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)},
+                           "TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts")
 
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
@@ -399,6 +416,9 @@ class ExpertPlacementVariantTest(unittest.TestCase):
             (petit, {"RECIPE_EXPERT_LOAD_RECORD": "1"}, "RECIPE_EXPERT_LOAD_RECORD=1: expected off or on"),
             (petit, {"RECIPE_EXPERT_PLACEMENT": "/nonexistent/plan.pt"}, "an existing .pt placement file"),
             (petit, {"RECIPE_EXPERT_PLACEMENT": str(PORT)}, "an existing .pt placement file"),
+            (petit, {"RECIPE_DRAFT_EXPERT_PLACEMENT": "/nonexistent/draft-plan.pt"},
+             "RECIPE_DRAFT_EXPERT_PLACEMENT=/nonexistent/draft-plan.pt: expected trivial or an existing .pt"),
+            (petit, {"RECIPE_DRAFT_EXPERT_PLACEMENT": "on"}, "an existing .pt placement file"),
             (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_EXPERT_LOAD_RECORD": "on"},
              "only under --moe-backend gluon_petit; this recipe uses auto"),
             (PORT / "tokenspeed-dspark5-tp2ep1.sh", {"RECIPE_EXPERT_LOAD_RECORD": "on"},

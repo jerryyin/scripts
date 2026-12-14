@@ -406,9 +406,18 @@
 #                          hash) on a TokenSpeed with r7-rep's series; any other count or tree refuses it at start.
 #                          It costs device memory the KV pool loses (N / EP more experts a rank and layer). Named
 #                          ep_redundant_experts=N
-#                          Each adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm with a
-#                          placement and DeepSeek V4 takes static only), all after --ep-size's value; refused unless the
-#                          recipe's --moe-backend is gluon_petit
+#   RECIPE_DRAFT_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-draft-expert-location FILE.pt: the DSpark
+#                          draft's own pinned permutation of its 128 experts over its 3 MoE layers
+#                          (physical_to_logical_map [3, 128], `tokenspeed expert-placement --records
+#                          <the 8 *.draft-expert-load.pt files> --algorithm vector_lpt --objectives 2d --out FILE.pt`;
+#                          TokenSpeed "--init-draft-expert-location pins a DSpark draft's placement", a TokenSpeed
+#                          without it refuses the flag as unknown). Named draft_expert_placement=sha256:<the file's
+#                          SHA-256>, after the target's items. Refused beside RECIPE_EP_REDUNDANT_EXPERTS, as TokenSpeed
+#                          refuses --init-draft-expert-location with --ep-num-redundant-experts (the draft's plan is a
+#                          permutation; redundant experts would give the draft replicated slots it does not hold)
+#                          Any of them adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm
+#                          with a placement and DeepSeek V4 takes static only), all after --ep-size's value; refused
+#                          unless the recipe's --moe-backend is gluon_petit
 #   Petit sub-batch variant (toolkit port only; the Gluon Petit layouts: TokenSpeed "feat(moe): Gluon Petit splits a
 #   call into sub-batches every rank agrees on" and "feat(dsv41): --gluon-petit-sub-batch-tokens serves prefill chunks
 #   above Petit's capacity"; a TokenSpeed without them refuses the flag as unknown). The last flag variant; off (the default)
@@ -1269,6 +1278,7 @@ recipe_memory_records_variant() {
 recipe_apply_expert_placement_variant() {
   local record="${RECIPE_EXPERT_LOAD_RECORD:-off}" plan="${RECIPE_EXPERT_PLACEMENT:-trivial}" flags=() backend
   local redundant="${RECIPE_EP_REDUNDANT_EXPERTS:-off}"
+  local draft_plan="${RECIPE_DRAFT_EXPERT_PLACEMENT:-trivial}"
   RECIPE_VARIANT_PLACEMENT=()
   case "${record}" in
     off) ;;
@@ -1289,10 +1299,18 @@ recipe_apply_expert_placement_variant() {
     flags+=(--ep-num-redundant-experts "${redundant}")
     RECIPE_VARIANT_PLACEMENT+=("ep_redundant_experts=${redundant}")
   fi
+  if [[ "${draft_plan}" != trivial ]]; then
+    [[ "${draft_plan}" == *.pt && -f "${draft_plan}" ]] ||
+      recipe_die "RECIPE_DRAFT_EXPERT_PLACEMENT=${draft_plan}: expected trivial or an existing .pt placement file (tokenspeed expert-placement --records <*.draft-expert-load.pt> --out)"
+    [[ "${redundant}" == off ]] ||
+      recipe_die "RECIPE_DRAFT_EXPERT_PLACEMENT=${draft_plan}: TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts (RECIPE_EP_REDUNDANT_EXPERTS=${redundant}): the draft's plan is a permutation of its routed experts"
+    flags+=(--init-draft-expert-location "${draft_plan}")
+    RECIPE_VARIANT_PLACEMENT+=("draft_expert_placement=sha256:$(sha256sum "${draft_plan}" | cut -d' ' -f1)")
+  fi
   ((${#flags[@]} > 0)) || return 0
   backend="$(recipe_get --moe-backend || true)"
   [[ "${backend}" == gluon_petit ]] ||
-    recipe_die "RECIPE_EXPERT_LOAD_RECORD, RECIPE_EXPERT_PLACEMENT and RECIPE_EP_REDUNDANT_EXPERTS: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
+    recipe_die "RECIPE_EXPERT_LOAD_RECORD, RECIPE_EXPERT_PLACEMENT, RECIPE_EP_REDUNDANT_EXPERTS and RECIPE_DRAFT_EXPERT_PLACEMENT: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
   recipe_insert_after --ep-size "${flags[@]}" --ep-dispatch-algorithm static
 }
 
