@@ -3084,3 +3084,43 @@ def test_decompose_gap_kernel_and_normalization_terms_add_up():
     assert "At equal rows (the line through v1 and v2" in md
     with pytest.raises(ValueError, match="needs --acceptance"):
         kc.decompose_gap([("v1", v1), ("ts", ts)], "MoE", groups, {"v1": 3.51})
+
+
+def _rank_windows(agents, rounds_by_window):
+    """Windows of the given agents, each with one decode-only and one prefill-carrying step type, the AgentX tokens
+    and the rounds of three DP ranks (rounds_by_window: index -> (output tokens, {dp: (decode tokens, prefill)}))."""
+    ws = []
+    for i, (out, rounds) in rounds_by_window.items():
+        for a in agents:
+            by = {"decode-only": dict(steps=10, wall_ms=100.0, busy_ms=100.0, idle_ms=0.0, kernel_ms=100.0,
+                                      parts={"a": 100.0}),
+                  "prefill-carrying": dict(steps=1, wall_ms=50.0, busy_ms=50.0, idle_ms=0.0, kernel_ms=50.0,
+                                           parts={"a": 50.0})}
+            ws.append(dict(agent=a, window_index=i, steps_span_s=1.0, by_type=by, symbols={},
+                           aiperf=dict(output_tokens=out, output_tokens_by_phase={"profiling": out}),
+                           rounds={q: dict(decode_generated_tokens=d, prefill_tokens_est=p) for q, (d, p) in rounds.items()}))
+    return {"windows": ws}
+
+
+def test_trace_aggregate_credits_only_traced_ranks_work():
+    """TRACED_RANKS_RULE: with a DP rank's kernel trace missing, each window's AgentX tokens are scaled by the traced
+    DP ranks' share of the Decode lines' committed tokens and the prefill tokens are the traced ranks' only; with
+    every rank traced the aggregate is unchanged (no traced_rank_work key)."""
+    rw = {0: (1000.0, {"0": (300.0, 10.0), "1": (300.0, 20.0), "2": (400.0, 30.0)}),
+          1: (500.0, {"0": (100.0, 5.0), "1": (100.0, 5.0), "2": (0.0, 40.0)})}
+    full = kc.trace_aggregate(_rank_windows(["Agent 2", "Agent 3", "Agent 4"], rw), "profiling")
+    assert full["output_tokens"] == 1500.0 and full["prefill_tokens"] == 110.0
+    assert "traced_rank_work" not in full
+    part = kc.trace_aggregate(_rank_windows(["Agent 2", "Agent 3"], rw), "profiling")
+    # window 0: 600 of 1000 committed tokens on DP 0-1; window 1: 200 of 200
+    assert part["output_tokens"] == pytest.approx(1000.0 * 0.6 + 500.0 * 1.0)
+    assert part["prefill_tokens"] == 40.0
+    t = part["traced_rank_work"]
+    assert t["traced"] == ["0", "1"] and t["windows"] == {"0": pytest.approx(0.6), "1": pytest.approx(1.0)}
+    assert t["decode_share"] == pytest.approx(1100.0 / 1500.0) and t["prefill_share"] == pytest.approx(40.0 / 110.0)
+    # agents named out of order map by agent_ranks: Agent 3 is DP 2 here, so DP 1 is the missing one
+    res = _rank_windows(["Agent 2", "Agent 3"], rw)
+    res["agent_ranks"] = {"Agent 2": 0, "Agent 3": 2}
+    alt = kc.trace_aggregate(res, "profiling")
+    assert alt["output_tokens"] == pytest.approx(1000.0 * 0.7 + 500.0 * 0.5)
+    assert alt["prefill_tokens"] == 85.0 and alt["traced_rank_work"]["traced"] == ["0", "2"]
