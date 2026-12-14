@@ -194,6 +194,53 @@ def call_chain(aligned: list[np.ndarray], slot: int, producers: list[int], us_pe
     return per
 
 
+def combine_ctas(aligned: list[np.ndarray], slots: list[int], us_per_tick: float) -> dict:
+    """Per rank, where each CTA of the fused combine's finish handoff ends (us from the call's first stage-1 entry
+    over ranks, median [min, max] over CTAs and traced calls): a CTA that stamped combine site 2 (its tickets added)
+    but not site 5 left the launch there (TOKENSPEED_PETIT_COMBINE_REDUCERS: the CTAs from R up); the others are
+    the reducers, which wait for every rank (site 4) and reduce (site 5). Counts per call too. Without the switch
+    every CTA reduces and no CTA retires."""
+    def agg(values):
+        v = sorted(x for x in values if x is not None and np.isfinite(x))
+        return None if not v else {"median": statistics.median(v), "min": v[0], "max": v[-1], "n": len(v)}
+
+    ws = len(aligned)
+    out = {}
+    for r in range(ws):
+        retired_n, reducers_n, retire, added, seen, done = [], [], [], [], [], []
+        for s in slots:
+            start = min(_first(aligned[q][s, 0, :, 0]) for q in range(ws))
+            cb = aligned[r][s, 2]
+            gone = np.isfinite(cb[:, 2]) & ~np.isfinite(cb[:, 5])
+            red = np.isfinite(cb[:, 5])
+            retired_n.append(int(gone.sum()))
+            reducers_n.append(int(red.sum()))
+            retire += [(t - start) * us_per_tick for t in cb[gone, 2]]
+            added += [(t - start) * us_per_tick for t in cb[red, 2]]
+            seen += [(t - start) * us_per_tick for t in cb[red, 4] if np.isfinite(t)]
+            done += [(t - start) * us_per_tick for t in cb[red, 5]]
+        out[str(r)] = {"retired_per_call": agg(retired_n), "reducers_per_call": agg(reducers_n),
+                       "retire_us": agg(retire), "reducer_tickets_added_us": agg(added),
+                       "reducer_peers_seen_us": agg(seen), "reducer_done_us": agg(done)}
+    return out
+
+
+def combine_table(hops: dict) -> str:
+    """Markdown: combine_ctas per rank (median [min, max] us from the call's start; CTA counts per call)."""
+    def cell(a, digits=2):
+        return "" if a is None else f"{a['median']:.{digits}f} [{a['min']:.{digits}f}, {a['max']:.{digits}f}]"
+
+    cols = (("retired_per_call", "CTAs retired a call", 0), ("retire_us", "retired CTAs' exit (site 2)", 2),
+            ("reducers_per_call", "reducer CTAs a call", 0),
+            ("reducer_tickets_added_us", "reducers' tickets added (site 2)", 2),
+            ("reducer_peers_seen_us", "reducers' peers seen (site 4)", 2),
+            ("reducer_done_us", "reducers' reduce done (site 5)", 2))
+    rows = ["| rank | " + " | ".join(c[1] for c in cols) + " |", "|---|" + "---|" * len(cols)]
+    for r, c in sorted((hops.get("combine_ctas") or {}).items(), key=lambda kv: int(kv[0])):
+        rows.append(f"| {r} | " + " | ".join(cell(c.get(k), d) for k, _, d in cols) + " |")
+    return "\n".join(rows)
+
+
 def analyze(buffers: list[bytes], producers: list[int], clock_mhz: float = NOMINAL_CLOCK_MHZ) -> dict:
     """The hops section of a --hops run from every rank's trace bytes (rank order)."""
     decoded = [decode(b) for b in buffers]
@@ -231,7 +278,8 @@ def analyze(buffers: list[bytes], producers: list[int], clock_mhz: float = NOMIN
         drift.append(None if t0a == t0b else (tha - thb) / (t0a - t0b) * 1e6)
     return {"clock_mhz": clock_mhz, "calls": len(slots), "slots": slots, "ranks": ws, "producers": producers,
             "x_us_by_peer": x, "x_us": agg([t * us_per_tick for r in range(1, ws) for t in offs[r]["x_ticks"]]),
-            "clock_drift_ppm_by_peer": drift, "chain_us": chain, "chain_doc": CHAIN, "sites_us_from_call_start": sites}
+            "clock_drift_ppm_by_peer": drift, "chain_us": chain, "chain_doc": CHAIN, "sites_us_from_call_start": sites,
+            "combine_ctas": combine_ctas(aligned, slots, us_per_tick)}
 
 
 # Gaps between two sites of one kernel, from the per-rank site medians, or the statistic an entry's optional fifth

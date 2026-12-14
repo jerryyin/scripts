@@ -1302,3 +1302,30 @@ def test_shared_expert_chain_forks_before_the_call_and_adds_after_the_join():
         petit_layer.with_shared_expert(fn, "fork", mlp, x, out)  # fork needs a StreamFork
     with pytest.raises(ValueError):
         petit_layer.with_shared_expert(fn, "x", mlp, x, out)
+
+
+def test_hops_combine_ctas_split_retired_from_reducers():
+    """TOKENSPEED_PETIT_COMBINE_REDUCERS: a combine CTA with its tickets added (site 2) but no reduce (site 5) left
+    the launch at site 2; combine_ctas counts and times both kinds per rank (us from the call's start)."""
+    bufs = _synthetic()
+    h = petit_hops.analyze(bufs, [2, 2])
+    c = h["combine_ctas"]
+    # the synthetic call has one combine CTA (row 0) that reduces: no CTA retires
+    assert c["0"]["retired_per_call"]["median"] == 0 and c["0"]["reducers_per_call"]["median"] == 1
+    assert c["0"]["retire_us"] is None and c["0"]["reducer_done_us"]["median"] == pytest.approx(34.0)
+    # add a retiring CTA (row 200: site 2 only, 5 us before the reducer's site 2) on rank 0 of both calls
+    ring, ping = petit_hops.decode(bufs[0])
+    ring = ring.copy()
+    for slot in (5, 6):
+        ring[slot, 2, 200, 1] = ring[slot, 2, 0, 1]
+        ring[slot, 2, 200, 2] = ring[slot, 2, 0, 2] - 500
+    bufs[0] = ring.tobytes() + ping.tobytes()
+    c = petit_hops.analyze(bufs, [2, 2])["combine_ctas"]
+    assert c["0"]["retired_per_call"]["median"] == 1 and c["0"]["retired_per_call"]["n"] == 2
+    assert c["0"]["retire_us"]["median"] == pytest.approx(26.0)
+    assert c["0"]["reducer_tickets_added_us"]["median"] == pytest.approx(31.0)
+    assert c["0"]["reducer_peers_seen_us"]["median"] == pytest.approx(33.0)
+    assert c["1"]["retired_per_call"]["median"] == 0
+    table = petit_hops.combine_table({"combine_ctas": c})
+    assert table.splitlines()[0].startswith("| rank | CTAs retired a call |") and table.count("\n") == 3
+    assert "| 0 | 1 [1, 1] | 26.00 [26.00, 26.00] | 1 [1, 1] |" in table
