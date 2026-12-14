@@ -3068,6 +3068,10 @@ def test_static_dynamic_summary_per_rank_step_and_load_fits():
     assert pr2["measured_end_static_ms"] == pytest.approx(0.014)   # the draft launch: 2 us, all static
     assert pr2["predicted_end_static_ms"] == pytest.approx(0.002 + 0.006)
     del sdi[("decode-only", "c")][3]
+    # agent_ranks: B (rank 1) is the end static late rank and holds the hottest expert in every launch
+    hr = kc.static_predict(sd, "half", half, agent_ranks={"A": 0, "B": 1})[0]
+    assert hr["launches_late_rank_holds_hottest"] == 3 and hr["static_share_late_rank_holds_hottest"] == pytest.approx(1.0)
+    assert "in 3 of 3 launches, 1.000 of their measured end static part" in "\n".join(kc.static_predict_markdown([hr]))
     # hot_scale: the hottest-expert term scaled under the predicted placement (its coefficient is about 0 here)
     hs = kc.static_predict(sd, "same-loads-hot-half", loads, hot_scale=0.5)[0]
     assert hs["hot_scale"] == 0.5 and hs["predicted_static_wait_ms"] <= hs["fit_static_wait_ms"] + 1e-12

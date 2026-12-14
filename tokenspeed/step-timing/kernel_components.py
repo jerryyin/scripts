@@ -1912,12 +1912,14 @@ STATIC_PREDICT_RULE = ("static prediction (a prediction, not a measurement): the
 STATIC_PREDICT_MIN_R2 = 0.3
 
 
-def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0):
+def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_ranks=None):
     """--skew-static-predict: STATIC_PREDICT_RULE for every (step type, collective) of static_dynamic with a plane fit:
     per launch the predicted static wait under the measured placement's loads (sd's own, kept per launch as
     load_x) and under loads ({layer: dict(loads, hottest)}); the totals as ms per rank-step. hot_scale multiplies the
     fit's hottest-expert coefficient under the predicted placement only (a kernel that streams a hot expert's weights
-    once per larger block)."""
+    once per larger block). agent_ranks (the skew result's agents: agent -> rank of the loads) adds per launch whether
+    the measured end static late rank holds the layer's hottest expert under the measured placement, and per collective
+    how many launches do and their share of the launches' measured end static part."""
     out = []
     for c in sd["collectives"]:
         pl = (c.get("load_fits") or {}).get("end_lateness_us_vs_load_excess_and_hottest")
@@ -1925,7 +1927,8 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0):
             continue
         a, b, k = pl["intercept_us"], pl["us_per_load_excess"], pl["us_per_hottest_over_mean"]
         nsteps = c["steps"]
-        base = new = covered = 0.0
+        base = new = covered = hot_late_static = 0.0
+        hot_late = 0
         rows = []
         for L in c["launches"]:
             if "load_x" not in L:
@@ -1942,8 +1945,15 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0):
             base += sw(fit) * w
             new += sw(pred) * w
             covered += L["end"]["static_us"] * w
-            rows.append(dict(launch=L["launch"], layer=L["layer"], fit_static_wait_us=sw(fit),
-                             predicted_static_wait_us=sw(pred), measured_end_static_us=L["end"]["static_us"]))
+            row = dict(launch=L["launch"], layer=L["layer"], fit_static_wait_us=sw(fit),
+                       predicted_static_wait_us=sw(pred), measured_end_static_us=L["end"]["static_us"])
+            if agent_ranks:
+                q = agent_ranks.get(L["end"]["static_late_rank"])
+                hottest = max(range(len(L["load_x"])), key=lambda r: L["load_x"][r][1])
+                row["late_rank_holds_hottest"] = q is not None and L["load_x"][q][1] == L["load_x"][hottest][1]
+                hot_late += row["late_rank_holds_hottest"]
+                hot_late_static += L["end"]["static_us"] * w if row["late_rank_holds_hottest"] else 0.0
+            rows.append(row)
         m = c["ms_per_rank_step"]
         ratio = new / base if base else None
         static = None if ratio is None else m.get("end_static_ms", 0.0) - covered + covered * ratio
@@ -1954,22 +1964,30 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0):
                         predicted_end_static_ms=static,
                         predicted_end_wait_ms=None if static is None else static + m.get("end_dynamic_ms", 0.0),
                         per_launch=rows))
+        if agent_ranks:
+            out[-1].update(launches_late_rank_holds_hottest=hot_late,
+                           static_share_late_rank_holds_hottest=hot_late_static / covered if covered else None)
     return out
 
 
 def static_predict_markdown(preds):
     """Markdown of static_predict's results."""
     f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
+    hl = []
     out = ["Predicted end lateness under other placements (" + STATIC_PREDICT_RULE + "), ms per rank-step:", "",
            "| placement | step type | collective | launches (fit R2) | fit static wait, measured placement | predicted "
            "static wait | measured end static (of it, the launches with loads) / dynamic / wait | predicted end static | "
            "predicted end wait |", "|---|---|---|---|---|---|---|---|---|"]
     for p in preds:
+        if "launches_late_rank_holds_hottest" in p and p["label"] == preds[0]["label"]:
+            hl.append(f"- {p['step_type']} / {p['collective']}: the end static late rank holds the layer's hottest expert "
+                      f"(measured placement) in {p['launches_late_rank_holds_hottest']} of {p['launches']} launches, "
+                      f"{f(p['static_share_late_rank_holds_hottest'])} of their measured end static part")
         out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} ({f(p['fit_r2'])}) | "
                    f"{f(p['fit_static_wait_ms'])} | {f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} "
                    f"({f(p['measured_end_static_covered_ms'])}) / {f(p['measured_end_dynamic_ms'])} / "
                    f"{f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
-    return out
+    return out + ([""] + hl if hl else [])
 
 
 def load_rank_loads(path, key="decode"):
@@ -5365,14 +5383,15 @@ def main():
         print("\n".join(dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(dp_padding_attribution(res))))
         return
     if a.skew_in and a.skew_static_predict:
-        sd = json.load(open(a.skew_in)).get("static_dynamic")
+        skew_doc = json.load(open(a.skew_in))
+        sd = skew_doc.get("static_dynamic")
         if not sd:
             ap.error("--skew-static-predict: the --skew-in result has no static_dynamic (--skew-static)")
         preds = []
         for lp in a.skew_static_predict:
             lab, path = lp.split("=", 1)
             preds += static_predict(sd, lab, load_rank_loads(path, a.skew_static_load_kind), a.skew_static_launch_layers,
-                                    a.skew_static_hot_scale)
+                                    a.skew_static_hot_scale, skew_doc.get("agents"))
         if a.skew_static_predict_json:
             with open(a.skew_static_predict_json, "w") as f:
                 json.dump(preds, f, indent=1)
@@ -5445,7 +5464,7 @@ def main():
                     lab, path = lp.split("=", 1)
                     res["static_dynamic"]["predictions"] += static_predict(
                         res["static_dynamic"], lab, load_rank_loads(path, a.skew_static_load_kind),
-                        a.skew_static_launch_layers)
+                        a.skew_static_launch_layers, a.skew_static_hot_scale, res.get("agents"))
                 out += [""] + static_predict_markdown(res["static_dynamic"]["predictions"])
         if a.pad_ladder:
             res["dp_padding_attribution"] = dp_padding_attribution(res)
