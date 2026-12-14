@@ -757,6 +757,20 @@ def test_launch_timeline_places_the_shared_expert_on_the_launch_clock(tmp_path):
     e = kc.launch_timeline([str(r)], spec, "^MegaMoEStage1")["types"]["decode-only"]["per_rank"]
     assert e["Agent 1"]["end_wait_us"] == pytest.approx(8.0) and e["Agent 2"]["end_wait_us"] == 0.0
     assert e["Agent 1"]["end_wait_hist_5us"] == {5: 4}
+    # --launch-timeline-compare: the fused build (no combine, tail exposed) against the separate-combine one
+    old = kc.launch_timeline([str(q)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",))
+    old["types"]["decode-only"]["classes"]["all"]["end_wait_hist_5us"] = {0: 2, 10: 2}  # end waits 2.5 and 12.5 us
+    cmp = kc.launch_timeline_compare(res, old, tail_us=5.0, reduce_us=(0.0,))
+    by = {r["label"]: r for r in cmp["rows"]}
+    assert by["gemm2#0"]["new_alone_ms_per_rank_step"] == pytest.approx(0.004)
+    assert by["gemm2#0"]["old_alone_ms_per_rank_step"] == pytest.approx(0.002)
+    assert cmp["change_alone_ms_per_rank_step"] == pytest.approx(cmp["new_alone_ms_per_rank_step"]
+                                                                - cmp["old_alone_ms_per_rank_step"])
+    assert cmp["old"]["marks_end_us"] == pytest.approx(23.0) and cmp["old"]["section_us"] == pytest.approx(26.0)
+    assert cmp["new"]["section_us"] == pytest.approx(cmp["new"]["anchor_us"] + 6.0)
+    (h,) = cmp["hide"]
+    assert h["exposed_us"] == pytest.approx(1.25) and h["hidden_share"] == pytest.approx(0.5)  # max(0, 5 - 2.5) / 2
+    assert "| sum |" in "\n".join(kc.launch_timeline_compare_markdown(cmp))
 
 def test_host_gaps_split_idle_by_host_activity(tmp_path):
     """--host-gaps: a gap whose next kernel was launched after the GPU went idle is host-late, split by the HIP calls
