@@ -3004,6 +3004,106 @@ def test_aligned_window_indices_drops_a_stray_record_of_one_rank():
     assert num == {"A": [0, 1], "B": [0, None, 1], "C": [0, 1]} and dropped[0][:3] == ("B", 1, 1)
 
 
+def test_static_dynamic_split_of_one_launch():
+    """STATIC_DYNAMIC_RULE on two instances of two ranks: lateness (-5, 5) us then (-1, 1) us; the static lateness is
+    (-3, 3), the wait 3 us, the dynamic part (what remains with the static part removed: (-2, 2) then (2, -2)) 2 us, so
+    1 us is static; B is the static late rank and the late one in both; the static share of the variance 9 / 13."""
+    sp = kc._sd_split([{"A": 0, "B": 10_000}, {"A": 0, "B": 2_000}], ["A", "B"])
+    assert sp["wait_us"] == pytest.approx(3.0) and sp["dynamic_us"] == pytest.approx(2.0)
+    assert sp["static_us"] == pytest.approx(1.0) and sp["static_alone_us"] == pytest.approx(3.0)
+    assert sp["static_late_rank"] == "B" and sp["static_late_rank_is_late_share"] == 1.0
+    assert sp["static_variance_share"] == pytest.approx(9 / 13)
+    assert sp["rank_mean_lateness_us"] == {"A": pytest.approx(-3.0), "B": pytest.approx(3.0)}
+    # a purely dynamic launch (the late rank alternates, no mean lateness): all of the wait is dynamic
+    dyn = kc._sd_split([{"A": 0, "B": 4_000}, {"A": 4_000, "B": 0}], ["A", "B"])
+    assert dyn["wait_us"] == pytest.approx(2.0) and dyn["static_us"] == pytest.approx(0.0)
+    assert dyn["static_variance_share"] == pytest.approx(0.0)
+
+
+def test_static_dynamic_summary_per_rank_step_and_load_fits():
+    """_static_dynamic_summary: three launches (layers 0-2) of two steps on two ranks; per launch the start and end
+    splits, spreads and the last arriver's duration, summed as ms per rank-step; per rank the launches where it is the
+    static late rank; with loads, the end lateness fits on the rank load excess and the hottest expert (LOAD_FIT_RULE):
+    here rank 1's end lateness is exactly 100 us per unit of load excess."""
+    us = 1000
+    sdi = {("decode-only", "c"): {}}
+    for occ, ex in enumerate((2, 4, 6)):   # rank B ends ex us later than A (static), A starts 1 us late
+        sdi[("decode-only", "c")][occ] = dict(layer=occ, group="plain", rows=[
+            ({"A": 1 * us, "B": 0}, {"A": 10 * us, "B": (10 + 2 * ex) * us}, "A") for _ in range(2)])
+    steps = {("decode-only", "c"): {(0, 0), (0, 1)}}
+    loads = {L: dict(loads=[1.0 - x, 1.0 + x], hottest=[0.1, 0.1 + x]) for L, x in enumerate((0.02, 0.04, 0.06))}
+    sd = kc._static_dynamic_summary(sdi, steps, loads, {"A": 0, "B": 1})
+    c = sd["collectives"][0]
+    assert c["ranks"] == 2 and c["steps"] == 2 and len(c["launches"]) == 3
+    L0 = c["launches"][0]
+    assert L0["start"]["wait_us"] == pytest.approx(0.5) and L0["start"]["static_us"] == pytest.approx(0.5)
+    assert L0["end"]["wait_us"] == pytest.approx(2.0) and L0["end"]["dynamic_us"] == pytest.approx(0.0)
+    assert L0["end_spread_us"] == pytest.approx(4.0) and L0["start_spread_us"] == pytest.approx(1.0)
+    assert L0["last_arriver_duration_us"] == pytest.approx(9.0)
+    assert L0["after_last_arrival_us"] == {"A": pytest.approx(9.0), "B": pytest.approx(13.0)}
+    # end waits 2, 4, 6 us, one instance a step each: 0.012 ms per rank-step
+    assert c["ms_per_rank_step"]["end_wait_ms"] == pytest.approx(0.012)
+    assert c["ms_per_rank_step"]["end_static_ms"] == pytest.approx(0.012) and c["ms_per_rank_step"]["launches"] == 3
+    assert c["per_rank"]["B"]["end_static_late_launches"] == 3 and c["per_rank"]["A"]["start_static_late_launches"] == 3
+    f = c["load_fits"]
+    # rank B: lateness +2, +4, +6 us at load excess 0.02, 0.04, 0.06; rank A the mirror: 100 us per unit
+    assert f["end_lateness_us_vs_rank_load_excess"]["pearson"] == pytest.approx(1.0)
+    assert f["end_lateness_us_vs_rank_load_excess"]["us_per_unit"] == pytest.approx(100.0)
+    assert f["end_wait_us_vs_busiest_excess"]["us_per_unit"] == pytest.approx(100.0)
+    assert L0["load_busiest_over_mean"] == pytest.approx(1.02) and L0["hottest_over_mean_rank_load"] == pytest.approx(0.12)
+    assert "end_lateness_us_vs_load_excess_and_hottest" in f
+    # STATIC_PREDICT_RULE: the plane fit applied to a placement that halves every rank's excess and hottest expert
+    half = {L: dict(loads=[1.0 - x / 2, 1.0 + x / 2], hottest=[0.1, 0.1 + x / 2]) for L, x in enumerate((0.02, 0.04, 0.06))}
+    pr = kc.static_predict(sd, "half", half)
+    assert len(pr) == 1 and pr[0]["launches"] == 3 and pr[0]["label"] == "half"
+    assert pr[0]["predicted_static_wait_ms"] == pytest.approx(pr[0]["fit_static_wait_ms"] / 2)
+    assert pr[0]["predicted_end_static_ms"] == pytest.approx(0.006) and pr[0]["predicted_end_wait_ms"] == pytest.approx(0.006)
+    assert "| half | decode-only | c | 3 |" in "\n".join(kc.static_predict_markdown(pr))
+    # a parts file that books no layer (-1, vLLM's): the launch index stands for the layer with launch_layers
+    for L in sdi[("decode-only", "c")].values():
+        L["layer"] = -1
+    assert "load_fits" not in kc._static_dynamic_summary(sdi, steps, loads, {"A": 0, "B": 1})["collectives"][0]
+    by_launch = kc._static_dynamic_summary(sdi, steps, loads, {"A": 0, "B": 1}, launch_layers=True)["collectives"][0]
+    assert by_launch["load_fits"]["end_lateness_us_vs_rank_load_excess"]["us_per_unit"] == pytest.approx(100.0)
+    md = "\n".join(kc.static_dynamic_markdown(sd))
+    assert "| decode-only | c | 3.0 | 0.002 / 0.002 / 0.000 / 0.002 | 0.012 / 0.012 / 0.000 / 0.012 |" in md
+    assert "end_lateness_us_vs_rank_load_excess | 6 | 1.000 | 100.0 |" in md
+
+
+def test_collective_skew_static_split_leaves_the_result_unchanged_without_it(tmp_path):
+    """--skew-static adds static_dynamic only: every other key of the result is the one without it; its start wait is
+    the groups' arrival wait (STATIC_DYNAMIC_RULE: the mean of the latest lateness is the arrival wait)."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "expert dispatch", "kernel": "^coll1$"},
+                      {"part": "routed experts", "kernel": "^st2$"}, {"part": "expert combine", "kernel": "^coll2$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "expert dispatch", "routed experts", "expert combine", "glue"], "default": "other",
+            "anchor": "^prep$"}
+    ks = []
+    t0 = 1_000_000_000
+    for step, (a1, a2) in enumerate(((10, 30), (12, 20), (10, 25), (11, 30))):
+        t = t0 + step * 100_000
+        for agent, att in (("Agent 1", a1), ("Agent 2", a2)):
+            ks += [(t, t + 1000, "prep", agent), (t + 1000, t + att * 1000, "attn", agent),
+                   (t + att * 1000, t + 41_000, "coll1", agent), (t + 41_000, t + 51_000 + (5000 if agent == "Agent 1" else 0),
+                                                                  "st2", agent),
+                   (t + 51_000 + (5000 if agent == "Agent 1" else 0), t + 71_000, "coll2", agent)]
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    plain = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"))
+    res = kc.collective_skew([str(p)], spec, ("coll1=^coll1$", "coll2=^coll2$"), static_split=True)
+    assert "static_dynamic" not in plain and [k for k in res if k != "static_dynamic"] == list(plain)
+    assert json.dumps({k: v for k, v in res.items() if k != "static_dynamic"}, sort_keys=True) == \
+        json.dumps(plain, sort_keys=True)
+    sd = {c["collective"]: c for c in res["static_dynamic"]["collectives"]}
+    aw = {g["collective"]: g["ms_per_rank_step"]["arrival_wait"] for g in res["groups"] if g["step_type"] == "decode-only"}
+    for name in ("coll1", "coll2"):
+        assert sd[name]["ms_per_rank_step"]["start_wait_ms"] == pytest.approx(aw[name])
+    # coll2: Agent 1's stage 2 always 5 us longer, so it arrives 5 us late in every step: all static, 2.5 us a step
+    assert sd["coll2"]["ms_per_rank_step"]["start_static_ms"] == pytest.approx(0.0025)
+    assert sd["coll2"]["launches"][0]["start"]["static_late_rank"] == "Agent 1"
+
+
 def test_rows_spread_skips_a_window_without_every_rank():
     st = lambda t, n: dict(start=t, shape=dict(decode_requests=n), line=None)
     per = {0: {"A": dict(steps=[st(0, 10)]), "B": dict(steps=[st(0, 14)])},

@@ -162,6 +162,14 @@ Decode line's #running-req x avg_seq_len) against the first collective's arrival
 extra pre-segment in C's parts): the DP maximum, max / mean, the most-rows rank's extra rows, fits of C on the extra
 rows and the extra context (alone and both, numerics/range_compare.py fit_plane), C by extra-row bins, which rank is
 late and whether it holds the most rows, persistence and per rank. Without it the result is unchanged key for key.
+--skew-static (with --collective-skew) adds static_dynamic (_static_dynamic_summary, STATIC_DYNAMIC_RULE): per launch
+(step type, collective, launch in the step) each rank's start and end lateness split into the static part (its mean
+lateness at that launch, which a static placement can remove) and the dynamic part (what is left once it is removed),
+the static late rank and how often it is the late one, the start and end spread and the last arriver's duration, per
+layer group, per rank and as ms per rank-step; --skew-static-loads JSON (tokenspeed expert-placement --json with per-rank
+loads, --skew-static-load-kind) fits the end lateness on the placement's rank loads and hottest experts (LOAD_FIT_RULE),
+--skew-static-predict LABEL=JSON applies that fit to another placement (STATIC_PREDICT_RULE, a prediction), and
+--skew-static-launch-layers maps a launch to its layer by its index (vLLM). Without it the result is unchanged.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
 its compress ratio from a block_max launch, its width from the qtile grid, so its chunk start and the keys its rows
@@ -1690,9 +1698,289 @@ def rows_spread_markdown(rs):
     return out
 
 
+# --skew-static (collective_skew's static_dynamic): each launch's rank lateness split into the part a static plan can
+# remove and the part it cannot. STATIC_DYNAMIC_RULE spells the split; _static_dynamic_summary computes it.
+STATIC_DYNAMIC_RULE = ("static_dynamic: per (step type, collective, launch) and instance i, each rank a's lateness "
+                       "x[i,a] = v[i,a] - mean_a v[i,a] (v: its start, or its end); the wait is mean_i max_a x[i,a] (at "
+                       "the start: the arrival wait); the static lateness mu[a] = mean_i x[i,a]; the dynamic part "
+                       "mean_i max_a (x[i,a] - mu[a]) is the wait left once every rank's mean lateness at that launch is "
+                       "removed (what no static plan removes); the static part is the wait minus the dynamic part")
+
+
+def _sd_split(rows, agents):
+    """One launch's rows (per instance {agent: value} for every agent) -> the STATIC_DYNAMIC_RULE split in us, the
+    static late rank, how often it is the late one, the static share of the lateness variance, per-rank mu."""
+    n = len(rows)
+    xs = []
+    for v in rows:
+        m = sum(v[a] for a in agents) / len(agents)
+        xs.append([v[a] - m for a in agents])
+    mu = [sum(x[k] for x in xs) / n for k in range(len(agents))]
+    wait = sum(max(x) for x in xs) / n
+    dyn = sum(max(x[k] - mu[k] for k in range(len(agents))) for x in xs) / n
+    top = max(range(len(agents)), key=lambda k: mu[k])
+    late_is_top = sum(1 for x in xs if max(range(len(agents)), key=lambda k: x[k]) == top) / n
+    tot_var = sum(xk * xk for x in xs for xk in x) / (n * len(agents))
+    st_var = sum(m * m for m in mu) / len(agents)
+    return dict(wait_us=wait / 1e3, static_us=(wait - dyn) / 1e3, dynamic_us=dyn / 1e3, static_alone_us=mu[top] / 1e3,
+                static_late_rank=agents[top], static_late_rank_is_late_share=late_is_top,
+                static_variance_share=st_var / tot_var if tot_var else None,
+                rank_mean_lateness_us={a: mu[k] / 1e3 for k, a in enumerate(agents)})
+
+
+def _static_dynamic_summary(sdi, steps_seen, loads=None, agent_ranks=None, launch_layers=False):
+    """--skew-static: sdi {(step type, collective): {launch: dict(layer, group, rows=[(S, E, late agent)])}} with S, E
+    {agent: ns} per instance of collective_skew. Per (step type, collective) and launch: the STATIC_DYNAMIC_RULE split
+    of the start (arrival) and the end lateness, the start and end spread (last minus first), the last arriver's
+    duration, each rank's mean time from the last arrival to its own end; summed over launches as ms per rank-step
+    (also per layer group), and per rank the launches where it is the static late rank and their static part.
+    loads ({layer: dict(loads=[routes of DP rank 0..R-1], hottest=[routes of each rank's hottest expert] or None)},
+    load_rank_loads; agent_ranks maps agents to those ranks) adds per launch the layer's busiest rank load over the
+    mean (and the hottest expert's routes over the mean rank load) and, per (step type, collective), LOAD_FIT_RULE's
+    fits: each (launch, rank)'s mean end lateness on its load excess (load / mean - 1), on its hottest expert over
+    the mean rank load, and on both (numerics/range_compare.py fit_plane); each launch's end wait and last arriver's
+    duration on its layer's busiest excess and on its hottest expert over the mean rank load. launch_layers: a launch's
+    layer for the loads is its index in the step (a parts file without a positional classifier, e.g. vLLM's, whose
+    step runs one launch a MoE layer in layer order) instead of the classifier's layer."""
+    out = []
+    for (t, name), launches in sorted(sdi.items()):
+        nsteps = len(steps_seen[(t, name)]) or 1
+        agents = sorted({a for L in launches.values() for S, _, _ in L["rows"] for a in S})
+        rows_out, groups = [], defaultdict(lambda: defaultdict(float))
+        tot = defaultdict(float)
+        per_rank = {a: dict(start_static_late_launches=0, start_static_ms_per_step=0.0, end_static_late_launches=0,
+                            end_static_ms_per_step=0.0, start_mean_lateness_us=0.0, end_mean_lateness_us=0.0)
+                    for a in agents}
+        fit_rank, fit_hot, fit_plane, fit_wait, fit_last, fit_whot, fit_lhot = [], [], [], [], [], [], []
+        for occ, L in sorted(launches.items()):
+            full = [(S, E, late) for S, E, late in L["rows"] if all(a in S for a in agents)]
+            if not full:
+                continue
+            n = len(full)
+            st = _sd_split([S for S, _, _ in full], agents)
+            en = _sd_split([E for _, E, _ in full], agents)
+            sspread = [max(S.values()) - min(S.values()) for S, _, _ in full]
+            espread = sorted(max(E.values()) - min(E.values()) for _, E, _ in full)
+            lastdur = [E[late] - S[late] for S, E, late in full]
+            after = {a: sum(E[a] - max(S.values()) for S, E, _ in full) / n / 1e3 for a in agents}
+            pct = lambda v, q: v[min(len(v) - 1, int(q * (len(v) - 1)))] / 1e3
+            row = dict(launch=occ, layer=L["layer"], layer_group=L["group"], instances=n, start=st, end=en,
+                       start_spread_us=sum(sspread) / n / 1e3, end_spread_us=sum(espread) / n / 1e3,
+                       end_spread_p50_us=pct(espread, 0.5), end_spread_p90_us=pct(espread, 0.9),
+                       last_arriver_duration_us=sum(lastdur) / n / 1e3, after_last_arrival_us=after)
+            lay = occ if launch_layers else L["layer"]
+            lx = loads.get(lay) if loads and lay is not None and lay >= 0 else None
+            ld, hot = (lx["loads"], lx.get("hottest")) if lx else (None, None)
+            lm = sum(ld) / len(ld) if ld else 0
+            if lm:
+                row["load_busiest_over_mean"] = max(ld) / lm
+                fit_wait.append((row["load_busiest_over_mean"] - 1, en["wait_us"]))
+                fit_last.append((row["load_busiest_over_mean"] - 1, row["last_arriver_duration_us"]))
+                if hot:
+                    row["hottest_over_mean_rank_load"] = max(hot) / lm
+                    fit_whot.append((max(hot) / lm, en["wait_us"]))
+                    fit_lhot.append((max(hot) / lm, row["last_arriver_duration_us"]))
+                if hot:
+                    row["load_x"] = [(x / lm - 1, h / lm) for x, h in zip(ld, hot)]
+                for a in agents:
+                    q = (agent_ranks or {}).get(a, agents.index(a))
+                    if q < len(ld):
+                        y = en["rank_mean_lateness_us"][a]
+                        fit_rank.append((ld[q] / lm - 1, y))
+                        if hot:
+                            fit_hot.append((hot[q] / lm, y))
+                            fit_plane.append((ld[q] / lm - 1, hot[q] / lm, y))
+            rows_out.append(row)
+            w = n / nsteps / 1e3   # us per instance -> ms per rank-step
+            for side, sp in (("start", st), ("end", en)):
+                for k in ("wait_us", "static_us", "dynamic_us", "static_alone_us"):
+                    tot[f"{side}_{k[:-3]}_ms"] += sp[k] * w
+                    groups[L["group"]][f"{side}_{k[:-3]}_ms"] += sp[k] * w
+                top = sp["static_late_rank"]
+                per_rank[top][f"{side}_static_late_launches"] += 1
+                per_rank[top][f"{side}_static_ms_per_step"] += sp["static_us"] * w
+                for a in agents:
+                    per_rank[a][f"{side}_mean_lateness_us"] += sp["rank_mean_lateness_us"][a]
+            groups[L["group"]]["launches"] += n / nsteps
+            tot["launches"] += n / nsteps
+        for v in per_rank.values():
+            for side in ("start", "end"):
+                v[f"{side}_mean_lateness_us"] /= len(rows_out) or 1
+        res = dict(step_type=t, collective=name, steps=nsteps, ranks=len(agents), ms_per_rank_step=dict(tot),
+                   by_layer_group={g: dict(v) for g, v in sorted(groups.items())}, per_rank=per_rank,
+                   launches=rows_out)
+        if loads:
+            fits = {}
+            for key, pts in (("end_lateness_us_vs_rank_load_excess", fit_rank),
+                             ("end_lateness_us_vs_rank_hottest_over_mean", fit_hot),
+                             ("end_wait_us_vs_busiest_excess", fit_wait),
+                             ("end_wait_us_vs_hottest_over_mean", fit_whot),
+                             ("last_arriver_duration_us_vs_busiest_excess", fit_last),
+                             ("last_arriver_duration_us_vs_hottest_over_mean", fit_lhot)):
+                if pts:
+                    r, slope = _pearson([x for x, _ in pts], [y for _, y in pts])
+                    my, mx = sum(y for _, y in pts) / len(pts), sum(x for x, _ in pts) / len(pts)
+                    fits[key] = dict(points=len(pts), pearson=r, us_per_unit=slope,
+                                     intercept_us=None if slope is None else my - slope * mx)
+            pl = RANGE_COMPARE.fit_plane(fit_plane) if fit_plane else None
+            if pl:
+                ys = [y for _, _, y in fit_plane]
+                my = sum(ys) / len(ys)
+                sst = sum((y - my) ** 2 for y in ys)
+                sse = sum((y - (pl[0] + pl[1] * x1 + pl[2] * x2)) ** 2 for x1, x2, y in fit_plane)
+                fits["end_lateness_us_vs_load_excess_and_hottest"] = dict(
+                    points=len(fit_plane), intercept_us=pl[0], us_per_load_excess=pl[1], us_per_hottest_over_mean=pl[2],
+                    r2=1 - sse / sst if sst else None)
+            if fits:   # only when a launch's layer has loads
+                res["load_fits"] = fits
+        out.append(res)
+    return dict(rule=STATIC_DYNAMIC_RULE, collectives=out)
+
+
+def static_dynamic_markdown(sd):
+    """Markdown of collective_skew's static_dynamic (--skew-static)."""
+    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
+    out = ["Static and dynamic lateness per collective launch (" + sd["rule"] + "):", "",
+           "| step type | collective | launches a step | start: wait / static / dynamic / static alone ms | end: wait / "
+           "static / dynamic / static alone ms |", "|---|---|---|---|---|"]
+    for c in sd["collectives"]:
+        m = c["ms_per_rank_step"]
+        out.append(f"| {c['step_type']} | {c['collective']} | {f(m.get('launches'), 1)} | "
+                   + " / ".join(f(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " | "
+                   + " / ".join(f(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " |")
+    for c in sd["collectives"]:
+        out += ["", f"{c['step_type']} / {c['collective']}, by layer group (ms per rank-step):", "",
+                "| layer group | launches a step | start wait / static / dynamic | end wait / static / dynamic |",
+                "|---|---|---|---|"]
+        for g, m in c["by_layer_group"].items():
+            out.append(f"| {g} | {f(m.get('launches'), 1)} | "
+                       + " / ".join(f(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic")) + " | "
+                       + " / ".join(f(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic")) + " |")
+        out += ["", f"{c['step_type']} / {c['collective']}, per rank: launches where it is the static late rank and their "
+                "static part (ms per rank-step), and its mean lateness over the launches (us):", "",
+                "| rank | start: late launches / static ms / mean lateness us | end: late launches / static ms / mean "
+                "lateness us |", "|---|---|---|"]
+        for a, v in c["per_rank"].items():
+            out.append(f"| {a} | {v['start_static_late_launches']} / {f(v['start_static_ms_per_step'])} / "
+                       f"{f(v['start_mean_lateness_us'], 1)} | {v['end_static_late_launches']} / "
+                       f"{f(v['end_static_ms_per_step'])} / {f(v['end_mean_lateness_us'], 1)} |")
+        has_load = any("load_busiest_over_mean" in L for L in c["launches"])
+        out += ["", f"{c['step_type']} / {c['collective']}, per launch (us per instance; late rank: the static late "
+                "rank and the share of instances it is the late one; static var: the static share of the lateness "
+                "variance):", "",
+                "| launch | layer | start wait / static / dynamic | start late rank (share) | end wait / static / dynamic "
+                "| end late rank (share) | end static var | start spread | end spread mean / p90 | last arriver's "
+                "duration |" + (" busiest / mean load |" if has_load else ""),
+                "|---|---|---|---|---|---|---|---|---|---|" + ("---|" if has_load else "")]
+        for L in c["launches"]:
+            s, e = L["start"], L["end"]
+            out.append(f"| {L['launch']} | {L['layer']} | {f(s['wait_us'], 1)} / {f(s['static_us'], 1)} / "
+                       f"{f(s['dynamic_us'], 1)} | {s['static_late_rank']} ({f(s['static_late_rank_is_late_share'], 2)}) | "
+                       f"{f(e['wait_us'], 1)} / {f(e['static_us'], 1)} / {f(e['dynamic_us'], 1)} | "
+                       f"{e['static_late_rank']} ({f(e['static_late_rank_is_late_share'], 2)}) | "
+                       f"{f(e['static_variance_share'], 2)} | {f(L['start_spread_us'], 1)} | {f(L['end_spread_us'], 1)} / "
+                       f"{f(L['end_spread_p90_us'], 1)} | {f(L['last_arriver_duration_us'], 1)} |"
+                       + (f" {f(L.get('load_busiest_over_mean'), 4)} |" if has_load else ""))
+        if c.get("load_fits"):
+            out += ["", "Fits on the placement's rank loads (" + LOAD_FIT_RULE + "):", "",
+                    "| fit | points | Pearson r (plane: R2) | us per unit | intercept us |", "|---|---|---|---|---|"]
+            for k, v in c["load_fits"].items():
+                if "us_per_unit" in v:
+                    out.append(f"| {k} | {v['points']} | {f(v['pearson'])} | {f(v['us_per_unit'], 1)} | "
+                               f"{f(v['intercept_us'], 1)} |")
+                else:
+                    out.append(f"| {k} | {v['points']} | {f(v['r2'])} | {f(v['us_per_load_excess'], 1)} per load excess, "
+                               f"{f(v['us_per_hottest_over_mean'], 1)} per hottest over mean | {f(v['intercept_us'], 1)} |")
+    return out
+
+
+LOAD_FIT_RULE = ("load fits: x is a rank's routes over the layer's mean rank routes minus 1 (load excess) or its hottest "
+                 "expert's routes over the mean rank routes, under the placement the loads were weighed on; y the "
+                 "rank's mean end lateness at the layer's launch, or the launch's end wait or last arriver's duration "
+                 "against the layer's busiest excess or hottest expert; least squares")
+
+
+STATIC_PREDICT_RULE = ("static prediction (a prediction, not a measurement): the plane fit of the measured placement's "
+                       "(launch, rank) end lateness on load excess and hottest expert, applied to another placement's "
+                       "rank loads of the same layers; per launch the predicted static wait is the predicted lateness's "
+                       "max over the ranks minus its mean; the predicted end static part is the measured end static part "
+                       "times the predicted static wait summed over the launches over the same sum under the measured "
+                       "placement; the end wait is predicted as that plus the measured dynamic part (unchanged)")
+
+
+def static_predict(sd, label, loads, launch_layers=False):
+    """--skew-static-predict: STATIC_PREDICT_RULE for every (step type, collective) of static_dynamic with a plane fit:
+    per launch the predicted static wait under the measured placement's loads (sd's own, kept per launch as
+    load_x) and under loads ({layer: dict(loads, hottest)}); the totals as ms per rank-step."""
+    out = []
+    for c in sd["collectives"]:
+        pl = (c.get("load_fits") or {}).get("end_lateness_us_vs_load_excess_and_hottest")
+        if not pl:
+            continue
+        a, b, k = pl["intercept_us"], pl["us_per_load_excess"], pl["us_per_hottest_over_mean"]
+        nsteps = c["steps"]
+        base = new = 0.0
+        rows = []
+        for L in c["launches"]:
+            if "load_x" not in L:
+                continue
+            lay = L["launch"] if launch_layers else L["layer"]
+            lx = loads.get(lay)
+            if not lx or not lx.get("hottest"):
+                continue
+            lm = sum(lx["loads"]) / len(lx["loads"])
+            pred = [a + b * (x / lm - 1) + k * h / lm for x, h in zip(lx["loads"], lx["hottest"])]
+            fit = [a + b * x1 + k * x2 for x1, x2 in L["load_x"]]
+            sw = lambda v: max(v) - sum(v) / len(v)
+            w = L["instances"] / nsteps / 1e3
+            base += sw(fit) * w
+            new += sw(pred) * w
+            rows.append(dict(launch=L["launch"], layer=L["layer"], fit_static_wait_us=sw(fit),
+                             predicted_static_wait_us=sw(pred), measured_end_static_us=L["end"]["static_us"]))
+        m = c["ms_per_rank_step"]
+        ratio = new / base if base else None
+        out.append(dict(label=label, step_type=c["step_type"], collective=c["collective"], launches=len(rows),
+                        fit_static_wait_ms=base, predicted_static_wait_ms=new,
+                        measured_end_static_ms=m.get("end_static_ms"), measured_end_dynamic_ms=m.get("end_dynamic_ms"),
+                        measured_end_wait_ms=m.get("end_wait_ms"),
+                        predicted_end_static_ms=None if ratio is None else m.get("end_static_ms", 0.0) * ratio,
+                        predicted_end_wait_ms=None if ratio is None else
+                        m.get("end_static_ms", 0.0) * ratio + m.get("end_dynamic_ms", 0.0),
+                        per_launch=rows))
+    return out
+
+
+def static_predict_markdown(preds):
+    """Markdown of static_predict's results."""
+    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
+    out = ["Predicted end lateness under other placements (" + STATIC_PREDICT_RULE + "), ms per rank-step:", "",
+           "| placement | step type | collective | launches | fit static wait, measured placement | predicted static "
+           "wait | measured end static / dynamic / wait | predicted end static | predicted end wait |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for p in preds:
+        out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} | {f(p['fit_static_wait_ms'])} | "
+                   f"{f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} / {f(p['measured_end_dynamic_ms'])} "
+                   f"/ {f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
+    return out
+
+
+def load_rank_loads(path, key="decode"):
+    """--skew-static-loads: {layer: dict(loads=[routes of rank 0..R-1], hottest=[routes of each rank's hottest expert]
+    or None)} from tokenspeed expert-placement --json (its rows, or step_kinds[key].rows; key "total" takes the rows:
+    rank_loads_after and rank_hottest_after, the placement weighed) or from a JSON {layer: [loads]}."""
+    doc = json.load(open(path))
+    if "rows" not in doc and "step_kinds" not in doc:
+        return {int(k): dict(loads=v, hottest=None) for k, v in doc.items()}
+    rows = doc["rows"] if key == "total" else doc["step_kinds"][key]["rows"]
+    if not rows or "rank_loads_after" not in rows[0]:
+        raise ValueError(f"{path}: its rows carry no rank_loads_after (an expert-placement --json with per-rank loads)")
+    return {int(r["layer"]): dict(loads=r["rank_loads_after"], hottest=r.get("rank_hottest_after")) for r in rows}
+
+
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
-                    verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False):
+                    verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False, static_split=False, loads=None,
+                    launch_layers=False):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
     collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
@@ -1714,7 +2002,11 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     rows_spread (--skew-rows) adds rows_spread (_rows_spread_summary): per default-type step the ranks' traced decode requests
     (and, with rounds_log, their contexts: #running-req x avg_seq_len of the joined Decode line) against the first
     collective's arrival wait and the late rank's extra pre-segment time in SKEW_CAUSE_C's parts (cause C's per-step
-    form), which rank is late and how often the same rank stays late or holds the most requests."""
+    form), which rank is late and how often the same rank stays late or holds the most requests.
+    static_split (--skew-static) adds static_dynamic (_static_dynamic_summary, STATIC_DYNAMIC_RULE): per launch the
+    ranks' start and end lateness split into a static part (each rank's mean lateness at that launch, what a static
+    placement can remove) and a dynamic part, the start and end spread and the last arriver's duration; loads (with
+    it: {layer: [per-rank load]}) fits them on the placement's rank loads."""
     agents = load_rocprof(paths)
     # pass 1, typed_steps: every rank's windows and steps, parted and typed, jointly over the ranks by the parts file
     typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
@@ -1756,6 +2048,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     lateness = defaultdict(lambda: defaultdict(list))   # (type, coll) -> (wi, ref step) -> [(agent, S - mean S)]
     log_check, kind_check = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
     rowstep = {}   # --skew-rows: (window, reference step) -> the first collective's per-step sums
+    sdi = {}   # --skew-static: (type, collective) -> launch -> dict(layer, group, rows=[(S, E, late agent)])
     for wi, d in sorted(per.items()):
         ags = sorted(d)
         if len(ags) < 2:
@@ -1894,6 +2187,9 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                         rs["cn"] += 1
                         rs["c"] += sum(seg[late]["parts"].get(p_, 0.0) - mean(lambda a: seg[a]["parts"].get(p_, 0.0))
                                        for p_ in SKEW_CAUSE_C)
+                if static_split:
+                    sdi.setdefault((t, name), {}).setdefault(c["occ"], dict(layer=c["layer"], group=grp, rows=[]))[
+                        "rows"].append((S, E, late))
                 ms = mean(lambda a: S[a])
                 lateness[(t, name, grp)][(wi, c["step"])].append({a: S[a] - ms for a in ags})
                 sd = stepdur[(t, name, grp, wi, c["step"])]
@@ -2051,6 +2347,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                                for (t, name, grp), v in sorted(pads.items())], pad_ladder=sorted(pad_ladder))
     if rows_spread:   # only then: a result without --skew-rows stays the one it was, key for key
         res["rows_spread"] = _rows_spread_summary(rowstep, per, tdefault, colls[0][0])
+    if static_split:   # only then: a result without --skew-static stays the one it was, key for key
+        res["static_dynamic"] = _static_dynamic_summary(sdi, steps_seen, loads, ranks, launch_layers)
     res.update(agents={a: ranks.get(a) for a in names},
                log_lag=log_lag if lines is not None else None,
                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
@@ -4835,6 +5133,24 @@ def main():
                          "first collective's arrival wait and cause C (rows_spread: the most-rows rank's extra rows, "
                          "C's cost per row and per 1k context tokens, by bins, persistence of the late and most-loaded "
                          "rank, per rank)")
+    ap.add_argument("--skew-static", action="store_true",
+                    help="--collective-skew: also static_dynamic (STATIC_DYNAMIC_RULE): per launch each rank's start "
+                         "and end lateness split into the static part (its mean lateness at that launch: what a static "
+                         "placement can remove) and the dynamic part, the start and end spread, the last arriver's "
+                         "duration; per rank, per layer group and summed as ms per rank-step")
+    ap.add_argument("--skew-static-loads", metavar="JSON",
+                    help="--skew-static: per-layer rank loads (tokenspeed expert-placement --json with rank_loads_after, "
+                         "or {layer: [loads]}): per launch the busiest rank load over the mean, and fits of the end "
+                         "lateness on the rank loads")
+    ap.add_argument("--skew-static-predict", action="append", default=[], metavar="LABEL=JSON",
+                    help="--skew-static-loads: also predict the end lateness's static wait under another placement's "
+                         "rank loads (an expert-placement --json of the same layers; STATIC_PREDICT_RULE; repeatable)")
+    ap.add_argument("--skew-static-launch-layers", action="store_true",
+                    help="--skew-static-loads: a launch's layer is its index in the step (vLLM's parts file books no "
+                         "layer; its step runs one fused launch a MoE layer, in order)")
+    ap.add_argument("--skew-static-load-kind", default="decode",
+                    help="--skew-static-loads: the expert-placement step kind whose rows to read (decode, prefill, or "
+                         "total for the rows of every step)")
     ap.add_argument("--skew-shares", metavar="TYPE=SHARE,...",
                     help="--collective-skew (or --skew-in): also split Petit's peer wait into causes A-D "
                     "(skew_cause_split: expert-load imbalance, the prefill indexer's position, uneven decode rows, host "
@@ -5087,10 +5403,22 @@ def main():
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
                               chunk=a.chunk,
                               pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None,
-                              rows_spread=a.skew_rows)
+                              rows_spread=a.skew_rows, static_split=a.skew_static,
+                              loads=load_rank_loads(a.skew_static_loads, a.skew_static_load_kind)
+                              if a.skew_static_loads else None, launch_layers=a.skew_static_launch_layers)
         out = skew_markdown(res)
         if a.skew_rows:
             out += [""] + rows_spread_markdown(res["rows_spread"])
+        if a.skew_static:
+            out += [""] + static_dynamic_markdown(res["static_dynamic"])
+            if a.skew_static_predict:
+                res["static_dynamic"]["predictions"] = []
+                for lp in a.skew_static_predict:
+                    lab, path = lp.split("=", 1)
+                    res["static_dynamic"]["predictions"] += static_predict(
+                        res["static_dynamic"], lab, load_rank_loads(path, a.skew_static_load_kind),
+                        a.skew_static_launch_layers)
+                out += [""] + static_predict_markdown(res["static_dynamic"]["predictions"])
         if a.pad_ladder:
             res["dp_padding_attribution"] = dp_padding_attribution(res)
             out += [""] + dp_padding_markdown(res) + [""] + dp_padding_attribution_markdown(res["dp_padding_attribution"])
