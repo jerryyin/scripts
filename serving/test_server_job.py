@@ -245,6 +245,19 @@ class StallStop(_Case):
         addresses = re.findall(r"x/16xw (0x[0-9a-f]+)", reads[0])
         self.assertEqual([int(a, 16) for a in addresses], [BASE + ((READ + i) % SLOTS) * 64 for i in range(8)])
         self.assertIn("amdgpu 0000:05:00.0: kernel log line", (stall / "kernel-log.txt").read_text())
+        # without SERVER_JOB_STALL_WAVES=1 the listing does not ask for every resident wave
+        listings = [c for c in self.calls.read_text().splitlines() if "info dispatches" in c]
+        self.assertEqual(len(listings), 3)
+        self.assertFalse(any("info threads" in c for c in listings), listings)
+
+    def test_waves_adds_every_resident_wave(self):
+        # SERVER_JOB_STALL_WAVES=1: each rank's listing also runs `info threads` (each wave's kernel+offset)
+        self.env.update(SERVER_JOB_STALL_WAVES="1")
+        self.stalled()
+        listings = [c for c in self.calls.read_text().splitlines() if "info dispatches" in c]
+        self.assertEqual(len(listings), 3)
+        for c in listings:
+            self.assertTrue(c.endswith("-ex info agents -ex info queues -ex info dispatches -ex info threads"), c)
 
     def test_stop_signals_every_rank_and_waits_before_killing(self):
         stall, events, pids = self.stalled()
