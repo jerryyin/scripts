@@ -205,6 +205,70 @@ def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
     assert petit_layer.routing_label({"routing": "skew"}) == "skew" and petit_layer.routing_label({}) == "test"
 
 
+def test_counts_routing_takes_a_replica_per_route_under_redundant_experts(tmp_path) -> None:
+    """A plan with redundant experts (10 slots for 8 experts over 2 ranks): placement_row reads a layer and its
+    experts; replica_router maps each drawn route to a slot holding its expert by TokenSpeed's own functions (here
+    stand-ins with their contracts): hash calls dispatch_topk_ids_hashed's tensor form with the salt of
+    (layer, rank) on the expert's replica table; static takes the rank's slot of the static map."""
+    torch = pytest.importorskip("torch")
+    # Rank 0 holds slots 0-4, rank 1 slots 5-9; expert 2 in slots 2 and 7, expert 5 in slots 4 and 5.
+    row = torch.tensor([0, 1, 2, 3, 5, 5, 4, 2, 6, 7])
+    torch.save({"physical_to_logical_map": torch.stack([torch.arange(10) % 8, row])}, tmp_path / "r.pt")
+    got, experts = petit_layer.placement_row(str(tmp_path / "r.pt"), 1, 10)
+    assert experts == 8 and torch.equal(got, row)
+    with pytest.raises(ValueError, match="has no layer 2 of 10 slots"):
+        petit_layer.placement_row(str(tmp_path / "r.pt"), 2, 10)
+    with pytest.raises(ValueError, match="needs a --profile with its slot count"):
+        petit_layer.placement_row(str(tmp_path / "r.pt"), 1, 8)
+    torch.save({"physical_to_logical_map": torch.tensor([[0, 0, 1, 3]])}, tmp_path / "gap.pt")
+    with pytest.raises(ValueError, match="does not place each of its 4 experts"):
+        petit_layer.placement_row(str(tmp_path / "gap.pt"), 0, 4)
+    calls = []
+
+    class Dispatch:
+        def __init__(self, replicas, num_replicas):
+            assert replicas.dtype == num_replicas.dtype == torch.int32
+            self.replicas, self.num_replicas = replicas, num_replicas
+
+    def hashed(ids, tables, salt, *, tensor_ops):
+        # a stand-in per-route choice: replica (flat index + salt) % count
+        calls.append((salt, tensor_ops, ids.dtype))
+        index = torch.arange(ids.numel()).view(ids.shape)
+        col = (index + salt) % tables.num_replicas.long()[ids.long()]
+        return tables.replicas.long()[ids.long(), col].to(ids.dtype)
+
+    def static_map(*, logical_to_all_physical_map, num_physical_experts, ep_rank_nodes, ep_rank):
+        assert num_physical_experts == 10 and ep_rank_nodes == (0, 0)
+        table = logical_to_all_physical_map[0].long()
+        own = [next((int(p) for p in r if p >= 0 and p // 5 == ep_rank), int(r[0])) for r in table]
+        return torch.tensor([own], dtype=torch.int32)
+
+    ops = {"ExpertDispatch": Dispatch, "dispatch_topk_ids_hashed": hashed,
+           "replica_hash_salt": lambda layer, rank: 100 * layer + rank,
+           "compute_logical_to_rank_dispatch_physical_map": static_map}
+    ids = torch.tensor([[2, 5], [5, 2], [2, 0], [5, 1]])
+    for rank in (0, 1):
+        slots = petit_layer.replica_router(row, 8, "hash", 3, rank, 2, ops)(ids)
+        assert calls[-1] == (300 + rank, True, torch.int32) and slots.dtype == torch.int64
+        assert torch.equal(row[slots], ids)
+        assert set(slots[ids == 2].tolist()) == {2, 7} and set(slots[ids == 5].tolist()) == {4, 5}
+        static = petit_layer.replica_router(row, 8, "static", 3, rank, 2, ops)(ids)
+        assert torch.equal(row[static], ids)
+        assert static[ids == 2].unique().tolist() == [(2, 7)[rank]]
+    with pytest.raises(ValueError, match="one of"):
+        petit_layer.replica_router(row, 8, "random", 3, 0, 2, ops)
+    base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
+    a = petit_layer.parse_args(base + ["--routing", "counts", "--counts", str(tmp_path), "--count-layer", "1",
+                                       "--placement", str(tmp_path / "r.pt"), "--replica-dispatch", "static"])
+    assert a.replica_dispatch == "static"
+    assert petit_layer.parse_args(base + ["--routing", "counts", "--counts", str(tmp_path), "--count-layer", "1",
+                                          "--placement", "p.pt"]).replica_dispatch == "hash"
+    for bad in (["--replica-dispatch", "static"], ["--routing", "counts", "--counts", "x", "--count-layer", "0",
+                                                   "--placement", "p.pt", "--replica-dispatch", "route"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(base + bad)
+
+
 def test_counts_routing_draws_one_step_kind_of_split_records(tmp_path) -> None:
     torch = pytest.importorskip("torch")
     base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
