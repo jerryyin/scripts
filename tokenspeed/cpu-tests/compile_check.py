@@ -11,6 +11,10 @@ resources and instruction mix per source region.
                                                  TOKENSPEED_PETIT_PIPELINED_DISPATCH, where the tree has it)
                            [--compute-inter N]   (the stage1 and stage2 kernels: Kernels(compute_inter=N) of
                                                  TOKENSPEED_PETIT_LOGICAL_INTER, where the tree has it)
+                           [--finish-combine]   (stage1_fused_combine: Kernels(finish_combine=True) of
+                                                 TOKENSPEED_PETIT_FUSED_COMBINE=2, where the tree has it)
+                           [--zero-filler]   (combine and stage1_fused_combine: Kernels(zero_filler=True) of
+                                              TOKENSPEED_PETIT_COMBINE_ZERO_FILLER, where the tree has it)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -190,7 +194,8 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
-                   pipelined_dispatch: bool = False, compute_inter: int = 0):
+                   pipelined_dispatch: bool = False, compute_inter: int = 0, finish_combine: bool = False,
+                   zero_filler: bool = False):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -230,6 +235,12 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         if "compute_inter" not in inspect.signature(adapter.Kernels).parameters:
             raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_LOGICAL_INTER (Kernels(compute_inter=))")
         variant = {**variant, "compute_inter": compute_inter}
+    for flag, on, switch in (("finish_combine", finish_combine, "TOKENSPEED_PETIT_FUSED_COMBINE=2"),
+                             ("zero_filler", zero_filler, "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER")):
+        if on:  # the fused combine's finish handoff / the combine's filler zeroing, where Kernels takes it
+            if flag not in inspect.signature(adapter.Kernels).parameters:
+                raise SystemExit(f"{ts_src} has no {switch} (Kernels({flag}=))")
+            variant = {**variant, flag: True}
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
@@ -265,7 +276,7 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         k = K.MegaMoECombineResidual.warmup(bf(4, hidden), 4, hidden, bf(4, hidden), hidden, u8(64), 0, comb,
                                             num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     else:
-        _, _, comb = adapter.Kernels(True, False, False, True)
+        _, _, comb = adapter.Kernels(True, False, False, True, **variant)
         k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live(K.MegaMoECombine), comb,
                                     num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
     asm = k.asm["amdgcn"]
@@ -274,6 +285,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}),
                  **({"pipelined_dispatch": True} if pipelined_dispatch else {}),
                  **({"compute_inter": compute_inter} if compute_inter else {}),
+                 **({"finish_combine": True} if finish_combine else {}),
+                 **({"zero_filler": True} if zero_filler else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -670,6 +683,12 @@ def main(argv=None) -> int:
     c.add_argument("--compute-inter", type=int, default=None, metavar="N",
                    help="the stage1 and stage2 kernels: TOKENSPEED_PETIT_LOGICAL_INTER's stage 1 and 2 computing "
                    "only N intermediate columns (Kernels(compute_inter=N), where the tree has it)")
+    c.add_argument("--finish-combine", action="store_true",
+                   help="stage1_fused_combine: the fused combine's finish handoff of "
+                   "TOKENSPEED_PETIT_FUSED_COMBINE=2 (Kernels(finish_combine=True), where the tree has it)")
+    c.add_argument("--zero-filler", action="store_true",
+                   help="combine and stage1_fused_combine: the combine's filler-row zeroing of "
+                   "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER (Kernels(zero_filler=True), where the tree has it)")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -782,6 +801,10 @@ def main(argv=None) -> int:
         ap.error(f"--compute-inter applies to the stage1 and stage2 kernels only, not {a.kernel}")
     if a.compute_inter is not None and (a.compute_inter < 512 or a.compute_inter % 256):
         ap.error("--compute-inter must be a multiple of 256, at least 512")
+    if a.finish_combine and a.kernel != "stage1_fused_combine":
+        ap.error(f"--finish-combine applies to stage1_fused_combine only, not {a.kernel}")
+    if a.zero_filler and a.kernel not in ("combine", "stage1_fused_combine"):
+        ap.error(f"--zero-filler applies to combine and stage1_fused_combine only, not {a.kernel}")
     os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
     selected = ({"rows": a.rows or 768, "heads": a.heads or 64, "rope": not a.no_rope, "has_global": not a.swa_only,
                  **{k: getattr(a, k) for k in SELECTED_SWITCHES}} if a.kernel == "dsv41_selected" else None)
@@ -792,7 +815,9 @@ def main(argv=None) -> int:
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without it keeps compile_kernel's earlier signature
                                **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}),
-                               **({"compute_inter": a.compute_inter} if a.compute_inter else {}))
+                               **({"compute_inter": a.compute_inter} if a.compute_inter else {}),
+                               **({"finish_combine": True} if a.finish_combine else {}),
+                               **({"zero_filler": True} if a.zero_filler else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
