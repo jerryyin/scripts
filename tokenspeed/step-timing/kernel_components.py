@@ -118,7 +118,10 @@ together on every rank, so the shortest of the ranks' paired launches is the tra
 slowest rank (split_collective_wait); a launch of the parts file's "collective_per_rank_end" symbols ends per rank
 (Gluon Petit's fused MegaMoEStage12 ends after the rank's own stage two), so its peer wait is its arrival wait (the
 last paired start minus its own) and the rest stays in its own part (PER_RANK_END_RULE; --collective-skew books it the
-same way). --clock-offset S (CLOCK_REALTIME minus the trace clock,
+same way). A trace lacking some DP ranks' kernel traces (the rounds log names more DP ranks than the trace has
+agents) credits only the traced ranks' work: each window's AgentX tokens times the traced ranks' share of the Decode
+lines' committed tokens, and their computed prefill tokens (TRACED_RANKS_RULE; agents map to DP ranks by --agent-ranks,
+else in sorted order). --clock-offset S (CLOCK_REALTIME minus the trace clock,
 rocprofv3's boot-time ns) places each window in UTC; --aiperf PROFILE_EXPORT_JSONL adds the AgentX output tokens of
 each window (every record's output tokens spread evenly over its first-token-to-end span; its phase named) and
 --rounds-log TS_SERVER_LOG the TokenSpeed rounds logged inside it (batch_log.py: Prefill/Mix/Decode lines per rank,
@@ -2157,6 +2160,32 @@ def skew_markdown(res):
     return out
 
 
+TRACED_RANKS_RULE = ("traced ranks: when the rounds log has DP ranks whose kernel traces are missing, each window's AgentX "
+                     "output tokens are scaled by the traced DP ranks' share of the Decode lines' committed tokens "
+                     "(decode_generated_tokens) and the computed prefill tokens are the traced DP ranks' only; agents "
+                     "map to DP ranks by the reduction's agent_ranks (--agent-ranks), else in sorted order")
+
+
+def _traced_dp_ranks(res, sel):
+    """The DP ranks (rounds keys, strings) whose kernel traces the windows sel hold, when the rounds log names DP ranks
+    that are not traced (TRACED_RANKS_RULE); None when every logged DP rank is traced or no rounds were read."""
+    logged = {str(q) for w in sel for q in (w.get("rounds") or {})}
+    if not logged:
+        return None
+    amap = res.get("agent_ranks") or {a: i for i, a in enumerate(sorted({w["agent"] for w in res.get("windows") or sel}))}
+    traced = {str(amap[w["agent"]]) for w in sel if w["agent"] in amap}
+    return None if logged <= traced else traced & logged
+
+
+def _traced_decode_share(rounds, traced):
+    """The traced DP ranks' share of a window's Decode-line committed tokens (TRACED_RANKS_RULE); by rank count when
+    the window's Decode lines committed none."""
+    tot = sum((r.get("decode_generated_tokens") or 0.0) for r in rounds.values())
+    if tot > 0:
+        return sum((r.get("decode_generated_tokens") or 0.0) for q, r in rounds.items() if str(q) in traced) / tot
+    return len(traced & set(map(str, rounds))) / len(rounds) if rounds else 1.0
+
+
 def trace_aggregate(res, phase=None, windows=None):
     """Sums trace_windows' result over its windows (all ranks), optionally only those whose AgentX tokens all belong
     to `phase` (e.g. "profiling") or whose window_index is in `windows`: per step type and part the GPU time summed
@@ -2176,11 +2205,26 @@ def trace_aggregate(res, phase=None, windows=None):
         sel.append(w)
     tok, pre, seen = 0.0, 0.0, set()
     log = dict(generation_tokens=0.0, prompt_tokens_computed=0.0, spec_accepted=0, spec_drafted=0, span_s=0.0)
+    # TRACED_RANKS_RULE: a TokenSpeed trace that lacks some DP ranks' kernel traces (a rank whose rocprofv3 output was
+    # never written) credits only the traced ranks' work, so its GPU ms (the traced ranks') and its tokens cover the
+    # same ranks; with every rank traced nothing changes
+    first = sorted({x["agent"] for x in sel})[0] if sel else None
+    traced_dp = _traced_dp_ranks(res, sel)
+    rank_work = dict(raw_output_tokens=0.0, output_tokens=0.0, raw_prefill_tokens=0.0, prefill_tokens=0.0,
+                     traced=sorted(traced_dp, key=int) if traced_dp else None, windows={})
     for w in sel:
         if w["window_index"] in seen:
             continue
         seen.add(w["window_index"])
-        tok += (w.get("aiperf") or {}).get("output_tokens") or 0.0
+        wt = (w.get("aiperf") or {}).get("output_tokens") or 0.0
+        if traced_dp is not None:
+            fw = next((x for x in sel if x["window_index"] == w["window_index"] and x["agent"] == first), w)
+            share = _traced_decode_share(fw.get("rounds") or {}, traced_dp)
+            rank_work["windows"][str(w["window_index"])] = share
+            rank_work["raw_output_tokens"] += wt
+            wt *= share
+            rank_work["output_tokens"] += wt
+        tok += wt
         vs = (w.get("vllm_stats") or {}).get("all") or {}
         if vs.get("prompt_tokens_computed") is not None:
             pre += vs["prompt_tokens_computed"]
@@ -2193,6 +2237,11 @@ def trace_aggregate(res, phase=None, windows=None):
     for w in sel:  # TokenSpeed: each rank's rounds are its own (summed over ranks)
         for q, r in (w.get("rounds") or {}).items():
             if w["agent"] == sorted({x["agent"] for x in sel})[0]:
+                if traced_dp is not None:
+                    rank_work["raw_prefill_tokens"] += r.get("prefill_tokens_est") or 0.0
+                    if str(q) not in traced_dp:
+                        continue
+                    rank_work["prefill_tokens"] += r.get("prefill_tokens_est") or 0.0
                 pre += r.get("prefill_tokens_est") or 0.0
     by = {}
     syms = defaultdict(lambda: [0, 0.0])
@@ -2223,8 +2272,16 @@ def trace_aggregate(res, phase=None, windows=None):
                               window_medians=v["medians"]) for n, v in b["shape"].items()}
     trace_work = {n: sum(b["shape"].get(n, {}).get("sum", 0.0) for b in by.values())
                   for n in dict.fromkeys(n for b in by.values() for n in b["shape"])}
+    extra = {}
+    if traced_dp is not None:
+        rank_work["decode_share"] = (rank_work["output_tokens"] / rank_work["raw_output_tokens"]
+                                     if rank_work["raw_output_tokens"] else None)
+        rank_work["prefill_share"] = (rank_work["prefill_tokens"] / rank_work["raw_prefill_tokens"]
+                                      if rank_work["raw_prefill_tokens"] else None)
+        rank_work["rule"] = TRACED_RANKS_RULE
+        extra["traced_rank_work"] = rank_work
     return dict(windows=sorted(seen), ranks=agents, output_tokens=tok, prefill_tokens=pre, by_type=by,
-                log_work=log, trace_work=trace_work,
+                log_work=log, trace_work=trace_work, **extra,
                 symbols=[dict(step_type=t, part=pp, kernel=k, dispatches=n, total_ms=ms, us_per_dispatch=1e3 * ms / n)
                          for (t, pp, k), (n, ms) in sorted(syms.items(), key=lambda kv: -kv[1][1])])
 
@@ -4765,7 +4822,8 @@ def main():
                     "decode-only steps whose line's #running-req equals the trace's batch)")
     ap.add_argument("--chunk", type=int, help="--collective-skew --rounds-log: the server's chunked-prefill size; a "
                     "Prefill/Mix line with fewer #new-token ends its request's prefill (the log prefill position)")
-    ap.add_argument("--agent-ranks", help="--collective-skew --rounds-log: AGENT=DP_RANK,... (default: agents in sorted "
+    ap.add_argument("--agent-ranks", help="--collective-skew --rounds-log, and --trace's work when DP ranks lack "
+                    "kernel traces (TRACED_RANKS_RULE): AGENT=DP_RANK,... (default: agents in sorted "
                     "order are DP ranks 0, 1, ...)")
     ap.add_argument("--skew-json", help="--collective-skew: result JSON")
     ap.add_argument("--pad-ladder", help="--collective-skew: the decode graphs' capture sizes, comma-separated (the server "
@@ -5051,6 +5109,8 @@ def main():
                             a.rounds_log, a.top, a.vllm_log,
                             None if a.log_utc_offset is None else a.log_utc_offset * 3600,
                             copies=load_copies(a.copies) if a.copies else None)
+        if a.agent_ranks:  # TRACED_RANKS_RULE: kept with the reduction, so a re-aggregation maps agents alike
+            res["agent_ranks"] = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")}
         md_lines = []
         res["window_table"] = window_table(res)
         if a.aggregate_until_utc:
@@ -5079,6 +5139,14 @@ def main():
             else:
                 ag["attribution"] = trace_attribution(ag, output_tokens=ag["generated_tokens_trace"])
             md_lines = ["## aggregate", ""] + aggregate_markdown(res["aggregate"], 3 * a.top) + ["", "## windows"]
+            trw = ag.get("traced_rank_work")
+            if trw:
+                note = (f"traced ranks: DP {','.join(trw['traced'])} of the rounds log's; credited output tokens "
+                        f"{trw['output_tokens']:.0f} of {trw['raw_output_tokens']:.0f} (share {trw['decode_share']:.4f}), "
+                        f"computed prefill tokens {trw['prefill_tokens']:.0f} of {trw['raw_prefill_tokens']:.0f} "
+                        f"(share {trw['prefill_share']:.4f}) ({TRACED_RANKS_RULE})")
+                print(note, file=sys.stderr)
+                md_lines[2:2] = [note, ""]
         if a.trace_json:
             json.dump(res, open(a.trace_json, "w"), indent=1)
         md = "\n".join(md_lines + ["", "## window table", ""] + window_table_markdown(res["window_table"]) + [""]
