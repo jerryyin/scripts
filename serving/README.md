@@ -165,7 +165,7 @@ the process is gone).
 
 **Traced stop** (`TRACED_STOP_RULE`). A server under rocprofv3 (`TS_BIN` is `profiling/prof.sh` with `PROF_TRACE_OUT`,
 `emit-trace-jobs.sh`'s traced jobs; `stop --trace-dir DIR` for a manual stop) is stopped ranks first: every process
-of the group whose cmdline matches `--trace-rank-pattern` (`^tokenspeed::scheduler`) gets SIGINT alone, and the stop
+of the group whose cmdline matches `--trace-rank-pattern` (`(^|\s)tokenspeed::scheduler`: the process title, or the `--process-title` argument of TokenSpeed's host before it sets the title) gets SIGINT alone, and the stop
 waits until each has exited, at most `--trace-stop-wait-seconds` (120 s; 0: the group stop alone), before the group
 stop (SIGINT, SIGTERM, SIGKILL). rocprofv3 writes `DIR/<pid>_kernel_trace.csv` when the process finalizes, at its
 normal exit (with rocprofv3's signal handlers on also on SIGINT, SIGTERM, SIGQUIT or SIGABRT; the traced TokenSpeed

@@ -169,12 +169,31 @@ class TracedStopTest(unittest.TestCase):
             self.assertTrue((out / f"{pids[0]}_kernel_trace.csv").is_file())
             self.assertFalse((out / f"{pids[1]}_kernel_trace.csv").exists())
 
+    def test_the_default_pattern_finds_a_title_or_a_process_title_argument(self) -> None:
+        pattern = self.m.TRACED_STOP_DEFAULTS["rank_pattern"]
+        sleep = "import time; time.sleep(30)"
+        spawn = ("import subprocess, sys, time\n"  # two more processes of its group, then a sleep
+                 f"for t in ('--process-title tokenspeed::scheduler_tp0_ep1_dp1', 'xtokenspeed::scheduler'):\n"
+                 f"    subprocess.Popen([{sys.executable!r}, '-c', {sleep!r}, *t.split()])\n"
+                 "time.sleep(30)\n")
+        first = subprocess.Popen(["tokenspeed::scheduler_tp0_ep0_dp0", "-c", spawn], executable=sys.executable,
+                                 start_new_session=True)
+        self.addCleanup(self.kill_group, first.pid)
+        deadline = time.monotonic() + 10
+        while len(self.m.group_processes(first.pid, ".")) < 3:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        found = self.m.group_processes(first.pid, pattern)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(found[0]["cmdline"].startswith("tokenspeed::scheduler_tp0_ep0_dp0"))
+        self.assertIn("--process-title tokenspeed::scheduler_tp0_ep1_dp1", found[1]["cmdline"])
+
     def test_settings_come_from_a_traced_runs_environment_only(self) -> None:
         run = argparse.Namespace(command="run", server_env=["TS_BIN=/x/profiling/prof.sh", "PROF_TRACE_OUT=/t/ktrace"])
         got = self.m.traced_stop_settings(run)
         self.assertEqual(got, {"trace_dir": "/t/ktrace", "wait_seconds": 120.0, "straggler_seconds": 60.0,
                                "straggler_signals": "TERM,INT", "straggler_interval": 10.0,
-                               "rank_pattern": r"^tokenspeed::scheduler"})
+                               "rank_pattern": r"(^|\s)tokenspeed::scheduler"})
         untraced = argparse.Namespace(command="run", server_env=["TS_BIN=/usr/local/bin/ts", "PROF_TRACE_OUT=/t/k"])
         self.assertIsNone(self.m.traced_stop_settings(untraced))
         off = argparse.Namespace(command="run", trace_stop_wait_seconds=0.0,

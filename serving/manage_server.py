@@ -108,7 +108,7 @@ owner of server start/stop and of the serving job. Its differences from that fil
   in the client's server_profile record and run.json server_profile; with --config they reach the emitted job.
 - Traced stop (TRACED_STOP_RULE): when the server runs under rocprofv3 (TS_BIN is profiling/prof.sh with
   PROF_TRACE_OUT, emit-trace-jobs.sh's traced jobs), run's stop and stop --trace-dir DIR first stop the ranks
-  (--trace-rank-pattern, default ^tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
+  (--trace-rank-pattern, default (^|\s)tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
   until each has exited, at most --trace-stop-wait-seconds (120), before the group stop above (SIGINT, SIGTERM,
   SIGKILL). rocprofv3 writes a rank's DIR/<pid>_kernel_trace.csv when that process finalizes: at its normal exit, or
   with rocprofv3's signal handlers on, on SIGINT, SIGTERM, SIGQUIT or SIGABRT; emit-trace-jobs.sh runs TokenSpeed
@@ -590,7 +590,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         traced_parser.add_argument(
             "--trace-rank-pattern",
             help="TRACED_STOP_RULE: regular expression on the cmdline of the group's processes that are ranks "
-            "(default ^tokenspeed::scheduler)",
+            "(default (^|\\s)tokenspeed::scheduler: the process title, or the --process-title argument of TokenSpeed's "
+            "host before it sets the title)",
         )
     guard = subparsers.add_parser(
         "guard", help="stop the started server at a deadline unless it is already gone"
@@ -1015,7 +1016,7 @@ TRACED_STOP_DEFAULTS = {
     "straggler_seconds": 60.0,
     "straggler_signals": "TERM,INT",
     "straggler_interval": 10.0,
-    "rank_pattern": r"^tokenspeed::scheduler",
+    "rank_pattern": r"(^|\s)tokenspeed::scheduler",
 }
 TRACED_STOP_POLL_SECONDS = 0.5
 
