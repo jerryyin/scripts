@@ -169,7 +169,9 @@ the static late rank and how often it is the late one, the start and end spread 
 layer group, per rank and as ms per rank-step; --skew-static-loads JSON (tokenspeed expert-placement --json with per-rank
 loads, --skew-static-load-kind) fits the end lateness on the placement's rank loads and hottest experts (LOAD_FIT_RULE),
 --skew-static-predict LABEL=JSON applies that fit to another placement (STATIC_PREDICT_RULE, a prediction;
---skew-static-hot-scale F scales its hottest-expert term; with --skew-in SKEW_JSON from a saved result), and
+--skew-static-hot-scale F scales its hottest-expert term; with --skew-in SKEW_JSON from a saved result;
+--skew-static-draft-loads JSON with --skew-static-predict-draft LABEL=JSON predicts the DSpark draft's launches too, from
+the draft's rank loads under the measured and the predicted draft placement), and
 --skew-static-launch-layers maps a launch to its layer by its index (vLLM). Without it the result is unchanged.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
@@ -1907,20 +1909,26 @@ STATIC_PREDICT_RULE = ("static prediction (a prediction, not a measurement): the
                        "the predicted static wait is the predicted lateness's max over the ranks minus its mean; the "
                        "launches with loads keep their measured end static part times the predicted static wait summed "
                        "over them over the same sum under the measured placement, the other launches (no loads: the "
-                       "step's draft layers) their measured static part; the end wait is predicted as that plus the "
-                       "measured dynamic part (unchanged)")
+                       "step's draft layers) their measured static part, or, given the draft's rank loads under the "
+                       "measured and the predicted draft placement, the same rule over the draft's launches alone (the "
+                       "k-th launch outside the target layers is draft layer k; the target layers' fit applied to the "
+                       "draft's loads); the end wait is predicted as that plus the measured dynamic part (unchanged)")
 STATIC_PREDICT_MIN_R2 = 0.3
 
 
-def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_ranks=None):
+def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_ranks=None, draft_loads=None,
+                   draft_measured=None):
     """--skew-static-predict: STATIC_PREDICT_RULE for every (step type, collective) of static_dynamic with a plane fit:
     per launch the predicted static wait under the measured placement's loads (sd's own, kept per launch as
     load_x) and under loads ({layer: dict(loads, hottest)}); the totals as ms per rank-step. hot_scale multiplies the
     fit's hottest-expert coefficient under the predicted placement only (a kernel that streams a hot expert's weights
     once per larger block). agent_ranks (the skew result's agents: agent -> rank of the loads) adds per launch whether
     the measured end static late rank holds the layer's hottest expert under the measured placement, and per collective
-    how many launches do and their share of the launches' measured end static part."""
+    how many launches do and their share of the launches' measured end static part. draft_loads and draft_measured
+    ({draft layer: dict(loads, hottest)} under the predicted and the measured draft placement) predict the draft's
+    launches (layer < 0, the k-th of them draft layer k) by the same rule apart from the target's: the draft_* keys."""
     out = []
+    with_draft = draft_loads is not None and draft_measured is not None
     for c in sd["collectives"]:
         pl = (c.get("load_fits") or {}).get("end_lateness_us_vs_load_excess_and_hottest")
         if not pl or pl.get("r2") is None or pl["r2"] < STATIC_PREDICT_MIN_R2:
@@ -1928,19 +1936,35 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_r
         a, b, k = pl["intercept_us"], pl["us_per_load_excess"], pl["us_per_hottest_over_mean"]
         nsteps = c["steps"]
         base = new = covered = hot_late_static = 0.0
-        hot_late = 0
+        base_d = new_d = covered_d = 0.0
+        hot_late = drafts = 0
         rows = []
+        plane = lambda lx, hs: [a + b * (x / (sum(lx["loads"]) / len(lx["loads"])) - 1)
+                                + hs * k * h / (sum(lx["loads"]) / len(lx["loads"]))
+                                for x, h in zip(lx["loads"], lx["hottest"])]
+        sw = lambda v: max(v) - sum(v) / len(v)
         for L in c["launches"]:
+            if with_draft and not launch_layers and L["layer"] is not None and L["layer"] < 0:
+                dk, drafts = drafts, drafts + 1
+                lm, lx = draft_measured.get(dk), draft_loads.get(dk)
+                if not (lm and lx and lm.get("hottest") and lx.get("hottest")):
+                    continue
+                fit, pred = plane(lm, 1.0), plane(lx, hot_scale)
+                w = L["instances"] / nsteps / 1e3
+                base_d += sw(fit) * w
+                new_d += sw(pred) * w
+                covered_d += L["end"]["static_us"] * w
+                rows.append(dict(launch=L["launch"], layer=L["layer"], draft_layer=dk, fit_static_wait_us=sw(fit),
+                                 predicted_static_wait_us=sw(pred), measured_end_static_us=L["end"]["static_us"]))
+                continue
             if "load_x" not in L:
                 continue
             lay = L["launch"] if launch_layers else L["layer"]
             lx = loads.get(lay)
             if not lx or not lx.get("hottest"):
                 continue
-            lm = sum(lx["loads"]) / len(lx["loads"])
-            pred = [a + b * (x / lm - 1) + hot_scale * k * h / lm for x, h in zip(lx["loads"], lx["hottest"])]
+            pred = plane(lx, hot_scale)
             fit = [a + b * x1 + k * x2 for x1, x2 in L["load_x"]]
-            sw = lambda v: max(v) - sum(v) / len(v)
             w = L["instances"] / nsteps / 1e3
             base += sw(fit) * w
             new += sw(pred) * w
@@ -1956,14 +1980,23 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_r
             rows.append(row)
         m = c["ms_per_rank_step"]
         ratio = new / base if base else None
+        ratio_d = new_d / base_d if base_d else None
         static = None if ratio is None else m.get("end_static_ms", 0.0) - covered + covered * ratio
-        out.append(dict(label=label, step_type=c["step_type"], collective=c["collective"], launches=len(rows),
+        if ratio_d is not None:
+            static = (m.get("end_static_ms", 0.0) - covered_d + covered_d * ratio_d if static is None
+                      else static - covered_d + covered_d * ratio_d)
+        out.append(dict(label=label, step_type=c["step_type"], collective=c["collective"],
+                        launches=sum("draft_layer" not in r for r in rows),
                         hot_scale=hot_scale, fit_r2=pl["r2"], fit_static_wait_ms=base, predicted_static_wait_ms=new,
                         measured_end_static_ms=m.get("end_static_ms"), measured_end_static_covered_ms=covered,
                         measured_end_dynamic_ms=m.get("end_dynamic_ms"), measured_end_wait_ms=m.get("end_wait_ms"),
                         predicted_end_static_ms=static,
                         predicted_end_wait_ms=None if static is None else static + m.get("end_dynamic_ms", 0.0),
                         per_launch=rows))
+        if with_draft:
+            out[-1].update(draft_launches=sum("draft_layer" in r for r in rows), draft_fit_static_wait_ms=base_d,
+                           draft_predicted_static_wait_ms=new_d, draft_measured_end_static_ms=covered_d,
+                           draft_predicted_end_static_ms=None if ratio_d is None else covered_d * ratio_d)
         if agent_ranks:
             out[-1].update(launches_late_rank_holds_hottest=hot_late,
                            static_share_late_rank_holds_hottest=hot_late_static / covered if covered else None)
@@ -1987,20 +2020,41 @@ def static_predict_markdown(preds):
                    f"{f(p['fit_static_wait_ms'])} | {f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} "
                    f"({f(p['measured_end_static_covered_ms'])}) / {f(p['measured_end_dynamic_ms'])} / "
                    f"{f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
-    return out + ([""] + hl if hl else [])
+    dl = [f"- {p['label']} / {p['step_type']} / {p['collective']}: the draft's {p['draft_launches']} launches, fit static "
+          f"wait {f(p['draft_fit_static_wait_ms'])} (measured draft placement) -> {f(p['draft_predicted_static_wait_ms'])}; "
+          f"measured end static {f(p['draft_measured_end_static_ms'])} -> predicted {f(p['draft_predicted_end_static_ms'])}"
+          for p in preds if "draft_launches" in p]
+    return out + ([""] + hl if hl else []) + (["", "The DSpark draft's launches (ms per rank-step):"] + dl if dl else [])
 
 
-def load_rank_loads(path, key="decode"):
+def _draft_predict_args(ap, a):
+    """--skew-static-predict-draft LABEL=JSON with --skew-static-draft-loads: per --skew-static-predict label, the
+    draft keywords of static_predict (none for a label without a draft placement)."""
+    drafts = dict(lp.split("=", 1) for lp in a.skew_static_predict_draft)
+    if drafts and not a.skew_static_draft_loads:
+        ap.error("--skew-static-predict-draft needs --skew-static-draft-loads (the measured draft placement's)")
+    if a.skew_static_draft_loads and not drafts:
+        ap.error("--skew-static-draft-loads: no --skew-static-predict-draft to predict")
+    unknown = set(drafts) - {lp.split("=", 1)[0] for lp in a.skew_static_predict}
+    if unknown:
+        ap.error(f"--skew-static-predict-draft {sorted(unknown)}: no --skew-static-predict of that label")
+    measured = load_rank_loads(a.skew_static_draft_loads, a.skew_static_load_kind, side="before") if drafts else None
+    return lambda lab: (dict(draft_loads=load_rank_loads(drafts[lab], a.skew_static_load_kind),
+                             draft_measured=measured) if lab in drafts else {})
+
+
+def load_rank_loads(path, key="decode", side="after"):
     """--skew-static-loads: {layer: dict(loads=[routes of rank 0..R-1], hottest=[routes of each rank's hottest expert]
     or None)} from tokenspeed expert-placement --json (its rows, or step_kinds[key].rows; key "total" takes the rows:
-    rank_loads_after and rank_hottest_after, the placement weighed) or from a JSON {layer: [loads]}."""
+    rank_loads_after and rank_hottest_after, the placement weighed; side "before": rank_loads_before and
+    rank_hottest_before, the placement the records were counted under) or from a JSON {layer: [loads]}."""
     doc = json.load(open(path))
     if "rows" not in doc and "step_kinds" not in doc:
         return {int(k): dict(loads=v, hottest=None) for k, v in doc.items()}
     rows = doc["rows"] if key == "total" else doc["step_kinds"][key]["rows"]
-    if not rows or "rank_loads_after" not in rows[0]:
-        raise ValueError(f"{path}: its rows carry no rank_loads_after (an expert-placement --json with per-rank loads)")
-    return {int(r["layer"]): dict(loads=r["rank_loads_after"], hottest=r.get("rank_hottest_after")) for r in rows}
+    if not rows or f"rank_loads_{side}" not in rows[0]:
+        raise ValueError(f"{path}: its rows carry no rank_loads_{side} (an expert-placement --json with per-rank loads)")
+    return {int(r["layer"]): dict(loads=r[f"rank_loads_{side}"], hottest=r.get(f"rank_hottest_{side}")) for r in rows}
 
 
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
@@ -5171,6 +5225,13 @@ def main():
     ap.add_argument("--skew-static-predict", action="append", default=[], metavar="LABEL=JSON",
                     help="--skew-static-loads: also predict the end lateness's static wait under another placement's "
                          "rank loads (an expert-placement --json of the same layers; STATIC_PREDICT_RULE; repeatable)")
+    ap.add_argument("--skew-static-draft-loads", metavar="JSON",
+                    help="--skew-static-predict: the DSpark draft's rank loads under the measured draft placement: the "
+                         "before side (the placement its records were counted under) of an expert-placement --json of "
+                         "the draft's *.draft-expert-load.pt records; with --skew-static-predict-draft")
+    ap.add_argument("--skew-static-predict-draft", action="append", default=[], metavar="LABEL=JSON",
+                    help="--skew-static-predict LABEL=...: also predict the draft's launches under this draft placement "
+                         "(an expert-placement --json of the draft's records, its after side; STATIC_PREDICT_RULE)")
     ap.add_argument("--skew-static-launch-layers", action="store_true",
                     help="--skew-static-loads: a launch's layer is its index in the step (vLLM's parts file books no "
                          "layer; its step runs one fused launch a MoE layer, in order)")
@@ -5388,10 +5449,11 @@ def main():
         if not sd:
             ap.error("--skew-static-predict: the --skew-in result has no static_dynamic (--skew-static)")
         preds = []
+        draft_kw = _draft_predict_args(ap, a)
         for lp in a.skew_static_predict:
             lab, path = lp.split("=", 1)
             preds += static_predict(sd, lab, load_rank_loads(path, a.skew_static_load_kind), a.skew_static_launch_layers,
-                                    a.skew_static_hot_scale, skew_doc.get("agents"))
+                                    a.skew_static_hot_scale, skew_doc.get("agents"), **draft_kw(lab))
         if a.skew_static_predict_json:
             with open(a.skew_static_predict_json, "w") as f:
                 json.dump(preds, f, indent=1)
@@ -5460,11 +5522,12 @@ def main():
             out += [""] + static_dynamic_markdown(res["static_dynamic"])
             if a.skew_static_predict:
                 res["static_dynamic"]["predictions"] = []
+                draft_kw = _draft_predict_args(ap, a)
                 for lp in a.skew_static_predict:
                     lab, path = lp.split("=", 1)
                     res["static_dynamic"]["predictions"] += static_predict(
                         res["static_dynamic"], lab, load_rank_loads(path, a.skew_static_load_kind),
-                        a.skew_static_launch_layers, a.skew_static_hot_scale, res.get("agents"))
+                        a.skew_static_launch_layers, a.skew_static_hot_scale, res.get("agents"), **draft_kw(lab))
                 out += [""] + static_predict_markdown(res["static_dynamic"]["predictions"])
         if a.pad_ladder:
             res["dp_padding_attribution"] = dp_padding_attribution(res)
