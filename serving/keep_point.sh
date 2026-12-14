@@ -31,6 +31,10 @@
 #                                                    kept point from them (check_start.py reads both)
 #   DEST/load-window/{verdict,window}.json           load-window admission verdict, and its samples
 #                                                    as samples.jsonl.gz (gzip -n)
+#   DEST/snapshot-<name>/{verdict,window}.json       each snapshot client's gpu_admission.py window (an hour's
+#                                                    snapshot-first and snapshot-last: the device's memory and
+#                                                    residents at the start and end of the measurement), its
+#                                                    samples as samples.jsonl.gz (gzip -n), when the run has them
 #   DEST/measure/<MEASURE>/                          measurement record and admission verdict files; the
 #                                                    window's admission/samples.jsonl as samples.jsonl.gz
 #                                                    (gzip -n), so `gpu_admission.py rejudge` can check
@@ -188,6 +192,15 @@ keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gz
   else echo "keep_point: absent (optional) $1/samples.jsonl" >&2; fi
 }
 keep_samples "$run/load-window" "$dest/load-window"
+# the snapshot clients' windows (manage_server.py's kind "snapshot", e.g. an hour's snapshot-first and
+# snapshot-last): only a run with those clients has them
+for d in "$run"/snapshot-*/; do
+  [ -d "$d" ] || continue
+  s=$(basename -- "$d")
+  mkdir -p "$dest/$s"
+  for f in verdict.json window.json abort.json; do [ ! -f "$d/$f" ] || cp -p "$d/$f" "$dest/$s/"; done
+  keep_samples "$d" "$dest/$s"
+done
 for m in "${clients[@]}"; do
   [ -d "$run/measure/$m" ] || continue
   (cd "$run/measure" && find "$m" -type f ! -path "$m/admission/samples.jsonl" -print0 \
