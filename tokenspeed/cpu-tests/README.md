@@ -126,7 +126,11 @@ kernels and tiles refuse the flag; tests `test_share_w2_applies_to_fused_m64w8_k
 pipelined dispatch's producers pushing their lists back to back as `TOKENSPEED_PETIT_PUSH_LISTS_AHEAD` does
 (`Kernels(lists_ahead=True)`; a tree without the keyword is refused, and the other kernels and a stage 1 without
 `--pipelined-dispatch` refuse the flag; tests `test_lists_ahead_applies_to_pipelined_stage1_kernels_only`,
-`test_lists_ahead_compiles_on_the_tree_given`), each
+`test_lists_ahead_compiles_on_the_tree_given`), and `stage1_fused_combine --finish-combine` with
+`--combine-reducers R`, the finish handoff's CTAs from R up leaving after their stage-two tickets and R CTAs waiting and
+reducing as `TOKENSPEED_PETIT_COMBINE_REDUCERS` does (`Kernels(combine_reducers=R)`; a tree without the keyword is
+refused, and the other kernels and a fused combine without `--finish-combine` refuse the flag; tests
+`test_combine_reducers_applies_to_the_finish_handoff_only`, `test_combine_reducers_compiles_on_the_tree_given`), each
 printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
