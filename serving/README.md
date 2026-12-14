@@ -163,6 +163,20 @@ none of the group's KFD processes (attributed by DRM VRAM before the stop) holds
 recorded in `server.json` / the stop result as `vram_release` (KFD frees a stopped rank's VRAM a few seconds after
 the process is gone).
 
+**Traced stop** (`TRACED_STOP_RULE`). A server under rocprofv3 (`TS_BIN` is `profiling/prof.sh` with `PROF_TRACE_OUT`,
+`emit-trace-jobs.sh`'s traced jobs; `stop --trace-dir DIR` for a manual stop) is stopped ranks first: every process
+of the group whose cmdline matches `--trace-rank-pattern` (`(^|\s)tokenspeed::scheduler`: the process title, or the `--process-title` argument of TokenSpeed's host before it sets the title) gets SIGINT alone, and the stop
+waits until each has exited, at most `--trace-stop-wait-seconds` (120 s; 0: the group stop alone), before the group
+stop (SIGINT, SIGTERM, SIGKILL). rocprofv3 writes `DIR/<pid>_kernel_trace.csv` when the process finalizes, at its
+normal exit (with rocprofv3's signal handlers on also on SIGINT, SIGTERM, SIGQUIT or SIGABRT; the traced TokenSpeed
+jobs run with `--disable-signal-handlers true`). A group SIGINT also reached TokenSpeed's launcher, which SIGKILLs the
+schedulers still running 30 s later, and with them their traces (r6-trace lost DP 7's so). A rank still alive
+without its trace file `--trace-straggler-seconds` (60) after its SIGINT gets `--trace-straggler-signals` (`TERM,INT`)
+one by one, `--trace-straggler-interval` (10) s apart. The stop result's `traced_stop` (in `run.json`'s `stop`)
+records per rank its pid, cmdline, seconds to exit, signals and whether its trace file was written. Tests
+`test_manage_server_traced_stop.py` (a stand-in launcher with TokenSpeed's 3 s backstop and stand-in ranks that
+write their trace when they finalize).
+
 A TokenSpeed job (amd-tracking's serving configurations, e.g. `agentic-dp2tp2-fp8-mixed-gate10-16.json`, with
 amd-tracking's recipes, the default `--recipe-root`) exports `SMG_ZMQ_SOCKET_DIR=${TMPDIR:-/tmp}/smg-zmq-<server port>`
 (TokenSpeed's and the SMG gateway's IPC sockets; their default `/tmp/smg-zmq-<uid>` is shared by every job of the

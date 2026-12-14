@@ -106,6 +106,19 @@ owner of server start/stop and of the serving job. Its differences from that fil
   with RECIPE_EXPERT_LOAD_RECORD=on records the expert load over a real AgentX hour. The calls are
   serving/server_profile.py's (step_proxy.py drive --profile-activities posts the same); both calls and their times are
   in the client's server_profile record and run.json server_profile; with --config they reach the emitted job.
+- Traced stop (TRACED_STOP_RULE): when the server runs under rocprofv3 (TS_BIN is profiling/prof.sh with
+  PROF_TRACE_OUT, emit-trace-jobs.sh's traced jobs), run's stop and stop --trace-dir DIR first stop the ranks
+  (--trace-rank-pattern, default (^|\\s)tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
+  until each has exited, at most --trace-stop-wait-seconds (120), before the group stop above (SIGINT, SIGTERM,
+  SIGKILL). rocprofv3 writes a rank's DIR/<pid>_kernel_trace.csv when that process finalizes: at its normal exit, or
+  with rocprofv3's signal handlers on, on SIGINT, SIGTERM, SIGQUIT or SIGABRT; emit-trace-jobs.sh runs TokenSpeed
+  with --disable-signal-handlers true, so there only a normal exit writes it. A group SIGINT also reaches
+  TokenSpeed's launcher, which SIGKILLs the schedulers still running 30 s later (_SCHEDULER_EXIT_GRACE_S) and with
+  them their traces (r6-trace's DP 7): so the ranks get SIGINT alone, and each rank still alive without its trace
+  file --trace-straggler-seconds (60) later gets --trace-straggler-signals (TERM,INT) one by one,
+  --trace-straggler-interval (10) s apart. The stop result's traced_stop records per rank its pid, cmdline,
+  seconds to exit, signals and whether its trace file was written (exists and not empty); --trace-stop-wait-seconds
+  0 stops as before.
 """
 
 from __future__ import annotations
@@ -546,6 +559,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="after the group is gone, wait at most this long until no KFD process of our group holds VRAM on the "
         "server's GPUs (recorded as vram_release; 0: no wait)",
     )
+    stop.add_argument(
+        "--trace-dir",
+        type=Path,
+        help="TRACED_STOP_RULE: the server runs under rocprofv3 writing DIR/<pid>_kernel_trace.csv: stop its ranks "
+        "first and record per rank whether its trace was written (run finds it from PROF_TRACE_OUT)",
+    )
+    for traced_parser in (run, stop):
+        traced_parser.add_argument(
+            "--trace-stop-wait-seconds",
+            type=float,
+            help="TRACED_STOP_RULE: wait at most this long for every rank of a traced server to exit before the "
+            "group stop (default 120; 0: the group stop alone)",
+        )
+        traced_parser.add_argument(
+            "--trace-straggler-seconds",
+            type=float,
+            help="TRACED_STOP_RULE: a rank still alive without its trace file this long after its SIGINT gets the "
+            "straggler signals (default 60)",
+        )
+        traced_parser.add_argument(
+            "--trace-straggler-signals",
+            help="TRACED_STOP_RULE: the straggler signals, comma-separated names, sent one by one (default TERM,INT)",
+        )
+        traced_parser.add_argument(
+            "--trace-straggler-interval",
+            type=float,
+            help="TRACED_STOP_RULE: seconds between two straggler signals (default 10)",
+        )
+        traced_parser.add_argument(
+            "--trace-rank-pattern",
+            help="TRACED_STOP_RULE: regular expression on the cmdline of the group's processes that are ranks "
+            "(default (^|\\s)tokenspeed::scheduler: the process title, or the --process-title argument of TokenSpeed's "
+            "host before it sets the title)",
+        )
     guard = subparsers.add_parser(
         "guard", help="stop the started server at a deadline unless it is already gone"
     )
@@ -957,31 +1004,193 @@ def terminate_orphaned_process_group(state: dict[str, object], grace_seconds: fl
     terminate_started_process_group(process_group, grace_seconds)
 
 
-def terminate_process_group(state: dict[str, object], grace_seconds: float) -> None:
+TRACED_STOP_RULE = (
+    "traced stop: a server under rocprofv3 has its ranks (the group's processes whose cmdline matches the rank "
+    "pattern) stopped first with SIGINT, not the group, so TokenSpeed's launcher does not SIGKILL a slow rank 30 s "
+    "later; the stop waits until every rank has exited (rocprofv3 writes DIR/<pid>_kernel_trace.csv when the process "
+    "finalizes), at most the wait bound, and a rank still alive without its trace file after the straggler delay gets "
+    "the straggler signals one by one; then the group stop"
+)
+TRACED_STOP_DEFAULTS = {
+    "wait_seconds": 120.0,
+    "straggler_seconds": 60.0,
+    "straggler_signals": "TERM,INT",
+    "straggler_interval": 10.0,
+    "rank_pattern": r"(^|\s)tokenspeed::scheduler",
+}
+TRACED_STOP_POLL_SECONDS = 0.5
+
+
+def _proc_stat_fields(pid: int) -> list[str] | None:
+    """/proc/PID/stat's fields after the command name (state first, then ppid, pgrp, ...), None when gone."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    _, separator, suffix = raw.rpartition(") ")
+    return suffix.split() if separator else None
+
+
+def group_processes(process_group: int, pattern: str) -> list[dict[str, object]]:
+    """The live processes of PROCESS_GROUP whose cmdline (arguments joined by spaces, as pgrep -f reads it) matches
+    PATTERN, by pid."""
+    found = []
+    regex = re.compile(pattern)
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        fields = _proc_stat_fields(int(entry.name))
+        if not fields or fields[0] == "Z" or int(fields[2]) != process_group:
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if regex.search(cmdline):
+            found.append({"pid": int(entry.name), "cmdline": cmdline[:200]})
+    return sorted(found, key=lambda rank: rank["pid"])
+
+
+def _process_gone(pid: int) -> bool:
+    fields = _proc_stat_fields(pid)
+    return fields is None or fields[0] == "Z"
+
+
+def _trace_file(trace_dir: Path, pid: int) -> dict[str, object]:
+    path = trace_dir / f"{pid}_kernel_trace.csv"
+    size = path.stat().st_size if path.is_file() else None
+    return {"trace_file": str(path), "trace_bytes": size, "trace_written": bool(size)}
+
+
+def traced_stop_ranks(process_group: int, settings: dict[str, object]) -> dict[str, object]:
+    """TRACED_STOP_RULE: SIGINT to each rank of PROCESS_GROUP, wait until all have exited (at most wait_seconds),
+    the straggler signals to each rank still alive without its trace file; the per-rank record."""
+    trace_dir = Path(str(settings["trace_dir"]))
+    wait_seconds = float(settings["wait_seconds"])
+    straggler_seconds = float(settings["straggler_seconds"])
+    interval = float(settings["straggler_interval"])
+    names = [name.strip().upper().removeprefix("SIG") for name in str(settings["straggler_signals"]).split(",")
+             if name.strip()]
+    signals = [getattr(signal, f"SIG{name}") for name in names]
+    record: dict[str, object] = {
+        "rule": TRACED_STOP_RULE,
+        "trace_dir": str(trace_dir),
+        "rank_pattern": settings["rank_pattern"],
+        "wait_seconds": wait_seconds,
+        "straggler_seconds": straggler_seconds,
+        "straggler_signals": names,
+        "straggler_interval": interval,
+        "started_at": utc_now(),
+    }
+    ranks = group_processes(process_group, str(settings["rank_pattern"]))
+    if not ranks:
+        record.update(ranks=[], note="no process of the group matches the rank pattern", waited_seconds=0.0)
+        return record
+    start = time.monotonic()
+    for rank in ranks:
+        rank.update(signals=[{"signal": "INT", "after_seconds": 0.0}], exited_after_seconds=None)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(int(rank["pid"]), signal.SIGINT)
+    sent = 0
+    while True:
+        elapsed = time.monotonic() - start
+        for rank in ranks:
+            if rank["exited_after_seconds"] is None and _process_gone(int(rank["pid"])):
+                rank["exited_after_seconds"] = round(elapsed, 1)
+        alive = [rank for rank in ranks if rank["exited_after_seconds"] is None]
+        if not alive or elapsed >= wait_seconds:
+            break
+        if sent < len(signals) and elapsed >= straggler_seconds + sent * interval:
+            for rank in alive:
+                if _trace_file(trace_dir, int(rank["pid"]))["trace_written"]:
+                    continue  # rocprofv3 is writing it: the rank finalizes, it is no straggler
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(rank["pid"]), signals[sent])
+                rank["signals"].append({"signal": names[sent], "after_seconds": round(elapsed, 1)})
+            sent += 1
+        time.sleep(TRACED_STOP_POLL_SECONDS)
+    for rank in ranks:
+        rank.update(_trace_file(trace_dir, int(rank["pid"])))
+    record.update(
+        ranks=ranks,
+        waited_seconds=round(time.monotonic() - start, 1),
+        all_exited=all(rank["exited_after_seconds"] is not None for rank in ranks),
+        all_written=all(rank["trace_written"] for rank in ranks),
+        finished_at=utc_now(),
+    )
+    return record
+
+
+def traced_stop_settings(args: argparse.Namespace) -> dict[str, object] | None:
+    """TRACED_STOP_RULE's settings for run's or stop's ARGS: the trace directory (stop --trace-dir, else for run
+    PROF_TRACE_OUT of the server's environment when TS_BIN is profiling/prof.sh), the wait and straggler options;
+    None for an untraced server or --trace-stop-wait-seconds 0."""
+    trace_dir = getattr(args, "trace_dir", None)
+    if trace_dir is None and getattr(args, "command", None) == "run":
+        environment = server_environment(args)
+        if os.path.basename(environment.get("TS_BIN") or "") == "prof.sh" and environment.get("PROF_TRACE_OUT"):
+            trace_dir = environment["PROF_TRACE_OUT"]
+    wait_seconds = getattr(args, "trace_stop_wait_seconds", None)
+    wait_seconds = TRACED_STOP_DEFAULTS["wait_seconds"] if wait_seconds is None else wait_seconds
+    if not trace_dir or wait_seconds <= 0:
+        return None
+    settings = {"trace_dir": str(trace_dir), "wait_seconds": float(wait_seconds)}
+    for key in ("straggler_seconds", "straggler_signals", "straggler_interval", "rank_pattern"):
+        value = getattr(args, f"trace_{key}", None)
+        settings[key] = TRACED_STOP_DEFAULTS[key] if value is None else value
+    for name in str(settings["straggler_signals"]).split(","):
+        if name.strip() and not hasattr(signal, "SIG" + name.strip().upper().removeprefix("SIG")):
+            raise ValueError(f"--trace-straggler-signals: no signal {name!r}")
+    return settings
+
+
+def _traced_stop_or_none(args: argparse.Namespace) -> dict[str, object] | None:
+    """traced_stop_settings for run's final stop, which must stop the server whatever its options say: an option
+    main() did not check (run called as a function) stops it as an untraced server."""
+    try:
+        return traced_stop_settings(args)
+    except ValueError:
+        return None
+
+
+def terminate_process_group(
+    state: dict[str, object], grace_seconds: float, traced: dict[str, object] | None = None
+) -> dict[str, object] | None:
+    """Stop the recorded group: SIGINT, SIGTERM after grace_seconds, SIGKILL. With TRACED (traced_stop_settings),
+    first TRACED_STOP_RULE's rank stop, whose record is returned."""
     if not process_matches(state):
         terminate_orphaned_process_group(state, grace_seconds)
-        return
+        return None
+    traced_record = traced_stop_ranks(int(state["process_group"]), traced) if traced else None
+    if traced_record is not None:
+        # a launcher whose ranks all exited exits too (TokenSpeed's does): reap it when it is our child (run's
+        # server), so its zombie does not keep the group alive for the group stop below
+        _reap_child(int(state["pid"]))
+    if traced_record is not None and not process_matches(state):
+        terminate_orphaned_process_group(state, grace_seconds)
+        return traced_record
     process_group = int(state["process_group"])
     pid = int(state["pid"])
     os.killpg(process_group, signal.SIGINT)
     if wait_for_exit(pid, grace_seconds):
-        return
+        return traced_record
     if not process_matches(state):
-        return
+        return traced_record
     os.killpg(process_group, signal.SIGTERM)
     if wait_for_exit(pid, min(30.0, grace_seconds)) and wait_for_process_group_exit(
         process_group, 10.0
     ):
-        return
+        return traced_record
     # A server whose ranks are stuck in a device wait ignores SIGINT and SIGTERM.
     # Escalate to SIGKILL for exactly the recorded group; a group id stays in use
     # while any member lives, so it cannot have been recycled.
     try:
         os.killpg(process_group, signal.SIGKILL)
     except ProcessLookupError:
-        return
+        return traced_record
     if not wait_for_process_group_exit(process_group, 30.0):
         raise RuntimeError(f"server process group {process_group} did not stop")
+    return traced_record
 
 
 def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
@@ -1177,7 +1386,12 @@ def stop_server(args: argparse.Namespace) -> dict[str, object]:
         return result
     release_seconds = float(getattr(args, "vram_release_seconds", VRAM_RELEASE_SECONDS))
     own_kfd = own_kfd_vram(state) if release_seconds > 0 and process_matches(state) else None
-    terminate_process_group(state, args.grace_seconds)
+    traced = getattr(args, "traced_stop", None)
+    if traced is None and getattr(args, "trace_dir", None):
+        traced = traced_stop_settings(args)
+    traced_record = terminate_process_group(state, args.grace_seconds, traced)
+    if traced_record is not None:
+        result["traced_stop"] = traced_record
     state.update({"status": "stopped", "stop_reason": args.reason, "stopped_at": utc_now()})
     if own_kfd is not None:
         # KFD frees a stopped rank's VRAM a few seconds after the process is gone:
@@ -2854,6 +3068,7 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
                             grace_seconds=args.stop_grace_seconds,
                             reason=f"run {status}",
                             execute=True,
+                            traced_stop=_traced_stop_or_none(args),
                         )
                     )
                 except Exception as failure:  # noqa: BLE001
@@ -4503,6 +4718,11 @@ def server_status(args: argparse.Namespace) -> dict[str, object]:
 
 def main() -> None:
     args = parse_args()
+    if args.command in ("run", "stop"):
+        try:  # TRACED_STOP_RULE's options are checked before anything starts, not first at the stop
+            traced_stop_settings(args)
+        except ValueError as error:
+            raise SystemExit(f"manage_server.py {args.command}: {error}") from None
     if args.command == "start":
         try:
             result = start_server(args)
