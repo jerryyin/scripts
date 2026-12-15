@@ -3449,3 +3449,104 @@ def test_trace_aggregate_credits_only_traced_ranks_work():
     alt = kc.trace_aggregate(res, "profiling")
     assert alt["output_tokens"] == pytest.approx(1000.0 * 0.7 + 500.0 * 0.5)
     assert alt["prefill_tokens"] == 85.0 and alt["traced_rank_work"]["traced"] == ["0", "2"]
+
+
+def test_collective_skew_late_split_against_mean_median_earliest(tmp_path):
+    """--collective-skew --skew-late-split: the last arriver's pre-segment against the ranks' mean, the median-arrival
+    rank and the earliest rank (LATE_SPLIT_RULE): attention lasts 1 us a request and a 'topk' kernel 2 us on every
+    rank, so against each reference the late rank's extra time is all attention, its rows add up to the late start
+    minus the reference's start, and the cross-rank slope of attention is 1 us per row (topk's 0); per launch the same;
+    without the flag the result and the markdown are unchanged."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "indexer+topk", "kernel": "^topk$"},
+                      {"part": "expert dispatch", "kernel": "^coll1$"},
+                      {"part": "routed experts", "kernel": "^st2$"}, {"part": "expert combine", "kernel": "^coll2$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "indexer+topk", "expert dispatch", "routed experts", "expert combine", "glue"],
+            "default": "other", "anchor": "^prep$",
+            "step_shape": {"decode_requests": {"kernel": "^prep$", "from": "grid_wg"}}}
+    live = [(3, 4, 9), (4, 6, 5), (2, 9, 4), (5, 5, 8), (1, 1, 1)]   # three agents' requests a step; the 5th not closed
+    rows = []
+    t0 = 1_000_000_000
+    for step, trio in enumerate(live):
+        t = t0 + step * 100_000
+        for agent, n in zip((1, 2, 3), trio):
+            a = t + 2000 + n * 1000
+            rows += [(t, t + 1000, "prep", agent, 256 * n), (t + 2000, a, "attn", agent, 256),
+                     (a, a + 2000, "topk", agent, 256), (a + 2000, t + 40_000, "coll1", agent, 256),
+                     (t + 40_000, t + 50_000, "st2", agent, 256), (t + 50_000, t + 90_000, "coll2", agent, 256)]
+    p = tmp_path / "1_kernel_trace.csv"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id", "Kernel_Name",
+                    "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size", "Scratch_Size", "VGPR_Count",
+                    "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z",
+                    "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
+        for i, (s, e, n, a, gx) in enumerate(rows):
+            w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, gx, 1, 1])
+    colls = ("coll1=^coll1$", "coll2=^coll2$")
+    plain = kc.collective_skew([str(p)], spec, colls)
+    res = kc.collective_skew([str(p)], spec, colls, late_split=True)
+    assert "late_split" not in plain and [k for k in res if k != "late_split"] == list(plain)
+    assert json.dumps({k: v for k, v in res.items() if k != "late_split"}, sort_keys=True) == json.dumps(plain, sort_keys=True)
+    ls = res["late_split"]
+    assert ls["references"] == ["mean", "median", "earliest"]
+    (g,) = [g for g in ls["groups"] if g["collective"] == "coll1"]
+    # steps 2-4 have a pre-segment (the previous step's coll2): requests (4, 6, 5), (2, 9, 4), (5, 5, 8)
+    # late rank's extra attention against mean / median / earliest: (6-5, 6-5, 6-4), (9-5, 9-4, 9-2), (8-6, 8-5, 8-5)
+    assert g["decomposed_instances"] == 3
+    exp = {"mean": (1 + 4 + 2) / 3, "median": (1 + 5 + 3) / 3, "earliest": (2 + 7 + 3) / 3}
+    for r, v in exp.items():
+        rr = g["refs"][r]["rows_us_per_instance"]
+        assert rr["attention"] == pytest.approx(v) and rr.get("indexer+topk", 0.0) == pytest.approx(0.0)
+        assert rr[kc.LATE_SUM] == pytest.approx(v)
+        assert sum(x for k, x in rr.items() if k != kc.LATE_SUM) == pytest.approx(rr[kc.LATE_SUM])
+        assert g["refs"][r]["cause_c_us_per_instance"] == pytest.approx(v)
+    # the mean reference is collective_skew's own decomposition
+    (og,) = [x for x in res["groups"] if x["collective"] == "coll1"]
+    assert g["refs"]["mean"]["rows_us_per_instance"]["attention"] == pytest.approx(
+        og["late_decomposition_us_per_instance"]["attention"])
+    assert g["refs"]["median"]["kernels_us_per_instance"][0] == {"part": "attention", "kernel": "attn",
+                                                                 "us": pytest.approx(3.0)}
+    (b,) = [b for b in ls["launches"] if b["collective"] == "coll1"]
+    assert b["launch"] == 0 and b["refs"]["earliest"]["rows_us_per_instance"]["attention"] == pytest.approx(4.0)
+    sl = {(r["layer_group"], r["part"], r["kernel"]): r for r in ls["kernel_slopes"]}
+    att = sl[(kc.LATE_STEP_GROUP, "attention", "attn")]
+    assert att["steps"] == 3 and att["points"] == 9 and att["rows"]["us_per_row"] == pytest.approx(1.0)
+    assert att["rows"]["pearson"] == pytest.approx(1.0) and att["rows"]["ms_per_rank_step_per_row"] == pytest.approx(1e-3)
+    assert sl[(kc.LATE_STEP_GROUP, "indexer+topk", "topk")]["rows"]["us_per_row"] is None   # no spread: no slope
+    assert att["context"]["us_per_1k_tokens"] is None and att["plane"] is None   # no rounds log: no context
+    assert sl[(kc.LATE_STEP_GROUP, "(cause C parts)", None)]["rows"]["us_per_row"] == pytest.approx(1.0)
+    md = "\n".join(kc.late_split_markdown(ls))
+    assert "Late rank's pre-segment against three references" in md and "| decode-only | coll1 | **all** |" in md
+    sp = tmp_path / "parts.json"
+    sp.write_text(json.dumps(spec))
+    cmd = [sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts", str(sp),
+           "--collective-skew", "--skew-collective", colls[0], "--skew-collective", colls[1]]
+    env = dict(os.environ, PYTHONHASHSEED="0")   # the existing by-kernel lists order exact ties by set order
+    base = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env).stdout
+    full = subprocess.run(cmd + ["--skew-late-split"], check=True, capture_output=True, text=True, env=env).stdout
+    assert full.startswith(base.rstrip("\n")) and "Late rank's pre-segment against three references" in full[len(base):]
+
+
+def test_launch_timeline_mark_classes(tmp_path):
+    """--launch-timeline-mark-classes: the marks' positions per arrival class and per rank (the early rank's combine
+    mark starts 4 us later on its own clock); without it the result is unchanged key for key."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "shared expert", "kernel": "^(quant|gemm1|reduce|gemm2)$"},
+                      {"part": "moe", "kernel": "^MegaMoE"}, {"part": "glue", "kernel": "^prep$|^add$"}],
+            "rows": ["shared expert", "moe", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    _timeline_trace(p, {"Agent 1": 10_000, "Agent 2": 14_000}, combine=True)
+    plain = kc.launch_timeline([str(p)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",))
+    res = kc.launch_timeline([str(p)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",), mark_classes=True)
+    v = res["types"]["decode-only"]
+    assert json.dumps({t: {k: x for k, x in w.items() if not k.startswith("marks_by_")} for t, w in res["types"].items()},
+                      sort_keys=True) == json.dumps(plain["types"], sort_keys=True)
+    assert "marks_by_class" not in plain["types"]["decode-only"]
+    (e,) = v["marks_by_class"]["early 0-5 us"]
+    (l,) = v["marks_by_class"]["last arriver"]
+    assert e["start_us"] == pytest.approx(20.0) and l["start_us"] == pytest.approx(16.0) and e["launches"] == 4
+    assert v["marks_by_class"]["all"][0]["start_us"] == pytest.approx(18.0)
+    assert v["marks_by_rank"]["Agent 2"][0]["end_us"] == pytest.approx(19.0)
+    assert "Marks by arrival class" in "\n".join(kc.launch_timeline_markdown(res))
