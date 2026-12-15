@@ -643,6 +643,11 @@ def _dash(v, nd=2):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
+def _num(v, nd=3):
+    """A markdown cell: "-" for None, else the number with thousands separators and nd decimals."""
+    return "-" if v is None else f"{v:,.{nd}f}"
+
+
 def _fmt(v, nd=4):
     return "" if v is None else (f"{v:.{nd}f}" if isinstance(v, float) else v)
 
@@ -1660,7 +1665,6 @@ def _rows_spread_summary(rowstep, per, tdefault, coll):
 
 def rows_spread_markdown(rs):
     """Markdown of collective_skew's rows_spread (--skew-rows)."""
-    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
     if not rs.get("steps"):
         return [f"Rows spread: no {rs.get('step_type')} step with every rank's traced decode requests."]
     e = rs["extra_rows"]
@@ -1671,38 +1675,38 @@ def rows_spread_markdown(rs):
            "| live a rank | DP max | max / mean (of means; mean of steps) | filler a rank | most-rows rank's extra rows mean / "
            "p10 / p50 / p90 / max | arrival wait ms | cause C ms | late rank holds the most rows | steps with a tied max |",
            "|---|---|---|---|---|---|---|---|---|",
-           f"| {f(rs['live_per_rank'], 1)} | {f(rs['dp_max'], 1)} | {f(rs['max_over_mean'])}; "
-           f"{f(rs['max_over_mean_step_mean'])} | {f(rs['filler_per_rank'], 1)} | {f(e['mean'], 1)} / {f(e['p10'], 1)} / "
-           f"{f(e['p50'], 1)} / {f(e['p90'], 1)} / {f(e['max'], 1)} | {f(rs['arrival_wait_ms'])} | {f(rs['c_ms'])} | "
-           f"{f(rs['late_has_most_share'])} | {f(rs['top_tied_share'])} |", "",
-           f"Per-step standard deviation: cause C {f(rs.get('c_ms_sd'))} ms, arrival wait {f(rs.get('arrival_wait_ms_sd'))} ms.", "",
+           f"| {_num(rs['live_per_rank'], 1)} | {_num(rs['dp_max'], 1)} | {_num(rs['max_over_mean'])}; "
+           f"{_num(rs['max_over_mean_step_mean'])} | {_num(rs['filler_per_rank'], 1)} | {_num(e['mean'], 1)} / {_num(e['p10'], 1)} / "
+           f"{_num(e['p50'], 1)} / {_num(e['p90'], 1)} / {_num(e['max'], 1)} | {_num(rs['arrival_wait_ms'])} | {_num(rs['c_ms'])} | "
+           f"{_num(rs['late_has_most_share'])} | {_num(rs['top_tied_share'])} |", "",
+           f"Per-step standard deviation: cause C {_num(rs.get('c_ms_sd'))} ms, arrival wait {_num(rs.get('arrival_wait_ms_sd'))} ms.", "",
            "| fit against the most-rows rank's extra rows | points | Pearson r | ms per extra row | intercept ms |",
            "|---|---|---|---|---|"]
     for k, lab in (("c_vs_extra_rows", "cause C"), ("arrival_wait_vs_extra_rows", "arrival wait")):
         v = rs.get(k)
         if v:
-            out.append(f"| {lab} | {v['points']} | {f(v['pearson'])} | {f(v['slope'], 4)} | {f(v['intercept'])} |")
+            out.append(f"| {lab} | {v['points']} | {_num(v['pearson'])} | {_num(v['slope'], 4)} | {_num(v['intercept'])} |")
     v = rs.get("c_vs_extra_context")
     if v:
         out += ["", f"Against the most-context rank's extra context (#running-req x avg_seq_len of the joined Decode lines, max - "
-                f"mean, k tokens; {v['points']} steps): mean {f(v['extra_context_k_mean'], 1)} k, Pearson r with cause C "
-                f"{f(v['pearson'])}, {f(v['ms_per_k_tokens'], 6)} ms per 1k tokens (intercept {f(v.get('intercept'))} ms); "
-                f"the most-context rank is a most-rows rank in {f(v['context_top_is_rows_top_share'])} of the steps."]
+                f"mean, k tokens; {v['points']} steps): mean {_num(v['extra_context_k_mean'], 1)} k, Pearson r with cause C "
+                f"{_num(v['pearson'])}, {_num(v['ms_per_k_tokens'], 6)} ms per 1k tokens (intercept {_num(v.get('intercept'))} ms); "
+                f"the most-context rank is a most-rows rank in {_num(v['context_top_is_rows_top_share'])} of the steps."]
         pl = rs.get("c_fit_rows_context")
         if pl:
-            out += ["", f"Both at once (least squares): cause C = {f(pl['intercept'])} ms + {f(pl['ms_per_extra_row'], 4)} ms "
-                    f"per extra row + {f(pl['ms_per_k_tokens'], 6)} ms per 1k extra context tokens."]
+            out += ["", f"Both at once (least squares): cause C = {_num(pl['intercept'])} ms + {_num(pl['ms_per_extra_row'], 4)} ms "
+                    f"per extra row + {_num(pl['ms_per_k_tokens'], 6)} ms per 1k extra context tokens."]
     out += ["", "| most-rows rank's extra rows | steps | mean extra rows | cause C ms | arrival wait ms |", "|---|---|---|---|---|"]
     for b in rs["by_extra_rows"]:
-        out.append(f"| [{b['lo']}, {'inf' if b['hi'] is None else b['hi']}) | {b['steps']} | {f(b['extra_rows'], 1)} | "
-                   f"{f(b['c_ms'])} | {f(b['arrival_wait_ms'])} |")
+        out.append(f"| [{b['lo']}, {'inf' if b['hi'] is None else b['hi']}) | {b['steps']} | {_num(b['extra_rows'], 1)} | "
+                   f"{_num(b['c_ms'])} | {_num(b['arrival_wait_ms'])} |")
     out += ["", f"Persistence over {rs['consecutive_pairs']} consecutive step pairs: the same late rank in "
-            f"{f(rs['same_late_rank_next_step'])}, the same most-rows rank in {f(rs['same_top_rank_next_step'])}; "
-            f"a most-rows rank keeps it for {f(rs['top_rank_run_steps_mean'], 2)} steps on average.", "",
+            f"{_num(rs['same_late_rank_next_step'])}, the same most-rows rank in {_num(rs['same_top_rank_next_step'])}; "
+            f"a most-rows rank keeps it for {_num(rs['top_rank_run_steps_mean'], 2)} steps on average.", "",
             "| rank | live rows mean | most rows (share of steps) | late at the collective (share of steps) |",
             "|---|---|---|---|"]
     for a, v in rs["per_rank"].items():
-        out.append(f"| {a} | {f(v['live_mean'], 1)} | {f(v['top_share'])} | {f(v['late_share'])} |")
+        out.append(f"| {a} | {_num(v['live_mean'], 1)} | {_num(v['top_share'])} | {_num(v['late_share'])} |")
     return out
 
 
@@ -1847,31 +1851,30 @@ def _static_dynamic_summary(sdi, steps_seen, loads=None, agent_ranks=None, launc
 
 def static_dynamic_markdown(sd):
     """Markdown of collective_skew's static_dynamic (--skew-static)."""
-    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
     out = ["Static and dynamic lateness per collective launch (" + sd["rule"] + "):", "",
            "| step type | collective | launches a step | start: wait / static / dynamic / static alone ms | end: wait / "
            "static / dynamic / static alone ms |", "|---|---|---|---|---|"]
     for c in sd["collectives"]:
         m = c["ms_per_rank_step"]
-        out.append(f"| {c['step_type']} | {c['collective']} | {f(m.get('launches'), 1)} | "
-                   + " / ".join(f(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " | "
-                   + " / ".join(f(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " |")
+        out.append(f"| {c['step_type']} | {c['collective']} | {_num(m.get('launches'), 1)} | "
+                   + " / ".join(_num(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " | "
+                   + " / ".join(_num(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic", "static_alone")) + " |")
     for c in sd["collectives"]:
         out += ["", f"{c['step_type']} / {c['collective']}, by layer group (ms per rank-step):", "",
                 "| layer group | launches a step | start wait / static / dynamic | end wait / static / dynamic |",
                 "|---|---|---|---|"]
         for g, m in c["by_layer_group"].items():
-            out.append(f"| {g} | {f(m.get('launches'), 1)} | "
-                       + " / ".join(f(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic")) + " | "
-                       + " / ".join(f(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic")) + " |")
+            out.append(f"| {g} | {_num(m.get('launches'), 1)} | "
+                       + " / ".join(_num(m.get(f"start_{k}_ms")) for k in ("wait", "static", "dynamic")) + " | "
+                       + " / ".join(_num(m.get(f"end_{k}_ms")) for k in ("wait", "static", "dynamic")) + " |")
         out += ["", f"{c['step_type']} / {c['collective']}, per rank: launches where it is the static late rank and their "
                 "static part (ms per rank-step), and its mean lateness over the launches (us):", "",
                 "| rank | start: late launches / static ms / mean lateness us | end: late launches / static ms / mean "
                 "lateness us |", "|---|---|---|"]
         for a, v in c["per_rank"].items():
-            out.append(f"| {a} | {v['start_static_late_launches']} / {f(v['start_static_ms_per_step'])} / "
-                       f"{f(v['start_mean_lateness_us'], 1)} | {v['end_static_late_launches']} / "
-                       f"{f(v['end_static_ms_per_step'])} / {f(v['end_mean_lateness_us'], 1)} |")
+            out.append(f"| {a} | {v['start_static_late_launches']} / {_num(v['start_static_ms_per_step'])} / "
+                       f"{_num(v['start_mean_lateness_us'], 1)} | {v['end_static_late_launches']} / "
+                       f"{_num(v['end_static_ms_per_step'])} / {_num(v['end_mean_lateness_us'], 1)} |")
         has_load = any("load_busiest_over_mean" in L for L in c["launches"])
         out += ["", f"{c['step_type']} / {c['collective']}, per launch (us per instance; late rank: the static late "
                 "rank and the share of instances it is the late one; static var: the static share of the lateness "
@@ -1882,23 +1885,23 @@ def static_dynamic_markdown(sd):
                 "|---|---|---|---|---|---|---|---|---|---|" + ("---|" if has_load else "")]
         for L in c["launches"]:
             s, e = L["start"], L["end"]
-            out.append(f"| {L['launch']} | {L['layer']} | {f(s['wait_us'], 1)} / {f(s['static_us'], 1)} / "
-                       f"{f(s['dynamic_us'], 1)} | {s['static_late_rank']} ({f(s['static_late_rank_is_late_share'], 2)}) | "
-                       f"{f(e['wait_us'], 1)} / {f(e['static_us'], 1)} / {f(e['dynamic_us'], 1)} | "
-                       f"{e['static_late_rank']} ({f(e['static_late_rank_is_late_share'], 2)}) | "
-                       f"{f(e['static_variance_share'], 2)} | {f(L['start_spread_us'], 1)} | {f(L['end_spread_us'], 1)} / "
-                       f"{f(L['end_spread_p90_us'], 1)} | {f(L['last_arriver_duration_us'], 1)} |"
-                       + (f" {f(L.get('load_busiest_over_mean'), 4)} |" if has_load else ""))
+            out.append(f"| {L['launch']} | {L['layer']} | {_num(s['wait_us'], 1)} / {_num(s['static_us'], 1)} / "
+                       f"{_num(s['dynamic_us'], 1)} | {s['static_late_rank']} ({_num(s['static_late_rank_is_late_share'], 2)}) | "
+                       f"{_num(e['wait_us'], 1)} / {_num(e['static_us'], 1)} / {_num(e['dynamic_us'], 1)} | "
+                       f"{e['static_late_rank']} ({_num(e['static_late_rank_is_late_share'], 2)}) | "
+                       f"{_num(e['static_variance_share'], 2)} | {_num(L['start_spread_us'], 1)} | {_num(L['end_spread_us'], 1)} / "
+                       f"{_num(L['end_spread_p90_us'], 1)} | {_num(L['last_arriver_duration_us'], 1)} |"
+                       + (f" {_num(L.get('load_busiest_over_mean'), 4)} |" if has_load else ""))
         if c.get("load_fits"):
             out += ["", "Fits on the placement's rank loads (" + LOAD_FIT_RULE + "):", "",
                     "| fit | points | Pearson r (plane: R2) | us per unit | intercept us |", "|---|---|---|---|---|"]
             for k, v in c["load_fits"].items():
                 if "us_per_unit" in v:
-                    out.append(f"| {k} | {v['points']} | {f(v['pearson'])} | {f(v['us_per_unit'], 1)} | "
-                               f"{f(v['intercept_us'], 1)} |")
+                    out.append(f"| {k} | {v['points']} | {_num(v['pearson'])} | {_num(v['us_per_unit'], 1)} | "
+                               f"{_num(v['intercept_us'], 1)} |")
                 else:
-                    out.append(f"| {k} | {v['points']} | {f(v['r2'])} | {f(v['us_per_load_excess'], 1)} per load excess, "
-                               f"{f(v['us_per_hottest_over_mean'], 1)} per hottest over mean | {f(v['intercept_us'], 1)} |")
+                    out.append(f"| {k} | {v['points']} | {_num(v['r2'])} | {_num(v['us_per_load_excess'], 1)} per load excess, "
+                               f"{_num(v['us_per_hottest_over_mean'], 1)} per hottest over mean | {_num(v['intercept_us'], 1)} |")
     return out
 
 
@@ -2010,7 +2013,6 @@ def static_predict(sd, label, loads, launch_layers=False, hot_scale=1.0, agent_r
 
 def static_predict_markdown(preds):
     """Markdown of static_predict's results."""
-    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
     hl = []
     out = ["Predicted end lateness under other placements (" + STATIC_PREDICT_RULE + "), ms per rank-step:", "",
            "| placement | step type | collective | launches (fit R2) | fit static wait, measured placement | predicted "
@@ -2020,14 +2022,14 @@ def static_predict_markdown(preds):
         if "launches_late_rank_holds_hottest" in p and p["label"] == preds[0]["label"]:
             hl.append(f"- {p['step_type']} / {p['collective']}: the end static late rank holds the layer's hottest expert "
                       f"(measured placement) in {p['launches_late_rank_holds_hottest']} of {p['launches']} launches, "
-                      f"{f(p['static_share_late_rank_holds_hottest'])} of their measured end static part")
-        out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} ({f(p['fit_r2'])}) | "
-                   f"{f(p['fit_static_wait_ms'])} | {f(p['predicted_static_wait_ms'])} | {f(p['measured_end_static_ms'])} "
-                   f"({f(p['measured_end_static_covered_ms'])}) / {f(p['measured_end_dynamic_ms'])} / "
-                   f"{f(p['measured_end_wait_ms'])} | {f(p['predicted_end_static_ms'])} | {f(p['predicted_end_wait_ms'])} |")
+                      f"{_num(p['static_share_late_rank_holds_hottest'])} of their measured end static part")
+        out.append(f"| {p['label']} | {p['step_type']} | {p['collective']} | {p['launches']} ({_num(p['fit_r2'])}) | "
+                   f"{_num(p['fit_static_wait_ms'])} | {_num(p['predicted_static_wait_ms'])} | {_num(p['measured_end_static_ms'])} "
+                   f"({_num(p['measured_end_static_covered_ms'])}) / {_num(p['measured_end_dynamic_ms'])} / "
+                   f"{_num(p['measured_end_wait_ms'])} | {_num(p['predicted_end_static_ms'])} | {_num(p['predicted_end_wait_ms'])} |")
     dl = [f"- {p['label']} / {p['step_type']} / {p['collective']}: the draft's {p['draft_launches']} launches, fit static "
-          f"wait {f(p['draft_fit_static_wait_ms'])} (measured draft placement) -> {f(p['draft_predicted_static_wait_ms'])}; "
-          f"measured end static {f(p['draft_measured_end_static_ms'])} -> predicted {f(p['draft_predicted_end_static_ms'])}"
+          f"wait {_num(p['draft_fit_static_wait_ms'])} (measured draft placement) -> {_num(p['draft_predicted_static_wait_ms'])}; "
+          f"measured end static {_num(p['draft_measured_end_static_ms'])} -> predicted {_num(p['draft_predicted_end_static_ms'])}"
           for p in preds if "draft_launches" in p]
     return out + ([""] + hl if hl else []) + (["", "The DSpark draft's launches (ms per rank-step):"] + dl if dl else [])
 
@@ -2048,6 +2050,18 @@ def _draft_predict_args(ap, a):
                              draft_measured=measured) if lab in drafts else {})
 
 
+def _static_predictions(ap, a, sd, agents):
+    """--skew-static-predict LABEL=JSON, each label's static_predict on static_dynamic sd (with
+    --skew-static-predict-draft's draft keywords); agents: the skew result's agent -> rank map."""
+    preds = []
+    draft_kw = _draft_predict_args(ap, a)
+    for lp in a.skew_static_predict:
+        lab, path = lp.split("=", 1)
+        preds += static_predict(sd, lab, load_rank_loads(path, a.skew_static_load_kind), a.skew_static_launch_layers,
+                                a.skew_static_hot_scale, agents, **draft_kw(lab))
+    return preds
+
+
 def load_rank_loads(path, key="decode", side="after"):
     """--skew-static-loads: {layer: dict(loads=[routes of rank 0..R-1], hottest=[routes of each rank's hottest expert]
     or None)} from tokenspeed expert-placement --json (its rows, or step_kinds[key].rows; key "total" takes the rows:
@@ -2060,6 +2074,39 @@ def load_rank_loads(path, key="decode", side="after"):
     if not rows or f"rank_loads_{side}" not in rows[0]:
         raise ValueError(f"{path}: its rows carry no rank_loads_{side} (an expert-placement --json with per-rank loads)")
     return {int(r["layer"]): dict(loads=r[f"rank_loads_{side}"], hottest=r.get(f"rank_hottest_{side}")) for r in rows}
+
+
+def _pair_launches(spans, tol):
+    """One collective's launches paired across the ranks (collective_skew, launch_timeline): spans {agent: [(start,
+    end) ns in time order]}, the first agent in sorted order the reference. Each reference launch takes, on every
+    other rank, the unused launch whose interval (widened by tol ns either side) overlaps its own the most; yields
+    {agent: index into spans[agent]} for each launch every rank holds (a launch some rank lacks is skipped), the
+    yielded launches marked used."""
+    ags = sorted(spans)
+    st = {a: [s for s, _ in spans[a]] for a in ags}
+    used = {a: set() for a in ags}
+    ref = ags[0]
+    for i, (c0, c1) in enumerate(spans[ref]):
+        mem = {ref: i}
+        for b in ags[1:]:
+            j = bisect.bisect_right(st[b], c1 + tol) - 1
+            best, bov = None, 0
+            while j >= 0:
+                g0, g1 = spans[b][j]
+                if g1 < c0 - tol:
+                    break
+                ov = min(g1, c1) + tol - max(g0, c0)
+                if ov > bov and j not in used[b]:
+                    best, bov = j, ov
+                j -= 1
+            if best is None:
+                break
+            mem[b] = best
+        if len(mem) < len(ags):
+            continue
+        for b, x in mem.items():
+            used[b].add(x)
+        yield mem
 
 
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
@@ -2159,29 +2206,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                         log_check[a][1] += int(abs(ln["decode"] - dr) < 0.5)
         for name, _ in colls:
             idx = {a: [i for i, k in enumerate(d[a]["ks"]) if k["coll"] == name] for a in ags}
-            starts = {a: [d[a]["ks"][i]["start"] for i in idx[a]] for a in ags}
-            used = {a: set() for a in ags}
-            for i in idx[ref]:
-                c = d[ref]["ks"][i]
-                mem = {ref: i}
-                for b in ags[1:]:
-                    j = bisect.bisect_right(starts[b], c["end"] + tol) - 1
-                    best, bov = None, 0
-                    while j >= 0:
-                        g = d[b]["ks"][idx[b][j]]
-                        if g["end"] < c["start"] - tol:
-                            break
-                        ov = min(g["end"], c["end"]) + tol - max(g["start"], c["start"])
-                        if ov > bov and idx[b][j] not in used[b]:
-                            best, bov = idx[b][j], ov
-                        j -= 1
-                    if best is None:
-                        break
-                    mem[b] = best
-                if len(mem) < len(ags):
-                    continue
-                for b, x in mem.items():
-                    used[b].add(x)
+            spans = {a: [(d[a]["ks"][i]["start"], d[a]["ks"][i]["end"]) for i in idx[a]] for a in ags}
+            for pos in _pair_launches(spans, tol):
+                mem = {a: idx[a][p] for a, p in pos.items()}
+                c = d[ref]["ks"][mem[ref]]
                 K = {a: d[a]["ks"][x] for a, x in mem.items()}
                 S = {a: k["start"] for a, k in K.items()}
                 E = {a: k["end"] for a, k in K.items()}
@@ -2444,7 +2472,6 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
 
 def skew_markdown(res):
     """Markdown tables of collective_skew's result."""
-    f = lambda v, nd=3: "-" if v is None else f"{v:,.{nd}f}"
     out = ["| step type | collective | layer group | instances | per step | duration ms/rank-step | peer wait (min-duration "
            "split) ms | arrival wait ms | after-arrival excess ms | skew us p10/p50/p90/max | sync gap us p1/p50 (neg share) "
            "| late rank (count) |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -2452,9 +2479,9 @@ def skew_markdown(res):
         m, s, y = g["ms_per_rank_step"], g["skew_us"], g["sync_gap_us"]
         late = ", ".join(f"{a.replace('Agent ', 'A')}:{n}" for a, n in g["late_rank"].items())
         out.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {g['instances']} | "
-                   f"{f(g['per_step_instances'], 1)} | {f(m['duration'])} | {f(m['peer_wait_min_duration'])} | "
-                   f"{f(m['arrival_wait'])} | {f(m['peer_wait_after_arrival'])} | {f(s['p10'], 0)}/{f(s['p50'], 0)}/"
-                   f"{f(s['p90'], 0)}/{f(s['max'], 0)} | {f(y['p1'], 1)}/{f(y['p50'], 1)} ({f(y['negative_share'], 3)}) | {late} |")
+                   f"{_num(g['per_step_instances'], 1)} | {_num(m['duration'])} | {_num(m['peer_wait_min_duration'])} | "
+                   f"{_num(m['arrival_wait'])} | {_num(m['peer_wait_after_arrival'])} | {_num(s['p10'], 0)}/{_num(s['p50'], 0)}/"
+                   f"{_num(s['p90'], 0)}/{_num(s['max'], 0)} | {_num(y['p1'], 1)}/{_num(y['p50'], 1)} ({_num(y['negative_share'], 3)}) | {late} |")
     own = [g for g in res["groups"] if g.get("per_rank_end")]
     if own:   # only then: the tables of a result without per-rank-ending launches are unchanged line for line
         out += ["", "Per-rank-ending launches (the parts file's collective_per_rank_end): their peer wait is the arrival wait "
@@ -2465,7 +2492,7 @@ def skew_markdown(res):
         for g in own:
             x = g["per_rank_end"]
             out.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {x['instances']} | "
-                       f"{f(x['own_part_excess_ms_per_rank_step'])} | {x['own_part_excess_us_per_instance']:.1f} |")
+                       f"{_num(x['own_part_excess_ms_per_rank_step'])} | {x['own_part_excess_us_per_instance']:.1f} |")
     if res.get("causes"):
         tot_wall = sum(c["steps"] * c["wall_ms_per_step"] for c in res["causes"].values())
         out += ["", "Peer wait (min-duration split) by cause, ms per rank-step and share of the traced steps' rank time "
@@ -2522,9 +2549,9 @@ def skew_markdown(res):
             "| work max - min over the ranks, mean / p50 |", "|---|---|---|---|---|---|---|---|"]
     for k, rel in res["work_vs_lateness"].items():
         for w, v in rel.items():
-            out.append(f"| {k} | {w} | {v['points']} | {f(v['pearson'])} | {f(v['us_lateness_per_unit'], 2)} | "
-                       f"{v['steps']} | {v['latest_rank_has_most']} | {f(v.get('max_minus_min_mean'), 1)} / "
-                       f"{f(v.get('max_minus_min_p50'), 1)} |")
+            out.append(f"| {k} | {w} | {v['points']} | {_num(v['pearson'])} | {_num(v['us_lateness_per_unit'], 2)} | "
+                       f"{v['steps']} | {v['latest_rank_has_most']} | {_num(v.get('max_minus_min_mean'), 1)} / "
+                       f"{_num(v.get('max_minus_min_p50'), 1)} |")
     if res.get("launches"):
         out += ["", "Per launch of the step (launch i = the step's i-th launch of the collective; layer = target layer, -1 "
                 "outside): mean wait per rank (us) and the rank most often last", "",
@@ -4905,31 +4932,10 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
             continue
         for a in ags:
             d[a].sort(key=lambda g: g["start"])
-        st = {a: [g["start"] for g in d[a]] for a in ags}
-        used = {a: set() for a in ags}
-        ref = ags[0]
-        for i, c in enumerate(d[ref]):
-            mem = {ref: i}
-            for b in ags[1:]:
-                j = bisect.bisect_right(st[b], c["end"] + tol) - 1
-                best, bov = None, 0
-                while j >= 0:
-                    g = d[b][j]
-                    if g["end"] < c["start"] - tol:
-                        break
-                    ov = min(g["end"], c["end"]) + tol - max(g["start"], c["start"])
-                    if ov > bov and j not in used[b]:
-                        best, bov = j, ov
-                    j -= 1
-                if best is None:
-                    break
-                mem[b] = best
-            if len(mem) < len(ags):
-                continue
+        for mem in _pair_launches({a: [(g["start"], g["end"]) for g in d[a]] for a in ags}, tol):
             last = max(d[a][x]["start"] for a, x in mem.items())
             last_end = max(d[a][x]["end"] for a, x in mem.items())
             for a, x in mem.items():
-                used[a].add(x)
                 d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
                 d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
     return _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins)
@@ -5017,10 +5023,6 @@ def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_
     return out
 
 
-def _f(v, nd=1):
-    return "-" if v is None else f"{v:.{nd}f}"
-
-
 def launch_timeline_markdown(res):
     L = [f"Launch timeline ({res['rule']})", "",
          f"anchor `{res['anchor']}`, part `{res['part']}`, marks {json.dumps(res['marks'])}, reach {res['reach_us']:g} us, "
@@ -5032,14 +5034,15 @@ def launch_timeline_markdown(res):
               "| position | per rank-step | start | start p10/p50/p90 | end | end - A end | dur | alone | alone after A "
               "| starts after A end | ends after A end | alone ms a rank-step |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in v["positions"]:
-            q = "/".join(_f(x) for x in r["start_us_p10_p50_p90"])
-            L.append(f"| `{_short(r['label'])}` | {r['per_rank_step']:.3f} | {_f(r['start_us'])} | {q} | {_f(r['end_us'])} | "
-                     f"{_f(r['end_after_anchor_end_us'])} | {_f(r['dur_us'])} | {_f(r['alone_us'])} | "
-                     f"{_f(r['alone_after_us'])} | {_f(r['starts_after_anchor_end'], 3)} | "
-                     f"{_f(r['ends_after_anchor_end'], 3)} | {_f(r['alone_ms_per_rank_step'], 3)} |")
+            q = "/".join(_dash(x, 1) for x in r["start_us_p10_p50_p90"])
+            L.append(f"| `{_short(r['label'])}` | {r['per_rank_step']:.3f} | {_dash(r['start_us'], 1)} | {q} | "
+                     f"{_dash(r['end_us'], 1)} | "
+                     f"{_dash(r['end_after_anchor_end_us'], 1)} | {_dash(r['dur_us'], 1)} | {_dash(r['alone_us'], 1)} | "
+                     f"{_dash(r['alone_after_us'], 1)} | {_dash(r['starts_after_anchor_end'], 3)} | "
+                     f"{_dash(r['ends_after_anchor_end'], 3)} | {_dash(r['alone_ms_per_rank_step'], 3)} |")
         if v["marks"]:
             L += ["", "Marks (us from the anchor's start): " + "; ".join(
-                f"`{_short(m['label'])}` {m['launches']} launches, {_f(m['start_us'])} to {_f(m['end_us'])}"
+                f"`{_short(m['label'])}` {m['launches']} launches, {_dash(m['start_us'], 1)} to {_dash(m['end_us'], 1)}"
                 for m in v["marks"])]
         hdr = ("| {} | launches | per rank-step | anchor us | arrival wait us | end wait us (p10/p50/p90) | part kernels | "
                "alone before / during / after A us | alone us | tail us (p10/p50/p90) | resume gap us (p10/p50/p90) | "
@@ -5047,15 +5050,16 @@ def launch_timeline_markdown(res):
         for name, key in (("arrival class", "classes"), ("rank", "per_rank")):
             L += ["", hdr.format(name), "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
             for c, r in v[key].items():
-                tq = "/".join(_f(x) for x in r["tail_us_p10_p50_p90"])
-                rq = "/".join(_f(x) for x in r["resume_gap_us_p10_p50_p90"])
-                eq = "/".join(_f(x) for x in r["end_wait_us_p10_p50_p90"])
-                L.append(f"| {c} | {r['launches']} | {_f(r['per_rank_step'], 3)} | {_f(r['anchor_us'])} | "
-                         f"{_f(r['arrival_wait_us'])} | {_f(r['end_wait_us'])} ({eq}) | {_f(r['part_kernels'], 2)} | "
-                         f"{_f(r['alone_before_us'])} / "
-                         f"{_f(r['alone_during_us'])} / {_f(r['alone_after_us'])} | {_f(r['alone_us'])} | "
-                         f"{_f(r['tail_us'])} ({tq}) | {_f(r['resume_gap_us'])} ({rq}) | "
-                         f"{_f(r['alone_ms_per_rank_step'], 3)} | {_f(r['alone_after_ms_per_rank_step'], 3)} |")
+                tq = "/".join(_dash(x, 1) for x in r["tail_us_p10_p50_p90"])
+                rq = "/".join(_dash(x, 1) for x in r["resume_gap_us_p10_p50_p90"])
+                eq = "/".join(_dash(x, 1) for x in r["end_wait_us_p10_p50_p90"])
+                L.append(f"| {c} | {r['launches']} | {_dash(r['per_rank_step'], 3)} | {_dash(r['anchor_us'], 1)} | "
+                         f"{_dash(r['arrival_wait_us'], 1)} | {_dash(r['end_wait_us'], 1)} ({eq}) | "
+                         f"{_dash(r['part_kernels'], 2)} | "
+                         f"{_dash(r['alone_before_us'], 1)} / "
+                         f"{_dash(r['alone_during_us'], 1)} / {_dash(r['alone_after_us'], 1)} | {_dash(r['alone_us'], 1)} | "
+                         f"{_dash(r['tail_us'], 1)} ({tq}) | {_dash(r['resume_gap_us'], 1)} ({rq}) | "
+                         f"{_dash(r['alone_ms_per_rank_step'], 3)} | {_dash(r['alone_after_ms_per_rank_step'], 3)} |")
     return L
 
 
@@ -5113,8 +5117,8 @@ def launch_timeline_compare_markdown(res, min_ms=0.0005):
     for r in res["rows"]:
         if max(abs(r["new_alone_ms_per_rank_step"]), abs(r["old_alone_ms_per_rank_step"])) < min_ms:
             continue
-        L.append(f"| `{_short(r['label'])}` | {r['new_per_rank_step']:.3f} | {_f(r['new_alone_us'])} | "
-                 f"{r['new_alone_ms_per_rank_step']:.3f} | {r['old_per_rank_step']:.3f} | {_f(r['old_alone_us'])} | "
+        L.append(f"| `{_short(r['label'])}` | {r['new_per_rank_step']:.3f} | {_dash(r['new_alone_us'], 1)} | "
+                 f"{r['new_alone_ms_per_rank_step']:.3f} | {r['old_per_rank_step']:.3f} | {_dash(r['old_alone_us'], 1)} | "
                  f"{r['old_alone_ms_per_rank_step']:.3f} | {r['change_ms_per_rank_step']:+.3f} |")
     L.append(f"| sum | | | {res['new_alone_ms_per_rank_step']:.3f} | | | {res['old_alone_ms_per_rank_step']:.3f} | "
              f"{res['change_alone_ms_per_rank_step']:+.3f} |")
@@ -5122,16 +5126,16 @@ def launch_timeline_compare_markdown(res, min_ms=0.0005):
           "alone ms a rank-step |", "|---|---|---|---|---|---|---|---|"]
     for side in ("new", "old"):
         s = res[side]
-        L.append(f"| {side.upper()} | {s['anchor_us']:.1f} | {s['marks_end_us']:.1f} | {_f(s['resume_gap_us'])} | "
-                 f"{_f(s['section_us'])} | {s['per_rank_step']:.3f} | {_f(s['alone_after_us'])} | "
+        L.append(f"| {side.upper()} | {s['anchor_us']:.1f} | {s['marks_end_us']:.1f} | {_dash(s['resume_gap_us'], 1)} | "
+                 f"{_dash(s['section_us'], 1)} | {s['per_rank_step']:.3f} | {_dash(s['alone_after_us'], 1)} | "
                  f"{s['alone_ms_per_rank_step']:.3f} |")
     L.append(f"\nsection change {res['change_section_us']:+.1f} us a launch")
     if res["hide"]:
         L += ["", "| tail us | reduce us | OLD launches | exposed tail us a launch (prediction) | fully hidden share |",
               "|---|---|---|---|---|"]
         for h in res["hide"]:
-            L.append(f"| {h['tail_us']:g} | {h['reduce_us']:g} | {h['launches']} | {_f(h['exposed_us'])} | "
-                     f"{_f(h['hidden_share'], 3)} |")
+            L.append(f"| {h['tail_us']:g} | {h['reduce_us']:g} | {h['launches']} | {_dash(h['exposed_us'], 1)} | "
+                     f"{_dash(h['hidden_share'], 3)} |")
     return L
 
 
@@ -5376,6 +5380,11 @@ def host_gaps_markdown(hg):
         L.append(f"| {a} | " + " | ".join(
             f"{d[t]['idle_ms_per_step']:.3f} / {d[t]['host_late_ms_per_step']:.3f}" if t in d else "-" for t in types) + " |")
     return L
+
+
+def parse_agent_ranks(text):
+    """--agent-ranks AGENT=RANK,...: {agent: DP rank}, None when not given."""
+    return {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in text.split(",")} if text else None
 
 
 def units_basis(ap, text, side):
@@ -5829,12 +5838,7 @@ def main():
         sd = skew_doc.get("static_dynamic")
         if not sd:
             ap.error("--skew-static-predict: the --skew-in result has no static_dynamic (--skew-static)")
-        preds = []
-        draft_kw = _draft_predict_args(ap, a)
-        for lp in a.skew_static_predict:
-            lab, path = lp.split("=", 1)
-            preds += static_predict(sd, lab, load_rank_loads(path, a.skew_static_load_kind), a.skew_static_launch_layers,
-                                    a.skew_static_hot_scale, skew_doc.get("agents"), **draft_kw(lab))
+        preds = _static_predictions(ap, a, sd, skew_doc.get("agents"))
         if a.skew_static_predict_json:
             with open(a.skew_static_predict_json, "w") as f:
                 json.dump(preds, f, indent=1)
@@ -5909,7 +5913,7 @@ def main():
         if not a.parts:
             ap.error("--collective-skew needs --parts")
         wins = window_set(a.aggregate_windows)
-        ar = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")} if a.agent_ranks else None
+        ar = parse_agent_ranks(a.agent_ranks)
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
                               chunk=a.chunk,
@@ -5923,13 +5927,8 @@ def main():
         if a.skew_static:
             out += [""] + static_dynamic_markdown(res["static_dynamic"])
             if a.skew_static_predict:
-                res["static_dynamic"]["predictions"] = []
-                draft_kw = _draft_predict_args(ap, a)
-                for lp in a.skew_static_predict:
-                    lab, path = lp.split("=", 1)
-                    res["static_dynamic"]["predictions"] += static_predict(
-                        res["static_dynamic"], lab, load_rank_loads(path, a.skew_static_load_kind),
-                        a.skew_static_launch_layers, a.skew_static_hot_scale, res.get("agents"), **draft_kw(lab))
+                sd = res["static_dynamic"]
+                sd["predictions"] = _static_predictions(ap, a, sd, res.get("agents"))
                 out += [""] + static_predict_markdown(res["static_dynamic"]["predictions"])
         if a.pad_ladder:
             res["dp_padding_attribution"] = dp_padding_attribution(res)
@@ -5950,7 +5949,7 @@ def main():
                             None if a.log_utc_offset is None else a.log_utc_offset * 3600,
                             copies=load_copies(a.copies) if a.copies else None)
         if a.agent_ranks:  # TRACED_RANKS_RULE: kept with the reduction, so a re-aggregation maps agents alike
-            res["agent_ranks"] = {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in a.agent_ranks.split(",")}
+            res["agent_ranks"] = parse_agent_ranks(a.agent_ranks)
         md_lines = []
         res["window_table"] = window_table(res)
         if a.aggregate_until_utc:
