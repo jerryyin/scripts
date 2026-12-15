@@ -362,3 +362,51 @@ def test_kernel_stats_context_and_step_mark(tmp_path):
     r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
                         str(out), "--stats-context", "^r$", str(trace)], capture_output=True, text=True)
     assert r.returncode == 2 and "give --kernel-stats too" in r.stderr
+
+
+ROCPROF_FIXTURES = os.path.join(HERE, "fixtures", "rocprof")
+
+
+def test_a_gzipped_rocprof_csv_reads_as_its_unpacked_form(tmp_path):
+    """A campaign keeps every rocprofv3 kernel trace gzipped (<pid>_kernel_trace.csv.gz); analyze_trace.py reads it in
+    place (it opened any .gz as a Chrome JSON trace and failed with JSONDecodeError: Extra data, r7-sx). The fixture is
+    the first 40 kernels of one rank of a real trace (rocprofv3's quoted header, Agent_Id "Agent 2", two hardware
+    queues); every output of every mode is byte for byte the unpacked form's."""
+    import gzip
+    import shutil
+    gz = os.path.join(ROCPROF_FIXTURES, "r7-trace2-890994-head40_kernel_trace.csv.gz")
+    plain = tmp_path / "r7-trace2-890994-head40_kernel_trace.csv"
+    with gzip.open(gz, "rb") as f, open(plain, "wb") as g:
+        shutil.copyfileobj(f, g)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [{"category": "gemm", "regex": "gluon_mm|Cijk"},
+                                               {"category": "mhc", "regex": "mhc"}], "default": "other"}))
+    modes = {
+        "gap": ["--step-mode", "gap", "--gap-us", "5", "--skip-steps", "0", "--detail", "--symbol-geometry",
+                "--kernel-stats", "--queue-stats", "--detail-steps", "all", "--detail-grid", "^gluon_mm"],
+        "anchor": ["--step-mode", "anchor", "--anchor", "^gluon_mhc_mixes_project", "--skip-steps", "0",
+                   "--layer-anchor", "^gluon_mhc_apply_pre", "--detail", "--kernel-stats", "--stats-context",
+                   "^gluon_mm", "--stats-step-mark", "^Cijk", "--queue-stats", "--clock-offset", "1700000000"],
+    }
+    for mode, extra in modes.items():
+        outs = {}
+        for form, trace in (("gz", gz), ("plain", str(plain))):
+            out = tmp_path / f"{mode}-{form}"
+            r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats),
+                                "--out", str(out), *extra, trace], capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr
+            outs[form] = (out, r.stdout)
+        files = {form: sorted(str(p.relative_to(o)) for p in o.rglob("*") if p.is_file()) for form, (o, _) in outs.items()}
+        assert files["gz"] == files["plain"] and "steps.csv" in files["gz"] and "kernel_stats.csv" in files["gz"]
+        for name in files["gz"]:
+            assert (outs["gz"][0] / name).read_bytes() == (outs["plain"][0] / name).read_bytes(), (mode, name)
+        assert outs["gz"][1] == outs["plain"][1]
+    # the rows are read, with their geometry: 40 kernels on rank r0:agentAgent 2, queues 1 and 4
+    out = tmp_path / "gap-gz"
+    steps = list(csv.DictReader(open(out / "steps.csv")))
+    assert {s["rank"] for s in steps} == {"r0:agentAgent 2"}
+    assert sum(int(s["n_kernels"]) for s in steps) == 40
+    assert {r["queue"] for r in csv.DictReader(open(out / "queue_stats.csv"))} == {"1", "4"}
+    ks = {r["kernel"]: r for r in csv.DictReader(open(out / "kernel_stats.csv"))}
+    assert ks["_copy_page_table_kernel"]["dispatches"] == "4"
+    assert ks["gluon_dsv41_selected_attention_waves_gfx950"]["grid_wg_min"] != ""
