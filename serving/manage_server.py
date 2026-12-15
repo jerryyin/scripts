@@ -65,6 +65,10 @@ owner of server start/stop and of the serving job. Its differences from that fil
   caller to re-queue. A load that stalls because the server crashed (its stderr log gained a Python traceback since
   the spawn) is a failed start instead (status failed, error "server died during startup: <exception line>", exit 1),
   never re-queued.
+- Readiness timeout (STARTUP_TIMEOUT_RULE): a server not ready by --timeout-seconds is stopped and the start ends as
+  status startup-timeout (server.json and run.json), error "server health check timed out: <URL>"; a stop of that
+  server that fails (its group outlives SIGKILL, e.g. a rocprofv3 finalization) is recorded beside it (server.json
+  startup_stop_error, run.json startup_stop), never in its place, and run's own stop tries the group again.
 - run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
   SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
   record names it (client_duration_overrides) and the job header's clients line says it.
@@ -1193,6 +1197,24 @@ def terminate_process_group(
     return traced_record
 
 
+STARTUP_TIMEOUT_RULE = (
+    "readiness timeout: a server not ready by --timeout-seconds is stopped (its group, SIGINT then SIGTERM after "
+    "STARTUP_STOP_GRACE_SECONDS, then SIGKILL) and the start ends as status startup-timeout with error 'server health "
+    "check timed out: URL'; when that stop fails, its error is recorded beside the timeout (server.json "
+    "startup_stop_error, run.json startup_stop) and run's own stop on its exit path tries the group again"
+)
+STARTUP_STOP_GRACE_SECONDS = 30.0
+
+
+class StartupTimeout(RuntimeError):
+    """The readiness deadline passed (STARTUP_TIMEOUT_RULE); stop_error is the failure of the group stop that
+    followed ("<type>: <message>"), None when the group stopped."""
+
+    def __init__(self, message: str, stop_error: str | None = None) -> None:
+        super().__init__(message)
+        self.stop_error = stop_error
+
+
 def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
     """Admit, spawn, wait for health. on_spawn(state) runs right after the spawn (process group known)."""
     command_file = args.command_file.resolve()
@@ -1360,10 +1382,17 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
             write_state(args.state_file, state)
             return state
         time.sleep(args.poll_seconds)
-    terminate_process_group(state, 30.0)
+    # STARTUP_TIMEOUT_RULE: the timeout is what ended the start; a failed stop is recorded beside it, not in its place
+    stop_error = None
+    try:
+        terminate_process_group(state, STARTUP_STOP_GRACE_SECONDS)
+    except Exception as failure:  # noqa: BLE001 - recorded beside the timeout
+        stop_error = f"{type(failure).__name__}: {failure}"
     state["status"] = "startup-timeout"
+    if stop_error is not None:
+        state["startup_stop_error"] = stop_error
     write_state(args.state_file, state)
-    raise RuntimeError(f"server health check timed out: {args.health_url}")
+    raise StartupTimeout(f"server health check timed out: {args.health_url}", stop_error)
 
 
 def stop_server(args: argparse.Namespace) -> dict[str, object]:
@@ -3042,6 +3071,11 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
     except HostMemoryShort as short:
         # host-memory-refused / host-memory-stalled: the caller re-queues (exit HOST_MEMORY_EXIT_STATUS)
         status, error = short.status, short.reason
+    except StartupTimeout as timeout:
+        # STARTUP_TIMEOUT_RULE: the timeout is the status and error; the stop's failure, if any, beside it
+        status, error = "startup-timeout", str(timeout)
+        summary["startup_stop"] = {"grace_seconds": STARTUP_STOP_GRACE_SECONDS, "error": timeout.stop_error,
+                                   "rule": STARTUP_TIMEOUT_RULE}
     except RunInterrupted as interrupted:
         status, error = "interrupted", f"signal {interrupted.args[0]}"
         if len(interrupted.args) > 1:
@@ -3060,7 +3094,11 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         if args.state_file.is_file():
             state = json.loads(args.state_file.read_text(encoding="utf-8"))
             process_group = state.get("process_group")
-            if state.get("status") in ("starting", "running") and process_group is not None:
+            # a start whose readiness-timeout stop failed (STARTUP_TIMEOUT_RULE) is stopped again here
+            live = state.get("status") in ("starting", "running") or (
+                state.get("status") == "startup-timeout" and state.get("startup_stop_error")
+            )
+            if live and process_group is not None:
                 try:
                     stop_record["result"] = stop_server(
                         argparse.Namespace(
