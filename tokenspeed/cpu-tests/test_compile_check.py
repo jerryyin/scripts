@@ -582,6 +582,20 @@ def test_facts_regions_follow_loc_files():
     assert k["waitcnt_vmcnt0"] == 1 and k["v_readlane"] == 1 and k["load_instructions"] == 4
 
 
+def test_facts_count_spills_inside_mfma_streams():
+    """scratch_ops counts every scratch (spill) instruction; scratch_ops_in_mfma_stream those with an MFMA among both
+    the 16 instructions before and the 16 after (a matrix loop's body), not one in a loop's setup or epilogue."""
+    mfma = "\tv_mfma_f32_16x16x32_bf16 v[6:9], v[0:3], v[0:3], v[6:9]"
+    spill = "\tscratch_store_dword off, v30, off"
+    reload = "\tscratch_load_dword v3, off, off offset:4"
+    other = "\tv_add_u32 v1, v2, v3"
+    asm = "\n".join([spill, other, mfma, mfma, reload, mfma] + [other] * 20 + [mfma, reload] + [other] * 3) + "\n"
+    k = pcc.facts(asm)["kernel"]
+    assert (k["scratch_ops"], k["scratch_ops_in_mfma_stream"]) == (3, 1)
+    assert k["loads"]["scratch_load_dword"] == 2 and k["stores"] == 1
+    assert pcc.facts(ASM_FACTS)["kernel"]["scratch_ops"] == 0
+
+
 def test_cli_facts_rejects_bad_region(tmp_path, capsys):
     a = tmp_path / "a.s"
     a.write_text(ASM_FACTS)
@@ -814,3 +828,55 @@ def test_combine_reducers_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " combine_reducers=128 " in done.stdout
     assert "MegaMoEStage12Combine" in (tmp_path / "r.s").read_text()
+
+
+def test_weight_policy_and_stage2_quad_apply_to_their_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for kernel in ("stage1", "stage2", "combine", "stage2_m64"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--weight-policy"])
+        assert "--weight-policy applies to stage1_fused and stage1_fused_combine only" in capsys.readouterr().err
+    for args in (["stage1_fused", "--stage1-tile", "m64w8", "--stage2-quad"],
+                 ["stage1_fused_combine", "--stage1-tile", "m64w8", "--weight-policy", "--stage2-quad"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert "--stage2-quad applies with --share-w2 only" in capsys.readouterr().err
+    for kernel, tile in (("stage1", "m64w8"), ("stage2", None), ("stage1_fused", None),
+                         ("stage1_fused", "m64w4"), ("stage1_fused_combine", "m32")):
+        with pytest.raises(SystemExit):
+            pcc.main(base + [kernel, "--share-w13"] + (["--stage1-tile", tile] if tile else []))
+        assert "--share-w13 applies to stage1_fused and stage1_fused_combine at --stage1-tile m64w8 only" in \
+            capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "weight-policy and quad kernels")
+def test_weight_policy_and_stage2_quad_compile_on_the_tree_given(tmp_path):
+    """--weight-policy, --share-w2 --stage2-quad and --share-w13, each on stage1_fused at --stage1-tile m64w8, at --ep 8 on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree whose Kernels takes the keyword compiles it (the
+    info line says so); a tree without it is refused with the reason (the TokenSpeed campaign branch carries
+    TOKENSPEED_PETIT_WEIGHT_POLICY only, so there the other two are refused and the first compiles), and the test
+    skips when the tree has none of the three."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    missing = []
+    for name, args, info, switch in (
+            ("wp", ["--weight-policy"], " weight_policy=True ", "TOKENSPEED_PETIT_WEIGHT_POLICY"),
+            ("q4", ["--share-w2", "--stage2-quad"], " share_w2=True share_w2_quad=True ",
+             "TOKENSPEED_PETIT_STAGE2_QUAD"),
+            ("w13", ["--share-w13"], " share_w13=True ", "TOKENSPEED_PETIT_STAGE1_SHARE_W13")):
+        done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), "--kernel", "stage1_fused", "--ep", "8", "--stage1-tile",
+                               "m64w8", *args, "--asm-out", str(tmp_path / f"{name}.s")],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / f"tc-{name}")},
+                              capture_output=True, text=True)
+        if f"has no {switch}" in done.stderr:
+            assert done.returncode != 0
+            missing.append(switch)
+            continue
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert info in done.stdout
+        assert "MegaMoEStage12" in (tmp_path / f"{name}.s").read_text()
+    if len(missing) == 3:
+        pytest.skip(f"{tree} has none of {', '.join(missing)}")
