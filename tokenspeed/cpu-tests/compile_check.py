@@ -35,7 +35,7 @@ resources and instruction mix per source region.
                                             tree that has it; a tree without it is refused)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
-                           [--query-rope] [--kv-e4m3] [--flat] [--xcd-rows]   (dsv41_selected only)
+                           [--query-rope] [--kv-e4m3] [--flat] [--xcd-rows] [--fill]   (dsv41_selected only)
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope]]
                            (dsv41_dense_prefill only)
                            [--routing bias|hash] [--splits S] [--route-remap R]
@@ -116,7 +116,12 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                same modes): the launch with xcd_rows=True, the FP8 mode's request-contiguous XCD rows
                                kernel (gluon_dsv41_selected_attention_xcd_gfx950, TOKENSPEED_DSV41_SELECTED_XCD_ROWS=1:
                                the grid kernel's rows in blocks of 6 a XCD) where the launch takes it, on a tree whose
-                               selected.py has selected_xcd_rows_grid (a tree without it is refused)
+                               selected.py has selected_xcd_rows_grid (a tree without it is refused); --fill (the
+                               same modes): the launch with fill=True, the FP8 mode's whole-wave fill kernel
+                               (gluon_dsv41_selected_attention_fill_gfx950, TOKENSPEED_DSV41_SELECTED_FILL=1: the rows
+                               past the live rows' last full round split over the idle CUs, merged by the last split)
+                               where the launch takes it, on a tree whose selected.py has selected_fill_grid (a tree
+                               without it is refused)
   dsv41_dense_prefill          not MoE: the gfx950 DeepSeek V4.1 dense-workspace prefill attention
                                (attention/dsv41/dense_prefill.py; in a tree before upstream #4211, 072033cca, the same
                                kernels under the legacy attention/dsv4/prefill.py and sparse_prefill.py names, as on
@@ -205,9 +210,9 @@ PETIT_SWITCHES = (("pipelined_dispatch", "pipelined_dispatch", "TOKENSPEED_PETIT
                   ("share_w2_quad", "stage2_quad", "TOKENSPEED_PETIT_STAGE2_QUAD"),
                   ("share_w13", "share_w13", "TOKENSPEED_PETIT_STAGE1_SHARE_W13"))
 COUNT_SWITCHES = ("compute_inter", "combine_reducers")
-# dsv41_selected's launch switches (--waves, --persistent, --fp8, --query-rope, --kv-e4m3, --flat, --xcd-rows),
+# dsv41_selected's launch switches (--waves, --persistent, --fp8, --query-rope, --kv-e4m3, --flat, --xcd-rows, --fill),
 # _compile_dsv41_selected's keywords; with --no-rope and --swa-only the options that apply to dsv41_selected only
-SELECTED_SWITCHES = ("waves", "persistent", "fp8", "query_rope", "kv_e4m3", "flat", "xcd_rows")
+SELECTED_SWITCHES = ("waves", "persistent", "fp8", "query_rope", "kv_e4m3", "flat", "xcd_rows", "fill")
 
 
 def instructions(asm: str) -> list[str]:
@@ -505,7 +510,7 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
 def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True, has_global: bool = True,
                             waves: bool = False, persistent: bool = False, fp8: bool = False,
                             query_rope: bool = False, kv_e4m3: bool = False, flat: bool = False,
-                            xcd_rows: bool = False):
+                            xcd_rows: bool = False, fill: bool = False):
     """The selected attention as its launcher launches it, with every JIT launch replaced by warmup() (compile
     only) and the launcher's CUDA-device check bypassed: CPU tensors of the decode shape (128 SWA + 512 global
     slots a row, page-planar caches of 16 pages). Reports the main kernel (the split reduce, when the shape
@@ -519,7 +524,8 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     (TOKENSPEED_DSV41_KV_E4M3=1's format), which a tree with that format reads in the eight-wave kernel's FP8 mode in
     place. ``flat``: launch with flat=True too, the FP8 mode's flat kernel (vLLM's XCD-chunked persistent rows) where
     the tree has it and the launch has more than 256 rows (the reported name says whether it ran). ``xcd_rows``: launch
-    with xcd_rows=True too, the FP8 mode's request-contiguous XCD rows kernel, likewise."""
+    with xcd_rows=True too, the FP8 mode's request-contiguous XCD rows kernel, likewise. ``fill``: launch with
+    fill=True too, the FP8 mode's whole-wave fill kernel, likewise."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
     modules = [sel]
@@ -564,6 +570,9 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
              "--flat needs a TokenSpeed whose selected.py has selected_flat_plan (the FP8 mode's flat kernel)"),
             (xcd_rows and not hasattr(sel, "selected_xcd_rows_grid"),
              "--xcd-rows needs a TokenSpeed whose selected.py has selected_xcd_rows_grid (the FP8 mode's XCD rows "
+             "kernel)"),
+            (fill and not hasattr(sel, "selected_fill_grid"),
+             "--fill needs a TokenSpeed whose selected.py has selected_fill_grid (the FP8 mode's whole-wave fill "
              "kernel)")):
         if lacking:
             raise SystemExit("compile_check.py " + why)
@@ -580,7 +589,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     cos_sin = cpu(torch.zeros((4096, 64), dtype=torch.float32)) if rope else None
     # the launcher's keywords of the switches set (kv_e4m3 is the caches' format above, not a keyword)
     switches = {k: True for k, on in (("waves", waves), ("persistent", persistent), ("fp8", fp8), ("flat", flat),
-                                      ("xcd_rows", xcd_rows)) if on}
+                                      ("xcd_rows", xcd_rows), ("fill", fill)) if on}
     if query_rope:
         switches["query_cos_sin"] = cpu(torch.zeros((4096, 64), dtype=torch.float32))
     # the FP8 mode's work list (TOKENSPEED_DSV41_SELECTED_LIST=1 with the FP8 and eight-wave switches) launches a
@@ -588,6 +597,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     # FP8 mode's row loop (TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1 with the FP8 and eight-wave switches) is the main
     # kernel where the tree has it and the launch takes it
     names = ["gluon_dsv41_selected_attention_flat_gfx950", "gluon_dsv41_selected_attention_xcd_gfx950",
+             "gluon_dsv41_selected_attention_fill_gfx950",
              "gluon_dsv41_selected_attention_list_gfx950", "gluon_dsv41_selected_attention_loop_gfx950",
              "gluon_dsv41_selected_attention_persistent_gfx950",
              "gluon_dsv41_selected_attention_waves_gfx950",
@@ -615,6 +625,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
                  "global": has_global, **({"fp8": True} if fp8 else {}),
                  **({"query_rope": True} if query_rope else {}), **({"kv": "e4m3"} if kv_e4m3 else {}),
                  **({"flat": True} if flat else {}), **({"xcd_rows": True} if xcd_rows else {}),
+                 **({"fill": True} if fill else {}),
                  "grid": "x".join(map(str, grid)),
                  "compile_s": round(time.time() - t0, 1),
                  **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
@@ -924,6 +935,9 @@ def main(argv=None) -> int:
     c.add_argument("--xcd-rows", action="store_true",
                    help="dsv41_selected with --waves --fp8 or --kv-e4m3: the FP8 mode's request-contiguous XCD rows "
                         "kernel (xcd_rows=True)")
+    c.add_argument("--fill", action="store_true",
+                   help="dsv41_selected with --waves --fp8 or --kv-e4m3: the FP8 mode's whole-wave fill kernel "
+                        "(fill=True)")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -985,8 +999,8 @@ def main(argv=None) -> int:
         ap.error("--persistent and --fp8 are modes of the eight-wave kernel: give --waves too")
     if a.persistent and a.fp8:
         ap.error("--persistent has no FP8 mode")
-    if (a.flat or a.xcd_rows) and not ((a.waves and a.fp8) or a.kv_e4m3):
-        ap.error("--flat and --xcd-rows are launches of the FP8 mode: give --waves --fp8 or --kv-e4m3")
+    if (a.flat or a.xcd_rows or a.fill) and not ((a.waves and a.fp8) or a.kv_e4m3):
+        ap.error("--flat, --xcd-rows and --fill are launches of the FP8 mode: give --waves --fp8 or --kv-e4m3")
     if a.query_rope and (not a.waves or a.persistent):
         ap.error("--query-rope compiles the eight-wave grid kernel's prologue: give --waves, not --persistent")
     if a.qo_rope and not (a.kernel == "dsv41_dense_prefill" and a.kv_fp8):

@@ -458,6 +458,67 @@ def test_dsv41_selected_flat_and_xcd_rows(tmp_path, monkeypatch):
         pcc._compile_dsv41_selected(rows=642, heads=64, kv_e4m3=True, flat=True)
 
 
+FAKE_SELECTED_FILL = """\
+_E4M3_ROW_BYTES = 512
+gluon_dsv41_selected_attention_waves_gfx950 = None
+gluon_dsv41_selected_attention_fill_gfx950 = None
+gluon_dsv41_selected_attention_gfx950 = None
+seen_fill = []
+
+
+def selected_fill_grid(tokens, heads=64):
+    return None if heads != 64 or tokens <= 256 or tokens > 4096 else tokens + 255
+
+
+def launch_gluon_dsv41_selected_attention_gfx950(q, *args, waves=None, fill=None, **kwargs):
+    assert q.is_cuda  # the tool's CPU tensors pass the device check
+    seen_fill.append(fill)
+    if fill and selected_fill_grid(q.shape[0], q.shape[1]):
+        gluon_dsv41_selected_attention_fill_gfx950[(selected_fill_grid(q.shape[0], q.shape[1]),)](q)
+    else:
+        gluon_dsv41_selected_attention_waves_gfx950[(q.shape[0], 1, 1)](q)
+"""
+
+
+def test_dsv41_selected_fill(tmp_path, monkeypatch):
+    """--fill launches with fill=True and reports the whole-wave fill kernel where the launch takes it (the line says
+    fill=True), the grid kernel where it does not (at most 256 rows); without it no fill keyword is passed; a tree
+    without selected_fill_grid is refused; it needs the FP8 mode (--waves --fp8 or --kv-e4m3) and dsv41_selected."""
+    for args in (["--kernel", "dsv41_selected", "--fill"], ["--kernel", "dsv41_selected", "--waves", "--fill"],
+                 ["--kernel", "dsv41_dense_prefill", "--fill"]):
+        with pytest.raises(SystemExit):
+            pcc.main(["compile", "--ts-src", str(tmp_path), *args])
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "selected.py").write_text(FAKE_SELECTED_FILL)
+    (pkg / "selected_waves.py").write_text("")
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096))
+    sel = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected")
+    for n in ("waves_", "fill_", ""):
+        setattr(sel, f"gluon_dsv41_selected_attention_{n}gfx950", Kernel())
+    _, info = pcc._compile_dsv41_selected(rows=642, heads=64, kv_e4m3=True, fill=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_fill_gfx950" and info["grid"] == "897"
+    assert info["fill"] is True and sel.seen_fill[-1] is True
+    _, info = pcc._compile_dsv41_selected(rows=128, heads=64, kv_e4m3=True, fill=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and info["grid"] == "128x1x1"
+    _, info = pcc._compile_dsv41_selected(rows=642, heads=64, kv_e4m3=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and "fill" not in info
+    assert sel.seen_fill[-1] is None
+    del sel.selected_fill_grid
+    with pytest.raises(SystemExit, match="selected_fill_grid"):
+        pcc._compile_dsv41_selected(rows=642, heads=64, kv_e4m3=True, fill=True)
+
+
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
 
