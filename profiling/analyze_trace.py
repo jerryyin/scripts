@@ -7,7 +7,9 @@ stdlib only. Usage:
   analyze_trace.py --categories categories.json --out OUTDIR [--step-mode launch|gap|anchor]
                    [--gap-us 300] [--skip-steps 2] TRACE [TRACE ...]
 Each TRACE file is one rank (rank label = DPx-TPy tag from file name, else index).
-rocprofv3 CSV: one file may hold several agents/processes; each becomes a rank.
+rocprofv3 CSV: one file may hold several agents/processes; each becomes a rank. A TRACE ending in .csv or .csv.gz
+(the gzipped <pid>_kernel_trace.csv.gz a campaign keeps, read in place, as kernel_components.py --trace reads it) is
+a rocprofv3 CSV; any other TRACE is a Chrome trace (.json or .json.gz).
 
 Step boundaries:
   launch: host-side hipGraphLaunch/cudaGraphLaunch (cat cuda_runtime) starts a step;
@@ -186,9 +188,20 @@ def geom(k):
     return k[4] if len(k) > 4 and k[4] else ()
 
 
+def is_rocprof_csv(path):
+    """Whether TRACE is a rocprofv3 CSV (.csv, or gzipped .csv.gz); anything else is read as a Chrome trace."""
+    return path.endswith(".csv") or path.endswith(".csv.gz")
+
+
+def open_csv(path):
+    """A rocprofv3 CSV opened for csv.DictReader: a .gz one through gzip (text, newline=''), so a gzipped trace and
+    its unpacked form read the same rows."""
+    return gzip.open(path, "rt", newline="") if path.endswith(".gz") else open(path, newline="")
+
+
 def load_rocprof_csv(path):
     ranks = defaultdict(list)
-    with open(path, newline="") as f:
+    with open_csv(path) as f:
         for row in csv.DictReader(f):
             name = row.get("Kernel_Name") or row.get("KernelName") or row.get("Name")
             s = row.get("Start_Timestamp") or row.get("BeginNs")
@@ -409,7 +422,7 @@ def main():
     kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set(), "geo_us": 0.0})
     qstats = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))  # --queue-stats: rank -> (queue, category) -> n, us
     for i, p in enumerate(a.traces):
-        data = load_rocprof_csv(p) if p.endswith(".csv") else load_chrome(p)
+        data = load_rocprof_csv(p) if is_rocprof_csv(p) else load_chrome(p)
         for sub, (kernels, launches) in data.items():
             rk = rank_label(p, i) if sub == "main" else f"{rank_label(p, i)}:{sub}"
             if a.window and kernels:

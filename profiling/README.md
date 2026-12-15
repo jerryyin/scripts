@@ -41,6 +41,8 @@ profiling/
   `rocprofv3` kernel tracing deadlocked multi-GPU servers on ROCm 7 but not on ROCm 10.2, where a
   TokenSpeed TP4 server started under `prof.sh trace` with `PROF_TRACE_OUT` (below) traced all four
   ranks. Check both before relying on a trace.
+  A TRACE ending in `.csv` or `.csv.gz` is a rocprofv3 CSV, a gzipped one (the `<pid>_kernel_trace.csv.gz` a
+  campaign keeps) read in place with the same output as its unpacked form; any other TRACE is a Chrome trace.
   `--step-mode anchor --anchor REGEX` starts a step at every kernel matching REGEX (a rocprofv3 trace
   has no graph-launch events), `--window START:END` keeps the kernels that start START..END s after
   the rank's first kernel and `--segment K [--segment-gap 0.5]` the K-th stretch of GPU activity between
