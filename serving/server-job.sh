@@ -36,6 +36,8 @@
 #   signals' values (amd_signal_t: kind at +0, value at +8), by two more rocgdb -batch passes, in
 #   rocgdb-packets-<pid>.txt (each pass bounded by 170 s, the whole by 360 s); and the host kernel log's last 400
 #   lines (dmesg -T, else journalctl -k) in kernel-log.txt.
+# - SERVER_JOB_STALL_WAVES=1 adds rocgdb's 'info threads' (every resident wave, its dispatch and program counter) to
+#   the dump's rocgdb listing.
 # - The stall stop (SERVER_JOB_STALL_STOP=1) lets a profiler finalize before it kills: once the dump is written it
 #   sends every rank (the SERVER_JOB_STALL_PATTERN processes of the server group) SIGTERM, the ranks still alive
 #   SERVER_JOB_RANK_TERM_WAIT s (10) later SIGINT, and waits until SERVER_JOB_FINALIZE_WAIT s (60) after the SIGTERM

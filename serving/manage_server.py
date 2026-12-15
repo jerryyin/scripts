@@ -107,14 +107,14 @@ owner of server start/stop and of the serving job. Its differences from that fil
   serving/server_profile.py's (step_proxy.py drive --profile-activities posts the same); both calls and their times are
   in the client's server_profile record and run.json server_profile; with --config they reach the emitted job.
 - Traced stop (TRACED_STOP_RULE): when the server runs under rocprofv3 (TS_BIN is profiling/prof.sh with
-  PROF_TRACE_OUT, emit-trace-jobs.sh's traced jobs), run's stop and stop --trace-dir DIR first stop the ranks
+  PROF_TRACE_OUT), run's stop and stop --trace-dir DIR first stop the ranks
   (--trace-rank-pattern, default (^|\\s)tokenspeed::scheduler, matched on the cmdline of the group's processes) and wait
   until each has exited, at most --trace-stop-wait-seconds (120), before the group stop above (SIGINT, SIGTERM,
   SIGKILL). rocprofv3 writes a rank's DIR/<pid>_kernel_trace.csv when that process finalizes: at its normal exit, or
-  with rocprofv3's signal handlers on, on SIGINT, SIGTERM, SIGQUIT or SIGABRT; emit-trace-jobs.sh runs TokenSpeed
-  with --disable-signal-handlers true, so there only a normal exit writes it. A group SIGINT also reaches
+  with rocprofv3's signal handlers on, on SIGINT, SIGTERM, SIGQUIT or SIGABRT; a TokenSpeed started with
+  --disable-signal-handlers true writes it only at its normal exit. A group SIGINT also reaches
   TokenSpeed's launcher, which SIGKILLs the schedulers still running 30 s later (_SCHEDULER_EXIT_GRACE_S) and with
-  them their traces (r6-trace's DP 7): so the ranks get SIGINT alone, and each rank still alive without its trace
+  them their traces: so the ranks get SIGINT alone, and each rank still alive without its trace
   file --trace-straggler-seconds (60) later gets --trace-straggler-signals (TERM,INT) one by one,
   --trace-straggler-interval (10) s apart. The stop result's traced_stop records per rank its pid, cmdline,
   seconds to exit, signals and whether its trace file was written (exists and not empty); --trace-stop-wait-seconds

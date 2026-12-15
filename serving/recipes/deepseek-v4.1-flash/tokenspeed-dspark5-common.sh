@@ -387,7 +387,8 @@
 #                          experts (replicas of hot experts; `tokenspeed expert-placement ... --redundant-experts N
 #                          --out FILE.pt`), so it needs RECIPE_EXPERT_PLACEMENT, a plan of that many more slots.
 #                          Gluon Petit serves 32 at EP8 (416 slots, each route taking a replica by vLLM's per-route
-#                          hash) on a TokenSpeed with r7-rep's series; any other count or tree refuses it at start.
+#                          hash) on a TokenSpeed whose Gluon Petit serves replicas; any other count or tree refuses
+#                          it at start.
 #                          It costs device memory the KV pool loses (N / EP more experts a rank and layer). Named
 #                          ep_redundant_experts=N
 #   RECIPE_DRAFT_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-draft-expert-location FILE.pt: the DSpark
