@@ -621,3 +621,32 @@ def test_pivot_grids_of_a_compare(tmp_path, capsys) -> None:
         assert exc.code == 2 and "give --split" in capsys.readouterr().err
     else:
         raise AssertionError("a one-field key without --split")
+
+
+def test_bound_prints_a_checkable_pass_line(capsys) -> None:
+    """bound: one line per check and a last PASS / FAIL line; two pooled tables give the median of medians."""
+    head = "id,attn_n,attn_median,attn_min,attn_max\n"
+    rep1 = write("rep1.csv", head + "grid-78,30,64.0,63.0,65.0\nflat-88,30,65.0,64.5,66.0\nflat-78,30,66.0,65.0,67.0\n")
+    rep2 = write("rep2.csv", head + "grid-78,30,64.4,63.2,65.1\nflat-88,30,65.4,64.9,66.2\nflat-78,30,65.8,65.1,66.5\n")
+    rep3 = write("rep3.csv", head + "grid-78,30,64.2,63.1,65.0\nflat-88,30,65.2,64.7,66.1\nflat-78,30,66.2,65.3,66.9\n")
+    pooled = f"{rep1}+{rep2}+{rep3}"
+    assert rc.main(["bound", pooled, "--key", "id", "--metric", "attn",
+                    "--check", "a:flat-88<=grid-78*1.02", "--check", "b:flat-78<=grid-78*1.02"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].startswith("check a pass: A=flat-88 65.2 [64.5, 66.2] B=grid-78 64.2 [63, 65.1] A/B=1.0156")
+    assert out[1].startswith("check b fail: A=flat-78 66 [65, 67] B=grid-78 64.2")
+    assert out[-1] == "bound FAIL: 1 of 2 checks failed"
+    assert rc.main(["bound", str(rep1), "--key", "id", "--metric", "attn", "--check", "a:flat-88<=grid-78*1.02"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "bound PASS"
+
+
+def test_bound_refuses_unknown_groups_and_bad_checks() -> None:
+    import pytest
+
+    table = write("t.csv", "id,attn_n,attn_median,attn_min,attn_max\ng,1,1.0,1.0,1.0\n")
+    for check in ("x:g<=h*1.02", "x:g<=g*0", "x:g<g*1.02", "g<=g*1.02"):
+        with pytest.raises(SystemExit) as exc:
+            rc.main(["bound", str(table), "--key", "id", "--metric", "attn", "--check", check])
+        assert exc.value.code == 2
+    with pytest.raises(ValueError, match="given twice"):
+        rc.parse_bounds(["x:a<=b*1", "x:c<=d*1"])
