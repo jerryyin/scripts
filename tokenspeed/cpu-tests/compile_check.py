@@ -25,6 +25,15 @@ resources and instruction mix per source region.
                            [--combine-reducers R]   (stage1_fused_combine with --finish-combine:
                                                      Kernels(combine_reducers=R) of
                                                      TOKENSPEED_PETIT_COMBINE_REDUCERS, where the tree has it)
+                           [--weight-policy]   (stage1_fused and stage1_fused_combine: Kernels(weight_policy=True) of
+                                                TOKENSPEED_PETIT_WEIGHT_POLICY, where the tree has it)
+                           [--stage2-quad]   (with --share-w2: Kernels(share_w2_quad=True) of
+                                              TOKENSPEED_PETIT_STAGE2_QUAD, only on a tree that has it; the
+                                              TokenSpeed campaign branch does not, a tree without it is refused)
+                           [--share-w13]   (stage1_fused and stage1_fused_combine at --stage1-tile m64w8:
+                                            Kernels(share_w13=True) of TOKENSPEED_PETIT_STAGE1_SHARE_W13, only on a
+                                            tree that has it; the TokenSpeed campaign branch does not, a tree without
+                                            it is refused)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -124,7 +133,8 @@ and, for the whole kernel and each --region, the instruction mix: vector memory 
 vmcnt(0)), MFMAs (scaled and plain), loaded bytes a lane per MFMA, waterfall-wrapped loads (a load right after
 s_and_saveexec: its buffer resource was not provably uniform), v_readfirstlane, VALU (v_* except MFMAs) and SALU
 (s_* except s_load / s_buffer_load / s_store / s_waitcnt / s_nop) counts, SGPR-spill traffic (v_readlane /
-v_writelane), AGPR copies (v_accvgpr_read / write) and s_nop. Counts are static (instructions in the listing). An instruction belongs to the region of the latest .loc whose
+v_writelane), AGPR copies (v_accvgpr_read / write), s_nop, and VGPR-spill traffic (scratch_ops; of them
+scratch_ops_in_mfma_stream, those with an MFMA among both the 16 instructions before and the 16 after). Counts are static (instructions in the listing). An instruction belongs to the region of the latest .loc whose
 source file name matches that region's regex; a .loc in a file matching --inherit (default: Triton's language
 files) keeps the current region, any other file ends it. E.g. the MXFP4 expert stages of a decode monokernel:
 --region ug=decode_stage1.py --region down=decode_stage2.py --inherit 'decode_common.py|standard.py'.
@@ -132,6 +142,7 @@ files) keeps the current region, any other file ends it. E.g. the MXFP4 expert s
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import inspect
 import os
@@ -213,7 +224,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
                    pipelined_dispatch: bool = False, compute_inter: int = 0, finish_combine: bool = False,
                    zero_filler: bool = False, share_w2: bool = False, lists_ahead: bool = False,
-                   combine_reducers: int = 0):
+                   combine_reducers: int = 0, weight_policy: bool = False, share_w2_quad: bool = False,
+                   share_w13: bool = False):
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -260,7 +272,10 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     for flag, on, switch in (("finish_combine", finish_combine, "TOKENSPEED_PETIT_FUSED_COMBINE=2"),
                              ("zero_filler", zero_filler, "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER"),
                              ("share_w2", share_w2, "TOKENSPEED_PETIT_STAGE2_SHARE_W2"),
-                             ("lists_ahead", lists_ahead, "TOKENSPEED_PETIT_PUSH_LISTS_AHEAD")):
+                             ("lists_ahead", lists_ahead, "TOKENSPEED_PETIT_PUSH_LISTS_AHEAD"),
+                             ("weight_policy", weight_policy, "TOKENSPEED_PETIT_WEIGHT_POLICY"),
+                             ("share_w2_quad", share_w2_quad, "TOKENSPEED_PETIT_STAGE2_QUAD"),
+                             ("share_w13", share_w13, "TOKENSPEED_PETIT_STAGE1_SHARE_W13")):
         if on:  # the fused combine's finish handoff / the combine's filler zeroing, where Kernels takes it
             if flag not in inspect.signature(adapter.Kernels).parameters:
                 raise SystemExit(f"{ts_src} has no {switch} (Kernels({flag}=))")
@@ -318,6 +333,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"share_w2": True} if share_w2 else {}),
                  **({"lists_ahead": True} if lists_ahead else {}),
                  **({"combine_reducers": combine_reducers} if combine_reducers else {}),
+                 **({"weight_policy": True} if weight_policy else {}),
+                 **({"share_w2_quad": True} if share_w2_quad else {}),
+                 **({"share_w13": True} if share_w13 else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -626,8 +644,10 @@ def _mix(ops: list[str]) -> dict:
     waitcnt = vmcnt = vmcnt0 = mfma = mfma_scaled = readlane = writelane = acc_r = acc_w = nop = 0
     firstlane = waterfall = valu = salu = 0
     prev = ""
+    kinds = []
     for line in ops:
         op = line.split()[0]
+        kinds.append("m" if op.startswith("v_mfma") else "s" if op.startswith("scratch_") else "")
         m = _LOAD.match(op)
         if m:
             # A load right after s_and_saveexec is a waterfall loop's body (a load separated from it by
@@ -671,7 +691,19 @@ def _mix(ops: list[str]) -> dict:
             "load_bytes_per_lane_per_mfma": round(bytes_lane / mfma, 1) if mfma else None,
             "waterfall_loads": waterfall, "v_readfirstlane": firstlane, "valu": valu, "salu": salu,
             "v_readlane": readlane, "v_writelane": writelane, "v_accvgpr_read": acc_r, "v_accvgpr_write": acc_w,
-            "s_nop": nop}
+            "s_nop": nop, **_scratch_in_mfma(kinds)}
+
+
+def _scratch_in_mfma(kinds: list[str], window: int = 16) -> dict:
+    """Scratch (spill) instructions, and those inside an MFMA stream: an MFMA among both the ``window`` instructions
+    before and the ``window`` after (a spill or reload in a matrix loop's body, not in its setup or epilogue)."""
+    mfma = [i for i, k in enumerate(kinds) if k == "m"]
+    scratch = [i for i, k in enumerate(kinds) if k == "s"]
+    inside = 0
+    for i in scratch:
+        j = bisect.bisect_left(mfma, i)
+        inside += j > 0 and j < len(mfma) and i - mfma[j - 1] <= window and mfma[j] - i <= window
+    return {"scratch_ops": len(scratch), "scratch_ops_in_mfma_stream": inside}
 
 
 def _resources(asm: str) -> dict:
@@ -752,6 +784,21 @@ def main(argv=None) -> int:
                    help="stage1_fused_combine with --finish-combine: only CTAs 0..R-1 wait and reduce, the others "
                    "leave after their stage-two tickets, of TOKENSPEED_PETIT_COMBINE_REDUCERS "
                    "(Kernels(combine_reducers=R), where the tree has it)")
+    c.add_argument("--weight-policy", action="store_true",
+                   help="stage1_fused and stage1_fused_combine: each ticket's weight loads cached for an expert with "
+                   "several blocks and non-temporal for a lone one, of TOKENSPEED_PETIT_WEIGHT_POLICY "
+                   "(Kernels(weight_policy=True), where the tree has it)")
+    c.add_argument("--stage2-quad", action="store_true",
+                   help="with --share-w2: an expert's full 128-row quads taking four-block stage-two tickets, of "
+                   "TOKENSPEED_PETIT_STAGE2_QUAD (Kernels(share_w2_quad=True)), only on a tree that has it: r7-wr's "
+                   "series built and measured it but the TokenSpeed campaign branch does not carry it (only "
+                   "TOKENSPEED_PETIT_WEIGHT_POLICY), and a tree whose Kernels lacks the keyword is refused with the reason")
+    c.add_argument("--share-w13", action="store_true",
+                   help="stage1_fused and stage1_fused_combine at --stage1-tile m64w8: an expert's full 128-row pairs "
+                   "of stage-1 tiles taking tall tickets of TOKENSPEED_PETIT_STAGE1_SHARE_W13 (Kernels(share_w13=True)), "
+                   "only on a tree that has it: r7-wr's series built and measured it but the TokenSpeed campaign branch "
+                   "does not carry it (only TOKENSPEED_PETIT_WEIGHT_POLICY), and a tree whose Kernels lacks the keyword "
+                   "is refused with the reason")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -871,6 +918,13 @@ def main(argv=None) -> int:
     if a.share_w2 and (a.kernel not in ("stage1_fused", "stage1_fused_combine") or a.stage1_tile != "m64w8"):
         ap.error(f"--share-w2 applies to stage1_fused and stage1_fused_combine at --stage1-tile m64w8 only, not "
                  f"{a.kernel} at {a.stage1_tile or 'm32'}")
+    if a.weight_policy and a.kernel not in ("stage1_fused", "stage1_fused_combine"):
+        ap.error(f"--weight-policy applies to stage1_fused and stage1_fused_combine only, not {a.kernel}")
+    if a.share_w13 and (a.kernel not in ("stage1_fused", "stage1_fused_combine") or a.stage1_tile != "m64w8"):
+        ap.error(f"--share-w13 applies to stage1_fused and stage1_fused_combine at --stage1-tile m64w8 only, not "
+                 f"{a.kernel} at {a.stage1_tile or 'm32'}")
+    if a.stage2_quad and not a.share_w2:
+        ap.error("--stage2-quad applies with --share-w2 only")
     if a.lists_ahead and (not a.kernel.startswith("stage1") or not a.pipelined_dispatch):
         ap.error(f"--lists-ahead applies to the stage1 kernels with --pipelined-dispatch only, not {a.kernel}"
                  f"{'' if a.pipelined_dispatch else ' without --pipelined-dispatch'}")
@@ -894,7 +948,10 @@ def main(argv=None) -> int:
                                **({"zero_filler": True} if a.zero_filler else {}),
                                **({"share_w2": True} if a.share_w2 else {}),
                                **({"lists_ahead": True} if a.lists_ahead else {}),
-                               **({"combine_reducers": a.combine_reducers} if a.combine_reducers else {}))
+                               **({"combine_reducers": a.combine_reducers} if a.combine_reducers else {}),
+                               **({"weight_policy": True} if a.weight_policy else {}),
+                               **({"share_w2_quad": True} if a.stage2_quad else {}),
+                               **({"share_w13": True} if a.share_w13 else {}))
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))

@@ -130,7 +130,18 @@ pipelined dispatch's producers pushing their lists back to back as `TOKENSPEED_P
 `--combine-reducers R`, the finish handoff's CTAs from R up leaving after their stage-two tickets and R CTAs waiting and
 reducing as `TOKENSPEED_PETIT_COMBINE_REDUCERS` does (`Kernels(combine_reducers=R)`; a tree without the keyword is
 refused, and the other kernels and a fused combine without `--finish-combine` refuse the flag; tests
-`test_combine_reducers_applies_to_the_finish_handoff_only`, `test_combine_reducers_compiles_on_the_tree_given`), each
+`test_combine_reducers_applies_to_the_finish_handoff_only`, `test_combine_reducers_compiles_on_the_tree_given`),
+and `stage1_fused` and `stage1_fused_combine` with
+`--weight-policy`, each fused ticket's weight loads cached for an expert with several blocks and non-temporal for a
+lone one as `TOKENSPEED_PETIT_WEIGHT_POLICY` does (`Kernels(weight_policy=True)`), and with `--share-w2
+--stage2-quad`, an expert's full 128-row quads taking tall stage-two tickets of four blocks by one W2 tile as
+`TOKENSPEED_PETIT_STAGE2_QUAD` does (`Kernels(share_w2_quad=True)`), and at `--stage1-tile m64w8` with `--share-w13`, an
+expert's full 128-row pairs of stage-1 tiles taking tall tickets that load each W13 K stage once for both as
+`TOKENSPEED_PETIT_STAGE1_SHARE_W13` does (`Kernels(share_w13=True)`; a tree without the keyword is refused: the TokenSpeed campaign branch carries
+`TOKENSPEED_PETIT_WEIGHT_POLICY` only, so `--stage2-quad` and `--share-w13` compile only on r7-wr's series that has them; the other
+kernels refuse `--weight-policy`, `--stage2-quad` needs `--share-w2` and `--share-w13` the fused kernels at m64w8; tests
+`test_weight_policy_and_stage2_quad_apply_to_their_kernels_only`,
+`test_weight_policy_and_stage2_quad_compile_on_the_tree_given`), each
 printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registration's one-launch finalize
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
@@ -216,7 +227,10 @@ kind and width (`buffer_load_ubyte` .. `dwordx4`, `global_load_*`) and the bytes
 `s_waitcnt` (with `vmcnt`, with `vmcnt(0)`), MFMAs (scaled and plain) and loaded bytes a lane per MFMA,
 waterfall-wrapped loads (a load right after `s_and_saveexec`, i.e. a buffer resource the compiler could not
 prove uniform), `v_readfirstlane`, VALU (`v_*` except MFMAs), SALU (`s_*` except scalar memory, `s_waitcnt` and
-`s_nop`), SGPR-spill traffic (`v_readlane` / `v_writelane`), AGPR copies and `s_nop`. An instruction belongs to
+`s_nop`), SGPR-spill traffic (`v_readlane` / `v_writelane`), AGPR copies, `s_nop`, and VGPR-spill traffic
+(`scratch_ops`, the scratch loads and stores, and `scratch_ops_in_mfma_stream`, those with an MFMA among both the 16
+instructions before and the 16 after: a spill or reload inside a matrix loop's body rather than in its setup or
+epilogue). An instruction belongs to
 the region of the latest `.loc` whose source file name matches the region's regex; a `.loc` in a file matching
 `--inherit` (default Triton's language files `standard.py|core.py|_triton`) keeps the current region, a `.loc`
 in any other file ends it. `--json` prints one object (`resources`, `kernel`, `regions`) instead of one line
