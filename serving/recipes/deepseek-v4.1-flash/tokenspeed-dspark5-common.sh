@@ -1018,33 +1018,27 @@ recipe_apply_agentic_variant() {
     recipe_insert_after --sampling-backend --synthetic-acceptance-length "${synthetic}"
     RECIPE_VARIANT_AGENTIC+=("synthetic_acceptance=${synthetic}")
   fi
-  local affinity="${RECIPE_SESSION_AFFINITY:-off}"
+  local affinity="${RECIPE_SESSION_AFFINITY:-off}" policy route=()
+  # each value's gateway policy and the flags after it (the header's RECIPE_SESSION_AFFINITY)
   case "${affinity}" in
-    off) ;;
-    correlation-id)
-      (($(recipe_dp_size) > 1)) ||
-        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: keeps a session on one attention-DP rank; this layout has no --data-parallel-size > 1"
-      recipe_set --policy consistent_hashing
-      recipe_insert_after --policy --routing-key-headers x-correlation-id
-      RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
+    off) return 0 ;;
+    correlation-id) policy=consistent_hashing route=(--routing-key-headers x-correlation-id) ;;
+    correlation-id-min-load)
+      policy=manual
+      route=(--routing-key-headers x-correlation-id --assignment-mode min_load --disable-worker-overload-protection)
       ;;
-    correlation-id-min-load | correlation-id-p2c-tokens)
-      (($(recipe_dp_size) > 1)) ||
-        recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: keeps a session on one attention-DP rank; this layout has no --data-parallel-size > 1"
-      if [[ "${affinity}" == correlation-id-min-load ]]; then
-        recipe_set --policy manual
-        recipe_insert_after --policy --routing-key-headers x-correlation-id --assignment-mode min_load \
-          --disable-worker-overload-protection
-      else
-        recipe_set --policy power_of_two
-        recipe_insert_after --policy --power-of-two-load-metric resident_tokens:1024 \
-          --routing-key-headers x-correlation-id --routing-key-override --assignment-mode delegate \
-          --disable-worker-overload-protection
-      fi
-      RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
+    correlation-id-p2c-tokens)
+      policy=power_of_two
+      route=(--power-of-two-load-metric resident_tokens:1024 --routing-key-headers x-correlation-id
+        --routing-key-override --assignment-mode delegate --disable-worker-overload-protection)
       ;;
     *) recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: expected off, correlation-id, correlation-id-min-load or correlation-id-p2c-tokens" ;;
   esac
+  (($(recipe_dp_size) > 1)) ||
+    recipe_die "RECIPE_SESSION_AFFINITY=${affinity}: keeps a session on one attention-DP rank; this layout has no --data-parallel-size > 1"
+  recipe_set --policy "${policy}"
+  recipe_insert_after --policy "${route[@]}"
+  RECIPE_VARIANT_AGENTIC+=("session_affinity=${affinity}")
 }
 
 # Variables recipe_main removes from the inherited environment before it exports RECIPE_SERVER_ENV,
