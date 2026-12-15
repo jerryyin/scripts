@@ -24,8 +24,8 @@ Analysis modes (no GPU):
                  per run the ranks' own compute (s1 + s2) against the slowest rank's, a fit of each stage per rank
                  on its routes and its busiest expert's rows, and that fit's prediction for other placements
                  (permutations, replicas from TokenSpeed's vector_lpt) at served rows, with per-step draws
-  petit_layer.py --push-chain --counts REC ... --count-layer L [L ...] --case T:P:W [...] [--count-kind K]
-                 [--placement PLAN] [--ranks R] [--experts E] [--top-k K] [--steps N] [--seed S]
+  petit_layer.py --push-chain --counts REC ... --count-layer L [L ...] --case T:P:W [...] --ranks R --experts E
+                 --top-k K [--count-kind K] [--placement PLAN] [--steps N] [--seed S]
                  Petit's dispatch push at T rows a rank with P producer blocks of W waves, on drawn steps of the
                  records' load: per producer the serial row steps of the default copy (one row at a time when a
                  (source, destination, expert) list has fewer than 2 W rows, else one a wave) and of the pipelined
@@ -1349,9 +1349,9 @@ def push_chain_main(argv) -> int:
     ap.add_argument("--placement", help="a permutation plan (physical_to_logical_map); default: trivial")
     ap.add_argument("--case", action="append", required=True, metavar="T:P:W",
                     help="rows a rank, producer blocks (the call's cta geometry) and waves of the stage-1 block")
-    ap.add_argument("--ranks", type=int, default=8)
-    ap.add_argument("--experts", type=int, default=384)
-    ap.add_argument("--top-k", type=int, default=6)
+    ap.add_argument("--ranks", type=int, required=True, help="source ranks (the expert-parallel size)")
+    ap.add_argument("--experts", type=int, required=True, help="routed experts of the model")
+    ap.add_argument("--top-k", type=int, required=True, help="experts a token routes to")
     ap.add_argument("--steps", type=int, default=5, help="drawn steps per (layer, rows)")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
