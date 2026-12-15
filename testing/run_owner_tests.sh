@@ -16,11 +16,15 @@
 # INFERENCEX_E2E (InferenceX's inferencex-e2e directory, serving/test_agentx_probe.py reads it).
 # Each run (pytest -q -p no:cacheprovider, or bash; PYTHONDONTWRITEBYTECODE=1, timeout 1200 s) writes its whole
 # output, stdout and stderr, to OUTDIR/<PATH with "/" as "_">.log (a bash test's FAIL message is its last line).
+# A pytest file of which pytest collects no test (exit 5, whose last line, e.g. "1 warning", would read as a pass)
+# prints "PATH: no tests collected (pytest exit 5)"; when its source has a top-level `if __name__ == "__main__":`
+# (a script that checks when run), it is then run as `python3 FILE` from its directory, its output appended to the
+# same log, and the line is "PATH: no tests collected (pytest exit 5); as a script, exit N: <its last line>".
 # No test queries the GPUs: OUTDIR/stub-bin, first on PATH, holds amd-smi and rocm-smi stubs that append their
 # call to OUTDIR/smi-calls.log, say so on stderr and exit 1.
 # Exit 0 once every file ran (a failing file is a line, not the exit status); 2 on a usage error.
 set -euo pipefail
-[[ $# -ge 2 ]] || { sed -n '2,21p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,25p' "$0" >&2; exit 2; }
 : "${AMD_TRACKING_ROOT:?run_owner_tests.sh: set AMD_TRACKING_ROOT to an amd-tracking checkout}"
 : "${INFERENCEX_E2E:?run_owner_tests.sh: set INFERENCEX_E2E to the inferencex-e2e directory of InferenceX}"
 git -C "$AMD_TRACKING_ROOT" rev-parse --verify -q HEAD >/dev/null 2>&1 || {
@@ -57,7 +61,19 @@ for pattern in "${patterns[@]}"; do
       test_*.sh) run=(bash) ;;
       *) run=(python3 -m pytest -q -p no:cacheprovider) ;;
     esac
-    (cd "$(dirname "$f")" && timeout 1200 "${run[@]}" "$(basename "$f")" > "$log" 2>&1) || true
+    rc=0
+    (cd "$(dirname "$f")" && timeout 1200 "${run[@]}" "$(basename "$f")" > "$log" 2>&1) || rc=$?
+    if [[ ${run[0]} == python3 ]] && (( rc == 5 )); then
+      line="no tests collected (pytest exit 5)"
+      if grep -Eq "^if __name__ == ['\"]__main__['\"]:" "$f"; then
+        echo "== run_owner_tests.sh: pytest collected no test; python3 $(basename "$f")" >> "$log"
+        src=0
+        (cd "$(dirname "$f")" && timeout 1200 python3 "$(basename "$f")" >> "$log" 2>&1) || src=$?
+        line="$line; as a script, exit $src: $(tail -1 "$log")"
+      fi
+      echo "$f: $line"
+      continue
+    fi
     echo "$f: $(tail -1 "$log")"
   done
 done

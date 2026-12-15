@@ -160,3 +160,55 @@ def test_an_extracted_amd_tracking_is_refused(tmp_path):
 def test_usage(tmp_path):
     r = subprocess.run(["bash", str(RUN), str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 2 and "run_owner_tests.sh TREE OUTDIR" in r.stderr
+
+
+# pytest collects no test from these (exit 5): two scripts that check when run as `python3 FILE` (one passes, one
+# fails), one file with neither tests nor a main guard; and a file with both tests and a main guard, run by pytest only
+SCRIPT_OK = """import sys
+def main():
+    print("noise")
+    print("rule agreement PASS (2 checks)")
+    return 0
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+SCRIPT_FAIL = """import sys
+print("FAIL: rule drifted")
+if __name__ == '__main__':
+    sys.exit(1)
+"""
+NO_TESTS = "X = 1\n"
+TESTS_AND_MAIN = """import sys
+def test_ok():
+    pass
+if __name__ == "__main__":
+    print("ran as a script")
+    sys.exit(3)
+"""
+
+
+def test_no_tests_collected_is_not_a_pass_and_main_scripts_run(tmp_path):
+    """pytest exit 5 is "no tests collected (pytest exit 5)", not its "1 warning" last line; a file with a top-level
+    main guard is then run as a script, its exit status and last line on the line; a file pytest runs is not."""
+    t, out = tree(tmp_path), tmp_path / "out"
+    n = t / "numerics"
+    n.mkdir()
+    (n / "test_script_ok.py").write_text(SCRIPT_OK)
+    (n / "test_script_fail.py").write_text(SCRIPT_FAIL)
+    (n / "test_no_tests.py").write_text(NO_TESTS)
+    (n / "test_tests_and_main.py").write_text(TESTS_AND_MAIN)
+    r = subprocess.run(
+        ["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True, check=True,
+        env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
+                INFERENCEX_E2E=str(tmp_path / "inferencex-e2e")))
+    lines = r.stdout.splitlines()
+    assert lines[:3] == [
+        "numerics/test_no_tests.py: no tests collected (pytest exit 5)",
+        "numerics/test_script_fail.py: no tests collected (pytest exit 5); as a script, exit 1: FAIL: rule drifted",
+        "numerics/test_script_ok.py: no tests collected (pytest exit 5); as a script, exit 0: "
+        "rule agreement PASS (2 checks)"]
+    assert len(lines) == 4 and lines[3].startswith("numerics/test_tests_and_main.py: 1 passed")
+    log = (out / "numerics_test_script_ok.py.log").read_text()
+    pytest_part, script_part = log.split("== run_owner_tests.sh: pytest collected no test; python3 test_script_ok.py\n")
+    assert pytest_part.strip() and script_part == "noise\nrule agreement PASS (2 checks)\n"  # pytest's output kept
+    assert "ran as a script" not in (out / "numerics_test_tests_and_main.py.log").read_text()
