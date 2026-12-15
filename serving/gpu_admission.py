@@ -1154,12 +1154,11 @@ PLACEMENT_RULE = (
 PLACEMENT_PEER_MAX_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
 
 
-# A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it: 4.5 s for a DEP8 rank that
-# aborted out of device memory, and 2 samples (1.0 s) for 1 to 8 of r5-trace's EP8 Petit layer ranks at the end of
-# 7 of its 129 bench windows (torchrun, 0.5 s samples): their KFD PIDs, attributed drm-vram-near, were 8 in the
-# window's next-to-last sample against 5 to 7 own processes in it and the sample before, so the drop rule took
-# every attribution and called the job's own ranks foreign (232 violations a window). drm-vram's drop rule counts
-# the own processes of the samples up to this lag before (own_counts lag_s).
+# A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it, seconds later (a DEP8 rank
+# that aborted out of device memory, eight EP8 ranks ending a torchrun bench at 0.5 s samples): counted against the
+# own processes of that sample and the one before only, the KFD PIDs outnumber them, the drop rule takes every
+# attribution and calls the job's own ranks foreign. drm-vram's drop rule counts the own processes of the samples up
+# to this lag before (own_counts lag_s).
 KFD_REAP_LAG_S = 5.0
 
 

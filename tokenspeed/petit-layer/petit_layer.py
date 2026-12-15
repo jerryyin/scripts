@@ -965,7 +965,7 @@ def replica_router(row, experts: int, choice: str, layer: int, rank: int, ranks:
 
 def ts_replica_ops() -> dict:
     """TokenSpeed's replica-choice functions, from the TokenSpeed on sys.path (--ts-src's roots): the hashed
-    per-route choice (tokenspeed_kernel.ops.moe, r7-rep's series) and the static all-to-all map
+    per-route choice (tokenspeed_kernel.ops.moe, where the tree has it) and the static all-to-all map
     (tokenspeed.runtime.moe.expert_location)."""
     try:
         from tokenspeed_kernel.ops.moe import ExpertDispatch, dispatch_topk_ids_hashed, replica_hash_salt

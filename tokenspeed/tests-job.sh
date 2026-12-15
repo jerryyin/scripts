@@ -53,7 +53,7 @@
 # (not --collect-only) selects a graph soak, i.e. the --select expression names `graph_soak` (not after a `not`) or
 # a <test-file>'s `::node` does, the default is `A`: a passing soak's captured output, each rank's end line
 # (`[soak] <set> rank <r> done <s>s replays <n> calls <n> checks <n> ...`) and rank 0's progress lines, is kept in
-# the file's log (`-rs` dropped it: r6-trace2's soak log held only pytest's dots). Other selections keep `s`.
+# the file's log (`-rs` drops it: a passing soak's log holds only pytest's dots). Other selections keep `s`.
 # A SIGTERM or SIGINT (the lease stopping the job) is passed to the running pytest; its results.txt line
 # then ends with "stopped by SIG<name>" and the log's last line, and the script exits 143 (TERM) or 130.
 # No process a file's pytest started outlives that file: pytest runs under a small python3 reaper (in this

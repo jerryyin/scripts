@@ -137,8 +137,8 @@ lone one as `TOKENSPEED_PETIT_WEIGHT_POLICY` does (`Kernels(weight_policy=True)`
 --stage2-quad`, an expert's full 128-row quads taking tall stage-two tickets of four blocks by one W2 tile as
 `TOKENSPEED_PETIT_STAGE2_QUAD` does (`Kernels(share_w2_quad=True)`), and at `--stage1-tile m64w8` with `--share-w13`, an
 expert's full 128-row pairs of stage-1 tiles taking tall tickets that load each W13 K stage once for both as
-`TOKENSPEED_PETIT_STAGE1_SHARE_W13` does (`Kernels(share_w13=True)`; a tree without the keyword is refused: the TokenSpeed campaign branch carries
-`TOKENSPEED_PETIT_WEIGHT_POLICY` only, so `--stage2-quad` and `--share-w13` compile only on r7-wr's series that has them; the other
+`TOKENSPEED_PETIT_STAGE1_SHARE_W13` does (`Kernels(share_w13=True)`; a tree whose `Kernels` lacks the keyword is refused
+with the reason, so `--stage2-quad` and `--share-w13` compile only on a tree that has them; the other
 kernels refuse `--weight-policy`, `--stage2-quad` needs `--share-w2` and `--share-w13` the fused kernels at m64w8; tests
 `test_weight_policy_and_stage2_quad_apply_to_their_kernels_only`,
 `test_weight_policy_and_stage2_quad_compile_on_the_tree_given`), each

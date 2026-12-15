@@ -28,12 +28,11 @@ resources and instruction mix per source region.
                            [--weight-policy]   (stage1_fused and stage1_fused_combine: Kernels(weight_policy=True) of
                                                 TOKENSPEED_PETIT_WEIGHT_POLICY, where the tree has it)
                            [--stage2-quad]   (with --share-w2: Kernels(share_w2_quad=True) of
-                                              TOKENSPEED_PETIT_STAGE2_QUAD, only on a tree that has it; the
-                                              TokenSpeed campaign branch does not, a tree without it is refused)
+                                              TOKENSPEED_PETIT_STAGE2_QUAD, only on a tree that has it; a tree
+                                              without it is refused)
                            [--share-w13]   (stage1_fused and stage1_fused_combine at --stage1-tile m64w8:
                                             Kernels(share_w13=True) of TOKENSPEED_PETIT_STAGE1_SHARE_W13, only on a
-                                            tree that has it; the TokenSpeed campaign branch does not, a tree without
-                                            it is refused)
+                                            tree that has it; a tree without it is refused)
                            [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
@@ -332,9 +331,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
 
 
 def _compile_replica_hash(ts_src: Path):
-    """The per-route hashed replica choice's kernel (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, r7-rep's
-    series) as triton_dispatch_topk_ids_hashed launches it for DeepSeek V4.1 Flash with 32 redundant experts: int32
-    top-6 ids, a [384, 8] replica table (up to 8 replicas an expert), a 32-bit salt."""
+    """The per-route hashed replica choice's kernel (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, where the
+    tree has it) as triton_dispatch_topk_ids_hashed launches it for DeepSeek V4.1 Flash with 32 redundant experts:
+    int32 top-6 ids, a [384, 8] replica table (up to 8 replicas an expert), a 32-bit salt."""
     import torch
     try:
         from tokenspeed_kernel.ops.moe._triton import replica_hash as R
@@ -781,15 +780,12 @@ def main(argv=None) -> int:
                    "(Kernels(weight_policy=True), where the tree has it)")
     c.add_argument("--stage2-quad", action="store_true",
                    help="with --share-w2: an expert's full 128-row quads taking four-block stage-two tickets, of "
-                   "TOKENSPEED_PETIT_STAGE2_QUAD (Kernels(share_w2_quad=True)), only on a tree that has it: r7-wr's "
-                   "series built and measured it but the TokenSpeed campaign branch does not carry it (only "
-                   "TOKENSPEED_PETIT_WEIGHT_POLICY), and a tree whose Kernels lacks the keyword is refused with the reason")
+                   "TOKENSPEED_PETIT_STAGE2_QUAD (Kernels(share_w2_quad=True)), only on a tree that has it: a tree "
+                   "whose Kernels lacks the keyword is refused with the reason")
     c.add_argument("--share-w13", action="store_true",
                    help="stage1_fused and stage1_fused_combine at --stage1-tile m64w8: an expert's full 128-row pairs "
                    "of stage-1 tiles taking tall tickets of TOKENSPEED_PETIT_STAGE1_SHARE_W13 (Kernels(share_w13=True)), "
-                   "only on a tree that has it: r7-wr's series built and measured it but the TokenSpeed campaign branch "
-                   "does not carry it (only TOKENSPEED_PETIT_WEIGHT_POLICY), and a tree whose Kernels lacks the keyword "
-                   "is refused with the reason")
+                   "only on a tree that has it: a tree whose Kernels lacks the keyword is refused with the reason")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
