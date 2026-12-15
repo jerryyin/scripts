@@ -38,6 +38,8 @@ resources and instruction mix per source region.
                            [--query-rope] [--kv-e4m3] [--flat] [--xcd-rows]   (dsv41_selected only)
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope]]
                            (dsv41_dense_prefill only)
+                           [--routing bias|hash] [--splits S] [--route-remap R]
+                           (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits: gluon only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
@@ -65,6 +67,19 @@ writes the AMDGCN to --asm-out. KERNEL is one of
   replica_hash                 not Petit: the per-route hashed replica choice of redundant experts
                                (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, dispatch_topk_ids_hashed) for
                                int32 top-6 ids of 582 rows and a [384, 8] replica table, where the tree has it
+  sqrt_softplus_topk           not Petit: the router's portable Triton top-k (tokenspeed_kernel/ops/moe/_triton/
+                               sqrt_softplus_topk.py, _sqrt_softplus_topk_kernel) as triton_sqrt_softplus_topk
+                               launches it for DeepSeek V4.1 Flash: FP32 logits of 582 rows x 384 experts, top-6,
+                               renormalized, FP32 weights, no scores; --routing bias (default: the correction bias,
+                               the served layers) or hash (the hash layers' token-id table); --route-remap R: the
+                               launch with route_remap (TOKENSPEED_DSV41_ROUTER_FUSED_REMAP), the ids written as
+                               expert slots in its epilogue over an R-column table (1: a static placement's map,
+                               8: [384, 8] replica tables), where the tree has it (a tree without it is refused)
+  gluon_sqrt_softplus_topk     not Petit: the gfx950 Gluon top-k (tokenspeed_kernel_amd/ops/gfx950/moe/
+                               sqrt_softplus_topk.py) as launch_gluon_sqrt_softplus_topk_gfx950 launches it, the same
+                               shape and --routing / --route-remap; --splits S: FP32 split-K logit partials
+                               [S, rows, 384] as the gfx950 router GEMV hands them over (S 8 at hidden 4096), default 1
+                               (plain logits, the unfused router)
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -160,7 +175,9 @@ from pathlib import Path
 
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
-           "dsv41_selected", "dsv41_dense_prefill", "replica_hash")
+           "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
+           "gluon_sqrt_softplus_topk")
+TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
 PROFILES = {"dsv41_flash": "_DSV41_FLASH_PROFILE", "dsv41_flash_dspark": "_DSV41_FLASH_DSPARK_PROFILE",
@@ -243,9 +260,10 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
-                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, **switches):
+                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
+                   **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
-    variant; a count or True, absent or falsy: off)."""
+    variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
     if unknown:
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
@@ -269,6 +287,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_dsv41_dense_prefill(**(dense_prefill or {}))
     if kernel == "replica_hash":
         return _compile_replica_hash(ts_src)
+    if kernel in TOPK_KERNELS:
+        return _compile_sqrt_softplus_topk(ts_src, kernel, **(topk or {}))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -355,6 +375,64 @@ def _compile_replica_hash(ts_src: Path):
         grid=(-(-ids.numel() // R._BLOCK),))
     asm = k.asm["amdgcn"]
     return asm, {"kernel": "replica_hash", "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
+                 "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias", splits: int = 1,
+                                route_remap: int = 0):
+    """The router's sqrt-softplus top-k as its launcher launches it (triton_sqrt_softplus_topk or
+    launch_gluon_sqrt_softplus_topk_gfx950), the JIT launch replaced by warmup() (compile only) and the launcher's
+    device check bypassed: CPU tensors, 582 rows x 384 experts, top-6, renormalized, no scores. ``routing``: "bias"
+    (the correction bias) or "hash" (a token-id table). ``splits`` (Gluon only): FP32 split-K partials. ``route_remap``
+    R > 0: the launch with route_remap, the ids mapped to expert slots over an R-column table in the epilogue."""
+    import torch
+    if kernel == "sqrt_softplus_topk":
+        from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as mod
+        jit, attr, launcher = mod._sqrt_softplus_topk_kernel, "_sqrt_softplus_topk_kernel", "triton_sqrt_softplus_topk"
+    else:
+        from tokenspeed_kernel_amd.ops.gfx950.moe import sqrt_softplus_topk as mod
+        jit, attr = mod.gluon_sqrt_softplus_topk_gfx950, "gluon_sqrt_softplus_topk_gfx950"
+        launcher = "launch_gluon_sqrt_softplus_topk_gfx950"
+    if route_remap and "route_remap" not in inspect.signature(getattr(mod, launcher)).parameters:
+        raise SystemExit(f"{ts_src} has no fused route remap ({launcher}(route_remap=), "
+                         "TOKENSPEED_DSV41_ROUTER_FUSED_REMAP)")
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["k"] = jit.warmup(*args, grid=grid, **kwargs)
+            return launch
+
+    class _Cpu(torch.Tensor):  # is_cuda for the launcher's device check only
+        @property
+        def is_cuda(self):
+            return True
+
+    rows, experts, top_k = 582, 384, 6
+    shape = (splits, rows, experts) if splits > 1 else (rows, experts)
+    logits = torch.zeros(shape, dtype=torch.float32).as_subclass(_Cpu)
+    bias = torch.zeros(experts, dtype=torch.float32)
+    table = torch.zeros((1024, top_k), dtype=torch.int32) if routing == "hash" else None
+    token_ids = torch.zeros(rows, dtype=torch.int32) if routing == "hash" else None
+    remap = {}
+    if route_remap:
+        remap["route_remap"] = (torch.zeros((experts, route_remap), dtype=torch.int32),
+                                torch.ones(experts, dtype=torch.int32), 3888319358)
+    args = (logits, top_k, True, bias, table, token_ids, False, 1.0)
+    if kernel == "sqrt_softplus_topk":
+        args += (torch.float32,)
+    setattr(mod, attr, _Warmup())
+    t0 = time.time()
+    try:
+        getattr(mod, launcher)(*args, **remap)
+    finally:
+        setattr(mod, attr, jit)
+    k = compiled["k"]
+    asm = k.asm["amdgcn"]
+    return asm, {"kernel": kernel, "routing": routing, **({"splits": splits} if kernel != "sqrt_softplus_topk" else {}),
+                 "route_remap": route_remap, "compile_s": round(time.time() - t0, 1),
                  "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -805,6 +883,14 @@ def main(argv=None) -> int:
                    help="stage1_fused and stage1_fused_combine at --stage1-tile m64w8: an expert's full 128-row pairs "
                    "of stage-1 tiles taking tall tickets of TOKENSPEED_PETIT_STAGE1_SHARE_W13 (Kernels(share_w13=True)), "
                    "only on a tree that has it: a tree whose Kernels lacks the keyword is refused with the reason")
+    c.add_argument("--routing", choices=("bias", "hash"), default=None,
+                   help="sqrt_softplus_topk, gluon_sqrt_softplus_topk: the correction bias (default) or hash routing")
+    c.add_argument("--splits", type=int, default=None, metavar="S",
+                   help="gluon_sqrt_softplus_topk: FP32 split-K logit partials (the gfx950 router GEMV's: 8), default 1")
+    c.add_argument("--route-remap", type=int, default=None, metavar="R", choices=(1, 8),
+                   help="sqrt_softplus_topk, gluon_sqrt_softplus_topk: the launch with route_remap of "
+                   "TOKENSPEED_DSV41_ROUTER_FUSED_REMAP over an R-column table (1: a static placement's map, 8: "
+                   "replica tables), where the tree has it")
     c.add_argument("--ep", type=int, default=None, choices=(4, 8), help="Petit kernels: EP size (default 4)")
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
@@ -907,6 +993,11 @@ def main(argv=None) -> int:
         ap.error("--qo-rope applies to --kernel dsv41_dense_prefill with --kv-fp8 only")
     if a.kernel != "dsv41_dense_prefill" and (a.width is not None or a.kv_rows is not None or a.kv_fp8):
         ap.error(f"--width, --kv-rows and --kv-fp8 apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel not in TOPK_KERNELS and (a.routing or a.splits is not None or a.route_remap):
+        ap.error(f"--routing, --splits and --route-remap apply to --kernel {' and '.join(TOPK_KERNELS)} only, "
+                 f"not {a.kernel}")
+    if a.splits is not None and (a.kernel != "gluon_sqrt_softplus_topk" or a.splits < 1):
+        ap.error("--splits applies to --kernel gluon_sqrt_softplus_topk only and must be positive")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
     if (a.width is not None and a.width < 1) or (a.kv_rows is not None and a.kv_rows < 1):
@@ -952,9 +1043,12 @@ def main(argv=None) -> int:
     dense_prefill = ({"rows": a.rows or 2560, "heads": a.heads or 64, "width": a.width or 640,
                       "kv_rows": a.kv_rows or 4096, "kv_fp8": a.kv_fp8, "qo_rope": a.qo_rope}
                      if a.kernel == "dsv41_dense_prefill" else None)
+    topk = ({"routing": a.routing or "bias", "splits": a.splits or 1, "route_remap": a.route_remap or 0}
+            if a.kernel in TOPK_KERNELS else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
-                               # passed only when given: a call without it keeps compile_kernel's earlier signature
+                               # passed only when given: a call without them keeps compile_kernel's earlier signature
+                               **({"topk": topk} if topk is not None else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
