@@ -1013,6 +1013,27 @@ def test_parts_between_rule():
     assert got == ["glue", "router", "router", "glue", "glue", "router", "glue", "glue"]
 
 
+def test_parts_between_with_rule():
+    """A "between" rule's "with": the kernel is the router only where another launch of the same stretch (strictly
+    between its nearest after and before markers) matches "with", in any order around it; the stretch without one, or
+    with one only outside the markers, keeps the next rule's part, and "with" matches no marker or the kernel itself."""
+    spec = {"classifier": "symbol", "parts": [
+        {"part": "router", "kernel": "^x", "between": {"after": "^seam$", "before": "^topk$", "with": "^sx"}},
+        {"part": "indexer+topk", "kernel": "^x"}], "rows": [], "default": "other"}
+    rules, default, _ = kc.load_parts(spec)
+    names = ["seam", "x", "sx", "topk", "seam", "sx", "aux", "x", "topk", "seam", "x", "aux", "topk", "sx",
+             "seam", "xsx", "topk", "sx", "x", "topk"]
+    rows = [dict(kernel=k, component="symbol only") for k in names]
+    got = [r["part"] for r in kc.assign_parts(rows, rules, default) if r["kernel"].startswith("x")]
+    assert got == ["router", "router", "indexer+topk", "indexer+topk", "indexer+topk"]
+    # without "with" the same rule is the plain between rule: every x after a seam and before a top-k
+    rules2, _, _ = kc.load_parts(dict(spec, parts=[dict(spec["parts"][0], between={"after": "^seam$", "before": "^topk$"}),
+                                                   spec["parts"][1]]))
+    rows = [dict(kernel=k, component="symbol only") for k in names]
+    got = [r["part"] for r in kc.assign_parts(rows, rules2, default) if r["kernel"].startswith("x")]
+    assert got == ["router", "router", "router", "router", "indexer+topk"]
+
+
 def test_trace_attribution():
     """Decode share = decode-only + prefill-carrying steps x the mean decode-only step's part; prefill share the rest."""
     ag = {"output_tokens": 1000.0, "prefill_tokens": 0.0, "trace_work": {"prefill_tokens": 2000.0},
@@ -1720,6 +1741,92 @@ def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
     assert "other" not in {r["part"] for r in rows}
     gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
     assert gain == pytest.approx(628.646)
+
+
+# r9-trace3's traced start (TokenSpeed b1c4ec8a with TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 on set ALL: the router
+# top-k writes Petit's slots and the shared expert forks before the router, DP8EP8 Gluon Petit with
+# TOKENSPEED_PETIT_FUSED_COMBINE=2, AgentX C=1024): its kept rank trace 462922_kernel_trace.csv.gz (SHA-256
+# 68ee848dc951e0feb8c6e2f3d3e02b6bff5ac8155194f1ef96effe9418028d2a), cut to two rounds' samples, each its header, the
+# round's opening through target layer 0's MoE to layer 1's gluon_mhc_post, and the next round's opening launch,
+# verbatim: decode/ a decode-only round, data lines (1-based after the header, the file's dispatch order)
+# 1500713-1500771 and 1502085; prefill/ a prefill-carrying round, data lines 1514432-1514559 and 1516945. Each kept
+# launch has the part it has in the uncut round.
+SHARED_FORK_FIXTURE = os.path.join(HERE, "fixtures", "shared-fork-before-router")
+
+
+@pytest.mark.parametrize("kind,step_type,router_at,moved_us", [
+    ("decode", "decode-only", 3, (20.92, 4.04 + 49.72)),
+    ("prefill", "prefill-carrying", 4, (936.89, 462.165 + 14024.988))])
+def test_ts_dp8ep8_shared_fork_before_router(kind, step_type, router_at, moved_us):
+    """parts-ts-dp8ep8.json on traced rounds of the router-fused remap, whose shared expert forks onto its stream before
+    the router: its quantize and gate/up GEMM start between the layer's pre-FFN seam (gluon_mhc_apply_pre) and the
+    router's top-k, where the layer state machine alone booked them by position to the indexer chain (indexer+topk), and
+    they are the shared expert by their rule; the router GEMM (hipBLASLt Cijk_) sits router_at launches before the
+    top-k (not at the "at" rule's 2) and is router by the rule whose stretch also holds a shared-expert launch. Only
+    those three launches of layer 0 change part (the shared expert's later launches, after the MoE, were the shared
+    expert already), and no kernel is "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == "^gluon_mhc_apply_pre"]
+    assert [(r["part"], "with" in r["between"]) for r in new] == [("shared expert", False), ("router", True)]
+    before = dict(spec, parts=[r for r in spec["parts"] if r not in new])
+    fixture = os.path.join(SHARED_FORK_FIXTURE, kind, "462922_kernel_trace.csv")
+    rows, old = (_fixture_step(fixture, s, step_type) for s in (spec, before))
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert [re.sub(r"_(BSS|group32|gfx950).*", "", rows[i]["kernel"]) for i in moved] == [
+        "Cijk_Alik_Bljk", "gluon_quantize_fp8", "gluon_mm_mxfp8"]
+    assert {old[i]["part"] for i in moved} == {"indexer+topk"} and {rows[i]["layer"] for i in moved} == {0}
+    assert [rows[i]["part"] for i in moved] == ["router", "shared expert", "shared expert"]
+    assert {rows[i]["component"] for i in moved} == {"aux: compressor + indexer chain"}
+    topk = next(i for i, r in enumerate(rows) if "sqrt_softplus_topk" in r["kernel"])
+    seam = max(i for i in range(topk) if rows[i]["kernel"].startswith("gluon_mhc_apply_pre"))
+    assert topk - moved[0] == router_at and seam < min(moved) and max(moved) < topk
+    # the shared expert's launches after the MoE keep the state machine's shared expert; nothing else moved
+    later = [i for i, r in enumerate(rows) if i > topk and re.search(r"^gluon_mm_mxfp8|_silu_and_mul", r["kernel"])
+             and r["layer"] == 0]
+    assert later and {rows[i]["part"] for i in later} == {old[i]["part"] for i in later} == {"shared expert"}
+    assert "other" not in {r["part"] for r in rows}
+    gain = [sum(r["dur_us"] for r in x if r["part"] == p) for p in ("router", "shared expert") for x in (rows, old)]
+    assert (gain[0] - gain[1], gain[2] - gain[3]) == pytest.approx(moved_us)
+
+
+def test_ts_dp8ep8_shared_fork_rules_keep_the_older_order():
+    """The two rules of the shared expert forked before the router change nothing where the shared expert forks after
+    the router (every build before the router-fused remap): a synthetic decode layer of that order, whose router GEMM
+    sits right before the top-k and whose shared expert's quantize and GEMMs follow the top-k, has the same parts with
+    and without them (its router GEMM stays with the indexer chain by position, as before); the same layer with the
+    shared expert's quantize and GEMM moved before the top-k books them to the shared expert and the GEMM to router."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == "^gluon_mhc_apply_pre"]
+    rules, default, _ = kc.load_parts(spec)
+    rules0, _, _ = kc.load_parts(dict(spec, parts=[r for r in spec["parts"] if r not in new]))
+    gemm = "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT64x64x128_MI16x16x1_SN_LDSB1_AFC1_AFEM1"
+    head = ["fused_decode_input_prep_kernel", "_prep_tape_kernel", "_mhc_init_kernel", "gluon_mhc_post_gfx950",
+            "gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950", "gluon_mhc_apply_pre_gfx950",
+            "gluon_mm_mxfp8_decode_gfx950", "gluon_rmsnorm_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+            "_swa_rope_insert", "gluon_dsv41_selected_attention_waves_gfx950", "gluon_quantize_fp8_group32_ue8m0_gfx950",
+            "gluon_mm_mxfp8_gfx950", "gluon_mhc_post_gfx950", "gluon_mhc_apply_pre_gfx950",
+            "gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950"]
+    shared = ["gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950"]
+    tail = ["MegaMoEStage12Combine", "gluon_mm_mxfp8_reduce_gfx950", "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950",
+            "gluon_mm_mxfp8_gfx950", "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>>",
+            "gluon_mhc_post_gfx950"]
+
+    def parts(names, r):
+        return [x["part"] for x in kc.assign_parts(kc.classify_by_parts(_rows(names), spec), r, default)]
+
+    older = head + [gemm, "_sqrt_softplus_topk_kernel", "_dispatch_topk_ids_hashed_kernel"] + shared + tail
+    assert parts(older, rules) == parts(older, rules0)
+    assert parts(older, rules)[older.index(gemm)] == "indexer+topk"
+    remap = head + [gemm] + shared + ["_sqrt_softplus_topk_kernel"] + tail
+    got, was = parts(remap, rules), parts(remap, rules0)
+    i = remap.index(gemm)
+    assert got[i:i + 3] == ["router", "shared expert", "shared expert"] and was[i:i + 3] == ["indexer+topk"] * 3
+    assert got[:i] + got[i + 3:] == was[:i] + was[i + 3:]
+    # the issue order inside the stretch does not matter: the shared expert's quantize first, the router GEMM between
+    swapped = head + shared[:1] + [gemm] + shared[1:] + ["_sqrt_softplus_topk_kernel"] + tail
+    got = parts(swapped, rules)
+    assert got[i:i + 3] == ["shared expert", "router", "shared expert"]
 
 
 def test_ts_dp8ep8_unit_rows_history_gather_is_attention():
