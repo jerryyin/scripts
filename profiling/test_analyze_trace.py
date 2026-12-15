@@ -104,6 +104,34 @@ def test_geometry(tmp_path):
     assert g["A_embed"]["out_launches"] == "0"
 
 
+def test_geometry_durations(tmp_path):
+    """--geometry-durations REGEX: per symbol matching REGEX and workgroup count, the launches inside the analysed
+    steps and their duration distribution; other symbols and launches before the first step are left out."""
+    rows, t = [], 1_000_000
+    geo = {"Workgroup_Size_X": 512, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 1}
+    launches = [("attn", 300, 99)] + [("A_step", 1, 1), ("attn", 300, 10), ("attn", 600, 30), ("g_gemm", 8, 5)] * 3
+    for i, (name, wg, us) in enumerate(launches):
+        dur = us * 1000 + (i if name == "attn" and wg == 300 else 0)
+        rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + dur, Agent_Id="1",
+                         Queue_Id="0", Grid_Size_X=512 * wg))
+        t += dur + 1000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--geometry-durations", "^attn$",
+                    str(trace)], check=True, capture_output=True)
+    g = [(r["kernel"], int(r["workgroups"]), int(r["launches"]), r["us_p50"])
+         for r in csv.DictReader(open(out / "geometry_durations.csv"))]
+    # the launch of 300 workgroups before the first step (99 us) is outside the analysed steps
+    assert g == [("attn", 300, 3, "10.006"), ("attn", 600, 3, "30.000")]
+
+
 def test_anchor_run_select(tmp_path):
     """--anchor-run: requests whose decodes are separated only by a short busy stretch (no long GPU idle)."""
     trace = tmp_path / "t_kernel_trace.csv"

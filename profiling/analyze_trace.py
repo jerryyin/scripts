@@ -29,6 +29,9 @@ x/y/z of ceil(grid / workgroup size), workgroup size, arch/accum VGPRs, SGPRs, s
 are kept as step_kernels.csv columns (empty for Chrome traces), and --symbol-geometry writes
 symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps and outside them
 (before the first anchor / step, e.g. a phase's prefill), as min/median/max and launch counts.
+--geometry-durations REGEX writes geometry_durations.csv: per rank, kernel symbol matching REGEX and workgroup count, the
+launches inside the analysed steps and their duration (mean, p10, p50, p90 us), e.g. how a kernel's time follows its
+grid (an attention launched one workgroup a query row: its time against the rows).
 --window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
@@ -383,6 +386,9 @@ def main():
     ap.add_argument("--symbol-geometry", action="store_true",
                     help="write symbol_geometry.csv: workgroups per kernel symbol inside the analysed steps and outside "
                          "them (kernels before the first step, e.g. the prefill of a phase)")
+    ap.add_argument("--geometry-durations", metavar="REGEX",
+                    help="write geometry_durations.csv: per rank, kernel symbol matching REGEX and workgroup count, "
+                         "the launches inside the analysed steps and their duration (mean, p10, p50, p90 us)")
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
@@ -417,6 +423,8 @@ def main():
     cache = {}
     per_rank = {}  # rank -> list of step dicts
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
+    gdur = defaultdict(lambda: defaultdict(list))  # --geometry-durations: rank -> (symbol, workgroups) -> us
+    gdur_rx = re.compile(a.geometry_durations) if a.geometry_durations else None
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
     # --kernel-stats: symbol -> dispatches (geo_us: the time of the dispatches with a geometry)
     kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set(), "geo_us": 0.0})
@@ -447,6 +455,11 @@ def main():
                     for k in ks:
                         if geom(k):
                             geo[rk][k[2]]["in"].append(geom(k)[0])
+            if gdur_rx:
+                for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
+                    for k in ks:
+                        if geom(k) and gdur_rx.search(k[2]):
+                            gdur[rk][(k[2], geom(k)[0])].append(k[1])
             if a.skip_steps and len(steps) > 2 * a.skip_steps:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
@@ -561,6 +574,8 @@ def main():
         L.append("")
     if a.symbol_geometry:
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
+    if gdur_rx:
+        write_geometry_durations(os.path.join(a.out, "geometry_durations.csv"), gdur, ranks)
     if a.kernel_stats:
         write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
                            a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))
@@ -678,6 +693,19 @@ def write_symbol_geometry(path, geo, ranks):
                     v = sorted(d[side])
                     row += [len(v), v[0], v[len(v) // 2], v[-1]] if v else [0, "", "", ""]
                 w.writerow(row)
+
+
+def write_geometry_durations(path, gdur, ranks):
+    """--geometry-durations: per rank, kernel symbol and workgroup count, the launches inside the analysed steps and
+    their duration mean / p10 / p50 / p90 (us, nearest-rank percentiles), rows by symbol then workgroups."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["rank", "kernel", "workgroups", "launches", "us_mean", "us_p10", "us_p50", "us_p90"])
+        for rk in ranks:
+            for (name, wg), v in sorted(gdur[rk].items()):
+                v = sorted(v)
+                q = [v[min(len(v) - 1, int(f * len(v)))] for f in (0.1, 0.5, 0.9)]
+                w.writerow([rk, name, wg, len(v), f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
 
 
 def utc_iso(t_us, offset_s):
