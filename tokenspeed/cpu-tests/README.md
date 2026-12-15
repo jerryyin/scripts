@@ -172,6 +172,14 @@ reduce) reports the list kernel, never the plan or the reduce; a tree whose FP8 
 E4M3 rows at unit scale (the `TOKENSPEED_DSV41_KV_E4M3=1` format) instead of the 528-byte SWA and 288-byte
 global rows; a tree with that format (`selected.py`'s `_E4M3_ROW_BYTES`) reads them in the eight-wave kernel's FP8 mode
 in place whatever `--waves` and `--fp8` say, a tree without it says so and exits; the line adds `kv=e4m3`.
+`--flat` (with `--waves --fp8` or `--kv-e4m3`) launches with `flat=True`: the FP8 mode's flat kernel
+(`gluon_dsv41_selected_attention_flat_gfx950`, `TOKENSPEED_DSV41_SELECTED_FLAT=1`: vLLM's XCD-chunked persistent rows,
+a grid of 8 x the plan's workgroups an XCD) where the launch takes it (more than 256 rows of one 64-head block), on a
+tree whose `selected.py` has `selected_flat_plan` (a tree without it says so and exits); the line adds `flat=True`.
+`--xcd-rows` (the same modes) launches with `xcd_rows=True`: the FP8 mode's request-contiguous XCD rows kernel
+(`gluon_dsv41_selected_attention_xcd_gfx950`, `TOKENSPEED_DSV41_SELECTED_XCD_ROWS=1`: the grid kernel's rows in blocks
+of 6 on one XCD) where the launch takes it, on a tree whose `selected.py` has `selected_xcd_rows_grid`; the line adds
+`xcd_rows=True`.
 `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
