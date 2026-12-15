@@ -1474,8 +1474,10 @@ DP_ROWS_BINS = (0, 5, 10, 15, 20, 30)
 
 
 def _q(xs, q):
-    v = sorted(xs)
-    return v[min(len(v) - 1, int(q * (len(v) - 1)))] if v else None
+    """The q-quantile (0..1) of xs at the nearest rank (index q x (n - 1) rounded), None when empty; dp-rows' and
+    memory's percentiles."""
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * (len(xs) - 1) + 0.5))] if xs else None
 
 
 def dp_rows_summary(samples, ranks, bins=DP_ROWS_BINS):
@@ -3161,11 +3163,6 @@ def memory_decompose(r, static, peak=False):
         terms["outside_other_at_record"] = record_used - reserved - petit
         terms["between_records"] = used - record_used
     return terms
-
-
-def _q(xs, q):
-    xs = sorted(xs)
-    return xs[min(len(xs) - 1, int(q * (len(xs) - 1) + 0.5))] if xs else None
 
 
 def memory_summary(recs, start=None, end=None, bin_s=60.0, before=10, ranks=None):
