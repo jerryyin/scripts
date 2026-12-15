@@ -178,6 +178,10 @@ loads, --skew-static-load-kind) fits the end lateness on the placement's rank lo
 --skew-static-draft-loads JSON with --skew-static-predict-draft LABEL=JSON predicts the DSpark draft's launches too, from
 the draft's rank loads under the measured and the predicted draft placement), and
 --skew-static-launch-layers maps a launch to its layer by its index (vLLM). Without it the result is unchanged.
+--skew-late-split (with --collective-skew) adds late_split (LATE_SPLIT_RULE, late_split_markdown, printed last): the last
+arriver's pre-segment against the ranks' mean, the median-arrival rank and the earliest rank, by part, idle, overlap and
+kernel, per layer group and per launch of the step (cause C against each), and the cross-rank slope of each kernel's
+pre-segment time on the ranks' rows and contexts. Without it the result and its markdown are unchanged.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
 its compress ratio from a block_max launch, its width from the qtile grid, so its chunk start and the keys its rows
@@ -2109,10 +2113,241 @@ def _pair_launches(spans, tol):
         yield mem
 
 
+LATE_SPLIT_RULE = (
+    "late_split: per instance of a collective (its launches paired across the ranks) the last arriver's pre-segment "
+    "(the time since its previous collective ended) minus a reference's, by part, idle (no kernel), overlap of "
+    "concurrent kernels (minus), the previous collective's later end and kernel, against three references: the ranks' "
+    "mean (collective_skew's own decomposition), the median-arrival rank (the rank at index n // 2 of the ranks sorted "
+    "by their start, ties by name) and the earliest rank; each reference's rows add up to the last start minus the "
+    "reference's start (for the mean: the arrival wait). 'cause C' sums the rows of SKEW_CAUSE_C's parts. Summed per "
+    "(step type, collective, layer group) and per launch of the step (its i-th launch of the collective), as us per "
+    "decomposed instance and as ms per rank-step (scaled to every instance). kernel_slopes: for the first collective "
+    "in default-type steps with every rank's own step found (within 5 ms of the reference's), each rank's pre-segment "
+    "time in a kernel (per instance of a layer group, or summed over the step for the whole-step group), minus the "
+    "step's ranks' mean, against the rank's traced decode requests minus their mean (rows) and its joined Decode line's "
+    "#running-req x avg_seq_len minus the mean (context, k tokens): the least-squares slope and Pearson r on each alone "
+    "and the plane on both (numerics/range_compare.py fit_plane): the cross-rank cost of one more row (one more 1k "
+    "context tokens) in that kernel, the work a late rank does longer before it arrives.")
+LATE_REFS = ("mean", "median", "earliest")
+LATE_SUM = "(sum = last start minus the reference's start)"
+LATE_STEP_GROUP = "(the whole step)"
+
+
+def _late_split_add(lsplit, kslope, seg, S, sL, late, ags, t, name, grp, c, wi, slopes):
+    """collective_skew's --skew-late-split accumulation for one decomposed instance (LATE_SPLIT_RULE): seg is every
+    rank's pre-segment (P, parts, syms, idle, overlap), S the ranks' starts, sL the last one's."""
+    n = len(ags)
+    order = sorted(ags, key=lambda a: (S[a], a))
+    parts = set().union(*(seg[a]["parts"] for a in ags))
+    syms = set().union(*(seg[a]["syms"] for a in ags))
+    diffs = {}
+    for r, ra in (("mean", None), ("median", order[n // 2]), ("earliest", order[0])):
+        ref = (lambda f: sum(f(a) for a in ags) / n) if ra is None else (lambda f, ra=ra: f(ra))
+        rows = {LATE_SUM: sL - ref(lambda a: S[a]),
+                "previous collective ends later": seg[late]["P"] - ref(lambda a: seg[a]["P"]),
+                "idle (no kernel: host launch gaps)": seg[late]["idle"] - ref(lambda a: seg[a]["idle"]),
+                "overlap of concurrent kernels (minus)": -(seg[late]["overlap"] - ref(lambda a: seg[a]["overlap"]))}
+        for p in parts:
+            rows[p] = seg[late]["parts"].get(p, 0.0) - ref(lambda a: seg[a]["parts"].get(p, 0.0))
+        sy = {k: seg[late]["syms"].get(k, 0.0) - ref(lambda a: seg[a]["syms"].get(k, 0.0)) for k in syms}
+        diffs[r] = (rows, sy)
+    for key in ((t, name, "group", grp), (t, name, "launch", c["occ"])):
+        ls = lsplit.get(key)
+        if ls is None:
+            ls = lsplit[key] = dict(n=0, layer=c["layer"], group=grp, late=defaultdict(int),
+                                    rows={r: defaultdict(float) for r in LATE_REFS},
+                                    syms={r: defaultdict(float) for r in LATE_REFS})
+        ls["n"] += 1
+        ls["late"][late] += 1
+        for r, (rows, sy) in diffs.items():
+            for k, v in rows.items():
+                ls["rows"][r][k] += v
+            for k, v in sy.items():
+                ls["syms"][r][k] += v
+    if slopes:
+        for g_ in (grp, LATE_STEP_GROUP):
+            ks = kslope.get((wi, c["step"], g_))
+            if ks is None:
+                ks = kslope[(wi, c["step"], g_)] = dict(n=0, by={a: defaultdict(float) for a in ags})
+            ks["n"] += 1
+            for a in ags:
+                b = ks["by"].setdefault(a, defaultdict(float))
+                for k, v in seg[a]["syms"].items():
+                    b[k] += v
+                for p, v in seg[a]["parts"].items():
+                    b[("part total", p)] += v
+                b[("part total", "(cause C parts)")] += sum(seg[a]["parts"].get(p, 0.0) for p in SKEW_CAUSE_C)
+                b[("part total", "(pre-segment)")] += S[a] - seg[a]["P"]
+
+
+def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdefault, coll, min_us=0.05,
+                        launch_kernels=15, slope_min_us=0.5):
+    """--skew-late-split's result from _late_split_add's sums (LATE_SPLIT_RULE)."""
+    out = dict(rule=LATE_SPLIT_RULE, references=list(LATE_REFS), collective_for_slopes=coll, step_type_for_slopes=tdefault,
+               groups=[], launches=[], kernel_slopes=[])
+    for kind in ("group", "launch"):
+        for (t, name, kd, key), ls in sorted(((k, v) for k, v in lsplit.items() if k[2] == kind), key=lambda kv: kv[0]):
+            total = (groups[(t, name, key)] if kind == "group" else by_launch[(t, name, key)])["instances"]
+            nsteps = len(steps_seen[(t, name)])
+            dn = ls["n"]
+            scale = total / nsteps / 1e3 if nsteps else 0.0   # us per instance -> ms per rank-step
+            refs = {}
+            for r in LATE_REFS:
+                rows = {k: v / dn / 1e3 for k, v in sorted(ls["rows"][r].items(), key=lambda kv: -abs(kv[1]))}
+                cc = sum(rows.get(p, 0.0) for p in SKEW_CAUSE_C)
+                kern = [dict(part=k[0], kernel=k[1], us=v / dn / 1e3) for k, v in
+                        sorted(ls["syms"][r].items(), key=lambda kv: -abs(kv[1])) if abs(v / dn / 1e3) >= min_us]
+                refs[r] = dict(rows_us_per_instance=rows,
+                               rows_ms_per_rank_step={k: v * scale for k, v in rows.items()},
+                               cause_c_us_per_instance=cc, cause_c_ms_per_rank_step=cc * scale,
+                               kernels_us_per_instance=kern if kind == "group" else kern[:launch_kernels])
+            e = dict(step_type=t, collective=name, instances=total, decomposed_instances=dn,
+                     per_step_instances=total / nsteps if nsteps else None, late_rank=dict(sorted(ls["late"].items())),
+                     refs=refs)
+            if kind == "group":
+                e = dict(layer_group=key, **e)
+                out["groups"].append(e)
+            else:
+                e = dict(launch=key, layer=ls["layer"], layer_group=ls["group"], **e)
+                out["launches"].append(e)
+    # the cross-rank slopes of each kernel's pre-segment time on rows and context
+    nall = len({a for d in per.values() for a in d})
+    pts, tot, nst, inst = defaultdict(list), defaultdict(float), defaultdict(int), defaultdict(int)
+    for (wi, si, g_), ks in sorted(kslope.items(), key=lambda kv: kv[0]):
+        d = per[wi]
+        ags = sorted(d)
+        if len(ags) < nall or set(ks["by"]) != set(ags):
+            continue
+        ref_start = d[ags[0]]["steps"][si]["start"]
+        live, ctx = {}, {}
+        for a in ags:
+            cand = min(d[a]["steps"], key=lambda s_: abs(s_["start"] - ref_start))
+            if abs(cand["start"] - ref_start) > 5e6:
+                break
+            live[a] = cand["shape"].get("decode_requests")
+            ln = cand.get("line") or {}
+            ctx[a] = (ln["decode"] * ln["seq"] / 1e3 if ln.get("kind") == "Decode" and ln.get("seq") is not None
+                      and ln["decode"] == live[a] else None)
+        if len(live) < len(ags) or None in live.values():
+            continue
+        n = len(ags)
+        cx = None if None in ctx.values() else ctx
+        ml = sum(live.values()) / n
+        mc = sum(cx.values()) / n if cx else None
+        div = 1 if g_ == LATE_STEP_GROUP else ks["n"]
+        nst[g_] += 1
+        inst[g_] += ks["n"]
+        for k in set().union(*(ks["by"][a] for a in ags)):
+            ys = {a: ks["by"][a].get(k, 0.0) / div / 1e3 for a in ags}
+            my = sum(ys.values()) / n
+            tot[(g_, k)] += my
+            pts[(g_, k)].extend((live[a] - ml, None if cx is None else cx[a] - mc, ys[a] - my) for a in ags)
+    rows = []
+    for (g_, k), v in pts.items():
+        mean_us = tot[(g_, k)] / nst[g_]
+        if k[0] != "part total" and abs(mean_us) < slope_min_us:
+            continue
+        per_step = 1.0 if g_ == LATE_STEP_GROUP else inst[g_] / nst[g_]
+        r_rows, s_rows = _pearson([x for x, _, _ in v], [y for _, _, y in v])
+        cz = [(z, y) for _, z, y in v if z is not None]
+        r_ctx, s_ctx = _pearson([z for z, _ in cz], [y for _, y in cz]) if len(cz) == len(v) else (None, None)
+        pl = RANGE_COMPARE.fit_plane(v) if len(cz) == len(v) else None
+        rows.append(dict(layer_group=g_, part=k[1] if k[0] == "part total" else k[0],
+                         kernel=None if k[0] == "part total" else k[1], steps=nst[g_], points=len(v),
+                         per_step_instances=per_step, mean_us=mean_us,
+                         rows=dict(pearson=r_rows, us_per_row=s_rows,
+                                   ms_per_rank_step_per_row=None if s_rows is None else s_rows * per_step / 1e3),
+                         context=dict(pearson=r_ctx, us_per_1k_tokens=s_ctx),
+                         plane=None if pl is None else dict(us_per_row=pl[1], us_per_1k_tokens=pl[2],
+                                                            ms_per_rank_step_per_row=pl[1] * per_step / 1e3,
+                                                            ms_per_rank_step_per_1k_tokens=pl[2] * per_step / 1e3)))
+    rows.sort(key=lambda r: (r["layer_group"] != LATE_STEP_GROUP, r["layer_group"], r["kernel"] is not None,
+                             -abs((r["rows"]["ms_per_rank_step_per_row"] or 0.0))))
+    out["kernel_slopes"] = rows
+    return out
+
+
+def late_split_markdown(ls, top=12, slope_top=30):
+    """Markdown tables of collective_skew's late_split (--skew-late-split)."""
+    f = lambda v, nd=1: "-" if v is None else f"{v:+.{nd}f}"
+    L = [f"Late rank's pre-segment against three references ({ls['rule']})", "",
+         "Per layer group, us per instance (the rows add up to the sum row; ms a rank-step in the JSON):", "",
+         "| step type | collective | layer group | decomposed / per step | row | vs mean | vs median-arrival rank | "
+         "vs earliest rank |", "|---|---|---|---|---|---|---|---|"]
+    for g in ls["groups"]:
+        rr = g["refs"]
+        keys = list(rr["mean"]["rows_us_per_instance"])
+        for k in [LATE_SUM] + [k for k in keys if k != LATE_SUM]:
+            if k != LATE_SUM and max(abs(rr[r]["rows_us_per_instance"].get(k, 0.0)) for r in LATE_REFS) < 0.05:
+                continue
+            L.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | {g['decomposed_instances']} / "
+                     f"{_num(g['per_step_instances'], 1)} | {k} | "
+                     + " | ".join(f(rr[r]["rows_us_per_instance"].get(k, 0.0)) for r in LATE_REFS) + " |")
+    L += ["", "Cause C (the late rank's extra time in SKEW_CAUSE_C's parts) per layer group, us per instance and ms a "
+          "rank-step, against each reference:", "",
+          "| step type | collective | layer group | C us vs mean / median / earliest | C ms a rank-step vs mean / median / "
+          "earliest | late minus reference start us vs mean / median / earliest |", "|---|---|---|---|---|---|"]
+    sums = defaultdict(lambda: defaultdict(float))
+    for g in ls["groups"]:
+        rr = g["refs"]
+        for r in LATE_REFS:
+            sums[(g["step_type"], g["collective"])][r] += rr[r]["cause_c_ms_per_rank_step"]
+            sums[(g["step_type"], g["collective"])][r + " sum"] += rr[r]["rows_ms_per_rank_step"][LATE_SUM]
+        L.append(f"| {g['step_type']} | {g['collective']} | {g['layer_group']} | "
+                 + " / ".join(f(rr[r]["cause_c_us_per_instance"]) for r in LATE_REFS) + " | "
+                 + " / ".join(f(rr[r]["cause_c_ms_per_rank_step"], 3) for r in LATE_REFS) + " | "
+                 + " / ".join(f(rr[r]["rows_us_per_instance"][LATE_SUM]) for r in LATE_REFS) + " |")
+    for (t, n), v in sorted(sums.items()):
+        L.append(f"| {t} | {n} | **all** | | " + " / ".join(f(v[r], 3) for r in LATE_REFS) + " | "
+                 + " / ".join(f(v[r + ' sum'], 3) for r in LATE_REFS) + " (ms a rank-step) |")
+    L += ["", "Kernels of the late rank's extra pre-segment per layer group (us per instance; 'idle before' is the GPU "
+          "idle before that kernel):", ""]
+    for g in ls["groups"]:
+        for r in LATE_REFS:
+            ks = g["refs"][r]["kernels_us_per_instance"][:top]
+            L.append(f"- {g['step_type']} / {g['collective']} / {g['layer_group']}, vs {r}: "
+                     + "; ".join(f"`{x['kernel']}` ({x['part']}) {x['us']:+.1f}" for x in ks))
+    L += ["", "Per launch of the step, us per instance: the late rank's start minus the reference's, cause C, and the "
+          "three largest rows against the median-arrival rank:", "",
+          "| step type | collective | launch | layer | group | decomposed | late - ref start vs mean / median / earliest | "
+          "C vs mean / median / earliest | top rows vs median | most often late |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for b in ls["launches"]:
+        rr = b["refs"]
+        tops = [(k, v) for k, v in rr["median"]["rows_us_per_instance"].items() if k != LATE_SUM][:3]
+        late = max(b["late_rank"].items(), key=lambda kv: kv[1])
+        L.append(f"| {b['step_type']} | {b['collective']} | {b['launch']} | {b['layer']} | {b['layer_group']} | "
+                 f"{b['decomposed_instances']} | "
+                 + " / ".join(f(rr[r]["rows_us_per_instance"][LATE_SUM]) for r in LATE_REFS) + " | "
+                 + " / ".join(f(rr[r]["cause_c_us_per_instance"]) for r in LATE_REFS) + " | "
+                 + "; ".join(f"{k} {v:+.1f}" for k, v in tops)
+                 + f" | {late[0].replace('Agent ', 'A')} ({late[1] / b['decomposed_instances']:.2f}) |")
+    L += ["", f"Cross-rank slopes of the pre-segment time on rows and context ({ls['step_type_for_slopes']} steps, "
+          f"collective {ls['collective_for_slopes']}): mean us (per instance; a rank-step for the whole step), us per "
+          "extra row and per 1k extra context tokens (Pearson r), the plane on both, and ms a rank-step per extra row:", "",
+          "| layer group | part | kernel | steps | mean us | us per row (r) | us per 1k ctx (r) | plane us per row / per 1k "
+          "| ms a rank-step per row (alone / plane) |", "|---|---|---|---|---|---|---|---|---|"]
+    shown = defaultdict(int)
+    for r in ls["kernel_slopes"]:
+        lim = slope_top if r["layer_group"] == LATE_STEP_GROUP else 8
+        if r["kernel"] is not None:
+            if shown[r["layer_group"]] >= lim:
+                continue
+            shown[r["layer_group"]] += 1
+        ro, cx, pl = r["rows"], r["context"], r["plane"]
+        kern = "(part total)" if r["kernel"] is None else "`" + _short(r["kernel"]) + "`"
+        pls = "-" if pl is None else "%.3f / %.5f" % (pl["us_per_row"], pl["us_per_1k_tokens"])
+        plm = "-" if pl is None else "%.5f" % pl["ms_per_rank_step_per_row"]
+        L.append(f"| {r['layer_group']} | {r['part']} | {kern} | {r['steps']} | {r['mean_us']:.1f} | "
+                 f"{_dash(ro['us_per_row'], 3)} ({_dash(ro['pearson'], 2)}) | "
+                 f"{_dash(cx['us_per_1k_tokens'], 5)} ({_dash(cx['pearson'], 2)}) | {pls} | "
+                 f"{_dash(ro['ms_per_rank_step_per_row'], 5)} / {plm} |")
+    return L
+
+
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
                     verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False, static_split=False, loads=None,
-                    launch_layers=False):
+                    launch_layers=False, late_split=False):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
     collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
@@ -2138,7 +2373,11 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     static_split (--skew-static) adds static_dynamic (_static_dynamic_summary, STATIC_DYNAMIC_RULE): per launch the
     ranks' start and end lateness split into a static part (each rank's mean lateness at that launch, what a static
     placement can remove) and a dynamic part, the start and end spread and the last arriver's duration; loads (with
-    it: {layer: [per-rank load]}) fits them on the placement's rank loads."""
+    it: {layer: [per-rank load]}) fits them on the placement's rank loads.
+    late_split (--skew-late-split) adds late_split (_late_split_summary, LATE_SPLIT_RULE): the last arriver's
+    pre-segment against three references (the ranks' mean, the median-arrival rank and the earliest rank) by part,
+    idle, overlap and kernel, per layer group and per launch of the step, and per kernel of the first collective's
+    default-type steps the cross-rank slope of its pre-segment time on the ranks' rows and contexts."""
     agents = load_rocprof(paths)
     # pass 1, typed_steps: every rank's windows and steps, parted and typed, jointly over the ranks by the parts file
     typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
@@ -2181,6 +2420,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     log_check, kind_check = defaultdict(lambda: [0, 0]), defaultdict(lambda: [0, 0])
     rowstep = {}   # --skew-rows: (window, reference step) -> the first collective's per-step sums
     sdi = {}   # --skew-static: (type, collective) -> launch -> dict(layer, group, rows=[(S, E, late agent)])
+    lsplit = {}   # --skew-late-split: (type, collective, "group"|"launch", key) -> sums against each reference
+    kslope = {}   # --skew-late-split: (window, reference step, layer group) -> each rank's pre-segment per kernel
     for wi, d in sorted(per.items()):
         ags = sorted(d)
         if len(ags) < 2:
@@ -2300,6 +2541,9 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                         rs["cn"] += 1
                         rs["c"] += sum(seg[late]["parts"].get(p_, 0.0) - mean(lambda a: seg[a]["parts"].get(p_, 0.0))
                                        for p_ in SKEW_CAUSE_C)
+                if late_split and seg:
+                    _late_split_add(lsplit, kslope, seg, S, sL, late, ags, t, name, grp, c, wi,
+                                    t == tdefault and name == colls[0][0])
                 if static_split:
                     sdi.setdefault((t, name), {}).setdefault(c["occ"], dict(layer=c["layer"], group=grp, rows=[]))[
                         "rows"].append((S, E, late))
@@ -2462,6 +2706,9 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
         res["rows_spread"] = _rows_spread_summary(rowstep, per, tdefault, colls[0][0])
     if static_split:   # only then: a result without --skew-static stays the one it was, key for key
         res["static_dynamic"] = _static_dynamic_summary(sdi, steps_seen, loads, ranks, launch_layers)
+    if late_split:   # only then: a result without --skew-late-split stays the one it was, key for key
+        res["late_split"] = _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdefault,
+                                                colls[0][0])
     res.update(agents={a: ranks.get(a) for a in names},
                log_lag=log_lag if lines is not None else None,
                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
@@ -4873,11 +5120,13 @@ def _arrival_bin(wait_us, bins):
 
 
 def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anchor=None, window_gap_s=1.0,
-                    min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0)):
+                    min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0), mark_classes=False):
     """--launch-timeline ANCHOR_REGEX (with --trace; LAUNCH_TIMELINE_RULE): per step type, the PART kernels of each
     anchor launch by position (start and end on the anchor's clock, alone time before, during and after it), and per
     launch the anchor's duration, the part's alone time, its tail past the anchor and the resume gap, overall, by the
-    rank's arrival at the launch and per rank."""
+    rank's arrival at the launch and per rank. mark_classes (--launch-timeline-mark-classes) adds marks_by_class and
+    marks_by_rank: the marks' positions on the anchor's clock per arrival class and per rank (e.g. the path from a
+    top-k to the launch on the last arriver against the early ranks)."""
     per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-timeline", windows)
     arx = re.compile(anchor_rx)
     mrx = [re.compile(m) for m in marks]
@@ -4938,13 +5187,14 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
             for a, x in mem.items():
                 d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
                 d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
-    return _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins)
+    return _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes)
 
 
-def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_us, bins):
+def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes=False):
     """launch_timeline's tables from its per-launch records (see launch_timeline)."""
     pos = defaultdict(lambda: defaultdict(list))
     mk = defaultdict(lambda: defaultdict(list))
+    mkc = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))   # mark_classes: type -> class or rank -> label
     cls = defaultdict(lambda: defaultdict(list))
     rank = defaultdict(lambda: defaultdict(list))
     no_part = defaultdict(int)
@@ -4966,7 +5216,12 @@ def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_
                                 float(p["start"] >= a1), float(p["end"] > a1)))
         mo = defaultdict(int)
         for m in sorted(g["marks"], key=lambda m: m["start"]):
-            mk[t][f"{m['kernel']}#{mo[m['kernel']]}"].append(((m["start"] - a0) / 1e3, (m["end"] - a0) / 1e3))
+            lab, xy = f"{m['kernel']}#{mo[m['kernel']]}", ((m["start"] - a0) / 1e3, (m["end"] - a0) / 1e3)
+            mk[t][lab].append(xy)
+            if mark_classes:
+                mkc[t]["all"][lab].append(xy)
+                mkc[t][_arrival_bin(g["wait"], bins)][lab].append(xy)
+                mkc[t]["rank " + g["agent"]][lab].append(xy)
             mo[m["kernel"]] += 1
         tail = (max(p["end"] for p in g["part"]) - a1) / 1e3
         row = ((a1 - a0) / 1e3, alone_b / 1e3, alone_d / 1e3, alone_a / 1e3, tail, g["resume"], g["wait"],
@@ -5020,6 +5275,15 @@ def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_
             rank_steps=n_steps, positions=positions, marks=markrows,
             classes={c: _launch_row(v, n_steps) for c, v in sorted(cls[t].items())},
             per_rank={a: _launch_row(v, n_steps) for a, v in sorted(rank[t].items())})
+        if mark_classes:   # only then: a result without --launch-timeline-mark-classes stays the one it was
+            mrow = lambda v: [dict(label=lab, launches=len(x), start_us=_mean([y[0] for y in x]),
+                                   start_us_p10_p50_p90=[_pctl([y[0] for y in x], q) for q in (0.1, 0.5, 0.9)],
+                                   end_us=_mean([y[1] for y in x]),
+                                   end_us_p10_p50_p90=[_pctl([y[1] for y in x], q) for q in (0.1, 0.5, 0.9)])
+                              for lab, x in sorted(v.items())]
+            out["types"][t]["marks_by_class"] = {c: mrow(v) for c, v in sorted(mkc[t].items())
+                                                 if not c.startswith("rank ")}
+            out["types"][t]["marks_by_rank"] = {c[5:]: mrow(v) for c, v in sorted(mkc[t].items()) if c.startswith("rank ")}
     return out
 
 
@@ -5060,6 +5324,18 @@ def launch_timeline_markdown(res):
                          f"{_dash(r['alone_during_us'], 1)} / {_dash(r['alone_after_us'], 1)} | {_dash(r['alone_us'], 1)} | "
                          f"{_dash(r['tail_us'], 1)} ({tq}) | {_dash(r['resume_gap_us'], 1)} ({rq}) | "
                          f"{_dash(r['alone_ms_per_rank_step'], 3)} | {_dash(r['alone_after_ms_per_rank_step'], 3)} |")
+        for key, name in (("marks_by_class", "arrival class"), ("marks_by_rank", "rank")):
+            if key not in v:
+                continue
+            L += ["", f"Marks by {name} (us from the anchor's start; mean and p10/p50/p90):", "",
+                  f"| {name} | mark | launches | start | start p10/p50/p90 | end | end p10/p50/p90 |",
+                  "|---|---|---|---|---|---|---|"]
+            for c, rows in v[key].items():
+                for m in rows:
+                    sq = "/".join(_dash(x, 1) for x in m["start_us_p10_p50_p90"])
+                    eq = "/".join(_dash(x, 1) for x in m["end_us_p10_p50_p90"])
+                    L.append(f"| {c} | `{_short(m['label'])}` | {m['launches']} | {_dash(m['start_us'], 1)} | {sq} | "
+                             f"{_dash(m['end_us'], 1)} | {eq} |")
     return L
 
 
@@ -5573,6 +5849,11 @@ def main():
                          "first collective's arrival wait and cause C (rows_spread: the most-rows rank's extra rows, "
                          "C's cost per row and per 1k context tokens, by bins, persistence of the late and most-loaded "
                          "rank, per rank)")
+    ap.add_argument("--skew-late-split", action="store_true",
+                    help="--collective-skew: also late_split (LATE_SPLIT_RULE): the last arriver's pre-segment against "
+                         "the ranks' mean, the median-arrival rank and the earliest rank by part, idle, overlap and "
+                         "kernel, per layer group and per launch of the step, and per kernel the cross-rank slope of its "
+                         "pre-segment time on the ranks' rows and contexts (default-type steps, first collective)")
     ap.add_argument("--skew-static", action="store_true",
                     help="--collective-skew: also static_dynamic (STATIC_DYNAMIC_RULE): per launch each rank's start "
                          "and end lateness split into the static part (its mean lateness at that launch: what a static "
@@ -5645,6 +5926,9 @@ def main():
     ap.add_argument("--launch-timeline-bins", default="5,20,50",
                     help="--launch-timeline: the early arrivers' wait bins (us, comma list, default 5,20,50)")
     ap.add_argument("--launch-timeline-json", metavar="FILE", help="--launch-timeline: the result as JSON")
+    ap.add_argument("--launch-timeline-mark-classes", action="store_true",
+                    help="--launch-timeline: also the marks' positions per arrival class and per rank (marks_by_class, "
+                    "marks_by_rank; e.g. a top-k's end to the launch on the last arriver against the early ranks)")
     ap.add_argument("--launch-timeline-compare", nargs=2, metavar=("NEW_JSON", "OLD_JSON"),
                     help="instead of a trace, two --launch-timeline-json results side by side: the part's alone time "
                     "by position and its change, each side's section from the anchor's start to the resume, and with "
@@ -5893,7 +6177,8 @@ def main():
         bins = tuple(float(x) for x in a.launch_timeline_bins.split(",") if x)
         res = launch_timeline(a.trace, spec, a.launch_timeline, a.launch_timeline_part, a.launch_timeline_mark,
                               a.anchor, a.window_gap, a.min_steps, window_set(a.aggregate_windows),
-                              a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins)
+                              a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins,
+                              mark_classes=a.launch_timeline_mark_classes)
         if a.launch_timeline_json:
             with open(a.launch_timeline_json, "w") as f:
                 json.dump(res, f, indent=1)
@@ -5920,7 +6205,8 @@ def main():
                               pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None,
                               rows_spread=a.skew_rows, static_split=a.skew_static,
                               loads=load_rank_loads(a.skew_static_loads, a.skew_static_load_kind)
-                              if a.skew_static_loads else None, launch_layers=a.skew_static_launch_layers)
+                              if a.skew_static_loads else None, launch_layers=a.skew_static_launch_layers,
+                              late_split=a.skew_late_split)
         out = skew_markdown(res)
         if a.skew_rows:
             out += [""] + rows_spread_markdown(res["rows_spread"])
@@ -5936,6 +6222,8 @@ def main():
         if a.skew_shares:
             res["cause_split"] = skew_cause_split(res, type_shares(a.skew_shares))
             out += [""] + skew_cause_markdown(res["cause_split"])
+        if a.skew_late_split:
+            out += [""] + late_split_markdown(res["late_split"])
         if a.skew_json:
             with open(a.skew_json, "w") as f:
                 json.dump(res, f, indent=1)
