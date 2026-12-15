@@ -1,14 +1,13 @@
 """drm-vram's drop rule and the KFD reap lag (toolkit port of gpu_admission.py): an exited rank's KFD entry outlives its
-process until the driver reaps it, by more than one 0.5 s sample. r5-trace's EP8 Gluon Petit layer bench (campaign
-dsv41-mi355-dep8-top3 round 0005; petit_layer.py under torchrun, eight ranks on GPUs 0-7, one admission window a run)
-judged 7 of its 129 windows not admissible (232 violations: foreign-appeared, foreign-vram, foreign-activity-*): the
-eight ranks' KFD PIDs, attributed drm-vram-near (their DRM fdinfo VRAM counts 2-3 GiB of peer memory they import, so
-only an early sample matches within 1 GiB), were all present in the window's next-to-last sample while the ranks had
-left /proc or closed /dev/kfd in it and one or more in the sample before, so the count of "this sample and the one
-before" was 5-7 < 8 and the drop rule took every attribution. The count now takes the own processes of the samples up
-to KFD_REAP_LAG_S (5 s) before.
+process until the driver reaps it, by more than one 0.5 s sample. An EP8 Gluon Petit layer bench (petit_layer.py under
+torchrun, eight ranks on GPUs 0-7, one admission window a run) had windows judged not admissible (foreign-appeared,
+foreign-vram, foreign-activity-*) by the earlier rule: the eight ranks' KFD PIDs, attributed drm-vram-near (their DRM
+fdinfo VRAM counts 2-3 GiB of peer memory they import, so only an early sample matches within 1 GiB), were all present
+in the window's next-to-last sample while the ranks had left /proc or closed /dev/kfd in it and one or more in the
+sample before, so the count of "this sample and the one before" was 5-7 < 8 and the drop rule took every attribution.
+The count now takes the own processes of the samples up to KFD_REAP_LAG_S (5 s) before.
 
-Fixture ep8-petit-layer-r5-trace-L9-f12: window petit-rep1-L9-f12 of r5-trace's lease E1 (window.json as recorded;
+Fixture ep8-petit-layer-kfd-reap-lag: one such bench window, petit-rep1-L9-f12 (window.json as recorded;
 samples.jsonl SHA-256 6fe5114bbf09c51cdb4cf5145d945b96c90bbf6a18866a49a2b0879f2f754897, 20 samples), cut by
 testing/cut_window_samples.py to samples 0 (the pre-window sample, empty), 6 (the ranks' first VRAM: KFD 1.4 GiB, DRM
 1.0 GiB, the drm-vram-near match), 16 (eight ranks), 17 (seven: one has exited), 18 (KFD still lists the eight, no
@@ -23,7 +22,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-WINDOW = HERE / "fixtures/gpu-admission/admission-windows/ep8-petit-layer-r5-trace-L9-f12"
+WINDOW = HERE / "fixtures/gpu-admission/admission-windows/ep8-petit-layer-kfd-reap-lag"
 KFD = [str(pid) for pid in range(3215391, 3215399)]  # the eight ranks' KFD PIDs (host PID namespace)
 GiB = 1 << 30
 
