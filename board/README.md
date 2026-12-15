@@ -14,6 +14,8 @@ board/
 ├── test_gpu_job.sh
 ├── stand-ins/             # their stand-ins of gpu-lease, the lock and amd-smi/rocm-smi (also serving/capture-equivalence.sh --board's)
 ├── gpu-contention.sh      # who else holds /dev/kfd right now, from the HOST namespaces
+├── port-scan.py           # which loopback TCP ports this host drops (a server's port block before a lease)
+├── test_port_scan.py      # its tests (loopback only, no GPU needed)
 ├── gpu-wait.py            # wait until N GPUs are idle; or snapshot who is on them
 ├── test_gpu_wait.py       # its tests (no GPU needed)
 ├── gpu-queue              # claim GPUs once on a shared host, run queued jobs back to back
@@ -162,6 +164,13 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
 - `gpu-contention.sh` — reports how many processes hold `/dev/kfd`, split into *ours* and
   *foreign*. `--selftest` drives every branch against synthetic `/proc` fixtures and needs
   no GPU, no docker and no privileges.
+- `port-scan.py [--block HTTP ...] [--ports P,...] [LO HI] [--timeout 0.3] [--host 127.0.0.1] [--json FILE]` —
+  which loopback TCP ports this host drops: each free port asked is listened on and connected to; a connect that
+  times out is a dropped port (a host rule such as Kubernetes' NodePort DNAT on 30000-32767 drops the SYN), a port
+  in use is not judged, any other connect error is listed apart. `--block HTTP` asks a TokenSpeed server's whole
+  port block in TokenSpeed's port layout, HTTP - 90 (its distributed-init port) to HTTP + 1000 (its NCCL port);
+  run it on each HTTP port before a lease binds them. Exit 0 with no dropped port, 1 with one, 2 on a usage error;
+  importable `scan(ports, host, timeout, connect)`. Tests: `test_port_scan.py`.
 
 ## The MI350X host: amd-smi's process list and its numbering are both wrong for this
 
