@@ -1602,6 +1602,48 @@ def test_ts_dp8ep8_placement_map_gather_is_router():
     assert router == pytest.approx(8.0 + 5.641 + 5.96)
 
 
+# A traced start with redundant experts (TokenSpeed fba13e67 + Petit's weight policy, --ep-num-redundant-experts 32
+# with a static placement, DP8EP8 Gluon Petit with TOKENSPEED_PETIT_FUSED_COMBINE=2, AgentX C=1024): its kept rank
+# trace 890994_kernel_trace.csv.gz (SHA-256 90d2c50370e0ec22990b9a4d8be15425f160011462ac4db262ea0c8a87b4298a), cut to
+# two rounds' samples, each its header, the round's opening through target layer 0's MoE (router GEMM, top-k, the
+# replica choice, the shared expert's launches interleaved, Petit's dispatch, to the layer's gluon_mhc_post) and the
+# next round's opening launch, verbatim: decode/ a decode-only round, data lines (1-based after the header, the file's
+# dispatch order) 1500244-1500303 and 1501694 (MegaMoEStage12Combine); prefill/ a prefill-carrying round, data lines
+# 1519118-1519237 and 1521387 (MegaMoEQuantizeMxFp4Kernel, MegaMoEStage1/2, MegaMoECombine). Each kept launch has the
+# part it has in the uncut round.
+REPLICA_HASH_FIXTURE = os.path.join(HERE, "fixtures", "replica-hash-choice")
+
+
+@pytest.mark.parametrize("kind,step_type,old_part,dispatch,dur_us", [
+    ("decode", "decode-only", "indexer+topk", "MegaMoEStage12Combine", 6.28),
+    ("prefill", "prefill-carrying", "norms+elementwise", "MegaMoEQuantizeMxFp4Kernel", 86.601)])
+def test_ts_dp8ep8_replica_hash_choice_is_router(kind, step_type, old_part, dispatch, dur_us):
+    """parts-ts-dp8ep8.json on traced rounds of redundant experts: the replica choice by a per-route hash (DeepseekV41
+    MoE's dispatch_topk_ids_hashed, one Triton launch _dispatch_topk_ids_hashed_kernel in place of the static map's
+    three PyTorch launches) is router by the placement map's rule, between the router's top-k and Petit's dispatch,
+    where the layer state machine alone booked it by position (indexer+topk in a decode-only round, norms+elementwise
+    in a prefill-carrying one); it is the only launch that changes part, and no kernel is "other"."""
+    alt = "|^_dispatch_topk_ids_hashed_kernel$"
+    spec, _, rule = _ts_dp8ep8_without("index_kernel_impl")
+    assert rule["part"] == "router" and rule.get("between") and rule["kernel"].endswith(alt)
+    old_rule = dict(rule, kernel=rule["kernel"][:-len(alt)])
+    before = dict(spec, parts=[old_rule if r is rule else r for r in spec["parts"]])
+    fixture = os.path.join(REPLICA_HASH_FIXTURE, kind, "890994_kernel_trace.csv")
+    rows, old = (_fixture_step(fixture, s, step_type) for s in (spec, before))
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert [rows[i]["kernel"] for i in moved] == ["_dispatch_topk_ids_hashed_kernel"]
+    [i] = moved
+    assert (old[i]["part"], rows[i]["part"], rows[i]["layer"]) == (old_part, "router", 0)
+    after_rx, before_rx = re.compile(rule["between"]["after"]), re.compile(rule["between"]["before"])
+    marks = [j for j, r in enumerate(rows) if after_rx.search(r["kernel"]) or before_rx.search(r["kernel"])]
+    prev, nxt = max(j for j in marks if j < i), min(j for j in marks if j > i)
+    assert (rows[prev]["kernel"], rows[nxt]["kernel"]) == ("_sqrt_softplus_topk_kernel", dispatch)
+    assert "other" not in {r["part"] for r in rows}
+    router = sum(r["dur_us"] for r in rows if r["part"] == "router") - sum(r["dur_us"] for r in old if r["part"] == "router")
+    assert router == pytest.approx(dur_us)
+
+
 # r2-trace5's kept rank trace 1598482_kernel_trace.csv.gz (TokenSpeed 3cbe45aa with TOKENSPEED_DSV41_PREFILL_FP8=1),
 # cut to its data lines 1179800, 1179801, 1179816, 1179848-1179924 and 1182620 (header kept): one prefill-carrying
 # round's anchor, tape and prep clamp, the embedding and layer 0 from _mhc_init_kernel through the FP8 dense prefill and
