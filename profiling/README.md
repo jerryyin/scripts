@@ -63,7 +63,10 @@ profiling/
   `shared` plus its `.amdgcn`'s static size; a symbol cached with two sizes is left empty), never a guessed 0.
   `--symbol-geometry` writes `symbol_geometry.csv`: per kernel symbol, its launches and min/median/max
   workgroups inside the analysed steps and before the first step (a phase's prefill), to compare a
-  kernel's decode grid with its prefill grid. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
+  kernel's decode grid with its prefill grid. `--geometry-durations REGEX` writes `geometry_durations.csv`: per
+  kernel symbol matching REGEX and workgroup count, its launches inside the analysed steps and their duration
+  (mean, p10, p50, p90 us), to see how a kernel's time follows its grid (an attention launched one workgroup a
+  query row against its rows). `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
   every rank's analysed steps, its dispatches (and per rank-step), total time, per-dispatch duration
   distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
   VGPRs, LDS; `grid_wg_total` the workgroups of every dispatch with a geometry and `ns_per_wg` their time per
