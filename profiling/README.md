@@ -24,6 +24,8 @@ profiling/
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
 ├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
+├── soak-rocprof.sh       # tokenspeed/tests-job.sh's TESTS_JOB_WRAP: a test run under prof.sh trace in collection windows
+├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
 └── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all` (pytest)
 ```
@@ -195,6 +197,15 @@ profiling/
   `rocp-bg-attach` thread even when started with `ROCP_TOOL_ATTACH=1 HSA_TOOLS_DISABLE_REGISTER=0`.
   Kernel durations in such a trace include a per-kernel tracing cost: estimate it as (traced minus
   untraced step time) / kernels per step before reading absolute times.
+- `soak-rocprof.sh CMD [ARG...]` — runs CMD (a test file's pytest or torchrun) under `prof.sh trace` in
+  collection windows with a served traced start's rocprofv3 options (`--disable-signal-handlers true
+  --collection-period-unit msec`, one `DELAY:TIME:1` triplet a window from `prof.sh windows SPEC 1000`), so
+  rocprofv3 traces every rank torchrun starts, one CSV a process. It is `tokenspeed/tests-job.sh`'s
+  `TESTS_JOB_WRAP` for a soak under the tracer (a hang seen only under tracing): `TESTS_JOB_WRAP="bash
+  $TK/profiling/soak-rocprof.sh"` with `SOAK_TK` the toolkit, `SOAK_TRACE_OUT` the trace directory (must not
+  exist) and `SOAK_TRACE_WINDOWS` comma-separated `DELAY:TIME:REPEAT` seconds (e.g. `60:5:1,15:5:30`), each
+  required. Exit: CMD's status under rocprofv3; 2 when a variable is missing or the windows are refused.
+  Tests: `test_soak_rocprof.py`.
 - `prof.sh att <cmd>` — ATT capture. Resolves ROCm without requiring `/opt/rocm` to exist
   (works on therock images, where ROCm lives inside the venv, and with an unpacked image
   runtime's `$ROCM_PATH` when it holds `bin/rocprofv3`; the trace mode resolves it the same way). Every capture archives its
@@ -297,5 +308,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py -q    # no GPU required
 ```
