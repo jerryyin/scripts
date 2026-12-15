@@ -43,6 +43,16 @@ JSON results concatenated; --rows-field does not apply to it):
              --split 'prefill-(.*)-r(\\d+)-s(\\d+)$' --axes 'rows \\ start':
              range_compare.py pivot decode-grid.json --value one --axes 'requests \\ context' --value-name 'one-level us'
 
+  bound      a pass line a script can check: per --check NAME:A<=B*FACTOR, whether the median of group A of a
+             summary table (summarize's output; TABLE+TABLE pools several, e.g. one per repetition: median of medians)
+             is at most FACTOR times group B's, for one --metric; one line per check
+             ("check NAME pass|fail: A=<median> B=<median> A/B=<ratio> limit=<FACTOR>", the [min, max] of each after
+             it), then "bound PASS" (exit 0) or "bound FAIL: K of N checks failed" (exit 1); a check whose group is
+             missing or has no value is an error (exit 2). E.g. a kernel variant at 88 rows against the default
+             kernel at 78, within 2 %:
+             range_compare.py bound rep1.csv+rep2.csv --key id --metric attn \\
+                 --check 'flat88:flat-g107-l088<=grid-g107-l078*1.02'
+
   fit        per group of a summary table's rows, the least-squares line <metric>_median = intercept + slope x
              (fit_line), x a number read from a field: --x FIELD~REGEX (the regex's first group, e.g. a chunk's
              start position from a case id) and the group the regex --group FIELD~REGEX's first group (rows with
@@ -484,6 +494,41 @@ def load_table(spec: str, key: list[str], rows_field: str | None, metric: str | 
     return label, {k: pool(v, metric) for k, v in groups.items()}
 
 
+def parse_bounds(specs: list[str]) -> list[tuple[str, str, str, float]]:
+    """Parse --check NAME:A<=B*FACTOR (repeatable) into (name, a, b, factor); names must be distinct."""
+    out = []
+    for spec in specs:
+        m = re.fullmatch(r"([^:]+):(.+?)<=(.+)\*([0-9.eE+-]+)", spec)
+        factor = number(m.group(4)) if m else None
+        if not m or factor is None or factor <= 0:
+            raise ValueError(f"--check {spec!r}: expected NAME:A<=B*FACTOR with FACTOR > 0")
+        if m.group(1) in {c[0] for c in out}:
+            raise ValueError(f"--check {spec!r}: name {m.group(1)!r} given twice")
+        out.append((m.group(1), m.group(2), m.group(3), factor))
+    return out
+
+
+def bound_checks(table: dict[tuple, dict], metric: str, checks: list[tuple[str, str, str, float]]) -> list[dict]:
+    """Each check's verdict: pass when A's median is at most FACTOR x B's (a one-column key: the group names).
+    Refuses a group the table lacks or without a value of the metric."""
+    groups = {str(k[0]): r for k, r in table.items()}
+    out = []
+    for name, a, b, factor in checks:
+        stats = []
+        for g in (a, b):
+            if g not in groups:
+                raise ValueError(f"--check {name}: no group {g!r} in the table")
+            st = stat(groups[g], metric)
+            if st is None:
+                raise ValueError(f"--check {name}: group {g!r} has no {metric} value")
+            stats.append(st)
+        (am, amin, amax), (bm, bmin, bmax) = stats
+        out.append({"check": name, "a": a, "b": b, "a_median": am, "a_min": amin, "a_max": amax, "b_median": bm,
+                    "b_min": bmin, "b_max": bmax, "ratio": am / bm if bm else None, "limit": factor,
+                    "pass": am <= factor * bm})
+    return out
+
+
 def write_rows(rows: list[dict], fmt: str, out) -> None:
     if fmt == "json":
         json.dump(rows, out, indent=1)
@@ -832,6 +877,13 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--value-name", help="the cell value's name in each group's heading (default '<value> median')")
     pv.add_argument("--value-digits", type=int, default=0)
     pv.add_argument("--ratio-digits", type=int, default=2)
+    bd = sub.add_parser("bound")
+    bd.add_argument("table", help="a summary table (summarize's output), or TABLE+TABLE to pool several")
+    bd.add_argument("--key", required=True, help="the table's one key column (the group names)")
+    bd.add_argument("--metric", required=True, help="the metric (its _median, _min and _max columns)")
+    bd.add_argument("--check", action="append", required=True,
+                    help="NAME:A<=B*FACTOR: pass when group A's median <= FACTOR x group B's (repeatable)")
+    bd.add_argument("--rows-field")
     c = sub.add_parser("compare")
     c.add_argument("--table", action="append", required=True, help="LABEL=PATH")
     c.add_argument("--key", required=True)
@@ -891,6 +943,24 @@ def main(argv: list[str] | None = None) -> int:
         write_rows(out, a.format, sys.stdout)
         return 0
     key = [k for k in a.key.split(",") if k]
+    if a.cmd == "bound":
+        if len(key) != 1:
+            ap.error("bound needs a one-column --key")
+        try:
+            checks = parse_bounds(a.check)
+            _, table = load_table("t=" + a.table, key, a.rows_field, a.metric)
+            if "+" in a.table:
+                table = {k: {**v, key[0]: k[0]} for k, v in table.items()}
+            results = bound_checks(table, a.metric, checks)
+        except ValueError as exc:
+            ap.error(str(exc))
+        for r in results:
+            print(f"check {r['check']} {'pass' if r['pass'] else 'fail'}: A={r['a']} {r['a_median']:.4g} "
+                  f"[{r['a_min']:.4g}, {r['a_max']:.4g}] B={r['b']} {r['b_median']:.4g} "
+                  f"[{r['b_min']:.4g}, {r['b_max']:.4g}] A/B={r['ratio']:.4f} limit={r['limit']:g}")
+        failed = sum(1 for r in results if not r["pass"])
+        print("bound PASS" if not failed else f"bound FAIL: {failed} of {len(results)} checks failed")
+        return 0 if not failed else 1
     try:
         where = parse_where(a.where)
     except ValueError as exc:

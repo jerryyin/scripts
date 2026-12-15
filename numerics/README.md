@@ -85,7 +85,10 @@ several configurations and the question is which is faster.
   a group with fewer than two distinct x is refused by name. For code to import, `fit_plane(points)` is the
   least-squares plane y = a + b x1 + c x2 over (x1, x2, y) points (None below 4 points or when singular), the fit
   of `tokenspeed/step-timing/kernel_components.py`'s `--pad-ladder` and `tokenspeed/petit-layer/petit_layer.py
-  --stage-balance`. Tests: `test_range_compare.py`.
+  --stage-balance`. `bound` prints a pass line a script can check: per `--check NAME:A<=B*FACTOR`, whether group
+  A's median of one `--metric` in a summary table (`TABLE+TABLE` pools several, e.g. one per repetition) is at most
+  FACTOR times group B's, one `check NAME pass|fail: ...` line each, then `bound PASS` (exit 0) or
+  `bound FAIL: K of N checks failed` (exit 1). Tests: `test_range_compare.py`.
 
   Over per-repetition tables (`load_reps`: one row per repetition, `{key: {repetition index:
   value}}`, read with the same `--rows-field`/`--where` as above) the module gives an interval of
