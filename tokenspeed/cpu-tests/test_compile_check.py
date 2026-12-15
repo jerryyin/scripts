@@ -865,6 +865,56 @@ def test_replicated_profile_and_replica_hash_compile_on_the_tree_given(tmp_path)
     assert "_dispatch_topk_ids_hashed_kernel" in (tmp_path / "h.s").read_text()
 
 
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its router "
+                    "top-k kernels")
+def test_router_topk_kernels_compile_on_the_tree_given(tmp_path):
+    """--kernel sqrt_softplus_topk (Triton) and gluon_sqrt_softplus_topk (gfx950, --splits 8: the router GEMV's
+    partials), bias and hash routing, on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run; with
+    --route-remap a tree whose launchers take route_remap compiles the epilogue (more instructions), a tree without
+    it is refused with the reason (the remap part then skips)."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")}
+
+    def run(*args):
+        return subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), *args], env=env, capture_output=True, text=True)
+
+    plain = {}
+    for kernel, name, extra in (("sqrt_softplus_topk", "_sqrt_softplus_topk_kernel", ()),
+                                ("gluon_sqrt_softplus_topk", "gluon_sqrt_softplus_topk_gfx950", ("--splits", "8"))):
+        for routing in ("bias", "hash"):
+            out = tmp_path / f"{kernel}-{routing}.s"
+            done = run("--kernel", kernel, "--routing", routing, *extra, "--asm-out", str(out))
+            assert done.returncode == 0, done.stderr[-2000:]
+            assert done.stdout.startswith(f"kernel={kernel} routing={routing} ")
+            assert " route_remap=0 " in done.stdout and name in out.read_text()
+            plain[kernel, routing] = len(pcc.instructions(out.read_text()))
+    done = run("--kernel", "sqrt_softplus_topk", "--route-remap", "8", "--asm-out", str(tmp_path / "r.s"))
+    if "has no fused route remap" in done.stderr:
+        pytest.skip(f"{tree} has no fused route remap")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " route_remap=8 " in done.stdout
+    assert len(pcc.instructions((tmp_path / "r.s").read_text())) > plain["sqrt_softplus_topk", "bias"]
+    done = run("--kernel", "gluon_sqrt_softplus_topk", "--splits", "8", "--route-remap", "1", "--asm-out",
+               str(tmp_path / "g.s"))
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " splits=8 route_remap=1 " in done.stdout
+    assert len(pcc.instructions((tmp_path / "g.s").read_text())) > plain["gluon_sqrt_softplus_topk", "bias"]
+
+
+def test_router_topk_options_apply_to_the_topk_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for args, why in ((["replica_hash", "--route-remap", "8"], "--routing, --splits and --route-remap apply to"),
+                      (["stage1", "--routing", "hash"], "--routing, --splits and --route-remap apply to"),
+                      (["sqrt_softplus_topk", "--splits", "8"], "--splits applies to --kernel gluon_sqrt_softplus_topk"),
+                      (["gluon_sqrt_softplus_topk", "--splits", "0"], "--splits applies to"),
+                      (["sqrt_softplus_topk", "--route-remap", "4"], "invalid choice")):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert why in capsys.readouterr().err
+
+
 def test_replica_hash_takes_no_petit_options(tmp_path, capsys):
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "replica_hash", "--ep", "8"])
