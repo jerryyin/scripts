@@ -166,6 +166,21 @@ PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": T
                   "stage1_fused_combine": {"fuse_stage2": True, "fuse_combine": True},
                   "stage2_n128": {"stage2_n128": True}, "stage2_m64": {"stage2_m64": True},
                   "combine_residual": {"add_residual": True}}
+# TokenSpeed's opt-in Petit switches as MegaMoESolutionAdapter.Kernels keywords (compile_kernel's keyword arguments,
+# in the order the info line lists them), each with its compile option's dest and the switch a tree without the keyword
+# lacks; the COUNT_SWITCHES take a count, the others True. A tree whose Kernels lacks a given one is refused,
+# combine_reducers checked last.
+PETIT_SWITCHES = (("pipelined_dispatch", "pipelined_dispatch", "TOKENSPEED_PETIT_PIPELINED_DISPATCH"),
+                  ("compute_inter", "compute_inter", "TOKENSPEED_PETIT_LOGICAL_INTER"),
+                  ("finish_combine", "finish_combine", "TOKENSPEED_PETIT_FUSED_COMBINE=2"),
+                  ("zero_filler", "zero_filler", "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER"),
+                  ("share_w2", "share_w2", "TOKENSPEED_PETIT_STAGE2_SHARE_W2"),
+                  ("lists_ahead", "lists_ahead", "TOKENSPEED_PETIT_PUSH_LISTS_AHEAD"),
+                  ("combine_reducers", "combine_reducers", "TOKENSPEED_PETIT_COMBINE_REDUCERS"),
+                  ("weight_policy", "weight_policy", "TOKENSPEED_PETIT_WEIGHT_POLICY"),
+                  ("share_w2_quad", "stage2_quad", "TOKENSPEED_PETIT_STAGE2_QUAD"),
+                  ("share_w13", "share_w13", "TOKENSPEED_PETIT_STAGE1_SHARE_W13"))
+COUNT_SWITCHES = ("compute_inter", "combine_reducers")
 # dsv41_selected's launch switches (--waves, --persistent, --fp8, --query-rope, --kv-e4m3), _compile_dsv41_selected's
 # keywords; with --no-rope and --swa-only the options that apply to dsv41_selected only
 SELECTED_SWITCHES = ("waves", "persistent", "fp8", "query_rope", "kv_e4m3")
@@ -221,11 +236,14 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
-                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None,
-                   pipelined_dispatch: bool = False, compute_inter: int = 0, finish_combine: bool = False,
-                   zero_filler: bool = False, share_w2: bool = False, lists_ahead: bool = False,
-                   combine_reducers: int = 0, weight_policy: bool = False, share_w2_quad: bool = False,
-                   share_w13: bool = False):
+                   stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, **switches):
+    """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
+    variant; a count or True, absent or falsy: off)."""
+    unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
+    if unknown:
+        raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
+    on = {name: switches[name] if name in COUNT_SWITCHES else True
+          for name, _, _ in PETIT_SWITCHES if switches.get(name)}
     for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
                 "tokenspeed-kernel/test/amd/ops/moe"):
         sys.path.insert(0, str(ts_src / sub))
@@ -261,29 +279,12 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     # a tree whose Stage1 and Combine read the (live, padded) row pair (MegaMoELiveRows) take it before Kernel
     live = lambda jit: (u8(64),) if "live_rows" in jit.arg_names else ()  # noqa: E731
     variant = PETIT_VARIANTS.get(kernel, {})
-    if pipelined_dispatch:  # TOKENSPEED_PETIT_PIPELINED_DISPATCH's dispatch, where Kernels takes it
-        if "pipelined_dispatch" not in inspect.signature(adapter.Kernels).parameters:
-            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_PIPELINED_DISPATCH (Kernels(pipelined_dispatch=))")
-        variant = {**variant, "pipelined_dispatch": True}
-    if compute_inter:  # TOKENSPEED_PETIT_LOGICAL_INTER's narrower stage 1 and 2, where Kernels takes it
-        if "compute_inter" not in inspect.signature(adapter.Kernels).parameters:
-            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_LOGICAL_INTER (Kernels(compute_inter=))")
-        variant = {**variant, "compute_inter": compute_inter}
-    for flag, on, switch in (("finish_combine", finish_combine, "TOKENSPEED_PETIT_FUSED_COMBINE=2"),
-                             ("zero_filler", zero_filler, "TOKENSPEED_PETIT_COMBINE_ZERO_FILLER"),
-                             ("share_w2", share_w2, "TOKENSPEED_PETIT_STAGE2_SHARE_W2"),
-                             ("lists_ahead", lists_ahead, "TOKENSPEED_PETIT_PUSH_LISTS_AHEAD"),
-                             ("weight_policy", weight_policy, "TOKENSPEED_PETIT_WEIGHT_POLICY"),
-                             ("share_w2_quad", share_w2_quad, "TOKENSPEED_PETIT_STAGE2_QUAD"),
-                             ("share_w13", share_w13, "TOKENSPEED_PETIT_STAGE1_SHARE_W13")):
-        if on:  # the fused combine's finish handoff / the combine's filler zeroing, where Kernels takes it
-            if flag not in inspect.signature(adapter.Kernels).parameters:
-                raise SystemExit(f"{ts_src} has no {switch} (Kernels({flag}=))")
-            variant = {**variant, flag: True}
-    if combine_reducers:  # TOKENSPEED_PETIT_COMBINE_REDUCERS' reducer CTAs, where Kernels takes it
-        if "combine_reducers" not in inspect.signature(adapter.Kernels).parameters:
-            raise SystemExit(f"{ts_src} has no TOKENSPEED_PETIT_COMBINE_REDUCERS (Kernels(combine_reducers=))")
-        variant = {**variant, "combine_reducers": combine_reducers}
+    takes = inspect.signature(adapter.Kernels).parameters
+    for name, _, switch in sorted(PETIT_SWITCHES, key=lambda sw: sw[0] == "combine_reducers"):
+        if name in on:  # the switch's kernels, where the tree's Kernels takes its keyword
+            if name not in takes:
+                raise SystemExit(f"{ts_src} has no {switch} (Kernels({name}=))")
+            variant = {**variant, name: on[name]}
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
@@ -325,17 +326,7 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     asm = k.asm["amdgcn"]
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
     return asm, {"kernel": kernel, "ep": ep, "capacity": capacity,
-                 **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}),
-                 **({"pipelined_dispatch": True} if pipelined_dispatch else {}),
-                 **({"compute_inter": compute_inter} if compute_inter else {}),
-                 **({"finish_combine": True} if finish_combine else {}),
-                 **({"zero_filler": True} if zero_filler else {}),
-                 **({"share_w2": True} if share_w2 else {}),
-                 **({"lists_ahead": True} if lists_ahead else {}),
-                 **({"combine_reducers": combine_reducers} if combine_reducers else {}),
-                 **({"weight_policy": True} if weight_policy else {}),
-                 **({"share_w2_quad": True} if share_w2_quad else {}),
-                 **({"share_w13": True} if share_w13 else {}),
+                 **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}), **on,
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -942,16 +933,7 @@ def main(argv=None) -> int:
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without it keeps compile_kernel's earlier signature
-                               **({"pipelined_dispatch": True} if a.pipelined_dispatch else {}),
-                               **({"compute_inter": a.compute_inter} if a.compute_inter else {}),
-                               **({"finish_combine": True} if a.finish_combine else {}),
-                               **({"zero_filler": True} if a.zero_filler else {}),
-                               **({"share_w2": True} if a.share_w2 else {}),
-                               **({"lists_ahead": True} if a.lists_ahead else {}),
-                               **({"combine_reducers": a.combine_reducers} if a.combine_reducers else {}),
-                               **({"weight_policy": True} if a.weight_policy else {}),
-                               **({"share_w2_quad": True} if a.stage2_quad else {}),
-                               **({"share_w13": True} if a.share_w13 else {}))
+                               **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
