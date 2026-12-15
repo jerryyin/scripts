@@ -2193,10 +2193,10 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
             scale = total / nsteps / 1e3 if nsteps else 0.0   # us per instance -> ms per rank-step
             refs = {}
             for r in LATE_REFS:
-                rows = {k: v / dn / 1e3 for k, v in sorted(ls["rows"][r].items(), key=lambda kv: -abs(kv[1]))}
+                rows = {k: v / dn / 1e3 for k, v in sorted(ls["rows"][r].items(), key=lambda kv: (-abs(kv[1]), kv[0]))}
                 cc = sum(rows.get(p, 0.0) for p in SKEW_CAUSE_C)
                 kern = [dict(part=k[0], kernel=k[1], us=v / dn / 1e3) for k, v in
-                        sorted(ls["syms"][r].items(), key=lambda kv: -abs(kv[1])) if abs(v / dn / 1e3) >= min_us]
+                        sorted(ls["syms"][r].items(), key=lambda kv: (-abs(kv[1]), kv[0])) if abs(v / dn / 1e3) >= min_us]
                 refs[r] = dict(rows_us_per_instance=rows,
                                rows_ms_per_rank_step={k: v * scale for k, v in rows.items()},
                                cause_c_us_per_instance=cc, cause_c_ms_per_rank_step=cc * scale,
@@ -2262,7 +2262,7 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
                                                             ms_per_rank_step_per_row=pl[1] * per_step / 1e3,
                                                             ms_per_rank_step_per_1k_tokens=pl[2] * per_step / 1e3)))
     rows.sort(key=lambda r: (r["layer_group"] != LATE_STEP_GROUP, r["layer_group"], r["kernel"] is not None,
-                             -abs((r["rows"]["ms_per_rank_step_per_row"] or 0.0))))
+                             -abs((r["rows"]["ms_per_rank_step_per_row"] or 0.0)), r["part"], r["kernel"] or ""))
     out["kernel_slopes"] = rows
     return out
 
