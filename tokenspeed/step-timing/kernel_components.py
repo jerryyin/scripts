@@ -131,7 +131,7 @@ extend tokens, running requests); --vllm-log VLLM_SERVER_LOG (with --log-utc-off
 bytes, summed and union ms). Parts files may also give step_types a "shape_min" (a step whose raw derived shape
 reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
 that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols) or
-"between" (the nearest marker launches before and after: load_parts).
+"between" (the nearest marker launches before and after, optionally "with" another launch in that stretch: load_parts).
 --collective-skew (with --trace) replaces the parts tables by the collectives' arrival skew across the ranks (collective_skew,
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
@@ -499,34 +499,38 @@ def load_parts(parts):
     "between" {"after": regex, "before": regex}: of the step's kernels matching either, the nearest one before the
     kernel must match "after" and the nearest one after it "before" (a generic kernel that serves a part only inside
     one stretch of the layer, however many launches of another stream interleave there, e.g. the PyTorch gather of a
-    static expert placement's dispatch map between the router's top-k and Gluon Petit's dispatch)."""
+    static expert placement's dispatch map between the router's top-k and Gluon Petit's dispatch); a "between" may also
+    give "with": regex, and then another kernel of that stretch (strictly between those two markers) must match it (a
+    launch order told apart by what else runs in the stretch, e.g. the shared expert forked before the router's top-k)."""
     d = read_parts(parts)
     rules = []
     for r in d["parts"]:
         between = None
         if r.get("between"):
-            between = (re.compile(r["between"]["after"]), re.compile(r["between"]["before"]))
+            b = r["between"]
+            between = (re.compile(b["after"]), re.compile(b["before"])) + ((re.compile(b["with"]),) if "with" in b else ())
         rules.append((r["part"], re.compile(r["component"]) if "component" in r else None,
                       re.compile(r["kernel"]) if "kernel" in r else None,
                       tuple((int(o), re.compile(x)) for o, x in r.get("at", {}).items()), between))
     return rules, d.get("default", "other"), d.get("rows", [])
 
 
-def _between(rows, i, after, before):
+def _between(rows, i, after, before, with_=None):
     """Whether rows[i] lies between an "after" launch and a "before" launch of its step: the nearest kernel before it
-    matching either regex matches after (checked first), the nearest one after it matching either matches before."""
-    for j in range(i - 1, -1, -1):
-        n = rows[j]["kernel"]
+    matching either regex matches after (checked first), the nearest one after it matching either matches before; with
+    with_ (a regex), another kernel strictly between those two launches must also match it."""
+    for a in range(i - 1, -1, -1):
+        n = rows[a]["kernel"]
         if after.search(n):
             break
         if before.search(n):
             return False
     else:
         return False
-    for j in range(i + 1, len(rows)):
-        n = rows[j]["kernel"]
+    for b in range(i + 1, len(rows)):
+        n = rows[b]["kernel"]
         if before.search(n):
-            return True
+            return with_ is None or any(with_.search(rows[j]["kernel"]) for j in range(a + 1, b) if j != i)
         if after.search(n):
             return False
     return False
