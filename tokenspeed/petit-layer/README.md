@@ -212,9 +212,11 @@ reads; they are installed in this process only, like `--candidates`, and TokenSp
   rank (required with `--predict`), from expected loads and, with `--predict-steps N` (`--seed`), drawn steps whose replicated routes pick
   a replica per route or by source rank (`--replica-choice route|source`); `--per-layer`, `--json-out`. Test
   `test_stage_balance_runs_fit_and_prediction`.
-- **Dispatch push:** `petit_layer.py --push-chain --counts REC... --count-layer L... --case T:P:W [...]` (no GPU;
-  `--count-kind`, `--placement PLAN.pt`, `--ranks`, `--experts`, `--top-k`, `--steps`, `--seed`) draws `--steps`
-  steps of T rows on every rank from the records' load and, for P producer blocks (the call's cta geometry) of W
+- **Dispatch push:** `petit_layer.py --push-chain --counts REC... --count-layer L... --case T:P:W [...] --ranks R
+  --experts E --top-k K` (no GPU; the model's routed experts and top-k and the expert-parallel size are required,
+  e.g. `--ranks 8 --experts 384 --top-k 6` for DeepSeek V4.1 Flash at EP8; `--count-kind`, `--placement PLAN.pt`,
+  `--steps`, `--seed`) draws `--steps` steps of T rows on every rank from the records' load and, for P producer
+  blocks (the call's cta geometry) of W
   waves, assigns each source rank's (destination, expert) row lists to producers as Petit's `PushPayload` does
   (`push_tasks`) and counts the busiest producer's serial row steps (`push_steps`): the default copy takes a
   list of fewer than 2 W rows one row at a time, else one row a wave; the pipelined copy

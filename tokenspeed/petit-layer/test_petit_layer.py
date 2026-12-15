@@ -1193,6 +1193,12 @@ def test_push_chain_cli(tmp_path, capsys) -> None:
     assert pipelined < default
     with pytest.raises(SystemExit):
         petit_layer.main(argv[:-8] + ["--case", "64:7:2"])
+    for drop in ("--ranks", "--experts", "--top-k"):  # the model and its expert parallelism are inputs, no default
+        i = argv.index(drop)
+        with pytest.raises(SystemExit) as stop:
+            petit_layer.main(argv[:i] + argv[i + 2:])
+        assert stop.value.code == 2
+        assert f"the following arguments are required: {drop}" in capsys.readouterr().err
 
 
 def test_call_producers_from_launch_choice_or_variant_key() -> None:
