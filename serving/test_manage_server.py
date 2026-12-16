@@ -75,6 +75,23 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn(f"--engine {engine} --output", job)
                 self.assertIn(f"exec python3 {PORT} run", job)
 
+    def test_an_engine_hook_is_a_measured_tool(self) -> None:
+        """RECIPE_STEP_RECORD=on: the recipe record's engine_pythonpath hook (sitecustomize.py) is a measured tool,
+        so the job's TOOL_SUMS checks it; without the switch the job names no hook."""
+        hook = HERE / "recipes" / "vllm-step-record" / "sitecustomize.py"
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("vllm-step-record", (tmp / "job.sh").read_text())
+            done = self.emit(tmp, "agentic-vllm-dp2-umbp-c256.json", "--client", "smoke",
+                             "--recipe-env", "RECIPE_STEP_RECORD=on")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            self.assertIn(f"--measure-tool {hook}", job)
+            self.assertIn(f"  {hook}\n", job)  # a TOOL_SUMS line
+            self.assertEqual(json.loads(done.stdout)["recipe_argv"]["engine_pythonpath"], [str(hook.parent)])
+
     def test_stall_seconds_reaches_the_emitted_job_only_when_given(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)

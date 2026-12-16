@@ -46,7 +46,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - run --config --recipe-root DIR: the configuration's recipe is DIR/<model>/<recipe> (default amd-tracking's
   apps/inference_engine_benchmark/recipes), e.g. this directory's recipes/ for the reference engines'
   (vLLM, SGLang) recipes. Measured tools: the recipe, its siblings DIR/<model>/*-common.sh (a reference-engine
-  recipe's without TokenSpeed's tokenspeed-*-common.sh) and a DIR/*-common.sh the recipe itself sources (`/../NAME`).
+  recipe's without TokenSpeed's tokenspeed-*-common.sh), a DIR/*-common.sh the recipe itself sources (`/../NAME`)
+  and the *.py of each directory its record's engine_pythonpath names (vLLM's RECIPE_STEP_RECORD hook).
 - Reference-engine recipes: a recipe whose --print-argv record names an "engine" other than tokenspeed
   (recipes/reference-recipe-common.sh) starts no `ts`, so its emitted job does not require TS_BIN; its
   "metrics_url" is the engine's Prometheus endpoint of the infx-agentic clients (AIPERF_SERVER_METRICS_URLS)
@@ -4303,6 +4304,11 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     for shared in sorted(recipe.parent.parent.glob("*-common.sh")):  # recipes/<shared>-common.sh
         if f"/../{shared.name}" in recipe_text:
             argv += ["--measure-tool", str(shared)]
+    for hook_dir in resolved.get("engine_pythonpath") or ():
+        # an opt-in engine hook a recipe puts first on the engine's PYTHONPATH (vLLM's RECIPE_STEP_RECORD
+        # sitecustomize.py): one of the server's tools, so the emitted job checks it too
+        for hook in sorted(Path(hook_dir).glob("*.py")):
+            argv += ["--measure-tool", str(hook)]
     if any(o["workload"] == "model" for o in matrix_options.values()):
         argv += ["--measure-tool", str(model_config_path(config["model"]))]
     # Every configuration run opens a load window at the spawn and records the server's KV capacity.
