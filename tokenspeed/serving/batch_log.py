@@ -159,6 +159,16 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            --chunk-positions CAP adds the computed prefill chunks' positions in their requests (CHUNK_POSITIONS_RULE:
            finished-request lines split at the per-request cap; token-weighted start percentiles, the mean
            position of a computed token, chunk sizes): the position sweep of a prefill indexer bench.
+       batch_log.py vllm-steps LOG... (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--release-window S]
+                    [--json]
+           vLLM's per-step records (serving/recipes/vllm-step-record/sitecustomize.py, served with the toolkit recipe's
+           RECIPE_STEP_RECORD=on: vllm-step, vllm-step-anchor and vllm-delayer lines) per DP engine over the window
+           (vllm_steps, VLLM_STEPS_RULE): steps by kind (prompt, i.e. vLLM's Mix; decode-only; dummy) with each kind's
+           count, rate, seconds and length (mean, p50, p90, p99 of vLLM's GPU-timed elapsed ms), the decode-only time
+           share and time not in a step (gate's columns where they mean the same), prompt tokens and requests a prompt
+           step, decode rows and tokens a step, prompt-step spacing in steps and seconds, gaps between steps and
+           missing timer indices, how each prompt step was released (VLLM_RELEASE_RULE: inferred from the latest
+           delayer FIRE line before its start, with the lag), and the engines' alignment (VLLM_ALIGN_RULE).
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -307,7 +317,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
 """
-import collections, datetime as dt, math, os, re, statistics, sys, time
+import bisect, collections, datetime as dt, math, os, re, statistics, sys, time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "numerics"))
 from range_compare import percentile  # noqa: E402
@@ -4250,6 +4260,253 @@ def step_makeup_main(argv):
     return 0
 
 
+# ------------------------------------------------------------------------------------------- vLLM per-step records
+# The lines of serving/recipes/vllm-step-record/sitecustomize.py (RECIPE_STEP_RECORD=on): STEP_LINE, ANCHOR_LINE,
+# DELAYER_LINE there.
+VLLM_STEP_RE = re.compile(
+    r"vllm-step dp=(?P<dp>-?\d+) i=(?P<i>\d+) start=(?P<start>[\d.]+) end=(?P<end>[\d.]+) gpu_ms=(?P<gpu_ms>[\d.]+) "
+    r"ctx_reqs=(?P<ctx_reqs>\d+) ctx_tokens=(?P<ctx_tokens>\d+) gen_reqs=(?P<gen_reqs>\d+) "
+    r"gen_tokens=(?P<gen_tokens>\d+) dummy=(?P<dummy>[01]) read=(?P<read>[\d.]+)")
+VLLM_ANCHOR_RE = re.compile(r"vllm-step-anchor dp=(?P<dp>-?\d+) wall=(?P<wall>[\d.]+) sync_us=(?P<sync_us>\d+) "
+                            r"pid=(?P<pid>\d+)")
+VLLM_DELAYER_RE = re.compile(
+    r"vllm-delayer dp=(?P<dp>-?\d+) t=(?P<t>[\d.]+) step=(?P<step>\d+) reason=(?P<reason>\w+) fire=(?P<fire>[01]) "
+    r"prev=(?P<prev>\w+) run=(?P<run>\d+) prefillable=(?P<prefillable>\d+) pending=(?P<pending>\d+) "
+    r"decodes=(?P<decodes>\d+) queue_hot=(?P<queue_hot>\d+) partial=(?P<partial>\d+)")
+VLLM_STEPS_RULE = (
+    "a step is one vllm-step line (one timed iteration of a DP engine's output worker: GPU events before execute_model "
+    "and after sample_tokens, vllm/v1/worker/iteration_timing.py); kinds: prompt (ctx_tokens > 0: the step schedules "
+    "prompt tokens; vLLM's Mix), decode-only (no prompt tokens, generation rows > 0), dummy (the DP filler batch of an "
+    "engine with no work while its peers step); a step is in the window when its start is; its length is vLLM's "
+    "gpu_ms; time not in a step is the window less the steps' lengths clipped to it; spacing between prompt steps "
+    "counts every step of the engine (dummies included) and the seconds start to start; decode rows are generation "
+    "requests, decode tokens their scheduled tokens (rows x (1 + speculative tokens))")
+VLLM_RELEASE_RULE = (
+    "inferred, not recorded per step: a prompt step's release is the latest vllm-delayer line of its engine with "
+    "fire=1 at or before the step's GPU start, within --release-window seconds (else 'none in window'); the line "
+    "names the delayer rule that let prefill run (max_wait: the oldest admittable request past prefill_max_wait_ms; "
+    "fill: pending prompt tokens filled 90 % of the prefillable ranks' budgets; stall, no_decode, kv_high, max_hold, "
+    "partial; no_prefill: nothing was held, the prompt arrived after the all-clear); the decision is host time on the "
+    "engine core, the start GPU time on the worker anchored to the same host clock, so the lag is reported")
+VLLM_ALIGN_RULE = (
+    "each step of the lowest engine in the window is matched, on every other engine, to the step whose start is "
+    "nearest; the spread is the largest minus the smallest matched start (and end); DP lockstep keeps it small")
+
+
+def parse_vllm_steps(lines):
+    """(steps, anchors, delayer) from server log lines: dicts of the hook's fields, numbers parsed."""
+    steps, anchors, delayer = [], [], []
+    for raw in lines:
+        if "vllm-" not in raw:
+            continue
+        m = VLLM_STEP_RE.search(raw)
+        if m:
+            d = m.groupdict()
+            steps.append({k: (float(v) if k in ("start", "end", "gpu_ms", "read") else int(v)) for k, v in d.items()})
+            continue
+        m = VLLM_ANCHOR_RE.search(raw)
+        if m:
+            d = m.groupdict()
+            anchors.append({"dp": int(d["dp"]), "wall": float(d["wall"]), "sync_us": int(d["sync_us"]),
+                            "pid": int(d["pid"])})
+            continue
+        m = VLLM_DELAYER_RE.search(raw)
+        if m:
+            d = m.groupdict()
+            delayer.append({k: (float(v) if k == "t" else v if k in ("reason", "prev") else int(v))
+                            for k, v in d.items()})
+    return steps, anchors, delayer
+
+
+def _dist4(xs):
+    """mean, p50, p90, p99 (nearest rank), n; None values for an empty list."""
+    if not xs:
+        return {"n": 0, "mean": None, "p50": None, "p90": None, "p99": None}
+    s = sorted(xs)
+    pick = lambda q: s[min(len(s) - 1, max(0, int(math.ceil(q * len(s))) - 1))]  # noqa: E731
+    return {"n": len(s), "mean": sum(s) / len(s), "p50": pick(0.5), "p90": pick(0.9), "p99": pick(0.99)}
+
+
+def vllm_step_kind(st):
+    if st["dummy"]:
+        return "dummy"
+    if st["ctx_tokens"] > 0:
+        return "prompt"
+    return "decode_only" if st["gen_reqs"] > 0 else "empty"
+
+
+def vllm_steps(steps, delayer, start, end, release_window=1.0):
+    """Per DP engine over [start, end): step kinds with their lengths and work, prompt-step spacing, releases, time
+    not in a step; and the cross-engine alignment (VLLM_STEPS_RULE, VLLM_RELEASE_RULE, VLLM_ALIGN_RULE)."""
+    seconds = end - start
+    by_dp = collections.defaultdict(list)
+    for st in steps:
+        by_dp[st["dp"]].append(st)
+    fires = collections.defaultdict(list)
+    for d in delayer:
+        if d["fire"]:
+            fires[d["dp"]].append(d)
+    for v in fires.values():
+        v.sort(key=lambda d: d["t"])
+    ranks, starts_in = {}, {}
+    for dp in sorted(by_dp):
+        allst = sorted(by_dp[dp], key=lambda s: s["i"])
+        win = [s for s in allst if start <= s["start"] < end]
+        starts_in[dp] = sorted((s["start"], s["end"]) for s in win)
+        busy = sum(max(0.0, min(s["end"], end) - max(s["start"], start)) for s in win)
+        kinds = {}
+        for kind in ("prompt", "decode_only", "dummy", "empty"):
+            ks = [s for s in win if vllm_step_kind(s) == kind]
+            sec = sum(s["gpu_ms"] for s in ks) / 1000.0
+            kinds[kind] = {"steps": len(ks), "per_s": len(ks) / seconds if seconds > 0 else None, "s": sec,
+                           "share_of_window": sec / seconds if seconds > 0 else None,
+                           "ms": _dist4([s["gpu_ms"] for s in ks])}
+        prompt = [s for s in win if vllm_step_kind(s) == "prompt"]
+        decode = [s for s in win if vllm_step_kind(s) == "decode_only"]
+        spacing_steps = [b["i"] - a["i"] for a, b in zip(prompt, prompt[1:])]
+        spacing_s = [b["start"] - a["start"] for a, b in zip(prompt, prompt[1:])]
+        gaps = [b["start"] - a["end"] for a, b in zip(win, win[1:])]
+        missing = sum(b["i"] - a["i"] - 1 for a, b in zip(win, win[1:]) if b["i"] - a["i"] > 1)
+        rel = collections.Counter()
+        lags = []
+        times = [d["t"] for d in fires.get(dp, [])]
+        for s in prompt:
+            k = bisect.bisect_right(times, s["start"]) - 1
+            if k >= 0 and s["start"] - times[k] <= release_window:
+                rel[fires[dp][k]["reason"]] += 1
+                lags.append((s["start"] - times[k]) * 1000.0)
+            else:
+                rel["none in window"] += 1
+        busy_dec = kinds["decode_only"]["s"]
+        ranks[dp] = {
+            "steps": len(win), "steps_per_s": len(win) / seconds if seconds > 0 else None, "kinds": kinds,
+            "decode_only_time_share": busy_dec / seconds if seconds > 0 else None,
+            "prompt_tokens_per_prompt_step": _dist4([s["ctx_tokens"] for s in prompt]),
+            "prompt_requests_per_prompt_step": _dist4([s["ctx_reqs"] for s in prompt]),
+            "decode_rows_per_prompt_step": _dist4([s["gen_reqs"] for s in prompt]),
+            "decode_rows_per_decode_step": _dist4([s["gen_reqs"] for s in decode]),
+            "decode_tokens_per_decode_step": _dist4([s["gen_tokens"] for s in decode]),
+            "prompt_tokens": sum(s["ctx_tokens"] for s in prompt),
+            "prompt_spacing_steps": _dist4(spacing_steps), "prompt_spacing_s": _dist4(spacing_s),
+            "not_in_a_step_s": seconds - busy, "not_in_a_step_share": (seconds - busy) / seconds if seconds > 0 else None,
+            "gap_between_steps_ms": _dist4([g * 1000.0 for g in gaps]), "missing_indices": missing,
+            "releases": dict(rel), "release_lag_ms": _dist4(lags),
+            "report_lag_ms": _dist4([(s["read"] - s["end"]) * 1000.0 for s in win]),
+        }
+    align = {"steps": 0, "start_spread_ms": _dist4([]), "end_spread_ms": _dist4([])}
+    if len(starts_in) > 1:
+        dps = sorted(starts_in)
+        ref, others = starts_in[dps[0]], [starts_in[d] for d in dps[1:]]
+        okeys = [[x[0] for x in o] for o in others]
+        sspread, espread = [], []
+        for s0, e0 in ref:
+            ss, es = [s0], [e0]
+            for o, keys in zip(others, okeys):
+                if not o:
+                    continue
+                k = bisect.bisect_left(keys, s0)
+                cand = [j for j in (k - 1, k) if 0 <= j < len(o)]
+                j = min(cand, key=lambda j: abs(keys[j] - s0))
+                ss.append(o[j][0])
+                es.append(o[j][1])
+            sspread.append((max(ss) - min(ss)) * 1000.0)
+            espread.append((max(es) - min(es)) * 1000.0)
+        align = {"steps": len(ref), "reference_dp": dps[0], "start_spread_ms": _dist4(sspread),
+                 "end_spread_ms": _dist4(espread)}
+    pooled = {}
+    for kind in ("prompt", "decode_only", "dummy"):
+        xs = [s["gpu_ms"] for dp in by_dp for s in by_dp[dp] if start <= s["start"] < end and vllm_step_kind(s) == kind]
+        pooled[kind] = _dist4(xs)
+    return {"start": start, "end": end, "seconds": seconds, "release_window_s": release_window, "ranks": ranks,
+            "pooled_ms": pooled, "alignment": align,
+            "rules": {"steps": VLLM_STEPS_RULE, "release": VLLM_RELEASE_RULE, "alignment": VLLM_ALIGN_RULE}}
+
+
+def render_vllm_steps(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    q = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90", "p99"))  # noqa: E731
+    q2 = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90"))  # noqa: E731
+    out = [f"## {name} vLLM steps over {f(res['seconds'])} s (vllm-step records, RECIPE_STEP_RECORD=on)",
+           "| engine | steps (/s) | prompt (Mix) steps (/s, s) | decode-only steps (/s, s) | dummy steps (s) | "
+           "decode-only time share | prompt ms mean / p50 / p90 / p99 | decode-only ms mean / p50 / p90 / p99 | "
+           "not in a step s (share) |",
+           "|" + "---|" * 9]
+    for dp, r in res["ranks"].items():
+        k = r["kinds"]
+        out.append(f"| {dp} | {r['steps']} ({f(r['steps_per_s'], 2)}) | {k['prompt']['steps']} "
+                   f"({f(k['prompt']['per_s'], 3)}, {f(k['prompt']['s'])}) | {k['decode_only']['steps']} "
+                   f"({f(k['decode_only']['per_s'], 2)}, {f(k['decode_only']['s'])}) | {k['dummy']['steps']} "
+                   f"({f(k['dummy']['s'])}) | {f(r['decode_only_time_share'], 4)} | {q(k['prompt']['ms'])} | "
+                   f"{q(k['decode_only']['ms'], 2)} | {f(r['not_in_a_step_s'])} ({f(r['not_in_a_step_share'], 4)}) |")
+    p = res["pooled_ms"]
+    out.append(f"all engines: prompt ms {q(p['prompt'])} (n {p['prompt']['n']}); decode-only ms "
+               f"{q(p['decode_only'], 2)} (n {p['decode_only']['n']}); dummy ms {q(p['dummy'], 2)} (n {p['dummy']['n']})")
+    out += ["| engine | prompt tokens a prompt step mean / p50 / p90 | prompt requests a prompt step | decode rows a "
+            "prompt step | decode rows a decode-only step | decode tokens a decode-only step | prompt spacing steps "
+            "mean / p50 / p90 / p99 | prompt spacing s mean / p50 / p90 / p99 | gap between steps ms p50 / p90 / p99 "
+            "| missing indices |", "|" + "---|" * 10]
+    for dp, r in res["ranks"].items():
+        g = r["gap_between_steps_ms"]
+        out.append(f"| {dp} | {q2(r['prompt_tokens_per_prompt_step'], 0)} | {q2(r['prompt_requests_per_prompt_step'])} "
+                   f"| {q2(r['decode_rows_per_prompt_step'])} | {q2(r['decode_rows_per_decode_step'])} | "
+                   f"{q2(r['decode_tokens_per_decode_step'])} | {q(r['prompt_spacing_steps'])} | "
+                   f"{q(r['prompt_spacing_s'], 3)} | {f(g['p50'], 3)} / {f(g['p90'], 3)} / {f(g['p99'], 3)} | "
+                   f"{r['missing_indices']} |")
+    reasons = sorted({k for r in res["ranks"].values() for k in r["releases"]})
+    out += [f"prompt-step releases (inferred, {res['release_window_s']:g} s window: VLLM_RELEASE_RULE):",
+            "| engine | " + " | ".join(reasons) + " | release lag ms p50 / p90 |",
+            "|" + "---|" * (len(reasons) + 2)]
+    for dp, r in res["ranks"].items():
+        lg = r["release_lag_ms"]
+        out.append(f"| {dp} | " + " | ".join(str(r["releases"].get(k, 0)) for k in reasons)
+                   + f" | {f(lg['p50'])} / {f(lg['p90'])} |")
+    a = res["alignment"]
+    out.append(f"DP alignment over {a['steps']} steps of engine {a.get('reference_dp', '-')}: start spread ms "
+               f"{q(a['start_spread_ms'], 3)}; end spread ms {q(a['end_spread_ms'], 3)}")
+    return "\n".join(out)
+
+
+def vllm_steps_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py vllm-steps", description="vLLM's per-step records "
+                                 "(serving/recipes/vllm-step-record, RECIPE_STEP_RECORD=on) per DP engine over a "
+                                 "window: steps by kind with their lengths, prompt and decode work, prompt-step "
+                                 "spacing, the delayer's releases, time not in a step, and the engines' alignment")
+    ap.add_argument("log", nargs="+", help="the vLLM server log(s) holding the vllm-step lines (server.stdout.log)")
+    ap.add_argument("--window", help="START,END (ISO 8601, UTC without an offset, or epoch seconds)")
+    ap.add_argument("--window-from-aiperf", metavar="PROFILE_EXPORT",
+                    help="in place of --window: AIPerf profile_export.jsonl's profiling phase (aiperf_window)")
+    ap.add_argument("--release-window", type=float, default=1.0, metavar="S",
+                    help="seconds before a prompt step's start within which a delayer FIRE line releases it "
+                         "(VLLM_RELEASE_RULE; default 1.0)")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if bool(a.window) == bool(a.window_from_aiperf):
+        ap.error("give --window or --window-from-aiperf")
+    if a.release_window <= 0:
+        ap.error(f"--release-window {a.release_window}: expected seconds above 0")
+    if a.window_from_aiperf:
+        start, end = aiperf_window(a.window_from_aiperf)
+    else:
+        _, start, end = closed_window(ap, "vllm-steps=" + a.window)
+    steps, anchors, delayer = [], [], []
+    for path in a.log:
+        with open(path, errors="replace") as fh:
+            s, an, d = parse_vllm_steps(fh)
+        steps += s
+        anchors += an
+        delayer += d
+    if not steps:
+        raise SystemExit(f"{', '.join(a.log)}: no vllm-step line (serve with RECIPE_STEP_RECORD=on)")
+    res = vllm_steps(steps, delayer, start, end, a.release_window)
+    res["anchors"] = anchors
+    if a.window_from_aiperf:
+        res["window_from_aiperf"] = a.window_from_aiperf
+    print(json.dumps(res, indent=1) if a.json else render_vllm_steps(res, a.name))
+    return 0
+
+
 THEORETICAL_RE = re.compile(r"theoretical_prefix_cache_hit=([-+]?\d+(?:\.\d+)?)%")
 
 
@@ -5750,6 +6007,8 @@ def gateway_workers_main(argv):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["vllm-steps"]:
+        sys.exit(vllm_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["step-makeup"]:
         sys.exit(step_makeup_main(sys.argv[2:]))
     if sys.argv[1:2] == ["memory-dump"]:

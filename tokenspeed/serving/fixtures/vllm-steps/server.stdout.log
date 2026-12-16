@@ -1,0 +1,100 @@
+(Worker_DP0_EP0 pid=11) INFO 01-15 03:00:00 [gpu_worker.py:300] Free memory on device
+vllm-step-anchor dp=0 wall=1799999999.000000 sync_us=40 pid=11
+vllm-step-anchor dp=1 wall=1799999999.000000 sync_us=42 pid=12
+vllm-step dp=0 i=0 start=1800000000.000000 end=1800000000.034000 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.037000
+vllm-step dp=1 i=0 start=1800000000.000200 end=1800000000.034200 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.037200
+vllm-step dp=0 i=1 start=1800000000.034500 end=1800000000.068500 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.071500
+vllm-step dp=1 i=1 start=1800000000.034700 end=1800000000.068700 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.071700
+vllm-step dp=0 i=2 start=1800000000.069000 end=1800000000.103000 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.106000
+vllm-step dp=1 i=2 start=1800000000.069200 end=1800000000.103200 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.106200
+vllm-delayer dp=0 t=1800000000.132499 step=105 reason=max_wait fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=1 partial=0
+vllm-delayer dp=1 t=1800000000.132699 step=105 reason=max_wait fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=1 partial=0
+vllm-step dp=0 i=3 start=1800000000.103500 end=1800000000.137500 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.140500
+vllm-step dp=1 i=3 start=1800000000.103700 end=1800000000.137700 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.140700
+vllm-step dp=0 i=4 start=1800000000.138000 end=1800000000.171999 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.174999
+vllm-step dp=1 i=4 start=1800000000.138200 end=1800000000.172199 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.175200
+vllm-delayer dp=0 t=1800000000.182499 step=106 reason=hold_protected fire=0 prev=max_wait run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=1 t=1800000000.182699 step=106 reason=hold_protected fire=0 prev=max_wait run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=0 i=5 start=1800000000.172499 end=1800000000.712499 gpu_ms=540.000 ctx_reqs=4 ctx_tokens=20000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000000.715499
+vllm-step dp=1 i=5 start=1800000000.172699 end=1800000000.712699 gpu_ms=540.000 ctx_reqs=3 ctx_tokens=18000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000000.715699
+vllm-step dp=0 i=6 start=1800000000.712999 end=1800000000.746999 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.749999
+vllm-step dp=1 i=6 start=1800000000.713199 end=1800000000.747199 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.750199
+vllm-step dp=0 i=7 start=1800000000.747499 end=1800000000.781499 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.784499
+vllm-step dp=1 i=7 start=1800000000.747699 end=1800000000.781699 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.784699
+vllm-step dp=0 i=8 start=1800000000.781999 end=1800000000.815999 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.818999
+vllm-step dp=1 i=8 start=1800000000.782199 end=1800000000.816199 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.819199
+vllm-step dp=0 i=9 start=1800000000.816499 end=1800000000.850499 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.853499
+vllm-step dp=1 i=9 start=1800000000.816699 end=1800000000.850699 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.853699
+vllm-step dp=0 i=10 start=1800000000.850999 end=1800000000.884999 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.887999
+vllm-step dp=1 i=10 start=1800000000.851199 end=1800000000.885199 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.888199
+vllm-step dp=0 i=11 start=1800000000.885499 end=1800000000.919499 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.922499
+vllm-step dp=1 i=11 start=1800000000.885699 end=1800000000.919699 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.922699
+vllm-step dp=0 i=12 start=1800000000.919999 end=1800000000.953999 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.956999
+vllm-step dp=1 i=12 start=1800000000.920199 end=1800000000.954199 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.957199
+vllm-delayer dp=0 t=1800000000.983498 step=115 reason=fill fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=1 t=1800000000.983698 step=115 reason=fill fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=0 i=13 start=1800000000.954499 end=1800000000.988498 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000000.991498
+vllm-step dp=1 i=13 start=1800000000.954699 end=1800000000.988698 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000000.991699
+vllm-step dp=0 i=14 start=1800000000.988998 end=1800000001.022998 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.025998
+vllm-step dp=1 i=14 start=1800000000.989198 end=1800000001.023198 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.026198
+vllm-delayer dp=0 t=1800000001.033498 step=116 reason=hold_protected fire=0 prev=fill run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=1 t=1800000001.033698 step=116 reason=hold_protected fire=0 prev=fill run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=0 i=15 start=1800000001.023498 end=1800000001.563498 gpu_ms=540.000 ctx_reqs=4 ctx_tokens=20000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000001.566498
+vllm-step dp=1 i=15 start=1800000001.023698 end=1800000001.563698 gpu_ms=540.000 ctx_reqs=3 ctx_tokens=18000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000001.566698
+vllm-step dp=0 i=16 start=1800000001.563998 end=1800000001.597998 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.600998
+vllm-step dp=1 i=16 start=1800000001.564198 end=1800000001.598198 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.601198
+vllm-step dp=0 i=17 start=1800000001.598498 end=1800000001.632498 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.635498
+vllm-step dp=1 i=17 start=1800000001.598698 end=1800000001.632698 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.635698
+vllm-step dp=0 i=18 start=1800000001.632998 end=1800000001.666998 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.669998
+vllm-step dp=1 i=18 start=1800000001.633198 end=1800000001.667198 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.670198
+vllm-step dp=0 i=19 start=1800000001.667498 end=1800000001.701498 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.704498
+vllm-step dp=1 i=19 start=1800000001.667698 end=1800000001.701698 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.704698
+vllm-step dp=1 i=20 start=1800000001.702198 end=1800000001.732198 gpu_ms=30.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=0 gen_tokens=0 dummy=1 read=1800000001.735198
+vllm-step dp=0 i=20 start=1800000001.701998 end=1800000001.735998 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.738998
+vllm-step dp=1 i=21 start=1800000001.732698 end=1800000001.766698 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.769698
+vllm-step dp=0 i=21 start=1800000001.736498 end=1800000001.770498 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.773498
+vllm-step dp=1 i=22 start=1800000001.767198 end=1800000001.801198 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.804198
+vllm-step dp=0 i=22 start=1800000001.770998 end=1800000001.804997 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.807997
+vllm-delayer dp=1 t=1800000001.830697 step=125 reason=max_wait fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=1 partial=0
+vllm-delayer dp=0 t=1800000001.834497 step=125 reason=max_wait fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=1 partial=0
+vllm-step dp=1 i=23 start=1800000001.801697 end=1800000001.835697 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.838697
+vllm-step dp=0 i=23 start=1800000001.805497 end=1800000001.839497 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.842497
+vllm-step dp=1 i=24 start=1800000001.836197 end=1800000001.870197 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000001.873197
+vllm-step dp=0 i=24 start=1800000001.839997 end=1800000001.873997 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000001.876997
+vllm-delayer dp=1 t=1800000001.880697 step=126 reason=hold_protected fire=0 prev=max_wait run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=0 t=1800000001.884497 step=126 reason=hold_protected fire=0 prev=max_wait run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=1 i=25 start=1800000001.870697 end=1800000002.410697 gpu_ms=540.000 ctx_reqs=3 ctx_tokens=18000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000002.413697
+vllm-step dp=0 i=25 start=1800000001.874497 end=1800000002.414497 gpu_ms=540.000 ctx_reqs=4 ctx_tokens=20000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000002.417497
+vllm-step dp=1 i=26 start=1800000002.411197 end=1800000002.445197 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.448197
+vllm-step dp=0 i=26 start=1800000002.414997 end=1800000002.448997 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.451997
+vllm-step dp=1 i=27 start=1800000002.445697 end=1800000002.479697 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.482697
+vllm-step dp=0 i=27 start=1800000002.449497 end=1800000002.483497 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.486497
+vllm-step dp=1 i=28 start=1800000002.480197 end=1800000002.514197 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.517197
+vllm-step dp=0 i=28 start=1800000002.483997 end=1800000002.517997 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.520997
+vllm-step dp=1 i=29 start=1800000002.514697 end=1800000002.548697 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.551697
+vllm-step dp=0 i=29 start=1800000002.518497 end=1800000002.552497 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.555497
+vllm-step dp=1 i=30 start=1800000002.549197 end=1800000002.583197 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.586197
+vllm-step dp=0 i=30 start=1800000002.552997 end=1800000002.586997 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.589997
+vllm-step dp=1 i=31 start=1800000002.583697 end=1800000002.617697 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.620697
+vllm-step dp=0 i=31 start=1800000002.587497 end=1800000002.621496 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.624496
+vllm-step dp=1 i=32 start=1800000002.618196 end=1800000002.652196 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.655196
+vllm-step dp=0 i=32 start=1800000002.621996 end=1800000002.655996 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.658996
+vllm-delayer dp=1 t=1800000002.681696 step=135 reason=fill fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=0 t=1800000002.685496 step=135 reason=fill fire=1 prev=hold_fill run=3 prefillable=8 pending=150000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=1 i=33 start=1800000002.652696 end=1800000002.686696 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.689696
+vllm-step dp=0 i=33 start=1800000002.656496 end=1800000002.690496 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.693496
+vllm-step dp=1 i=34 start=1800000002.687196 end=1800000002.721196 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000002.724196
+vllm-step dp=0 i=34 start=1800000002.690996 end=1800000002.724996 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000002.727996
+vllm-delayer dp=1 t=1800000002.731696 step=136 reason=hold_protected fire=0 prev=fill run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-delayer dp=0 t=1800000002.735496 step=136 reason=hold_protected fire=0 prev=fill run=1 prefillable=8 pending=60000 decodes=8 queue_hot=0 partial=0
+vllm-step dp=1 i=35 start=1800000002.721696 end=1800000003.261696 gpu_ms=540.000 ctx_reqs=3 ctx_tokens=18000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000003.264696
+vllm-step dp=0 i=35 start=1800000002.725496 end=1800000003.265496 gpu_ms=540.000 ctx_reqs=4 ctx_tokens=20000 gen_reqs=150 gen_tokens=900 dummy=0 read=1800000003.268496
+vllm-step dp=1 i=36 start=1800000003.262196 end=1800000003.296196 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000003.299196
+vllm-step dp=0 i=36 start=1800000003.265996 end=1800000003.299996 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000003.302996
+vllm-step dp=1 i=37 start=1800000003.296696 end=1800000003.330696 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000003.333696
+vllm-step dp=0 i=37 start=1800000003.300496 end=1800000003.334496 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000003.337496
+vllm-step dp=1 i=38 start=1800000003.331196 end=1800000003.365196 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000003.368196
+vllm-step dp=0 i=38 start=1800000003.334996 end=1800000003.368996 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000003.371996
+vllm-step dp=1 i=39 start=1800000003.365696 end=1800000003.399696 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=151 gen_tokens=906 dummy=0 read=1800000003.402696
+vllm-step dp=0 i=39 start=1800000003.369496 end=1800000003.403496 gpu_ms=34.000 ctx_reqs=0 ctx_tokens=0 gen_reqs=152 gen_tokens=912 dummy=0 read=1800000003.406496
+[0;36m(RustFrontend pid=9)[0m [32mINFO[0m [log_stats.rs:314] Avg prompt tput

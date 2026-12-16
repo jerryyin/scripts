@@ -38,6 +38,16 @@ What the batch-line fields count (TokenSpeed `ts-control/src/batch_log.rs`): `#n
 extend rows, so a prompt chunked over k rounds counts k times and a request prefilled only in Mix rounds
 (beside decode rows) not at all; the lines carry no request id to count requests exactly.
 
+- `vllm-steps LOG... (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--release-window 1.0] [--json]`
+  (`vllm_steps`, `VLLM_STEPS_RULE`, `VLLM_RELEASE_RULE`, `VLLM_ALIGN_RULE`): vLLM's per-step records, the
+  `vllm-step` / `vllm-step-anchor` / `vllm-delayer` lines that `serving/recipes/vllm-step-record/sitecustomize.py`
+  prints in a vLLM served with the toolkit recipe's `RECIPE_STEP_RECORD=on`, per DP engine over the window: steps
+  by kind (prompt, vLLM's Mix; decode-only; dummy) with count, rate, seconds and length (mean, p50, p90, p99 of
+  vLLM's GPU-timed elapsed ms), the decode-only time share and time not in a step (as `gate` prints them for
+  TokenSpeed), prompt tokens and requests a prompt step, decode rows and tokens a step, prompt-step spacing in
+  steps and seconds, gaps between steps, missing timer indices, each prompt step's release (inferred from the
+  latest delayer FIRE line before it, with the lag) and the engines' start and end spread. Test
+  `test_vllm_steps.py` on `fixtures/vllm-steps/server.stdout.log`, built from the hook's own format strings.
 - `step-makeup LOG (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--verify-rows 6] [--threshold T]`
   (`step_makeup`, `STEP_MAKEUP_RULE`,
   `STEP_CAP_RULE`): per rank and over all ranks, the prefill-carrying steps (Prefill and Mix lines; a second per
