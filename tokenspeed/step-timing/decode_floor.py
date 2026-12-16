@@ -4,6 +4,8 @@
 decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-per-seq 6] [--draft-rows 5]
                 [--ts-parts PARTS_JSON] [--ref-parts NAME=PARTS_JSON ...] [--out-json FILE] [--markdown]
                 [hardware and layout options]
+decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
+                [--out-json FILE] [--markdown] [hardware options]
 
 Reads only the checkpoint's config.json and its safetensors headers (8-byte length + JSON; never tensor data)
 and computes, for each part of the decode gap table (the rows of parts.json), per GPU per step:
@@ -53,6 +55,16 @@ window + N/S SWA rows, read once; the indexer scores (P + N/S/2)/ratio rows per 
 min(candidates, that) on candidate layers, reading each sequence's index K rows once (the scores are not
 materialized: a fused top-k); the round writes its new tokens' SWA, compressed and index rows. With --attn-dp M,
 --batch and --extend-tokens are one rank's and every rank is taken to run the same round.
+--pass-spec JSON bounds a kind of pass at its served shapes (PASS_BOUND_RULE): every rank shape given (decode requests
+and their mean context, prompt tokens, sequences, prefix, CED decoder rows; any compute() option by its PASS_SHAPE_KEYS
+name) is computed as above, the rank's serial bound sums its part floors and its overlapped bound is max(sum bytes /
+HBM, sum FLOP time, sum exchange time); the pass bound is its slowest rank's; --hbm-achievable, --compute-achievable and
+--link-achievable give the achievable bound; a prompt-carrying pass also gets its fixed part (no prompt tokens) and
+slope per 1k prompt tokens; with "measured_ms" the gap (ms, ratio) and with "trace" a kernel_components.py --trace
+JSON's per-step parts of one step type beside the floors by GAP_GROUPS. --exchange-dedup counts a row once per other
+rank holding any of its top-k experts (the least exchange); the EP exchange carries each MoE layer's own rows (the CED
+decoder layers' narrowed rows in an extend round) and the draft's at the draft's top-k. --attn-dtype fp8 books the
+attention MACs at the FP8 peak; --index-score-bytes 0 drops the decode rows' materialized scores (a fused top-k).
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -293,15 +305,17 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         ext = (f"; extend: {S} seq x {n_seq:.0f} new tokens after {P} cached: per layer S*({window}+N/S)*{sr} B (SWA) + "
                f"S*min(N/S*sel, (P+N/S)/ratio)*{gr} B (distinct compressed rows, sel = min({topk}, (P+N/S/2)/ratio)) "
                f"+ N*({sr}+{gr}/ratio) B written; flops N*{heads_local} heads*(window+sel)*2*2*{d_head}")
-    add("attention", kv_b, kv_f, "bf16",
+    adt = getattr(args, "attn_dtype", "bf16")  # the dtype of the attention MACs (--attn-dtype)
+    add("attention", kv_b, kv_f, adt,
         f"KV: per layer B*{window}*{sr} B (SWA window) + rows*min({topk}, L/ratio)*{gr} B (selected compressed "
         f"rows); layers by ratio {n_ratio}; flops rows*{heads_local} heads*(window+sel)*2*2*{d_head}" + ext)
     ib = ifl = 0.0
+    sb = getattr(args, "index_score_bytes", 8.0)  # a decode row's score write + read per scanned row (0: fused top-k)
     full = [l for l in sorted(idx_src) if l in kv_src and l < n_layers]
     cands = [l for l in sorted(idx_src) if l not in kv_src and l < n_layers]
     for l in full:
         n = L // ratios[l]
-        ib += B * n * ir + drows_v * n * 4 * 2
+        ib += B * n * ir + drows_v * n * sb
         ifl += 2.0 * drows_v * ih * idim * n
         if N:
             q = q_ext[l]
@@ -309,7 +323,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
             ifl += 2.0 * q * ih * idim * (P + n_seq / 2) / ratios[l]
     for l in cands:
         n = min(cand, L // ratios[l])
-        ib += B * n * ir + drows_v * n * 4 * 2
+        ib += B * n * ir + drows_v * n * sb
         ifl += 2.0 * drows_v * ih * idim * n
         if N:
             q = q_ext[l]
@@ -322,12 +336,12 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
                f"2*N*{ih}*{idim}*(P+N/S/2)/ratio; candidate layers min({cand}, (P+N/S/2)/ratio) per token; scores "
                f"not materialized")
     add("indexer+topk", ib, ifl, "fp8",
-        f"index K: full-scan layers {full}: B*(L/ratio)*{ir} B + rows*(L/ratio)*8 B scores; candidate layers "
-        f"{cands}: B*{cand}*{ir} B + rows*{cand}*8 B; flops 2*rows*{ih}*{idim}*scanned" + ext)
+        f"index K: full-scan layers {full}: B*(L/ratio)*{ir} B + rows*(L/ratio)*{sb:g} B scores; candidate layers "
+        f"{cands}: B*{cand}*{ir} B + rows*{cand}*{sb:g} B; flops 2*rows*{ih}*{idim}*scanned" + ext)
     if n_draft:
         db = n_draft * B * (window + args.draft_rows) * sr
         dfl = n_draft * drows * heads_local * (window + args.draft_rows) * attn_dot
-        add("DSpark draft", db, dfl, "bf16",
+        add("DSpark draft", db, dfl, adt,
             f"draft window attention: {n_draft} stages x B*({window}+{args.draft_rows})*{sr} B")
 
     # ---- communication
@@ -363,20 +377,41 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
                     f"= {ms:.3f} ms")
     if ep > 1:
         comm = {}
-        for part, nrows, nl, dtb in (("expert dispatch", rows, n_layers, args.dispatch_dtype_bytes),
-                                     ("expert combine", rows, n_layers, args.combine_dtype_bytes),
-                                     ("DSpark draft", drows, n_draft, args.dispatch_dtype_bytes),
-                                     ("DSpark draft", drows, n_draft, args.combine_dtype_bytes)):
-            sent = nrows * K * H * dtb * (ep - 1) / ep  # off-rank share of the routed copies
-            per_link = sent / (ep - 1)                   # spread over the ep-1 peer links in parallel
-            ms = nl * (per_link / link * 1e3 + lat)
-            acc[part]["comm_bytes"] += nl * sent
+
+        def copies(n_exp, k):
+            """Off-rank copies of one row's routes: k x (ep-1)/ep, or with --exchange-dedup the expected distinct
+            other ranks its top-k experts sit on (each rank holding n_exp/ep of them; a row is sent once to a rank
+            and its outputs there are summed before they return): (ep-1) x (1 - C(n_exp - n_exp/ep, k) / C(n_exp, k))."""
+            if not getattr(args, "exchange_dedup", False):
+                return k * (ep - 1) / ep
+            per = n_exp / ep
+            none = math.prod((n_exp - per - i) / (n_exp - i) for i in range(int(k)))
+            return (ep - 1) * (1.0 - none)
+
+        # each MoE layer's rows (an extend round's CED decoder layers: the narrowed rows), the draft's per stage
+        for part, lrows, dtb, n_exp, k in (
+                ("expert dispatch", rows_ffn, args.dispatch_dtype_bytes, E, K),
+                ("expert combine", rows_ffn, args.combine_dtype_bytes, E, K),
+                ("DSpark draft", [drows] * n_draft, args.dispatch_dtype_bytes, ED, KD),
+                ("DSpark draft", [drows] * n_draft, args.combine_dtype_bytes, ED, KD)):
+            nl = len(lrows)
+            if not nl:
+                continue
+            c = copies(n_exp, k)
+            ms = 0.0
+            for nrows in lrows:
+                sent = nrows * c * H * dtb      # off-rank copies of the layer's rows
+                per_link = sent / (ep - 1)      # spread over the ep-1 peer links in parallel
+                ms += per_link / link * 1e3 + lat
+                acc[part]["comm_bytes"] += sent
             acc[part]["comm_count"] += nl
             comm_ms[part] = comm_ms.get(part, 0.0) + ms
+            sizes = "/".join(f"{x:g}" for x in sorted(set(lrows)))
             acc[part]["terms"].append(
-                f"{nl} x {sent:.0f} B off-rank (rows {nrows} x top-{K} x {H} x {dtb} B x {ep - 1}/{ep}) over "
-                f"{ep - 1} links of {args.link_gbps} GB/s + {args.ar_hops} hops x {args.hop_us} us = "
-                f"{(per_link / link * 1e3 + lat) * 1e3:.2f} us each")
+                f"{nl} layers x rows {sizes} x {c:.3f} off-rank copies ("
+                f"{'distinct other ranks of' if getattr(args, 'exchange_dedup', False) else f'{ep - 1}/{ep} of'} "
+                f"top-{k} of {n_exp}) x {H} x {dtb} B over {ep - 1} links of {args.link_gbps} GB/s + "
+                f"{args.ar_hops} hops x {args.hop_us} us each = {ms:.3f} ms")
     for part, (n, nb) in comm.items():
         acc[part]["comm_bytes"] += n * nb
         acc[part]["comm_count"] += n
@@ -509,12 +544,191 @@ def ref_table(res: dict, refs: list) -> str:
     return "\n".join(lines)
 
 
+# ---- a bound per kind of pass at the served shapes (--pass-spec)
+PASS_BOUND_RULE = (
+    "a kind of pass is bounded at its served shapes, rank by rank: each rank's floor per part is compute() at that "
+    "rank's shape (its decode requests and their mean context, its prompt tokens, sequences, prefix and CED decoder "
+    "rows), max(bytes / HBM, FLOPs / dtype peak, exchange bytes / link + hop latency); the rank's serial bound sums the "
+    "parts (no part overlaps another), its overlapped bound is max(sum of bytes / HBM, sum of FLOP time, sum of "
+    "exchange time) (every part overlapping every other: the least any schedule can take); the pass is as long as its "
+    "slowest rank (attention-DP ranks meet in every MoE exchange), so the pass bound is the maximum over the given ranks "
+    "(a rank shape built from means is a bound of the mean pass, from per-round maxima an envelope of the slowest rank); "
+    "'achievable' divides bytes by --hbm-achievable, FLOPs by --compute-achievable and exchange bytes by "
+    "--link-achievable; a pass with prompt tokens also gets its fixed part (the same rank with no prompt tokens: weights "
+    "read once, the decode rows riding) and its slope (bound minus fixed, per 1k prompt tokens)")
+
+# the gap table's groups: a measured part (kernel_components.py --trace parts) and a floor part fall in one group
+GAP_GROUPS = {
+    "attention": "attention (+ KV writes)", "KV cache writes": "attention (+ KV writes)",
+    "indexer+topk": "indexer+topk",
+    "routed experts": "MoE: experts + exchange (+ peer wait)", "expert dispatch": "MoE: experts + exchange (+ peer wait)",
+    "expert combine": "MoE: experts + exchange (+ peer wait)",
+    "MoE fused (dispatch+experts+combine)": "MoE: experts + exchange (+ peer wait)",
+    "peer wait (in collectives)": "MoE: experts + exchange (+ peer wait)",
+    "all-reduce/communication": "MoE: experts + exchange (+ peer wait)",
+    "router": "router", "shared expert": "shared expert", "dense projections": "dense projections",
+    "norms+elementwise": "norms+elementwise", "sampling+verification": "sampling+verification",
+    "DSpark draft": "DSpark draft", "glue": "glue (+ idle)", "(idle)": "glue (+ idle)",
+}
+PASS_SHAPE_KEYS = ("batch", "context", "extend_tokens", "extend_seqs", "prefix", "extend_decoder_rows",
+                   "rows_per_seq", "draft_rows", "distinct_experts", "dispatch_dtype_bytes", "combine_dtype_bytes",
+                   "attn_dtype", "index_score_bytes", "exchange_dedup", "ep", "tp", "attn_dp")
+
+
+def rank_bounds(res: dict, args) -> dict:
+    """Serial and overlapped bounds of one compute() result, at the peak and at the achievable fractions."""
+    ca = getattr(args, "compute_achievable", 1.0)
+    la = getattr(args, "link_achievable", 1.0)
+    ser = ser_a = bw = cp = cm = 0.0
+    parts = {}
+    for r in res["parts"]:
+        a = max(r["floor_bw_ms"] / args.hbm_achievable, r["floor_compute_ms"] / ca, r["floor_comm_ms"] / la)
+        parts[r["part"]] = {"bytes": r["bytes"], "flops": r["flops"], "flops_by_dtype": r["flops_by_dtype"],
+                            "comm_bytes": r["comm_bytes"], "bw_ms": r["floor_bw_ms"],
+                            "compute_ms": r["floor_compute_ms"], "comm_ms": r["floor_comm_ms"],
+                            "floor_ms": r["floor_ms"], "achievable_ms": a}
+        ser += r["floor_ms"]
+        ser_a += a
+        bw += r["floor_bw_ms"]
+        cp += r["floor_compute_ms"]
+        cm += r["floor_comm_ms"]
+    return {"parts": parts, "serial_ms": ser, "serial_achievable_ms": ser_a,
+            "overlapped_ms": max(bw, cp, cm),
+            "overlapped_achievable_ms": max(bw / args.hbm_achievable, cp / ca, cm / la),
+            "bw_ms": bw, "compute_ms": cp, "comm_ms": cm,
+            "bytes": res["total"]["bytes"], "flops": res["total"]["flops"], "comm_bytes": res["total"]["comm_bytes"],
+            "phase": res["phase"]}
+
+
+def trace_parts(path: str, step_type: str) -> dict:
+    """Per-step part ms of one step type of a kernel_components.py --trace JSON (aggregate.by_type): GPU ms summed
+    over the ranks / rank-steps; plus the step wall, busy and the concurrent kernels' overlap (kernel - busy)."""
+    bt = json.load(open(path))["aggregate"]["by_type"][step_type]
+    n = bt["steps"]
+    out = {"steps": n, "wall_ms": bt["wall_ms"] / n, "busy_ms": bt["busy_ms"] / n,
+           "overlap_ms": (bt["kernel_ms"] - bt["busy_ms"]) / n,
+           "parts": {k: v / n for k, v in bt["parts"].items()}}
+    if bt.get("idle_ms") is not None:
+        out["parts"]["(idle)"] = bt["idle_ms"] / n
+    return out
+
+
+def pass_bound(args, cfg: dict, tensors: dict, spec: dict, base_dir: str = ".") -> dict:
+    """One kind of pass (PASS_BOUND_RULE). spec: {"name", "measured_ms", "measured_source", "common": {shape keys},
+    "ranks": {label: {shape keys}}, optional "trace": {"json": PATH, "step_type": TYPE, "rank": LABEL} (the measured
+    parts, set beside rank LABEL's floors: default the critical rank)}."""
+    import copy
+    ranks = {}
+    for label, shape in spec["ranks"].items():
+        a = copy.copy(args)
+        for k, v in {**spec.get("common", {}), **shape}.items():
+            if k not in PASS_SHAPE_KEYS:
+                raise ValueError(f"pass {spec.get('name')}: unknown shape key {k!r} (one of {PASS_SHAPE_KEYS})")
+            setattr(a, k, v)
+        if a.extend_tokens and a.prefix is None:
+            a.prefix = a.context
+        rb = rank_bounds(compute(a, cfg, tensors), a)
+        if a.extend_tokens:
+            a0 = copy.copy(a)
+            a0.extend_tokens = 0
+            fb = rank_bounds(compute(a0, cfg, tensors), a0)
+            rb["fixed"] = {k: fb[k] for k in ("serial_ms", "serial_achievable_ms", "overlapped_ms",
+                                              "overlapped_achievable_ms")}
+            rb["slope_per_1k"] = {k: (rb[k] - fb[k]) / a.extend_tokens * 1e3 for k in rb["fixed"]}
+            rb["fixed_parts"] = {p: v["floor_ms"] for p, v in fb["parts"].items()}
+        ranks[label] = rb
+    crit = max(ranks, key=lambda k: ranks[k]["serial_ms"])
+    out = {"name": spec.get("name"), "rule": PASS_BOUND_RULE, "ranks": ranks, "critical_rank": crit,
+           "bound": {k: ranks[crit][k] for k in ("serial_ms", "serial_achievable_ms", "overlapped_ms",
+                                                   "overlapped_achievable_ms")},
+           "hardware": {k: getattr(args, k) for k in ("hbm_tbps", "hbm_achievable", "fp4_tflops", "fp8_tflops",
+                                                      "bf16_tflops", "fp32_tflops", "link_gbps", "hop_us", "ar_hops")},
+           "achievable": {"hbm": args.hbm_achievable, "compute": getattr(args, "compute_achievable", 1.0),
+                          "link": getattr(args, "link_achievable", 1.0)}}
+    m = spec.get("measured_ms")
+    if m is not None:
+        out["measured_ms"] = m
+        out["measured_source"] = spec.get("measured_source")
+        out["gap"] = {k: {"ms": m - v, "ratio": m / v if v else None} for k, v in out["bound"].items()}
+    tr = spec.get("trace")
+    if tr:
+        tp = trace_parts(tr["json"] if os.path.isabs(tr["json"]) else os.path.join(base_dir, tr["json"]),
+                         tr["step_type"])
+        tr_rank = tr.get("rank", crit)  # the rank shape the trace's per-step parts (a mean over ranks) stand for
+        groups: dict[str, dict] = {}
+        for p, v in ranks[tr_rank]["parts"].items():
+            g = groups.setdefault(GAP_GROUPS.get(p, p), {"floor_ms": 0.0, "achievable_ms": 0.0, "measured_ms": 0.0})
+            g["floor_ms"] += v["floor_ms"]
+            g["achievable_ms"] += v["achievable_ms"]
+        for p, v in tp["parts"].items():
+            g = groups.setdefault(GAP_GROUPS.get(p, p), {"floor_ms": 0.0, "achievable_ms": 0.0, "measured_ms": 0.0})
+            g["measured_ms"] += v
+        for g in groups.values():
+            g["gap_ms"] = g["measured_ms"] - g["floor_ms"]
+        out["trace"] = {"source": tr, "rank": tr_rank, "steps": tp["steps"], "wall_ms": tp["wall_ms"], "busy_ms": tp["busy_ms"],
+                        "overlap_ms": tp["overlap_ms"], "groups": groups,
+                        "measured_sum_ms": sum(g["measured_ms"] for g in groups.values()),
+                        "floor_sum_ms": sum(g["floor_ms"] for g in groups.values())}
+    return out
+
+
+def pass_markdown(res: dict) -> str:
+    """Per kind of pass: the rank table, the critical rank's parts (bytes, FLOPs, exchange, times), the gap and, with a
+    trace, the measured parts against the floor by group."""
+    f = lambda v, d=3: "" if v is None else f"{v:.{d}f}"
+    L = [f"### {res['name']}", "",
+         "| rank | decode req | context | prompt tok | seqs | prefix | rows | serial ms | serial achv ms | "
+         "overlapped ms | overlapped achv ms | fixed serial ms | slope ms/1k prompt |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, r in res["ranks"].items():
+        ph = r["phase"]
+        prefix = "" if ph["prefix"] is None else f"{ph['prefix']:g}"
+        L.append(f"| {k}{' (critical)' if k == res['critical_rank'] else ''} | {ph['batch']:g} | {ph['context']:g} | "
+                 f"{ph['extend_tokens']:g} | {ph['extend_seqs']:g} | {prefix} | "
+                 f"{ph['rows']:g} | {f(r['serial_ms'])} | {f(r['serial_achievable_ms'])} | {f(r['overlapped_ms'])} | "
+                 f"{f(r['overlapped_achievable_ms'])} | {f(r.get('fixed', {}).get('serial_ms'))} | "
+                 f"{f(r.get('slope_per_1k', {}).get('serial_ms'))} |")
+    c = res["ranks"][res["critical_rank"]]
+    L += ["", f"critical rank `{res['critical_rank']}`, per part:", "",
+          "| part | bytes MB | GFLOP (dtype) | exchange MB | bw ms | compute ms | exchange ms | floor ms | achievable ms |"
+          + (" fixed ms |" if "fixed_parts" in c else ""),
+          "|---|---|---|---|---|---|---|---|---|" + ("---|" if "fixed_parts" in c else "")]
+    for p, v in c["parts"].items():
+        fl = ", ".join(f"{k} {x / 1e9:.1f}" for k, x in v["flops_by_dtype"].items())
+        L.append(f"| {p} | {v['bytes'] / 1e6:.1f} | {v['flops'] / 1e9:.1f}{f' ({fl})' if fl else ''} | "
+                 f"{v['comm_bytes'] / 1e6:.2f} | {f(v['bw_ms'])} | {f(v['compute_ms'])} | {f(v['comm_ms'])} | "
+                 f"{f(v['floor_ms'])} | {f(v['achievable_ms'])} |"
+                 + (f" {f(c['fixed_parts'][p])} |" if "fixed_parts" in c else ""))
+    L.append(f"| **pass** | {c['bytes'] / 1e6:.1f} | {c['flops'] / 1e9:.1f} | {c['comm_bytes'] / 1e6:.2f} | "
+             f"{f(c['bw_ms'])} | {f(c['compute_ms'])} | {f(c['comm_ms'])} | {f(c['serial_ms'])} | "
+             f"{f(c['serial_achievable_ms'])} |" + (f" {f(c['fixed']['serial_ms'])} |" if "fixed" in c else ""))
+    if "gap" in res:
+        L += ["", f"measured {res['measured_ms']:.2f} ms ({res.get('measured_source') or ''})", "",
+              "| bound | ms | gap ms | measured / bound |", "|---|---|---|---|"]
+        for k, v in res["bound"].items():
+            L.append(f"| {k} | {f(v)} | {f(res['gap'][k]['ms'], 2)} | {f(res['gap'][k]['ratio'], 2)} |")
+    if "trace" in res:
+        t = res["trace"]
+        L += ["", f"measured parts per {t['source']['step_type']} rank-step against rank `{t['rank']}`'s floors "
+              f"({t['steps']} rank-steps; wall "
+              f"{t['wall_ms']:.2f} ms, busy {t['busy_ms']:.2f}, concurrent kernels' overlap {t['overlap_ms']:.2f}):", "",
+              "| group | floor ms | achievable ms | measured GPU ms | measured - floor |", "|---|---|---|---|---|"]
+        for g, v in sorted(t["groups"].items(), key=lambda kv: -kv[1]["gap_ms"]):
+            L.append(f"| {g} | {f(v['floor_ms'])} | {f(v['achievable_ms'])} | {f(v['measured_ms'])} | "
+                     f"{f(v['gap_ms'])} |")
+        L.append(f"| **sum** (parts overlap: sum - wall = {t['measured_sum_ms'] - t['wall_ms']:.2f}) | "
+                 f"{f(t['floor_sum_ms'])} | | {f(t['measured_sum_ms'])} | {f(t['measured_sum_ms'] - t['floor_sum_ms'])} |")
+    return "\n".join(L)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkpoint", required=True)
-    p.add_argument("--batch", type=int, required=True)
-    p.add_argument("--context", type=int, required=True)
-    p.add_argument("--tp", type=int, required=True, help="tensor-parallel degree of the layout")
+    p.add_argument("--batch", type=int, help="decode requests (per rank under --ep/--attn-dp); required without "
+                   "--pass-spec, a default of every rank shape with it")
+    p.add_argument("--context", type=int, help="tokens of context a decode request has (the mean); as --batch")
+    p.add_argument("--tp", type=int, help="tensor-parallel degree of the layout (required without --pass-spec; "
+                   "with it the default of every rank shape, 1 when not given)")
     p.add_argument("--ep", type=int, default=1, help="expert-parallel degree with data-parallel attention "
                    "(needs --tp 1; --batch is then per rank): see the module docstring")
     p.add_argument("--attn-dp", type=int, default=1, help="attention-DP degree with tensor-parallel MoE over its ranks "
@@ -561,10 +775,49 @@ def main(argv=None) -> int:
     p.add_argument("--ref-parts", action="append", default=[], metavar="NAME=PARTS_JSON",
                    help="a reference engine's kernel_components.py --parts-json of the same phase (repeatable): "
                    "--markdown adds a table of the floor, TokenSpeed and each reference per part")
+    p.add_argument("--attn-dtype", choices=("bf16", "fp8"), default="bf16",
+                   help="the dtype of the attention MACs (QK and PV; the draft's window attention too): its peak rate")
+    p.add_argument("--index-score-bytes", type=float, default=8.0,
+                   help="bytes a decode verify row writes and reads back per scanned index row (8: FP32 score write + "
+                   "read; 0: a fused top-k that never materializes scores)")
+    p.add_argument("--exchange-dedup", action="store_true",
+                   help="--ep: a row goes once to each other rank holding any of its top-k experts and returns summed "
+                   "(expected distinct ranks), not once per routed copy")
+    p.add_argument("--pass-spec", action="append", default=[], metavar="JSON",
+                   help="a kind of pass at its served shapes (PASS_BOUND_RULE; repeatable): {\"name\", \"measured_ms\", "
+                   "\"measured_source\", \"common\": {shape}, \"ranks\": {label: {shape}}, \"trace\": {\"rank\": LABEL, \"json\": "
+                   "kernel_components.py --trace JSON, \"step_type\": TYPE}}, shape keys PASS_SHAPE_KEYS; or a JSON "
+                   "list of such passes; --out-json then holds the passes, --markdown their tables")
+    p.add_argument("--compute-achievable", type=float, default=1.0,
+                   help="--pass-spec: achievable fraction of every matrix peak (the achievable bound's FLOP rate)")
+    p.add_argument("--link-achievable", type=float, default=1.0,
+                   help="--pass-spec: achievable fraction of --link-gbps (the achievable bound's exchange rate)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
     cfg = json.load(open(os.path.join(args.checkpoint, "config.json")))
+    if args.pass_spec:
+        tensors = read_headers(args.checkpoint)
+        args.batch = args.batch or 0
+        args.context = args.context or 0
+        args.tp = args.tp or 1
+        passes = []
+        for path in args.pass_spec:
+            doc = json.load(open(path))
+            for spec in (doc if isinstance(doc, list) else [doc]):
+                passes.append(pass_bound(args, cfg, tensors, spec, os.path.dirname(os.path.abspath(path))))
+        if args.out_json:
+            with open(args.out_json, "w") as fh:
+                json.dump({"rule": PASS_BOUND_RULE, "passes": passes}, fh, indent=1)
+                fh.write("\n")
+        if args.markdown:
+            print("\n\n".join(pass_markdown(r) for r in passes))
+        else:
+            print(json.dumps([{"name": r["name"], "bound": r["bound"], "measured_ms": r.get("measured_ms"),
+                               "gap": r.get("gap")} for r in passes], indent=1))
+        return 0
+    if args.batch is None or args.context is None or args.tp is None:
+        p.error("--batch, --context and --tp are required without --pass-spec")
     res = compute(args, cfg, read_headers(args.checkpoint))
     if args.out_json:
         with open(args.out_json, "w") as fh:

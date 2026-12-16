@@ -164,8 +164,8 @@ def test_ep_layout(tmp_path):
         assert p[part]["comm_count"] == 4 and p[part]["comm_bytes"] == round(4 * sent)
         assert p[part]["floor_comm_ms"] == pytest.approx(4 * (sent / 3 / 76.8e9 * 1e3 + 2 * 2.0e-3))
         assert p[part]["floor_ms"] == p[part]["floor_comm_ms"]
-    # the draft's one stage dispatches and combines its 5 rows
-    dsent = 5 * K * H * 2 * 3 / 4
+    # the draft's one stage dispatches and combines its 5 rows, each at the draft's own top-k (dspark top-1)
+    dsent = 5 * 1 * H * 2 * 3 / 4
     assert p["DSpark draft"]["comm_count"] == 2 and p["DSpark draft"]["comm_bytes"] == round(2 * dsent)
     with pytest.raises(ValueError):
         df.main(["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "4", "--ep", "4"])
@@ -310,3 +310,99 @@ def test_ref_parts_table_extend_sum(tmp_path, capsys):
     assert "| decode rows (graph step) (outside the floor's parts, not summed) | | 2.000 | 1.000 |" in out
     assert "| step wall (mean) | | 3.000 | 1.500 |" in out
     assert "| other (outside the floor's parts, not summed) | |  | 0.050 |" in out
+
+
+def test_ep_extend_exchange_ced_rows_and_dedup(tmp_path, monkeypatch):
+    """--ep 4 extend round with candidate_source_layer_id 2: the dispatch and combine carry each MoE layer's own rows
+    (the CED decoder layers' narrowed rows), and --exchange-dedup sends a row once to each other rank holding any of
+    its top-k experts: (ep-1) x (1 - C(E - E/ep, k) / C(E, k)) copies instead of k x (ep-1)/ep."""
+    cfg = json.loads(json.dumps(CFG))
+    cfg["text_config"]["candidate_source_layer_id"] = 2
+    monkeypatch.setattr(sys.modules[__name__], "CFG", cfg)
+    write_ckpt(str(tmp_path), TENSORS)
+    base = ["--checkpoint", str(tmp_path), "--batch", "1", "--context", "100", "--tp", "1", "--ep", "4",
+            "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60", "--extend-decoder-rows", "3"]
+    out = tmp_path / "a.json"
+    assert df.main(base + ["--out-json", str(out)]) == 0
+    p = {r["part"]: r for r in json.load(open(out))["parts"]}
+    ffn_rows = [46, 46, 12, 12]
+    H, K, ep = 64, 2, 4
+    assert p["expert dispatch"]["comm_bytes"] == round(sum(r * K * (ep - 1) / ep * H * 2 for r in ffn_rows))
+    assert p["expert dispatch"]["floor_comm_ms"] == pytest.approx(
+        sum(r * K * (ep - 1) / ep * H * 2 / (ep - 1) / 76.8e9 * 1e3 + 2 * 2.0e-3 for r in ffn_rows))
+    out2 = tmp_path / "b.json"
+    assert df.main(base + ["--exchange-dedup", "--combine-dtype-bytes", "1", "--out-json", str(out2)]) == 0
+    p2 = {r["part"]: r for r in json.load(open(out2))["parts"]}
+    c = 3 * (1 - (6 / 8) * (5 / 7))  # 8 experts, 2 a rank, top-2: the expected other ranks a row reaches
+    assert p2["expert dispatch"]["comm_bytes"] == round(sum(r * c * H * 2 for r in ffn_rows))
+    assert p2["expert combine"]["comm_bytes"] == round(sum(r * c * H * 1 for r in ffn_rows))
+    # the draft (dspark 4 experts, top-1): one copy goes off-rank with probability 3/4 with or without dedup
+    assert p2["DSpark draft"]["comm_bytes"] == round(2 * 5 * 0.75 * H * 2 - 5 * 0.75 * H)
+
+
+def test_attn_dtype_and_index_scores(tmp_path):
+    """--attn-dtype fp8 books the attention MACs at the FP8 peak; --index-score-bytes 0 drops the decode rows' score
+    write and read-back (a fused top-k)."""
+    _, p = run(tmp_path)
+    _, q = run(tmp_path, "--attn-dtype", "fp8", "--index-score-bytes", "0")
+    assert q["attention"]["flops_by_dtype"] == {"fp8": p["attention"]["flops"]}
+    assert q["attention"]["floor_compute_ms"] == pytest.approx(p["attention"]["floor_compute_ms"] * 2516.0 / 5033.0)
+    rows = 6  # scores: full-scan layers 1 (100/2 = 50 rows) and 2 (100), candidate layer 3 (8), 8 B each
+    assert p["indexer+topk"]["bytes"] - q["indexer+topk"]["bytes"] == rows * (50 + 100 + 8) * 8
+
+
+def test_pass_bound(tmp_path, capsys):
+    """--pass-spec: each rank bounded at its own shape; the pass bound is the slowest rank's; serial sums the part
+    floors, overlapped is max(sum bw, sum compute, sum exchange); achievable divides by the fractions; a prompt-carrying
+    pass has its fixed part (no prompt tokens) and slope; a trace's per-step parts are grouped beside the floors."""
+    write_ckpt(str(tmp_path), TENSORS)
+    trace = tmp_path / "trace.json"
+    json.dump({"aggregate": {"by_type": {"prefill-carrying": {
+        "steps": 2, "wall_ms": 20.0, "busy_ms": 19.0, "idle_ms": 1.0, "kernel_ms": 23.0,
+        "parts": {"attention": 4.0, "KV cache writes": 2.0, "MoE fused (dispatch+experts+combine)": 6.0,
+                  "peer wait (in collectives)": 2.0, "dense projections": 8.0, "shared expert": 1.0}}}}}, open(trace, "w"))
+    spec = tmp_path / "spec.json"
+    common = {"tp": 1, "ep": 4, "extend_seqs": 2, "prefix": 60, "extend_decoder_rows": 3}
+    json.dump({"name": "mix", "measured_ms": 50.0, "measured_source": "a test", "common": common,
+               "ranks": {"light": {"batch": 1, "context": 100, "extend_tokens": 10},
+                         "heavy": {"batch": 2, "context": 100, "extend_tokens": 40}},
+               "trace": {"json": "trace.json", "step_type": "prefill-carrying"}}, open(spec, "w"))
+    out = tmp_path / "pass.json"
+    assert df.main(["--checkpoint", str(tmp_path), "--pass-spec", str(spec), "--compute-achievable", "0.5",
+                    "--hbm-achievable", "0.8", "--link-achievable", "0.9", "--out-json", str(out), "--markdown"]) == 0
+    md = capsys.readouterr().out
+    res = json.load(open(out))["passes"][0]
+    assert res["critical_rank"] == "heavy"
+    # the heavy rank is the plain tool at its shape
+    one = tmp_path / "one.json"
+    args = ["--checkpoint", str(tmp_path), "--tp", "1", "--ep", "4", "--batch", "2", "--context", "100",
+            "--extend-seqs", "2", "--prefix", "60", "--extend-decoder-rows", "3"]
+    assert df.main(args + ["--extend-tokens", "40", "--out-json", str(one)]) == 0
+    plain = json.load(open(one))
+    h = res["ranks"]["heavy"]
+    assert h["serial_ms"] == pytest.approx(plain["total"]["floor_ms"])
+    assert h["overlapped_ms"] == pytest.approx(max(plain["total"]["floor_bw_ms"], plain["total"]["floor_compute_ms"],
+                                                   plain["total"]["floor_comm_ms"]))
+    assert h["serial_achievable_ms"] == pytest.approx(sum(
+        max(r["floor_bw_ms"] / 0.8, r["floor_compute_ms"] / 0.5, r["floor_comm_ms"] / 0.9) for r in plain["parts"]))
+    assert res["bound"]["serial_ms"] == pytest.approx(h["serial_ms"])
+    assert h["serial_ms"] >= res["ranks"]["light"]["serial_ms"]
+    # fixed part: the same rank with no prompt tokens; slope per 1k prompt tokens
+    assert df.main(args + ["--extend-tokens", "0", "--out-json", str(one)]) == 0
+    fixed = json.load(open(one))["total"]["floor_ms"]
+    assert h["fixed"]["serial_ms"] == pytest.approx(fixed)
+    assert h["slope_per_1k"]["serial_ms"] == pytest.approx((h["serial_ms"] - fixed) / 40 * 1e3)
+    assert res["gap"]["serial_ms"]["ms"] == pytest.approx(50.0 - h["serial_ms"])
+    assert res["gap"]["serial_ms"]["ratio"] == pytest.approx(50.0 / h["serial_ms"])
+    # the trace: per rank-step, grouped (attention + KV writes; the fused MoE and its peer wait with the MoE parts)
+    t = res["trace"]
+    assert t["wall_ms"] == 10.0 and t["overlap_ms"] == 2.0
+    assert t["groups"]["attention (+ KV writes)"]["measured_ms"] == 3.0
+    assert t["groups"]["MoE: experts + exchange (+ peer wait)"]["measured_ms"] == 4.0
+    moe_floor = sum(h["parts"][x]["floor_ms"] for x in ("routed experts", "expert dispatch", "expert combine"))
+    assert t["groups"]["MoE: experts + exchange (+ peer wait)"]["floor_ms"] == pytest.approx(moe_floor)
+    assert t["groups"]["glue (+ idle)"]["measured_ms"] == 0.5
+    assert "### mix" in md and "| heavy (critical) |" in md and "measured 50.00 ms (a test)" in md
+    with pytest.raises(ValueError):
+        json.dump({"name": "bad", "ranks": {"r": {"batch": 1, "context": 10, "bogus": 1}}}, open(spec, "w"))
+        df.main(["--checkpoint", str(tmp_path), "--pass-spec", str(spec)])
