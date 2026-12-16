@@ -4054,7 +4054,9 @@ def symbol_booking(kernel, part, spec):
 def new_symbols(sides, spec):
     """--symbol-booking: every (step type, part, symbol) of the last side's aggregate whose symbol no earlier side has
     (a build's new kernels against a reference build), with its dispatches per rank-step, ms and how the parts file
-    books it (symbol_booking), largest first."""
+    books it (symbol_booking), largest first. The aggregate's symbols sum each window's list of its largest kernels,
+    so a symbol below a window's list is missing there: its dispatches and ms are a lower bound (the table says so),
+    and a part's change when it is rebooked is read from the parts, not from this row."""
     have = set()
     for _, res in sides[:-1]:
         have |= {x["kernel"] for x in (res.get("aggregate") or {}).get("symbols", [])}
@@ -4075,7 +4077,8 @@ def new_symbols(sides, spec):
 def new_symbols_markdown(ns, name_width=110):
     f = lambda v, nd=1: "-" if v is None else f"{v:.{nd}f}"
     L = [f"{ns['side']}'s symbols that {', '.join(ns['against'])} have not, and how the parts file books each "
-         f"(symbol_booking)", "",
+         f"(symbol_booking); ms and dispatches sum only the windows whose symbol list (each window's largest "
+         f"kernels) holds the symbol, so a small kernel's are a lower bound, not its total", "",
          "| step type | part | ms | dispatches | per rank-step | booked by | rule | symbol |",
          "|---|---|---|---|---|---|---|---|"]
     for r in ns["rows"]:
