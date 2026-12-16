@@ -43,6 +43,11 @@
 #   RECIPE_RAISE_MEMLOCK=1             raise the soft RLIMIT_MEMLOCK to the hard limit before starting
 #                      (InferenceX vllm-router.sh does this for the worker)
 #   RECIPE_DATA_PARALLEL_SIZE=N        the attention data-parallel size recorded in the record's variant
+# and recipe_log_detail may set
+#   RECIPE_ENGINE_PYTHONPATH=DIR[:DIR]  put first on the engine's PYTHONPATH at start, before the one the runtime's
+#                      env file sets (e.g. a sitecustomize.py hook directory, vLLM's RECIPE_STEP_RECORD); the engine
+#                      process only, never the frontend or the service. Recorded as the record's "engine_pythonpath"
+#                      (absent when empty)
 # With a frontend or a service the recipe stays the process-group leader and supervises: SIGINT or SIGTERM
 # (manage_server.py stop signals the whole group) is passed on as SIGTERM to every child it started, and when
 # any child exits the others get SIGTERM and the recipe exits with that child's status.
@@ -97,6 +102,7 @@ RECIPE_SERVICE_LOG=""
 RECIPE_SERVICE_PREAMBLE=""
 RECIPE_RAISE_MEMLOCK=0
 RECIPE_DATA_PARALLEL_SIZE=1
+RECIPE_ENGINE_PYTHONPATH=""
 
 # recipe_set FLAG VALUE: replace FLAG's value, or append FLAG VALUE (an override block's key).
 recipe_set() {
@@ -242,6 +248,7 @@ recipe_record() {
   local state=""
   if [[ -n ${RECIPE_STATE_DIR:-} ]]; then state=$(printf '%s\n' "${RECIPE_STATE_DIR%/}" "${RECIPE_STATE_ENV[@]}"); fi
   RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} RECIPE_STATE_RESOLVED=$state \
+    RECIPE_ENGINE_PYTHONPATH_RESOLVED=${RECIPE_ENGINE_PYTHONPATH} \
     RECIPE_STATE_SEED_RESOLVED="${RECIPE_STATE_SEED_HOME_EXCLUDES[*]}|${RECIPE_STATE_SEED_JIT_EXCLUDES[*]}" python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
     "${RECIPE_DATA_PARALLEL_SIZE}" "${RECIPE_ENGINE_PORT_RESOLVED}" \
     "http://${SERVER_HOST}:${RECIPE_ENGINE_PORT_RESOLVED}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
@@ -276,6 +283,9 @@ record = {
 }
 if frontend and frontend_env:  # the router's own environment (RECIPE_FRONTEND_ENV); absent when it has none
     record["frontend"]["env"] = pairs(frontend_env)
+engine_pythonpath = os.environ.get("RECIPE_ENGINE_PYTHONPATH_RESOLVED")
+if engine_pythonpath:  # an opt-in hook directory (recipe_log_detail); absent from the published recipe's record
+    record["engine_pythonpath"] = engine_pythonpath.split(":")
 state = os.environ.get("RECIPE_STATE_RESOLVED")
 if state:  # the opt-in RECIPE_STATE_DIR (recipe_state_env); absent from the published recipe's record
     lines = state.splitlines()
@@ -401,6 +411,10 @@ recipe_main() {
     recipe_include_shim "$(mktemp -d "${TMPDIR:-/tmp}/recipe-include-shim.XXXXXX")"
   fi
   export HIP_VISIBLE_DEVICES="${GPU_IDS}"
+  if [[ -n ${RECIPE_ENGINE_PYTHONPATH} ]]; then
+    RECIPE_ENV+=("PYTHONPATH=${RECIPE_ENGINE_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}")
+    echo "recipe: engine PYTHONPATH: ${RECIPE_ENGINE_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}" >&2
+  fi
   if [[ ${RECIPE_RAISE_MEMLOCK} == 1 ]]; then
     ulimit -S -l "$(ulimit -H -l)"
   fi

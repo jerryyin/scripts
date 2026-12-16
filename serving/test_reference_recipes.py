@@ -104,8 +104,9 @@ class ReferenceRecipeTest(unittest.TestCase):
                 self.assertEqual(on["env"], {**off["env"], "VLLM_LOG_STATS_INTERVAL": "1"})
                 self.assertEqual(on["variant"]["log_detail"], "log_stats_interval=1")
                 self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_LOG_STATS_INTERVAL="x").returncode, 2)
-                # RECIPE_ITERATION_DETAILS=on: --enable-logging-iteration-details (one line per engine step with its
-                # GPU-timed elapsed time), before --host; composes with the stats interval
+                # RECIPE_ITERATION_DETAILS=on: --enable-logging-iteration-details, before --host (vLLM's GPU-timed
+                # records, which the Rust frontend every layout serves does not print); composes with the interval
+                self.assertEqual(off["env"]["VLLM_USE_RUST_FRONTEND"], "1")
                 it = record(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="on")
                 i = it["argv"].index("--enable-logging-iteration-details")
                 self.assertEqual(it["argv"][:i] + it["argv"][i + 1:], off["argv"])
@@ -121,6 +122,29 @@ class ReferenceRecipeTest(unittest.TestCase):
                 done = print_argv(name, RECIPE_CONC=conc, RECIPE_ITERATION_DETAILS="1")
                 self.assertEqual(done.returncode, 2)
                 self.assertIn("RECIPE_ITERATION_DETAILS must be off or on", done.stderr)
+                # RECIPE_STEP_RECORD=on: --enable-logging-iteration-details before --host, VLLM_STEP_RECORD=1 and
+                # the hook directory as the record's engine_pythonpath; composes with the stats interval
+                sr = record(name, RECIPE_CONC=conc, RECIPE_STEP_RECORD="on")
+                i = sr["argv"].index("--enable-logging-iteration-details")
+                self.assertEqual(sr["argv"][:i] + sr["argv"][i + 1:], off["argv"])
+                self.assertEqual(sr["argv"][i + 1], "--host")
+                self.assertEqual(sr["env"], {**off["env"], "VLLM_STEP_RECORD": "1"})
+                self.assertEqual(sr["engine_pythonpath"], [str(RECIPES.parent / "vllm-step-record")])
+                self.assertTrue((RECIPES.parent / "vllm-step-record" / "sitecustomize.py").is_file())
+                self.assertNotIn("engine_pythonpath", off)
+                self.assertEqual(sr["variant"]["log_detail"], "step_record")
+                self.assertEqual(sr["variant_id"], f"conc={conc},al=off,log=step_record")
+                self.assertEqual({k: v for k, v in sr.items() if k not in ("argv", "env", "variant", "variant_id",
+                                                                           "engine_pythonpath")},
+                                 {k: v for k, v in off.items() if k not in ("argv", "env", "variant", "variant_id")})
+                both = record(name, RECIPE_CONC=conc, RECIPE_STEP_RECORD="on", RECIPE_LOG_STATS_INTERVAL="1")
+                self.assertEqual(both["argv"], sr["argv"])
+                self.assertEqual(both["env"], {**on["env"], "VLLM_STEP_RECORD": "1"})
+                self.assertEqual(both["variant"]["log_detail"], "log_stats_interval=1+step_record")
+                self.assertEqual(record(name, RECIPE_CONC=conc, RECIPE_STEP_RECORD="off"), off)
+                done = print_argv(name, RECIPE_CONC=conc, RECIPE_STEP_RECORD="1")
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("RECIPE_STEP_RECORD must be off or on", done.stderr)
 
     def test_state_dir_is_opt_in_and_recorded(self) -> None:
         """RECIPE_STATE_DIR: off by default (no "state" in the record, which is the published recipe's); set to an
@@ -385,6 +409,38 @@ FAKE_RUNTIME_PYTHON = textwrap.dedent(
     env > "$FAKE_ENV_OUT"
     """
 )
+
+
+class StepRecordStartTest(unittest.TestCase):
+    """RECIPE_STEP_RECORD=on on the start path: the engine starts with the hook directory first on its PYTHONPATH
+    and the runtime env's PYTHONPATH after it, with VLLM_STEP_RECORD=1; off, the runtime's PYTHONPATH alone."""
+
+    def start(self, tmp: Path, **extra: str) -> dict[str, str]:
+        rt = tmp / "rt"
+        rt.mkdir()
+        python = rt / "python"
+        python.write_text(FAKE_RUNTIME_PYTHON)
+        python.chmod(0o755)
+        (rt / "runtime.env").write_text(f"export RT_PYTHON='{python}'\nexport PYTHONPATH='/rt/site'\n")
+        env = {"PATH": os.environ["PATH"], "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "1",
+               "GPU_IDS": "0", "RECIPE_CONC": "64", "VLLM_ENV_FILE": str(rt / "runtime.env"),
+               "FAKE_PKG": str(tmp), "FAKE_ENV_OUT": str(tmp / "env.out"), **extra}
+        done = subprocess.run(["bash", str(RECIPES / "vllm-dspark5-tp2.sh")], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.stderr = done.stderr
+        return dict(line.split("=", 1) for line in (tmp / "env.out").read_text().splitlines() if "=" in line)
+
+    def test_off_and_on(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            env = self.start(Path(name))
+            self.assertEqual(env["PYTHONPATH"], "/rt/site")
+            self.assertNotIn("VLLM_STEP_RECORD", env)
+            self.assertNotIn("engine PYTHONPATH", self.stderr)
+        with tempfile.TemporaryDirectory() as name:
+            env = self.start(Path(name), RECIPE_STEP_RECORD="on")
+            self.assertEqual(env["PYTHONPATH"], f"{RECIPES.parent / 'vllm-step-record'}:/rt/site")
+            self.assertEqual(env["VLLM_STEP_RECORD"], "1")
+            self.assertIn("recipe: engine PYTHONPATH:", self.stderr)
 
 
 class StateDirStartTest(unittest.TestCase):
