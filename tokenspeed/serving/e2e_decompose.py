@@ -2692,6 +2692,8 @@ def engine_run(a, i, lg, win):
         r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
         r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
                   "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
+        if i < len(a.vllm_step_log):
+            r["vllm_steps"] = vllm_step_parts(a.vllm_step_log[i], win)
         return r
     quality = {}
     with open(lg, errors="replace") as fh:
@@ -2714,6 +2716,19 @@ def engine_run(a, i, lg, win):
     return r
 
 
+def vllm_step_parts(path, win):
+    """--vllm-step-log: batch_log.vllm_steps of the vllm-step lines in path over win (default the records' span)."""
+    from batch_log import parse_vllm_steps, vllm_steps
+    with open(path, errors="replace") as fh:
+        steps, anchors, delayer = parse_vllm_steps(fh)
+    if not steps:
+        raise SystemExit(f"{path}: no vllm-step line (serve vLLM with the toolkit recipe's RECIPE_STEP_RECORD=on)")
+    start, end = win or (min(x["start"] for x in steps), max(x["end"] for x in steps))
+    res = vllm_steps(steps, delayer, start, end)
+    res["path"], res["window_source"] = path, ("the run's window" if win else "the records' span")
+    return res
+
+
 def engine_summary_lines(r):
     """Short text of an --engine sglang|vllm run: per rank the Prometheus parts and, for vLLM, the log summary."""
     out = []
@@ -2733,6 +2748,17 @@ def engine_summary_lines(r):
                        f"queue time n/mean/p90 {q.get('count')}/{fmt(q.get('mean'), '.3f')}/{fmt(q.get('p90_estimate'), '.3f')} s "
                        f"request prefill sum/mean {fmt(pf.get('sum'), '.1f')}/{fmt(pf.get('mean'), '.3f')} s decode sum/mean "
                        f"{fmt(dc.get('sum'), '.1f')}/{fmt(dc.get('mean'), '.2f')} s AL {fmt(x['acceptance_length'], '.4f')}")
+        vs = r.get("vllm_steps")
+        if vs:
+            out.append(f" step records ({vs['window_source']}, {fmt(vs['seconds'], '.1f')} s): per engine prompt-step / "
+                       "decode-only / dummy s, not in a step s, steps")
+            for k, x in vs["ranks"].items():
+                kd = x["kinds"]
+                out.append(f" engine{k}: prompt {fmt(kd['prompt']['s'], '.1f')} s ({kd['prompt']['steps']} steps, "
+                           f"mean {fmt(kd['prompt']['ms']['mean'], '.1f')} ms), decode-only {fmt(kd['decode_only']['s'], '.1f')} s "
+                           f"({kd['decode_only']['steps']} steps, mean {fmt(kd['decode_only']['ms']['mean'], '.2f')} ms), "
+                           f"dummy {fmt(kd['dummy']['s'], '.1f')} s ({kd['dummy']['steps']}), not in a step "
+                           f"{fmt(x['not_in_a_step_s'], '.1f')} s")
         return "\n".join(out)
     for k, c in (r.get("metrics_check") or {}).items():
         out.append(" rank%s metrics check: " % k + ", ".join(f"{n}={fmt(v, '.1f') if isinstance(v, float) else v}"
@@ -2828,6 +2854,11 @@ def main():
     eg.add_argument("--metrics-snapshot", action="append", default=[], metavar="FIRST,LAST",
                     help="per --log: two Prometheus text snapshots of /metrics (window start, end) instead")
     eg.add_argument("--metrics-endpoint", help="substring of the scraped endpoint URL to read (default: engine_logs rule)")
+    eg.add_argument("--vllm-step-log", action="append", default=[], metavar="SERVER_STDOUT_LOG",
+                    help="per --log, --engine vllm: the server log holding vLLM's per-step records (the vllm-step lines "
+                         "of a vLLM served with the toolkit recipe's RECIPE_STEP_RECORD=on, its server.stdout.log): "
+                         "adds batch_log.vllm_steps over the run's window (default the records' span), per engine the "
+                         "prompt-step (prefill-carrying), decode-only and dummy seconds and the time not in a step")
     eg.add_argument("--parts-table", action="store_true",
                     help="print which breakdown parts each engine's records give (exact / approximate / missing) and exit")
     ap.add_argument("--decode-contexts", metavar="PROFILE_EXPORT_JSONL",
@@ -3067,6 +3098,8 @@ def main():
         ap.error("--server-metrics / --metrics-snapshot are read for --engine sglang or vllm")
     if a.engine == "sglang" and not a.decode_log_interval:
         ap.error("--engine sglang needs --decode-log-interval (the server's --decode-log-interval; SGLang's default 40)")
+    if a.vllm_step_log and a.engine != "vllm":
+        ap.error("--vllm-step-log reads vLLM's per-step records (--engine vllm)")
     if a.engine == "vllm" and (a.step_table or a.predict_intvty):
         ap.error("--engine vllm: no per-round lines for --step-table / --predict-intvty")
     if a.window and a.window_from_aiperf:
