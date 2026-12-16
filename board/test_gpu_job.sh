@@ -118,6 +118,7 @@ assert busy and all(len(th) == 6 for p in busy for th in p["threads"]), s
 assert all(r["others"]["n"] > 0 and r["cpu"] and r["self_cpu_s"] >= 0 for r in s)
 assert not any(p["pid"] == rows[0]["sampler_pid"] for r in s for p in r["job"]["procs"])
 PYT
+[ ! -e "$t/rec16/host-cpu.err" ] || fail "rec16: host-cpu.err kept: $(cat "$t/rec16/host-cpu.err")"
 n=$(wc -l < "$t/rec16/host-cpu.jsonl"); sleep 1.5
 [ "$(wc -l < "$t/rec16/host-cpu.jsonl")" -eq "$n" ] || fail "host CPU samples went on after the command ended"
 for r in rec1 rec3 rec8 rec11; do [ ! -e "$t/$r/host-cpu.jsonl" ] && [ ! -e "$t/$r/host-cpu.err" ] || fail "$r: host CPU record without GPU_JOB_HOST_CPU_EVERY_S"; done
