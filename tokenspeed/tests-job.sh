@@ -54,6 +54,9 @@
 # a <test-file>'s `::node` does, the default is `A`: a passing soak's captured output, each rank's end line
 # (`[soak] <set> rank <r> done <s>s replays <n> calls <n> checks <n> ...`) and rank 0's progress lines, is kept in
 # the file's log (`-rs` drops it: a passing soak's log holds only pytest's dots). Other selections keep `s`.
+# Such a run also passes `-s`, so each `[soak]` line reaches the log as it prints: a soak the file's timeout or the
+# lease stops keeps its progress and diagnostic lines, which pytest's capture would have dropped (dsv41-mi355-dep8-top3
+# round 0006: two stopped soaks of r6-petit3 left no `[soak]` line). TESTS_JOB_REPORT_CHARS set turns both off.
 # A SIGTERM or SIGINT (the lease stopping the job) is passed to the running pytest; its results.txt line
 # then ends with "stopped by SIG<name>" and the log's last line, and the script exits 143 (TERM) or 130.
 # No process a file's pytest started outlives that file: pytest runs under a small python3 reaper (in this
@@ -109,12 +112,13 @@ done
 HIP_VISIBLE_DEVICES=$(IFS=,; echo "${leased[*]:0:need}")
 export HIP_VISIBLE_DEVICES
 logd=$1; ts=$2; shift 2
-# SOAK_REPORT_RULE (header): a graph soak's selection keeps its passing output by default
+# SOAK_REPORT_RULE (header): a graph soak's selection keeps its passing output by default, and its lines as they print
+soak_capture=()
 if [ -z "${TESTS_JOB_REPORT_CHARS:-}" ] && [ "$collect" = 0 ]; then
   soak=0
   if [[ "$select" == *graph_soak* ]] && ! [[ "$select" =~ (^|[^A-Za-z0-9_])not[[:space:]]*\(?[[:space:]]*[A-Za-z0-9_]*graph_soak ]]; then soak=1; fi
   for f in "$@"; do [[ "$f" == *::*graph_soak* ]] && soak=1; done
-  [ "$soak" = 0 ] || report=A
+  [ "$soak" = 0 ] || { report=A; soak_capture=(-s); }
 fi
 # every test file exists relative to <tokenspeed-worktree>/tokenspeed-kernel (or is absolute) before any runs
 missing=0
@@ -287,7 +291,7 @@ for f in "$@"; do
     echo "wrapper: ${wrap[*]}" >> "$log"
   fi
   if [ -n "$stopped" ]; then true & else  # stopped during the import: run no pytest
-    python3 -c "$reaper" "$reap_grace" timeout "$limit" "${argv[@]}" -q -p no:cacheprovider "-r$report" "${sel[@]}" "$f" >> "$log" 2>&1 <&0 &
+    python3 -c "$reaper" "$reap_grace" timeout "$limit" "${argv[@]}" -q -p no:cacheprovider "-r$report" "${soak_capture[@]}" "${sel[@]}" "$f" >> "$log" 2>&1 <&0 &
   fi
   child=$!
   refresher=""

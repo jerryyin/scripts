@@ -244,12 +244,12 @@ grep -q -- ' -rA test/test_one.py$' "$t/rA/test_one.log" || fail "TESTS_JOB_REPO
 rc=0; TESTS_JOB_REPORT_CHARS='s -x' "$here/tests-job.sh" "$t/rX" "$t/ts" test/test_one.py >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] && [ ! -e "$t/rX" ] || fail "a bad TESTS_JOB_REPORT_CHARS was not refused (exit $rc)"
 # SOAK_REPORT_RULE: a graph soak's selection (--select naming graph_soak, not after a `not`, or a ::node naming it)
-# defaults to -rA; every other selection, --collect-only and a set TESTS_JOB_REPORT_CHARS keep their -r
+# defaults to -rA -s; every other selection, --collect-only and a set TESTS_JOB_REPORT_CHARS keep their -r
 "$here/tests-job.sh" --torchrun 8 --select "graph_soak and pdc" "$t/sk" "$t/ts" test/test_dist.py >/dev/null
-grep -q -- ' -m pytest -q -p no:cacheprovider -rA -k graph_soak and pdc test/test_dist.py$' "$t/sk/test_dist.np8.log" || fail "soak select -rA: $(cat "$t/sk/test_dist.np8.log")"
+grep -q -- ' -m pytest -q -p no:cacheprovider -rA -s -k graph_soak and pdc test/test_dist.py$' "$t/sk/test_dist.np8.log" || fail "soak select -rA: $(cat "$t/sk/test_dist.np8.log")"
 "$here/tests-job.sh" "$t/sk1" "$t/ts" 'test/test_one.py::test_distributed_petit_graph_soak[pdc]' >/dev/null
 sk1="$t/sk1/test_one.py::test_distributed_petit_graph_soak[pdc].log"  # the log is named by the file argument
-grep -q -- ' -rA test/test_one.py::test_distributed_petit_graph_soak\[pdc\]$' "$sk1" || fail "soak node -rA: $(cat "$t"/sk1/*.log)"
+grep -q -- ' -rA -s test/test_one.py::test_distributed_petit_graph_soak\[pdc\]$' "$sk1" || fail "soak node -rA: $(cat "$t"/sk1/*.log)"
 for sel in "not graph_soak" "pdc and not graph_soak" "not (graph_soak or reference)" "reference" "graph"; do
   rm -rf "$t/sk2"; "$here/tests-job.sh" --select "$sel" "$t/sk2" "$t/ts" test/test_one.py >/dev/null
   grep -q -- " -rs -k $sel test/test_one.py\$" "$t/sk2/test_one.log" || fail "select '$sel' -rs: $(cat "$t/sk2/test_one.log")"
@@ -340,5 +340,5 @@ grep -q "^torchrun cwd=tokenspeed-kernel hip=0,1 args=--nnodes=1 --nproc_per_nod
 # ... and a wrapped graph soak keeps SOAK_REPORT_RULE's -rA
 TESTS_JOB_MASTER_PORT=41019 TESTS_JOB_WRAP="env WRAPPED=1" "$here/tests-job.sh" --torchrun 8 --select "graph_soak and pdc" "$t/wrs" "$t/ts" test/test_dist.py >/dev/null
 grep -q '^wrapper: env WRAPPED=1$' "$t/wrs/test_dist.np8.log" || fail "wrapped soak log: $(cat "$t/wrs/test_dist.np8.log")"
-grep -q -- ' -m pytest -q -p no:cacheprovider -rA -k graph_soak and pdc test/test_dist.py$' "$t/wrs/test_dist.np8.log" || fail "wrapped soak -rA: $(cat "$t/wrs/test_dist.np8.log")"
+grep -q -- ' -m pytest -q -p no:cacheprovider -rA -s -k graph_soak and pdc test/test_dist.py$' "$t/wrs/test_dist.np8.log" || fail "wrapped soak -rA: $(cat "$t/wrs/test_dist.np8.log")"
 echo "test_tests_job.sh: all passed"
