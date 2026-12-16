@@ -250,6 +250,25 @@ class StallStop(_Case):
         self.assertEqual(len(listings), 3)
         self.assertFalse(any("info threads" in c for c in listings), listings)
 
+    def test_cu_occupancy_is_read_before_any_attach(self):
+        kfd = self.d / "kfd"
+        self.env.update(SERVER_JOB_KFD_PROC=str(kfd))
+        # the stand-in ranks' pids are known only once they run: a stats tree for every pid that may be a rank
+        p = subprocess.Popen(["bash", str(SERVER_JOB), str(self.d / "job.job"), str(self.run_dir)], env=self.env,
+                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        deadline = time.time() + 60
+        while time.time() < deadline and len({l.split()[2] for l in (self.events.read_text().splitlines()
+                                                if self.events.exists() else [])}) < 3:
+            time.sleep(0.1)
+        pids = sorted({l.split()[2] for l in self.events.read_text().splitlines()})
+        for i, pid in enumerate(pids):
+            (kfd / pid / "stats_51771").mkdir(parents=True)
+            (kfd / pid / "stats_51771" / "cu_occupancy").write_text(f"{10 * i}\n")
+        p.communicate(timeout=90)
+        stall = Path(f"{self.run_dir}.stall")
+        rows = sorted((stall / "cu-occupancy.txt").read_text().splitlines())
+        self.assertEqual(rows, sorted(f"{pid} stats_51771 {10 * i}" for i, pid in enumerate(pids)))
+
     def test_waves_adds_every_resident_wave(self):
         # SERVER_JOB_STALL_WAVES=1: each rank's listing also runs `info threads` (each wave's kernel+offset)
         self.env.update(SERVER_JOB_STALL_WAVES="1")
