@@ -146,7 +146,7 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   admitted, 124 stopped as idle). `GPU_LEASE_SETS="0,1 2,3 4,5 6,7"` instead queues the job for every
   candidate set at once (one `gpu-lease run` each) and runs it once, on the first set granted, which
   it records in `gpus` and passes as `HIP_VISIBLE_DEVICES`; the requests still waiting are stopped,
-  and with none granted it exits 75. `GPU_LEASE_WAIT_STATUS_EVERY_S=N` (default off) samples `gpu-lease status` every N s while the job waits, from the request until `gpu-job.sh` starts (`lease-status-waiting.txt`: who holds the GPUs while it queues). The name prefix, the wait, the inner lock and the candidate sets
+  and with none granted it exits 75. `GPU_LEASE_WAIT_STATUS_EVERY_S=N` (default off) samples `gpu-lease status` every N s while the job waits, from the request until `gpu-job.sh` starts (`lease-status-waiting.txt`: who holds the GPUs while it queues). `GPU_LEASE_SOLE=FILE` holds a lock on FILE from the request to the job's end, so a second job naming the same file (one caller's second lease while its first still waits) exits 2 at once. The name prefix, the wait, the inner lock and the candidate sets
   are the caller's policy: a project keeps a thin wrapper that sets them (one user's lock only for a
   job on every GPU, a longer wait, the aligned groups of a GPU count). `gpu-job.sh`
   is the step it runs inside the lease: core dumps off (CPU and GPU), a free-disk floor, `amd-smi`,

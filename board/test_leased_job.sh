@@ -151,4 +151,17 @@ f=$t/recs7/lease-status-waiting.txt
 [ "$(grep -c '^fake-lease status: ' "$f")" -ge 1 ] || fail "S7 no sample: $(cat "$f")"
 tail -n 1 "$f" | grep -q ' ended: gpu-job.sh started ' || fail "S7 end line: $(tail -n 1 "$f")"
 
+# S8. GPU_LEASE_SOLE: while one job of a file waits or runs, a second naming it exits 2 without a request
+: > "$t/lease.log"
+GPU_LEASE_SOLE=$t/sole FAKE_LEASE_DELAY=2 "$here/leased-job.sh" "$t/recs8a" true 2> "$t/errs8a" &
+first=$!
+for _ in $(seq 50); do grep -q -- '--name' "$t/lease.log" 2>/dev/null && break; sleep 0.1; done
+rc=0
+GPU_LEASE_SOLE=$t/sole "$here/leased-job.sh" "$t/recs8b" bash -c 'echo run > "$0/s8out"' "$t" 2> "$t/errs8b" || rc=$?
+[ "$rc" -eq 2 ] || fail "S8 second job exit status $rc, expected 2"
+grep -q 'another job holds GPU_LEASE_SOLE' "$t/errs8b" || fail "S8 refusal: $(cat "$t/errs8b")"
+[ ! -e "$t/s8out" ] && [ "$(grep -c -- '--name' "$t/lease.log")" -eq 1 ] || fail "S8 second job requested a lease"
+wait "$first" || fail "S8 first job: $(cat "$t/errs8a")"
+GPU_LEASE_SOLE=$t/sole "$here/leased-job.sh" "$t/recs8c" true 2> "$t/errs8c" || fail "S8 a later job: $(cat "$t/errs8c")"
+
 echo "test_leased_job.sh: all passed"
