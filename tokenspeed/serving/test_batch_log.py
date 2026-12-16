@@ -894,6 +894,51 @@ def test_gate_stall_ms_sets_the_stall_class_threshold() -> None:
     assert refused.returncode == 2 and "--stall-ms 0" in refused.stderr
 
 
+def test_gate_parts_carry_their_own_round_medians() -> None:
+    """Two 600-s halves of decode rounds of 40 ms then 42 ms, each with one 600-ms Mix round and one 5-s stall (a
+    round's time is the gap between the two lines after its own, dp_rounds' lag): with --parts 2 each part's medians
+    are its own (decode-only 40 / 42 ms, mixed 600 ms; the stall left out as in the window's), the window's lie
+    between, and the text prints each part's medians; a part without rounds has none."""
+    # (kind, ms) a round; the round at times[j] takes ms[j]: times[j + 2] - times[j + 1]
+    plan, times = [], [T, T + 0.04]
+
+    def add(kind, ms):
+        plan.append((kind, ms))
+        times.append(times[-1] + ms / 1e3)
+
+    for half, step in ((0, 40.0), (1, 42.0)):
+        add("Mix", 600.0)
+        add("Decode", 5000.0)
+        while times[len(plan)] < T + 600.0 * (half + 1):
+            add("Decode", step)
+    lines = []
+    for j, (kind, _) in enumerate(plan):
+        for rank in (0, 1):
+            if kind == "Mix":
+                lines.append(batch(times[j] + 0.0005 * rank, "Mix", rank, new_seq=1, new_token=2560, running_req=11,
+                                   queue_req=0))
+            else:
+                lines.append(batch(times[j] + 0.0005 * rank, "Decode", rank, running_req=10, queue_req=0))
+    for j in (len(plan), len(plan) + 1):
+        for rank in (0, 1):
+            lines.append(batch(times[j] + 0.0005 * rank, "Decode", rank, running_req=10, queue_req=0))
+    events = batch_log.parse_lines(lines)
+    res = batch_log.gate_rounds(events, T, T + 1200.0, parts=2, stall_ms=3000.0)
+    p0, p1 = (p["medians_ms"] for p in res["parts"])
+    assert abs(p0["decode_only"] - 40.0) < 0.01 and abs(p1["decode_only"] - 42.0) < 0.01
+    assert abs(p0["mixed"] - 600.0) < 0.01 and abs(p1["mixed"] - 600.0) < 0.01
+    assert res["all"]["medians_ms"] == {"mixed": res["medians_ms"]["mixed"],
+                                        "decode_only": res["medians_ms"]["decode_only"]}
+    assert 40.0 <= res["medians_ms"]["decode_only"] <= 42.0
+    assert [p["classes"]["stall"]["rounds"] for p in res["parts"]] == [1, 1]
+    text = batch_log.render_gate(res, "x")
+    assert "  medians mixed 600.0 ms / decode-only 40.000 ms" in text
+    assert "  medians mixed 600.0 ms / decode-only 42.000 ms" in text
+    empty = batch_log.gate_rounds(events, T, T + 1800.0, parts=3, stall_ms=3000.0)
+    assert empty["parts"][2]["medians_ms"] == {"mixed": None, "decode_only": None}
+    assert "  medians mixed - ms / decode-only - ms" in batch_log.render_gate(empty, "x")
+
+
 def test_gate_window_without_rounds_is_an_error_naming_it() -> None:
     """A window that holds none of the log's rounds (e.g. a local clock read as UTC) exits 3 with one line naming the
     window and the span of the log's round lines, not a TypeError from formatting a None share; JSON alike."""
