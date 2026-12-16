@@ -82,7 +82,15 @@ profiling/
   (per rank, hardware queue and category over the analysed steps: dispatches and total us; the queue is rocprofv3's
   `Queue_Id`, a Chrome trace's kernel `args.stream`) and a report section with each rank's queue count and, per
   category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one hardware queue or
-  several). `--detail-steps all|match:REGEX|I,J,...` writes one
+  several). `--pass-busy` (with `--pass-kind KIND=REGEX`, `--pass-kind-absent`, `--pass-kind-default`, joint typing
+  over the DP ranks by `--pass-kind-joint-us` / `--pass-kind-joint-as`, `--pass-collective REGEX`, `--gap-classes`)
+  writes `pass_busy.csv`, `pass_gaps.csv` and `pass_top_gaps.csv` (`PASS_BUSY_RULE`): per rank and kind of pass the
+  wall (to the next pass's first kernel), GPU span, busy union, idle inside the span and before the next pass, idle
+  by gap size, exchange time, and the launch mode from rocprofv3's `Correlation_Id` (dispatches of one host call share
+  it: a graph replay's segments; one ID a dispatch: kernel by kernel), with each idle gap booked to what ends it;
+  `--trace-windows all|0-23,...` splits steps inside rocprofv3 collection windows (a step's wall runs to the next
+  step of its window) and `--anchor-merge-us` keeps one step a preparation that matches `--anchor` twice (test
+  `test_pass_busy_per_kind_launch_mode_and_gaps`). `--detail-steps all|match:REGEX|I,J,...` writes one
   `detail/step_kernels-<rank>-<step>.csv` (the `--detail` columns) per selected step with `detail/index.csv`
   (wall, kernels, start), e.g. every step that holds an extend forward (`match:^compute_position_kernel$`) for
   `kernel_components.py --parts` per step; `--detail-grid REGEX` adds the largest workgroup count of the step's

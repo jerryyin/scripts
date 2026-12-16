@@ -60,7 +60,7 @@ Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank
 collective_wait.csv, report.md
 """
 import argparse, csv, gzip, json, os, re, statistics, sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 GPU_CATS = {"kernel", "gpu_memcpy", "gpu_memset"}
 LAUNCH_RE = re.compile(r"(hip|cuda)GraphLaunch", re.I)
@@ -191,6 +191,12 @@ def geom(k):
     return k[4] if len(k) > 4 and k[4] else ()
 
 
+def corr(k):
+    """A kernel tuple's correlation ID (rocprofv3's Correlation_Id: the host API call the dispatch is booked to), or
+    None for a Chrome trace or a row without it."""
+    return k[5] if len(k) > 5 else None
+
+
 def is_rocprof_csv(path):
     """Whether TRACE is a rocprofv3 CSV (.csv, or gzipped .csv.gz); anything else is read as a Chrome trace."""
     return path.endswith(".csv") or path.endswith(".csv.gz")
@@ -213,7 +219,8 @@ def load_rocprof_csv(path):
                 continue
             key = "agent" + (row.get("Agent_Id") or row.get("gpu-id") or row.get("Process_Id") or "0")
             s, t = int(s) / 1000.0, int(t) / 1000.0
-            ranks[key].append((s, t - s, name, row.get("Queue_Id", 0), rocprof_geometry(row)))
+            ranks[key].append((s, t - s, name, row.get("Queue_Id", 0), rocprof_geometry(row),
+                               _int(row, "Correlation_Id")))
     return {k: (v, []) for k, v in ranks.items()}
 
 
@@ -254,11 +261,13 @@ def split_steps(kernels, launches, mode, gap_us):
     return [(seg[0][0], seg) for seg in activity_segments(kernels, gap_us)]
 
 
-def split_anchor(kernels, rx):
+def split_anchor(kernels, rx, merge_us=0.0):
+    """Steps opening at every kernel matching rx; an anchor less than merge_us after the last accepted one opens no
+    step (one step's preparation matching rx twice, as kernel_components.py's parts files' anchor_merge_us)."""
     kernels = sorted(kernels)
     steps, cur = [], None
     for k in kernels:
-        if rx.search(k[2]):
+        if rx.search(k[2]) and (cur is None or k[0] - cur[0][0] >= merge_us):
             if cur:
                 steps.append((cur[0][0], cur))
             cur = [k]
@@ -404,12 +413,51 @@ def main():
                     help="LDS bytes per workgroup (static + dynamic) by kernel symbol: a JSON object or a Triton cache "
                          "directory (repeatable); fills the lds_bytes column (LDS_RULE: the trace has the static size only)")
     ap.add_argument("--gap-us", type=float, default=300.0)
+    ap.add_argument("--anchor-merge-us", type=float, default=0.0,
+                    help="(--step-mode anchor) an anchor less than this many us after the last accepted one opens no "
+                         "step (a step's preparation matching --anchor twice, e.g. TokenSpeed's parts file's "
+                         "anchor_merge_us 1000)")
+    ap.add_argument("--trace-windows", metavar="SPEC",
+                    help="cut each rank's kernels into rocprofv3 collection windows (start-to-start gaps over "
+                         "--window-gap s), keep the windows SPEC names ('all', or indices and ranges such as 0-23,25, "
+                         "numbered per rank in time order) and split steps inside each window: a step's wall runs to "
+                         "the next step of its window and each window's last, unclosed step is dropped (--skip-steps "
+                         "is not applied)")
+    ap.add_argument("--window-gap", type=float, default=1.0, help="seconds between collection windows (--trace-windows)")
+    ap.add_argument("--pass-kind", action="append", default=[], metavar="KIND=REGEX",
+                    help="kind of pass (step), repeatable and ordered: a step holding a kernel matching REGEX is KIND "
+                         "(the first that matches), else --pass-kind-default; adds a kind column to steps.csv")
+    ap.add_argument("--pass-kind-default", default="other", help="kind of a step no --pass-kind matches")
+    ap.add_argument("--pass-kind-joint-us", type=float,
+                    help="type passes jointly over the ranks: a default-kind step takes the first --pass-kind of a "
+                         "peer rank's step that opens within this many us of it (a DP rank with no prompt of its own "
+                         "in a peer's prompt step runs that step's exchanges and length)")
+    ap.add_argument("--pass-kind-absent", action="append", default=[], metavar="KIND=REGEX",
+                    help="a step is --pass-kind KIND only if no kernel of it matches REGEX (e.g. vLLM's prefill-only "
+                         "step: a prefill preparation and no _rejection_kernel)")
+    ap.add_argument("--pass-kind-joint-as", metavar="KIND",
+                    help="with --pass-kind-joint-us: the kind a jointly typed step takes, whatever its peer's (e.g. a "
+                         "peer's prefill-only step makes a decode rank's step prefill-carrying)")
+    ap.add_argument("--pass-busy", action="store_true",
+                    help="write pass_busy.csv, pass_gaps.csv and pass_top_gaps.csv (PASS_BUSY_RULE): per rank and "
+                         "kind of pass, wall, GPU span, busy (kernel union), idle inside the span and before the next "
+                         "pass, idle by gap size (--gap-classes), exchange time (--pass-collective) and launch mode "
+                         "(dispatches sharing a correlation ID: a graph replay's), and the idle gap sites")
+    ap.add_argument("--gap-classes", default="10,100,1000",
+                    help="us edges of the idle-gap size classes of --pass-busy (default 10,100,1000)")
+    ap.add_argument("--pass-collective", metavar="REGEX",
+                    help="with --pass-busy: kernels whose GPU time is an exchange or collective (it holds the wait for "
+                         "the last peer), reported apart from the other busy time")
     ap.add_argument("--skip-steps", type=int, default=1, help="drop first/last N steps (partial)")
     ap.add_argument("--top", type=int, default=30)
     a = ap.parse_args()
     a.lds = kernel_lds(a.kernel_lds)
     if a.step_mode == "anchor" and not a.anchor:
         ap.error("--step-mode anchor needs --anchor")
+    if a.pass_busy and not a.pass_kind:
+        ap.error("--pass-busy splits by kind of pass: give --pass-kind")
+    if a.pass_kind_joint_us is not None and not a.pass_kind:
+        ap.error("--pass-kind-joint-us needs --pass-kind")
     if (a.stats_context or a.stats_step_mark) and not a.kernel_stats:
         ap.error("--stats-context and --stats-step-mark split --kernel-stats rows: give --kernel-stats too")
     anchor_rx = re.compile(a.anchor) if a.anchor else None
@@ -442,8 +490,13 @@ def main():
             if a.anchor_run is not None and kernels and anchor_rx:
                 kernels = anchor_run(kernels, anchor_rx, a.anchor_run, a.anchor_run_gap * 1e3, a.anchor_run_min, rk)
             mode = a.step_mode if (launches or a.step_mode == "anchor") else "gap"
-            if mode == "anchor":
-                steps = split_anchor(kernels, anchor_rx)
+            nexts = None
+            if a.trace_windows is not None:
+                steps, nexts = windowed_steps(kernels, a.trace_windows, a.window_gap,
+                                              lambda ks: split_anchor(ks, anchor_rx, a.anchor_merge_us)
+                                              if mode == "anchor" else split_steps(ks, launches, mode, a.gap_us))
+            elif mode == "anchor":
+                steps = split_anchor(kernels, anchor_rx, a.anchor_merge_us)
             else:
                 steps = split_steps(kernels, launches, mode, a.gap_us)
             if a.symbol_geometry:
@@ -460,7 +513,7 @@ def main():
                     for k in ks:
                         if geom(k) and gdur_rx.search(k[2]):
                             gdur[rk][(k[2], geom(k)[0])].append(k[1])
-            if a.skip_steps and len(steps) > 2 * a.skip_steps:
+            if a.skip_steps and len(steps) > 2 * a.skip_steps and nexts is None:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
             for idx, (t0, ks) in enumerate(steps):
@@ -493,25 +546,33 @@ def main():
                 out.append(dict(step=idx, start_us=t0, gpu_span_us=ge - gs, busy_us=busy,
                                 n_kernels=len(ks), cat=cat_t, coll=coll, gpu_start=gs, gpu_end=ge,
                                 mode=mode, kernels=ks))
-            # wall time per step = distance between consecutive step starts
+            # wall time per step = distance between consecutive step starts (--trace-windows: to the next step of the
+            # same collection window, nexts; a window's last, unclosed step is not kept)
             for j in range(len(out)):
-                if j + 1 < len(out):
+                if nexts is not None:
+                    out[j]["wall_us"] = nexts[j][0] - out[j]["start_us"]
+                    out[j]["next_start"], out[j]["next_kernel"], out[j]["window"] = nexts[j]
+                elif j + 1 < len(out):
                     out[j]["wall_us"] = out[j + 1]["start_us"] - out[j]["start_us"]
                 else:
                     out[j]["wall_us"] = out[j]["gpu_end"] - out[j]["start_us"]
                 out[j]["idle_us"] = max(0.0, out[j]["wall_us"] - out[j]["busy_us"])
             per_rank[rk] = out
     ranks = sorted(per_rank)
+    if a.pass_kind:
+        type_passes(per_rank, a.pass_kind, a.pass_kind_default, a.pass_kind_joint_us, a.pass_kind_absent,
+                    a.pass_kind_joint_as)
     with open(os.path.join(a.out, "steps.csv"), "w", newline="") as f:
         w = csv.writer(f)
         utc = a.clock_offset is not None
         w.writerow(["rank", "step", "mode", "wall_us", "gpu_span_us", "busy_us", "idle_us", "n_kernels"] + cats
-                   + (["start_utc"] if utc else []))
+                   + (["start_utc"] if utc else []) + (["kind"] if a.pass_kind else []))
         for rk in ranks:
             for s in per_rank[rk]:
                 w.writerow([rk, s["step"], s["mode"], f"{s['wall_us']:.1f}", f"{s['gpu_span_us']:.1f}", f"{s['busy_us']:.1f}",
                             f"{s['idle_us']:.1f}", s["n_kernels"]] + [f"{s['cat'].get(c, 0.0):.1f}" for c in cats]
-                           + ([utc_iso(s["start_us"], a.clock_offset)] if utc else []))
+                           + ([utc_iso(s["start_us"], a.clock_offset)] if utc else [])
+                           + ([s["kind"]] if a.pass_kind else []))
     with open(os.path.join(a.out, "top_kernels.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["rank", "kernel", "category", "total_us", "count", "us_per_step"])
@@ -581,12 +642,310 @@ def main():
                            a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))
     if a.queue_stats:
         L += write_queue_stats(os.path.join(a.out, "queue_stats.csv"), qstats, ranks, cats)
+    if a.pass_busy:
+        L += write_pass_busy(a, per_rank, ranks)
     if a.detail:
         L += write_detail(a, per_rank, ranks, pats, default, cache, cats, layer_rx)
     if a.detail_steps:
         L += write_detail_steps(a, per_rank, ranks, pats, default, cache, layer_rx)
     open(os.path.join(a.out, "report.md"), "w").write("\n".join(L) + "\n")
     print("\n".join(L[:40]))
+
+
+def index_set(spec, n):
+    """The indices SPEC names among n ('all', or comma-separated indices and inclusive ranges such as 0-23,25), in
+    order, those below n only."""
+    if spec == "all":
+        return list(range(n))
+    out = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        out += [i for i in range(int(lo), int(hi or lo) + 1) if i < n and i not in out]
+    return out
+
+
+def collection_windows(kernels, gap_s):
+    """A rank's kernels cut into rocprofv3 collection windows: start-to-start gaps over gap_s s (kernel_components.py's
+    split_windows)."""
+    out, cur = [], []
+    for k in sorted(kernels):
+        if cur and k[0] - cur[-1][0] > gap_s * 1e6:
+            out.append(cur)
+            cur = []
+        cur.append(k)
+    if cur:
+        out.append(cur)
+    return out
+
+
+def windowed_steps(kernels, spec, gap_s, split):
+    """--trace-windows: steps split inside each kept collection window by split(kernels) -> [(t0, kernels)]; a step's
+    next is the following step of its window, so a window's last (unclosed) step is dropped. Returns (steps, nexts)
+    with nexts[j] = (next step's start, its first kernel, window index)."""
+    wins = collection_windows(kernels, gap_s)
+    print(f"[trace-windows] {len(wins)} collection windows: kept {index_set(spec, len(wins))}; kernels per window "
+          + ",".join(str(len(w)) for w in wins), file=sys.stderr)
+    steps, nexts = [], []
+    for wi in index_set(spec, len(wins)):
+        ws = split(wins[wi])
+        for j in range(len(ws) - 1):
+            steps.append(ws[j])
+            nk = min(ws[j + 1][1])
+            nexts.append((ws[j + 1][0], nk[2], wi))
+    return steps, nexts
+
+
+def type_passes(per_rank, kinds, default, joint_us=None, absent=(), joint_as=None):
+    """Each step's kind: the first --pass-kind KIND=REGEX whose REGEX a kernel of the step matches and whose
+    --pass-kind-absent KIND=REGEX (if any) none matches, else default; with joint_us, a default-kind step takes the
+    first kind (in --pass-kind order; joint_as instead when given) of a peer rank's step that opens within joint_us us
+    of it ('kind_own' keeps the step's own kind)."""
+    rules = []
+    nots = {}
+    for spec in absent:
+        k, _, rx = spec.partition("=")
+        nots[k] = re.compile(rx)
+    for spec in kinds:
+        k, _, rx = spec.partition("=")
+        rules.append((k, re.compile(rx)))
+    order = {k: i for i, (k, _rx) in enumerate(rules)}
+
+    def holds(k, rx, ks):
+        return any(rx.search(x[2]) for x in ks) and not (k in nots and any(nots[k].search(x[2]) for x in ks))
+
+    for steps in per_rank.values():
+        for s in steps:
+            s["kind_own"] = next((k for k, rx in rules if holds(k, rx, s["kernels"])), default)
+            s["kind"] = s["kind_own"]
+    if joint_us is None:
+        return
+    import bisect
+    marked = {rk: sorted((s["start_us"], order[s["kind_own"]]) for s in steps if s["kind_own"] != default)
+              for rk, steps in per_rank.items()}
+    for rk, steps in per_rank.items():
+        for s in steps:
+            if s["kind_own"] != default:
+                continue
+            best = None
+            for prk, ms in marked.items():
+                if prk == rk or not ms:
+                    continue
+                i = bisect.bisect_left(ms, (s["start_us"] - joint_us, -1))
+                while i < len(ms) and ms[i][0] <= s["start_us"] + joint_us:
+                    best = ms[i][1] if best is None else min(best, ms[i][1])
+                    i += 1
+            if best is not None:
+                s["kind"] = joint_as or rules[best][0]
+
+
+PASS_BUSY_RULE = (
+    "PASS_BUSY_RULE: a pass runs from its first kernel's start to the next pass's first kernel's start (wall; "
+    "--trace-windows keeps only passes whose next pass is in the same collection window). GPU busy is the union of "
+    "the pass's kernel intervals on all of the rank's queues, clipped to the wall; idle = wall - busy, split into the "
+    "idle inside the GPU span (first start to last end) and the tail before the next pass, and into gaps (maximal "
+    "intervals with no kernel running) by size class (--gap-classes us edges). Exchange time is the union of the "
+    "kernels matching --pass-collective: busy time that holds the wait for the last peer, so it is reported apart. "
+    "Launch mode is read from rocprofv3's Correlation_Id: the dispatches of one host API call share it, so a "
+    "dispatch whose ID is shared by another dispatch of the pass came from one call that issued several kernels "
+    "(a captured graph's replay, issued segment by segment) and a dispatch with an ID of its own from one launch "
+    "call (kernel by kernel from the host); a gap is booked by what ends it: a host launch, the first dispatch of a "
+    "graph segment, a dispatch inside a segment, or (tail) the next pass; a kind is 'graph replay' when at least 0.9 "
+    "of its kernel time is graph-issued, 'kernel by kernel' when at most 0.1, else 'mixed'. The kernel trace shows when the GPU had "
+    "no work, not whether the host was late or the device waited on a dependency: that split needs the HIP "
+    "runtime trace (kernel_components.py --host-gaps).")
+
+
+def gap_class_labels(edges):
+    """Labels of the gap size classes for us edges [e1, e2, ...]: '<e1', 'e1-e2', ..., '>=en'."""
+    return [f"<{edges[0]:g}"] + [f"{lo:g}-{hi:g}" for lo, hi in zip(edges, edges[1:])] + [f">={edges[-1]:g}"]
+
+
+def gap_class(us, edges):
+    import bisect
+    return bisect.bisect_right(edges, us)
+
+
+def pass_profile(ks, t0, t_next, next_kernel, coll_rx, edges):
+    """One pass's PASS_BUSY_RULE reading (times in us): wall, span, busy, idle, idle inside the span and in the tail,
+    exchange time, idle per size class, launch mode counts and time, idle by what ends the gap, and the gaps
+    [(us, position, previous kernel, next kernel, what ends it, offset from t0)]."""
+    ks = sorted(ks)
+    ids = Counter(corr(k) for k in ks)
+    has_corr = any(c is not None for c in ids)
+    seen = set()
+    wall = t_next - t0
+    coll = 0.0
+    busy_iv, coll_iv = [], []
+    last_end, last_k = None, None
+    gaps = []
+    r = dict(wall=wall, graph_n=0, host_n=0, graph_us=0.0, host_us=0.0, segments=0, n=len(ks))
+    for k in ks:
+        s, e = k[0], min(k[0] + k[1], t_next)
+        c = corr(k)
+        if not has_corr:
+            how = "unknown"
+        elif ids[c] > 1:
+            how = "inside graph segment" if c in seen else "graph segment start"
+            if c not in seen:
+                r["segments"] += 1
+            seen.add(c)
+            r["graph_n"] += 1
+            r["graph_us"] += k[1]
+        else:
+            how = "host launch"
+            r["host_n"] += 1
+            r["host_us"] += k[1]
+        if last_end is not None and s > last_end:
+            gaps.append((s - last_end, "inside", last_k[2], k[2], how, last_end - t0))
+        busy_iv.append((s, e))
+        if coll_rx is not None and coll_rx.search(k[2]):
+            coll_iv.append((s, e))
+        if last_end is None or k[0] + k[1] > last_end:
+            last_end, last_k = k[0] + k[1], k
+    busy = busy_union(busy_iv)
+    if coll_iv:
+        coll = busy_union(coll_iv)
+    span_end = min(last_end, t_next)
+    if t_next > last_end:
+        gaps.append((t_next - last_end, "tail", last_k[2], next_kernel, "next pass", last_end - t0))
+    r.update(span=span_end - t0, busy=busy, idle=max(0.0, wall - busy), tail=max(0.0, t_next - last_end),
+             coll=coll, gaps=gaps)
+    r["idle_in_span"] = max(0.0, r["idle"] - r["tail"])
+    r["cls"] = [0.0] * (len(edges) + 1)
+    r["cls_n"] = [0] * (len(edges) + 1)
+    r["by_end"] = defaultdict(float)
+    for g in gaps:
+        r["cls"][gap_class(g[0], edges)] += g[0]
+        r["cls_n"][gap_class(g[0], edges)] += 1
+        r["by_end"][g[4]] += g[0]
+    return r
+
+
+GAP_ENDS = ("host launch", "graph segment start", "inside graph segment", "next pass", "unknown")
+
+
+def write_pass_busy(a, per_rank, ranks):
+    """--pass-busy: pass_busy.csv (per rank and kind, and 'all ranks'), pass_gaps.csv (idle by gap site: kind, position,
+    previous and next kernel, what ends the gap) and pass_top_gaps.csv (the largest single gaps), and the report
+    section (PASS_BUSY_RULE)."""
+    import heapq
+    edges = [float(x) for x in a.gap_classes.split(",") if x.strip()]
+    labs = gap_class_labels(edges)
+    coll_rx = re.compile(a.pass_collective) if a.pass_collective else None
+    acc = defaultdict(lambda: defaultdict(list))   # (rank, kind) -> field -> values (us)
+    sites = defaultdict(lambda: [0, 0.0, 0.0])     # (kind, position, prev, next, end) -> n, us, max
+    npass = Counter()
+    top = defaultdict(list)                        # kind -> heap of (us, ...)
+    utc = a.clock_offset is not None
+    for rk in ranks:
+        for s in per_rank[rk]:
+            t_next = s.get("next_start", s["start_us"] + s["wall_us"])
+            r = pass_profile(s["kernels"], s["start_us"], t_next, s.get("next_kernel", "-"), coll_rx, edges)
+            kind = s["kind"]
+            npass[kind] += 1
+            for key in (rk, "all ranks"):
+                d = acc[(key, kind)]
+                for f in ("wall", "span", "busy", "idle", "idle_in_span", "tail", "coll", "graph_us", "host_us"):
+                    d[f].append(r[f])
+                for f in ("graph_n", "host_n", "segments", "n"):
+                    d[f].append(r[f])
+                for i in range(len(labs)):
+                    d[f"cls{i}"].append(r["cls"][i])
+                    d[f"cls_n{i}"].append(r["cls_n"][i])
+                for e in GAP_ENDS:
+                    d[f"end:{e}"].append(r["by_end"].get(e, 0.0))
+            for g in r["gaps"]:
+                x = sites[(kind, g[1], g[2], g[3], g[4])]
+                x[0] += 1
+                x[1] += g[0]
+                x[2] = max(x[2], g[0])
+                item = (g[0], rk, s["step"], utc_iso(s["start_us"] + g[5], a.clock_offset) if utc else "",
+                        g[1], g[2], g[3], g[4], s.get("window", ""))
+                if len(top[kind]) < a.top:
+                    heapq.heappush(top[kind], item)
+                else:
+                    heapq.heappushpop(top[kind], item)
+    mean = lambda v: sum(v) / len(v) if v else 0.0
+    keys = [(rk, kind) for kind in sorted({k for _r, k in acc}) for rk in ranks + ["all ranks"] if (rk, kind) in acc]
+    fields = (["rank", "kind", "passes", "wall_ms_mean", "wall_ms_p50", "span_ms_mean", "busy_ms_mean", "busy_share",
+               "idle_ms_mean", "idle_in_span_ms_mean", "tail_ms_mean", "exchange_ms_mean", "busy_minus_exchange_ms_mean"]
+              + [f"idle_ms_{l}" for l in labs] + [f"gaps_{l}" for l in labs]
+              + [f"idle_ms_before_{e.replace(' ', '_')}" for e in GAP_ENDS]
+              + ["dispatches", "graph_dispatch_share", "graph_time_share", "host_dispatches", "graph_segments",
+                 "launch_mode"])
+    rows = []
+    for rk, kind in keys:
+        d = acc[(rk, kind)]
+        n = len(d["wall"])
+        walls = sorted(d["wall"])
+        gn, hn = sum(d["graph_n"]), sum(d["host_n"])
+        gs = gn / (gn + hn) if gn + hn else None
+        gt = sum(d["graph_us"]) / (sum(d["graph_us"]) + sum(d["host_us"])) if sum(d["graph_us"]) + sum(d["host_us"]) else None
+        mode = "-" if gt is None else ("graph replay" if gt >= 0.9 else "kernel by kernel" if gt <= 0.1 else "mixed")
+        rows.append([rk, kind, n, mean(d["wall"]) / 1e3, pct(walls, 0.5) / 1e3, mean(d["span"]) / 1e3,
+                     mean(d["busy"]) / 1e3, sum(d["busy"]) / sum(d["wall"]) if sum(d["wall"]) else 0.0,
+                     mean(d["idle"]) / 1e3, mean(d["idle_in_span"]) / 1e3, mean(d["tail"]) / 1e3,
+                     mean(d["coll"]) / 1e3, (mean(d["busy"]) - mean(d["coll"])) / 1e3]
+                    + [mean(d[f"cls{i}"]) / 1e3 for i in range(len(labs))]
+                    + [mean(d[f"cls_n{i}"]) for i in range(len(labs))]
+                    + [mean(d[f"end:{e}"]) / 1e3 for e in GAP_ENDS]
+                    + [mean(d["n"]), gs, gt, mean(d["host_n"]), mean(d["segments"]), mode])
+    fmt = lambda v: "" if v is None else (f"{v:.4f}" if isinstance(v, float) else str(v))
+    with open(os.path.join(a.out, "pass_busy.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(fields)
+        for r in rows:
+            w.writerow([fmt(v) for v in r])
+    srt = sorted(sites.items(), key=lambda x: -x[1][1])
+    with open(os.path.join(a.out, "pass_gaps.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["kind", "position", "previous_kernel", "next_kernel", "ended_by", "gaps", "gaps_per_pass",
+                    "ms_per_pass", "us_mean", "us_max"])
+        for (kind, pos, pk, nk, end), (n, us, mx) in srt:
+            w.writerow([kind, pos, pk, nk, end, n, f"{n / npass[kind]:.4f}", f"{us / npass[kind] / 1e3:.5f}",
+                        f"{us / n:.2f}", f"{mx:.2f}"])
+    with open(os.path.join(a.out, "pass_top_gaps.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["kind", "gap_us", "rank", "step", "window", "start_utc", "position", "previous_kernel",
+                    "next_kernel", "ended_by"])
+        for kind in sorted(top):
+            for g in sorted(top[kind], reverse=True):
+                w.writerow([kind, f"{g[0]:.2f}", g[1], g[2], g[8], g[3], g[4], g[5], g[6], g[7]])
+    cut = lambda x, n=60: x if len(x) <= n else x[:n - 3] + "..."
+    L = ["## Busy time per kind of pass (--pass-busy)", "", PASS_BUSY_RULE, "",
+         "Passes per kind (all ranks): " + ", ".join(f"{k} {n}" for k, n in sorted(npass.items())), "",
+         "| rank | kind | passes | wall ms mean / p50 | busy ms | busy share | idle ms (in span / tail) | exchange ms "
+         "| busy minus exchange ms | idle ms by gap size " + " / ".join(labs) + " | idle ms ended by host launch / "
+         "graph segment start / inside segment / next pass | dispatches (graph share, time share) | host dispatches "
+         "| graph segments | launch mode |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        i0 = 13
+        cls = r[i0:i0 + len(labs)]
+        ends = r[i0 + 2 * len(labs):i0 + 2 * len(labs) + 4]
+        rest = r[i0 + 2 * len(labs) + len(GAP_ENDS):]
+        L.append(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]:.3f} / {r[4]:.3f} | {r[6]:.3f} | {r[7]:.4f} | {r[8]:.3f} "
+                 f"({r[9]:.3f} / {r[10]:.3f}) | {r[11]:.3f} | {r[12]:.3f} | " + " / ".join(f"{v:.3f}" for v in cls)
+                 + " | " + " / ".join(f"{v:.3f}" for v in ends)
+                 + f" | {rest[0]:.1f} ({fmt(rest[1])}, {fmt(rest[2])}) | {rest[3]:.1f} | {rest[4]:.1f} | {rest[5]} |")
+    L += ["", f"Idle gap sites, the largest {a.top} per kind by ms per pass (all ranks; pass_gaps.csv lists all):", "",
+          "| kind | position | previous kernel | next kernel | ended by | gaps per pass | ms per pass | us mean | us max |",
+          "|---|---|---|---|---|---|---|---|---|"]
+    for kind in sorted(npass):
+        for (k2, pos, pk, nk, end), (n, us, mx) in [x for x in srt if x[0][0] == kind][:a.top]:
+            L.append(f"| {kind} | {pos} | `{cut(pk)}` | `{cut(nk)}` | {end} | {n / npass[kind]:.3f} | "
+                     f"{us / npass[kind] / 1e3:.4f} | {us / n:.1f} | {mx:.1f} |")
+    L += ["", "Largest single gaps per kind (pass_top_gaps.csv):", "",
+          "| kind | gap us | rank | step | window | start UTC | position | previous kernel | next kernel | ended by |",
+          "|---|---|---|---|---|---|---|---|---|---|"]
+    for kind in sorted(top):
+        for g in sorted(top[kind], reverse=True)[:10]:
+            L.append(f"| {kind} | {g[0]:.1f} | {g[1]} | {g[2]} | {g[8]} | {g[3]} | {g[4]} | `{cut(g[5])}` | "
+                     f"`{cut(g[6])}` | {g[7]} |")
+    return L + [""]
 
 
 def pct(sorted_vals, q):

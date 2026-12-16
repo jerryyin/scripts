@@ -5,6 +5,8 @@ import os
 import subprocess
 import sys
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -438,3 +440,79 @@ def test_a_gzipped_rocprof_csv_reads_as_its_unpacked_form(tmp_path):
     ks = {r["kernel"]: r for r in csv.DictReader(open(out / "kernel_stats.csv"))}
     assert ks["_copy_page_table_kernel"]["dispatches"] == "4"
     assert ks["gluon_dsv41_selected_attention_waves_gfx950"]["grid_wg_min"] != ""
+
+
+def _write_pass_trace(path):
+    """Two ranks (agents 1, 2), two collection windows 2 s apart. Window 0: a decode pass (anchors A and Atape, then a
+    graph replay of two segments: correlation IDs 10 and 11, the exchange MegaX in the second), a prompt pass (A,
+    compute_pos, kernels launched one by one, a 150-us gap and the exchange), and a decode pass with no next pass in
+    the window; window 1: two decode passes. Rank 2's prompt pass has no compute_pos of its own."""
+    dec = [("A", 0, 2, 1), ("Atape", 2, 3, 2), ("g1", 3, 13, 10), ("g2", 13, 20, 10), ("MegaX", 25, 35, 11),
+           ("g3", 35, 40, 11)]
+    mix = [("A", 0, 2, 20), ("compute_pos", 2, 4, 21), ("k1", 4, 104, 22), ("k2", 254, 300, 23),
+           ("MegaX", 300, 400, 24)]
+    rows = []
+    for agent in ("1", "2"):
+        t, base = 1_000_000, 0
+        for win, passes in ((0, [(dec, 50), (mix, 420), (dec, 50)]), (1, [(dec, 50), (dec, 50)])):
+            if win == 1:
+                t += 2_000_000_000
+            for ks, wall in passes:
+                for name, s, e, c in ks:
+                    if agent == "2" and name == "compute_pos":
+                        continue
+                    rows.append({"Kind": "KERNEL_DISPATCH", "Agent_Id": agent, "Queue_Id": "1",
+                                 "Correlation_Id": str(c + base), "Kernel_Name": name,
+                                 "Start_Timestamp": t + s * 1000, "End_Timestamp": t + e * 1000})
+                base += 100
+                t += wall * 1000
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def test_pass_busy_per_kind_launch_mode_and_gaps(tmp_path):
+    """--pass-busy (PASS_BUSY_RULE) with --trace-windows, --anchor-merge-us and joint --pass-kind typing: each window's
+    last pass is dropped; a decode pass is 50 us of wall, 35 busy (10 of it the exchange), a 5-us gap before its second
+    graph segment and a 10-us tail, graph-issued (32 of 35 us of kernel time); a prompt pass is 420 us, launched kernel
+    by kernel, with a 150-us host-launch gap; rank 2's pass without compute_pos is a prompt pass only jointly."""
+    trace = tmp_path / "t_kernel_trace.csv"
+    _write_pass_trace(trace)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+
+    def run(out, *extra):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats),
+                            "--out", str(out), "--step-mode", "anchor", "--anchor", "^A$|^Atape$",
+                            "--anchor-merge-us", "5", "--trace-windows", "all", "--pass-kind", "mix=^compute_pos$",
+                            "--pass-kind-default", "decode-only", "--pass-busy", "--pass-collective", "^MegaX",
+                            *extra, str(trace)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return {(row["rank"], row["kind"]): row for row in csv.DictReader(open(out / "pass_busy.csv"))}
+
+    rows = run(tmp_path / "joint", "--pass-kind-joint-us", "3")
+    steps = list(csv.DictReader(open(tmp_path / "joint" / "steps.csv")))
+    assert len(steps) == 6 and [s["kind"] for s in steps if s["rank"].endswith("agent2")] == ["decode-only", "mix",
+                                                                                               "decode-only"]
+    d, m = rows[("all ranks", "decode-only")], rows[("all ranks", "mix")]
+    assert int(d["passes"]) == 4 and int(m["passes"]) == 2
+    assert float(d["wall_ms_mean"]) == pytest.approx(0.050) and float(d["busy_ms_mean"]) == pytest.approx(0.035)
+    assert float(d["idle_in_span_ms_mean"]) == pytest.approx(0.005) and float(d["tail_ms_mean"]) == pytest.approx(0.010)
+    assert float(d["exchange_ms_mean"]) == pytest.approx(0.010)
+    assert float(d["idle_ms_<10"]) == pytest.approx(0.005) and float(d["idle_ms_10-100"]) == pytest.approx(0.010)
+    assert float(d["idle_ms_before_graph_segment_start"]) == pytest.approx(0.005)
+    assert float(d["graph_time_share"]) == pytest.approx(32 / 35, abs=1e-4) and d["launch_mode"] == "graph replay"
+    assert float(d["graph_segments"]) == pytest.approx(2.0) and float(d["host_dispatches"]) == pytest.approx(2.0)
+    assert float(m["wall_ms_mean"]) == pytest.approx(0.420) and float(m["busy_ms_mean"]) == pytest.approx(0.249)
+    assert float(m["idle_ms_100-1000"]) == pytest.approx(0.150) and m["launch_mode"] == "kernel by kernel"
+    assert float(m["idle_ms_before_host_launch"]) == pytest.approx(0.151)   # rank 2 adds a 2-us gap: no compute_pos
+    assert float(m["exchange_ms_mean"]) == pytest.approx(0.100)
+    gaps = list(csv.DictReader(open(tmp_path / "joint" / "pass_gaps.csv")))
+    assert (gaps[0]["kind"], gaps[0]["position"], gaps[0]["previous_kernel"], gaps[0]["next_kernel"],
+            gaps[0]["ended_by"]) == ("mix", "inside", "k1", "k2", "host launch")
+    assert float(gaps[0]["ms_per_pass"]) == pytest.approx(0.150)
+    assert "Busy time per kind of pass" in (tmp_path / "joint" / "report.md").read_text()
+    # without joint typing rank 2's prompt pass is its own kind, decode-only
+    alone = run(tmp_path / "alone")
+    assert int(alone[("all ranks", "mix")]["passes"]) == 1 and int(alone[("all ranks", "decode-only")]["passes"]) == 5
