@@ -3027,6 +3027,7 @@ def test_symbol_booking_by_name_or_position(tmp_path):
     assert ns["rows"][1]["per_step"] == pytest.approx(40.0) and ns["against"] == ["ref"]
     md = kc.new_symbols_markdown(ns)
     assert "| position |" in "\n".join(md)
+    assert "a lower bound, not its total" in md[0]
     # a rule's regex alternation does not split the table's cells
     assert all(line.count(" | ") == md[2].count(" | ") for line in md[4:]) and "&#124;" in md[4]
     f_ref, f_new = tmp_path / "ref.json", tmp_path / "new.json"
