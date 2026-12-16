@@ -15,7 +15,8 @@ Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most e
   vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R
     D the data-parallel rank, I the worker timer's iteration index (real and dummy steps; a gap is a dropped timing),
     S and E the step's GPU start and end in Unix seconds (anchor wall time + the anchor event's elapsed time to the
-    step's start event; E = S + G/1000), G vLLM's own elapsed_ms (start event before execute_model, end event after
+    step's start event; E = S + G/1000; the anchor moves to a read step's start event once it is REANCHOR_MS old, since
+    an event interval is a float32 of milliseconds, 0.25 ms coarse after an hour), G vLLM's own elapsed_ms (start event before execute_model, end event after
     sample_tokens), A..T vLLM's IterationDetails (context = requests with prompt tokens this step), R the host time
     the record was read (after its end event completed; R - E is the reporting lag, which bounds clock drift).
   vllm-step-anchor dp=D wall=W sync_us=U pid=P
@@ -40,6 +41,7 @@ ANCHOR_LINE = "vllm-step-anchor dp={dp} wall={wall:.6f} sync_us={sync_us:.0f} pi
 DELAYER_LINE = ("vllm-delayer dp={dp} t={t:.6f} step={step} reason={reason} fire={fire} prev={prev} run={run} "
                 "prefillable={prefillable} pending={pending} decodes={decodes} queue_hot={queue_hot} partial={partial}")
 FLUSH_S = 1.0
+REANCHOR_MS = 30000.0
 MAX_BUFFER = 4096
 # What the hook patches, by module (checked when the module is imported; a missing name refuses the start).
 TARGETS = {
@@ -105,7 +107,10 @@ def patch_iteration_timing(mod, torch=None, wall=time.time, dp_rank=_dp_rank):
 
     def read(self):
         rec = read0(self)
-        s = state["wall"] + state["anchor"].elapsed_time(self.start) / 1000.0
+        since = state["anchor"].elapsed_time(self.start)
+        s = state["wall"] + since / 1000.0
+        if since >= REANCHOR_MS:  # chain the anchor (see the header): this start event, at its wall time
+            state["anchor"], state["wall"] = self.start, s
         OUT.put(STEP_LINE.format(dp=state["dp"], i=rec.iteration_index, start=s, end=s + rec.elapsed_ms / 1000.0,
                                  gpu_ms=rec.elapsed_ms, ctx_reqs=rec.num_ctx_requests, ctx_tokens=rec.num_ctx_tokens,
                                  gen_reqs=rec.num_generation_requests, gen_tokens=rec.num_generation_tokens,

@@ -245,6 +245,79 @@ class StepRecordHookTest(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("VLLM_STEP_RECORD=1: vllm.v1.worker.iteration_timing has no IterationTimer", done.stderr)
 
+    def test_anchor_chains_past_reanchor_ms(self) -> None:
+        """An hour of 34.5 ms steps on a GPU clock read as float32 milliseconds (hipEventElapsedTime): with the
+        anchor chained every REANCHOR_MS the steps' wall starts stay within 0.05 ms of the true ones (the printed
+        microseconds included); from the first anchor alone the error grows past 0.1 ms (float32's step at 3.6e6 ms
+        is 0.25 ms)."""
+        import struct
+        import types
+        hook = load_hook()
+        f32 = lambda x: struct.unpack("f", struct.pack("f", x))[0]  # noqa: E731
+
+        class Event:
+            clock = [0.0]
+
+            def __init__(self, enable_timing=False):
+                self.t = None
+
+            def record(self):
+                self.t = Event.clock[0]
+
+            def elapsed_time(self, end):
+                return f32((end.t - self.t) * 1000.0)
+
+        torch = types.SimpleNamespace(Event=Event, cuda=types.SimpleNamespace(synchronize=lambda: None))
+
+        class Details:
+            num_ctx_requests = num_ctx_tokens = 0
+            num_generation_requests, num_generation_tokens = 100, 600
+
+        class Rec:
+            def __init__(self, ms):
+                self.iteration_index, self.elapsed_ms, self.is_dummy = 0, ms, False
+                self.num_ctx_requests = self.num_ctx_tokens = 0
+                self.num_generation_requests, self.num_generation_tokens = 100, 600
+
+        class Timed:
+            def __init__(self, start, end):
+                self.start, self.end = start, end
+
+            def read(self):
+                return Rec(self.start.elapsed_time(self.end))
+
+        class Timer:
+            def start(self, details, is_dummy=False):
+                pass
+
+        def hour(reanchor_ms):
+            mod = types.ModuleType("vllm.v1.worker.iteration_timing")
+            mod.IterationTimer, mod._TimedIteration = type("T", (Timer,), {}), type("I", (Timed,), {})
+            wall0 = 1_800_000_000.0
+            lines = []
+            hook.OUT.put = lines.append
+            hook.REANCHOR_MS = reanchor_ms
+            Event.clock[0] = 0.0
+            hook.patch_iteration_timing(mod, torch=torch, wall=lambda: wall0 + Event.clock[0], dp_rank=lambda: 3)
+            mod.IterationTimer().start(Details())  # the anchor at GPU time 0, wall0
+            worst = 0.0
+            for k in range(1, 3600 * 29):
+                t = k * 0.0345123
+                Event.clock[0] = t
+                a = Event()
+                a.record()
+                Event.clock[0] = t + 0.034
+                b = Event()
+                b.record()
+                mod._TimedIteration(a, b).read()
+                got = float(lines[-1].split(" start=")[1].split()[0])
+                worst = max(worst, abs(got - (wall0 + t)))
+            self.assertTrue(lines[0].startswith("vllm-step-anchor dp=3 "))
+            return worst
+
+        self.assertLess(hour(30000.0), 5e-5)
+        self.assertGreater(hour(float("inf")), 1e-4)
+
     def test_buffer_writes_whole_lines(self) -> None:
         hook = load_hook()
         r, w = os.pipe()
