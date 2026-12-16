@@ -2303,6 +2303,11 @@ def gate_rounds(events, start, end, attempt=10, any_interval=16, verify_rows=Non
 
     def summarize(sel, seconds):
         out = {"rounds": len(sel), "seconds": seconds}
+        # the slice's own round medians, by the rule of the window's (a stall left out), e.g. per 600-s part
+        out["medians_ms"] = {}
+        for kind, label in ((True, "mixed"), (False, "decode_only")):
+            v = [x["ms"] for x in sel if x["extends"] == kind and x["ms"] is not None and x["ms"] < stall_ms]
+            out["medians_ms"][label] = statistics.median(v) if v else None
         mixed = [x for x in sel if x["extends"]]
         dec = [x for x in sel if not x["extends"]]
         stall = [x for x in sel if (x["ms"] or 0) >= stall_ms]
@@ -2428,6 +2433,9 @@ def render_gate(res, name=""):
     block("window", a)
     for i, p in enumerate(res["parts"]):
         block(f"part {i + 1}/{len(res['parts'])}", p)
+        m = p["medians_ms"]
+        out.append("  medians mixed " + ("-" if m["mixed"] is None else f"{m['mixed']:.1f}") + " ms / decode-only "
+                   + ("-" if m["decode_only"] is None else f"{m['decode_only']:.3f}") + " ms")
     return "\n".join(out)
 
 
@@ -2443,7 +2451,8 @@ def gate_main(argv):
     ap.add_argument("--budget", type=int, help="tokens a round may hold a rank (default: the largest #new-token)")
     ap.add_argument("--max-batch", type=int, help="requests a rank may run (--max-num-seqs / DP); default no check")
     ap.add_argument("--watermark", type=float, default=0.9, help="KV page ratio above which new prompts do not vote")
-    ap.add_argument("--parts", type=int, default=3, help="equal slices of the window (default 3: thirds)")
+    ap.add_argument("--parts", type=int, default=3, help="equal slices of the window (default 3: thirds), each with "
+                    "its own mixed and decode-only round medians")
     ap.add_argument("--peer-tol-ms", type=float, default=20.0)
     ap.add_argument("--stall-ms", type=float, default=1000.0,
                     help="a round of this many ms or more is a stall, outside the mixed and decode-only classes "

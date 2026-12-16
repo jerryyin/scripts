@@ -232,7 +232,9 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   has work, the round is no attempt point), `kv-watermark`, `batch-full` (a rank at `--max-batch`) or
   `opened-no-extend`. Per window and per `--parts` slice: rounds and seconds of mixed, decode-only and stall
   (`--stall-ms`, default 1000; at a large prefill chunk a full-budget round itself takes over 1 s, so set it above that)
-  rounds, decode-only time per cause, decode-only runs (length histogram, ended at an ALL or ANY point), per rank the
+  rounds, the mixed and decode-only round medians (a part's own, stalls left out as in the window's: e.g. per
+  600-s bin, `--parts 6` over an hour; test `test_gate_parts_carry_their_own_round_medians`), decode-only time per
+  cause, decode-only runs (length histogram, ended at an ALL or ANY point), per rank the
   share of rounds it decoded without prefill work, the decode-only rounds it (alone) blocked, medians of
   `#queue-req`, present requests (`#running-req + #queue-req`) and `#running-req`, first chunks with a prefix hit
   and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix round, `#new-token` less
