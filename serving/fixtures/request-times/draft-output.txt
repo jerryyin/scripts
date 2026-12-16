@@ -1,0 +1,22 @@
+== vLLM: 12 profiling requests over 3232 s, sessions 6
+   in flight (sampled each s): mean 0, p10 0, p90 0
+   gap end->next credit: mean 534.17 s, p50 197.27
+   gap end->next start in a session: mean 534.17 s, p50 197.27, p90 2206.30, n 6
+   request time mean 21.44 s, ttft mean 3.34 s, output tokens mean 994.2
+   outputs     2-  100:      2 requests (16.7 %),  0.8 % of tokens, mean per-request ITL  15.1 ms, decode ms per token (pooled)  17.6
+   outputs   100-  300:      3 requests (25.0 %),  3.5 % of tokens, mean per-request ITL  22.2 ms, decode ms per token (pooled)  21.8
+   outputs   300- 1000:      2 requests (16.7 %), 10.9 % of tokens, mean per-request ITL  17.9 ms, decode ms per token (pooled)  17.3
+   outputs  1000- 3000:      3 requests (25.0 %), 50.5 % of tokens, mean per-request ITL  20.5 ms, decode ms per token (pooled)  21.1
+   outputs  3000-  max:      1 requests ( 8.3 %), 34.4 % of tokens, mean per-request ITL  13.9 ms, decode ms per token (pooled)  13.9
+   all requests with >= 2 tokens: pooled decode ms per token 18.22
+== TS: 12 profiling requests over 3232 s, sessions 6
+   in flight (sampled each s): mean 0, p10 0, p90 0
+   gap end->next credit: mean 534.17 s, p50 197.27
+   gap end->next start in a session: mean 534.17 s, p50 197.27, p90 2206.30, n 6
+   request time mean 21.44 s, ttft mean 3.34 s, output tokens mean 994.2
+   outputs     2-  100:      2 requests (16.7 %),  0.8 % of tokens, mean per-request ITL  15.1 ms, decode ms per token (pooled)  17.6
+   outputs   100-  300:      3 requests (25.0 %),  3.5 % of tokens, mean per-request ITL  22.2 ms, decode ms per token (pooled)  21.8
+   outputs   300- 1000:      2 requests (16.7 %), 10.9 % of tokens, mean per-request ITL  17.9 ms, decode ms per token (pooled)  17.3
+   outputs  1000- 3000:      3 requests (25.0 %), 50.5 % of tokens, mean per-request ITL  20.5 ms, decode ms per token (pooled)  21.1
+   outputs  3000-  max:      1 requests ( 8.3 %), 34.4 % of tokens, mean per-request ITL  13.9 ms, decode ms per token (pooled)  13.9
+   all requests with >= 2 tokens: pooled decode ms per token 18.22

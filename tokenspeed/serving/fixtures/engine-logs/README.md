@@ -26,4 +26,6 @@ the full export: on these cuts every field they give (those the tests assert amo
 
 `cut_aiperf_export.py --records SOURCE OUT N` cuts an AIPerf `profile_export.jsonl` instead: every Nth record and every
 record with an error or without an input length, with only the fields InferenceX's request metrics read; its
-fixtures are `serving/fixtures/agentx-probe/` (README there).
+fixtures are `serving/fixtures/agentx-probe/` (README there). `cut_aiperf_export.py --sessions SOURCE OUT ID[,ID...]` keeps every record of the sessions
+(`x_correlation_id`) listed, every phase, with those fields and `x_correlation_id`; its fixture is
+`serving/fixtures/request-times/` (README there).
