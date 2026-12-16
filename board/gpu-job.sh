@@ -40,7 +40,8 @@
 #                        seconds since the previous sample; plus the sampler's own CPU time per sample. Read a
 #                        window of it with `profiling/numa_placement.py host-window <record-dir> --window START END`.
 #                        GPU_JOB_PYTHON (default python3) runs the sampler; GPU_JOB_PROC and GPU_JOB_SYS (default
-#                        /proc and /sys) are the trees it reads
+#                        /proc and /sys) are the trees it reads; its errors go to host-cpu.err (removed when empty).
+#                        A command that ends within the sampler's start (about 0.1 s) leaves no host-cpu.jsonl
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv (and, with
 #                        GPU_JOB_ROCR_VISIBLE=1, the ROCR_VISIBLE_DEVICES it runs with)
 # GPU_JOB_ROCR_VISIBLE=1 runs the command with the leased GPUs as ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
@@ -205,7 +206,10 @@ wait "$child" || rc=$?
 while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
 trap - TERM INT
 if [ -n "$poller" ]; then kill "$poller" 2>/dev/null || true; wait "$poller" 2>/dev/null || true; fi
-if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; fi
+if [ -n "$sampler" ]; then
+    kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true
+    [ -s "$rec/host-cpu.err" ] || rm -f "$rec/host-cpu.err"  # kept only when the sampler said something
+fi
 echo "end_utc $(stamp)" >> "$rec/times.txt"
 echo "exit_status $rc" >> "$rec/times.txt"
 snapshot after
