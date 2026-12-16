@@ -3245,32 +3245,484 @@ def itl_budget_main(argv):
     ap.add_argument("--fit-bin", type=int, default=4096)
     ap.add_argument("--predict-tokens", default="8192,16384,32768")
     ap.add_argument("--name", default="")
+    ap.add_argument("--timeline", action="store_true",
+                    help="also the window's passes per kind and per rank (pass_timeline, PASS_TIMELINE_RULE: kinds, "
+                         "lengths with p99, cadence, carried work, per-rank fits with residuals, dispatch skew, the "
+                         "imbalance estimate and the pooled ms per output token reconciled with --aiperf) and, with "
+                         "--aiperf, what the stream chunks carry (chunk_detail: tokens a chunk, chunks a decode second, "
+                         "gaps by length); without LOG only the latter")
+    ap.add_argument("--chunk-split", metavar="LABEL=JSON",
+                    help="with --aiperf: this run's pooled ITL minus another run's (an itl-budget --out-json with "
+                         "chunk_gaps at the same --long-gap-ms, e.g. another engine's from --aiperf alone) split into "
+                         "short-gap length, long-gap length, long-gap share and tokens a chunk (chunk_split, "
+                         "CHUNK_SPLIT_RULE)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if a.chunk_split and (not a.aiperf or "=" not in a.chunk_split):
+        ap.error("--chunk-split LABEL=JSON needs --aiperf")
     records = aiperf_chunk_records(a.aiperf) if a.aiperf else None
     if a.log is None:
         if records is None:
             ap.error("give LOG --window, or --aiperf alone")
         res = chunk_gaps(records, a.long_gap_ms)
         text = render_chunk_gaps(res, a.name)
+        if a.timeline:
+            res["chunk_detail"] = chunk_detail(records)
+            text += "\n\n" + render_chunk_detail(res["chunk_detail"], a.name)
     else:
         if not a.window:
             ap.error("LOG needs --window")
         apply_record_time_zone(a, [a.log])
         _, start, end = closed_window(ap, "itl=" + a.window)
-        res = itl_budget(engine_events(a, [a.log]), start, end, records, a.acceptance, a.verify_rows, a.stall_ms,
+        events = engine_events(a, [a.log])
+        res = itl_budget(events, start, end, records, a.acceptance, a.verify_rows, a.stall_ms,
                          a.host_factor, a.peer_tol_ms / 1e3, fit_max_ms=a.fit_max_ms, fit_bin=a.fit_bin,
                          predict_tokens=tuple(int(x) for x in a.predict_tokens.split(",")), long_gap_ms=a.long_gap_ms,
                          scales=tuple(parse_scale_gaps(ap, x) for x in a.scale_gaps)
                          + tuple(parse_scale_from(ap, x) for x in a.scale_from))
         text = render_itl_budget(res, a.name)
+        if a.timeline:
+            res["timeline"] = pass_timeline(events, start, end, a.verify_rows, a.acceptance,
+                                            a.peer_tol_ms / 1e3, host_factor=a.host_factor, stall_ms=a.stall_ms,
+                                            fit_max_ms=a.fit_max_ms, records=records)
+            text += "\n\n" + render_pass_timeline(res["timeline"], a.name)
+            if records is not None:
+                res["chunk_detail"] = chunk_detail(records)
+                text += "\n\n" + render_chunk_detail(res["chunk_detail"], a.name)
+    if a.chunk_split:
+        lab, path = a.chunk_split.split("=", 1)
+        with open(path) as fh:
+            ref = json.load(fh)
+        res["chunk_split"] = chunk_split(res.get("chunk_gaps") or res, ref.get("chunk_gaps") or ref, lab)
+        text += "\n\n" + render_chunk_split(res["chunk_split"], a.name)
     if a.out_json:
         with open(a.out_json, "w") as fh:
             json.dump(res, fh, indent=1)
     print(json.dumps(res, indent=1) if a.json else text)
     return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# itl-budget --timeline: the window's passes per kind and per attention-DP rank
+
+PASS_TIMELINE_RULE = (
+    "Passes are dp_rounds timed at ROUND_LAG (round i runs from the dispatch of round i+lag to that of round i+lag+1; "
+    "exact only at --decode-log-interval 1; a line is written at dispatch, so a round's time holds its GPU time and any "
+    "host time before the next dispatch, which the log cannot separate). Kinds: mix (some rank extends and some rank "
+    "has decode rows), prefill-only (some rank extends, no rank has decode rows), decode-only (every line Decode). A "
+    "rank's own kind of a round: own-extend (its line Prefill/Mix), peer-held (its line Decode in an extend round), "
+    "decode-only, absent (no line). Carried work: prompt tokens (line_prompt_tokens), new rows (#new-seq), decode rows "
+    "(line_decode_rows), the Decode lines' avg_seq_len (context) and avg_accept_len (decode-row weighted). Cadence: "
+    "decode-only rounds between consecutive extend rounds and the seconds between their dispatches (window), and "
+    "between a rank's own extends. Fits (rounds below --fit-max-ms): least squares of the round time on the rank's "
+    "prompt tokens over its own-extend rounds, on the largest and the summed ranks' prompt tokens over extend rounds, "
+    "and of the decode-only round time on the rank's, the largest and the summed decode rows, each with residual rms "
+    "and p10/p50/p90 (residual = measured - fitted). Skew: each line's dispatch offset after its round's first line, "
+    "the rank last to dispatch (ties count for each), the rank holding the most prompt tokens (extend rounds) or decode "
+    "rows (decode-only rounds), and the imbalance cost estimate: the by-max fit's slope x (max - mean over ranks), "
+    "summed over rounds (an inference: the time the round would lose were the work spread evenly, at the fitted cost). "
+    "Reconciliation: predicted pooled decode ms per output token = sum(ms x R) / (A x sum(R)), R a round's decode rows "
+    "summed over its ranks (each decoding request waits the whole round for A tokens), A the acceptance, and each "
+    "kind's part of it; with --aiperf, the profiling records' (without error, OSL >= 2) measured pooled "
+    "sum(end - start - TTFT) / sum(OSL - 1), the rounds dispatched in each record's decode window [start + TTFT, end) "
+    "(their mean time and the realized tokens a round, sum(OSL - 1) / rounds) and the chunks a round.")
+CHUNK_EDGES_MS = (0, 20, 25, 30, 35, 40, 45, 50, 60, 80, 100, 150, 250, 400, 500, 550, 600, 650, 700, 1000, 2000)
+
+
+def _stats99(xs):
+    """_stats_ms of xs plus its p99 and max."""
+    return dict(_stats_ms(xs), p99=percentile(xs, .99), max=max(xs) if xs else None)
+
+
+def _fit_resid(xs, ys):
+    """_line_fit plus the residuals (y - fitted): rms, p10, p50, p90 and the means of x and y."""
+    f = _line_fit(xs, ys)
+    f.update(rms=None, res_p10=None, res_p50=None, res_p90=None,
+             x_mean=(sum(xs) / len(xs)) if xs else None, y_mean=(sum(ys) / len(ys)) if ys else None)
+    if f["b"] is not None:
+        res = [y - f["a"] - f["b"] * x for x, y in zip(xs, ys)]
+        f.update(rms=math.sqrt(sum(r * r for r in res) / len(res)), res_p10=percentile(res, .1),
+                 res_p50=percentile(res, .5), res_p90=percentile(res, .9))
+    return f
+
+
+def chunk_detail(records, edges=CHUNK_EDGES_MS):
+    """What an engine's stream chunks carry, from AIPerf records alone (aiperf_chunk_records, OSL >= 2 with
+    inter_chunk_latency): tokens after the first chunk, chunks after the first, tokens a chunk (pooled and per request),
+    chunks a second of decode (pooled: chunks / the gaps' time), and the gaps by length (EDGES ms bins: count, share of
+    gaps, share of gap time)."""
+    import bisect
+    toks = chunks = 0
+    gap_s = 0.0
+    tpc = []
+    hist_n = [0] * len(edges)
+    hist_ms = [0.0] * len(edges)
+    for r in records:
+        icl = r["icl_ms"]
+        if r["osl"] < 2 or not icl:
+            continue
+        toks += r["osl"] - 1
+        chunks += len(icl)
+        tpc.append((r["osl"] - 1) / len(icl))
+        for g in icl:
+            b = max(bisect.bisect_right(edges, g) - 1, 0)
+            hist_n[b] += 1
+            hist_ms[b] += g
+            gap_s += g / 1e3
+    tot_ms = sum(hist_ms)
+    return {"requests": len(tpc), "tokens_after_first": toks, "chunks_after_first": chunks,
+            "tokens_per_chunk_pooled": toks / chunks if chunks else None, "tokens_per_chunk": _stats99(tpc),
+            "chunks_per_decode_s": chunks / gap_s if gap_s else None,
+            "gap_hist": [{"lo": edges[b], "hi": edges[b + 1] if b + 1 < len(edges) else None, "n": hist_n[b],
+                          "share_n": hist_n[b] / chunks if chunks else None,
+                          "share_time": hist_ms[b] / tot_ms if tot_ms else None}
+                         for b in range(len(edges)) if hist_n[b]]}
+
+
+CHUNK_SPLIT_RULE = (
+    "pooled ITL = sum of chunk gaps / tokens after the first chunk = ((1 - s) x mS + s x mL) / k, with s the long "
+    "gaps' share of gaps, mS and mL the short and long gaps' mean ms and k the tokens a chunk (sum(n x mean) / pooled "
+    "/ n, so the identity is exact on chunk_gaps' own figures); the difference between this run and REF is split by "
+    "substituting REF's terms one at a time in this order: short-gap length (decode-only pass), long-gap length "
+    "(prompt-carrying pass), long-gap share (cadence), tokens a chunk (acceptance); 'alone' is each term substituted "
+    "by itself into this run's (an arithmetic split, not a measurement).")
+
+
+def _chunk_terms(cg):
+    """(s, mS, mL, k, pooled) of a chunk_gaps result (CHUNK_SPLIT_RULE)."""
+    lo, sh = cg["classes"]["long"], cg["classes"]["short"]
+    n = lo["n"] + sh["n"]
+    tot = (lo["mean"] or 0.0) * lo["n"] + (sh["mean"] or 0.0) * sh["n"]
+    pooled = cg["pooled_itl_ms"]
+    return lo["n"] / n, sh["mean"] or 0.0, lo["mean"] or 0.0, tot / pooled / n, pooled
+
+
+def chunk_split(cg, ref, label="ref"):
+    """This run's pooled ITL minus REF's (both chunk_gaps results at one --long-gap-ms) split into the four terms of
+    CHUNK_SPLIT_RULE."""
+    if cg["long_gap_ms"] != ref["long_gap_ms"]:
+        raise ValueError("chunk_split: the two results use different --long-gap-ms")
+    s0, a0, b0, k0, p0 = _chunk_terms(cg)
+    s1, a1, b1, k1, p1 = _chunk_terms(ref)
+    P = lambda s, a, b, k: ((1 - s) * a + s * b) / k  # noqa: E731
+    steps, cur = [], (s0, a0, b0, k0)
+    for name, idx, val in (("short_gap_length", 1, a1), ("long_gap_length", 2, b1), ("long_gap_share", 0, s1),
+                           ("tokens_per_chunk", 3, k1)):
+        nxt = list(cur)
+        nxt[idx] = val
+        alone = list((s0, a0, b0, k0))
+        alone[idx] = val
+        steps.append({"term": name, "this": (s0, a0, b0, k0)[idx], "ref": val,
+                      "ms_per_token": P(*cur) - P(*nxt), "alone_ms_per_token": P(s0, a0, b0, k0) - P(*alone)})
+        cur = tuple(nxt)
+    return {"rule": CHUNK_SPLIT_RULE, "ref": label, "this_pooled_ms": p0, "ref_pooled_ms": p1,
+            "difference_ms": p0 - p1, "identity_check_ms": [P(s0, a0, b0, k0), P(s1, a1, b1, k1)], "terms": steps}
+
+
+def render_chunk_split(cs, name=""):
+    out = [f"## {name} pooled ITL against {cs['ref']}: {cs['this_pooled_ms']:.3f} - {cs['ref_pooled_ms']:.3f} = "
+           f"{cs['difference_ms']:.3f} ms per token (identity {cs['identity_check_ms'][0]:.3f} / "
+           f"{cs['identity_check_ms'][1]:.3f})", "",
+           "| term (in substitution order) | this | ref | ms per token | alone |", "|---|---|---|---|---|"]
+    for t in cs["terms"]:
+        out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms_per_token']:.3f} | "
+                   f"{t['alone_ms_per_token']:.3f} |")
+    return "\n".join(out)
+
+
+def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s=0.02, lag=ROUND_LAG,
+                  host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None):
+    """The passes of [start, end) per kind and per attention-DP rank (PASS_TIMELINE_RULE); records:
+    aiperf_chunk_records for the measured side of the reconciliation."""
+    import bisect
+    rounds = dp_rounds(events, peer_tol_s, lag)
+    sel = [i for i, r in enumerate(rounds) if start <= r["ts"] < end and r["ms"] is not None]
+    span = end - start
+    ranks = sorted({k for i in sel for k in rounds[i]["lines"]})
+    kinds = ("mix", "prefill-only", "decode-only")
+    info = {}
+    for i in sel:
+        L = rounds[i]["lines"]
+        rows = {k: line_decode_rows(e) for k, e in L.items()}
+        toks = {k: line_prompt_tokens(e, verify_rows) for k, e in L.items()}
+        ext = any(e["kind"] != "Decode" for e in L.values())
+        t0 = min(e["ts"] for e in L.values())
+        info[i] = {"kind": "decode-only" if not ext else ("mix" if sum(rows.values()) > 0 else "prefill-only"),
+                   "ms": rounds[i]["ms"], "rows": rows, "toks": toks, "t0": t0,
+                   "off": {k: 1e3 * (e["ts"] - t0) for k, e in L.items()}}
+    dec = [info[i]["ms"] for i in sel if info[i]["kind"] == "decode-only"]
+    dmed = percentile(dec, .5) or 0.0
+
+    def cls(ms):
+        s = sum(ms) / 1e3
+        return dict(_stats99(ms), per_s=len(ms) / span, s=s, share=s / span)
+
+    covered = sum(info[i]["ms"] for i in sel) / 1e3
+    host = [i for i in sel if info[i]["kind"] == "decode-only" and info[i]["ms"] >= host_factor * dmed]
+    window = {"window_s": span, "rounds": len(sel), "ranks": ranks, "covered_s": covered,
+              "outside_rounds_s": span - covered, "decode_only_median_ms": dmed,
+              "kinds": {k: cls([info[i]["ms"] for i in sel if info[i]["kind"] == k]) for k in kinds},
+              "host_gaps": {"factor": host_factor, "n": len(host), "s": sum(info[i]["ms"] for i in host) / 1e3,
+                            "excess_s": sum(info[i]["ms"] - dmed for i in host) / 1e3,
+                            "max_ms": max((info[i]["ms"] for i in host), default=None)},
+              "stalls": {k: {"stall_ms": stall_ms,
+                             "n": sum(1 for i in sel if info[i]["kind"] == k and info[i]["ms"] >= stall_ms),
+                             "s": sum(info[i]["ms"] for i in sel if info[i]["kind"] == k
+                                      and info[i]["ms"] >= stall_ms) / 1e3} for k in kinds},
+              "carried": {k: {"prompt_tokens_sum": _stats99([float(sum(info[i]["toks"].values())) for i in sel
+                                                              if info[i]["kind"] == k]),
+                              "prompt_tokens_max_rank": _stats99([float(max(info[i]["toks"].values())) for i in sel
+                                                                  if info[i]["kind"] == k]),
+                              "decode_rows_sum": _stats99([float(sum(info[i]["rows"].values())) for i in sel
+                                                           if info[i]["kind"] == k]),
+                              "decode_rows_max_rank": _stats99([float(max(info[i]["rows"].values())) for i in sel
+                                                                if info[i]["kind"] == k])} for k in kinds}}
+    ext_pos = [p for p, i in enumerate(sel) if info[i]["kind"] != "decode-only"]
+    runs = [float(b - a - 1) for a, b in zip(ext_pos, ext_pos[1:])]
+    secs = [info[sel[b]]["t0"] - info[sel[a]]["t0"] for a, b in zip(ext_pos, ext_pos[1:])]
+    hist = collections.Counter(int(x) for x in runs)
+    window["cadence"] = {"extend_rounds": len(ext_pos), "decode_only_between": _stats99(runs),
+                         "decode_only_between_hist": {str(k): v for k, v in hist.most_common(8)},
+                         "seconds_between": _stats99(secs)}
+    # round-level fits
+    ext_fit = [i for i in sel if info[i]["kind"] != "decode-only" and info[i]["ms"] < fit_max_ms]
+    dec_fit = [i for i in sel if info[i]["kind"] == "decode-only" and info[i]["ms"] < fit_max_ms]
+    fits = {"extend_by_max_tokens": _fit_resid([max(info[i]["toks"].values()) for i in ext_fit],
+                                               [info[i]["ms"] for i in ext_fit]),
+            "extend_by_sum_tokens": _fit_resid([sum(info[i]["toks"].values()) for i in ext_fit],
+                                               [info[i]["ms"] for i in ext_fit]),
+            "decode_by_max_rows": _fit_resid([max(info[i]["rows"].values()) for i in dec_fit],
+                                             [info[i]["ms"] for i in dec_fit]),
+            "decode_by_sum_rows": _fit_resid([sum(info[i]["rows"].values()) for i in dec_fit],
+                                             [info[i]["ms"] for i in dec_fit])}
+    window["fits"] = fits
+    # the imbalance cost estimate (by-max slopes x (max - mean))
+    bt, br = fits["extend_by_max_tokens"]["b"], fits["decode_by_max_rows"]["b"]
+    imb = {}
+    for name, idx, b, key in (("extend", [i for i in sel if info[i]["kind"] != "decode-only"], bt, "toks"),
+                              ("decode-only", [i for i in sel if info[i]["kind"] == "decode-only"], br, "rows")):
+        cost = [b * (max(info[i][key].values()) - sum(info[i][key].values()) / len(info[i][key])) if b else 0.0
+                for i in idx]
+        imb[name] = {"s": sum(cost) / 1e3, "share": sum(cost) / 1e3 / span, "ms_per_round": _stats99(cost),
+                     "slope": b, "_cost": dict(zip(idx, cost))}
+    # per rank
+    per_rank = {}
+    acc_all = []
+    for k in ranks:
+        g = {x: [] for x in ("own-extend", "peer-held", "decode-only", "absent")}
+        own_tok, own_seq, own_rows, ph_rows, do_rows, ctx, acc, own_idx = [], [], [], [], [], [], [], []
+        fx, fy, dx, dy = [], [], [], []
+        off = {"extend": [], "decode-only": []}
+        last = {"extend": 0, "decode-only": 0}
+        first = {"extend": 0, "decode-only": 0}
+        nr = {"extend": 0, "decode-only": 0}
+        most = {"extend_tokens": 0, "decode_rows": 0}
+        for p, i in enumerate(sel):
+            r = info[i]
+            e = rounds[i]["lines"].get(k)
+            if e is None:
+                g["absent"].append(r["ms"])
+                continue
+            ext_round = r["kind"] != "decode-only"
+            if e["kind"] != "Decode":
+                g["own-extend"].append(r["ms"])
+                own_tok.append(float(r["toks"][k]))
+                own_seq.append(float(e.get("new_seq") or 0))
+                own_rows.append(float(r["rows"][k]))
+                own_idx.append(p)
+                if r["ms"] < fit_max_ms:
+                    fx.append(r["toks"][k])
+                    fy.append(r["ms"])
+            elif ext_round:
+                g["peer-held"].append(r["ms"])
+                ph_rows.append(float(r["rows"][k]))
+            else:
+                g["decode-only"].append(r["ms"])
+                do_rows.append(float(r["rows"][k]))
+                if r["ms"] < fit_max_ms:
+                    dx.append(r["rows"][k])
+                    dy.append(r["ms"])
+                if e.get("avg_seq_len") is not None:
+                    ctx.append(float(e["avg_seq_len"]))
+                if e.get("avg_accept_len") and r["rows"][k] > 0:
+                    acc.append((e["avg_accept_len"], r["rows"][k]))
+            key = "extend" if ext_round else "decode-only"
+            if len(r["off"]) > 1:
+                off[key].append(r["off"][k])
+                nr[key] += 1
+                last[key] += r["off"][k] == max(r["off"].values())
+                first[key] += r["off"][k] == 0.0
+            if ext_round and r["toks"][k] > 0 and r["toks"][k] == max(r["toks"].values()):
+                most["extend_tokens"] += 1
+            if not ext_round and r["rows"][k] == max(r["rows"].values()):
+                most["decode_rows"] += 1
+        acc_all += acc
+        wsum = sum(w for _, w in acc)
+        between = [float(b - a - 1) for a, b in zip(own_idx, own_idx[1:])]
+        between_s = [info[sel[b]]["t0"] - info[sel[a]]["t0"] for a, b in zip(own_idx, own_idx[1:])]
+        per_rank[str(k)] = {
+            "kinds": {x: cls(v) for x, v in g.items()},
+            "carried": {"own_extend_prompt_tokens": _stats99(own_tok), "own_extend_new_seq": _stats99(own_seq),
+                        "own_extend_decode_rows": _stats99(own_rows), "peer_held_decode_rows": _stats99(ph_rows),
+                        "decode_only_rows": _stats99(do_rows), "decode_only_context": _stats99(ctx),
+                        "decode_line_acceptance": (sum(a * w for a, w in acc) / wsum) if wsum else None},
+            "cadence": {"rounds_between_own_extends": _stats99(between), "seconds_between_own_extends":
+                        _stats99(between_s)},
+            "fits": {"own_extend_by_own_tokens": _fit_resid(fx, fy), "decode_only_by_own_rows": _fit_resid(dx, dy)},
+            "skew": {key: {"rounds": nr[key], "offset_ms": _stats99(off[key]), "last": last[key],
+                           "last_share": last[key] / nr[key] if nr[key] else None, "first": first[key]}
+                     for key in nr},
+            "most_work": {"extend_rounds_with_most_prompt_tokens": most["extend_tokens"],
+                          "decode_only_rounds_with_most_rows": most["decode_rows"]}}
+    spread = {key: _stats99([max(info[i]["off"].values()) for i in sel if len(info[i]["off"]) > 1
+                             and (info[i]["kind"] != "decode-only") == (key == "extend")])
+              for key in ("extend", "decode-only")}
+    # reconciliation
+    if acceptance is None:
+        w = sum(x for _, x in acc_all)
+        acceptance, src = ((sum(a * x for a, x in acc_all) / w) if w else None), "Decode lines (row-weighted)"
+    else:
+        src = "given"
+    A = acceptance
+    R = {i: sum(info[i]["rows"].values()) for i in sel}
+    SR = sum(R.values())
+    rec = {"acceptance": A, "acceptance_source": src, "decode_rows_summed": SR}
+    if A and SR:
+        den = A * SR
+        rec["predicted_pooled_ms_per_token"] = sum(info[i]["ms"] * R[i] for i in sel) / den
+        rec["unweighted_mean_round_over_acceptance"] = 1e3 * covered / len(sel) / A
+        rec["parts_ms_per_token"] = {k: sum(info[i]["ms"] * R[i] for i in sel if info[i]["kind"] == k) / den
+                                     for k in kinds}
+        rec["host_gap_excess_ms_per_token"] = sum((info[i]["ms"] - dmed) * R[i] for i in host) / den
+        rec["imbalance_ms_per_token"] = {n: sum(c * R[i] for i, c in v["_cost"].items()) / den for n, v in imb.items()}
+        rec["rows_per_round"] = {k: (sum(R[i] for i in sel if info[i]["kind"] == k)
+                                     / max(1, sum(1 for i in sel if info[i]["kind"] == k))) for k in kinds}
+    for v in imb.values():
+        del v["_cost"]
+    if records is not None:
+        starts = [info[i]["t0"] for i in sel]
+        cum = [0.0]
+        for i in sel:
+            cum.append(cum[-1] + info[i]["ms"])
+        dec_s = toks = 0.0
+        seen_ms = 0.0
+        seen_n = seen_tok = chunks = 0
+        for r in records:
+            if r["osl"] < 2:
+                continue
+            t0, t1 = r["start"] + r["ttft_s"], r["end"]
+            dec_s += t1 - t0
+            toks += r["osl"] - 1
+            lo, hi = bisect.bisect_left(starts, t0), bisect.bisect_left(starts, t1)
+            if hi > lo:
+                seen_n += hi - lo
+                seen_ms += cum[hi] - cum[lo]
+                seen_tok += r["osl"] - 1
+                chunks += len(r["icl_ms"])
+        rec.update({"requests_osl2": sum(1 for r in records if r["osl"] >= 2),
+                    "measured_pooled_ms_per_token": 1e3 * dec_s / toks if toks else None,
+                    "rounds_seen": seen_n, "mean_round_seen_ms": seen_ms / seen_n if seen_n else None,
+                    "realized_tokens_per_round": seen_tok / seen_n if seen_n else None,
+                    "rounds_seen_ms_per_token": seen_ms / seen_tok if seen_tok else None,
+                    "chunks_per_round": chunks / seen_n if seen_n else None})
+    return {"rule": PASS_TIMELINE_RULE, "window": [start, end], "verify_rows": verify_rows, "summary": window,
+            "per_rank": per_rank, "dispatch_spread_ms": spread, "imbalance": imb, "reconciliation": rec}
+
+
+def render_pass_timeline(res, name=""):
+    f = lambda v, d=1: "-" if v is None else (f"{v:,.{d}f}" if isinstance(v, float) else f"{v:,}")  # noqa: E731
+    st = lambda s, d=1: "/".join(f(s[q], d) for q in ("mean", "p50", "p90", "p99"))  # noqa: E731
+    w = res["summary"]
+    out = [f"## {name} pass timeline: {w['rounds']} passes over {w['window_s']:.1f} s, outside passes "
+           f"{w['outside_rounds_s']:.2f} s; host gaps (decode-only >= {w['host_gaps']['factor']:g} x "
+           f"{w['decode_only_median_ms']:.1f} ms): {w['host_gaps']['n']} ({w['host_gaps']['s']:.2f} s, excess "
+           f"{w['host_gaps']['excess_s']:.2f} s, max {f(w['host_gaps']['max_ms'])} ms)", "",
+           "| kind | passes | per s | ms mean/p50/p90/p99 | max ms | s | share | prompt tokens all ranks mean/p50/p90/p99 | "
+           "prompt tokens largest rank mean/p50/p90/p99 | decode rows all ranks mean | decode rows largest rank mean | "
+           f"stalls >= {w['stalls']['mix']['stall_ms']:g} ms |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, v in w["kinds"].items():
+        c = w["carried"][k]
+        out.append(f"| {k} | {v['n']:,} | {v['per_s']:.3f} | {st(v)} | {f(v['max'])} | {v['s']:.1f} | {v['share']:.4f} | "
+                   f"{st(c['prompt_tokens_sum'], 0)} | {st(c['prompt_tokens_max_rank'], 0)} | "
+                   f"{f(c['decode_rows_sum']['mean'])} | {f(c['decode_rows_max_rank']['mean'])} | "
+                   f"{w['stalls'][k]['n']} ({w['stalls'][k]['s']:.1f} s) |")
+    c = w["cadence"]
+    out += ["", f"cadence: {c['extend_rounds']} extend passes; decode-only passes between two mean/p50/p90/p99 "
+            f"{st(c['decode_only_between'], 2)}, most common {c['decode_only_between_hist']}; seconds between "
+            f"{st(c['seconds_between'], 3)}", "",
+            "| round-level fit | n | a ms | b (ms per unit) | R2 | residual rms ms | residual p10/p50/p90 ms | x mean |",
+            "|---|---|---|---|---|---|---|---|"]
+    for k, v in w["fits"].items():
+        out.append(f"| {k} | {v['n']} | {f(v['a'], 2)} | {f(v['b'], 6)} | {f(v['r2'], 3)} | {f(v['rms'], 1)} | "
+                   f"{f(v['res_p10'])}/{f(v['res_p50'])}/{f(v['res_p90'])} | {f(v['x_mean'], 1)} |")
+    out += ["", "| rank | own-extend n / ms mean/p50/p90/p99 / share | peer-held n / mean ms / share | decode-only n / "
+            "ms mean/p50/p90/p99 / share | absent n | own prompt tokens mean/p50/p90/p99 | own new-seq mean | own-extend "
+            "decode rows mean | decode-only rows mean/p50/p90/p99 | context mean/p50/p90 | acceptance | passes between "
+            "own extends mean/p50/p90 | s between own extends mean/p50/p90/p99 |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k, v in res["per_rank"].items():
+        g, c, cd = v["kinds"], v["carried"], v["cadence"]
+        ctx = c["decode_only_context"]
+        out.append(f"| {k} | {g['own-extend']['n']} / {st(g['own-extend'])} / {g['own-extend']['share']:.4f} | "
+                   f"{g['peer-held']['n']} / {f(g['peer-held']['mean'])} / {g['peer-held']['share']:.4f} | "
+                   f"{g['decode-only']['n']} / {st(g['decode-only'])} / {g['decode-only']['share']:.4f} | "
+                   f"{g['absent']['n']} | {st(c['own_extend_prompt_tokens'], 0)} | {f(c['own_extend_new_seq']['mean'], 2)} | "
+                   f"{f(c['own_extend_decode_rows']['mean'])} | {st(c['decode_only_rows'])} | "
+                   f"{f(ctx['mean'], 0)}/{f(ctx['p50'], 0)}/{f(ctx['p90'], 0)} | {f(c['decode_line_acceptance'], 3)} | "
+                   f"{f(cd['rounds_between_own_extends']['mean'], 2)}/{f(cd['rounds_between_own_extends']['p50'], 0)}/"
+                   f"{f(cd['rounds_between_own_extends']['p90'], 0)} | {st(cd['seconds_between_own_extends'], 3)} |")
+    out += ["", "| rank | own-extend fit: n, a ms + b us/token, R2, residual rms, p10/p50/p90 | decode-only fit: n, a ms + b "
+            "ms/row, R2, residual rms, p10/p50/p90 | extend: dispatch offset ms mean/p50/p90/p99, last (share) | "
+            "decode-only: offset ms mean/p50/p90/p99, last (share) | extend passes with its most prompt tokens | "
+            "decode-only passes with its most rows |", "|---|---|---|---|---|---|---|"]
+    for k, v in res["per_rank"].items():
+        fe, fd = v["fits"]["own_extend_by_own_tokens"], v["fits"]["decode_only_by_own_rows"]
+        se, sd = v["skew"]["extend"], v["skew"]["decode-only"]
+        out.append(f"| {k} | {fe['n']}, {f(fe['a'], 1)} + {f(None if fe['b'] is None else fe['b'] * 1e3, 3)}, "
+                   f"{f(fe['r2'], 3)}, {f(fe['rms'])}, {f(fe['res_p10'])}/{f(fe['res_p50'])}/{f(fe['res_p90'])} | "
+                   f"{fd['n']}, {f(fd['a'], 2)} + {f(fd['b'], 4)}, {f(fd['r2'], 3)}, {f(fd['rms'])}, "
+                   f"{f(fd['res_p10'])}/{f(fd['res_p50'])}/{f(fd['res_p90'])} | {st(se['offset_ms'], 3)}, {se['last']} "
+                   f"({f(se['last_share'], 3)}) | {st(sd['offset_ms'], 3)}, {sd['last']} ({f(sd['last_share'], 3)}) | "
+                   f"{v['most_work']['extend_rounds_with_most_prompt_tokens']} | "
+                   f"{v['most_work']['decode_only_rounds_with_most_rows']} |")
+    sp = res["dispatch_spread_ms"]
+    out += ["", f"dispatch spread in a pass (last line - first line) ms mean/p50/p90/p99: extend {st(sp['extend'], 3)}, "
+            f"decode-only {st(sp['decode-only'], 3)}"]
+    for n, v in res["imbalance"].items():
+        out.append(f"imbalance cost estimate, {n} passes (slope {f(v['slope'], 6)} ms per unit x (max - mean)): "
+                   f"{v['s']:.1f} s, {v['share']:.4f} of the window, per pass mean/p50/p90/p99 {st(v['ms_per_round'])} ms")
+    r = res["reconciliation"]
+    if r.get("predicted_pooled_ms_per_token") is not None:
+        p = r["parts_ms_per_token"]
+        out += ["", f"reconciliation (acceptance {f(r['acceptance'], 4)}, {r['acceptance_source']}): predicted pooled "
+                f"{r['predicted_pooled_ms_per_token']:.2f} ms per output token = mix {p['mix']:.2f} + prefill-only "
+                f"{p['prefill-only']:.2f} + decode-only {p['decode-only']:.2f} (of which host-gap excess "
+                f"{r['host_gap_excess_ms_per_token']:.2f}); imbalance estimate extend "
+                f"{r['imbalance_ms_per_token']['extend']:.2f}, decode-only {r['imbalance_ms_per_token']['decode-only']:.2f}; "
+                f"unweighted mean pass / acceptance {r['unweighted_mean_round_over_acceptance']:.2f}; decode rows a pass "
+                + ", ".join(f"{k} {v:.1f}" for k, v in r["rows_per_round"].items())]
+    if r.get("measured_pooled_ms_per_token") is not None:
+        out.append(f"measured (AIPerf, {r['requests_osl2']} records with OSL >= 2): pooled {r['measured_pooled_ms_per_token']:.2f} "
+                   f"ms per output token; the passes in their decode windows: {r['rounds_seen']:,}, mean "
+                   f"{f(r['mean_round_seen_ms'], 2)} ms, realized tokens a pass {f(r['realized_tokens_per_round'], 4)}, "
+                   f"their ms per token {f(r['rounds_seen_ms_per_token'], 2)}, chunks a pass {f(r['chunks_per_round'], 4)}")
+    return "\n".join(out)
+
+
+def render_chunk_detail(cd, name=""):
+    f = lambda v, d=1: "-" if v is None else f"{v:,.{d}f}"  # noqa: E731
+    t = cd["tokens_per_chunk"]
+    out = [f"## {name} chunk detail: {cd['requests']} requests, {cd['tokens_after_first']:,} tokens over "
+           f"{cd['chunks_after_first']:,} chunks after the first: {f(cd['tokens_per_chunk_pooled'], 4)} tokens a chunk "
+           f"(per request mean/p50/p90/p99 {f(t['mean'], 3)}/{f(t['p50'], 3)}/{f(t['p90'], 3)}/{f(t['p99'], 3)}); "
+           f"{f(cd['chunks_per_decode_s'], 3)} chunks a second of decode", "",
+           "| gap ms | n | share of gaps | share of gap time |", "|---|---|---|---|"]
+    for h in cd["gap_hist"]:
+        out.append(f"| [{h['lo']:g}, {'inf' if h['hi'] is None else format(h['hi'], 'g')}) | {h['n']:,} | "
+                   f"{h['share_n']:.4f} | {h['share_time']:.4f} |")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

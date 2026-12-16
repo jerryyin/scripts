@@ -2073,6 +2073,81 @@ def _itl_budget_fixture(tmp: Path):
     return log, export, t
 
 
+def test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time() -> None:
+    """--timeline on the itl-budget fixture: 3 mix passes (1.0, 0.6, 1.4 s) every 5th pass and 15 decode-only passes
+    of 0.1 s; rank 0's own-extend fit is exact (200 ms + 0.1 ms a prompt token, zero residual); rank 1 dispatches
+    0.5 ms after rank 0 in every pass (last in all); every pass holds 20 decode rows, so the predicted pooled ms per
+    token is the mean pass over the acceptance; the request's measured pooled time is its 4,200 ms of gaps over its
+    52 tokens; its 15 chunks carry 52/15 tokens, 12 gaps in [100, 150) ms and 2 in [1000, 2000)."""
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        events = batch_log.parse_lines(open(log).read().splitlines(True))
+        records = batch_log.aiperf_chunk_records(str(export))
+        res = batch_log.pass_timeline(events, T, t[18], verify_rows=6, acceptance=3.5, records=records)
+        w = res["summary"]
+        assert w["rounds"] == 18 and w["kinds"]["mix"]["n"] == 3 and w["kinds"]["decode-only"]["n"] == 15
+        assert w["kinds"]["prefill-only"]["n"] == 0 and abs(w["kinds"]["mix"]["p50"] - 1000) < 1
+        assert w["cadence"]["decode_only_between_hist"] == {"4": 2}
+        assert abs(w["cadence"]["seconds_between"]["mean"] - ((t[9] - t[4]) + (t[14] - t[9])) / 2) < 1e-6
+        r0, r1 = res["per_rank"]["0"], res["per_rank"]["1"]
+        fe = r0["fits"]["own_extend_by_own_tokens"]
+        assert fe["n"] == 3 and abs(fe["a"] - 200) < 0.5 and abs(fe["b"] - 0.1) < 1e-4 and fe["rms"] < 1
+        assert r0["carried"]["own_extend_prompt_tokens"]["p50"] == 8000 and r0["carried"]["own_extend_decode_rows"]["mean"] == 10
+        assert r1["kinds"]["peer-held"]["n"] == 1 and r1["kinds"]["own-extend"]["n"] == 2
+        assert r1["skew"]["decode-only"]["last"] == 15 and r1["skew"]["extend"]["last"] == 3 and r0["skew"]["extend"]["last"] == 0
+        assert abs(r1["skew"]["decode-only"]["offset_ms"]["p50"] - 0.5) < 0.01
+        assert r0["most_work"]["extend_rounds_with_most_prompt_tokens"] == 3
+        assert r0["cadence"]["rounds_between_own_extends"]["mean"] == 4
+        rec = res["reconciliation"]
+        mean_ms = (15 * 100 + 3000) / 18
+        assert abs(rec["predicted_pooled_ms_per_token"] - mean_ms / 3.5) < 1e-3
+        assert abs(rec["unweighted_mean_round_over_acceptance"] - mean_ms / 3.5) < 1e-3
+        assert abs(rec["parts_ms_per_token"]["mix"] - 3000 / 18 / 3.5) < 1e-3
+        assert abs(rec["measured_pooled_ms_per_token"] - 4200 / 52) < 1e-3
+        assert rec["rounds_seen"] > 0 and abs(rec["chunks_per_round"] - 15 / rec["rounds_seen"]) < 1e-9
+        cd = batch_log.chunk_detail(records)
+        assert cd["chunks_after_first"] == 15 and abs(cd["tokens_per_chunk_pooled"] - 52 / 15) < 1e-9
+        hist = {h["lo"]: h["n"] for h in cd["gap_hist"]}
+        assert hist == {100: 12, 600: 1, 1000: 2}
+        cli = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window",
+                              f"{T},{t[18]}", "--aiperf", str(export), "--acceptance", "3.5", "--timeline", "--json"],
+                             capture_output=True, text=True, check=True)
+        out = json.loads(cli.stdout)
+        assert out["timeline"]["summary"]["kinds"]["mix"]["n"] == 3 and out["chunk_detail"]["chunks_after_first"] == 15
+        text = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window",
+                               f"{T},{t[18]}", "--aiperf", str(export), "--timeline"],
+                              capture_output=True, text=True, check=True).stdout
+        assert "pass timeline: 18 passes" in text and "reconciliation" in text and "chunk detail" in text
+        only = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", "--aiperf", str(export),
+                               "--timeline", "--json"], capture_output=True, text=True, check=True)
+        assert json.loads(only.stdout)["chunk_detail"]["requests"] == 1
+
+
+def test_chunk_split_splits_a_pooled_itl_difference_exactly() -> None:
+    """this run: 90 short gaps of 40 ms and 10 long of 600 over 350 tokens; ref: 95 short of 30 and 5 long of 500
+    over 350 tokens: the four substituted terms sum to the difference, the tokens-a-chunk term is 0 at equal tokens,
+    and the CLI reads the reference's chunk_gaps from an --out-json."""
+    def cg(ns, ms, nl, ml, toks):
+        return {"long_gap_ms": 250.0, "pooled_itl_ms": (ns * ms + nl * ml) / toks,
+                "classes": {"short": {"n": ns, "mean": ms}, "long": {"n": nl, "mean": ml}}}
+    a, b = cg(90, 40.0, 10, 600.0, 350), cg(95, 30.0, 5, 500.0, 350)
+    cs = batch_log.chunk_split(a, b, "ref")
+    assert abs(cs["difference_ms"] - (9600 / 350 - 5350 / 350)) < 1e-9
+    assert abs(sum(t["ms_per_token"] for t in cs["terms"]) - cs["difference_ms"]) < 1e-9
+    terms = {t["term"]: t for t in cs["terms"]}
+    assert abs(terms["short_gap_length"]["ms_per_token"] - 0.9 * 10 / 3.5) < 1e-9
+    assert abs(terms["long_gap_length"]["ms_per_token"] - 0.1 * 100 / 3.5) < 1e-9
+    assert abs(terms["tokens_per_chunk"]["ms_per_token"]) < 1e-12
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        ref = Path(d) / "ref.json"
+        ref.write_text(json.dumps({"chunk_gaps": cg(14, 50.0, 1, 500.0, 52)}))
+        out = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", "--aiperf", str(export),
+                                         "--chunk-split", f"v={ref}", "--json"], capture_output=True, text=True,
+                                        check=True).stdout)
+        assert out["chunk_split"]["ref"] == "v" and abs(out["chunk_split"]["ref_pooled_ms"] - 1200 / 52) < 1e-9
+
+
 def test_itl_budget_rebuilds_the_itl_of_a_round_budget() -> None:
     """The round budget (decode-only and Mix rounds, per-rank own-extend and peer-held rounds, lockstep own gaps), the
     Mix-round fit (0.1 ms a prompt token over 200 ms), the rebuilt ITL (mean round / acceptance) and the request's

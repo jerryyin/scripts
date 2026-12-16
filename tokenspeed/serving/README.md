@@ -310,6 +310,22 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   decode median) and the what-ifs of `--scale-gaps` / `--scale-from` (another run's chunk-gap medians over this one's,
   e.g. another build's or engine's); and `chunk_gaps` (gaps by length, `--long-gap-ms`). Without LOG, `--aiperf` alone
   gives `chunk_gaps` for any engine (vLLM: no round lines). Test `test_itl_budget_rebuilds_the_itl_of_a_round_budget`.
+  `--timeline` adds the pass timeline (`pass_timeline`, `PASS_TIMELINE_RULE`): the window's passes by kind (mix, prefill-only,
+  decode-only: count, rate, mean/p50/p90/p99/max, share, prompt tokens and decode rows summed and at the largest rank,
+  stalls), host gaps, the cadence (decode-only passes between extend passes, seconds between), round-level fits with
+  residuals (extend time on the largest and the summed prompt tokens, decode-only time on the largest and the summed
+  rows), per rank its own kinds (own-extend, peer-held, decode-only, absent) with p99, carried work (own prompt tokens,
+  new rows, decode rows, context, acceptance), cadence between its own extends, its own-extend fit on its prompt tokens
+  and decode-only fit on its rows with residuals, dispatch skew (offset after the round's first line, times last) and
+  the passes in which it holds the most work, the imbalance cost estimate (by-max slope x (max - mean)), and the
+  reconciliation: predicted pooled decode ms per output token sum(ms x rows) / (acceptance x sum(rows)) by kind,
+  against `--aiperf`'s measured pooled sum(end - start - TTFT) / sum(OSL - 1), the passes in each request's decode
+  window, realized tokens and chunks a pass; with `--aiperf` also `chunk_detail` (tokens a chunk, chunks a second of
+  decode, gaps by length), which `--aiperf --timeline` alone gives for any engine. `--chunk-split LABEL=JSON` splits
+  this run's pooled ITL minus another run's (its `--out-json` `chunk_gaps`, same `--long-gap-ms`) into short-gap length,
+  long-gap length, long-gap share and tokens a chunk by substitution in that order (`chunk_split`, `CHUNK_SPLIT_RULE`).
+  Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
+  `test_chunk_split_splits_a_pooled_itl_difference_exactly`.
   A window that holds no round exits 3 with one line naming the window and the span of the log's round lines
   (e.g. a local clock read as UTC; test `test_gate_window_without_rounds_is_an_error_naming_it`).
   `gate --compare [LABEL=]A.json [LABEL=]B.json [--repeat X.json Y.json] [--ramp-parts 1] [--json]` (repeatable,
