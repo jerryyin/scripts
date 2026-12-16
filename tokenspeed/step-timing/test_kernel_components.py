@@ -3251,6 +3251,32 @@ def test_static_dynamic_split_of_one_launch():
     assert dyn["static_variance_share"] == pytest.approx(0.0)
 
 
+def test_skew_arrival_ranks_last_share_lateness_and_own_wait():
+    """--skew-arrival-ranks (ARRIVAL_RANKS_RULE): two launches of two steps on three ranks; C starts last in three of
+    the four instances (30 us behind A, B 10 us behind A), B once (C then 20 us early); per rank the last-arriver share,
+    lateness against the ranks' mean, behind the first and its own wait for the last summed per step; without the flag
+    the summary has no arrival_by_rank key."""
+    us = 1000
+    late_c = ({"A": 0, "B": 10 * us, "C": 30 * us}, {"A": 50 * us, "B": 50 * us, "C": 50 * us}, "C")
+    late_b = ({"A": 0, "B": 10 * us, "C": -10 * us}, {"A": 50 * us, "B": 50 * us, "C": 50 * us}, "B")
+    sdi = {("decode-only", "c"): {0: dict(layer=0, group="plain", rows=[late_c, late_c]),
+                                  1: dict(layer=1, group="plain", rows=[late_c, late_b])}}
+    steps = {("decode-only", "c"): {(0, 0), (0, 1)}}
+    assert "arrival_by_rank" not in kc._static_dynamic_summary(sdi, steps)["collectives"][0]
+    ab = kc._static_dynamic_summary(sdi, steps, arrival=True)["collectives"][0]["arrival_by_rank"]
+    assert ab["C"]["instances"] == 4 and ab["C"]["last_share"] == 0.75 and ab["B"]["last_share"] == 0.25
+    assert ab["A"]["last_share"] == 0.0
+    # C's lateness: +16.67 us three times (mean start 13.33), -10 once (mean 0)
+    assert ab["C"]["lateness_us_mean"] == pytest.approx((3 * (30 - 40 / 3) - 10) / 4)
+    assert ab["C"]["lateness_us_p50"] == pytest.approx(30 - 40 / 3)
+    assert ab["B"]["behind_first_us_p50"] == pytest.approx(10.0) and ab["C"]["behind_first_us_p90"] == pytest.approx(30.0)
+    # A waits 30 us three times and 10 us once over 2 steps: 0.05 ms a rank-step; C waits 0 + 20 us once: 0.01
+    assert ab["A"]["wait_ms_per_step"] == pytest.approx(0.05) and ab["C"]["wait_ms_per_step"] == pytest.approx(0.01)
+    md = "\n".join(kc.arrival_by_rank_markdown(dict(collectives=[dict(step_type="decode-only", collective="c", steps=2,
+                                                                       arrival_by_rank=ab)])))
+    assert "| C | 0.750 |" in md and "own wait for the last" in md
+
+
 def test_static_dynamic_summary_per_rank_step_and_load_fits():
     """_static_dynamic_summary: three launches (layers 0-2) of two steps on two ranks; per launch the start and end
     splits, spreads and the last arriver's duration, summed as ms per rank-step; per rank the launches where it is the
