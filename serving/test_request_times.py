@@ -58,3 +58,38 @@ def test_label_parsing() -> None:
     assert request_times.parse_input("TS=/a/b.jsonl") == ("TS", "/a/b.jsonl")
     assert request_times.parse_input("/a/x=y/b.jsonl") == ("/a/x=y/b.jsonl", "/a/x=y/b.jsonl")
     assert request_times.parse_input("b.jsonl") == ("b.jsonl", "b.jsonl")
+
+
+def test_point_directories_pairs_and_spread(tmp_path) -> None:
+    recs = [json.loads(line) for line in F.read_text().splitlines()]
+    points = []
+    for name, scale, tput in (("h1", 1.0, 400.0), ("h2", 1.02, 404.0)):
+        d = tmp_path / name
+        (d / "aiperf").mkdir(parents=True)
+        rows = json.loads(json.dumps(recs))
+        for r in rows:  # h2's decode 2 % slower: latency = ttft + 1.02 x decode
+            m = r["metrics"]
+            if "request_latency" in m and "time_to_first_token" in m:
+                t = m["time_to_first_token"]["value"]
+                m["request_latency"]["value"] = t + scale * (m["request_latency"]["value"] - t)
+        (d / "aiperf" / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        agg = {"request_metrics": {"throughput": {"per_gpu": {"total_tput_tps": tput, "output_tput_tps": tput / 100}}}}
+        (d / "agentic-c1024.json").write_text(json.dumps(agg))
+        (d / "agentic-c1024.acceptance.json").write_text("{}")
+        points.append(f"{name}={d}")
+    out = subprocess.run(TOOL + ["--json", "-", "--pair", "h1,h2", "--resolve", "1,2"] + points,
+                         capture_output=True, text=True, check=True).stdout
+    doc = json.loads(out)
+    a, b = doc["inputs"]
+    assert (a["total_tput_per_gpu"], b["output_tput_per_gpu"]) == (400.0, 4.04)
+    assert abs(b["pooled_decode_ms_per_token"] / a["pooled_decode_ms_per_token"] - 1.02) < 1e-9
+    rows = {r["metric"]: r for r in doc["pairs"][0]["rows"]}
+    assert abs(rows["total tok/s/GPU"]["rel"] - 0.01) < 1e-12 and abs(rows["pooled decode ms/token"]["rel"] - 0.02) < 1e-9
+    r = 0.02 / 1.01
+    sp = doc["spread"]
+    assert abs(sp["s"] - r / 2 ** 0.5) < 1e-9
+    assert [round(h["n"], 6) for h in sp["hours_per_side"]] == [round((r / 2 ** 0.5 / d) ** 2, 6) for d in (0.01, 0.02)]
+    text = subprocess.run(TOOL + ["--pair", "h1,h2"] + points, capture_output=True, text=True, check=True).stdout
+    assert "| pooled decode ms/token |" in text and "spread (SPREAD_RULE) over 1 pairs" in text
+    bad = subprocess.run(TOOL + ["--pair", "h1,h3"] + points, capture_output=True, text=True)
+    assert bad.returncode != 0 and "no input labelled h3" in bad.stderr
