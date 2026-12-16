@@ -2,11 +2,13 @@
 """Per-request time to first token, decode time per output token and request time of AIPerf profile exports, split
 by answer length, with the session rule (requests per second from request time and the client's pauses).
 
-  request_times.py [--json FILE|-] [LABEL=]PROFILE_EXPORT_JSONL...
+  request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
-result/aiperf_artifacts/profile_export.jsonl), with a label (LABEL=PATH; a bare PATH is labelled by itself). Only
-profiling-phase records that were not cancelled count. Printed per input, in the order given:
+result/aiperf_artifacts/profile_export.jsonl), or a kept point's directory (its aiperf/profile_export.jsonl, else
+result/aiperf_artifacts/profile_export.jsonl; and its agentic-c*.json InferenceX aggregate, whose
+request_metrics.throughput.per_gpu total and output tok/s/GPU the --json record and the pair table carry), with a
+label (LABEL=PATH; a bare PATH is labelled by itself). Only profiling-phase records that were not cancelled count. Printed per input, in the order given:
   == LABEL: N profiling requests over SPAN s (first request start to last end), sessions (x_correlation_id, else
      conversation_id)
   in flight, sampled each second from the first start: mean, p10, p90
@@ -27,9 +29,19 @@ request = sum of gaps / requests, cycle = mean request time + pause per request;
 cycle, so between two hours with the same busy sessions the rate ratio is the inverse cycle ratio (the explainer's
 (21.05 + 19.81) / (24.21 + 19.75) = 0.930 against 0.935 measured). The closed-loop accounting of agentx_probe.py requests --loop (LOOP_RULE) is the same idea over every
 phase's records; this tool keeps the explainer's definitions.
+
+--pair A,B (labels of two inputs, repeatable; e.g. two hours of one build) prints after the text, per metric (PAIR_METRICS:
+throughput per GPU, mean request time, mean TTFT, pooled decode ms per token, the 1000+ bins' pooled ms per token,
+requests per second), A, B, B - A and (B - A) / A; then the run-to-run spread of pooled decode ms per token
+(SPREAD_RULE): per pair r = (B - A) / mean(A, B), s = sqrt(mean over pairs of r^2 / 2) (one hour's standard deviation;
+a pair's difference has variance 2 s^2), and the hours per side that resolve a difference d, (s/d)^2, and at two
+standard errors, 8 (s/d)^2, for each d of --resolve (percent, default 1,2,5). --json carries the same as "pairs" and
+"spread".
 """
+import math
 import argparse
 import json
+import os
 import statistics as st
 import sys
 from collections import defaultdict
@@ -128,6 +140,74 @@ def summarize(label, rows, out=print):
     return rec
 
 
+SPREAD_RULE = ("per pair r = (B - A) / mean(A, B) of pooled decode ms per output token; s = sqrt(mean over pairs of "
+               "r^2 / 2), one hour's standard deviation; hours per side to resolve d: (s/d)^2, and 8 (s/d)^2 for d at "
+               "two standard errors of a difference of two means of n hours each")
+PAIR_METRICS = (("total tok/s/GPU", "total_tput_per_gpu"), ("output tok/s/GPU", "output_tput_per_gpu"),
+                ("mean request time s", "request_time_mean_s"), ("mean TTFT s", "ttft_mean_s"),
+                ("pooled decode ms/token", "pooled_decode_ms_per_token"),
+                ("1000+ pooled ms/token", ("bins_1000_plus", "pooled_ms_per_token")),
+                ("requests/s", "requests_per_s"))
+
+
+def point_files(path):
+    """(profile export, InferenceX aggregate or None) of a kept point's directory."""
+    from pathlib import Path
+    d = Path(path)
+    for rel in ("aiperf/profile_export.jsonl", "result/aiperf_artifacts/profile_export.jsonl"):
+        if (d / rel).is_file():
+            agg = sorted(d.glob("agentic-c*.json"))
+            agg = [a for a in agg if not a.name.endswith(".acceptance.json")]
+            return str(d / rel), (str(agg[0]) if agg else None)
+    raise SystemExit(f"request_times.py: {path}: no aiperf/profile_export.jsonl or result/aiperf_artifacts/profile_export.jsonl")
+
+
+def _metric(rec, key):
+    if isinstance(key, tuple):
+        return (rec.get(key[0]) or {}).get(key[1])
+    return rec.get(key)
+
+
+def pairs_and_spread(recs, pairs, resolve):
+    """The --pair table and SPREAD_RULE over the pairs (module docstring)."""
+    by = {r["label"]: r for r in recs}
+    out, rs = [], []
+    for a, b in pairs:
+        if a not in by or b not in by:
+            raise SystemExit(f"request_times.py: --pair {a},{b}: no input labelled {a if a not in by else b}")
+        rows = []
+        for name, key in PAIR_METRICS:
+            va, vb = _metric(by[a], key), _metric(by[b], key)
+            if va is None or vb is None:
+                continue
+            rows.append({"metric": name, "a": va, "b": vb, "diff": vb - va, "rel": (vb - va) / va})
+        r = (by[b]["pooled_decode_ms_per_token"] - by[a]["pooled_decode_ms_per_token"]) / (
+            (by[a]["pooled_decode_ms_per_token"] + by[b]["pooled_decode_ms_per_token"]) / 2)
+        rs.append(r)
+        out.append({"a": a, "b": b, "rows": rows, "r_pooled_ms_per_token": r})
+    spread = None
+    if rs:
+        s = math.sqrt(sum(x * x for x in rs) / len(rs) / 2)
+        spread = {"rule": SPREAD_RULE, "pairs": len(rs), "s": s,
+                  "hours_per_side": [{"d": d / 100, "n": (s / (d / 100)) ** 2, "n_two_se": 8 * (s / (d / 100)) ** 2}
+                                     for d in resolve]}
+    return out, spread
+
+
+def render_pairs(out, spread):
+    lines = []
+    for p in out:
+        lines += ["", f"pair {p['a']} -> {p['b']}:", "| metric | A | B | B - A | (B - A) / A |", "|---|---|---|---|---|"]
+        for r in p["rows"]:
+            lines.append(f"| {r['metric']} | {r['a']:.4f} | {r['b']:.4f} | {r['diff']:+.4f} | {100 * r['rel']:+.3f} % |")
+    if spread:
+        lines += ["", f"spread (SPREAD_RULE) over {spread['pairs']} pairs: s = {100 * spread['s']:.3f} % of pooled "
+                  "decode ms per token", "| d | hours per side (s/d)^2 | at 2 SE, 8 (s/d)^2 |", "|---|---|---|"]
+        for h in spread["hours_per_side"]:
+            lines.append(f"| {100 * h['d']:g} % | {h['n']:.3f} | {h['n_two_se']:.3f} |")
+    return "\n".join(lines)
+
+
 def parse_input(arg):
     label, sep, path = arg.partition("=")
     if sep and label and "/" not in label:
@@ -139,16 +219,33 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", metavar="[LABEL=]PROFILE_EXPORT_JSONL")
     ap.add_argument("--json", metavar="FILE", help="also write the per-input records as JSON (- for stdout only)")
+    ap.add_argument("--pair", action="append", default=[], metavar="A,B", help="two input labels (repeatable)")
+    ap.add_argument("--resolve", default="1,2,5", help="differences d in percent for the hours per side")
     a = ap.parse_args(argv)
     quiet = a.json == "-"
     recs = []
     for arg in a.inputs:
         label, path = parse_input(arg)
+        agg = None
+        if os.path.isdir(path):
+            path, agg = point_files(path)
         rec = summarize(label, load(path), out=(lambda s: None) if quiet else print)
         rec["path"] = path
+        if agg:
+            pg = json.load(open(agg))["request_metrics"]["throughput"]["per_gpu"]
+            rec.update(aggregate=agg, total_tput_per_gpu=pg["total_tput_tps"], output_tput_per_gpu=pg["output_tput_tps"])
         recs.append(rec)
+    pairs = [tuple(p.split(",", 1)) for p in a.pair]
+    if any(len(p) != 2 for p in pairs):
+        ap.error("--pair takes A,B")
+    pair_out, spread = pairs_and_spread(recs, pairs, [float(x) for x in a.resolve.split(",")])
+    if pairs and not quiet:
+        print(render_pairs(pair_out, spread))
     if a.json:
-        text = json.dumps({"session_rule": SESSION_RULE, "inputs": recs}, indent=1)
+        doc = {"session_rule": SESSION_RULE, "inputs": recs}
+        if pairs:
+            doc.update(pairs=pair_out, spread=spread)
+        text = json.dumps(doc, indent=1)
         if quiet:
             print(text)
         else:
