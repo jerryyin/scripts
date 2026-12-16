@@ -16,6 +16,11 @@ cut_aiperf_export.py --records SOURCE OUT N     write OUT: of an AIPerf profile_
                                                 input_sequence_length, each with only RECORD_METADATA, the error and
                                                 the RECORD_METRICS InferenceX's request metrics read (the fixtures of
                                                 serving/test_agentx_probe.py)
+cut_aiperf_export.py --sessions SOURCE OUT ID[,ID...]
+                                                write OUT: of an AIPerf profile_export.jsonl SOURCE, every record of
+                                                the sessions (x_correlation_id) listed, every phase, each with
+                                                RECORD_METADATA, x_correlation_id and RECORD_METRICS (the fixture of
+                                                serving/test_request_times.py)
 """
 import json, os, sys
 
@@ -91,6 +96,27 @@ def cut_records(src, out, every):
         fh.write("\n".join(kept) + "\n")
 
 
+def cut_sessions(src, out, ids):
+    """--sessions: every record of the sessions (x_correlation_id) in ids, with RECORD_METADATA, x_correlation_id
+    and RECORD_METRICS."""
+    keep, kept = set(ids), []
+    with open(src) as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            meta, metrics = rec.get("metadata") or {}, rec.get("metrics") or {}
+            if meta.get("x_correlation_id") not in keep:
+                continue
+            row = {"metadata": {k: meta[k] for k in RECORD_METADATA + ("x_correlation_id",) if k in meta},
+                   "metrics": {k: metrics[k] for k in RECORD_METRICS if k in metrics}}
+            if rec.get("error"):
+                row["error"] = rec["error"]
+            kept.append(json.dumps(row, sort_keys=True))
+    with open(out, "w") as fh:
+        fh.write("\n".join(kept) + "\n")
+
+
 def flat(x, p=""):
     if isinstance(x, dict):
         out = {}
@@ -129,6 +155,8 @@ def check(cut_path, full_path, engine):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--sessions"] and len(sys.argv) == 5:
+        sys.exit(cut_sessions(sys.argv[2], sys.argv[3], sys.argv[4].split(",")))
     if sys.argv[1:2] == ["--records"] and len(sys.argv) == 5:
         sys.exit(cut_records(sys.argv[2], sys.argv[3], int(sys.argv[4])))
     if sys.argv[1:2] == ["--check"] and len(sys.argv) == 5:
