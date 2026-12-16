@@ -1,0 +1,204 @@
+"""vLLM's per-step record for a served hour: one line per engine step with its wall-clock start and end, its GPU
+time and its prompt and decode work, and one line per prefill-delayer decision change, printed by the engine's own
+processes. The toolkit's vLLM recipes put this directory first on the engine's PYTHONPATH with VLLM_STEP_RECORD=1
+(serving/recipes/deepseek-v4.1-flash/vllm-dspark5-common.sh, RECIPE_STEP_RECORD=on), together with vLLM's
+--enable-logging-iteration-details; read by tokenspeed/serving/batch_log.py vllm-steps.
+
+Why a hook: --enable-logging-iteration-details makes the output worker time every iteration with two GPU events
+(vllm/v1/worker/iteration_timing.py) and ships the records to the frontend in SchedulerStats.iteration_records, but
+only vLLM's Python frontend prints them (vllm/v1/metrics/loggers.py LoggingStatLogger._log_iteration); the Rust
+frontend the recipes serve (VLLM_USE_RUST_FRONTEND=1, vllm-rs) prints only its 10 s stats lines (src/llm/src/
+log_stats.rs) and drops the records. This hook prints them where they are made, and adds what the records lack: a
+wall-clock time for each step (from one GPU anchor event per worker) and the delayer's decisions.
+
+Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most every FLUSH_S seconds):
+  vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R
+    D the data-parallel rank, I the worker timer's iteration index (real and dummy steps; a gap is a dropped timing),
+    S and E the step's GPU start and end in Unix seconds (anchor wall time + the anchor event's elapsed time to the
+    step's start event; E = S + G/1000), G vLLM's own elapsed_ms (start event before execute_model, end event after
+    sample_tokens), A..T vLLM's IterationDetails (context = requests with prompt tokens this step), R the host time
+    the record was read (after its end event completed; R - E is the reporting lag, which bounds clock drift).
+  vllm-step-anchor dp=D wall=W sync_us=U pid=P
+    the anchor: W the Unix time of the anchor event, taken between two device synchronizations U microseconds apart.
+  vllm-delayer dp=D t=T step=K reason=R fire=0|1 prev=Q run=N prefillable=P pending=X decodes=Y queue_hot=H partial=Z
+    each decision of vLLM's PrefillDelayer (vllm/v1/core/sched/prefill_delayer.py decide) whose reason differs from
+    the previous one, and every FIRE with prefillable ranks (a release); K counts this engine's decisions, N is how
+    many consecutive decisions had reason Q, P..Z the DP-summed state the decision read.
+
+Cost per step: the worker reads one more event interval (both events complete) and formats one line; a line batch is
+one os.write. The anchor costs two torch.cuda.synchronize() calls once per worker, at its first timed step. Lines are
+kept in memory between writes (at most MAX_BUFFER lines). Nothing changes what vLLM schedules or computes.
+Refused (ImportError at the engine's start) when VLLM_STEP_RECORD=1 and the served vLLM lacks what it patches.
+"""
+import os
+import sys
+import time
+
+STEP_LINE = ("vllm-step dp={dp} i={i} start={start:.6f} end={end:.6f} gpu_ms={gpu_ms:.3f} ctx_reqs={ctx_reqs} "
+             "ctx_tokens={ctx_tokens} gen_reqs={gen_reqs} gen_tokens={gen_tokens} dummy={dummy} read={read:.6f}")
+ANCHOR_LINE = "vllm-step-anchor dp={dp} wall={wall:.6f} sync_us={sync_us:.0f} pid={pid}"
+DELAYER_LINE = ("vllm-delayer dp={dp} t={t:.6f} step={step} reason={reason} fire={fire} prev={prev} run={run} "
+                "prefillable={prefillable} pending={pending} decodes={decodes} queue_hot={queue_hot} partial={partial}")
+FLUSH_S = 1.0
+MAX_BUFFER = 4096
+# What the hook patches, by module (checked when the module is imported; a missing name refuses the start).
+TARGETS = {
+    "vllm.v1.worker.iteration_timing": ("IterationTimer", "_TimedIteration"),
+    "vllm.v1.core.sched.prefill_delayer": ("PrefillDelayer",),
+}
+
+
+class _Out:
+    """Lines to file descriptor 1, written a batch at a time."""
+
+    def __init__(self, fd=1, clock=time.monotonic):
+        self.fd, self.clock, self.lines, self.last = fd, clock, [], clock()
+
+    def put(self, line):
+        self.lines.append(line)
+        if len(self.lines) >= MAX_BUFFER or self.clock() - self.last >= FLUSH_S:
+            self.flush()
+
+    def flush(self):
+        if self.lines:
+            data = ("\n".join(self.lines) + "\n").encode()
+            self.lines = []
+            while data:
+                data = data[os.write(self.fd, data):]
+        self.last = self.clock()
+
+
+OUT = _Out()
+
+
+def _dp_rank():
+    try:
+        from vllm.distributed.parallel_state import get_dp_group
+        return get_dp_group().rank_in_group
+    except Exception:  # noqa: BLE001 - a record without its rank is still a record
+        return -1
+
+
+def patch_iteration_timing(mod, torch=None, wall=time.time, dp_rank=_dp_rank):
+    """Anchor each worker's GPU events to the wall clock and print each timed iteration as it is read."""
+    for name in TARGETS[mod.__name__]:
+        if not hasattr(mod, name):
+            raise ImportError(f"VLLM_STEP_RECORD=1: {mod.__name__} has no {name}; this vLLM has no GPU iteration "
+                              "timing (vllm/v1/worker/iteration_timing.py of vLLM main 647a76866 or later)")
+    if torch is None:
+        import torch
+    state = {}
+    start0 = mod.IterationTimer.start
+    read0 = mod._TimedIteration.read
+
+    def start(self, details, is_dummy=False):
+        if details is not None and "anchor" not in state:
+            torch.cuda.synchronize()
+            t0 = wall()
+            anchor = torch.Event(enable_timing=True)
+            anchor.record()
+            torch.cuda.synchronize()
+            t1 = wall()
+            state.update(anchor=anchor, wall=(t0 + t1) / 2, dp=dp_rank())
+            OUT.put(ANCHOR_LINE.format(dp=state["dp"], wall=state["wall"], sync_us=(t1 - t0) * 1e6, pid=os.getpid()))
+        return start0(self, details, is_dummy)
+
+    def read(self):
+        rec = read0(self)
+        s = state["wall"] + state["anchor"].elapsed_time(self.start) / 1000.0
+        OUT.put(STEP_LINE.format(dp=state["dp"], i=rec.iteration_index, start=s, end=s + rec.elapsed_ms / 1000.0,
+                                 gpu_ms=rec.elapsed_ms, ctx_reqs=rec.num_ctx_requests, ctx_tokens=rec.num_ctx_tokens,
+                                 gen_reqs=rec.num_generation_requests, gen_tokens=rec.num_generation_tokens,
+                                 dummy=int(bool(rec.is_dummy)), read=wall()))
+        return rec
+
+    mod.IterationTimer.start = start
+    mod._TimedIteration.read = read
+
+
+def patch_prefill_delayer(mod, wall=time.time, dp_rank=None):
+    """Print each change of the delayer's decision and each release (a FIRE with prefillable ranks)."""
+    if not hasattr(mod, "PrefillDelayer"):
+        raise ImportError(f"VLLM_STEP_RECORD=1: {mod.__name__} has no PrefillDelayer")
+    decide0 = mod.PrefillDelayer.decide
+
+    def decide(self, st):
+        fire, reason = decide0(self, st)
+        k = getattr(self, "_srec_step", 0) + 1
+        prev, run = getattr(self, "_srec_prev", None), getattr(self, "_srec_run", 0)
+        if reason != prev or (fire and st.prefillable):
+            if not hasattr(self, "_srec_dp"):
+                self._srec_dp = dp_rank() if dp_rank else int(os.environ.get("VLLM_STEP_RECORD_DP", "-1"))
+            OUT.put(DELAYER_LINE.format(dp=self._srec_dp, t=wall(), step=k, reason=reason, fire=int(fire), prev=prev,
+                                        run=run, prefillable=st.prefillable, pending=st.pending_tokens,
+                                        decodes=st.decodes, queue_hot=st.queue_hot, partial=st.partial))
+            run = 0
+        self._srec_step, self._srec_prev, self._srec_run = k, reason, run + 1
+        return fire, reason
+
+    mod.PrefillDelayer.decide = decide
+
+
+def patch_engine_core(mod):
+    """Give each DP engine core's delayer its rank (DPEngineCoreProc.dp_rank)."""
+    cls = getattr(mod, "DPEngineCoreProc", None)
+    if cls is None:
+        return
+    init0 = cls.__init__
+
+    def init(self, *a, **k):
+        init0(self, *a, **k)
+        if getattr(self, "prefill_delayer", None) is not None:
+            self.prefill_delayer._srec_dp = getattr(self, "dp_rank", -1)
+
+    cls.__init__ = init
+
+
+PATCHES = {
+    "vllm.v1.worker.iteration_timing": patch_iteration_timing,
+    "vllm.v1.core.sched.prefill_delayer": patch_prefill_delayer,
+    "vllm.v1.engine.core": patch_engine_core,
+}
+
+
+class _Finder:
+    """Runs PATCHES[name] right after module `name` executes."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name not in PATCHES:
+            return None
+        import importlib.util
+        sys.meta_path.remove(self)
+        try:
+            spec = importlib.util.find_spec(name)
+        finally:
+            sys.meta_path.insert(0, self)
+        if spec is None or spec.loader is None:
+            return spec
+        exec0 = spec.loader.exec_module
+
+        def exec_module(module):
+            exec0(module)
+            PATCHES[name](module)
+
+        spec.loader.exec_module = exec_module
+        return spec
+
+
+def _chain():
+    """Run the next sitecustomize on sys.path (the image's own), which this file shadows."""
+    import importlib.machinery
+    here = os.path.dirname(os.path.abspath(__file__))
+    rest = [p for p in sys.path if os.path.abspath(p or ".") != here]
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", rest)
+    if spec is not None and spec.origin and os.path.abspath(spec.origin) != os.path.abspath(__file__):
+        import importlib.util
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+
+_chain()
+if os.environ.get("VLLM_STEP_RECORD") == "1":
+    import atexit
+    sys.meta_path.insert(0, _Finder())
+    atexit.register(OUT.flush)

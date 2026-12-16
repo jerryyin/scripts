@@ -26,14 +26,29 @@
 #                      tokenspeed/serving/e2e_decompose.py --engine vllm summarizes; InferenceX's GB200/GB300/B300
 #                      AgentX recipes set 1). It adds no per-step record: vLLM's prefill/decode time stays missing
 #   RECIPE_ITERATION_DETAILS off (default, as InferenceX serves) | on -> --enable-logging-iteration-details
-#                      (vLLM ObservabilityConfig.enable_logging_iteration_details): one INFO line per engine step,
-#                      "Engine NNN: Iteration(i): C context requests, T context tokens, G generation requests,
-#                      N generation tokens, iteration elapsed time: X ms, ...", the elapsed time timed with GPU events
-#                      on the output worker (vllm/v1/worker/iteration_timing.py) when one API server logs (the Rust
-#                      frontend, VLLM_USE_RUST_FRONTEND=1, keeps api_server_count 1) and the executor is mp/uni;
-#                      the nightly-9c1d45c2 image has the flag; deepseek-v41-flash-8a13616 is vLLM main
-#                      647a76866, which contains 9c1d45c2 (the flag there not yet read in an unpacked runtime). Composes with
-#                      RECIPE_LOG_STATS_INTERVAL: the variant's log_detail joins both with "+"
+#                      (vLLM ObservabilityConfig.enable_logging_iteration_details): vLLM times every engine step with
+#                      two GPU events on the output worker (vllm/v1/worker/iteration_timing.py; config/vllm.py
+#                      gpu_iteration_timing: one API server, mp executor, device type cuda, which ROCm is) and ships
+#                      the records to the frontend in SchedulerStats.iteration_records, but only vLLM's Python
+#                      frontend prints them ("Engine NNN: Iteration(i): ...", v1/metrics/loggers.py
+#                      _log_iteration). Every layout here serves the Rust frontend (VLLM_USE_RUST_FRONTEND=1,
+#                      vllm-rs), whose src/llm/src/log_stats.rs prints no such line: dsv41-mi355-c64-384's
+#                      r9-c-trace-vllm served the flag (enable_logging_iteration_details=True) and its server log
+#                      holds no Iteration line. So `on` adds the GPU timing and logs no step on every layout here
+#                      (kept, not refused: the traced-start jobs of dsv41-mi355-dep8-top3's emit-trace-jobs.sh set it);
+#                      a per-step record needs RECIPE_STEP_RECORD=on
+#   RECIPE_STEP_RECORD off (default, as InferenceX serves) | on -> vLLM's per-step record printed by the engine's own
+#                      processes: --enable-logging-iteration-details (the GPU-timed records above) plus
+#                      VLLM_STEP_RECORD=1 and ../vllm-step-record first on the engine's PYTHONPATH
+#                      (RECIPE_ENGINE_PYTHONPATH of ../reference-recipe-common.sh, the record's "engine_pythonpath";
+#                      not the router's), whose sitecustomize.py prints, per DP engine, one `vllm-step` line per
+#                      step (GPU start and end in Unix seconds from one anchor event per worker, vLLM's elapsed_ms,
+#                      context and generation requests and tokens, dummy) and one `vllm-delayer` line per prefill
+#                      delayer decision change or release (its reason); read by tokenspeed/serving/batch_log.py
+#                      vllm-steps. The served vLLM must have vllm/v1/worker/iteration_timing.py (the
+#                      deepseek-v41-flash-8a13616 image's vLLM main 647a76866 has it): the hook refuses the engine's
+#                      start (ImportError) otherwise. Composes with RECIPE_LOG_STATS_INTERVAL: the variant's
+#                      log_detail joins both with "+
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
@@ -86,7 +101,7 @@ recipe_base_argv() {
 recipe_synthetic_acceptance() { :; }
 
 recipe_log_detail() {
-  local n=${RECIPE_LOG_STATS_INTERVAL:-off} it=${RECIPE_ITERATION_DETAILS:-off} parts=()
+  local n=${RECIPE_LOG_STATS_INTERVAL:-off} it=${RECIPE_ITERATION_DETAILS:-off} sr=${RECIPE_STEP_RECORD:-off} parts=()
   if [[ $n != off ]]; then
     recipe_check_count RECIPE_LOG_STATS_INTERVAL "$n"
     recipe_env_set VLLM_LOG_STATS_INTERVAL="$n"
@@ -96,6 +111,15 @@ recipe_log_detail() {
     off) ;;
     on) recipe_flag --enable-logging-iteration-details; parts+=(iteration_details) ;;
     *) echo "RECIPE_ITERATION_DETAILS must be off or on: $it" >&2; exit 2 ;;
+  esac
+  case $sr in
+    off) ;;
+    on)
+      recipe_flag --enable-logging-iteration-details
+      recipe_env_set VLLM_STEP_RECORD=1
+      RECIPE_ENGINE_PYTHONPATH=$(cd "$(dirname "${BASH_SOURCE[0]}")/../vllm-step-record" && pwd)
+      parts+=(step_record) ;;
+    *) echo "RECIPE_STEP_RECORD must be off or on: $sr" >&2; exit 2 ;;
   esac
   ((${#parts[@]})) || return 0
   RECIPE_LOG_DETAIL_RESOLVED=$(IFS=+; echo "${parts[*]}")
