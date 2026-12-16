@@ -3684,3 +3684,110 @@ def test_launch_timeline_mark_classes(tmp_path):
     assert v["marks_by_class"]["all"][0]["start_us"] == pytest.approx(18.0)
     assert v["marks_by_rank"]["Agent 2"][0]["end_us"] == pytest.approx(19.0)
     assert "Marks by arrival class" in "\n".join(kc.launch_timeline_markdown(res))
+
+
+def _steps_side(dec, pre, dreq, pre_tok, prefill_shape=None, symbols=(), windows=()):
+    """A --trace-json result for compare_steps / rebook tests: dec / pre (steps, wall_ms, idle_ms, {part: ms summed})."""
+    by = {}
+    for t, (n, wall, idle, parts) in (("decode-only", dec), ("prefill-carrying", pre)):
+        shape = {"decode_requests": {"steps": n, "sum": dreq[t] * n}} if dreq.get(t) else {}
+        if t == "prefill-carrying" and prefill_shape:
+            shape["prefill_tokens"] = {"steps": prefill_shape[0], "sum": prefill_shape[1]}
+        by[t] = dict(steps=n, wall_ms=wall * n, idle_ms=idle * n, parts=dict(parts), shape=shape,
+                     kernel_ms=sum(parts.values()), busy_ms=sum(parts.values()))
+    ag = {"windows": [0], "by_type": by, "output_tokens": 1000.0, "prefill_tokens": pre_tok,
+          "symbols": [dict(s) for s in symbols]}
+    ag["attribution"] = kc.trace_attribution(ag, prefill_tokens=pre_tok, output_tokens=1000.0)
+    return {"windows": list(windows), "aggregate": ag}
+
+
+def test_compare_steps_rows_fit_and_trace_prefill():
+    """--steps-rows-fit A,B: the reference's decode cost per part is the line through two traces of that engine at
+    different rows (STEPS_ROWS_FIT_RULE); --steps-prefill trace: prefill tokens from the trace's prefill_tokens shape
+    when it covers at least 90 % of the type's steps (STEPS_PREFILL_RULE)."""
+    # reference A: 80 rows, attention 8 ms a decode-only step; B: 60 rows, 7 ms: line 7 + 0.05 x (r - 60)
+    a = _steps_side((10, 20.0, 0.0, {"attention": 80.0}), (2, 100.0, 0.0, {"attention": 2 * 8.0 + 400.0}),
+                    {"decode-only": 80, "prefill-carrying": 80}, 1000.0, prefill_shape=(2, 40000.0))
+    b = _steps_side((10, 18.0, 0.0, {"attention": 70.0}), (2, 90.0, 0.0, {"attention": 2 * 7.0 + 300.0}),
+                    {"decode-only": 60, "prefill-carrying": 60}, 1000.0)
+    x = _steps_side((4, 30.0, 0.0, {"attention": 40.0}), (2, 120.0, 0.0, {"attention": 2 * 30.0}),
+                    {"decode-only": 70, "prefill-carrying": 70}, 2000.0)
+    sides = [("a", a), ("b", b), ("x", x)]
+    cs = kc.compare_steps(sides, {"decode-only": 0.5, "prefill-carrying": 0.5}, rows_fit=("a", "b"), prefill="trace")
+    att = {r["part"]: r for r in cs["rows"]}["attention"]["sides"]["x"]
+    # decode-only: x 10 ms at 70 rows against the line's 7.5 (not 8 / 80 x 70 = 7.0)
+    assert att["decode-only"]["ref_equiv_ms"] == pytest.approx(7.5)
+    assert att["decode-only"]["excess_ms"] == pytest.approx(2.5)
+    # a's prefill share 400 ms over the trace's 40,000 tokens (not the log's 1,000): 0.01 ms a token; x's 1,000 tokens
+    # a step (its log tokens, no shape) cost 10 ms beside the line's 7.5 at its 70 rows
+    assert cs["work"]["a"]["prefill-carrying"]["prefill_tokens"] == pytest.approx(20000.0)
+    assert cs["work"]["x"]["prefill-carrying"]["prefill_tokens"] == pytest.approx(1000.0)
+    assert att["prefill-carrying"]["ref_equiv_ms"] == pytest.approx(7.5 + 0.01 * 1000.0)
+    assert cs["rows_fit"]["lines"]["attention"]["slope"] == pytest.approx(0.05)
+    assert "the line through a and b" in "\n".join(kc.compare_steps_markdown(cs))
+    # default: unchanged (per request, the log's tokens)
+    cs0 = kc.compare_steps(sides, {"decode-only": 0.5, "prefill-carrying": 0.5})
+    att0 = {r["part"]: r for r in cs0["rows"]}["attention"]["sides"]["x"]
+    assert att0["decode-only"]["ref_equiv_ms"] == pytest.approx(7.0) and "rows_fit" not in cs0
+    with pytest.raises(ValueError):
+        kc.compare_steps([("a", a), ("a2", a), ("x", x)], {}, rows_fit=("a", "a2"))
+
+
+def test_rebook_moves_kernels_between_parts():
+    """--rebook FROM:REGEX=TO: matching kernels' ms leave FROM and join TO per step type, in the aggregate and the
+    windows, and the attribution is recomputed; nothing else changes (REBOOK_RULE)."""
+    syms = [dict(step_type="decode-only", part="indexer+topk", kernel="Cijk_Alik_router", dispatches=40, total_ms=6.0,
+                 us_per_dispatch=150.0),
+            dict(step_type="decode-only", part="indexer+topk", kernel="walk32", dispatches=10, total_ms=10.0,
+                 us_per_dispatch=1000.0),
+            dict(step_type="prefill-carrying", part="indexer+topk", kernel="Cijk_Alik_router", dispatches=8,
+                 total_ms=4.0, us_per_dispatch=500.0)]
+    win = {"window_index": 0, "agent": "Agent 2",
+           "by_type": {"decode-only": {"steps": 10, "parts": {"indexer+topk": 16.0}}},
+           "symbols": {"decode-only": [dict(syms[0]), dict(syms[1])]}}
+    res = _steps_side((10, 20.0, 0.0, {"indexer+topk": 16.0, "router": 2.0}),
+                      (2, 100.0, 0.0, {"indexer+topk": 8.0, "router": 1.0}), {"decode-only": 50}, 1000.0,
+                      symbols=syms, windows=[win])
+    new, moves = kc.rebook_side(res, [("indexer+topk", "^Cijk_", "router")])
+    by = new["aggregate"]["by_type"]
+    assert by["decode-only"]["parts"]["indexer+topk"] == pytest.approx(10.0)
+    assert by["decode-only"]["parts"]["router"] == pytest.approx(8.0)
+    assert by["prefill-carrying"]["parts"]["router"] == pytest.approx(5.0)
+    assert new["windows"][0]["by_type"]["decode-only"]["parts"]["router"] == pytest.approx(6.0)
+    rows = {r["part"]: r for r in new["aggregate"]["attribution"]["rows"]}
+    assert rows["router"]["decode_ms_per_step"] == pytest.approx(0.8)
+    assert [(m["step_type"], m["ms"]) for m in moves] == [("decode-only", 6.0), ("prefill-carrying", 4.0)]
+    assert res["aggregate"]["by_type"]["decode-only"]["parts"]["router"] == pytest.approx(2.0)  # input untouched
+    assert by["decode-only"]["wall_ms"] == res["aggregate"]["by_type"]["decode-only"]["wall_ms"]
+    assert "| s | `indexer+topk:^Cijk_=router` | decode-only | 1 | 4.00 | 0.6000 |" in "\n".join(
+        kc.rebook_markdown({"s": moves}))
+
+
+def test_symbol_sums_and_rank_work():
+    """--symbol-sum NAME=REGEX: matching kernels by part per step type with their share of the wall (SYMBOL_SUM_RULE);
+    --rank-work: the largest DP rank's prefill tokens over the mean per window, from a trace's per-agent shape or a
+    TokenSpeed window's logged rounds (RANK_WORK_RULE)."""
+    syms = [dict(step_type="decode-only", part="dense projections", kernel="Cijk_wo_a", dispatches=400, total_ms=20.0,
+                 us_per_dispatch=50.0),
+            dict(step_type="decode-only", part="router", kernel="Cijk_gate", dispatches=400, total_ms=6.0,
+                 us_per_dispatch=15.0),
+            dict(step_type="decode-only", part="dense projections", kernel="gluon_mm", dispatches=100, total_ms=9.0,
+                 us_per_dispatch=90.0)]
+    res = _steps_side((10, 40.0, 0.0, {"dense projections": 29.0, "router": 6.0}), (1, 500.0, 0.0, {}),
+                      {"decode-only": 70}, 1000.0, symbols=syms)
+    ss = kc.symbol_sums([("ts", res)], [("hipBLASLt", "^Cijk_")])["ts"]["hipBLASLt"]["decode-only"]
+    assert ss["ms"] == pytest.approx(2.6) and ss["dispatches"] == pytest.approx(80.0)
+    assert ss["parts"]["router"]["ms"] == pytest.approx(0.6) and ss["share"] == pytest.approx(2.6 / 40.0)
+    assert "**all parts**" in "\n".join(kc.symbol_sums_markdown({"ts": {"hipBLASLt": {"decode-only": ss}}}))
+    vwin = lambda agent, tok: {"window_index": 0, "agent": agent,
+                               "by_type": {"prefill-carrying": {"steps": 2, "shape": {"prefill_tokens": {"sum": tok}}}}}
+    v = {"windows": [vwin("Agent 2", 60000.0), vwin("Agent 3", 20000.0)]}
+    rw = kc.rank_work(v)
+    assert rw["pooled_ratio"] == pytest.approx(1.5) and rw["source"] == "trace shape"
+    t = {"windows": [{"window_index": 0, "agent": "Agent 2", "rounds": {"0": {"prefill_tokens_est": 30.0},
+                                                                         "1": {"prefill_tokens_est": 10.0}}},
+                     {"window_index": 0, "agent": "Agent 3", "rounds": {"0": {"prefill_tokens_est": 99.0},
+                                                                         "1": {"prefill_tokens_est": 1.0}}}]}
+    rt = kc.rank_work(t)  # the first agent's record of a window
+    assert rt["windows"][0]["ratio"] == pytest.approx(1.5) and rt["source"] == "log rounds"
+    assert "| v | 0 | 60000, 20000 | 1.500 |" in "\n".join(kc.rank_work_markdown({"v": rw}))

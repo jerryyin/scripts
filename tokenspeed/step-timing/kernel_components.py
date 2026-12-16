@@ -4525,7 +4525,8 @@ def decompose_gap_markdown(dg):
     return L
 
 
-def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only", "prefill-carrying")):
+def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only", "prefill-carrying"), rows_fit=None,
+                  prefill="log"):
     """sides: [(label, --trace-json result)], the first the reference REF. Per part (merged by groups; "(idle)" is the
     steps' host gaps; OVERLAP_ROW minus the kernels' overlap on concurrent streams, so the rows add up to the wall) and
     step type of each side: GPU ms per rank-step. For every later side X and its step type t:
@@ -4534,7 +4535,14 @@ def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only",
     weighted excess share = sum over t of shares[t] x excess_t / X's wall per t step (shares: the step kinds' shares of
     X's rank time, e.g. from e2e_decompose.py --step-kinds of an untraced hour). floors: {type: {part: floor ms per
     rank-step}} (decode_floor.py --out-json). Rows ranked by the last side's weighted excess share; the last side's
-    change against the one before it per type."""
+    change against the one before it per type.
+
+    rows_fit (LABEL_A, LABEL_B), two sides of one engine at different decode requests per decode-only rank-step
+    (--steps-rows-fit; STEPS_ROWS_FIT_RULE): REF's decode cost of a part at r requests is the line through A's and B's
+    (requests, decode-only ms) instead of REF's ms per request x r, in both step types' REF-equivalent ms.
+    prefill "trace" (--steps-prefill trace; STEPS_PREFILL_RULE): a side's computed prefill tokens per step of a type,
+    and so REF's prefill share per token, come from the trace's derived prefill_tokens shape of that type when it covers
+    at least 90 % of the type's steps (else the attribution's, as with "log", the default)."""
     groups = groups or {}
     member = {p: g for g, ps in groups.items() for p in ps}
 
@@ -4546,14 +4554,17 @@ def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only",
     data = []
     for label, res in sides:
         w = step_work(res)
-        per = {t: grouped(dict(v["parts"], **{"(idle)": v["idle_ms"], OVERLAP_ROW: -v["overlap_ms"]})) for t, v in w.items()}
         at = attribution_with_overlap(res["aggregate"]) or {}
-        pre_cost = grouped({r["part"]: r["prefill_share_ms"] for r in at.get("rows", [])})
         pre_tok = at.get("prefill_tokens") or 0.0
+        if prefill == "trace":
+            pre_tok = _steps_trace_prefill(res, w, pre_tok)
+        per = {t: grouped(dict(v["parts"], **{"(idle)": v["idle_ms"], OVERLAP_ROW: -v["overlap_ms"]})) for t, v in w.items()}
+        pre_cost = grouped({r["part"]: r["prefill_share_ms"] for r in at.get("rows", [])})
         data.append(dict(label=label, work=w, per=per, pre_cost={p: v / pre_tok for p, v in pre_cost.items()} if pre_tok else {}))
     ref = data[0]
     rd = ref["work"].get("decode-only")
     dec_cost = {p: v / rd["decode_requests"] for p, v in ref["per"]["decode-only"].items()} if rd and rd["decode_requests"] else {}
+    line = _steps_rows_line(data, rows_fit) if rows_fit else None
     names = list(dict.fromkeys(p for d in data for t in d["per"] for p in d["per"][t]))
     fl = {t: grouped(f) for t, f in (floors or {}).items()}
     rows = []
@@ -4565,7 +4576,9 @@ def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only",
                 continue
             for t, e in s.items():
                 wk = d["work"][t]
-                e["ref_equiv_ms"] = dec_cost.get(p, 0.0) * wk["decode_requests"] + ref["pre_cost"].get(p, 0.0) * wk["prefill_tokens"]
+                dec_ms = (line[p](wk["decode_requests"]) if p in line else 0.0) if line is not None \
+                    else dec_cost.get(p, 0.0) * wk["decode_requests"]
+                e["ref_equiv_ms"] = dec_ms + ref["pre_cost"].get(p, 0.0) * wk["prefill_tokens"]
                 e["excess_ms"] = e["ms"] - e["ref_equiv_ms"]
             s["weighted_excess_share"] = type_weighted_share(shares, {t: (e["excess_ms"], d["work"][t]["wall_ms"])
                                                                       for t, e in s.items()})
@@ -4578,9 +4591,228 @@ def compare_steps(sides, shares, groups=None, floors=None, types=("decode-only",
         rows.append(row)
     last = data[-1]["label"]
     rows.sort(key=lambda r: -r["sides"][last]["weighted_excess_share"])
-    return dict(reference=ref["label"], engine=last, shares=shares, types=list(types), rows=rows,
-                work={d["label"]: d["work"] for d in data},
-                ref_decode_ms_per_request=dec_cost, ref_prefill_ms_per_token=ref["pre_cost"])
+    out = dict(reference=ref["label"], engine=last, shares=shares, types=list(types), rows=rows,
+               work={d["label"]: d["work"] for d in data},
+               ref_decode_ms_per_request=dec_cost, ref_prefill_ms_per_token=ref["pre_cost"])
+    if rows_fit:
+        out["rows_fit"] = dict(sides=list(rows_fit), lines={p: dict(a=f.a, slope=f.slope) for p, f in line.items()})
+    if prefill != "log":
+        out["prefill_source"] = prefill
+    return out
+
+
+STEPS_ROWS_FIT_RULE = (
+    "--steps-rows-fit A,B (with --compare-steps): the reference engine's decode cost of a part at r decode requests per "
+    "rank-step is the straight line through sides A's and B's (decode requests per decode-only rank-step, the part's "
+    "GPU ms per decode-only rank-step), two traces of that engine at different rows; it replaces the reference's ms per "
+    "request x r in every later side's reference-equivalent ms of both step types, so a decode-only excess is the side's "
+    "part ms minus the reference engine's at the side's own rows (equal rows)")
+STEPS_PREFILL_RULE = (
+    "--steps-prefill trace (with --compare-steps): a side's computed prefill tokens per rank-step of a step type, and the "
+    "tokens its prefill share is divided by, are the trace's derived prefill_tokens shape of that type (the parts file's "
+    "step_shape_derived: vLLM's query tokens less 6 a decode request), its mean over the steps that have it, where at "
+    "least 90 % of the type's steps have it (the prefill share's divisor: that mean x the type's steps); a side without "
+    "the shape (TokenSpeed: the server log's Mix lines) keeps the attribution's tokens (log, the default)")
+
+
+class _RowsLine:
+    """One part's line ms = a + slope x (r - r_a) through two sides' decode-only (rows, ms)."""
+
+    def __init__(self, ra, ma, rb, mb):
+        self.ra, self.a = ra, ma
+        self.slope = (ma - mb) / (ra - rb)
+
+    def __call__(self, r):
+        return self.a + self.slope * (r - self.ra)
+
+
+def _steps_rows_line(data, rows_fit):
+    """--steps-rows-fit: {part: _RowsLine} from the two named sides' decode-only work and part ms."""
+    by = {d["label"]: d for d in data}
+    if len(rows_fit) != 2 or any(x not in by for x in rows_fit):
+        raise ValueError(f"--steps-rows-fit {','.join(rows_fit)}: two --compare-traces labels")
+    fa, fb = (by[x] for x in rows_fit)
+    wa, wb = fa["work"].get("decode-only"), fb["work"].get("decode-only")
+    if not wa or not wb or wa["decode_requests"] == wb["decode_requests"]:
+        raise ValueError(f"--steps-rows-fit {','.join(rows_fit)}: two sides of different decode requests per decode-only step")
+    parts = set(fa["per"]["decode-only"]) | set(fb["per"]["decode-only"])
+    return {p: _RowsLine(wa["decode_requests"], fa["per"]["decode-only"].get(p, 0.0), wb["decode_requests"],
+                         fb["per"]["decode-only"].get(p, 0.0)) for p in parts}
+
+
+def _steps_trace_prefill(res, work, log_tokens):
+    """--steps-prefill trace: set each step type's prefill_tokens per rank-step in work (step_work) from the trace's
+    prefill_tokens shape where it covers at least 90 % of the type's steps, and return the prefill-carrying steps'
+    tokens (the attribution's prefill share's divisor); log_tokens when the trace has no such shape."""
+    out = None
+    for t, b in res["aggregate"]["by_type"].items():
+        sh = (b.get("shape") or {}).get("prefill_tokens") or {}
+        if t in work and t != "decode-only" and sh.get("steps") and sh["steps"] >= 0.9 * b["steps"] and sh.get("sum"):
+            work[t]["prefill_tokens"] = sh["sum"] / sh["steps"]
+            work[t]["prefill_tokens_source"] = "trace"
+            if t == "prefill-carrying":
+                out = work[t]["prefill_tokens"] * b["steps"]
+    return log_tokens if out is None else out
+
+
+REBOOK_RULE = (
+    "--rebook FROM:REGEX=TO (repeatable, with --compare-traces): on every side, before any comparison, the aggregate's "
+    "and each window's listed kernels of part FROM whose symbol REGEX searches move to part TO: their GPU ms leave FROM "
+    "and join TO per step type (kernels below a window's kernel list stay where the parts file booked them), and the "
+    "saved decode/prefill attribution is recomputed from the moved parts on the same work (trace_attribution); wall, "
+    "busy, idle and concurrent overlap do not change. It changes no parts file: a booking the baseline-verdict gate "
+    "keeps stays as it is, and a comparison states where it moved time")
+
+
+def rebook_side(res, rules):
+    """--rebook: a copy of one --trace-json result with rules [(from_part, regex, to_part)] applied (REBOOK_RULE), and
+    the moves [{rule, step_type, kernels, dispatches, ms, steps}] of its aggregate."""
+    import copy
+    res = copy.deepcopy(res)
+    ag = res["aggregate"]
+    moves = []
+
+    def move(by_type, symbols_of, record):
+        for i, (src, rx, dst) in enumerate(rules):
+            pat = re.compile(rx)
+            for t, b in by_type.items():
+                moved = disp = 0.0
+                names = []
+                for sym in symbols_of(t):
+                    if sym["part"] != src or not pat.search(sym["kernel"]):
+                        continue
+                    sym["part"] = dst
+                    moved += sym["total_ms"]
+                    disp += sym["dispatches"]
+                    names.append(sym["kernel"])
+                if not names:
+                    continue
+                b["parts"][src] = b["parts"].get(src, 0.0) - moved
+                b["parts"][dst] = b["parts"].get(dst, 0.0) + moved
+                if record:
+                    moves.append(dict(rule=f"{src}:{rx}={dst}", step_type=t, kernels=len(names), dispatches=disp, ms=moved,
+                                      steps=b["steps"]))
+    move(ag["by_type"], lambda t: [x for x in ag.get("symbols", []) if x["step_type"] == t], True)
+    for w in res.get("windows", []):
+        move(w.get("by_type", {}), lambda t, w=w: (w.get("symbols") or {}).get(t, []), False)
+    at = ag.get("attribution")
+    if at and moves:
+        new = trace_attribution(ag, prefill_tokens=at.get("prefill_tokens"), output_tokens=at.get("output_tokens"))
+        if new:
+            ag["attribution"] = dict(at, rows=new["rows"])
+    return res, moves
+
+
+def rebook_markdown(moves_by_side):
+    L = ["| side | rule | step type | kernels | dispatches per rank-step | ms per rank-step moved |", "|---|---|---|---|---|---|"]
+    for lab, moves in moves_by_side.items():
+        for m in moves:
+            n = m["steps"] or 1
+            L.append(f"| {lab} | `{m['rule']}` | {m['step_type']} | {m['kernels']} | {m['dispatches'] / n:.2f} | "
+                     f"{m['ms'] / n:.4f} |")
+    return L
+
+
+SYMBOL_SUM_RULE = (
+    "--symbol-sum NAME=REGEX (repeatable, with --compare-traces): per side and step type, the aggregate's listed "
+    "kernels whose symbol REGEX searches (e.g. hipBLASLt's Cijk_), by the part they are booked to (after --rebook): "
+    "dispatches and GPU ms per rank-step, and their sum's share of the step type's wall per rank-step; kernels below a "
+    "window's kernel list are not counted, so a sum is a lower bound")
+
+
+def symbol_sums(sides, sums):
+    """--symbol-sum: {label: {name: {step_type: {parts: {part: {dispatches, ms}}, ms, dispatches, wall_ms, share}}}}
+    (SYMBOL_SUM_RULE); sides [(label, --trace-json result)], sums [(name, regex)]."""
+    out = {}
+    for lab, res in sides:
+        ag = res["aggregate"]
+        o = out[lab] = {}
+        for name, rx in sums:
+            pat = re.compile(rx)
+            o[name] = {}
+            for t, b in ag["by_type"].items():
+                n = b["steps"]
+                if not n:
+                    continue
+                parts = defaultdict(lambda: dict(dispatches=0.0, ms=0.0))
+                for sym in ag.get("symbols", []):
+                    if sym["step_type"] == t and pat.search(sym["kernel"]):
+                        parts[sym["part"]]["dispatches"] += sym["dispatches"] / n
+                        parts[sym["part"]]["ms"] += sym["total_ms"] / n
+                ms = sum(v["ms"] for v in parts.values())
+                o[name][t] = dict(parts=dict(parts), ms=ms, dispatches=sum(v["dispatches"] for v in parts.values()),
+                                  wall_ms=b["wall_ms"] / n, share=ms / (b["wall_ms"] / n) if b["wall_ms"] else None)
+    return out
+
+
+def symbol_sums_markdown(ss):
+    L = ["| side | kernels | step type | part | dispatches per rank-step | ms per rank-step | share of the step's wall |",
+         "|---|---|---|---|---|---|---|"]
+    for lab, by in ss.items():
+        for name, types in by.items():
+            for t, v in types.items():
+                for p, x in sorted(v["parts"].items(), key=lambda kv: -kv[1]["ms"]):
+                    L.append(f"| {lab} | {name} | {t} | {p} | {x['dispatches']:.2f} | {x['ms']:.4f} | "
+                             f"{100 * x['ms'] / v['wall_ms']:.2f} % |")
+                L.append(f"| {lab} | {name} | {t} | **all parts** | {v['dispatches']:.2f} | **{v['ms']:.4f}** | "
+                         f"**{100 * (v['share'] or 0):.2f} %** (wall {v['wall_ms']:.2f} ms) |")
+    return L
+
+
+RANK_WORK_RULE = (
+    "--rank-work (with --compare-traces): each side's computed prefill tokens per DP rank in every trace window, over "
+    "the window's prefill-carrying steps: vLLM's from each agent's derived prefill_tokens shape (one agent a rank), "
+    "TokenSpeed's from the window's logged rounds per DP rank (prefill_tokens_est, the server log's Prefill/Mix lines); "
+    "per window the largest rank's tokens over the ranks' mean, and pooled sum of the windows' largest / sum of their "
+    "means. A window sums several steps, so its ratio is at most a step's mean largest-over-mean ratio (the ranks' "
+    "excess partly averages out across steps): read two engines' window ratios against each other, not against a "
+    "per-step figure")
+
+
+def rank_work(res, step_type="prefill-carrying"):
+    """--rank-work: {windows: [{window, ranks: {rank: tokens}, max, mean, ratio}], pooled_ratio, ...} (RANK_WORK_RULE)."""
+    per = {}
+    for w in res.get("windows", []):
+        wi = w.get("window_index")
+        rounds = w.get("rounds")
+        if rounds:
+            if wi not in per:
+                per[wi] = {str(k): float(v.get("prefill_tokens_est") or 0.0) for k, v in rounds.items()}
+            continue
+        b = (w.get("by_type") or {}).get(step_type) or {}
+        sh = (b.get("shape") or {}).get("prefill_tokens") or {}
+        if b.get("steps"):
+            per.setdefault(wi, {})[w["agent"]] = float(sh.get("sum") or 0.0)
+    rows = []
+    for wi in sorted(per, key=lambda x: (x is None, x)):
+        r = per[wi]
+        if len(r) < 2:
+            continue
+        mean = sum(r.values()) / len(r)
+        if mean <= 0:
+            continue
+        rows.append(dict(window=wi, ranks=r, max=max(r.values()), mean=mean, ratio=max(r.values()) / mean))
+    smax, smean = sum(x["max"] for x in rows), sum(x["mean"] for x in rows)
+    ratios = [x["ratio"] for x in rows]
+    return dict(windows=rows, pooled_ratio=smax / smean if smean else None,
+                mean_window_ratio=statistics.mean(ratios) if ratios else None,
+                min_window_ratio=min(ratios) if ratios else None, max_window_ratio=max(ratios) if ratios else None,
+                source="log rounds" if any(w.get("rounds") for w in res.get("windows", [])) else "trace shape")
+
+
+def rank_work_markdown(rw_by_side):
+    L = ["| side | source | windows | pooled sum of largest / sum of mean | mean window ratio | min | max |",
+         "|---|---|---|---|---|---|---|"]
+    f = _dash
+    for lab, rw in rw_by_side.items():
+        L.append(f"| {lab} | {rw['source']} | {len(rw['windows'])} | {f(rw['pooled_ratio'], 3)} | "
+                 f"{f(rw['mean_window_ratio'], 3)} | {f(rw['min_window_ratio'], 3)} | {f(rw['max_window_ratio'], 3)} |")
+    L += ["", "| side | window | ranks' prefill tokens (largest first) | largest / mean |", "|---|---|---|---|"]
+    for lab, rw in rw_by_side.items():
+        for x in rw["windows"]:
+            toks = ", ".join(f"{v:.0f}" for v in sorted(x["ranks"].values(), reverse=True))
+            L.append(f"| {lab} | {x['window']} | {toks} | {x['ratio']:.3f} |")
+    return L
 
 
 def compare_steps_markdown(cs):
@@ -4595,9 +4827,12 @@ def compare_steps_markdown(cs):
             L.append(f"| {lab} | {t} | {v['steps']} | {v['wall_ms']:.2f} | {v['idle_ms']:.2f} | {v['overlap_ms']:.2f} | "
                      f"{v['decode_requests']:.1f} "
                      f"({v['decode_requests_source']}) | {v['prefill_tokens']:.0f} |")
+    dec = (f"the line through {' and '.join(cs['rows_fit']['sides'])}'s decode-only ms at the side's decode requests "
+           f"(--steps-rows-fit)") if cs.get("rows_fit") else f"{ref}'s decode-only ms per decode request x decode requests"
     L += ["", f"ms per rank-step (D decode-only, P prefill-carrying: a TokenSpeed Mix round); excess = side - {ref}'s cost at "
-          f"the side's work per step ({ref}'s decode-only ms per decode request x decode requests + its prefill share "
-          f"per computed prefill token x prefill tokens); weighted share = sum over types of share x excess / wall per "
+          f"the side's work per step ({dec} + its prefill share "
+          f"per computed prefill token x prefill tokens{' (trace-derived where the trace has them)' if cs.get('prefill_source') == 'trace' else ''}); "
+          f"weighted share = sum over types of share x excess / wall per "
           f"step, shares {json.dumps(cs['shares'])}", ""]
     hdr = ["rank", "part"] + [f"{l} {short.get(t, t)} ms" for l in labels for t in types] \
         + [f"floor {short.get(t, t)} ms" for t in types] \
@@ -5840,6 +6075,21 @@ def main():
                     "per part per decode-only and prefill-carrying step, each later side's excess over the first's cost "
                     "at its own work per step, and that excess as a share of its rank time weighted by these step-type "
                     "shares (e.g. decode-only=0.2937,prefill-carrying=0.7028 from e2e_decompose.py --step-kinds)")
+    ap.add_argument("--steps-rows-fit", metavar="LABEL_A,LABEL_B",
+                    help="--compare-steps: the reference engine's decode cost per part at a side's decode requests from "
+                    "the line through these two sides' decode-only steps (STEPS_ROWS_FIT_RULE), not per request")
+    ap.add_argument("--steps-prefill", choices=("log", "trace"), default="log",
+                    help="--compare-steps: computed prefill tokens per step from the attribution (log, default) or the "
+                    "trace's derived prefill_tokens shape where it has one (trace; STEPS_PREFILL_RULE)")
+    ap.add_argument("--rebook", action="append", default=[], metavar="FROM:REGEX=TO",
+                    help="--compare-traces: move every side's kernels of part FROM whose symbol REGEX searches to part "
+                    "TO before comparing (repeatable; REBOOK_RULE); no parts file changes")
+    ap.add_argument("--symbol-sum", action="append", default=[], metavar="NAME=REGEX",
+                    help="--compare-traces: per side and step type the kernels REGEX searches by part, ms per rank-step "
+                    "and share of the wall (repeatable; SYMBOL_SUM_RULE)")
+    ap.add_argument("--rank-work", action="store_true",
+                    help="--compare-traces: each side's computed prefill tokens per DP rank per trace window and the "
+                    "largest rank over the mean (RANK_WORK_RULE)")
     ap.add_argument("--step-floor", action="append", default=[], metavar="TYPE=FLOOR_JSON",
                     help="--compare-steps: decode_floor.py --out-json of the last side's step of TYPE (floor ms per "
                     "rank-step beside it; repeatable)")
@@ -6060,6 +6310,19 @@ def main():
     if a.compare_traces:
         sides = [(x.split("=", 1)[0], json.load(open(x.split("=", 1)[1]))) for x in a.compare_traces]
         groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
+        moves = {}
+        if a.rebook:
+            rules = []
+            for x in a.rebook:
+                m = re.fullmatch(r"(.+?):(.+)=([^=]+)", x)
+                if not m:
+                    ap.error(f"--rebook {x}: FROM:REGEX=TO")
+                rules.append(m.groups())
+            rebooked = []
+            for lab, res in sides:
+                res, moves[lab] = rebook_side(res, rules)
+                rebooked.append((lab, res))
+            sides = rebooked
         fd = floor_per_1k(*a.floor_decode.rsplit(":", 1)[:1], float(a.floor_decode.rsplit(":", 1)[1])) if a.floor_decode else None
         fp = floor_per_1k(*a.floor_prefill.rsplit(":", 1)[:1], float(a.floor_prefill.rsplit(":", 1)[1])) if a.floor_prefill else None
         accs = {x.split("=", 1)[0]: float(x.split("=", 1)[1]) for x in a.acceptance}
@@ -6071,6 +6334,17 @@ def main():
             work = {s_[0]: dict(mode=a.compare_work, acceptance=accs.get(s_[0]), prefill=a.compare_prefill) for s_ in sides}
         cmp = compare_traces(sides, groups, fd, fp, work=work)
         out = compare_markdown(cmp)
+        if a.rebook:
+            cmp["rebook"] = moves
+            out += ["", "## kernels moved between parts before comparing (rebook)", ""] + rebook_markdown(moves)
+        if a.symbol_sum:
+            cmp["symbol_sums"] = symbol_sums(sides, [tuple(x.split("=", 1)) for x in a.symbol_sum])
+            out += ["", "## kernels by symbol pattern, per part and step type (symbol_sums)", ""] \
+                + symbol_sums_markdown(cmp["symbol_sums"])
+        if a.rank_work:
+            cmp["rank_work"] = {lab: rank_work(res) for lab, res in sides}
+            out += ["", "## computed prefill tokens per DP rank per trace window (rank_work)", ""] \
+                + rank_work_markdown(cmp["rank_work"])
         if a.role and not a.part_roles:
             ap.error("--role needs --part-roles")
         if a.part_roles:
@@ -6105,7 +6379,10 @@ def main():
         if a.compare_steps:
             shares = type_shares(a.compare_steps)
             floors = {x.split("=", 1)[0]: step_floor(x.split("=", 1)[1]) for x in a.step_floor}
-            cmp["steps"] = compare_steps(sides, shares, groups, floors)
+            fit = tuple(a.steps_rows_fit.split(",")) if a.steps_rows_fit else None
+            if fit is not None and len(fit) != 2:
+                ap.error("--steps-rows-fit takes two side labels, LABEL_A,LABEL_B")
+            cmp["steps"] = compare_steps(sides, shares, groups, floors, rows_fit=fit, prefill=a.steps_prefill)
             out += ["", "## per rank-step by step type (compare_steps)", ""] + compare_steps_markdown(cmp["steps"])
         if a.decompose_gap:
             fit = tuple(a.gap_rows_fit.split(",")) if a.gap_rows_fit else None
