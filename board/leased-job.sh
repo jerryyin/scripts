@@ -67,7 +67,8 @@
 #                        the stop is dropped), checked each second for the start; then, once
 #                        gpu-lease has exited, one `=== <UTC> ended: gpu-job.sh started <lock_acquired_utc>` or
 #                        `=== <UTC> ended: gpu-lease exited <rc> before gpu-job.sh started` line
-# Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, or when
+# Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, when the command (past
+# leading `env VAR=V` and `timeout ... DURATION` words) is no executable file or command, or when
 # HIP_VISIBLE_DEVICES or a GPU_LEASE_SETS set is not a comma list such as 0,1,2,3: gpu-lease takes a range
 # but HIP does not, or GPU_LEASE_WAIT_STATUS_EVERY_S is not whole seconds).
 set -euo pipefail
@@ -106,6 +107,20 @@ else
     lock=(); lock_label="no lock"
 fi
 lease_name=${GPU_LEASE_NAME:-$(basename "$(dirname "$rec")")-$(basename "$rec")}
+# The command must be able to run before any lease is requested: a grant to a command that cannot start ends at once
+# and costs its wait (a driver without its execute bit, run through `timeout`). Leading `env VAR=V` words and a
+# `timeout [-OPTION...] DURATION` are looked through to the program they run.
+prog=("$@"); i=0
+if [ "${prog[0]}" = env ]; then i=1; while [ "$i" -lt "${#prog[@]}" ] && [[ "${prog[$i]}" == *=* ]]; do i=$((i + 1)); done; fi
+if [ "${prog[$i]:-}" = timeout ]; then
+    i=$((i + 1)); while [[ "${prog[$i]:-}" == -* ]]; do i=$((i + 1)); done; i=$((i + 1))
+fi
+run=${prog[$i]:-}
+if [[ "$run" == */* ]]; then
+    [ -f "$run" ] && [ -x "$run" ] || { echo "leased-job.sh: $run is not an executable file; no lease requested" >&2; exit 2; }
+elif [ -n "$run" ]; then
+    command -v -- "$run" > /dev/null || { echo "leased-job.sh: $run is not a command here; no lease requested" >&2; exit 2; }
+fi
 if [ -n "${GPU_LEASE_SOLE:-}" ]; then
     exec {sole_fd}>>"$GPU_LEASE_SOLE"
     flock -n "$sole_fd" || { echo "leased-job.sh: another job holds GPU_LEASE_SOLE $GPU_LEASE_SOLE (waiting for or holding its lease); one at a time" >&2; exit 2; }

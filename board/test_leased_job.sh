@@ -164,4 +164,17 @@ grep -q 'another job holds GPU_LEASE_SOLE' "$t/errs8b" || fail "S8 refusal: $(ca
 wait "$first" || fail "S8 first job: $(cat "$t/errs8a")"
 GPU_LEASE_SOLE=$t/sole "$here/leased-job.sh" "$t/recs8c" true 2> "$t/errs8c" || fail "S8 a later job: $(cat "$t/errs8c")"
 
+# S9. a command that cannot run is refused before any lease request, also through timeout
+: > "$t/lease.log"; printf '#!/bin/sh\necho ran\n' > "$t/noexec.sh"
+for argv in "$t/noexec.sh" "timeout -k 5 60 $t/noexec.sh" "env A=1 no-such-command-here"; do
+  rc=0
+  # shellcheck disable=SC2086
+  "$here/leased-job.sh" "$t/recs9" $argv 2> "$t/errs9" || rc=$?
+  [ "$rc" -eq 2 ] || fail "S9 '$argv' exit status $rc, expected 2"
+  grep -q 'no lease requested' "$t/errs9" || fail "S9 '$argv' refusal: $(cat "$t/errs9")"
+done
+[ ! -s "$t/lease.log" ] || fail "S9 a lease was requested: $(cat "$t/lease.log")"
+chmod +x "$t/noexec.sh"
+"$here/leased-job.sh" "$t/recs9b" timeout 60 "$t/noexec.sh" > "$t/outs9b" 2> /dev/null || fail "S9 executable through timeout"
+
 echo "test_leased_job.sh: all passed"
