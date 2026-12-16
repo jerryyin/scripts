@@ -407,9 +407,10 @@ def test_load_reps_keys_repetitions_and_refuses_a_repeated_index() -> None:
 
 
 if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
+    # Several tests take pytest's tmp_path and capsys fixtures, so the file runs through pytest either way.
+    import pytest as _pytest
+
+    raise SystemExit(_pytest.main([__file__, "-q"]))
     print("ok")
 
 
