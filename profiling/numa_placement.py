@@ -17,10 +17,35 @@ kernelpagesize_kB), the share of them on cpu_node (local_page_share), and its th
 rank processes are e.g. --cmdline-regex 'tokenspeed::scheduler' (or --pgid of the server's process group). Exit 1
 when nothing matches.
 
-Both modes print Markdown, or JSON with --json; --sys-root and --proc-root (default /sys and /proc) read another
-tree, e.g. a recorded one (test_numa_placement.py reads fixtures/numa/).
+host-sample (run by board/gpu-job.sh with GPU_JOB_HOST_CPU_EVERY_S=N, not by hand): every N s while --root-pid
+lives, one JSON line appended to --out (the job's host-cpu.jsonl): a header line first (kind "header": clk_tck, the
+host nodes' cpulists, the gpus mode's GPU rows, the job's HIP_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES, the sampler's
+pid), then per sample (kind "sample"): the UTC time, dt (s since the previous sample; null on the first, a baseline),
+/proc/loadavg, the /proc/stat aggregate cpu counters (jiffies) and each host node's sum of its CPUs' counters, the
+processes outside the job's tree (every process except --root-pid's descendants and the sampler: their count, their
+CPU seconds since the previous sample, the top --top by it with pid, user, comm, cmdline and CPU s, the rest
+summed), every process of the job's tree (pid, ppid, pgid, comm, cmdline, CPU s since the previous sample) with each
+thread as [tid, comm, index into the sample's "aff" affinity lists (sched_getaffinity), the CPU it last ran on
+(/proc/PID/task/TID/stat field 39), that CPU's host node, CPU s since the previous sample], and the sampler's own
+CPU seconds (self_cpu_s) and wall seconds (sample_s) for the sample. A process or thread new since the previous
+sample counts all its CPU time; one that exits between samples is skipped (its time stays in the host counters).
+
+host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--json]: from that record (RECORD_DIR's
+host-cpu.jsonl, or the file itself) the samples whose time falls in the window: the host's busy cores (/proc/stat),
+the job's, and the other processes' (host minus the job's tree and the sampler; and the visible other processes'
+sum) as mean, p90 and max of the per-sample cores busy; the top other consumers by user and command (CPU s and mean
+cores over the window); and per server rank (a job process whose comm or cmdline matches --rank-regex, default
+"(?i)_dp(\\d+)": TokenSpeed's scheduler_dp<N>_tp0, vLLM's EngineCore_DP<N>; its group is the rank, which takes the
+job's visible GPU at that index, else that ordinal) its GPU and the GPU's NUMA node (the header's gpus rows, or
+--gpu-map a `gpus --json` record), its busy thread seconds, the share on that node (each thread's CPU time in a
+sample booked to the node of the CPU it last ran on), the CPUs it ran on, its affinity lists and its threads'
+moves between NUMA nodes from one sample to the next (migrations); and the same summed per GPU. Exit 1 when the
+window holds no sample.
+
+The gpus and procs modes print Markdown, or JSON with --json; --sys-root and --proc-root (default /sys and /proc)
+read another tree, e.g. a recorded one (test_numa_placement.py reads fixtures/numa/).
 """
-import argparse, collections, json, os, re, sys
+import argparse, collections, datetime, json, os, re, signal, sys, time
 from pathlib import Path
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "serving"))
@@ -211,6 +236,376 @@ def procs(proc_root="/proc", sys_root="/sys", pids=(), pgids=(), cmdline_regex=N
     return {"nodes": {str(n): c for n, c in nodes.items()}, "processes": out}
 
 
+def format_cpulist(cpus):
+    """{0, 1, 2, 5} -> '0-2,5'; empty -> ''."""
+    out, run = [], []
+    for c in sorted(cpus):
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+        run = [c]
+    if run:
+        out.append(f"{run[0]}-{run[-1]}" if len(run) > 1 else str(run[0]))
+    return ",".join(out)
+
+
+def _stat_fields(text):
+    """/proc/PID/stat -> (comm, fields after the comm: [0] state (field 3), [1] ppid, [2] pgrp, [11] utime,
+    [12] stime, [19] starttime, [36] processor (field 39))."""
+    head, _, rest = text.rpartition(")")
+    return head.partition("(")[2], rest.split()
+
+
+def _read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def proc_cpu_counters(proc_root):
+    """(aggregate cpu jiffies list, {cpu: jiffies list}) of PROC/stat (user nice system idle iowait irq softirq
+    steal; guest time is inside user)."""
+    agg, per = [], {}
+    for line in (_read_bytes(Path(proc_root) / "stat") or "").splitlines():
+        if not line.startswith("cpu"):
+            continue
+        name, *vals = line.split()
+        vals = [int(v) for v in vals[:8]]
+        if name == "cpu":
+            agg = vals
+        else:
+            per[int(name[3:])] = vals
+    return agg, per
+
+
+class HostSampler:
+    """The host-sample mode's state between samples (module docstring). The paths are parameters so a test runs it
+    over a fake tree; affinity is read by sched_getaffinity on the live host and from the thread's status
+    Cpus_allowed_list under any other proc root."""
+
+    def __init__(self, root_pid, proc_root="/proc", sys_root="/sys", top=50, clk_tck=None, self_pid=None):
+        self.root_pid, self.proc, self.top = root_pid, Path(proc_root), top
+        self.live = os.path.realpath(proc_root) == "/proc"
+        self.clk = clk_tck or os.sysconf("SC_CLK_TCK")
+        self.self_pid = os.getpid() if self_pid is None else self_pid
+        self.nodes = host_nodes(sys_root)
+        self.cpu_node = {c: n for n, text in self.nodes.items() for c in parse_cpulist(text)}
+        self.prev_proc, self.prev_thread, self.cmd_cache, self.users = {}, {}, {}, {}
+        self.prev_t = None
+        self.prev_self = None
+
+    def _user(self, uid):
+        if uid not in self.users:
+            try:
+                import pwd
+                self.users[uid] = pwd.getpwuid(uid).pw_name
+            except (KeyError, ImportError):
+                self.users[uid] = str(uid)
+        return self.users[uid]
+
+    def _cmd(self, key, pid):
+        if key not in self.cmd_cache:
+            self.cmd_cache[key] = ((_read_bytes(self.proc / str(pid) / "cmdline") or "").replace("\0", " ")
+                                   .strip()[:120])
+        return self.cmd_cache[key]
+
+    def _affinity(self, pid, tid):
+        if self.live:
+            try:
+                return format_cpulist(os.sched_getaffinity(tid))
+            except OSError:
+                return None
+        return _status(self.proc / str(pid) / "task" / str(tid) / "status").get("Cpus_allowed_list")
+
+    def sample(self, now_utc=None, mono=None):
+        t0 = time.monotonic()
+        c0 = os.times()
+        mono = t0 if mono is None else mono
+        first = self.prev_t is None
+        procs = {}
+        for d in os.scandir(self.proc):
+            if not d.name.isdigit():
+                continue
+            text = _read_bytes(f"{d.path}/stat")
+            if not text:
+                continue
+            comm, f = _stat_fields(text)
+            try:
+                uid = d.stat().st_uid
+            except OSError:
+                continue
+            procs[int(d.name)] = (comm, f, uid)
+        children = collections.defaultdict(list)
+        for pid, (_, f, _) in procs.items():
+            children[int(f[1])].append(pid)
+        tree, stack = set(), [self.root_pid] if self.root_pid in procs else []
+        while stack:
+            p = stack.pop()
+            if p not in tree:
+                tree.add(p)
+                stack.extend(children.get(p, ()))
+        clk = float(self.clk)
+        cur_proc, others, n_others = {}, [], 0
+        job = []
+        cur_thread, aff_index, affs = {}, {}, []
+        for pid, (comm, f, uid) in sorted(procs.items()):
+            key = (pid, f[19])
+            ticks = int(f[11]) + int(f[12])
+            cur_proc[key] = ticks
+            delta = None if first else (ticks - self.prev_proc.get(key, 0)) / clk
+            if pid == self.self_pid:
+                continue
+            if pid not in tree:
+                n_others += 1
+                if delta:
+                    others.append((delta, pid, uid, comm, key))
+                continue
+            threads = []
+            task = self.proc / str(pid) / "task"
+            try:
+                tids = sorted(int(t.name) for t in os.scandir(task) if t.name.isdigit())
+            except OSError:
+                tids = []
+            for tid in tids:
+                ttext = _read_bytes(task / str(tid) / "stat")
+                if not ttext:
+                    continue
+                tcomm, tf = _stat_fields(ttext)
+                tkey = (tid, tf[19])
+                tticks = int(tf[11]) + int(tf[12])
+                cur_thread[tkey] = tticks
+                cpu = int(tf[36]) if len(tf) > 36 else None
+                aff = self._affinity(pid, tid)
+                if aff not in aff_index:
+                    aff_index[aff] = len(affs)
+                    affs.append(aff)
+                tdelta = None if first else round((tticks - self.prev_thread.get(tkey, 0)) / clk, 2)
+                threads.append([tid, tcomm, aff_index[aff], cpu, self.cpu_node.get(cpu), tdelta])
+            job.append({"pid": pid, "ppid": int(f[1]), "pgid": int(f[2]), "comm": comm, "cmd": self._cmd(key, pid),
+                        "cpu_s": None if delta is None else round(delta, 2), "threads": threads})
+        others.sort(key=lambda o: -o[0])
+        top = [[pid, self._user(uid), comm, self._cmd(key, pid), round(dl, 2)]
+               for dl, pid, uid, comm, key in others[:self.top]]
+        rest = others[self.top:]
+        agg, per = proc_cpu_counters(self.proc)
+        node_cpu = {}
+        for c, vals in per.items():
+            n = self.cpu_node.get(c)
+            if n is not None:
+                acc = node_cpu.setdefault(str(n), [0] * len(vals))
+                for i, v in enumerate(vals):
+                    acc[i] += v
+        now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        rec = {"kind": "sample", "utc": now_utc, "dt": None if first else round(mono - self.prev_t, 3),
+               "loadavg": (_read_bytes(self.proc / "loadavg") or "").strip(), "cpu": agg, "node_cpu": node_cpu,
+               "others": {"n": n_others, "cpu_s": None if first else round(sum(o[0] for o in others), 2),
+                          "top": [] if first else top, "rest_n": 0 if first else len(rest),
+                          "rest_cpu_s": 0 if first else round(sum(o[0] for o in rest), 2)},
+               "job": {"n": len(job), "cpu_s": None if first else round(sum(p["cpu_s"] or 0 for p in job), 2),
+                       "procs": job}, "aff": affs}
+        self.prev_proc, self.prev_thread, self.prev_t = cur_proc, cur_thread, mono
+        live = {k for k in self.cmd_cache if k in cur_proc}
+        self.cmd_cache = {k: v for k, v in self.cmd_cache.items() if k in live}
+        c1 = os.times()
+        rec["self_cpu_s"] = round((c1.user - c0.user) + (c1.system - c0.system), 4)
+        rec["sample_s"] = round(time.monotonic() - t0, 4)
+        return rec
+
+    def header(self, sys_root="/sys", environ=None):
+        environ = os.environ if environ is None else environ
+        try:
+            g = gpus(sys_root, str(self.proc), environ)["gpus"]
+        except Exception as e:  # noqa: BLE001  a host without KFD still gets its CPU record
+            g = [{"error": repr(e)}]
+        return {"kind": "header", "utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ"), "clk_tck": self.clk, "root_pid": self.root_pid,
+                "sampler_pid": self.self_pid, "top": self.top, "nodes": {str(n): c for n, c in self.nodes.items()},
+                "gpus": g, "visible_devices": environ.get("HIP_VISIBLE_DEVICES") or environ.get("ROCR_VISIBLE_DEVICES")}
+
+
+def host_sample(root_pid, out, every, proc_root="/proc", sys_root="/sys", top=50):
+    """The host-sample mode's loop: header, then a sample every `every` s while root_pid lives; ends on TERM."""
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    s = HostSampler(root_pid, proc_root, sys_root, top)
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(json.dumps(s.header(sys_root), separators=(",", ":")) + "\n")
+        f.flush()
+        nxt = time.monotonic()
+        while not stop:
+            try:
+                os.kill(root_pid, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass
+            f.write(json.dumps(s.sample(), separators=(",", ":")) + "\n")
+            f.flush()
+            nxt += every
+            while not stop and time.monotonic() < nxt:
+                time.sleep(min(0.5, max(0.0, nxt - time.monotonic())))
+    return 0
+
+
+def _utc(text):
+    t = text.strip().replace("Z", "+00:00")
+    d = datetime.datetime.fromisoformat(t)
+    return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+
+def _pct(values, q):
+    v = sorted(values)
+    return v[min(len(v) - 1, int(q * len(v)))] if v else None
+
+
+def _stats(values):
+    return {"mean": round(sum(values) / len(values), 3) if values else None,
+            "p90": None if not values else round(_pct(values, 0.9), 3),
+            "max": round(max(values), 3) if values else None}
+
+
+def load_host_record(path):
+    p = Path(path)
+    p = p / "host-cpu.jsonl" if p.is_dir() else p
+    header, samples = None, []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:  # a line cut by the job's end
+            continue
+        if r.get("kind") == "header":
+            header = header or r
+        elif r.get("kind") == "sample":
+            samples.append(r)
+    return header or {}, samples
+
+
+def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
+    """The host-window mode's record (module docstring)."""
+    header, samples = load_host_record(record)
+    lo, hi = _utc(start), _utc(end)
+    prev, rows = None, []
+    for s in samples:  # a sample's deltas cover (previous sample, this one]: busy jiffies need the previous one
+        if prev is not None and s.get("dt") and lo < _utc(s["utc"]) <= hi:
+            rows.append((prev, s))
+        prev = s
+    clk = float(header.get("clk_tck") or 100)
+    gpu_rows = (gpu_map or {}).get("gpus") if gpu_map else header.get("gpus") or []
+    gpu_node = {g["ordinal"]: g.get("numa_node") for g in gpu_rows if "ordinal" in g}
+    visible = [int(x) for x in (header.get("visible_devices") or "").split(",") if x.strip().isdigit()]
+    busy = lambda v: sum(v) - v[3] - (v[4] if len(v) > 4 else 0)
+    host_c, job_c, other_c, vis_c = [], [], [], []
+    by_cmd = collections.defaultdict(float)
+    rx = re.compile(rank_regex)
+    ranks = {}
+    last_node = {}
+    for a, b in rows:
+        dt = b["dt"]
+        host_s = (busy(b["cpu"]) - busy(a["cpu"])) / clk
+        job_s = b["job"]["cpu_s"] or 0.0
+        self_s = b.get("self_cpu_s") or 0.0
+        host_c.append(host_s / dt)
+        job_c.append(job_s / dt)
+        other_c.append(max(0.0, host_s - job_s - self_s) / dt)
+        vis_c.append((b["others"]["cpu_s"] or 0.0) / dt)
+        for pid, user, comm, cmd, cpu_s in b["others"]["top"]:
+            by_cmd[(user, comm, cmd[:60])] += cpu_s
+        by_cmd[("(rest)", "", "")] += b["others"].get("rest_cpu_s") or 0.0
+        for p in a["job"]["procs"]:  # a thread's node at the window's first sample counts for its first move
+            for th in p["threads"]:
+                if th[4] is not None:
+                    last_node.setdefault((p["pid"], th[0]), th[4])
+        for p in b["job"]["procs"]:
+            m = rx.search(p["comm"]) or rx.search(p["cmd"])
+            if not m:
+                continue
+            rank = int(m.group(1))
+            r = ranks.setdefault(rank, {"rank": rank, "pids": set(), "busy_s": 0.0, "by_node": collections.Counter(),
+                                        "cpus": set(), "affinity": set(), "migrations": 0, "threads": set()})
+            r["pids"].add(p["pid"])
+            for tid, tcomm, ai, cpu, node, cpu_s in p["threads"]:
+                r["threads"].add(tid)
+                r["affinity"].add(b["aff"][ai] if ai is not None and ai < len(b["aff"]) else None)
+                if cpu_s:
+                    r["busy_s"] += cpu_s
+                    r["by_node"][node] += cpu_s
+                    r["cpus"].add(cpu)
+                key = (p["pid"], tid)
+                if node is not None and last_node.get(key) not in (None, node):
+                    r["migrations"] += 1
+                if node is not None:
+                    last_node[key] = node
+    wall = sum(b["dt"] for _, b in rows)
+    top = sorted(by_cmd.items(), key=lambda kv: -kv[1])
+    out_ranks = []
+    per_gpu = {}
+    for rank in sorted(ranks):
+        r = ranks[rank]
+        gpu = visible[rank] if rank < len(visible) else rank
+        node = gpu_node.get(gpu)
+        local = r["by_node"].get(node, 0.0) if node is not None else None
+        row = {"rank": rank, "pids": sorted(r["pids"]), "gpu": gpu, "gpu_numa_node": node,
+               "threads": len(r["threads"]), "busy_thread_s": round(r["busy_s"], 2),
+               "busy_cores_mean": round(r["busy_s"] / wall, 3) if wall else None,
+               "busy_s_by_node": {str(k): round(v, 2) for k, v in sorted(r["by_node"].items(), key=lambda kv: str(kv[0]))},
+               "local_share": (round(local / r["busy_s"], 4) if local is not None and r["busy_s"] else None),
+               "cpus_ran_on": format_cpulist({c for c in r["cpus"] if c is not None}),
+               "affinity": sorted(a for a in r["affinity"] if a is not None),
+               "numa_migrations": r["migrations"]}
+        out_ranks.append(row)
+        g = per_gpu.setdefault(gpu, {"gpu": gpu, "numa_node": node, "ranks": [], "busy_thread_s": 0.0, "local_s": 0.0,
+                                     "numa_migrations": 0})
+        g["ranks"].append(rank)
+        g["busy_thread_s"] += r["busy_s"]
+        g["local_s"] += local or 0.0
+        g["numa_migrations"] += r["migrations"]
+    gpus_out = [{"gpu": g["gpu"], "numa_node": g["numa_node"], "ranks": g["ranks"],
+                 "busy_thread_s": round(g["busy_thread_s"], 2),
+                 "local_share": round(g["local_s"] / g["busy_thread_s"], 4) if g["busy_thread_s"] and
+                 g["numa_node"] is not None else None, "numa_migrations": g["numa_migrations"]}
+                for _, g in sorted(per_gpu.items())]
+    return {"record": str(record), "window": [start, end], "samples": len(rows), "seconds": round(wall, 3),
+            "cpus": sum(len(parse_cpulist(c)) for c in (header.get("nodes") or {}).values()) or None,
+            "host_busy_cores": _stats(host_c), "job_busy_cores": _stats(job_c),
+            "other_busy_cores": _stats(other_c), "other_visible_busy_cores": _stats(vis_c),
+            "sampler_cpu_s_per_sample": (round(sum(b.get("self_cpu_s") or 0 for _, b in rows) / len(rows), 4)
+                                         if rows else None),
+            "top_others": [{"user": u, "comm": c, "cmd": cmd, "cpu_s": round(v, 2),
+                            "cores_mean": round(v / wall, 3) if wall else None}
+                           for (u, c, cmd), v in top[:15] if v > 0],
+            "ranks": out_ranks, "gpus": gpus_out}
+
+
+def render_host_window(r):
+    f = lambda s: f"{s['mean']} / {s['p90']} / {s['max']}"
+    lines = [f"window {r['window'][0]} .. {r['window'][1]}: {r['samples']} samples over {r['seconds']} s, "
+             f"{r['cpus']} CPUs; sampler {r['sampler_cpu_s_per_sample']} CPU s per sample", "",
+             "| cores busy (mean / p90 / max) | |", "|---|---|",
+             f"| host (/proc/stat) | {f(r['host_busy_cores'])} |", f"| the job's tree | {f(r['job_busy_cores'])} |",
+             f"| other processes (host minus job) | {f(r['other_busy_cores'])} |",
+             f"| other processes visible here | {f(r['other_visible_busy_cores'])} |", "",
+             "| other: user | comm | command | CPU s | cores mean |", "|---|---|---|---|---|"]
+    for t in r["top_others"]:
+        lines.append(f"| {t['user']} | {t['comm']} | {t['cmd']} | {t['cpu_s']} | {t['cores_mean']} |")
+    lines += ["", "| rank | GPU | GPU node | threads | busy thread s | cores | s by node | local share | CPUs ran on "
+              "| affinity | NUMA moves |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for k in r["ranks"]:
+        lines.append(f"| {k['rank']} | {k['gpu']} | {k['gpu_numa_node']} | {k['threads']} | {k['busy_thread_s']} | "
+                     f"{k['busy_cores_mean']} | {k['busy_s_by_node']} | {k['local_share']} | {k['cpus_ran_on']} | "
+                     f"{'; '.join(k['affinity'])} | {k['numa_migrations']} |")
+    lines += ["", "| GPU | node | ranks | busy thread s | local share | NUMA moves |", "|---|---|---|---|---|---|"]
+    for g in r["gpus"]:
+        lines.append(f"| {g['gpu']} | {g['numa_node']} | {g['ranks']} | {g['busy_thread_s']} | {g['local_share']} | "
+                     f"{g['numa_migrations']} |")
+    return "\n".join(lines)
+
+
 def render_gpus(r):
     lines = ["| HIP ordinal | KFD node | gpu_id | PCI | card | numa_node | local_cpulist | is the node's |",
              "|---|---|---|---|---|---|---|---|"]
@@ -248,7 +643,30 @@ def main(argv=None):
             p.add_argument("--pid", type=int, action="append", default=[])
             p.add_argument("--pgid", type=int, action="append", default=[])
             p.add_argument("--cmdline-regex")
+    p = sub.add_parser("host-sample")
+    p.add_argument("--root-pid", type=int, required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--every", type=float, required=True)
+    p.add_argument("--top", type=int, default=50)
+    p.add_argument("--sys-root", default="/sys")
+    p.add_argument("--proc-root", default="/proc")
+    p = sub.add_parser("host-window")
+    p.add_argument("record")
+    p.add_argument("--window", nargs=2, metavar=("START_UTC", "END_UTC"), required=True)
+    p.add_argument("--rank-regex", default=r"(?i)_dp(\d+)")
+    p.add_argument("--gpu-map", help="a `gpus --json` record in place of the record header's GPU rows")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.mode == "host-sample":
+        return host_sample(a.root_pid, a.out, a.every, a.proc_root, a.sys_root, a.top)
+    if a.mode == "host-window":
+        gm = json.loads(Path(a.gpu_map).read_text()) if a.gpu_map else None
+        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm)
+        print(json.dumps(r, indent=1) if a.json else render_host_window(r))
+        if not r["samples"]:
+            print("numa_placement: no sample in the window", file=sys.stderr)
+            return 1
+        return 0
     if a.mode == "gpus":
         r = gpus(a.sys_root, a.proc_root)
         print(json.dumps(r, indent=1) if a.json else render_gpus(r))

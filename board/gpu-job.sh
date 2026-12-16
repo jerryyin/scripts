@@ -30,6 +30,17 @@
 #                        failed migrations among them; `vmstat none` without it) and
 #                        `gpu-lease status`: the other jobs on the host (ours and other tenants') and the host
 #                        memory they leave, over the whole job, not only at its ends
+#   host-cpu.jsonl       with GPU_JOB_HOST_CPU_EVERY_S=N (default 0: off, and no file), every N s while the command
+#                        runs one JSON line from profiling/numa_placement.py host-sample (its header has the format):
+#                        the UTC time, /proc/stat's aggregate and per-NUMA-node CPU counters, /proc/loadavg, every
+#                        process outside the command's process tree with its CPU seconds since the previous sample
+#                        (the top GPU_JOB_HOST_CPU_TOP, default 50, by pid, user, comm and command line; the rest
+#                        summed), and every process of the command's tree (server ranks, schedulers, the client) with
+#                        each thread's CPU affinity, the CPU it last ran on and that CPU's NUMA node, and its CPU
+#                        seconds since the previous sample; plus the sampler's own CPU time per sample. Read a
+#                        window of it with `profiling/numa_placement.py host-window <record-dir> --window START END`.
+#                        GPU_JOB_PYTHON (default python3) runs the sampler; GPU_JOB_PROC and GPU_JOB_SYS (default
+#                        /proc and /sys) are the trees it reads
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv (and, with
 #                        GPU_JOB_ROCR_VISIBLE=1, the ROCR_VISIBLE_DEVICES it runs with)
 # GPU_JOB_ROCR_VISIBLE=1 runs the command with the leased GPUs as ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
@@ -40,8 +51,8 @@
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
 # command, and the after-step still runs once it exits: times.txt then also has `signal TERM|INT`.
-# Exits with the command's status (3 when the disk check refuses, 2 on usage, GPU_JOB_LEASE_STATUS_EVERY_S
-# not whole seconds included).
+# Exits with the command's status (3 when the disk check refuses, 2 on usage, GPU_JOB_LEASE_STATUS_EVERY_S,
+# GPU_JOB_HOST_CPU_EVERY_S or GPU_JOB_HOST_CPU_TOP not whole numbers included).
 set -euo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
@@ -59,6 +70,11 @@ case "$rocr_visible" in
     *) echo "gpu-job: GPU_JOB_ROCR_VISIBLE must be 0 or 1, got '$rocr_visible'" >&2; exit 2 ;;
 esac
 case "$status_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_LEASE_STATUS_EVERY_S must be whole seconds, got '$status_every'" >&2; exit 2 ;; esac
+host_cpu_every=${GPU_JOB_HOST_CPU_EVERY_S:-0}
+host_cpu_top=${GPU_JOB_HOST_CPU_TOP:-50}
+case "$host_cpu_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_HOST_CPU_EVERY_S must be whole seconds, got '$host_cpu_every'" >&2; exit 2 ;; esac
+case "$host_cpu_top" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_HOST_CPU_TOP must be a whole number, got '$host_cpu_top'" >&2; exit 2 ;; esac
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 rec=$1; shift
 mkdir -p "$rec"
 rec=$(cd "$rec" && pwd)
@@ -171,6 +187,16 @@ if [ "$status_every" -gt 0 ]; then
     poll_lease_status </dev/null >/dev/null 2>>"$rec/lease-status-during.txt" &
     poller=$!
 fi
+sampler=
+if [ "$host_cpu_every" -gt 0 ]; then
+    # Host CPU load and the job's thread placement while the command runs: one Python process for the whole job
+    # (no fork per sample), stopped below once the command has exited; it also ends by itself when the command does.
+    "${GPU_JOB_PYTHON:-python3}" "$here/../profiling/numa_placement.py" host-sample --root-pid "$child" \
+        --every "$host_cpu_every" --top "$host_cpu_top" --out "$rec/host-cpu.jsonl" \
+        --proc-root "${GPU_JOB_PROC:-/proc}" --sys-root "${GPU_JOB_SYS:-/sys}" \
+        </dev/null >/dev/null 2>>"$rec/host-cpu.err" &
+    sampler=$!
+fi
 forward() { echo "signal $1" >> "$rec/times.txt"; kill -"$1" "$child" 2>/dev/null || true; }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
@@ -179,6 +205,7 @@ wait "$child" || rc=$?
 while kill -0 "$child" 2>/dev/null; do rc=0; wait "$child" || rc=$?; done
 trap - TERM INT
 if [ -n "$poller" ]; then kill "$poller" 2>/dev/null || true; wait "$poller" 2>/dev/null || true; fi
+if [ -n "$sampler" ]; then kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true; fi
 echo "end_utc $(stamp)" >> "$rec/times.txt"
 echo "exit_status $rc" >> "$rec/times.txt"
 snapshot after

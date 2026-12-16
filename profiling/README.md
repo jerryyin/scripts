@@ -22,7 +22,7 @@ profiling/
 ├── test_dist_timing.py   # non-GPU unit tests for its statistics and argument helpers (pytest)
 ├── stack_sample.py       # py-spy stack samples of running processes (by process group), runs of identical stacks, shares per activity
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
-├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads
+├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads; host-sample/host-window: gpu-job.sh's host CPU load and thread placement record and its reader
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
 ├── soak-rocprof.sh       # tokenspeed/tests-job.sh's TESTS_JOB_WRAP: a test run under prof.sh trace in collection windows
 ├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
@@ -176,6 +176,17 @@ profiling/
   `--pgid` of its `server.json` `process_group`, while it serves. `serving/manage_server.py`'s host-memory record
   (`gpu_numa_nodes`, each node's meminfo) is taken before the start and judges memory; this reads where the
   running processes' CPUs and pages are.
+- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--gpu-map GPUS_JSON] [--json]`
+  — reads the `host-cpu.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_HOST_CPU_EVERY_S=N` (its sampler is
+  `numa_placement.py host-sample`, started by gpu-job.sh, not by hand). Over the samples in the window: cores busy
+  (mean, p90, max of the per-sample values) for the host (`/proc/stat`), the job's process tree, the other processes
+  (host minus the job and the sampler: other tenants' processes outside this PID namespace included) and the other
+  processes visible here; the top other consumers by user and command; per server rank (a job process whose comm or
+  cmdline matches `--rank-regex`, default `(?i)_dp(\d+)`: TokenSpeed's `scheduler_dp<N>_tp0`, vLLM's
+  `EngineCore_DP<N>`; rank N drives the job's N-th visible GPU) its GPU and that GPU's NUMA node (the `gpus` rows the
+  sampler recorded at start, or `--gpu-map`), busy thread seconds by node (a thread's CPU time in a sample booked to
+  the node of the CPU it last ran on), the share on the GPU's node, the CPUs it ran on, its affinity lists and its
+  threads' moves between nodes; the same per GPU. Exit 1 when the window holds no sample.
 - `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
   and scratch usage.
 - `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process

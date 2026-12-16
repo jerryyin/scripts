@@ -6,7 +6,7 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 smi=$here/stand-ins/smi  # the amd-smi/rocm-smi stand-in, here gpu-lease too (its status prints "fake-smi status")
 export GPU_JOB_AMD_SMI=$smi GPU_JOB_ROCM_SMI=$smi GPU_JOB_DF_PATH=$t GPU_LEASE_BIN=$smi
-unset GPU_JOB_LEASE_STATUS_EVERY_S  # the default (off) unless a test sets it
+unset GPU_JOB_LEASE_STATUS_EVERY_S GPU_JOB_HOST_CPU_EVERY_S GPU_JOB_HOST_CPU_TOP  # the defaults (off) unless a test sets them
 
 # 1. the command sees core dumps disabled and its exit status is passed through
 rc=0
@@ -99,5 +99,31 @@ for bad in "HIP_VISIBLE_DEVICES= GPU_JOB_ROCR_VISIBLE=1" "HIP_VISIBLE_DEVICES=1 
     rc=0; env $bad "$here/gpu-job.sh" "$t/rec15" true 2>/dev/null || rc=$?
     [ "$rc" -eq 2 ] || fail "$bad: exit $rc, expected 2"
     [ ! -e "$t/rec15" ] || fail "$bad created the record directory"
+done
+# 7. GPU_JOB_HOST_CPU_EVERY_S=N: host-cpu.jsonl, a header and a sample every N s while the command runs, with the
+# command's tree (a busy child found by its comm) apart from the other processes; none after it ends; off by default
+rc=0; GPU_JOB_HOST_CPU_EVERY_S=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec16" \
+    bash -c 'python3 -c "import time; t = time.time()
+while time.time() - t < 2.2: pass"; exit 5' || rc=$?
+[ "$rc" -eq 5 ] || fail "with the host CPU sampler on: exit status $rc, expected 5"
+python3 - "$t/rec16/host-cpu.jsonl" <<'PYT' || fail "rec16: host-cpu.jsonl: $(head -c 600 "$t/rec16/host-cpu.jsonl")"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+assert rows[0]["kind"] == "header" and rows[0]["clk_tck"] > 0 and "nodes" in rows[0], rows[0]
+s = rows[1:]
+assert 2 <= len(s) <= 4 and all(r["kind"] == "sample" for r in s), len(s)
+assert s[0]["dt"] is None and all(r["dt"] for r in s[1:])
+busy = [p for r in s[1:] for p in r["job"]["procs"] if p["comm"] == "python3" and p["cpu_s"] >= 0.5]
+assert busy and all(len(th) == 6 for p in busy for th in p["threads"]), s
+assert all(r["others"]["n"] > 0 and r["cpu"] and r["self_cpu_s"] >= 0 for r in s)
+assert not any(p["pid"] == rows[0]["sampler_pid"] for r in s for p in r["job"]["procs"])
+PYT
+n=$(wc -l < "$t/rec16/host-cpu.jsonl"); sleep 1.5
+[ "$(wc -l < "$t/rec16/host-cpu.jsonl")" -eq "$n" ] || fail "host CPU samples went on after the command ended"
+for r in rec1 rec3 rec8 rec11; do [ ! -e "$t/$r/host-cpu.jsonl" ] && [ ! -e "$t/$r/host-cpu.err" ] || fail "$r: host CPU record without GPU_JOB_HOST_CPU_EVERY_S"; done
+for bad in GPU_JOB_HOST_CPU_EVERY_S=0.5 GPU_JOB_HOST_CPU_TOP=x; do
+    rc=0; env "$bad" "$here/gpu-job.sh" "$t/rec17" true 2>/dev/null || rc=$?
+    [ "$rc" -eq 2 ] || fail "$bad: exit $rc, expected 2"
+    [ ! -e "$t/rec17" ] || fail "$bad created the record directory"
 done
 echo "test_gpu_job.sh: all passed"

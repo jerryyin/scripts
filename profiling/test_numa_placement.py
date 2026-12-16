@@ -78,3 +78,114 @@ def test_cli_markdown_json_and_no_match() -> None:
     assert none.returncode == 1 and "no process matched" in none.stderr
     bare = subprocess.run(tool + ["procs", "--proc-root", PROC], capture_output=True, text=True)
     assert bare.returncode == 2 and "--cmdline-regex" in bare.stderr
+
+
+# host-sample and host-window (board/gpu-job.sh GPU_JOB_HOST_CPU_EVERY_S) on a fake /proc built per test: a job tree
+# (root 100 -> rank dp0 200 with two threads, rank dp1 300 with one) and two other processes (400 busy, 500 idle),
+# the host nodes of fixtures/numa/sys (0: 0-63,128-191; 1: 64-127,192-255), CPUs 0 and 64 in /proc/stat.
+
+def _stat_line(pid, comm, ppid, ticks, start, cpu):
+    rest = ["S", ppid, ppid, 0, 0, 0, 0, 0, 0, 0, 0, ticks, 0, 0, 0, 20, 0, 1, 0, start] + [0] * 16 + [cpu]
+    return f"{pid} ({comm}) " + " ".join(str(x) for x in rest) + "\n"
+
+
+def _fake_proc(root, cpu_ticks, procs):
+    """procs: {pid: (comm, ppid, cmdline, {tid: (comm, ticks, cpu, Cpus_allowed_list)})}; a process's ticks are its
+    threads' sum."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "stat").write_text("cpu  {0} 0 0 {1} 0 0 0 0 0 0\ncpu0 {0} 0 0 0 0 0 0 0 0 0\ncpu64 0 0 0 {1} 0 0 0 0 0 0\n"
+                               .format(*cpu_ticks))
+    (root / "loadavg").write_text("1.00 2.00 3.00 2/900 999\n")
+    for pid, (comm, ppid, cmd, threads) in procs.items():
+        d = root / str(pid)
+        (d / "task").mkdir(parents=True, exist_ok=True)
+        (d / "stat").write_text(_stat_line(pid, comm, ppid, sum(t[1] for t in threads.values()), 7, 0))
+        (d / "cmdline").write_text(cmd.replace(" ", "\0"))
+        for tid, (tcomm, ticks, cpu, allowed) in threads.items():
+            (d / "task" / str(tid)).mkdir(exist_ok=True)
+            (d / "task" / str(tid) / "stat").write_text(_stat_line(tid, tcomm, ppid, ticks, 7 + tid, cpu))
+            (d / "task" / str(tid) / "status").write_text(f"Name:\t{tcomm}\nCpus_allowed_list:\t{allowed}\n")
+
+
+def _job(dp0_main, dp0_fwd, dp0_fwd_cpu, other):
+    n0, n1 = "0-63,128-191", "64-127,192-255"
+    return {100: ("bash", 1, "bash -c serve", {100: ("bash", 0, 0, "0-255")}),
+            200: ("tokenspeed::sch", 100, "tokenspeed::scheduler_dp0_tp0",
+                  {200: ("tokenspeed::sch", dp0_main, 0, n0), 201: ("ts-forward", dp0_fwd, dp0_fwd_cpu, "0-255")}),
+            300: ("tokenspeed::sch", 100, "tokenspeed::scheduler_dp1_tp0", {300: ("tokenspeed::sch", 50, 64, n1)}),
+            400: ("python3", 1, "python3 other.py", {400: ("python3", other, 64, "0-255")}),
+            500: ("sshd", 1, "sshd", {500: ("sshd", 3, 0, "0-255")})}
+
+
+def _samples(tmp_path):
+    proc = tmp_path / "proc"
+    s = numa_placement.HostSampler(100, str(proc), SYS, top=1, clk_tck=100, self_pid=999999)
+    out = []
+    # (dp0 main, dp0 forward, its CPU, other) ticks: 10 s apart, dp0's forward thread moves node 0 -> 1 -> 1
+    steps = [((1000, 9000), (100, 100, 0, 1000)), ((3000, 10000), (300, 600, 70, 1400)),
+             ((5000, 11000), (400, 1100, 64, 1400))]
+    for i, (cpu_ticks, job) in enumerate(steps):
+        _fake_proc(proc, cpu_ticks, _job(*job))
+        out.append(s.sample(now_utc=f"2026-12-16T19:00:{10 * i:02d}.000000Z", mono=10.0 * i))
+    head = s.header(SYS, environ={"HIP_VISIBLE_DEVICES": "2,0"})
+    return head, out
+
+
+def test_host_sample_splits_job_tree_from_other_processes(tmp_path) -> None:
+    head, (s0, s1, s2) = _samples(tmp_path)
+    assert s0["dt"] is None and s0["others"]["cpu_s"] is None and s0["job"]["cpu_s"] is None
+    assert [p["pid"] for p in s1["job"]["procs"]] == [100, 200, 300]
+    assert s1["others"] == {"n": 2, "cpu_s": 4.0, "top": [[400, s1["others"]["top"][0][1], "python3",
+                                                           "python3 other.py", 4.0]], "rest_n": 0, "rest_cpu_s": 0}
+    dp0 = s1["job"]["procs"][1]
+    assert dp0["cpu_s"] == 7.0 and dp0["cmd"] == "tokenspeed::scheduler_dp0_tp0"
+    assert [[t[0], t[1], s1["aff"][t[2]], t[3], t[4], t[5]] for t in dp0["threads"]] == [
+        [200, "tokenspeed::sch", "0-63,128-191", 0, 0, 2.0], [201, "ts-forward", "0-255", 70, 1, 5.0]]
+    assert s1["cpu"][0] == 3000 and s1["node_cpu"] == {"0": [3000, 0, 0, 0, 0, 0, 0, 0],
+                                                       "1": [0, 0, 0, 10000, 0, 0, 0, 0]}
+    assert s2["others"]["cpu_s"] == 0 and s2["others"]["top"] == []
+    assert head["visible_devices"] == "2,0" and [g["ordinal"] for g in head["gpus"]] == [0, 1, 2]
+
+
+def test_host_sample_new_and_exited_processes(tmp_path) -> None:
+    proc = tmp_path / "proc"
+    s = numa_placement.HostSampler(100, str(proc), SYS, clk_tck=100, self_pid=999999)
+    _fake_proc(proc, (0, 0), _job(100, 100, 0, 1000))
+    s.sample(now_utc="2026-12-16T19:00:00Z", mono=0.0)
+    import shutil
+    shutil.rmtree(proc / "400")  # exits
+    _fake_proc(proc, (0, 0), {600: ("late", 200, "late child", {600: ("late", 30, 64, "0-255")})})  # appears
+    r = s.sample(now_utc="2026-12-16T19:00:05Z", mono=5.0)
+    assert r["others"]["n"] == 1 and r["others"]["cpu_s"] == 0
+    late = [p for p in r["job"]["procs"] if p["pid"] == 600]
+    assert late and late[0]["cpu_s"] == 0.3  # a new process counts all its time
+
+
+def test_host_window_loads_and_placement(tmp_path) -> None:
+    head, samples = _samples(tmp_path)
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [head] + samples) + '{"kind": "sam')
+    r = numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
+    assert (r["samples"], r["seconds"], r["cpus"]) == (2, 20.0, 256)
+    # host busy: 20 s then 20 s of jiffies over 10 s -> 2 cores; job 2+5+0 and 1+5 s; others 2 - job
+    assert r["host_busy_cores"] == {"mean": 2.0, "p90": 2.0, "max": 2.0}
+    assert r["job_busy_cores"] == {"mean": 0.65, "p90": 0.7, "max": 0.7}
+    assert r["other_busy_cores"] == {"mean": 1.35, "p90": 1.4, "max": 1.4}
+    assert r["other_visible_busy_cores"] == {"mean": 0.2, "p90": 0.4, "max": 0.4}
+    assert r["top_others"][0]["comm"] == "python3" and r["top_others"][0]["cpu_s"] == 4.0
+    dp0, dp1 = r["ranks"]
+    # rank 0 takes visible GPU 2 (node 1 in the fixture): its main thread on node 0, its forward thread on node 1
+    assert (dp0["rank"], dp0["gpu"], dp0["gpu_numa_node"], dp0["busy_thread_s"]) == (0, 2, 1, 13.0)
+    assert dp0["busy_s_by_node"] == {"0": 3.0, "1": 10.0} and dp0["local_share"] == round(10 / 13, 4)
+    assert dp0["cpus_ran_on"] == "0,64,70" and dp0["numa_migrations"] == 1
+    assert dp0["affinity"] == ["0-255", "0-63,128-191"]
+    assert (dp1["gpu"], dp1["gpu_numa_node"], dp1["busy_thread_s"], dp1["local_share"]) == (0, 0, 0.0, None)
+    assert [(g["gpu"], g["ranks"]) for g in r["gpus"]] == [(0, [1]), (2, [0])]
+    tool = [sys.executable, str(HERE / "numa_placement.py")]
+    out = subprocess.run(tool + ["host-window", str(rec), "--window", "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z"],
+                         capture_output=True, text=True, check=True).stdout
+    assert "| other processes (host minus job) | 1.35 / 1.4 / 1.4 |" in out
+    empty = subprocess.run(tool + ["host-window", str(rec), "--window", "2026-12-17T00:00:00Z", "2026-12-17T01:00:00Z"],
+                           capture_output=True, text=True)
+    assert empty.returncode == 1 and "no sample in the window" in empty.stderr
