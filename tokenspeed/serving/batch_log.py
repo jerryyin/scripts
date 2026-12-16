@@ -234,6 +234,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py gate LOG --window START,END [--attempt 10] [--any 16] [--verify-rows N] [--budget N]
                     [--max-batch N] [--watermark 0.9] [--parts 3] [--peer-tol-ms 20] [--stall-ms 1000]
                     [--name NAME] [--json]
+       batch_log.py gate --compare [LABEL=]A.json [LABEL=]B.json [--compare ...] [--repeat X.json Y.json ...]
+                    [--ramp-parts 1] [--json]
            replays TokenSpeed's attention-DP prefill-delay gate (--prefill-attempt-interval / --prefill-any-attempt-interval,
            docs/design/prefill-delay.md; gate_rounds) over a log written with --decode-log-interval 1 and classifies
            every decode-only round (no rank extends) by cause (GATE_CAUSES): no-prefill-work, all-blocked-empty-queue (a
@@ -248,6 +250,12 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            requests (#running-req + #queue-req: the rank's sessions in a request) and of #running-req, its first chunks
            with a prefix hit and prompt tokens; and the prompt-entry rate (Mix rounds/s x prompt tokens a rank per Mix
            round = #new-token - verify rows x decode rows). Markdown tables, or the JSON with --json.
+           --compare A B (instead of LOG) compares two starts' `gate --json` results bin by bin (gate_compare: the
+           same --parts over windows of one length, the same --stall-ms): per part A minus B of the decode-only and
+           mixed round medians, and over the parts after the first --ramp-parts (default 1, the ramp after the
+           warm-up) the parts where A is longer, the mean and sd of A - B and each side's own mean and sd; --repeat X Y
+           (pooled over its pairs) the RMS of X - Y over those parts, the same set's run-to-run spread
+           (gate_repeat_rms).
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -2439,12 +2447,170 @@ def render_gate(res, name=""):
     return "\n".join(out)
 
 
+GATE_COMPARE_CLASSES = ("decode_only", "mixed")
+
+
+def gate_part_medians(res, label="gate"):
+    """The window's and each part's {"mixed", "decode_only"} round medians (ms, None without rounds) of a gate_rounds
+    result (`gate --json`); ValueError naming label when its parts carry no medians (a gate before per-part medians)."""
+    rows = [res["all"]] + list(res["parts"])
+    if any("medians_ms" not in p for p in rows):
+        raise ValueError(f"{label}: its parts carry no round medians (made by a gate without per-part medians; run "
+                         f"gate --json again)")
+    return [dict(p["medians_ms"]) for p in rows]
+
+
+def _gate_mean_sd(v):
+    m = sum(v) / len(v) if v else None
+    sd = math.sqrt(sum((x - m) ** 2 for x in v) / (len(v) - 1)) if len(v) > 1 else None
+    return m, sd
+
+
+def gate_check_bins(a, b, la, lb):
+    """ValueError unless two gate_rounds results have the same bins: as many parts, of the same length, and the same
+    --stall-ms (the medians' rule)."""
+    na, nb = len(a["parts"]), len(b["parts"])
+    if na != nb:
+        raise ValueError(f"{la} has {na} parts, {lb} {nb}: compare the same bins (the same --parts)")
+    sa, sb = a["window"][1] - a["window"][0], b["window"][1] - b["window"][0]
+    if abs(sa - sb) > 1e-6 * max(abs(sa), abs(sb), 1.0):
+        raise ValueError(f"{la}'s window is {sa:g} s, {lb}'s {sb:g} s: compare the same bins (windows of one length)")
+    if a.get("stall_ms") != b.get("stall_ms"):
+        raise ValueError(f"{la} has --stall-ms {a.get('stall_ms')}, {lb} {b.get('stall_ms')}: one medians rule")
+
+
+def gate_compare(a, b, ramp_parts=1, la="A", lb="B"):
+    """Two starts' gate results (gate_rounds, e.g. two `gate --json` over profiles of one length with one --parts and
+    --stall-ms; gate_check_bins), bin by bin: per part (and the window) each side's decode-only and mixed round
+    medians and A minus B; over the parts after the first ramp_parts (the ramp after the warm-up), per class the
+    parts where A is longer, the mean and sd (n - 1) of A - B, and each side's own mean and sd of its medians (the
+    workload's bin-to-bin pattern, which the paired difference takes out). A part without a median has no
+    difference and stays out of the summary. ValueError on bins that differ or ramp_parts outside 0..parts - 1."""
+    gate_check_bins(a, b, la, lb)
+    n = len(a["parts"])
+    if not 0 <= ramp_parts < max(n, 1):
+        raise ValueError(f"--ramp-parts {ramp_parts}: expected 0 to {max(n - 1, 0)} ({n} parts)")
+    ma, mb = gate_part_medians(a, la), gate_part_medians(b, lb)
+    span = (a["window"][1] - a["window"][0]) / max(n, 1)
+    rows = []
+    for i, (x, y) in enumerate(zip(ma, mb)):
+        row = {"part": "window" if i == 0 else f"{i}/{n}", "ramp": 0 < i <= ramp_parts,
+               "start_s": 0.0 if i == 0 else (i - 1) * span, "seconds": a["window"][1] - a["window"][0] if i == 0
+               else span}
+        for c in GATE_COMPARE_CLASSES:
+            row[c] = {"a": x[c], "b": y[c], "a_minus_b": None if x[c] is None or y[c] is None else x[c] - y[c]}
+        rows.append(row)
+    post = [r for r in rows[1:] if not r["ramp"]]
+    summary = {"parts": [r["part"] for r in post]}
+    for c in GATE_COMPARE_CLASSES:
+        d = [r[c]["a_minus_b"] for r in post if r[c]["a_minus_b"] is not None]
+        mean, sd = _gate_mean_sd(d)
+        own = {}
+        for side in ("a", "b"):
+            om, osd = _gate_mean_sd([r[c][side] for r in post if r[c][side] is not None])
+            own[side] = {"mean": om, "sd": osd}
+        summary[c] = {"n": len(d), "a_longer": sum(1 for v in d if v > 0), "mean": mean, "sd": sd, "own": own}
+    return {"a": la, "b": lb, "parts": n, "part_s": span, "stall_ms": a.get("stall_ms"), "ramp_parts": ramp_parts,
+            "rows": rows, "post_ramp": summary}
+
+
+def gate_repeat_rms(pairs, ramp_parts=1):
+    """The same set's run-to-run spread to read a gate_compare difference against: per class the RMS of X - Y over the
+    parts after the first ramp_parts, pooled over pairs [(x_res, y_res, x_label, y_label), ...] (each pair the same
+    bins, gate_check_bins); parts without a median stay out."""
+    sq = {c: [] for c in GATE_COMPARE_CLASSES}
+    for x, y, lx, ly in pairs:
+        cmp = gate_compare(x, y, ramp_parts, lx, ly)
+        for r in cmp["rows"][1:]:
+            if not r["ramp"]:
+                for c in GATE_COMPARE_CLASSES:
+                    if r[c]["a_minus_b"] is not None:
+                        sq[c].append(r[c]["a_minus_b"] ** 2)
+    out = {"pairs": [f"{lx}-{ly}" for _, _, lx, ly in pairs], "ramp_parts": ramp_parts}
+    for c in GATE_COMPARE_CLASSES:
+        out[c] = {"n": len(sq[c]), "rms": math.sqrt(sum(sq[c]) / len(sq[c])) if sq[c] else None}
+    return out
+
+
+def render_gate_compare(cmp=None, rep=None):
+    def f(v, d, sign=False):
+        return "-" if v is None else (f"{v:+.{d}f}" if sign else f"{v:.{d}f}")
+
+    out = []
+    for c in cmp or []:
+        A, B = c["a"], c["b"]
+        out.append(f"## gate compare {A} - {B}: round medians per part ({c['parts']} parts of {c['part_s']:g} s, "
+                   f"--stall-ms {c['stall_ms']:g}; the first {c['ramp_parts']} the ramp)")
+        out.append(f"| part | {A} decode-only ms | {B} decode-only ms | {A} - {B} | {A} mixed ms | {B} mixed ms | "
+                   f"{A} - {B} |")
+        out.append("|---|---|---|---|---|---|---|")
+        for r in c["rows"]:
+            d, m = r["decode_only"], r["mixed"]
+            out.append(f"| {r['part']}{' (ramp)' if r['ramp'] else ''} | {f(d['a'], 3)} | {f(d['b'], 3)} | "
+                       f"{f(d['a_minus_b'], 3, True)} | {f(m['a'], 1)} | {f(m['b'], 1)} | {f(m['a_minus_b'], 1, True)} |")
+        s = c["post_ramp"]
+        where = (f"parts {s['parts'][0].split('/')[0]}-{s['parts'][-1]}" if s["parts"] else "no parts")
+        for k, name in (("decode_only", "decode-only"), ("mixed", "mixed")):
+            v = s[k]
+            out.append(f"{A} - {B} after the ramp ({where}): {name} {A} longer in {v['a_longer']} of {v['n']}, mean "
+                       f"{f(v['mean'], 3, True)} ms, sd {f(v['sd'], 3)}")
+        for side, lab in (("a", A), ("b", B)):
+            out.append(f"{lab} own after the ramp: " + "; ".join(
+                f"{name} mean {f(s[k]['own'][side]['mean'], 3)}, sd {f(s[k]['own'][side]['sd'], 3)}"
+                for k, name in (("decode_only", "decode-only"), ("mixed", "mixed"))))
+    if rep:
+        out.append(f"## gate repeats {' '.join(rep['pairs'])}, after the first {rep['ramp_parts']} part(s): RMS "
+                   f"decode-only {f(rep['decode_only']['rms'], 3)} ms, mixed {f(rep['mixed']['rms'], 2)} ms "
+                   f"(n={rep['decode_only']['n']})")
+    return "\n".join(out)
+
+
+def gate_compare_main(ap, a):
+    """gate --compare / --repeat: read `gate --json` results (LABEL=PATH or PATH, label its file name without
+    .json) and print gate_compare per --compare pair and gate_repeat_rms over the --repeat pairs."""
+    import json
+    if a.log is not None or a.window is not None:
+        ap.error("--compare and --repeat read `gate --json` results, not a log: give no LOG and no --window")
+    cache = {}
+
+    def load(spec):
+        label, path = spec.split("=", 1) if "=" in spec else (os.path.basename(spec).removesuffix(".json"), spec)
+        if path not in cache:
+            try:
+                with open(path) as fh:
+                    cache[path] = json.load(fh)
+            except (OSError, ValueError) as e:
+                ap.error(f"{spec}: not a readable gate --json result ({e})")
+        return cache[path], label
+
+    try:
+        cmp = []
+        for x, y in a.compare or []:
+            (rx, lx), (ry, ly) = load(x), load(y)
+            cmp.append(gate_compare(rx, ry, a.ramp_parts, lx, ly))
+        rep = None
+        if a.repeat:
+            pairs = []
+            for x, y in a.repeat:
+                (rx, lx), (ry, ly) = load(x), load(y)
+                pairs.append((rx, ry, lx, ly))
+            rep = gate_repeat_rms(pairs, a.ramp_parts)
+    except (ValueError, KeyError, TypeError) as e:
+        print(f"batch_log.py gate: {e}", file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps({"compare": cmp, "repeats": rep}, indent=1))
+    else:
+        print(render_gate_compare(cmp, rep))
+    return 0
+
+
 def gate_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py gate", description="replay the attention-DP prefill-delay gate "
                                  "and classify every decode-only round by cause (gate_rounds)")
-    ap.add_argument("log")
-    ap.add_argument("--window", required=True, help="START,END (ISO 8601; UTC without an offset)")
+    ap.add_argument("log", nargs="?", help="the server log (not with --compare / --repeat)")
+    ap.add_argument("--window", help="START,END (ISO 8601; UTC without an offset); required with LOG")
     ap.add_argument("--attempt", type=int, default=10, help="--prefill-attempt-interval (ALL points)")
     ap.add_argument("--any", type=int, default=16, dest="any_interval", help="--prefill-any-attempt-interval")
     ap.add_argument("--verify-rows", type=int, help="tokens a decode row feeds a round (speculative verify rows)")
@@ -2459,8 +2625,25 @@ def gate_main(argv):
                          "(default 1000; above a full-budget Mix round's time when the prefill chunk is large)")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--compare", nargs=2, action="append", metavar=("A", "B"),
+                    help="instead of a log: two starts' `gate --json` results ([LABEL=]PATH, the same --parts over "
+                         "windows of one length and the same --stall-ms), bin by bin: per part A minus B of the "
+                         "decode-only and mixed round medians, and after the ramp the parts where A is longer, the "
+                         "mean and sd (gate_compare); repeatable")
+    ap.add_argument("--repeat", nargs=2, action="append", metavar=("X", "Y"),
+                    help="two `gate --json` results of the same set ([LABEL=]PATH): the RMS of X minus Y over the "
+                         "parts after the ramp, pooled over every --repeat pair, the run-to-run spread to read a "
+                         "--compare difference against (gate_repeat_rms); repeatable")
+    ap.add_argument("--ramp-parts", type=int, default=1,
+                    help="with --compare / --repeat: the first parts, the ramp after the warm-up, left out of the "
+                         "counts, means, sds and RMS (default 1)")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if a.compare or a.repeat:
+        return gate_compare_main(ap, a)
+    missing = [n for n, v in (("log", a.log), ("--window", a.window)) if v is None]
+    if missing:
+        ap.error("the following arguments are required: " + ", ".join(missing))
     if a.stall_ms <= 0:
         ap.error(f"--stall-ms {a.stall_ms:g}: expected a positive number of milliseconds")
     apply_record_time_zone(a, [a.log])

@@ -928,6 +928,104 @@ def test_gate_parts_carry_their_own_round_medians() -> None:
     assert "  medians mixed - ms / decode-only - ms" in batch_log.render_gate(empty, "x")
 
 
+def gate_bins_lines(t0, bins, bin_s=600.0):
+    """Two ranks' batch lines of rounds from t0: per bin of bin_s (decode_ms, mix_ms), one Mix round of mix_ms then
+    decode rounds of decode_ms to the bin's end (a round's time is the gap between the two lines after its own)."""
+    plan, times = [], [t0, t0 + 0.04]
+    for k, (step, mix) in enumerate(bins):
+        plan.append(("Mix", mix))
+        times.append(times[-1] + mix / 1e3)
+        while times[len(plan)] < t0 + bin_s * (k + 1):
+            plan.append(("Decode", step))
+            times.append(times[-1] + step / 1e3)
+    lines = []
+    for j in range(len(plan) + 2):
+        kind = plan[j][0] if j < len(plan) else "Decode"
+        for rank in (0, 1):
+            if kind == "Mix":
+                lines.append(batch(times[j] + 0.0005 * rank, "Mix", rank, new_seq=1, new_token=2560, running_req=11,
+                                   queue_req=0))
+            else:
+                lines.append(batch(times[j] + 0.0005 * rank, "Decode", rank, running_req=10, queue_req=0))
+    return lines
+
+
+def test_gate_compare_two_starts_bin_by_bin() -> None:
+    """Two starts of three 600-s bins each, the second an hour later (another window, the same bins): A decodes in
+    40 / 42 / 41 ms rounds with 600-ms Mix rounds, B in 40 / 41 / 41.5 ms with 590-ms ones. `gate --compare
+    A=a.json B=b.json` over their `gate --json` (--parts 3) gives per part A minus B (decode-only 0 / +1 / -0.5,
+    mixed +10), and after the one ramp part A longer in 1 of 2 decode-only parts, mean +0.25, sd sqrt(1.125), each
+    side's own mean and sd; `--repeat` the RMS of the post-ramp differences (decode-only sqrt(0.625), mixed 10).
+    Results of other bins, results without per-part medians, a log beside --compare, a log without --window and a
+    ramp of every part are refused (exit 2)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        bl = [sys.executable, str(HERE / "batch_log.py"), "gate"]
+        runs = {}
+        for name, t0, bins in (("a", T, ((40.0, 600.0), (42.0, 600.0), (41.0, 600.0))),
+                               ("b", T + 3600.0, ((40.0, 590.0), (41.0, 590.0), (41.5, 590.0)))):
+            log = d / f"{name}.log"
+            log.write_text("".join(gate_bins_lines(t0, bins)))
+            for parts in (3, 2):
+                out = d / f"{name}-p{parts}.json"
+                out.write_text(subprocess.run(bl + [str(log), "--window", f"{ts(t0)},{ts(t0 + 1800.0)}", "--parts",
+                                                    str(parts), "--stall-ms", "3000", "--json"],
+                                              capture_output=True, text=True, check=True).stdout)
+            runs[name] = log
+        a, b = d / "a-p3.json", d / "b-p3.json"
+        cmp = [f"A={a}", f"B={b}"]
+        text = subprocess.run(bl + ["--compare", *cmp], capture_output=True, text=True, check=True).stdout
+        js = json.loads(subprocess.run(bl + ["--compare", *cmp, "--repeat", *cmp, "--json"], capture_output=True,
+                                       text=True, check=True).stdout)
+        rep = subprocess.run(bl + ["--repeat", *cmp, "--repeat", *cmp], capture_output=True, text=True,
+                             check=True).stdout
+        unlabeled = subprocess.run(bl + ["--compare", str(a), str(b)], capture_output=True, text=True,
+                                   check=True).stdout
+        other_bins = subprocess.run(bl + ["--compare", str(a), str(d / "b-p2.json")], capture_output=True, text=True)
+        old = json.loads(b.read_text())
+        for p in old["parts"]:
+            del p["medians_ms"]
+        (d / "old.json").write_text(json.dumps(old))
+        no_medians = subprocess.run(bl + ["--compare", str(a), str(d / "old.json")], capture_output=True, text=True)
+        with_log = subprocess.run(bl + [str(runs["a"]), "--compare", *cmp], capture_output=True, text=True)
+        no_window = subprocess.run(bl + [str(runs["a"])], capture_output=True, text=True)
+        ramp = subprocess.run(bl + ["--compare", *cmp, "--ramp-parts", "3"], capture_output=True, text=True)
+    [c] = js["compare"]
+    assert (c["a"], c["b"], c["parts"], c["part_s"], c["stall_ms"], c["ramp_parts"]) == ("A", "B", 3, 600.0, 3000.0, 1)
+    rows = c["rows"]
+    assert [r["part"] for r in rows] == ["window", "1/3", "2/3", "3/3"]
+    assert [r["ramp"] for r in rows] == [False, True, False, False]
+    for r, want in zip(rows[1:], (0.0, 1.0, -0.5)):
+        assert abs(r["decode_only"]["a_minus_b"] - want) < 0.01
+        assert abs(r["mixed"]["a_minus_b"] - 10.0) < 0.01
+    s = c["post_ramp"]
+    assert s["parts"] == ["2/3", "3/3"]
+    assert (s["decode_only"]["n"], s["decode_only"]["a_longer"]) == (2, 1)
+    assert abs(s["decode_only"]["mean"] - 0.25) < 0.01 and abs(s["decode_only"]["sd"] - 1.125 ** 0.5) < 0.01
+    assert (s["mixed"]["n"], s["mixed"]["a_longer"]) == (2, 2) and abs(s["mixed"]["mean"] - 10.0) < 0.01
+    assert abs(s["decode_only"]["own"]["a"]["mean"] - 41.5) < 0.01
+    assert abs(s["decode_only"]["own"]["b"]["mean"] - 41.25) < 0.01
+    assert abs(s["decode_only"]["own"]["a"]["sd"] - 0.5 ** 0.5) < 0.01
+    assert js["repeats"]["pairs"] == ["A-B"] and js["repeats"]["decode_only"]["n"] == 2
+    assert abs(js["repeats"]["decode_only"]["rms"] - 0.625 ** 0.5) < 0.01
+    assert abs(js["repeats"]["mixed"]["rms"] - 10.0) < 0.01
+    lines = text.splitlines()
+    assert lines[0] == "## gate compare A - B: round medians per part (3 parts of 600 s, --stall-ms 3000; the first 1 the ramp)"
+    assert lines[3].startswith("| window | ")
+    assert lines[4] == "| 1/3 (ramp) | 40.000 | 40.000 | +0.000 | 600.0 | 590.0 | +10.0 |"
+    assert lines[5] == "| 2/3 | 42.000 | 41.000 | +1.000 | 600.0 | 590.0 | +10.0 |"
+    assert lines[6] == "| 3/3 | 41.000 | 41.500 | -0.500 | 600.0 | 590.0 | +10.0 |"
+    assert "A - B after the ramp (parts 2-3/3): decode-only A longer in 1 of 2, mean +0.250 ms, sd 1.061" in text
+    assert "A - B after the ramp (parts 2-3/3): mixed A longer in 2 of 2, mean +10.000 ms, sd 0.000" in text
+    assert "A own after the ramp: decode-only mean 41.500, sd 0.707; mixed mean 600.000, sd 0.000" in text
+    assert rep.strip() == ("## gate repeats A-B A-B, after the first 1 part(s): RMS decode-only 0.791 ms, mixed "
+                           "10.00 ms (n=4)")
+    assert unlabeled.splitlines()[0].startswith("## gate compare a-p3 - b-p3: ")
+    for r, word in ((other_bins, "parts"), (no_medians, "no round medians"), (with_log, "not a log"),
+                    (no_window, "required: --window"), (ramp, "--ramp-parts 3")):
+        assert r.returncode == 2 and r.stdout == "" and word in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
 def test_gate_window_without_rounds_is_an_error_naming_it() -> None:
     """A window that holds none of the log's rounds (e.g. a local clock read as UTC) exits 3 with one line naming the
     window and the span of the log's round lines, not a TypeError from formatting a None share; JSON alike."""
