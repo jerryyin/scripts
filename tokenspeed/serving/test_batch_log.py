@@ -2264,6 +2264,71 @@ def test_dp_rows_route_sim_cli_needs_ranks_and_heads_its_context_column() -> Non
         assert done.returncode == 2 and "--server-metrics" in done.stderr, done.stderr
 
 
+# Startup lines as TokenSpeed b6949c1e and vLLM 0.34.0rc1.dev1133 (image deepseek-v41-flash-8a13616) print them,
+# shortened to the parts the rules read.
+TS_STARTUP = [
+    "[ts]   Attention: tp=1  kvp=1  qcp=1  dp=8  head_tp=1\n",
+    "[ts] [2026-12-16 04:16:14,171  ATTN TP RANK 0] - INFO - trtllm one-shot all-reduce for group (0, 1): "
+    "unavailable (NCCL fallback) (distributed_initializer.py:309)\n",
+    "[ts]   0%|  | 0/5 [00:00<?, ?it/s][2026-12-16 04:17:02 ATTN TP RANK 0] - INFO - Capturing batches: "
+    "[160, 107, 54] (forward_step.py:685)\r100%| 5/5\n",
+    "[ts] [2026-12-16 04:17:20 ATTN TP RANK 0] - INFO - Capturing batches: [3, 2, 1] (forward_step.py:685)\n",
+    "[ts] [2026-12-16 04:17:21 ATTN TP RANK 0] - INFO - prefill breakable graph: captured decoder buckets "
+    "[1, 2, 8192] (segments=39, shared across token buckets) (prefill_graph.py:947)\n",
+    "[ts] 2026-12-16T09:20:21.656113Z  INFO _host: serving rank=4 engine_index=4 in_flight_depth=1\n",
+    "[ts] [2026-12-16 04:20:21 ATTN TP RANK 0] - WARNING - Synthetic acceptance length 3.5100 enabled "
+    "(server_args.py:2434)\n",
+    "[ts] 2026-12-16T09:22:12.925827Z  INFO ts_control::batch_log: Prefill batch. #dp-rank: 0, #new-seq: 1, "
+    "#new-token: 20837, #cached-token: 0, #running-req: 1, #queue-req: 0, #capped-req: 0\n",
+    "[ts] [2026-12-16 04:22:13 ATTN TP RANK 0] - WARNING - after the first batch line (server_args.py:1)\n",
+]
+VLLM_STARTUP = [
+    "\x1b[2m2026-12-05 10:33:01\x1b[0m INFO vllm_router_rs::server: WARNING 12-05 05:33:06 [x.py:1] router line\n",
+    "(EngineCore_DP0 pid=1) INFO 12-05 05:33:17 [core.py:158] Initializing ... enable_prefix_caching=True, "
+    "compilation_config={'mode': <CompilationMode.NONE: 0>, 'cudagraph_mode': <CUDAGraphMode.FULL_AND_PIECEWISE: (2, 1)>, "
+    "'prefill_cudagraph_capture_token_sizes': [1, 2, 1024], 'decoder_replay_cudagraph_capture_sizes': [], }\n",
+    "(Worker_DP0_EP0 pid=2) WARNING 12-05 05:37:13 [utils.py:467] lm_head guard engaged at n=5\n",
+    "(Worker_DP1_EP1 pid=3) WARNING 12-05 05:37:16 [utils.py:467] lm_head guard engaged at n=2\n",
+    "(Worker_DP0_EP0 pid=2) INFO 12-05 05:35:37 [utils.py:417]   attention |    40 | ROCM_FLASHMLA_SPARSE_DSV41 | "
+    "language_model.model.layers.[0-39].attn\n",
+    "(Worker_DP0_EP0 pid=2) WARNING 12-05 05:38:32 [jit_monitor.py:143] Triton kernel JIT compilation during "
+    "inference: _sparse_mla_fp8. This causes a latency spike\n",
+]
+
+
+def test_startup_keeps_last_capture_and_stops_at_first_batch_line() -> None:
+    rows = {r["key"] + ("" if r["key"] != "warning" else ":" + r["value"]): r
+            for r in batch_log.startup_findings(TS_STARTUP, "tokenspeed")}
+    assert rows["decode_graph_batches"] == {"key": "decode_graph_batches", "value": "3, 2, 1", "line": 4, "count": 2}
+    assert rows["prefill_decoder_buckets"]["value"] == "1, 2, 8192"
+    assert rows["allreduce"]["value"] == "unavailable" and rows["parallel_attention"]["line"] == 1
+    assert rows["in_flight_depth"]["value"] == "1"
+    assert rows["warning:Synthetic acceptance length N enabled"]["line"] == 7
+    assert not any("after the first batch line" in k for k in rows)
+
+
+def test_startup_vllm_skips_router_lines_and_counts_warnings_over_ranks() -> None:
+    rows = batch_log.startup_findings(VLLM_STARTUP, "vllm")
+    got = {(r["key"], r["value"]): (r["line"], r["count"]) for r in rows}
+    assert got[("compilation_mode", "NONE")] == (2, 1)
+    assert got[("cudagraph_mode", "FULL_AND_PIECEWISE")] == (2, 1)
+    assert got[("prefill_cudagraph_capture_token_sizes", "1, 2, 1024")] == (2, 1)
+    assert got[("decoder_replay_cudagraph_capture_sizes", "[]")] == (2, 1)
+    assert got[("enable_prefix_caching", "True")] == (2, 1)
+    assert got[("warning", "lm_head guard engaged at n=N")] == (3, 2)
+    assert got[("backend", "attention |    40 | ROCM_FLASHMLA_SPARSE_DSV41 | language_model.model.layers.[0-39].attn")] \
+        == (5, 1)
+    jit = "Triton kernel JIT compilation during inference: _sparse_mla_fp8. This causes a latency spike"
+    assert got[("warning", jit)] == (6, 1)
+    assert not any("router line" in v for _, v in got)
+    with tempfile.TemporaryDirectory() as tdir:
+        log = Path(tdir) / "server.stdout.log"
+        log.write_text("".join(VLLM_STARTUP))
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "startup", str(log), "--engine", "vllm",
+                              "--json"], capture_output=True, text=True, check=True).stdout
+        assert json.loads(out)["findings"][0]["key"] == "compilation_mode"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

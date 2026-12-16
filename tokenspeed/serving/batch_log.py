@@ -316,6 +316,20 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
+       batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
+           what a server's startup log says shapes a step, one row per finding with the log line it came from
+           (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
+           sizes captured, the prefill breakable graph's encoder token buckets and decoder row buckets, the
+           prefill delay gate, the in-flight depth (overlap schedule), expert placement, the parallel layout,
+           all-reduce and BLAS fallbacks, the sync-debug mode, KV cache profile, single-request limit and every
+           WARNING; vLLM (the engine's lines, vllm-router's skipped): version, non-default args, compilation and
+           CUDA-graph mode, breakable graphs, prefill and decode capture sizes, decoder replay, chunked prefill
+           and its budget, async scheduling, the backends table, all-reduce and all2all backends, expert
+           placement, fused-EP coverage, KV cache size, graph-capture time and memory, and every WARNING (counted
+           over ranks, numbers folded to N except the JIT-during-inference ones, which name their kernel). A rule
+           that matches several times keeps its first or last match (STARTUP_RULES' mode; a TokenSpeed start
+           captures a sampled ladder before the serving one, so its capture rows keep the last) or every
+           distinct match ("all").
 """
 import bisect, collections, datetime as dt, math, os, re, statistics, sys, time
 
@@ -5980,6 +5994,118 @@ def gateway_workers(gdir, ws="", we=""):
     return res, out
 
 
+# (engine, key, regex, mode): "first"/"last" keep that match's group 1, "all" every distinct group 1 with its count
+# and first line. Lines are matched with ANSI colour codes removed, each carriage-return piece on its own.
+STARTUP_RULES = [
+    ("tokenspeed", "parallel_attention", r"^\[ts\]\s+Attention: (.*)$", "first"),
+    ("tokenspeed", "parallel_moe", r"^\[ts\]\s+MoE\s+: (tp=\S+\s+ep=\S+\s+dp=\d+)", "first"),
+    ("tokenspeed", "synthetic_acceptance", r"Synthetic acceptance length ([\d.]+) enabled", "first"),
+    ("tokenspeed", "expert_placement", r"Expert placement: (.*)$", "first"),
+    ("tokenspeed", "allreduce", r"one-shot all-reduce for group [^:]*: (.*?) \(", "first"),
+    ("tokenspeed", "spec_verify_dp", r"Batch-DP spec-verify: (.*)$", "first"),
+    ("tokenspeed", "draft_graph_overlap", r"- INFO - (Draft graph overlap .*?) \(", "first"),
+    ("tokenspeed", "blas_tuned_solutions", r"Ignoring tuned BLAS solutions .*?(GEMMs use default solutions)", "first"),
+    ("tokenspeed", "blas_running_stack",
+     r"Ignoring tuned BLAS solutions .*?\{'HIPBLASLT_VERSION': \('[^']*', '([^']*)'\), 'HIP_VERSION': \('[^']*', '([^']*)'\), "
+     r"'PT_VERSION': \('[^']*', '([^']*)'\)", "first"),
+    ("tokenspeed", "warmup_prefill_tokens", r"Kernel startup warmup with (\d+) prefill tokens", "first"),
+    ("tokenspeed", "decode_graph_batches", r"Capturing batches: \[([\d, ]+)\]", "last"),
+    ("tokenspeed", "prefill_encoder_buckets", r"prefill breakable graph: captured encoder buckets \[([\d, ]+)\]", "last"),
+    ("tokenspeed", "prefill_encoder_note", r"captured encoder buckets \[[\d, ]+\] \((.*?)\) \(", "last"),
+    ("tokenspeed", "prefill_decoder_buckets", r"prefill breakable graph: captured decoder buckets \[([\d, ]+)\]", "last"),
+    ("tokenspeed", "cuda_graph_memory_reserve_bytes", r"CUDA-graph memory reserve: (\d+) bytes", "last"),
+    ("tokenspeed", "kv_cache_profile", r"Cache profile: (.*)$", "first"),
+    ("tokenspeed", "single_request_limit", r"Single-request token limit: (.*?) \(", "first"),
+    ("tokenspeed", "in_flight_depth", r"_host: serving .*in_flight_depth=(\d+)", "first"),
+    ("tokenspeed", "prefill_gate", r"prefill delay gate on delay=(.*)$", "first"),
+    ("tokenspeed", "sync_debug", r"(Data-plane sync debug armed \(\w+\))", "first"),
+    ("tokenspeed", "warning", r"- WARNING - (.*?)(?: \([\w./]+:\d+\))?$", "all"),
+    ("vllm", "version", r"version (\S+)$", "first"),
+    ("vllm", "non_default_args", r"non-default args: (\{.*\})$", "first"),
+    ("vllm", "compilation_mode", r"compilation_config=\{'mode': <CompilationMode\.(\w+)", "first"),
+    ("vllm", "cudagraph_mode", r"'cudagraph_mode': <CUDAGraphMode\.(\w+)", "first"),
+    ("vllm", "use_breakable_cudagraph", r"'use_breakable_cudagraph': (\w+)", "first"),
+    ("vllm", "cudagraph_capture_sizes", r"'cudagraph_capture_sizes': \[([\d, ]+)\]", "first"),
+    ("vllm", "prefill_cudagraph_capture_token_sizes", r"'prefill_cudagraph_capture_token_sizes': \[([\d, ]+)\]", "first"),
+    ("vllm", "decode_cudagraph_capture_request_sizes", r"'decode_cudagraph_capture_request_sizes': \[([\d, ]+)\]",
+     "first"),
+    ("vllm", "cudagraph_decoder_replay", r"'cudagraph_decoder_replay': (\w+)", "first"),
+    ("vllm", "decoder_replay_cudagraph_capture_sizes", r"'decoder_replay_cudagraph_capture_sizes': (\[[\d, ]*\])",
+     "first"),
+    ("vllm", "decoder_replay_trim_threshold", r"'decoder_replay_trim_threshold': (\d+)", "first"),
+    ("vllm", "enable_prefix_caching", r"enable_prefix_caching=(\w+)", "first"),
+    ("vllm", "chunked_prefill", r"(Chunked prefill is enabled with max_num_batched_tokens=\d+)", "first"),
+    ("vllm", "async_scheduling", r"(Disabling NCCL for DP synchronization when using async scheduling)", "first"),
+    ("vllm", "all2all", r"MoRI all2all: (\w+)", "first"),
+    ("vllm", "allreduce", r"Using (\[[^\]]*\]) all-reduce backends .*for group '(?:dp|ep):0'", "first"),
+    ("vllm", "expert_placement", r"amd_kernels expert placement \S*?([^/\s]+\.npz.*)$", "first"),
+    ("vllm", "amd_kernels_routes", r"amd_kernels routes: (rope_insert.*)$", "first"),
+    ("vllm", "fused_ep8", r"amd_kernels fused_ep8 (on .*|off for model\.layers\.\d+\.ffn\.experts: .*)$", "all"),
+    ("vllm", "backend", r"utils\.py:\d+\]\s+((?:attention|linear)\s+\|\s+\d+\s+\|.*)$", "all"),
+    ("vllm", "decoder_swa_bounded_replay", r"Decoder SWA bounded replay: (.*)$", "first"),
+    ("vllm", "breakable_cudagraph", r"(Breakable CUDA graph enabled)", "first"),
+    ("vllm", "dp_padding_sync", r"(Using CPU all reduce to synchronize DP padding between ranks)", "first"),
+    ("vllm", "kv_cache_memory", r"Available KV cache memory: (.*)$", "first"),
+    ("vllm", "kv_cache_tokens", r"GPU KV cache size: ([\d,]+ tokens)", "first"),
+    ("vllm", "prefill_warmup", r"amd_kernels prefill warm-up: (.*)$", "first"),
+    ("vllm", "graph_capture", r"(Graph capturing finished in .*)$", "first"),
+    ("vllm", "warning", r"\bWARNING \d\d-\d\d [\d:]+ \[[\w./]+:\d+\] (.*)$", "all"),
+]
+STARTUP_RULE = ("each finding is one STARTUP_RULES row matched on the startup section (TokenSpeed: up to the first "
+                "Prefill/Mix/Decode batch line; vLLM: every engine line, vllm-router's skipped), keeping the 1-based "
+                "log line of the kept match (first/last) or of its first occurrence, and the match count")
+
+
+def startup_findings(lines, engine):
+    """[{key, value, line, count}] of STARTUP_RULES for one engine's log lines (an iterable of str), in first-seen
+    order; a rule with several groups joins them with ' / '."""
+    rules = [(k, re.compile(rx), mode) for e, k, rx, mode in STARTUP_RULES if e == engine]
+    found, order = {}, []
+    for n, raw in enumerate(lines, 1):
+        if engine == "vllm" and "vllm_router_rs" in raw:
+            continue
+        if engine == "tokenspeed" and KIND_RE.search(raw) and parse_line(raw) is not None:
+            break
+        for piece in ANSI.sub("", raw.rstrip("\n")).split("\r"):
+            for key, rx, mode in rules:
+                m = rx.search(piece)
+                if not m:
+                    continue
+                value = " / ".join(m.groups())
+                if key == "warning" and "JIT compilation during inference" not in value:
+                    value = re.sub(r"\b\d+(?:\.\d+)?\b", "N", value)
+                slot = (key, value) if mode == "all" else (key, None)
+                row = found.get(slot)
+                if row is None:
+                    found[slot] = {"key": key, "value": value, "line": n, "count": 1}
+                    order.append(slot)
+                    continue
+                row["count"] += 1
+                if mode == "last":
+                    row.update(value=value, line=n)
+    return [found[s] for s in order]
+
+
+def startup_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py startup", description=STARTUP_RULE)
+    ap.add_argument("log")
+    ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    # Split on "\n" only (bytes): a progress bar's carriage returns stay inside its line, so line numbers are grep -n's.
+    with open(a.log, "rb") as fh:
+        rows = startup_findings((b.decode("utf-8", "replace") for b in fh), a.engine)
+    if a.json:
+        json.dump({"rule": STARTUP_RULE, "engine": a.engine, "findings": rows}, sys.stdout, indent=1)
+        print()
+        return 0
+    for r in rows:
+        count = f" x{r['count']}" if r["count"] > 1 else ""
+        print(f"{r['key']}: {r['value']}  [line {r['line']}{count}]")
+    return 0
+
+
 def gateway_workers_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py gateway-workers",
@@ -6025,6 +6151,8 @@ if __name__ == "__main__":
         sys.exit(prefix_misses_main(sys.argv[2:]))
     if sys.argv[1:2] == ["ttft-parts"]:
         sys.exit(ttft_parts_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["startup"]:
+        sys.exit(startup_main(sys.argv[2:]))
     if sys.argv[1:2] == ["gateway-workers"]:
         sys.exit(gateway_workers_main(sys.argv[2:]))
     if sys.argv[1:2] == ["trace-steps"]:

@@ -132,6 +132,13 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   from `server_metrics_export.json`) against the misses, overall, by pool state at each request's start and in `--slices K`
   (default 6) equal parts of the window. The definitions of the classes, the rank join and the pool columns are the
   `prefix_misses`, `miss_requests`, `miss_ranks` and `miss_pool` docstrings, which `--help` prints.
+- `startup LOG [--engine tokenspeed|vllm] [--json]` reads what a server's startup log says shapes a step, one row per finding
+  with the log line it came from (`STARTUP_RULES`, `STARTUP_RULE`): for TokenSpeed (up to its first batch line) the decode-graph
+  batch sizes and prefill-graph encoder and decoder buckets captured for serving, the prefill delay gate, the in-flight depth,
+  expert placement, all-reduce and BLAS fallbacks and every WARNING; for vLLM (vllm-router's lines skipped) the compilation and
+  CUDA-graph modes, the prefill, decode and decoder-replay capture sizes, chunked prefill, async scheduling, the backends table,
+  expert placement, KV cache size and every WARNING, counted over ranks (the JIT-during-inference ones by kernel). It puts two
+  engines' startup choices side by side before any measurement.
 - `gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]` is the one reader of the TokenSpeed gateway's
   (tokenspeed-smg) own counters (`gateway_workers`). GATEWAY_DIR holds the gateway's `/metrics` text snapshots,
   `metrics-YYYYmmddTHHMMSSZ.txt` (the UTC stamp of the file name is the snapshot time; `workers-*.json` files beside them are not read),
