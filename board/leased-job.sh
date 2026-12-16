@@ -37,6 +37,12 @@
 #                      non-blocking probe of every GPU's lock, as any status call)
 #   GPU_LEASE_LOCK     a lock command run inside the lease, before gpu-job.sh, such as board/gpu-lock (the
 #                      single-file lock the user's other containers take); empty or unset: none
+#   GPU_LEASE_SOLE     a lock file (e.g. <request cache>/lease.sole) this job holds (flock) from its request to its
+#                      end, its waiting included: a second job naming the same file while one waits or runs exits 2
+#                      at once instead of queueing a second lease. For a caller allowed one lease at a time
+#                      (`gpu-lease status` does not list waiting requests, so it cannot tell). The lock is held
+#                      by this script and every process it starts, so one that outlives the job (a daemon)
+#                      keeps it
 #   GPU_LEASE_BIN      default /data/lock/gpu-lease: amd-tracking's gpu-lease beside the host's per-GPU
 #                      lock files, which every user of the host waits on. It ends the job after 2 minutes
 #                      at 0% use on every leased GPU once 10 minutes of start-up grace have passed; a job
@@ -100,6 +106,10 @@ else
     lock=(); lock_label="no lock"
 fi
 lease_name=${GPU_LEASE_NAME:-$(basename "$(dirname "$rec")")-$(basename "$rec")}
+if [ -n "${GPU_LEASE_SOLE:-}" ]; then
+    exec {sole_fd}>>"$GPU_LEASE_SOLE"
+    flock -n "$sole_fd" || { echo "leased-job.sh: another job holds GPU_LEASE_SOLE $GPU_LEASE_SOLE (waiting for or holding its lease); one at a time" >&2; exit 2; }
+fi
 
 stamp_ns() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
 requested=$(stamp_ns)
