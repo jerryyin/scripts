@@ -657,7 +657,8 @@ def vllm_step_makeup(norm, threshold=None, min_tokens=2048.0, seconds=None):
             "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"), "seconds": seconds,
             "min_tokens": min_tokens, "threshold": threshold,
             "missing": {"requests_with_prompt_tokens_a_step": "no per-step record: iteration_tokens_total counts "
-                        "tokens, not requests (vLLM's --enable-logging-iteration-details would give it)",
+                        "tokens, not requests (a vLLM served with the toolkit recipe's RECIPE_STEP_RECORD=on gives it per step: "
+                        "batch_log.py vllm-steps)",
                         "capped_steps": "no per-step record of the long_prefill_token_threshold cut (the cap is "
                         "always on in vLLM's recipe; only requests whose computed prompt exceeds T are bounded)"},
             "ranks": {r: per[r] for r in sorted(per, key=lambda k: (k == "all", k))}}
@@ -714,12 +715,15 @@ SETTINGS = {
               "chains like the Prefill lines; every decode round then adds SGLang's decode-stats pass (pool and cache "
               "counts, the Prometheus gauges with --enable-metrics) and one log write; a breakdown run's setting: screen "
               "its cost against the default before relying on it, never on a reported point",
-    "vllm": "a per-step record: VLLM_LOG_STATS_INTERVAL=1 (toolkit recipe RECIPE_LOG_STATS_INTERVAL=1) only shortens the "
-            "stats lines to 1 s (still summed over engines, no step time); per-step times need vLLM's iteration-details "
-            "logging (upstream ObservabilityConfig enable_logging_iteration_details, --enable-logging-iteration-details: "
-            "per step its context/generation requests and tokens and elapsed ms) where the image has it (`vllm serve "
-            "--help=all`), or the torch profiler; it adds one log line per step per engine: screen its cost against "
-            "the default before relying on it, never on a reported point",
+    "vllm": "a per-step record: the toolkit recipe's RECIPE_STEP_RECORD=on (--enable-logging-iteration-details, which "
+            "times every step with two GPU events on the output worker, plus serving/recipes/vllm-step-record's "
+            "sitecustomize.py, which prints the records from the engine's own processes as vllm-step lines with "
+            "their wall-clock start and end, and the prefill delayer's decisions as vllm-delayer lines; the Rust "
+            "frontend every toolkit vLLM layout serves drops vLLM's own Iteration lines, so RECIPE_ITERATION_DETAILS=on "
+            "alone logs no step), read by e2e_decompose.py --vllm-step-log and batch_log.py vllm-steps; "
+            "VLLM_LOG_STATS_INTERVAL=1 (RECIPE_LOG_STATS_INTERVAL=1) only shortens the stats lines to 1 s (still "
+            "summed over engines, no step time); the record adds one line per step per engine: screen its cost "
+            "against the default before relying on it, never on a reported point",
 }
 
 

@@ -146,6 +146,33 @@ class VllmStepsTest(unittest.TestCase):
         self.assertIn("no vllm-step line (serve with RECIPE_STEP_RECORD=on)", empty.stderr)
 
 
+    def test_e2e_decompose_vllm_step_log(self) -> None:
+        """e2e_decompose.py --engine vllm --vllm-step-log: the stats-line run (fixtures/engine-logs/vllm-dp2-stats-
+        lines.log, as test_engine_logs.py reads it) with the per-step parts over the given window; refused for another
+        engine."""
+        import tempfile
+        vll = HERE / "fixtures" / "engine-logs" / "vllm-dp2-stats-lines.log"
+        end = max(s["end"] for s in self.steps)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "v.json"
+            iso = lambda t: __import__("datetime").datetime.fromtimestamp(t, __import__("datetime").timezone.utc  # noqa: E731
+                                                                         ).strftime("%Y-%m-%dT%H:%M:%S.%f")
+            cmd = [sys.executable, str(HERE / "e2e_decompose.py"), "--engine", "vllm", "--log", str(vll),
+                   "--log-utc-offset=-05:00", "--window", f"{iso(T0)},{iso(end)}", "--vllm-step-log", str(FIXTURE),
+                   "--out-json", str(out)]
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            v = json.loads(out.read_text())[0]
+            vs = v["vllm_steps"]
+            self.assertEqual(vs["window_source"], "the run's window")
+            self.assertEqual(vs["ranks"]["0"]["kinds"]["prompt"]["steps"], 4)
+            self.assertIn("engine1: prompt 2.2 s (4 steps, mean 540.0 ms), decode-only 1.2 s (35 steps", done.stdout)
+            done = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--log", str(vll), "--vllm-step-log",
+                                   str(FIXTURE), "--out-json", str(out)], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("--vllm-step-log reads vLLM's per-step records (--engine vllm)", done.stderr)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--write-fixture"]:
         FIXTURE.write_text(build_fixture())
