@@ -657,7 +657,8 @@ def vllm_step_makeup(norm, threshold=None, min_tokens=2048.0, seconds=None):
             "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"), "seconds": seconds,
             "min_tokens": min_tokens, "threshold": threshold,
             "missing": {"requests_with_prompt_tokens_a_step": "no per-step record: iteration_tokens_total counts "
-                        "tokens, not requests (vLLM's --enable-logging-iteration-details would give it)",
+                        "tokens, not requests (a vLLM served with the toolkit recipe's RECIPE_STEP_RECORD=on gives it per step: "
+                        "batch_log.py vllm-steps)",
                         "capped_steps": "no per-step record of the long_prefill_token_threshold cut (the cap is "
                         "always on in vLLM's recipe; only requests whose computed prompt exceeds T are bounded)"},
             "ranks": {r: per[r] for r in sorted(per, key=lambda k: (k == "all", k))}}
