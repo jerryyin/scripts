@@ -2,7 +2,8 @@
 """Per-request time to first token, decode time per output token and request time of AIPerf profile exports, split
 by answer length, with the session rule (requests per second from request time and the client's pauses).
 
-  request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
+  request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [--group A,B[,C...]]...
+                   [--effect A1,A2[,...]:B1,B2[,...]]... [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
 result/aiperf_artifacts/profile_export.jsonl), or a kept point's directory (its aiperf/profile_export.jsonl, else
@@ -43,6 +44,14 @@ standard errors, 8 (s/d)^2, for each d of --resolve (percent, default 1,2,5). --
 metric (GROUP_METRICS: PAIR_METRICS and, from a kept point's aggregate, P90 interactivity and TTFT p50 and p90), each
 input's value and their mean, sample sd, min, max, range, sd / mean and range / mean (GROUP_RULE). The --json record
 carries the aggregate's ttft_p50_s, ttft_p90_s and intvty_p90 per point input, and the tables as "groups".
+
+--effect A1,A2[,...]:B1,B2[,...] (two groups of input labels, each of two or more, repeatable; e.g. hours without and
+with a server option) prints after the groups, per metric (GROUP_METRICS), the effect of B against A (EFFECT_RULE):
+each group's mean and sample sd, the difference of means B - A and (B - A) / mean(A), the pooled within-group sd
+s_p (one hour's sd, from both groups, nA + nB - 2 degrees of freedom), the standard error of the difference
+s_p sqrt(1/nA + 1/nB), the difference in standard errors (t) and the degrees of freedom; and for pooled decode ms
+per token the relative one-hour spread s = s_p / mean(A) with the hours per side that resolve each d of --resolve,
+(s/d)^2 and 8 (s/d)^2 (SPREAD_RULE's convention). --json carries them as "effects".
 """
 import math
 import argparse
@@ -231,6 +240,64 @@ def group_stats(recs, groups):
     return out
 
 
+EFFECT_RULE = ("per metric: mean and sample sd of group A and of group B; effect = mean(B) - mean(A), relative to "
+               "mean(A); pooled within-group sd s_p = sqrt(((nA - 1) sdA^2 + (nB - 1) sdB^2) / (nA + nB - 2)), one "
+               "hour's sd with nA + nB - 2 degrees of freedom; standard error of the effect s_p sqrt(1/nA + 1/nB); "
+               "t = effect / standard error; for pooled decode ms per token s = s_p / mean(A) and the hours per side "
+               "that resolve d, (s/d)^2 and 8 (s/d)^2")
+
+
+def effects(recs, contrasts, resolve):
+    """The --effect tables (EFFECT_RULE): per contrast (A labels, B labels) and GROUP_METRICS metric."""
+    by = {r["label"]: r for r in recs}
+    out = []
+    for ga, gb in contrasts:
+        for x in ga + gb:
+            if x not in by:
+                raise SystemExit(f"request_times.py: --effect {','.join(ga)}:{','.join(gb)}: no input labelled {x}")
+        rows, spread = [], None
+        for name, key in GROUP_METRICS:
+            va, vb = [_metric(by[x], key) for x in ga], [_metric(by[x], key) for x in gb]
+            if any(v is None for v in va + vb):
+                continue
+            ma, mb = st.mean(va), st.mean(vb)
+            sa, sb = st.stdev(va), st.stdev(vb)
+            df = len(va) + len(vb) - 2
+            sp = math.sqrt(((len(va) - 1) * sa * sa + (len(vb) - 1) * sb * sb) / df)
+            se = sp * math.sqrt(1 / len(va) + 1 / len(vb))
+            rows.append({"metric": name, "a": va, "b": vb, "mean_a": ma, "mean_b": mb, "sd_a": sa, "sd_b": sb,
+                         "effect": mb - ma, "effect_rel": (mb - ma) / ma if ma else None, "sd_pooled": sp,
+                         "se": se, "se_rel": se / ma if ma else None, "t": (mb - ma) / se if se else None, "df": df})
+            if key == "pooled_decode_ms_per_token":
+                s = sp / ma
+                spread = {"s": s, "df": df, "hours_per_side": [
+                    {"d": d / 100, "n": (s / (d / 100)) ** 2, "n_two_se": 8 * (s / (d / 100)) ** 2} for d in resolve]}
+        out.append({"a": list(ga), "b": list(gb), "rule": EFFECT_RULE, "rows": rows, "spread": spread})
+    return out
+
+
+def render_effects(out):
+    lines = []
+    f = lambda x: "-" if x is None else f"{x:+.3f}"  # noqa: E731
+    for e in out:
+        lines += ["", f"effect of {', '.join(e['b'])} against {', '.join(e['a'])} (EFFECT_RULE):",
+                  "| metric | mean A | sd A | mean B | sd B | B - A | (B - A) / A | s_p | SE | SE / A | t | df |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in e["rows"]:
+            rel = lambda x: "-" if x is None else f"{100 * x:+.3f} %"  # noqa: E731
+            lines.append(f"| {r['metric']} | {r['mean_a']:.4f} | {r['sd_a']:.4f} | {r['mean_b']:.4f} | {r['sd_b']:.4f} | "
+                         f"{r['effect']:+.4f} | {rel(r['effect_rel'])} | {r['sd_pooled']:.4f} | {r['se']:.4f} | "
+                         f"{rel(r['se_rel'])} | {f(r['t'])} | {r['df']} |")
+        sp = e["spread"]
+        if sp:
+            lines += ["", f"pooled decode ms per token: one hour's s = s_p / mean(A) = {100 * sp['s']:.3f} % "
+                      f"({sp['df']} degrees of freedom)", "| d | hours per side (s/d)^2 | at 2 SE, 8 (s/d)^2 |",
+                      "|---|---|---|"]
+            for h in sp["hours_per_side"]:
+                lines.append(f"| {100 * h['d']:g} % | {h['n']:.3f} | {h['n_two_se']:.3f} |")
+    return "\n".join(lines)
+
+
 def render_groups(out):
     lines = []
     for g in out:
@@ -274,6 +341,8 @@ def main(argv=None):
     ap.add_argument("--resolve", default="1,2,5", help="differences d in percent for the hours per side")
     ap.add_argument("--group", action="append", default=[], metavar="A,B[,C...]",
                     help="input labels whose spread per metric to tabulate (GROUP_RULE; repeatable)")
+    ap.add_argument("--effect", action="append", default=[], metavar="A1,A2[,...]:B1,B2[,...]",
+                    help="two groups of input labels: the effect of B against A per metric (EFFECT_RULE; repeatable)")
     a = ap.parse_args(argv)
     quiet = a.json == "-"
     recs = []
@@ -301,18 +370,31 @@ def main(argv=None):
     groups = [tuple(g.split(",")) for g in a.group]
     if any(len(g) < 2 for g in groups):
         ap.error("--group takes two or more labels, A,B[,C...]")
-    pair_out, spread = pairs_and_spread(recs, pairs, [float(x) for x in a.resolve.split(",")])
+    contrasts = []
+    for e in a.effect:
+        ga, sep, gb = e.partition(":")
+        ga, gb = tuple(x for x in ga.split(",") if x), tuple(x for x in gb.split(",") if x)
+        if not sep or len(ga) < 2 or len(gb) < 2:
+            ap.error(f"--effect {e}: takes A1,A2[,...]:B1,B2[,...], two or more labels a side")
+        contrasts.append((ga, gb))
+    resolve = [float(x) for x in a.resolve.split(",")]
+    pair_out, spread = pairs_and_spread(recs, pairs, resolve)
     group_out = group_stats(recs, groups)
+    effect_out = effects(recs, contrasts, resolve)
     if pairs and not quiet:
         print(render_pairs(pair_out, spread))
     if groups and not quiet:
         print(render_groups(group_out))
+    if contrasts and not quiet:
+        print(render_effects(effect_out))
     if a.json:
         doc = {"session_rule": SESSION_RULE, "inputs": recs}
         if pairs:
             doc.update(pairs=pair_out, spread=spread)
         if groups:
             doc.update(groups=group_out)
+        if contrasts:
+            doc.update(effects=effect_out)
         text = json.dumps(doc, indent=1)
         if quiet:
             print(text)
