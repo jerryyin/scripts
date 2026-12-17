@@ -82,14 +82,18 @@ class ExporterPassTest(unittest.TestCase):
         self.assertEqual(verdict["exporter_rule"], self.g.EXPORTER_RULE)
         self.assertEqual(self.g.window_foreign_pids(verdict), [])
 
-    def test_placement_is_unchanged_and_its_cross_check_now_agrees(self) -> None:
+    def test_placement_and_its_cross_check_are_unchanged(self) -> None:
         meta, samples = self.g.read_window(PAIR_A)
         verdict = self.g.window_verdict({**meta, "attribution": "placement"}, samples)
         self.assertTrue(verdict["admissible"], verdict["violations"][:3])
         self.assertEqual(verdict["own"]["kfd_pids"], {pid: f"placement:gpu{gpu}" for pid, (gpu, _) in A_RANKS.items()})
         self.assertNotIn("exporter_rule", verdict)  # only a verdict that attributes by the pass states it
-        self.assertTrue(verdict["cross_check"]["admissible"])
-        self.assertEqual(sorted(verdict["cross_check"]["kfd_pids"]), sorted(A_RANKS))
+        # the cross-check is drm-vram's first three passes, as before the exporter pass, so a placement verdict
+        # (every TokenSpeed DEP8 hour's) keeps its bytes
+        self.assertFalse(verdict["cross_check"]["admissible"])
+        self.assertEqual(verdict["cross_check"]["kfd_pids"], {})
+        self.assertEqual(verdict["cross_check"]["kfd_pids"],
+                         self.g.window_verdict(meta, samples, exporters=False)["own"]["kfd_pids"])
 
     def test_a_second_process_on_a_workers_gpu_is_foreign_and_unpairs_it(self) -> None:
         meta, samples = self.g.read_window(PAIR_A)

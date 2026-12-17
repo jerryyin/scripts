@@ -1468,13 +1468,15 @@ def window_verdict(
     samples: list[dict],
     match_slack: int = 0,
     near_slack: int = VERDICT_NEAR_SLACK_BYTES,
+    exporters: bool = True,
 ) -> dict:
     """Apply ADMISSIBILITY_RULE to a window's samples (the first is the pre-window baseline).
 
     ``match_slack`` (bytes) widens the first attribution pass for the load-window abort (abort_candidates)
     only; a verdict that admits a measurement is always computed with the default 0. ``near_slack`` (bytes) is
     the absolute bound of the second pass, which runs only when it exceeds ``match_slack`` (default
-    VERDICT_NEAR_SLACK_BYTES; 0 reproduces the verdict before the second pass).
+    VERDICT_NEAR_SLACK_BYTES; 0 reproduces the verdict before the second pass). ``exporters`` False leaves the
+    fourth pass (EXPORTER_RULE) out, as placement's drm-vram cross-check does.
     """
     samples = [_norm_sample(s) for s in samples]
     gpu_ids = list(meta["gpu_ids"])
@@ -1496,7 +1498,9 @@ def window_verdict(
     if attribution == "placement":
         own_kfd, placed = _placement(meta, samples)
         violations.extend(placed)
-        drm = window_verdict({**meta, "attribution": "drm-vram"}, samples, match_slack, near_slack)
+        # the cross-check is drm-vram's first three passes, as before the exporter pass (EXPORTER_RULE), so a
+        # placement verdict keeps its bytes: it records what those passes say of the window, not the decision
+        drm = window_verdict({**meta, "attribution": "drm-vram"}, samples, match_slack, near_slack, exporters=False)
         cross_check = {
             "attribution": "drm-vram",
             "admissible": drm["admissible"],
@@ -1544,7 +1548,7 @@ def window_verdict(
                         del own_kfd[pid]
         # Fourth pass (EXPORTER_RULE): own ranks that export memory to their peers and map theirs (vLLM DEP8)
         # have KFD VRAM between their DRM VRAM less drm_shared_vram and their DRM VRAM; one per GPU at most.
-        for sample in samples:
+        for sample in samples if exporters else []:
             if any(pid not in own_kfd for pid in sample["kfd"]):
                 _attribute_exporters(sample, own_kfd, gpu_ids, tolerance)
         for sample, count in zip(samples, counted):
