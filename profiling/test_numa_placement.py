@@ -134,6 +134,8 @@ def _samples(tmp_path, job_env=None):
     for i, (cpu_ticks, job) in enumerate(steps):
         _fake_proc(proc, cpu_ticks, _job(*job))
         out.append(s.sample(now_utc=f"2026-12-16T19:00:{10 * i:02d}.000000Z", mono=10.0 * i))
+        assert out[-1]["self_cpu_s"] >= 0
+        out[-1]["self_cpu_s"] = 0.0  # measured (os.times, 10 ms steps, now and then 0.01): host-window subtracts it
         lines += s.drain() + [out[-1]]
     head = s.header(SYS, environ={"HIP_VISIBLE_DEVICES": "2,0"})
     return head, [head] + lines, out
