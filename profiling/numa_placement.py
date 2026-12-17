@@ -34,7 +34,8 @@ the host counters). --job-env NAME=TOKEN: board/gpu-job.sh exports NAME=TOKEN (a
 to the command and its lease poller, so a process that left the command's tree (detached and reparented) is still
 the job's (JOB_RULE).
 
-host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--json]: from that record (RECORD_DIR's
+host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG]
+[--rank-parents] [--json]: from that record (RECORD_DIR's
 host-cpu.jsonl, or the file itself; format 2, or format 1 as toolkit 6034db88 through fdd727b7 wrote it) the samples
 whose time falls in the window: the host's busy cores (/proc/stat),
 the job's, and the other processes' (host minus the job and the sampler; and the visible other processes'
@@ -46,7 +47,9 @@ job's visible GPU at that index, else that ordinal) its GPU and the GPU's NUMA n
 --gpu-map a `gpus --json` record), its busy thread seconds, the share on that node (each thread's CPU time in a
 sample booked to the node of the CPU it last ran on), the CPUs it ran on, its affinity lists and its threads'
 moves between NUMA nodes from one sample to the next (migrations); and the same summed per GPU. Exit 1 when the
-window holds no sample.
+window holds no sample. --rank-pid N=PID (repeatable) or --vllm-anchors SERVER_LOG (a vLLM log served with
+RECIPE_STEP_RECORD=on: each vllm-step-anchor line's pid as its dp rank) name the rank processes by ID in place of
+the regex (RANK_PID_RULE); --rank-parents adds each one's parent (vLLM's EngineCore_DP<N>).
 
 The gpus and procs modes print Markdown, or JSON with --json; --sys-root and --proc-root (default /sys and /proc)
 read another tree, e.g. a recorded one (test_numa_placement.py reads fixtures/numa/).
@@ -293,7 +296,7 @@ FORMAT_RULE = (
     "format 2: a header line (kind header, format 2), then per sample the table lines it needs that were not written "
     "before and the sample line. Table lines are written once: kind proc per process (pid, start time in clock ticks "
     "since boot, ppid, pgid, sid, user, comm, the full argv, and job: root, tree or env when the job claimed it at "
-    "first sight, else null), kind thread per job thread (pid, tid, start, comm; again when its comm changes) and kind "
+    "first sight, else null; again, read anew, when its comm changes: vLLM's ranks rename themselves after spawning), kind thread per job thread (pid, tid, start, comm; again when its comm changes) and kind "
     "aff per affinity list (i, cpus). A sample names processes by pid (a pid's latest proc line): others' top rows "
     "[pid, CPU s]; job processes [pid, CPU s, thread rows, gone tids (only when some exited)], a thread row "
     "[tid, aff i, last CPU, its node, CPU s] written when the thread is new, ran a tick, moved CPU or changed "
@@ -341,6 +344,7 @@ class HostSampler:
         self.seen = {}  # (pid, starttime) -> how the job claimed it at first sight ("root", "env") or None
         self.job_keys = set()  # (pid, starttime) booked to the job once: stays the job's while it lives
         self.thread_rows = {}  # (tid, starttime) -> [aff index, cpu, comm] last written
+        self.proc_comm = {}  # (pid, starttime) -> the comm of its last proc line
         self.aff_index, self.cpus_text = {}, {}
         self.pending = []
 
@@ -389,11 +393,14 @@ class HostSampler:
         return "env" if _job_env_match(env, *self.job_env) else None
 
     def _proc_line(self, pid, comm, f, uid, job):
-        """A process's table line, written once per (pid, start time): its full argv."""
+        """A process's table line, written once per (pid, start time) and again when its comm changes (a process
+        that sets its title after the sampler first saw it, as vLLM's workers and engine cores do): its full argv,
+        read at that time."""
         raw = _read_bytes(self.proc / str(pid) / "cmdline") or ""
         argv = raw.split("\0")
         if argv and argv[-1] == "":
             argv.pop()
+        self.proc_comm[(pid, f[19])] = comm
         self.pending.append({"kind": "proc", "pid": pid, "start": int(f[19]), "ppid": int(f[1]), "pgid": int(f[2]),
                              "sid": int(f[3]), "user": self._user(uid), "comm": comm, "argv": argv, "job": job})
 
@@ -438,7 +445,9 @@ class HostSampler:
             if self.seen[key] or key in self.job_keys:
                 roots.add(pid)
         job_pids = closure(roots) - {self.self_pid}
-        for pid in new:
+        renamed = [pid for pid, (comm, f, _) in procs.items()
+                   if (pid, f[19]) in self.proc_comm and self.proc_comm[(pid, f[19])] != comm]
+        for pid in new + renamed:  # a process renamed since its line (vLLM's setproctitle) gets a new line
             comm, f, uid = procs[pid]
             self._proc_line(pid, comm, f, uid, self.seen[(pid, f[19])] or ("tree" if pid in job_pids else None))
         clk = float(self.clk)
@@ -510,6 +519,7 @@ class HostSampler:
         self.prev_proc, self.prev_thread, self.prev_t = cur_proc, cur_thread, mono
         live = set(cur_proc)
         self.seen = {k: v for k, v in self.seen.items() if k in live}
+        self.proc_comm = {k: v for k, v in self.proc_comm.items() if k in live}
         self.job_keys &= live
         self.thread_rows = {k: v for k, v in self.thread_rows.items() if k in cur_thread}
         c1 = os.times()
@@ -645,8 +655,31 @@ def load_host_record(path):
     return header or {}, samples
 
 
-def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
-    """The host-window mode's record (module docstring)."""
+RANK_PID_RULE = (
+    "--rank-pid N=PID (repeatable) or --vllm-anchors SERVER_LOG (each vllm-step-anchor line's pid as its dp rank) names "
+    "the rank processes by process ID in place of --rank-regex; --rank-parents adds each such process's parent in the "
+    "sample (vLLM: the worker's EngineCore_DP<N>) to its rank; a rank takes the job's visible GPU at its index, else "
+    "that ordinal, as with the regex")
+
+
+def vllm_anchor_pids(path):
+    """{pid: DP rank} from the vllm-step-anchor lines (dp=D ... pid=P) of a vLLM server log served with the toolkit
+    recipe's RECIPE_STEP_RECORD=on (serving/recipes/vllm-step-record/sitecustomize.py): each DP engine's worker, the
+    process that drives its GPU."""
+    rx = re.compile(r"vllm-step-anchor dp=(\d+) wall=[\d.]+ sync_us=\d+ pid=(\d+)")
+    out = {}
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            if "vllm-step-anchor" in line:
+                m = rx.search(line)
+                if m:
+                    out[int(m.group(2))] = int(m.group(1))
+    return out
+
+
+def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, rank_pids=None, rank_parents=False):
+    """The host-window mode's record (module docstring). RANK_PIDS ({pid: rank}) names rank processes by process ID
+    in place of RANK_REGEX (RANK_PID_RULE); with RANK_PARENTS each such process's parent joins its rank."""
     header, samples = load_host_record(record)
     lo, hi = _utc(start), _utc(end)
     prev, rows = None, []
@@ -663,6 +696,7 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
     by_cmd = collections.defaultdict(float)
     by_pids = collections.defaultdict(set)
     rx = re.compile(rank_regex)
+    rank_pids = dict(rank_pids or {})
     ranks = {}
     last_node = {}
     for a, b in rows:
@@ -682,11 +716,21 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
             for th in p["threads"]:
                 if th[4] is not None:
                     last_node.setdefault((p["pid"], th[0]), th[4])
+        by_pid = dict(rank_pids)
+        if rank_pids and rank_parents:
+            for p in b["job"]["procs"]:
+                if p["pid"] in rank_pids:
+                    by_pid.setdefault(p["ppid"], rank_pids[p["pid"]])
         for p in b["job"]["procs"]:
-            m = rx.search(p["comm"]) or rx.search(p["cmd"])
-            if not m:
-                continue
-            rank = int(m.group(1))
+            if rank_pids:
+                rank = by_pid.get(p["pid"])
+                if rank is None:
+                    continue
+            else:
+                m = rx.search(p["comm"]) or rx.search(p["cmd"])
+                if not m:
+                    continue
+                rank = int(m.group(1))
             r = ranks.setdefault(rank, {"rank": rank, "pids": set(), "busy_s": 0.0, "by_node": collections.Counter(),
                                         "cpus": set(), "affinity": set(), "migrations": 0, "threads": set()})
             r["pids"].add(p["pid"])
@@ -732,6 +776,8 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
                  g["numa_node"] is not None else None, "numa_migrations": g["numa_migrations"]}
                 for _, g in sorted(per_gpu.items())]
     return {"record": str(record), "window": [start, end], "samples": len(rows), "seconds": round(wall, 3),
+            "rank_by": ({"rule": RANK_PID_RULE, "pids": {str(k): v for k, v in sorted(rank_pids.items())},
+                         "parents": bool(rank_parents)} if rank_pids else {"regex": rank_regex}),
             "cpus": sum(len(parse_cpulist(c)) for c in (header.get("nodes") or {}).values()) or None,
             "host_busy_cores": _stats(host_c), "job_busy_cores": _stats(job_c),
             "other_busy_cores": _stats(other_c), "other_visible_busy_cores": _stats(vis_c),
@@ -819,13 +865,29 @@ def main(argv=None):
     p.add_argument("--window", nargs=2, metavar=("START_UTC", "END_UTC"), required=True)
     p.add_argument("--rank-regex", default=r"(?i)_dp(\d+)")
     p.add_argument("--gpu-map", help="a `gpus --json` record in place of the record header's GPU rows")
+    p.add_argument("--rank-pid", action="append", default=[], metavar="N=PID",
+                   help="rank N's process by ID (repeatable; in place of --rank-regex: RANK_PID_RULE)")
+    p.add_argument("--vllm-anchors", metavar="SERVER_LOG",
+                   help="the rank processes from a vLLM log's vllm-step-anchor lines (RECIPE_STEP_RECORD=on)")
+    p.add_argument("--rank-parents", action="store_true",
+                   help="with --rank-pid / --vllm-anchors: each rank process's parent joins its rank")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.mode == "host-sample":
         return host_sample(a.root_pid, a.out, a.every, a.proc_root, a.sys_root, a.top, a.job_env)
     if a.mode == "host-window":
         gm = json.loads(Path(a.gpu_map).read_text()) if a.gpu_map else None
-        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm)
+        rank_pids = vllm_anchor_pids(a.vllm_anchors) if a.vllm_anchors else {}
+        for kv in a.rank_pid:
+            n, _, pid = kv.partition("=")
+            if not (n.isdigit() and pid.isdigit()):
+                ap.error(f"--rank-pid {kv}: expected N=PID")
+            rank_pids[int(pid)] = int(n)
+        if a.vllm_anchors and not rank_pids:
+            ap.error(f"--vllm-anchors {a.vllm_anchors}: no vllm-step-anchor line")
+        if a.rank_parents and not rank_pids:
+            ap.error("--rank-parents needs --rank-pid or --vllm-anchors")
+        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm, rank_pids, a.rank_parents)
         print(json.dumps(r, indent=1) if a.json else render_host_window(r))
         if not r["samples"]:
             print("numa_placement: no sample in the window", file=sys.stderr)

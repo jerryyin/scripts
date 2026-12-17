@@ -184,7 +184,7 @@ profiling/
   `--pgid` of its `server.json` `process_group`, while it serves. `serving/manage_server.py`'s host-memory record
   (`gpu_numa_nodes`, each node's meminfo) is taken before the start and judges memory; this reads where the
   running processes' CPUs and pages are.
-- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--gpu-map GPUS_JSON] [--json]`
+- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--rank-parents] [--gpu-map GPUS_JSON] [--json]`
   — reads the `host-cpu.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_HOST_CPU_EVERY_S=N` (its sampler is
   `numa_placement.py host-sample`, started by gpu-job.sh, not by hand), in either format: format 2
   (`FORMAT_RULE`: each process's full argv, each job thread's name and each affinity list written once in a table
@@ -202,7 +202,13 @@ profiling/
   `EngineCore_DP<N>`; rank N drives the job's N-th visible GPU) its GPU and that GPU's NUMA node (the `gpus` rows the
   sampler recorded at start, or `--gpu-map`), busy thread seconds by node (a thread's CPU time in a sample booked to
   the node of the CPU it last ran on), the share on the GPU's node, the CPUs it ran on, its affinity lists and its
-  threads' moves between nodes; the same per GPU. Exit 1 when the window holds no sample.
+  threads' moves between nodes; the same per GPU. Exit 1 when the window holds no sample. `--rank-pid N=PID`
+  (repeatable) or `--vllm-anchors SERVER_LOG` (each `vllm-step-anchor` line's `pid` as its `dp`, from a vLLM served
+  with `RECIPE_STEP_RECORD=on`: the worker driving that GPU) name the rank processes by ID in place of the regex
+  (`RANK_PID_RULE`), and `--rank-parents` adds each one's parent (vLLM's `EngineCore_DP<N>`): a sampler before this
+  change recorded a process's command line once, at first sight, so vLLM's ranks, which rename themselves after
+  spawning, kept their spawn line and match no regex. The sampler now reads a process's command line again when
+  its comm changes.
 - `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
   and scratch usage.
 - `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process

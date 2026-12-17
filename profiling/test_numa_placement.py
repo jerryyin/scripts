@@ -270,3 +270,71 @@ def test_host_window_reads_format_1(tmp_path) -> None:
     rec = tmp_path / "host-cpu.jsonl"
     rec.write_text("".join(json.dumps(x) + "\n" for x in lines))
     assert _check_window(rec).splitlines()[1:] == old.splitlines()[1:]
+
+
+def test_host_sample_rereads_a_renamed_process(tmp_path) -> None:
+    """A process that sets its title after the sampler first saw it (vLLM's setproctitle: comm and cmdline change)
+    gets a new format 2 proc line read anew, in the job's or not, so host-window sees its new command line from that
+    sample on; a process that keeps its comm gets no second line."""
+    proc = tmp_path / "proc"
+    s = numa_placement.HostSampler(100, str(proc), SYS, clk_tck=100, self_pid=999999)
+    job = {100: ("bash", 1, "bash -c serve", {100: ("bash", 0, 0, "0-255")}),
+           200: ("python3", 100, "python3 -c spawn_main", {200: ("python3", 10, 0, "0-255")}),
+           400: ("python3", 1, "python3 other.py", {400: ("python3", 5, 0, "0-255")})}
+    lines = []
+    for i in range(3):
+        if i == 1:
+            job[200] = ("VLLM::Worker_DP", 100, "VLLM::Worker_DP3_EP3", {200: ("VLLM::Worker_DP", 20, 0, "0-255")})
+            job[400] = ("renamed", 1, "renamed --title", {400: ("renamed", 9, 0, "0-255")})
+        _fake_proc(proc, (0, 0), job)
+        rec = s.sample(now_utc=f"2026-12-16T19:00:{5 * i:02d}Z", mono=5.0 * i)
+        table = s.drain()
+        lines += table + [rec]
+        procs = [(r["pid"], r["comm"], r["argv"], r["job"]) for r in table if r["kind"] == "proc"]
+        if i == 0:
+            assert procs == [(100, "bash", ["bash", "-c", "serve"], "root"),
+                             (200, "python3", ["python3", "-c", "spawn_main"], "tree"),
+                             (400, "python3", ["python3", "other.py"], None)]
+        elif i == 1:
+            assert procs == [(200, "VLLM::Worker_DP", ["VLLM::Worker_DP3_EP3"], "tree"),
+                             (400, "renamed", ["renamed", "--title"], None)]
+        else:
+            assert procs == []
+    rec = tmp_path / "host-cpu.jsonl"
+    rec.write_text("".join(json.dumps(x) + "\n" for x in [s.header(SYS, environ={})] + lines))
+    _, samples = numa_placement.load_host_record(str(rec))
+    assert [[p["cmd"] for p in x["job"]["procs"] if p["pid"] == 200] for x in samples] == [
+        ["python3 -c spawn_main"], ["VLLM::Worker_DP3_EP3"], ["VLLM::Worker_DP3_EP3"]]
+    assert [t[3] for t in samples[1]["others"]["top"] if t[0] == 400] == ["renamed --title"]
+
+
+def test_host_window_ranks_by_pid_and_vllm_anchors(tmp_path) -> None:
+    """--rank-pid / --vllm-anchors name the rank processes by ID (RANK_PID_RULE); --rank-parents adds each one's
+    parent. In the fixture tree, 200 (dp0's) and 300 (dp1's) have parent 100."""
+    head, lines, _ = _samples(tmp_path)
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    w = ("2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
+    by_regex = numa_placement.host_window(str(rec), *w)
+    # the same ranks named by process ID, swapped: 300 is rank 0, 200 rank 1
+    r = numa_placement.host_window(str(rec), *w, rank_regex="nothing", rank_pids={300: 0, 200: 1})
+    assert [(k["rank"], k["pids"], k["busy_thread_s"]) for k in r["ranks"]] == [(0, [300], 0.0), (1, [200], 13.0)]
+    assert r["rank_by"]["pids"] == {"200": 1, "300": 0} and by_regex["rank_by"] == {"regex": r"(?i)_dp(\d+)"}
+    with_parent = numa_placement.host_window(str(rec), *w, rank_pids={200: 1}, rank_parents=True)
+    assert [(k["rank"], k["pids"]) for k in with_parent["ranks"]] == [(1, [100, 200])]
+    log = tmp_path / "server.stdout.log"
+    log.write_text("noise\nvllm-step-anchor dp=1 wall=1797471312.422101 sync_us=80 pid=200\n"
+                   "(Worker pid=3) vllm-step-anchor dp=0 wall=1797471312.4 sync_us=82 pid=300\n")
+    assert numa_placement.vllm_anchor_pids(str(log)) == {200: 1, 300: 0}
+    tool = [sys.executable, str(HERE / "numa_placement.py"), "host-window", str(rec), "--window", *w]
+    out = json.loads(subprocess.run(tool + ["--vllm-anchors", str(log), "--json"], capture_output=True, text=True,
+                                    check=True).stdout)
+    assert [(k["rank"], k["pids"]) for k in out["ranks"]] == [(0, [300]), (1, [200])]
+    out = json.loads(subprocess.run(tool + ["--rank-pid", "4=200", "--json"], capture_output=True, text=True,
+                                    check=True).stdout)
+    assert [k["rank"] for k in out["ranks"]] == [4]
+    bad = subprocess.run(tool + ["--rank-pid", "x=200"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "expected N=PID" in bad.stderr
+    bad = subprocess.run(tool + ["--rank-parents"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "--rank-parents needs" in bad.stderr
