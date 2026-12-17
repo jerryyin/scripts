@@ -24,6 +24,8 @@ profiling/
 ├── test_stack_sample.py  # CPU tests: run summary, classify, attach-failure report, a live dump of a child process (pytest)
 ├── numa_placement.py     # host NUMA placement, live: each GPU's PCI numa_node and local_cpulist, numa_balancing; per process its CPU affinity, pages per node and threads; host-sample/host-window: gpu-job.sh's host CPU load and thread placement record and its reader
 ├── test_numa_placement.py # CPU tests on a recorded sysfs/proc tree, fixtures/numa/ (pytest)
+├── hip_flag_defaults.py  # a HIP runtime flag's compiled-in default (HIP_FORCE_DEV_KERNARG, ...) read from libamdhip64's CLR flag table, no GPU
+├── test_hip_flag_defaults.py # its tests on a small library built with the host's C compiler (unittest, pytest runs it)
 ├── soak-rocprof.sh       # tokenspeed/tests-job.sh's TESTS_JOB_WRAP: a test run under prof.sh trace in collection windows
 ├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
@@ -209,6 +211,24 @@ profiling/
   change recorded a process's command line once, at first sight, so vLLM's ranks, which rename themselves after
   spawning, kept their spawn line and match no regex. The sampler now reads a process's command line again when
   its comm changes.
+- `hip_flag_defaults.py LIB FLAG [FLAG...] [--json]` — the default a HIP runtime starts from for an environment
+  flag that is unset (for example `HIP_FORCE_DEV_KERNARG`, `GPU_MAX_HW_QUEUES`), read from the `libamdhip64` shared
+  library itself: ROCm's CLR (`rocclr/utils/flags.hpp`, `flags.cpp`) defines each flag as a global initialized to
+  its default and lists it in a table of `{name, &variable, type, isDefault}` entries, whose two pointers are
+  `R_X86_64_RELATIVE` relocations in a position-independent library. The tool reads the ELF's section headers and
+  `.rela.dyn` (never loads or runs the library, no GPU), finds the table entry whose name pointer is the FLAG string,
+  and prints the entry's type code (1 = bool in ROCm 7.x's table), the variable's initial bytes and section (a
+  `.bss` variable is zero) and the default as a bool and a 32-bit integer, with the library's SHA-256; `--json` one
+  object. Exit status 1 when a flag is absent from the table. Device settings may still act on the starting value;
+  the runtime's own `AMD_LOG_LEVEL=3` log shows what it chose. Standard library only; a little-endian ELF64 x86-64
+  library. It answers which launch settings two engines' runtimes run with (r2-launch: `HIP_FORCE_DEV_KERNARG`
+  defaults to true in torch 2.13 / 2.15's `libamdhip64.so.7`), beside `numa_placement.py`'s host placement. Tests:
+  `test_hip_flag_defaults.py` (a small library with CLR's table layout, built with the host's `cc`; skipped without
+  one), including a run of the tool copied out of the checkout.
+
+  ```bash
+  python3 profiling/hip_flag_defaults.py "$(python3 -c 'import torch, os; print(os.path.join(os.path.dirname(torch.__file__), "lib", "libamdhip64.so"))')" HIP_FORCE_DEV_KERNARG GPU_MAX_HW_QUEUES
+  ```
 - `prof.sh trace <cmd>` — kernel trace, printed as per-kernel runtime, block size, register
   and scratch usage.
 - `PROF_TRACE_OUT=DIR prof.sh trace <cmd>` keeps one `DIR/<pid>_kernel_trace.csv` per traced process
@@ -346,5 +366,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py test_hip_flag_defaults.py -q    # no GPU required
 ```
