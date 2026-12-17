@@ -67,7 +67,8 @@ MATRIX = [
      "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51", "RECIPE_SESSION_AFFINITY": "correlation-id"},
     {"RECIPE_MIXED_BATCH": "on", "RECIPE_PREFILL_ATTEMPT_INTERVAL": "10", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
      "RECIPE_DECODE_LOG_INTERVAL": "1"},
-    {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_PETIT_FUSION": "fused"},
+    {"RECIPE_PETIT_FUSION": "fused"},
+    {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on"},  # amd-tracking exports it; the port refuses it (departs)
     {"RECIPE_DECODE_MONOKERNEL": "on", "RECIPE_MONOKERNEL_MOE": "on"},
     {"RECIPE_PREFILL_GRAPH": "on", "RECIPE_LANGUAGE_MODEL_ONLY": "on"},
     {"RECIPE_KV_CACHE_DTYPE": "fp4"},
@@ -80,6 +81,17 @@ def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess
              and k != "TOKENSPEED_DSV41_KV_E4M3"}  # the KV row switch the recipe refuses from a caller (RECIPE_KV_E4M3)
     return subprocess.run(["bash", str(recipe), "--print-argv"], env={**clean, **HOST, **env}, text=True,
                           capture_output=True)
+
+
+# the port's one departure from amd-tracking's records: RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM on (or capture-only) on a
+# Gluon Petit layout, whose variables the TokenSpeed the port serves does not read, is refused with this reason where
+# amd-tracking exports them (a layout without Petit refuses it on both sides with amd-tracking's reason)
+AUX_REFUSED = "the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL"
+
+
+def departs(env: dict[str, str]) -> bool:
+    """Whether env sets the shared-expert stream variable the port refuses (AUX_REFUSED)."""
+    return env.get("RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM", "off") in ("on", "capture-only")
 
 
 def record(done: subprocess.CompletedProcess[str]) -> dict:
@@ -158,6 +170,9 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             recipe = json.loads(path.read_text())["recipe"]
             with self.subTest(config=f"{label}:{path.name}"):
                 env = config_env(path)
+                if departs(env) and print_argv(ORIGINAL / recipe, env).returncode == 0:
+                    assert_refused(self, PORT / recipe, env, AUX_REFUSED)  # amd-tracking's *-sharedaux
+                    continue
                 self.assert_same_record(print_argv(PORT / recipe, env), print_argv(ORIGINAL / recipe, env), path.name)
 
     def test_every_layout_prints_amd_trackings_record_under_its_variants(self) -> None:
@@ -165,6 +180,9 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             name = f"tokenspeed-dspark5-{layout}.sh"
             for env in MATRIX:
                 with self.subTest(layout=layout, env=env):
+                    if departs(env) and print_argv(ORIGINAL / name, env).returncode == 0:
+                        assert_refused(self, PORT / name, env, AUX_REFUSED)
+                        continue
                     self.assert_same_record(print_argv(PORT / name, env), print_argv(ORIGINAL / name, env),
                                             f"{name} {env}")
 
@@ -183,6 +201,10 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                              **config_env(path)}
                     port, original = (subprocess.run(["bash", str(root / recipe)], env=start, text=True,
                                                      capture_output=True) for root in (PORT, ORIGINAL))
+                    if departs(start) and original.returncode == 0:  # refused before the server starts
+                        self.assertEqual((port.returncode, port.stdout), (2, ""))
+                        self.assertIn(AUX_REFUSED, port.stderr)
+                        continue
                     self.assertEqual((port.returncode, port.stdout), (original.returncode, original.stdout))
                     self.assertIn("argv: serve ", port.stdout)
 
@@ -428,23 +450,49 @@ class ExpertPlacementVariantTest(unittest.TestCase):
             assert_refused(self, recipe, env, says)
 
 
-class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
-    """RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only and RECIPE_NVTX (the port's own values; no amd-tracking
-    needed): capture-only exports both TokenSpeed switches on a Gluon Petit layout with on's argv, named in variant
-    and variant_id; RECIPE_NVTX=on adds --enable-nvtx after --sampling-backend's value, named nvtx=on; off adds
-    nothing; other values and layouts are refused; the server never inherits either variable from the caller."""
+class SharedExpertAndNvtxVariantTest(unittest.TestCase):
+    """RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM, RECIPE_SHARED_EXPERT_SERIAL and RECIPE_NVTX (no amd-tracking needed):
+    the stream variable's on and capture-only are refused on every layout, naming TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL,
+    and its off changes nothing; RECIPE_SHARED_EXPERT_SERIAL=on exports TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1 on a
+    Gluon Petit layout with the default argv, named shared_expert_serial=on last in variant and variant_id, off changes
+    nothing, other values and layouts are refused; RECIPE_NVTX=on adds --enable-nvtx after --sampling-backend's value,
+    named nvtx=on; off adds nothing; the server never inherits any of their variables from the caller."""
 
-    def test_capture_only_exports_both_switches(self) -> None:
-        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+    def test_the_stream_variable_is_refused_on_and_capture_only(self) -> None:
+        for layout in LAYOUTS:
             recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
-            on = record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on"}))
-            got = record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "capture-only"}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "off"})),
+                             record(print_argv(recipe, {})), layout)
+            for value in ("on", "capture-only"):
+                says = (f"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM={value}: the TokenSpeed this recipe serves reads neither "
+                        "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM nor TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY"
+                        if "petit" in layout else
+                        f"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM={value}: only the Gluon Petit MoE backend reads")
+                assert_refused(self, recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": value}, says)
+
+    def test_serial_shared_expert_exports_its_switch_on_petit_only(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            self.assertEqual(record(print_argv(recipe, {"RECIPE_SHARED_EXPERT_SERIAL": "off"})), base, layout)
+            env = {"RECIPE_SHARED_EXPERT_SERIAL": "on"}
+            if "petit" not in layout:
+                assert_refused(self, recipe, env, "RECIPE_SHARED_EXPERT_SERIAL=on: only a Gluon Petit layer reads "
+                               "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL")
+                continue
+            got = record(print_argv(recipe, env))
             with self.subTest(layout=layout):
-                self.assertEqual(got["argv"], on["argv"])
-                self.assertEqual(got["env"], {**on["env"], "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY": "1"})
-                self.assertEqual(got["variant"]["petit_shared_expert_aux_stream"], "capture-only")
-                self.assertEqual(got["variant_id"], on["variant_id"].replace(
-                    "petit_shared_expert_aux_stream=on", "petit_shared_expert_aux_stream=capture-only"))
+                self.assertEqual(got["argv"], base["argv"])
+                self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL": "1"})
+                self.assertEqual(got["variant"], {**base["variant"], "shared_expert_serial": "on"})
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",shared_expert_serial=on")
+        # named last, after the other variants
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_PETIT_FUSION": "fused", "RECIPE_NVTX": "on", "RECIPE_ENGRAM_HOST_TABLE": "off"}
+        base = record(print_argv(recipe, env))
+        got = record(print_argv(recipe, {**env, "RECIPE_SHARED_EXPERT_SERIAL": "on"}))
+        self.assertEqual(got["variant_id"], base["variant_id"] + ",shared_expert_serial=on")
+        self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL": "1"})
 
     def test_nvtx_adds_its_flag_only_when_on(self) -> None:
         for layout in LAYOUTS:
@@ -466,14 +514,19 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
             stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
             stub.chmod(0o755)
             env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub),
+                   "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM": "1",
                    "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY": "1", "TOKENSPEED_NVTX": "1",
-                   "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on"}
+                   "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL": "1"}
             done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")], env=env, text=True,
                                   capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertIn("TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1\n", done.stdout)
-            self.assertNotIn("TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY", done.stdout)
-            self.assertNotIn("TOKENSPEED_NVTX", done.stdout)
+            for name in ("TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM", "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY",
+                         "TOKENSPEED_NVTX", "TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL"):
+                self.assertNotIn(name, done.stdout)
+            done = subprocess.run(["bash", str(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh")],
+                                  env={**env, "RECIPE_SHARED_EXPERT_SERIAL": "on"}, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1\n", done.stdout)
 
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         cases = [
@@ -481,6 +534,8 @@ class CaptureOnlyAndNvtxVariantTest(unittest.TestCase):
              "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: only the Gluon Petit MoE backend"),
             (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh", {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "eager"},
              "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=eager: expected off, on or capture-only"),
+            (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh", {"RECIPE_SHARED_EXPERT_SERIAL": "1"},
+             "RECIPE_SHARED_EXPERT_SERIAL=1: expected off or on"),
             (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_NVTX": "1"}, "RECIPE_NVTX=1: expected off or on"),
         ]
         for recipe, env, says in cases:
@@ -604,7 +659,7 @@ class HostVariantTest(unittest.TestCase):
 
     def test_after_the_other_variants(self) -> None:
         recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
-        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_NVTX": "on", "RECIPE_PREFIX_CACHING": "on"}
+        env = {"RECIPE_NVTX": "on", "RECIPE_PREFIX_CACHING": "on"}
         base = record(print_argv(recipe, env))
         got = record(print_argv(recipe, {**env, "RECIPE_NUMA_AFFINITY": "on", "RECIPE_GC_YOUNG_INTERVAL": "1"}))
         self.assertEqual(got["argv"], base["argv"])
@@ -661,7 +716,7 @@ class SelectedWavesVariantTest(unittest.TestCase):
 
     def test_after_the_host_variants(self) -> None:
         recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
-        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_MIXED_BATCH": "on", "RECIPE_NVTX": "on",
+        env = {"RECIPE_MIXED_BATCH": "on", "RECIPE_NVTX": "on",
                "RECIPE_NUMA_AFFINITY": "on", "RECIPE_GC_YOUNG_INTERVAL": "1"}
         base = record(print_argv(recipe, env))
         got = record(print_argv(recipe, {**env, "RECIPE_SELECTED_WAVES": "on"}))
@@ -719,7 +774,7 @@ class IndexBalancedVariantTest(unittest.TestCase):
 
     def test_both_after_selected_waves_select_first(self) -> None:
         recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
-        env = {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "on", "RECIPE_MIXED_BATCH": "on",
+        env = {"RECIPE_MIXED_BATCH": "on",
                "RECIPE_NUMA_AFFINITY": "on", "RECIPE_SELECTED_WAVES": "on"}
         base = record(print_argv(recipe, env))
         got = record(print_argv(recipe, {**env, "RECIPE_INDEX_BALANCED_SCORE": "on",

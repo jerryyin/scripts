@@ -358,11 +358,15 @@ class ManageServerPortTest(unittest.TestCase):
             self.assertIn("--kv-layout agentic-vllm-dep8-c1024", job)
 
     def test_a_dp8_job_with_pool_neutral_overrides_checks_its_kv_pool_against_the_toolkits_layout(self) -> None:
-        """The campaign's DP8 chunk-2560 sharedaux configuration (its recipe and recipe_env as the toolkit's kv-capacity
-        layout repeats them) emitted with the overrides every campaign job adds (--recipe-env
-        RECIPE_DECODE_LOG_INTERVAL=1, --otlp-sink: RECIPE_OTLP_TRACES_ENDPOINT, RECIPE_TRACE_SAMPLE_RATIO) reads the
-        toolkit's table and layout (pool_neutral_recipe_env); an override the table does not name pool-neutral does not."""
-        layout = "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16"
+        """A DP8 chunk-2560 Gluon Petit configuration (its recipe and recipe_env as the toolkit's kv-capacity layout
+        aux-ab-dp8ep8-petit-fp8-chunk2560-s64 repeats them) emitted with the overrides every campaign job adds
+        (--recipe-env RECIPE_DECODE_LOG_INTERVAL=1, --otlp-sink: RECIPE_OTLP_TRACES_ENDPOINT, RECIPE_TRACE_SAMPLE_RATIO)
+        reads the toolkit's table and layout (pool_neutral_recipe_env); an override the table does not name
+        pool-neutral does not. The campaign's earlier DP8 chunk-2560 sharedaux layout names
+        RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on, which the recipe now refuses (its TokenSpeed commits are served with
+        the toolkit before that change): its emission exits with the recipe's reason."""
+        sharedaux = "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16"
+        layout = "aux-ab-dp8ep8-petit-fp8-chunk2560-s64"
         table_path = HERE / "config/kv-capacity/deepseek-v4.1-flash.json"
         entry = json.loads(table_path.read_text())["layouts"][layout]
         with tempfile.TemporaryDirectory() as name:
@@ -391,12 +395,18 @@ class ManageServerPortTest(unittest.TestCase):
             job = (tmp / "job.sh").read_text()
             self.assertNotIn("DIST_INIT_ADDR=127.0.0.1:32510", job)
             self.assertIn("--server-env RECIPE_DIST_INIT_ADDR=127.0.0.1:32610", job)
-            done = subprocess.run(base + ["--recipe-env", "RECIPE_PREFILL_SINGLE_ROUND=on"], env=env, text=True,
+            done = subprocess.run(base + ["--recipe-env", "RECIPE_MIXED_BATCH=on"], env=env, text=True,
                                   capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             job = (tmp / "job.sh").read_text()
             self.assertNotIn("--kv-layout", job)
             self.assertNotIn(str(table_path), job)
+            old = json.loads(table_path.read_text())["layouts"][sharedaux]
+            config.write_text(json.dumps({**json.loads(config.read_text()), "recipe": old["recipe"],
+                                          "recipe_env": old["recipe_env"]}))
+            done = subprocess.run(base, env=env, text=True, capture_output=True)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL", done.stderr)
 
     def test_the_rendezvous_follows_the_effective_server_port(self) -> None:
         """An attention-DP recipe's DIST_INIT_ADDR is 127.0.0.1:<effective port - 90> whenever the effective server
@@ -404,7 +414,7 @@ class ManageServerPortTest(unittest.TestCase):
         26250 gets 127.0.0.1:26160 emitted without --server-port and with --server-port 26250 alike, not the recipes'
         127.0.0.1:31890. At 31980 the recipes' default stays; a configured DIST_INIT_ADDR or the job's
         RECIPE_DIST_INIT_ADDR is kept."""
-        layout = "agentic-dp8ep8-petit-fp8-chunk2560-sharedaux-c1024-mixed-gate10-16"
+        layout = "aux-ab-dp8ep8-petit-fp8-chunk2560-s64"  # a DP8 Gluon Petit layout of the toolkit's kv-capacity table
         entry = json.loads((HERE / "config/kv-capacity/deepseek-v4.1-flash.json").read_text())["layouts"][layout]
         env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
 

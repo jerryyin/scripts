@@ -156,7 +156,10 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
         amd-tracking's TokenSpeed recipes and of this checkout's port (trimmed trees: the recipes only, no
         configuration): every record of a ported layout is same-port with its exit status, and the port alone has its
         ds-<layout>-obs-* records. The port accepts two more RECIPE_SESSION_AFFINITY values (its obs-affinity records),
-        so its refusal of another value (affinity-bad) names them: the one reason that differs, and only by that list."""
+        so its refusal of another value (affinity-bad) names them: the one reason that differs, and only by that list.
+        The port refuses RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on on the Gluon Petit layouts, where amd-tracking exports
+        the variable the TokenSpeed the port serves does not read: those ds-<petit layout>-*-auxon* records alone
+        differ (text: the port prints nothing, its reason names TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL)."""
         original = Path(os.environ["AMD_TRACKING_ROOT"]) / "apps" / "inference_engine_benchmark" / "recipes"
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)
@@ -178,8 +181,24 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
             self.assertEqual(ported, sorted(p.stem for p in (tmp / "a" / "argv").glob("ds-*.txt")
                                             if any(p.name.startswith(f"ds-{l}-") for l in layouts)))
             rc, verdicts, counts = compare(tmp / "a", tmp / "b", *ported)
-            self.assertEqual(rc, 0, counts)
             self.assertEqual(len(verdicts), len(ported))
+            departs = {r for r in verdicts if "-petit-" in r and "-auxon" in r}
+            accepted = set()  # by amd-tracking: dp4ep4 14 (chunk 2560, 4096), dp8ep8 8 (2560; 4096 is above its bound)
+            for record in departs:
+                stem = record.removeprefix("argv/").removesuffix(".txt")
+                a_txt, b_txt, a_err, b_err = ((tmp / side / "argv" / f"{stem}.{ext}").read_text()
+                                              for side, ext in (("a", "txt"), ("b", "txt"), ("a", "err"), ("b", "err")))
+                self.assertEqual(b_txt, "", record)
+                if a_txt:
+                    accepted.add(record)
+                    self.assertEqual(verdicts[record], "differ:text", record)
+                    self.assertIn("the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL", b_err, record)
+                else:  # refused on both sides (e.g. a chunk above Petit's bound), each with its first reason
+                    self.assertEqual(verdicts[record], "same", record)
+                    self.assertTrue(b_err == a_err or "the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL" in b_err,
+                                    record)
+            self.assertEqual(len(accepted), 22, sorted(accepted))
+            verdicts = {r: v for r, v in verdicts.items() if r not in departs}
             # an accepted record is same-port; a refused one prints nothing and is same, with the same reason
             self.assertEqual(set(verdicts.values()), {"same", "same-port"}, counts)
             for record, verdict in verdicts.items():
@@ -193,9 +212,10 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                                           "correlation-id-min-load or correlation-id-p2c-tokens\n")
                     self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
-            # 21 observability records, 7 of the prefill cap, 3 of the Engram storage variant and 2 session-affinity
-            # values a layout
-            self.assertEqual(len(obs), 4 * (21 + 7 + 3 + 2))
+            # 21 observability records, 7 of the prefill cap, 3 of the Engram storage variant, 2 session-affinity
+            # values and 3 of the serial shared expert a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 3 + 2 + 3))
+            self.assertEqual(sum("-obs-serial-" in n for n in obs), 4 * 3)
             self.assertEqual(sum("-obs-cap-" in n for n in obs), 4 * 7)
             self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 3)
             self.assertEqual(sum("-obs-affinity-" in n for n in obs), 4 * 2)
