@@ -34,6 +34,26 @@ def test_parse_and_explicit_loop_selection() -> None:
     assert 96.0 < coverage < 97.0
 
 
+def test_barrier_hit_factor_counts_gfx950_loop_barriers() -> None:
+    """gfx950's decoder reports each executed s_barrier twice: with --barrier-hit-factor 2 a barrier at twice the
+    loop's hitcount joins the loop body (its latency and the coverage); the prologue barrier at 2 x 1 does not."""
+    path = write_csv(
+        "7,4000,s_barrier,2,50,50,0,k.py:1\n"
+        "7,4096,v_mfma_scale_f32_16x16x128_f8f6f4,20,200,40,0,k.py:10\n"
+        "7,4100,s_waitcnt vmcnt(0),20,100,80,0,k.py:11\n"
+        "7,4104,s_barrier,40,300,300,0,k.py:12\n"
+        "7,4108,s_endpgm,1,10,0,0,k.py:13\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    cats, hitcount, coverage = att_analyze.analyze(records)
+    assert hitcount == 20 and "s_barrier" not in cats
+    cats, hitcount, coverage = att_analyze.analyze(records, barrier_hit_factor=2)
+    assert hitcount == 20 and cats["s_barrier"] == {"count": 1, "latency": 300, "stall": 300, "idle": 0}
+    assert sum(c["latency"] for c in cats.values()) == 600
+    assert abs(coverage - 100.0 * 600 / 660) < 1e-9
+    assert att_analyze.in_loop(records[3], 20, 2) and not att_analyze.in_loop(records[0], 20, 2)
+
+
 def test_malformed_row_is_not_silently_dropped() -> None:
     path = write_csv("7,not-an-address,v_add_f32,20,200,0,0,kernel.py:10\n")
     try:

@@ -19,6 +19,10 @@ Usage:
   # Filter to a code-object load ID and explicitly select a loop hitcount:
   att_analyze.py <stats_csv> --codeobj 2 --loop-hitcount 200
 
+  # gfx950: the decoder counts each executed s_barrier twice, so a loop's
+  # barriers sit at twice its hitcount; count them in the loop body:
+  att_analyze.py <stats_csv> --barrier-hit-factor 2
+
   # Split a whole kernel (for example a persistent kernel's task loop) into
   # stages by the inline call stack in the Source column, with each stage's
   # cycles split into memory waits, synchronization, issue and idle:
@@ -291,14 +295,31 @@ def select_code_object(records, requested_code_object_id=None):
     return records, code_object_ids.pop()
 
 
-def analyze(records, loop_hitcount=None):
-    """Aggregate stats by category for instructions with given hitcount."""
+def in_loop(record, loop_hitcount, barrier_hit_factor=1):
+    """Whether an instruction belongs to the loop body: its hitcount is the loop's, or (BARRIER_HIT_RULE) it is an
+    s_barrier at barrier_hit_factor x the loop's hitcount."""
+    if record["hitcount"] == loop_hitcount:
+        return True
+    return (barrier_hit_factor != 1 and record["category"] == "s_barrier"
+            and record["hitcount"] == barrier_hit_factor * loop_hitcount)
+
+
+# The gfx950 ATT decoder (rocprofv3 1.4.2) reports each executed s_barrier twice: a loop's barriers carry twice the
+# hitcount of every other instruction of the loop (and a once-per-wave barrier twice the wave count), so an exact
+# hitcount match leaves them out of the loop body and its latency per iteration.
+BARRIER_HIT_RULE = ("--barrier-hit-factor F: an s_barrier whose hitcount is F x the loop's is a loop instruction "
+                    "(gfx950: F = 2)")
+
+
+def analyze(records, loop_hitcount=None, barrier_hit_factor=1):
+    """Aggregate stats by category for instructions with given hitcount (and, with barrier_hit_factor, the loop's
+    s_barriers at that multiple of it)."""
     if loop_hitcount is None:
         loop_hitcount = find_loop_hitcount(records)
 
     cats = defaultdict(lambda: {"count": 0, "latency": 0, "stall": 0, "idle": 0})
     for r in records:
-        if r["hitcount"] != loop_hitcount:
+        if not in_loop(r, loop_hitcount, barrier_hit_factor):
             continue
         cat = r["category"]
         cats[cat]["count"] += 1
@@ -359,7 +380,7 @@ def print_report(cats, loop_hitcount, coverage_pct, label=""):
     print()
 
 
-def print_detail(records, loop_hitcount):
+def print_detail(records, loop_hitcount, barrier_hit_factor=1):
     """Print per-instruction detail for the loop body."""
     print(f"\n{'=' * 90}")
     print(f"  Per-instruction detail (hitcount={loop_hitcount})")
@@ -368,7 +389,7 @@ def print_detail(records, loop_hitcount):
     print(f"  {'-' * 8} {'-' * 18} {'-' * 10} {'-' * 10} {'-' * 8}  {'-' * 30}")
 
     for r in records:
-        if r["hitcount"] != loop_hitcount:
+        if not in_loop(r, loop_hitcount, barrier_hit_factor):
             continue
         cat = CATEGORY_LABELS.get(r["category"], r["category"])
         print(f"  {r['vaddr']:>8} {cat:<18} {r['latency']:>10,} {r['stall']:>10,} {r['idle']:>8,}  {r['inst']}")
@@ -779,6 +800,11 @@ def main():
         action="append",
         help="explicit hot-loop hitcount; pass once for all CSVs or once per CSV",
     )
+    parser.add_argument(
+        "--barrier-hit-factor", type=int, default=1, metavar="F",
+        help="count an s_barrier at F x the loop hitcount in the loop body (gfx950's decoder counts each "
+             "executed s_barrier twice: F = 2; default 1, exact hitcount only)",
+    )
     parser.add_argument("--json-out", type=Path, help="write the metric vector as JSON")
     parser.add_argument(
         "--stages", type=Path,
@@ -825,6 +851,8 @@ def main():
         )
     if args.loop_hitcount and len(args.loop_hitcount) not in (1, len(args.csv_files)):
         parser.error("--loop-hitcount must be supplied once or once per CSV")
+    if args.barrier_hit_factor < 1:
+        parser.error("--barrier-hit-factor takes 1 or more")
 
     all_data = []
     for i, path in enumerate(args.csv_files):
@@ -841,7 +869,7 @@ def main():
         requested_hitcount = None
         if args.loop_hitcount:
             requested_hitcount = args.loop_hitcount[0 if len(args.loop_hitcount) == 1 else i]
-        cats, hc, coverage_pct = analyze(records, requested_hitcount)
+        cats, hc, coverage_pct = analyze(records, requested_hitcount, args.barrier_hit_factor)
         if hc <= 0 or not cats:
             parser.error(f"{path}: no positive-hitcount loop body was found")
         label = args.labels[i] if args.labels and i < len(args.labels) else path
@@ -853,7 +881,7 @@ def main():
         cats, hc, coverage_pct, label, records, _, _ = all_data[0]
         print_report(cats, hc, coverage_pct, label)
         if args.detail:
-            print_detail(records, hc)
+            print_detail(records, hc, args.barrier_hit_factor)
     elif len(all_data) == 2:
         cats1, hc1, coverage1, label1, records1, _, _ = all_data[0]
         cats2, hc2, coverage2, label2, records2, _, _ = all_data[1]
@@ -861,13 +889,13 @@ def main():
         print_report(cats2, hc2, coverage2, label2)
         print_comparison(cats1, hc1, label1, cats2, hc2, label2)
         if args.detail:
-            print_detail(records1, hc1)
-            print_detail(records2, hc2)
+            print_detail(records1, hc1, args.barrier_hit_factor)
+            print_detail(records2, hc2, args.barrier_hit_factor)
     else:
         for cats, hc, coverage_pct, label, records, _, _ in all_data:
             print_report(cats, hc, coverage_pct, label)
             if args.detail:
-                print_detail(records, hc)
+                print_detail(records, hc, args.barrier_hit_factor)
 
     if args.json_out:
         summaries = [

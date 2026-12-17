@@ -273,7 +273,11 @@ profiling/
   still working out placement and just need to see whether anything is captured at all; use
   `att.json` once the capture matters. Select with `ATT_CONFIG_PATH`.
 - `att_analyze.py` — parses the per-instruction stats CSV and reports the breakdown for the
-  hot loop body. `--stages RULES.json` instead splits every executed instruction of a kernel
+  hot loop body. On gfx950 the decoder counts each executed `s_barrier` twice, so a loop's
+  barriers carry twice the loop's hitcount and an exact match leaves them out:
+  `--barrier-hit-factor 2` counts them in the loop (`BARRIER_HIT_RULE`; dsv41-mi355-dep8-token-time
+  r2-mxfp8-att: 35.9 % of a Gluon GEMM's latency). `--stages RULES.json` instead splits every
+  executed instruction of a kernel
   (a persistent kernel's task loop, say) into stages by the inline call stack the decoder puts
   in the Source column (each frame labelled `file:def:line`, the def read from the source file;
   `--source-remap OLD=NEW` when the sources moved), with each stage's latency split into memory
