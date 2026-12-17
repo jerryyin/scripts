@@ -596,6 +596,40 @@ def test_facts_count_spills_inside_mfma_streams():
     assert pcc.facts(ASM_FACTS)["kernel"]["scratch_ops"] == 0
 
 
+def test_facts_loops_count_one_iteration_of_each_innermost_loop(tmp_path, capsys):
+    """LOOP_RULE: from the 'Inner Loop Header' label to the last branch back to it; the preheader's load and the
+    epilogue's are not counted."""
+    asm = "\n".join([
+        "\tbuffer_load_ubyte v1, v2, s[0:3], 0 offen",
+        ".LBB0_2:                                ; =>This Inner Loop Header: Depth=1",
+        "\ts_waitcnt vmcnt(20) lgkmcnt(0)",
+        "\ts_barrier",
+        "\tbuffer_load_dwordx4 v3, s[4:7], 0 offen lds",
+        "\tbuffer_load_dword v4, s[8:11], 0 offen lds",
+        "\tds_read_b128 v[8:11], v5",
+        "\tds_read_u8 v12, v6",
+        "\ts_waitcnt vmcnt(4)",
+        "\tv_mfma_scale_f32_16x16x128_f8f6f4 v[0:3], v[8:15], v[8:15], v[0:3], v12, v12",
+        "\ts_cbranch_scc1 .LBB0_2",
+        "\tbuffer_load_ubyte v1, v2, s[0:3], 0 offen",
+        "\ts_endpgm",
+    ]) + "\n"
+    (loop,) = pcc.loops(asm)
+    assert loop["label"] == ".LBB0_2" and loop["instructions"] == 9
+    assert loop["loads"] == {"buffer_load_dword": 1, "buffer_load_dwordx4": 1}
+    assert loop["s_barrier"] == 1 and loop["ds_reads"] == {"ds_read_b128": 1, "ds_read_u8": 1}
+    assert loop["vmcnt_values"] == [4, 20] and loop["mfma_scaled"] == 1
+    a = tmp_path / "a.s"
+    a.write_text(asm)
+    assert pcc.main(["facts", str(a), "--loops"]) == 0
+    assert "loop label=.LBB0_2 instructions=9" in capsys.readouterr().out
+    assert pcc.loops(ASM_FACTS) == []
+    named = asm.replace(".LBB0_2:                                ; =>This Inner Loop Header: Depth=1",
+                        ".LBB0_2:                                ; %loop\n"
+                        "                                        ; =>This Inner Loop Header: Depth=1")
+    assert named != asm and pcc.loops(named) == [loop]
+
+
 def test_cli_facts_rejects_bad_region(tmp_path, capsys):
     a = tmp_path / "a.s"
     a.write_text(ASM_FACTS)

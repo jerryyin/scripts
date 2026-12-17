@@ -251,7 +251,7 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel dsv41_dense_prefill --rows 512 --width 128 --kv-rows 2097152 --asm-out dense-prefill-2gib.s
 ```
 
-`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]` is generic
+`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]` is generic
 too: for any AMDGCN listing with `.loc` lines (e.g. one `CPU_TESTS_ASM_DIR` wrote) it prints the kernel's
 resources (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD,
 code bytes) and the static instruction mix of the whole kernel and of each `--region`: vector memory loads by
@@ -266,8 +266,13 @@ epilogue). An instruction belongs to
 the region of the latest `.loc` whose source file name matches the region's regex; a `.loc` in a file matching
 `--inherit` (default Triton's language files `standard.py|core.py|_triton`) keeps the current region, a `.loc`
 in any other file ends it. `--json` prints one object (`resources`, `kernel`, `regions`) instead of one line
-each. `test_compile_check.py` checks the regions, the inherited and ending files, the counts and the usage
-error on a small listing. E.g. the decode monokernel's MXFP4 expert stages:
+each. `--loops` adds each innermost loop's mix (`LOOP_RULE`: the lines from a label the compiler comments
+`=>This Inner Loop Header`, on its line or the comment line after it, to the last branch back to it, one
+iteration's static counts; a loop whose latch precedes its header is not listed) with its `s_barrier`
+count, LDS reads by kind and the `vmcnt` values its waits use: a K loop's VMEM, barriers and waits before and
+after a change (e.g. the gfx950 MXFP8 decode GEMM's per-lane scale byte loads against LDS-staged scales).
+`test_compile_check.py` checks the regions, the inherited and ending files, the counts, a loop's bounds and the
+usage error on a small listing. E.g. the decode monokernel's MXFP4 expert stages:
 
 ```bash
 python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='decode_stage1\.py' \

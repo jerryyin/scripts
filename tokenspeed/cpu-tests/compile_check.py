@@ -46,7 +46,7 @@ resources and instruction mix per source region.
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
-  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
+  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
 warmup() compiles one specialization; prints compile time, VGPRs, LDS bytes and the instruction count, and
@@ -190,6 +190,9 @@ scratch_ops_in_mfma_stream, those with an MFMA among both the 16 instructions be
 source file name matches that region's regex; a .loc in a file matching --inherit (default: Triton's language
 files) keeps the current region, any other file ends it. E.g. the MXFP4 expert stages of a decode monokernel:
 --region ug=decode_stage1.py --region down=decode_stage2.py --inherit 'decode_common.py|standard.py'.
+With --loops (LOOP_RULE) it also gives each innermost loop's mix: the instructions from a label the compiler marks
+"Inner Loop Header" to the last branch back to it, with s_barrier, LDS reads by kind and the vmcnt values its waits
+use beside the mix above (a K loop's VMEM, barriers and waits per iteration, e.g. a GEMM's before and after a change).
 """
 from __future__ import annotations
 
@@ -1035,6 +1038,42 @@ def _resources(asm: str) -> dict:
             "code_bytes": comment(r"codeLenInByte = (\d+)")}
 
 
+LOOP_RULE = ("an innermost loop is the listing's lines from a label the compiler comments '=>This Inner Loop Header' "
+             "(on the label's line, or on the comment line right after it when LLVM names the block, '.LBB0_1: ; %loop') "
+             "to the last s_cbranch_* or s_branch to that label; its counts are static (one iteration's instructions); "
+             "a loop with no branch back to its header after it (a latch laid out before the header) is not listed")
+
+
+def loops(asm: str) -> list[dict]:
+    """Each innermost loop's ``_mix`` with its label, barrier count, LDS reads by kind and vmcnt wait values."""
+    lines = asm.splitlines()
+    out = []
+    label_rx = r"^(\.?[A-Za-z0-9_$.]+):"
+    for i, raw in enumerate(lines):
+        if "Inner Loop Header" not in raw:
+            continue
+        m, start = re.match(label_rx, raw), i
+        if not m and i and raw.lstrip().startswith(";"):  # a named block: the header comment on its own line
+            m, start = re.match(label_rx, lines[i - 1]), i - 1
+        if not m:
+            continue
+        label = m.group(1)
+        ends = [j for j in range(i + 1, len(lines))
+                if re.match(rf"^\s+s_(cbranch_\w+|branch)\s+{re.escape(label)}\b", lines[j])]
+        if not ends:
+            continue
+        ops = instructions("\n".join(lines[start:ends[-1] + 1]))
+        ds = {}
+        for op in ops:
+            name = op.split()[0]
+            if name.startswith("ds_read"):
+                ds[name] = ds.get(name, 0) + 1
+        vm = sorted({int(v) for op in ops if op.startswith("s_waitcnt") for v in re.findall(r"vmcnt\((\d+)\)", op)})
+        out.append({"label": label, **_mix(ops), "s_barrier": sum(op.split()[0] == "s_barrier" for op in ops),
+                    "ds_reads": dict(sorted(ds.items())), "vmcnt_values": vm})
+    return out
+
+
 def facts(asm: str, regions: list[tuple[str, str]] = (), inherit: str = r"standard\.py|core\.py|_triton") -> dict:
     """``_resources`` of the listing and ``_mix`` of the whole kernel and of each region (see the module doc)."""
     files = {m.group(1): m.group(3) for m in re.finditer(r'^\s*\.file\s+(\d+)\s+"([^"]*)"\s+"([^"]*)"', asm, re.M)}
@@ -1166,6 +1205,7 @@ def main(argv=None) -> int:
                    help="instructions after a .loc in a matching source file, until a .loc in another file")
     f.add_argument("--inherit", default=r"standard\.py|core\.py|_triton",
                    help="source files whose .loc keeps the current region")
+    f.add_argument("--loops", action="store_true", help="also each innermost loop's mix (LOOP_RULE)")
     f.add_argument("--json", action="store_true", help="one JSON object instead of text lines")
     a = ap.parse_args(argv)
     if a.cmd == "facts":
@@ -1175,7 +1215,10 @@ def main(argv=None) -> int:
             if not sep or not name or not rx:
                 ap.error(f"--region takes NAME=FILE_REGEX, not {spec!r}")
             regions.append((name, rx))
-        r = facts(Path(a.listing).read_text(), regions, a.inherit)
+        text = Path(a.listing).read_text()
+        r = facts(text, regions, a.inherit)
+        if a.loops:
+            r["loops"] = loops(text)
         if a.json:
             import json
             print(json.dumps(r))
@@ -1183,6 +1226,8 @@ def main(argv=None) -> int:
             print("resources " + " ".join(f"{k}={v}" for k, v in r["resources"].items()))
             for name, mix in [("kernel", r["kernel"]), *r["regions"].items()]:
                 print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
+            for loop in r.get("loops", []):
+                print("loop " + " ".join(f"{k}={v}" for k, v in loop.items()))
         return 0
     if a.cmd == "compare-dirs":
         for root in (a.old, a.new):
