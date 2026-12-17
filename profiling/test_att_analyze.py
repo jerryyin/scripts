@@ -193,6 +193,34 @@ def test_explicit_families_keep_stable_categories() -> None:
         assert att_analyze.categorize(instruction) != "other", instruction
 
 
+def test_gfx950_global_to_lds_copies_are_dma_not_buffer_load() -> None:
+    """GLOBAL_TO_LDS_RULE: gfx950's decoder spells a buffer load into LDS with the plain mnemonic and an lds
+    modifier (r2-mxfp8-att: 'buffer_load_dwordx4 ... lds'), and its global form global_load_lds_*; both are
+    buffer_load_lds (DMA). Loads into registers keep buffer_load / global_load, and 'lds' in a comment is not one."""
+    expected = {
+        "buffer_load_dwordx4 v1, s[4:7], 0 offen lds": "buffer_load_lds",
+        "buffer_load_dword v2, s[8:11], s3 offen offset:512 lds": "buffer_load_lds",
+        "buffer_load_dword off, s[0:3], s4 lds sc0 nt": "buffer_load_lds",
+        "BUFFER_LOAD_DWORDX4 v1, s[4:7], 0 offen LDS": "buffer_load_lds",
+        "global_load_lds_dwordx4 v[2:3], off": "buffer_load_lds",
+        "buffer_load_ubyte v7, v3, s[8:11], 0 offen": "buffer_load",
+        "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen nt": "buffer_load",
+        "buffer_load_dword v1, s[0:3], 0 offen ; lds": "buffer_load",
+        "global_load_dwordx4 v[0:3], v[4:5], off": "global_load",
+    }
+    for instruction, category in expected.items():
+        assert att_analyze.categorize(instruction) == category, instruction
+    path = write_csv(
+        '7,4096,"buffer_load_dwordx4 v1, s[4:7], 0 offen lds",20,300,250,0,k.py:10\n'
+        '7,4100,"buffer_load_ubyte v7, v3, s[8:11], 0 offen",20,100,60,0,k.py:11\n'
+        "7,4104,v_mfma_scale_f32_16x16x128_f8f6f4,20,200,40,0,k.py:12\n"
+    )
+    categories, hitcount, _coverage = att_analyze.analyze(att_analyze.parse_att_csv(str(path)))
+    assert hitcount == 20
+    assert categories["buffer_load_lds"] == {"count": 1, "latency": 300, "stall": 250, "idle": 0}
+    assert categories["buffer_load"] == {"count": 1, "latency": 100, "stall": 60, "idle": 0}
+
+
 def _stage_fixture() -> tuple[Path, Path]:
     """A two-function source file, a stage-rule file and a stats CSV whose Source stacks point into it."""
     tmp = Path(tempfile.mkdtemp())

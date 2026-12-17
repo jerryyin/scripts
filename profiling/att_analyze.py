@@ -61,15 +61,33 @@ def mnemonic_of(inst: str) -> str:
     return words[0].lower() if words else ""
 
 
+def operands_of(inst: str) -> list:
+    """The lower-cased operand and modifier words after the mnemonic (a trailing ``;`` comment dropped)."""
+    words = (inst or "").split(";", 1)[0].split(maxsplit=1)
+    return [w for w in re.split(r"[\s,]+", words[1].lower()) if w] if len(words) > 1 else []
+
+
+def is_global_to_lds(mnemonic: str, inst: str) -> bool:
+    """GLOBAL_TO_LDS_RULE: whether a load copies global memory straight into LDS."""
+    if mnemonic.startswith("buffer_load"):
+        return "lds" in mnemonic or "lds" in operands_of(inst)
+    return mnemonic.startswith(("global_load_lds", "global_load_async_to_lds"))
+
+
+# gfx950 (CDNA3/4) spells a buffer load into LDS with the plain mnemonic and an ``lds`` modifier
+# (``buffer_load_dwordx4 v1, s[4:7], 0 offen lds``) and its global form as ``global_load_lds_dwordx4``;
+# gfx1250 has ``global_load_async_to_lds_*``. Each is a DMA copy (global -> LDS), not a load to registers.
+GLOBAL_TO_LDS_RULE = ("buffer_load_* with an lds modifier (gfx950: 'buffer_load_dwordx4 ... offen lds') or lds in the "
+                      "mnemonic, global_load_lds_* (gfx950) and global_load_async_to_lds_* (gfx1250) are "
+                      "buffer_load_lds, DMA (global->LDS)")
+
+
 def categorize(inst: str) -> str:
     """Classify an instruction into a performance-relevant category."""
     mnemonic = mnemonic_of(inst)
     if mnemonic.startswith(("v_mfma", "v_smfma", "v_wmma")):
         return "mfma"
-    if (
-        (mnemonic.startswith("buffer_load") and "lds" in mnemonic)
-        or mnemonic.startswith("global_load_async_to_lds")
-    ):
+    if is_global_to_lds(mnemonic, inst):
         return "buffer_load_lds"
     if mnemonic.startswith("buffer_load"):
         return "buffer_load"
