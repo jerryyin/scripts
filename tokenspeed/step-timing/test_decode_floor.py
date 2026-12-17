@@ -638,3 +638,34 @@ def test_gemm_pick_refuses_a_delta_or_a_missing_label():
     for extra in (["--gemm-delta", "a-b", "--gemm-best", "ts"], []):
         with pytest.raises(SystemExit):
             df.main(["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", "600", "--gemm-pick", "257-768", *extra])
+
+
+def test_gemm_delta_verdict_counts_disjoint_repetitions_at_the_acting_rows(tmp_path, capsys):
+    """DELTA_VERDICT_RULE: B lower, higher or overlapping A at each point by disjoint per-file p50s; the acting-row
+    counts follow --gemm-delta-rows (a row outside them, here 64, is counted under 'all' only)."""
+    reps = {  # (old, new) per-file p50 at rows 32, 64, 128 of one N x K
+        32: ([10.0, 10.2, 10.1], [9.0, 9.1, 9.2]),     # lower
+        64: ([10.0, 10.2, 10.1], [10.5, 10.6, 10.4]),  # higher, outside the acting rows
+        128: ([10.0, 10.4, 10.2], [10.3, 9.9, 10.1]),  # overlap
+    }
+    args = ["--gemm", "g=1024,4096,mxfp8,40", "--gemm-rows", "32,64,128", "--gemm-delta", "old-new",
+            "--gemm-delta-rows", "g=1-32+100-200", "--gemm-delta-verdict"]
+    for side, i in (("old", 0), ("new", 1)):
+        for r in range(3):
+            cases = [{"id": f"x/g-m{m}-mxfp8", "definition": {"parameters": {"M": m, "N": 1024, "K": 4096}},
+                      "result": {"samples_us": [v[i][r]]}} for m, v in reps.items()]
+            path = tmp_path / f"{side}-{r}.json"
+            path.write_text(json.dumps({"cases": cases}))
+            args += ["--gemm-measured", f"{side}={path}"]
+    out = tmp_path / "v.json"
+    assert df.main(args + ["--out-json", str(out), "--markdown"]) == 0
+    res = json.loads(out.read_text())
+    v = res["verdicts"]["gemms"]["g"]
+    assert v["all"] == {"lower": 1, "overlap": 1, "higher": 1}
+    assert v["acting"] == {"lower": 1, "overlap": 1, "higher": 0} and v["acting_higher_rows"] == []
+    assert [p["delta_verdict"] for p in res["points"]] == ["lower", "higher", "overlap"]
+    text = capsys.readouterr().out
+    assert "| g | 1 / 1 / 1 | 1 / 1 / 0 | - |" in text and "| **acting rows** | | 1 / 1 / 0 | |" in text
+    with pytest.raises(SystemExit):
+        df.main(["--gemm", "g=1024,4096,mxfp8", "--gemm-rows", "32", "--gemm-delta-verdict"])
+    assert "--gemm-delta-verdict needs --gemm-delta" in capsys.readouterr().err

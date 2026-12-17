@@ -8,8 +8,8 @@ decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F
                 [--out-json FILE] [--markdown] [hardware options]
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
                 [--gemm-measured LABEL=FILE ...] [--gemm-stat pooled|rep-median] [--gemm-delta A-B]
-                [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]] [--per-ms F]
-                [--mix-share S]
+                [--gemm-delta-verdict] [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]]
+                [--per-ms F] [--mix-share S]
                 [--gemm-best LABEL [--gemm-pick LO-HI[,LO-HI...]] [--gemm-pick-margin US]]
                 [--compute-achievable F] [--out-json FILE] [--markdown] [hardware options]
 
@@ -84,7 +84,9 @@ suite's list parameters append to an expanded case's ID) or amd_kernels_bench.py
 files of one LABEL pool their samples per (N, K, M, series), each file one repetition. Per point it gives each series'
 p50 of the pooled samples with the spread of the per-file p50s (min..max), the multiple of the achievable bound, and
 with --gemm-delta A-B (the two labels' empty series) the difference in us; LAUNCHES (per pass) times --per-ms makes
-it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token. --gemm-best LABEL picks, per
+it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token. --gemm-delta-verdict adds
+each point's verdict of B against A, 'lower', 'higher' or 'overlap' by the disjoint per-file p50 ranges, and their
+counts per GEMM at every row and at its --gemm-delta-rows (DELTA_VERDICT_RULE). --gemm-best LABEL picks, per
 point, LABEL's fastest series (by pooled p50) against its served (empty) series: the gain in us and the verdict
 'faster' when the best series' largest per-file p50 is below the served series' smallest, 'served' when the served
 series is the fastest, else 'overlap' (a sweep's choice of forced configs, e.g. decode_config / large_tile_config).
@@ -930,6 +932,9 @@ def gemm_table(args) -> dict:
         raise ValueError("--gemm-pick takes no ROWS_SCALE GEMM")
     if shares and not (delta or segments):
         raise ValueError("--gemm-row-shares needs --gemm-delta or --gemm-pick")
+    verdict = getattr(args, "gemm_delta_verdict", False)
+    if verdict and not delta:
+        raise ValueError("--gemm-delta-verdict needs --gemm-delta")
 
     def series_at(n: int, k: int, m: int, achievable_us: float) -> dict:
         out = {}
@@ -971,6 +976,8 @@ def gemm_table(args) -> dict:
                 d_us = _interp(pairs, gm)
             elif delta and all(d in pt["series"] for d in delta):
                 d_us = pt["series"][delta[0]]["p50_us"] - pt["series"][delta[1]]["p50_us"]
+                if verdict:
+                    pt["delta_verdict"] = delta_verdict(pt["series"][delta[0]], pt["series"][delta[1]])
                 if not counted(g["name"], m):
                     d_us, pt["delta_outside_rows"] = 0.0, True
             if d_us is not None:
@@ -997,6 +1004,8 @@ def gemm_table(args) -> dict:
         "points": points, "sums": sums}
     if picks is not None:
         res["picks"] = picks
+    if verdict:
+        res["verdicts"] = gemm_delta_verdicts(gemms, points)
     if shares:
         res["weighted"] = gemm_weighted(gemms, points, shares, args.per_ms, delta_rows,
                                         getattr(args, "mix_share", None))
@@ -1086,9 +1095,39 @@ def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: d
     return out
 
 
+DELTA_VERDICT_RULE = ("--gemm-delta-verdict: at each point B of --gemm-delta A-B is 'lower' when B's largest per-file p50 "
+                      "is below A's smallest, 'higher' when B's smallest is above A's largest, else 'overlap' (disjoint "
+                      "repetitions, disjoint_faster as --gemm-best); counted per GEMM over every point and over the "
+                      "points inside its --gemm-delta-rows (the rows a change acts on; every row of a GEMM without "
+                      "them); a ROWS_SCALE GEMM's interpolated delta has no verdict")
+VERDICTS = ("lower", "overlap", "higher")
+
+
+def delta_verdict(a: dict, b: dict) -> str:
+    """DELTA_VERDICT_RULE for one point: B against A, by disjoint_faster both ways."""
+    return "lower" if disjoint_faster(b, a) else "higher" if disjoint_faster(a, b) else "overlap"
+
+
+def gemm_delta_verdicts(gemms: list, points: list) -> dict:
+    """--gemm-delta-verdict: each GEMM's verdict counts at every row and at its acting rows, and the acting
+    rows where B is higher (DELTA_VERDICT_RULE)."""
+    def count(sel: list) -> dict:
+        return {v: sum(p["delta_verdict"] == v for p in sel) for v in VERDICTS}
+
+    out = {"rule": DELTA_VERDICT_RULE, "gemms": {}}
+    for g in gemms:
+        pts = [p for p in points if p["name"] == g["name"] and "delta_verdict" in p]
+        acting = [p for p in pts if not p.get("delta_outside_rows")]
+        out["gemms"][g["name"]] = {"all": count(pts), "acting": count(acting),
+                                   "acting_higher_rows": [p["m"] for p in acting if p["delta_verdict"] == "higher"]}
+    out["acting"] = {v: sum(x["acting"][v] for x in out["gemms"].values()) for v in VERDICTS}
+    return out
+
+
 def disjoint_faster(a: dict, served: dict) -> bool:
     """A series is faster than the served one when its largest per-file p50 is below the served series'
-    smallest (disjoint repetitions); --gemm-best's verdict 'faster' and --gemm-pick's qualification."""
+    smallest (disjoint repetitions); --gemm-best's verdict 'faster', --gemm-pick's qualification and
+    --gemm-delta-verdict's 'lower' and 'higher'."""
     return a["rep_p50_max_us"] < served["rep_p50_min_us"]
 
 
@@ -1109,6 +1148,7 @@ def gemm_markdown(res: dict) -> str:
     cols = (["GEMM", "N x K", "M", "MB", "GFLOP", "floor us", "achievable us", "by"]
             + [f"{s} p50 [rep p50 min..max] (x ach.)" for s in labels]
             + ["delta us", "launches", "ms a pass", "ms / token"]
+            + (["B vs A"] if res.get("verdicts") else [])
             + (["best series", "best p50 us", "gain us", "verdict"] if res.get("best") else []))
     L = [f"Bound: {res['rule']}; hardware {res['hardware']}", "", "| " + " | ".join(cols) + " |",
          "|" + "---|" * len(cols)]
@@ -1123,6 +1163,7 @@ def gemm_markdown(res: dict) -> str:
                  + "".join(c + " | " for c in cells)
                  + f"{f(p.get('delta_us'))} | {f(p.get('launches'), 2)} | {f(p.get('delta_ms_per_pass'), 3)} | "
                  f"{f(p.get('delta_ms_per_token'), 3)} |"
+                 + ("" if not res.get("verdicts") else f" {p.get('delta_verdict', '-')} |")
                  + ("" if not res.get("best") else " - | - | - | - |" if "best" not in p else
                     f" {p['best']['series']} | {p['best']['p50_us']:.1f} | {p['best']['gain_us']:.1f} | "
                     f"{p['best']['verdict']} |"))
@@ -1133,6 +1174,17 @@ def gemm_markdown(res: dict) -> str:
                      f"{', '.join(v['names'])} |")
     if res.get("picks"):
         L += gemm_pick_markdown(res["picks"])
+    vd = res.get("verdicts")
+    if vd:
+        L += ["", f"Verdicts of {res['delta'].split('-', 1)[1]} against {res['delta'].split('-', 1)[0]} "
+              f"({vd['rule']}):", "", "| GEMM | all: lower / overlap / higher | acting rows: lower / overlap / higher "
+              "| acting rows higher |", "|---|---|---|---|"]
+        for name, v in vd["gemms"].items():
+            a, c = v["all"], v["acting"]
+            L.append(f"| {name} | {a['lower']} / {a['overlap']} / {a['higher']} | {c['lower']} / {c['overlap']} / "
+                     f"{c['higher']} | {', '.join(map(str, v['acting_higher_rows'])) or '-'} |")
+        t = vd["acting"]
+        L.append(f"| **acting rows** | | {t['lower']} / {t['overlap']} / {t['higher']} | |")
     w = res.get("weighted")
     if w:
         buckets = " / ".join(f"{lo}-{hi}" for lo, hi, _ in w["shares"])
@@ -1235,6 +1287,9 @@ def main(argv=None) -> int:
                    help="--gemm: a series' value, the pooled p50 (default) or the median of per-file medians")
     p.add_argument("--gemm-delta-rows", action="append", default=[], metavar="NAME=LO-HI[+LO-HI...]",
                    help="--gemm: count NAME's delta only at these rows, 0 elsewhere (repeatable)")
+    p.add_argument("--gemm-delta-verdict", action="store_true",
+                   help="--gemm with --gemm-delta: each point's disjoint-repetition verdict of B against A and their "
+                   "counts per GEMM, at all rows and at --gemm-delta-rows (DELTA_VERDICT_RULE)")
     p.add_argument("--gemm-row-shares", metavar="LO-HI=SHARE[,...]",
                    help="--gemm: weight each GEMM's delta by the pass's row shares (GEMM_WEIGHT_RULE)")
     p.add_argument("--gemm-best", metavar="LABEL", help="--gemm: per point LABEL's fastest series against its served "
