@@ -158,7 +158,13 @@ reduce is compiled, not reported). It prints the config, waves (`WARPS_M x WARPS
 reduce follows, the MFMA instruction and count and the resources `dsv41_selected` prints; a tile the tree cannot
 compile exits 1 after the compiler's message (e.g. a 128-column UE8M0 tile before TokenSpeed could compile it:
 `SplitOp requires at least 2 elements per thread`). `--fp32-scales` compiles the FP32 block-scale contract
-instead (block size [128, 128], `_fp32_launch_config`'s tile, no `--config`). Also not MoE,
+instead (block size [128, 128], `_fp32_launch_config`'s tile, no `--config`). `mxfp8_grouped` is the grouped
+MXFP8 GEMM of DeepSeek V4.1's wo_a (`gemm/mxfp8/grouped.py`, `TOKENSPEED_DSV41_WO_A_FP8`) at `--mnk M,N,K` (N and K a
+group, `--groups G`, default 8) as `_launch_grouped` launches it: up to 1,024 rows the decode kernel with `GROUP_N`
+(`grouped_decode_config`'s tile, or `--config`, `mxfp8_decode`'s 8 ints), with `--quant-out` its group-32 E4M3
+epilogue (`QUANT_OUT`); above, `mxfp8_large`'s kernel with `GROUP_N` (the separate quantize after it is not compiled);
+a tree without `grouped.py` is refused with the reason. It prints `path=decode|large_tile`, the config, grid and
+`mxfp8_large`'s resources. Also not MoE,
 `dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as
 `launch_gluon_dsv41_selected_attention_gfx950` launches it at `--rows R` (default 768: a 128-request
 decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue
@@ -209,7 +215,10 @@ to show a switch-off kernel is unchanged between two trees, and exits 1 when the
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
 `mxfp8_decode` reads and its `--mnk`/`--config` usage, `mxfp8_large`'s (3 ints, `--fp32-scales` without
-`--config`) and, with `COMPILE_CHECK_TS_SRC`, its 256x256 and 128x128 compiles on that tree, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
+`--config`) and, with `COMPILE_CHECK_TS_SRC`, its 256x256 and 128x128 compiles on that tree, which GEMMs take
+`--mnk`, `--config`, `--groups` and `--quant-out` and that they reach the compile, with `COMPILE_CHECK_TS_SRC` that
+`mxfp8_large` and `mxfp8_grouped` (450 rows quantized, 22,408 rows) compile without spills on the tree (or, without
+`grouped.py`, that the tool refuses `mxfp8_grouped`, the test then skipped), that `dsv41_selected`'s and `dsv41_dense_prefill`'s
 options apply to them only (and their defaults), that `dsv41_dense_prefill` runs the tree's own launcher under
 either the dsv41 or the legacy dsv4 names (a fake tree of each), with `COMPILE_CHECK_TS_SRC=<TokenSpeed tree>` that the
 tree's persistent mode compiles under `no-gpu-run` (the persistent kernel, grid 256), or, for a tree without the mode,
@@ -225,6 +234,8 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel mxfp8_decode --mnk 6,5120,4096
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel mxfp8_large --mnk 600,5120,8192 --config 128,128,1 --asm-out wo-b-128x128.s
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel mxfp8_grouped --mnk 450,1024,4096 --quant-out --asm-out wo-a-450.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel dsv41_selected --rows 768 --heads 64 --asm-out selected.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
