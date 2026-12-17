@@ -35,7 +35,7 @@ class EnvFileEmissionTest(unittest.TestCase):
 
     def test_an_export_the_recipe_refuses_is_refused_at_emission(self) -> None:
         with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name)
+            tmp = Path(name).resolve()  # the job names resolved paths; TMPDIR may be a symlink
             done = self.emit(tmp, "export TS_BIN=/x/ts\nexport TOKENSPEED_DSV41_KV_E4M3=1\n")
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn(f"--env-file {tmp / 'job.env'}", done.stderr)
@@ -45,14 +45,14 @@ class EnvFileEmissionTest(unittest.TestCase):
 
     def test_the_recipe_variant_with_the_same_export_emits(self) -> None:
         with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name)
+            tmp = Path(name).resolve()  # the job names resolved paths; TMPDIR may be a symlink
             done = self.emit(tmp, "export TOKENSPEED_DSV41_KV_E4M3=1\n", "--recipe-env", "RECIPE_KV_E4M3=on")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertTrue((tmp / "job.sh").is_file())
 
     def test_an_export_the_recipe_accepts_emits_the_job(self) -> None:
         with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name)
+            tmp = Path(name).resolve()  # the job names resolved paths; TMPDIR may be a symlink
             done = self.emit(tmp, "export TS_BIN=/x/ts\nexport TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1\n")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn(str(tmp / "job.env"), (tmp / "job.sh").read_text())
