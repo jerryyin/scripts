@@ -1,4 +1,5 @@
-"""drm-vram's exporter pass (EXPORTER_RULE, toolkit port addition), from the vLLM DEP8 hours of campaign dsv41-mi355-dep8-token-time
+"""drm-vram's exporter pass (EXPORTER_RULE, toolkit port addition) and the vLLM DEP8 layout of a configuration
+copied under another name (point_recipe_layout), from the vLLM DEP8 hours of campaign dsv41-mi355-dep8-token-time
 round 0001 (requests r1-vllm-hour and r1-vllm-pair, vLLM image @sha256:656af39d..., C=1024, recorded with drm-vram).
 
 Every vLLM DEP8 worker maps its seven peers' exported memory and exports its own, so its DRM fdinfo VRAM counts the
@@ -16,6 +17,8 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -23,6 +26,7 @@ HERE = Path(__file__).resolve().parent
 WINDOWS = HERE / "fixtures/gpu-admission/admission-windows"
 PAIR_A = WINDOWS / "vllm-dep8-c1024-r1-vllm-pair-a-measure-exporter"
 PAIR_B_GAP = WINDOWS / "vllm-dep8-c1024-r1-vllm-pair-b-measure-gap"
+KV_TABLE = HERE / "config/kv-capacity/deepseek-v4.1-flash.json"
 # a's KFD PID of each GPU's worker (lease-status-during.txt's only PIDs in a's window) and its own process (drm_gpu)
 A_RANKS = {"2439200": (0, 3481911), "2439184": (1, 3481895), "2439194": (2, 3481905), "2439199": (3, 3481910),
            "2439192": (4, 3481903), "2439185": (5, 3481896), "2439193": (6, 3481904), "2439183": (7, 3481894)}
@@ -154,6 +158,58 @@ class ExporterPassTest(unittest.TestCase):
                         for gpu in first["before"]["own_vram"]}
                 self.assertEqual({gpu: d for gpu, d in grew.items() if d}, {"2": 176160768, "3": 163577856})
                 self.assertEqual(second["before"]["own_vram"], second["after"]["own_vram"])
+
+
+class RecipeLayoutTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.g = load_module("gpu_admission_exporter_kv", HERE / "gpu_admission.py")
+        cls.table = json.loads(KV_TABLE.read_text(encoding="utf-8"))
+
+    def point(self, root: Path, config: str, server_env: dict) -> Path:
+        point = root / "point"
+        point.mkdir()
+        (point / "a.job.emit.json").write_text(json.dumps({
+            "config": f"/cfg/{config}.json",
+            "recipe": "/tk/serving/recipes/deepseek-v4.1-flash/vllm-dspark5-dep8.sh",
+            "server_env": {"MODEL_PATH": "/models/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "26380",
+                           **server_env},
+        }))
+        (point / "server-capacity.json").write_text(json.dumps({"attention_dp": 8, "vllm_available_kv_gib": [
+            {"gib": 163.76, "rank": "Worker_DP0_EP0", "log": "server.stdout.log"}]}))
+        return point
+
+    def test_the_rev_copy_of_the_vllm_dep8_configuration_finds_its_layout(self) -> None:
+        # r1-vllm-pair-b's server_env: the configuration's recipe_env with the job's --recipe-env overrides
+        env = {"RECIPE_CONC": "1024", "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51", "RECIPE_STATE_DIR": "/s/dep8-c1024",
+               "RECIPE_STEP_RECORD": "on"}
+        stored = {"status": "no-expected-value", "reason": "layout None not in the kv-capacity table", "layout": None,
+                  "start_method": "unguarded", "tokenspeed_commit": "b6949c1e0b54c1a04f402c45fd9c7c79026463fe"}
+        with tempfile.TemporaryDirectory() as name:
+            point = self.point(Path(name), "agentic-vllm-dep8-c1024-rev23f152f6", env)
+            self.assertEqual(self.g.point_layout(point, warn=False), "agentic-vllm-dep8-c1024-rev23f152f6")
+            self.assertEqual(self.g.point_recipe_layout(point, self.table), ("agentic-vllm-dep8-c1024", "a.job.emit.json"))
+            check = self.g.recheck_kv(point, stored, self.table, KV_TABLE)
+            self.assertEqual((check["status"], check["layout"], check["expected_gib"]),
+                             ("match", "agentic-vllm-dep8-c1024", 163.76))
+            self.assertEqual(check["rechecked"]["layout_from"],
+                             "emit record's recipe and recipe_env (a.job.emit.json, kv_layout)")
+
+    def test_another_variant_finds_no_layout(self) -> None:
+        env = {"RECIPE_CONC": "512", "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"}
+        with tempfile.TemporaryDirectory() as name:
+            point = self.point(Path(name), "agentic-vllm-dep8-c512-copy", env)
+            self.assertEqual(self.g.point_recipe_layout(point, self.table), (None, None))
+            check = self.g.recheck_kv(point, {"start_method": "unguarded"}, self.table, KV_TABLE)
+            self.assertEqual(check["status"], "no-expected-value")
+            self.assertEqual(check["rechecked"]["layout_from"], "emitted job's config stem (a.job.emit.json)")
+
+    def test_a_configuration_stem_in_the_table_is_used_as_before(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            point = self.point(Path(name), "agentic-vllm-dep8-c1024", {"RECIPE_CONC": "3"})
+            check = self.g.recheck_kv(point, {"start_method": "unguarded"}, self.table, KV_TABLE)
+            self.assertEqual((check["status"], check["rechecked"]["layout_from"]),
+                             ("match", "emitted job's config stem (a.job.emit.json)"))
 
 
 if __name__ == "__main__":

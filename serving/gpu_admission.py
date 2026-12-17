@@ -3363,14 +3363,42 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
         capacity_from = "the point's server logs, re-parsed (server-capacity.json names no KV pool)"
     found, found_in = _point_layout_warned(point, True)
     layout = found or stored.get("layout")
+    layout_from = f"emitted job's config stem ({found_in})" if found else "stored check"
+    if layout not in (table or {}).get("layouts", {}):
+        by_recipe, recipe_in = point_recipe_layout(point, table)
+        if by_recipe is not None:  # a copy of a configuration under another name (e.g. one with dataset_revision)
+            layout = by_recipe
+            layout_from = f"emit record's recipe and recipe_env ({recipe_in}, kv_layout)"
     expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
     check = kv_capacity_check(capacity, expected)
     check["kv_table"] = str(table_path)
-    check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from":
-                          f"emitted job's config stem ({found_in})" if found
-                          else "stored check", "stored_status": stored.get("status"), "capacity_from": capacity_from,
+    check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from": layout_from,
+                          "stored_status": stored.get("status"), "capacity_from": capacity_from,
                           "stored_kv_table": stored.get("kv_table")}
     return check
+
+
+def point_recipe_layout(point: Path, table: dict | None) -> tuple[str | None, str | None]:
+    """(layout, source) of a kept point by what its server ran, for a point whose configuration's stem names no
+    layout of ``table`` (a configuration copied under another name, e.g. the throughput campaign's
+    agentic-vllm-dep8-c1024-rev23f152f6, which adds only dataset_revision to its clients): kv_layout of the emit
+    record's (*.emit.json, then emit.json) recipe file name and the RECIPE_* variables of its server_env (the
+    configuration's recipe_env with the job's --recipe-env overrides; the table's pool_neutral_recipe_env left out
+    on both sides). (None, None) without an emit record naming a recipe or without a matching layout."""
+    point = Path(point)
+    for emit in sorted(point.glob("*.emit.json")) + [point / "emit.json"]:
+        if not emit.is_file():
+            continue
+        try:
+            record = json.loads(emit.read_text(encoding="utf-8"))
+            recipe, env = record.get("recipe"), record.get("server_env") or {}
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not recipe or not isinstance(env, dict):
+            continue
+        layout = kv_layout(table, Path(recipe).name, {k: str(v) for k, v in env.items() if k.startswith("RECIPE_")})
+        return (layout, emit.name) if layout is not None else (None, None)
+    return None, None
 
 
 def rejudge_point(
@@ -3468,7 +3496,9 @@ def _rejudge_main(argv: list[str]) -> int:
     parser.add_argument("--kv-table", type=Path,
                         help="re-derive each point's KV check (KV_CAPACITY_RULE) against this kv-capacity table "
                         "instead of reading its stored kv-capacity-check.json: layout = the stem of the point's "
-                        "emitted job's serving configuration, start method and TokenSpeed commit as stored, pool "
+                        "emitted job's serving configuration (one the table lacks: the layout its emit record's "
+                        "recipe and RECIPE_* server_env match, point_recipe_layout), start method and TokenSpeed "
+                        "commit as stored, pool "
                         "from its server-capacity.json (e.g. config/kv-capacity/<model>.json of this toolkit, for a "
                         "layout amd-tracking's table lacks)")
     parser.add_argument("--tokenspeed-source", type=Path,
