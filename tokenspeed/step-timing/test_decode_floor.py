@@ -501,3 +501,64 @@ def df_args(**kw):
     base = dict(hbm_tbps=8.0, hbm_achievable=0.79, fp8_tflops=5033.0, bf16_tflops=2516.0, compute_achievable=1.0)
     base.update(kw)
     return argparse.Namespace(**base)
+
+
+def test_gemm_row_shares_predict_a_pass_from_old_and_new_heads(tmp_path, capsys):
+    """--gemm-row-shares with --gemm-stat rep-median, --gemm-delta-rows and a draft's ROWS_SCALE: the prediction of
+    request r2-ts-dense (its one-off predict_gain.py), on its report's old/new table (fixtures/
+    r2-ts-dense-served-rows.json: 14 rows x 9 shapes, median [min..max] of 3 repetitions, each repetition one file).
+    predict_gain.py printed on the same numbers: wq_a_wkv 12.02 us weighted, 0.481 ms a pass; draft wo_b 9.05,
+    0.027; sum 2.372 ms a pass, 0.634 ms per output token; at 592 rows 2.745 (0.733)."""
+    with open(os.path.join(HERE, "fixtures", "r2-ts-dense-served-rows.json")) as fh:
+        fx = json.load(fh)
+    args = ["--gemm-rows", ",".join(map(str, fx["rows"])), "--gemm-stat", "rep-median", "--gemm-delta", "old-new",
+            "--per-ms", "0.2671", "--gemm-row-shares", "257-512=45331/465109,513-768=357720/465109,769-1024=680/465109"]
+    launches = {"wq_a_wkv": 40, "wq_b": 40, "wo_b": 40, "idx_wq_b": 8, "shared_gate_up": 40, "shared_down": 40,
+                "engram_wkv": 2, "dspark_context_wkv": 1, "dspark_main_proj": 1}
+    for name, s in fx["shapes"].items():
+        ranges = "+".join(f"{lo}-{hi}" for lo, hi in fx["changed"][name])
+        args += ["--gemm", f"{name}={s['n']},{s['k']},mxfp8,{launches[name]}", "--gemm-delta-rows", f"{name}={ranges}"]
+        if launches[name] == 40:  # the DSpark draft's 3 stages at 5 rows a request against the target's 6
+            args += ["--gemm", f"draft_{name}={s['n']},{s['k']},mxfp8,3,5/6",
+                     "--gemm-delta-rows", f"draft_{name}={ranges}"]
+    for side in ("old", "new"):
+        for r in range(3):  # repetition r: the table's min, median, max
+            cases = [{"id": f"dsv41.dense/{name}-m{m}-served",
+                      "definition": {"parameters": {"M": m, "N": s["n"], "K": s["k"]}},
+                      "result": {"samples_us": [[v[1], v[0], v[2]][r]]}}
+                     for name, s in fx["shapes"].items()
+                     for m, o, nw in zip(fx["rows"], s["old"], s["new"])
+                     for v in [(nw or o) if side == "new" else o]]
+            path = tmp_path / f"{side}-r{r}.json"
+            path.write_text(json.dumps({"cases": cases}))
+            args += ["--gemm-measured", f"{side}={path}"]
+    out = tmp_path / "w.json"
+    assert df.main(args + ["--out-json", str(out), "--markdown"]) == 0
+    res = json.loads(out.read_text())
+    w = res["weighted"]["gemms"]
+    assert w["wq_a_wkv"]["bucket_mean_delta_us"][0] == 0.0  # 257-512 rows: the selection is unchanged there
+    assert (round(w["wq_a_wkv"]["weighted_delta_us"], 2), round(w["wq_a_wkv"]["ms_per_pass"], 3)) == (12.02, 0.481)
+    assert (round(w["draft_wo_b"]["weighted_delta_us"], 2), round(w["draft_wo_b"]["ms_per_pass"], 3)) == (9.05, 0.027)
+    assert round(w["engram_wkv"]["weighted_delta_us"], 2) == 19.91
+    assert (round(res["weighted"]["ms_per_pass"], 3), round(res["weighted"]["ms_per_token"], 3)) == (2.372, 0.634)
+    assert (round(res["sums"]["592"]["delta_ms_per_pass"], 3), round(res["sums"]["592"]["delta_ms_per_token"], 3)) \
+        == (2.745, 0.733)
+    draft = next(p for p in res["points"] if p["name"] == "draft_wo_b" and p["m"] == 592)
+    assert draft["gemm_m"] == 493  # round(592 x 5/6), interpolated between the 448 and 512 rows
+    assert "| **sum** | | | | | 2.372 | 0.634 |" in capsys.readouterr().out
+
+
+def test_gemm_row_shares_need_a_delta_and_rows_in_every_bucket(tmp_path):
+    ts = {"cases": [{"id": "s/x-m300-served", "definition": {"parameters": {"M": 300, "N": 64, "K": 64}},
+                     "result": {"samples_us": [10.0]}}]}
+    (tmp_path / "a.json").write_text(json.dumps(ts))
+    base = ["--gemm", "x=64,64,mxfp8,1", "--gemm-rows", "300", "--gemm-measured", f"a={tmp_path / 'a.json'}"]
+    with pytest.raises(SystemExit):
+        df.main(base + ["--gemm-row-shares", "257-512=1"])
+    with pytest.raises(SystemExit):
+        df.main(base + ["--gemm-measured", f"b={tmp_path / 'a.json'}", "--gemm-delta", "a-b",
+                        "--gemm-row-shares", "257-512=0.5,513-768=0.5"])
+    with pytest.raises(SystemExit):
+        df.main(base + ["--gemm-delta-rows", "y=1-2"])
+    with pytest.raises(SystemExit):
+        df.main(base + ["--gemm-delta-rows", "x=9-2"])

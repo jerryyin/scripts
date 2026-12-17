@@ -6,9 +6,10 @@ decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-p
                 [hardware and layout options]
 decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
                 [--out-json FILE] [--markdown] [hardware options]
-decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES] [--gemm ...] --gemm-rows M[,M...] [--gemm-measured LABEL=FILE ...]
-                [--gemm-delta A-B] [--per-ms F] [--compute-achievable F] [--out-json FILE] [--markdown]
-                [hardware options]
+decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
+                [--gemm-measured LABEL=FILE ...] [--gemm-stat pooled|rep-median] [--gemm-delta A-B]
+                [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]] [--per-ms F]
+                [--gemm-best LABEL] [--compute-achievable F] [--out-json FILE] [--markdown] [hardware options]
 
 Reads only the checkpoint's config.json and its safetensors headers (8-byte length + JSON; never tensor data)
 and computes, for each part of the decode gap table (the rows of parts.json), per GPU per step:
@@ -85,15 +86,26 @@ it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output
 point, LABEL's fastest series (by pooled p50) against its served (empty) series: the gain in us and the verdict
 'faster' when the best series' largest per-file p50 is below the served series' smallest, 'served' when the served
 series is the fastest, else 'overlap' (a sweep's choice of forced configs, e.g. decode_config / large_tile_config).
+A prediction over a pass's row distribution (GEMM_WEIGHT_RULE): --gemm-stat rep-median takes each series' value as
+the median over files of each file's median (range_compare.py's median of medians) instead of the pooled p50;
+--gemm-delta-rows NAME=LO-HI[+LO-HI...] counts NAME's delta only at rows in those ranges (the rows a selection change
+acts on; 0 elsewhere, the noise of an unchanged selection); a GEMM's ROWS_SCALE (a number or P/Q, e.g. 5/6 for a
+draft running 5 rows a request against the target's 6) runs it at round(M x ROWS_SCALE) for each pass row M, its delta
+interpolated linearly between the measured rows of its N x K (0 outside them); --gemm-row-shares LO-HI=SHARE,...
+(the pass's share of launches per row bucket, e.g. from a trace) gives per GEMM the weighted delta = sum over buckets of
+SHARE x the mean delta at the --gemm-rows in the bucket, x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output
+token, and their sum.
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import os
 import re
+import statistics
 import struct
 import sys
 
@@ -748,17 +760,64 @@ GEMM_BOUND_RULE = ("one GEMM's floor: max(weight + activation + output bytes onc
 GEMM_DTYPES = ("mxfp8", "bf16f32")
 
 
+GEMM_WEIGHT_RULE = ("per GEMM: weighted delta = sum over row buckets of SHARE x the mean delta (A - B) at the "
+                    "pass rows in the bucket (a ROWS_SCALE GEMM's delta at round(M x ROWS_SCALE), interpolated over "
+                    "its N x K's measured rows, 0 outside them; 0 at rows outside its --gemm-delta-rows); ms a pass "
+                    "= weighted delta x LAUNCHES / 1000; ms per output token = ms a pass x --per-ms")
+
+
+def _fraction(text: str) -> float:
+    num, _, den = text.partition("/")
+    return float(num) / float(den) if den else float(num)
+
+
 def parse_gemm(text: str) -> dict:
-    """--gemm NAME=N,K,DTYPE[,LAUNCHES]."""
+    """--gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]]."""
     name, _, rest = text.partition("=")
     parts = rest.split(",")
-    if not name or len(parts) not in (3, 4) or parts[2] not in GEMM_DTYPES:
-        raise ValueError(f"--gemm {text!r}: NAME=N,K,DTYPE[,LAUNCHES] with DTYPE in {GEMM_DTYPES}")
+    if not name or len(parts) not in (3, 4, 5) or parts[2] not in GEMM_DTYPES:
+        raise ValueError(f"--gemm {text!r}: NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] with DTYPE in {GEMM_DTYPES}")
     n, k = int(parts[0]), int(parts[1])
-    launches = float(parts[3]) if len(parts) == 4 else None
-    if n < 1 or k < 1 or (launches is not None and launches < 0):
-        raise ValueError(f"--gemm {text!r}: N, K positive, LAUNCHES >= 0")
-    return {"name": name, "n": n, "k": k, "dtype": parts[2], "launches": launches}
+    launches = float(parts[3]) if len(parts) >= 4 else None
+    scale = _fraction(parts[4]) if len(parts) == 5 else 1.0
+    if n < 1 or k < 1 or (launches is not None and launches < 0) or not scale > 0:
+        raise ValueError(f"--gemm {text!r}: N, K positive, LAUNCHES >= 0, ROWS_SCALE > 0")
+    return {"name": name, "n": n, "k": k, "dtype": parts[2], "launches": launches, "rows_scale": scale}
+
+
+def _row_ranges(text: str, what: str) -> list:
+    """LO-HI[+LO-HI...] (inclusive)."""
+    out = []
+    for part in text.split("+"):
+        lo, sep, hi = part.partition("-")
+        if not sep or not lo.strip().isdigit() or not hi.strip().isdigit() or int(lo) > int(hi):
+            raise ValueError(f"{what} {text!r}: LO-HI[+LO-HI...], LO <= HI")
+        out.append((int(lo), int(hi)))
+    return out
+
+
+def parse_row_shares(text: str) -> list:
+    """--gemm-row-shares LO-HI=SHARE[,LO-HI=SHARE...]: [((lo, hi), share)]."""
+    out = []
+    for part in text.split(","):
+        rng, sep, share = part.partition("=")
+        if not sep:
+            raise ValueError(f"--gemm-row-shares {text!r}: LO-HI=SHARE[,LO-HI=SHARE...]")
+        (lo_hi,) = _row_ranges(rng, "--gemm-row-shares")
+        out.append((lo_hi, _fraction(share)))
+    return out
+
+
+def _interp(pairs: list, m: float) -> float:
+    """Linear interpolation of sorted (row, value) pairs at m; 0 outside them (GEMM_WEIGHT_RULE)."""
+    if not pairs or m < pairs[0][0] or m > pairs[-1][0]:
+        return 0.0
+    rows = [r for r, _ in pairs]
+    i = bisect.bisect_left(rows, m)
+    if rows[i] == m:
+        return pairs[i][1]
+    (lo, a), (hi, b) = pairs[i - 1], pairs[i]
+    return a + (b - a) * (m - lo) / (hi - lo)
 
 
 def gemm_bound(n: int, k: int, m: int, dtype: str, args) -> dict:
@@ -817,6 +876,13 @@ def _p50(values: list) -> float:
     return srt[len(srt) // 2]
 
 
+def _series_value(reps: list, stat: str) -> float:
+    """A series' value from its files' samples: the pooled p50, or (rep-median) the median of per-file medians."""
+    if stat == "rep-median":
+        return statistics.median(statistics.median(r) for r in reps)
+    return _p50([x for r in reps for x in r])
+
+
 def gemm_table(args) -> dict:
     """--gemm: bounds per projection and row count, the measured series beside them, and the delta's prediction."""
     gemms = [parse_gemm(t) for t in args.gemm]
@@ -827,25 +893,60 @@ def gemm_table(args) -> dict:
         for key, samples in gemm_measured_points(path).items():
             measured.setdefault(label, {}).setdefault(key, []).append(samples)
     delta = args.gemm_delta.split("-", 1) if args.gemm_delta else None
+    stat = getattr(args, "gemm_stat", None) or "pooled"
+    delta_rows = {}
+    for spec in getattr(args, "gemm_delta_rows", None) or []:
+        name, sep, rng = spec.partition("=")
+        if not sep or name not in {g["name"] for g in gemms}:
+            raise ValueError(f"--gemm-delta-rows {spec!r}: NAME=LO-HI[+LO-HI...] with NAME a --gemm")
+        delta_rows.setdefault(name, []).extend(_row_ranges(rng, "--gemm-delta-rows"))
+    shares = parse_row_shares(args.gemm_row_shares) if getattr(args, "gemm_row_shares", None) else None
+    if shares and not delta:
+        raise ValueError("--gemm-row-shares needs --gemm-delta")
+
+    def series_at(n: int, k: int, m: int, achievable_us: float) -> dict:
+        out = {}
+        for label, table in measured.items():
+            for (tn, tk, mm, series), reps in sorted(table.items()):
+                if (tn, tk, mm) != (n, k, m):
+                    continue
+                per = [_p50(r) for r in reps]
+                value = _series_value(reps, stat)
+                out[label + (":" + series if series else "")] = {
+                    "p50_us": value, "rep_p50_min_us": min(per), "rep_p50_max_us": max(per),
+                    "reps": len(reps), "samples": sum(len(r) for r in reps), "x_achievable": value / achievable_us}
+        return out
+
+    def counted(name: str, m: int) -> bool:
+        return name not in delta_rows or any(lo <= m <= hi for lo, hi in delta_rows[name])
+
     points = []
     for g in gemms:
+        scaled = g["rows_scale"] != 1.0
+        pairs = []  # (measured row, counted delta) of this N x K, for a ROWS_SCALE GEMM's interpolation
+        if delta and scaled:
+            for m in rows:
+                ser = series_at(g["n"], g["k"], m, 1.0)
+                if all(d in ser for d in delta):
+                    pairs.append((m, ser[delta[0]]["p50_us"] - ser[delta[1]]["p50_us"] if counted(g["name"], m)
+                                  else 0.0))
         for m in rows:
-            b = gemm_bound(g["n"], g["k"], m, g["dtype"], args)
-            pt = {"name": g["name"], "n": g["n"], "k": g["k"], "m": m, "dtype": g["dtype"], **b, "series": {}}
-            for label, table in measured.items():
-                for (n, k, mm, series), reps in sorted(table.items()):
-                    if (n, k, mm) != (g["n"], g["k"], m):
-                        continue
-                    pooled = [x for r in reps for x in r]
-                    per = [_p50(r) for r in reps]
-                    p50 = _p50(pooled)
-                    pt["series"][label + (":" + series if series else "")] = {
-                        "p50_us": p50, "rep_p50_min_us": min(per), "rep_p50_max_us": max(per),
-                        "reps": len(reps), "samples": len(pooled), "x_achievable": p50 / b["achievable_us"]}
+            gm = round(m * g["rows_scale"]) if scaled else m
+            b = gemm_bound(g["n"], g["k"], gm, g["dtype"], args)
+            pt = {"name": g["name"], "n": g["n"], "k": g["k"], "m": m, "dtype": g["dtype"], **b,
+                  "series": series_at(g["n"], g["k"], gm, b["achievable_us"])}
+            if scaled:
+                pt["gemm_m"] = gm
             if args.gemm_best and args.gemm_best in pt["series"]:
                 pt["best"] = gemm_best(pt["series"], args.gemm_best)
-            if delta and all(d in pt["series"] for d in delta):
+            d_us = None
+            if delta and scaled:
+                d_us = _interp(pairs, gm)
+            elif delta and all(d in pt["series"] for d in delta):
                 d_us = pt["series"][delta[0]]["p50_us"] - pt["series"][delta[1]]["p50_us"]
+                if not counted(g["name"], m):
+                    d_us, pt["delta_outside_rows"] = 0.0, True
+            if d_us is not None:
                 pt["delta_us"] = d_us
                 if g["launches"] is not None:
                     pt["launches"] = g["launches"]
@@ -861,9 +962,40 @@ def gemm_table(args) -> dict:
                        "names": [p["name"] for p in sel]}
             if args.per_ms is not None:
                 sums[m]["delta_ms_per_token"] = sums[m]["delta_ms_per_pass"] * args.per_ms
-    return {"rule": GEMM_BOUND_RULE, "hardware": {k: getattr(args, k) for k in (
+    res = {"rule": GEMM_BOUND_RULE, "hardware": {k: getattr(args, k) for k in (
         "hbm_tbps", "hbm_achievable", "fp8_tflops", "bf16_tflops", "compute_achievable")},
-        "delta": args.gemm_delta, "per_ms": args.per_ms, "best": args.gemm_best, "points": points, "sums": sums}
+        "delta": args.gemm_delta, "per_ms": args.per_ms, "best": args.gemm_best, "stat": stat,
+        "points": points, "sums": sums}
+    if shares:
+        res["weighted"] = gemm_weighted(gemms, points, shares, args.per_ms, delta_rows)
+    return res
+
+
+def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: dict) -> dict:
+    """--gemm-row-shares: GEMM_WEIGHT_RULE per GEMM with LAUNCHES and a delta, and the sum."""
+    out = {"rule": GEMM_WEIGHT_RULE, "shares": [[lo, hi, s] for (lo, hi), s in shares], "gemms": {},
+           "ms_per_pass": 0.0}
+    for g in gemms:
+        pts = [p for p in points if p["name"] == g["name"] and "delta_us" in p]
+        if g["launches"] is None or not pts:
+            continue
+        means, weighted = [], 0.0
+        for (lo, hi), share in shares:
+            sel = [p["delta_us"] for p in pts if lo <= p["m"] <= hi]
+            if not sel:
+                raise ValueError(f"--gemm-row-shares: {g['name']} has no delta at rows {lo}-{hi}")
+            means.append(statistics.mean(sel))
+            weighted += share * means[-1]
+        rec = {"bucket_mean_delta_us": means, "weighted_delta_us": weighted, "launches": g["launches"],
+               "rows_scale": g["rows_scale"], "delta_rows": delta_rows.get(g["name"]),
+               "ms_per_pass": weighted * g["launches"] / 1000.0}
+        if per_ms is not None:
+            rec["ms_per_token"] = rec["ms_per_pass"] * per_ms
+        out["gemms"][g["name"]] = rec
+        out["ms_per_pass"] += rec["ms_per_pass"]
+    if per_ms is not None:
+        out["ms_per_token"] = out["ms_per_pass"] * per_ms
+    return out
 
 
 def gemm_best(series: dict, label: str) -> dict:
@@ -906,6 +1038,18 @@ def gemm_markdown(res: dict) -> str:
         for m, v in res["sums"].items():
             L.append(f"| {m} | {v['delta_ms_per_pass']:.3f} | {f(v.get('delta_ms_per_token'), 3)} | "
                      f"{', '.join(v['names'])} |")
+    w = res.get("weighted")
+    if w:
+        buckets = " / ".join(f"{lo}-{hi}" for lo, hi, _ in w["shares"])
+        L += ["", f"Weighted by row shares {', '.join(f'{lo}-{hi}: {s:.6f}' for lo, hi, s in w['shares'])} "
+              f"({w['rule']}):", "",
+              f"| GEMM | launches | rows scale | mean delta us {buckets} | weighted delta us | ms a pass | ms / token |",
+              "|---|---|---|---|---|---|---|"]
+        for name, v in w["gemms"].items():
+            L.append(f"| {name} | {f(v['launches'], 2)} | {v['rows_scale']:.4f} | "
+                     f"{' / '.join(f'{x:.1f}' for x in v['bucket_mean_delta_us'])} | {v['weighted_delta_us']:.2f} | "
+                     f"{v['ms_per_pass']:.3f} | {f(v.get('ms_per_token'), 3)} |")
+        L.append(f"| **sum** | | | | | {w['ms_per_pass']:.3f} | {f(w.get('ms_per_token'), 3)} |")
     return "\n".join(L)
 
 
@@ -986,6 +1130,12 @@ def main(argv=None) -> int:
     p.add_argument("--gemm-measured", action="append", default=[], metavar="LABEL=FILE",
                    help="--gemm: a timing file (TokenSpeed suite result or amd_kernels_bench.py output; repeatable)")
     p.add_argument("--gemm-delta", metavar="A-B", help="--gemm: difference of two labels' served series")
+    p.add_argument("--gemm-stat", choices=("pooled", "rep-median"), default="pooled",
+                   help="--gemm: a series' value, the pooled p50 (default) or the median of per-file medians")
+    p.add_argument("--gemm-delta-rows", action="append", default=[], metavar="NAME=LO-HI[+LO-HI...]",
+                   help="--gemm: count NAME's delta only at these rows, 0 elsewhere (repeatable)")
+    p.add_argument("--gemm-row-shares", metavar="LO-HI=SHARE[,...]",
+                   help="--gemm: weight each GEMM's delta by the pass's row shares (GEMM_WEIGHT_RULE)")
     p.add_argument("--gemm-best", metavar="LABEL", help="--gemm: per point LABEL's fastest series against its served "
                    "series (gain, verdict)")
     p.add_argument("--per-ms", type=float, help="--gemm: ms per output token of 1 ms a pass (e.g. 0.2671)")
