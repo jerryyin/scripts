@@ -270,3 +270,86 @@ def test_sparse_mla_prefill_main_gives_aiter_its_dirs_and_records_it(tmp_path, m
     assert dirs == [str(tmp_path / "cache")] and seen == [(str(tmp_path / "j"), 132)]
     assert res["case"] == "p2-t132-n2" and res["requests"] == "0:130,64:2" and "aiter" in res["runtime"]
     assert res["kernel"] == "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)"
+
+
+def test_wo_a_served_route_and_atoms() -> None:
+    # vLLM's _o_proj: the amd_kernels grouped GEMM with its MXFP8 epilogue at 1-1,024 rows, AITER's batched GEMM
+    # (BF16) and wo_b's input quantize above
+    assert bench.wo_a_served(1) == bench.wo_a_served(450) == bench.wo_a_served(1024) == "grouped-mxfp8"
+    assert bench.wo_a_served(1025) == bench.wo_a_served(22408) == "aiter-bmm+out-quant"
+    assert bench.wo_a_atoms("served", 600) == ["grouped-mxfp8"]
+    assert bench.wo_a_atoms("input-quant+aiter-bmm+out-quant", 22408) == ["input-quant", "aiter-bmm", "out-quant"]
+    assert bench.wo_a_atoms("input-quant+grouped-mxfp8", 384) == ["input-quant", "grouped-mxfp8"]
+    with pytest.raises(ValueError):
+        bench.wo_a_atoms("grouped-mxfp8", 1025)
+    with pytest.raises(ValueError):
+        bench.wo_a_atoms("out-quant+aiter-bmm", 64)
+    with pytest.raises(ValueError):
+        bench.wo_a_parts("grouped-fp8")
+
+
+def test_wo_a_parse_cases_and_layout() -> None:
+    a = bench.parse_args(["wo-a", "--rows", "384,22408", "--part", "served,aiter-bmm", "--timing", "graph,eager",
+                          "--check"])
+    assert [(c["rows"], c["part"], c["timing_mode"]) for c in a.cases] == [
+        (384, "served", "graph"), (384, "served", "eager"), (384, "aiter-bmm", "graph"), (384, "aiter-bmm", "eager"),
+        (22408, "served", "graph"), (22408, "served", "eager"), (22408, "aiter-bmm", "graph"),
+        (22408, "aiter-bmm", "eager")]
+    assert (a.samples, a.warmup, a.seed, a.flush_mib, a.reference_check) == (30, 5, 7401, 512, True)
+    assert (a.rows, a.part, a.timing_mode, a.atoms) == (384, "served", "graph", ["grouped-mxfp8"])
+    assert bench.case_name(a) == "w384-served-graph"
+    d = bench.describe(a)
+    assert d["atoms"] == ["grouped-mxfp8"] and d["subcommand"] == "wo-a" and d["layout"]["rows"] == 384
+    with pytest.raises(SystemExit):
+        bench.parse_args(["wo-a", "--rows", "2048", "--part", "grouped-mxfp8"])
+    with pytest.raises(SystemExit):
+        bench.parse_args(["wo-a", "--rows", "64", "--timing", "replay"])
+    L = bench.wo_a_layout(451)
+    # 2 x M x 8 x 4,096 x 1,024 FLOPs; 40 layers at M = 451 is r1-parts' 1.21 TFLOP a decode-only pass
+    assert L["flops"] == 2 * 451 * 8 * 4096 * 1024 and math.isclose(40 * L["flops"] / 1e12, 1.21, abs_tol=0.005)
+    assert L["weight_bytes_bf16"] == 2 * 8 * 1024 * 4096 == 67108864
+    assert L["weight_bytes_fp8"] == 8 * 1024 * 4096 + 8 * 1024 * 4096 // 1024 == 33587200
+    assert L["bytes_bf16"] == 67108864 + 2 * 451 * 32768 + 2 * 451 * 8192
+    assert L["bytes_fp8"] == 33587200 + 451 * 32768 * 33 // 32 + 451 * 8192 * 33 // 32
+    mem = L["bytes_bf16"] / 8e12 * 1e6
+    assert math.isclose(L["bound_bf16_us"], max(mem, L["flops"] / 2516e12 * 1e6))
+    assert math.isclose(L["bound_bf16_achievable_us"], max(mem / 0.79, L["flops"] / 2516e12 * 1e6))
+    assert L["bound_bf16_term"] == "hbm" and bench.wo_a_layout(31083)["bound_bf16_term"] == "matrix"
+
+
+def test_wo_a_main_checks_then_times_each_case_eager_or_replayed(tmp_path, monkeypatch) -> None:
+    """main() over wo-a's cases (rows outer, parts, timings inner) on the one timing path: --check runs the builder's
+    check on one call after the warmup, --timing eager times the call itself instead of a graph replay."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(
+        empty_cache=lambda: None, synchronize=lambda: None))
+    captured = []
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None),
+        graph_capture=lambda call: captured.append(call) or types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    monkeypatch.setattr(bench, "aiter_private_dirs", lambda d: {})
+    seen = []
+
+    def builder(a, torch, dev):
+        seen.append((a.rows, a.part, a.timing_mode, a.layout["rows"]))
+        return (lambda: "out"), ((lambda out: {"got": out}) if a.reference_check else None), {}
+    monkeypatch.setattr(bench, "wo_a_call", builder)
+    out = tmp_path / "res.json"
+    assert bench.main(["wo-a", "--rows", "64,2048", "--part", "served", "--timing", "graph,eager", "--check",
+                       "--samples", "2", "--warmup", "1", "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert seen == [(64, "served", "graph", 64), (64, "served", "eager", 64), (2048, "served", "graph", 2048),
+                    (2048, "served", "eager", 2048)]
+    assert [r["case"] for r in rows] == ["w64-served-graph", "w64-served-eager", "w2048-served-graph",
+                                         "w2048-served-eager"]
+    assert all(r["check"] == {"got": "out"} for r in rows) and len(captured) == 2
+    assert rows[1]["timing"].startswith("eager calls") and rows[0]["timing"].startswith("graph replay")
+    assert rows[2]["kernel"] == "vLLM wo_a: aiter-bmm + out-quant" and rows[2]["atoms"] == ["aiter-bmm", "out-quant"]
+    assert all(k not in rows[0] for k in ("cases", "rows_list", "parts", "timings", "layouts"))
+    assert bench.main(["wo-a", "--rows", "64", "--samples", "1", "--warmup", "0", "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["check"] is None

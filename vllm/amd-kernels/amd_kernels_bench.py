@@ -66,13 +66,49 @@ times at a stated decode shape; the image ships the package without its benchmar
       logits width, pages, keys scored = sum of row_ends, rows a launch within --logits-mb [512,
       VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime
       cache go below it too (aiter_private_dirs), so the image's package is never written.
+  amd_kernels_bench.py wo-a --rows M[,M...] [--part SEQ[,SEQ...]] [--timing graph|eager[,...]] [--check]
+                       [common options]
+      DeepSeek V4.1's grouped wo_a at attention DP (8 groups x K 4,096 -> N 1,024 a rank, E4M3 weight with the
+      checkpoint's 32 x 32 E8M0 block scales, AITER's (16, 16) preshuffle as vLLM keeps it) as vLLM's ROCm model
+      runs it (models/deepseek_v41/amd/rocm.py DeepseekV41ROCMAiterMLAAttention._o_proj): its input arrives as
+      MXFP8 codes and row-major 1 x 32 E8M0 scales from the attention (the sparse-MLA decode reduce or the prefill
+      store quantize it), so vLLM launches no input quantize. A SEQ is atoms joined by "+", run in that order on one
+      stream, the GEMMs reading the codes the previous input-quant wrote (else the prepared codes):
+        grouped-mxfp8  amd_kernels.gemm.mxfp8_grouped_gemm_mxfp8 (mxfp8_grouped_g8_n1024_k4096 with its MXFP8
+                       epilogue: codes and scales for wo_b), the akr wo_a route at 1-1,024 rows (akr_mla.wo_a);
+        grouped-bf16   amd_kernels.gemm.mxfp8_grouped_gemm, BF16 out (akr_mla.wo_a_wo_b's, at 769-1,024 rows);
+        aiter-bmm      aiter batched_gemm_a8w8_mxscale_bpreshuffle, BF16 out, as rocm_mxfp8_wo_a_bmm runs it above
+                       1,024 rows (v1/attention/ops/rocm_aiter_mla_sparse.py _aiter_wo_a_bmm, one chunk below 65,536
+                       rows);
+        out-quant      vLLM's mxfp8_e4m3_quantize of the previous atom's BF16 [M, 8,192]: wo_b's input quantize
+                       above 8 rows (model_executor/kernels/linear/mxfp8/rocm_block32_gemm.py
+                       _rocm_mxfp8_block32_gemm_quant_impl);
+        input-quant    vLLM's mxfp8_e4m3_quantize of the BF16 input [M, 32,768] (vLLM fuses it upstream; the
+                       launch a producer without that fusion would add);
+      and "served" is vLLM's sequence at M: grouped-mxfp8 up to 1,024 rows, aiter-bmm+out-quant above (default).
+      --timing graph (default) times graph replays, eager one eager call a sample (vLLM's prompt step runs eagerly
+      in the served Mix pass), each after the L2 flush. --check compares each SEQ's output (dequantized when MXFP8)
+      with two FP32 references on the same inputs, rounded to BF16: "kernel", the product of the dequantized codes
+      the GEMM read and the dequantized weight (amd_kernels' grouped_gemm_reference contract), and "bf16_input", the
+      same weight on the BF16 input before its MXFP8 quantization (what a BF16 wo_a computes from that input and
+      weight): max abs error, relative L2 and cosine of each, the reference's max abs value. Inputs: x ~ N(0, 1)
+      BF16 [M, 32,768], quantized by amd_kernels' reference quantize_mxfp8 (exact, as the producer's epilogue);
+      weight codes ~ N(0, 1) cast to E4M3, block exponents uniform in 120..124 (scales 2^-7..2^-3). The JSON (one
+      object a rows x part x timing case) names the case w<rows>-<part>-<timing> and its "layout" the work:
+      wo_a_layout (FLOPs 2 x M x 8 x 4,096 x 1,024; bytes of the BF16 and the FP8 forms) and its bound at the
+      peaks and achievable fractions decode_floor.py uses (--hbm-tbps 8.0 x --hbm-achievable 0.79, --bf16-tflops
+      2,516, --fp8-tflops 5,033).
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
 
-Timing (profiling/dist_timing.py): --warmup eager calls, each after an L2 flush, then the call captured as a graph
-(graph_capture) and --samples replays, each after an untimed --flush-mib MiB flush (time_calls before=l2_flush()),
-CUDA/HIP events; prints (and with --out writes) JSON (describe()): "kernel" the amd_kernels entry timed (the
-indexer's with its mode), "subcommand", the arguments, p50 (the sample at rank n // 2), min, max, every sample
-(us), the shape and the runtime (torch, HIP, amd_kernels version, HIP_VISIBLE_DEVICES). --cache-dir points HOME,
+Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
+flush, then (a subcommand that checks its output: wo-a --check) one more call whose output is checked, then the call
+captured as a graph (graph_capture) and --samples replays (wo-a --timing eager: --samples eager calls), each after
+an untimed --flush-mib MiB flush (time_calls before=l2_flush()), CUDA/HIP events. A subcommand's comma lists
+(prefill-indexer --start/--part; --rows and the variants of the --rows subcommands) are cases timed one after the
+other in one process (parse_args' a.cases). It prints (and with --out writes) JSON (describe()): "kernel" the
+amd_kernels entry timed (the indexer's with its mode), "subcommand", the arguments, p50 (the sample at rank
+n // 2), min, max, every sample (us), the shape and the runtime (torch, HIP, amd_kernels version,
+HIP_VISIBLE_DEVICES). --cache-dir points HOME,
 XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR below DIR before torch or amd_kernels is imported
 (FlyDSL compiles and autotunes into HOME's caches); without it the environment's values are used. Run it with the
 image runtime's Python (serving/prepare_runtime.py --kind image --engine vllm unpacks one; source its
@@ -237,6 +273,84 @@ def entries_list(text: str) -> list[int]:
     return [int(x) for x in text.split(",") if x.strip()]
 
 
+def comma_list(text: str) -> list[str]:
+    """A comma list of names (prefill-indexer --part, wo-a --timing): the non-empty items, in order."""
+    return [x for x in text.split(",") if x]
+
+
+MX_BLOCK = 32  # MXFP8: one E8M0 scale byte per 32 elements of a row, and per 32 x 32 block of a block-scaled weight
+
+
+def mxfp8_bytes(rows: int, cols: int) -> int:
+    """Bytes of an MXFP8 activation [rows, cols]: one E4M3 code an element and one E8M0 byte per 32 of a row."""
+    return rows * cols + rows * (cols // MX_BLOCK)
+
+
+def mxfp8_block_weight_bytes(n: int, k: int, groups: int = 1) -> int:
+    """Bytes of `groups` E4M3 weights [n, k] with one E8M0 byte per 32 x 32 block (the checkpoint's form)."""
+    return groups * (n * k + (n // MX_BLOCK) * (k // MX_BLOCK))
+
+
+WO_A_GROUPS, WO_A_N, WO_A_K = 8, 1024, 4096
+WO_A_ATOMS = ("grouped-mxfp8", "grouped-bf16", "aiter-bmm", "out-quant", "input-quant")
+WO_A_GROUPED_MAX_ROWS = 1024  # amd_kernels' MAX_M and akr_config.GATES["wo_a"]
+# decode_floor.py's MI355X defaults
+HBM_TBPS, HBM_ACHIEVABLE, BF16_TFLOPS, FP8_TFLOPS = 8.0, 0.79, 2516.0, 5033.0
+
+
+def wo_a_parts(text: str) -> list[str]:
+    """--part: comma-separated SEQs, each atoms joined by '+', or 'served'."""
+    seqs = [x for x in text.split(",") if x]
+    for seq in seqs:
+        bad = [atom for atom in seq.split("+") if atom not in WO_A_ATOMS] if seq != "served" else []
+        if bad or not seq:
+            raise ValueError(f"--part: unknown atom(s) {bad} (atoms: {', '.join(WO_A_ATOMS)}, or 'served')")
+    if not seqs:
+        raise ValueError("--part needs at least one SEQ")
+    return seqs
+
+
+def wo_a_served(m: int) -> str:
+    """vLLM's wo_a sequence at m rows (rocm.py _o_proj): the amd_kernels grouped MXFP8 GEMM with its MXFP8 epilogue
+    up to 1,024 rows, else AITER's batched GEMM (BF16) and wo_b's input quantize."""
+    if m < 1:
+        raise ValueError("rows must be >= 1")
+    return "grouped-mxfp8" if m <= WO_A_GROUPED_MAX_ROWS else "aiter-bmm+out-quant"
+
+
+def wo_a_atoms(seq: str, m: int) -> list[str]:
+    """The atoms of a SEQ at m rows; a GEMM atom outside its row range is an error."""
+    atoms = (wo_a_served(m) if seq == "served" else seq).split("+")
+    if m > WO_A_GROUPED_MAX_ROWS and any(a.startswith("grouped-") for a in atoms):
+        raise ValueError(f"{seq}: the amd_kernels grouped GEMM serves 1..{WO_A_GROUPED_MAX_ROWS} rows, not {m}")
+    if "out-quant" in atoms and not any(a in ("grouped-bf16", "aiter-bmm") for a in atoms[:atoms.index("out-quant")]):
+        raise ValueError(f"{seq}: out-quant needs a BF16-out GEMM before it")
+    return atoms
+
+
+def wo_a_layout(m: int) -> dict:
+    """The work of one wo_a call at m rows: FLOPs, the bytes of the BF16 form (BF16 weight, input and output) and of
+    the FP8 form (E4M3 weight with 32 x 32 E8M0 scales, MXFP8 input and output with 1 x 32 scales), and the bound
+    max(bytes / HBM, FLOPs / matrix peak) of each at the peaks and at decode_floor.py's achievable HBM fraction."""
+    if m < 1:
+        raise ValueError("rows must be >= 1")
+    g, n, k = WO_A_GROUPS, WO_A_N, WO_A_K
+    flops = 2 * m * g * n * k
+    w_bf16, w_fp8 = 2 * g * n * k, mxfp8_block_weight_bytes(n, k, g)
+    x_bf16, x_fp8 = 2 * m * g * k, mxfp8_bytes(m, g * k)
+    y_bf16, y_fp8 = 2 * m * g * n, mxfp8_bytes(m, g * n)
+    out = {"rows": m, "groups": g, "n": n, "k": k, "flops": flops,
+           "bytes_bf16": w_bf16 + x_bf16 + y_bf16, "bytes_fp8": w_fp8 + x_fp8 + y_fp8,
+           "weight_bytes_bf16": w_bf16, "weight_bytes_fp8": w_fp8}
+    for form, peak in (("bf16", BF16_TFLOPS), ("fp8", FP8_TFLOPS)):
+        mem = out[f"bytes_{form}"] / (HBM_TBPS * 1e12) * 1e6
+        cmp = flops / (peak * 1e12) * 1e6
+        out[f"bound_{form}_us"] = max(mem, cmp)
+        out[f"bound_{form}_achievable_us"] = max(mem / HBM_ACHIEVABLE, cmp)
+        out[f"bound_{form}_term"] = "hbm" if mem / HBM_ACHIEVABLE >= cmp else "matrix"
+    return out
+
+
 # --------------------------------------------------------------------------------------------------- arguments
 
 def parse_args(argv=None):
@@ -251,6 +365,10 @@ def parse_args(argv=None):
         p.add_argument("--cache-dir", help="HOME, XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR "
                                            "below this directory (else the environment's)")
         p.add_argument("--out", help="also write the JSON here")
+
+    def row_counts(p):
+        p.add_argument("--rows", dest="rows_list", type=entries_list, required=True, metavar="M[,M...]",
+                       help="rows M a call: a comma list or a JSON list file, one case each (rows outer)")
     m = sub.add_parser("sparse-mla", help="amd_kernels.attention.sparse_mla_decode")
     m.add_argument("--requests", type=int, default=83)
     m.add_argument("--rows-per-request", type=int, default=6, help="decode rows a request feeds (1 + DSpark 5)")
@@ -295,16 +413,36 @@ def parse_args(argv=None):
     pf.add_argument("--ratio", type=int, choices=(1, 2), default=2, help="the layer's compression ratio")
     pf.add_argument("--page-entries", type=int, choices=(64, 128), help="entries a cache page (default 64 at ratio 2, "
                                                                          "128 at ratio 1, as vLLM serves)")
-    pf.add_argument("--part", type=lambda t: [x for x in t.split(",") if x], default=["both"],
+    pf.add_argument("--part", type=comma_list, default=["both"],
                     help="logits, topk or both; a comma list times each in one process")
     pf.add_argument("--source", action="store_true", help="the candidate-source layer (block maxima + top-2,048)")
     pf.add_argument("--topk", type=int, default=INDEXER_TOPK)
     pf.add_argument("--logits-mb", type=int, default=512, help="VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (default 512, as "
                                                                "served): rows a launch takes")
     common(pf, 7301)
+    w = sub.add_parser("wo-a", help="vLLM's grouped MXFP8 wo_a (amd_kernels grouped GEMM or AITER's batched GEMM) "
+                                    "with its quantizes")
+    row_counts(w)
+    w.add_argument("--part", dest="parts", type=wo_a_parts, default=["served"], metavar="SEQ[,SEQ...]",
+                   help="atoms joined by '+', or served (the default)")
+    w.add_argument("--timing", dest="timings", type=comma_list, default=["graph"], metavar="graph|eager[,...]",
+                   help="graph and/or eager (comma list)")
+    w.add_argument("--check", dest="reference_check", action="store_true",
+                   help="error of each SEQ against the FP32 references")
+    common(w, 7401)
     a = ap.parse_args(argv)
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
+    a.cases = [{}]
+    if a.kernel in ROW_KERNELS:
+        if not a.rows_list or min(a.rows_list) < 1:
+            ap.error("--rows: at least one row count, each >= 1")
+        try:
+            a.cases = row_cases(a)
+        except ValueError as e:
+            ap.error(str(e))
+        vars(a).update(a.cases[0])
+        return a
     if a.kernel == "indexer" and a.entries_list is not None:
         a.requests = len(a.entries_list)
     if a.kernel == "prefill-indexer":
@@ -319,7 +457,8 @@ def parse_args(argv=None):
                          for s in a.starts}
         except ValueError as e:
             ap.error(str(e))
-        a.start, a.part, a.layout = a.starts[0], a.parts[0], a.layouts[a.starts[0]]
+        a.cases = [{"start": s, "part": p, "layout": a.layouts[s]} for s in a.starts for p in a.parts]
+        vars(a).update(a.cases[0])
         return a
     try:
         if a.kernel == "sparse-mla":
@@ -337,9 +476,26 @@ def parse_args(argv=None):
     return a
 
 
+ROW_KERNELS = ("wo-a",)
+
+
+def row_cases(a) -> list[dict]:
+    """The cases of a --rows subcommand (rows outer, then its variants), each a dict of the attributes one case sets:
+    "rows" (that count), the variant, and its "layout". A ValueError names a refused combination."""
+    if a.kernel == "wo-a":
+        bad = [t for t in a.timings if t not in ("graph", "eager")]
+        if bad or not a.timings:
+            raise ValueError(f"--timing takes graph or eager (got {bad or a.timings})")
+        return [{"rows": m, "part": seq, "timing_mode": t, "atoms": wo_a_atoms(seq, m), "layout": wo_a_layout(m)}
+                for m in a.rows_list for seq in a.parts for t in a.timings]
+    raise ValueError(f"{a.kernel} takes no --rows")
+
+
 def case_name(a) -> str:
     """The sparse-mla shape as one key: r<ratio>-l<live rows>-q<launched rows>; prefill-indexer's
     r<ratio>-c<chunk>-s<start>[-source]; sparse-mla-prefill's p<ratio>-t<tokens>-n<requests>[-shared][-qbf16]."""
+    if a.kernel == "wo-a":
+        return f"w{a.rows}-{a.part}-{a.timing_mode}"
     if a.kernel == "prefill-indexer":
         return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
     if a.kernel == "sparse-mla-prefill":
@@ -349,19 +505,23 @@ def case_name(a) -> str:
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
+DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings")
+
+
 def describe(a) -> dict:
     """The result JSON's head: "kernel" the amd_kernels entry timed (the indexer's with its --mode), "subcommand"
-    the subcommand, the arguments (but --out, --cache-dir), "case" for sparse-mla, and the layout. The subcommand's
-    argparse key is also named "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
-    entry = ("amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
+    the subcommand, the arguments (but --out, --cache-dir and the lists a case is taken from: the case's own values
+    are there), "case" for every subcommand but indexer, and the layout. The subcommand's argparse key is also named
+    "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
+    entry = ("vLLM wo_a: " + " + ".join(a.atoms) if a.kernel == "wo-a" else
+             "amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
              else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
-    args = {k: v for k, v in vars(a).items() if k not in ("kernel", "out", "cache_dir", "layout", "layouts", "starts",
-                                                           "parts")}
+    args = {k: v for k, v in vars(a).items() if k not in DESCRIBE_SKIP}
     if a.kernel == "sparse-mla-prefill":
         args["requests"] = ",".join(f"{p}:{t}" for p, t in a.requests)
-    if a.kernel in ("sparse-mla", "prefill-indexer", "sparse-mla-prefill"):
+    if a.kernel != "indexer":
         args["case"] = case_name(a)
     return {"kernel": entry, "subcommand": a.kernel, **args, "layout": a.layout}
 
@@ -651,26 +811,143 @@ def prefill_indexer_call(a, torch, dev):
     return lambda: [(scores_call(lo, hi), topk_call(lo, hi)) for lo, hi in pieces]
 
 
+_WO_A_INPUTS = {}
+
+
+def wo_a_inputs(a, torch, dev):
+    """The seeded operands of one row count (kept across the parts and timings of that count): BF16 x, its MXFP8
+    codes and scales, the E4M3 weight codes row-major and preshuffled, and its 32 x 32 exponents."""
+    key = (a.rows, a.seed)
+    if key in _WO_A_INPUTS:
+        return _WO_A_INPUTS[key]
+    _WO_A_INPUTS.clear()
+    from amd_kernels.gemm.mxfp8_common.reference import quantize_mxfp8
+    from aiter.ops.shuffle import shuffle_weight
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    G, N, K, B = WO_A_GROUPS, WO_A_N, WO_A_K, MX_BLOCK
+    x = torch.randn((a.rows, G * K), device=dev, generator=g, dtype=torch.float32).to(torch.bfloat16)
+    codes = torch.empty((a.rows, G * K), dtype=torch.float8_e4m3fn, device=dev)
+    scales = torch.empty((a.rows, G * K // B), dtype=torch.uint8, device=dev)
+    step = max(1, (1 << 24) // (G * K))
+    for lo in range(0, a.rows, step):  # the reference quantizer in FP32, a slice at a time
+        c, e = quantize_mxfp8(x[lo:lo + step])
+        codes[lo:lo + step], scales[lo:lo + step] = c, e
+    w = torch.randn((G * N, K), device=dev, generator=g, dtype=torch.float32).to(torch.float8_e4m3fn)
+    w_exp = torch.randint(120, 125, (G, N // B, K // B), device=dev, generator=g, dtype=torch.int32).to(torch.uint8)
+    w_shuf = shuffle_weight(w, layout=(16, 16))
+    _WO_A_INPUTS[key] = (x, codes, scales, w, w_shuf, w_exp)
+    return _WO_A_INPUTS[key]
+
+
+def wo_a_call(a, torch, dev):
+    """One SEQ at a.rows rows: (call, check, {}), the call returning its output ((codes, scales) for an MXFP8 output,
+    else BF16 [M, 8,192]), check (with --check) wo_a_check on that output."""
+    import amd_kernels.gemm as ak_gemm
+    x, codes, scales, w, w_shuf, w_exp = wo_a_inputs(a, torch, dev)
+    G, N, K, B = WO_A_GROUPS, WO_A_N, WO_A_K, MX_BLOCK
+    atoms = a.atoms
+    quant = None
+    if "input-quant" in atoms or "out-quant" in atoms:
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize as quant
+    if any(atom.startswith("grouped-") for atom in atoms):
+        ak_gemm.warmup_mxfp8_grouped_gemm(dev, G, N, K)  # before any capture, as vLLM's post_load does
+    if "aiter-bmm" in atoms:
+        from aiter.ops.batched_gemm_op_a8w8 import batched_gemm_a8w8_mxscale_bpreshuffle as aiter_bmm
+
+    def run():
+        xc, xs, out = codes, scales, None
+        for atom in atoms:
+            if atom == "input-quant":
+                xc, xs = quant(x)
+            elif atom == "grouped-mxfp8":
+                out = ak_gemm.mxfp8_grouped_gemm_mxfp8(xc, xs, w_shuf, w_exp)
+            elif atom == "grouped-bf16":
+                out = ak_gemm.mxfp8_grouped_gemm(xc, xs, w_shuf, w_exp)
+            elif atom == "aiter-bmm":
+                out = aiter_bmm(xc.view(a.rows, G, K), w_shuf.view(G, N, K), xs.view(a.rows, G, K // B), w_exp,
+                                torch.bfloat16).view(-1, G * N)
+            elif atom == "out-quant":
+                out = quant(out)
+        return out
+    return run, ((lambda out: wo_a_check(a, torch, out)) if a.reference_check else None), {}
+
+
+def wo_a_check(a, torch, out) -> dict:
+    """--check: the SEQ's output against the FP32 references (see the header), every row."""
+    from amd_kernels.gemm.mxfp8_common.reference import dequantize_mxfp8
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096.reference import dequantize_weight
+    x, codes, scales, w, _, w_exp = wo_a_inputs(a, torch, out[0].device if isinstance(out, tuple) else out.device)
+    G, N, K = WO_A_GROUPS, WO_A_N, WO_A_K
+    got = dequantize_mxfp8(*out) if isinstance(out, tuple) else out.float()
+    wf = dequantize_weight(w, w_exp)
+    res = {"output": "mxfp8 (dequantized)" if isinstance(out, tuple) else "bf16"}
+    step = max(1, (1 << 22) // (G * K))
+    for name, src in (("kernel", "codes"), ("bf16_input", "x")):
+        err2 = ref2 = dot = got2 = 0.0
+        max_abs = max_ref = 0.0
+        for lo in range(0, a.rows, step):
+            hi = min(a.rows, lo + step)
+            xin = dequantize_mxfp8(codes[lo:hi], scales[lo:hi]) if src == "codes" else x[lo:hi].float()
+            ref = torch.einsum("mgk,gnk->mgn", xin.view(hi - lo, G, K), wf).reshape(hi - lo, G * N)
+            ref = ref.to(torch.bfloat16).float()
+            d = got[lo:hi].float() - ref
+            err2 += float((d * d).sum())
+            ref2 += float((ref * ref).sum())
+            got2 += float((got[lo:hi].float() ** 2).sum())
+            dot += float((got[lo:hi].float() * ref).sum())
+            max_abs = max(max_abs, float(d.abs().max()))
+            max_ref = max(max_ref, float(ref.abs().max()))
+        res[name] = {"max_abs_err": max_abs, "rel_l2": math.sqrt(err2 / ref2) if ref2 else 0.0,
+                     "cos": dot / math.sqrt(got2 * ref2) if got2 and ref2 else 0.0, "ref_max_abs": max_ref}
+    return res
+
+
+BUILDERS = {"sparse-mla": "sparse_mla_call", "sparse-mla-prefill": "sparse_mla_prefill_call",
+            "indexer": "indexer_call", "prefill-indexer": "prefill_indexer_call", "wo-a": "wo_a_call"}
+AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a")  # import aiter: aiter_private_dirs with --cache-dir
+
+
+def build_call(a, torch, dev):
+    """(call, check, record) of the case: its subcommand's builder (BUILDERS, looked up by name) returns the call, or
+    a (call, check, record) tuple when the subcommand checks its output: check (or None) turns one call's output into
+    the result's "check", record holds further result fields."""
+    built = globals()[BUILDERS[a.kernel]](a, torch, dev)
+    return (built, None, None) if callable(built) else built
+
+
 def time_one(a, torch, dev, dist_timing):
-    """One case of a: its call, --warmup eager calls, then graph replays (a prefill-indexer call that cannot be
-    captured runs eagerly, and its "timing" says so); the result dict."""
-    call = (sparse_mla_call(a, torch, dev) if a.kernel == "sparse-mla" else
-            sparse_mla_prefill_call(a, torch, dev) if a.kernel == "sparse-mla-prefill" else
-            prefill_indexer_call(a, torch, dev) if a.kernel == "prefill-indexer" else indexer_call(a, torch, dev))
+    """One case of a, the one timing path of every subcommand: its call, --warmup eager calls, each after the L2
+    flush; the reference check on one more call when the subcommand has one; then graph replays (eager calls with
+    a case's timing_mode "eager"; a prefill-indexer call that cannot be captured runs eagerly, and its "timing" says
+    so); the result dict."""
+    call, check, record = build_call(a, torch, dev)
     flush = dist_timing.l2_flush(a.flush_mib << 20)
     for _ in range(a.warmup):
         flush()
         call()
+    checked = {}
+    if record is not None:  # a subcommand with a check: "check" is in its result, None when not asked for
+        checked["check"] = None
+        if check is not None:
+            out = call()
+            torch.cuda.synchronize()
+            checked["check"] = check(out)
+            del out
     timing = "graph replay, L2 flush before each, CUDA/HIP events"
-    try:
-        graph = dist_timing.graph_capture(call)
-        replay = graph.replay
-    except Exception as error:  # noqa: BLE001 - a launcher that cannot be captured is timed eagerly, and said so
-        if a.kernel != "prefill-indexer":
-            raise
-        torch.cuda.synchronize()
+    if getattr(a, "timing_mode", "graph") == "eager":
         replay = call
-        timing = f"eager calls (graph capture failed: {type(error).__name__}), L2 flush before each, CUDA/HIP events"
+        timing = "eager calls (as vLLM's prompt step runs), L2 flush before each, CUDA/HIP events"
+    else:
+        try:
+            graph = dist_timing.graph_capture(call)
+            replay = graph.replay
+        except Exception as error:  # noqa: BLE001 - a launcher that cannot be captured is timed eagerly, said so
+            if a.kernel != "prefill-indexer":
+                raise
+            torch.cuda.synchronize()
+            replay = call
+            timing = (f"eager calls (graph capture failed: {type(error).__name__}), L2 flush before each, "
+                      "CUDA/HIP events")
     samples = dist_timing.time_calls(replay, a.samples, before=flush)
     try:
         from importlib.metadata import version
@@ -682,33 +959,31 @@ def time_one(a, torch, dev, dist_timing):
         aiter_version = version("amd-aiter")
     except Exception as error:  # noqa: BLE001 - record, never fail a measurement on metadata
         aiter_version = f"unknown ({type(error).__name__})"
-    return {**describe(a), "timing": timing,
+    return {**describe(a), **(record or {}), "timing": timing, **checked,
             "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak, "aiter": aiter_version,
                         "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
             **dist_timing.samples_us(samples)}
 
 
 def main(argv=None):
-    """One JSON object a case; prefill-indexer with several --start or --part values times each (starts outer,
-    parts inner) in this process, prints one line a case and writes --out as a JSON list of them (one case: the
-    object itself), which numerics/range_compare.py reads whatever the file's suffix."""
+    """One JSON object a case (parse_args' a.cases: prefill-indexer's starts outer and parts inner, a --rows
+    subcommand's rows outer and its variants inner), all timed in this process; prints one line a case and writes
+    --out as a JSON list of them (one case: the object itself), which numerics/range_compare.py reads whatever the
+    file's suffix."""
     a = parse_args(argv)
     os.environ.update(cache_env(a.cache_dir))
-    if a.kernel in ("prefill-indexer", "sparse-mla-prefill"):
+    if a.kernel in AITER_KERNELS:
         os.environ.update(aiter_private_dirs(a.cache_dir))
     sys.path.insert(0, PROFILING)
     import dist_timing
     import torch
     dev = torch.device("cuda")
-    cases = ([(s, p) for s in a.starts for p in a.parts] if a.kernel == "prefill-indexer" else [None])
     lines = []
-    for case in cases:
-        if case is not None:
-            a.start, a.part = case
-            a.layout = a.layouts[a.start]
+    for case in a.cases:
+        vars(a).update(case)
         lines.append(json.dumps(time_one(a, torch, dev, dist_timing)))
         print(lines[-1], flush=True)
-        if len(cases) > 1:
+        if len(a.cases) > 1:
             torch.cuda.empty_cache()
     if a.out:
         with open(a.out, "w") as fh:
