@@ -1075,3 +1075,57 @@ def test_grouped_mxfp8_compiles_on_the_tree_given(tmp_path, rows, quant, path):
     assert f" quant_out={quant} " in done.stdout
     asm = (tmp_path / "grouped.s").read_text()
     assert ("v_cvt_scalef32_pk_fp8_f32" in asm) == quant
+
+
+def test_mhc_options_apply_to_the_mhc_kernels_only(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for args, why in ((["stage1", "--consumer", "ffn"], "--consumer applies to the mhc_* kernels only"),
+                      (["mhc_post", "--heads", "4"], "--heads applies to --kernel dsv41_selected"),
+                      (["combine", "--rows", "450"], "--rows applies to --kernel dsv41_selected, dsv41_dense_prefill "
+                                                     "and the mhc_* kernels only"),
+                      (["mhc_seam", "--rows", "1025"], "--rows of mhc_seam is at most 1024"),
+                      (["mhc_apply_pre", "--rows", "0"], "--rows and --heads must be positive"),
+                      (["mhc_post", "--mnk", "450,5120,4"], "--mnk and --config apply to --kernel mxfp8_decode"),
+                      (["mhc_seam", "--consumer", "router"], "invalid choice")):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert why in capsys.readouterr().err
+    assert set(pcc.MHC_KERNELS) <= set(pcc.KERNELS)
+    assert set(pcc.MHC_KERNELS) <= set(pcc.TREE_FILES)  # refused on a tree without mhc.py
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its mHC "
+                    "seam kernels")
+def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
+    """The served four-kernel mHC seam (post, the mixes' project and reduce, apply-pre) and, on a tree that has it,
+    the one-launch seam (gluon_mhc_seam_gfx950), at 450 rows for both consumers, on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: each line names its kernel, rows, consumer and grid
+    and no VGPR spills; the attention's quantized seam has more instructions than the FFN's BF16 one."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")}
+
+    def run(kernel, consumer):
+        out = tmp_path / f"{kernel}-{consumer}.s"
+        done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), "--kernel", kernel, "--rows", "450", "--consumer", consumer,
+                               "--asm-out", str(out)], env=env, capture_output=True, text=True)
+        return done, out
+
+    grids = {"mhc_post": "450x10", "mhc_apply_pre": "450"}
+    for kernel in ("mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre", "mhc_seam"):
+        sizes = {}
+        for consumer in ("attention", "ffn"):
+            done, out = run(kernel, consumer)
+            if kernel == "mhc_seam" and "has no one-launch mHC seam" in done.stderr:
+                assert done.returncode == 1, done.stderr[-2000:]
+                pytest.skip(f"{tree} has no one-launch mHC seam: the tool refused mhc_seam")
+            assert done.returncode == 0, done.stderr[-2000:]
+            name = pcc.MHC_KERNELS[kernel]
+            assert done.stdout.startswith(f"kernel={kernel} name={name} rows=450 consumer={consumer} ")
+            assert " vgpr_spill=0 " in done.stdout and name in out.read_text()
+            if kernel in grids:
+                assert f" grid={grids[kernel]} " in done.stdout
+            sizes[consumer] = len(pcc.instructions(out.read_text()))
+        if kernel in ("mhc_apply_pre", "mhc_seam"):
+            assert sizes["attention"] > sizes["ffn"]

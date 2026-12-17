@@ -43,6 +43,7 @@ resources and instruction mix per source region.
                            (dsv41_dense_prefill only)
                            [--routing bias|hash] [--splits S] [--route-remap R]
                            (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits: gluon only)
+                           [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--json]
@@ -83,6 +84,18 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                shape and --routing / --route-remap; --splits S: FP32 split-K logit partials
                                [S, rows, 384] as the gfx950 router GEMV hands them over (S 8 at hidden 4096), default 1
                                (plain logits, the unfused router)
+  mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam
+                               not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
+                               mhc.py) at hidden 5120, --rows R decode rows (default 450: 6 x 75), each as its
+                               launcher launches it: the four kernels of the served path (launch_gluon_mhc_post_gfx950,
+                               launch_gluon_mhc_mixes_gfx950's project and reduce launches, and
+                               launch_gluon_mhc_apply_pre_gfx950 with the RMSNorm) and mhc_seam, the one-launch seam
+                               (launch_gluon_mhc_seam_gfx950, gluon_mhc_seam_gfx950; TOKENSPEED_DSV41_FUSED_MHC_SEAM,
+                               at most 1,024 rows), where the tree has it (a tree without it, or without mhc.py
+                               (TREE_FILES), is refused). --consumer attention (default): the layer input with its group-32 E4M3 /
+                               UE8M0 codes (mhc_apply_pre's and mhc_seam's quantize=True); ffn: BF16 only. 20 Sinkhorn
+                               iterations, rms_eps 1e-20, hc_eps 1e-6. Prints the grid, VGPRs, AGPRs, SGPRs, spills,
+                               scratch, LDS, occupancy and MFMA count
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -190,10 +203,14 @@ import sys
 import time
 from pathlib import Path
 
+# the mHC seam's kernels: the served four-kernel path's and the one-launch seam's, each by its Gluon kernel name
+MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_mhc_mixes_project_gfx950",
+               "mhc_mixes_reduce": "gluon_mhc_mixes_reduce_gfx950", "mhc_apply_pre": "gluon_mhc_apply_pre_gfx950",
+               "mhc_seam": "gluon_mhc_seam_gfx950"}
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
-           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped")
+           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS)
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -201,7 +218,8 @@ CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 AMD_GFX950 = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/"
 TREE_FILES = {"mxfp8_decode": (AMD_GFX950 + "gemm/mxfp8/decode.py", "the gfx950 MXFP8 decode GEMM"),
               "mxfp8_large": (AMD_GFX950 + "gemm/mxfp8/mm.py", "the gfx950 MXFP8 large-tile GEMM"),
-              "mxfp8_grouped": (AMD_GFX950 + "gemm/mxfp8/grouped.py", "the gfx950 grouped FP8 wo_a")}
+              "mxfp8_grouped": (AMD_GFX950 + "gemm/mxfp8/grouped.py", "the gfx950 grouped FP8 wo_a"),
+              **{kernel: (AMD_GFX950 + "mhc.py", "DeepSeek V4.1's gfx950 mHC kernels") for kernel in MHC_KERNELS}}
 TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
@@ -286,10 +304,10 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
-                   fp32_scales: bool = False, grouped=None, **switches):
+                   fp32_scales: bool = False, grouped=None, mhc=None, **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords; grouped:
-    _compile_mxfp8_grouped's."""
+    _compile_mxfp8_grouped's; mhc: _compile_mhc's."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
     if unknown:
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
@@ -322,6 +340,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_replica_hash(ts_src)
     if kernel in TOPK_KERNELS:
         return _compile_sqrt_softplus_topk(ts_src, kernel, **(topk or {}))
+    if kernel in MHC_KERNELS:
+        return _compile_mhc(ts_src, kernel, **(mhc or {}))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -468,6 +488,46 @@ def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias"
                  "route_remap": route_remap, "compile_s": round(time.time() - t0, 1),
                  "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "attention"):
+    """One mHC seam kernel at hidden 5120 and ``rows`` rows as its launcher launches it (mhc.py's launch_gluon_*),
+    every JIT launch of the module replaced by warmup() (compile only); CPU tensors pass the launchers' checks.
+    ``consumer``: "attention" (the layer input quantized to group-32 E4M3 / UE8M0) or "ffn" (BF16 only)."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950 import mhc as mod
+    if kernel == "mhc_seam" and not hasattr(mod, "launch_gluon_mhc_seam_gfx950"):
+        raise SystemExit(f"{ts_src} has no one-launch mHC seam (launch_gluon_mhc_seam_gfx950, "
+                         "TOKENSPEED_DSV41_FUSED_MHC_SEAM)")
+    compiled = {}
+    hidden, quant = 5120, consumer == "attention"
+    bf = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)  # noqa: E731
+    f32 = lambda *s: torch.zeros(*s, dtype=torch.float32)  # noqa: E731
+    residual, x, weight = bf(rows, 4, hidden), bf(rows, hidden), bf(hidden)
+    pre, post, comb = f32(rows, 4), f32(rows, 4, 1), f32(rows, 4, 4)
+    fn, scale, base = f32(24, 4 * hidden), f32(3), f32(24)
+    saved = {n: getattr(mod, n) for n in MHC_KERNELS.values() if hasattr(mod, n)}
+    for n, jit in saved.items():
+        setattr(mod, n, _WarmupLaunch(jit, compiled, n))
+    t0 = time.time()
+    try:
+        if kernel == "mhc_post":
+            mod.launch_gluon_mhc_post_gfx950(x, residual, post, comb)
+        elif kernel in ("mhc_mixes_project", "mhc_mixes_reduce"):
+            mod.launch_gluon_mhc_mixes_gfx950(residual, fn, scale, base, 1e-20, 1e-6, 20)
+        elif kernel == "mhc_apply_pre":
+            mod.launch_gluon_mhc_apply_pre_gfx950(residual, pre, weight, 1e-20, quant)
+        else:
+            counters = torch.zeros(mod.SEAM_NUM_COUNTERS, dtype=torch.int32)
+            mod.launch_gluon_mhc_seam_gfx950(x, residual, pre, post.view(rows, 4), comb, fn, scale, base, 1e-20,
+                                             1e-6, 20, weight, 1e-20, quant, counters)
+    finally:
+        for n, jit in saved.items():
+            setattr(mod, n, jit)
+    k_, grid, _ = compiled[MHC_KERNELS[kernel]]
+    asm, info = _listing_info(k_)
+    return asm, {"kernel": kernel, "name": MHC_KERNELS[kernel], "rows": rows, "consumer": consumer,
+                 "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1), **info}
 
 
 def _compile_a4w4_ep_finalize(profile: str):
@@ -1070,7 +1130,11 @@ def main(argv=None) -> int:
     c.add_argument("--quant-out", action="store_true",
                    help="mxfp8_grouped: the group-32 E4M3 output (the decode kernel's QUANT_OUT epilogue)")
     c.add_argument("--rows", type=int, default=None,
-                   help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560)")
+                   help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560); "
+                        "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024)")
+    c.add_argument("--consumer", choices=("attention", "ffn"), default=None,
+                   help="the mhc_* kernels: the attention seam's layer input with group-32 codes (default) or the "
+                        "FFN seam's BF16 one")
     c.add_argument("--heads", type=int, default=None,
                    help="dsv41_selected, dsv41_dense_prefill: query heads (default 64)")
     c.add_argument("--width", type=int, default=None,
@@ -1147,8 +1211,15 @@ def main(argv=None) -> int:
         ap.error("--fp32-scales applies to --kernel mxfp8_large without --config only")
     if a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
         ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")
-    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and (a.rows is not None or a.heads is not None):
-        ap.error(f"--rows and --heads apply to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", *MHC_KERNELS) and a.rows is not None:
+        ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill and the mhc_* kernels only, "
+                 f"not {a.kernel}")
+    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and a.heads is not None:
+        ap.error(f"--heads applies to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel not in MHC_KERNELS and a.consumer is not None:
+        ap.error(f"--consumer applies to the mhc_* kernels only, not {a.kernel}")
+    if a.kernel == "mhc_seam" and a.rows is not None and a.rows > 1024:
+        ap.error("--rows of mhc_seam is at most 1024 (decode rows)")
     selected_only = ("no_rope", "swa_only") + SELECTED_SWITCHES
     if a.kernel != "dsv41_selected" and any(getattr(a, k) for k in selected_only):
         flags = ["--" + k.replace("_", "-") for k in selected_only]
@@ -1216,12 +1287,14 @@ def main(argv=None) -> int:
     topk = ({"routing": a.routing or "bias", "splits": a.splits or 1, "route_remap": a.route_remap or 0}
             if a.kernel in TOPK_KERNELS else None)
     grouped = {"groups": a.groups or 8, "quant_out": a.quant_out} if a.kernel == "mxfp8_grouped" else None
+    mhc = {"rows": a.rows or 450, "consumer": a.consumer or "attention"} if a.kernel in MHC_KERNELS else None
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without them keeps compile_kernel's earlier signature
                                **({"topk": topk} if topk is not None else {}),
                                **({"fp32_scales": True} if a.fp32_scales else {}),
                                **({"grouped": grouped} if grouped is not None else {}),
+                               **({"mhc": mhc} if mhc is not None else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
