@@ -9,8 +9,10 @@
 # recipe_memory_records_variant, the header's last group but one, and their two items in recipe_json),
 # the expert-placement variants (recipe_apply_expert_placement_variant, the header's last group but one, and its item
 # in recipe_json) and the Petit sub-batch variant (recipe_apply_petit_sub_batch_variant, its own header group, and
-# its item in recipe_json), the shared-expert stream's capture-only value (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=
-# capture-only, recipe_apply_env_variant), the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant)
+# its item in recipe_json), the shared-expert stream variable's refusal (RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM on and
+# capture-only, which no TokenSpeed this campaign serves reads; recipe_apply_env_variant) and the serial shared expert
+# (RECIPE_SHARED_EXPERT_SERIAL, recipe_apply_env_variant, the header's server-environment group, its item in
+# recipe_json), the ROCTx host ranges (RECIPE_NVTX, recipe_apply_observability_variant)
 # and the rank host variants (RECIPE_NUMA_AFFINITY, RECIPE_GC_YOUNG_INTERVAL, RECIPE_GC_GEN0_THRESHOLD;
 # recipe_apply_host_variant, its own header group, and its item in recipe_json), the eight-wave selected
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
@@ -25,7 +27,9 @@
 # variant (RECIPE_ENGRAM_HOST_TABLE; recipe_apply_engram_variant, its own header group, and its item in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
-# and common paths and digests differ (serving/capture-equivalence.sh same-port). The layout recipes beside it
+# and common paths and digests differ (serving/capture-equivalence.sh same-port), but for a configuration that sets
+# RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on (amd-tracking's *-sharedaux and agentic-ep4-petit-affine-fp8), which the
+# port refuses (exit 2, the reason on stderr) where amd-tracking exports the dead variable. The layout recipes beside it
 # (dp2tp2, tp2ep1, dp4ep4-petit, dp8ep8-petit) and ../tokenspeed-recipe-common.sh are amd-tracking's unchanged, but
 # for dp8ep8-petit's comment on its chunk bound (comment lines only: upstream main sizes Gluon Petit from the server).
 #
@@ -218,21 +222,30 @@
 #                          largest bucket, which the server always adds; needs RECIPE_PREFILL_GRAPH=on
 #   Server-environment variants (no flag changes; the variable reaches every rank through the
 #   server's environment, and --print-argv reports it under "env"):
-#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default) | on | capture-only -> on exports
-#                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1: DeepSeek V4/V4.1 MoE layers
-#                          fork their shared expert onto the auxiliary stream under graph capture
-#                          with the Gluon Petit backend, as every other MoE backend already does
-#                          (TokenSpeed python/tokenspeed/runtime/models/deepseek_v41_moe.py
-#                          shared_expert_stream; TokenSpeed 2062980e3c35304535b9c69a2c95bccf174ddbd1
-#                          "perf(dsv4): opt-in shared expert on the aux stream under Gluon Petit").
-#                          Refused unless the recipe's --moe-backend is gluon_petit (no other
-#                          backend reads it); off unsets the variable so the server never inherits it.
-#                          capture-only (toolkit port only) exports it and
-#                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1: the fork in captured forwards (the
-#                          decode graphs) only, an eager forward's shared expert on the main stream after Petit
-#                          (TokenSpeed "perf(dsv4): opt-in capture-only Petit shared-expert fork"; a TokenSpeed
-#                          without it ignores the second variable and forks eagerly too). Named
-#                          petit_shared_expert_aux_stream=capture-only; off and on unset the second variable.
+#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default); on and capture-only are refused (exit 2, naming the
+#                          switch below): amd-tracking's on exported TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1
+#                          (TokenSpeed 2062980e3c35304535b9c69a2c95bccf174ddbd1 "perf(dsv4): opt-in shared expert
+#                          on the aux stream under Gluon Petit") and the port's capture-only also
+#                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1, but no file of the TokenSpeed this
+#                          campaign serves reads either (git grep PETIT_SHARED_EXPERT_AUX finds nothing at
+#                          b6949c1e0b54c1a04f402c45fd9c7c79026463fe, at bf318a512e192fc01d94d84e00ee84d13675e1ab
+#                          or at the baseline 4bd8be75700b1c6fe06ba5aa345dc5ec77434701): there DeepseekV4MoE forks a
+#                          Gluon Petit layer's shared expert onto the auxiliary stream in every forward, eager and
+#                          captured, and TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL (RECIPE_SHARED_EXPERT_SERIAL) is the
+#                          switch that changes it. Both variables stay in the unset list, so the server never
+#                          inherits them from a caller. Records that name petit_shared_expert_aux_stream=on (an
+#                          earlier run's variant_id) keep their meaning: the variable reached no code.
+#   RECIPE_SHARED_EXPERT_SERIAL off (default) | on -> on exports TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1:
+#                          a Gluon Petit DeepSeek V4.1 MoE layer runs its shared expert on the main stream after
+#                          the routed experts, eager and captured, with no auxiliary-stream fork (TokenSpeed
+#                          bf318a512e192fc01d94d84e00ee84d13675e1ab "dsv41: TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL,
+#                          the shared expert after Petit on one stream", deepseek_v41_moe.py
+#                          shared_expert_serial_enabled: "1" serial, any other value the forked default; read
+#                          when a layer is built, on Gluon Petit layers only). Refused unless the recipe's
+#                          --moe-backend is gluon_petit (no other backend reads it); off unsets the variable so
+#                          the server never inherits it. Named shared_expert_serial=on at the end of variant and
+#                          variant_id; off adds no flag, env or variant_id item. A TokenSpeed without the commit
+#                          ignores the variable (the forked order).
 #   Gluon Petit fusion switches (server-environment variants like the one above; each is an opt-in
 #   TokenSpeed switch read once at import, off by default, and each is refused unless the recipe's
 #   --moe-backend is gluon_petit, so TP4, TP8 and every non-Petit layout cannot change; off unsets
@@ -1045,7 +1058,7 @@ recipe_apply_agentic_variant() {
 # Variables recipe_main removes from the inherited environment before it exports RECIPE_SERVER_ENV,
 # so the server never inherits them from the caller.
 RECIPE_UNSET_ENV=(TOKENSPEED_LOG_SPEC_ACCEPT_LENGTHS TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM
-  TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY TOKENSPEED_NVTX
+  TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY TOKENSPEED_NVTX TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL
   "${RECIPE_MONOKERNEL_STAGES[@]/#/TOKENSPEED_DSV41_MONOKERNEL_}")
 
 # Gluon Petit fusion switches: RECIPE_PETIT_SWITCHES, RECIPE_PETIT_UNPORTED, RECIPE_PETIT_UNSET_ENV
@@ -1069,19 +1082,24 @@ recipe_apply_env_variant() {
   fi
   case "${aux}" in
     off) ;;
-    on)
-      [[ "${backend}" == gluon_petit ]] ||
-        recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=on: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
-      RECIPE_SERVER_ENV+=(TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1)
+    on | capture-only)
+      recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: no TokenSpeed this recipe serves reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM or TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY (a Gluon Petit layer forks its shared expert onto the auxiliary stream in every forward by default); the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL: RECIPE_SHARED_EXPERT_SERIAL=on runs it serially after Petit, and leaving both unset keeps the forked default"
       ;;
-    capture-only)
-      [[ "${backend}" == gluon_petit ]] ||
-        recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
-      RECIPE_SERVER_ENV+=(TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1 TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1)
-      ;;
-    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off, on or capture-only" ;;
+    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off (on and capture-only are refused: see RECIPE_SHARED_EXPERT_SERIAL)" ;;
   esac
   RECIPE_VARIANT_AUX="${aux}"
+  local serial="${RECIPE_SHARED_EXPERT_SERIAL:-off}"
+  RECIPE_VARIANT_SERIAL=()
+  case "${serial}" in
+    off) ;;
+    on)
+      [[ "${backend}" == gluon_petit ]] ||
+        recipe_die "RECIPE_SHARED_EXPERT_SERIAL=on: only a Gluon Petit layer reads TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL; this recipe uses --moe-backend ${backend:-?}"
+      RECIPE_SERVER_ENV+=(TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1)
+      RECIPE_VARIANT_SERIAL=("shared_expert_serial=on")
+      ;;
+    *) recipe_die "RECIPE_SHARED_EXPERT_SERIAL=${serial}: expected off or on" ;;
+  esac
   recipe_apply_petit_switches "${backend}"
 }
 
@@ -1484,7 +1502,7 @@ recipe_json() {
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
       "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_KV_E4M3[@]}" "${RECIPE_VARIANT_MEMORY[@]}" \
-      "${RECIPE_VARIANT_ENGRAM[@]}")" \
+      "${RECIPE_VARIANT_ENGRAM[@]}" "${RECIPE_VARIANT_SERIAL[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys

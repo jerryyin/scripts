@@ -552,8 +552,9 @@ done
 # (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking), and the port's
 # per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
 # the step budget, 0 and a non-integer), Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
-# on, off and a refused value) and own RECIPE_SESSION_AFFINITY values (ds-<layout>-obs-affinity-{minload,p2c}:
-# correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps amd-tracking's values of that variable)
+# on, off and a refused value), own RECIPE_SESSION_AFFINITY values (ds-<layout>-obs-affinity-{minload,p2c}:
+# correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps amd-tracking's values of that variable) and
+# serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -596,6 +597,9 @@ engram-off RECIPE_ENGRAM_HOST_TABLE=off
 engram-bad RECIPE_ENGRAM_HOST_TABLE=sharded
 affinity-minload RECIPE_SESSION_AFFINITY=correlation-id-min-load
 affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
+serial-on RECIPE_SHARED_EXPERT_SERIAL=on
+serial-off RECIPE_SHARED_EXPERT_SERIAL=off
+serial-bad RECIPE_SHARED_EXPERT_SERIAL=1
 CASES
   done
 }
