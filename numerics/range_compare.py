@@ -3,7 +3,9 @@
 
 Two subcommands over keyed tables (CSV, a JSON list of objects, a JSON object holding such a
 list under --rows-field, or JSON Lines, a .jsonl file of one object a line, such as several runs' one-line
-JSON results concatenated; --rows-field does not apply to it):
+JSON results concatenated; --rows-field does not apply to it). Without --rows-field a JSON object that holds no
+list of objects is one row (ONE_ROW_RULE), such as vllm/amd-kernels/amd_kernels_bench.py --out of one case
+(several cases write a list); an object that holds one is refused (name the list with --rows-field):
 
   summarize  group rows by --key (comma list; "" = all rows one group) and write
              <metric>_median/_min/_max/_n per group (a metric field holding a list of numbers, such
@@ -106,6 +108,10 @@ import sys
 from pathlib import Path
 
 
+ONE_ROW_RULE = ("without --rows-field a JSON object that holds no list of objects is one row (a one-case result, "
+                "e.g. amd_kernels_bench.py --out of one case); one that holds a list of objects is refused")
+
+
 def read_rows(path: str | Path, rows_field: str | None = None) -> list[dict]:
     path = Path(path)
     if path.suffix == ".csv":
@@ -120,8 +126,12 @@ def read_rows(path: str | Path, rows_field: str | None = None) -> list[dict]:
     if rows_field:
         for part in rows_field.split("."):
             data = data[part]
+    elif isinstance(data, dict) and not any(isinstance(v, list) and v and all(isinstance(e, dict) for e in v)
+                                            for v in data.values()):
+        return [data]  # ONE_ROW_RULE
     if isinstance(data, dict):
-        raise ValueError(f"{path}: JSON object; name the list with --rows-field")
+        raise ValueError(f"{path}: JSON object{f' at --rows-field {rows_field}' if rows_field else ' holding a list of objects'}"
+                         "; name the list with --rows-field")
     return list(data)
 
 

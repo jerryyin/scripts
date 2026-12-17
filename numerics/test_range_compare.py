@@ -494,6 +494,30 @@ def test_read_rows_reads_json_lines(tmp_path) -> None:
     assert out[0]["p50_us_median"] == 11.0 and out[0]["p50_us_n"] == 2
 
 
+def test_one_case_json_object_is_one_row(tmp_path) -> None:
+    """ONE_ROW_RULE: amd_kernels_bench.py --out of one case writes a bare object (several cases a list); without
+    --rows-field it is one row. An object holding a list of objects is still refused, and --rows-field reads it."""
+    one = {"kernel": "vLLM wo_a: grouped-mxfp8", "subcommand": "wo-a", "rows": 450, "case": "w450-grouped-mxfp8-graph",
+           "p50_us": 33.7, "min_us": 33.1, "max_us": 35.0, "samples_us": [33.1, 33.7, 35.0],
+           "layout": {"rows": 450, "groups": 8}, "check": {"max_abs": 0.0}, "runtime": {"torch": "2.9"}}
+    p = tmp_path / "wo-a.json"
+    p.write_text(json.dumps(one) + "\n")
+    assert rc.read_rows(p) == [one]
+    out = run_summarize([str(p), "--key", "case", "--metric", "samples_us"])
+    assert out.splitlines()[1] == "w450-grouped-mxfp8-graph,3,33.7,33.1,35.0"  # n, median, min, max
+    listed = tmp_path / "two.json"
+    listed.write_text("[" + json.dumps(one) + ",\n" + json.dumps({**one, "case": "w450-b", "p50_us": 30.0}) + "]\n")
+    assert [r["case"] for r in rc.read_rows(listed)] == ["w450-grouped-mxfp8-graph", "w450-b"]
+    holder = tmp_path / "holder.json"
+    holder.write_text(json.dumps({"cases": [one], "meta": {"seed": 1}}))
+    try:
+        rc.read_rows(holder)
+        raise AssertionError("a JSON object holding a list of objects was read as one row")
+    except ValueError as error:
+        assert "name the list with --rows-field" in str(error)
+    assert rc.read_rows(holder, "cases") == [one]
+
+
 def test_jsonl_rows_are_one_object_a_line(tmp_path):
     p = tmp_path / "runs.jsonl"
     p.write_text('{"case": "a", "p50_us": 2.0}\n\n{"case": "b", "p50_us": 3.0}\n')
