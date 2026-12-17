@@ -126,6 +126,23 @@ times at a stated decode shape; the image ships the package without its benchmar
       out_dtype=float32), hipBLASLt). "check": the logits (gemm: the partials summed; torch-mm: the output)
       against x.float() @ W.float().T (max_abs, rel_l2), and for both the ids' agreement with the package's
       router_topk_reference. The JSON's "case" is router-<part>-m<M>.
+  amd_kernels_bench.py mhc --rows M[,M...] [--path seam,mega] [--no-quant] [--no-check] [common options]
+      DeepSeek V4.1's mHC seam as vLLM's ROCm backend runs it (models/deepseek_v41/amd/akr_mhc.py AkrMhc.pre ->
+      akr_kernels.mhc_seam, else mhc.py mhc_pre_delayed_mxfp8 -> _aiter_ops.mhc_mega_post_pre_delayed_rms_norm_mxfp8):
+      at M rows, 4 streams x 5,120, one launch does the previous sublayer's post-mix into the streams, the gate
+      projection fn [24, 20480] FP32, the pre/post/Sinkhorn comb gates (20 rounds), the collapse with the carried
+      pre gate and the RMSNorm, and (quant, as served) the layer input's MXFP8 codes and E8M0 bytes. --path seam is
+      amd_kernels.norm.mhc_post_pre_rmsnorm (mhc_seam_h5120_*; vLLM's GATES["mhc_seam"] serves it at 1-288 and
+      513-720 rows, MHC_MAX_ROWS 4,096), mega aiter's mega_mhc (mega_mhc_kernel, out_dtype mxfp8, row-major scales;
+      the other rows, the prompt pass's among them); both take the bf16 hi/lo packed fn of their own packer.
+      Constants as DeepSeek-V4.1-Flash's config: rms_eps = norm_eps = 1e-20, hc_eps 1e-6, hc_post_mult 2,
+      sinkhorn 20. Inputs seeded: streams, sublayer output and norm weight N(0,1) bf16, fn N(0,1) x 0.01, scale
+      [0.7, 1.1, 0.5], base N(0,1) x 0.01, post 2 x U(0,1), comb U(0,1) row-normalized, carried pre U(0,1).
+      Unless --no-check every output is compared, before timing, with amd_kernels' torch contract
+      (norm/mhc_post_pre_rmsnorm_h5120/reference.py, mhc_post_pre_rmsnorm_reference and quantize_mxfp8_reference):
+      "check" holds each output's max abs error and min per-row cosine (the contract's tolerance: cosine >=
+      0.99999) and the MXFP8 codes' dequantized error against the reference's. The layout (mhc_layout) holds the
+      seam's fused HBM bytes. Several --rows and --path run in one process (rows outer), --out a JSON list.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
       --flush-mib: the L2 flush before every timed call is 512 MiB by default, while TokenSpeed's benchmark timer
       (tokenspeed_kernel.benchmark) flushes 256 MiB; the same aiter call read 0.1-23 us slower after 512 MiB than
@@ -133,19 +150,19 @@ times at a stated decode shape; the image ships the package without its benchmar
       --flush-mib 256 (TokenSpeed's size); the default stays 512, which earlier recipes name.
 
 Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
-flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router) one more call whose output is
-checked against the reference ("check" in the JSON), then the call captured as a graph (graph_capture) and --samples
-replays (wo-a --timing eager: --samples eager calls), each after an untimed --flush-mib MiB flush (time_calls
-before=l2_flush()), CUDA/HIP events. A subcommand's comma lists (prefill-indexer --start/--part; --rows and the
-variants of the --rows subcommands) are cases timed one after the other in one process (parse_args' a.cases). It
-prints (and with --out writes) JSON (describe()): "kernel" the amd_kernels entry timed (the indexer's with its
-mode), "subcommand", the arguments, p50 (the sample at rank n // 2), min, max, every sample (us), the shape and the
-runtime (torch, HIP, amd_kernels version, HIP_VISIBLE_DEVICES). --cache-dir points HOME,
-XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR below DIR before torch or amd_kernels is imported
-(FlyDSL compiles and autotunes into HOME's caches); without it the environment's values are used. Run it with the
-image runtime's Python (serving/prepare_runtime.py --kind image --engine vllm unpacks one; source its
-runtime.env and use $RT_PYTHON) on a leased GPU. Argument parsing and the shape arithmetic need no GPU, torch or
-amd_kernels (test_amd_kernels_bench.py).
+flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router, mhc unless --no-check) one more
+call whose output is checked against the reference ("check" in the JSON), then the call captured as a graph
+(graph_capture) and --samples replays (wo-a --timing eager: --samples eager calls), each after an untimed
+--flush-mib MiB flush (time_calls before=l2_flush()), CUDA/HIP events. A subcommand's comma lists (prefill-indexer
+--start/--part; --rows and the variants of the --rows subcommands) are cases timed one after the other in one
+process (parse_args' a.cases). It prints (and with --out writes) JSON (describe()): "kernel" the amd_kernels entry
+timed (the indexer's with its mode), "subcommand", the arguments, p50 (the sample at rank n // 2), min, max, every
+sample (us), the shape and the runtime (torch, HIP, amd_kernels version, HIP_VISIBLE_DEVICES,
+HIP_FORCE_DEV_KERNARG). --cache-dir points HOME, XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR
+below DIR before torch or amd_kernels is imported (FlyDSL compiles and autotunes into HOME's caches); without it the
+environment's values are used. Run it with the image runtime's Python (serving/prepare_runtime.py --kind image
+--engine vllm unpacks one; source its runtime.env and use $RT_PYTHON) on a leased GPU. Argument parsing and the
+shape arithmetic need no GPU, torch or amd_kernels (test_amd_kernels_bench.py).
 """
 from __future__ import annotations
 
@@ -410,6 +427,21 @@ def router_layout(m: int) -> dict:
             "out_bytes": 4 * m * e, "bytes": 2 * e * h + 2 * m * h + 4 * m * e, "flops": 2 * m * e * h}
 
 
+MHC_STREAMS, MHC_HIDDEN, MHC_MIX, MHC_SEAM_MAX_ROWS = 4, 5120, 24, 4096
+
+
+def mhc_layout(rows: int, quant: bool) -> dict:
+    """The seam's sizes at `rows`: its fused HBM bytes (read streams + sublayer output, write new streams + layer
+    input (+ E4M3 codes and one E8M0 byte per 32 columns), the FP32 gate weight once and the FP32 gates written)."""
+    streams = rows * MHC_STREAMS * MHC_HIDDEN * 2
+    row = rows * MHC_HIDDEN * 2
+    quant_bytes = mxfp8_bytes(rows, MHC_HIDDEN) if quant else 0
+    weight = MHC_MIX * MHC_STREAMS * MHC_HIDDEN * 4
+    gates = rows * MHC_MIX * 4 * 2
+    return {"rows": rows, "streams": MHC_STREAMS, "hidden": MHC_HIDDEN, "quant": quant,
+            "fused_bytes": streams + row + streams + row + quant_bytes + weight + gates}
+
+
 # --------------------------------------------------------------------------------------------------- arguments
 
 def parse_args(argv=None):
@@ -501,6 +533,15 @@ def parse_args(argv=None):
     r.add_argument("--part", choices=ROUTER_PARTS, default="both")
     r.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
     common(r, 7501)
+    mh = sub.add_parser("mhc", help="DeepSeek V4.1's mHC seam: amd_kernels mhc_post_pre_rmsnorm or aiter mega_mhc")
+    row_counts(mh)
+    mh.add_argument("--path", dest="paths", type=comma_list, default=["seam", "mega"], metavar="seam|mega[,...]",
+                    help="seam (amd_kernels), mega (aiter); a comma list times each")
+    mh.add_argument("--no-quant", dest="quant", action="store_false",
+                    help="BF16 layer input only (vLLM serves the MXFP8 outputs: quant)")
+    mh.add_argument("--no-check", dest="reference_check", action="store_false",
+                    help="skip the reference check")
+    common(mh, 7401)
     a = ap.parse_args(argv)
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
@@ -547,7 +588,7 @@ def parse_args(argv=None):
     return a
 
 
-ROW_KERNELS = ("wo-a", "dense-gemm", "router")
+ROW_KERNELS = ("wo-a", "dense-gemm", "router", "mhc")
 
 
 def row_cases(a) -> list[dict]:
@@ -564,6 +605,15 @@ def row_cases(a) -> list[dict]:
             raise ValueError("--check-rows >= 1")
         return [{"rows": m, "layout": dense_gemm_layout(m, a.n, a.k) if a.kernel == "dense-gemm" else router_layout(m)}
                 for m in a.rows_list]
+    if a.kernel == "mhc":
+        bad = [x for x in a.paths if x not in ("seam", "mega")]
+        if bad or not a.paths:
+            raise ValueError(f"--path takes seam or mega (got {bad or a.paths})")
+        over = [m for m in a.rows_list if m > MHC_SEAM_MAX_ROWS]
+        if over and a.paths == ["seam"]:
+            raise ValueError(f"--path seam serves at most {MHC_SEAM_MAX_ROWS} rows (got {over})")
+        return [{"rows": m, "mhc_path": p, "layout": mhc_layout(m, a.quant)} for m in a.rows_list for p in a.paths
+                if not (p == "seam" and m > MHC_SEAM_MAX_ROWS)]
     raise ValueError(f"{a.kernel} takes no --rows")
 
 
@@ -576,6 +626,8 @@ def case_name(a) -> str:
         return f"{a.entry}-m{a.rows}-n{a.n}-k{a.k}"
     if a.kernel == "router":
         return f"router-{a.part}-m{a.rows}"
+    if a.kernel == "mhc":
+        return f"{a.mhc_path}-m{a.rows}" + ("" if a.quant else "-bf16")
     if a.kernel == "prefill-indexer":
         return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
     if a.kernel == "sparse-mla-prefill":
@@ -593,7 +645,8 @@ ROUTER_PART_NAMES = {
     "both": "amd_kernels.moe.router_topk (shuffled gate: GEMM + top-6)",
     "gemm": "amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384 GEMM launch (shuffled gate)",
     "torch-mm": "torch.mm(x, W.T, out_dtype=float32) (vLLM's stock router above 1,024 rows)"}
-DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings")
+DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings",
+                 "paths")
 
 
 def describe(a) -> dict:
@@ -604,6 +657,8 @@ def describe(a) -> dict:
     entry = ("vLLM wo_a: " + " + ".join(a.atoms) if a.kernel == "wo-a" else
              DENSE_ENTRY_NAMES[a.entry] if a.kernel == "dense-gemm" else
              ROUTER_PART_NAMES[a.part] if a.kernel == "router" else
+             "amd_kernels.norm.mhc_post_pre_rmsnorm" if a.kernel == "mhc" and a.mhc_path == "seam" else
+             "aiter.ops.mega_mhc.mega_mhc" if a.kernel == "mhc" else
              "amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
@@ -1105,11 +1160,98 @@ def router_call(a, torch, dev):
                                "tile": list(tile)}), {}
 
 
+def mhc_inputs(a, torch, dev):
+    """The seam's seeded inputs at a.rows rows (the header's distributions)."""
+    m, n, h = a.rows, MHC_STREAMS, MHC_HIDDEN
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    bf = dict(device=dev, dtype=torch.bfloat16, generator=g)
+    f32 = dict(device=dev, dtype=torch.float32, generator=g)
+    residual = torch.randn(m, n, h, **bf)
+    sublayer = torch.randn(m, h, **bf)
+    norm_weight = torch.randn(h, **bf)
+    fn = torch.randn(MHC_MIX, n * h, **f32).mul_(0.01)
+    scale = torch.tensor([0.7, 1.1, 0.5], device=dev, dtype=torch.float32)
+    base = torch.randn(MHC_MIX, **f32).mul_(0.01)
+    post = 2.0 * torch.rand(m, n, 1, **f32)
+    comb = torch.rand(m, n, n, **f32)
+    comb = comb / comb.sum(-1, keepdim=True)
+    pre = torch.rand(m, n, **f32)
+    return dict(residual=residual, sublayer=sublayer, norm_weight=norm_weight, fn=fn, scale=scale, base=base,
+                post=post, comb=comb, pre=pre)
+
+
+MHC_EPS = dict(rms_eps=1e-20, hc_pre_eps=1e-6, hc_sinkhorn_eps=1e-6, hc_post_mult=2.0, norm_eps=1e-20,
+               sinkhorn_repeat=20)
+
+
+def mhc_call(a, torch, dev):
+    """(call, check, {}): one seam launch on preallocated inputs, returning (residual_out, post, comb, layer_input,
+    next_pre[, codes, scales]); check (unless --no-check) mhc_check on them."""
+    x = mhc_inputs(a, torch, dev)
+    e = MHC_EPS
+    residual_out = torch.empty_like(x["residual"])
+    if a.mhc_path == "seam":
+        from amd_kernels.norm import mhc_pack_gate_weight, mhc_post_pre_rmsnorm
+        packed = mhc_pack_gate_weight(x["fn"])
+
+        def call():
+            return mhc_post_pre_rmsnorm(
+                x["residual"], packed, x["scale"], x["base"], x["norm_weight"], rms_eps=e["rms_eps"],
+                hc_pre_eps=e["hc_pre_eps"], hc_sinkhorn_eps=e["hc_sinkhorn_eps"], hc_post_mult=e["hc_post_mult"],
+                norm_eps=e["norm_eps"], sinkhorn_repeat=e["sinkhorn_repeat"], pre_mix=x["pre"],
+                sublayer_out=x["sublayer"], post_mix=x["post"], comb_mix=x["comb"], residual_out=residual_out,
+                quant=a.quant)
+    else:
+        from aiter.ops.mega_mhc import mega_mhc, mega_mhc_shuffle_fn
+        packed = mega_mhc_shuffle_fn(x["fn"])
+
+        def call():
+            _, post, comb, layer, next_pre = mega_mhc(
+                x["residual"], packed, x["scale"], x["base"], e["rms_eps"], e["hc_pre_eps"], e["hc_sinkhorn_eps"],
+                e["hc_post_mult"], e["sinkhorn_repeat"], x["pre"], sublayer_out=x["sublayer"],
+                post_layer_mix=x["post"].reshape(a.rows, MHC_STREAMS), comb_res_mix=x["comb"],
+                norm_weight=x["norm_weight"], norm_eps=e["norm_eps"], residual_out=residual_out,
+                w_preshuffle_bf16=True, out_dtype="mxfp8" if a.quant else "bf16", scale_row_major=a.quant)
+            if a.quant:
+                norm, codes, scales = layer
+                return residual_out, post, comb, norm, next_pre, codes, scales
+            return residual_out, post, comb, layer, next_pre
+    return call, ((lambda out: mhc_check(a, torch, x, out)) if a.reference_check else None), {}
+
+
+def mhc_check(a, torch, x, out) -> dict:
+    """Each output against amd_kernels' torch contract: max abs error and min per-row cosine; the MXFP8 codes as
+    dequantized values against the reference's quantization of the reference layer input."""
+    import importlib
+    ref = importlib.import_module("amd_kernels.norm.mhc_post_pre_rmsnorm_h5120.reference")
+    e = MHC_EPS
+    want = ref.mhc_post_pre_rmsnorm_reference(
+        x["residual"], x["fn"], x["scale"], x["base"], e["rms_eps"], e["hc_pre_eps"], e["hc_sinkhorn_eps"],
+        e["hc_post_mult"], e["sinkhorn_repeat"], x["pre"], x["sublayer"], x["post"], x["comb"], x["norm_weight"],
+        e["norm_eps"])
+    names = ("residual_out", "post", "comb", "layer_input", "next_pre")
+    got = list(out[:5])
+    want = list(want)
+    if a.quant:
+        names += ("mxfp8_dequantized",)
+        got.append(ref.dequantize_mxfp8(out[5].reshape(a.rows, MHC_HIDDEN), out[6].reshape(a.rows, -1)))
+        want.append(ref.dequantize_mxfp8(*ref.quantize_mxfp8_reference(want[3])))
+    result, ok = {}, True
+    for name, g, w in zip(names, got, want):
+        g2, w2 = g.float().reshape(a.rows, -1), w.float().reshape(a.rows, -1)
+        cos = torch.nn.functional.cosine_similarity(g2, w2, dim=1, eps=1e-30)
+        r = {**error_stats([(g2, w2)]), "min_row_cosine": float(cos.min())}
+        r["passed"] = bool(r["min_row_cosine"] >= 0.99999 and math.isfinite(r["max_abs"]))
+        ok = ok and r["passed"]
+        result[name] = r
+    return {"tolerance": "per-row cosine >= 0.99999 (reference.py)", "passed": ok, "outputs": result}
+
+
 BUILDERS = {"sparse-mla": "sparse_mla_call", "sparse-mla-prefill": "sparse_mla_prefill_call",
             "indexer": "indexer_call", "prefill-indexer": "prefill_indexer_call", "wo-a": "wo_a_call",
-            "dense-gemm": "dense_gemm_call", "router": "router_call"}
+            "dense-gemm": "dense_gemm_call", "router": "router_call", "mhc": "mhc_call"}
 # the subcommands that import aiter: aiter_private_dirs with --cache-dir
-AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a", "dense-gemm", "router")
+AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a", "dense-gemm", "router", "mhc")
 
 
 def build_call(a, torch, dev):
@@ -1166,7 +1308,8 @@ def time_one(a, torch, dev, dist_timing):
         aiter_version = f"unknown ({type(error).__name__})"
     return {**describe(a), **(record or {}), "timing": timing, **checked,
             "runtime": {**dist_timing.runtime_versions(), "amd_kernels": ak, "aiter": aiter_version,
-                        "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES")},
+                        "HIP_VISIBLE_DEVICES": os.environ.get("HIP_VISIBLE_DEVICES"),
+                        "HIP_FORCE_DEV_KERNARG": os.environ.get("HIP_FORCE_DEV_KERNARG")},
             **dist_timing.samples_us(samples)}
 
 

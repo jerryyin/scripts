@@ -429,3 +429,59 @@ def test_dense_gemm_and_router_main_record_the_check_and_the_aiter_row(tmp_path,
     assert (r["case"], r["check"], r["layout"]["n"], r["layout"]["k"]) == ("router-gemm-m64", {"ids_rows_equal": 64},
                                                                            384, 5120)
     assert r["kernel"].startswith("amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384") and dirs == [None, None]
+
+
+def test_mhc_cases_layout_and_refusals() -> None:
+    a = bench.parse_args(["mhc", "--rows", "384,450,22408"])
+    assert a.seed == 7401 and a.quant and a.reference_check
+    # the seam serves at most 4,096 rows: 22,408 runs on aiter's mega_mhc only
+    assert [(c["rows"], c["mhc_path"]) for c in a.cases] == [(384, "seam"), (384, "mega"), (450, "seam"),
+                                                             (450, "mega"), (22408, "mega")]
+    assert a.cases[-1]["layout"] == bench.mhc_layout(22408, True) and (a.rows, a.mhc_path) == (384, "seam")
+    streams, row = 450 * 4 * 5120 * 2, 450 * 5120 * 2
+    fixed = 24 * 4 * 5120 * 4 + 450 * 24 * 4 * 2
+    assert bench.mhc_layout(450, True)["fused_bytes"] == 2 * streams + 2 * row + 450 * 5120 + 450 * 160 + fixed
+    assert bench.mhc_layout(450, False)["fused_bytes"] == 2 * streams + 2 * row + fixed
+    vars(a).update(a.cases[-1])
+    assert bench.case_name(a) == "mega-m22408"
+    d = bench.describe(a)
+    assert d["kernel"] == "aiter.ops.mega_mhc.mega_mhc" and d["case"] == "mega-m22408"
+    assert d["rows"] == 22408 and all(k not in d for k in ("cases", "rows_list", "paths"))
+    b = bench.parse_args(["mhc", "--rows", "504", "--path", "seam", "--no-quant", "--no-check"])
+    assert [(c["rows"], c["mhc_path"]) for c in b.cases] == [(504, "seam")] and not b.quant
+    assert not b.reference_check
+    assert bench.case_name(b) == "seam-m504-bf16"
+    for argv in (["mhc", "--rows", "5000", "--path", "seam"], ["mhc", "--rows", "450", "--path", "fused"],
+                 ["mhc", "--rows", "0"]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(argv)
+
+
+def test_mhc_main_checks_unless_no_check_and_records_the_kernarg_setting(tmp_path, monkeypatch) -> None:
+    """mhc on the one timing path: rows outer, paths inner (seam left out above 4,096 rows), the reference check
+    on one call after the warmup unless --no-check, and HIP_FORCE_DEV_KERNARG in the runtime record."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(
+        empty_cache=lambda: None, synchronize=lambda: None))
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    monkeypatch.setattr(bench, "aiter_private_dirs", lambda d: {})
+    monkeypatch.setenv("HIP_FORCE_DEV_KERNARG", "1")
+    monkeypatch.setattr(bench, "mhc_call", lambda a, torch, dev: (
+        (lambda: (a.rows, a.mhc_path)), ((lambda out: {"passed": True, "out": list(out)}) if a.reference_check
+                                         else None), {}))
+    out = tmp_path / "res.json"
+    assert bench.main(["mhc", "--rows", "450,5000", "--samples", "2", "--flush-mib", "256", "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert [(r["case"], r["rows"], r["check"]["out"]) for r in rows] == [
+        ("seam-m450", 450, [450, "seam"]), ("mega-m450", 450, [450, "mega"]), ("mega-m5000", 5000, [5000, "mega"])]
+    assert rows[0]["kernel"] == "amd_kernels.norm.mhc_post_pre_rmsnorm"
+    assert rows[0]["runtime"]["HIP_FORCE_DEV_KERNARG"] == "1"
+    assert rows[2]["layout"] == bench.mhc_layout(5000, True) and rows[0]["flush_mib"] == 256
+    assert bench.main(["mhc", "--rows", "64", "--path", "mega", "--no-check", "--samples", "1", "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["check"] is None
