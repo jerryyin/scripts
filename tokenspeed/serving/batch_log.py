@@ -169,6 +169,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            step, decode rows and tokens a step, prompt-step spacing in steps and seconds, gaps between steps and
            missing timer indices, how each prompt step was released (VLLM_RELEASE_RULE: inferred from the latest
            delayer FIRE line before its start, with the lag), and the engines' alignment (VLLM_ALIGN_RULE).
+           --dp-steps [--fit-max-ms 1000] [--small-tokens 64] [--short-ms 20] [--acceptance A] adds the DP steps
+           (vllm_dp_steps, VLLM_DP_STEPS_RULE):
+           the engines' matched steps by kind with mean and max length, wall span, the gap after, summed and largest
+           prompt tokens and decode rows, the engine each DP step waits for (last to start, last to end, longest), the
+           prompt-step fits (summed and largest prompt tokens, and each engine's own) and decode-only fits (summed and
+           largest rows, and each engine's own) with residuals, and per engine the records without a decode row and
+           the records of at most --small-tokens tokens, and the steps weighted by decode rows as a decoding request
+           sees them (row-weighted ms, step rate and the rows' share in steps under --short-ms), pooled over the
+           engines too, and with --acceptance the decode ms per output token they predict, split by step kind.
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -4888,6 +4897,195 @@ def vllm_steps(steps, delayer, start, end, release_window=1.0):
             "rules": {"steps": VLLM_STEPS_RULE, "release": VLLM_RELEASE_RULE, "alignment": VLLM_ALIGN_RULE}}
 
 
+VLLM_DP_STEPS_RULE = (
+    "--dp-steps (vllm_dp_steps): the engines' in-window steps are grouped into DP steps by VLLM_ALIGN_RULE's matching "
+    "(each step of the lowest engine with the nearest-starting step of every other engine); a DP step's kind is prompt "
+    "when some engine schedules prompt tokens, decode-only when none does and some engine has decode rows, else idle; "
+    "its length is the engines' mean gpu_ms (max beside it) and its wall span the latest end less the earliest start; "
+    "work is summed and largest over engines; the gap after a DP step is the next one's earliest start less this one's "
+    "latest end; per engine it counts the DP steps it starts last in (the others wait for it in the step's "
+    "collectives), ends last in and is the longest in; fits are least squares (_fit_resid: residual = measured - "
+    "fitted) of the DP step's mean gpu_ms on summed and on largest prompt tokens (prompt DP steps) and on summed and on "
+    "largest decode rows (decode-only DP steps), and per engine of its own gpu_ms on its own prompt tokens (its prompt "
+    "steps) and on its own decode rows (its decode-only steps); steps of --fit-max-ms or longer are left out of every "
+    "fit; records without a decode row (gen_reqs == 0) and small records (ctx_tokens + gen_tokens <= --small-tokens) "
+    "are counted per engine by kind; and per engine the steps as a decoding request sees them: each step weighted by "
+    "its decode rows (row-weighted mean ms per kind, the kind's share of rows, and the row-weighted step rate "
+    "sum(rows) / sum(rows x seconds), the request-steps a second of a request's decode that vLLM's counters give; "
+    "and the share of rows in steps shorter than --short-ms, the share of a client's chunk gaps that short); the same "
+    "pooled over the engines, and with --acceptance A the decode ms per output token the steps predict, "
+    "sum(rows x ms) / (A x sum(rows)), split into the prompt steps' and the decode-only steps' parts")
+
+
+def _row_weighted(steps, short_ms=20.0):
+    """The steps as a decoding request sees them (each step weighted by its decode rows, gen_reqs): per kind and
+    over all, the row-weighted mean gpu_ms, sum(rows x ms) / sum(rows), the share of rows, and the step rate a
+    decoding request sees, sum(rows) / sum(rows x s) (VLLM_DP_STEPS_RULE)."""
+    out = {}
+    tot = sum(s["gen_reqs"] for s in steps)
+    for kind in ("prompt", "decode_only", "all"):
+        ks = [s for s in steps if kind == "all" or vllm_step_kind(s) == kind]
+        r = sum(s["gen_reqs"] for s in ks)
+        rd = sum(s["gen_reqs"] * s["gpu_ms"] for s in ks)
+        out[kind] = {"rows": r, "row_share": r / tot if tot else None, "ms": rd / r if r else None,
+                     "steps_per_s": 1000.0 * r / rd if rd else None}
+    short = sum(s["gen_reqs"] for s in steps if s["gpu_ms"] < short_ms)
+    out["short"] = {"below_ms": short_ms, "row_share": short / tot if tot else None,
+                    "steps": sum(1 for s in steps if s["gpu_ms"] < short_ms)}
+    return out
+
+
+def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None):
+    """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
+    for, the fits with residuals, and per engine the records without a decode row and the small records."""
+    seconds = end - start
+    by_dp = collections.defaultdict(list)
+    for st in steps:
+        if start <= st["start"] < end:
+            by_dp[st["dp"]].append(st)
+    for v in by_dp.values():
+        v.sort(key=lambda s: s["start"])
+    dps = sorted(by_dp)
+    groups = []
+    if dps:
+        keys = {d: [s["start"] for s in by_dp[d]] for d in dps}
+        for s0 in by_dp[dps[0]]:
+            g = {dps[0]: s0}
+            for d in dps[1:]:
+                o = by_dp[d]
+                if not o:
+                    continue
+                k = bisect.bisect_left(keys[d], s0["start"])
+                cand = [j for j in (k - 1, k) if 0 <= j < len(o)]
+                g[d] = o[min(cand, key=lambda j: abs(keys[d][j] - s0["start"]))]
+            groups.append(g)
+    rows = []
+    for g in groups:
+        kinds = {d: vllm_step_kind(s) for d, s in g.items()}
+        kind = ("prompt" if "prompt" in kinds.values() else
+                "decode_only" if "decode_only" in kinds.values() else "idle")
+        ms = [s["gpu_ms"] for s in g.values()]
+        rows.append({
+            "kind": kind, "n_engines": len(g), "mean_ms": sum(ms) / len(ms), "max_ms": max(ms),
+            "span_ms": (max(s["end"] for s in g.values()) - min(s["start"] for s in g.values())) * 1000.0,
+            "first_start": min(s["start"] for s in g.values()), "last_end": max(s["end"] for s in g.values()),
+            "sum_ctx": sum(s["ctx_tokens"] for s in g.values()), "max_ctx": max(s["ctx_tokens"] for s in g.values()),
+            "sum_rows": sum(s["gen_reqs"] for s in g.values()), "max_rows": max(s["gen_reqs"] for s in g.values()),
+            "prompt_engines": sum(1 for k in kinds.values() if k == "prompt"),
+            "dummy_engines": sum(1 for k in kinds.values() if k == "dummy"),
+            "last_start": max(g, key=lambda d: g[d]["start"]), "last_end_dp": max(g, key=lambda d: g[d]["end"]),
+            "longest": max(g, key=lambda d: g[d]["gpu_ms"])})
+    for a, b in zip(rows, rows[1:]):
+        a["gap_after_ms"] = (b["first_start"] - a["last_end"]) * 1000.0
+    kinds_out = {}
+    for kind in ("prompt", "decode_only", "idle"):
+        ks = [r for r in rows if r["kind"] == kind]
+        cnt = lambda field: {str(d): sum(1 for r in ks if r[field] == d) for d in dps}  # noqa: E731
+        kinds_out[kind] = {
+            "steps": len(ks), "per_s": len(ks) / seconds if seconds > 0 else None,
+            "s": sum(r["mean_ms"] for r in ks) / 1000.0,
+            "mean_ms": _dist4([r["mean_ms"] for r in ks]), "max_ms": _dist4([r["max_ms"] for r in ks]),
+            "span_ms": _dist4([r["span_ms"] for r in ks]),
+            "gap_after_ms": _dist4([r["gap_after_ms"] for r in ks if "gap_after_ms" in r]),
+            "sum_prompt_tokens": _dist4([r["sum_ctx"] for r in ks]),
+            "max_prompt_tokens": _dist4([r["max_ctx"] for r in ks]),
+            "sum_decode_rows": _dist4([r["sum_rows"] for r in ks]),
+            "max_decode_rows": _dist4([r["max_rows"] for r in ks]),
+            "engines_with_prompt": dict(sorted(collections.Counter(r["prompt_engines"] for r in ks).items())),
+            "engines_dummy": dict(sorted(collections.Counter(r["dummy_engines"] for r in ks).items())),
+            "last_to_start": cnt("last_start"), "last_to_end": cnt("last_end_dp"), "longest": cnt("longest")}
+    fit = lambda rs, xf, yf: _fit_resid([r[xf] for r in rs if r[yf] < fit_max_ms],  # noqa: E731
+                                        [r[yf] for r in rs if r[yf] < fit_max_ms])
+    pr = [r for r in rows if r["kind"] == "prompt"]
+    de = [r for r in rows if r["kind"] == "decode_only"]
+    fits = {"prompt_by_sum_tokens": fit(pr, "sum_ctx", "mean_ms"), "prompt_by_max_tokens": fit(pr, "max_ctx", "mean_ms"),
+            "decode_by_sum_rows": fit(de, "sum_rows", "mean_ms"), "decode_by_max_rows": fit(de, "max_rows", "mean_ms")}
+    engines = {}
+    for d in dps:
+        own = by_dp[d]
+        ps = [s for s in own if vllm_step_kind(s) == "prompt" and s["gpu_ms"] < fit_max_ms]
+        ds = [s for s in own if vllm_step_kind(s) == "decode_only" and s["gpu_ms"] < fit_max_ms]
+        nodec = collections.Counter(vllm_step_kind(s) for s in own if s["gen_reqs"] == 0)
+        small = [s for s in own if s["ctx_tokens"] + s["gen_tokens"] <= small_tokens]
+        engines[str(d)] = {
+            "prompt_fit": _fit_resid([s["ctx_tokens"] for s in ps], [s["gpu_ms"] for s in ps]),
+            "decode_fit": _fit_resid([s["gen_reqs"] for s in ds], [s["gpu_ms"] for s in ds]),
+            "no_decode_row": {k: {"steps": v, "per_s": v / seconds if seconds > 0 else None}
+                              for k, v in sorted(nodec.items())},
+            "no_decode_row_ms": _dist4([s["gpu_ms"] for s in own if s["gen_reqs"] == 0]),
+            "small": {k: {"steps": v, "per_s": v / seconds if seconds > 0 else None}
+                      for k, v in sorted(collections.Counter(vllm_step_kind(s) for s in small).items())},
+            "small_ms": _dist4([s["gpu_ms"] for s in small]),
+            "with_decode_rows_per_s": sum(1 for s in own if s["gen_reqs"] > 0) / seconds if seconds > 0 else None,
+            "row_weighted": _row_weighted(own, short_ms)}
+    pooled = _row_weighted([s for d in dps for s in by_dp[d]], short_ms)
+    if acceptance:
+        pooled["per_token"] = {
+            "acceptance": acceptance, "ms_per_token": pooled["all"]["ms"] / acceptance if pooled["all"]["ms"] else None,
+            "prompt_part": (pooled["prompt"]["row_share"] * pooled["prompt"]["ms"] / acceptance
+                            if pooled["prompt"]["ms"] else 0.0),
+            "decode_only_part": (pooled["decode_only"]["row_share"] * pooled["decode_only"]["ms"] / acceptance
+                                 if pooled["decode_only"]["ms"] else 0.0)}
+    return {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
+            "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
+            "row_weighted_pooled": pooled, "rule": VLLM_DP_STEPS_RULE}
+
+
+def render_vllm_dp_steps(dp):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    q = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90", "p99"))  # noqa: E731
+    out = [f"DP steps (VLLM_DP_STEPS_RULE): {dp['dp_steps']} matched on engine {dp['reference_dp']}",
+           "| DP-step kind | steps (/s) | s | mean-over-engines ms mean / p50 / p90 / p99 | max-engine ms mean / p50 / "
+           "p90 / p99 | wall span ms mean / p50 / p90 / p99 | gap after ms mean / p50 / p90 / p99 | summed prompt tokens "
+           "mean / p50 / p90 / p99 | largest prompt tokens mean / p50 / p90 / p99 | summed decode rows mean / p50 / p90 "
+           "/ p99 | largest decode rows mean / p50 / p90 / p99 | engines with prompt (count: steps) | dummy engines "
+           "(count: steps) |", "|" + "---|" * 13]
+    for kind, k in dp["kinds"].items():
+        out.append(f"| {kind} | {k['steps']} ({f(k['per_s'], 3)}) | {f(k['s'])} | {q(k['mean_ms'], 2)} | "
+                   f"{q(k['max_ms'], 2)} | {q(k['span_ms'], 2)} | {q(k['gap_after_ms'], 3)} | "
+                   f"{q(k['sum_prompt_tokens'], 0)} | {q(k['max_prompt_tokens'], 0)} | {q(k['sum_decode_rows'], 1)} | "
+                   f"{q(k['max_decode_rows'], 1)} | {k['engines_with_prompt']} | {k['engines_dummy']} |")
+    out += ["| DP-step kind | engine: last to start / last to end / longest (DP steps) |", "|---|---|"]
+    for kind, k in dp["kinds"].items():
+        out.append(f"| {kind} | " + "; ".join(f"{d}: {k['last_to_start'][d]} / {k['last_to_end'][d]} / "
+                                              f"{k['longest'][d]}" for d in k["last_to_start"]) + " |")
+    out += [f"fits (steps below {dp['fit_max_ms']:g} ms; residual = measured - fitted):",
+            "| fit | n | a ms | b (ms per unit) | R2 | residual rms ms | residual p10 / p50 / p90 ms | x mean | y mean |",
+            "|" + "---|" * 9]
+    rowf = lambda name, v: (f"| {name} | {v['n']} | {f(v['a'], 2)} | {f(v['b'], 6)} | {f(v['r2'], 3)} | "  # noqa: E731
+                            f"{f(v['rms'], 2)} | {f(v['res_p10'], 2)} / {f(v['res_p50'], 2)} / {f(v['res_p90'], 2)} | "
+                            f"{f(v['x_mean'], 1)} | {f(v['y_mean'], 2)} |")
+    for name, v in dp["fits"].items():
+        out.append(rowf(name, v))
+    for d, e in dp["engines"].items():
+        out.append(rowf(f"engine {d} prompt by own tokens", e["prompt_fit"]))
+        out.append(rowf(f"engine {d} decode-only by own rows", e["decode_fit"]))
+    out += ["| engine | row-weighted ms: prompt / decode-only / all | prompt steps' share of rows | row-weighted steps "
+            "a second | steps shorter than the short bound (their share of rows) |", "|---|---|---|---|---|"]
+    for d, e in dp["engines"].items():
+        rw = e["row_weighted"]
+        out.append(f"| {d} | {f(rw['prompt']['ms'], 2)} / {f(rw['decode_only']['ms'], 2)} / {f(rw['all']['ms'], 2)} | "
+                   f"{f(rw['prompt']['row_share'], 4)} | {f(rw['all']['steps_per_s'], 3)} | < {rw['short']['below_ms']:g} "
+                   f"ms: {rw['short']['steps']} ({f(rw['short']['row_share'], 4)}) |")
+    pw = dp["row_weighted_pooled"]
+    out.append(f"| all engines | {f(pw['prompt']['ms'], 2)} / {f(pw['decode_only']['ms'], 2)} / {f(pw['all']['ms'], 2)} | "
+               f"{f(pw['prompt']['row_share'], 4)} | {f(pw['all']['steps_per_s'], 3)} | < {pw['short']['below_ms']:g} "
+               f"ms: {pw['short']['steps']} ({f(pw['short']['row_share'], 4)}) |")
+    if pw.get("per_token"):
+        t = pw["per_token"]
+        out.append(f"predicted decode ms per output token at acceptance {t['acceptance']:g}: {f(t['ms_per_token'], 3)} "
+                   f"= prompt steps {f(t['prompt_part'], 3)} + decode-only steps {f(t['decode_only_part'], 3)}")
+    out += [f"| engine | records without a decode row by kind (steps, /s) | their ms mean / p50 / p90 / p99 | records "
+            f"<= {dp['small_tokens']} tokens by kind (steps, /s) | their ms mean / p50 / p90 / p99 | records with "
+            f"decode rows /s |", "|" + "---|" * 6]
+    for d, e in dp["engines"].items():
+        nd = "; ".join(f"{k} {v['steps']} ({f(v['per_s'], 3)})" for k, v in e["no_decode_row"].items()) or "-"
+        sm = "; ".join(f"{k} {v['steps']} ({f(v['per_s'], 3)})" for k, v in e["small"].items()) or "-"
+        out.append(f"| {d} | {nd} | {q(e['no_decode_row_ms'], 2)} | {sm} | {q(e['small_ms'], 2)} | "
+                   f"{f(e['with_decode_rows_per_s'], 3)} |")
+    return "\n".join(out)
+
+
 def render_vllm_steps(res, name=""):
     f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
     q = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90", "p99"))  # noqa: E731
@@ -4945,6 +5143,19 @@ def vllm_steps_main(argv):
     ap.add_argument("--release-window", type=float, default=1.0, metavar="S",
                     help="seconds before a prompt step's start within which a delayer FIRE line releases it "
                          "(VLLM_RELEASE_RULE; default 1.0)")
+    ap.add_argument("--dp-steps", action="store_true",
+                    help="also the DP steps (the engines' matched steps): kinds, lengths, gaps, the engine each waits "
+                         "for, the prompt-step and decode-only fits with residuals, records without a decode row and "
+                         "small records (VLLM_DP_STEPS_RULE)")
+    ap.add_argument("--fit-max-ms", type=float, default=1000.0, metavar="MS",
+                    help="--dp-steps: steps this long or longer are left out of every fit (default 1000)")
+    ap.add_argument("--small-tokens", type=int, default=64, metavar="N",
+                    help="--dp-steps: a small record schedules at most N tokens (default 64)")
+    ap.add_argument("--short-ms", type=float, default=20.0, metavar="MS",
+                    help="--dp-steps: the share of decode rows in steps shorter than MS (default 20)")
+    ap.add_argument("--acceptance", type=float, metavar="A",
+                    help="--dp-steps: tokens a decode row commits (e.g. the point's agentic-c*.acceptance.json): "
+                         "predict the decode ms per output token from the row-weighted steps")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -4969,7 +5180,11 @@ def vllm_steps_main(argv):
     res["anchors"] = anchors
     if a.window_from_aiperf:
         res["window_from_aiperf"] = a.window_from_aiperf
-    print(json.dumps(res, indent=1) if a.json else render_vllm_steps(res, a.name))
+    text = None
+    if a.dp_steps:
+        res["dp_steps"] = vllm_dp_steps(steps, start, end, a.fit_max_ms, a.small_tokens, a.short_ms, a.acceptance)
+        text = render_vllm_steps(res, a.name) + "\n" + render_vllm_dp_steps(res["dp_steps"])
+    print(json.dumps(res, indent=1) if a.json else (text or render_vllm_steps(res, a.name)))
     return 0
 
 

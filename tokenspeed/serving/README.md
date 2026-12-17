@@ -46,8 +46,22 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   vLLM's GPU-timed elapsed ms), the decode-only time share and time not in a step (as `gate` prints them for
   TokenSpeed), prompt tokens and requests a prompt step, decode rows and tokens a step, prompt-step spacing in
   steps and seconds, gaps between steps, missing timer indices, each prompt step's release (inferred from the
-  latest delayer FIRE line before it, with the lag) and the engines' start and end spread. Test
-  `test_vllm_steps.py` on `fixtures/vllm-steps/server.stdout.log`, built from the hook's own format strings.
+  latest delayer FIRE line before it, with the lag) and the engines' start and end spread. `--dp-steps
+  [--fit-max-ms 1000] [--small-tokens 64] [--short-ms 20] [--acceptance A]` (`vllm_dp_steps`, `VLLM_DP_STEPS_RULE`) adds the DP steps, the engines'
+  steps matched as the alignment matches them: per kind (prompt when any engine has prompt tokens, decode-only,
+  idle) the mean and max engine length, wall span, gap after, summed and largest prompt tokens and decode rows, the
+  engine each DP step waits for (last to start, last to end, longest); the prompt-step fits on summed, largest and
+  each engine's own prompt tokens and the decode-only fits on summed, largest and own rows, with residuals; and per
+  engine the records without a decode row and the records of at most 64 tokens (vLLM's `iteration_tokens_total`
+  bucket counts accepted tokens, so its <= 64 records are decode-only steps of up to about 18 rows: compare
+  `--small-tokens 108`), by kind; and per engine the steps as a decoding request sees them, weighted by decode rows
+  (row-weighted mean ms per kind, the prompt steps' share of rows, the row-weighted step rate, which is vLLM's
+  request-steps a second of a request's decode, and the share of rows in steps shorter than `--short-ms`), pooled
+  over the engines too; `--acceptance A` predicts the decode ms per output token from them, sum(rows x ms) / (A x
+  sum(rows)), split into the prompt steps' and the decode-only steps' parts (`itl-budget --timeline`'s
+  reconciliation for TokenSpeed).
+  Test `test_vllm_steps.py` on `fixtures/vllm-steps/server.stdout.log`, built from the hook's own
+  format strings.
 - `step-makeup LOG (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--verify-rows 6] [--threshold T]`
   (`step_makeup`, `STEP_MAKEUP_RULE`,
   `STEP_CAP_RULE`): per rank and over all ranks, the prefill-carrying steps (Prefill and Mix lines; a second per

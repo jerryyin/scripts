@@ -146,6 +146,69 @@ class VllmStepsTest(unittest.TestCase):
         self.assertIn("no vllm-step line (serve with RECIPE_STEP_RECORD=on)", empty.stderr)
 
 
+    def test_dp_steps(self) -> None:
+        """--dp-steps: the two engines' steps matched into 40 DP steps; engine 1's dummy at i = 20 rides in a
+        decode-only DP step; engine 1 starts 0.2 ms behind until its 30 ms dummy, 3.8 ms ahead after it."""
+        end = max(s["end"] for s in self.steps)
+        dp = batch_log.vllm_dp_steps(self.steps, T0, end)
+        self.assertEqual(dp["dp_steps"], 40)
+        k = dp["kinds"]
+        self.assertEqual(k["prompt"]["steps"], 4)
+        self.assertEqual(k["decode_only"]["steps"], 36)
+        self.assertEqual(k["idle"]["steps"], 0)
+        self.assertAlmostEqual(k["prompt"]["mean_ms"]["mean"], 540.0)
+        self.assertEqual(k["prompt"]["sum_prompt_tokens"]["p50"], 38000)
+        self.assertEqual(k["prompt"]["max_prompt_tokens"]["p50"], 20000)
+        self.assertEqual(k["prompt"]["engines_with_prompt"], {2: 4})
+        self.assertEqual(k["decode_only"]["engines_dummy"], {0: 35, 1: 1})
+        self.assertEqual(k["decode_only"]["sum_decode_rows"]["p50"], 303)
+        self.assertEqual(k["decode_only"]["max_decode_rows"]["p50"], 152)
+        starts = {d: k["prompt"]["last_to_start"][d] + k["decode_only"]["last_to_start"][d] for d in ("0", "1")}
+        self.assertEqual(starts, {"0": 19, "1": 21})
+        self.assertEqual(k["decode_only"]["longest"]["0"], 36)
+        # decode-only DP steps: 35 at 303 rows and 34 ms, one at 152 rows (dummy on engine 1) and (34 + 30) / 2 ms
+        f = dp["fits"]["decode_by_sum_rows"]
+        self.assertEqual(f["n"], 36)
+        self.assertAlmostEqual(f["b"], 2.0 / 151.0, places=9)
+        self.assertAlmostEqual(f["rms"], 0.0, places=9)
+        self.assertIsNone(dp["fits"]["prompt_by_sum_tokens"]["b"])  # every prompt DP step has the same tokens
+        e1 = dp["engines"]["1"]
+        self.assertEqual(e1["no_decode_row"], {"dummy": {"steps": 1, "per_s": 1 / (end - T0)}})
+        self.assertEqual(e1["small"]["dummy"]["steps"], 1)
+        self.assertEqual(dp["engines"]["0"]["no_decode_row"], {})
+        self.assertEqual(dp["engines"]["0"]["prompt_fit"]["n"], 4)
+        rw = dp["engines"]["0"]["row_weighted"]  # engine 0: 4 x 540 ms at 150 rows, 36 x 34 ms at 152 rows
+        rows = 4 * 150 + 36 * 152
+        self.assertEqual(rw["all"]["rows"], rows)
+        self.assertAlmostEqual(rw["all"]["ms"], (4 * 150 * 540 + 36 * 152 * 34) / rows)
+        self.assertAlmostEqual(rw["all"]["steps_per_s"], 1000.0 * rows / (4 * 150 * 540 + 36 * 152 * 34))
+        self.assertAlmostEqual(rw["prompt"]["row_share"], 600 / rows)
+        self.assertAlmostEqual(rw["decode_only"]["ms"], 34.0)
+        self.assertEqual(rw["short"], {"below_ms": 20.0, "row_share": 0.0, "steps": 0})
+        rw1 = batch_log.vllm_dp_steps(self.steps, T0, end, short_ms=35.0)["engines"]["1"]["row_weighted"]
+        self.assertEqual(rw1["short"]["steps"], 36)  # 35 decode-only steps of 34 ms and the 30 ms dummy (0 rows)
+        self.assertAlmostEqual(rw1["short"]["row_share"], 35 * 151 / (35 * 151 + 4 * 150))
+        pt = batch_log.vllm_dp_steps(self.steps, T0, end, acceptance=2.0)["row_weighted_pooled"]
+        rows_all = 4 * 150 + 36 * 152 + 4 * 150 + 35 * 151
+        ms_all = 4 * 150 * 540 * 2 + 36 * 152 * 34 + 35 * 151 * 34
+        self.assertEqual(pt["all"]["rows"], rows_all)
+        self.assertAlmostEqual(pt["per_token"]["ms_per_token"], ms_all / rows_all / 2.0)
+        self.assertAlmostEqual(pt["per_token"]["prompt_part"] + pt["per_token"]["decode_only_part"],
+                               pt["per_token"]["ms_per_token"])
+        self.assertNotIn("per_token", dp["row_weighted_pooled"])
+        lo = batch_log.vllm_dp_steps(self.steps, T0, end, fit_max_ms=100.0)
+        self.assertEqual(lo["fits"]["prompt_by_sum_tokens"]["n"], 0)  # 540 ms steps left out
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "vllm-steps", str(FIXTURE), "--window", f"{T0},{end}",
+               "--dp-steps"]
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("DP steps (VLLM_DP_STEPS_RULE): 40 matched on engine 0", done.stdout)
+        self.assertIn("| decode_by_sum_rows | 36 |", done.stdout)
+        done = subprocess.run(cmd + ["--json"], capture_output=True, text=True)
+        self.assertEqual(json.loads(done.stdout)["dp_steps"]["kinds"]["prompt"]["steps"], 4)
+        plain = subprocess.run(cmd[:-1], capture_output=True, text=True)
+        self.assertNotIn("DP steps", plain.stdout)  # without --dp-steps the output is unchanged
+
     def test_e2e_decompose_vllm_step_log(self) -> None:
         """e2e_decompose.py --engine vllm --vllm-step-log: the stats-line run (fixtures/engine-logs/vllm-dp2-stats-
         lines.log, as test_engine_logs.py reads it) with the per-step parts over the given window; refused for another
