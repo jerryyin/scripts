@@ -8,7 +8,8 @@ Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_e
 result/aiperf_artifacts/profile_export.jsonl), or a kept point's directory (its aiperf/profile_export.jsonl, else
 result/aiperf_artifacts/profile_export.jsonl; and its agentic-c*.json InferenceX aggregate, whose
 request_metrics.throughput.per_gpu total and output tok/s/GPU the --json record and the pair table carry), with a
-label (LABEL=PATH; a bare PATH is labelled by itself). Only profiling-phase records that were not cancelled count. Printed per input, in the order given:
+label (LABEL=PATH; a bare PATH is labelled by itself). Only profiling-phase records that were not cancelled count,
+less failed ones (an error and no request_latency: AIPerf's record of an HTTP error). Printed per input, in the order given:
   == LABEL: N profiling requests over SPAN s (first request start to last end), sessions (x_correlation_id, else
      conversation_id)
   in flight, sampled each second from the first start: mean, p10, p90
@@ -59,11 +60,14 @@ BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
 
 
 def load(path):
-    """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load())."""
+    """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load()), less the
+    failed ones: a record with an error and no request_latency (an HTTP error from the server) has no times."""
     rows = []
     for line in open(path):
         r = json.loads(line); m = r["metadata"]; x = r["metrics"]
         if m.get("benchmark_phase") != "profiling" or m.get("was_cancelled"):
+            continue
+        if r.get("error") and (x.get("request_latency") or {}).get("value") is None:
             continue
         g = lambda k: (x.get(k) or {}).get("value")  # noqa: E731
         rows.append(dict(sess=m.get("x_correlation_id") or m.get("conversation_id"), turn=m.get("turn_index"),

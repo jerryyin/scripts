@@ -54,6 +54,19 @@ def test_cancelled_and_warmup_records_do_not_count(tmp_path) -> None:
     assert len(request_times.load(str(p))) == 11 and len(request_times.load(str(F))) == 12
 
 
+def test_failed_records_do_not_count(tmp_path) -> None:
+    """An AIPerf record of an HTTP error (error set, metrics empty) is skipped, not a crash on its missing times."""
+    recs = [json.loads(line) for line in F.read_text().splitlines()]
+    first = next(r for r in recs if r["metadata"]["benchmark_phase"] == "profiling")
+    first["metrics"] = {}
+    first["error"] = {"code": 500, "type": "Internal Server Error", "message": "Request failed"}
+    p = tmp_path / "x.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    assert len(request_times.load(str(p))) == 11
+    out = subprocess.run(TOOL + ["--json", "-", f"x={p}"], capture_output=True, text=True, check=True).stdout
+    assert json.loads(out)["inputs"][0]["requests"] == 11
+
+
 def test_label_parsing() -> None:
     assert request_times.parse_input("TS=/a/b.jsonl") == ("TS", "/a/b.jsonl")
     assert request_times.parse_input("/a/x=y/b.jsonl") == ("/a/x=y/b.jsonl", "/a/x=y/b.jsonl")
