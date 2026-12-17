@@ -37,6 +37,11 @@ requests per second), A, B, B - A and (B - A) / A; then the run-to-run spread of
 a pair's difference has variance 2 s^2), and the hours per side that resolve a difference d, (s/d)^2, and at two
 standard errors, 8 (s/d)^2, for each d of --resolve (percent, default 1,2,5). --json carries the same as "pairs" and
 "spread".
+
+--group A,B[,C...] (labels of two or more inputs, repeatable; e.g. a build's repeated hours) prints after the pairs, per
+metric (GROUP_METRICS: PAIR_METRICS and, from a kept point's aggregate, P90 interactivity and TTFT p50 and p90), each
+input's value and their mean, sample sd, min, max, range, sd / mean and range / mean (GROUP_RULE). The --json record
+carries the aggregate's ttft_p50_s, ttft_p90_s and intvty_p90 per point input, and the tables as "groups".
 """
 import math
 import argparse
@@ -194,6 +199,48 @@ def pairs_and_spread(recs, pairs, resolve):
     return out, spread
 
 
+GROUP_RULE = ("per metric over the group's inputs: n, mean, sample standard deviation sd (n - 1 in the denominator), "
+              "min, max, range = max - min, sd / mean and range / mean; with every pair of the group given to --pair, "
+              "SPREAD_RULE's s of pooled decode ms per token equals this sd / mean up to the pairs' means")
+GROUP_METRICS = PAIR_METRICS + (("P90 interactivity tok/s/user", "intvty_p90"), ("TTFT p50 s", "ttft_p50_s"),
+                                ("TTFT p90 s", "ttft_p90_s"))
+
+
+def group_stats(recs, groups):
+    """The --group tables (GROUP_RULE): per group and GROUP_METRICS metric, the spread over the group's inputs."""
+    by = {r["label"]: r for r in recs}
+    out = []
+    for g in groups:
+        for x in g:
+            if x not in by:
+                raise SystemExit(f"request_times.py: --group {','.join(g)}: no input labelled {x}")
+        rows = []
+        for name, key in GROUP_METRICS:
+            vals = [_metric(by[x], key) for x in g]
+            if any(v is None for v in vals):
+                continue
+            mean = st.mean(vals); sd = st.stdev(vals) if len(vals) > 1 else 0.0
+            rows.append({"metric": name, "n": len(vals), "values": vals, "mean": mean, "sd": sd, "min": min(vals),
+                         "max": max(vals), "range": max(vals) - min(vals), "sd_rel": sd / mean if mean else None,
+                         "range_rel": (max(vals) - min(vals)) / mean if mean else None})
+        out.append({"labels": list(g), "rule": GROUP_RULE, "rows": rows})
+    return out
+
+
+def render_groups(out):
+    lines = []
+    for g in out:
+        lines += ["", f"group {', '.join(g['labels'])} (GROUP_RULE):",
+                  "| metric | " + " | ".join(g["labels"]) + " | mean | sd | min | max | range | sd / mean | range / mean |",
+                  "|---|" + "---|" * (len(g["labels"]) + 7)]
+        for r in g["rows"]:
+            rel = lambda x: "-" if x is None else f"{100 * x:.3f} %"  # noqa: E731
+            lines.append(f"| {r['metric']} | " + " | ".join(f"{v:.4f}" for v in r["values"]) +
+                         f" | {r['mean']:.4f} | {r['sd']:.4f} | {r['min']:.4f} | {r['max']:.4f} | {r['range']:.4f} | "
+                         f"{rel(r['sd_rel'])} | {rel(r['range_rel'])} |")
+    return "\n".join(lines)
+
+
 def render_pairs(out, spread):
     lines = []
     for p in out:
@@ -221,6 +268,8 @@ def main(argv=None):
     ap.add_argument("--json", metavar="FILE", help="also write the per-input records as JSON (- for stdout only)")
     ap.add_argument("--pair", action="append", default=[], metavar="A,B", help="two input labels (repeatable)")
     ap.add_argument("--resolve", default="1,2,5", help="differences d in percent for the hours per side")
+    ap.add_argument("--group", action="append", default=[], metavar="A,B[,C...]",
+                    help="input labels whose spread per metric to tabulate (GROUP_RULE; repeatable)")
     a = ap.parse_args(argv)
     quiet = a.json == "-"
     recs = []
@@ -232,19 +281,34 @@ def main(argv=None):
         rec = summarize(label, load(path), out=(lambda s: None) if quiet else print)
         rec["path"] = path
         if agg:
-            pg = json.load(open(agg))["request_metrics"]["throughput"]["per_gpu"]
+            rm = json.load(open(agg))["request_metrics"]
+            pg = rm["throughput"]["per_gpu"]
             rec.update(aggregate=agg, total_tput_per_gpu=pg["total_tput_tps"], output_tput_per_gpu=pg["output_tput_tps"])
+            lat_ = rm.get("latency") or {}
+            for k, (m, q) in (("ttft_p50_s", ("ttft", "p50")), ("ttft_p90_s", ("ttft", "p90")),
+                              ("intvty_p90", ("intvty", "p90"))):
+                v = (lat_.get(m) or {}).get(q)
+                if v is not None:
+                    rec[k] = v
         recs.append(rec)
     pairs = [tuple(p.split(",", 1)) for p in a.pair]
     if any(len(p) != 2 for p in pairs):
         ap.error("--pair takes A,B")
+    groups = [tuple(g.split(",")) for g in a.group]
+    if any(len(g) < 2 for g in groups):
+        ap.error("--group takes two or more labels, A,B[,C...]")
     pair_out, spread = pairs_and_spread(recs, pairs, [float(x) for x in a.resolve.split(",")])
+    group_out = group_stats(recs, groups)
     if pairs and not quiet:
         print(render_pairs(pair_out, spread))
+    if groups and not quiet:
+        print(render_groups(group_out))
     if a.json:
         doc = {"session_rule": SESSION_RULE, "inputs": recs}
         if pairs:
             doc.update(pairs=pair_out, spread=spread)
+        if groups:
+            doc.update(groups=group_out)
         text = json.dumps(doc, indent=1)
         if quiet:
             print(text)

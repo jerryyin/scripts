@@ -93,3 +93,43 @@ def test_point_directories_pairs_and_spread(tmp_path) -> None:
     assert "| pooled decode ms/token |" in text and "spread (SPREAD_RULE) over 1 pairs" in text
     bad = subprocess.run(TOOL + ["--pair", "h1,h3"] + points, capture_output=True, text=True)
     assert bad.returncode != 0 and "no input labelled h3" in bad.stderr
+
+
+def test_group_spread_of_three_points(tmp_path) -> None:
+    recs = [json.loads(line) for line in F.read_text().splitlines()]
+    points = []
+    for name, scale, tput, p90 in (("h1", 1.0, 400.0, 40.0), ("h2", 1.02, 404.0, 41.0), ("h3", 0.99, 398.0, 39.5)):
+        d = tmp_path / name
+        (d / "aiperf").mkdir(parents=True)
+        rows = json.loads(json.dumps(recs))
+        for r in rows:
+            m = r["metrics"]
+            if "request_latency" in m and "time_to_first_token" in m:
+                t = m["time_to_first_token"]["value"]
+                m["request_latency"]["value"] = t + scale * (m["request_latency"]["value"] - t)
+        (d / "aiperf" / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        agg = {"request_metrics": {"throughput": {"per_gpu": {"total_tput_tps": tput, "output_tput_tps": tput / 100}},
+                                   "latency": {"ttft": {"p50": 1.5, "p90": 7.0}, "intvty": {"p90": p90}}}}
+        (d / "agentic-c1024.json").write_text(json.dumps(agg))
+        points.append(f"{name}={d}")
+    pairs = ["--pair", "h1,h2", "--pair", "h2,h3", "--pair", "h1,h3"]
+    doc = json.loads(subprocess.run(TOOL + ["--json", "-", "--group", "h1,h2,h3"] + pairs + points,
+                                    capture_output=True, text=True, check=True).stdout)
+    a = doc["inputs"][0]
+    assert (a["ttft_p50_s"], a["ttft_p90_s"], a["intvty_p90"]) == (1.5, 7.0, 40.0)
+    rows = {r["metric"]: r for r in doc["groups"][0]["rows"]}
+    t = rows["total tok/s/GPU"]
+    assert t["values"] == [400.0, 404.0, 398.0] and t["n"] == 3 and abs(t["mean"] - 400.666666666) < 1e-6
+    assert abs(t["sd"] - (sum((x - t["mean"]) ** 2 for x in t["values"]) / 2) ** 0.5) < 1e-9
+    assert (t["min"], t["max"], t["range"]) == (398.0, 404.0, 6.0) and abs(t["range_rel"] - 6.0 / t["mean"]) < 1e-12
+    assert rows["P90 interactivity tok/s/user"]["values"] == [40.0, 41.0, 39.5] and rows["TTFT p90 s"]["sd"] == 0.0
+    p = rows["pooled decode ms/token"]
+    assert abs(p["sd_rel"] - doc["spread"]["s"]) < 1e-2 * p["sd_rel"]  # all pairs: s = sd / mean, nearly
+    plain = subprocess.run(TOOL + pairs + points, capture_output=True, text=True, check=True).stdout
+    text = subprocess.run(TOOL + ["--group", "h1,h2,h3"] + pairs + points, capture_output=True, text=True,
+                          check=True).stdout
+    assert text.startswith(plain) and "group h1, h2, h3 (GROUP_RULE):" in text and "| TTFT p50 s |" in text
+    bad = subprocess.run(TOOL + ["--group", "h1,h4"] + points, capture_output=True, text=True)
+    assert bad.returncode != 0 and "no input labelled h4" in bad.stderr
+    one = subprocess.run(TOOL + ["--group", "h1"] + points, capture_output=True, text=True)
+    assert one.returncode == 2
