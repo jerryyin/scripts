@@ -564,6 +564,38 @@ def test_gemm_row_shares_need_a_delta_and_rows_in_every_bucket(tmp_path):
         df.main(base + ["--gemm-delta-rows", "x=9-2"])
 
 
+def test_mix_share_adds_the_following_mix_prediction(tmp_path, capsys):
+    """--mix-share S: the following-Mix ms per output token, fixed-Mix / (1 - S), per GEMM and summed
+    (FOLLOWING_MIX_RULE); refused without --per-ms and --gemm-row-shares or outside 0 <= S < 1."""
+    def side(us):
+        return {"cases": [{"id": f"s/x-m{m}-served", "definition": {"parameters": {"M": m, "N": 64, "K": 64}},
+                           "result": {"samples_us": [us + m / 100]}} for m in (300, 600)]}
+    (tmp_path / "a.json").write_text(json.dumps(side(20.0)))
+    (tmp_path / "b.json").write_text(json.dumps(side(10.0)))
+    base = ["--gemm", "x=64,64,mxfp8,40", "--gemm-rows", "300,600", "--gemm-measured", f"a={tmp_path / 'a.json'}",
+            "--gemm-measured", f"b={tmp_path / 'b.json'}", "--gemm-delta", "a-b"]
+    shares = ["--gemm-row-shares", "257-512=0.25,513-768=0.75"]
+    out = tmp_path / "w.json"
+    assert df.main(base + shares + ["--per-ms", "0.2671", "--mix-share", "0.5", "--out-json", str(out),
+                                    "--markdown"]) == 0
+    w = json.loads(out.read_text())["weighted"]
+    # delta 10 us at every row: 10 x 40 / 1000 = 0.4 ms a pass, 0.10684 fixed-Mix, x 2 following-Mix
+    assert abs(w["ms_per_pass"] - 0.4) < 1e-12 and abs(w["ms_per_token"] - 0.4 * 0.2671) < 1e-12
+    assert w["following_mix_factor"] == 2.0 and abs(w["ms_per_token_following_mix"] - 0.8 * 0.2671) < 1e-12
+    assert abs(w["gemms"]["x"]["ms_per_token_following_mix"] - 0.8 * 0.2671) < 1e-12
+    md = capsys.readouterr().out
+    assert "ms / token following-Mix |" in md and "| **sum** | | | | | 0.400 | 0.107 | 0.214 |" in md
+    # without --mix-share the table is unchanged
+    assert df.main(base + shares + ["--per-ms", "0.2671", "--markdown"]) == 0
+    assert "following-Mix" not in capsys.readouterr().out
+    for bad in (["--per-ms", "0.2671", "--mix-share", "1.0"], ["--mix-share", "0.5"],
+                ["--per-ms", "0.2671", "--mix-share", "-0.1"]):
+        with pytest.raises(SystemExit):
+            df.main(base + shares + bad)
+    with pytest.raises(SystemExit):
+        df.main(base + ["--per-ms", "0.2671", "--mix-share", "0.5"])
+
+
 def test_gemm_pick_keeps_a_segments_served_selection_unless_a_tile_wins_every_row(tmp_path, capsys):
     """--gemm-pick: per segment the forced series faster than served at every measured row (disjoint repetitions,
     gain >= the margin) with the least summed p50; its gain feeds the sums and --gemm-row-shares."""

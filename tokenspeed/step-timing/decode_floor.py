@@ -9,6 +9,7 @@ decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
                 [--gemm-measured LABEL=FILE ...] [--gemm-stat pooled|rep-median] [--gemm-delta A-B]
                 [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]] [--per-ms F]
+                [--mix-share S]
                 [--gemm-best LABEL [--gemm-pick LO-HI[,LO-HI...]] [--gemm-pick-margin US]]
                 [--compute-achievable F] [--out-json FILE] [--markdown] [hardware options]
 
@@ -100,7 +101,10 @@ draft running 5 rows a request against the target's 6) runs it at round(M x ROWS
 interpolated linearly between the measured rows of its N x K (0 outside them); --gemm-row-shares LO-HI=SHARE,...
 (the pass's share of launches per row bucket, e.g. from a trace) gives per GEMM the weighted delta = sum over buckets of
 SHARE x the mean delta at the --gemm-rows in the bucket, x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output
-token, and their sum.
+token, and their sum. --mix-share S (with --per-ms; S the share of the time per output token spent in Mix passes, e.g.
+0.5) adds the following-Mix prediction of a decode-only change (FOLLOWING_MIX_RULE): ms per output token / (1 - S),
+the upper end when a shorter decode-only pass brings the next Mix pass sooner with fewer prompt tokens; --per-ms's
+fixed-Mix figure stays the lower end.
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -778,6 +782,9 @@ GEMM_WEIGHT_RULE = ("per GEMM: weighted delta = sum over row buckets of SHARE x 
                     "pass rows in the bucket (a ROWS_SCALE GEMM's delta at round(M x ROWS_SCALE), interpolated over "
                     "its N x K's measured rows, 0 outside them; 0 at rows outside its --gemm-delta-rows); ms a pass "
                     "= weighted delta x LAUNCHES / 1000; ms per output token = ms a pass x --per-ms")
+FOLLOWING_MIX_RULE = ("following-Mix ms per output token = fixed-Mix ms per output token (ms a pass x --per-ms) / "
+                      "(1 - --mix-share): a decode-only change shortens the cycle, so the next Mix pass comes sooner "
+                      "with fewer prompt tokens and is shorter too (upper end; the closed loop takes some back)")
 
 
 def _fraction(text: str) -> float:
@@ -991,7 +998,8 @@ def gemm_table(args) -> dict:
     if picks is not None:
         res["picks"] = picks
     if shares:
-        res["weighted"] = gemm_weighted(gemms, points, shares, args.per_ms, delta_rows)
+        res["weighted"] = gemm_weighted(gemms, points, shares, args.per_ms, delta_rows,
+                                        getattr(args, "mix_share", None))
     return res
 
 
@@ -1043,10 +1051,14 @@ def gemm_pick_markdown(picks: dict) -> list:
     return L
 
 
-def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: dict) -> dict:
-    """--gemm-row-shares: GEMM_WEIGHT_RULE per GEMM with LAUNCHES and a delta, and the sum."""
+def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: dict, mix_share=None) -> dict:
+    """--gemm-row-shares: GEMM_WEIGHT_RULE per GEMM with LAUNCHES and a delta, and the sum; with --mix-share the
+    following-Mix ms per output token beside the fixed-Mix one (FOLLOWING_MIX_RULE)."""
     out = {"rule": GEMM_WEIGHT_RULE, "shares": [[lo, hi, s] for (lo, hi), s in shares], "gemms": {},
            "ms_per_pass": 0.0}
+    follow = None if mix_share is None or per_ms is None else 1.0 / (1.0 - mix_share)
+    if follow is not None:
+        out.update(mix_share=mix_share, following_mix_factor=follow, following_mix_rule=FOLLOWING_MIX_RULE)
     for g in gemms:
         pts = [p for p in points if p["name"] == g["name"] and "delta_us" in p]
         if g["launches"] is None or not pts:
@@ -1063,10 +1075,14 @@ def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: d
                "ms_per_pass": weighted * g["launches"] / 1000.0}
         if per_ms is not None:
             rec["ms_per_token"] = rec["ms_per_pass"] * per_ms
+        if follow is not None:
+            rec["ms_per_token_following_mix"] = rec["ms_per_token"] * follow
         out["gemms"][g["name"]] = rec
         out["ms_per_pass"] += rec["ms_per_pass"]
     if per_ms is not None:
         out["ms_per_token"] = out["ms_per_pass"] * per_ms
+    if follow is not None:
+        out["ms_per_token_following_mix"] = out["ms_per_token"] * follow
     return out
 
 
@@ -1122,13 +1138,19 @@ def gemm_markdown(res: dict) -> str:
         buckets = " / ".join(f"{lo}-{hi}" for lo, hi, _ in w["shares"])
         L += ["", f"Weighted by row shares {', '.join(f'{lo}-{hi}: {s:.6f}' for lo, hi, s in w['shares'])} "
               f"({w['rule']}):", "",
-              f"| GEMM | launches | rows scale | mean delta us {buckets} | weighted delta us | ms a pass | ms / token |",
-              "|---|---|---|---|---|---|---|"]
+              f"| GEMM | launches | rows scale | mean delta us {buckets} | weighted delta us | ms a pass | ms / token |"
+              + (" ms / token following-Mix |" if "following_mix_factor" in w else ""),
+              "|---|---|---|---|---|---|---|" + ("---|" if "following_mix_factor" in w else "")]
+        follow = lambda v: (f" {f(v.get('ms_per_token_following_mix'), 3)} |"  # noqa: E731
+                            if "following_mix_factor" in w else "")
         for name, v in w["gemms"].items():
             L.append(f"| {name} | {f(v['launches'], 2)} | {v['rows_scale']:.4f} | "
                      f"{' / '.join(f'{x:.1f}' for x in v['bucket_mean_delta_us'])} | {v['weighted_delta_us']:.2f} | "
-                     f"{v['ms_per_pass']:.3f} | {f(v.get('ms_per_token'), 3)} |")
-        L.append(f"| **sum** | | | | | {w['ms_per_pass']:.3f} | {f(w.get('ms_per_token'), 3)} |")
+                     f"{v['ms_per_pass']:.3f} | {f(v.get('ms_per_token'), 3)} |" + follow(v))
+        L.append(f"| **sum** | | | | | {w['ms_per_pass']:.3f} | {f(w.get('ms_per_token'), 3)} |" + follow(w))
+        if "following_mix_factor" in w:
+            L += ["", f"Following-Mix: x {w['following_mix_factor']:.4f} at --mix-share {w['mix_share']:g} "
+                  f"({w['following_mix_rule']})"]
     return "\n".join(L)
 
 
@@ -1223,12 +1245,18 @@ def main(argv=None) -> int:
     p.add_argument("--gemm-pick-margin", type=float, default=0.5, metavar="US",
                    help="--gemm-pick: the least gain at every row (default 0.5 us)")
     p.add_argument("--per-ms", type=float, help="--gemm: ms per output token of 1 ms a pass (e.g. 0.2671)")
+    p.add_argument("--mix-share", type=float, metavar="S", help="--gemm-row-shares with --per-ms: the share of the "
+                   "time per output token in Mix passes (0 <= S < 1); adds the following-Mix ms per output token, "
+                   "fixed-Mix / (1 - S) (FOLLOWING_MIX_RULE)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
     if args.gemm:
         if not args.gemm_rows:
             p.error("--gemm needs --gemm-rows")
+        if args.mix_share is not None and not (0 <= args.mix_share < 1 and args.per_ms is not None
+                                               and args.gemm_row_shares):
+            p.error("--mix-share needs 0 <= S < 1, --per-ms and --gemm-row-shares")
         try:
             res = gemm_table(args)
         except ValueError as error:
