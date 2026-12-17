@@ -457,6 +457,45 @@ def test_gemm_bound_mode(tmp_path, capsys):
     assert "| wq_b | 32768 x 1280 | 600 |" in md and "| 600 | 0.480 | 0.128 |" in md
 
 
+def test_gemm_best_picks_a_sweeps_fastest_forced_config(tmp_path, capsys):
+    """--gemm-best: the expanded sweep cases' "_N" index leaves their series ("" served, "t128x128s1" a forced tile);
+    per point the fastest series of the label against the served one, over the repetitions' p50 ranges."""
+    def suite(rep):
+        cases = []
+        for i, (m, served, tile, other) in enumerate(((600, 60.0, 50.0, 70.0), (768, 60.0, 59.0, 70.0),
+                                                       (800, 50.0, 55.0, 70.0))):
+            for name, us in (("", served), ("-t128x128s1", tile + rep), ("-t64x64s1", other)):
+                cases.append({"id": f"s.gemm.mm/wo_b-n5120-k8192-mxfp8{name}_{i}",
+                              "definition": {"parameters": {"M": m, "N": 5120, "K": 8192}},
+                              "result": {"samples_us": [us, us, us]}})
+        return {"cases": cases}
+    for rep in (0, 1, 2):
+        (tmp_path / f"r{rep}.json").write_text(json.dumps(suite(rep)))
+    assert set(df.gemm_measured_points(str(tmp_path / "r0.json"))) == {
+        (5120, 8192, m, s) for m in (600, 768, 800) for s in ("", "t128x128s1", "t64x64s1")}
+    out = tmp_path / "b.json"
+    assert df.main(["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", "600,768,800", "--gemm-best", "ts",
+                    *[a for r in (0, 1, 2) for a in ("--gemm-measured", f"ts={tmp_path / f'r{r}.json'}")],
+                    "--out-json", str(out), "--markdown"]) == 0
+    best = {p["m"]: p["best"] for p in json.loads(out.read_text())["points"]}
+    assert best[600] == {"series": "ts:t128x128s1", "p50_us": 51.0, "served_p50_us": 60.0, "gain_us": 9.0,
+                         "verdict": "faster"}
+    # 59-61 us against 60: the fastest p50 at 768 rows is the served one
+    assert best[768]["series"] == "ts" and best[768]["verdict"] == "served"
+    assert best[800]["series"] == "ts" and best[800]["gain_us"] == 0.0
+    md = capsys.readouterr().out
+    assert "| best series | best p50 us | gain us | verdict |" in md
+    assert "| ts:t128x128s1 | 51.0 | 9.0 | faster |" in md
+
+
+def test_gemm_best_overlap_when_the_repetitions_overlap():
+    series = {"ts": {"p50_us": 50.0, "rep_p50_min_us": 49.0, "rep_p50_max_us": 51.0},
+              "ts:t128x128s1": {"p50_us": 49.5, "rep_p50_min_us": 48.0, "rep_p50_max_us": 50.0},
+              "vllm": {"p50_us": 40.0, "rep_p50_min_us": 40.0, "rep_p50_max_us": 40.0}}
+    assert df.gemm_best(series, "ts") == {"series": "ts:t128x128s1", "p50_us": 49.5, "served_p50_us": 50.0,
+                                          "gain_us": 0.5, "verdict": "overlap"}
+
+
 def df_args(**kw):
     import argparse
     base = dict(hbm_tbps=8.0, hbm_achievable=0.79, fp8_tflops=5033.0, bf16_tflops=2516.0, compute_achievable=1.0)

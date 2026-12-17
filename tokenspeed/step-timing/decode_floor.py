@@ -75,12 +75,16 @@ once, FLOPs = 2 M N K, floor = max(bytes / --hbm-tbps, FLOPs / peak), achievable
 --hbm-achievable), FLOPs / (peak x --compute-achievable)). --gemm-measured LABEL=FILE (repeatable) reads timings: a
 TokenSpeed benchmark-suite result (tokenspeed_kernel.benchmark.ci: cases with definition.parameters M, N, K and
 result.samples_us; the series is the case ID's tail after "-mxfp8" or the router's "-served", e.g. a
-"-decode-cfg-n8192-k1280" alias, empty for the served selection) or amd_kernels_bench.py dense-gemm / router output
+"-decode-cfg-n8192-k1280" alias or a "-t128x128s1" forced tile, empty for the served selection, less the "_N" a
+suite's list parameters append to an expanded case's ID) or amd_kernels_bench.py dense-gemm / router output
 (JSON, a list, or JSON lines; the series is the entry or part, empty for aiter and for the router's gemm part); several
 files of one LABEL pool their samples per (N, K, M, series), each file one repetition. Per point it gives each series'
 p50 of the pooled samples with the spread of the per-file p50s (min..max), the multiple of the achievable bound, and
 with --gemm-delta A-B (the two labels' empty series) the difference in us; LAUNCHES (per pass) times --per-ms makes
-it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token.
+it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token. --gemm-best LABEL picks, per
+point, LABEL's fastest series (by pooled p50) against its served (empty) series: the gain in us and the verdict
+'faster' when the best series' largest per-file p50 is below the served series' smallest, 'served' when the served
+series is the fastest, else 'overlap' (a sweep's choice of forced configs, e.g. decode_config / large_tile_config).
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -797,6 +801,7 @@ def gemm_measured_points(path: str) -> dict:
                 cid = case["id"]
                 tail = cid.split("-mxfp8", 1)[1] if "-mxfp8" in cid else cid.split("-served", 1)[1] \
                     if "-served" in cid else cid.rsplit("-k" + str(p["K"]), 1)[-1]
+                tail = re.sub(r"_\d+$", "", tail)  # an expanded sweep case's index
                 out[(p["N"], p["K"], p["M"], tail.lstrip("-"))] = list(res["samples_us"])
         elif row.get("subcommand") == "dense-gemm":
             series = "" if row["entry"] == "aiter" else row["entry"]
@@ -837,6 +842,8 @@ def gemm_table(args) -> dict:
                     pt["series"][label + (":" + series if series else "")] = {
                         "p50_us": p50, "rep_p50_min_us": min(per), "rep_p50_max_us": max(per),
                         "reps": len(reps), "samples": len(pooled), "x_achievable": p50 / b["achievable_us"]}
+            if args.gemm_best and args.gemm_best in pt["series"]:
+                pt["best"] = gemm_best(pt["series"], args.gemm_best)
             if delta and all(d in pt["series"] for d in delta):
                 d_us = pt["series"][delta[0]]["p50_us"] - pt["series"][delta[1]]["p50_us"]
                 pt["delta_us"] = d_us
@@ -856,7 +863,19 @@ def gemm_table(args) -> dict:
                 sums[m]["delta_ms_per_token"] = sums[m]["delta_ms_per_pass"] * args.per_ms
     return {"rule": GEMM_BOUND_RULE, "hardware": {k: getattr(args, k) for k in (
         "hbm_tbps", "hbm_achievable", "fp8_tflops", "bf16_tflops", "compute_achievable")},
-        "delta": args.gemm_delta, "per_ms": args.per_ms, "points": points, "sums": sums}
+        "delta": args.gemm_delta, "per_ms": args.per_ms, "best": args.gemm_best, "points": points, "sums": sums}
+
+
+def gemm_best(series: dict, label: str) -> dict:
+    """--gemm-best: LABEL's fastest series at one point against its served (empty) series."""
+    served = series[label]
+    own = {s: v for s, v in series.items() if s == label or s.startswith(label + ":")}
+    name = min(own, key=lambda s: (own[s]["p50_us"], s != label, s))
+    best = own[name]
+    verdict = ("served" if name == label else "faster" if best["rep_p50_max_us"] < served["rep_p50_min_us"]
+               else "overlap")
+    return {"series": name, "p50_us": best["p50_us"], "served_p50_us": served["p50_us"],
+            "gain_us": served["p50_us"] - best["p50_us"], "verdict": verdict}
 
 
 def gemm_markdown(res: dict) -> str:
@@ -864,7 +883,8 @@ def gemm_markdown(res: dict) -> str:
     labels = sorted({s for p in res["points"] for s in p["series"]})
     cols = (["GEMM", "N x K", "M", "MB", "GFLOP", "floor us", "achievable us", "by"]
             + [f"{s} p50 [rep p50 min..max] (x ach.)" for s in labels]
-            + ["delta us", "launches", "ms a pass", "ms / token"])
+            + ["delta us", "launches", "ms a pass", "ms / token"]
+            + (["best series", "best p50 us", "gain us", "verdict"] if res.get("best") else []))
     L = [f"Bound: {res['rule']}; hardware {res['hardware']}", "", "| " + " | ".join(cols) + " |",
          "|" + "---|" * len(cols)]
     for p in res["points"]:
@@ -877,7 +897,10 @@ def gemm_markdown(res: dict) -> str:
                  f"{f(p['floor_us'])} | {f(p['achievable_us'])} | {p['bound_by']} | "
                  + "".join(c + " | " for c in cells)
                  + f"{f(p.get('delta_us'))} | {f(p.get('launches'), 2)} | {f(p.get('delta_ms_per_pass'), 3)} | "
-                 f"{f(p.get('delta_ms_per_token'), 3)} |")
+                 f"{f(p.get('delta_ms_per_token'), 3)} |"
+                 + ("" if not res.get("best") else " - | - | - | - |" if "best" not in p else
+                    f" {p['best']['series']} | {p['best']['p50_us']:.1f} | {p['best']['gain_us']:.1f} | "
+                    f"{p['best']['verdict']} |"))
     if res["sums"]:
         L += ["", "| M | sum ms a pass | sum ms / token | GEMMs |", "|---|---|---|---|"]
         for m, v in res["sums"].items():
@@ -963,6 +986,8 @@ def main(argv=None) -> int:
     p.add_argument("--gemm-measured", action="append", default=[], metavar="LABEL=FILE",
                    help="--gemm: a timing file (TokenSpeed suite result or amd_kernels_bench.py output; repeatable)")
     p.add_argument("--gemm-delta", metavar="A-B", help="--gemm: difference of two labels' served series")
+    p.add_argument("--gemm-best", metavar="LABEL", help="--gemm: per point LABEL's fastest series against its served "
+                   "series (gain, verdict)")
     p.add_argument("--per-ms", type=float, help="--gemm: ms per output token of 1 ms a pass (e.g. 0.2671)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
