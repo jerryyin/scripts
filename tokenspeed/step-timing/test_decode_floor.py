@@ -406,3 +406,59 @@ def test_pass_bound(tmp_path, capsys):
     with pytest.raises(ValueError):
         json.dump({"name": "bad", "ranks": {"r": {"batch": 1, "context": 10, "bogus": 1}}}, open(spec, "w"))
         df.main(["--checkpoint", str(tmp_path), "--pass-spec", str(spec)])
+
+
+def test_gemm_bound_mode(tmp_path, capsys):
+    """--gemm: bytes and FLOPs of one MXFP8 and one BF16-to-FP32 GEMM, the bound, two engines' timing files
+    (a TokenSpeed suite result and amd_kernels_bench.py output), the delta and its per-pass prediction."""
+    b = df.gemm_bound(32768, 1280, 600, "mxfp8", df_args())
+    assert b["weight_bytes"] == 32768 * 1280 + 1024 * 40
+    assert b["activation_bytes"] == 600 * 1280 + 600 * 40 and b["out_bytes"] == 2 * 600 * 32768
+    assert b["flops"] == 2 * 600 * 32768 * 1280
+    assert abs(b["bw_us"] - b["bytes"] / 8.0e12 * 1e6) < 1e-9
+    assert abs(b["achievable_us"] - b["bw_us"] / 0.79) < 1e-9 and b["bound_by"] == "bytes"
+    r = df.gemm_bound(384, 5120, 31083, "bf16f32", df_args())
+    assert r["bytes"] == 2 * 384 * 5120 + 2 * 31083 * 5120 + 4 * 31083 * 384
+    ts = {"cases": [
+        {"id": "s.gemm.mm/wq_b-m600-n32768-k1280-mxfp8",
+         "definition": {"parameters": {"M": 600, "N": 32768, "K": 1280}},
+         "result": {"samples_us": [50.0, 52.0, 51.0]}},
+        {"id": "s.gemm.mm/wq_b-m600-n32768-k1280-mxfp8-decode-cfg-n8192-k1280",
+         "definition": {"parameters": {"M": 600, "N": 32768, "K": 1280}},
+         "result": {"samples_us": [45.0]}},
+        {"id": "s.gemm.dsv4_linear_fp32/router-m600-n384-k5120-served",
+         "definition": {"parameters": {"M": 600, "N": 384, "K": 5120}},
+         "result": {"samples_us": [20.0]}}]}
+    (tmp_path / "ts.json").write_text(json.dumps(ts))
+    vl = [{"subcommand": "dense-gemm", "entry": "aiter", "n": 32768, "k": 1280, "rows": 600,
+           "samples_us": [40.0, 41.0, 42.0]},
+          {"subcommand": "router", "part": "gemm", "rows": 600, "layout": {"n": 384, "k": 5120},
+           "samples_us": [15.0]}]
+    (tmp_path / "v1.jsonl").write_text("\n".join(json.dumps(x) for x in vl))
+    (tmp_path / "v2.json").write_text(json.dumps([dict(vl[0], samples_us=[44.0, 44.0, 44.0])]))
+    out = tmp_path / "g.json"
+    assert df.main(["--gemm", "wq_b=32768,1280,mxfp8,40", "--gemm", "router=384,5120,bf16f32,40",
+                    "--gemm-rows", "600", "--gemm-measured", f"ts={tmp_path / 'ts.json'}",
+                    "--gemm-measured", f"vllm={tmp_path / 'v1.jsonl'}", "--gemm-measured",
+                    f"vllm={tmp_path / 'v2.json'}", "--gemm-delta", "ts-vllm", "--per-ms", "0.2671",
+                    "--out-json", str(out), "--markdown"]) == 0
+    res = json.loads(out.read_text())
+    wq = next(p for p in res["points"] if p["name"] == "wq_b")
+    assert wq["series"]["ts"]["p50_us"] == 51.0 and wq["series"]["ts:decode-cfg-n8192-k1280"]["p50_us"] == 45.0
+    v = wq["series"]["vllm"]
+    assert v["reps"] == 2 and v["samples"] == 6 and v["p50_us"] == 44.0
+    assert (v["rep_p50_min_us"], v["rep_p50_max_us"]) == (41.0, 44.0)
+    assert wq["delta_us"] == 7.0 and abs(wq["delta_ms_per_pass"] - 0.28) < 1e-12
+    ro = next(p for p in res["points"] if p["name"] == "router")
+    assert ro["delta_us"] == 5.0 and abs(ro["delta_ms_per_pass"] - 0.2) < 1e-12
+    assert abs(res["sums"]["600"]["delta_ms_per_pass"] - 0.48) < 1e-12
+    assert abs(res["sums"]["600"]["delta_ms_per_token"] - 0.48 * 0.2671) < 1e-12
+    md = capsys.readouterr().out
+    assert "| wq_b | 32768 x 1280 | 600 |" in md and "| 600 | 0.480 | 0.128 |" in md
+
+
+def df_args(**kw):
+    import argparse
+    base = dict(hbm_tbps=8.0, hbm_achievable=0.79, fp8_tflops=5033.0, bf16_tflops=2516.0, compute_achievable=1.0)
+    base.update(kw)
+    return argparse.Namespace(**base)

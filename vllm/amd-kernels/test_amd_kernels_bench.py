@@ -353,3 +353,79 @@ def test_wo_a_main_checks_then_times_each_case_eager_or_replayed(tmp_path, monke
     assert all(k not in rows[0] for k in ("cases", "rows_list", "parts", "timings", "layouts"))
     assert bench.main(["wo-a", "--rows", "64", "--samples", "1", "--warmup", "0", "--out", str(out)]) == 0
     assert json.loads(out.read_text())["check"] is None
+
+
+def test_dense_gemm_parses_rows_and_sizes_the_dep8_projections() -> None:
+    a = bench.parse_args(["dense-gemm", "--n", "32768", "--k", "1280", "--rows", "384,600,31083"])
+    assert (a.entry, a.check_rows, a.samples, a.warmup, a.seed, a.flush_mib) == ("aiter", 1024, 30, 5, 7401, 512)
+    assert a.rows_list == [384, 600, 31083] and a.rows == 384
+    L = {c["rows"]: c["layout"] for c in a.cases}[600]
+    assert L == bench.dense_gemm_layout(600, 32768, 1280) and L["rows"] == 600
+    assert L["weight_bytes"] == 32768 * 1280 + 1024 * 40
+    assert L["activation_bytes"] == 600 * 1280 + 600 * 40 and L["out_bytes"] == 2 * 600 * 32768
+    assert L["flops"] == 2 * 600 * 32768 * 1280 and L["weight_scale_shape"] == [1024, 40]
+    assert bench.case_name(a) == "aiter-m384-n32768-k1280"
+    d = bench.describe(a)
+    assert d["subcommand"] == "dense-gemm" and d["case"] == "aiter-m384-n32768-k1280"
+    assert "gemm_a8w8_blockscale_bpreshuffle" in d["kernel"] and "rows_list" not in d and "layouts" not in d
+    a = bench.parse_args(["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450", "--entry", "akr-linear"])
+    assert bench.case_name(a) == "akr-linear-m450-n1792-k5120" and "mxfp8_linear" in bench.describe(a)["kernel"]
+
+
+def test_router_parses_parts_and_sizes_the_gate() -> None:
+    a = bench.parse_args(["router", "--rows", "450,22408", "--part", "gemm"])
+    assert (a.part, a.seed, a.rows_list) == ("gemm", 7501, [450, 22408])
+    assert a.cases[0]["layout"] == a.layout == {"rows": 450, "n": 384, "k": 5120, "weight_bytes": 2 * 384 * 5120,
+                              "activation_bytes": 2 * 450 * 5120, "out_bytes": 4 * 450 * 384,
+                              "bytes": 2 * 384 * 5120 + 2 * 450 * 5120 + 4 * 450 * 384,
+                              "flops": 2 * 450 * 384 * 5120}
+    assert bench.case_name(a) == "router-gemm-m450"
+    assert bench.parse_args(["router", "--rows", "64"]).part == "both"
+
+
+@pytest.mark.parametrize("argv", [
+    ["dense-gemm", "--n", "1800", "--k", "5120", "--rows", "450"],
+    ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "0"],
+    ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450", "--entry", "torch"],
+    ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450", "--check-rows", "0"],
+    ["router", "--rows", "450", "--part", "topk"],
+])
+def test_dense_gemm_and_router_refuse_bad_arguments(argv) -> None:
+    with pytest.raises(SystemExit):
+        bench.parse_args(argv)
+
+
+def test_dense_gemm_and_router_main_record_the_check_and_the_aiter_row(tmp_path, monkeypatch) -> None:
+    """dense-gemm and router on the one timing path: each --rows count a case, the builder's check (run once after
+    the warmup) in "check" and its record (dense-gemm's aiter_row, akr_blocker) beside it; the fields
+    decode_floor.py --gemm-measured reads (subcommand, entry or part, n, k, rows, layout, samples_us) are there."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(
+        empty_cache=lambda: None, synchronize=lambda: None))
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    dirs = []
+    monkeypatch.setattr(bench, "aiter_private_dirs", lambda d: dirs.append(d) or {})
+    monkeypatch.setattr(bench, "dense_gemm_call", lambda a, torch, dev: (
+        (lambda: a.rows), (lambda out: {"rows_seen": out}), {"aiter_row": {"kernelName": "k"}, "akr_blocker": None}))
+    monkeypatch.setattr(bench, "router_call", lambda a, torch, dev: (
+        (lambda: None), (lambda out: {"ids_rows_equal": a.rows}), {}))
+    out = tmp_path / "res.json"
+    assert bench.main(["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450,600", "--samples", "2",
+                       "--flush-mib", "256", "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert [(r["case"], r["rows"], r["check"], r["aiter_row"]) for r in rows] == [
+        ("aiter-m450-n1792-k5120", 450, {"rows_seen": 450}, {"kernelName": "k"}),
+        ("aiter-m600-n1792-k5120", 600, {"rows_seen": 600}, {"kernelName": "k"})]
+    assert (rows[0]["subcommand"], rows[0]["entry"], rows[0]["n"], rows[0]["k"], rows[0]["flush_mib"]) == (
+        "dense-gemm", "aiter", 1792, 5120, 256) and rows[1]["layout"]["rows"] == 600 and "rows_list" not in rows[0]
+    assert bench.main(["router", "--rows", "64", "--part", "gemm", "--samples", "2", "--out", str(out)]) == 0
+    r = json.loads(out.read_text())
+    assert (r["case"], r["check"], r["layout"]["n"], r["layout"]["k"]) == ("router-gemm-m64", {"ids_rows_equal": 64},
+                                                                           384, 5120)
+    assert r["kernel"].startswith("amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384") and dirs == [None, None]

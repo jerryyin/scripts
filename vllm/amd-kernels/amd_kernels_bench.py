@@ -98,17 +98,49 @@ times at a stated decode shape; the image ships the package without its benchmar
       wo_a_layout (FLOPs 2 x M x 8 x 4,096 x 1,024; bytes of the BF16 and the FP8 forms) and its bound at the
       peaks and achievable fractions decode_floor.py uses (--hbm-tbps 8.0 x --hbm-achievable 0.79, --bf16-tflops
       2,516, --fp8-tflops 5,033).
+  amd_kernels_bench.py dense-gemm --n N --k K --rows M[,M...] [--entry aiter|akr-linear|akr-gemm]
+                       [--check-rows R] [common options]
+      One MXFP8 dense projection of vLLM's DeepSeek V4.1 ROCm model (a 32 x 32 block-scaled E4M3 weight [N, K],
+      E8M0 block scales [N / 32, K / 32], BF16 out) at each row count M, as the served image calls it:
+      aiter (the default) is the stock linear's call, RocmDotScaledMxfp8LinearKernel.apply_weights on a
+      QuantizedActivation -> rocm_mxfp8_block32_gemm -> _aiter_gemm: aiter.gemm_a8w8_blockscale_bpreshuffle on
+      row-major E4M3 codes [M, K] and E8M0 scales [M, K / 32], the (16, 16)-preshuffled weight and the block
+      scales (one call: every DEP8 shape stays below FLYDSL_MAX_BYTES' row chunk), which picks its FlyDSL kernel
+      from aiter's tuned table per (M, N, K, "32x32"); the JSON's "aiter_row" names the row picked. akr-linear is
+      amd_kernels.gemm.mxfp8_common.gemm.mxfp8_linear on BF16 x [M, K] (its activation quantizer included; the
+      dense_gemm route's call for wq_a_wkv on the layer input), akr-gemm is mxfp8_gemm on the row-major codes
+      (the route's call on norm_dual's codes, e.g. the indexer wq_b), both on the weight as akr_kernels.mxfp8_weight
+      prepares it (preshuffle_mxfp8_weight of the per-row scales); "akr_blocker" is mxfp8_linear_blocker's answer
+      (None: the route serves M; else vLLM runs the stock call). Inputs are seeded: x ~ N(0, 1) BF16, quantized by
+      amd_kernels' reference quantize_mxfp8; the weight ~ N(0, 0.02) quantized per 32 x 32 block. Each output is
+      checked against amd_kernels' reference (mxfp8_gemm_reference, exact dequantization, FP32 sums, one BF16
+      rounding) on its first --check-rows rows (default 1024): "check" holds cos, rel_l2, max_abs and whether it
+      meets the package's COS_MIN / REL_L2_MAX. The JSON's "case" is <entry>-m<M>-n<N>-k<K>.
+  amd_kernels_bench.py router --rows M[,M...] [--part both|gemm|torch-mm] [--check-rows R] [common options]
+      vLLM's DeepSeek V4.1 router gate (bf16 x [M, 5120] @ gate [384, 5120]^T, FP32 logits): both is the
+      router route's call (akr_moe -> akr_kernels.router_topk -> amd_kernels.moe.router_topk with the load-time
+      shuffled gate, weight_shuffled=True, a padding mask, top 6, scale 1.5: the GEMM launch
+      router_gemm_bf16_h5120_e384_* and the top-6 launch), gemm its first launch alone (the package's
+      host._gemm_exe at host._tile(M, shuffled), writing the FP32 k-slice partials), torch-mm the stock router
+      above the route's 1,024 rows (gate_linear.fp32_router_gemm_dispatch_impl on ROCm: torch.mm(x, W.T,
+      out_dtype=float32), hipBLASLt). "check": the logits (gemm: the partials summed; torch-mm: the output)
+      against x.float() @ W.float().T (max_abs, rel_l2), and for both the ids' agreement with the package's
+      router_topk_reference. The JSON's "case" is router-<part>-m<M>.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
+      --flush-mib: the L2 flush before every timed call is 512 MiB by default, while TokenSpeed's benchmark timer
+      (tokenspeed_kernel.benchmark) flushes 256 MiB; the same aiter call read 0.1-23 us slower after 512 MiB than
+      after 256 (r2-dense, dense-gemm at DEP8 decode and Mix rows). A comparison with TokenSpeed's kernels passes
+      --flush-mib 256 (TokenSpeed's size); the default stays 512, which earlier recipes name.
 
 Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
-flush, then (a subcommand that checks its output: wo-a --check) one more call whose output is checked, then the call
-captured as a graph (graph_capture) and --samples replays (wo-a --timing eager: --samples eager calls), each after
-an untimed --flush-mib MiB flush (time_calls before=l2_flush()), CUDA/HIP events. A subcommand's comma lists
-(prefill-indexer --start/--part; --rows and the variants of the --rows subcommands) are cases timed one after the
-other in one process (parse_args' a.cases). It prints (and with --out writes) JSON (describe()): "kernel" the
-amd_kernels entry timed (the indexer's with its mode), "subcommand", the arguments, p50 (the sample at rank
-n // 2), min, max, every sample (us), the shape and the runtime (torch, HIP, amd_kernels version,
-HIP_VISIBLE_DEVICES). --cache-dir points HOME,
+flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router) one more call whose output is
+checked against the reference ("check" in the JSON), then the call captured as a graph (graph_capture) and --samples
+replays (wo-a --timing eager: --samples eager calls), each after an untimed --flush-mib MiB flush (time_calls
+before=l2_flush()), CUDA/HIP events. A subcommand's comma lists (prefill-indexer --start/--part; --rows and the
+variants of the --rows subcommands) are cases timed one after the other in one process (parse_args' a.cases). It
+prints (and with --out writes) JSON (describe()): "kernel" the amd_kernels entry timed (the indexer's with its
+mode), "subcommand", the arguments, p50 (the sample at rank n // 2), min, max, every sample (us), the shape and the
+runtime (torch, HIP, amd_kernels version, HIP_VISIBLE_DEVICES). --cache-dir points HOME,
 XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR below DIR before torch or amd_kernels is imported
 (FlyDSL compiles and autotunes into HOME's caches); without it the environment's values are used. Run it with the
 image runtime's Python (serving/prepare_runtime.py --kind image --engine vllm unpacks one; source its
@@ -351,6 +383,33 @@ def wo_a_layout(m: int) -> dict:
     return out
 
 
+DENSE_ENTRIES = ("aiter", "akr-linear", "akr-gemm")
+ROUTER_PARTS = ("both", "gemm", "torch-mm")
+ROUTER_HIDDEN, ROUTER_EXPERTS, ROUTER_TOPK = 5120, 384, 6
+
+
+def dense_gemm_layout(m: int, n: int, k: int) -> dict:
+    """Sizes of one dense-gemm case: operand and output bytes as the GEMM reads and writes them (E4M3 codes,
+    E8M0 scales, BF16 out), the FLOPs, and the weight's scale blocks. N and K must be whole 32 x 32 blocks."""
+    if m < 1 or n < 1 or k < 1:
+        raise ValueError("--rows, --n and --k must be positive")
+    if n % MX_BLOCK or k % MX_BLOCK:
+        raise ValueError(f"N {n} and K {k} must be multiples of {MX_BLOCK} (32 x 32 scale blocks)")
+    w_bytes, x_bytes, out_bytes = mxfp8_block_weight_bytes(n, k), mxfp8_bytes(m, k), 2 * m * n
+    return {"rows": m, "n": n, "k": k, "weight_bytes": w_bytes, "activation_bytes": x_bytes, "out_bytes": out_bytes,
+            "bytes": w_bytes + x_bytes + out_bytes, "flops": 2 * m * n * k,
+            "weight_scale_shape": [n // MX_BLOCK, k // MX_BLOCK]}
+
+
+def router_layout(m: int) -> dict:
+    """Sizes of one router case: BF16 x and gate read, FP32 logits written, FLOPs."""
+    if m < 1:
+        raise ValueError("--rows must be positive")
+    h, e = ROUTER_HIDDEN, ROUTER_EXPERTS
+    return {"rows": m, "n": e, "k": h, "weight_bytes": 2 * e * h, "activation_bytes": 2 * m * h,
+            "out_bytes": 4 * m * e, "bytes": 2 * e * h + 2 * m * h + 4 * m * e, "flops": 2 * m * e * h}
+
+
 # --------------------------------------------------------------------------------------------------- arguments
 
 def parse_args(argv=None):
@@ -430,6 +489,18 @@ def parse_args(argv=None):
     w.add_argument("--check", dest="reference_check", action="store_true",
                    help="error of each SEQ against the FP32 references")
     common(w, 7401)
+    g = sub.add_parser("dense-gemm", help="vLLM's MXFP8 dense projection (aiter stock call or amd_kernels entry)")
+    g.add_argument("--n", type=int, required=True, help="weight rows N (output features)")
+    g.add_argument("--k", type=int, required=True, help="weight columns K (input features)")
+    row_counts(g)
+    g.add_argument("--entry", choices=DENSE_ENTRIES, default="aiter")
+    g.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
+    common(g, 7401)
+    r = sub.add_parser("router", help="vLLM's router gate: amd_kernels router_topk, its GEMM alone, or torch.mm")
+    row_counts(r)
+    r.add_argument("--part", choices=ROUTER_PARTS, default="both")
+    r.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
+    common(r, 7501)
     a = ap.parse_args(argv)
     if a.samples < 1 or a.warmup < 0 or a.flush_mib < 0:
         ap.error("--samples >= 1, --warmup >= 0, --flush-mib >= 0")
@@ -476,7 +547,7 @@ def parse_args(argv=None):
     return a
 
 
-ROW_KERNELS = ("wo-a",)
+ROW_KERNELS = ("wo-a", "dense-gemm", "router")
 
 
 def row_cases(a) -> list[dict]:
@@ -488,6 +559,11 @@ def row_cases(a) -> list[dict]:
             raise ValueError(f"--timing takes graph or eager (got {bad or a.timings})")
         return [{"rows": m, "part": seq, "timing_mode": t, "atoms": wo_a_atoms(seq, m), "layout": wo_a_layout(m)}
                 for m in a.rows_list for seq in a.parts for t in a.timings]
+    if a.kernel in ("dense-gemm", "router"):
+        if a.check_rows < 1:
+            raise ValueError("--check-rows >= 1")
+        return [{"rows": m, "layout": dense_gemm_layout(m, a.n, a.k) if a.kernel == "dense-gemm" else router_layout(m)}
+                for m in a.rows_list]
     raise ValueError(f"{a.kernel} takes no --rows")
 
 
@@ -496,6 +572,10 @@ def case_name(a) -> str:
     r<ratio>-c<chunk>-s<start>[-source]; sparse-mla-prefill's p<ratio>-t<tokens>-n<requests>[-shared][-qbf16]."""
     if a.kernel == "wo-a":
         return f"w{a.rows}-{a.part}-{a.timing_mode}"
+    if a.kernel == "dense-gemm":
+        return f"{a.entry}-m{a.rows}-n{a.n}-k{a.k}"
+    if a.kernel == "router":
+        return f"router-{a.part}-m{a.rows}"
     if a.kernel == "prefill-indexer":
         return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
     if a.kernel == "sparse-mla-prefill":
@@ -505,6 +585,14 @@ def case_name(a) -> str:
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
 
 
+DENSE_ENTRY_NAMES = {
+    "aiter": "aiter.gemm_a8w8_blockscale_bpreshuffle (vLLM rocm_mxfp8_block32_gemm, 32x32 block scales)",
+    "akr-linear": "amd_kernels.gemm.mxfp8_common.gemm.mxfp8_linear (bf16 x)",
+    "akr-gemm": "amd_kernels.gemm.mxfp8_common.gemm.mxfp8_gemm (row-major codes)"}
+ROUTER_PART_NAMES = {
+    "both": "amd_kernels.moe.router_topk (shuffled gate: GEMM + top-6)",
+    "gemm": "amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384 GEMM launch (shuffled gate)",
+    "torch-mm": "torch.mm(x, W.T, out_dtype=float32) (vLLM's stock router above 1,024 rows)"}
 DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings")
 
 
@@ -514,6 +602,8 @@ def describe(a) -> dict:
     are there), "case" for every subcommand but indexer, and the layout. The subcommand's argparse key is also named
     "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
     entry = ("vLLM wo_a: " + " + ".join(a.atoms) if a.kernel == "wo-a" else
+             DENSE_ENTRY_NAMES[a.entry] if a.kernel == "dense-gemm" else
+             ROUTER_PART_NAMES[a.part] if a.kernel == "router" else
              "amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
@@ -872,39 +962,154 @@ def wo_a_call(a, torch, dev):
     return run, ((lambda out: wo_a_check(a, torch, out)) if a.reference_check else None), {}
 
 
+def error_stats(chunks) -> dict:
+    """max_abs, rel_l2 and cos of the outputs against their references and the reference's max abs value, summed
+    over (got, ref) chunks of rows (each made FP32: a large output is compared a slice at a time), and the rows."""
+    err2 = ref2 = got2 = dot = max_abs = ref_max = 0.0
+    rows = 0
+    for got, ref in chunks:
+        g, r = got.float(), ref.float()
+        d = g - r
+        err2 += float((d * d).sum())
+        ref2 += float((r * r).sum())
+        got2 += float((g * g).sum())
+        dot += float((g * r).sum())
+        max_abs = max(max_abs, float(d.abs().max()))
+        ref_max = max(ref_max, float(r.abs().max()))
+        rows += g.shape[0]
+    return {"max_abs": max_abs, "rel_l2": math.sqrt(err2 / ref2) if ref2 else 0.0,
+            "cos": dot / math.sqrt(got2 * ref2) if got2 and ref2 else 0.0, "ref_max_abs": ref_max, "rows": rows}
+
+
 def wo_a_check(a, torch, out) -> dict:
-    """--check: the SEQ's output against the FP32 references (see the header), every row."""
+    """--check: the SEQ's output against the FP32 references (see the header), every row (error_stats)."""
     from amd_kernels.gemm.mxfp8_common.reference import dequantize_mxfp8
     from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096.reference import dequantize_weight
     x, codes, scales, w, _, w_exp = wo_a_inputs(a, torch, out[0].device if isinstance(out, tuple) else out.device)
     G, N, K = WO_A_GROUPS, WO_A_N, WO_A_K
     got = dequantize_mxfp8(*out) if isinstance(out, tuple) else out.float()
     wf = dequantize_weight(w, w_exp)
-    res = {"output": "mxfp8 (dequantized)" if isinstance(out, tuple) else "bf16"}
     step = max(1, (1 << 22) // (G * K))
-    for name, src in (("kernel", "codes"), ("bf16_input", "x")):
-        err2 = ref2 = dot = got2 = 0.0
-        max_abs = max_ref = 0.0
+
+    def chunks(src):
         for lo in range(0, a.rows, step):
             hi = min(a.rows, lo + step)
             xin = dequantize_mxfp8(codes[lo:hi], scales[lo:hi]) if src == "codes" else x[lo:hi].float()
             ref = torch.einsum("mgk,gnk->mgn", xin.view(hi - lo, G, K), wf).reshape(hi - lo, G * N)
-            ref = ref.to(torch.bfloat16).float()
-            d = got[lo:hi].float() - ref
-            err2 += float((d * d).sum())
-            ref2 += float((ref * ref).sum())
-            got2 += float((got[lo:hi].float() ** 2).sum())
-            dot += float((got[lo:hi].float() * ref).sum())
-            max_abs = max(max_abs, float(d.abs().max()))
-            max_ref = max(max_ref, float(ref.abs().max()))
-        res[name] = {"max_abs_err": max_abs, "rel_l2": math.sqrt(err2 / ref2) if ref2 else 0.0,
-                     "cos": dot / math.sqrt(got2 * ref2) if got2 and ref2 else 0.0, "ref_max_abs": max_ref}
-    return res
+            yield got[lo:hi], ref.to(torch.bfloat16)
+    return {"output": "mxfp8 (dequantized)" if isinstance(out, tuple) else "bf16",
+            "kernel": error_stats(chunks("codes")), "bf16_input": error_stats(chunks("x"))}
+
+
+def mxfp8_block32_weight(torch, n, k, gen, dev):
+    """A seeded E4M3 weight [N, K] ~ N(0, 0.02) quantized per 32 x 32 block as the checkpoint stores it: codes and
+    E8M0 block exponents [N / 32, K / 32] (the reference's rule: e = clamp(ceil(log2(amax / 448)) + 127, 0, 254))."""
+    w = torch.randn(n, k, generator=gen, device=dev, dtype=torch.float32) * 0.02
+    blocks = w.view(n // MX_BLOCK, MX_BLOCK, k // MX_BLOCK, MX_BLOCK)
+    amax = blocks.abs().amax(dim=(1, 3)).clamp_min(torch.finfo(torch.float32).tiny)
+    e = (amax / 448.0).log2().ceil().add(127).clamp(0, 254)
+    codes = (blocks * torch.exp2(127 - e)[:, None, :, None]).view(n, k).to(torch.float8_e4m3fn)
+    return codes, e.to(torch.uint8)
+
+
+def dense_gemm_call(a, torch, dev):
+    """The dense-gemm case: (call, check, record), check the output against amd_kernels' reference on --check-rows
+    rows, record "aiter_row" (aiter's tuned row for M, N, K, 32x32) and "akr_blocker" (the amd_kernels route's
+    answer)."""
+    from amd_kernels.gemm.mxfp8_common import reference as ref
+    m, n, k = a.rows, a.n, a.k
+    gen = torch.Generator(device=dev).manual_seed(a.seed + m)
+    w_codes, w_exp = mxfp8_block32_weight(torch, n, k, gen, dev)
+    w_rows = w_exp.repeat_interleave(MX_BLOCK, dim=0)
+    x = torch.randn(m, k, generator=gen, device=dev, dtype=torch.float32).to(torch.bfloat16)
+    x_codes, x_exp = ref.quantize_mxfp8(x)
+    e8m0 = torch.float8_e8m0fnu
+    record = {"aiter_row": None, "akr_blocker": None}
+    if a.entry == "aiter":
+        from aiter import gemm_a8w8_blockscale_bpreshuffle
+        from aiter.ops.shuffle import shuffle_weight
+        try:
+            from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+            row = get_mxscale_bpreshuffle_config(m, n, k, "32x32")
+            record["aiter_row"] = None if row is None else {
+                key: (v if isinstance(v, (int, float, str)) else str(v)) for key, v in dict(row).items()}
+        except Exception as error:  # noqa: BLE001 - record, never fail a measurement on the lookup
+            record["aiter_row"] = f"lookup failed: {type(error).__name__}: {error}"
+        w_sh = shuffle_weight(w_codes, layout=(16, 16))
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+
+        def call():
+            gemm_a8w8_blockscale_bpreshuffle(x_codes, w_sh, x_exp.view(e8m0), w_exp.view(e8m0), torch.bfloat16,
+                                             out=out)
+            return out
+    else:
+        from amd_kernels.gemm.mxfp8_common import gemm as G
+        w_p, ws_p = G.preshuffle_mxfp8_weight(w_codes, w_rows)
+        record["akr_blocker"] = G.mxfp8_linear_blocker(m, n, k, torch.bfloat16, a.entry == "akr-gemm")
+        G.warmup_mxfp8_gemm_weight(w_p, ws_p, max(m, 1024), torch.bfloat16)
+        if a.entry == "akr-linear":
+            def call():
+                return G.mxfp8_linear(x, w_p, ws_p, torch.bfloat16)
+        else:
+            def call():
+                return G.mxfp8_gemm(x_codes, x_exp, w_p, ws_p, torch.bfloat16)
+
+    def check(got):
+        c = min(a.check_rows, m)
+        want = ref.mxfp8_gemm_reference(x_codes[:c], x_exp[:c], w_codes, w_rows)
+        res = {**error_stats([(got[:c], want)]), "reference": "amd_kernels mxfp8_gemm_reference",
+               "cos_min": ref.COS_MIN, "rel_l2_max": ref.REL_L2_MAX}
+        res["ok"] = res["cos"] >= ref.COS_MIN and res["rel_l2"] <= ref.REL_L2_MAX
+        return res
+    return call, check, record
+
+
+def router_call(a, torch, dev):
+    """The router case: (call, check, {}), check the logits against FP32 x @ W^T on --check-rows rows (gemm: the
+    partials summed, with the tile), with both the ids against the package's reference."""
+    m, h, e = a.rows, ROUTER_HIDDEN, ROUTER_EXPERTS
+    gen = torch.Generator(device=dev).manual_seed(a.seed + m)
+    x = torch.randn(m, h, generator=gen, device=dev, dtype=torch.float32).to(torch.bfloat16)
+    w = (torch.randn(e, h, generator=gen, device=dev, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+    bias = torch.randn(e, generator=gen, device=dev, dtype=torch.float32) * 0.01
+    c = min(a.check_rows, m)
+    if a.part == "torch-mm":
+        def call():
+            return torch.mm(x, w.T, out_dtype=torch.float32)
+        return call, (lambda got: error_stats([(got[:c], x[:c].float() @ w.float().T)])), {}
+    import amd_kernels.moe as moe
+    from amd_kernels.moe.router_sqrtsoftplus_top6_h5120_e384 import host, reference as rref
+    w_sh = moe.router_shuffle_gate(w, ROUTER_TOPK)
+    pad = torch.zeros(m, dtype=torch.bool, device=dev)
+    if a.part == "both":
+        def call():
+            return moe.router_topk(x, w_sh, bias, ROUTER_TOPK, 1.5, is_padding=pad, weight_shuffled=True)
+
+        def check(out):
+            weights, ids = out
+            ref_w, ref_ids = rref.router_topk_reference(x[:c], w, bias, 1.5)
+            same = (ids[:c].long().sort(dim=1).values == ref_ids.long().sort(dim=1).values).all(dim=1)
+            return {"rows": c, "ids_rows_equal": int(same.sum().item()),
+                    "weights_max_abs": (weights[:c] - ref_w.float()).abs().max().item(),
+                    "reference": "router_topk_reference"}
+        return call, check, {}
+    tile = host._tile(m, True)
+    partials = torch.empty((tile[2], m, e), dtype=torch.float32, device=dev)
+    exe = host._gemm_exe(*tile, True)
+
+    def call():
+        host._run_compiled(exe, x.data_ptr(), w_sh.data_ptr(), partials.data_ptr(), m, x.stride(0),
+                           torch.cuda.current_stream())
+        return partials
+    return call, (lambda got: {**error_stats([(got.sum(0)[:c], x[:c].float() @ w.float().T)]),
+                               "tile": list(tile)}), {}
 
 
 BUILDERS = {"sparse-mla": "sparse_mla_call", "sparse-mla-prefill": "sparse_mla_prefill_call",
-            "indexer": "indexer_call", "prefill-indexer": "prefill_indexer_call", "wo-a": "wo_a_call"}
-AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a")  # import aiter: aiter_private_dirs with --cache-dir
+            "indexer": "indexer_call", "prefill-indexer": "prefill_indexer_call", "wo-a": "wo_a_call",
+            "dense-gemm": "dense_gemm_call", "router": "router_call"}
+# the subcommands that import aiter: aiter_private_dirs with --cache-dir
+AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a", "dense-gemm", "router")
 
 
 def build_call(a, torch, dev):

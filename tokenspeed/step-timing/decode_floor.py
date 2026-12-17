@@ -6,6 +6,9 @@ decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-p
                 [hardware and layout options]
 decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
                 [--out-json FILE] [--markdown] [hardware options]
+decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES] [--gemm ...] --gemm-rows M[,M...] [--gemm-measured LABEL=FILE ...]
+                [--gemm-delta A-B] [--per-ms F] [--compute-achievable F] [--out-json FILE] [--markdown]
+                [hardware options]
 
 Reads only the checkpoint's config.json and its safetensors headers (8-byte length + JSON; never tensor data)
 and computes, for each part of the decode gap table (the rows of parts.json), per GPU per step:
@@ -65,6 +68,19 @@ JSON's per-step parts of one step type beside the floors by GAP_GROUPS. --exchan
 rank holding any of its top-k experts (the least exchange); the EP exchange carries each MoE layer's own rows (the CED
 decoder layers' narrowed rows in an extend round) and the draft's at the draft's top-k. --attn-dtype fp8 books the
 attention MACs at the FP8 peak; --index-score-bytes 0 drops the decode rows' materialized scores (a fused top-k).
+--gemm bounds single GEMMs (GEMM_BOUND_RULE), no checkpoint needed: NAME is a projection [N, K] of DTYPE mxfp8
+(E4M3 codes, one E8M0 scale per 32 x 32 weight block and per 32 activation elements, BF16 out, at --fp8-tflops) or
+bf16f32 (BF16 x and weight, FP32 out, at --bf16-tflops), at each --gemm-rows M: bytes = weight + activation + output
+once, FLOPs = 2 M N K, floor = max(bytes / --hbm-tbps, FLOPs / peak), achievable = max(bytes / (HBM x
+--hbm-achievable), FLOPs / (peak x --compute-achievable)). --gemm-measured LABEL=FILE (repeatable) reads timings: a
+TokenSpeed benchmark-suite result (tokenspeed_kernel.benchmark.ci: cases with definition.parameters M, N, K and
+result.samples_us; the series is the case ID's tail after "-mxfp8" or the router's "-served", e.g. a
+"-decode-cfg-n8192-k1280" alias, empty for the served selection) or amd_kernels_bench.py dense-gemm / router output
+(JSON, a list, or JSON lines; the series is the entry or part, empty for aiter and for the router's gemm part); several
+files of one LABEL pool their samples per (N, K, M, series), each file one repetition. Per point it gives each series'
+p50 of the pooled samples with the spread of the per-file p50s (min..max), the multiple of the achievable bound, and
+with --gemm-delta A-B (the two labels' empty series) the difference in us; LAUNCHES (per pass) times --per-ms makes
+it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token.
 Hardware defaults are AMD Instinct MI355X specification values (see README); every one is an option.
 """
 from __future__ import annotations
@@ -721,9 +737,158 @@ def pass_markdown(res: dict) -> str:
     return "\n".join(L)
 
 
+GEMM_BOUND_RULE = ("one GEMM's floor: max(weight + activation + output bytes once / HBM, 2 M N K / dtype peak); "
+                   "mxfp8: 1-byte codes, a 1-byte E8M0 scale per 32 x 32 weight block and per 32 activation "
+                   "elements, BF16 out, FP8 peak; bf16f32: 2-byte x and weight, FP32 out, BF16 peak; achievable "
+                   "divides HBM by --hbm-achievable and the peak by --compute-achievable")
+GEMM_DTYPES = ("mxfp8", "bf16f32")
+
+
+def parse_gemm(text: str) -> dict:
+    """--gemm NAME=N,K,DTYPE[,LAUNCHES]."""
+    name, _, rest = text.partition("=")
+    parts = rest.split(",")
+    if not name or len(parts) not in (3, 4) or parts[2] not in GEMM_DTYPES:
+        raise ValueError(f"--gemm {text!r}: NAME=N,K,DTYPE[,LAUNCHES] with DTYPE in {GEMM_DTYPES}")
+    n, k = int(parts[0]), int(parts[1])
+    launches = float(parts[3]) if len(parts) == 4 else None
+    if n < 1 or k < 1 or (launches is not None and launches < 0):
+        raise ValueError(f"--gemm {text!r}: N, K positive, LAUNCHES >= 0")
+    return {"name": name, "n": n, "k": k, "dtype": parts[2], "launches": launches}
+
+
+def gemm_bound(n: int, k: int, m: int, dtype: str, args) -> dict:
+    """GEMM_BOUND_RULE for one [M, K] x [N, K]^T GEMM, in us."""
+    if dtype == "mxfp8":
+        w = n * k + math.ceil(n / 32) * math.ceil(k / 32)
+        a = m * k + m * math.ceil(k / 32)
+        o, peak = 2 * m * n, args.fp8_tflops
+    else:
+        w, a, o, peak = 2 * n * k, 2 * m * k, 4 * m * n, args.bf16_tflops
+    flops = 2 * m * n * k
+    bw = (w + a + o) / (args.hbm_tbps * 1e12) * 1e6
+    cp = flops / (peak * 1e12) * 1e6
+    ca = getattr(args, "compute_achievable", 1.0)
+    return {"weight_bytes": w, "activation_bytes": a, "out_bytes": o, "bytes": w + a + o, "flops": flops,
+            "bw_us": bw, "compute_us": cp, "floor_us": max(bw, cp),
+            "achievable_us": max(bw / args.hbm_achievable, cp / ca),
+            "bound_by": "bytes" if bw / args.hbm_achievable >= cp / ca else "compute"}
+
+
+def _json_rows(path: str) -> list:
+    text = open(path).read()
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    return doc if isinstance(doc, list) else [doc]
+
+
+def gemm_measured_points(path: str) -> dict:
+    """{(N, K, M, series): samples_us} of one timing file (see --gemm-measured)."""
+    out = {}
+    for row in _json_rows(path):
+        if "cases" in row:  # a TokenSpeed benchmark-suite result
+            for case in row["cases"]:
+                p = case["definition"]["parameters"]
+                res = case.get("result") or {}
+                if not res.get("samples_us"):
+                    continue
+                cid = case["id"]
+                tail = cid.split("-mxfp8", 1)[1] if "-mxfp8" in cid else cid.split("-served", 1)[1] \
+                    if "-served" in cid else cid.rsplit("-k" + str(p["K"]), 1)[-1]
+                out[(p["N"], p["K"], p["M"], tail.lstrip("-"))] = list(res["samples_us"])
+        elif row.get("subcommand") == "dense-gemm":
+            series = "" if row["entry"] == "aiter" else row["entry"]
+            out[(row["n"], row["k"], row["rows"], series)] = list(row["samples_us"])
+        elif row.get("subcommand") == "router":
+            series = "" if row["part"] == "gemm" else row["part"]
+            out[(row["layout"]["n"], row["layout"]["k"], row["rows"], series)] = list(row["samples_us"])
+    return out
+
+
+def _p50(values: list) -> float:
+    srt = sorted(values)
+    return srt[len(srt) // 2]
+
+
+def gemm_table(args) -> dict:
+    """--gemm: bounds per projection and row count, the measured series beside them, and the delta's prediction."""
+    gemms = [parse_gemm(t) for t in args.gemm]
+    rows = [int(x) for x in str(args.gemm_rows).split(",") if x.strip()]
+    measured = {}  # label -> {(n, k, m, series): [per-file samples]}
+    for spec in args.gemm_measured:
+        label, _, path = spec.partition("=")
+        for key, samples in gemm_measured_points(path).items():
+            measured.setdefault(label, {}).setdefault(key, []).append(samples)
+    delta = args.gemm_delta.split("-", 1) if args.gemm_delta else None
+    points = []
+    for g in gemms:
+        for m in rows:
+            b = gemm_bound(g["n"], g["k"], m, g["dtype"], args)
+            pt = {"name": g["name"], "n": g["n"], "k": g["k"], "m": m, "dtype": g["dtype"], **b, "series": {}}
+            for label, table in measured.items():
+                for (n, k, mm, series), reps in sorted(table.items()):
+                    if (n, k, mm) != (g["n"], g["k"], m):
+                        continue
+                    pooled = [x for r in reps for x in r]
+                    per = [_p50(r) for r in reps]
+                    p50 = _p50(pooled)
+                    pt["series"][label + (":" + series if series else "")] = {
+                        "p50_us": p50, "rep_p50_min_us": min(per), "rep_p50_max_us": max(per),
+                        "reps": len(reps), "samples": len(pooled), "x_achievable": p50 / b["achievable_us"]}
+            if delta and all(d in pt["series"] for d in delta):
+                d_us = pt["series"][delta[0]]["p50_us"] - pt["series"][delta[1]]["p50_us"]
+                pt["delta_us"] = d_us
+                if g["launches"] is not None:
+                    pt["launches"] = g["launches"]
+                    pt["delta_ms_per_pass"] = d_us * g["launches"] / 1000.0
+                    if args.per_ms is not None:
+                        pt["delta_ms_per_token"] = pt["delta_ms_per_pass"] * args.per_ms
+            points.append(pt)
+    sums = {}
+    for m in rows:
+        sel = [p for p in points if p["m"] == m and "delta_ms_per_pass" in p]
+        if sel:
+            sums[m] = {"delta_ms_per_pass": sum(p["delta_ms_per_pass"] for p in sel),
+                       "names": [p["name"] for p in sel]}
+            if args.per_ms is not None:
+                sums[m]["delta_ms_per_token"] = sums[m]["delta_ms_per_pass"] * args.per_ms
+    return {"rule": GEMM_BOUND_RULE, "hardware": {k: getattr(args, k) for k in (
+        "hbm_tbps", "hbm_achievable", "fp8_tflops", "bf16_tflops", "compute_achievable")},
+        "delta": args.gemm_delta, "per_ms": args.per_ms, "points": points, "sums": sums}
+
+
+def gemm_markdown(res: dict) -> str:
+    f = lambda v, d=1: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    labels = sorted({s for p in res["points"] for s in p["series"]})
+    cols = (["GEMM", "N x K", "M", "MB", "GFLOP", "floor us", "achievable us", "by"]
+            + [f"{s} p50 [rep p50 min..max] (x ach.)" for s in labels]
+            + ["delta us", "launches", "ms a pass", "ms / token"])
+    L = [f"Bound: {res['rule']}; hardware {res['hardware']}", "", "| " + " | ".join(cols) + " |",
+         "|" + "---|" * len(cols)]
+    for p in res["points"]:
+        cells = []
+        for s in labels:
+            v = p["series"].get(s)
+            cells.append("-" if v is None else f"{v['p50_us']:.1f} [{v['rep_p50_min_us']:.1f}..{v['rep_p50_max_us']:.1f}]"
+                         f" ({v['x_achievable']:.2f})")
+        L.append(f"| {p['name']} | {p['n']} x {p['k']} | {p['m']} | {p['bytes'] / 1e6:.1f} | {p['flops'] / 1e9:.1f} | "
+                 f"{f(p['floor_us'])} | {f(p['achievable_us'])} | {p['bound_by']} | "
+                 + "".join(c + " | " for c in cells)
+                 + f"{f(p.get('delta_us'))} | {f(p.get('launches'), 2)} | {f(p.get('delta_ms_per_pass'), 3)} | "
+                 f"{f(p.get('delta_ms_per_token'), 3)} |")
+    if res["sums"]:
+        L += ["", "| M | sum ms a pass | sum ms / token | GEMMs |", "|---|---|---|---|"]
+        for m, v in res["sums"].items():
+            L.append(f"| {m} | {v['delta_ms_per_pass']:.3f} | {f(v.get('delta_ms_per_token'), 3)} | "
+                     f"{', '.join(v['names'])} |")
+    return "\n".join(L)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--checkpoint", help="required but with --gemm")
     p.add_argument("--batch", type=int, help="decode requests (per rank under --ep/--attn-dp); required without "
                    "--pass-spec, a default of every rank shape with it")
     p.add_argument("--context", type=int, help="tokens of context a decode request has (the mean); as --batch")
@@ -792,9 +957,31 @@ def main(argv=None) -> int:
                    help="--pass-spec: achievable fraction of every matrix peak (the achievable bound's FLOP rate)")
     p.add_argument("--link-achievable", type=float, default=1.0,
                    help="--pass-spec: achievable fraction of --link-gbps (the achievable bound's exchange rate)")
+    p.add_argument("--gemm", action="append", default=[], metavar="NAME=N,K,DTYPE[,LAUNCHES]",
+                   help="bound one GEMM (GEMM_BOUND_RULE; repeatable): see the module docstring")
+    p.add_argument("--gemm-rows", help="--gemm: row counts M, a comma list")
+    p.add_argument("--gemm-measured", action="append", default=[], metavar="LABEL=FILE",
+                   help="--gemm: a timing file (TokenSpeed suite result or amd_kernels_bench.py output; repeatable)")
+    p.add_argument("--gemm-delta", metavar="A-B", help="--gemm: difference of two labels' served series")
+    p.add_argument("--per-ms", type=float, help="--gemm: ms per output token of 1 ms a pass (e.g. 0.2671)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
+    if args.gemm:
+        if not args.gemm_rows:
+            p.error("--gemm needs --gemm-rows")
+        try:
+            res = gemm_table(args)
+        except ValueError as error:
+            p.error(str(error))
+        if args.out_json:
+            with open(args.out_json, "w") as fh:
+                json.dump(res, fh, indent=1)
+                fh.write("\n")
+        print(gemm_markdown(res) if args.markdown else json.dumps(res["sums"], indent=1))
+        return 0
+    if not args.checkpoint:
+        p.error("--checkpoint is required without --gemm")
     cfg = json.load(open(os.path.join(args.checkpoint, "config.json")))
     if args.pass_spec:
         tensors = read_headers(args.checkpoint)
