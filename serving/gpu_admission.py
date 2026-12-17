@@ -1120,6 +1120,84 @@ def _attribute_importers(
         own_kfd[pid] = f"drm-vram-importer:{own}"
 
 
+# drm-vram's fourth pass (toolkit port addition): own processes that export memory to their peers.
+EXPORTER_RULE = (
+    "drm-vram exporter pass (drm-vram-exporter, after the importer pass; stated in a verdict only when it "
+    "attributes a KFD PID): an own rank that both exports memory to its peer ranks and imports theirs (vLLM DEP8: "
+    "each worker's MoRI symmetric heap and IPC buffers are mapped by its seven peers) reads DRM fdinfo VRAM that "
+    "counts the imported buffers (shared) and KFD VRAM that counts its own exported ones, so its KFD VRAM lies "
+    "between its DRM VRAM less its drm-shared-vram and its DRM VRAM, far from both, and no pass above pairs it. "
+    "An own process with /dev/kfd open, at least 1 MiB DRM VRAM, a recorded drm-shared-vram above 1 GiB and a "
+    "recorded DRM GPU (drm_gpu: the device holding most of its DRM VRAM) that no attributed KFD PID present keeps "
+    "is an exporter on that GPU; a KFD PID no pass attributed is its candidate in that sample when its home GPU "
+    "(the one GPU where it holds more than 1 GiB; at most 1 GiB, the peer rows, on every other) is the exporter's "
+    "DRM GPU and its VRAM there lies within [DRM VRAM - drm-shared-vram, DRM VRAM] of the exporter. A GPU's "
+    "candidate is attributed only when that GPU has exactly one exporter and one candidate (one-to-one, so a "
+    "foreign PID can only be called own in place of one of our ranks, never beside it), and the drop rule of the "
+    "near pass (more own KFD PIDs than own processes in a sample) applies to it."
+)
+
+
+def _attribute_exporters(sample: dict, own_kfd: dict[int, str], gpu_ids: list[int], tolerance: float) -> None:
+    """Add to ``own_kfd`` the KFD PIDs of own ranks that export memory to their peers (EXPORTER_RULE).
+
+    In vLLM DEP8 (r1-vllm-pair-a, 2026-12-17T04:10:05.499Z) every worker's KFD VRAM exceeds its DRM VRAM less
+    drm_shared_vram by the same ~120.31 GB on all 8 GPUs (GPU 0: KFD 297465188352, DRM 787847639040, shared
+    610690662400), so the relative, near and importer passes leave all eight foreign. An exporter is an own
+    process that no attributed KFD PID present keeps (pairing within ``tolerance`` of its DRM VRAM, nearest
+    first, as the importer pass), with a recorded drm_shared_vram above IMPORTER_MAX_KFD_VRAM_BYTES and a
+    recorded drm_gpu among ``gpu_ids``; a candidate is an unattributed KFD PID whose only row above
+    PLACEMENT_PEER_MAX_VRAM_BYTES is on that GPU, its VRAM there within [drm_vram - drm_shared_vram, drm_vram].
+    Attributed only on a GPU with exactly one exporter and one candidate."""
+    holders = {
+        pid: info
+        for pid, info in sample["own"].items()
+        if info["kfd_open"] and info["drm_vram"] >= OWN_MIN_DRM_VRAM_BYTES
+    }
+    vram = {pid: max(g["vram"] for g in row.values()) for pid, row in sample["kfd"].items()}
+    present = [pid for pid in sample["kfd"] if pid in own_kfd]
+
+    def near(drm: int, v: int) -> bool:
+        return bool(v) and abs(drm - v) <= tolerance * max(v, drm)
+
+    # the own processes the attributed KFD PIDs present keep: an exporter's or importer's by its label, any other
+    # by the nearest free DRM VRAM within the tolerance
+    kept = {
+        int(own_kfd[pid].split(":", 1)[1])
+        for pid in present
+        if own_kfd[pid].startswith(("drm-vram-exporter:", "drm-vram-importer:"))
+    }
+    for pid in sorted(present, key=lambda pid: (-vram[pid], pid)):
+        if own_kfd[pid].startswith(("drm-vram-exporter:", "drm-vram-importer:")):
+            continue
+        free = [own for own, info in holders.items() if own not in kept and near(int(info["drm_vram"]), vram[pid])]
+        if free:
+            kept.add(min(free, key=lambda own: (abs(int(holders[own]["drm_vram"]) - vram[pid]), own)))
+    exporters: dict[int, list[int]] = {}  # GPU -> own processes exporting there
+    for own, info in holders.items():
+        shared, gpu = info.get("drm_shared_vram"), info.get("drm_gpu")
+        if own in kept or shared is None or gpu is None or int(gpu) not in gpu_ids:
+            continue
+        if int(shared) > IMPORTER_MAX_KFD_VRAM_BYTES:
+            exporters.setdefault(int(gpu), []).append(own)
+    if not exporters:
+        return
+    candidates: dict[int, list[int]] = {}  # GPU -> KFD PIDs that fit its exporter
+    for pid, row in sample["kfd"].items():
+        if pid in own_kfd:
+            continue
+        home = [gpu for gpu, g in row.items() if g["vram"] > PLACEMENT_PEER_MAX_VRAM_BYTES]
+        if len(home) != 1 or home[0] not in exporters or len(exporters[home[0]]) != 1:
+            continue
+        info = holders[exporters[home[0]][0]]
+        drm, shared = int(info["drm_vram"]), int(info["drm_shared_vram"])
+        if drm - shared <= row[home[0]]["vram"] <= drm:
+            candidates.setdefault(home[0], []).append(pid)
+    for gpu, pids in sorted(candidates.items()):
+        if len(pids) == 1:
+            own_kfd[pids[0]] = f"drm-vram-exporter:{exporters[gpu][0]}"
+
+
 ATTRIBUTION_MODES = ("drm-vram", "placement")
 PLACEMENT_RULE = (
     "placement attribution (for a PID-namespaced container whose /proc cannot resolve KFD host PIDs, run alone "
@@ -1464,6 +1542,17 @@ def window_verdict(
                 for pid in present:
                     if own_kfd[pid].startswith("drm-vram-importer:"):
                         del own_kfd[pid]
+        # Fourth pass (EXPORTER_RULE): own ranks that export memory to their peers and map theirs (vLLM DEP8)
+        # have KFD VRAM between their DRM VRAM less drm_shared_vram and their DRM VRAM; one per GPU at most.
+        for sample in samples:
+            if any(pid not in own_kfd for pid in sample["kfd"]):
+                _attribute_exporters(sample, own_kfd, gpu_ids, tolerance)
+        for sample, count in zip(samples, counted):
+            present = [pid for pid in sample["kfd"] if pid in own_kfd]
+            if len(present) > count:
+                for pid in present:
+                    if own_kfd[pid].startswith("drm-vram-exporter:"):
+                        del own_kfd[pid]
     foreign_base = {pid: row for pid, row in base["kfd"].items() if pid not in own_kfd}
     residents = {
         pid: {gpu: g["vram"] for gpu, g in row.items()}
@@ -1586,6 +1675,12 @@ def window_verdict(
         **(
             {"placement_rule": PLACEMENT_RULE, "cross_check": cross_check}
             if attribution == "placement"
+            else {}
+        ),
+        # only in a verdict the exporter pass attributed in, so every other verdict keeps its bytes
+        **(
+            {"exporter_rule": EXPORTER_RULE}
+            if any(how.startswith("drm-vram-exporter:") for how in own_kfd.values())
             else {}
         ),
         "admissible": not violations,

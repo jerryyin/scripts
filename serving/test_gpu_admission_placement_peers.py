@@ -64,13 +64,19 @@ class PlacementPeerRowsTest(unittest.TestCase):
         self.assertEqual(sorted(info.get("drm_gpu") for info in samples[0]["own"].values() if info["kfd_open"]),
                          list(range(8)))
 
-    def test_as_recorded_drm_vram_calls_them_foreign(self) -> None:
+    def test_as_recorded_drm_vram_calls_them_foreign_without_the_exporter_pass(self) -> None:
         recorded, samples = self.g.read_window(MEASURE)
         self.assertEqual(recorded["attribution"], "drm-vram")
-        verdict = self.g.window_verdict(recorded, samples)
+        # near_slack 0: the first pass alone (no near, importer or exporter pass), as the window was recorded
+        verdict = self.g.window_verdict(recorded, samples, near_slack=0)
         self.assertFalse(verdict["admissible"])
         self.assertEqual(verdict["own"]["kfd_pids"], {})
         self.assertIn("foreign-vram", self.kinds(verdict))
+        # the exporter pass (EXPORTER_RULE, test_gpu_admission_exporter.py) attributes each worker on its GPU
+        verdict = self.g.window_verdict(recorded, samples)
+        self.assertTrue(verdict["admissible"], verdict["violations"][:3])
+        self.assertEqual(sorted(verdict["own"]["kfd_pids"]), sorted(RANKS))
+        self.assertTrue(all(how.startswith("drm-vram-exporter:") for how in verdict["own"]["kfd_pids"].values()))
         # DRM VRAM on the worker's own device is its KFD VRAM plus ~458 GiB of peer memory it maps
         worker = next(i for i in samples[0]["own"].values() if i.get("drm_gpu") == 3)
         excess = max(worker["drm_vram_by_pdev"].values()) - samples[0]["kfd"]["2942880"]["3"]["vram"]
@@ -172,7 +178,8 @@ class PlacementPeerRowsTest(unittest.TestCase):
             stored = self.g.window_verdict(meta, samples)  # the stored load verdict, as recorded (drm-vram)
             (point / "load-window" / "verdict.json").write_text(json.dumps(stored))
             recorded = self.g.rejudge_point(point)
-            self.assertFalse(recorded["windows"]["agentic-c1024"]["admissible"])
+            # as recorded (drm-vram): admissible since the exporter pass attributes the workers
+            self.assertTrue(recorded["windows"]["agentic-c1024"]["admissible"])
             self.assertNotIn("attribution", recorded)
             placed = self.g.rejudge_point(point, attribution="placement")
             window = placed["windows"]["agentic-c1024"]
