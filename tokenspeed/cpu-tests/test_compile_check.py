@@ -970,7 +970,17 @@ def test_mxfp8_large_needs_mnk_and_a_three_int_config(tmp_path, capsys):
                   "--fp32-scales"])
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "600,5120,8192"])
-    assert pcc.CONFIG_INTS == {"mxfp8_decode": 8, "mxfp8_large": 3}
+    assert pcc.CONFIG_INTS == {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
+
+
+def test_a_kernel_is_refused_on_a_tree_without_its_file(tmp_path):
+    """compile_kernel refuses a TREE_FILES kernel on a tree without its source file, naming the file, before
+    importing anything of the tree (an installed TokenSpeed elsewhere on sys.path does not stand in)."""
+    for kernel, (path, _) in pcc.TREE_FILES.items():
+        assert kernel in pcc.KERNELS
+        with pytest.raises(SystemExit) as refused:
+            pcc.compile_kernel(tmp_path, kernel, mnk=(450, 1024, 4096))
+        assert f"compile_check.py compile --kernel {kernel} needs a TokenSpeed with {path}" in str(refused.value)
 
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its MXFP8 "
@@ -1002,3 +1012,66 @@ def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " config=128,128,1 waves=2x4 scale_mode=async grid=200 reduce=False " in done.stdout
     assert "mfma_op=v_mfma_scale_f32_16x16x128_f8f6f4" in done.stdout
+
+
+def test_gemm_options_apply_to_their_kernels_only(tmp_path):
+    """--mnk to the three MXFP8 GEMMs (required there), --config to each at its CONFIG_INTS length, --groups and
+    --quant-out to mxfp8_grouped."""
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["mxfp8_grouped"], ["mxfp8_grouped", "--mnk", "450,1024"],
+                 ["mxfp8_grouped", "--mnk", "450,1024,4096", "--config", "128,128,1"],
+                 ["mxfp8_large", "--mnk", "450,8192,4096", "--config", "128,128,128,1,4,4,1,8"],
+                 ["mxfp8_decode", "--mnk", "6,5120,4096", "--groups", "8"],
+                 ["mxfp8_large", "--mnk", "450,8192,4096", "--quant-out"],
+                 ["mxfp8_grouped", "--mnk", "450,1024,4096", "--groups", "0"],
+                 ["stage2", "--groups", "8"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+
+
+def test_grouped_options_reach_the_compile(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake_compile(ts_src, kernel, profile, mnk, config, *args, **kwargs):
+        seen.update(kernel=kernel, mnk=mnk, config=config, **kwargs)
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_grouped", "--mnk", "450,1024,4096",
+              "--quant-out", "--config", "128,128,128,1,4,4,1,8"])
+    assert seen == {"kernel": "mxfp8_grouped", "mnk": (450, 1024, 4096), "config": (128, 128, 128, 1, 4, 4, 1, 8),
+                    "grouped": {"groups": 8, "quant_out": True}}
+    seen.clear()
+    pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_large", "--mnk", "22408,8192,4096"])
+    assert seen == {"kernel": "mxfp8_large", "mnk": (22408, 8192, 4096), "config": None}
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its grouped "
+                    "MXFP8 GEMM")
+@pytest.mark.parametrize("rows,quant,path", [(450, True, "decode"), (22408, False, "large_tile")])
+def test_grouped_mxfp8_compiles_on_the_tree_given(tmp_path, rows, quant, path):
+    """mxfp8_grouped (and mxfp8_large, the large-tile kernel it uses above 1,024 rows) on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree with gemm/mxfp8/grouped.py compiles the decode
+    path with its quantizing epilogue and the large-tile path without spills; a tree without it is refused with the
+    reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    mxfp8 = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8"
+    assert (mxfp8 / "mm.py").is_file(), f"COMPILE_CHECK_TS_SRC={tree} has no {mxfp8.relative_to(tree)}/mm.py"
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    run = lambda *argv: subprocess.run(  # noqa: E731
+        [str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src", str(tree), *argv],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+        capture_output=True, text=True)
+    plain = run("--kernel", "mxfp8_large", "--mnk", f"{rows},8192,4096")
+    assert plain.returncode == 0, plain.stderr[-2000:]
+    assert " vgpr_spill=0 " in plain.stdout and " grid=" in plain.stdout
+    done = run("--kernel", "mxfp8_grouped", "--mnk", f"{rows},1024,4096", *(["--quant-out"] if quant else []),
+               "--asm-out", str(tmp_path / "grouped.s"))
+    if not (mxfp8 / "grouped.py").is_file():
+        assert done.returncode == 1, done.stderr[-2000:]
+        assert "compile_check.py compile --kernel mxfp8_grouped needs a TokenSpeed with" in done.stderr
+        pytest.skip(f"{tree} has no grouped MXFP8 GEMM: the tool refused mxfp8_grouped")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert f" path={path} " in done.stdout and " vgpr_spill=0 " in done.stdout
+    assert f" quant_out={quant} " in done.stdout
+    asm = (tmp_path / "grouped.s").read_text()
+    assert ("v_cvt_scalef32_pk_fp8_f32" in asm) == quant
