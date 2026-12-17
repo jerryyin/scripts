@@ -83,6 +83,11 @@ def test_cli_markdown_json_and_no_match() -> None:
 # host-sample and host-window (board/gpu-job.sh GPU_JOB_HOST_CPU_EVERY_S) on a fake /proc built per test: a job tree
 # (root 100 -> rank dp0 200 with two threads, rank dp1 300 with one) and two other processes (400 busy, 500 idle),
 # the host nodes of fixtures/numa/sys (0: 0-63,128-191; 1: 64-127,192-255), CPUs 0 and 64 in /proc/stat.
+# fixtures/numa/host-cpu-format1.jsonl is the same three samples as format 1 wrote them (the toolkit at fdd727b7, the
+# sampler r1-hours' hours of dsv41-mi355-dep8-token-time ran: 8c6bdf33), so host-window reads both formats alike.
+
+JOB_ENV = "GPU_JOB_HOST_CPU_JOB=tok-1"
+
 
 def _stat_line(pid, comm, ppid, ticks, start, cpu):
     rest = ["S", ppid, ppid, 0, 0, 0, 0, 0, 0, 0, 0, ticks, 0, 0, 0, 20, 0, 1, 0, start] + [0] * 16 + [cpu]
@@ -90,17 +95,18 @@ def _stat_line(pid, comm, ppid, ticks, start, cpu):
 
 
 def _fake_proc(root, cpu_ticks, procs):
-    """procs: {pid: (comm, ppid, cmdline, {tid: (comm, ticks, cpu, Cpus_allowed_list)})}; a process's ticks are its
-    threads' sum."""
+    """procs: {pid: (comm, ppid, cmdline, {tid: (comm, ticks, cpu, Cpus_allowed_list)}[, environ dict])}; a
+    process's ticks are its threads' sum."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "stat").write_text("cpu  {0} 0 0 {1} 0 0 0 0 0 0\ncpu0 {0} 0 0 0 0 0 0 0 0 0\ncpu64 0 0 0 {1} 0 0 0 0 0 0\n"
                                .format(*cpu_ticks))
     (root / "loadavg").write_text("1.00 2.00 3.00 2/900 999\n")
-    for pid, (comm, ppid, cmd, threads) in procs.items():
+    for pid, (comm, ppid, cmd, threads, *env) in procs.items():
         d = root / str(pid)
         (d / "task").mkdir(parents=True, exist_ok=True)
         (d / "stat").write_text(_stat_line(pid, comm, ppid, sum(t[1] for t in threads.values()), 7, 0))
-        (d / "cmdline").write_text(cmd.replace(" ", "\0"))
+        (d / "cmdline").write_text(cmd.replace(" ", "\0") + "\0")
+        (d / "environ").write_text("".join(f"{k}={v}\0" for k, v in (env[0] if env else {"PATH": "/bin"}).items()))
         for tid, (tcomm, ticks, cpu, allowed) in threads.items():
             (d / "task" / str(tid)).mkdir(exist_ok=True)
             (d / "task" / str(tid) / "stat").write_text(_stat_line(tid, tcomm, ppid, ticks, 7 + tid, cpu))
@@ -117,34 +123,48 @@ def _job(dp0_main, dp0_fwd, dp0_fwd_cpu, other):
             500: ("sshd", 1, "sshd", {500: ("sshd", 3, 0, "0-255")})}
 
 
-def _samples(tmp_path):
+def _samples(tmp_path, job_env=None):
+    """(header, every line in written order, the sample lines) of three samples 10 s apart."""
     proc = tmp_path / "proc"
-    s = numa_placement.HostSampler(100, str(proc), SYS, top=1, clk_tck=100, self_pid=999999)
-    out = []
+    s = numa_placement.HostSampler(100, str(proc), SYS, top=1, clk_tck=100, self_pid=999999, job_env=job_env)
+    lines, out = [], []
     # (dp0 main, dp0 forward, its CPU, other) ticks: 10 s apart, dp0's forward thread moves node 0 -> 1 -> 1
     steps = [((1000, 9000), (100, 100, 0, 1000)), ((3000, 10000), (300, 600, 70, 1400)),
              ((5000, 11000), (400, 1100, 64, 1400))]
     for i, (cpu_ticks, job) in enumerate(steps):
         _fake_proc(proc, cpu_ticks, _job(*job))
         out.append(s.sample(now_utc=f"2026-12-16T19:00:{10 * i:02d}.000000Z", mono=10.0 * i))
+        lines += s.drain() + [out[-1]]
     head = s.header(SYS, environ={"HIP_VISIBLE_DEVICES": "2,0"})
-    return head, out
+    return head, [head] + lines, out
 
 
 def test_host_sample_splits_job_tree_from_other_processes(tmp_path) -> None:
-    head, (s0, s1, s2) = _samples(tmp_path)
+    head, lines, (s0, s1, s2) = _samples(tmp_path)
+    assert head["format"] == 2 and all(r["format"] == 2 for r in (s0, s1, s2))
     assert s0["dt"] is None and s0["others"]["cpu_s"] is None and s0["job"]["cpu_s"] is None
-    assert [p["pid"] for p in s1["job"]["procs"]] == [100, 200, 300]
-    assert s1["others"] == {"n": 2, "cpu_s": 4.0, "top": [[400, s1["others"]["top"][0][1], "python3",
-                                                           "python3 other.py", 4.0]], "rest_n": 0, "rest_cpu_s": 0}
+    assert [p[0] for p in s1["job"]["procs"]] == [100, 200, 300]
+    assert s1["others"] == {"n": 2, "cpu_s": 4.0, "top": [[400, 4.0]], "rest_n": 0, "rest_cpu_s": 0}
+    # the table: every process once, full argv, the job's claim at first sight; each job thread's name once
+    procs = {r["pid"]: r for r in lines if r["kind"] == "proc"}
+    assert len([r for r in lines if r["kind"] == "proc"]) == 5 and procs[400]["argv"] == ["python3", "other.py"]
+    assert [procs[p]["job"] for p in (100, 200, 300, 400, 500)] == ["root", "tree", "tree", None, None]
+    assert (procs[200]["start"], procs[200]["ppid"], procs[200]["comm"]) == (7, 100, "tokenspeed::sch")
+    threads = [(r["pid"], r["tid"], r["comm"]) for r in lines if r["kind"] == "thread"]
+    assert threads == [(100, 100, "bash"), (200, 200, "tokenspeed::sch"), (200, 201, "ts-forward"),
+                       (300, 300, "tokenspeed::sch")]
+    aff = [r["cpus"] for r in lines if r["kind"] == "aff"]
+    assert aff == ["0-255", "0-63,128-191", "64-127,192-255"]
+    # the first sample writes every thread (a baseline); later ones only a thread that ran or moved
+    assert sum(len(p[2]) for p in s0["job"]["procs"]) == 4
     dp0 = s1["job"]["procs"][1]
-    assert dp0["cpu_s"] == 7.0 and dp0["cmd"] == "tokenspeed::scheduler_dp0_tp0"
-    assert [[t[0], t[1], s1["aff"][t[2]], t[3], t[4], t[5]] for t in dp0["threads"]] == [
-        [200, "tokenspeed::sch", "0-63,128-191", 0, 0, 2.0], [201, "ts-forward", "0-255", 70, 1, 5.0]]
+    assert dp0[:2] == [200, 7.0] and dp0[2] == [[200, 1, 0, 0, 2.0], [201, 0, 70, 1, 5.0]]
+    assert s1["job"]["procs"][0] == [100, 0.0, []] and s1["job"]["procs"][2] == [300, 0.0, []]
     assert s1["cpu"][0] == 3000 and s1["node_cpu"] == {"0": [3000, 0, 0, 0, 0, 0, 0, 0],
                                                        "1": [0, 0, 0, 10000, 0, 0, 0, 0]}
     assert s2["others"]["cpu_s"] == 0 and s2["others"]["top"] == []
     assert head["visible_devices"] == "2,0" and [g["ordinal"] for g in head["gpus"]] == [0, 1, 2]
+    assert head["job_env"] is None and s1["self_cpu_s"] >= 0
 
 
 def test_host_sample_new_and_exited_processes(tmp_path) -> None:
@@ -152,20 +172,56 @@ def test_host_sample_new_and_exited_processes(tmp_path) -> None:
     s = numa_placement.HostSampler(100, str(proc), SYS, clk_tck=100, self_pid=999999)
     _fake_proc(proc, (0, 0), _job(100, 100, 0, 1000))
     s.sample(now_utc="2026-12-16T19:00:00Z", mono=0.0)
+    s.drain()
     import shutil
     shutil.rmtree(proc / "400")  # exits
+    shutil.rmtree(proc / "200" / "task" / "201")  # a thread exits
     _fake_proc(proc, (0, 0), {600: ("late", 200, "late child", {600: ("late", 30, 64, "0-255")})})  # appears
     r = s.sample(now_utc="2026-12-16T19:00:05Z", mono=5.0)
+    table = s.drain()
     assert r["others"]["n"] == 1 and r["others"]["cpu_s"] == 0
-    late = [p for p in r["job"]["procs"] if p["pid"] == 600]
-    assert late and late[0]["cpu_s"] == 0.3  # a new process counts all its time
+    late = [p for p in r["job"]["procs"] if p[0] == 600]
+    assert late and late[0][1] == 0.3 and late[0][2] == [[600, 0, 64, 1, 0.3]]  # a new process counts all its time
+    assert [p for p in r["job"]["procs"] if p[0] == 200][0][3:] == [[201]]  # the exited thread, by tid
+    assert [(t["kind"], t["pid"]) for t in table] == [("proc", 600), ("thread", 600)]
+    assert table[0]["argv"] == ["late", "child"] and table[0]["job"] == "tree"
 
 
-def test_host_window_loads_and_placement(tmp_path) -> None:
-    head, samples = _samples(tmp_path)
-    rec = tmp_path / "rec"
-    rec.mkdir()
-    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in [head] + samples) + '{"kind": "sam')
+def test_host_sample_job_by_environment_and_reparented(tmp_path) -> None:
+    """JOB_RULE: a detached process carrying the job's token (the admission sampler: its own session, parent gone,
+    reparented to 1) and its children are the job's; another job's token is not; a process seen in the tree stays the
+    job's once reparented."""
+    proc = tmp_path / "proc"
+    s = numa_placement.HostSampler(100, str(proc), SYS, clk_tck=100, self_pid=999999, job_env=JOB_ENV)
+    procs = _job(100, 100, 0, 1000)
+    procs[700] = ("python3", 1, "/usr/bin/python3 gpu_admission.py window run", {700: ("python3", 10, 0, "0-255")},
+                  {"GPU_JOB_HOST_CPU_JOB": "outer-0,tok-1"})
+    procs[710] = ("sleep", 700, "sleep 1", {710: ("sleep", 1, 0, "0-255")}, {})
+    procs[720] = ("python3", 1, "python3 theirs.py", {720: ("python3", 10, 0, "0-255")},
+                  {"GPU_JOB_HOST_CPU_JOB": "tok-10"})
+    procs[730] = ("aiperf", 200, "aiperf worker", {730: ("aiperf", 10, 0, "0-255")}, {})
+    _fake_proc(proc, (0, 0), procs)
+    s.sample(now_utc="2026-12-16T19:00:00Z", mono=0.0)
+    table = {r["pid"]: r for r in s.drain() if r["kind"] == "proc"}
+    assert [table[p]["job"] for p in (700, 710, 720, 730)] == ["env", "tree", None, "tree"]
+    procs[730] = ("aiperf", 1, "aiperf worker", {730: ("aiperf", 60, 0, "0-255")}, {})  # its parent gone: reparented
+    procs[700] = procs[700][:3] + ({700: ("python3", 60, 0, "0-255")},) + procs[700][4:]
+    procs[720] = procs[720][:3] + ({720: ("python3", 210, 0, "0-255")},) + procs[720][4:]
+    _fake_proc(proc, (0, 0), procs)
+    r = s.sample(now_utc="2026-12-16T19:00:05Z", mono=5.0)
+    job = {p[0]: p[1] for p in r["job"]["procs"]}
+    assert set(job) == {100, 200, 300, 700, 710, 730} and (job[700], job[730]) == (0.5, 0.5)
+    assert r["others"]["top"] == [[720, 2.0]] and r["others"]["n"] == 3
+    assert s.header(SYS, environ={})["job_env"] == JOB_ENV
+    try:
+        numa_placement.HostSampler(100, str(proc), SYS, job_env="NAME")
+    except ValueError as e:
+        assert "NAME=TOKEN" in str(e)
+    else:
+        raise AssertionError("--job-env without a token accepted")
+
+
+def _check_window(rec):
     r = numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
     assert (r["samples"], r["seconds"], r["cpus"]) == (2, 20.0, 256)
     # host busy: 20 s then 20 s of jiffies over 10 s -> 2 cores; job 2+5+0 and 1+5 s; others 2 - job
@@ -174,13 +230,15 @@ def test_host_window_loads_and_placement(tmp_path) -> None:
     assert r["other_busy_cores"] == {"mean": 1.35, "p90": 1.4, "max": 1.4}
     assert r["other_visible_busy_cores"] == {"mean": 0.2, "p90": 0.4, "max": 0.4}
     assert r["top_others"][0]["comm"] == "python3" and r["top_others"][0]["cpu_s"] == 4.0
+    assert r["top_others"][0]["cmd"] == "python3 other.py" and r["top_others"][0]["pids"] == [400]
     dp0, dp1 = r["ranks"]
     # rank 0 takes visible GPU 2 (node 1 in the fixture): its main thread on node 0, its forward thread on node 1
     assert (dp0["rank"], dp0["gpu"], dp0["gpu_numa_node"], dp0["busy_thread_s"]) == (0, 2, 1, 13.0)
     assert dp0["busy_s_by_node"] == {"0": 3.0, "1": 10.0} and dp0["local_share"] == round(10 / 13, 4)
-    assert dp0["cpus_ran_on"] == "0,64,70" and dp0["numa_migrations"] == 1
+    assert dp0["cpus_ran_on"] == "0,64,70" and dp0["numa_migrations"] == 1 and dp0["threads"] == 2
     assert dp0["affinity"] == ["0-255", "0-63,128-191"]
     assert (dp1["gpu"], dp1["gpu_numa_node"], dp1["busy_thread_s"], dp1["local_share"]) == (0, 0, 0.0, None)
+    assert dp1["threads"] == 1 and dp1["affinity"] == ["64-127,192-255"]
     assert [(g["gpu"], g["ranks"]) for g in r["gpus"]] == [(0, [1]), (2, [0])]
     tool = [sys.executable, str(HERE / "numa_placement.py")]
     out = subprocess.run(tool + ["host-window", str(rec), "--window", "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z"],
@@ -189,3 +247,24 @@ def test_host_window_loads_and_placement(tmp_path) -> None:
     empty = subprocess.run(tool + ["host-window", str(rec), "--window", "2026-12-17T00:00:00Z", "2026-12-17T01:00:00Z"],
                            capture_output=True, text=True)
     assert empty.returncode == 1 and "no sample in the window" in empty.stderr
+    return out
+
+
+def test_host_window_loads_and_placement(tmp_path) -> None:
+    head, lines, _ = _samples(tmp_path)
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines) + '{"kind": "sam')
+    _check_window(rec)
+
+
+def test_host_window_reads_format_1(tmp_path) -> None:
+    """A format 1 record (toolkit 6034db88 through fdd727b7, as r1-hours recorded): the same window, the same
+    numbers and the same Markdown as format 2's record of the same samples (but the sampler's own CPU time, the
+    first line, which this run measures)."""
+    old = _check_window(TREE / "host-cpu-format1.jsonl")
+    assert old.splitlines()[0].endswith("; sampler 0.0 CPU s per sample")
+    head, lines, _ = _samples(tmp_path)
+    rec = tmp_path / "host-cpu.jsonl"
+    rec.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    assert _check_window(rec).splitlines()[1:] == old.splitlines()[1:]

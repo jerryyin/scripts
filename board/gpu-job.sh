@@ -31,14 +31,18 @@
 #                        `gpu-lease status`: the other jobs on the host (ours and other tenants') and the host
 #                        memory they leave, over the whole job, not only at its ends
 #   host-cpu.jsonl       with GPU_JOB_HOST_CPU_EVERY_S=N (default 0: off, and no file), every N s while the command
-#                        runs one JSON line from profiling/numa_placement.py host-sample (its header has the format):
-#                        the UTC time, /proc/stat's aggregate and per-NUMA-node CPU counters, /proc/loadavg, every
-#                        process outside the command's process tree with its CPU seconds since the previous sample
-#                        (the top GPU_JOB_HOST_CPU_TOP, default 50, by pid, user, comm and command line; the rest
-#                        summed), and every process of the command's tree (server ranks, schedulers, the client) with
-#                        each thread's CPU affinity, the CPU it last ran on and that CPU's NUMA node, and its CPU
-#                        seconds since the previous sample; plus the sampler's own CPU time per sample. Read a
-#                        window of it with `profiling/numa_placement.py host-window <record-dir> --window START END`.
+#                        runs a sample from profiling/numa_placement.py host-sample (its header has the format,
+#                        FORMAT_RULE): the UTC time, /proc/stat's aggregate and per-NUMA-node CPU counters,
+#                        /proc/loadavg, every process not the job's with its CPU seconds since the previous sample
+#                        (the top GPU_JOB_HOST_CPU_TOP, default 50, by pid; the rest summed), and every process of the
+#                        job (the command's tree, server ranks, schedulers and the client, plus the processes that
+#                        inherited GPU_JOB_HOST_CPU_JOB, which this script then exports, e.g. the admission sampler
+#                        that detached from the tree; JOB_RULE) with each thread that ran or moved: its CPU affinity,
+#                        the CPU it last ran on and that CPU's NUMA node, and its CPU seconds since the previous
+#                        sample; plus the sampler's own CPU time per sample. Each process's full command line (and
+#                        each job thread's name, each affinity list) is written once, in a table line before the
+#                        first sample naming it. Read a window of it with
+#                        `profiling/numa_placement.py host-window <record-dir> --window START END` (either format).
 #                        GPU_JOB_PYTHON (default python3) runs the sampler; GPU_JOB_PROC and GPU_JOB_SYS (default
 #                        /proc and /sys) are the trees it reads; its errors go to host-cpu.err (removed when empty).
 #                        A command that ends within the sampler's start (about 0.1 s) leaves no host-cpu.jsonl
@@ -174,6 +178,14 @@ fi
   [ "$rocr_visible" = 1 ] && echo "ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES (GPU_JOB_ROCR_VISIBLE=1, HIP_VISIBLE_DEVICES unset)"
   echo "cwd $(pwd)"; printf 'argv'; printf ' %q' "$@"; echo; } > "$rec/settings.txt"
 
+host_cpu_job=
+if [ "$host_cpu_every" -gt 0 ]; then
+    # The job's token (numa_placement.py JOB_RULE): the command, its detached processes (gpu_admission.py's window
+    # sampler, reparented to PID 1) and the lease poller inherit it, so the sampler books them to the job. Appended
+    # to an outer job's token, which then still finds them.
+    host_cpu_job="$$-$(date +%s%N)"
+    export GPU_JOB_HOST_CPU_JOB="${GPU_JOB_HOST_CPU_JOB:+$GPU_JOB_HOST_CPU_JOB,}$host_cpu_job"
+fi
 echo "start_utc $(stamp)" >> "$rec/times.txt"
 # The command runs in the background (stdin kept) so a signal reaches this script's trap at once; the
 # trap passes it on, and the loop waits until the command has really exited.
@@ -194,7 +206,7 @@ if [ "$host_cpu_every" -gt 0 ]; then
     # (no fork per sample), stopped below once the command has exited; it also ends by itself when the command does.
     "${GPU_JOB_PYTHON:-python3}" "$here/../profiling/numa_placement.py" host-sample --root-pid "$child" \
         --every "$host_cpu_every" --top "$host_cpu_top" --out "$rec/host-cpu.jsonl" \
-        --proc-root "${GPU_JOB_PROC:-/proc}" --sys-root "${GPU_JOB_SYS:-/sys}" \
+        --job-env "GPU_JOB_HOST_CPU_JOB=$host_cpu_job" --proc-root "${GPU_JOB_PROC:-/proc}" --sys-root "${GPU_JOB_SYS:-/sys}" \
         </dev/null >/dev/null 2>>"$rec/host-cpu.err" &
     sampler=$!
 fi

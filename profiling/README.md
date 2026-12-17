@@ -186,10 +186,18 @@ profiling/
   running processes' CPUs and pages are.
 - `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--gpu-map GPUS_JSON] [--json]`
   — reads the `host-cpu.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_HOST_CPU_EVERY_S=N` (its sampler is
-  `numa_placement.py host-sample`, started by gpu-job.sh, not by hand). Over the samples in the window: cores busy
-  (mean, p90, max of the per-sample values) for the host (`/proc/stat`), the job's process tree, the other processes
-  (host minus the job and the sampler: other tenants' processes outside this PID namespace included) and the other
-  processes visible here; the top other consumers by user and command; per server rank (a job process whose comm or
+  `numa_placement.py host-sample`, started by gpu-job.sh, not by hand), in either format: format 2
+  (`FORMAT_RULE`: each process's full argv, each job thread's name and each affinity list written once in a table
+  line, a sample naming processes by pid and listing only the job threads that ran or moved) or format 1 (toolkit
+  `6034db88` through `fdd727b7`, every process's command cut at 120 characters and every job thread in every
+  sample). The job is `JOB_RULE`'s: the command's tree, every process whose environment holds the job's
+  `GPU_JOB_HOST_CPU_JOB` token (a process that detached and was reparented, such as `gpu_admission.py window
+  start`'s sampler, and gpu-job.sh's lease poller), every process once booked to the job, and their descendants; a
+  format 1 record counted only the command's tree, so the admission sampler is among its other processes. Over the
+  samples in the window: cores busy (mean, p90, max of the per-sample values) for the host (`/proc/stat`), the job,
+  the other processes (host minus the job and the sampler: other tenants' processes outside this PID namespace
+  included) and the other processes visible here; the top other consumers by user and command (with their pids in
+  `--json`, whose full argv a format 2 record's proc lines hold); per server rank (a job process whose comm or
   cmdline matches `--rank-regex`, default `(?i)_dp(\d+)`: TokenSpeed's `scheduler_dp<N>_tp0`, vLLM's
   `EngineCore_DP<N>`; rank N drives the job's N-th visible GPU) its GPU and that GPU's NUMA node (the `gpus` rows the
   sampler recorded at start, or `--gpu-map`), busy thread seconds by node (a thread's CPU time in a sample booked to

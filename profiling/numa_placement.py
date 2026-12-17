@@ -18,23 +18,29 @@ rank processes are e.g. --cmdline-regex 'tokenspeed::scheduler' (or --pgid of th
 when nothing matches.
 
 host-sample (run by board/gpu-job.sh with GPU_JOB_HOST_CPU_EVERY_S=N, not by hand): every N s while --root-pid
-lives, one JSON line appended to --out (the job's host-cpu.jsonl): a header line first (kind "header": clk_tck, the
-host nodes' cpulists, the gpus mode's GPU rows, the job's HIP_VISIBLE_DEVICES or ROCR_VISIBLE_DEVICES, the sampler's
-pid), then per sample (kind "sample"): the UTC time, dt (s since the previous sample; null on the first, a baseline),
-/proc/loadavg, the /proc/stat aggregate cpu counters (jiffies) and each host node's sum of its CPUs' counters, the
-processes outside the job's tree (every process except --root-pid's descendants and the sampler: their count, their
-CPU seconds since the previous sample, the top --top by it with pid, user, comm, cmdline and CPU s, the rest
-summed), every process of the job's tree (pid, ppid, pgid, comm, cmdline, CPU s since the previous sample) with each
-thread as [tid, comm, index into the sample's "aff" affinity lists (sched_getaffinity), the CPU it last ran on
+lives, lines appended to --out (the job's host-cpu.jsonl) in FORMAT_RULE's format 2: a header line first (kind
+"header": format, clk_tck, the host nodes' cpulists, the gpus mode's GPU rows, the job's HIP_VISIBLE_DEVICES or
+ROCR_VISIBLE_DEVICES, the sampler's pid, --job-env), then per sample the table lines not written before (each
+process once with its full argv, each job thread's name, each affinity list) and the sample (kind "sample"): the
+UTC time, dt (s since the previous sample; null on the first, a baseline), /proc/loadavg, the /proc/stat aggregate
+cpu counters (jiffies) and each host node's sum of its CPUs' counters, the other processes (every process but the
+job's, JOB_RULE, and the sampler: their count, their CPU seconds since the previous sample, the top --top by it as
+pid and CPU s, the rest summed), every process of the job (pid, CPU s since the previous sample) with the rows of
+its threads that ran or moved: [tid, index into the "aff" table (sched_getaffinity), the CPU it last ran on
 (/proc/PID/task/TID/stat field 39), that CPU's host node, CPU s since the previous sample], and the sampler's own
-CPU seconds (self_cpu_s) and wall seconds (sample_s) for the sample. A process or thread new since the previous
-sample counts all its CPU time; one that exits between samples is skipped (its time stays in the host counters).
+CPU seconds (self_cpu_s) and wall seconds (sample_s) for the sample. A process or thread
+new since the previous sample counts all its CPU time; one that exits between samples is skipped (its time stays in
+the host counters). --job-env NAME=TOKEN: board/gpu-job.sh exports NAME=TOKEN (appended to an outer job's value)
+to the command and its lease poller, so a process that left the command's tree (detached and reparented) is still
+the job's (JOB_RULE).
 
 host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE] [--json]: from that record (RECORD_DIR's
-host-cpu.jsonl, or the file itself) the samples whose time falls in the window: the host's busy cores (/proc/stat),
-the job's, and the other processes' (host minus the job's tree and the sampler; and the visible other processes'
-sum) as mean, p90 and max of the per-sample cores busy; the top other consumers by user and command (CPU s and mean
-cores over the window); and per server rank (a job process whose comm or cmdline matches --rank-regex, default
+host-cpu.jsonl, or the file itself; format 2, or format 1 as toolkit 6034db88 through fdd727b7 wrote it) the samples
+whose time falls in the window: the host's busy cores (/proc/stat),
+the job's, and the other processes' (host minus the job and the sampler; and the visible other processes'
+sum) as mean, p90 and max of the per-sample cores busy; the top other consumers by user and command (the first 60
+characters; CPU s, mean cores over the window and, in --json, their pids, whose full argv a format 2 record's proc
+lines hold); and per server rank (a job process whose comm or cmdline matches --rank-regex, default
 "(?i)_dp(\\d+)": TokenSpeed's scheduler_dp<N>_tp0, vLLM's EngineCore_DP<N>; its group is the rank, which takes the
 job's visible GPU at that index, else that ordinal) its GPU and the GPU's NUMA node (the header's gpus rows, or
 --gpu-map a `gpus --json` record), its busy thread seconds, the share on that node (each thread's CPU time in a
@@ -282,21 +288,65 @@ def proc_cpu_counters(proc_root):
     return agg, per
 
 
+FORMAT = 2  # host-sample's record format (FORMAT_RULE); host-window also reads format 1, the lines without "format"
+FORMAT_RULE = (
+    "format 2: a header line (kind header, format 2), then per sample the table lines it needs that were not written "
+    "before and the sample line. Table lines are written once: kind proc per process (pid, start time in clock ticks "
+    "since boot, ppid, pgid, sid, user, comm, the full argv, and job: root, tree or env when the job claimed it at "
+    "first sight, else null), kind thread per job thread (pid, tid, start, comm; again when its comm changes) and kind "
+    "aff per affinity list (i, cpus). A sample names processes by pid (a pid's latest proc line): others' top rows "
+    "[pid, CPU s]; job processes [pid, CPU s, thread rows, gone tids (only when some exited)], a thread row "
+    "[tid, aff i, last CPU, its node, CPU s] written when the thread is new, ran a tick, moved CPU or changed "
+    "affinity; a live thread left out ran no tick and kept its last row. Format 1 (toolkit 6034db88 through "
+    "fdd727b7) repeated each process's command (cut at 120 characters) and every thread's full row in every sample.")
+JOB_RULE = (
+    "the job's processes are --root-pid's descendants, every process whose environment holds --job-env NAME=TOKEN "
+    "(TOKEN one of NAME's comma-separated values; read once per process), every process once booked to the job (it "
+    "stays the job's while it lives, reparented or not), and all their descendants; minus the sampler. A detached "
+    "process (gpu_admission.py window start's sampler: start_new_session, its parent gone, reparented to PID 1) "
+    "carries the environment gpu-job.sh exported, so it is the job's, not another process")
+
+
+def _job_env_match(environ_bytes, name, token):
+    """True when NUL-separated ENVIRON_BYTES holds NAME=V with TOKEN one of V's comma-separated values."""
+    prefix = name.encode() + b"="
+    for item in (environ_bytes or b"").split(b"\0"):
+        if item.startswith(prefix):
+            return token.encode() in item[len(prefix):].split(b",")
+    return False
+
+
 class HostSampler:
     """The host-sample mode's state between samples (module docstring). The paths are parameters so a test runs it
     over a fake tree; affinity is read by sched_getaffinity on the live host and from the thread's status
-    Cpus_allowed_list under any other proc root."""
+    Cpus_allowed_list under any other proc root. sample() returns the sample line; drain() then returns the table
+    lines (kind proc, thread, aff) the sample refers to that were not written before, to be written ahead of it."""
 
-    def __init__(self, root_pid, proc_root="/proc", sys_root="/sys", top=50, clk_tck=None, self_pid=None):
+    def __init__(self, root_pid, proc_root="/proc", sys_root="/sys", top=50, clk_tck=None, self_pid=None,
+                 job_env=None):
         self.root_pid, self.proc, self.top = root_pid, Path(proc_root), top
         self.live = os.path.realpath(proc_root) == "/proc"
         self.clk = clk_tck or os.sysconf("SC_CLK_TCK")
         self.self_pid = os.getpid() if self_pid is None else self_pid
+        self.job_env = None
+        if job_env:
+            name, sep, token = job_env.partition("=")
+            if not (name and sep and token) or "," in token:
+                raise ValueError(f"--job-env takes NAME=TOKEN (a token without a comma), got {job_env!r}")
+            self.job_env = (name, token)
         self.nodes = host_nodes(sys_root)
         self.cpu_node = {c: n for n, text in self.nodes.items() for c in parse_cpulist(text)}
-        self.prev_proc, self.prev_thread, self.cmd_cache, self.users = {}, {}, {}, {}
+        self.prev_proc, self.prev_thread, self.users = {}, {}, {}
         self.prev_t = None
-        self.prev_self = None
+        self.seen = {}  # (pid, starttime) -> how the job claimed it at first sight ("root", "env") or None
+        self.job_keys = set()  # (pid, starttime) booked to the job once: stays the job's while it lives
+        self.thread_rows = {}  # (tid, starttime) -> [aff index, cpu, comm] last written
+        self.aff_index, self.cpus_text = {}, {}
+        self.pending = []
+
+    def drain(self):
+        out, self.pending = self.pending, []
+        return out
 
     def _user(self, uid):
         if uid not in self.users:
@@ -307,19 +357,45 @@ class HostSampler:
                 self.users[uid] = str(uid)
         return self.users[uid]
 
-    def _cmd(self, key, pid):
-        if key not in self.cmd_cache:
-            self.cmd_cache[key] = ((_read_bytes(self.proc / str(pid) / "cmdline") or "").replace("\0", " ")
-                                   .strip()[:120])
-        return self.cmd_cache[key]
-
     def _affinity(self, pid, tid):
         if self.live:
             try:
-                return format_cpulist(os.sched_getaffinity(tid))
+                cpus = frozenset(os.sched_getaffinity(tid))
             except OSError:
                 return None
+            if cpus not in self.cpus_text:  # formatting a 256-CPU set was half a sample's CPU time
+                self.cpus_text[cpus] = format_cpulist(cpus)
+            return self.cpus_text[cpus]
         return _status(self.proc / str(pid) / "task" / str(tid) / "status").get("Cpus_allowed_list")
+
+    def _aff(self, text):
+        if text not in self.aff_index:
+            self.aff_index[text] = len(self.aff_index)
+            self.pending.append({"kind": "aff", "i": self.aff_index[text], "cpus": text})
+        return self.aff_index[text]
+
+    def _claim(self, pid, in_tree):
+        """How the job claims a process at first sight (JOB_RULE): "root", "env" (its environment holds --job-env) or
+        None (in the job only as a descendant, or not)."""
+        if pid == self.root_pid:
+            return "root"
+        if in_tree or not self.job_env:
+            return None
+        try:
+            with open(self.proc / str(pid) / "environ", "rb") as fh:
+                env = fh.read()
+        except OSError:
+            return None
+        return "env" if _job_env_match(env, *self.job_env) else None
+
+    def _proc_line(self, pid, comm, f, uid, job):
+        """A process's table line, written once per (pid, start time): its full argv."""
+        raw = _read_bytes(self.proc / str(pid) / "cmdline") or ""
+        argv = raw.split("\0")
+        if argv and argv[-1] == "":
+            argv.pop()
+        self.pending.append({"kind": "proc", "pid": pid, "start": int(f[19]), "ppid": int(f[1]), "pgid": int(f[2]),
+                             "sid": int(f[3]), "user": self._user(uid), "comm": comm, "argv": argv, "job": job})
 
     def sample(self, now_utc=None, mono=None):
         t0 = time.monotonic()
@@ -342,16 +418,35 @@ class HostSampler:
         children = collections.defaultdict(list)
         for pid, (_, f, _) in procs.items():
             children[int(f[1])].append(pid)
-        tree, stack = set(), [self.root_pid] if self.root_pid in procs else []
-        while stack:
-            p = stack.pop()
-            if p not in tree:
-                tree.add(p)
-                stack.extend(children.get(p, ()))
+
+        def closure(roots):
+            out, stack = set(), [p for p in roots if p in procs]
+            while stack:
+                p = stack.pop()
+                if p not in out:
+                    out.add(p)
+                    stack.extend(children.get(p, ()))
+            return out
+
+        tree = closure([self.root_pid])
+        roots, new = set(tree), []
+        for pid, (comm, f, uid) in procs.items():
+            key = (pid, f[19])
+            if key not in self.seen:
+                self.seen[key] = self._claim(pid, pid in tree)
+                new.append(pid)
+            if self.seen[key] or key in self.job_keys:
+                roots.add(pid)
+        job_pids = closure(roots) - {self.self_pid}
+        for pid in new:
+            comm, f, uid = procs[pid]
+            self._proc_line(pid, comm, f, uid, self.seen[(pid, f[19])] or ("tree" if pid in job_pids else None))
         clk = float(self.clk)
         cur_proc, others, n_others = {}, [], 0
-        job = []
-        cur_thread, aff_index, affs = {}, {}, []
+        job, job_s = [], 0.0
+        cur_thread, prev_tids = {}, collections.defaultdict(list)
+        for tkey, (tpid, _) in self.prev_thread.items():
+            prev_tids[tpid].append(tkey)
         for pid, (comm, f, uid) in sorted(procs.items()):
             key = (pid, f[19])
             ticks = int(f[11]) + int(f[12])
@@ -359,37 +454,42 @@ class HostSampler:
             delta = None if first else (ticks - self.prev_proc.get(key, 0)) / clk
             if pid == self.self_pid:
                 continue
-            if pid not in tree:
+            if pid not in job_pids:
                 n_others += 1
                 if delta:
-                    others.append((delta, pid, uid, comm, key))
+                    others.append((delta, pid))
                 continue
-            threads = []
-            task = self.proc / str(pid) / "task"
+            self.job_keys.add(key)
+            rows = []
+            task = f"{self.proc}/{pid}/task"
             try:
                 tids = sorted(int(t.name) for t in os.scandir(task) if t.name.isdigit())
             except OSError:
                 tids = []
             for tid in tids:
-                ttext = _read_bytes(task / str(tid) / "stat")
+                ttext = _read_bytes(f"{task}/{tid}/stat")
                 if not ttext:
                     continue
                 tcomm, tf = _stat_fields(ttext)
                 tkey = (tid, tf[19])
                 tticks = int(tf[11]) + int(tf[12])
-                cur_thread[tkey] = tticks
+                cur_thread[tkey] = (pid, tticks)
                 cpu = int(tf[36]) if len(tf) > 36 else None
-                aff = self._affinity(pid, tid)
-                if aff not in aff_index:
-                    aff_index[aff] = len(affs)
-                    affs.append(aff)
-                tdelta = None if first else round((tticks - self.prev_thread.get(tkey, 0)) / clk, 2)
-                threads.append([tid, tcomm, aff_index[aff], cpu, self.cpu_node.get(cpu), tdelta])
-            job.append({"pid": pid, "ppid": int(f[1]), "pgid": int(f[2]), "comm": comm, "cmd": self._cmd(key, pid),
-                        "cpu_s": None if delta is None else round(delta, 2), "threads": threads})
+                ai = self._aff(self._affinity(pid, tid))
+                last = self.thread_rows.get(tkey)
+                if last is None or last[2] != tcomm:
+                    self.pending.append({"kind": "thread", "pid": pid, "tid": tid, "start": int(tf[19]), "comm": tcomm})
+                prev = self.prev_thread.get(tkey)
+                tdelta = None if first else round((tticks - (prev[1] if prev else 0)) / clk, 2)
+                if first or prev is None or tdelta or last is None or last[0] != ai or last[1] != cpu:
+                    rows.append([tid, ai, cpu, self.cpu_node.get(cpu), tdelta])
+                self.thread_rows[tkey] = [ai, cpu, tcomm]
+            gone = [tkey[0] for tkey in prev_tids.get(pid, ()) if tkey not in cur_thread]
+            cpu_s = None if delta is None else round(delta, 2)
+            job_s += cpu_s or 0.0
+            job.append([pid, cpu_s, rows] + ([sorted(gone)] if gone else []))
         others.sort(key=lambda o: -o[0])
-        top = [[pid, self._user(uid), comm, self._cmd(key, pid), round(dl, 2)]
-               for dl, pid, uid, comm, key in others[:self.top]]
+        top = [[pid, round(dl, 2)] for dl, pid in others[:self.top]]
         rest = others[self.top:]
         agg, per = proc_cpu_counters(self.proc)
         node_cpu = {}
@@ -400,16 +500,18 @@ class HostSampler:
                 for i, v in enumerate(vals):
                     acc[i] += v
         now_utc = now_utc or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        rec = {"kind": "sample", "utc": now_utc, "dt": None if first else round(mono - self.prev_t, 3),
+        rec = {"kind": "sample", "format": FORMAT, "utc": now_utc,
+               "dt": None if first else round(mono - self.prev_t, 3),
                "loadavg": (_read_bytes(self.proc / "loadavg") or "").strip(), "cpu": agg, "node_cpu": node_cpu,
                "others": {"n": n_others, "cpu_s": None if first else round(sum(o[0] for o in others), 2),
                           "top": [] if first else top, "rest_n": 0 if first else len(rest),
                           "rest_cpu_s": 0 if first else round(sum(o[0] for o in rest), 2)},
-               "job": {"n": len(job), "cpu_s": None if first else round(sum(p["cpu_s"] or 0 for p in job), 2),
-                       "procs": job}, "aff": affs}
+               "job": {"n": len(job), "cpu_s": None if first else round(job_s, 2), "procs": job}}
         self.prev_proc, self.prev_thread, self.prev_t = cur_proc, cur_thread, mono
-        live = {k for k in self.cmd_cache if k in cur_proc}
-        self.cmd_cache = {k: v for k, v in self.cmd_cache.items() if k in live}
+        live = set(cur_proc)
+        self.seen = {k: v for k, v in self.seen.items() if k in live}
+        self.job_keys &= live
+        self.thread_rows = {k: v for k, v in self.thread_rows.items() if k in cur_thread}
         c1 = os.times()
         rec["self_cpu_s"] = round((c1.user - c0.user) + (c1.system - c0.system), 4)
         rec["sample_s"] = round(time.monotonic() - t0, 4)
@@ -421,19 +523,21 @@ class HostSampler:
             g = gpus(sys_root, str(self.proc), environ)["gpus"]
         except Exception as e:  # noqa: BLE001  a host without KFD still gets its CPU record
             g = [{"error": repr(e)}]
-        return {"kind": "header", "utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+        return {"kind": "header", "format": FORMAT, "utc": datetime.datetime.now(datetime.timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%S.%fZ"), "clk_tck": self.clk, "root_pid": self.root_pid,
-                "sampler_pid": self.self_pid, "top": self.top, "nodes": {str(n): c for n, c in self.nodes.items()},
+                "sampler_pid": self.self_pid, "top": self.top, "job_env": "=".join(self.job_env) if self.job_env
+                else None, "nodes": {str(n): c for n, c in self.nodes.items()},
                 "gpus": g, "visible_devices": environ.get("HIP_VISIBLE_DEVICES") or environ.get("ROCR_VISIBLE_DEVICES")}
 
 
-def host_sample(root_pid, out, every, proc_root="/proc", sys_root="/sys", top=50):
+def host_sample(root_pid, out, every, proc_root="/proc", sys_root="/sys", top=50, job_env=None):
     """The host-sample mode's loop: header, then a sample every `every` s while root_pid lives; ends on TERM."""
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
-    s = HostSampler(root_pid, proc_root, sys_root, top)
+    s = HostSampler(root_pid, proc_root, sys_root, top, job_env=job_env)
+    dump = lambda r: json.dumps(r, separators=(",", ":")) + "\n"  # noqa: E731
     with open(out, "a", encoding="utf-8") as f:
-        f.write(json.dumps(s.header(sys_root), separators=(",", ":")) + "\n")
+        f.write(dump(s.header(sys_root)))
         f.flush()
         nxt = time.monotonic()
         while not stop:
@@ -443,7 +547,8 @@ def host_sample(root_pid, out, every, proc_root="/proc", sys_root="/sys", top=50
                 break
             except PermissionError:
                 pass
-            f.write(json.dumps(s.sample(), separators=(",", ":")) + "\n")
+            rec = s.sample()
+            f.write("".join(dump(r) for r in s.drain() + [rec]))
             f.flush()
             nxt += every
             while not stop and time.monotonic() < nxt:
@@ -468,17 +573,71 @@ def _stats(values):
             "max": round(max(values), 3) if values else None}
 
 
+def _decode_format2(lines):
+    """Format 2 lines (FORMAT_RULE) -> (header, samples in format 1's shape): each sample's others' top rows and job
+    processes get their user, comm and command from the proc table and every live thread of a job process its row,
+    a thread the sample left out being the one last written with 0.0 CPU s; "aff" is the record's affinity table."""
+    header, samples = None, []
+    procs, tcomm, affs, state = {}, {}, [], {}
+    for r in lines:
+        kind = r.get("kind")
+        if kind == "header":
+            header = header or r
+        elif kind == "proc":
+            procs[r["pid"]] = r
+        elif kind == "thread":
+            tcomm[r["tid"]] = r["comm"]
+        elif kind == "aff":
+            while len(affs) <= r["i"]:
+                affs.append(None)
+            affs[r["i"]] = r["cpus"]
+        elif kind == "sample":
+            def info(pid):
+                p = procs.get(pid) or {}
+                return p, " ".join(p.get("argv") or []).strip()[:120]
+            top = []
+            for pid, cpu_s in r["others"]["top"]:
+                p, cmd = info(pid)
+                top.append([pid, p.get("user", ""), p.get("comm", ""), cmd, cpu_s])
+            job, live = [], {}
+            for row in r["job"]["procs"]:
+                pid, cpu_s, rows = row[0], row[1], row[2]
+                gone = row[3] if len(row) > 3 else []
+                threads = state.get(pid, {})
+                for tid in gone:
+                    threads.pop(tid, None)
+                for k in list(threads):  # a thread not written this sample ran no tick: its row at 0.0 CPU s
+                    t = threads[k]
+                    if t[5] != 0.0:
+                        threads[k] = t[:5] + [0.0]
+                for tid, ai, cpu, node, t_s in rows:
+                    threads[tid] = [tid, tcomm.get(tid, ""), ai, cpu, node, t_s]
+                live[pid] = threads
+                p, cmd = info(pid)
+                job.append({"pid": pid, "ppid": p.get("ppid"), "pgid": p.get("pgid"), "comm": p.get("comm", ""),
+                            "cmd": cmd, "cpu_s": cpu_s, "threads": [threads[k] for k in sorted(threads)]})
+            state = live
+            s = dict(r, others=dict(r["others"], top=top), job=dict(r["job"], procs=job), aff=list(affs))
+            samples.append(s)
+    return header or {}, samples
+
+
 def load_host_record(path):
+    """A host-cpu.jsonl (or its record directory) of either format -> (header, samples in format 1's shape)."""
     p = Path(path)
     p = p / "host-cpu.jsonl" if p.is_dir() else p
-    header, samples = None, []
+    lines = []
     for line in p.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
-            r = json.loads(line)
+            lines.append(json.loads(line))
         except json.JSONDecodeError:  # a line cut by the job's end
             continue
+    if any(r.get("format") == 2 or r.get("kind") in ("proc", "thread", "aff") for r in lines[:3]):
+        return _decode_format2(lines)
+    header, samples = None, []
+    for r in lines:
         if r.get("kind") == "header":
             header = header or r
         elif r.get("kind") == "sample":
@@ -502,6 +661,7 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
     busy = lambda v: sum(v) - v[3] - (v[4] if len(v) > 4 else 0)
     host_c, job_c, other_c, vis_c = [], [], [], []
     by_cmd = collections.defaultdict(float)
+    by_pids = collections.defaultdict(set)
     rx = re.compile(rank_regex)
     ranks = {}
     last_node = {}
@@ -516,6 +676,7 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
         vis_c.append((b["others"]["cpu_s"] or 0.0) / dt)
         for pid, user, comm, cmd, cpu_s in b["others"]["top"]:
             by_cmd[(user, comm, cmd[:60])] += cpu_s
+            by_pids[(user, comm, cmd[:60])].add(pid)
         by_cmd[("(rest)", "", "")] += b["others"].get("rest_cpu_s") or 0.0
         for p in a["job"]["procs"]:  # a thread's node at the window's first sample counts for its first move
             for th in p["threads"]:
@@ -577,7 +738,8 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None):
             "sampler_cpu_s_per_sample": (round(sum(b.get("self_cpu_s") or 0 for _, b in rows) / len(rows), 4)
                                          if rows else None),
             "top_others": [{"user": u, "comm": c, "cmd": cmd, "cpu_s": round(v, 2),
-                            "cores_mean": round(v / wall, 3) if wall else None}
+                            "cores_mean": round(v / wall, 3) if wall else None,
+                            "pids": sorted(by_pids.get((u, c, cmd), ()))}
                            for (u, c, cmd), v in top[:15] if v > 0],
             "ranks": out_ranks, "gpus": gpus_out}
 
@@ -650,6 +812,8 @@ def main(argv=None):
     p.add_argument("--top", type=int, default=50)
     p.add_argument("--sys-root", default="/sys")
     p.add_argument("--proc-root", default="/proc")
+    p.add_argument("--job-env", metavar="NAME=TOKEN",
+                   help="a process whose environment holds it is the job's (JOB_RULE)")
     p = sub.add_parser("host-window")
     p.add_argument("record")
     p.add_argument("--window", nargs=2, metavar=("START_UTC", "END_UTC"), required=True)
@@ -658,7 +822,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.mode == "host-sample":
-        return host_sample(a.root_pid, a.out, a.every, a.proc_root, a.sys_root, a.top)
+        return host_sample(a.root_pid, a.out, a.every, a.proc_root, a.sys_root, a.top, a.job_env)
     if a.mode == "host-window":
         gm = json.loads(Path(a.gpu_map).read_text()) if a.gpu_map else None
         r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm)
