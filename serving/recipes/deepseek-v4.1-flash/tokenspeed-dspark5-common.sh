@@ -222,8 +222,9 @@
 #                          largest bucket, which the server always adds; needs RECIPE_PREFILL_GRAPH=on
 #   Server-environment variants (no flag changes; the variable reaches every rank through the
 #   server's environment, and --print-argv reports it under "env"):
-#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default); on and capture-only are refused (exit 2, naming the
-#                          switch below): amd-tracking's on exported TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1
+#   RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM off (default); on and capture-only are refused (exit 2; on a layout
+#                          without Gluon Petit with amd-tracking's reason, on a Petit layout naming the switch
+#                          below): amd-tracking's on exported TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM=1
 #                          (TokenSpeed 2062980e3c35304535b9c69a2c95bccf174ddbd1 "perf(dsv4): opt-in shared expert
 #                          on the aux stream under Gluon Petit") and the port's capture-only also
 #                          TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY=1, but no file of the TokenSpeed this
@@ -233,8 +234,11 @@
 #                          Gluon Petit layer's shared expert onto the auxiliary stream in every forward, eager and
 #                          captured, and TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL (RECIPE_SHARED_EXPERT_SERIAL) is the
 #                          switch that changes it. Both variables stay in the unset list, so the server never
-#                          inherits them from a caller. Records that name petit_shared_expert_aux_stream=on (an
-#                          earlier run's variant_id) keep their meaning: the variable reached no code.
+#                          inherits them from a caller. The TokenSpeed commits of earlier campaigns' measured
+#                          *-sharedaux layouts (serving/config/kv-capacity, e.g. f6e1f5d2a72efbe67cdfe96c34462497f435ad74)
+#                          did read it: their records keep their meaning, and such a commit is served with the
+#                          toolkit at 440fbdfb79f78c1cdba95f7d90efcb17fbc44959 (or amd-tracking's recipe), which
+#                          still exports it.
 #   RECIPE_SHARED_EXPERT_SERIAL off (default) | on -> on exports TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL=1:
 #                          a Gluon Petit DeepSeek V4.1 MoE layer runs its shared expert on the main stream after
 #                          the routed experts, eager and captured, with no auxiliary-stream fork (TokenSpeed
@@ -1083,9 +1087,12 @@ recipe_apply_env_variant() {
   case "${aux}" in
     off) ;;
     on | capture-only)
-      recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: no TokenSpeed this recipe serves reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM or TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY (a Gluon Petit layer forks its shared expert onto the auxiliary stream in every forward by default); the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL: RECIPE_SHARED_EXPERT_SERIAL=on runs it serially after Petit, and leaving both unset keeps the forked default"
+      # amd-tracking's reason first on a layout without Gluon Petit (its records unchanged there)
+      [[ "${backend}" == gluon_petit ]] ||
+        recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: only the Gluon Petit MoE backend reads TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM; this recipe uses --moe-backend ${backend:-?}"
+      recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: the TokenSpeed this recipe serves reads neither TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM nor TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY (none at b6949c1e0b54c1a04f402c45fd9c7c79026463fe, bf318a512e192fc01d94d84e00ee84d13675e1ab or 4bd8be75700b1c6fe06ba5aa345dc5ec77434701: a Gluon Petit layer forks its shared expert onto the auxiliary stream in every forward); the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL: RECIPE_SHARED_EXPERT_SERIAL=on runs it serially after Petit, unset keeps the forked default. An earlier TokenSpeed that reads the variable (2062980e3c35304535b9c69a2c95bccf174ddbd1's line) is served with the toolkit at 440fbdfb79f78c1cdba95f7d90efcb17fbc44959 or amd-tracking's recipe"
       ;;
-    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off (on and capture-only are refused: see RECIPE_SHARED_EXPERT_SERIAL)" ;;
+    *) recipe_die "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=${aux}: expected off, on or capture-only" ;;
   esac
   RECIPE_VARIANT_AUX="${aux}"
   local serial="${RECIPE_SHARED_EXPERT_SERIAL:-off}"

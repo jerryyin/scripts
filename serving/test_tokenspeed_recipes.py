@@ -83,8 +83,9 @@ def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess
                           capture_output=True)
 
 
-# the port's one departure from amd-tracking's records: RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM on (or capture-only), whose
-# variables no TokenSpeed the port serves reads, is refused with this reason where amd-tracking exports it
+# the port's one departure from amd-tracking's records: RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM on (or capture-only) on a
+# Gluon Petit layout, whose variables the TokenSpeed the port serves does not read, is refused with this reason where
+# amd-tracking exports them (a layout without Petit refuses it on both sides with amd-tracking's reason)
 AUX_REFUSED = "the switch is TOKENSPEED_DSV41_SHARED_EXPERT_SERIAL"
 
 
@@ -169,9 +170,8 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             recipe = json.loads(path.read_text())["recipe"]
             with self.subTest(config=f"{label}:{path.name}"):
                 env = config_env(path)
-                if departs(env):  # amd-tracking's *-sharedaux configurations: refused by the port
-                    self.assertEqual(print_argv(ORIGINAL / recipe, env).returncode, 0, path.name)
-                    assert_refused(self, PORT / recipe, env, AUX_REFUSED)
+                if departs(env) and print_argv(ORIGINAL / recipe, env).returncode == 0:
+                    assert_refused(self, PORT / recipe, env, AUX_REFUSED)  # amd-tracking's *-sharedaux
                     continue
                 self.assert_same_record(print_argv(PORT / recipe, env), print_argv(ORIGINAL / recipe, env), path.name)
 
@@ -180,7 +180,7 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             name = f"tokenspeed-dspark5-{layout}.sh"
             for env in MATRIX:
                 with self.subTest(layout=layout, env=env):
-                    if departs(env):
+                    if departs(env) and print_argv(ORIGINAL / name, env).returncode == 0:
                         assert_refused(self, PORT / name, env, AUX_REFUSED)
                         continue
                     self.assert_same_record(print_argv(PORT / name, env), print_argv(ORIGINAL / name, env),
@@ -201,7 +201,7 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                              **config_env(path)}
                     port, original = (subprocess.run(["bash", str(root / recipe)], env=start, text=True,
                                                      capture_output=True) for root in (PORT, ORIGINAL))
-                    if departs(start):  # refused before the server starts
+                    if departs(start) and original.returncode == 0:  # refused before the server starts
                         self.assertEqual((port.returncode, port.stdout), (2, ""))
                         self.assertIn(AUX_REFUSED, port.stderr)
                         continue
@@ -464,9 +464,11 @@ class SharedExpertAndNvtxVariantTest(unittest.TestCase):
             self.assertEqual(record(print_argv(recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "off"})),
                              record(print_argv(recipe, {})), layout)
             for value in ("on", "capture-only"):
-                assert_refused(self, recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": value},
-                               f"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM={value}: no TokenSpeed this recipe serves reads "
-                               "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM")
+                says = (f"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM={value}: the TokenSpeed this recipe serves reads neither "
+                        "TOKENSPEED_PETIT_SHARED_EXPERT_AUX_STREAM nor TOKENSPEED_PETIT_SHARED_EXPERT_AUX_CAPTURE_ONLY"
+                        if "petit" in layout else
+                        f"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM={value}: only the Gluon Petit MoE backend reads")
+                assert_refused(self, recipe, {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": value}, says)
 
     def test_serial_shared_expert_exports_its_switch_on_petit_only(self) -> None:
         for layout in LAYOUTS:
@@ -529,9 +531,9 @@ class SharedExpertAndNvtxVariantTest(unittest.TestCase):
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         cases = [
             (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "capture-only"},
-             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: no TokenSpeed this recipe serves reads"),
+             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=capture-only: only the Gluon Petit MoE backend"),
             (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh", {"RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM": "eager"},
-             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=eager: expected off (on and capture-only are refused"),
+             "RECIPE_PETIT_SHARED_EXPERT_AUX_STREAM=eager: expected off, on or capture-only"),
             (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh", {"RECIPE_SHARED_EXPERT_SERIAL": "1"},
              "RECIPE_SHARED_EXPERT_SERIAL=1: expected off or on"),
             (PORT / "tokenspeed-dspark5-dp2tp2.sh", {"RECIPE_NVTX": "1"}, "RECIPE_NVTX=1: expected off or on"),
