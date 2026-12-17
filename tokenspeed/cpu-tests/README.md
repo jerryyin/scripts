@@ -147,7 +147,8 @@ printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registr
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
 `_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
 SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
-CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes. Also not MoE,
+CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes (on a tree whose
+`_choose_config` takes `fp32_scales`, the UE8M0 config). Also not MoE,
 `dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as
 `launch_gluon_dsv41_selected_attention_gfx950` launches it at `--rows R` (default 768: a 128-request
 decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue

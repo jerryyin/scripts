@@ -457,7 +457,11 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
     split-K scratch and the counter check, which need a device, become CPU stand-ins."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
-    config = tuple(config) if config else dec._choose_config(m, n, k)
+    if not config:
+        # a tree whose _choose_config takes fp32_scales (the FP32 block-scale contract) gets the UE8M0 one
+        native = (False,) if "fp32_scales" in inspect.signature(dec._choose_config).parameters else ()
+        config = dec._choose_config(m, n, k, *native)
+    config = tuple(config)
     kernel = dec.gluon_mm_mxfp8_decode_gfx950
     compiled = {}
 

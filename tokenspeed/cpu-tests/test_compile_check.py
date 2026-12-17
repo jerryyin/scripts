@@ -634,6 +634,24 @@ def test_pipelined_dispatch_compiles_on_the_tree_given(tmp_path):
     assert "MegaMoEStage1" in (tmp_path / "pd.s").read_text()
 
 
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its MXFP8 "
+                    "decode GEMM")
+def test_mxfp8_decode_compiles_its_own_config_on_the_tree_given(tmp_path):
+    """--kernel mxfp8_decode without --config on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run:
+    the config the tree's _choose_config picks, its UE8M0 one on a tree whose _choose_config takes fp32_scales
+    (before, a TypeError there: "missing 1 required positional argument: 'fp32_scales'")."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "mxfp8_decode", "--mnk", "6,5120,4096",
+                           "--asm-out", str(tmp_path / "dec.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "kernel=mxfp8_decode mnk=6,5120,4096 config=" in done.stdout
+    assert "v_mfma" in (tmp_path / "dec.s").read_text()
+
 def test_compute_inter_applies_to_stage1_and_stage2_kernels_only(tmp_path, capsys):
     base = ["compile", "--ts-src", str(tmp_path), "--compute-inter", "2304", "--kernel"]
     for kernel in ("combine", "combine_residual", "trace_ping", "mxfp8_decode --mnk 6,5120,4096"):
