@@ -948,3 +948,57 @@ def test_weight_policy_and_stage2_quad_compile_on_the_tree_given(tmp_path):
         assert "MegaMoEStage12" in (tmp_path / f"{name}.s").read_text()
     if len(missing) == 3:
         pytest.skip(f"{tree} has none of {', '.join(missing)}")
+
+
+def test_mxfp8_large_needs_mnk_and_a_three_int_config(tmp_path, capsys):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_large"]
+    with pytest.raises(SystemExit):
+        pcc.main(base)
+    assert "--kernel mxfp8_large needs --mnk M,N,K" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "600,5120,8192", "--config", "128,128,128,2,2,3,1,8"])
+    assert "--config takes 3 ints for --kernel mxfp8_large" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # the decode kernel keeps its 8 ints
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_decode", "--mnk", "6,5120,4096",
+                  "--config", "128,128,1"])
+    assert "--config takes 8 ints for --kernel mxfp8_decode" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--mnk", "600,5120,8192", "--config", "128,128,1", "--fp32-scales"])
+    assert "--fp32-scales applies to --kernel mxfp8_large without --config only" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_decode", "--mnk", "6,5120,4096",
+                  "--fp32-scales"])
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage2", "--mnk", "600,5120,8192"])
+    assert pcc.CONFIG_INTS == {"mxfp8_decode": 8, "mxfp8_large": 3}
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its MXFP8 "
+                    "large-tile GEMM")
+def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
+    """--kernel mxfp8_large on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: the 256x256 tile
+    (async scales, the 32x32x64 scaled MFMA, a reduce for its 4 splits); then a 128x128 tile, which a tree before
+    the 128-column UE8M0 tiles refuses with the compiler's message (exit 1, the split's "2 elements per thread")
+    and a later tree compiles on the 16x16x128 MFMA without a reduce."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+
+    def run(*config):
+        return subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), "--kernel", "mxfp8_large", "--mnk", "600,5120,8192",
+                               *config, "--asm-out", str(tmp_path / "large.s")],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                              capture_output=True, text=True)
+    done = run("--config", "256,256,4")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " config=256,256,4 waves=2x4 scale_mode=async grid=240 reduce=True " in done.stdout
+    assert "mfma_op=v_mfma_scale_f32_32x32x64_f8f6f4" in done.stdout
+    done = run("--config", "128,128,1")
+    if done.returncode == 1:
+        assert "requires at least 2 elements per thread" in done.stderr
+        assert "mxfp8_large mnk=600,5120,8192 config=128,128,1 compile error" in done.stderr
+        pytest.skip(f"{tree} has no 128-column UE8M0 tile")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " config=128,128,1 waves=2x4 scale_mode=async grid=200 reduce=False " in done.stdout
+    assert "mfma_op=v_mfma_scale_f32_16x16x128_f8f6f4" in done.stdout

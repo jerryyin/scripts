@@ -148,7 +148,17 @@ printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registr
 `_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
 SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
 CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes (on a tree whose
-`_choose_config` takes `fp32_scales`, the UE8M0 config). Also not MoE,
+`_choose_config` takes `fp32_scales`, the UE8M0 config). `mxfp8_large` is the gfx950 UE8M0 MXFP8 large-tile GEMM
+(`gemm/mxfp8/mm.py`, `gluon_mm_mxfp8_gfx950`) at `--mnk M,N,K` as `launch_gluon_mm_mxfp8_gfx950` launches it (E4M3
+operands, row-major scales, BF16 out: async scale copies wherever K is a multiple of 256), with the tile and split
+`_native_launch_config` picks or `--config BLOCK_M,BLOCK_N,SPLITS` (3 ints, installed for row M only as a one-row
+`_NATIVE_TUNED_CONFIGS` override, as the kernel benchmark's `large_tile_config` does); its JIT launches become
+`warmup()`, its device check sees CPU tensors as device tensors and its split-K scratch is a CPU stand-in (the
+reduce is compiled, not reported). It prints the config, waves (`WARPS_M x WARPS_N`), scale mode, grid, whether a
+reduce follows, the MFMA instruction and count and the resources `dsv41_selected` prints; a tile the tree cannot
+compile exits 1 after the compiler's message (e.g. a 128-column UE8M0 tile before TokenSpeed could compile it:
+`SplitOp requires at least 2 elements per thread`). `--fp32-scales` compiles the FP32 block-scale contract
+instead (block size [128, 128], `_fp32_launch_config`'s tile, no `--config`). Also not MoE,
 `dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as
 `launch_gluon_dsv41_selected_attention_gfx950` launches it at `--rows R` (default 768: a 128-request
 decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue
@@ -198,7 +208,8 @@ instruction lines of any two AMDGCN listings (no directives, labels, comments or
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
-`mxfp8_decode` reads and its `--mnk`/`--config` usage, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
+`mxfp8_decode` reads and its `--mnk`/`--config` usage, `mxfp8_large`'s (3 ints, `--fp32-scales` without
+`--config`) and, with `COMPILE_CHECK_TS_SRC`, its 256x256 and 128x128 compiles on that tree, that `dsv41_selected`'s and `dsv41_dense_prefill`'s
 options apply to them only (and their defaults), that `dsv41_dense_prefill` runs the tree's own launcher under
 either the dsv41 or the legacy dsv4 names (a fake tree of each), with `COMPILE_CHECK_TS_SRC=<TokenSpeed tree>` that the
 tree's persistent mode compiles under `no-gpu-run` (the persistent kernel, grid 256), or, for a tree without the mode,
@@ -212,6 +223,8 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel stage1 --ep 8 --capacity 32768 --stage1-tile m64w8 --asm-out stage1-ep8-32768-m64w8.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel mxfp8_decode --mnk 6,5120,4096
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
+    --kernel mxfp8_large --mnk 600,5120,8192 --config 128,128,1 --asm-out wo-b-128x128.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \
     --kernel dsv41_selected --rows 768 --heads 64 --asm-out selected.s
 board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile --ts-src "$TREE" \

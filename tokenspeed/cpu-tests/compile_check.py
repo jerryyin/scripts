@@ -33,7 +33,8 @@ resources and instruction mix per source region.
                            [--share-w13]   (stage1_fused and stage1_fused_combine at --stage1-tile m64w8:
                                             Kernels(share_w13=True) of TOKENSPEED_PETIT_STAGE1_SHARE_W13, only on a
                                             tree that has it; a tree without it is refused)
-                           [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode only)
+                           [--mnk M,N,K [--config C]]   (--mnk and --config: mxfp8_decode and mxfp8_large only)
+                           [--fp32-scales]   (mxfp8_large without --config: the FP32 block-scale contract)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope]]
@@ -87,6 +88,19 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                through its own _launch with the config _choose_config picks (or --config, 8 ints
                                BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,NUM_BUFFERS,SPLIT_K,NUM_XCDS); native UE8M0
                                scales; also prints the config, grid, SGPRs, spills and scratch bytes
+  mxfp8_large                  not MoE: the gfx950 UE8M0 MXFP8 large-tile GEMM (gemm/mxfp8/mm.py,
+                               gluon_mm_mxfp8_gfx950) at --mnk M,N,K as launch_gluon_mm_mxfp8_gfx950 launches it
+                               (E4M3 operands, row-major [M, K/32] / [N, K/32] scales, BF16 out, so the async scale
+                               copies wherever K is a multiple of 256), with the tile and split
+                               _native_launch_config picks or --config BLOCK_M,BLOCK_N,SPLITS (installed as a one-row
+                               _NATIVE_TUNED_CONFIGS override for the call, as the kernel benchmark's
+                               large_tile_config does); its JIT launches become warmup() and the split-K scratch a
+                               CPU stand-in (the reduce, when it splits, is compiled but not reported). Prints the
+                               config, waves (WARPS_M x WARPS_N), scale mode, grid, MFMA instruction and count and
+                               the same resources as dsv41_selected; a tile the tree cannot compile exits 1 with the
+                               compiler's message. --fp32-scales: the FP32 block-scale contract instead (FP32
+                               [M, K/128] and [N/128, K/128] scales, block_size [128, 128]) with the tile, waves and
+                               split _fp32_launch_config picks (no --config)
   dsv41_selected               not MoE: the gfx950 DeepSeek V4.1 selected attention (attention/dsv41/selected.py,
                                gluon_dsv41_selected_attention_gfx950) as launch_gluon_dsv41_selected_attention_gfx950
                                launches it, at --rows R (default 768: a 128-request decode graph x 6 rows) x --heads H
@@ -168,7 +182,9 @@ from pathlib import Path
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
-           "gluon_sqrt_softplus_topk")
+           "gluon_sqrt_softplus_topk", "mxfp8_large")
+# the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
+CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3}
 TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
@@ -253,7 +269,7 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
-                   **switches):
+                   fp32_scales: bool = False, **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
@@ -273,6 +289,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_a4w4_ep_finalize(profile)
     if kernel == "mxfp8_decode":
         return _compile_mxfp8_decode(*mnk, config)
+    if kernel == "mxfp8_large":
+        return _compile_mxfp8_large(*mnk, config, fp32_scales)
     if kernel == "dsv41_selected":
         return _compile_dsv41_selected(**(selected or {}))
     if kernel == "dsv41_dense_prefill":
@@ -496,6 +514,90 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
                  "sgpr_spill": _asm_field(asm, ".sgpr_spill_count:"),
                  "scratch_bytes": _asm_field(asm, ".private_segment_fixed_size:"),
                  "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool = False):
+    """The UE8M0 large-tile GEMM as launch_gluon_mm_mxfp8_gfx950 launches it, with its JIT launches replaced by
+    warmup() (compile only), its CUDA-device check seeing CPU tensors as device tensors and the split-K scratch a CPU
+    stand-in. ``config`` (block_m, block_n, splits) is installed for row M only, as a one-row _NATIVE_TUNED_CONFIGS
+    override (the kernel benchmark's large_tile_config); without it the tree's own _native_launch_config decides.
+    ``fp32_scales``: the FP32 block-scale contract ([128, 128] blocks), its config from the tree's
+    _fp32_launch_config."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm
+    if not hasattr(mm, "_native_launch_config") and config:
+        raise SystemExit("compile_check.py --kernel mxfp8_large --config needs a TokenSpeed whose mm.py has "
+                         "_native_launch_config (_NATIVE_TUNED_CONFIGS)")
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __init__(self, kernel, key):
+            self.kernel, self.key = kernel, key
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled[self.key] = (self.kernel.warmup(*args, grid=grid, **kwargs), grid, kwargs)
+            return launch
+
+    class _Cpu(torch.Tensor):  # is_cuda for the launcher's device check only
+        @property
+        def is_cuda(self):
+            return True
+
+    def cpu(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(_Cpu)
+
+    a = cpu((m, k), torch.float8_e4m3fn)
+    b = cpu((n, k), torch.float8_e4m3fn)
+    if fp32_scales:
+        a_s = cpu((m, -(-k // 128)), torch.float32)
+        b_s = cpu((-(-n // 128), -(-k // 128)), torch.float32)
+    else:
+        a_s = cpu((m, k // 32), torch.uint8)
+        b_s = cpu((n, k // 32), torch.uint8)
+    names = ("gluon_mm_mxfp8_gfx950", "gluon_mm_mxfp8_reduce_gfx950")
+    saved = {name: getattr(mm, name) for name in names}
+    saved_scratch = mm.growing_stream_scratch
+    table = getattr(mm, "_NATIVE_TUNED_CONFIGS", None)
+    missing = object()
+    saved_entry = table.get((n, k), missing) if table is not None else missing
+    if config:
+        table[(n, k)] = ((m, m, mm._NativeLaunchConfig(*config)),)
+    for name in names:
+        setattr(mm, name, _Warmup(saved[name], name))
+    mm.growing_stream_scratch = lambda key, numel, dtype, device: torch.empty((numel,), dtype=dtype)
+    t0 = time.time()
+    try:
+        mm.launch_gluon_mm_mxfp8_gfx950(a, b, a_s, b_s, torch.bfloat16, alpha=None,
+                                        block_size=[128, 128] if fp32_scales else [1, 32], out=None)
+    except Exception as e:  # the compiler's refusal of a tile: its message (MLIR's diagnostics precede it on stderr)
+        if type(e).__name__ != "CompilationError" and str(e) != "error encountered during parsing":
+            raise
+        print(f"mxfp8_large mnk={m},{n},{k} config={','.join(map(str, config or ()))} compile error: "
+              f"{type(e).__name__}: {e}", file=sys.stderr)
+        raise SystemExit(1)
+    finally:
+        for name in names:
+            setattr(mm, name, saved[name])
+        mm.growing_stream_scratch = saved_scratch
+        if config:
+            if saved_entry is missing:
+                table.pop((n, k), None)
+            else:
+                table[(n, k)] = saved_entry
+    k_, grid, kw = compiled["gluon_mm_mxfp8_gfx950"]
+    asm = k_.asm["amdgcn"]
+    res = _resources(asm)
+    mfma = [i.split()[0] for i in instructions(asm) if i.startswith("v_mfma")]
+    scale_mode = {0: "direct", 1: "async", 2: "preload"}.get(int(getattr(kw["SCALE_MODE"], "value", kw["SCALE_MODE"])))
+    return asm, {"kernel": "mxfp8_large", "mnk": f"{m},{n},{k}", **({"scales": "fp32"} if fp32_scales else {}),
+                 "config": f"{kw['BLOCK_M']},{kw['BLOCK_N']},{kw['SPLITS']}",
+                 "waves": f"{kw['WARPS_M']}x{kw['WARPS_N']}", "scale_mode": scale_mode, "grid": grid[0],
+                 "reduce": "gluon_mm_mxfp8_reduce_gfx950" in compiled, "compile_s": round(time.time() - t0, 1),
+                 **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
+                                        "scratch_bytes", "occupancy_waves_per_simd")},
+                 "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm)),
+                 "mfma": len(mfma), "mfma_op": ",".join(sorted(set(mfma)))}
 
 
 def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True, has_global: bool = True,
@@ -880,9 +982,12 @@ def main(argv=None) -> int:
     c.add_argument("--capacity", type=int, default=None,
                    help="Petit kernels: per-rank token capacity the workspace is sized for (default 1024)")
     c.add_argument("--mnk", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
-                   help="mxfp8_decode: M,N,K")
+                   help="mxfp8_decode, mxfp8_large: M,N,K")
     c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
-                   help="mxfp8_decode: 8 ints instead of _choose_config's")
+                   help="mxfp8_decode: 8 ints instead of _choose_config's; mxfp8_large: BLOCK_M,BLOCK_N,SPLITS "
+                        "instead of _native_launch_config's")
+    c.add_argument("--fp32-scales", action="store_true",
+                   help="mxfp8_large: the FP32 block-scale contract, _fp32_launch_config's tile (no --config)")
     c.add_argument("--rows", type=int, default=None,
                    help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560)")
     c.add_argument("--heads", type=int, default=None,
@@ -949,12 +1054,14 @@ def main(argv=None) -> int:
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
         print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
         return 0 if r["identical"] else 1
-    if a.kernel == "mxfp8_decode" and (a.mnk is None or len(a.mnk) != 3):
-        ap.error("--kernel mxfp8_decode needs --mnk M,N,K")
-    if a.kernel != "mxfp8_decode" and (a.mnk is not None or a.config is not None):
-        ap.error(f"--mnk and --config apply to --kernel mxfp8_decode only, not {a.kernel}")
-    if a.config is not None and len(a.config) != 8:
-        ap.error("--config takes 8 ints")
+    if a.kernel in CONFIG_INTS and (a.mnk is None or len(a.mnk) != 3):
+        ap.error(f"--kernel {a.kernel} needs --mnk M,N,K")
+    if a.kernel not in CONFIG_INTS and (a.mnk is not None or a.config is not None):
+        ap.error(f"--mnk and --config apply to --kernel mxfp8_decode and mxfp8_large only, not {a.kernel}")
+    if a.fp32_scales and (a.kernel != "mxfp8_large" or a.config is not None):
+        ap.error("--fp32-scales applies to --kernel mxfp8_large without --config only")
+    if a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
+        ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")
     if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and (a.rows is not None or a.heads is not None):
         ap.error(f"--rows and --heads apply to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
     selected_only = ("no_rope", "swa_only") + SELECTED_SWITCHES
@@ -1027,6 +1134,7 @@ def main(argv=None) -> int:
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without them keeps compile_kernel's earlier signature
                                **({"topk": topk} if topk is not None else {}),
+                               **({"fp32_scales": True} if a.fp32_scales else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
