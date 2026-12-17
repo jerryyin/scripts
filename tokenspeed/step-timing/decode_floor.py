@@ -1007,7 +1007,7 @@ def gemm_pick(gemms: list, points: list, label: str, segments: list, margin: flo
             names = set.intersection(*({s for s in p["series"] if s.startswith(label + ":")} for p in pts))
             qualified = {}
             for name in sorted(names):
-                ok = all(p["series"][name]["rep_p50_max_us"] < p["series"][label]["rep_p50_min_us"]
+                ok = all(disjoint_faster(p["series"][name], p["series"][label])
                          and p["series"][label]["p50_us"] - p["series"][name]["p50_us"] >= margin for p in pts)
                 if ok:
                     qualified[name] = sum(p["series"][name]["p50_us"] for p in pts)
@@ -1070,14 +1070,19 @@ def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: d
     return out
 
 
+def disjoint_faster(a: dict, served: dict) -> bool:
+    """A series is faster than the served one when its largest per-file p50 is below the served series'
+    smallest (disjoint repetitions); --gemm-best's verdict 'faster' and --gemm-pick's qualification."""
+    return a["rep_p50_max_us"] < served["rep_p50_min_us"]
+
+
 def gemm_best(series: dict, label: str) -> dict:
     """--gemm-best: LABEL's fastest series at one point against its served (empty) series."""
     served = series[label]
     own = {s: v for s, v in series.items() if s == label or s.startswith(label + ":")}
     name = min(own, key=lambda s: (own[s]["p50_us"], s != label, s))
     best = own[name]
-    verdict = ("served" if name == label else "faster" if best["rep_p50_max_us"] < served["rep_p50_min_us"]
-               else "overlap")
+    verdict = "served" if name == label else "faster" if disjoint_faster(best, served) else "overlap"
     return {"series": name, "p50_us": best["p50_us"], "served_p50_us": served["p50_us"],
             "gain_us": served["p50_us"] - best["p50_us"], "verdict": verdict}
 
