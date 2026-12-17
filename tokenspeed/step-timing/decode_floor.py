@@ -9,7 +9,8 @@ decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
                 [--gemm-measured LABEL=FILE ...] [--gemm-stat pooled|rep-median] [--gemm-delta A-B]
                 [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]] [--per-ms F]
-                [--gemm-best LABEL] [--compute-achievable F] [--out-json FILE] [--markdown] [hardware options]
+                [--gemm-best LABEL [--gemm-pick LO-HI[,LO-HI...]] [--gemm-pick-margin US]]
+                [--compute-achievable F] [--out-json FILE] [--markdown] [hardware options]
 
 Reads only the checkpoint's config.json and its safetensors headers (8-byte length + JSON; never tensor data)
 and computes, for each part of the decode gap table (the rows of parts.json), per GPU per step:
@@ -86,6 +87,11 @@ it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output
 point, LABEL's fastest series (by pooled p50) against its served (empty) series: the gain in us and the verdict
 'faster' when the best series' largest per-file p50 is below the served series' smallest, 'served' when the served
 series is the fastest, else 'overlap' (a sweep's choice of forced configs, e.g. decode_config / large_tile_config).
+--gemm-pick LO-HI[,LO-HI...] (with --gemm-best LABEL, no --gemm-delta) chooses per GEMM and row segment a selection
+table's entry (GEMM_PICK_RULE): the forced series faster than the served one at every measured row of the segment
+(disjoint per-file p50 ranges and at least --gemm-pick-margin us, default 0.5), the least summed p50 among them, else
+the served selection; the pick's gain is each point's delta (0 where the served selection stays), so the sums and
+--gemm-row-shares predict the table's change.
 A prediction over a pass's row distribution (GEMM_WEIGHT_RULE): --gemm-stat rep-median takes each series' value as
 the median over files of each file's median (range_compare.py's median of medians) instead of the pooled p50;
 --gemm-delta-rows NAME=LO-HI[+LO-HI...] counts NAME's delta only at rows in those ranges (the rows a selection change
@@ -760,6 +766,14 @@ GEMM_BOUND_RULE = ("one GEMM's floor: max(weight + activation + output bytes onc
 GEMM_DTYPES = ("mxfp8", "bf16f32")
 
 
+GEMM_PICK_RULE = ("per GEMM and --gemm-pick segment: a forced series of the --gemm-best label qualifies when at "
+                  "every measured row of the segment its largest per-file p50 is below the served series' smallest "
+                  "(disjoint repetitions) and its p50 is at least --gemm-pick-margin us below the served p50; the "
+                  "qualifying series with the least summed p50 over the segment's rows is the pick, else the served "
+                  "selection stays; the pick's delta (served - pick p50) is counted at the segment's rows, 0 "
+                  "elsewhere")
+
+
 GEMM_WEIGHT_RULE = ("per GEMM: weighted delta = sum over row buckets of SHARE x the mean delta (A - B) at the "
                     "pass rows in the bucket (a ROWS_SCALE GEMM's delta at round(M x ROWS_SCALE), interpolated over "
                     "its N x K's measured rows, 0 outside them; 0 at rows outside its --gemm-delta-rows); ms a pass "
@@ -901,8 +915,14 @@ def gemm_table(args) -> dict:
             raise ValueError(f"--gemm-delta-rows {spec!r}: NAME=LO-HI[+LO-HI...] with NAME a --gemm")
         delta_rows.setdefault(name, []).extend(_row_ranges(rng, "--gemm-delta-rows"))
     shares = parse_row_shares(args.gemm_row_shares) if getattr(args, "gemm_row_shares", None) else None
-    if shares and not delta:
-        raise ValueError("--gemm-row-shares needs --gemm-delta")
+    segments = _row_ranges(args.gemm_pick.replace(",", "+"), "--gemm-pick") if getattr(args, "gemm_pick", None) \
+        else None
+    if segments and (delta or not args.gemm_best):
+        raise ValueError("--gemm-pick needs --gemm-best and excludes --gemm-delta")
+    if segments and any(g["rows_scale"] != 1.0 for g in gemms):
+        raise ValueError("--gemm-pick takes no ROWS_SCALE GEMM")
+    if shares and not (delta or segments):
+        raise ValueError("--gemm-row-shares needs --gemm-delta or --gemm-pick")
 
     def series_at(n: int, k: int, m: int, achievable_us: float) -> dict:
         out = {}
@@ -954,6 +974,8 @@ def gemm_table(args) -> dict:
                     if args.per_ms is not None:
                         pt["delta_ms_per_token"] = pt["delta_ms_per_pass"] * args.per_ms
             points.append(pt)
+    picks = gemm_pick(gemms, points, args.gemm_best, segments, args.gemm_pick_margin, args.per_ms) \
+        if segments else None
     sums = {}
     for m in rows:
         sel = [p for p in points if p["m"] == m and "delta_ms_per_pass" in p]
@@ -966,9 +988,59 @@ def gemm_table(args) -> dict:
         "hbm_tbps", "hbm_achievable", "fp8_tflops", "bf16_tflops", "compute_achievable")},
         "delta": args.gemm_delta, "per_ms": args.per_ms, "best": args.gemm_best, "stat": stat,
         "points": points, "sums": sums}
+    if picks is not None:
+        res["picks"] = picks
     if shares:
         res["weighted"] = gemm_weighted(gemms, points, shares, args.per_ms, delta_rows)
     return res
+
+
+def gemm_pick(gemms: list, points: list, label: str, segments: list, margin: float, per_ms) -> dict:
+    """--gemm-pick: GEMM_PICK_RULE per GEMM and segment; sets each point's delta to its segment pick's gain."""
+    out = {"rule": GEMM_PICK_RULE, "label": label, "margin_us": margin, "gemms": {}}
+    for g in gemms:
+        segs = []
+        for lo, hi in segments:
+            pts = [p for p in points if p["name"] == g["name"] and lo <= p["m"] <= hi and label in p["series"]]
+            if not pts:
+                continue
+            names = set.intersection(*({s for s in p["series"] if s.startswith(label + ":")} for p in pts))
+            qualified = {}
+            for name in sorted(names):
+                ok = all(p["series"][name]["rep_p50_max_us"] < p["series"][label]["rep_p50_min_us"]
+                         and p["series"][label]["p50_us"] - p["series"][name]["p50_us"] >= margin for p in pts)
+                if ok:
+                    qualified[name] = sum(p["series"][name]["p50_us"] for p in pts)
+            pick = min(qualified, key=lambda s: (qualified[s], s)) if qualified else None
+            gains = [p["series"][label]["p50_us"] - p["series"][pick]["p50_us"] for p in pts] if pick else []
+            segs.append({"lo": lo, "hi": hi, "rows": [p["m"] for p in pts], "pick": pick,
+                         "served_sum_us": sum(p["series"][label]["p50_us"] for p in pts),
+                         "pick_sum_us": qualified.get(pick), "min_gain_us": min(gains) if gains else None,
+                         "max_gain_us": max(gains) if gains else None, "qualified": sorted(qualified)})
+            for p in pts:
+                d_us = p["series"][label]["p50_us"] - p["series"][pick]["p50_us"] if pick else 0.0
+                p["delta_us"], p["pick"] = d_us, pick
+                if g["launches"] is not None:
+                    p["launches"] = g["launches"]
+                    p["delta_ms_per_pass"] = d_us * g["launches"] / 1000.0
+                    if per_ms is not None:
+                        p["delta_ms_per_token"] = p["delta_ms_per_pass"] * per_ms
+        out["gemms"][g["name"]] = segs
+    return out
+
+
+def gemm_pick_markdown(picks: dict) -> list:
+    L = ["", f"Picks of {picks['label']} ({picks['rule']}; margin {picks['margin_us']:g} us):", "",
+         "| GEMM | rows | measured rows | pick | served sum us | pick sum us | gain us min..max | qualified |",
+         "|---|---|---|---|---|---|---|---|"]
+    for name, segs in picks["gemms"].items():
+        for s in segs:
+            gain = "-" if s["pick"] is None else f"{s['min_gain_us']:.1f}..{s['max_gain_us']:.1f}"
+            pick_sum = "-" if s["pick_sum_us"] is None else f"{s['pick_sum_us']:.1f}"
+            qualified = ", ".join(x.split(":", 1)[1] for x in s["qualified"]) or "-"
+            L.append(f"| {name} | {s['lo']}-{s['hi']} | {len(s['rows'])} | {s['pick'] or 'served'} | "
+                     f"{s['served_sum_us']:.1f} | {pick_sum} | {gain} | {qualified} |")
+    return L
 
 
 def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: dict) -> dict:
@@ -1038,6 +1110,8 @@ def gemm_markdown(res: dict) -> str:
         for m, v in res["sums"].items():
             L.append(f"| {m} | {v['delta_ms_per_pass']:.3f} | {f(v.get('delta_ms_per_token'), 3)} | "
                      f"{', '.join(v['names'])} |")
+    if res.get("picks"):
+        L += gemm_pick_markdown(res["picks"])
     w = res.get("weighted")
     if w:
         buckets = " / ".join(f"{lo}-{hi}" for lo, hi, _ in w["shares"])
@@ -1138,6 +1212,11 @@ def main(argv=None) -> int:
                    help="--gemm: weight each GEMM's delta by the pass's row shares (GEMM_WEIGHT_RULE)")
     p.add_argument("--gemm-best", metavar="LABEL", help="--gemm: per point LABEL's fastest series against its served "
                    "series (gain, verdict)")
+    p.add_argument("--gemm-pick", metavar="LO-HI[,LO-HI...]", help="--gemm with --gemm-best: per GEMM and row segment "
+                   "the forced series faster than the served one at every measured row (GEMM_PICK_RULE); its gain is "
+                   "the delta of --gemm-row-shares and the sums")
+    p.add_argument("--gemm-pick-margin", type=float, default=0.5, metavar="US",
+                   help="--gemm-pick: the least gain at every row (default 0.5 us)")
     p.add_argument("--per-ms", type=float, help="--gemm: ms per output token of 1 ms a pass (e.g. 0.2671)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")

@@ -562,3 +562,47 @@ def test_gemm_row_shares_need_a_delta_and_rows_in_every_bucket(tmp_path):
         df.main(base + ["--gemm-delta-rows", "y=1-2"])
     with pytest.raises(SystemExit):
         df.main(base + ["--gemm-delta-rows", "x=9-2"])
+
+
+def test_gemm_pick_keeps_a_segments_served_selection_unless_a_tile_wins_every_row(tmp_path, capsys):
+    """--gemm-pick: per segment the forced series faster than served at every measured row (disjoint repetitions,
+    gain >= the margin) with the least summed p50; its gain feeds the sums and --gemm-row-shares."""
+    rows = (300, 400, 600, 700)
+    # served, t128x128s1 (wins 300-400 by 10 us, ties at 600), t64x64s1 (wins 600 by 4 us but 700 by 0.5 us only,
+    # below the 1 us margin; loses at 300)
+    us = {300: (60.0, 50.0, 70.0), 400: (62.0, 52.0, 61.0), 600: (70.0, 70.0, 66.0), 700: (72.0, 71.5, 71.5)}
+
+    def suite(rep):
+        cases = []
+        for i, m in enumerate(rows):
+            for name, v in zip(("", "-t128x128s1", "-t64x64s1"), us[m]):
+                cases.append({"id": f"s.gemm.mm/wo_b-n5120-k8192-mxfp8{name}_{i}",
+                              "definition": {"parameters": {"M": m, "N": 5120, "K": 8192}},
+                              "result": {"samples_us": [v + 0.1 * rep] * 3}})
+        return {"cases": cases}
+    for rep in (0, 1, 2):
+        (tmp_path / f"r{rep}.json").write_text(json.dumps(suite(rep)))
+    out = tmp_path / "p.json"
+    assert df.main(["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", ",".join(map(str, rows)),
+                    "--gemm-best", "ts", "--gemm-pick", "257-512,513-768", "--gemm-pick-margin", "1",
+                    *[a for r in (0, 1, 2) for a in ("--gemm-measured", f"ts={tmp_path / f'r{r}.json'}")],
+                    "--gemm-row-shares", "257-512=0.25,513-768=0.75", "--per-ms", "0.2671",
+                    "--out-json", str(out), "--markdown"]) == 0
+    res = json.loads(out.read_text())
+    segs = res["picks"]["gemms"]["wo_b"]
+    assert [(s["lo"], s["hi"], s["pick"]) for s in segs] == [(257, 512, "ts:t128x128s1"), (513, 768, None)]
+    assert segs[0]["qualified"] == ["ts:t128x128s1"] and segs[1]["qualified"] == []
+    assert (segs[0]["min_gain_us"], segs[0]["max_gain_us"]) == (10.0, 10.0)
+    delta = {p["m"]: p["delta_us"] for p in res["points"]}
+    assert delta == {300: 10.0, 400: 10.0, 600: 0.0, 700: 0.0}
+    w = res["weighted"]["gemms"]["wo_b"]
+    assert abs(w["weighted_delta_us"] - 2.5) < 1e-9 and abs(w["ms_per_pass"] - 0.1) < 1e-9
+    md = capsys.readouterr().out
+    assert "| wo_b | 257-512 | 2 | ts:t128x128s1 | 122.2 | 102.2 | 10.0..10.0 | t128x128s1 |" in md
+    assert "| wo_b | 513-768 | 2 | served |" in md
+
+
+def test_gemm_pick_refuses_a_delta_or_a_missing_label():
+    for extra in (["--gemm-delta", "a-b", "--gemm-best", "ts"], []):
+        with pytest.raises(SystemExit):
+            df.main(["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", "600", "--gemm-pick", "257-768", *extra])
