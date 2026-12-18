@@ -679,6 +679,19 @@ def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tm
     assert by["without split"]["classes"] == {"no OTHER": {"launches": 2, "mean_us": pytest.approx(3.0),
                                                             "after_other_end_us": 0.0}}
     assert kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], part="moe")["rows"] == []
+    # --launch-overlap-split-wg: the steps by the largest grid of a matching kernel (every launch here is 2 wg)
+    sw = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^MegaMoE|^route$")
+    assert [x["split"] for x in sw["rows"]] == ["wg 2"] and sw["rows"][0]["launches"] == 4
+    assert sw["split"] == "largest workgroups of ^MegaMoE|^route$"
+    sn = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^route$")
+    assert {x["split"]: x["launches"] for x in sn["rows"]} == {"wg 2": 2, "wg -": 2}
+    with pytest.raises(ValueError):
+        kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_rx="^route$", split_wg_rx="^route$")
+    sg = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^route$", by_grid=True)
+    assert {x["split"]: x["launches"] for x in sg["rows"]} == {"wg 2 / own wg 2": 2, "wg - / own wg 2": 2}
+    assert sg["split"] == "largest workgroups of ^route$; own workgroups"
+    assert [x["split"] for x in kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")],
+                                                  by_grid=True)["rows"]] == ["own wg 2"]
     assert "| decode-only | `reduce` | - | 4 |" in "\n".join(kc.launch_overlap_markdown(res))
     # one stream, two hardware queues (a captured graph's branch): the lanes differ, so the overlap is seen
     q = tmp_path / "2_kernel_trace.csv"
