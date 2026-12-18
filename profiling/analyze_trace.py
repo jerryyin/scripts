@@ -398,6 +398,11 @@ def main():
     ap.add_argument("--geometry-durations", metavar="REGEX",
                     help="write geometry_durations.csv: per rank, kernel symbol matching REGEX and workgroup count, "
                          "the launches inside the analysed steps and their duration (mean, p10, p50, p90 us)")
+    ap.add_argument("--geometry-bins", metavar="NAME=LO-HI[,NAME=LO-HI...]",
+                    help="with --geometry-durations, also write geometry_bins.csv: per kernel symbol and named bin "
+                         "of workgroup counts [LO, HI] (inclusive), the launches of every rank pooled, their "
+                         "workgroups mean and their duration (mean, p10, p50, p90 us), e.g. a one-workgroup-a-row "
+                         "kernel's launches near a row count")
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
@@ -637,6 +642,9 @@ def main():
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if gdur_rx:
         write_geometry_durations(os.path.join(a.out, "geometry_durations.csv"), gdur, ranks)
+        if a.geometry_bins:
+            write_geometry_bins(os.path.join(a.out, "geometry_bins.csv"), gdur, ranks,
+                                parse_geometry_bins(a.geometry_bins))
     if a.kernel_stats:
         write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
                            a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))
@@ -1054,6 +1062,12 @@ def write_symbol_geometry(path, geo, ranks):
                 w.writerow(row)
 
 
+def geometry_quantiles(v):
+    """p10, p50 and p90 of an ascending list as --geometry-durations and --geometry-bins report them (nearest rank,
+    index int(q x n))."""
+    return [v[min(len(v) - 1, int(f * len(v)))] for f in (0.1, 0.5, 0.9)]
+
+
 def write_geometry_durations(path, gdur, ranks):
     """--geometry-durations: per rank, kernel symbol and workgroup count, the launches inside the analysed steps and
     their duration mean / p10 / p50 / p90 (us, nearest-rank percentiles), rows by symbol then workgroups."""
@@ -1063,8 +1077,44 @@ def write_geometry_durations(path, gdur, ranks):
         for rk in ranks:
             for (name, wg), v in sorted(gdur[rk].items()):
                 v = sorted(v)
-                q = [v[min(len(v) - 1, int(f * len(v)))] for f in (0.1, 0.5, 0.9)]
+                q = geometry_quantiles(v)
                 w.writerow([rk, name, wg, len(v), f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
+
+
+def parse_geometry_bins(spec):
+    """--geometry-bins: [(name, lo, hi)] from 'NAME=LO-HI,...' (inclusive workgroup bounds, LO <= HI)."""
+    bins = []
+    for item in spec.split(","):
+        m = re.fullmatch(r"([^=,]+)=(\d+)-(\d+)", item.strip())
+        if not m or int(m.group(2)) > int(m.group(3)):
+            raise ValueError(f"--geometry-bins: bad bin {item!r} (NAME=LO-HI, LO <= HI)")
+        bins.append((m.group(1), int(m.group(2)), int(m.group(3))))
+    return bins
+
+
+def write_geometry_bins(path, gdur, ranks, bins):
+    """--geometry-bins: per kernel symbol and bin, the launches of every rank whose workgroup count lies in the bin,
+    pooled: launches, workgroups mean, duration mean / p10 / p50 / p90 (us, nearest-rank percentiles); rows by symbol
+    then the bins' order; a bin without launches of a symbol is left out."""
+    pooled = defaultdict(lambda: defaultdict(list))  # symbol -> bin -> [(workgroups, us)]
+    for rk in ranks:
+        for (name, wg), v in gdur[rk].items():
+            for b, lo, hi in bins:
+                if lo <= wg <= hi:
+                    pooled[name][b] += [(wg, x) for x in v]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["kernel", "bin", "lo", "hi", "launches", "workgroups_mean", "us_mean", "us_p10", "us_p50",
+                    "us_p90"])
+        for name in sorted(pooled):
+            for b, lo, hi in bins:
+                pts = pooled[name].get(b)
+                if not pts:
+                    continue
+                v = sorted(x for _, x in pts)
+                q = geometry_quantiles(v)
+                w.writerow([name, b, lo, hi, len(v), f"{sum(g for g, _ in pts) / len(pts):.1f}",
+                            f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
 
 
 def utc_iso(t_us, offset_s):

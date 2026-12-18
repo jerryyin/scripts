@@ -68,7 +68,9 @@ profiling/
   kernel's decode grid with its prefill grid. `--geometry-durations REGEX` writes `geometry_durations.csv`: per
   kernel symbol matching REGEX and workgroup count, its launches inside the analysed steps and their duration
   (mean, p10, p50, p90 us), to see how a kernel's time follows its grid (an attention launched one workgroup a
-  query row against its rows). `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
+  query row against its rows); with `--geometry-bins NAME=LO-HI,...` also `geometry_bins.csv`: per symbol and
+  named bin of workgroup counts (inclusive), every rank's launches pooled (launches, workgroups mean, duration
+  mean, p10, p50, p90), e.g. a one-workgroup-a-row top-k's in-pass time near a bench's row count. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
   every rank's analysed steps, its dispatches (and per rank-step), total time, per-dispatch duration
   distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
   VGPRs, LDS; `grid_wg_total` the workgroups of every dispatch with a geometry and `ns_per_wg` their time per

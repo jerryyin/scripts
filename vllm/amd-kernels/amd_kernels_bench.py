@@ -116,7 +116,8 @@ times at a stated decode shape; the image ships the package without its benchmar
       checked against amd_kernels' reference (mxfp8_gemm_reference, exact dequantization, FP32 sums, one BF16
       rounding) on its first --check-rows rows (default 1024): "check" holds cos, rel_l2, max_abs and whether it
       meets the package's COS_MIN / REL_L2_MAX. The JSON's "case" is <entry>-m<M>-n<N>-k<K>.
-  amd_kernels_bench.py router --rows M[,M...] [--part both|gemm|torch-mm] [--check-rows R] [common options]
+  amd_kernels_bench.py router --rows M[,M...] [--part both|gemm|torch-mm|topk|prompt-topk|remap] [--check-rows R]
+                       [--dump DIR] [common options]
       vLLM's DeepSeek V4.1 router gate (bf16 x [M, 5120] @ gate [384, 5120]^T, FP32 logits): both is the
       router route's call (akr_moe -> akr_kernels.router_topk -> amd_kernels.moe.router_topk with the load-time
       shuffled gate, weight_shuffled=True, a padding mask, top 6, scale 1.5: the GEMM launch
@@ -126,6 +127,21 @@ times at a stated decode shape; the image ships the package without its benchmar
       out_dtype=float32), hipBLASLt). "check": the logits (gemm: the partials summed; torch-mm: the output)
       against x.float() @ W.float().T (max_abs, rel_l2), and for both the ids' agreement with the package's
       router_topk_reference. The JSON's "case" is router-<part>-m<M>.
+      The route after the gate, on seeded FP32 logits N(0, 1) [M, 384] and the bias linspace(-0.05, 0.05) (TokenSpeed's
+      moe.topk bench inputs), top 6, renormalized, scale 1.5: topk is the router route's second launch alone
+      (router_sqrtsoftplus_top6_e384_s<ksp>_padding, the package's host._topk_exe at host._tile(M, shuffled)'s ksp
+      k-slices: the logits in slice 0, zeros in the others, so it reads the served bytes and sums the logits exactly);
+      prompt-topk vLLM's stock router top-k above the route's 1,024 rows (fused_topk_bias_router.py
+      vllm_topk_softplus_sqrt -> _custom_ops.topk_hash_softplus_sqrt, topkGatingSoftplusSqrt); remap the hashed
+      replica choice after the top-k under an expert plan with replicas (akr_eplb.py LayerPerm.remap, _remap_kernel)
+      over seeded distinct logical ids [M, 6] and a seeded plan of 384 + 32 slots (32 seeded experts with a second
+      replica, the slots shuffled: remap_plan), salted as layer 5 of EP rank 0 of 8. "check" (topk, prompt-topk):
+      the ids against the torch contract (sqrt(softplus), x past 20; the 6 largest score + bias, ties to the lower
+      id), rows equal in order, and the weights' largest absolute difference; (remap) the routes equal to
+      LayerPerm.remap_reference. --dump DIR writes each case's inputs and outputs once (the check call) as raw
+      little-endian files DIR/<case>.<name>.<f32|i32> with DIR/<case>.dump.json naming them (rows, experts, top_k,
+      scale; remap: salt, max_replicas, the plan's l2p [384, R] and count tables), which the toolkit's
+      tokenspeed/kernel-outputs/dsv41_router_outputs.py reads to run TokenSpeed's kernels on the same inputs.
   amd_kernels_bench.py mhc --rows M[,M...] [--path seam,mega] [--no-quant] [--no-check] [common options]
       DeepSeek V4.1's mHC seam as vLLM's ROCm backend runs it (models/deepseek_v41/amd/akr_mhc.py AkrMhc.pre ->
       akr_kernels.mhc_seam, else mhc.py mhc_pre_delayed_mxfp8 -> _aiter_ops.mhc_mega_post_pre_delayed_rms_norm_mxfp8):
@@ -401,8 +417,34 @@ def wo_a_layout(m: int) -> dict:
 
 
 DENSE_ENTRIES = ("aiter", "akr-linear", "akr-gemm")
-ROUTER_PARTS = ("both", "gemm", "torch-mm")
+ROUTER_PARTS = ("both", "gemm", "torch-mm", "topk", "prompt-topk", "remap")
+ROUTER_ROUTE_PARTS = ("topk", "prompt-topk", "remap")
 ROUTER_HIDDEN, ROUTER_EXPERTS, ROUTER_TOPK = 5120, 384, 6
+ROUTER_SCALE, ROUTER_REDUNDANT, ROUTER_REMAP_LAYER, ROUTER_REMAP_RANK, ROUTER_EP = 1.5, 32, 5, 0, 8
+
+
+def remap_plan(experts: int, redundant: int, seed: int) -> list:
+    """The remap part's seeded expert plan: phys2log of experts + redundant slots, every expert once and `redundant`
+    seeded experts twice, the slots in a seeded order (no GPU; Python's random.Random(seed))."""
+    import random
+    rng = random.Random(seed)
+    hot = rng.sample(range(experts), redundant)
+    slots = list(range(experts)) + hot
+    rng.shuffle(slots)
+    return slots
+
+
+def router_route_layout(m: int, part: str) -> dict:
+    """Sizes of one route case: the FP32 logits and bias read (remap: the int32 ids read and written), the int32
+    ids and FP32 weights written; vLLM's top-6 launch reads ksp slices of partials (its record's "ksp")."""
+    if m < 1:
+        raise ValueError("--rows must be positive")
+    e, k = ROUTER_EXPERTS, ROUTER_TOPK
+    if part == "remap":
+        return {"rows": m, "experts": e, "top_k": k, "slots": e + ROUTER_REDUNDANT, "ids_bytes": 4 * m * k,
+                "bytes": 2 * 4 * m * k}
+    return {"rows": m, "experts": e, "top_k": k, "logits_bytes": 4 * m * e, "out_bytes": 8 * m * k,
+            "bytes": 4 * m * e + 4 * e + 8 * m * k}
 
 
 def dense_gemm_layout(m: int, n: int, k: int) -> dict:
@@ -532,6 +574,7 @@ def parse_args(argv=None):
     row_counts(r)
     r.add_argument("--part", choices=ROUTER_PARTS, default="both")
     r.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
+    r.add_argument("--dump", help="topk, prompt-topk, remap: write each case's inputs and outputs below this directory")
     common(r, 7501)
     mh = sub.add_parser("mhc", help="DeepSeek V4.1's mHC seam: amd_kernels mhc_post_pre_rmsnorm or aiter mega_mhc")
     row_counts(mh)
@@ -603,7 +646,10 @@ def row_cases(a) -> list[dict]:
     if a.kernel in ("dense-gemm", "router"):
         if a.check_rows < 1:
             raise ValueError("--check-rows >= 1")
-        return [{"rows": m, "layout": dense_gemm_layout(m, a.n, a.k) if a.kernel == "dense-gemm" else router_layout(m)}
+        if a.kernel == "router" and a.dump and a.part not in ROUTER_ROUTE_PARTS:
+            raise ValueError(f"--dump takes the route parts {', '.join(ROUTER_ROUTE_PARTS)} (got {a.part})")
+        return [{"rows": m, "layout": dense_gemm_layout(m, a.n, a.k) if a.kernel == "dense-gemm" else
+                 router_route_layout(m, a.part) if a.part in ROUTER_ROUTE_PARTS else router_layout(m)}
                 for m in a.rows_list]
     if a.kernel == "mhc":
         bad = [x for x in a.paths if x not in ("seam", "mega")]
@@ -644,8 +690,11 @@ DENSE_ENTRY_NAMES = {
 ROUTER_PART_NAMES = {
     "both": "amd_kernels.moe.router_topk (shuffled gate: GEMM + top-6)",
     "gemm": "amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384 GEMM launch (shuffled gate)",
-    "torch-mm": "torch.mm(x, W.T, out_dtype=float32) (vLLM's stock router above 1,024 rows)"}
-DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings",
+    "torch-mm": "torch.mm(x, W.T, out_dtype=float32) (vLLM's stock router above 1,024 rows)",
+    "topk": "amd_kernels.moe router_sqrtsoftplus_top6_h5120_e384 top-6 launch (padding mask)",
+    "prompt-topk": "vllm _custom_ops.topk_hash_softplus_sqrt (topkGatingSoftplusSqrt, vLLM's router above 1,024 rows)",
+    "remap": "vllm akr_eplb LayerPerm.remap (_remap_kernel, 32 redundant experts)"}
+DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings",
                  "paths")
 
 
@@ -1119,9 +1168,106 @@ def dense_gemm_call(a, torch, dev):
     return call, check, record
 
 
+def topk_contract(torch, logits, bias, top_k: int, scale: float):
+    """The sqrt-softplus top-k's torch contract: (ids int64 [M, k], weights FP32 [M, k]), ties to the lower id."""
+    scores = torch.where(logits > 20.0, logits, torch.nn.functional.softplus(logits)).sqrt()
+    ids = (scores + bias).argsort(dim=1, descending=True, stable=True)[:, :top_k]
+    picked = scores.gather(1, ids)
+    return ids, picked / picked.sum(dim=1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny) * scale
+
+
+def dump_case(a, record: dict, arrays: dict) -> None:
+    """--dump: each array's raw bytes as DIR/<case>.<name>.<f32|i32> and DIR/<case>.dump.json naming them."""
+    if not a.dump:
+        return
+    os.makedirs(a.dump, exist_ok=True)
+    case = case_name(a)
+    files = {}
+    for name, t in arrays.items():
+        suffix = {4: "f32" if t.is_floating_point() else "i32"}[t.element_size()]
+        path = os.path.join(a.dump, f"{case}.{name}.{suffix}")
+        t.detach().contiguous().cpu().numpy().tofile(path)
+        files[name] = {"file": os.path.basename(path), "shape": list(t.shape), "dtype": suffix}
+    with open(os.path.join(a.dump, f"{case}.dump.json"), "w") as fh:
+        json.dump({"case": case, "part": a.part, **record, "files": files}, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+
+
+def router_route_call(a, torch, dev):
+    """The route parts (topk, prompt-topk, remap): (call, check, record); the check also writes --dump."""
+    import struct
+    m, e, k = a.rows, ROUTER_EXPERTS, ROUTER_TOPK
+    gen = torch.Generator(device=dev).manual_seed(a.seed + m)
+    if a.part == "remap":
+        import importlib.util
+        import numpy as np
+        import vllm
+        # akr_eplb.py by its path: importing vllm.models.deepseek_v41 would build the whole ROCm model package
+        path = os.path.join(os.path.dirname(vllm.__file__), "models", "deepseek_v41", "amd", "akr_eplb.py")
+        spec = importlib.util.spec_from_file_location("akr_eplb", path)
+        akr_eplb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(akr_eplb)
+        perm = akr_eplb.LayerPerm(np.asarray(remap_plan(e, ROUTER_REDUNDANT, a.seed)), layer=ROUTER_REMAP_LAYER,
+                                  rank=ROUTER_REMAP_RANK, world=ROUTER_EP)
+        ids = torch.rand(m, e, generator=gen, device=dev).topk(k, dim=1).indices.to(torch.int32).contiguous()
+        l2p, count = perm.tables(ids.device)  # allocated before the graph capture
+
+        def call():
+            return perm.remap(ids)
+
+        def check(out):
+            ref = perm.remap_reference(ids.cpu().numpy())
+            got = out.cpu().numpy()
+            record = {"rows": m, "experts": e, "top_k": k, "salt": int(perm.salt), "max_replicas": int(perm.max_rep),
+                      "slots": int(perm.n_slots), "layer": ROUTER_REMAP_LAYER, "rank": ROUTER_REMAP_RANK}
+            dump_case(a, record, {"in": ids, "l2p": l2p.view(e, perm.max_rep), "count": count, "out": out})
+            return {"routes": int(got.size), "routes_equal_reference": int((got == ref).sum()), "salt": int(perm.salt),
+                    "max_replicas": int(perm.max_rep), "reference": "LayerPerm.remap_reference"}
+        return call, check, {}
+    logits = torch.randn(m, e, generator=gen, device=dev, dtype=torch.float32)
+    bias = torch.linspace(-0.05, 0.05, e, device=dev, dtype=torch.float32)
+    weights = torch.empty((m, k), dtype=torch.float32, device=dev)
+    ids = torch.empty((m, k), dtype=torch.int32, device=dev)
+    record = {}
+    if a.part == "topk":
+        import amd_kernels.moe  # noqa: F401 - the package's entry registration
+        from amd_kernels.moe.router_sqrtsoftplus_top6_h5120_e384 import host
+        ksp = host._tile(m, True)[2]
+        partials = torch.zeros((ksp, m, e), dtype=torch.float32, device=dev)
+        partials[0].copy_(logits)
+        pad = torch.zeros(m, dtype=torch.bool, device=dev)
+        exe = host._topk_exe(ksp, True)
+        scale_bits = struct.unpack("<i", struct.pack("<f", ROUTER_SCALE))[0]
+        record = {"ksp": ksp, "partials_bytes": 4 * ksp * m * e}
+
+        def call():
+            host._run_compiled(exe, partials.data_ptr(), bias.data_ptr(), pad.data_ptr(), weights.data_ptr(),
+                               ids.data_ptr(), m, scale_bits, torch.cuda.current_stream())
+            return weights, ids
+    else:
+        from vllm import _custom_ops as ops
+        token_expert = torch.empty((m, k), dtype=torch.int32, device=dev)
+
+        def call():
+            ops.topk_hash_softplus_sqrt(weights, ids, token_expert, logits, True, ROUTER_SCALE, bias, None, None,
+                                        is_padding=None)
+            return weights, ids
+
+    def check(out):
+        got_w, got_ids = out
+        ref_ids, ref_w = topk_contract(torch, logits, bias, k, ROUTER_SCALE)
+        dump_case(a, {"rows": m, "experts": e, "top_k": k, "scale": ROUTER_SCALE, "renormalize": True, **record},
+                  {"logits": logits, "bias": bias, "ids": got_ids, "weights": got_w})
+        return {"rows": m, "ids_rows_equal": int((got_ids.long() == ref_ids).all(dim=1).sum().item()),
+                "weights_max_abs": (got_w - ref_w).abs().max().item(), "reference": "topk_contract", **record}
+    return call, check, record
+
+
 def router_call(a, torch, dev):
     """The router case: (call, check, {}), check the logits against FP32 x @ W^T on --check-rows rows (gemm: the
     partials summed, with the tile), with both the ids against the package's reference."""
+    if a.part in ROUTER_ROUTE_PARTS:
+        return router_route_call(a, torch, dev)
     m, h, e = a.rows, ROUTER_HIDDEN, ROUTER_EXPERTS
     gen = torch.Generator(device=dev).manual_seed(a.seed + m)
     x = torch.randn(m, h, generator=gen, device=dev, dtype=torch.float32).to(torch.bfloat16)

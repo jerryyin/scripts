@@ -132,6 +132,19 @@ def test_geometry_durations(tmp_path):
          for r in csv.DictReader(open(out / "geometry_durations.csv"))]
     # the launch of 300 workgroups before the first step (99 us) is outside the analysed steps
     assert g == [("attn", 300, 3, "10.006"), ("attn", 600, 3, "30.000")]
+    out2 = tmp_path / "out2"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out2),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--geometry-durations", "^attn$",
+                    "--geometry-bins", "small=1-400,all=1-1000,none=2000-3000", str(trace)],
+                   check=True, capture_output=True)
+    b = [(r["kernel"], r["bin"], int(r["launches"]), r["workgroups_mean"], r["us_mean"], r["us_p50"])
+         for r in csv.DictReader(open(out2 / "geometry_bins.csv"))]
+    # pooled over the bin's workgroup counts; a bin without launches is left out
+    assert b == [("attn", "small", 3, "300.0", "10.006", "10.006"), ("attn", "all", 6, "450.0", "20.003", "30.000")]
+    r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(tmp_path / "out3"), "--step-mode", "anchor", "--anchor", "^A_", "--geometry-durations",
+                        "^attn$", "--geometry-bins", "bad=5-1", str(trace)], capture_output=True, text=True)
+    assert r.returncode != 0 and "bad bin" in r.stderr
 
 
 def test_anchor_run_select(tmp_path):

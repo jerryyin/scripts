@@ -383,12 +383,49 @@ def test_router_parses_parts_and_sizes_the_gate() -> None:
     assert bench.parse_args(["router", "--rows", "64"]).part == "both"
 
 
+def test_router_route_parts_parse_size_and_name() -> None:
+    """topk, prompt-topk and remap: one case a row count, the route's sizes, router-<part>-m<M>, --dump kept off
+    the result's arguments."""
+    a = bench.parse_args(["router", "--rows", "450,22408", "--part", "topk", "--dump", "/d"])
+    assert [c["rows"] for c in a.cases] == [450, 22408] and a.dump == "/d"
+    assert a.layout == {"rows": 450, "experts": 384, "top_k": 6, "logits_bytes": 4 * 450 * 384,
+                        "out_bytes": 8 * 450 * 6, "bytes": 4 * 450 * 384 + 4 * 384 + 8 * 450 * 6}
+    assert bench.case_name(a) == "router-topk-m450" and "dump" not in bench.describe(a)
+    assert "top-6 launch" in bench.describe(a)["kernel"]
+    r = bench.parse_args(["router", "--rows", "768", "--part", "remap"])
+    assert r.layout == {"rows": 768, "experts": 384, "top_k": 6, "slots": 416, "ids_bytes": 4 * 768 * 6,
+                        "bytes": 8 * 768 * 6}
+    assert "_remap_kernel" in bench.describe(r)["kernel"]
+    p = bench.parse_args(["router", "--rows", "32768", "--part", "prompt-topk"])
+    assert bench.case_name(p) == "router-prompt-topk-m32768" and "topkGatingSoftplusSqrt" in bench.describe(p)["kernel"]
+
+
+def test_remap_plan_places_every_expert_and_32_replicas() -> None:
+    plan = bench.remap_plan(384, 32, 7501)
+    assert len(plan) == 416 and sorted(set(plan)) == list(range(384))
+    assert sum(plan.count(e) == 2 for e in range(384)) == 32
+    assert plan == bench.remap_plan(384, 32, 7501) and plan != bench.remap_plan(384, 32, 7502)
+
+
+def test_topk_contract_picks_the_largest_biased_scores() -> None:
+    torch = pytest.importorskip("torch")
+    logits = torch.tensor([[0.0, 1.0, 2.0, 30.0, 2.0], [5.0, 5.0, 5.0, 5.0, 5.0]])
+    bias = torch.zeros(5)
+    ids, weights = bench.topk_contract(torch, logits, bias, 2, 1.5)
+    assert ids.tolist() == [[3, 2], [0, 1]]  # 30 is past softplus's threshold; ties go to the lower id
+    s = torch.nn.functional.softplus(torch.tensor(2.0)).sqrt()
+    expect = torch.tensor([30.0 ** 0.5, float(s)])
+    assert torch.allclose(weights[0], expect / expect.sum() * 1.5)
+    assert torch.allclose(weights[1], torch.tensor([0.75, 0.75]))
+
+
 @pytest.mark.parametrize("argv", [
     ["dense-gemm", "--n", "1800", "--k", "5120", "--rows", "450"],
     ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "0"],
     ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450", "--entry", "torch"],
     ["dense-gemm", "--n", "1792", "--k", "5120", "--rows", "450", "--check-rows", "0"],
-    ["router", "--rows", "450", "--part", "topk"],
+    ["router", "--rows", "450", "--part", "top6"],
+    ["router", "--rows", "450", "--part", "gemm", "--dump", "d"],
 ])
 def test_dense_gemm_and_router_refuse_bad_arguments(argv) -> None:
     with pytest.raises(SystemExit):
