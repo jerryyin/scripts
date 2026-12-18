@@ -146,7 +146,9 @@ launches booked to PART, --launch-overlap-split REGEX splits them by whether the
 launch), the kernels of --launch-timeline-part (default the shared expert on the auxiliary stream) on the launch's own
 clock by position, their alone time before, during and after the launch, the tail they leave past its end and the
 resume gap, overall, by each rank's arrival wait at the launch and per rank (launch_timeline, LAUNCH_TIMELINE_RULE;
---launch-timeline-mark REGEX places other kernels, e.g. a separate combine, on the same clock).
+--launch-timeline-mark REGEX places other kernels, e.g. a separate combine, on the same clock;
+--launch-timeline-part-window US books a part kernel issued up to US before a step's first anchor launch, e.g. in
+the previous step, to that launch).
 --part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
 kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
 expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
@@ -5390,6 +5392,17 @@ LAUNCH_TIMELINE_LANES_RULE = (
     "through a cross-queue completion signal (a stream join); one on the gate's lane follows it in queue order.")
 
 
+LAUNCH_TIMELINE_PART_WINDOW_RULE = (
+    "--launch-timeline-part-window W: a part kernel that starts at most W us before a step's first anchor launch "
+    "joins that launch's group when it lies in the previous step (taken from the group it was booked to there) or "
+    "in the step itself before any anchor's reach: e.g. the shared expert of call k, forked before MegaMoEStage12_k, "
+    "lies in the previous step when MegaMoEStage12 is the step anchor. In the window's last step, the part kernels "
+    "within W before the next anchor launch (of the unclosed step, which is dropped) leave their group too; the "
+    "window's first step takes none from before it (those kernels are in no step). A moved kernel still counts as a "
+    "part kernel of the step it lies in for that step's resume gap. W 0 (default) keeps every part kernel in its own "
+    "step.")
+
+
 def _alone_segments(idx, k):
     """The [start, end] segments (ns) of kernel k that no kernel of another lane of its GPU covers (_beside)."""
     iv = union_intervals((max(o["start"], k["start"]), min(o["end"], k["end"])) for o in _beside(idx, k))
@@ -5429,14 +5442,19 @@ def _arrival_bin(wait_us, bins):
 
 def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anchor=None, window_gap_s=1.0,
                     min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0), mark_classes=False,
-                    lanes=False):
+                    lanes=False, part_window_us=0.0):
     """--launch-timeline ANCHOR_REGEX (with --trace; LAUNCH_TIMELINE_RULE): per step type, the PART kernels of each
     anchor launch by position (start and end on the anchor's clock, alone time before, during and after it), and per
     launch the anchor's duration, the part's alone time, its tail past the anchor and the resume gap, overall, by the
     rank's arrival at the launch and per rank. mark_classes (--launch-timeline-mark-classes) adds marks_by_class and
     marks_by_rank: the marks' positions on the anchor's clock per arrival class and per rank (e.g. the path from a
     top-k to the launch on the last arriver against the early ranks). lanes (--launch-timeline-lanes,
-    LAUNCH_TIMELINE_LANES_RULE) adds resume_lanes: the resume kernel's lane and graph segment against the gate's."""
+    LAUNCH_TIMELINE_LANES_RULE) adds resume_lanes: the resume kernel's lane and graph segment against the gate's.
+    part_window_us (--launch-timeline-part-window, LAUNCH_TIMELINE_PART_WINDOW_RULE) moves the part kernels issued
+    up to that long before a step's first anchor launch, in the previous step or unreached in its own, into its
+    group."""
+    if part_window_us < 0:
+        raise ValueError("--launch-timeline-part-window must be >= 0")
     per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-timeline", windows)
     arx = re.compile(anchor_rx)
     mrx = [re.compile(m) for m in marks]
@@ -5444,19 +5462,25 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
     steps = defaultdict(int)
     recs = []
     by_win = defaultdict(lambda: defaultdict(list))
+    window = part_window_us * 1e3
     for agent, wi, win, _st, ss in per:
         idx = _other_stream_index(win)
+        # per step of the window, in order (split_steps' steps follow each other): (ks, grp, members, loose)
+        grouped = []
         for st in ss:
             t = st["joint_type"]
             steps[t] += 1
             ks, rows = st["ks"], st["rows"]
             anc = [i for i, k in enumerate(ks) if arx.search(k["kernel"])]
             if not anc:
+                # no launch: its part kernels may still be issued for the next step's first launch
+                grouped.append((ks, [], set(), [[i, None] for i, r in enumerate(rows) if r.get("part") == part]))
                 continue
             starts = [ks[i]["start"] for i in anc]
             grp = [dict(agent=agent, wi=wi, type=t, start=ks[i]["start"], end=ks[i]["end"], part=[], marks=[],
                         resume=None, wait=None, end_wait=None, k=ks[i]) for i in anc]
             members = set(anc)
+            loose = []   # [index, its group or None]: the step's part kernels, for the part window
             for i, (k, r) in enumerate(zip(ks, rows)):
                 if i in members:
                     continue
@@ -5466,14 +5490,47 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
                     continue
                 j = bisect.bisect_right(starts, k["start"] + reach) - 1
                 if j < 0:
+                    if is_part and not is_mark:
+                        loose.append([i, None])
                     continue
                 g = grp[j]
                 if is_mark:
                     g["marks"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"], k=k))
                 else:
                     members.add(i)
+                    loose.append([i, g])
                     g["part"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"],
                                           alone=_alone_segments(idx, k), k=k))
+            grouped.append((ks, grp, members, loose))
+        if window > 0:   # LAUNCH_TIMELINE_PART_WINDOW_RULE
+            for s in range(len(grouped)):
+                ks, grp, members, loose = grouped[s]
+                if not grp:
+                    continue
+                g0 = grp[0]
+                cands = [(grouped[s - 1], e) for e in grouped[s - 1][3]] if s else []
+                cands += [(grouped[s], e) for e in loose if e[1] is None]
+                for (pks, _pgrp, pmembers, _pl), e in cands:
+                    k = pks[e[0]]
+                    if not (g0["start"] - window <= k["start"] < g0["start"]):
+                        continue
+                    if e[1] is not None:   # out of the group it was booked to (the latest launch takes it)
+                        e[1]["part"] = [p for p in e[1]["part"] if p["k"] is not k]
+                    e[1] = g0
+                    pmembers.add(e[0])   # still a part kernel of its own step (that step's resume skips it)
+                    g0["part"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"],
+                                           alone=_alone_segments(idx, k), k=k))
+            # the last step: its kernels issued for the next launch, in the unclosed step split_steps drops, leave it
+            if grouped:
+                first = next(i for i, k in enumerate(win) if k is grouped[0][0][0])
+                nxt = next((k for k in win[first + sum(len(x[0]) for x in grouped):] if arx.search(k["kernel"])), None)
+                if nxt is not None:
+                    for e in grouped[-1][3]:
+                        k = grouped[-1][0][e[0]]
+                        if e[1] is not None and nxt["start"] - window <= k["start"] < nxt["start"]:
+                            e[1]["part"] = [p for p in e[1]["part"] if p["k"] is not k]
+                            e[1] = None
+        for ks, grp, members, _loose in grouped:
             mark_ids = {i for i, k in enumerate(ks) if any(m.search(k["kernel"]) for m in mrx)}
             kstarts = [k["start"] for k in ks]
             for g in grp:
@@ -5508,6 +5565,9 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
                 d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
                 d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
     out = _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes)
+    if window > 0:   # only then: a result without --launch-timeline-part-window stays the one it was
+        out["part_window_us"] = part_window_us
+        out["part_window_rule"] = LAUNCH_TIMELINE_PART_WINDOW_RULE
     if lanes:   # only then: a result without --launch-timeline-lanes stays the one it was
         out["lanes_rule"] = LAUNCH_TIMELINE_LANES_RULE
         for t, v in out["types"].items():
@@ -5642,6 +5702,8 @@ def launch_timeline_markdown(res):
          f"anchor `{res['anchor']}`, part `{res['part']}`, marks {json.dumps(res['marks'])}, reach {res['reach_us']:g} us, "
          f"tolerance {res['tol_us']:g} us; rank-steps by type {json.dumps(res['steps'], sort_keys=True)}; anchor launches "
          f"without a part kernel (not in the tables) {json.dumps(res['launches_without_part'], sort_keys=True)}"]
+    if res.get("part_window_us"):
+        L += ["", f"Part window {res['part_window_us']:g} us ({res['part_window_rule']})"]
     for t, v in res["types"].items():
         L += ["", f"### {t} ({v['rank_steps']} rank-steps)", "",
               "Part kernels by position (us; start and end from the anchor's start, 'end - A end' from its end):", "",
@@ -6312,6 +6374,11 @@ def main():
     ap.add_argument("--launch-timeline-reach-us", type=float, default=100.0,
                     help="--launch-timeline: a kernel joins the latest anchor launch starting at most this long after "
                     "it (us, default 100)")
+    ap.add_argument("--launch-timeline-part-window", type=float, default=0.0, metavar="US",
+                    help="--launch-timeline: a part kernel issued at most US before a step's first anchor launch, in "
+                    "the previous step or unreached by the step's anchors, joins that launch's group (e.g. the shared "
+                    "expert forked before MegaMoEStage12 when that is the step anchor; "
+                    "LAUNCH_TIMELINE_PART_WINDOW_RULE; default 0: none)")
     ap.add_argument("--launch-timeline-tol-us", type=float, default=50.0,
                     help="--launch-timeline: the cross-rank pairing tolerance (us, default 50)")
     ap.add_argument("--launch-timeline-bins", default="5,20,50",
@@ -6597,11 +6664,14 @@ def main():
     if a.trace and a.launch_timeline:
         if not a.parts:
             ap.error("--launch-timeline needs --parts")
+        if a.launch_timeline_part_window < 0:
+            ap.error("--launch-timeline-part-window must be >= 0")
         bins = tuple(float(x) for x in a.launch_timeline_bins.split(",") if x)
         res = launch_timeline(a.trace, spec, a.launch_timeline, a.launch_timeline_part, a.launch_timeline_mark,
                               a.anchor, a.window_gap, a.min_steps, window_set(a.aggregate_windows),
                               a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins,
-                              mark_classes=a.launch_timeline_mark_classes, lanes=a.launch_timeline_lanes)
+                              mark_classes=a.launch_timeline_mark_classes, lanes=a.launch_timeline_lanes,
+                              part_window_us=a.launch_timeline_part_window)
         if a.launch_timeline_json:
             with open(a.launch_timeline_json, "w") as f:
                 json.dump(res, f, indent=1)
