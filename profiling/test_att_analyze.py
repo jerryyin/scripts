@@ -408,6 +408,75 @@ def test_timeline_options_are_checked() -> None:
             sys.argv = saved
 
 
+def test_vmem_bursts_merge_a_cus_waves_by_class() -> None:
+    ui = Path(tempfile.mkdtemp()) / "ui"
+    ui.mkdir()
+    code = [
+        ["buffer_load_dword v1, s[0:3], 0 offen lds", 0, 0, "k.py:1", 1, 0, 1, 0, 0, 0],
+        ["buffer_load_dwordx4 v2, s[0:3], 0 offen lds", 0, 1, "k.py:2", 1, 8, 1, 0, 0, 0],
+        ["buffer_load_dwordx4 v[4:7], v3, s[4:7], 0 offen", 0, 2, "k.py:3", 1, 16, 1, 0, 0, 0],
+        ["v_mfma_f32_16x16x32_bf16 v[0:3], v[4:7], v[8:11], v[0:3]", 0, 3, "k.py:4", 1, 24, 1, 0, 0, 0],
+    ]
+    (ui / "code.json").write_text(json.dumps({"code": code}), encoding="utf-8")
+    # CU se0: two waves; burst 1 = wave 0 at 100 (dword+lds), 104 (dwordx4+lds, waited 4), wave 1 at 102
+    # (dwordx4+lds), then 130 (dwordx4+lds, waited 20); an MFMA at 150 is no load; burst 2 at 1000, 1010 (direct).
+    w0 = [[100, 0, 0, 4, 0], [104, 0, 4, 4, 1], [150, 0, 0, 4, 3], [1000, 0, 0, 4, 2]]
+    w1 = [[102, 0, 0, 4, 1], [130, 0, 20, 4, 1], [1010, 0, 6, 4, 2]]
+    # CU se1: one wave, one burst of two direct loads.
+    w2 = [[50, 0, 0, 4, 2], [60, 0, 0, 4, 2]]
+    for name, inst in (("se0_sm0_sl0_wv0.json", w0), ("se0_sm1_sl0_wv0.json", w1), ("se1_sm0_sl0_wv0.json", w2)):
+        wave = {"begin": 0, "end": 2000, "instructions": inst}
+        (ui / name).write_text(json.dumps({"wave": wave}), encoding="utf-8")
+    bursts = att_analyze.vmem_bursts(ui, gap=200)
+    assert [(b["cu"], b["start"], b["issues"], b["span"], b["blocked"]) for b in bursts] == [
+        ("se0", 100, 4, 30, 24), ("se0", 1000, 2, 10, 6), ("se1", 50, 2, 10, 0)]
+    assert bursts[0]["classes"] == {"dword+lds": 1, "dwordx4+lds": 3}
+    assert bursts[1]["classes"] == {"dwordx4": 2}
+    # a gap of 20 splits the first burst at 104 -> 130 (26 cycles)
+    assert [b["issues"] for b in att_analyze.vmem_bursts(ui, gap=20)] == [3, 1, 2, 2]
+    rows = att_analyze.vmem_burst_summary(bursts)
+    # most issues first (4 each here), then by composition
+    assert [(r["signature"], r["bursts"], r["issues"], r["median_span"]) for r in rows] == [
+        ("2 dwordx4", 2, 2, 10), ("3 dwordx4+lds + 1 dword+lds", 1, 4, 30)]
+    assert [r["cycles_per_issue"] for r in rows] == [10.0, 10.0]
+    assert att_analyze.vmem_class("buffer_load_ubyte v1, v2, s[0:3], 0 offen") == "ubyte"
+    assert att_analyze.vmem_class("ds_read_b128 v[0:3], v4") == ""
+
+
+def test_vmem_bursts_take_one_ui_dir_per_csv() -> None:
+    csv_path = write_csv("1,4096,v_mfma_f32_16x16x32_bf16,10,100,0,0,k.py:1\n")
+    saved = sys.argv
+    sys.argv = ["att_analyze.py", str(csv_path), "--vmem-bursts", str(csv_path.parent), str(csv_path.parent)]
+    try:
+        att_analyze.main()
+    except SystemExit as exit_:
+        assert exit_.code == 2
+    else:
+        raise AssertionError("accepted two ui_output directories for one CSV")
+    finally:
+        sys.argv = saved
+
+
+def test_waitcnt_counters_split_the_loop_waits() -> None:
+    assert att_analyze.waitcnt_counters("s_waitcnt vmcnt(20) lgkmcnt(0)") == "vmcnt+lgkmcnt"
+    assert att_analyze.waitcnt_counters("s_waitcnt lgkmcnt(14)") == "lgkmcnt"
+    assert att_analyze.waitcnt_counters("s_waitcnt vmcnt(8)") == "vmcnt"
+    assert att_analyze.waitcnt_counters("s_waitcnt 0") == "none"
+    assert att_analyze.waitcnt_counters("s_wait_loadcnt 0x3") == "loadcnt"
+    assert att_analyze.waitcnt_counters("s_barrier") == ""
+    path = write_csv(
+        "1,4096,s_waitcnt vmcnt(20) lgkmcnt(0),10,100,90,0,k.py:1\n"
+        "1,4100,s_waitcnt lgkmcnt(3),10,40,30,0,k.py:2\n"
+        "1,4104,s_waitcnt lgkmcnt(0),10,20,10,0,k.py:3\n"
+        '1,4108,"v_mfma_f32_16x16x32_bf16 v[0:3], v[4:7], v[8:11], v[0:3]",10,320,0,0,k.py:4\n'
+        "1,4112,s_waitcnt vmcnt(0),1,500,500,0,k.py:5\n"
+    )
+    records = att_analyze.parse_att_csv(path)
+    rows = att_analyze.waitcnt_breakdown(records, 10)
+    assert rows == {"lgkmcnt": {"count": 2, "latency": 60, "stall": 40, "idle": 0},
+                    "vmcnt+lgkmcnt": {"count": 1, "latency": 100, "stall": 90, "idle": 0}}
+
+
 def main() -> None:
     tests = sorted(
         (

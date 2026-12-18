@@ -297,7 +297,17 @@ profiling/
   order: each run of consecutive instructions of one stage with its start from the wave's begin and
   its length in µs; `--timeline-merge NAME=STAGE|STAGE...` (repeatable) counts those stages as one
   phase NAME (a tile loop's stages, say), and `--timeline-min-us U` joins a run shorter than U to the
-  run before it, so a phase interrupted by a short other stage stays one run. Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  run before it, so a phase interrupted by a short other stage stays one run. `--vmem-bursts UI_DIR` (one
+  decoded directory per CSV, in the plain hot-loop mode) adds how each traced CU's vector-memory loads reach
+  its memory pipeline: every wave's load issues of the CU merged in time order and cut into bursts at gaps
+  longer than `--burst-gap` cycles (default 200), each burst's composition by load class (width, `+lds`
+  for a global-to-LDS copy: `VMEM_CLASS_RULE`), its span, cycles per issue and the cycles its waves waited
+  to issue (the decoder's stall column), grouped by composition (`VMEM_BURST_RULE`; `vmem_bursts` in
+  `--json-out`). dsv41-mi355-dep8-token-time r3-mxfp8: a 128x128x128 MXFP8 tile's 40-issue bursts (32
+  value copies and 8 per-K-tile scale copies, 64 lines each) waited 2,634 cycles a burst to issue against
+  aiter's 16-issue bursts' 14-72. `--waitcnt-counters` splits the loop's `s_waitcnt` time by the counters
+  each wait names (`vmcnt`, `lgkmcnt`, `vmcnt+lgkmcnt`; `WAITCNT_COUNTER_RULE`; `waitcnt_counters` in
+  `--json-out`). Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
 

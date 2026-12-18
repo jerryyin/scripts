@@ -34,6 +34,13 @@ Usage:
   stage's latency; in --json-out as each stage's ``top_mnemonics``. Without it
   the output is unchanged.)
 
+  # Bursts of vector-memory load issues per traced CU (all its waves merged), by composition: how a
+  # stage's loads reach the memory pipeline (VMEM_BURST_RULE, VMEM_CLASS_RULE):
+  att_analyze.py <stats_csv> --vmem-bursts <ui_output_dir> [--burst-gap 200]
+
+  # The hot loop's s_waitcnt time split by the counters each wait names (vmcnt, lgkmcnt, both):
+  att_analyze.py <stats_csv> --waitcnt-counters
+
 Stage rules (``--stages``) are JSON: ``{"stages": [{"stage": NAME, "frames":
 [REGEX, ...]}, ...], "sync": [{"frames": [REGEX, ...]}, ...]}``. Each frame
 of an instruction's Source stack (``a.py:12 -> b.py:30 -> kernel.py``) is
@@ -683,6 +690,18 @@ def print_stage_report(stages, label=""):
     print()
 
 
+def ui_code(ui_dir):
+    """A decoded ui_output directory's code.json entries (``[inst, _, index, source, ...]``)."""
+    return json.loads((Path(ui_dir) / "code.json").read_text(encoding="utf-8"))["code"]
+
+
+def ui_waves(ui_dir):
+    """A decoded ui_output directory's waves in file-name order: ``(path, wave)`` per ``se*_sm*_sl*_wv*.json``,
+    each wave's instructions ``[time, type, stall, duration, code_index]``."""
+    for path in sorted(Path(ui_dir).glob("se*_sm*_sl*_wv*.json")):
+        yield path, json.loads(path.read_text(encoding="utf-8"))["wave"]
+
+
 def wave_stage_cycles(ui_dir, rules, resolver):
     """Per-wave wall cycles of each stage from a decoded ui_output directory.
 
@@ -693,16 +712,14 @@ def wave_stage_cycles(ui_dir, rules, resolver):
     list with, for each wave that ran it, ``(cycles, first issue, end of its
     last instruction)`` in trace time, and per wave its file, begin and end.
     """
-    ui_dir = Path(ui_dir)
-    code = json.loads((ui_dir / "code.json").read_text(encoding="utf-8"))["code"]
+    code = ui_code(ui_dir)
     stage_by_index = {}
     for entry in code:
         index, source = entry[2], entry[3]
         stage_by_index[index] = stage_of(frame_labels(source, resolver), rules)
     stages = defaultdict(list)
     waves = []
-    for path in sorted(ui_dir.glob("se*_sm*_sl*_wv*.json")):
-        wave = json.loads(path.read_text(encoding="utf-8"))["wave"]
+    for path, wave in ui_waves(ui_dir):
         instructions = wave.get("instructions") or []
         if not instructions:
             continue
@@ -724,7 +741,7 @@ def wave_timeline(ui_dir, wave_name, rules, resolver, merge=(), min_cycles=0):
     wave's begin; a run shorter than ``min_cycles`` joins the run before it (so a phase interrupted by a short
     other stage stays one run). Instruction cycles as wave_stage_cycles: issue to the next issue."""
     ui_dir = Path(ui_dir)
-    code = json.loads((ui_dir / "code.json").read_text(encoding="utf-8"))["code"]
+    code = ui_code(ui_dir)
     phase_of = {}
     for entry in code:
         stage = stage_of(frame_labels(entry[3], resolver), rules)
@@ -801,6 +818,134 @@ def print_wave_report(stages, waves, clock_mhz, label=""):
     print()
 
 
+def vmem_class(inst: str) -> str:
+    """VMEM_CLASS_RULE: a vector-memory load's class for --vmem-bursts: its mnemonic without the
+    ``buffer_load_`` / ``global_load_`` prefix, ``+lds`` when it copies into LDS (is_global_to_lds), e.g.
+    ``dwordx4+lds``, ``dword+lds``, ``dwordx4``, ``ubyte``; "" for anything that is not a load."""
+    mnemonic = mnemonic_of(inst)
+    for prefix in ("buffer_load_", "global_load_lds_", "global_load_async_to_lds_", "global_load_"):
+        if mnemonic.startswith(prefix):
+            width = mnemonic[len(prefix):]
+            return width + ("+lds" if is_global_to_lds(mnemonic, inst) else "")
+    return ""
+
+
+VMEM_CLASS_RULE = ("a load's class is its mnemonic past buffer_load_/global_load_ (the width), with +lds when it "
+                   "copies global memory into LDS (GLOBAL_TO_LDS_RULE)")
+VMEM_BURST_RULE = ("each traced CU's (a ui_output wave file's se<N> prefix) VMEM load issues from all its waves, "
+                   "in time order; a burst is a run of issues each at most GAP cycles after the one before; its "
+                   "span is first to last issue, its cycles per issue span / (issues - 1), its blocked cycles the "
+                   "sum of the decoder's stall column over its issues (cycles the issuing waves waited to issue)")
+
+
+def vmem_bursts(ui_dir, gap=200):
+    """Bursts of vector-memory load issues per traced CU (VMEM_BURST_RULE) from a decoded ui_output
+    directory: a list of dicts with ``cu`` (the wave files' se<N> prefix), ``start`` (trace cycle of its
+    first issue), ``issues``, ``span``, ``blocked`` and ``classes`` ({class: count}, VMEM_CLASS_RULE)."""
+    klass = {entry[2]: vmem_class(entry[0]) for entry in ui_code(ui_dir)}
+    issues = defaultdict(list)
+    for path, wave in ui_waves(ui_dir):
+        cu = path.name.split("_", 1)[0]
+        for inst in wave.get("instructions") or []:
+            name = klass.get(inst[4], "")
+            if name:
+                issues[cu].append((inst[0], inst[2], name))
+    bursts = []
+    for cu in sorted(issues):
+        events = sorted(issues[cu])
+        current = None
+        for time, stall, name in events:
+            if current is None or time - current["last"] > gap:
+                current = {"cu": cu, "start": time, "last": time, "issues": 0, "blocked": 0,
+                           "classes": defaultdict(int)}
+                bursts.append(current)
+            current["last"] = time
+            current["issues"] += 1
+            current["blocked"] += stall
+            current["classes"][name] += 1
+    for burst in bursts:
+        burst["span"] = burst.pop("last") - burst["start"]
+        burst["classes"] = dict(sorted(burst["classes"].items()))
+    return bursts
+
+
+def burst_signature(classes) -> str:
+    """A burst's composition, e.g. ``32 dwordx4+lds + 8 dword+lds``, largest count first."""
+    return " + ".join(f"{count} {name}" for name, count in sorted(classes.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def vmem_burst_summary(bursts):
+    """Per burst composition (burst_signature): how many bursts, their issues, median span, median blocked
+    cycles and median cycles per issue (span / (issues - 1); 0 for a one-issue burst), largest share first."""
+    groups = defaultdict(list)
+    for burst in bursts:
+        groups[burst_signature(burst["classes"])].append(burst)
+    rows = []
+    for signature, members in groups.items():
+        issues = members[0]["issues"]
+        spans = [b["span"] for b in members]
+        rows.append({
+            "signature": signature, "bursts": len(members), "issues": issues,
+            "median_span": statistics.median(spans),
+            "median_blocked": statistics.median(b["blocked"] for b in members),
+            "cycles_per_issue": statistics.median(spans) / (issues - 1) if issues > 1 else 0.0,
+        })
+    rows.sort(key=lambda r: (-r["bursts"] * r["issues"], r["signature"]))
+    return rows
+
+
+def print_vmem_bursts(rows, bursts, label="", gap=200):
+    total = sum(b["issues"] for b in bursts)
+    cus = len({b["cu"] for b in bursts})
+    print(f"\n  {label}: VMEM load bursts (gap <= {gap} cycles; {total} issues on {cus} traced CUs)")
+    print(f"  {'bursts':>6} {'issues':>6} {'median span':>12} {'cyc/issue':>10} {'median blocked':>15}  composition")
+    for row in rows:
+        print(f"  {row['bursts']:>6} {row['issues']:>6} {row['median_span']:>12,.0f} {row['cycles_per_issue']:>10.1f}"
+              f" {row['median_blocked']:>15,.0f}  {row['signature']}")
+
+
+WAITCNT_COUNTER_RULE = ("--waitcnt-counters: each loop s_waitcnt (BARRIER_HIT_RULE's loop body) is counted under the "
+                        "counters its operand waits on, joined by '+' in vmcnt, expcnt, lgkmcnt order (e.g. "
+                        "'vmcnt+lgkmcnt'); an s_waitcnt with no counter operand is 'none'; gfx12's per-counter "
+                        "s_wait_* instructions are named by their own counter")
+
+
+def waitcnt_counters(inst: str) -> str:
+    """The counters one wait instruction waits on (WAITCNT_COUNTER_RULE), or "" for any other instruction."""
+    mnemonic = mnemonic_of(inst)
+    if mnemonic == "s_waitcnt":
+        text = (inst or "").split(";", 1)[0].lower()
+        names = [name for name in ("vmcnt", "expcnt", "lgkmcnt") if re.search(rf"\b{name}\(", text)]
+        return "+".join(names) or "none"
+    if mnemonic.startswith("s_wait_") or mnemonic.startswith("s_waitcnt_"):
+        return mnemonic.split("_", 2)[-1]
+    return ""
+
+
+def waitcnt_breakdown(records, loop_hitcount, barrier_hit_factor=1):
+    """The loop's wait instructions' count, latency, stall and idle per waited counter set (WAITCNT_COUNTER_RULE)."""
+    out = defaultdict(lambda: {"count": 0, "latency": 0, "stall": 0, "idle": 0})
+    for r in records:
+        if not in_loop(r, loop_hitcount, barrier_hit_factor):
+            continue
+        name = waitcnt_counters(r["inst"])
+        if not name:
+            continue
+        out[name]["count"] += 1
+        out[name]["latency"] += r["latency"]
+        out[name]["stall"] += r["stall"]
+        out[name]["idle"] += r["idle"]
+    return dict(sorted(out.items()))
+
+
+def print_waitcnt_breakdown(rows, loop_hitcount, label=""):
+    print(f"\n  {label}: loop waits by counter (per loop hit = latency / {loop_hitcount})")
+    print(f"  {'counters':<20} {'#':>4} {'latency':>12} {'stall':>12} {'per hit':>9}")
+    for name, row in rows.items():
+        print(f"  {name:<20} {row['count']:>4} {row['latency']:>12,} {row['stall']:>12,}"
+              f" {row['latency'] / (loop_hitcount or 1):>9.1f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Analyze ATT stats CSV from rocprofv3")
     parser.add_argument("csv_files", nargs="+", help="ATT stats CSV file(s)")
@@ -852,6 +997,19 @@ def main():
         help="--timeline: a run shorter than this joins the run before it",
     )
     parser.add_argument(
+        "--waitcnt-counters", action="store_true",
+        help="also the loop's s_waitcnt latency by the counters each waits on (WAITCNT_COUNTER_RULE)",
+    )
+    parser.add_argument(
+        "--vmem-bursts", type=Path, nargs="+", default=None, metavar="UI_DIR",
+        help="also each decoded ui_output directory's (one per CSV, same order) VMEM load bursts per traced CU, "
+             "by composition (VMEM_BURST_RULE)",
+    )
+    parser.add_argument(
+        "--burst-gap", type=int, default=200,
+        help="--vmem-bursts: the largest gap in cycles between two issues of one burst (default 200)",
+    )
+    parser.add_argument(
         "--source-remap", action="append", default=[], metavar="OLD=NEW",
         help="--stages: read Source paths starting with OLD under NEW to name their defs",
     )
@@ -871,6 +1029,10 @@ def main():
         parser.error("--loop-hitcount must be supplied once or once per CSV")
     if args.barrier_hit_factor < 1:
         parser.error("--barrier-hit-factor takes 1 or more")
+    if args.vmem_bursts is not None and len(args.vmem_bursts) != len(args.csv_files):
+        parser.error("--vmem-bursts takes one ui_output directory per CSV")
+    if args.burst_gap < 0:
+        parser.error("--burst-gap takes 0 or more")
 
     all_data = []
     for i, path in enumerate(args.csv_files):
@@ -915,6 +1077,23 @@ def main():
             if args.detail:
                 print_detail(records, hc, args.barrier_hit_factor)
 
+    wait_rows = []
+    if args.waitcnt_counters:
+        for _cats, hc, _cov, label, records, _path, _cid in all_data:
+            rows = waitcnt_breakdown(records, hc, args.barrier_hit_factor)
+            print_waitcnt_breakdown(rows, hc, label)
+            wait_rows.append(rows)
+
+    burst_rows = []
+    if args.vmem_bursts is not None:
+        for (_cats, _hc, _cov, label, _records, _path, _cid), ui_dir in zip(all_data, args.vmem_bursts):
+            if not (Path(ui_dir) / "code.json").is_file():
+                parser.error(f"--vmem-bursts: {ui_dir} has no code.json")
+            bursts = vmem_bursts(ui_dir, args.burst_gap)
+            rows = vmem_burst_summary(bursts)
+            print_vmem_bursts(rows, bursts, label, args.burst_gap)
+            burst_rows.append(rows)
+
     if args.json_out:
         summaries = [
             json_summary(path, label, cats, hc, coverage_pct, code_object_id)
@@ -928,6 +1107,10 @@ def main():
                 code_object_id,
             ) in all_data
         ]
+        for summary, rows in zip(summaries, wait_rows):
+            summary["waitcnt_counters"] = {"rule": WAITCNT_COUNTER_RULE, "rows": rows}
+        for summary, rows in zip(summaries, burst_rows):
+            summary["vmem_bursts"] = {"gap": args.burst_gap, "rule": VMEM_BURST_RULE, "rows": rows}
         args.json_out.write_text(
             json.dumps({"captures": summaries}, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
