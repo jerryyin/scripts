@@ -2148,6 +2148,82 @@ def test_chunk_split_splits_a_pooled_itl_difference_exactly() -> None:
         assert out["chunk_split"]["ref"] == "v" and abs(out["chunk_split"]["ref_pooled_ms"] - 1200 / 52) < 1e-9
 
 
+def test_chunk_split_repeatable_with_its_mean_and_split_mean() -> None:
+    """--chunk-split twice: one split per reference and their term-by-term mean (split_mean), written by --split-json;
+    split-mean averages two such files (each file's splits, or with --per-file-mean each file's own mean)."""
+    def cg(ns, ms, nl, ml, toks):
+        return {"long_gap_ms": 250.0, "pooled_itl_ms": (ns * ms + nl * ml) / toks,
+                "classes": {"short": {"n": ns, "mean": ms}, "long": {"n": nl, "mean": ml}}}
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        refs = []
+        for i, (ms, ml) in enumerate(((50.0, 500.0), (40.0, 450.0))):
+            r = Path(d) / f"ref{i}.json"
+            r.write_text(json.dumps({"chunk_gaps": cg(14, ms, 1, ml, 52)}))
+            refs += ["--chunk-split", f"v{i}={r}"]
+        sj = Path(d) / "split.json"
+        out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", "--aiperf", str(export), *refs,
+                              "--split-json", str(sj), "--name", "x"], capture_output=True, text=True, check=True).stdout
+        assert "x chunk_split: mean over 2 splits (v0, v1)" in out
+        sp = json.loads(sj.read_text())
+        a, b = sp["splits"]["chunk_split"]
+        m = sp["means"]["chunk_split"]
+        assert abs(m["difference_ms"] - (a["difference_ms"] + b["difference_ms"]) / 2) < 1e-9
+        assert abs(sum(t["ms_per_token"] for t in m["terms"]) - m["difference_ms"]) < 1e-9
+        sj2 = Path(d) / "split2.json"
+        sj2.write_text(json.dumps(dict(sp, name="y")))
+        mm = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "split-mean", str(sj), str(sj2),
+                                        "--json"], capture_output=True, text=True, check=True).stdout)
+        assert mm["n"] == 4 and abs(mm["difference_ms"] - m["difference_ms"]) < 1e-9
+        pm = json.loads(subprocess.run([sys.executable, str(HERE / "batch_log.py"), "split-mean", str(sj), str(sj2),
+                                        "--per-file-mean", "--json"], capture_output=True, text=True, check=True).stdout)
+        assert pm["n"] == 2 and pm["refs"] == ["x", "y"] and abs(pm["difference_ms"] - m["difference_ms"]) < 1e-9
+
+
+def test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work() -> None:
+    """step_split: this run (s 0.1 of rows in Mix passes of 600 ms, decode-only 40 ms, acceptance 3.5) against a
+    reference (s 0.08, 540 and 32 ms, 3.5): the four substituted terms sum to the difference of the two rebuilt
+    figures; each length term splits by the fits at the row-weighted work into equal work, work carried and rest."""
+    k = 3.5
+    rows_d, rows_m, n_m = 9000.0, 1000.0, 10      # summed decode rows over the decode-only and the Mix passes
+    tl = {"reconciliation": {"acceptance": k, "decode_rows_summed": rows_d + rows_m,
+                             "parts_ms_per_token": {"mix": 0.1 * 600.0 / k, "prefill-only": 0.0,
+                                                    "decode-only": 0.9 * 40.0 / k},
+                             "rows_per_round": {"mix": rows_m / n_m}, "predicted_pooled_ms_per_token": (60.0 + 36.0) / k,
+                             "measured_pooled_ms_per_token": 27.5, "host_gap_excess_ms_per_token": 0.01},
+          "summary": {"kinds": {"mix": {"n": n_m, "per_s": 1.0}},
+                      "fits": {"decode_by_sum_rows": {"a": 20.0, "b": 0.02}, "extend_by_sum_tokens": {"a": 300.0, "b": 0.0015}},
+                      "carried": {"decode-only": {"decode_rows_sum": {"mean": 900.0}, "decode_rows_sum_row_weighted": 1000.0},
+                                  "mix": {"prompt_tokens_sum": {"mean": 200000.0}, "prompt_tokens_sum_row_weighted": 200000.0}},
+                      "cadence": {"decode_only_between": {"mean": 14.0}, "seconds_between": {"mean": 1.1}}}}
+    vs = {"dp_steps": {"row_weighted_pooled": {"prompt": {"row_share": 0.08, "ms": 540.0},
+                                               "decode_only": {"row_share": 0.92, "ms": 32.0},
+                                               "per_token": {"acceptance": k, "ms_per_token": (0.08 * 540 + 0.92 * 32) / k}},
+                       "fits": {"decode_by_sum_rows": {"a": 12.0, "b": 0.025}, "prompt_by_sum_tokens": {"a": 400.0, "b": 0.0007}},
+                       "kinds": {"decode_only": {"steps": 90, "sum_decode_rows": {"mean": 700.0},
+                                                 "sum_decode_rows_row_weighted": 800.0},
+                                 "prompt": {"steps": 10, "per_s": 0.9, "sum_prompt_tokens": {"mean": 200000.0},
+                                            "sum_prompt_tokens_row_weighted": 200000.0}}},
+          "ranks": {"0": {"not_in_a_step_share": 0.001, "prompt_spacing_steps": {"mean": 10.0}}}}
+    ss = batch_log.step_split(tl, vs, "v")
+    assert abs(ss["difference_ms"] - (96.0 - (0.08 * 540 + 0.92 * 32)) / k) < 1e-9
+    assert abs(sum(t["ms_per_token"] for t in ss["terms"]) - ss["difference_ms"]) < 1e-9
+    d = {t["term"]: t for t in ss["terms"]}
+    assert abs(d["decode_only_length"]["ms_per_token"] - 0.9 * 8.0 / k) < 1e-9
+    # at 800 rows: this fit 36, the reference's 32: 4 ms a pass; this fit at 1000 rows 40: 4 ms carried; rest 0
+    assert abs(d["decode_only_length"]["equal_work_ms_a_pass"] - 4.0) < 1e-9
+    assert abs(d["decode_only_length"]["work_ms_a_pass"] - 4.0) < 1e-9
+    assert abs(d["decode_only_length"]["rest_ms_per_token"]) < 1e-9
+    assert abs(d["mix_length"]["equal_work_ms_a_pass"] - (600.0 - 540.0)) < 1e-9 and d["mix_length"]["work_ms_a_pass"] == 0.0
+    assert abs(d["mix_row_share"]["ms_per_token"] - 0.02 * (540 - 32) / k) < 1e-9
+    assert abs(d["acceptance"]["ms_per_token"]) < 1e-12
+    assert ss["x"] == "row-weighted" and ss["cadence"]["ref_dp_steps_between_prompt"] == 10.0
+    assert abs(ss["this_measured_minus_rebuilt_ms"] - (27.5 - 96.0 / k)) < 1e-9
+    assert "| decode_only_length | 40.0000 | 32.0000 |" in batch_log.render_step_split(ss, "x")
+    assert batch_log._row_weighted_work([(10.0, 1.0), (20.0, 3.0)]) == {
+        "prompt_tokens_sum_row_weighted": 17.5, "decode_rows_sum_row_weighted": 2.5}
+
+
 def test_itl_budget_rebuilds_the_itl_of_a_round_budget() -> None:
     """The round budget (decode-only and Mix rounds, per-rank own-extend and peer-held rounds, lockstep own gaps), the
     Mix-round fit (0.1 ms a prompt token over 200 ms), the rebuilt ITL (mean round / acceptance) and the request's

@@ -196,6 +196,18 @@ class VllmStepsTest(unittest.TestCase):
         self.assertAlmostEqual(pt["per_token"]["prompt_part"] + pt["per_token"]["decode_only_part"],
                                pt["per_token"]["ms_per_token"])
         self.assertNotIn("per_token", dp["row_weighted_pooled"])
+        # the DP steps by their own kind (VLLM_DP_ROW_WEIGHTED_RULE): 4 prompt DP steps of 540 ms, 35 decode-only of
+        # 34 ms at 303 rows and the dummy's of 32 ms at 152 rows
+        dw = batch_log.vllm_dp_steps(self.steps, T0, end, acceptance=2.0)["row_weighted_dp_steps"]
+        rp = dw["prompt"]["rows"]
+        rd = 35 * 303 + 152
+        self.assertEqual(dw["decode_only"]["rows"], rd)
+        self.assertAlmostEqual(dw["prompt"]["ms"], 540.0)
+        self.assertAlmostEqual(dw["decode_only"]["ms"], (35 * 303 * 34 + 152 * 32) / rd)
+        self.assertAlmostEqual(dw["prompt"]["row_share"], rp / (rp + rd))
+        self.assertAlmostEqual(dw["per_token"]["ms_per_token"], (rp * 540.0 + 35 * 303 * 34 + 152 * 32) / (rp + rd) / 2.0)
+        self.assertNotIn("per_token", dp["row_weighted_dp_steps"])
+        self.assertEqual(k["decode_only"]["sum_decode_rows_row_weighted"], (35 * 303 ** 2 + 152 ** 2) / rd)
         lo = batch_log.vllm_dp_steps(self.steps, T0, end, fit_max_ms=100.0)
         self.assertEqual(lo["fits"]["prompt_by_sum_tokens"]["n"], 0)  # 540 ms steps left out
         cmd = [sys.executable, str(HERE / "batch_log.py"), "vllm-steps", str(FIXTURE), "--window", f"{T0},{end}",

@@ -3260,17 +3260,30 @@ def itl_budget_main(argv):
                          "imbalance estimate and the pooled ms per output token reconciled with --aiperf) and, with "
                          "--aiperf, what the stream chunks carry (chunk_detail: tokens a chunk, chunks a decode second, "
                          "gaps by length); without LOG only the latter")
-    ap.add_argument("--chunk-split", metavar="LABEL=JSON",
+    ap.add_argument("--chunk-split", metavar="LABEL=JSON", action="append", default=[],
                     help="with --aiperf: this run's pooled ITL minus another run's (an itl-budget --out-json with "
                          "chunk_gaps at the same --long-gap-ms, e.g. another engine's from --aiperf alone) split into "
                          "short-gap length, long-gap length, long-gap share and tokens a chunk (chunk_split, "
-                         "CHUNK_SPLIT_RULE)")
+                         "CHUNK_SPLIT_RULE); repeatable: one split per reference and their mean (split_mean)")
+    ap.add_argument("--step-split", metavar="LABEL=JSON", action="append", default=[],
+                    help="with LOG and --timeline: this run's pooled ms per output token, rebuilt from its passes, "
+                         "minus a vLLM run's rebuilt from its DP steps (a batch_log.py vllm-steps --dp-steps "
+                         "--acceptance A --json), split into decode-only pass length (at equal rows, the rows carried, "
+                         "the rest), Mix pass length (at equal summed prompt tokens, the tokens carried, the rest), "
+                         "the Mix passes' share of decode rows (cadence) and acceptance, with the cadence, edges and "
+                         "gaps beside it (step_split, STEP_SPLIT_RULE); repeatable: one split per reference and "
+                         "their mean (split_mean)")
+    ap.add_argument("--split-json", metavar="FILE",
+                    help="--chunk-split / --step-split: the splits and their means as JSON (batch_log.py split-mean "
+                         "averages such files, e.g. over hours)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out-json")
     add_engine_args(ap)
     a = ap.parse_args(argv)
-    if a.chunk_split and (not a.aiperf or "=" not in a.chunk_split):
+    if a.chunk_split and (not a.aiperf or any("=" not in x for x in a.chunk_split)):
         ap.error("--chunk-split LABEL=JSON needs --aiperf")
+    if a.step_split and (a.log is None or not a.timeline or any("=" not in x for x in a.step_split)):
+        ap.error("--step-split LABEL=JSON needs LOG and --timeline")
     records = aiperf_chunk_records(a.aiperf) if a.aiperf else None
     if a.log is None:
         if records is None:
@@ -3300,12 +3313,33 @@ def itl_budget_main(argv):
             if records is not None:
                 res["chunk_detail"] = chunk_detail(records)
                 text += "\n\n" + render_chunk_detail(res["chunk_detail"], a.name)
-    if a.chunk_split:
-        lab, path = a.chunk_split.split("=", 1)
+    splits = {}
+    for x in a.chunk_split:
+        lab, path = x.split("=", 1)
         with open(path) as fh:
             ref = json.load(fh)
-        res["chunk_split"] = chunk_split(res.get("chunk_gaps") or res, ref.get("chunk_gaps") or ref, lab)
-        text += "\n\n" + render_chunk_split(res["chunk_split"], a.name)
+        cs = chunk_split(res.get("chunk_gaps") or res, ref.get("chunk_gaps") or ref, lab)
+        splits.setdefault("chunk_split", []).append(cs)
+        text += "\n\n" + render_chunk_split(cs, a.name)
+    for x in a.step_split:
+        lab, path = x.split("=", 1)
+        with open(path) as fh:
+            ref = json.load(fh)
+        ss = step_split(res["timeline"], ref[0] if isinstance(ref, list) else ref, lab)
+        splits.setdefault("step_split", []).append(ss)
+        text += "\n\n" + render_step_split(ss, a.name)
+    if splits:
+        # one --chunk-split keeps its result where it was (res["chunk_split"], a dict)
+        if "chunk_split" in splits:
+            res["chunk_split"] = splits["chunk_split"][0] if len(splits["chunk_split"]) == 1 else splits["chunk_split"]
+        if "step_split" in splits:
+            res["step_split"] = splits["step_split"]
+        means = {k: split_mean(v) for k, v in splits.items() if len(v) > 1}
+        for k, m in means.items():
+            text += "\n\n" + render_split_mean(m, f"{a.name} {k}")
+        if a.split_json:
+            with open(a.split_json, "w") as fh:
+                json.dump({"name": a.name, "splits": splits, "means": means}, fh, indent=1)
     if a.out_json:
         with open(a.out_json, "w") as fh:
             json.dump(res, fh, indent=1)
@@ -3441,6 +3475,211 @@ def render_chunk_split(cs, name=""):
     return "\n".join(out)
 
 
+STEP_SPLIT_RULE = (
+    "Both engines' pooled decode ms per output token rebuilt from their own pass records as "
+    "P = (s x LM + (1 - s) x LD) / k: s the Mix (vLLM: prompt-carrying) passes' share of the decode rows the passes "
+    "carry, LM and LD the Mix and decode-only passes' row-weighted mean ms, k the acceptance (TokenSpeed: --timeline's "
+    "reconciliation, s x LM = its Mix part x k; vLLM: vllm-steps --dp-steps' row_weighted_dp_steps, each DP step by "
+    "its own kind as TokenSpeed books its rounds, which needs --acceptance). The difference is split by substituting the reference's terms one at a time in this order: "
+    "decode-only length (1 - s) x (LD - LD_ref) / k, Mix length s x (LM - LM_ref) / k, the Mix share of rows "
+    "(cadence as the requests see it) (s - s_ref) x (LM_ref - LD_ref) / k, acceptance. Each length term is split by "
+    "the two engines' own round-level fits (decode-only ms on summed decode rows, Mix ms on summed prompt tokens): "
+    "'at equal work' = this run's fit minus the reference's at the reference's x, 'work carried' = this run's "
+    "fit at its own x minus at the reference's, 'rest' = the term less both (the fits' residuals as the rows weigh "
+    "them); all three in the term's ms per token. x is the kind's decode-row-weighted mean work (sum(x r) / sum(r), "
+    "r the pass's summed decode rows; for decode-only passes sum(r^2) / sum(r)), at which a linear fit gives the "
+    "row-weighted length the requests see (a record without it: the plain mean, and the row weighting lands in rest). Beside it: each side's measured-minus-rebuilt (this run: "
+    "AIPerf's pooled ms per token against the passes; the edges of each request's window and time outside passes), "
+    "this run's host-gap excess (inside its decode-only term), the reference's time outside steps, and the cadence: "
+    "decode-only passes between Mix passes and seconds between them (this run), DP steps a second, steps between "
+    "prompt DP steps and the engines' own prompt spacing (reference). An arithmetic split of two measurements, not a "
+    "measurement.")
+
+
+def _fit_at(fit, x):
+    return None if not fit or x is None else fit["a"] + fit["b"] * x
+
+
+def step_split(tl, vs, label="ref"):
+    """A TokenSpeed --timeline result against a vllm-steps --dp-steps result (STEP_SPLIT_RULE)."""
+    rec, summ = tl["reconciliation"], tl["summary"]
+    dp = vs.get("dp_steps") or {}
+    # the DP steps' own kinds (row_weighted_dp_steps), as TokenSpeed's rounds are booked; a record without them: the
+    # engines' own kinds (row_weighted_pooled)
+    pw = dp.get("row_weighted_dp_steps") or {}
+    weighting = "DP steps by their own kind"
+    if "per_token" not in pw:
+        pw, weighting = dp.get("row_weighted_pooled") or {}, "engine steps by the engine's own kind"
+    if not rec or "per_token" not in pw:
+        raise ValueError("step_split: needs --timeline's reconciliation and vllm-steps --dp-steps --acceptance")
+    k0 = rec["acceptance"]
+    parts = rec["parts_ms_per_token"]
+    rows = rec["decode_rows_summed"]
+    n_mix = summ["kinds"]["mix"]["n"]
+    s0 = n_mix * rec["rows_per_round"]["mix"] / rows
+    lm0 = (parts["mix"] + parts.get("prefill-only", 0.0)) * k0 / s0
+    ld0 = parts["decode-only"] * k0 / (1 - s0)
+    p0 = rec["predicted_pooled_ms_per_token"]
+    k1 = pw["per_token"]["acceptance"]
+    s1, lm1, ld1, p1 = pw["prompt"]["row_share"], pw["prompt"]["ms"], pw["decode_only"]["ms"], pw["per_token"]["ms_per_token"]
+    P = lambda s, lm, ld, k: (s * lm + (1 - s) * ld) / k  # noqa: E731
+    f0, f1 = summ["fits"]["decode_by_sum_rows"], dp["fits"]["decode_by_sum_rows"]
+    g0, g1 = summ["fits"]["extend_by_sum_tokens"], dp["fits"]["prompt_by_sum_tokens"]
+    # x: the decode-row-weighted mean work (_row_weighted_work), at which a linear fit gives the row-weighted length;
+    # the plain mean where a record predates it
+    cd, cm, kd_, kp_ = summ["carried"]["decode-only"], summ["carried"]["mix"], dp["kinds"]["decode_only"], dp["kinds"]["prompt"]
+    xr0 = cd.get("decode_rows_sum_row_weighted") or cd["decode_rows_sum"]["mean"]
+    xr1 = kd_.get("sum_decode_rows_row_weighted") or kd_["sum_decode_rows"]["mean"]
+    xt0 = cm.get("prompt_tokens_sum_row_weighted") or cm["prompt_tokens_sum"]["mean"]
+    xt1 = kp_.get("sum_prompt_tokens_row_weighted") or kp_["sum_prompt_tokens"]["mean"]
+    xw = all(x.get(key) for x, key in ((cd, "decode_rows_sum_row_weighted"), (kd_, "sum_decode_rows_row_weighted"),
+                                      (cm, "prompt_tokens_sum_row_weighted"), (kp_, "sum_prompt_tokens_row_weighted")))
+    terms = []
+    cur = [s0, lm0, ld0, k0]
+    for name, idx, val in (("decode_only_length", 2, ld1), ("mix_length", 1, lm1), ("mix_row_share", 0, s1),
+                           ("acceptance", 3, k1)):
+        nxt = list(cur)
+        nxt[idx] = val
+        t = {"term": name, "this": [s0, lm0, ld0, k0][idx], "ref": val, "ms_per_token": P(*cur) - P(*nxt)}
+        if name in ("decode_only_length", "mix_length"):
+            fa, fb, xa, xb, w = (f0, f1, xr0, xr1, 1 - s0) if idx == 2 else (g0, g1, xt0, xt1, s0)
+            eq = _fit_at(fa, xb) - _fit_at(fb, xb)
+            work = _fit_at(fa, xa) - _fit_at(fa, xb)
+            t.update(x_this=xa, x_ref=xb, fit_this=[fa["a"], fa["b"]], fit_ref=[fb["a"], fb["b"]],
+                     equal_work_ms_a_pass=eq, equal_work_at_this_x_ms_a_pass=_fit_at(fa, xa) - _fit_at(fb, xa),
+                     work_ms_a_pass=work, rest_ms_a_pass=([s0, lm0, ld0, k0][idx] - val) - eq - work,
+                     equal_work_ms_per_token=w * eq / k0, work_ms_per_token=w * work / k0)
+            t["rest_ms_per_token"] = t["ms_per_token"] - t["equal_work_ms_per_token"] - t["work_ms_per_token"]
+        terms.append(t)
+        cur = nxt
+    eng = (vs.get("ranks") or {}).values()
+    outside = [e.get("not_in_a_step_share") for e in eng if e.get("not_in_a_step_share") is not None]
+    spacing = [e["prompt_spacing_steps"]["mean"] for e in eng if (e.get("prompt_spacing_steps") or {}).get("mean")]
+    kp, kd = dp["kinds"]["prompt"], dp["kinds"]["decode_only"]
+    cad = summ["cadence"]
+    return {"rule": STEP_SPLIT_RULE, "ref": label, "this_rebuilt_ms": p0, "ref_rebuilt_ms": p1,
+            "difference_ms": p0 - p1, "identity_check_ms": [P(s0, lm0, ld0, k0), P(s1, lm1, ld1, k1)],
+            "terms": terms, "x": "row-weighted" if xw else "mean (a record without the row-weighted work)",
+            "ref_weighting": weighting,
+            "this_measured_ms": rec.get("measured_pooled_ms_per_token"),
+            "this_measured_minus_rebuilt_ms": (rec["measured_pooled_ms_per_token"] - p0
+                                               if rec.get("measured_pooled_ms_per_token") is not None else None),
+            "this_host_gap_excess_ms_per_token": rec.get("host_gap_excess_ms_per_token"),
+            "ref_outside_steps_share_mean": sum(outside) / len(outside) if outside else None,
+            "cadence": {"this_decode_only_between": cad["decode_only_between"]["mean"],
+                        "this_seconds_between": cad["seconds_between"]["mean"],
+                        "this_mix_per_s": summ["kinds"]["mix"]["per_s"],
+                        "ref_prompt_dp_steps_per_s": kp["per_s"],
+                        "ref_dp_steps_between_prompt": (kd["steps"] + kp["steps"]) / kp["steps"] if kp["steps"] else None,
+                        "ref_engine_prompt_spacing_steps_mean": sum(spacing) / len(spacing) if spacing else None}}
+
+
+def render_step_split(ss, name=""):
+    wt = ss.get("ref_weighting", "engine steps by the engine's own kind")
+    out = [f"## {name} pooled ms per output token rebuilt from passes against {ss['ref']}'s DP steps ({wt}): "
+           f"{ss['this_rebuilt_ms']:.3f} - {ss['ref_rebuilt_ms']:.3f} = {ss['difference_ms']:.3f} (identity "
+           f"{ss['identity_check_ms'][0]:.3f} / {ss['identity_check_ms'][1]:.3f})", "",
+           "| term (in substitution order) | this | ref | ms per token | at equal work | work carried | rest |",
+           "|---|---|---|---|---|---|---|"]
+    for t in ss["terms"]:
+        if "equal_work_ms_per_token" in t:
+            out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms_per_token']:.3f} | "
+                       f"{t['equal_work_ms_per_token']:.3f} | {t['work_ms_per_token']:.3f} | {t['rest_ms_per_token']:.3f} |")
+        else:
+            out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms_per_token']:.3f} | | | |")
+    out += ["", f"x is the {ss.get('x', 'mean')} work of the pass kind (summed decode rows; summed prompt tokens):", "",
+            "| length term | fit this (a ms + b ms/unit) | fit ref | x this | x ref | ms a pass: at equal work (ref's x) "
+            "/ at this x / work carried / rest |", "|---|---|---|---|---|---|"]
+    for t in ss["terms"]:
+        if "fit_this" in t:
+            out.append(f"| {t['term']} | {t['fit_this'][0]:.2f} + {t['fit_this'][1]:.6f} | {t['fit_ref'][0]:.2f} + "
+                       f"{t['fit_ref'][1]:.6f} | {t['x_this']:,.1f} | {t['x_ref']:,.1f} | {t['equal_work_ms_a_pass']:.2f} / "
+                       f"{t['equal_work_at_this_x_ms_a_pass']:.2f} / {t['work_ms_a_pass']:.2f} / {t['rest_ms_a_pass']:.2f} |")
+    c = ss["cadence"]
+    f = lambda x, d=3: "-" if x is None else f"{x:.{d}f}"  # noqa: E731
+    out += ["", f"beside it: this run measured {f(ss['this_measured_ms'])} ms (measured - rebuilt "
+            f"{f(ss['this_measured_minus_rebuilt_ms'])}), host-gap excess {f(ss['this_host_gap_excess_ms_per_token'])} "
+            f"ms per token (inside decode_only_length); ref time outside steps {f(ss['ref_outside_steps_share_mean'], 5)} "
+            f"of the window (engines' mean); cadence: this {f(c['this_decode_only_between'], 2)} decode-only passes "
+            f"between Mix passes, {f(c['this_seconds_between'])} s, {f(c['this_mix_per_s'])} Mix passes a second; ref "
+            f"{f(c['ref_prompt_dp_steps_per_s'])} prompt DP steps a second, {f(c['ref_dp_steps_between_prompt'], 2)} DP "
+            f"steps a prompt DP step, engines' own prompt spacing {f(c['ref_engine_prompt_spacing_steps_mean'], 2)} steps"]
+    return "\n".join(out)
+
+
+SPLIT_MEAN_RULE = (
+    "The mean over splits (several references, or several runs' --split-json files) of each term's ms per token "
+    "(and of its parts at equal work, work carried and rest), and of the totals; each split's own terms sum to its "
+    "difference, so the means do too. n is the number of splits averaged.")
+
+
+def split_mean(splits):
+    """The term-by-term mean of chunk_split or step_split results (SPLIT_MEAN_RULE)."""
+    n = len(splits)
+    keys = ("ms_per_token", "equal_work_ms_per_token", "work_ms_per_token", "rest_ms_per_token", "alone_ms_per_token",
+            "this", "ref")
+    terms = []
+    for i, t in enumerate(splits[0]["terms"]):
+        row = {"term": t["term"]}
+        for k in keys:
+            v = [s["terms"][i].get(k) for s in splits]
+            if all(x is not None for x in v):
+                row[k] = sum(v) / n
+        terms.append(row)
+    pick = (("this_pooled_ms", "ref_pooled_ms") if "this_pooled_ms" in splits[0] else ("this_rebuilt_ms", "ref_rebuilt_ms"))
+    return {"rule": SPLIT_MEAN_RULE, "n": n, "refs": [s["ref"] for s in splits],
+            "this_ms": sum(s[pick[0]] for s in splits) / n, "ref_ms": sum(s[pick[1]] for s in splits) / n,
+            "difference_ms": sum(s["difference_ms"] for s in splits) / n, "terms": terms}
+
+
+def render_split_mean(m, name=""):
+    out = [f"## {name}: mean over {m['n']} splits ({', '.join(m['refs'])}): {m['this_ms']:.3f} - {m['ref_ms']:.3f} = "
+           f"{m['difference_ms']:.3f} ms per token", "",
+           "| term | this (mean) | ref (mean) | ms per token | at equal work | work carried | rest |", "|---|---|---|---|---|---|---|"]
+    f = lambda t, k, d=3: f"{t[k]:.{d}f}" if k in t else ""  # noqa: E731
+    for t in m["terms"]:
+        out.append(f"| {t['term']} | {f(t, 'this', 4)} | {f(t, 'ref', 4)} | {f(t, 'ms_per_token')} | "
+                   f"{f(t, 'equal_work_ms_per_token')} | {f(t, 'work_ms_per_token')} | {f(t, 'rest_ms_per_token')} |")
+    return "\n".join(out)
+
+
+def split_mean_main(argv):
+    """batch_log.py split-mean JSON... [--kind chunk_split|step_split] [--label L]: the mean of several itl-budget
+    --split-json files' splits (e.g. two hours against the same references), term by term (SPLIT_MEAN_RULE)."""
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py split-mean", description=split_mean_main.__doc__)
+    ap.add_argument("files", nargs="+", help="itl-budget --split-json files")
+    ap.add_argument("--kind", choices=("chunk_split", "step_split"), default="chunk_split")
+    ap.add_argument("--per-file-mean", action="store_true",
+                    help="average each file's own mean (its references) instead of every split of every file")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    allsp = []
+    for p in a.files:
+        with open(p) as fh:
+            d = json.load(fh)
+        sp = d["splits"].get(a.kind) or []
+        if a.per_file_mean and len(sp) > 1:
+            m = d["means"][a.kind]
+            allsp.append({"ref": d.get("name") or p, "this_pooled_ms": m["this_ms"], "ref_pooled_ms": m["ref_ms"],
+                          "difference_ms": m["difference_ms"], "terms": m["terms"]})
+        else:
+            allsp += [dict(x, ref=f"{d.get('name') or p}:{x['ref']}") for x in sp]
+    m = split_mean(allsp)
+    print(json.dumps(m, indent=1) if a.json else render_split_mean(m, a.name or a.kind))
+    return 0
+
+
+def _row_weighted_work(pairs):
+    """The work of a kind of pass as the decoding requests see it (STEP_SPLIT_RULE's x): from (summed prompt tokens,
+    summed decode rows) per pass, the decode-row-weighted means sum(tokens x rows) / sum(rows) and sum(rows^2) / sum(rows),
+    the x at which a linear fit of the pass time gives the row-weighted pass length."""
+    w = sum(r for _, r in pairs)
+    return {"prompt_tokens_sum_row_weighted": sum(t * r for t, r in pairs) / w if w else None,
+            "decode_rows_sum_row_weighted": sum(r * r for _, r in pairs) / w if w else None}
+
+
 def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s=0.02, lag=ROUND_LAG,
                   host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None):
     """The passes of [start, end) per kind and per attention-DP rank (PASS_TIMELINE_RULE); records:
@@ -3487,7 +3726,10 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
                               "decode_rows_sum": _stats99([float(sum(info[i]["rows"].values())) for i in sel
                                                            if info[i]["kind"] == k]),
                               "decode_rows_max_rank": _stats99([float(max(info[i]["rows"].values())) for i in sel
-                                                                if info[i]["kind"] == k])} for k in kinds}}
+                                                                if info[i]["kind"] == k]),
+                              **_row_weighted_work([(float(sum(info[i]["toks"].values())),
+                                                     float(sum(info[i]["rows"].values()))) for i in sel
+                                                    if info[i]["kind"] == k])} for k in kinds}}
     ext_pos = [p for p, i in enumerate(sel) if info[i]["kind"] != "decode-only"]
     runs = [float(b - a - 1) for a, b in zip(ext_pos, ext_pos[1:])]
     secs = [info[sel[b]]["t0"] - info[sel[a]]["t0"] for a, b in zip(ext_pos, ext_pos[1:])]
@@ -4897,6 +5139,15 @@ def vllm_steps(steps, delayer, start, end, release_window=1.0):
             "rules": {"steps": VLLM_STEPS_RULE, "release": VLLM_RELEASE_RULE, "alignment": VLLM_ALIGN_RULE}}
 
 
+VLLM_DP_ROW_WEIGHTED_RULE = (
+    "row_weighted_dp_steps: the DP steps weighted by their summed decode rows, each by the DP step's kind (prompt when "
+    "any engine schedules prompt tokens) and length (the engines' mean gpu_ms): per kind sum(rows x ms) / sum(rows) "
+    "and the kind's share of rows, and with --acceptance A the decode ms per output token they predict, as TokenSpeed's "
+    "--timeline reconciliation books its rounds. row_weighted_pooled instead weighs each engine's own step by its own "
+    "kind, so the rows of an engine without prompt tokens in a prompt DP step (which wait the prompt step out, a long "
+    "gap on the client) count there as decode-only.")
+
+
 VLLM_DP_STEPS_RULE = (
     "--dp-steps (vllm_dp_steps): the engines' in-window steps are grouped into DP steps by VLLM_ALIGN_RULE's matching "
     "(each step of the lowest engine with the nearest-starting step of every other engine); a DP step's kind is prompt "
@@ -4917,21 +5168,29 @@ VLLM_DP_STEPS_RULE = (
     "sum(rows x ms) / (A x sum(rows)), split into the prompt steps' and the decode-only steps' parts")
 
 
-def _row_weighted(steps, short_ms=20.0):
+def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda s: s["gpu_ms"], kind_of=vllm_step_kind,
+                  acceptance=None):
     """The steps as a decoding request sees them (each step weighted by its decode rows, gen_reqs): per kind and
     over all, the row-weighted mean gpu_ms, sum(rows x ms) / sum(rows), the share of rows, and the step rate a
-    decoding request sees, sum(rows) / sum(rows x s) (VLLM_DP_STEPS_RULE)."""
+    decoding request sees, sum(rows) / sum(rows x s) (VLLM_DP_STEPS_RULE); rows, ms and kind_of read another record
+    (vllm_dp_steps' DP steps: summed rows, the engines' mean ms, the DP step's kind). With acceptance A, per_token:
+    the decode ms per output token they predict, all ms / A, and its prompt and decode-only parts."""
     out = {}
-    tot = sum(s["gen_reqs"] for s in steps)
+    tot = sum(rows(s) for s in steps)
     for kind in ("prompt", "decode_only", "all"):
-        ks = [s for s in steps if kind == "all" or vllm_step_kind(s) == kind]
-        r = sum(s["gen_reqs"] for s in ks)
-        rd = sum(s["gen_reqs"] * s["gpu_ms"] for s in ks)
+        ks = [s for s in steps if kind == "all" or kind_of(s) == kind]
+        r = sum(rows(s) for s in ks)
+        rd = sum(rows(s) * ms(s) for s in ks)
         out[kind] = {"rows": r, "row_share": r / tot if tot else None, "ms": rd / r if r else None,
                      "steps_per_s": 1000.0 * r / rd if rd else None}
-    short = sum(s["gen_reqs"] for s in steps if s["gpu_ms"] < short_ms)
+    short = sum(rows(s) for s in steps if ms(s) < short_ms)
     out["short"] = {"below_ms": short_ms, "row_share": short / tot if tot else None,
-                    "steps": sum(1 for s in steps if s["gpu_ms"] < short_ms)}
+                    "steps": sum(1 for s in steps if ms(s) < short_ms)}
+    if acceptance:
+        out["per_token"] = {
+            "acceptance": acceptance, "ms_per_token": out["all"]["ms"] / acceptance if out["all"]["ms"] else None,
+            **{f"{k}_part": (out[k]["row_share"] * out[k]["ms"] / acceptance if out[k]["ms"] else 0.0)
+               for k in ("prompt", "decode_only")}}
     return out
 
 
@@ -4993,7 +5252,9 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
             "max_decode_rows": _dist4([r["max_rows"] for r in ks]),
             "engines_with_prompt": dict(sorted(collections.Counter(r["prompt_engines"] for r in ks).items())),
             "engines_dummy": dict(sorted(collections.Counter(r["dummy_engines"] for r in ks).items())),
-            "last_to_start": cnt("last_start"), "last_to_end": cnt("last_end_dp"), "longest": cnt("longest")}
+            "last_to_start": cnt("last_start"), "last_to_end": cnt("last_end_dp"), "longest": cnt("longest"),
+            **{k.replace("prompt_tokens_sum", "sum_prompt_tokens").replace("decode_rows_sum", "sum_decode_rows"): v
+               for k, v in _row_weighted_work([(float(r["sum_ctx"]), float(r["sum_rows"])) for r in ks]).items()}}
     fit = lambda rs, xf, yf: _fit_resid([r[xf] for r in rs if r[yf] < fit_max_ms],  # noqa: E731
                                         [r[yf] for r in rs if r[yf] < fit_max_ms])
     pr = [r for r in rows if r["kind"] == "prompt"]
@@ -5018,17 +5279,17 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
             "small_ms": _dist4([s["gpu_ms"] for s in small]),
             "with_decode_rows_per_s": sum(1 for s in own if s["gen_reqs"] > 0) / seconds if seconds > 0 else None,
             "row_weighted": _row_weighted(own, short_ms)}
-    pooled = _row_weighted([s for d in dps for s in by_dp[d]], short_ms)
-    if acceptance:
-        pooled["per_token"] = {
-            "acceptance": acceptance, "ms_per_token": pooled["all"]["ms"] / acceptance if pooled["all"]["ms"] else None,
-            "prompt_part": (pooled["prompt"]["row_share"] * pooled["prompt"]["ms"] / acceptance
-                            if pooled["prompt"]["ms"] else 0.0),
-            "decode_only_part": (pooled["decode_only"]["row_share"] * pooled["decode_only"]["ms"] / acceptance
-                                 if pooled["decode_only"]["ms"] else 0.0)}
+    pooled = _row_weighted([s for d in dps for s in by_dp[d]], short_ms, acceptance=acceptance)
+    # the DP steps as a decoding request sees them: each DP step by its own kind (prompt when any engine schedules
+    # prompt tokens: an engine without prompt tokens in it still waits the step out), its engines' mean ms and its
+    # summed rows (VLLM_DP_ROW_WEIGHTED_RULE; the kinds TokenSpeed's --timeline passes use)
+    dpw = _row_weighted([r for r in rows if r["kind"] in ("prompt", "decode_only")], short_ms,
+                        rows=lambda r: r["sum_rows"], ms=lambda r: r["mean_ms"], kind_of=lambda r: r["kind"],
+                        acceptance=acceptance)
+    dpw["rule"] = VLLM_DP_ROW_WEIGHTED_RULE
     return {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
             "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
-            "row_weighted_pooled": pooled, "rule": VLLM_DP_STEPS_RULE}
+            "row_weighted_pooled": pooled, "row_weighted_dp_steps": dpw, "rule": VLLM_DP_STEPS_RULE}
 
 
 def render_vllm_dp_steps(dp):
@@ -6812,6 +7073,8 @@ if __name__ == "__main__":
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["itl-budget"]:
         sys.exit(itl_budget_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["split-mean"]:
+        sys.exit(split_mean_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-share"]:
         sys.exit(prefix_share_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-misses"]:

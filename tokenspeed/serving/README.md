@@ -59,7 +59,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   request-steps a second of a request's decode, and the share of rows in steps shorter than `--short-ms`), pooled
   over the engines too; `--acceptance A` predicts the decode ms per output token from them, sum(rows x ms) / (A x
   sum(rows)), split into the prompt steps' and the decode-only steps' parts (`itl-budget --timeline`'s
-  reconciliation for TokenSpeed).
+  reconciliation for TokenSpeed). That pooled weighting books each engine's step by the engine's own kind, so the
+  rows of an engine without prompt tokens in a prompt DP step (they wait the prompt step out: a long client gap)
+  count as decode-only; `row_weighted_dp_steps` weighs the DP steps by their own kind, length and summed rows instead,
+  as TokenSpeed's rounds are booked (`VLLM_DP_ROW_WEIGHTED_RULE`; with `--acceptance` its own per-token parts), and
+  each kind gains its decode-row-weighted work (`sum_prompt_tokens_row_weighted`, `sum_decode_rows_row_weighted`).
   Test `test_vllm_steps.py` on `fixtures/vllm-steps/server.stdout.log`, built from the hook's own
   format strings.
 - `step-makeup LOG (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--verify-rows 6] [--threshold T]`
@@ -338,8 +342,19 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   decode, gaps by length), which `--aiperf --timeline` alone gives for any engine. `--chunk-split LABEL=JSON` splits
   this run's pooled ITL minus another run's (its `--out-json` `chunk_gaps`, same `--long-gap-ms`) into short-gap length,
   long-gap length, long-gap share and tokens a chunk by substitution in that order (`chunk_split`, `CHUNK_SPLIT_RULE`).
+  `--step-split LABEL=JSON` (LOG and `--timeline`; JSON a `vllm-steps --dp-steps --acceptance A --json`) splits the
+  pooled ms per output token both engines' own pass records rebuild (this run's passes, vLLM's DP steps) into
+  decode-only length, Mix length, the Mix passes' share of decode rows and acceptance, each length term split by the
+  two engines' round-level fits at the row-weighted work into at equal work, work carried and rest, with the cadence,
+  measured-minus-rebuilt edges and gaps beside it (`step_split`, `STEP_SPLIT_RULE`; `--timeline`'s carried work and
+  `--dp-steps`' kinds gain the decode-row-weighted work, `prompt_tokens_sum_row_weighted` /
+  `decode_rows_sum_row_weighted` and `sum_prompt_tokens_row_weighted` / `sum_decode_rows_row_weighted`). Both split
+  options repeat (one split per reference and their term-by-term mean, `split_mean`, `SPLIT_MEAN_RULE`; `--split-json
+  FILE` writes them), and `batch_log.py split-mean FILE... [--kind chunk_split|step_split] [--per-file-mean]` averages
+  several runs' files (e.g. two hours against the same references).
   Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
-  `test_chunk_split_splits_a_pooled_itl_difference_exactly`.
+  `test_chunk_split_splits_a_pooled_itl_difference_exactly`, `test_chunk_split_repeatable_with_its_mean_and_split_mean`,
+  `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`.
   A window that holds no round exits 3 with one line naming the window and the span of the log's round lines
   (e.g. a local clock read as UTC; test `test_gate_window_without_rounds_is_an_error_naming_it`).
   `gate --compare [LABEL=]A.json [LABEL=]B.json [--repeat X.json Y.json] [--ramp-parts 1] [--json]` (repeatable,
