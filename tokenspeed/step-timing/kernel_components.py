@@ -5377,6 +5377,18 @@ LAUNCH_TIMELINE_RULE = (
     "wait for the slowest rank at the next collective; about 0 for a launch whose ranks end together), with a 5-us "
     "histogram in the JSON.")
 
+LAUNCH_TIMELINE_LANES_RULE = (
+    "--launch-timeline-lanes: per launch, the resume kernel (the one the resume gap ends at) against the kernel that "
+    "ended last among the anchor and its marks (the 'gate': the later of the anchor's and its marks' end) and against "
+    "the part's last-ending kernel of the group: whether it runs on the gate's lane and on that part kernel's lane "
+    "(a lane is (Stream_Id, Queue_Id), as --launch-overlap), and whether it carries the gate's Correlation_Id (the "
+    "same host call: one graph segment) or another (a graph segment start or a host launch; '-' in a trace without "
+    "Correlation_Id); per step type the "
+    "launches and the mean and p10/p50/p90 resume gap by (gate lane, part lane, segment) class, overall and by the "
+    "part's end against the gate's (ends before it: the part had nothing left to wait for), and the resume kernels' "
+    "symbols. A resume on another lane than the gate's starts on a hardware queue that learns of the gate's end only "
+    "through a cross-queue completion signal (a stream join); one on the gate's lane follows it in queue order.")
+
 
 def _alone_segments(idx, k):
     """The [start, end] segments (ns) of kernel k that no kernel of another lane of its GPU covers (_beside)."""
@@ -5416,13 +5428,15 @@ def _arrival_bin(wait_us, bins):
 
 
 def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anchor=None, window_gap_s=1.0,
-                    min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0), mark_classes=False):
+                    min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0), mark_classes=False,
+                    lanes=False):
     """--launch-timeline ANCHOR_REGEX (with --trace; LAUNCH_TIMELINE_RULE): per step type, the PART kernels of each
     anchor launch by position (start and end on the anchor's clock, alone time before, during and after it), and per
     launch the anchor's duration, the part's alone time, its tail past the anchor and the resume gap, overall, by the
     rank's arrival at the launch and per rank. mark_classes (--launch-timeline-mark-classes) adds marks_by_class and
     marks_by_rank: the marks' positions on the anchor's clock per arrival class and per rank (e.g. the path from a
-    top-k to the launch on the last arriver against the early ranks)."""
+    top-k to the launch on the last arriver against the early ranks). lanes (--launch-timeline-lanes,
+    LAUNCH_TIMELINE_LANES_RULE) adds resume_lanes: the resume kernel's lane and graph segment against the gate's."""
     per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-timeline", windows)
     arx = re.compile(anchor_rx)
     mrx = [re.compile(m) for m in marks]
@@ -5441,7 +5455,7 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
                 continue
             starts = [ks[i]["start"] for i in anc]
             grp = [dict(agent=agent, wi=wi, type=t, start=ks[i]["start"], end=ks[i]["end"], part=[], marks=[],
-                        resume=None, wait=None, end_wait=None) for i in anc]
+                        resume=None, wait=None, end_wait=None, k=ks[i]) for i in anc]
             members = set(anc)
             for i, (k, r) in enumerate(zip(ks, rows)):
                 if i in members:
@@ -5455,11 +5469,11 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
                     continue
                 g = grp[j]
                 if is_mark:
-                    g["marks"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"]))
+                    g["marks"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"], k=k))
                 else:
                     members.add(i)
                     g["part"].append(dict(kernel=k["kernel"], start=k["start"], end=k["end"],
-                                          alone=_alone_segments(idx, k)))
+                                          alone=_alone_segments(idx, k), k=k))
             mark_ids = {i for i, k in enumerate(ks) if any(m.search(k["kernel"]) for m in mrx)}
             kstarts = [k["start"] for k in ks]
             for g in grp:
@@ -5467,6 +5481,16 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
                 for i in range(bisect.bisect_left(kstarts, g["end"]), len(ks)):
                     if i not in members and i not in mark_ids:
                         g["resume"] = (ks[i]["start"] - after) / 1e3
+                        if lanes:
+                            gate = max([g["k"]] + [m["k"] for m in g["marks"]], key=lambda x: x["end"])
+                            pk = max((p["k"] for p in g["part"]), key=lambda x: x["end"], default=None)
+                            g["lanes"] = dict(
+                                gate_lane=_lane(gate) == _lane(ks[i]),
+                                part_lane=None if pk is None else _lane(pk) == _lane(ks[i]),
+                                segment=("-" if not (ks[i].get("corr") and gate.get("corr")) else
+                                         "same" if ks[i]["corr"] == gate["corr"] else "new"),
+                                part_before=None if pk is None else pk["end"] <= gate["end"],
+                                kernel=ks[i]["kernel"], gate=gate["kernel"])
                         break
                 recs.append(g)
                 by_win[wi][agent].append(g)
@@ -5483,7 +5507,37 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
             for a, x in mem.items():
                 d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
                 d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
-    return _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes)
+    out = _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes)
+    if lanes:   # only then: a result without --launch-timeline-lanes stays the one it was
+        out["lanes_rule"] = LAUNCH_TIMELINE_LANES_RULE
+        for t, v in out["types"].items():
+            v["resume_lanes"] = _resume_lanes([g for g in recs if g["type"] == t and g.get("lanes")], v["rank_steps"])
+    return out
+
+
+def _resume_lanes(recs, n_steps):
+    """--launch-timeline-lanes' table of one step type (LAUNCH_TIMELINE_LANES_RULE) from launch_timeline's records."""
+    def row(gs):
+        res = [g["resume"] for g in gs]
+        return dict(launches=len(gs), per_rank_step=len(gs) / n_steps if n_steps else None,
+                    resume_gap_us=sum(res) / len(res) if res else None,
+                    resume_gap_us_p10_p50_p90=[_pctl(res, q) for q in (0.1, 0.5, 0.9)],
+                    resume_ms_per_rank_step=sum(res) / 1e3 / n_steps if n_steps else None)
+    yn = lambda x: "-" if x is None else ("yes" if x else "no")
+    cls, ends, kern = defaultdict(list), defaultdict(list), defaultdict(list)
+    for g in recs:
+        ln = g["lanes"]
+        cls[(yn(ln["gate_lane"]), yn(ln["part_lane"]), ln["segment"])].append(g)
+        ends[{None: "no part kernel", True: "part ended before the gate", False: "part ended after the gate"}[
+            ln["part_before"]]].append(g)
+        kern[(ln["gate"], ln["kernel"])].append(g)
+    total = len(recs)
+    return dict(launches=total, all=row(recs),
+                classes=[dict(gate_lane=a, part_lane=b, segment=c, share=len(v) / total, **row(v))
+                         for (a, b, c), v in sorted(cls.items(), key=lambda kv: -len(kv[1]))],
+                part_end=[dict(label=k, share=len(v) / total, **row(v)) for k, v in sorted(ends.items())],
+                kernels=[dict(gate=a, kernel=b, share=len(v) / total, **row(v))
+                         for (a, b), v in sorted(kern.items(), key=lambda kv: -len(kv[1]))[:8]])
 
 
 def _launch_timeline_summary(recs, steps, anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes=False):
@@ -5632,6 +5686,28 @@ def launch_timeline_markdown(res):
                     eq = "/".join(_dash(x, 1) for x in m["end_us_p10_p50_p90"])
                     L.append(f"| {c} | `{_short(m['label'])}` | {m['launches']} | {_dash(m['start_us'], 1)} | {sq} | "
                              f"{_dash(m['end_us'], 1)} | {eq} |")
+        rl = v.get("resume_lanes")
+        if rl:
+            L += ["", f"Resume kernel against the gate (the later of the anchor's and its marks' end) and the part's last "
+                  f"kernel ({rl['launches']} launches; --launch-timeline-lanes):", "",
+                  "| on the gate's lane | on the part's lane | graph segment | share | per rank-step | resume gap us | "
+                  "p10/p50/p90 | ms a rank-step |", "|---|---|---|---|---|---|---|---|"]
+            for r in [dict(gate_lane="all", part_lane="", segment="", share=1.0, **rl["all"])] + rl["classes"]:
+                q = "/".join(_dash(x, 1) for x in r["resume_gap_us_p10_p50_p90"])
+                L.append(f"| {r['gate_lane']} | {r['part_lane']} | {r['segment']} | {r['share']:.3f} | "
+                         f"{_dash(r['per_rank_step'], 3)} | {_dash(r['resume_gap_us'], 2)} | {q} | "
+                         f"{_dash(r['resume_ms_per_rank_step'], 4)} |")
+            L += ["", "| part's end against the gate | share | per rank-step | resume gap us | p10/p50/p90 | ms a rank-step |",
+                  "|---|---|---|---|---|---|"]
+            for r in rl["part_end"]:
+                q = "/".join(_dash(x, 1) for x in r["resume_gap_us_p10_p50_p90"])
+                L.append(f"| {r['label']} | {r['share']:.3f} | {_dash(r['per_rank_step'], 3)} | "
+                         f"{_dash(r['resume_gap_us'], 2)} | {q} | {_dash(r['resume_ms_per_rank_step'], 4)} |")
+            L += ["", "| gate kernel | resume kernel | share | resume gap us | p10/p50/p90 |", "|---|---|---|---|---|"]
+            for r in rl["kernels"]:
+                q = "/".join(_dash(x, 1) for x in r["resume_gap_us_p10_p50_p90"])
+                L.append(f"| `{_short(r['gate'])}` | `{_short(r['kernel'])}` | {r['share']:.3f} | "
+                         f"{_dash(r['resume_gap_us'], 2)} | {q} |")
     return L
 
 
@@ -6244,6 +6320,11 @@ def main():
     ap.add_argument("--launch-timeline-mark-classes", action="store_true",
                     help="--launch-timeline: also the marks' positions per arrival class and per rank (marks_by_class, "
                     "marks_by_rank; e.g. a top-k's end to the launch on the last arriver against the early ranks)")
+    ap.add_argument("--launch-timeline-lanes", action="store_true",
+                    help="--launch-timeline: also the resume kernel's lane and graph segment against the gate's (the "
+                    "anchor's or its marks' last end) and the part's last kernel, with the resume gap per class "
+                    "(resume_lanes, LAUNCH_TIMELINE_LANES_RULE: a stream join's cross-queue wait against an in-queue "
+                    "resume)")
     ap.add_argument("--launch-timeline-compare", nargs=2, metavar=("NEW_JSON", "OLD_JSON"),
                     help="instead of a trace, two --launch-timeline-json results side by side: the part's alone time "
                     "by position and its change, each side's section from the anchor's start to the resume, and with "
@@ -6520,7 +6601,7 @@ def main():
         res = launch_timeline(a.trace, spec, a.launch_timeline, a.launch_timeline_part, a.launch_timeline_mark,
                               a.anchor, a.window_gap, a.min_steps, window_set(a.aggregate_windows),
                               a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins,
-                              mark_classes=a.launch_timeline_mark_classes)
+                              mark_classes=a.launch_timeline_mark_classes, lanes=a.launch_timeline_lanes)
         if a.launch_timeline_json:
             with open(a.launch_timeline_json, "w") as f:
                 json.dump(res, f, indent=1)

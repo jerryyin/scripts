@@ -3686,6 +3686,50 @@ def test_launch_timeline_mark_classes(tmp_path):
     assert "Marks by arrival class" in "\n".join(kc.launch_timeline_markdown(res))
 
 
+def test_launch_timeline_lanes_resume_against_the_gate_and_the_part(tmp_path):
+    """--launch-timeline-lanes: the resume kernel (the add) runs on the shared expert's lane (queue 4), not on the
+    gate's (the MoE launch on queue 1); the trace has no Correlation_Id, so the graph segment reads '-'; the shared
+    expert ends after the gate here. A trace whose add follows the combine on its own queue in the same
+    Correlation_Id reads 'yes / no / same'. Without the option the result is unchanged key for key."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "shared expert", "kernel": "^(quant|gemm1|reduce|gemm2)$"},
+                      {"part": "moe", "kernel": "^MegaMoE"}, {"part": "glue", "kernel": "^prep$|^add$"}],
+            "rows": ["shared expert", "moe", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    _timeline_trace(p, {"Agent 1": 10_000, "Agent 2": 14_000}, combine=True)
+    plain = kc.launch_timeline([str(p)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",))
+    res = kc.launch_timeline([str(p)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",), lanes=True)
+    assert json.dumps({t: {k: x for k, x in w.items() if k != "resume_lanes"} for t, w in res["types"].items()},
+                      sort_keys=True) == json.dumps(plain["types"], sort_keys=True)
+    assert "resume_lanes" not in plain["types"]["decode-only"] and "lanes_rule" not in plain
+    rl = res["types"]["decode-only"]["resume_lanes"]
+    assert rl["launches"] == 8 and rl["all"]["resume_gap_us"] == pytest.approx(3.0)   # add at 36, the combine ends 33
+    (c,) = rl["classes"]
+    assert (c["gate_lane"], c["part_lane"], c["segment"], c["share"]) == ("no", "yes", "-", 1.0)
+    assert rl["part_end"] == [dict(label="part ended after the gate", share=1.0, launches=8, per_rank_step=1.0,
+                                   resume_gap_us=pytest.approx(3.0), resume_gap_us_p10_p50_p90=[pytest.approx(3.0)] * 3,
+                                   resume_ms_per_rank_step=pytest.approx(0.003))]
+    assert rl["kernels"][0]["gate"] == "MegaMoECombine" and rl["kernels"][0]["kernel"] == "add"
+    assert "| no | yes | - | 1.000 |" in "\n".join(kc.launch_timeline_markdown(res))
+    # the add on the combine's queue in its Correlation_Id, the shared expert done before the combine ends
+    q = tmp_path / "2_kernel_trace.csv"
+    with open(q, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Correlation_Id", "Kernel_Name", "Start_Timestamp",
+                    "End_Timestamp", "Workgroup_Size_X", "Grid_Size_X"])
+        for step in range(5):
+            t = 1_000_000_000 + step * 100_000
+            for s_, e, n, qq, corr in ((t, t + 1000, "prep", 1, 7), (t + 2000, t + 4000, "quant", 4, 8),
+                                       (t + 5000, t + 9000, "gemm1", 4, 8), (t + 10_000, t + 30_000, "MegaMoEStage12", 1, 7),
+                                       (t + 30_000, t + 33_000, "MegaMoECombine", 1, 7), (t + 34_000, t + 35_000, "add", 1, 7)):
+                w.writerow(["KERNEL_DISPATCH", "Agent 1", qq, 20, corr, n, s_, e, 256, 512])
+    r2 = kc.launch_timeline([str(q)], spec, "^MegaMoEStage1", marks=("^MegaMoECombine$",), lanes=True)
+    rl2 = r2["types"]["decode-only"]["resume_lanes"]
+    (c2,) = rl2["classes"]
+    assert (c2["gate_lane"], c2["part_lane"], c2["segment"]) == ("yes", "no", "same")
+    assert rl2["part_end"][0]["label"] == "part ended before the gate" and rl2["all"]["resume_gap_us"] == pytest.approx(1.0)
+
+
 def _steps_side(dec, pre, dreq, pre_tok, prefill_shape=None, symbols=(), windows=()):
     """A --trace-json result for compare_steps / rebook tests: dec / pre (steps, wall_ms, idle_ms, {part: ms summed})."""
     by = {}
