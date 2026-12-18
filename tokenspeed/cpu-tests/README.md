@@ -207,10 +207,11 @@ and exits. `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call laun
 query and output tables: the query rotated in the prologue, the output rotated back in the epilogue; a tree whose
 `gluon_dsv41_dense_prefill_fp8_gfx950` lacks `rotate_output` says so and exits; the line adds `qo_rope=True`).
 Also not MoE, `mhc_post`, `mhc_mixes_project`, `mhc_mixes_reduce` and `mhc_apply_pre` are DeepSeek V4.1's served
-four-kernel hc=4 mHC seam on gfx950 (`ops/gfx950/mhc.py`) and `mhc_seam` its one-launch seam
-(`launch_gluon_mhc_seam_gfx950`, `TOKENSPEED_DSV41_FUSED_MHC_SEAM`; a tree without it, or without `mhc.py`, is
-refused), each as its launcher launches it at hidden 5120 and `--rows R` (default 450; `mhc_seam` at most 1024) with
-`--consumer attention` (default: the layer input's group-32 E4M3 / UE8M0 codes) or `ffn` (BF16 only), printing the
+four-kernel hc=4 mHC seam on gfx950 (`ops/gfx950/mhc.py`), `mhc_post_apply_pre` its post and apply-pre in one
+launch (`launch_gluon_mhc_post_apply_pre_gfx950`, `TOKENSPEED_DSV41_MHC_POST_APPLY_PRE`) and `mhc_seam` its
+one-launch seam (`launch_gluon_mhc_seam_gfx950`, `TOKENSPEED_DSV41_FUSED_MHC_SEAM`; a tree without either, or
+without `mhc.py`, is refused), each as its launcher launches it at hidden 5120 and `--rows R` (default 450; `mhc_seam`
+at most 1024) with `--consumer attention` (default: the layer input's group-32 E4M3 / UE8M0 codes) or `ffn` (BF16 only), printing the
 grid and `mxfp8_large`'s resource fields (tests `test_mhc_options_apply_to_the_mhc_kernels_only`,
 `test_a_kernel_is_refused_on_a_tree_without_its_file`, `test_mhc_seam_kernels_compile_on_the_tree_given`).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has

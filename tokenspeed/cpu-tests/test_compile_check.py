@@ -1154,8 +1154,9 @@ def test_mhc_options_apply_to_the_mhc_kernels_only(tmp_path, capsys):
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its mHC "
                     "seam kernels")
 def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
-    """The served four-kernel mHC seam (post, the mixes' project and reduce, apply-pre) and, on a tree that has it,
-    the one-launch seam (gluon_mhc_seam_gfx950), at 450 rows for both consumers, on the tree
+    """The served four-kernel mHC seam (post, the mixes' project and reduce, apply-pre) and, on a tree that has them,
+    post and apply-pre in one launch (gluon_mhc_post_apply_pre_gfx950) and the one-launch seam
+    (gluon_mhc_seam_gfx950), at 450 rows for both consumers, on the tree
     COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: each line names its kernel, rows, consumer and grid
     and no VGPR spills; the attention's quantized seam has more instructions than the FFN's BF16 one."""
     tree = Path(SELECTED_TREE).resolve()
@@ -1169,14 +1170,19 @@ def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
                                "--asm-out", str(out)], env=env, capture_output=True, text=True)
         return done, out
 
-    grids = {"mhc_post": "450x10", "mhc_apply_pre": "450"}
-    for kernel in ("mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre", "mhc_seam"):
+    grids = {"mhc_post": "450x10", "mhc_apply_pre": "450", "mhc_post_apply_pre": "450"}
+    # the optional kernels, each refused (exit 1, named) on a tree without it
+    absent = {"mhc_seam": "has no one-launch mHC seam", "mhc_post_apply_pre": "has no fused mHC post and apply-pre"}
+    refused = []
+    for kernel in ("mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre", "mhc_post_apply_pre",
+                   "mhc_seam"):
         sizes = {}
         for consumer in ("attention", "ffn"):
             done, out = run(kernel, consumer)
-            if kernel == "mhc_seam" and "has no one-launch mHC seam" in done.stderr:
+            if kernel in absent and absent[kernel] in done.stderr:
                 assert done.returncode == 1, done.stderr[-2000:]
-                pytest.skip(f"{tree} has no one-launch mHC seam: the tool refused mhc_seam")
+                refused.append(kernel)
+                break
             assert done.returncode == 0, done.stderr[-2000:]
             name = pcc.MHC_KERNELS[kernel]
             assert done.stdout.startswith(f"kernel={kernel} name={name} rows=450 consumer={consumer} ")
@@ -1184,5 +1190,7 @@ def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
             if kernel in grids:
                 assert f" grid={grids[kernel]} " in done.stdout
             sizes[consumer] = len(pcc.instructions(out.read_text()))
-        if kernel in ("mhc_apply_pre", "mhc_seam"):
+        if kernel in ("mhc_apply_pre", "mhc_post_apply_pre", "mhc_seam") and kernel not in refused:
             assert sizes["attention"] > sizes["ffn"]
+    # a refused optional kernel was asserted above (exit 1, its message); the served four always compile
+    assert not {"mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre"} & set(refused)

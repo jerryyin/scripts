@@ -88,18 +88,19 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                shape and --routing / --route-remap; --splits S: FP32 split-K logit partials
                                [S, rows, 384] as the gfx950 router GEMV hands them over (S 8 at hidden 4096), default 1
                                (plain logits, the unfused router)
-  mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam
+  mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
                                mhc.py) at hidden 5120, --rows R decode rows (default 450: 6 x 75), each as its
                                launcher launches it: the four kernels of the served path (launch_gluon_mhc_post_gfx950,
                                launch_gluon_mhc_mixes_gfx950's project and reduce launches, and
                                launch_gluon_mhc_apply_pre_gfx950 with the RMSNorm) and mhc_seam, the one-launch seam
                                (launch_gluon_mhc_seam_gfx950, gluon_mhc_seam_gfx950; TOKENSPEED_DSV41_FUSED_MHC_SEAM,
-                               at most 1,024 rows), where the tree has it (a tree without it, or without mhc.py
-                               (TREE_FILES), is refused). --consumer attention (default): the layer input with its group-32 E4M3 /
-                               UE8M0 codes (mhc_apply_pre's and mhc_seam's quantize=True); ffn: BF16 only. 20 Sinkhorn
-                               iterations, rms_eps 1e-20, hc_eps 1e-6. Prints the grid, VGPRs, AGPRs, SGPRs, spills,
-                               scratch, LDS, occupancy and MFMA count
+                               at most 1,024 rows) and mhc_post_apply_pre, post and apply-pre in one launch
+                               (launch_gluon_mhc_post_apply_pre_gfx950), where the tree has it (a tree without it, or
+                               without mhc.py (TREE_FILES), is refused). --consumer attention (default): the layer input
+                               with its group-32 E4M3 / UE8M0 codes (mhc_apply_pre's and mhc_seam's quantize=True); ffn:
+                               BF16 only. 20 Sinkhorn iterations, rms_eps 1e-20, hc_eps 1e-6. Prints the grid, VGPRs,
+                               AGPRs, SGPRs, spills, scratch, LDS, occupancy and MFMA count
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -213,7 +214,7 @@ from pathlib import Path
 # the mHC seam's kernels: the served four-kernel path's and the one-launch seam's, each by its Gluon kernel name
 MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_mhc_mixes_project_gfx950",
                "mhc_mixes_reduce": "gluon_mhc_mixes_reduce_gfx950", "mhc_apply_pre": "gluon_mhc_apply_pre_gfx950",
-               "mhc_seam": "gluon_mhc_seam_gfx950"}
+               "mhc_seam": "gluon_mhc_seam_gfx950", "mhc_post_apply_pre": "gluon_mhc_post_apply_pre_gfx950"}
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
@@ -507,6 +508,8 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
     if kernel == "mhc_seam" and not hasattr(mod, "launch_gluon_mhc_seam_gfx950"):
         raise SystemExit(f"{ts_src} has no one-launch mHC seam (launch_gluon_mhc_seam_gfx950, "
                          "TOKENSPEED_DSV41_FUSED_MHC_SEAM)")
+    if kernel == "mhc_post_apply_pre" and not hasattr(mod, "launch_gluon_mhc_post_apply_pre_gfx950"):
+        raise SystemExit(f"{ts_src} has no fused mHC post and apply-pre (launch_gluon_mhc_post_apply_pre_gfx950)")
     compiled = {}
     hidden, quant = 5120, consumer == "attention"
     bf = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)  # noqa: E731
@@ -525,6 +528,8 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
             mod.launch_gluon_mhc_mixes_gfx950(residual, fn, scale, base, 1e-20, 1e-6, 20)
         elif kernel == "mhc_apply_pre":
             mod.launch_gluon_mhc_apply_pre_gfx950(residual, pre, weight, 1e-20, quant)
+        elif kernel == "mhc_post_apply_pre":
+            mod.launch_gluon_mhc_post_apply_pre_gfx950(x, residual, post, comb, pre, weight, 1e-20, quant)
         else:
             counters = torch.zeros(mod.SEAM_NUM_COUNTERS, dtype=torch.int32)
             mod.launch_gluon_mhc_seam_gfx950(x, residual, pre, post.view(rows, 4), comb, fn, scale, base, 1e-20,
