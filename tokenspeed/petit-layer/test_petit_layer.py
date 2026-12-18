@@ -1308,6 +1308,67 @@ def test_shared_expert_chain_forks_before_the_call_and_adds_after_the_join():
         petit_layer.with_shared_expert(fn, "fork", mlp, x, out)  # fork needs a StreamFork
     with pytest.raises(ValueError):
         petit_layer.with_shared_expert(fn, "x", mlp, x, out)
+    with pytest.raises(ValueError):
+        petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out)  # it forks too
+    # fork-join-main: eager (not capturing) keeps the branch first, as TokenSpeed's switch does
+    events.clear()
+    out3 = torch.empty(3, 8, dtype=torch.bfloat16)
+    assert petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out3, Fork())() is routed
+    assert events == [("scope", {"enable": True, "fork_in_hip_graph": True}), "branch", "shared", "branch-end",
+                      "petit", "join"] and torch.equal(out3, out)
+
+
+def test_shared_expert_fork_join_main_issues_the_call_before_the_branch_under_capture(monkeypatch):
+    """--shared-expert fork-join-main under graph capture: the call, then the branch (from the scope's entry), then
+    the join and the add, as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1; the sum is fork's."""
+    torch = pytest.importorskip("torch")
+    events = []
+
+    class Fork:
+        class _Scope:
+            def __enter__(self):
+                events.append("scope")
+                return self
+
+            def __exit__(self, *exc):
+                events.append("join")
+
+            def branch(self):
+                class _Branch:
+                    def __enter__(self):
+                        events.append("branch")
+
+                    def __exit__(self, *exc):
+                        events.append("branch-end")
+                return _Branch()
+
+        def scope(self, **kw):
+            assert kw == {"enable": True, "fork_in_hip_graph": True}
+            return Fork._Scope()
+
+    routed = torch.randn(3, 8).to(torch.bfloat16)
+    x = torch.randn(3, 8).to(torch.bfloat16)
+
+    def fn():
+        events.append("petit")
+        return routed
+
+    def mlp(t):
+        events.append("shared")
+        return t * 2
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    out = torch.empty(3, 8, dtype=torch.bfloat16)
+    assert petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out, Fork())() is routed
+    assert events == ["scope", "petit", "branch", "shared", "branch-end", "join"]
+    assert torch.equal(out, routed + x * 2)
+    events.clear()
+    out2 = torch.empty(3, 8, dtype=torch.bfloat16)
+    petit_layer.with_shared_expert(fn, "fork", mlp, x, out2, Fork())()  # fork keeps the branch first under capture
+    assert events == ["scope", "branch", "shared", "branch-end", "petit", "join"] and torch.equal(out2, out)
+    assert petit_layer.parse_args(["--ts-src", "/ts", "--out", "o.json", "--tokens", "1", "--profile", "dsv41_flash",
+                                   "--shared-expert", "fork-join-main"]).shared_expert == "fork-join-main"
+    assert petit_layer.run_label({}, shared="fork-join-main") == "shared=fork-join-main"
 
 
 def test_hops_combine_ctas_split_retired_from_reducers():
@@ -1350,3 +1411,95 @@ def test_weights_same_reuses_the_test_layer_for_every_call():
     assert petit_layer.timed_layer_set("test", 3, "test-layer", build) == ["layer0", "layer1", "layer2"]
     assert petit_layer.timed_layer_set("random", 2, "test-layer", build) == ["layer0", "layer1"]
     assert built == [0, 1, 2, 0, 1]
+
+
+def test_traced_exit_leaves_through_libc_exit():
+    """--traced-exit: the C library's exit() (atexit handlers, a tracer's finalizer included), not os._exit."""
+    base = ["--ts-src", "/ts", "--out", "o.json", "--tokens", "1", "--profile", "dsv41_flash"]
+    assert not petit_layer.parse_args(base).traced_exit
+    assert petit_layer.parse_args(base + ["--traced-exit"]).traced_exit
+    calls = []
+
+    class Libc:
+        def exit(self, code):
+            calls.append(code)
+
+    petit_layer.traced_exit(3, Libc())
+    assert calls == [3]
+
+
+def test_shared_expert_fork_before_router_opens_the_scope_before_the_router():
+    """--shared-expert fork-before-router: scope, router (on the calling stream), branch, call, join, add, eager and
+    captured alike, as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1; --router-standin in the other modes
+    runs the router before the scope (the model's top-k before its fork); the sums are fork's."""
+    torch = pytest.importorskip("torch")
+    events = []
+
+    class Fork:
+        class _Scope:
+            def __enter__(self):
+                events.append("scope")
+                return self
+
+            def __exit__(self, *exc):
+                events.append("join")
+
+            def branch(self):
+                class _Branch:
+                    def __enter__(self):
+                        events.append("branch")
+
+                    def __exit__(self, *exc):
+                        events.append("branch-end")
+                return _Branch()
+
+        def scope(self, **kw):
+            assert kw == {"enable": True, "fork_in_hip_graph": True}
+            return Fork._Scope()
+
+    routed = torch.randn(3, 8).to(torch.bfloat16)
+    x = torch.randn(3, 8).to(torch.bfloat16)
+
+    def fn():
+        events.append("petit")
+        return routed
+
+    def mlp(t):
+        events.append("shared")
+        return t * 2
+
+    def router(t):
+        events.append("router")
+
+    out = torch.empty(3, 8, dtype=torch.bfloat16)
+    assert petit_layer.with_shared_expert(fn, "fork-before-router", mlp, x, out, Fork(), router)() is routed
+    assert events == ["scope", "router", "branch", "shared", "branch-end", "petit", "join"]
+    assert torch.equal(out, routed + x * 2)
+    events.clear()
+    out2 = torch.empty(3, 8, dtype=torch.bfloat16)
+    petit_layer.with_shared_expert(fn, "fork", mlp, x, out2, Fork(), router)()
+    assert events == ["router", "scope", "branch", "shared", "branch-end", "petit", "join"] and torch.equal(out2, out)
+    events.clear()
+    # a rank with no rows: the router (the model's top-k runs on 0 rows too), then the call alone
+    assert petit_layer.with_shared_expert(fn, "fork-before-router", mlp, x[:0], out[:0], Fork(), router)() is routed
+    assert events == ["router", "petit"]
+    with pytest.raises(ValueError):
+        petit_layer.with_shared_expert(fn, "fork-before-router", mlp, x, out, Fork())  # needs the router stand-in
+    base = ["--ts-src", "/ts", "--out", "o.json", "--tokens", "1", "--profile", "dsv41_flash"]
+    assert petit_layer.parse_args(base + ["--shared-expert", "fork-before-router"]).shared_expert == "fork-before-router"
+    assert petit_layer.parse_args(base + ["--shared-expert", "fork", "--router-standin"]).router_standin
+    with pytest.raises(SystemExit):
+        petit_layer.parse_args(base + ["--router-standin"])  # only beside a shared-expert chain
+    assert petit_layer.shared_label({"shared_expert": "fork", "router_standin": True}) == "fork+router"
+    assert petit_layer.shared_label({"shared_expert": "fork-before-router", "router_standin": True}) == \
+        "fork-before-router"
+    assert petit_layer.shared_label({"shared_expert": "fork"}) == "fork"
+    assert petit_layer.shared_label({}) == "none"
+    assert petit_layer.ROUTER_STANDIN == (384, 6)
+
+
+def test_router_standin_is_a_gate_gemm_and_a_top6():
+    torch = pytest.importorskip("torch")
+    route = petit_layer.router_standin(16, "cpu", seed=0)
+    values, ids = route(torch.randn(3, 16).to(torch.bfloat16))
+    assert ids.shape == (3, 6) and int(ids.max()) < 384 and values.dtype == torch.bfloat16

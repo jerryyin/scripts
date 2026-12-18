@@ -123,6 +123,15 @@ STEP_TIMING_REL = "python/tokenspeed/runtime/utils/step_timing.py"
 STEP_TIMING_DIFF = HERE.parent / "step-timing" / "instrumentation.diff"
 
 
+def shared_label(args: dict) -> str:
+    """The rows' --shared-expert chain: its mode, with '+router' when --router-standin adds the router stand-in
+    before the fork (fork-before-router always has it inside), so a run with the stand-in keeps its own key."""
+    mode = args.get("shared_expert") or "none"
+    if mode not in ("none", "fork-before-router") and args.get("router_standin"):
+        return f"{mode}+router"
+    return mode
+
+
 def routing_label(args: dict) -> str:
     """The rows' routing: the --routing name, and for counts the recorded layer, the step kind drawn when not
     all and whether a placement routed it (counts-L12, counts-L12-decode, counts-L12-prefill-placed), so a
@@ -160,7 +169,7 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     "test_sha256": record["tokenspeed"]["test"]["sha256"], "source": source,
                     **expert_columns(r), **stage_columns(r.get("stages_ms", {}).get(mode), k),
                     "petit_switches": run_label(record.get("petit_switches", {}), args.get("stage2_tile", "petit"),
-                                                args.get("post") or "none", args.get("shared_expert") or "none"),
+                                                args.get("post") or "none", shared_label(args)),
                     "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
                     **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"])})
@@ -603,7 +612,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="DeepSeek V4.1 Flash's MXFP8 shared expert beside each timed call (see with_shared_expert): "
                          "none; fork = on an auxiliary stream forked before Petit's call and joined before "
                          "torch.add(routed, shared), as DeepseekV4MoE.forward_normal's early fork (TokenSpeed's "
-                         "StreamFork, forked in HIP graphs too); serial = after the call on the same stream "
+                         "StreamFork, forked in HIP graphs too); fork-join-main = fork with the call issued "
+                         "before the branch under graph capture (the branch still from the fork point), as "
+                         "forward_normal with the branch issued after Petit (r2-join's first form, measured "
+                         "slower); fork-before-router = the scope opened before --router-standin's router, the "
+                         "router, then the branch, then the call, eager and captured, as forward_normal with "
+                         "TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (implies --router-standin); "
+                         "serial = after the call on the same stream "
                          "(vLLM's placement). TokenSpeed's GatedMLP with the model's MXFP8 config, random weights "
                          "per timed layer; dsv41_flash only, not with --post")
     ap.add_argument("--hops", action="store_true",
@@ -611,6 +626,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "replays, one traced replay between two clock pings; writes a hops section per result")
     ap.add_argument("--hop-clock-mhz", type=float, default=petit_hops.NOMINAL_CLOCK_MHZ,
                     help="s_memrealtime rate (default 100 MHz on gfx942/gfx950); the JSON records a host check")
+    ap.add_argument("--router-standin", action="store_true",
+                    help="--shared-expert: a stand-in for the model's router before each call on the calling stream "
+                         "(BF16 gate GEMM hidden -> 384 and a top-6, output unused; router_standin), before the fork "
+                         "as the model's top-k (inside it with fork-before-router, which implies it)")
+    ap.add_argument("--traced-exit", action="store_true",
+                    help="end every rank with the C library's exit() instead of os._exit, so a tracer's atexit "
+                         "finalizer runs (rocprofv3 under profiling/prof.sh trace writes no trace after os._exit); "
+                         "the interpreter's teardown is still skipped")
     ap.add_argument("--out", required=True, help="output JSON (written by rank 0)")
     a = ap.parse_args(argv)
     if a.hops and (a.mode != "graph" or a.candidates is not None):
@@ -639,6 +662,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--marker-us needs --stages and must be >= 0")
     if a.shared_expert != "none" and a.post != "none":
         ap.error("--shared-expert adds the shared expert itself: not with --post")
+    if a.router_standin and a.shared_expert == "none":
+        ap.error("--router-standin: only with a --shared-expert chain")
     if a.shared_expert != "none" and a.profile != SHARED_EXPERT_PROFILE:
         ap.error(f"--shared-expert: the shared expert's geometry is {SHARED_EXPERT_PROFILE}'s, not {a.profile}'s")
     if a.candidates is not None and a.candidates != "all":
@@ -716,7 +741,10 @@ def with_post(fn, mode: str, shared, out, start: int, count: int, combine_post=N
     return call
 
 
-SHARED_EXPERT_MODES = ("none", "fork", "serial")
+SHARED_EXPERT_MODES = ("none", "fork", "fork-join-main", "fork-before-router", "serial")
+FORK_MODES = ("fork", "fork-join-main", "fork-before-router")
+# --router-standin: DeepSeek V4.1 Flash's router shape (hidden 5120 -> 384 experts, top 6), BF16
+ROUTER_STANDIN = (384, 6)
 # DeepSeek V4.1 Flash's shared expert (config.json: moe_intermediate_size 2304, n_shared_experts 1, hidden_act
 # silu, swiglu_limit 10.0), dense TP1 under Petit's EP (DeepseekV4MoE builds it with mapping.dense).
 SHARED_EXPERT_PROFILE = "dsv41_flash"
@@ -765,33 +793,71 @@ def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int 
     return mlps
 
 
-def with_shared_expert(fn, mode: str, mlp, x, out, fork=None):
+def router_standin(hidden: int, device, seed: int = 0):
+    """--router-standin: a stand-in for the model's router before Petit's call, on the calling stream: a BF16 gate
+    GEMM [rows, hidden] x [hidden, 384] and a top-6 of its logits (DeepSeek V4.1 Flash's router shape). Its output
+    is not used: Petit routes by the run's own ids; it only puts the router's kernels where the model issues them."""
+    import torch
+    experts, top_k = ROUTER_STANDIN
+    gen = torch.Generator(device="cpu").manual_seed(seed + 7)
+    w = (torch.randn((hidden, experts), generator=gen) * hidden ** -0.5).to(device=device, dtype=torch.bfloat16)
+
+    def route(t):
+        return torch.topk(torch.matmul(t, w), top_k, dim=-1)
+    return route
+
+
+def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
     """fn (one Petit call, returning its routed rows) with the shared expert mlp(x) and the model's
     torch.add(routed, shared, out=out); returns the routed rows, so the test's checks still compare Petit's
     output with its reference (with_shared_expert_check compares out with one stream). fork: TokenSpeed's
     StreamFork (an auxiliary stream), entered as DeepseekV4MoE.forward_normal does for a kernel that overlaps
     the shared expert (scope(enable=True, fork_in_hip_graph=True), the shared expert in fork.branch() before the
-    routed call, joined at the scope's end); serial runs it after fn on the same stream. A rank with no rows
-    runs fn alone (the model's _forward_shared_experts returns None)."""
+    routed call, joined at the scope's end); fork-join-main issues fn before the branch while a graph is captured
+    (the branch still forks from the scope's entry), as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1,
+    and runs as fork eagerly; fork-before-router opens the scope before router(x) (needed: --router-standin's
+    stand-in), issues it on the calling stream, then the branch, then fn, eager and captured, as forward_normal with
+    TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (the router's top-k inside the fork's scope); serial runs it after fn on the
+    same stream. router (--router-standin) runs before the scope in the other modes, as the model's top-k before
+    its fork. A rank with no rows runs fn alone (the model's _forward_shared_experts returns None) after router."""
     import torch
     if mode == "none":
         return fn
-    if mode not in ("fork", "serial"):
+    if mode not in FORK_MODES + ("serial",):
         raise ValueError(f"--shared-expert {mode!r}")
-    if mode == "fork" and fork is None:
-        raise ValueError("--shared-expert fork needs a StreamFork")
+    if mode != "serial" and fork is None:
+        raise ValueError(f"--shared-expert {mode} needs a StreamFork")
+    if mode == "fork-before-router" and router is None:
+        raise ValueError("--shared-expert fork-before-router needs the router stand-in")
 
     def call():
+        if router is not None and (mode != "fork-before-router" or x.shape[0] == 0):
+            router(x)
         if x.shape[0] == 0:
             return fn()
+        if mode == "fork-before-router":
+            with fork.scope(enable=True, fork_in_hip_graph=True) as f:
+                router(x)
+                with f.branch():
+                    shared = mlp(x)
+                routed = fn()
+            torch.add(routed, shared, out=out)
+            return routed
         if mode == "serial":
             routed = fn()
             torch.add(routed, mlp(x), out=out)
             return routed
+        # fork-join-main: under capture, the call first and the branch after it (still from the scope's entry),
+        # as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1; eager keeps the branch first
+        branch_last = mode == "fork-join-main" and torch.cuda.is_current_stream_capturing()
         with fork.scope(enable=True, fork_in_hip_graph=True) as f:
-            with f.branch():
-                shared = mlp(x)
+            if not branch_last:
+                with f.branch():
+                    shared = mlp(x)
             routed = fn()
+            if branch_last:
+                with f.branch():
+                    shared = mlp(x)
         torch.add(routed, shared, out=out)
         return routed
     return call
@@ -1804,7 +1870,7 @@ def main(argv=None) -> int:
         return timed
 
     layers = timed_layers()
-    shared_mlps = shared_fork = None
+    shared_mlps = shared_fork = router = None
     hop_seq = [0]
 
     def capture_hops(graph, count):
@@ -1921,10 +1987,12 @@ def main(argv=None) -> int:
             if shared_mlps is None:
                 shared_mlps = build_shared_experts(len(runs), profile.hidden, device, rank, a.seed)
                 from tokenspeed.runtime.utils.cuda_stream import StreamFork
-                shared_fork = StreamFork(torch.cuda.Stream(device)) if a.shared_expert == "fork" else None
+                shared_fork = StreamFork(torch.cuda.Stream(device)) if a.shared_expert in FORK_MODES else None
+                router = (router_standin(profile.hidden, device, a.seed)
+                          if a.router_standin or a.shared_expert == "fork-before-router" else None)
             shared_outs = [torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16) for _ in runs]
             routed_runs = runs
-            runs = [with_shared_expert(fn, a.shared_expert, mlp, x, o, shared_fork)
+            runs = [with_shared_expert(fn, a.shared_expert, mlp, x, o, shared_fork, router)
                     for fn, mlp, o in zip(routed_runs, shared_mlps, shared_outs)]
         per = {}  # candidate -> its graphs, checks and launch
         for name in names:
@@ -2190,7 +2258,16 @@ def main(argv=None) -> int:
     # tears down its process group either.
     sys.stdout.flush()
     sys.stderr.flush()
+    if a.traced_exit:
+        traced_exit(0 if all_pass else 1)
     os._exit(0 if all_pass else 1)
+
+
+def traced_exit(code: int, libc=None) -> None:
+    """--traced-exit: leave through the C library's exit(), which runs the atexit handlers os._exit skips (rocprofv3's
+    tool finalizer, which writes the kernel trace of profiling/prof.sh trace) but not the interpreter's teardown."""
+    import ctypes
+    (libc or ctypes.CDLL(None)).exit(code)
 
 
 if __name__ == "__main__":
