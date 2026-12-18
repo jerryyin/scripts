@@ -814,8 +814,8 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
     StreamFork (an auxiliary stream), entered as DeepseekV4MoE.forward_normal does for a kernel that overlaps
     the shared expert (scope(enable=True, fork_in_hip_graph=True), the shared expert in fork.branch() before the
     routed call, joined at the scope's end); fork-join-main issues fn before the branch while a graph is captured
-    (the branch still forks from the scope's entry), as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1,
-    and runs as fork eagerly; fork-before-router opens the scope before router(x) (needed: --router-standin's
+    (the branch still forks from the scope's entry), r2-join's first form of TokenSpeed's switch (not committed
+    there), and runs as fork eagerly; fork-before-router opens the scope before router(x) (needed: --router-standin's
     stand-in), issues it on the calling stream, then the branch, then fn, eager and captured, as forward_normal with
     TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (the router's top-k inside the fork's scope); serial runs it after fn on the
     same stream. router (--router-standin) runs before the scope in the other modes, as the model's top-k before
@@ -848,8 +848,10 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
             torch.add(routed, mlp(x), out=out)
             return routed
         # fork-join-main: under capture, the call first and the branch after it (still from the scope's entry),
-        # as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1; eager keeps the branch first
-        branch_last = mode == "fork-join-main" and torch.cuda.is_current_stream_capturing()
+        # r2-join's first form of TOKENSPEED_DSV41_SHARED_JOIN_MAIN; eager keeps the branch first (and without a
+        # device, as in the CPU tests under no-gpu-run, nothing is capturing: is_current_stream_capturing raises there)
+        branch_last = (mode == "fork-join-main" and torch.cuda.is_available()
+                       and torch.cuda.is_current_stream_capturing())
         with fork.scope(enable=True, fork_in_hip_graph=True) as f:
             if not branch_last:
                 with f.branch():

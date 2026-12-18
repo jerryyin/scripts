@@ -1310,7 +1310,7 @@ def test_shared_expert_chain_forks_before_the_call_and_adds_after_the_join():
         petit_layer.with_shared_expert(fn, "x", mlp, x, out)
     with pytest.raises(ValueError):
         petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out)  # it forks too
-    # fork-join-main: eager (not capturing) keeps the branch first, as TokenSpeed's switch does
+    # fork-join-main: eager (not capturing; no device here) keeps the branch first
     events.clear()
     out3 = torch.empty(3, 8, dtype=torch.bfloat16)
     assert petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out3, Fork())() is routed
@@ -1320,7 +1320,7 @@ def test_shared_expert_chain_forks_before_the_call_and_adds_after_the_join():
 
 def test_shared_expert_fork_join_main_issues_the_call_before_the_branch_under_capture(monkeypatch):
     """--shared-expert fork-join-main under graph capture: the call, then the branch (from the scope's entry), then
-    the join and the add, as forward_normal with TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1; the sum is fork's."""
+    the join and the add (r2-join's first form of TokenSpeed's switch); the sum is fork's."""
     torch = pytest.importorskip("torch")
     events = []
 
@@ -1357,6 +1357,7 @@ def test_shared_expert_fork_join_main_issues_the_call_before_the_branch_under_ca
         events.append("shared")
         return t * 2
 
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)   # no device in the CPU tests (no-gpu-run)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     out = torch.empty(3, 8, dtype=torch.bfloat16)
     assert petit_layer.with_shared_expert(fn, "fork-join-main", mlp, x, out, Fork())() is routed
