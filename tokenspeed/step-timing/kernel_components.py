@@ -132,6 +132,15 @@ bytes, summed and union ms). Parts files may also give step_types a "shape_min" 
 reaches it carries prefill even without the marker kernel), "step_type_scope": "dp" (types joint over the DP ranks
 that step together), "step_shape_derived" (e.g. computed prefill tokens) and rules with "at" (neighbour symbols) or
 "between" (the nearest marker launches before and after, optionally "with" another launch in that stretch: load_parts).
+--step-records FILE (with --trace; --step-records-types TYPE,..., default prefill-carrying,prefill-only) also writes
+one record per rank-step of those joint step types with its own parts as the aggregate books them, its parts by GPU-busy
+fair share (parts_share, BUSY_SHARE_RULE: concurrent kernels count once) and its symbols (STEP_RECORDS_RULE); the
+aggregates are unchanged. --step-bins LABEL=RECORDS_JSON ... (instead of a trace; two or more, the first A) groups
+each side's records into data-parallel passes, takes their prompt tokens from the records' shapes or the server log
+(--bins-log LABEL=SERVER_LOG), bins them by summed and largest-rank prompt tokens with the setter, mean and
+largest-token rank's parts (--group, --rebook, --symbol-sum, --bins-basis kernel|share), and gives A - B per bin,
+fits per part and the excess at a served distribution (--bins-weights, --bins-at; STEP_BINS_RULE, step_passes,
+step_bins).
 --collective-skew (with --trace) replaces the parts tables by the collectives' arrival skew across the ranks (collective_skew,
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
@@ -939,6 +948,39 @@ def busy_union_ns(kernels, lo=None, hi=None):
         for k in kernels))
 
 
+def busy_shares_ns(kernels, lo=None, hi=None):
+    """Each kernel's fair share of the GPU-busy time (ns; BUSY_SHARE_RULE): over every stretch of time where k kernels
+    run (clipped to [lo, hi] when given), each of them gets the stretch / k; the shares add up to busy_union_ns."""
+    ev = []
+    for i, k in enumerate(kernels):
+        s = max(k["start"], lo) if lo is not None else k["start"]
+        e = min(k["end"], hi) if hi is not None else k["end"]
+        if e > s:
+            ev.append((s, 1, i))
+            ev.append((e, -1, i))
+    ev.sort()
+    out = [0.0] * len(kernels)
+    active, last = set(), None
+    for t, d, i in ev:
+        if active and t > last:
+            share = (t - last) / len(active)
+            for j in active:
+                out[j] += share
+        last = t
+        if d > 0:
+            active.add(i)
+        else:
+            active.discard(i)
+    return out
+
+
+BUSY_SHARE_RULE = (
+    "busy share (--step-records' parts_share): a step's GPU-busy time split among its kernels by fair share, each "
+    "stretch where k kernels run giving each 1/k of it, summed per part; a collective's share is split into its part and "
+    "PEER_WAIT in the proportion split_collective_wait splits its duration; so parts_share + idle = wall, a decomposition "
+    "of the step's length in which concurrent kernels (an auxiliary stream's shared expert beside the MoE) count once")
+
+
 def step_type(rows, types, default, shape=None):
     """The first of the parts file's step_types whose "kernel" regex one of the step's kernels matches (or, with
     "shape_min" {name: value}, whose step shape reaches the value: a step's raw derived shape, e.g. its query tokens
@@ -1207,10 +1249,13 @@ def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="
 
 
 def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock_offset=None, aiperf=None,
-                  rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None):
+                  rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None,
+                  step_records=None):
     """The --trace analysis (see the module doc): {"windows": [...]} with one entry per window and rank. With the parts
     file's "step_type_scope": "dp" a step is typed jointly over the ranks (joint_step_types; "dp_step_tol_us",
-    "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type."""
+    "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type.
+    step_records (a set of joint step types; --step-records): also {"step_records": [...]}, one record per rank-step of
+    those types with its own parts (STEP_RECORDS_RULE), the peer wait split as the aggregates split it."""
     _, _, order = load_parts(spec)
     per, anchor, types = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--trace")
     coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
@@ -1219,6 +1264,7 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
     joint = spec.get("step_type_scope", "rank") == "dp"
     # pass 2: per window and rank, per (joint) step type
     result = []
+    records = []
     for agent, wi, win, steps, ss in per:
         lo, hi = win[0]["start"], max(k["end"] for k in win)
         s0, s1 = steps[0][0][0]["start"], steps[-1][0][0]["start"] + steps[-1][1]
@@ -1230,7 +1276,7 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
         agg = {}
         colls = []
         sym = defaultdict(lambda: [0, 0.0])
-        for s in ss:
+        for si, s in enumerate(ss):
             ks, wall, rows, t = s["ks"], s["wall"], s["rows"], s["joint_type"]
             a = agg.setdefault(t, dict(steps=0, wall_ms=0.0, busy_ms=0.0, kernel_ms=0.0, kernels=0, step_ms=[],
                                        parts=defaultdict(float), part_kernels=defaultdict(int), shape=defaultdict(list),
@@ -1244,12 +1290,30 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
             a["busy_ms"] += busy
             a["step_ms"].append(wall / 1e6)
             a["kernels"] += len(rows)
-            for r, k in zip(rows, ks):
+            rec = None
+            if step_records is not None and t in step_records:
+                rec = dict(agent=agent, window_index=wi, step=si, start_ns=ks[0]["start"], wall_ms=wall / 1e6,
+                           busy_ms=busy, kernel_ms=0.0, type=s["type"], joint_type=t, shape=dict(s["shape"]),
+                           parts=defaultdict(float), parts_share=defaultdict(float), symbols={})
+                shares = busy_shares_ns(ks, ks[0]["start"], ks[0]["start"] + wall)
+                if clock_offset is not None:
+                    rec["start_utc_epoch"] = ks[0]["start"] / 1e9 + clock_offset
+                records.append(rec)
+            for ki, (r, k) in enumerate(zip(rows, ks)):
                 if coll_rx is not None and coll_rx.search(r["kernel"]):
-                    colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t, kernel=r["kernel"]))
+                    colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t, kernel=r["kernel"],
+                                      rec=rec, share=shares[ki] if rec is not None else None))
                 a["parts"][r["part"]] += r["dur_us"] / 1e3
                 a["part_kernels"][r["part"]] += 1
                 a["kernel_ms"] += r["dur_us"] / 1e3
+                if rec is not None:
+                    rec["parts"][r["part"]] += r["dur_us"] / 1e3
+                    rec["kernel_ms"] += r["dur_us"] / 1e3
+                    rec["parts_share"][r["part"]] += shares[ki] / 1e6
+                    sk = rec["symbols"].setdefault(r["part"] + "\t" + r["kernel"], [0, 0.0, 0.0])
+                    sk[0] += 1
+                    sk[1] += r["dur_us"] / 1e3
+                    sk[2] += shares[ki] / 1e6
                 e = sym[(t, r["part"], r["kernel"])]
                 e[0] += 1
                 e[1] += r["dur_us"] / 1e3
@@ -1282,7 +1346,15 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
         entry["_colls"] = colls
         result.append(entry)
     split_collective_wait(result, peer_tol_us, own_end_rx)
-    return dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
+    out = dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
+    if step_records is not None:
+        for rec in records:
+            rec["idle_ms"] = rec["wall_ms"] - rec["busy_ms"]
+            rec["overlap_ms"] = rec["kernel_ms"] - rec["busy_ms"]
+            rec["parts"] = {p: v for p, v in rec["parts"].items() if p != "idle gaps"}
+            rec["parts_share"] = {p: v for p, v in rec["parts_share"].items() if p != "idle gaps"}
+        out["step_records"] = records
+    return out
 
 
 PEER_WAIT = "peer wait (in collectives)"
@@ -1346,10 +1418,16 @@ def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
                         durs.append(best["end"] - best["start"])
                         last_start = max(last_start, best["start"])
                 if len(durs) > 1:
-                    if own:
-                        waits[(c["type"], c["part"])] += min(last_start - c["start"], durs[0]) / 1e6
-                    else:
-                        waits[(c["type"], c["part"])] += (durs[0] - min(durs)) / 1e6
+                    w = (min(last_start - c["start"], durs[0]) if own else durs[0] - min(durs)) / 1e6
+                    waits[(c["type"], c["part"])] += w
+                    rec = c.get("rec")
+                    if rec is not None:  # --step-records: the same split in the rank-step's own record
+                        rec["parts"][c["part"]] -= w
+                        rec["parts"][PEER_WAIT] += w
+                        dur = (c["end"] - c["start"]) / 1e6
+                        ws = c["share"] / 1e6 * w / dur if dur > 0 else 0.0   # BUSY_SHARE_RULE
+                        rec["parts_share"][c["part"]] -= ws
+                        rec["parts_share"][PEER_WAIT] += ws
             for (t, part), w in waits.items():
                 a = e["by_type"].get(t)
                 if a is None:
@@ -6092,6 +6170,330 @@ def host_gaps_markdown(hg):
     return L
 
 
+STEP_RECORDS_RULE = (
+    "--step-records FILE (with --trace): one record per rank-step of the --step-records-types joint step types (default "
+    "prefill-carrying, prefill-only): agent, window, start (trace ns; UTC epoch with --clock-offset), wall, GPU-busy and "
+    "kernel ms, own and joint type, the step's shapes, and its parts as the aggregate books them (the collectives' peer "
+    "wait split per launch into PEER_WAIT, split_collective_wait); idle_ms = wall - busy, overlap_ms = kernel - busy, so "
+    "parts + idle - overlap = wall; parts_share the same parts by busy share (BUSY_SHARE_RULE: parts_share + idle = "
+    "wall); symbols {PART<tab>KERNEL: [dispatches, ms, share ms]} (raw kernel time and busy share, the peer wait not "
+    "split), for --rebook and --symbol-sum in --step-bins")
+STEP_BINS_RULE = (
+    "--step-bins LABEL=RECORDS_JSON (two or more; the first is A, every later one is compared as B): each side's "
+    "rank-step records grouped into data-parallel passes (records of one window whose starts lie within --bins-tol-us "
+    "of the pass's first; passes with fewer than --bins-ranks ranks, or fewer than --bins-min-tokens summed prompt tokens, "
+    "are dropped and counted; with --bins-merge-prep-ms MS a rank-step shorter than MS without prompt tokens is first "
+    "merged into the same rank's next record when that starts where it ends, _merge_prep). A rank's prompt tokens "
+    "are its record's prefill_tokens shape (vLLM: query tokens less 6 a decode request; 0 when absent), or with "
+    "--bins-log LABEL=SERVER_LOG the server log's round (batch_log.py dp_rounds of every rank's Prefill/Mix/Decode "
+    "lines; line_prompt_tokens at --bins-verify-rows) that is the latest with a Prefill or Mix line at most "
+    "--bins-slack-ms after the pass's UTC start and at most --bins-max-lag-ms before it, agents mapped to DP ranks in "
+    "sorted order (or --agent-ranks); its log ms (the round's dispatch gap, ROUND_LAG) is kept beside the traced wall. "
+    "Per pass: T the summed prompt tokens, Tmax the largest rank's, the wall (mean of the ranks' walls), and three "
+    "views of the parts (--group rows merged; '(idle)' and OVERLAP_ROW added so each rank's rows sum to its wall): "
+    "--rebook FROM:REGEX=TO moves a record's symbols' ms between parts (REBOOK_RULE) and each --symbol-sum NAME=REGEX "
+    "adds a row 'sym: NAME' (the matching symbols' raw ms, beside the parts, not in the wall's sum); "
+    "--bins-basis share takes the records' parts_share (BUSY_SHARE_RULE) instead of their kernel time; "
+    "'setter' the rank with the least peer wait (it arrives last at the collectives, so it sets the pass's length), "
+    "'mean' the ranks' mean, 'tmax' the rank with the most prompt tokens. Bins by T (--bins-sum-edges) and by Tmax "
+    "(--bins-max-edges): passes, means and the wall's sd; A - B per bin and part. Fits: per side, part and view the "
+    "least-squares line ms = a + b T (numerics/range_compare.py fit_line) over passes with T >= --bins-fit-from. "
+    "Served distribution (--bins-weights LO-HI=SHARE,... over the sum bins, with --bins-at LO-HI=T the tokens at which "
+    "a bin's fitted lines are evaluated, default A's bin mean): binned excess = sum of SHARE x (A - B) over the bins "
+    "where both sides have passes, divided by those bins' shares (the covered share given); fitted excess = sum of "
+    "SHARE x (fit A - fit B) at the bin tokens over the bins from --bins-fit-from, likewise normalised")
+STEP_BINS_SUM_EDGES = (0, 40000, 80000, 120000, 160000, 200000, 240000, 280000)
+STEP_BINS_MAX_EDGES = (0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 32769)
+
+
+def _bins_log_rounds(log, verify_rows=6, tol_s=0.02):
+    """--bins-log: the server log's rounds with a Prefill or Mix line ([(ts, {dp_rank: tokens}, {dp_rank: decode
+    rows}, log ms)]; batch_log.py dp_rounds and line_prompt_tokens, the one pairing and token rule of the log)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    _, lines = _round_lines(_file_key(log))
+    out = []
+    for r in bl.dp_rounds(lines, tol_s, bl.ROUND_LAG):
+        if not any(e["kind"] in ("Prefill", "Mix") for e in r["lines"].values()):
+            continue
+        out.append((r["ts"], {int(q): bl.line_prompt_tokens(e, verify_rows) for q, e in r["lines"].items()},
+                    {int(q): bl.line_decode_rows(e) for q, e in r["lines"].items()}, r["ms"]))
+    return out
+
+
+def _bin_of(x, edges):
+    """The [lo, hi) bin of x over edges (the last open above), as 'lo-hi' / 'lo+'."""
+    for lo, hi in zip(edges, edges[1:]):
+        if lo <= x < hi:
+            return f"{lo}-{hi}"
+    return f"{edges[-1]}+"
+
+
+def _record_rows(x, rebook=(), sums=(), basis="kernel"):
+    """A --step-records record's rows: its parts after rebook [(from, compiled regex, to)], '(idle)', OVERLAP_ROW and
+    'sym: NAME' for sums [(name, compiled regex)] (STEP_BINS_RULE); basis "share": the parts by busy share
+    (parts_share, BUSY_SHARE_RULE; no OVERLAP_ROW, the symbols' share ms)."""
+    j = 1 if basis == "kernel" else 2
+    if basis == "kernel":
+        d = dict(x["parts"], **{"(idle)": x["idle_ms"], OVERLAP_ROW: -x["overlap_ms"]})
+    else:
+        d = dict(x["parts_share"], **{"(idle)": x["idle_ms"]})
+    syms = x.get("symbols") or {}
+    for src, rx, dst in rebook:
+        for key, v in syms.items():
+            part, kernel = key.split("\t", 1)
+            if part == src and rx.search(kernel):
+                d[src] = d.get(src, 0.0) - v[j]
+                d[dst] = d.get(dst, 0.0) + v[j]
+    for name, rx in sums:
+        d["sym: " + name] = sum(v[j] for key, v in syms.items() if rx.search(key.split("\t", 1)[1]))
+    return d
+
+
+def _merge_prep(records, prep_ms):
+    """--bins-merge-prep-ms: a rank-step shorter than prep_ms with no prompt tokens whose same-rank successor record
+    starts where it ends (a step's preparation the anchor split off, e.g. vLLM's _prepare_prefill_inputs_kernel before
+    its _expand_idx_mapping_kernel) is merged into that successor: walls, busy, kernel, idle, overlap, parts and symbols
+    added, the start and UTC start the fragment's, the type and shapes the successor's. Returns (records, merged)."""
+    by = defaultdict(list)
+    for r in records:
+        by[(r["window_index"], r["agent"])].append(r)
+    out, merged = [], 0
+    for rs in by.values():
+        rs.sort(key=lambda r: r["start_ns"])
+        pend = None
+        for r in rs:
+            if pend is not None and abs(r["start_ns"] - (pend["start_ns"] + pend["wall_ms"] * 1e6)) < 1000:
+                m = dict(r, start_ns=pend["start_ns"], symbols=dict(r.get("symbols") or {}))
+                if pend.get("start_utc_epoch") is not None:
+                    m["start_utc_epoch"] = pend["start_utc_epoch"]
+                for k in ("wall_ms", "busy_ms", "kernel_ms", "idle_ms", "overlap_ms"):
+                    m[k] = r[k] + pend[k]
+                for key in ("parts", "parts_share"):
+                    if key in r:
+                        m[key] = dict(r[key])
+                        for q, v in pend.get(key, {}).items():
+                            m[key][q] = m[key].get(q, 0.0) + v
+                for q, v in (pend.get("symbols") or {}).items():
+                    v0 = m["symbols"].get(q, [0] * len(v))
+                    m["symbols"][q] = [a + b for a, b in zip(v0, v)]
+                m["merged_prep_ms"] = pend["wall_ms"]
+                r, pend = m, None
+                merged += 1
+            elif pend is not None:
+                out.append(pend)
+                pend = None
+            if r["wall_ms"] < prep_ms and not (r.get("shape") or {}).get("prefill_tokens") and "merged_prep_ms" not in r:
+                pend = r
+            else:
+                out.append(r)
+        if pend is not None:
+            out.append(pend)
+    return out, merged
+
+
+def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=None, slack_ms=50.0, max_lag_ms=600.0,
+                groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel"):
+    """--step-bins: one side's data-parallel passes from its --step-records records (STEP_BINS_RULE). Returns
+    (passes, info): each pass {window, start_ns, start_utc_epoch, ranks, tokens {rank: T}, rows {rank: decode rows},
+    T, Tmax, tmax_rank, setter_rank, wall_ms, wall_spread_ms, log_ms, log_lag_ms, views {setter|mean|tmax: {row:
+    ms}}}; info counts the passes dropped (too few ranks, no log round)."""
+    member = {p: g for g, ps in (groups or {}).items() for p in ps}
+    agents = sorted({r["agent"] for r in records})
+    amap = agent_ranks or {a: i for i, a in enumerate(agents)}
+    nr = ranks or len(agents)
+    by_win = defaultdict(list)
+    for r in records:
+        if windows is None or r["window_index"] in windows:
+            by_win[r["window_index"]].append(r)
+    stamps = [x[0] for x in rounds] if rounds else None
+    passes, info = [], dict(few_ranks=0, few_rank_records=0, no_log_round=0, below_min_tokens=0, merged_prep=0, ranks=nr)
+    if prep_ms:
+        for wi in list(by_win):
+            by_win[wi], n = _merge_prep(by_win[wi], prep_ms)
+            info["merged_prep"] += n
+    for wi in sorted(by_win):
+        rs = sorted(by_win[wi], key=lambda r: r["start_ns"])
+        clusters, cur = [], None
+        for r in rs:
+            if cur is not None and r["start_ns"] - cur[0]["start_ns"] <= tol_us * 1e3 and r["agent"] not in {
+                    x["agent"] for x in cur}:
+                cur.append(r)
+                continue
+            cur = [r]
+            clusters.append(cur)
+        for c in clusters:
+            if len(c) < nr:
+                info["few_ranks"] += 1
+                info["few_rank_records"] += len(c)
+                continue
+            p = dict(window=wi, start_ns=c[0]["start_ns"], start_utc_epoch=c[0].get("start_utc_epoch"),
+                     ranks=len(c), log_ms=None, log_lag_ms=None)
+            if rounds is not None:
+                t = p["start_utc_epoch"]
+                j = bisect.bisect_right(stamps, t + slack_ms / 1e3) - 1 if t is not None else -1
+                if j < 0 or t - stamps[j] > max_lag_ms / 1e3:
+                    info["no_log_round"] += 1
+                    continue
+                _, toks, rows, lms = rounds[j]
+                p["tokens"] = {amap[x["agent"]]: float(toks.get(amap[x["agent"]], 0)) for x in c}
+                p["rows"] = {amap[x["agent"]]: float(rows.get(amap[x["agent"]], 0)) for x in c}
+                p["log_ms"], p["log_lag_ms"] = lms, (t - stamps[j]) * 1e3
+            else:
+                p["tokens"] = {amap[x["agent"]]: float((x["shape"] or {}).get("prefill_tokens") or 0.0) for x in c}
+                p["rows"] = {amap[x["agent"]]: float((x["shape"] or {}).get("decode_requests") or 0.0) for x in c}
+            per = {}
+            for x in c:
+                g = defaultdict(float)
+                for q, v in _record_rows(x, rebook, sums, basis).items():
+                    g[member.get(q, q)] += v
+                per[amap[x["agent"]]] = g
+            walls = [x["wall_ms"] for x in c]
+            p["T"] = sum(p["tokens"].values())
+            if p["T"] < min_tokens:
+                info["below_min_tokens"] += 1
+                continue
+            p["merged_prep_ms"] = sum(x.get("merged_prep_ms", 0.0) for x in c) / len(c)
+            p["tmax_rank"] = max(p["tokens"], key=lambda q: (p["tokens"][q], -q))
+            p["Tmax"] = p["tokens"][p["tmax_rank"]]
+            p["setter_rank"] = min(per, key=lambda q: (per[q].get(PEER_WAIT, 0.0), q))
+            p["wall_ms"] = sum(walls) / len(walls)
+            p["wall_spread_ms"] = max(walls) - min(walls)
+            p["busy_ms"] = sum(x["busy_ms"] for x in c) / len(c)
+            names = sorted({q for g in per.values() for q in g})
+            p["views"] = dict(setter=dict(per[p["setter_rank"]]), tmax=dict(per[p["tmax_rank"]]),
+                              mean={q: sum(g.get(q, 0.0) for g in per.values()) / len(per) for q in names})
+            passes.append(p)
+    return passes, info
+
+
+def step_bins(sides, sum_edges=STEP_BINS_SUM_EDGES, max_edges=STEP_BINS_MAX_EDGES, fit_from=0.0, weights=None,
+              at=None, views=("setter", "mean")):
+    """--step-bins (STEP_BINS_RULE): sides [(label, passes, info)], the first A. Returns {sides, bins {sum_tokens,
+    max_tokens}: [{bin, sides {label: {passes, T, Tmax, wall_ms, wall_sd, log_ms, rows, views {view: {row: ms}}}}}],
+    fits {label: {view: {row: fit_line}}}, served {B label: {view: {row: {binned, fitted}}}}}."""
+    rows = list(dict.fromkeys(q for _, ps, _ in sides for p in ps for v in p["views"].values() for q in v))
+    out = dict(rule=STEP_BINS_RULE, sides={}, bins={}, fits={}, served={}, rows=rows, fit_from=fit_from,
+               views=list(views))
+    for lab, ps, info in sides:
+        lags = sorted(p["log_lag_ms"] for p in ps if p.get("log_lag_ms") is not None)
+        out["sides"][lab] = dict(info, passes=len(ps), setter_is_tmax=(
+            sum(p["setter_rank"] == p["tmax_rank"] for p in ps) / len(ps) if ps else None), log_lag_ms=dict(
+            p10=lags[int(0.1 * (len(lags) - 1))], p50=lags[len(lags) // 2], p90=lags[int(0.9 * (len(lags) - 1))],
+            max=lags[-1]) if lags else None)
+    for key, edges, field in (("sum_tokens", sum_edges, "T"), ("max_tokens", max_edges, "Tmax")):
+        bins = []
+        for name in [f"{lo}-{hi}" for lo, hi in zip(edges, edges[1:])] + [f"{edges[-1]}+"]:
+            b = dict(bin=name, sides={})
+            for lab, ps, _ in sides:
+                sel = [p for p in ps if _bin_of(p[field], edges) == name]
+                if not sel:
+                    continue
+                ms = _mean_sd_se([p["wall_ms"] for p in sel])
+                wm, wsd = ms["mean"], ms["sd"] or 0.0
+                lms = [p["log_ms"] for p in sel if p.get("log_ms") is not None]
+                b["sides"][lab] = dict(
+                    passes=len(sel), T=sum(p["T"] for p in sel) / len(sel), Tmax=sum(p["Tmax"] for p in sel) / len(sel),
+                    wall_ms=wm, wall_sd=wsd, log_ms=sum(lms) / len(lms) if lms else None,
+                    rows=sum(sum(p["rows"].values()) for p in sel) / len(sel),
+                    views={v: {q: sum(p["views"][v].get(q, 0.0) for p in sel) / len(sel) for q in rows} for v in views})
+            if b["sides"]:
+                bins.append(b)
+        out["bins"][key] = bins
+    for lab, ps, _ in sides:
+        sel = [p for p in ps if p["T"] >= fit_from]
+        fv = out["fits"][lab] = {}
+        for v in views:
+            fv[v] = {}
+            for q in ["wall"] + rows:
+                ys = [p["wall_ms"] if q == "wall" else p["views"][v].get(q, 0.0) for p in sel]
+                try:
+                    fv[v][q] = RANGE_COMPARE.fit_line([p["T"] for p in sel], ys)
+                except ValueError:
+                    fv[v][q] = None
+    if weights:
+        a_lab = sides[0][0]
+        bs = {b["bin"]: b for b in out["bins"]["sum_tokens"]}
+        for lab, _, _ in sides[1:]:
+            sv = out["served"][lab] = {}
+            for v in views:
+                sv[v] = {}
+                for q in ["wall"] + rows:
+                    num = cov = fnum = fcov = 0.0
+                    for name, w in weights.items():
+                        b = bs.get(name)
+                        if b and a_lab in b["sides"] and lab in b["sides"]:
+                            sa, sb = b["sides"][a_lab], b["sides"][lab]
+                            da = sa["wall_ms"] if q == "wall" else sa["views"][v].get(q, 0.0)
+                            db = sb["wall_ms"] if q == "wall" else sb["views"][v].get(q, 0.0)
+                            num, cov = num + w * (da - db), cov + w
+                        lo = float(name.split("-")[0].rstrip("+"))
+                        fa, fb = out["fits"][a_lab][v].get(q), out["fits"][lab][v].get(q)
+                        t = (at or {}).get(name) or (b["sides"][a_lab]["T"] if b and a_lab in b["sides"] else None)
+                        if lo >= fit_from and fa and fb and t is not None:
+                            fnum += w * ((fa["intercept"] + fa["slope"] * t) - (fb["intercept"] + fb["slope"] * t))
+                            fcov += w
+                    sv[v][q] = dict(binned=num / cov if cov else None, binned_share=cov,
+                                    fitted=fnum / fcov if fcov else None, fitted_share=fcov)
+    return out
+
+
+def step_bins_markdown(sb, top=40):
+    f = _dash
+    labs = list(sb["sides"])
+    a = labs[0]
+    L = ["## passes per side", "", "| side | ranks | passes | setter is the largest-token rank | merged prep records | "
+         "dropped: few ranks (records) | dropped: no log round | dropped: below min tokens | "
+         "log lag ms p10 / p50 / p90 / max |", "|---|---|---|---|---|---|---|---|---|"]
+    for lab, s in sb["sides"].items():
+        lg = s.get("log_lag_ms")
+        L.append(f"| {lab} | {s['ranks']} | {s['passes']} | {f(s['setter_is_tmax'], 3)} | {s['merged_prep']} | "
+                 f"{s['few_ranks']} ({s['few_rank_records']}) | "
+                 f"{s['no_log_round']} | {s['below_min_tokens']} | "
+                 + (f"{lg['p10']:.1f} / {lg['p50']:.1f} / {lg['p90']:.1f} / {lg['max']:.1f}" if lg else "-") + " |")
+    for key in ("sum_tokens", "max_tokens"):
+        L += ["", f"## bins by {key}", "", "| bin | side | passes | T | Tmax | decode rows | wall ms (sd) | log ms |",
+              "|---|---|---|---|---|---|---|---|"]
+        for b in sb["bins"][key]:
+            for lab, s in b["sides"].items():
+                L.append(f"| {b['bin']} | {lab} | {s['passes']} | {s['T']:.0f} | {s['Tmax']:.0f} | {s['rows']:.1f} | "
+                         f"{s['wall_ms']:.2f} ({s['wall_sd']:.2f}) | {f(s['log_ms'])} |")
+        for v in sb["views"]:
+            for lab in labs[1:]:
+                both = [b for b in sb["bins"][key] if a in b["sides"] and lab in b["sides"]]
+                if not both:
+                    continue
+                L += ["", f"### {a} - {lab} by {key}, view {v} (ms a pass; {a} / {lab} in brackets)", "",
+                      "| row | " + " | ".join(b["bin"] for b in both) + " |", "|---|" + "---|" * len(both)]
+                for q in ["wall"] + sb["rows"]:
+                    cells = []
+                    for b in both:
+                        sa, sbb = b["sides"][a], b["sides"][lab]
+                        x = sa["wall_ms"] if q == "wall" else sa["views"][v].get(q, 0.0)
+                        y = sbb["wall_ms"] if q == "wall" else sbb["views"][v].get(q, 0.0)
+                        cells.append(f"{x - y:+.2f} ({x:.2f} / {y:.2f})")
+                    L.append(f"| {q} | " + " | ".join(cells) + " |")
+    for v in sb["views"]:
+        L += ["", f"## fits ms = a + b T over passes with T >= {sb['fit_from']:.0f}, view {v} (b in us a summed token)",
+              "", "| row | " + " | ".join(f"{lab} a | {lab} b | {lab} r2 | {lab} n" for lab in labs) + " |",
+              "|---|" + "---|---|---|---|" * len(labs)]
+        for q in ["wall"] + sb["rows"]:
+            cells = []
+            for lab in labs:
+                ft = sb["fits"][lab][v].get(q)
+                cells += [f"{ft['intercept']:.2f}", f"{1e3 * ft['slope']:.4f}", f"{ft['r2']:.3f}", str(ft["n"])] \
+                    if ft else ["-"] * 4
+            L.append(f"| {q} | " + " | ".join(cells) + " |")
+    for lab, sv in sb["served"].items():
+        for v, rows in sv.items():
+            L += ["", f"## {a} - {lab} at the served distribution, view {v} (ms a Mix pass)", "",
+                  "| row | binned | covered share | fitted | fitted share |", "|---|---|---|---|---|"]
+            for q, x in sorted(rows.items(), key=lambda kv: -(kv[1]["binned"] or 0.0)):
+                L.append(f"| {q} | {f(x['binned'])} | {f(x['binned_share'], 4)} | {f(x['fitted'])} | "
+                         f"{f(x['fitted_share'], 4)} |")
+    return L
+
+
 def parse_agent_ranks(text):
     """--agent-ranks AGENT=RANK,...: {agent: DP rank}, None when not given."""
     return {x.rsplit("=", 1)[0]: int(x.rsplit("=", 1)[1]) for x in text.split(",")} if text else None
@@ -6428,6 +6830,38 @@ def main():
                          "full-scan layers); every ms also per 1k computed tokens")
     ap.add_argument("--prefill-index-json", metavar="FILE", help="--prefill-index-calls: result JSON")
     ap.add_argument("--host-gaps-json", help="--host-gaps: result JSON")
+    ap.add_argument("--step-records", metavar="FILE", help="--trace: also write one record per rank-step of "
+                    "--step-records-types with its own parts (STEP_RECORDS_RULE)")
+    ap.add_argument("--step-records-types", default="prefill-carrying,prefill-only", metavar="TYPE,...",
+                    help="--step-records: the joint step types recorded")
+    ap.add_argument("--step-bins", action="append", default=[], metavar="LABEL=RECORDS_JSON",
+                    help="instead of a trace: two or more --step-records files (the first A) as data-parallel passes "
+                         "binned by summed and largest-rank prompt tokens, A - B per part, fits and the served "
+                         "distribution's excess (STEP_BINS_RULE)")
+    ap.add_argument("--bins-log", action="append", default=[], metavar="LABEL=SERVER_LOG",
+                    help="--step-bins: the side's prompt tokens from this TokenSpeed server log's rounds")
+    ap.add_argument("--bins-windows", action="append", default=[], metavar="LABEL=I,J,...",
+                    help="--step-bins: only these windows of the side")
+    ap.add_argument("--bins-tol-us", type=float, default=5000.0, help="--step-bins: a pass's ranks start within this")
+    ap.add_argument("--bins-ranks", type=int, help="--step-bins: ranks a pass needs (default: the side's agents)")
+    ap.add_argument("--bins-verify-rows", type=int, default=6, help="--step-bins --bins-log: tokens a decode row feeds")
+    ap.add_argument("--bins-slack-ms", type=float, default=50.0,
+                    help="--bins-log: the round's line at most this after the pass's start")
+    ap.add_argument("--bins-max-lag-ms", type=float, default=600.0,
+                    help="--bins-log: the round's line at most this before the pass's start")
+    ap.add_argument("--bins-merge-prep-ms", type=float, default=0.0, metavar="MS",
+                    help="--step-bins: merge a rank-step shorter than MS without prompt tokens into the rank's next one")
+    ap.add_argument("--bins-basis", choices=("kernel", "share"), default="kernel",
+                    help="--step-bins: the parts as kernel time (with the concurrent overlap row) or by busy share "
+                         "(BUSY_SHARE_RULE)")
+    ap.add_argument("--bins-min-tokens", type=float, default=1.0, help="--step-bins: least summed prompt tokens a pass")
+    ap.add_argument("--bins-fit-from", type=float, default=0.0, help="--step-bins: fit passes with T at least this")
+    ap.add_argument("--bins-weights", metavar="LO-HI=SHARE,...", help="--step-bins: the served distribution over the "
+                    "summed-token bins (e.g. a carried view's row shares)")
+    ap.add_argument("--bins-at", metavar="LO-HI=T,...", help="--bins-weights: tokens at which the fits are evaluated")
+    ap.add_argument("--bins-sum-edges", metavar="E,...", help="--step-bins: summed-token bin edges")
+    ap.add_argument("--bins-max-edges", metavar="E,...", help="--step-bins: largest-rank bin edges")
+    ap.add_argument("--bins-json", metavar="FILE", help="--step-bins: the result and every pass as JSON")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -6455,6 +6889,38 @@ def main():
             until_epoch = utc_epoch(a.aggregate_until_utc)
         except ValueError as error:
             ap.error(f"--aggregate-until-utc: {error}")
+    if a.step_bins:
+        if len(a.step_bins) < 2:
+            ap.error("--step-bins needs two or more LABEL=RECORDS_JSON")
+        groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
+        logs = dict(x.split("=", 1) for x in a.bins_log)
+        wins = {x.split("=", 1)[0]: window_set(x.split("=", 1)[1]) for x in a.bins_windows}
+        kv = lambda text, conv: {k: conv(v) for k, v in (x.split("=", 1) for x in text.split(","))} if text else None
+        sides = []
+        for x in a.step_bins:
+            lab, path = x.split("=", 1)
+            recs = json.load(open(path))
+            rounds = _bins_log_rounds(logs[lab], a.bins_verify_rows) if lab in logs else None
+            rb = []
+            for y in a.rebook:
+                m = re.fullmatch(r"(.+?):(.+)=([^=]+)", y)
+                if not m:
+                    ap.error(f"--rebook {y}: FROM:REGEX=TO")
+                rb.append((m.group(1), re.compile(m.group(2)), m.group(3)))
+            sums = [(y.split("=", 1)[0], re.compile(y.split("=", 1)[1])) for y in a.symbol_sum]
+            ps, info = step_passes(recs["records"], a.bins_tol_us, a.bins_ranks, rounds,
+                                   parse_agent_ranks(a.agent_ranks) if lab in logs else None, a.bins_slack_ms,
+                                   a.bins_max_lag_ms, groups, wins.get(lab), rb, sums, a.bins_merge_prep_ms,
+                                   a.bins_min_tokens, a.bins_basis)
+            sides.append((lab, ps, info))
+        edges = lambda text, d: tuple(int(e) for e in text.split(",")) if text else d
+        sb = step_bins(sides, edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), edges(a.bins_max_edges, STEP_BINS_MAX_EDGES),
+                       a.bins_fit_from, kv(a.bins_weights, float), kv(a.bins_at, float))
+        if a.bins_json:
+            with open(a.bins_json, "w") as f:
+                json.dump(dict(sb, passes={lab: ps for lab, ps, _ in sides}), f, indent=1)
+        print("\n".join(step_bins_markdown(sb)))
+        return
     if a.compare_traces:
         sides = [(x.split("=", 1)[0], json.load(open(x.split("=", 1)[1]))) for x in a.compare_traces]
         groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
@@ -6732,7 +7198,14 @@ def main():
         res = trace_windows(a.trace, spec, a.anchor, a.window_gap, a.min_steps, a.clock_offset, a.aiperf,
                             a.rounds_log, a.top, a.vllm_log,
                             None if a.log_utc_offset is None else a.log_utc_offset * 3600,
-                            copies=load_copies(a.copies) if a.copies else None)
+                            copies=load_copies(a.copies) if a.copies else None,
+                            step_records=set(a.step_records_types.split(",")) if a.step_records else None)
+        if a.step_records:
+            recs = res.pop("step_records")
+            with open(a.step_records, "w") as f:
+                json.dump(dict(rule=STEP_RECORDS_RULE, parts_rows=res["parts_rows"], clock_offset=a.clock_offset,
+                               types=a.step_records_types.split(","), records=recs), f)
+            print(f"--step-records: {len(recs)} rank-steps to {a.step_records}", file=sys.stderr)
         if a.agent_ranks:  # TRACED_RANKS_RULE: kept with the reduction, so a re-aggregation maps agents alike
             res["agent_ranks"] = parse_agent_ranks(a.agent_ranks)
         md_lines = []

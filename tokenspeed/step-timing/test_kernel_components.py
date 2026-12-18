@@ -1,5 +1,6 @@
 """Non-GPU tests of kernel_components.py: position-based component assignment of a traced decode step (pytest)."""
 import csv
+import datetime as dt
 import json
 import math
 import os
@@ -3914,3 +3915,137 @@ def test_symbol_sums_and_rank_work():
     rt = kc.rank_work(t)  # the first agent's record of a window
     assert rt["windows"][0]["ratio"] == pytest.approx(1.5) and rt["source"] == "log rounds"
     assert "| v | 0 | 60000, 20000 | 1.500 |" in "\n".join(kc.rank_work_markdown({"v": rw}))
+
+
+def _bins_spec():
+    return {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "comm", "kernel": "nccl"}, {"part": "glue", "kernel": "prep"},
+                      {"part": "gemm", "kernel": "^gemm"}],
+            "rows": ["comm", "glue", "gemm"], "default": "other", "anchor": "^prep$", "collective_kernel": "nccl",
+            "step_types": [{"type": "prefill-carrying", "kernel": "^pf$"}], "step_type_default": "decode-only",
+            "step_type_scope": "dp", "dp_step_tol_us": 5}
+
+
+def test_step_records_book_each_rank_step_as_the_aggregate(tmp_path):
+    """--step-records: one record per rank-step of the asked joint type; its parts (the peer wait split per launch),
+    idle and overlap add up to its wall, and the records sum to the aggregate's parts (STEP_RECORDS_RULE)."""
+    ks = []
+    for step in range(5):
+        t = step * 100_000
+        for agent, (g0, g1) in (("Agent 1", (2000, 30_000)), ("Agent 2", (2000, 10_000))):
+            ks.append((t, t + 1000, "prep", agent))
+            if step % 2 == 1:
+                ks.append((t + 1000, t + 2000, "pf", agent))
+            ks.append((t + g0, t + g1, "gemm_a", agent))
+            ks.append((t + g1 + 1000 if agent == "Agent 2" else t + g1, t + 50_000, "ncclDevKernel", agent))
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], _bins_spec(), clock_offset=10.0, step_records={"prefill-carrying"})
+    recs = res["step_records"]
+    assert len(recs) == 4 and {r["joint_type"] for r in recs} == {"prefill-carrying"}   # steps 1 and 3, 2 ranks
+    for r in recs:
+        assert sum(r["parts"].values()) + r["idle_ms"] - r["overlap_ms"] == pytest.approx(r["wall_ms"])
+        assert sum(r["parts_share"].values()) + r["idle_ms"] == pytest.approx(r["wall_ms"])
+        assert r["start_utc_epoch"] == pytest.approx(r["start_ns"] / 1e9 + 10.0)
+        assert r["symbols"]["gemm\tgemm_a"][0] == 1
+    a1 = [r for r in recs if r["agent"] == "Agent 1"]
+    # Agent 1's launch runs 30..50 us, Agent 2's 11..50: the shorter (20 us) is the transfer, Agent 2 waits 19 us
+    assert all(r["parts"]["comm"] == pytest.approx(0.020) for r in recs)
+    assert all(r["parts"].get(kc.PEER_WAIT, 0.0) == pytest.approx(0.0) for r in a1)
+    w1 = next(w for w in res["windows"] if w["agent"] == "Agent 2")["by_type"]["prefill-carrying"]
+    a2 = [r for r in recs if r["agent"] == "Agent 2"]
+    for q in ("comm", "gemm", kc.PEER_WAIT):
+        assert sum(r["parts"].get(q, 0.0) for r in a2) == pytest.approx(w1["parts"].get(q, 0.0))
+    assert "step_records" not in kc.trace_windows([str(p)], _bins_spec())
+
+
+def _bins_record(agent, wi, start_ns, tokens, wall, gemm, wait, kernel="gemm_a"):
+    return dict(agent=agent, window_index=wi, start_ns=start_ns, start_utc_epoch=1000.0 + start_ns / 1e9,
+                wall_ms=wall, busy_ms=wall, kernel_ms=wall, idle_ms=0.0, overlap_ms=0.0, type="prefill-carrying",
+                joint_type="prefill-carrying", shape={"prefill_tokens": tokens, "decode_requests": 10.0},
+                parts={"gemm": gemm, kc.PEER_WAIT: wait, "glue": wall - gemm - wait},
+                symbols={"gemm\t" + kernel: [3, gemm]})
+
+
+def test_step_bins_passes_tokens_setter_and_excess(tmp_path):
+    """--step-bins: ranks within the tolerance form a pass (a pass short of ranks is dropped), tokens from the shape
+    (B) or the server log's round before the pass (A), the setter is the rank with the least peer wait; per bin A - B,
+    the fits through T and the served-distribution excess (binned and fitted) (STEP_BINS_RULE)."""
+    a_recs, b_recs = [], []
+    # A: two passes of 2 ranks; gemm = 1 + 0.001 x T a rank's own share; B: gemm = 0.0005 x T
+    for i, toks in enumerate(((10_000, 30_000), (20_000, 60_000))):
+        t0 = i * 1_000_000_000
+        T = sum(toks)
+        for r, (agent, tk) in enumerate(zip(("A0", "A1"), toks)):
+            a_recs.append(_bins_record(agent, 0, t0 + 1000 * r, 0.0, 100.0 + T / 1000, 1.0 + 0.001 * T,
+                                       0.0 if r == 1 else 5.0))
+            b_recs.append(_bins_record("B" + str(r), 0, t0 + 1000 * r, float(tk), 90.0 + T / 1000, 0.0005 * T,
+                                       0.0 if r == 0 else 3.0))
+    a_recs.append(_bins_record("A0", 0, 5_000_000_000, 0.0, 50.0, 1.0, 0.0))   # alone: dropped
+    log = tmp_path / "server.log"
+    with open(log, "w") as f:
+        for i, toks in enumerate(((10_000, 30_000), (20_000, 60_000))):
+            for q, tk in enumerate(toks):
+                ts = dt.datetime.fromtimestamp(1000.0 + i - 0.040, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                f.write(f"[ts] {ts}  INFO ts_control::batch_log: Mix batch. #dp-rank: {q}, #new-seq: 2, "
+                        f"#new-token: {tk + 6 * 4}, #cached-token: 0, #running-req: 6, #queue-req: 0\n")
+    kc._round_lines.cache_clear()
+    rounds = kc._bins_log_rounds(str(log))
+    assert [sorted(r[1].values()) for r in rounds] == [[10_000, 30_000], [20_000, 60_000]]
+    pa, ia = kc.step_passes(a_recs, rounds=rounds, sums=[("G", re.compile("^gemm"))],
+                            rebook=[("glue", re.compile("x"), "gemm")])
+    pb, ib = kc.step_passes(b_recs)
+    assert ia["few_ranks"] == 1 and len(pa) == 2 and len(pb) == 2
+    assert pa[0]["T"] == 40_000 and pa[0]["Tmax"] == 30_000 and pa[0]["tmax_rank"] == 1
+    assert pa[0]["log_lag_ms"] == pytest.approx(40.0, abs=0.01) and pa[0]["setter_rank"] == 1
+    assert pb[1]["T"] == 80_000 and pb[1]["setter_rank"] == 0
+    assert pa[0]["views"]["setter"]["sym: G"] == pytest.approx(1.0 + 0.001 * 40_000)
+    sb = kc.step_bins([("A", pa, ia), ("B", pb, ib)], weights={"40000-80000": 0.5, "80000-120000": 0.5})
+    by = {b["bin"]: b for b in sb["bins"]["sum_tokens"]}
+    assert by["40000-80000"]["sides"]["A"]["passes"] == 1 and "80000-120000" in by
+    fa, fb = sb["fits"]["A"]["setter"]["gemm"], sb["fits"]["B"]["setter"]["gemm"]
+    assert fa["intercept"] == pytest.approx(1.0) and 1e3 * fa["slope"] == pytest.approx(1.0)
+    assert 1e3 * fb["slope"] == pytest.approx(0.5)
+    sv = sb["served"]["B"]["setter"]["gemm"]
+    # binned: 0.5 x (41 - 20) + 0.5 x (81 - 40) = 31; fitted at A's bin T (40k, 80k): the same lines, the same 31
+    assert sv["binned"] == pytest.approx(31.0) and sv["fitted"] == pytest.approx(31.0) and sv["binned_share"] == 1.0
+    assert sb["served"]["B"]["setter"]["wall"]["binned"] == pytest.approx(10.0)
+    assert sb["sides"]["A"]["setter_is_tmax"] == 1.0 and sb["sides"]["B"]["setter_is_tmax"] == 0.0
+    md = "\n".join(kc.step_bins_markdown(sb))
+    assert "## bins by sum_tokens" in md and "| gemm |" in md
+
+
+def test_busy_shares_split_concurrent_time_fairly():
+    """BUSY_SHARE_RULE: two kernels overlapping 10 us each get 5 of it; the shares add up to the busy union; a clip
+    to [lo, hi] cuts them."""
+    ks = [dict(start=0, end=30_000), dict(start=20_000, end=40_000), dict(start=50_000, end=60_000)]
+    sh = kc.busy_shares_ns(ks)
+    assert sh == [pytest.approx(25_000), pytest.approx(15_000), pytest.approx(10_000)]
+    assert sum(sh) == pytest.approx(kc.busy_union_ns(ks))
+    assert kc.busy_shares_ns(ks, 25_000, 55_000) == [pytest.approx(2_500), pytest.approx(12_500), pytest.approx(5_000)]
+
+
+def test_step_records_share_books_the_concurrent_kernel_once(tmp_path):
+    """--step-records parts_share: an auxiliary-stream kernel wholly beside the main one gets half of their common time,
+    the collective's share splits into its part and the peer wait as its duration does (BUSY_SHARE_RULE)."""
+    ks = []
+    for step in range(4):
+        t = step * 100_000
+        for agent, c0 in (("Agent 1", 40_000), ("Agent 2", 20_000)):
+            ks.append((t, t + 1000, "prep", agent))
+            ks.append((t + 1000, t + 2000, "pf", agent))
+            ks.append((t + 2000, t + 20_000, "gemm_a", agent))
+            ks.append((t + c0, t + 60_000, "ncclDevKernel", agent))
+            if agent == "Agent 2":
+                ks.append((t + 30_000, t + 50_000, "gemm_aux", agent))   # beside the collective
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, ks)
+    res = kc.trace_windows([str(p)], _bins_spec(), step_records={"prefill-carrying"})
+    a2 = [r for r in res["step_records"] if r["agent"] == "Agent 2"]
+    assert len(a2) == 3
+    for r in a2:
+        # comm 40 us (20 transfer + 20 wait), 20 us of it beside gemm_aux: share 30 us, 15 transfer + 15 wait
+        assert r["parts_share"]["gemm"] == pytest.approx(0.018 + 0.010)
+        assert r["parts_share"]["comm"] == pytest.approx(0.015) and r["parts_share"][kc.PEER_WAIT] == pytest.approx(0.015)
+        assert r["symbols"]["gemm\tgemm_aux"][2] == pytest.approx(0.010)
+        assert sum(r["parts_share"].values()) + r["idle_ms"] == pytest.approx(r["wall_ms"])
