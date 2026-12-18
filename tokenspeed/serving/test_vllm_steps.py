@@ -221,6 +221,47 @@ class VllmStepsTest(unittest.TestCase):
         plain = subprocess.run(cmd[:-1], capture_output=True, text=True)
         self.assertNotIn("DP steps", plain.stdout)  # without --dp-steps the output is unchanged
 
+    def test_dp_steps_carried_view(self) -> None:
+        """--dp-steps --carried-view (CARRIED_VIEW_RULE) on the fixture's DP steps: 4 prompt DP steps of 540 ms at 300
+        rows and 38,000 prompt tokens (largest engine 20,000), 35 decode-only of 34 ms at 303 rows (152 + 151) and the
+        dummy's of 32 ms at 152 rows (152 + 0); carried-compare of the view against itself is 0 in every bin."""
+        import tempfile
+        end = max(s["end"] for s in self.steps)
+        cv = batch_log.vllm_dp_steps(self.steps, T0, end, carried=True)["carried_view"]
+        self.assertNotIn("carried_view", batch_log.vllm_dp_steps(self.steps, T0, end))
+        ms = 4 * 540 + 35 * 34 + 32
+        self.assertAlmostEqual(cv["rows"]["all"]["time_weighted"], (4 * 540 * 300 + 35 * 34 * 303 + 32 * 152) / ms)
+        self.assertAlmostEqual(cv["rows"]["decode-only"]["row_weighted"], (35 * 303 ** 2 + 152 ** 2) / (35 * 303 + 152))
+        b = cv["balance"]
+        self.assertEqual((b["passes"], b["ranks"]), (36, 2))
+        self.assertAlmostEqual(b["mean_max_rows"], 152.0)
+        self.assertAlmostEqual(b["mean_rank_rows"], (35 * 151.5 + 76) / 36)
+        self.assertAlmostEqual(b["excess_rows_row_weighted"], (35 * 303 * 0.5 + 152 * 76) / (35 * 303 + 152))
+        self.assertIsNone(b["fit_by_max_rows"]["b"])  # every decode-only DP step has 152 rows on its largest engine
+        x = cv["extend"]
+        self.assertEqual(x["passes"], 4)
+        self.assertEqual(x["tokens_plain_mean"], 38000)
+        self.assertEqual(x["tokens_row_weighted"], 38000)
+        self.assertEqual(x["seconds_between"]["n"], 3)
+        self.assertEqual([(z["lo"], z["passes"]) for z in cv["extend_bins"]["max_tokens"]], [(16384, 4)])
+        self.assertEqual(cv["extend_bins"]["sum_tokens"][0]["row_share"], 1.0)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "v.json"
+            cmd = [sys.executable, str(HERE / "batch_log.py"), "vllm-steps", str(FIXTURE), "--window", f"{T0},{end}",
+                   "--dp-steps", "--carried-view"]
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("carried work (CARRIED_VIEW_RULE)", done.stdout)
+            out.write_text(subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True).stdout)
+            done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "carried-compare", "--a", str(out),
+                                   "--b", str(out), "--labels", "X,Y", "--show"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("excess at X's served distribution: 0.00 ms a pass over 1.0000 of X's rows", done.stdout)
+            bad = subprocess.run(cmd[:-2] + ["--carried-view"], capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("--carried-view needs --dp-steps", bad.stderr)
+
+
     def test_e2e_decompose_vllm_step_log(self) -> None:
         """e2e_decompose.py --engine vllm --vllm-step-log: the stats-line run (fixtures/engine-logs/vllm-dp2-stats-
         lines.log, as test_engine_logs.py reads it) with the per-step parts over the given window; refused for another
@@ -246,6 +287,60 @@ class VllmStepsTest(unittest.TestCase):
                                    str(FIXTURE), "--out-json", str(out)], capture_output=True, text=True)
             self.assertEqual(done.returncode, 2)
             self.assertIn("--vllm-step-log reads vLLM's per-step records (--engine vllm)", done.stderr)
+
+
+class CarriedViewTest(unittest.TestCase):
+    def test_synthetic_passes(self) -> None:
+        """carried_view on hand-made passes: four extend passes whose prompt tokens follow their rows (the row-weighted
+        mean exceeds the plain one by cov / mean rows), spaced 1, 2 and 4 s; two decode-only passes on 4 ranks."""
+        ext = [(0.0, 100, 10), (1.0, 300, 30), (3.0, 200, 20), (7.0, 400, 40)]
+        ps = [{"kind": "extend", "ms": 500.0 + t, "t0": t0, "T": t, "Tmax": t // 2, "R": r, "Rmax": r, "n": 4}
+              for t0, t, r in ext]
+        ps += [{"kind": "decode-only", "ms": 30.0, "t0": 0.5, "T": 0, "Tmax": 0, "R": 400, "Rmax": 120, "n": 4},
+               {"kind": "decode-only", "ms": 40.0, "t0": 0.6, "T": 0, "Tmax": 0, "R": 400, "Rmax": 100, "n": 4},
+               {"kind": "decode-only", "ms": 5000.0, "t0": 0.7, "T": 0, "Tmax": 0, "R": 400, "Rmax": 400, "n": 4}]
+        cv = batch_log.carried_view(ps, 10.0, fit_max_ms=1000.0)
+        x = cv["extend"]
+        self.assertAlmostEqual(x["tokens_plain_mean"], 250.0)
+        self.assertAlmostEqual(x["tokens_row_weighted"], (1000 + 9000 + 4000 + 16000) / 100)
+        self.assertAlmostEqual(x["cov_over_mean_rows"], 300.0 - 250.0)
+        self.assertAlmostEqual(x["r_tokens_rows"], 1.0)
+        self.assertAlmostEqual(x["prompt_tokens_per_s"], 100.0)
+        self.assertEqual(x["seconds_between"]["n"], 3)
+        self.assertEqual(x["fit_tokens_by_seconds"]["n"], 3)
+        # S 1, 2, 4 s against R 30, 20, 40: cov 20 / 3, mean R 30
+        self.assertAlmostEqual(x["cov_seconds_rows_over_mean_rows"], 20.0 / 3 / 30)
+        self.assertAlmostEqual(x["r_seconds_rows"], (20.0 / 3) / ((14.0 / 9) ** 0.5 * (200.0 / 3) ** 0.5))
+        b = cv["balance"]  # the 5,000 ms pass is left out of the balance (fit_max_ms)
+        self.assertEqual(b["passes"], 2)
+        self.assertAlmostEqual(b["max_over_mean"], 110.0 / 100.0)
+        self.assertAlmostEqual(b["excess_rows_row_weighted"], 10.0)
+        self.assertAlmostEqual(cv["rows"]["decode-only"]["time_weighted"], 400.0)
+        bins = {z["lo"]: z for z in cv["extend_bins"]["sum_tokens"]}
+        self.assertEqual(list(bins), [0])
+        self.assertAlmostEqual(bins[0]["ms_row_weighted"], sum((500 + t) * r for _, t, r in ext) / 100)
+        self.assertEqual(bins[0]["S_mean"], 7.0 / 3)
+        c = batch_log.carried_compare([cv], [batch_log.carried_view([dict(p, ms=p["ms"] - 10) for p in ps], 10.0,
+                                                                    fit_max_ms=1000.0)], "sum_tokens")
+        self.assertAlmostEqual(c["excess_at_a_ms"], 10.0)
+        self.assertAlmostEqual(c["excess_at_b_ms"], 10.0)
+        self.assertAlmostEqual(c["distribution_at_a_prices_ms"], 0.0)
+        self.assertAlmostEqual(c["a_share_covered"], 1.0)
+        # B's passes weighted to the heavy end: its row shares move, the excess at either distribution stays 10 ms
+        # and the distribution's part is A's ms at A's shares less at B's
+        two = batch_log.carried_view(ps, 10.0, fit_max_ms=1000.0, edges=dict(batch_log.CARRIED_EDGES,
+                                                                              sum_tokens=(0, 250, 1000)))
+        lo = [p for p in ps if p["kind"] != "extend" or p["T"] < 250]
+        hi = [dict(p, R=p["R"] * 3) for p in ps if p["kind"] == "extend" and p["T"] >= 250]
+        other = batch_log.carried_view([dict(p, ms=p["ms"] - 10) for p in lo + hi], 10.0, fit_max_ms=1000.0,
+                                       edges=dict(batch_log.CARRIED_EDGES, sum_tokens=(0, 250, 1000)))
+        c2 = batch_log.carried_compare([two], [other], "sum_tokens")
+        self.assertAlmostEqual(c2["excess_at_a_ms"], 10.0)
+        self.assertAlmostEqual(c2["excess_at_b_ms"], 10.0)
+        a_lo, a_hi = (600 + 700) / 2, (800 + 900) / 2  # A's mean ms in each bin (ms = 500 + T)
+        wa, wb = 30 / 100, 30 / (30 + 210)  # the low bin's row share: A's rows 10 + 20 of 100, B's of 30 + 210
+        self.assertAlmostEqual(c2["distribution_at_a_prices_ms"], (wa - wb) * (a_lo - a_hi))
+        self.assertEqual(c2["difference_fit"]["n"], 2)
 
 
 if __name__ == "__main__":

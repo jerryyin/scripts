@@ -178,6 +178,16 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            the records of at most --small-tokens tokens, and the steps weighted by decode rows as a decoding request
            sees them (row-weighted ms, step rate and the rows' share in steps under --short-ms), pooled over the
            engines too, and with --acceptance the decode ms per output token they predict, split by step kind.
+           --carried-view (with --dp-steps; itl-budget --timeline --carried-view the same over TokenSpeed's passes)
+           adds the passes as a decoding request carries them (carried_view, CARRIED_VIEW_RULE): rows pass-, time- and
+           row-weighted, the ranks' balance with its imbalance cost, the extend passes' prompt tokens against their
+           rows and the seconds since the previous extend pass, and the extend passes binned by the largest rank's and
+           the summed prompt tokens and by decode rows.
+       batch_log.py carried-compare --a JSON [--a JSON ...] --b JSON [--b JSON ...] [--labels A,B] [--key K] [--show]
+                    [--json FILE]
+           two engines' hours of carried views (CARRIED_COMPARE_RULE): per extend-pass bin each side's mean ms over
+           its hours with the sd across hours, A - B and A's row share, the excess at A's served distribution, and
+           the sides' rows, balance and extend-pass figures; --show also renders each hour's view.
        batch_log.py trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--out CSV]
            the batch lines behind each step of a kernel trace: STEPS_CSV is profiling/analyze_trace.py's steps.csv
            written with --clock-offset (its start_utc column); every Prefill/Mix/Decode line of DP rank N
@@ -3260,6 +3270,10 @@ def itl_budget_main(argv):
                          "imbalance estimate and the pooled ms per output token reconciled with --aiperf) and, with "
                          "--aiperf, what the stream chunks carry (chunk_detail: tokens a chunk, chunks a decode second, "
                          "gaps by length); without LOG only the latter")
+    ap.add_argument("--carried-view", action="store_true",
+                    help="with --timeline: also the passes as a decoding request carries them (carried_view, "
+                         "CARRIED_VIEW_RULE: time-weighted rows, the ranks' balance, the extend passes' prompt tokens "
+                         "against their rows and spacing, and the extend passes by token and row bins)")
     ap.add_argument("--chunk-split", metavar="LABEL=JSON", action="append", default=[],
                     help="with --aiperf: this run's pooled ITL minus another run's (an itl-budget --out-json with "
                          "chunk_gaps at the same --long-gap-ms, e.g. another engine's from --aiperf alone) split into "
@@ -3308,8 +3322,10 @@ def itl_budget_main(argv):
         if a.timeline:
             res["timeline"] = pass_timeline(events, start, end, a.verify_rows, a.acceptance,
                                             a.peer_tol_ms / 1e3, host_factor=a.host_factor, stall_ms=a.stall_ms,
-                                            fit_max_ms=a.fit_max_ms, records=records)
+                                            fit_max_ms=a.fit_max_ms, records=records, carried=a.carried_view)
             text += "\n\n" + render_pass_timeline(res["timeline"], a.name)
+            if a.carried_view:
+                text += "\n\n" + render_carried_view(res["timeline"]["summary"]["carried_view"], a.name)
             if records is not None:
                 res["chunk_detail"] = chunk_detail(records)
                 text += "\n\n" + render_chunk_detail(res["chunk_detail"], a.name)
@@ -3680,8 +3696,285 @@ def _row_weighted_work(pairs):
             "decode_rows_sum_row_weighted": sum(r * r for _, r in pairs) / w if w else None}
 
 
+CARRIED_VIEW_RULE = (
+    "carried_view (itl-budget --timeline --carried-view; vllm-steps --dp-steps --carried-view): one engine's passes "
+    "(TokenSpeed's dp_rounds, vLLM's DP steps) as a decoding request carries them. A pass is extend when some rank "
+    "computes prompt tokens (TokenSpeed mix and prefill-only, vLLM prompt DP steps), else decode-only; R its decode "
+    "rows summed over ranks, T its prompt tokens summed, Tmax the largest rank's, Rmax the largest rank's rows, n the "
+    "ranks. Rows: per kind and over all passes the pass mean, the time-weighted mean sum(ms x R) / sum(ms) (Little's "
+    "requests in decode, as a client's rate x mean decode time counts them) and the row-weighted sum(R^2) / sum(R). "
+    "Balance (decode-only passes): the means of Rmax and R / n, their ratio, the row-weighted mean of Rmax - R / n "
+    "(sum(R x (Rmax - R/n)) / sum(R)), fits of the pass ms on Rmax and on R and the imbalance cost: the Rmax fit's "
+    "slope x that excess (ms a pass, inferred: the time lost against an even spread at the fitted cost). Extend "
+    "passes: the plain and row-weighted means of T, their difference = cov(T, R) / mean(R), Pearson r(T, R), the "
+    "seconds since the previous extend pass's start (S) with r(T, S), r(S, R), cov(S, R) / mean(R) and the fit T = c + rate x S, the prompt tokens a "
+    "second over the window, and bins of extend passes by Tmax, by T and by R (EDGES) with each bin's passes, rows "
+    "and share of the extend passes' rows, mean and median ms, mean T, Tmax, R and S. carried-compare reads such "
+    "views of two engines' hours.")
+CARRIED_EDGES = {
+    "max_tokens": (0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 32769, 1 << 40),
+    "sum_tokens": (0, 40000, 80000, 120000, 160000, 200000, 240000, 280000, 1 << 40),
+    "rows": (0, 450, 500, 550, 600, 650, 700, 750, 1 << 30),
+}
+
+
+def _pearson(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    return sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else None
+
+
+def _cov_over_mean(pairs):
+    """cov(x, y) / mean(y) over (x, y) pairs: how much a y-weighted mean of x exceeds its plain mean."""
+    n = len(pairs)
+    if n < 2:
+        return None
+    mx, my = sum(x for x, _ in pairs) / n, sum(y for _, y in pairs) / n
+    return sum((x - mx) * (y - my) for x, y in pairs) / n / my if my else None
+
+
+def carried_view(passes, span_s, edges=None, fit_max_ms=None):
+    """CARRIED_VIEW_RULE over passes: dicts with kind ('extend' or 'decode-only'), ms, t0 (s), T, Tmax, R, Rmax, n;
+    passes of fit_max_ms or longer are left out of the fits and the bins (not of the rows)."""
+    edges = edges or CARRIED_EDGES
+    short = (lambda p: True) if fit_max_ms is None else (lambda p: p["ms"] < fit_max_ms)  # noqa: E731
+    ext = sorted((p for p in passes if p["kind"] == "extend"), key=lambda p: p["t0"])
+    dec = [p for p in passes if p["kind"] == "decode-only"]
+
+    def rows(ps):
+        ms = sum(p["ms"] for p in ps)
+        r = sum(p["R"] for p in ps)
+        return {"passes": len(ps), "s": ms / 1e3, "mean": r / len(ps) if ps else None,
+                "time_weighted": sum(p["ms"] * p["R"] for p in ps) / ms if ms else None,
+                "row_weighted": sum(p["R"] ** 2 for p in ps) / r if r else None}
+    out = {"rule": CARRIED_VIEW_RULE, "span_s": span_s, "fit_max_ms": fit_max_ms,
+           "rows": {"all": rows(passes), "decode-only": rows(dec), "extend": rows(ext)}}
+    dr = [p for p in dec if p["R"] > 0 and p["n"] and short(p)]
+    rsum = sum(p["R"] for p in dr)
+    fmax = _fit_resid([p["Rmax"] for p in dr], [p["ms"] for p in dr])
+    fsum = _fit_resid([p["R"] for p in dr], [p["ms"] for p in dr])
+    excess_rw = sum(p["R"] * (p["Rmax"] - p["R"] / p["n"]) for p in dr) / rsum if rsum else None
+    mean_max = sum(p["Rmax"] for p in dr) / len(dr) if dr else None
+    mean_rank = sum(p["R"] / p["n"] for p in dr) / len(dr) if dr else None
+    out["balance"] = {
+        "passes": len(dr), "ranks": max((p["n"] for p in dr), default=None), "mean_max_rows": mean_max,
+        "mean_rank_rows": mean_rank, "max_over_mean": mean_max / mean_rank if mean_rank else None,
+        "excess_rows_mean": (sum(p["Rmax"] - p["R"] / p["n"] for p in dr) / len(dr)) if dr else None,
+        "excess_rows_row_weighted": excess_rw, "fit_by_max_rows": fmax, "fit_by_sum_rows": fsum,
+        "imbalance_ms_row_weighted": fmax["b"] * excess_rw if fmax["b"] is not None and excess_rw is not None else None}
+    secs = [None] + [b["t0"] - a["t0"] for a, b in zip(ext, ext[1:])]
+    T = [p["T"] for p in ext]
+    R = [p["R"] for p in ext]
+    rs = sum(R)
+    with_s = [(p["T"], s) for p, s in zip(ext, secs) if s is not None]
+    tfit = _fit_resid([s for _, s in with_s], [t for t, _ in with_s])
+    plain = sum(T) / len(T) if T else None
+    rw = sum(t * r for t, r in zip(T, R)) / rs if rs else None
+    out["extend"] = {
+        "passes": len(ext), "per_s": len(ext) / span_s if span_s else None,
+        "prompt_tokens_per_s": sum(T) / span_s if span_s else None,
+        "tokens_plain_mean": plain, "tokens_row_weighted": rw,
+        "cov_over_mean_rows": (rw - plain) if rw is not None and plain is not None else None,
+        "rows_mean": rs / len(R) if R else None, "r_tokens_rows": _pearson(T, R),
+        "seconds_between": _stats99([s for _, s in with_s]), "r_tokens_seconds": _pearson(
+            [t for t, _ in with_s], [s for _, s in with_s]), "fit_tokens_by_seconds": tfit,
+        "r_seconds_rows": _pearson([s for s in secs if s is not None], [p["R"] for p, s in zip(ext, secs) if s is not None]),
+        "cov_seconds_rows_over_mean_rows": _cov_over_mean([(s, p["R"]) for p, s in zip(ext, secs) if s is not None]),
+        "tokens_max_rank_plain_mean": sum(p["Tmax"] for p in ext) / len(ext) if ext else None,
+        "tokens_max_rank_row_weighted": sum(p["Tmax"] * p["R"] for p in ext) / rs if rs else None}
+    bins = {}
+    for key, field in (("max_tokens", "Tmax"), ("sum_tokens", "T"), ("rows", "R")):
+        e = edges[key]
+        rowsout = []
+        for lo, hi in zip(e, e[1:]):
+            idx = [i for i, p in enumerate(ext) if lo <= p[field] < hi and short(p)]
+            if not idx:
+                continue
+            ps = [ext[i] for i in idx]
+            ss = [secs[i] for i in idx if secs[i] is not None]
+            br = sum(p["R"] for p in ps)
+            rowsout.append({"lo": lo, "hi": hi, "passes": len(ps), "rows": br, "row_share": br / rs if rs else None,
+                            "ms_mean": sum(p["ms"] for p in ps) / len(ps),
+                            "ms_p50": percentile([p["ms"] for p in ps], .5),
+                            "ms_row_weighted": sum(p["ms"] * p["R"] for p in ps) / br if br else None,
+                            "T_mean": sum(p["T"] for p in ps) / len(ps),
+                            "Tmax_mean": sum(p["Tmax"] for p in ps) / len(ps),
+                            "R_mean": br / len(ps), "S_mean": sum(ss) / len(ss) if ss else None})
+        bins[key] = rowsout
+    out["extend_bins"] = bins
+    return out
+
+
+def render_carried_view(cv, name=""):
+    f = lambda v, d=1: "-" if v is None else f"{v:,.{d}f}"  # noqa: E731
+    r, b, x = cv["rows"], cv["balance"], cv["extend"]
+    out = [f"### {name} carried work (CARRIED_VIEW_RULE)", "",
+           "| passes | n | s | mean R | time-weighted R | row-weighted R |", "|---|---:|---:|---:|---:|---:|"]
+    for k in ("all", "decode-only", "extend"):
+        out.append(f"| {k} | {r[k]['passes']:,} | {f(r[k]['s'])} | {f(r[k]['mean'])} | {f(r[k]['time_weighted'])} | "
+                   f"{f(r[k]['row_weighted'])} |")
+    fm, fs = b["fit_by_max_rows"], b["fit_by_sum_rows"]
+    out += ["", f"balance (decode-only, {b['passes']:,} passes, {b['ranks']} ranks): mean Rmax {f(b['mean_max_rows'], 2)}, "
+            f"mean R/n {f(b['mean_rank_rows'], 2)}, max/mean {f(b['max_over_mean'], 4)}, Rmax - R/n mean {f(b['excess_rows_mean'], 2)} (row-weighted "
+            f"{f(b['excess_rows_row_weighted'], 2)}); fit on Rmax {f(fm['a'], 3)} + {f(fm['b'], 4)} ms/row "
+            f"(R2 {f(fm['r2'], 3)}), on R {f(fs['a'], 3)} + {f(fs['b'], 5)} (R2 {f(fs['r2'], 3)}); imbalance "
+            f"{f(b['imbalance_ms_row_weighted'], 3)} ms a pass", "",
+            f"extend passes {x['passes']:,} ({f(x['per_s'], 4)}/s), prompt tokens {f(x['prompt_tokens_per_s'], 0)}/s; "
+            f"T plain {f(x['tokens_plain_mean'], 0)}, row-weighted {f(x['tokens_row_weighted'], 0)} (cov/mean R "
+            f"{f(x['cov_over_mean_rows'], 0)}), r(T, R) {f(x['r_tokens_rows'], 3)}; S mean/p10/p50/p90 "
+            + "/".join(f(x["seconds_between"][q], 3) for q in ("mean", "p10", "p50", "p90"))
+            + f" s, r(T, S) {f(x['r_tokens_seconds'], 3)}, r(S, R) {f(x['r_seconds_rows'], 3)} (cov/mean R "
+            f"{f(x['cov_seconds_rows_over_mean_rows'], 5)} s), T = {f(x['fit_tokens_by_seconds']['a'], 0)} + "
+            f"{f(x['fit_tokens_by_seconds']['b'], 0)} x S; Tmax plain {f(x['tokens_max_rank_plain_mean'], 0)}, "
+            f"row-weighted {f(x['tokens_max_rank_row_weighted'], 0)}"]
+    for key in ("max_tokens", "sum_tokens", "rows"):
+        out += ["", f"extend passes by {key}", "| bin | passes | row share | ms mean | ms p50 | T | Tmax | R | S |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for z in cv["extend_bins"][key]:
+            out.append(f"| [{z['lo']:,}, {z['hi']:,}) | {z['passes']:,} | {f(z['row_share'], 4)} | {f(z['ms_mean'])} | "
+                       f"{f(z['ms_p50'])} | {f(z['T_mean'], 0)} | {f(z['Tmax_mean'], 0)} | {f(z['R_mean'])} | "
+                       f"{f(z['S_mean'], 3)} |")
+    return "\n".join(out)
+
+
+CARRIED_COMPARE_RULE = (
+    "carried-compare: per bin of carried_view's extend_bins (the same edges on both sides), each side's hours' mean of "
+    "the bin's mean ms, their sample sd across hours (run-to-run spread) and A - B; over the bins both sides hold, "
+    "each side's row-weighted ms at either side's mean row shares (an index decomposition: the excess at equal work "
+    "at A's and at B's distribution, and the distribution's part at either side's ms; A's row share covered stated); "
+    "a least-squares line of A - B on A's bin mean (tokens or rows) over the bins from --fit-from; and the sides' "
+    "balance, rows and extend-pass figures, each a mean over hours")
+
+
+def _carried_of(res):
+    for path in (("timeline", "summary", "carried_view"), ("dp_steps", "carried_view"), ("carried_view",)):
+        x = res
+        for k in path:
+            x = x.get(k) if isinstance(x, dict) else None
+        if x:
+            return x
+    raise ValueError("no carried_view in the JSON (itl-budget --timeline --carried-view --out-json, or vllm-steps "
+                     "--dp-steps --carried-view --json)")
+
+
+def carried_compare(a_views, b_views, key="max_tokens", fit_from=0):
+    """CARRIED_COMPARE_RULE over lists of carried_view dicts for sides A and B."""
+    field = {"max_tokens": "Tmax_mean", "sum_tokens": "T_mean", "rows": "R_mean"}[key]
+
+    def side(views):
+        per = collections.defaultdict(list)
+        share = collections.defaultdict(list)
+        xs = collections.defaultdict(list)
+        for v in views:
+            for z in v["extend_bins"][key]:
+                per[(z["lo"], z["hi"])].append(z["ms_mean"])
+                share[(z["lo"], z["hi"])].append(z["row_share"] or 0.0)
+                xs[(z["lo"], z["hi"])].append(z[field])
+        return per, share, xs
+    pa, sa, xa = side(a_views)
+    pb, sb, xb = side(b_views)
+    sd = lambda xs: statistics.stdev(xs) if len(xs) > 1 else None  # noqa: E731
+    bins, cov = [], 0.0
+    idx = {"aa": 0.0, "ab": 0.0, "ba": 0.0, "bb": 0.0}  # side's ms at a side's row shares, bins both hold
+    fx, fy = [], []
+    for k in sorted(set(pa) | set(pb)):
+        ma = sum(pa[k]) / len(pa[k]) if pa.get(k) else None
+        mb = sum(pb[k]) / len(pb[k]) if pb.get(k) else None
+        wa = sum(sa[k]) / len(a_views) if sa.get(k) else 0.0
+        wb = sum(sb[k]) / len(b_views) if sb.get(k) else 0.0
+        x_a = sum(xa[k]) / len(xa[k]) if xa.get(k) else None
+        x_b = sum(xb[k]) / len(xb[k]) if xb.get(k) else None
+        d = ma - mb if ma is not None and mb is not None else None
+        if d is not None:
+            cov += wa
+            idx["aa"] += wa * ma
+            idx["ab"] += wb * ma
+            idx["ba"] += wa * mb
+            idx["bb"] += wb * mb
+            if k[0] >= fit_from:
+                fx.append(x_a)
+                fy.append(d)
+        bins.append({"lo": k[0], "hi": k[1], "a_ms": ma, "a_sd": sd(pa.get(k, [])), "a_hours": len(pa.get(k, [])),
+                     "b_ms": mb, "b_sd": sd(pb.get(k, [])), "b_hours": len(pb.get(k, [])), "a_row_share": wa,
+                     "b_row_share": wb, "a_minus_b": d, "a_x": x_a, "b_x": x_b})
+    ex = idx["aa"] - idx["ba"]
+    mean = lambda vs, f: sum(f(v) for v in vs) / len(vs)  # noqa: E731
+    summ = lambda vs: {  # noqa: E731
+        "rows_time_weighted": mean(vs, lambda v: v["rows"]["all"]["time_weighted"]),
+        "decode_rows_row_weighted": mean(vs, lambda v: v["rows"]["decode-only"]["row_weighted"]),
+        "max_over_mean": mean(vs, lambda v: v["balance"]["max_over_mean"]),
+        "excess_rows_row_weighted": mean(vs, lambda v: v["balance"]["excess_rows_row_weighted"]),
+        "imbalance_ms_row_weighted": mean(vs, lambda v: v["balance"]["imbalance_ms_row_weighted"] or 0.0),
+        "tokens_plain_mean": mean(vs, lambda v: v["extend"]["tokens_plain_mean"]),
+        "tokens_row_weighted": mean(vs, lambda v: v["extend"]["tokens_row_weighted"]),
+        "r_tokens_rows": mean(vs, lambda v: v["extend"]["r_tokens_rows"] or 0.0),
+        "seconds_between": mean(vs, lambda v: v["extend"]["seconds_between"]["mean"]),
+        "prompt_tokens_per_s": mean(vs, lambda v: v["extend"]["prompt_tokens_per_s"])}
+    return {"rule": CARRIED_COMPARE_RULE, "key": key, "bins": bins, "excess_at_a_ms": ex, "a_share_covered": cov,
+            "excess_at_b_ms": idx["ab"] - idx["bb"], "a_at_a_ms": idx["aa"], "a_at_b_ms": idx["ab"],
+            "b_at_a_ms": idx["ba"], "b_at_b_ms": idx["bb"],
+            "distribution_at_a_prices_ms": idx["aa"] - idx["ab"], "distribution_at_b_prices_ms": idx["ba"] - idx["bb"],
+            "fit_from": fit_from, "difference_fit": _fit_resid(fx, fy), "a": summ(a_views), "b": summ(b_views)}
+
+
+def render_carried_compare(c, la="A", lb="B"):
+    f = lambda v, d=1: "-" if v is None else f"{v:,.{d}f}"  # noqa: E731
+    out = [f"extend passes by {c['key']}: {la} against {lb} (CARRIED_COMPARE_RULE)",
+           f"| bin | {la} ms (sd, hours) | {lb} ms (sd, hours) | {la} - {lb} | {la} row share | {lb} row share |",
+           "|---|---:|---:|---:|---:|---:|"]
+    for z in c["bins"]:
+        out.append(f"| [{z['lo']:,}, {z['hi']:,}) | {f(z['a_ms'])} ({f(z['a_sd'])}, {z['a_hours']}) | {f(z['b_ms'])} "
+                   f"({f(z['b_sd'])}, {z['b_hours']}) | {f(z['a_minus_b'])} | {f(z['a_row_share'], 4)} | "
+                   f"{f(z['b_row_share'], 4)} |")
+    out.append(f"excess at {la}'s served distribution: {f(c['excess_at_a_ms'], 2)} ms a pass over {f(c['a_share_covered'], 4)} "
+               f"of {la}'s rows; at {lb}'s: {f(c['excess_at_b_ms'], 2)}")
+    out.append(f"row-weighted ms: {la} at {la}'s shares {f(c['a_at_a_ms'], 2)}, at {lb}'s {f(c['a_at_b_ms'], 2)}; {lb} at "
+               f"{la}'s {f(c['b_at_a_ms'], 2)}, at {lb}'s {f(c['b_at_b_ms'], 2)}; the distribution ({la}'s shares less "
+               f"{lb}'s) at {la}'s ms {f(c['distribution_at_a_prices_ms'], 2)}, at {lb}'s ms "
+               f"{f(c['distribution_at_b_prices_ms'], 2)}")
+    df = c["difference_fit"]
+    out.append(f"{la} - {lb} against {la}'s bin mean (bins from {c['fit_from']:,}): {f(df['a'], 2)} ms + "
+               f"{f(None if df['b'] is None else df['b'] * 1000, 4)} ms per 1,000 (n {df['n']}, R2 {f(df['r2'], 3)})")
+    out += ["", f"| figure (mean over hours) | {la} | {lb} |", "|---|---:|---:|"]
+    for k in c["a"]:
+        out.append(f"| {k} | {f(c['a'][k], 4)} | {f(c['b'][k], 4)} |")
+    return "\n".join(out)
+
+
+def carried_compare_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py carried-compare", description=CARRIED_COMPARE_RULE)
+    ap.add_argument("--a", action="append", required=True, metavar="JSON", help="side A's hours (repeatable)")
+    ap.add_argument("--b", action="append", required=True, metavar="JSON", help="side B's hours (repeatable)")
+    ap.add_argument("--labels", default="A,B")
+    ap.add_argument("--key", action="append", choices=tuple(CARRIED_EDGES), help="bins (default: all)")
+    ap.add_argument("--show", action="store_true", help="also render each hour's carried view")
+    ap.add_argument("--fit-from", type=float, default=0, metavar="LO",
+                    help="fit A - B on A's bin mean over the bins from LO (default 0: all bins both sides hold)")
+    ap.add_argument("--json", metavar="FILE")
+    a = ap.parse_args(argv)
+    load = lambda p: _carried_of(json.load(open(p)))  # noqa: E731
+    av, bv = [load(p) for p in a.a], [load(p) for p in a.b]
+    la, lb = (a.labels.split(",") + ["B"])[:2]
+    if a.show:
+        for lab, paths, views in ((la, a.a, av), (lb, a.b, bv)):
+            for path, v in zip(paths, views):
+                print(render_carried_view(v, f"{lab} {os.path.basename(os.path.dirname(path)) or path} {path}") + "\n")
+    res = {k: carried_compare(av, bv, k, a.fit_from) for k in (a.key or CARRIED_EDGES)}
+    print("\n\n".join(render_carried_compare(c, la, lb) for c in res.values()))
+    if a.json:
+        with open(a.json, "w") as fh:
+            json.dump(res, fh, indent=1)
+    return 0
+
+
 def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s=0.02, lag=ROUND_LAG,
-                  host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None):
+                  host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None, carried=False):
     """The passes of [start, end) per kind and per attention-DP rank (PASS_TIMELINE_RULE); records:
     aiperf_chunk_records for the measured side of the reconciliation."""
     import bisect
@@ -3749,6 +4042,12 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
             "decode_by_sum_rows": _fit_resid([sum(info[i]["rows"].values()) for i in dec_fit],
                                              [info[i]["ms"] for i in dec_fit])}
     window["fits"] = fits
+    if carried:
+        window["carried_view"] = carried_view(
+            [{"kind": "decode-only" if info[i]["kind"] == "decode-only" else "extend", "ms": info[i]["ms"],
+              "t0": info[i]["t0"], "T": sum(info[i]["toks"].values()), "Tmax": max(info[i]["toks"].values()),
+              "R": sum(info[i]["rows"].values()), "Rmax": max(info[i]["rows"].values()), "n": len(info[i]["rows"])}
+             for i in sel], span, fit_max_ms=fit_max_ms)
     # the imbalance cost estimate (by-max slopes x (max - mean))
     bt, br = fits["extend_by_max_tokens"]["b"], fits["decode_by_max_rows"]["b"]
     imb = {}
@@ -5194,7 +5493,7 @@ def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda 
     return out
 
 
-def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None):
+def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False):
     """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
     for, the fits with residuals, and per engine the records without a decode row and the small records."""
     seconds = end - start
@@ -5287,9 +5586,15 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
                         rows=lambda r: r["sum_rows"], ms=lambda r: r["mean_ms"], kind_of=lambda r: r["kind"],
                         acceptance=acceptance)
     dpw["rule"] = VLLM_DP_ROW_WEIGHTED_RULE
-    return {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
-            "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
-            "row_weighted_pooled": pooled, "row_weighted_dp_steps": dpw, "rule": VLLM_DP_STEPS_RULE}
+    out = {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
+           "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
+           "row_weighted_pooled": pooled, "row_weighted_dp_steps": dpw, "rule": VLLM_DP_STEPS_RULE}
+    if carried:
+        out["carried_view"] = carried_view(
+            [{"kind": "extend" if r["kind"] == "prompt" else "decode-only", "ms": r["mean_ms"], "t0": r["first_start"],
+              "T": r["sum_ctx"], "Tmax": r["max_ctx"], "R": r["sum_rows"], "Rmax": r["max_rows"], "n": r["n_engines"]}
+             for r in rows if r["kind"] in ("prompt", "decode_only")], seconds, fit_max_ms=fit_max_ms)
+    return out
 
 
 def render_vllm_dp_steps(dp):
@@ -5417,9 +5722,14 @@ def vllm_steps_main(argv):
     ap.add_argument("--acceptance", type=float, metavar="A",
                     help="--dp-steps: tokens a decode row commits (e.g. the point's agentic-c*.acceptance.json): "
                          "predict the decode ms per output token from the row-weighted steps")
+    ap.add_argument("--carried-view", action="store_true",
+                    help="--dp-steps: also the DP steps as a decoding request carries them (carried_view, "
+                         "CARRIED_VIEW_RULE)")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.carried_view and not a.dp_steps:
+        ap.error("--carried-view needs --dp-steps")
     if bool(a.window) == bool(a.window_from_aiperf):
         ap.error("give --window or --window-from-aiperf")
     if a.release_window <= 0:
@@ -5443,8 +5753,11 @@ def vllm_steps_main(argv):
         res["window_from_aiperf"] = a.window_from_aiperf
     text = None
     if a.dp_steps:
-        res["dp_steps"] = vllm_dp_steps(steps, start, end, a.fit_max_ms, a.small_tokens, a.short_ms, a.acceptance)
+        res["dp_steps"] = vllm_dp_steps(steps, start, end, a.fit_max_ms, a.small_tokens, a.short_ms, a.acceptance,
+                                        carried=a.carried_view)
         text = render_vllm_steps(res, a.name) + "\n" + render_vllm_dp_steps(res["dp_steps"])
+        if a.carried_view:
+            text += "\n\n" + render_carried_view(res["dp_steps"]["carried_view"], a.name)
     print(json.dumps(res, indent=1) if a.json else (text or render_vllm_steps(res, a.name)))
     return 0
 
@@ -7073,6 +7386,8 @@ if __name__ == "__main__":
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["itl-budget"]:
         sys.exit(itl_budget_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["carried-compare"]:
+        sys.exit(carried_compare_main(sys.argv[2:]))
     if sys.argv[1:2] == ["split-mean"]:
         sys.exit(split_mean_main(sys.argv[2:]))
     if sys.argv[1:2] == ["prefix-share"]:

@@ -352,6 +352,15 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   options repeat (one split per reference and their term-by-term mean, `split_mean`, `SPLIT_MEAN_RULE`; `--split-json
   FILE` writes them), and `batch_log.py split-mean FILE... [--kind chunk_split|step_split] [--per-file-mean]` averages
   several runs' files (e.g. two hours against the same references).
+  `--timeline --carried-view` (and `vllm-steps --dp-steps --carried-view` for vLLM's DP steps) adds `carried_view`
+  (`CARRIED_VIEW_RULE`): the decode rows pass-, time- and row-weighted per kind (time-weighted = Little's requests in
+  decode, against `agentx_probe.py requests --loop`'s rate x decode time), the ranks' balance (largest rank against the
+  mean, the fit on the largest rank and the imbalance cost), the extend passes' prompt tokens plain and row-weighted
+  with their covariance with the rows and with the seconds since the previous extend pass, and the extend passes
+  binned by the largest rank's and the summed prompt tokens and by rows; `batch_log.py carried-compare --a JSON...
+  --b JSON... [--fit-from LO] [--show]` sets two engines' hours side by side per bin with the run-to-run sd, the
+  excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). Tests
+  `test_dp_steps_carried_view`, `CarriedViewTest` (`test_vllm_steps.py`).
   Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
   `test_chunk_split_splits_a_pooled_itl_difference_exactly`, `test_chunk_split_repeatable_with_its_mean_and_split_mean`,
   `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`.
