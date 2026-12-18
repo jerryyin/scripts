@@ -32,6 +32,8 @@ job checks when it executes), and unless the server imports that checkout's toke
 from it (TREE_CHECK_RULE, run.json tokenspeed_tree_check); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
 and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
 acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
+gsm8k-dataset-pin --revision R --output FILE pins a gsm8k client's dataset at R in the Hugging Face cache in use
+(GSM8K_PIN_RULE).
 
 Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
 skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
@@ -99,6 +101,13 @@ owner of server start/stop and of the serving job. Its differences from that fil
   otlp-traces.jsonl (OTLP_SINK_FILES); run --config --otlp-sink puts it on 127.0.0.1:<server port + 4> and gives the
   recipe RECIPE_OTLP_TRACES_ENDPOINT (the toolkit's TokenSpeed recipes; a recipe whose record does not name the
   endpoint is refused).
+- GSM8K offline (GSM8K_PIN_RULE): a gsm8k client whose eval command reads gsm8k from the Hugging Face hub first runs
+  gsm8k-dataset-pin --revision R --output <client>/<client>.dataset.json in the EvalScope venv's python with the
+  client's RUNNER_TEMP and HF_HOME: it pins openai/gsm8k at R in that cache (the hub snapshot with `main` pointed at R,
+  infx-dataset-pin's machinery, and the datasets library's cache of the `main` configuration's test and train splits,
+  which is all EvalScope's datasets.load_dataset reads offline), going to the Hub only when an offline check of the
+  cache refuses, and refusing a cache whose `main`, or whose datasets cache, holds another commit; then EvalScope runs
+  with HF_HUB_OFFLINE=1. The emitted record names the pin record (the client's dataset_pin).
 - stop waits (--vram-release-seconds, 60 s) after the group is gone until none of its KFD processes holds VRAM on the
   server's GPUs (vram_release in server.json and the stop result).
 - Lease grace (LEASE_GRACE_RULE): under gpu-lease (GPU_LEASE_GRACE_FILE), a client of run with a deadline or a stall
@@ -623,6 +632,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pin.add_argument("--inferencex", type=Path, required=True, help="InferenceX checkout")
     pin.add_argument("--revision", required=True, help="the corpus's full 40-hex commit")
     pin.add_argument("--output", type=Path, required=True)
+    gsm8k_pin = subparsers.add_parser(
+        "gsm8k-dataset-pin",
+        help="pin a gsm8k client's dataset at a commit in the Hugging Face cache in use and check that an offline "
+             "load reads it (GSM8K_PIN_RULE; the Hub only when the cache is not already complete)",
+    )
+    gsm8k_pin.add_argument("--dataset", default="openai/gsm8k", help="the Hugging Face dataset (default openai/gsm8k)")
+    gsm8k_pin.add_argument("--config", default=None, help="its configuration (default GSM8K_DATASET_CONFIG, main)")
+    gsm8k_pin.add_argument("--revision", required=True, help="the dataset's full 40-hex commit")
+    gsm8k_pin.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "run" and args.fast_warmup_measure:
         measured = {step["name"] for step in args.steps if step["measure"]}
@@ -3682,7 +3700,7 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
     resolve, imported from the checkout). A cache whose `main` already names another commit is refused rather
     than rewritten (a shared cache: give the job its own HF_HOME). Raises ValueError with the reason.
     """
-    from huggingface_hub import constants, snapshot_download
+    from huggingface_hub import constants
 
     environ = os.environ if environ is None else environ
     sys.path.insert(0, str(inferencex / "inferencex-e2e"))
@@ -3691,6 +3709,23 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
     finally:
         sys.path.pop(0)
     loader, dataset = traces.resolve(environ.get("MODEL_PREFIX", ""), environ.get("WEKA_LOADER_OVERRIDE") or None)
+    offline, main_written = hub_dataset_snapshot(dataset, revision)
+    # AIPerf's loader reads the corpus through datasets.load_dataset, which under HF_HUB_OFFLINE reads only the
+    # datasets cache (HF_DATASETS_CACHE), never the hub snapshot above: build it at the revision while online
+    # (without it every pinned client fails: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
+    cache = None if constants.HF_HUB_OFFLINE else infx_datasets_cache(dataset, revision)
+    return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
+            "snapshot": str(offline), "main_written": main_written, "datasets_cache": cache}
+
+
+def hub_dataset_snapshot(dataset: str, revision: str) -> tuple[Path, bool]:
+    """Fetch the Hugging Face dataset repository `dataset` at `revision` into the hub cache in use (HF_HUB_CACHE)
+    and point that cache's `main` at it; under HF_HUB_OFFLINE only an already cached snapshot is accepted. A cache
+    whose `main` already names another commit is refused rather than rewritten (a shared cache: give the job its own
+    HF_HOME). Returns the snapshot that `main` resolves to offline and whether `main` was written. Raises ValueError
+    with the reason. The pins of infx_dataset_pin and gsm8k_dataset_pin."""
+    from huggingface_hub import constants, snapshot_download
+
     # online the download completes the snapshot; under HF_HUB_OFFLINE only a cached one is read
     try:
         snapshot = Path(snapshot_download(dataset, repo_type="dataset", revision=revision,
@@ -3710,24 +3745,27 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
     offline = Path(snapshot_download(dataset, repo_type="dataset", local_files_only=True))
     if offline.name != revision:
         raise ValueError(f"{dataset}: offline main resolves to {offline.name}, not {revision}")
-    # AIPerf's loader reads the corpus through datasets.load_dataset, which under HF_HUB_OFFLINE reads only the
-    # datasets cache (HF_DATASETS_CACHE), never the hub snapshot above: build it at the revision while online
-    # (without it every pinned client fails: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
-    cache = None if constants.HF_HUB_OFFLINE else infx_datasets_cache(dataset, revision)
-    return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
-            "snapshot": str(offline), "main_written": held is None, "datasets_cache": cache}
+    return offline, held is None
 
 
 def infx_datasets_cache(dataset: str, revision: str, load=None) -> str:
     """Build the datasets library's cache of `dataset` at `revision` (the train split, as AIPerf's Hugging Face
     loader reads it: datasets.load_dataset(name, split="train")) in the HF_DATASETS_CACHE in use, so the
-    client's later load under HF_HUB_OFFLINE=1 finds it; returns the cache directory, which datasets names after
-    the hub commit it read. A directory named otherwise is refused (ValueError). `load` stands in for
-    datasets.load_dataset in tests."""
+    client's later load under HF_HUB_OFFLINE=1 finds it; returns the cache directory (hub_datasets_cache)."""
+    return hub_datasets_cache(dataset, revision, load)[0]
+
+
+def hub_datasets_cache(dataset: str, revision: str, load=None, config: str | None = None,
+                       split: str = "train") -> tuple[str, int | None]:
+    """Load `split` of `dataset` (its configuration `config`, when given) at `revision` through
+    datasets.load_dataset, as the clients' loaders do: online this builds the datasets library's cache of it in the
+    HF_DATASETS_CACHE in use, under HF_HUB_OFFLINE=1 it reads only that cache. Returns the cache directory, which
+    datasets names after the hub commit it read, and the split's row count. A directory named otherwise is refused
+    (ValueError). `load` stands in for datasets.load_dataset in tests."""
     if load is None:
         from datasets import load_dataset as load
     try:
-        built = load(dataset, split="train", revision=revision)
+        built = load(dataset, split=split, revision=revision, **({"name": config} if config else {}))
     except Exception as error:  # the library's and the hub's errors as one refusal
         raise ValueError(f"{dataset} at {revision}: datasets cache: {type(error).__name__}: {error}") from None
     files = [Path(f["filename"]) for f in getattr(built, "cache_files", None) or []]
@@ -3736,7 +3774,65 @@ def infx_datasets_cache(dataset: str, revision: str, load=None) -> str:
     directory = files[0].parent
     if directory.name != revision:
         raise ValueError(f"{dataset}: the datasets cache {directory} is not the revision {revision}'s")
-    return str(directory)
+    return str(directory), getattr(built, "num_rows", None)
+
+
+def gsm8k_dataset_pin(revision: str, dataset: str = "openai/gsm8k", config: str | None = None,
+                      splits: tuple[str, ...] | None = None, load=None) -> dict:
+    """Pin the GSM8K dataset a gsm8k client reads at `revision` in the Hugging Face cache in use, so EvalScope's
+    load under HF_HUB_OFFLINE=1 reads that commit (GSM8K_PIN_RULE): the hub snapshot with `main` pointed at it
+    (hub_dataset_snapshot) and the datasets library's cache of each split EvalScope loads (hub_datasets_cache;
+    EvalScope 1.11.1's gsm8k adapter loads subset `main`, eval split `test` and, for its 4 few-shot examples, split
+    `train`, through datasets.load_dataset(path, name=subset, split=split, revision=...), evalscope/api/dataset/hub.py
+    load_dataset_from_hub). Online the loads build that cache; under HF_HUB_OFFLINE they read it, so an offline pin
+    accepts only a cache that already holds every split at the revision. Offline the datasets library reads the
+    newest directory of the configuration whatever commit it holds (datasets/packaged_modules/cache/cache.py
+    _find_hash_in_cache), so a directory of another commit beside the revision's is refused. Raises ValueError."""
+    from huggingface_hub import constants
+
+    config, splits = config or GSM8K_DATASET_CONFIG, splits or GSM8K_DATASET_SPLITS
+    snapshot, main_written = hub_dataset_snapshot(dataset, revision)
+    caches: dict[str, str] = {}
+    rows: dict[str, int | None] = {}
+    for split in splits:
+        caches[split], rows[split] = hub_datasets_cache(dataset, revision, load, config=config, split=split)
+    others = sorted({str(path) for directory in caches.values() for path in Path(directory).parent.parent.glob("*/*")
+                     if path.is_dir() and path.name != revision})
+    if others:
+        raise ValueError(f"{dataset}: the datasets cache holds another commit of {config} beside {revision} "
+                         f"({', '.join(others)}), which an offline load may read; run the client with its own HF_HOME")
+    return {"schema_version": 1, "dataset": dataset, "config": config, "revision": revision,
+            "offline": bool(constants.HF_HUB_OFFLINE), "snapshot": str(snapshot), "main_written": main_written,
+            "datasets_cache": caches, "rows": rows}
+
+
+def gsm8k_dataset_pin_command(revision: str, dataset: str, config: str, output: Path) -> dict:
+    """gsm8k-dataset-pin (GSM8K_PIN_RULE): under HF_HUB_OFFLINE the offline pin (gsm8k_dataset_pin), which accepts
+    only a complete cache. Online it first checks the cache offline (this command again with HF_HUB_OFFLINE=1) and
+    goes to the Hub only when that check refuses, then checks offline once more: the record is the offline check's,
+    with "fetched" (whether the Hub was read) and the refusal that sent it there ("check_before")."""
+    from huggingface_hub import constants
+
+    if constants.HF_HUB_OFFLINE:
+        return gsm8k_dataset_pin(revision, dataset, config)
+
+    def check() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "gsm8k-dataset-pin", "--dataset", dataset, "--config",
+             config, "--revision", revision, "--output", str(output)],
+            env={**os.environ, "HF_HUB_OFFLINE": "1"}, text=True, capture_output=True)
+
+    before = check()
+    fetched = before.returncode != 0
+    record = {}
+    if fetched:
+        online = gsm8k_dataset_pin(revision, dataset, config)  # online: the Hub once
+        after = check()
+        if after.returncode != 0:
+            raise ValueError(f"the offline check after the fetch refused: {after.stderr.strip()}")
+        record["main_written"] = online["main_written"]  # the fetch wrote `main`, not the check after it
+    record = {**json.loads(output.read_text()), **record}
+    return {**record, "fetched": fetched, "check_before": before.stderr.strip() if fetched else None}
 
 
 def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspeed") -> dict:
@@ -3909,6 +4005,13 @@ def _matrix_argv(flags: dict) -> list[str]:
 # dataset only, so EvalScope resolved `main` at run time (740312ad on 2026-12-07, round 14's r14-corr-ep4 and
 # r14-soak-base); pinned so a later run scores the same questions. A gsm8k client's "dataset_revision" overrides it.
 GSM8K_DATASET_REVISION = "740312add88f781978c0658806c59bc2815b9866"
+# GSM8K_PIN_RULE: a gsm8k client whose eval command reads its one dataset, gsm8k, from the Hugging Face hub
+# (--dataset-hub huggingface, a dataset_id in --dataset-args) first runs `manage_server.py gsm8k-dataset-pin` in the
+# EvalScope venv's python with the client's own RUNNER_TEMP and HF_HOME (gsm8k_dataset_pin: the Hub at most once, when
+# the cache is not already complete), writing <client>.dataset.json in its work directory, then runs EvalScope with
+# HF_HUB_OFFLINE=1, so its load reads the pinned cache and never the Hub's API (r2-trace of dsv41-mi355-dep8-token-time
+# lost both GSM8K clients to its 429 rate limit after a 1,700 s server load). Another eval command runs unchanged.
+GSM8K_PIN_RULE = "gsm8k-dataset-pin then HF_HUB_OFFLINE=1"
 
 
 def pinned_dataset_args(words: list[str], revision: str) -> list[str]:
@@ -3935,16 +4038,16 @@ def pinned_dataset_args(words: list[str], revision: str) -> list[str]:
 
 def gsm8k_command(
     eval_config: Path, evalscope: Path, served_model: str, work_dir: Path, runner_temp: Path,
-    dataset_revision: str = GSM8K_DATASET_REVISION,
+    dataset_revision: str = GSM8K_DATASET_REVISION, pin: Path | None = None,
 ) -> str:
     """TokenSpeed's eval command (eval.command of its CI eval config) pointed at the managed server, with
     EvalScope's dataset cache (--dataset-dir, gsm8k_dataset_dir) under RUNNER_TEMP, inside the job's run
     directory, instead of its default under ~/.cache/modelscope, and the dataset read at `dataset_revision`
-    (pinned_dataset_args)."""
-    import yaml  # TokenSpeed's eval configuration is YAML
-
-    spec = yaml.safe_load(eval_config.read_text(encoding="utf-8"))
-    words = pinned_dataset_args(shlex.split(spec["eval"]["command"]), dataset_revision)
+    (pinned_dataset_args). With `pin` (the pin record's path) and a command gsm8k_pin_dataset names a Hugging Face
+    dataset of, the dataset is first pinned in the client's Hugging Face cache and EvalScope runs offline
+    (GSM8K_PIN_RULE)."""
+    words = gsm8k_eval_words(eval_config, dataset_revision)
+    pinned = gsm8k_pin_dataset(words) if pin is not None else None
     out: list[str] = [f"RUNNER_TEMP={shlex.quote(str(runner_temp))}"]
     index = 0
     while index < len(words):
@@ -3967,7 +4070,43 @@ def gsm8k_command(
         index += 1
     if "--dataset-dir" not in words:
         out += ["--dataset-dir", shlex.quote(str(gsm8k_dataset_dir(runner_temp)))]
-    return " ".join(out + ["--work-dir", shlex.quote(str(work_dir))])
+    if pinned is None:
+        return " ".join(out + ["--work-dir", shlex.quote(str(work_dir))])
+    # the environment words before the evalscope binary (RUNNER_TEMP, HF_HOME): the pin fills the client's own cache
+    at = out.index(shlex.quote(str(evalscope)))
+    q = shlex.quote
+    step = [*out[:at], q(str(evalscope.parent / "python")), q(str(Path(__file__).resolve())), "gsm8k-dataset-pin",
+            "--dataset", q(pinned), "--config", GSM8K_DATASET_CONFIG, "--revision", q(dataset_revision),
+            "--output", q(str(pin))]
+    return " ".join(step) + " && " + " ".join(
+        [*out[:at], "HF_HUB_OFFLINE=1", *out[at:], "--work-dir", q(str(work_dir))])
+
+
+# EvalScope 1.11.1's gsm8k adapter (evalscope/benchmarks/gsm8k/gsm8k_adapter.py): subset_list ["main"], eval_split
+# "test", train_split "train" (its default 4 few-shot examples); the splits gsm8k_dataset_pin fills.
+GSM8K_DATASET_CONFIG = "main"
+GSM8K_DATASET_SPLITS = ("test", "train")
+
+
+def gsm8k_pin_dataset(words: list[str]) -> str | None:
+    """The Hugging Face dataset an eval command reads, when GSM8K_PIN_RULE pins it: the command reads one dataset,
+    gsm8k, from the Hugging Face hub (--dataset-hub huggingface) with a dataset_id in --dataset-args; else None."""
+    hub = words[words.index("--dataset-hub") + 1] if "--dataset-hub" in words[:-1] else None
+    if hub != "huggingface" or "--dataset-args" not in words[:-1]:
+        return None
+    args = json.loads(words[words.index("--dataset-args") + 1])
+    if list(args) != ["gsm8k"] or not args["gsm8k"].get("dataset_id"):
+        return None
+    return args["gsm8k"]["dataset_id"]
+
+
+def gsm8k_eval_words(eval_config: Path, dataset_revision: str) -> list[str]:
+    """The words of TokenSpeed's eval command (eval.command of its CI eval config) with the dataset revision pinned
+    (pinned_dataset_args)."""
+    import yaml  # TokenSpeed's eval configuration is YAML
+
+    spec = yaml.safe_load(eval_config.read_text(encoding="utf-8"))
+    return pinned_dataset_args(shlex.split(spec["eval"]["command"]), dataset_revision)
 
 
 def gsm8k_dataset_dir(runner_temp: Path) -> Path:
@@ -4483,8 +4622,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 )
             revision = client.get("dataset_revision", GSM8K_DATASET_REVISION)
             command = f"mkdir -p {shlex.quote(str(out))} && " + gsm8k_command(
-                eval_config, evalscope, served, out, gsm8k_temp, revision
+                eval_config, evalscope, served, out, gsm8k_temp, revision, pin=out / f"{name}.dataset.json"
             )
+            pinned = gsm8k_pin_dataset(gsm8k_eval_words(eval_config, revision))
             argv += [
                 "--measure",
                 f"{name}={command}",
@@ -4502,6 +4642,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         if kind == "gsm8k":
             entry["dataset_dir"] = str(gsm8k_dataset_dir(gsm8k_temp))
             entry["dataset_revision"] = client.get("dataset_revision", GSM8K_DATASET_REVISION)
+            # GSM8K_PIN_RULE: the pin record the client step writes before its offline EvalScope run, else null
+            entry["dataset_pin"] = str(out / f"{name}.dataset.json") if pinned else None
         if kind == "matrix":
             # What the matrix runs, beside the job: its options and where its prompts come from.
             entry.update(
@@ -4784,6 +4926,16 @@ def main() -> None:
             result = infx_dataset_pin(args.inferencex.resolve(), args.revision)
         except ValueError as error:
             print(f"infx-dataset-pin: {error}", file=sys.stderr)
+            raise SystemExit(4) from None
+        args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    elif args.command == "gsm8k-dataset-pin":
+        if not re.fullmatch(r"[0-9a-f]{40}", args.revision):
+            raise SystemExit(f"gsm8k-dataset-pin: --revision {args.revision} is not a full 40-hex commit")
+        try:
+            result = gsm8k_dataset_pin_command(args.revision, args.dataset, args.config or GSM8K_DATASET_CONFIG,
+                                               args.output.resolve())
+        except ValueError as error:
+            print(f"gsm8k-dataset-pin: {error}", file=sys.stderr)
             raise SystemExit(4) from None
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     elif args.command == "infx-acceptance":

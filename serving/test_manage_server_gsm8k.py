@@ -1,6 +1,9 @@
 """manage_server.py's GSM8K clients read openai/gsm8k at a pinned revision: TokenSpeed's eval configuration names
-the dataset only, so EvalScope resolved `main` at run time (round 14's r14-corr-ep4 read 740312ad). No GPU, no
-server. AMD_TRACKING_ROOT names the amd-tracking checkout manage_server.py needs; without it every test is skipped.
+the dataset only, so EvalScope resolved `main` at run time (round 14's r14-corr-ep4 read 740312ad). The client step
+first pins the dataset in the client's Hugging Face cache (gsm8k-dataset-pin) and runs EvalScope with HF_HUB_OFFLINE=1
+(GSM8K_PIN_RULE; r2-trace of dsv41-mi355-dep8-token-time lost both clients to the Hub's 429). No GPU, no server, no
+network: the pinned caches are fixtures written offline. AMD_TRACKING_ROOT names the amd-tracking checkout
+manage_server.py needs; without it every test is skipped, and the pin's tests need the datasets library.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ import importlib.util
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,6 +21,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 AMD = os.environ.get("AMD_TRACKING_ROOT")
+REV = "740312add88f781978c0658806c59bc2815b9866"
+OTHER = "1" * 40
+try:
+    import datasets  # noqa: F401 - the pin's offline load reads a datasets cache
+    DATASETS = True
+except ImportError:
+    DATASETS = False
 
 EVAL_CONFIG = """\
 eval:
@@ -111,6 +122,146 @@ class Gsm8kRevisionTest(unittest.TestCase):
             done = subprocess.run(argv, env=env, text=True, capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn(f"--measure-tool {tmp / 'ts' / relative}", (tmp / "job.sh").read_text())
+
+    def test_the_emitted_gsm8k_step_pins_the_dataset_then_runs_evalscope_offline(self) -> None:
+        """GSM8K_PIN_RULE: the client step runs gsm8k-dataset-pin in the EvalScope venv's python with the client's
+        RUNNER_TEMP and HF_HOME, then EvalScope with HF_HUB_OFFLINE=1; the emitted record names the pin record."""
+        config = (Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash/tp4-fp8.json")
+        relative = next(c["eval_config"] for c in json.loads(config.read_text())["clients"] if c["name"] == "gsm8k-1")
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+            tmp = Path(name)
+            (tmp / "ts" / relative).parent.mkdir(parents=True)
+            (tmp / "ts" / relative).write_text(EVAL_CONFIG)
+            git = ["git", "-C", str(tmp / "ts"), "-c", "user.name=t", "-c", "user.email=t@t"]
+            for words in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "eval config"]):
+                subprocess.run(git + words, check=True, capture_output=True)
+            done = subprocess.run(
+                [sys.executable, str(HERE / "manage_server.py"), "run", "--config", str(config), "--model-path", "/m",
+                 "--tokenspeed-source", str(tmp / "ts"), "--inferencex", str(tmp / "infx"), "--run-dir",
+                 str(tmp / "run"), "--emit-job", str(tmp / "job.sh"), "--server-port", "32300", "--client-venv",
+                 str(tmp / "venv"), "--client", "gsm8k-1"], env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            client = next(c for c in json.loads(done.stdout)["clients"] if c["name"] == "gsm8k-1")
+            run = (tmp / "run").resolve()  # the run directory is recorded resolved
+            out = run / "gsm8k-1"
+            environment = (f"RUNNER_TEMP={run / 'gsm8k-cache'} "
+                           'HF_HOME="${HF_HOME:-$RUNNER_TEMP/hf-eval-cache}"')
+            self.assertIn(f"{environment} {tmp / 'venv' / 'bin' / 'python'} {HERE / 'manage_server.py'} "
+                          f"gsm8k-dataset-pin --dataset openai/gsm8k --config main --revision {REV} "
+                          f"--output {out / 'gsm8k-1.dataset.json'} && {environment} HF_HUB_OFFLINE=1 "
+                          f"{tmp / 'venv' / 'bin' / 'evalscope'} eval", job)
+            self.assertEqual(client["dataset_pin"], str(out / "gsm8k-1.dataset.json"))
+            self.assertEqual(client["dataset_revision"], REV)
+
+    def test_an_eval_command_not_reading_the_hub_is_not_pinned(self) -> None:
+        """Without --dataset-hub huggingface (EvalScope's default is ModelScope) or with another dataset beside
+        gsm8k the command is the one before GSM8K_PIN_RULE; without a pin path it is unchanged too."""
+        with tempfile.TemporaryDirectory() as name:
+            config = Path(name) / "gsm8k.yaml"
+            plain = self.m.gsm8k_command
+            for text in (EVAL_CONFIG.replace("    --dataset-hub huggingface\n", ""),
+                         EVAL_CONFIG.replace('{"gsm8k":{"dataset_id":"openai/gsm8k"}}',
+                                             '{"gsm8k":{"dataset_id":"openai/gsm8k"},"mmlu":{}}')):
+                config.write_text(text)
+                with self.subTest(text=text):
+                    args = (config, Path("/venv/bin/evalscope"), "served", Path(name) / "out", Path(name) / "tmp")
+                    self.assertEqual(plain(*args, pin=Path(name) / "out" / "g.dataset.json"), plain(*args))
+                    self.assertNotIn("HF_HUB_OFFLINE", plain(*args))
+            config.write_text(EVAL_CONFIG)
+            args = (config, Path("/venv/bin/evalscope"), "served", Path(name) / "out", Path(name) / "tmp")
+            self.assertNotIn("gsm8k-dataset-pin", plain(*args))
+            self.assertIn("gsm8k-dataset-pin", plain(*args, pin=Path(name) / "out" / "g.dataset.json"))
+
+
+@unittest.skipUnless(AMD and DATASETS, "set AMD_TRACKING_ROOT to an amd-tracking checkout; needs datasets")
+class Gsm8kDatasetPinTest(unittest.TestCase):
+    """gsm8k-dataset-pin over a fixture Hugging Face cache: the hub snapshot and the datasets library's cache of
+    openai/gsm8k's `main` configuration, as an online load of the revision leaves them (2 test and 3 train rows)."""
+
+    def cache(self, home: Path, revisions=(REV,), main: str | None = None) -> Path:
+        from datasets import DatasetInfo, Features, SplitDict, SplitInfo, Value
+        from datasets.arrow_writer import ArrowWriter
+
+        repo = home / "hub" / "datasets--openai--gsm8k"
+        (repo / "snapshots" / REV / "main").mkdir(parents=True)
+        (repo / "snapshots" / REV / "main" / "test-00000-of-00001.parquet").write_text("")
+        if main is not None:
+            (repo / "refs").mkdir()
+            (repo / "refs" / "main").write_text(main)
+        features = Features({"question": Value("string"), "answer": Value("string")})
+        for at, revision in enumerate(revisions):
+            directory = home / "datasets" / "openai___gsm8k" / "main" / "0.0.0" / revision
+            directory.mkdir(parents=True)
+            splits = SplitDict(dataset_name="gsm8k")
+            for split, rows in (("test", 2), ("train", 3)):
+                with ArrowWriter(features=features, path=str(directory / f"gsm8k-{split}.arrow")) as writer:
+                    for row in range(rows):
+                        writer.write({"question": f"q{row}", "answer": f"a #### {row}"})
+                    writer.finalize()
+                splits.add(SplitInfo(name=split, num_examples=rows, dataset_name="gsm8k"))
+            DatasetInfo(features=features, builder_name="parquet", dataset_name="gsm8k", config_name="main",
+                        splits=splits).write_to_directory(str(directory))
+            os.utime(directory, (1_000_000 + at, 1_000_000 + at))  # the last revision is the newest
+        return repo
+
+    def pin(self, home: Path, offline: bool = True) -> subprocess.CompletedProcess:
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("HF_", "HUGGINGFACE_"))}
+        env.update({"AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "HF_HOME": str(home),
+                    # a Hub that refuses every connection: a pin that reads it fails
+                    "HF_ENDPOINT": "http://127.0.0.1:9"})
+        if offline:
+            env["HF_HUB_OFFLINE"] = "1"
+        return subprocess.run([sys.executable, str(HERE / "manage_server.py"), "gsm8k-dataset-pin", "--revision", REV,
+                               "--output", str(home / "pin.json")], env=env, text=True, capture_output=True)
+
+    def test_the_offline_pin_reads_the_pinned_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name).resolve()
+            repo = self.cache(home)
+            done = self.pin(home)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            record = json.loads((home / "pin.json").read_text())
+            directory = str(home / "datasets" / "openai___gsm8k" / "main" / "0.0.0" / REV)
+            self.assertEqual((record["dataset"], record["config"], record["revision"], record["offline"]),
+                             ("openai/gsm8k", "main", REV, True))
+            self.assertEqual(record["rows"], {"test": 2, "train": 3})
+            self.assertEqual(record["datasets_cache"], {"test": directory, "train": directory})
+            self.assertEqual(record["snapshot"], str(repo / "snapshots" / REV))
+            self.assertTrue(record["main_written"])
+            self.assertEqual((repo / "refs" / "main").read_text(), REV)
+
+    def test_online_a_complete_cache_is_not_fetched_again(self) -> None:
+        """Online the pin checks the cache offline first: a complete one never reaches the Hub (here a refusing
+        endpoint), and the record says so."""
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name).resolve()
+            self.cache(home, main=REV)
+            done = self.pin(home, offline=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            record = json.loads((home / "pin.json").read_text())
+            self.assertEqual((record["fetched"], record["check_before"], record["main_written"]), (False, None, False))
+            self.assertEqual(record["rows"], {"test": 2, "train": 3})
+
+    def test_the_pin_refuses_another_commit_and_an_incomplete_cache(self) -> None:
+        for case, reason in (("main", f"names {OTHER}, not {REV}"),
+                             ("older", "holds another commit of main"),
+                             ("newer", f"is not the revision {REV}'s"),
+                             ("no-datasets", "datasets cache: ConnectionError"),
+                             ("online-no-datasets", f"openai/gsm8k at {REV}: ")):  # an unreachable Hub
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as name:
+                home = Path(name).resolve()
+                revisions = {"older": (OTHER, REV), "newer": (REV, OTHER)}.get(case, (REV,))
+                repo = self.cache(home, revisions, main=OTHER if case == "main" else None)
+                if case.endswith("no-datasets"):
+                    shutil.rmtree(home / "datasets")
+                done = self.pin(home, offline=not case.startswith("online"))
+                self.assertEqual(done.returncode, 4, done.stderr)
+                self.assertIn(reason, done.stderr)
+                self.assertFalse((home / "pin.json").exists())
+                if case == "main":
+                    self.assertEqual((repo / "refs" / "main").read_text(), OTHER)  # not rewritten
 
 
 if __name__ == "__main__":
