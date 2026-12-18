@@ -698,3 +698,59 @@ def test_gemm_delta_verdict_names_an_acting_row_where_b_is_higher(tmp_path, caps
     assert v["acting"] == {"lower": 1, "overlap": 1, "higher": 1} and v["acting_higher_rows"] == [600]
     assert res["verdicts"]["acting"] == {"lower": 1, "overlap": 1, "higher": 1}
     assert "| wo_b | 1 / 1 / 2 | 1 / 1 / 1 | 600 |" in capsys.readouterr().out
+
+
+def test_gemm_series_takes_a_grouped_suites_tail_as_the_served_series(tmp_path, capsys):
+    """GEMM_SERIES_RULE: the grouped wo_a bucket suite's expanded case IDs leave the series 'quant-buckets'; without
+    --gemm-series no label has a served series and --gemm-delta finds nothing, with it the delta, the verdicts and
+    the row-share prediction apply. A forced-tile series of the same file is kept beside it."""
+    cid = "dsv41_flash.dep8.grouped_fp8_projection/wo_a-fp8-decode-g8-n1024-k4096-quant-buckets"
+    rows = (384, 450, 600)
+    us = {"old": {384: (30.0, 30.5, 31.0), 450: (34.0, 34.5, 35.0), 600: (40.0, 40.5, 41.0)},
+          "new": {384: (27.0, 27.5, 28.0), 450: (34.2, 34.4, 34.9), 600: (36.0, 36.5, 37.0)}}
+    files = []
+    for label in ("old", "new"):
+        for rep in range(3):
+            cases = [{"id": f"{cid}_{i}", "definition": {"parameters": {"groups": 8, "M": m, "N": 1024, "K": 4096}},
+                      "result": {"samples_us": [us[label][m][rep]] * 5}} for i, m in enumerate(rows)]
+            cases.append({"id": f"{cid.replace('-buckets', '-sweep-64x128x256-w1x4-b3')}_0",
+                          "definition": {"parameters": {"groups": 8, "M": 450, "N": 1024, "K": 4096}},
+                          "result": {"samples_us": [33.0] * 5}})
+            path = tmp_path / f"{label}{rep}.json"
+            path.write_text(json.dumps({"cases": cases}))
+            files += ["--gemm-measured", f"{label}={path}"]
+    keys = df.gemm_measured_points(str(tmp_path / "old0.json"))
+    assert {s for (_, _, _, s) in keys} == {"quant-buckets", "quant-sweep-64x128x256-w1x4-b3"}
+    base = ["--gemm", "wo_a=1024,4096,mxfp8,40", "--gemm-rows", ",".join(map(str, rows)), *files,
+            "--gemm-delta", "old-new"]
+    out = tmp_path / "d.json"
+    with pytest.raises(SystemExit):  # without it no point has both served series: refused, not an empty delta
+        df.main(base)
+    assert "no point has both labels' served series" in capsys.readouterr().err
+    shares = ["--gemm-row-shares", "257-512=0.5,513-768=0.5", "--per-ms", "0.25"]
+    for series in (["--gemm-series", "quant-buckets"],
+                   ["--gemm-series", "old=quant-buckets", "--gemm-series", "new=quant-buckets"]):
+        assert df.main(base + series + ["--gemm-delta-verdict", *shares, "--out-json", str(out)]) == 0
+        res = json.loads(out.read_text())
+        pts = {p["m"]: p for p in res["points"]}
+        assert {m: round(p["delta_us"], 3) for m, p in pts.items()} == {384: 3.0, 450: 0.1, 600: 4.0}
+        assert {m: p["delta_verdict"] for m, p in pts.items()} == {384: "lower", 450: "overlap", 600: "lower"}
+        assert set(pts[450]["series"]) == {"old", "new", "old:quant-sweep-64x128x256-w1x4-b3",
+                                           "new:quant-sweep-64x128x256-w1x4-b3"}
+        assert res["verdicts"]["acting"] == {"lower": 2, "overlap": 1, "higher": 0}
+        assert "weighted" in res
+    for bad in (["--gemm-series", "quant"],  # no such series in the file
+                ["--gemm-series", "other=quant-buckets"],  # no such label
+                ["--gemm-series", "=quant-buckets"],
+                ["--gemm-series", "quant-buckets", "--gemm-series", "quant-buckets"]):
+        with pytest.raises(SystemExit):
+            df.main(base + bad)
+    both = {"cases": [{"id": f"{cid}_0", "definition": {"parameters": {"M": 450, "N": 1024, "K": 4096}},
+                       "result": {"samples_us": [1.0]}},
+                      {"id": "x/wo_a-n1024-k4096-mxfp8", "definition": {"parameters": {"M": 450, "N": 1024, "K": 4096}},
+                       "result": {"samples_us": [1.0]}}]}
+    (tmp_path / "both.json").write_text(json.dumps(both))
+    with pytest.raises(SystemExit):  # a served series beside NAME at one point
+        df.main(["--gemm", "wo_a=1024,4096,mxfp8", "--gemm-rows", "450", "--gemm-measured",
+                 f"a={tmp_path / 'both.json'}", "--gemm-series", "quant-buckets"])
+    assert "has a served series beside" in capsys.readouterr().err

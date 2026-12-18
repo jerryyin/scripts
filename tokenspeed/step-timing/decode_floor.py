@@ -7,7 +7,8 @@ decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-p
 decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
                 [--out-json FILE] [--markdown] [hardware options]
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
-                [--gemm-measured LABEL=FILE ...] [--gemm-stat pooled|rep-median] [--gemm-delta A-B]
+                [--gemm-measured LABEL=FILE ...] [--gemm-series [LABEL=]NAME ...] [--gemm-stat pooled|rep-median]
+                [--gemm-delta A-B]
                 [--gemm-delta-verdict] [--gemm-delta-rows NAME=LO-HI[+LO-HI...] ...] [--gemm-row-shares LO-HI=SHARE[,...]]
                 [--per-ms F] [--mix-share S]
                 [--gemm-best LABEL [--gemm-pick LO-HI[,LO-HI...]] [--gemm-pick-margin US]]
@@ -81,7 +82,12 @@ result.samples_us; the series is the case ID's tail after "-mxfp8" or the router
 "-decode-cfg-n8192-k1280" alias or a "-t128x128s1" forced tile, empty for the served selection, less the "_N" a
 suite's list parameters append to an expanded case's ID) or amd_kernels_bench.py dense-gemm / router output
 (JSON, a list, or JSON lines; the series is the entry or part, empty for aiter and for the router's gemm part); several
-files of one LABEL pool their samples per (N, K, M, series), each file one repetition. Per point it gives each series'
+files of one LABEL pool their samples per (N, K, M, series), each file one repetition. --gemm-series [LABEL=]NAME
+(repeatable; without LABEL every label without its own) takes series NAME as the label's served (empty) series
+(GEMM_SERIES_RULE): a suite whose served case ID has a tail, e.g. the grouped wo_a's
+"wo_a-fp8-decode-g8-n1024-k4096-quant-buckets_N" (series "quant-buckets"), so --gemm-delta, --gemm-delta-verdict,
+--gemm-row-shares and --gemm-best apply to it; --gemm-delta where no point has both labels' served series is
+refused, naming the series found. Per point it gives each series'
 p50 of the pooled samples with the spread of the per-file p50s (min..max), the multiple of the achievable bound, and
 with --gemm-delta A-B (the two labels' empty series) the difference in us; LAUNCHES (per pass) times --per-ms makes
 it a prediction: delta x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output token. --gemm-delta-verdict adds
@@ -770,6 +776,10 @@ GEMM_BOUND_RULE = ("one GEMM's floor: max(weight + activation + output bytes onc
                    "elements, BF16 out, FP8 peak; bf16f32: 2-byte x and weight, FP32 out, BF16 peak; achievable "
                    "divides HBM by --hbm-achievable and the peak by --compute-achievable")
 GEMM_DTYPES = ("mxfp8", "bf16f32")
+GEMM_SERIES_RULE = ("--gemm-series [LABEL=]NAME: in each timing file of LABEL (every label without its own NAME when "
+                    "LABEL is omitted) series NAME is the served series, its other series kept; refused when a file "
+                    "has no series NAME or has NAME and a served series at one point, or LABEL is no --gemm-measured "
+                    "label")
 
 
 GEMM_PICK_RULE = ("per GEMM and --gemm-pick segment: a forced series of the --gemm-best label qualifies when at "
@@ -894,6 +904,34 @@ def gemm_measured_points(path: str) -> dict:
     return out
 
 
+def parse_gemm_series(specs: list, labels: set) -> dict:
+    """--gemm-series [LABEL=]NAME ...: {LABEL: NAME}, "" the default for labels without their own (GEMM_SERIES_RULE)."""
+    out = {}
+    for spec in specs:
+        label, sep, name = spec.rpartition("=")
+        if not name or (sep and not label):
+            raise ValueError(f"--gemm-series {spec!r}: [LABEL=]NAME with a non-empty NAME")
+        if sep and label not in labels:
+            raise ValueError(f"--gemm-series {spec!r}: {label!r} is no --gemm-measured label")
+        if label in out:
+            raise ValueError(f"--gemm-series {spec!r}: {'LABEL ' + label if label else 'the default'} given twice")
+        out[label] = name
+    return out
+
+
+def served_series(points: dict, name: str, path: str) -> dict:
+    """One timing file's points (gemm_measured_points) with series NAME as the served one (GEMM_SERIES_RULE)."""
+    if not any(s == name for (_, _, _, s) in points):
+        have = sorted({s for (_, _, _, s) in points})
+        raise ValueError(f"--gemm-series {name}: {path} has no series {name!r} (its series: {have})")
+    out = {}
+    for (n, k, m, s), samples in points.items():
+        if s == "" and (n, k, m, name) in points:
+            raise ValueError(f"--gemm-series {name}: {path} has a served series beside {name!r} at N={n} K={k} M={m}")
+        out[(n, k, m, "" if s == name else s)] = samples
+    return out
+
+
 def _p50(values: list) -> float:
     srt = sorted(values)
     return srt[len(srt) // 2]
@@ -911,9 +949,15 @@ def gemm_table(args) -> dict:
     gemms = [parse_gemm(t) for t in args.gemm]
     rows = [int(x) for x in str(args.gemm_rows).split(",") if x.strip()]
     measured = {}  # label -> {(n, k, m, series): [per-file samples]}
+    series_of = parse_gemm_series(getattr(args, "gemm_series", None) or [],
+                                  {spec.partition("=")[0] for spec in args.gemm_measured})
     for spec in args.gemm_measured:
         label, _, path = spec.partition("=")
-        for key, samples in gemm_measured_points(path).items():
+        pts = gemm_measured_points(path)
+        name = series_of.get(label, series_of.get(""))
+        if name:
+            pts = served_series(pts, name, path)
+        for key, samples in pts.items():
             measured.setdefault(label, {}).setdefault(key, []).append(samples)
     delta = args.gemm_delta.split("-", 1) if args.gemm_delta else None
     stat = getattr(args, "gemm_stat", None) or "pooled"
@@ -988,6 +1032,10 @@ def gemm_table(args) -> dict:
                     if args.per_ms is not None:
                         pt["delta_ms_per_token"] = pt["delta_ms_per_pass"] * args.per_ms
             points.append(pt)
+    if delta and measured and not any("delta_us" in p for p in points):
+        found = sorted({s for p in points for s in p["series"]})
+        raise ValueError(f"--gemm-delta {args.gemm_delta}: no point has both labels' served series (found: {found}); "
+                         "a suite whose served case ID keeps a tail needs --gemm-series NAME")
     picks = gemm_pick(gemms, points, args.gemm_best, segments, args.gemm_pick_margin, args.per_ms) \
         if segments else None
     sums = {}
@@ -1282,6 +1330,9 @@ def main(argv=None) -> int:
     p.add_argument("--gemm-rows", help="--gemm: row counts M, a comma list")
     p.add_argument("--gemm-measured", action="append", default=[], metavar="LABEL=FILE",
                    help="--gemm: a timing file (TokenSpeed suite result or amd_kernels_bench.py output; repeatable)")
+    p.add_argument("--gemm-series", action="append", default=[], metavar="[LABEL=]NAME",
+                   help="--gemm: take series NAME (a case ID's tail, e.g. quant-buckets) as LABEL's served series, "
+                   "without LABEL every label's without its own (GEMM_SERIES_RULE; repeatable)")
     p.add_argument("--gemm-delta", metavar="A-B", help="--gemm: difference of two labels' served series")
     p.add_argument("--gemm-stat", choices=("pooled", "rep-median"), default="pooled",
                    help="--gemm: a series' value, the pooled p50 (default) or the median of per-file medians")
