@@ -4139,3 +4139,64 @@ def test_step_records_share_books_the_concurrent_kernel_once(tmp_path):
         assert r["parts_share"]["comm"] == pytest.approx(0.015) and r["parts_share"][kc.PEER_WAIT] == pytest.approx(0.015)
         assert r["symbols"]["gemm\tgemm_aux"][2] == pytest.approx(0.010)
         assert sum(r["parts_share"].values()) + r["idle_ms"] == pytest.approx(r["wall_ms"])
+
+
+def test_copy_sites_by_site_call_bytes_and_anchor_position(tmp_path):
+    """--copy-sites: every __amd_rocclr_copyBuffer launch by the kernel before it, the HIP call that issued it (joined by
+    Correlation_Id) and its bytes bound (COPY_BYTES_RULE: grid x 16 below the 131,072-item cap); with an anchor, the
+    copies directly after an anchor launch (a skipped kernel between allowed), per step and by the anchor's position."""
+    us = 1000
+    kernels, api = [], []
+    corr = 0
+
+    def launch(name, start, end, grid, fn="hipLaunchKernel"):
+        nonlocal corr
+        corr += 1
+        kernels.append((start, end, name, grid, corr))
+        api.append(("HIP_RUNTIME_API", fn, 101, 7, corr, start - 5 * us, start - 4 * us))
+
+    for step in range(2):
+        t = 1_000_000_000 + step * 100_000 * us  # steps 100 ms apart
+        for layer in range(4):  # 4 prompt attentions a step; positions 0-1 copy 2 MiB+, 2-3 copy 196,608 B
+            t0 = t + layer * 1000 * us
+            launch("gluon_dsv41_dense_prefill_fp8_kernel", t0, t0 + 300 * us, 4096)
+            launch("_pack_kernel", t0 + 301 * us, t0 + 302 * us, 64)
+            grid = 131072 if layer < 2 else 12288
+            launch("__amd_rocclr_copyBuffer", t0 + 303 * us, t0 + (403 if layer < 2 else 313) * us, grid,
+                   "hipMemcpyAsync")
+            launch("gluon_dsv41_selected_attention_waves_gfx950", t0 + 320 * us, t0 + 330 * us, 512)
+            launch("__amd_rocclr_copyBuffer", t0 + 331 * us, t0 + 336 * us, 4096, "hipMemcpyAsync")
+        launch("__amd_rocclr_copyBuffer", t + 5000 * us, t + 5006 * us, 512, "hipMemcpyWithStream")
+    kp, ap_ = tmp_path / "101_kernel_trace.csv", tmp_path / "101_hip_api_trace.csv"
+    with open(kp, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Stream_Id", "Correlation_Id", "Kernel_Name", "Start_Timestamp",
+                    "End_Timestamp", "Workgroup_Size_X", "Grid_Size_X"])
+        for s_, e, n, g, c in kernels:
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", 0, c, n, s_, e, 512, g])
+    with open(ap_, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Domain", "Function", "Process_Id", "Thread_Id", "Correlation_Id", "Start_Timestamp",
+                    "End_Timestamp"])
+        w.writerows(api)
+    assert kc.copy_bytes_bound(12288) == 196608 and kc.copy_bytes_bound(131072) is None
+    assert kc.parse_edges("0,2", ()) == (0, 2) and kc.parse_edges("", (0, 5)) == (0, 5)
+    for bad in ("2,1", "0,0", "0,x"):
+        with pytest.raises(ValueError):
+            kc.parse_edges(bad, ())
+    res = kc.copy_sites(kc.load_rocprof([str(kp)]), kc.load_host_api([str(ap_)]), anchor="dense_prefill",
+                        skip="^_pack_kernel$", edges=kc.parse_edges("0,2", ()))
+    r = res["Agent 1"]
+    assert r["copies"] == 2 * (4 * 2 + 1)
+    sites = {(s["after"], s["hip_call"], s["bytes_at_most"]): (s["launches"], s["ms"]) for s in r["sites"]}
+    assert sites[("_pack_kernel", "hipMemcpyAsync", None)] == (4, pytest.approx(4 * 0.1))
+    assert sites[("_pack_kernel", "hipMemcpyAsync", 196608)] == (4, pytest.approx(4 * 0.01))
+    assert sites[("gluon_dsv41_selected_attention_waves_gfx950", "hipMemcpyAsync", 65536)][0] == 8
+    assert sites[("__amd_rocclr_copyBuffer", "hipMemcpyWithStream", 8192)][0] == 2
+    aa = r["after_anchor"]
+    assert aa["steps"] == 2 and aa["copies"] == 8
+    assert aa["ms_per_step"]["max"] == pytest.approx(2 * 0.1 + 2 * 0.01)
+    assert aa["by_bin"]["0-2"] == {"copies": 4, "ms": pytest.approx(0.4), "us_mean": pytest.approx(100.0)}
+    assert aa["by_bin"]["2+"]["copies"] == 4 and aa["by_bin"]["2+"]["us_mean"] == pytest.approx(10.0)
+    md = "\n".join(kc.copy_sites_markdown(res))
+    assert "| `_pack_kernel` | hipMemcpyAsync | >= 2 MiB | 4 | 0.400 | 100.0 |" in md

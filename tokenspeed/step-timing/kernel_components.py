@@ -842,6 +842,110 @@ def load_copies(paths):
     return out
 
 
+# --copy-sites: where a trace's device copies sit. PyTorch's same-dtype contiguous copy_ (a slice assignment, clone,
+# .contiguous() of a contiguous view) is one hipMemcpyAsync (hipMemcpyWithStream when synchronous) that ROCclr runs as
+# the __amd_rocclr_copyBuffer blit kernel on the GPU, which rocprofv3 --memory-copy-trace does not record (it records
+# SDMA copies). COPY_BYTES_RULE: that kernel takes 16 bytes a work-item, its grid rounded up to its 512-item workgroup
+# and capped at 131,072 items, so a launch of grid G < 131,072 copies more than G - 512 and at most G bytes x 16
+# (r3-copy, gfx950, ROCm 7.17: 196,608 B -> 12,288, 65,536 B -> 4,096, 6,144 B -> 512; every copy of 2 MiB or more
+# -> 131,072).
+COPY_KERNEL_RX = re.compile(r"^__amd_rocclr_copyBuffer")
+COPY_GRID_CAP, COPY_BYTES_PER_ITEM = 131072, 16
+
+
+def copy_bytes_bound(grid_x):
+    """COPY_BYTES_RULE: the most bytes a copyBuffer launch of grid_x items copies, or None at the cap (>= 2 MiB)."""
+    return None if grid_x >= COPY_GRID_CAP else grid_x * COPY_BYTES_PER_ITEM
+
+
+def copy_sites(kernels, api=None, anchor=None, skip=None, gap_ms=50.0, edges=(), top=20):
+    """--copy-sites over load_rocprof's {agent: kernels}: per agent the copyBuffer launches by site, the kernel launched
+    before each on the agent (any stream), the HIP call that issued it (load_host_api's by_corr, with --copy-api) and
+    its bytes bound (COPY_BYTES_RULE); with an anchor regex, the copies that follow an anchor launch directly (kernels
+    matching skip may sit between), per step (anchor launches more than gap_ms apart start a new one) and by the
+    anchor's position in its step (0 the first; _bin_of over edges, as --step-bins bins its tokens; "all" without edges).
+    Kernel names are _short's. A step here groups the anchor's launches (one a layer), unlike split_steps, which opens a
+    step at every anchor launch."""
+    out = {}
+    anchor_rx = re.compile(anchor) if anchor else None
+    skip_rx = re.compile(skip) if skip else None
+    for agent, ks in sorted(kernels.items()):
+        sites = defaultdict(lambda: [0, 0.0])
+        steps, cur, last_anchor, ordinal, after = [], None, None, -1, False
+        for i, k in enumerate(ks):
+            is_anchor = bool(anchor_rx and anchor_rx.search(k["kernel"]))
+            if is_anchor:
+                if last_anchor is None or k["start"] - last_anchor > gap_ms * 1e6:
+                    cur = dict(copies=0, ms=0.0, by_bin=defaultdict(lambda: [0, 0.0]))
+                    steps.append(cur)
+                    ordinal = -1
+                ordinal += 1
+                last_anchor = k["start"]
+                after = True
+                continue
+            if not COPY_KERNEL_RX.search(k["kernel"]):
+                if not (skip_rx and skip_rx.search(k["kernel"])):
+                    after = False
+                continue
+            ms = (k["end"] - k["start"]) / 1e6
+            prev = _short(ks[i - 1]["kernel"], 60) if i else "(none)"
+            call = (api or {}).get(k.get("pid"), {}).get("by_corr", {}).get(k.get("corr"))
+            key = (prev, call["fn"] if call else "-", copy_bytes_bound(k["grid_x"]))
+            sites[key][0] += 1
+            sites[key][1] += ms
+            if after and cur is not None:
+                cur["copies"] += 1
+                cur["ms"] += ms
+                label = _bin_of(ordinal, edges) if edges else "all"
+                cur["by_bin"][label][0] += 1
+                cur["by_bin"][label][1] += ms
+        rows = sorted(({"after": p, "hip_call": f, "bytes_at_most": b, "launches": n, "ms": t, "us_mean": t * 1e3 / n}
+                       for (p, f, b), (n, t) in sites.items()), key=lambda r: -r["ms"])
+        res = {"copies": sum(r["launches"] for r in rows), "ms": sum(r["ms"] for r in rows), "sites": rows[:top],
+               "sites_listed": min(top, len(rows)), "sites_total": len(rows)}
+        if anchor_rx:
+            per = sorted(st["ms"] for st in steps)
+            pick = (lambda q: per[min(len(per) - 1, int(q * len(per)))]) if per else (lambda q: None)
+            binned = defaultdict(lambda: [0, 0.0])
+            for st in steps:
+                for label, (n, t) in st["by_bin"].items():
+                    binned[label][0] += n
+                    binned[label][1] += t
+            res["after_anchor"] = {
+                "anchor": anchor, "skip": skip, "steps": len(steps),
+                "copies": sum(st["copies"] for st in steps), "ms": sum(per),
+                "ms_per_step": {"median": pick(0.5) if per else None, "p90": pick(0.9) if per else None,
+                                "max": per[-1] if per else None},
+                "by_bin": {label: {"copies": n, "ms": t, "us_mean": t * 1e3 / n if n else None}
+                           for label, (n, t) in sorted(binned.items())}}
+        out[agent] = res
+    return out
+
+
+def copy_sites_markdown(res):
+    lines = []
+    for agent, r in res.items():
+        lines += ["", f"### {agent}: {r['copies']} copyBuffer launches, {r['ms']:.3f} ms "
+                  f"({r['sites_listed']} of {r['sites_total']} sites listed)", "",
+                  "| after kernel | HIP call | bytes at most (COPY_BYTES_RULE) | launches | ms | us/launch |",
+                  "|---|---|---:|---:|---:|---:|"]
+        for s in r["sites"]:
+            b = ">= 2 MiB" if s["bytes_at_most"] is None else f"{s['bytes_at_most']:,}"
+            lines.append(f"| `{s['after']}` | {s['hip_call']} | {b} | {s['launches']} | {s['ms']:.3f} | "
+                         f"{s['us_mean']:.1f} |")
+        aa = r.get("after_anchor")
+        if aa:
+            m = aa["ms_per_step"]
+            fmt = lambda v: "-" if v is None else f"{v:.2f}"
+            lines += ["", f"copies directly after `{aa['anchor']}`" + (f" (skipping `{aa['skip']}`)" if aa["skip"] else "")
+                      + f": {aa['steps']} steps, {aa['copies']} copies, {aa['ms']:.1f} ms; per step median "
+                      f"{fmt(m['median'])} ms, p90 {fmt(m['p90'])}, max {fmt(m['max'])}", "",
+                      "| anchor position in step | copies | ms | us/copy |", "|---|---:|---:|---:|"]
+            for label, b in aa["by_bin"].items():
+                lines.append(f"| {label} | {b['copies']} | {b['ms']:.1f} | {fmt(b['us_mean'])} |")
+    return lines
+
+
 def copies_in_window(copies, agent, lo, hi):
     """Copies of one GPU agent (source or destination) that start in [lo, hi] ns, per direction: count, bytes, the
     summed and the union time (ms) and, with bytes, the GB/s over the union."""
@@ -6419,6 +6523,17 @@ def _bins_log_rounds(log, verify_rows=6, tol_s=0.02):
     return out
 
 
+def parse_edges(text, default):
+    """'0,20,40' -> (0, 20, 40): bin edges for _bin_of (--bins-sum-edges, --bins-max-edges, --copy-bins), increasing
+    integers; default when text is empty."""
+    if not text:
+        return default
+    edges = tuple(int(e) for e in text.split(","))
+    if any(b <= a for a, b in zip(edges, edges[1:])):
+        raise ValueError(f"edges {text!r}: expected increasing integers such as 0,20,40")
+    return edges
+
+
 def _bin_of(x, edges):
     """The [lo, hi) bin of x over edges (the last open above), as 'lo-hi' / 'lo+'."""
     for lo, hi in zip(edges, edges[1:]):
@@ -7069,6 +7184,23 @@ def main():
     ap.add_argument("--bins-sum-edges", metavar="E,...", help="--step-bins: summed-token bin edges")
     ap.add_argument("--bins-max-edges", metavar="E,...", help="--step-bins: largest-rank bin edges")
     ap.add_argument("--bins-json", metavar="FILE", help="--step-bins: the result and every pass as JSON")
+    ap.add_argument("--copy-sites", nargs="+", metavar="CSV",
+                    help="instead of everything else: rocprofv3 kernel-trace CSVs (.gz too); per GPU agent every "
+                         "__amd_rocclr_copyBuffer launch (a device copy: hipMemcpyAsync / hipMemcpyWithStream) by the "
+                         "kernel before it, the HIP call that issued it (--copy-api) and its bytes bound (COPY_BYTES_RULE)")
+    ap.add_argument("--copy-api", nargs="+", metavar="CSV",
+                    help="--copy-sites: the same processes' rocprofv3 --hip-runtime-trace CSVs (<pid>_hip_api_trace.csv)")
+    ap.add_argument("--copy-anchor", metavar="REGEX",
+                    help="--copy-sites: also the copies directly after a launch matching REGEX, per step and by the "
+                         "anchor's position in its step (e.g. the prompt attention gluon_dsv41_dense_prefill)")
+    ap.add_argument("--copy-skip", metavar="REGEX",
+                    help="--copy-anchor: kernels that may sit between the anchor and its copies")
+    ap.add_argument("--copy-step-gap-ms", type=float, default=50.0,
+                    help="--copy-anchor: anchor launches further apart than this start a new step")
+    ap.add_argument("--copy-bins", default="",
+                    help="--copy-anchor: bin edges of the anchor's position in its step (0 the first), e.g. 0,20,40 "
+                         "for 0-20, 20-40 and 40+ (half-open, as --bins-sum-edges)")
+    ap.add_argument("--copy-json", metavar="FILE", help="--copy-sites: result JSON")
     ap.add_argument("--trace-json", help="--trace: result JSON")
     ap.add_argument("--trace-md", help="--trace: markdown tables (else printed)")
     ap.add_argument("--rank")
@@ -7089,6 +7221,20 @@ def main():
                          "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
+    if a.copy_sites:
+        try:
+            edges = parse_edges(a.copy_bins, ())
+            if edges and edges[0] != 0:
+                raise ValueError("the first edge is 0, the step's first anchor launch")
+        except ValueError as error:
+            ap.error(f"--copy-bins: {error}")
+        res = copy_sites(load_rocprof(a.copy_sites), load_host_api(a.copy_api) if a.copy_api else None,
+                         a.copy_anchor, a.copy_skip, a.copy_step_gap_ms, edges, a.top)
+        if a.copy_json:
+            with open(a.copy_json, "w") as f:
+                json.dump(res, f, indent=1)
+        print("\n".join(["## device copies by site (copy_sites, COPY_BYTES_RULE)"] + copy_sites_markdown(res)))
+        return
     if a.aggregate_until_utc:
         if not (a.trace and a.aggregate_phase) or a.aggregate_windows:
             ap.error("--aggregate-until-utc needs --trace and --aggregate-phase, and not --aggregate-windows")
@@ -7120,8 +7266,12 @@ def main():
                                    a.bins_max_lag_ms, groups, wins.get(lab), rb, sums, a.bins_merge_prep_ms,
                                    a.bins_min_tokens, a.bins_basis)
             sides.append((lab, ps, info))
-        edges = lambda text, d: tuple(int(e) for e in text.split(",")) if text else d
-        sb = step_bins(sides, edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), edges(a.bins_max_edges, STEP_BINS_MAX_EDGES),
+        try:
+            sum_edges, max_edges = parse_edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), parse_edges(a.bins_max_edges,
+                                                                                                    STEP_BINS_MAX_EDGES)
+        except ValueError as error:
+            ap.error(f"--bins-sum-edges / --bins-max-edges: {error}")
+        sb = step_bins(sides, sum_edges, max_edges,
                        a.bins_fit_from, kv(a.bins_weights, float), kv(a.bins_at, float))
         if a.bins_json:
             with open(a.bins_json, "w") as f:
