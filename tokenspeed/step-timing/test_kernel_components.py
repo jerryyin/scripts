@@ -1770,6 +1770,9 @@ def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
 # 1500713-1500771 and 1502085; prefill/ a prefill-carrying round, data lines 1514432-1514559 and 1516945. Each kept
 # launch has the part it has in the uncut round.
 SHARED_FORK_FIXTURE = os.path.join(HERE, "fixtures", "shared-fork-before-router")
+# the pre-FFN seam that both shared-fork rules take as their "after" marker: gluon_mhc_apply_pre, or the fused post and
+# apply-pre of TOKENSPEED_DSV41_MHC_POST_APPLY_PRE (TokenSpeed a5292c67 on)
+SHARED_FORK_AFTER = "^gluon_mhc_apply_pre|^gluon_mhc_post_apply_pre"
 
 
 @pytest.mark.parametrize("kind,step_type,router_at,moved_us", [
@@ -1784,7 +1787,7 @@ def test_ts_dp8ep8_shared_fork_before_router(kind, step_type, router_at, moved_u
     those three launches of layer 0 change part (the shared expert's later launches, after the MoE, were the shared
     expert already), and no kernel is "other"."""
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == "^gluon_mhc_apply_pre"]
+    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == SHARED_FORK_AFTER]
     assert [(r["part"], "with" in r["between"]) for r in new] == [("shared expert", False), ("router", True)]
     before = dict(spec, parts=[r for r in spec["parts"] if r not in new])
     fixture = os.path.join(SHARED_FORK_FIXTURE, kind, "462922_kernel_trace.csv")
@@ -1815,7 +1818,7 @@ def test_ts_dp8ep8_shared_fork_rules_keep_the_older_order():
     and without them (its router GEMM stays with the indexer chain by position, as before); the same layer with the
     shared expert's quantize and GEMM moved before the top-k books them to the shared expert and the GEMM to router."""
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == "^gluon_mhc_apply_pre"]
+    new = [r for r in spec["parts"] if r.get("between", {}).get("after") == SHARED_FORK_AFTER]
     rules, default, _ = kc.load_parts(spec)
     rules0, _, _ = kc.load_parts(dict(spec, parts=[r for r in spec["parts"] if r not in new]))
     gemm = "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT64x64x128_MI16x16x1_SN_LDSB1_AFC1_AFEM1"
@@ -1845,6 +1848,50 @@ def test_ts_dp8ep8_shared_fork_rules_keep_the_older_order():
     swapped = head + shared[:1] + [gemm] + shared[1:] + ["_sqrt_softplus_topk_kernel"] + tail
     got = parts(swapped, rules)
     assert got[i:i + 3] == ["shared expert", "router", "shared expert"]
+
+
+def test_ts_dp8ep8_shared_fork_behind_the_fused_seam():
+    """The fused mHC post and apply-pre (TOKENSPEED_DSV41_MHC_POST_APPLY_PRE, TokenSpeed a5292c67 on by default: one
+    gluon_mhc_post_apply_pre launch at each decode seam in place of gluon_mhc_post and gluon_mhc_apply_pre) is the
+    pre-FFN seam of the shared-fork rules too: with the shared expert forked before the router
+    (TOKENSPEED_DSV41_SHARED_JOIN_MAIN, on from 7c0fa0a4) its quantize and gate/up GEMM between the fused seam and the
+    top-k are the shared expert and the router GEMM there is router, as behind gluon_mhc_apply_pre; with the old
+    marker (gluon_mhc_apply_pre alone) all three stay with the indexer chain (r3-trace's traced start of TokenSpeed
+    60722029: 35 gate/up GEMMs and quantizes a decode-only pass booked to indexer+topk). Nothing else moves, the
+    post-MoE fused seam (the next layer's opening) does not open a stretch to the next layer's top-k (the pre-FFN seam
+    in between is an "after" marker), and no kernel is "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rules, default, _ = kc.load_parts(spec)
+    old = dict(spec, parts=[dict(r, between=dict(r["between"], after="^gluon_mhc_apply_pre"))
+                            if r.get("between", {}).get("after") == SHARED_FORK_AFTER else r for r in spec["parts"]])
+    rules0, _, _ = kc.load_parts(old)
+    gemm = "Cijk_Alik_Bljk_BSS_BH_Bias_S_HA_S_SAV_UserArgs_MT64x64x128_MI16x16x1_SN_LDSB1_AFC1_AFEM1"
+    fused = "gluon_mhc_post_apply_pre_gfx950"
+    layer = ["gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950",
+             "gluon_mm_mxfp8_decode_gfx950", "gluon_rmsnorm_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+             "_swa_rope_insert", "gluon_dsv41_selected_attention_waves_gfx950", "gluon_mm_mxfp8_gfx950",
+             "gluon_mm_mxfp8_gfx950", fused, "gluon_mhc_mixes_project_gfx950", "gluon_mhc_mixes_reduce_gfx950"]
+    shared = ["gluon_quantize_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950"]
+    tail = ["MegaMoEStage12", "MegaMoECombine", "gluon_mm_mxfp8_reduce_gfx950",
+            "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950", "gluon_mm_mxfp8_gfx950",
+            "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>>", fused]
+    head = ["fused_decode_input_prep_kernel", "_prep_tape_kernel", "_mhc_init_kernel", "gluon_mhc_post_gfx950"]
+    names = head + layer + [gemm] + shared + ["_sqrt_softplus_topk_kernel"] + tail + layer + [gemm] + shared \
+        + ["_sqrt_softplus_topk_kernel"] + tail
+
+    def parts(r):
+        rows = kc.assign_parts(kc.classify_by_parts(_rows(names), spec), r, default)
+        return [x["part"] for x in rows], [x["layer"] for x in rows]
+
+    got, layers = parts(rules)
+    was, _ = parts(rules0)
+    moved = [i for i, (g, w) in enumerate(zip(got, was)) if g != w]
+    firsts = [i for i, n in enumerate(names) if n == gemm]
+    assert moved == [j for i in firsts for j in (i, i + 1, i + 2)]
+    assert [got[i] for i in moved] == ["router", "shared expert", "shared expert"] * 2
+    assert {was[i] for i in moved} == {"indexer+topk"}
+    assert sorted({layers[i] for i in moved}) == [0, 1]
+    assert "other" not in got
 
 
 def test_ts_dp8ep8_unit_rows_history_gather_is_attention():
