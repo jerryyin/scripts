@@ -41,6 +41,10 @@ Usage:
   # The hot loop's s_waitcnt time split by the counters each wait names (vmcnt, lgkmcnt, both):
   att_analyze.py <stats_csv> --waitcnt-counters
 
+  # A kernel's prologue (before its first MFMA), body and epilogue (after its last MFMA) cycles a wave by
+  # category, comparable between a looped and a fully unrolled K walk (MFMA_REGION_RULE):
+  att_analyze.py <stats_csv> [<stats_csv> ...] --mfma-regions
+
 Stage rules (``--stages``) are JSON: ``{"stages": [{"stage": NAME, "frames":
 [REGEX, ...]}, ...], "sync": [{"frames": [REGEX, ...]}, ...]}``. Each frame
 of an instruction's Source stack (``a.py:12 -> b.py:30 -> kernel.py``) is
@@ -946,6 +950,44 @@ def print_waitcnt_breakdown(rows, loop_hitcount, label=""):
               f" {row['latency'] / (loop_hitcount or 1):>9.1f}")
 
 
+MFMA_REGION_RULE = ("--mfma-regions: a kernel's executed instructions (hitcount > 0) in address order fall into the "
+                    "prologue (before its first MFMA), the body (first to last MFMA, the K loop and any peeled K "
+                    "steps) and the epilogue (after its last MFMA, the output stores); each region's latency is "
+                    "divided by the traced waves, the hitcount of the first executed instruction (the kernel entry, "
+                    "run once a wave), so two kernels' regions compare per wave whether their K loop is a loop or "
+                    "unrolled straight-line code")
+
+
+def mfma_regions(records):
+    """MFMA_REGION_RULE: {"waves", "mfma_per_wave", "regions": {region: {"latency_per_wave", "categories":
+    {category: latency_per_wave}}}} of one code object's records; None when no MFMA executed."""
+    executed = sorted((r for r in records if r["hitcount"] > 0), key=lambda r: r["vaddr"])
+    marks = [i for i, r in enumerate(executed) if r["category"] == "mfma"]
+    if not marks:
+        return None
+    waves = executed[0]["hitcount"]
+    spans = {"prologue": executed[:marks[0]], "body": executed[marks[0]:marks[-1] + 1],
+             "epilogue": executed[marks[-1] + 1:]}
+    regions = {}
+    for name, rows in spans.items():
+        cats = defaultdict(int)
+        for r in rows:
+            cats[r["category"]] += r["latency"]
+        regions[name] = {"latency_per_wave": sum(cats.values()) / waves,
+                         "categories": {c: cats[c] / waves for c in CATEGORY_ORDER if cats.get(c)}}
+    return {"waves": waves, "mfma_per_wave": sum(r["hitcount"] for r in executed if r["category"] == "mfma") / waves,
+            "latency_per_wave": sum(v["latency_per_wave"] for v in regions.values()), "regions": regions}
+
+
+def print_mfma_regions(res, label=""):
+    print(f"\n  {label}: per wave by region (MFMA_REGION_RULE; {res['waves']} waves, "
+          f"{res['mfma_per_wave']:.0f} MFMA issues a wave, {res['latency_per_wave']:,.0f} cycles a wave)")
+    for name, reg in res["regions"].items():
+        cats = ", ".join(f"{CATEGORY_LABELS[c]} {v:,.0f}" for c, v in
+                         sorted(reg["categories"].items(), key=lambda kv: -kv[1]))
+        print(f"  {name:<9} {reg['latency_per_wave']:>10,.0f}  {cats}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Analyze ATT stats CSV from rocprofv3")
     parser.add_argument("csv_files", nargs="+", help="ATT stats CSV file(s)")
@@ -1008,6 +1050,10 @@ def main():
     parser.add_argument(
         "--burst-gap", type=int, default=200,
         help="--vmem-bursts: the largest gap in cycles between two issues of one burst (default 200)",
+    )
+    parser.add_argument(
+        "--mfma-regions", action="store_true",
+        help="also each CSV's prologue, body and epilogue cycles a wave by category (MFMA_REGION_RULE)",
     )
     parser.add_argument(
         "--source-remap", action="append", default=[], metavar="OLD=NEW",
@@ -1084,6 +1130,15 @@ def main():
             print_waitcnt_breakdown(rows, hc, label)
             wait_rows.append(rows)
 
+    region_rows = []
+    if args.mfma_regions:
+        for _cats, _hc, _cov, label, records, path, _cid in all_data:
+            res = mfma_regions(records)
+            if res is None:
+                parser.error(f"--mfma-regions: {path} has no executed MFMA")
+            print_mfma_regions(res, label)
+            region_rows.append(res)
+
     burst_rows = []
     if args.vmem_bursts is not None:
         for (_cats, _hc, _cov, label, _records, _path, _cid), ui_dir in zip(all_data, args.vmem_bursts):
@@ -1109,6 +1164,8 @@ def main():
         ]
         for summary, rows in zip(summaries, wait_rows):
             summary["waitcnt_counters"] = {"rule": WAITCNT_COUNTER_RULE, "rows": rows}
+        for summary, res in zip(summaries, region_rows):
+            summary["mfma_regions"] = {"rule": MFMA_REGION_RULE, **res}
         for summary, rows in zip(summaries, burst_rows):
             summary["vmem_bursts"] = {"gap": args.burst_gap, "rule": VMEM_BURST_RULE, "rows": rows}
         args.json_out.write_text(

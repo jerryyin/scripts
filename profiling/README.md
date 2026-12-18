@@ -307,7 +307,13 @@ profiling/
   value copies and 8 per-K-tile scale copies, 64 lines each) waited 2,634 cycles a burst to issue against
   aiter's 16-issue bursts' 14-72. `--waitcnt-counters` splits the loop's `s_waitcnt` time by the counters
   each wait names (`vmcnt`, `lgkmcnt`, `vmcnt+lgkmcnt`; `WAITCNT_COUNTER_RULE`; `waitcnt_counters` in
-  `--json-out`). Rule format in the module docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
+  `--json-out`). `--mfma-regions` splits each kernel's executed instructions in address order into the
+  prologue (before its first MFMA), the body (first to last MFMA) and the epilogue (after its last MFMA), each
+  region's cycles a wave by category (waves: the entry instruction's hitcount; `MFMA_REGION_RULE`;
+  `mfma_regions` in `--json-out`), so a looped K walk and a fully unrolled one compare per wave.
+  dsv41-mi355-dep8-token-time r3-mixgemm: TokenSpeed's 256x256 MXFP8 tile at wo_b 22,408 rows ran 11,973 /
+  165,384 / 11,856 cycles a wave against aiter's 6,116 / 150,763 / 7,626. Rule format in the module
+  docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
 

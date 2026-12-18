@@ -477,6 +477,57 @@ def test_waitcnt_counters_split_the_loop_waits() -> None:
                     "vmcnt+lgkmcnt": {"count": 1, "latency": 100, "stall": 90, "idle": 0}}
 
 
+def test_mfma_regions_split_prologue_body_and_epilogue_per_wave() -> None:
+    """MFMA_REGION_RULE: instructions before the first MFMA are the prologue, from the first to the last MFMA the
+    body (a loop's instructions at their loop hitcount), after it the epilogue; latencies are per wave (the entry's
+    hitcount), an unexecuted instruction is not counted, and a CSV without an MFMA is refused."""
+    path = write_csv(
+        "1,100,s_load_dwordx2 s[2:3] s[0:1] 0x0,4,40,0,0,k.py:1\n"
+        "1,104,buffer_load_dword v1 v2 s[4:7] 0 offen lds,4,80,40,0,k.py:2\n"
+        "1,108,v_mfma_scale_f32_32x32x64_f8f6f4 a[0:15] v[0:7] v[8:15] a[0:15],32,640,320,0,k.py:3\n"
+        "1,112,s_barrier,64,320,300,0,k.py:4\n"
+        "1,116,v_mfma_scale_f32_32x32x64_f8f6f4 a[0:15] v[0:7] v[8:15] a[0:15],4,80,40,0,k.py:5\n"
+        "1,120,s_nop 0,0,0,0,0,k.py:6\n"
+        "1,124,buffer_store_dwordx4 v1 v[2:5] s[8:11] 0 offen,4,120,60,0,k.py:7\n"
+        "1,128,s_endpgm,4,8,0,0,k.py:8\n"
+    )
+    records = att_analyze.parse_att_csv(str(path))
+    res = att_analyze.mfma_regions(records)
+    assert res["waves"] == 4
+    assert res["mfma_per_wave"] == 9.0
+    assert res["regions"]["prologue"]["latency_per_wave"] == 30.0
+    assert res["regions"]["prologue"]["categories"] == {"buffer_load_lds": 20.0, "scalar_load": 10.0}
+    assert res["regions"]["body"]["latency_per_wave"] == 260.0
+    assert res["regions"]["body"]["categories"] == {"mfma": 180.0, "s_barrier": 80.0}
+    assert res["regions"]["epilogue"]["latency_per_wave"] == 32.0
+    assert res["regions"]["epilogue"]["categories"] == {"buffer_store": 30.0, "s_endpgm": 2.0}
+    assert res["latency_per_wave"] == 322.0
+    empty = att_analyze.parse_att_csv(str(write_csv("1,100,s_endpgm,4,8,0,0,k.py:8\n")))
+    assert att_analyze.mfma_regions(empty) is None
+
+
+def test_mfma_regions_flag_prints_and_writes_json(capsys) -> None:
+    path = write_csv(
+        "1,100,s_mov_b32 s0 0,2,10,0,0,k.py:1\n"
+        "1,104,v_mfma_scale_f32_16x16x128_f8f6f4 v[0:3] v[4:11] v[12:19] v[0:3],20,400,100,0,k.py:2\n"
+        "1,108,buffer_store_dwordx4 v1 v[2:5] s[8:11] 0 offen,2,30,0,0,k.py:3\n"
+    )
+    out = Path(tempfile.mkdtemp()) / "regions.json"
+    argv = sys.argv
+    sys.argv = ["att_analyze.py", str(path), "--mfma-regions", "--json-out", str(out)]
+    try:
+        att_analyze.main()
+    finally:
+        sys.argv = argv
+    printed = capsys.readouterr().out
+    assert "per wave by region" in printed and "epilogue" in printed
+    summary = json.loads(out.read_text(encoding="utf-8"))["captures"][0]["mfma_regions"]
+    assert summary["waves"] == 2
+    assert summary["regions"]["body"]["latency_per_wave"] == 200.0
+    assert summary["regions"]["epilogue"]["categories"] == {"buffer_store": 15.0}
+    assert summary["rule"] == att_analyze.MFMA_REGION_RULE
+
+
 def main() -> None:
     tests = sorted(
         (
