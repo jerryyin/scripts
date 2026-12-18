@@ -124,7 +124,7 @@ profiling/
   `TRITON_CACHE_DIR` (a JIT compile, to be excluded by warmup); `gpu_context` records
   `HIP_VISIBLE_DEVICES`, the matching amd-smi indices and the GPU processes there, through
   `board/gpu-wait.py`; `appeared` lists the PIDs (host PIDs) that showed up between two snapshots. Run alone it prints `gpu_context()`. Project wrappers supply the call and
-  its correctness check, for example `tokenspeed/petit-layer/petit_layer.py`.
+  its correctness check, for example `tokenspeed/petit-layer/petit_layer.py`. `dist_timing.py copy --rows R,... --row-shape 64,512 [--extra-rows N] [--mode eager|graph|both]` times one device-to-device tensor copy alone (one GPU, under the lease): `dst[:R].copy_(src)`, PyTorch's same-dtype contiguous copy (one hipMemcpyAsync, the `__amd_rocclr_copyBuffer` blit kernel), L2 flushed before each call, a JSON line per R and mode with the bytes, the repetitions' median call, us per 1k rows and GB/s read plus written: the time a removed copy of R rows gives back.
 - `gpu_activity.py --samples SAMPLES_JSONL --window LABEL=START_UTC,END_UTC [--margin S] [--cache-listing
   LISTING] [--vram-timeline [GIB]] --out-json OUT` — what the GPUs did in a stated window, from amd-tracking `gpu_admission.py`
   admission samples: per GPU device busy and, for the measured process's own KFD processes, `cu_occupancy`,

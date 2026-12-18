@@ -69,3 +69,36 @@ def test_appeared() -> None:
     before = {"0": [{"pid": 9, "mem_bytes": 1}], "1": []}
     after = {"0": [{"pid": 9, "mem_bytes": 1}, {"pid": 12, "mem_bytes": 5}], "1": [{"pid": 13, "mem_bytes": 5}]}
     assert dist_timing.appeared(before, after) == {"0": [12], "1": [13]}
+
+
+def test_parse_row_shape() -> None:
+    assert dist_timing.parse_row_shape("64,512") == (64, 512)
+    assert dist_timing.parse_row_shape("5120") == (5120,)
+    for text in ("", "64,0", "64,x", "-1"):
+        with pytest.raises(ValueError):
+            dist_timing.parse_row_shape(text)
+
+
+def test_copy_case_bytes_of_the_attention_rows() -> None:
+    # DeepSeek V4.1's attention output: 64 heads x 512 BF16 = 65,536 bytes a row
+    case = dist_timing.copy_case(32768, (64, 512), "bfloat16")
+    assert case["row_bytes"] == 65536 and case["bytes"] == 32768 * 65536
+    with pytest.raises(ValueError):
+        dist_timing.copy_case(1, (1,), "float8")
+
+
+def test_copy_rate_counts_read_and_write() -> None:
+    # 1 GB copied in 1 ms: 2 GB moved, 2,000 GB/s
+    assert dist_timing.copy_rate(10**9, 1.0) == pytest.approx(2000.0)
+    with pytest.raises(ValueError):
+        dist_timing.copy_rate(1, 0.0)
+
+
+def test_parse_copy_args() -> None:
+    args = dist_timing.parse_copy_args(["--rows", "592,8192", "--row-shape", "64,512", "--extra-rows", "592"])
+    assert args.rows_list == [592, 8192] and args.shape == (64, 512) and args.extra_rows == 592
+    assert (args.dtype, args.mode, args.reps, args.iters, args.flush_mib) == ("bfloat16", "both", 3, 50, 512)
+    for bad in (["--rows", "0", "--row-shape", "64,512"], ["--rows", "8", "--row-shape", "64,0"],
+                ["--rows", "8", "--row-shape", "64", "--reps", "0"]):
+        with pytest.raises(SystemExit):
+            dist_timing.parse_copy_args(bad)
