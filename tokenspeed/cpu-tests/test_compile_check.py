@@ -268,6 +268,28 @@ def test_dsv41_fp8_and_rope_fusion_options(tmp_path, monkeypatch, capsys):
     assert pcc.main(base + ["dsv41_selected", "--waves"]) == 0
     assert [(s["waves"], s["fp8"], s["query_rope"]) for s in seen] == [(True, True, True), (True, False, False)]
 
+
+def test_dsv41_out_group32_option(tmp_path, monkeypatch):
+    """--out-group32 (the FP8 wo_a's group-32 input in the attention's epilogue) applies to dsv41_selected's
+    eight-wave FP8 mode and the E4M3 prefill only, and reaches their compiles."""
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["dsv41_selected", "--out-group32"], ["dsv41_selected", "--waves", "--out-group32"],
+                 ["dsv41_dense_prefill", "--out-group32"], ["stage1", "--out-group32"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+    seen = []
+
+    def fake_compile(ts_src, kernel, profile, mnk, config, selected, stage1_tile, ep, capacity, dense_prefill):
+        seen.append((selected, dense_prefill))
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    assert pcc.main(base + ["dsv41_selected", "--waves", "--fp8", "--query-rope", "--out-group32"]) == 0
+    assert pcc.main(base + ["dsv41_dense_prefill", "--kv-fp8", "--qo-rope", "--out-group32"]) == 0
+    assert pcc.main(base + ["dsv41_selected", "--waves", "--fp8"]) == 0
+    assert seen[0][0]["out_group32"] is True and seen[0][1] is None
+    assert seen[1][0] is None and seen[1][1]["out_group32"] is True and seen[1][1]["qo_rope"] is True
+    assert "out_group32" not in seen[2][0]
+
 FAKE_SELECTED_LIST = """\
 gluon_dsv41_selected_attention_plan_gfx950 = None
 gluon_dsv41_selected_attention_list_gfx950 = None
