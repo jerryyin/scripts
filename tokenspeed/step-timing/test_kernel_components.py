@@ -3730,6 +3730,85 @@ def test_launch_timeline_lanes_resume_against_the_gate_and_the_part(tmp_path):
     assert rl2["part_end"][0]["label"] == "part ended before the gate" and rl2["all"]["resume_gap_us"] == pytest.approx(1.0)
 
 
+PETIT_ADD = "void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<c10::BFloat16>, int>"
+
+
+def _petit_layer_trace(path, calls=6):
+    """A petit_layer.py --shared-expert fork trace (default order, one rank): per call k, the shared expert forked
+    before MegaMoEStage12_k on queue 4 (quantize at -30 us, gate/up GEMM -25 to +40), Stage12 on queue 1 (0 to 290),
+    SwiGLU (250) and the down GEMM (256 to 280) on queue 4, the combine on queue 1 (290 to 300), the BF16 add on
+    queue 4 (312); calls 400 us apart."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        rows = []
+        for c in range(calls):
+            t = 1_000_000_000 + c * 400_000
+            rows += [(t - 30_000, t - 26_000, "gluon_quantize_fp8_group32_kernel", 4),
+                     (t - 25_000, t + 40_000, "gluon_mm_mxfp8_kernel", 4), (t, t + 290_000, "MegaMoEStage12", 1),
+                     (t + 250_000, t + 255_000, "gluon_silu_and_mul_kernel", 4),
+                     (t + 256_000, t + 280_000, "gluon_mm_mxfp8_kernel", 4),
+                     (t + 290_000, t + 300_000, "MegaMoECombine", 1), (t + 312_000, t + 314_000, PETIT_ADD, 4)]
+        for s_, e, n, q in sorted(rows):
+            w.writerow(["KERNEL_DISPATCH", "Agent 1", q, 20, n, s_, e, 256, 512])
+
+
+def test_launch_timeline_part_window_takes_the_shared_expert_forked_before_the_anchor(tmp_path):
+    """--launch-timeline-part-window on parts-petit-layer.json: the shared expert of call k starts before
+    MegaMoEStage12_k, the step anchor, so it lies in step k - 1 and by default joins call k - 1's group (at +370 us);
+    with a 50-us window it joins call k's (at -30), the last step gives up call 5's kernels (its step is unclosed) and
+    the first step has none from before it. The resume gap is the add's either way; the part's last kernel is then the
+    down GEMM, ending before the gate. Default 0: the result is unchanged key for key."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-petit-layer.json"))
+    p = tmp_path / "1_kernel_trace.csv"
+    _petit_layer_trace(p)
+    args = ([str(p)], spec, "^MegaMoEStage1")
+    kw = dict(marks=("^MegaMoECombine",), lanes=True)
+    plain = kc.launch_timeline(*args, **kw)
+    assert json.dumps(kc.launch_timeline(*args, part_window_us=0.0, **kw), sort_keys=True) == \
+        json.dumps(plain, sort_keys=True)
+    assert "part_window_us" not in plain and "Part window" not in "\n".join(kc.launch_timeline_markdown(plain))
+    v = plain["types"]["decode-only"]
+    by = {r["label"]: r for r in v["positions"]}
+    assert v["rank_steps"] == 5 and by["gluon_quantize_fp8_group32_kernel#0"]["start_us"] == pytest.approx(370.0)
+    assert by["gluon_quantize_fp8_group32_kernel#0"]["launches"] == 5   # every call's group took the next call's
+    assert v["classes"]["all"]["part_kernels"] == pytest.approx(4.0)
+    assert v["resume_lanes"]["part_end"][0]["label"] == "part ended after the gate"   # the next call's GEMM
+    res = kc.launch_timeline(*args, part_window_us=50.0, **kw)
+    assert res["part_window_us"] == 50.0 and res["part_window_rule"] == kc.LAUNCH_TIMELINE_PART_WINDOW_RULE
+    w = res["types"]["decode-only"]
+    by = {r["label"]: r for r in w["positions"]}
+    q = by["gluon_quantize_fp8_group32_kernel#0"]
+    assert q["launches"] == 4 and q["start_us"] == pytest.approx(-30.0)   # calls 1-4; call 0's is in no step
+    assert by["gluon_silu_and_mul_kernel#0"]["launches"] == 5
+    assert by["gluon_silu_and_mul_kernel#0"]["start_us"] == pytest.approx(250.0)
+    assert w["classes"]["all"]["part_kernels"] == pytest.approx((2 + 4 * 4) / 5)
+    assert w["classes"]["all"]["resume_gap_us"] == pytest.approx(12.0) == v["classes"]["all"]["resume_gap_us"]
+    assert w["classes"]["all"]["tail_us"] == pytest.approx(-10.0)   # the down GEMM ends 10 us before Stage12
+    assert v["classes"]["all"]["tail_us"] == pytest.approx(150.0)   # by default the next call's GEMM (to +440)
+    (pe,) = w["resume_lanes"]["part_end"]
+    assert pe["label"] == "part ended before the gate" and pe["launches"] == 5
+    assert all(r["start_us"] < 300.0 for r in w["positions"])   # no next call's kernel left in a group
+    assert "Part window 50 us" in "\n".join(kc.launch_timeline_markdown(res))
+    with pytest.raises(ValueError):
+        kc.launch_timeline(*args, part_window_us=-1.0)
+    # steps from the combine: the next call's quantize and GEMM lie in Stage12's own step, beyond a 10-us reach
+    comb = ([str(p)], dict(spec, anchor="^MegaMoECombine$"), "^MegaMoEStage1")
+    lab = "gluon_quantize_fp8_group32_kernel#0"
+    rows = kc.launch_timeline(*comb, reach_us=10.0)["types"]["decode-only"]["positions"]
+    assert lab not in {r["label"] for r in rows}
+    q = {r["label"]: r for r in kc.launch_timeline(*comb, reach_us=10.0, part_window_us=50.0)["types"][
+        "decode-only"]["positions"]}[lab]
+    assert q["launches"] == 5 and q["start_us"] == pytest.approx(-30.0)
+    cli = [sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts",
+           os.path.join(HERE, "parts-petit-layer.json"), "--launch-timeline", "^MegaMoEStage1",
+           "--launch-timeline-mark", "^MegaMoECombine"]
+    out = subprocess.run(cli + ["--launch-timeline-part-window", "50"], check=True, capture_output=True, text=True)
+    assert "Part window 50 us" in out.stdout
+    bad = subprocess.run(cli + ["--launch-timeline-part-window", "-1"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "must be >= 0" in bad.stderr
+
 def _steps_side(dec, pre, dreq, pre_tok, prefill_shape=None, symbols=(), windows=()):
     """A --trace-json result for compare_steps / rebook tests: dec / pre (steps, wall_ms, idle_ms, {part: ms summed})."""
     by = {}
