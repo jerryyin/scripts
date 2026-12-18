@@ -48,6 +48,7 @@ resources and instruction mix per source region.
                            [--routing bias|hash] [--splits S] [--route-remap R]
                            (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits: gluon only)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
+  compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
@@ -176,6 +177,14 @@ without it; compile says so and exits when the owner test has none), the opt-in 
 them. TokenSpeed's switches in the environment apply as they do at import in a server. The platform is the owner fixture
 `mi350_platform` of tokenspeed-kernel/test/conftest.py (evaluated from that file). Run it under
 board/no-gpu/no-gpu-run when another process holds the GPUs.
+route (ROUTE_RULE): which kernel TREE's gemm.mm selects for a canonical UE8M0 MXFP8 call (E4M3 [M, K] codes
+with [M, K/32] scales against an E4M3 [N, K] weight with [N, K/32] scales, BF16 out) at every row M of --rows
+(default 1-1024), for each --shape: the tree's own registry selection as mm makes it (its _mm_traits and
+_gemm_format_signature at block_size [1, 32], then select_kernel: every registered kernel's filters and priorities,
+with the platform stand-in) and, where it is the large-tile gluon_mm_mxfp8_gfx950, the tile and K splits
+_native_launch_config picks. Prints one line per run of consecutive rows with the same kernel and tile: NAME N,K rows
+LO-HI kernel=K tile=BMxBN splits=S[-S2] (tile and splits '-' for another kernel); --json: one JSON list of those runs
+instead. Nothing is compiled or launched. E.g. the decode rows at which a change to the 256x256 tile acts.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
@@ -310,6 +319,81 @@ def megamoe_config(t, pk, prof, ep: int, capacity: int):
 STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, True)}
 
 
+def _load_tree(ts_src: Path) -> None:
+    """TREE's Python roots first on sys.path, the stub Triton driver and the owner fixture's gfx950 platform."""
+    for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
+                "tokenspeed-kernel/test/amd/ops/moe"):
+        sys.path.insert(0, str(ts_src / sub))
+    import cpu_standin  # this directory: the stub Triton driver and the owner fixture's platform
+
+    cpu_standin.apply_triton_driver()
+    cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
+
+
+ROUTE_RULE = ("route: at each row M the kernel TREE's gemm.mm selects for E4M3 [M, K] codes and uint8 [M, K/32] scales "
+              "against an E4M3 [N, K] weight and uint8 [N, K/32] scales, BF16 out (mm's _mm_traits and "
+              "_gemm_format_signature with block_size [1, 32], then select_kernel: the registry's filters and "
+              "priorities on the gfx950 stand-in); for gluon_mm_mxfp8_gfx950 also the tile and splits of mm.py's "
+              "_native_launch_config; consecutive rows with the same kernel and tile are one run, its splits the "
+              "run's least and largest")
+
+
+def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range) -> list[dict]:
+    """ROUTE_RULE's runs for each (name, N, K) of shapes over rows."""
+    if not (ts_src / TREE_FILES["mxfp8_large"][0]).is_file():
+        raise SystemExit(f"compile_check.py route needs a TokenSpeed with {TREE_FILES['mxfp8_large'][0]}; "
+                         f"{ts_src} has none")
+    _load_tree(ts_src)
+    import torch
+    from tokenspeed_kernel.ops import gemm as ops_gemm
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm
+
+    from tokenspeed_kernel.selection import NoKernelFoundError, select_kernel
+
+    if not all(hasattr(ops_gemm, f) for f in ("_mm_traits", "_gemm_format_signature")):
+        raise SystemExit(f"compile_check.py route needs a TokenSpeed whose tokenspeed_kernel.ops.gemm has _mm_traits "
+                         f"and _gemm_format_signature; {ts_src} has none")
+
+    def selected(a, b, a_s, b_s, m, n, k):  # as mm selects: its traits and format signature, then the registry
+        traits = ops_gemm._mm_traits(a, b, a_s, b_s, M=m, N=n, K=k, b_layout="NK", out=None,
+                                     out_dtype=torch.bfloat16, alpha=None, quant="mxfp8", block_size=[1, 32],
+                                     enable_pdl=False)
+        signature = ops_gemm._gemm_format_signature(a, b, a_s, b_s, torch.bfloat16, "mxfp8", [1, 32])
+        try:
+            return select_kernel("gemm", "mm", signature, traits=traits).name
+        except NoKernelFoundError:
+            return "none"
+
+    class _Cpu(torch.Tensor):  # is_cuda for the selection's device checks only
+        @property
+        def is_cuda(self):
+            return True
+
+    def cpu(shape, dtype):
+        return torch.empty(shape, dtype=dtype).as_subclass(_Cpu)
+
+    runs = []
+    for name, n, k in shapes:
+        b, b_s = cpu((n, k), torch.float8_e4m3fn), cpu((n, k // 32), torch.uint8)
+        for m in rows:
+            a, a_s = cpu((m, k), torch.float8_e4m3fn), cpu((m, k // 32), torch.uint8)
+            kernel = selected(a, b, a_s, b_s, m, n, k)
+            tile, splits = "-", None
+            if kernel == "gluon_mm_mxfp8_gfx950" and hasattr(mm, "_native_launch_config"):
+                c = mm._native_launch_config(m, n, k)
+                tile, splits = f"{c.block_m}x{c.block_n}", c.splits
+            last = runs[-1] if runs else None
+            if (last and last["name"] == name and last["last"] == m - 1 and last["kernel"] == kernel
+                    and last["tile"] == tile):
+                last["last"] = m
+                if splits is not None:
+                    last["splits"] = [min(last["splits"][0], splits), max(last["splits"][1], splits)]
+            else:
+                runs.append({"name": name, "n": n, "k": k, "first": m, "last": m, "kernel": kernel, "tile": tile,
+                             "splits": None if splits is None else [splits, splits]})
+    return runs
+
+
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
                    fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, **switches):
@@ -324,14 +408,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     if kernel in TREE_FILES and not (ts_src / TREE_FILES[kernel][0]).is_file():
         raise SystemExit(f"compile_check.py compile --kernel {kernel} needs a TokenSpeed with {TREE_FILES[kernel][0]} "
                          f"({TREE_FILES[kernel][1]}); {ts_src} has none")
-    for sub in ("tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "python", "tokenspeed-kernel/test",
-                "tokenspeed-kernel/test/amd/ops/moe"):
-        sys.path.insert(0, str(ts_src / sub))
+    _load_tree(ts_src)
     import torch
-    import cpu_standin  # this directory: the stub Triton driver and the owner fixture's platform
-
-    cpu_standin.apply_triton_driver()
-    cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
     if kernel == "a4w4_ep_finalize":
         return _compile_a4w4_ep_finalize(profile)
     pre = {"b_preshuffled": True} if b_preshuffled else {}
@@ -1253,6 +1331,12 @@ def main(argv=None) -> int:
                         "UE8M0 output epilogue (the launch's out_group32, the FP8 wo_a's input)")
     c.add_argument("--persistent", action="store_true",
                    help="dsv41_selected with --waves: the eight-wave kernel's persistent work-list mode")
+    r = sub.add_parser("route")
+    r.add_argument("--ts-src", required=True, type=Path)
+    r.add_argument("--shape", action="append", required=True, metavar="NAME=N,K",
+                   help="a GEMM's weight shape (repeatable)")
+    r.add_argument("--rows", default="1-1024", metavar="LO-HI", help="the rows M, inclusive (default 1-1024)")
+    r.add_argument("--json", action="store_true", help="one JSON list of the runs instead of text lines")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -1288,6 +1372,30 @@ def main(argv=None) -> int:
                 print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
             for loop in r.get("loops", []):
                 print("loop " + " ".join(f"{k}={v}" for k, v in loop.items()))
+        return 0
+    if a.cmd == "route":
+        shapes = []
+        for spec in a.shape:
+            name, sep, nk = spec.partition("=")
+            dims = nk.split(",")
+            if not sep or not name or len(dims) != 2 or not all(x.isdigit() and int(x) > 0 for x in dims):
+                ap.error(f"--shape takes NAME=N,K with positive N and K, not {spec!r}")
+            if int(dims[1]) % 32:
+                ap.error(f"--shape {spec}: K must be a multiple of 32 (the UE8M0 scale group)")
+            shapes.append((name, int(dims[0]), int(dims[1])))
+        lo, sep, hi = a.rows.partition("-")
+        if not sep or not lo.isdigit() or not hi.isdigit() or not 1 <= int(lo) <= int(hi):
+            ap.error(f"--rows takes LO-HI with 1 <= LO <= HI, not {a.rows!r}")
+        os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
+        runs = mm_route(a.ts_src.resolve(), shapes, range(int(lo), int(hi) + 1))
+        if a.json:
+            import json
+            print(json.dumps(runs))
+        else:
+            for r_ in runs:
+                sp = "-" if r_["splits"] is None else "-".join(map(str, sorted(set(r_["splits"]))))
+                print(f"{r_['name']} {r_['n']},{r_['k']} rows {r_['first']}-{r_['last']} kernel={r_['kernel']} "
+                      f"tile={r_['tile']} splits={sp}")
         return 0
     if a.cmd == "compare-dirs":
         for root in (a.old, a.new):

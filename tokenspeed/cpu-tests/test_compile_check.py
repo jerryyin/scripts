@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -1068,6 +1069,54 @@ def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
     assert done.returncode == 0, done.stderr[-2000:]
     assert " config=128,128,1 waves=2x4 scale_mode=async grid=200 reduce=False " in done.stdout
     assert "mfma_op=v_mfma_scale_f32_16x16x128_f8f6f4" in done.stdout
+
+
+def test_route_checks_its_options(tmp_path, capsys):
+    """route takes --shape NAME=N,K (K a multiple of 32) and --rows LO-HI, and refuses a tree without mm.py before
+    importing anything of it."""
+    base = ["route", "--ts-src", str(tmp_path)]
+    for args, message in ((["--shape", "wq_b=32768"], "--shape takes NAME=N,K"),
+                          (["--shape", "=32768,1280"], "--shape takes NAME=N,K"),
+                          (["--shape", "wq_b=32768,1000"], "K must be a multiple of 32"),
+                          (["--shape", "wq_b=32768,1280", "--rows", "512"], "--rows takes LO-HI"),
+                          (["--shape", "wq_b=32768,1280", "--rows", "9-8"], "--rows takes LO-HI")):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert message in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="route needs a TokenSpeed with .*gemm/mxfp8/mm.py"):
+        pcc.main(base + ["--shape", "wq_b=32768,1280"])
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
+                    "routing")
+def test_route_lists_the_trees_selection(tmp_path):
+    """route on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: runs of consecutive rows cover
+    --rows exactly, one kernel and tile each; DeepSeek V4.1's wq_b (32768 x 1280) takes the decode kernel at 64 rows
+    and the large-tile kernel at 1,024 rows, the latter with a tile and its splits."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "route",
+                           "--ts-src", str(tree), "--shape", "wq_b=32768,1280", "--shape", "big=32768,1280",
+                           "--rows", "60-70", "--json"],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    import json
+    runs = json.loads(done.stdout)
+    for name in ("wq_b", "big"):
+        mine = [r for r in runs if r["name"] == name]
+        assert [r["first"] for r in mine][0] == 60 and mine[-1]["last"] == 70
+        assert all(a["last"] + 1 == b["first"] for a, b in zip(mine, mine[1:]))
+        assert all(r["kernel"] and (r["n"], r["k"]) == (32768, 1280) for r in mine)
+    assert {r["kernel"] for r in runs} == {"gluon_mm_mxfp8_decode_gfx950"}
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "route",
+                           "--ts-src", str(tree), "--shape", "wq_b=32768,1280", "--rows", "1024-1024"],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    line, = done.stdout.splitlines()
+    assert re.fullmatch(r"wq_b 32768,1280 rows 1024-1024 kernel=gluon_mm_mxfp8_gfx950 tile=\d+x\d+ splits=\d+",
+                        line), line
 
 
 def test_gemm_options_apply_to_their_kernels_only(tmp_path):

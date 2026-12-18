@@ -286,6 +286,22 @@ python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='deco
     --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
 ```
 
+`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]` lists, without a
+device and without compiling, which kernel TREE's `gemm.mm` selects for a canonical UE8M0 MXFP8 call (E4M3 codes
+with `[M, K/32]` uint8 scales against an E4M3 `[N, K]` weight with `[N, K/32]` scales, BF16 out) at every row of
+`--rows` (default 1-1024): `mm`'s own `_mm_traits` and `_gemm_format_signature` (block size `[1, 32]`), then the
+registry's `select_kernel` on the gfx950 stand-in, so every registered kernel's row filter and priority counts (the
+decode kernel, the skinny Triton kernel, the large-tile kernel); where the large-tile `gluon_mm_mxfp8_gfx950` wins,
+also the tile and K splits `_native_launch_config` picks (`ROUTE_RULE`). One line per run of consecutive rows with
+one kernel and tile (`NAME N,K rows LO-HI kernel=K tile=BMxBN splits=S[-S2]`; `--json` a list). It names the rows a
+change to one kernel or tile acts on, e.g. the 256x256 tile's decode rows (`decode_floor.py --gemm-delta-rows`).
+`test_compile_check.py` checks its options and, with `COMPILE_CHECK_TS_SRC`, the runs on that tree. E.g.:
+
+```bash
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py route --ts-src "$TREE" \
+    --shape wq_b=32768,1280 --shape engram_wkv=25600,6144 --shape dspark_main_proj=5120,15360
+```
+
 `decode_config_diff.py OLD_decode.py NEW_decode.py [--extra N,K ...]` compares the gfx950 MXFP8 decode
 GEMM's config selection between two revisions of its `decode.py`
 (`tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py`, each read with
