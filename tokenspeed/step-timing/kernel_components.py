@@ -193,6 +193,10 @@ the draft's rank loads under the measured and the predicted draft placement), an
 arriver's pre-segment against the ranks' mean, the median-arrival rank and the earliest rank, by part, idle, overlap and
 kernel, per layer group and per launch of the step (cause C against each), and the cross-rank slope of each kernel's
 pre-segment time on the ranks' rows and contexts. Without it the result and its markdown are unchanged.
+--skew-late-rank-work (with --skew-late-split) adds to every part total of kernel_slopes its per_rank rows
+(LATE_RANK_WORK_RULE, late_rank_work_markdown): each rank's time in the part, rows, context, time per row and per 1k
+context, and its excess over the step's ranks' mean against what the other ranks' fit predicts at its own rows and
+context (leave one rank out), so a late rank that carries more work is told from one that is slower at equal work.
 --prefill-index-calls (with --trace; no --parts) gives instead TokenSpeed's gfx950 prefill indexer calls in the traces
 (PINDEX_CALL_RULE: one call from a _pack_index_queries_padded to the next on a GPU agent, its rows from the pack's grid,
 its compress ratio from a block_max launch, its width from the qtile grid, so its chunk start and the keys its rows
@@ -2266,6 +2270,15 @@ LATE_SPLIT_RULE = (
     "#running-req x avg_seq_len minus the mean (context, k tokens): the least-squares slope and Pearson r on each alone "
     "and the plane on both (numerics/range_compare.py fit_plane): the cross-rank cost of one more row (one more 1k "
     "context tokens) in that kernel, the work a late rank does longer before it arrives.")
+LATE_RANK_WORK_RULE = (
+    "late_rank_work (--skew-late-rank-work): for every part total of kernel_slopes (each layer group and the whole "
+    "step) and every kernel of the whole step, per rank over the same steps: its mean pre-segment time in the part (us per instance, a rank-step for the "
+    "whole step), its mean traced decode requests (rows) and joined context (k tokens), the time per row and per 1k "
+    "context tokens, its mean excess over the step's other ranks' mean (dev; rows_dev and context_k_dev the same for "
+    "its work), the excess a fit over the other ranks alone predicts at its extra rows and context (each other rank's "
+    "deviation from their own mean: the plane on both when every point has a context, else the line on rows; leave "
+    "one rank out), and the residual dev minus predicted: the rank's extra time at equal work (positive: slower than "
+    "the others at the same rows and context), as us per instance and ms a rank-step")
 LATE_REFS = ("mean", "median", "earliest")
 LATE_SUM = "(sum = last start minus the reference's start)"
 LATE_STEP_GROUP = "(the whole step)"
@@ -2318,8 +2331,61 @@ def _late_split_add(lsplit, kslope, seg, S, sL, late, ags, t, name, grp, c, wi, 
                 b[("part total", "(pre-segment)")] += S[a] - seg[a]["P"]
 
 
+def _late_rank_work(raw, per_step):
+    """LATE_RANK_WORK_RULE for one part total: raw is [(step key, agent, rows, context k or None, us)] over the steps;
+    per_step the part's instances a step (us per instance -> ms a rank-step). Each rank is set against the other ranks
+    of its steps alone (their mean, and a fit on their deviations from it), so its own time never enters its
+    reference."""
+    out = {}
+    with_ctx = all(r[3] is not None for r in raw)
+    steps = defaultdict(dict)
+    for k, a, rows, ctx, us in raw:
+        steps[k][a] = (rows, ctx, us)
+    for a in sorted({r[1] for r in raw}):
+        own, rest = [], []
+        for k, d in steps.items():
+            if a not in d or len(d) < 2:
+                continue
+            oth = [v for b, v in d.items() if b != a]
+            m = len(oth)
+            mr, my = sum(v[0] for v in oth) / m, sum(v[2] for v in oth) / m
+            mc = sum(v[1] for v in oth) / m if with_ctx else None
+            dx = lambda v: (v[0] - mr, v[1] - mc if with_ctx else None, v[2] - my)
+            own.append((d[a], dx(d[a])))
+            rest.extend(dx(v) for v in oth)
+        n = len(own)
+        if not n:
+            continue
+        rows_m = sum(v[0] for v, _ in own) / n
+        ctx_m = sum(v[1] for v, _ in own) / n if with_ctx else None
+        us_m = sum(v[2] for v, _ in own) / n
+        dev = sum(d[2] for _, d in own) / n
+        if with_ctx:
+            pl = RANGE_COMPARE.fit_plane(rest)
+            pred = None if pl is None else sum(pl[0] + pl[1] * d[0] + pl[2] * d[1] for _, d in own) / n
+            fit = None if pl is None else dict(kind="plane", us_per_row=pl[1], us_per_1k_tokens=pl[2])
+        else:
+            ln = None
+            if len(rest) >= 3:   # the line on rows alone (numerics/range_compare.py fit_line), 3 points at least
+                try:
+                    ln = RANGE_COMPARE.fit_line([x for x, _, _ in rest], [y for _, _, y in rest])
+                except ValueError:   # no spread in rows
+                    ln = None
+            pred = None if ln is None else sum(ln["intercept"] + ln["slope"] * d[0] for _, d in own) / n
+            fit = None if ln is None else dict(kind="rows", us_per_row=ln["slope"])
+        res = None if pred is None else dev - pred
+        out[a] = dict(points=n, mean_us=us_m, rows=rows_m, context_k=ctx_m,
+                      us_per_row=us_m / rows_m if rows_m else None,
+                      us_per_1k_tokens=us_m / ctx_m if ctx_m else None,
+                      rows_dev=sum(d[0] for _, d in own) / n,
+                      context_k_dev=sum(d[1] for _, d in own) / n if with_ctx else None,
+                      dev_us=dev, predicted_dev_us=pred, residual_us=res,
+                      residual_ms_per_rank_step=None if res is None else res * per_step / 1e3, others_fit=fit)
+    return out
+
+
 def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdefault, coll, min_us=0.05,
-                        launch_kernels=15, slope_min_us=0.5):
+                        launch_kernels=15, slope_min_us=0.5, rank_work=False):
     """--skew-late-split's result from _late_split_add's sums (LATE_SPLIT_RULE)."""
     out = dict(rule=LATE_SPLIT_RULE, references=list(LATE_REFS), collective_for_slopes=coll, step_type_for_slopes=tdefault,
                groups=[], launches=[], kernel_slopes=[])
@@ -2351,6 +2417,7 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
     # the cross-rank slopes of each kernel's pre-segment time on rows and context
     nall = len({a for d in per.values() for a in d})
     pts, tot, nst, inst = defaultdict(list), defaultdict(float), defaultdict(int), defaultdict(int)
+    raw = defaultdict(list)
     for (wi, si, g_), ks in sorted(kslope.items(), key=lambda kv: kv[0]):
         d = per[wi]
         ags = sorted(d)
@@ -2380,6 +2447,8 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
             my = sum(ys.values()) / n
             tot[(g_, k)] += my
             pts[(g_, k)].extend((live[a] - ml, None if cx is None else cx[a] - mc, ys[a] - my) for a in ags)
+            if rank_work and (k[0] == "part total" or g_ == LATE_STEP_GROUP):
+                raw[(g_, k)].extend(((wi, si), a, live[a], None if cx is None else cx[a], ys[a]) for a in ags)
     rows = []
     for (g_, k), v in pts.items():
         mean_us = tot[(g_, k)] / nst[g_]
@@ -2399,10 +2468,136 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
                          plane=None if pl is None else dict(us_per_row=pl[1], us_per_1k_tokens=pl[2],
                                                             ms_per_rank_step_per_row=pl[1] * per_step / 1e3,
                                                             ms_per_rank_step_per_1k_tokens=pl[2] * per_step / 1e3)))
+        if rank_work and (k[0] == "part total" or g_ == LATE_STEP_GROUP):
+            rows[-1]["per_rank"] = _late_rank_work(raw[(g_, k)], per_step)
     rows.sort(key=lambda r: (r["layer_group"] != LATE_STEP_GROUP, r["layer_group"], r["kernel"] is not None,
                              -abs((r["rows"]["ms_per_rank_step_per_row"] or 0.0)), r["part"], r["kernel"] or ""))
     out["kernel_slopes"] = rows
+    if rank_work:
+        out["rank_work_rule"] = LATE_RANK_WORK_RULE
     return out
+
+
+LATE_RANK_CF_RULE = (
+    "counterfactual (--skew-late-rank-work with --skew-static): per launch of the first collective in default-type "
+    "steps, each rank's start lateness x[i,a] (its start minus the ranks' mean) shifted by s[a], the rank's "
+    "late_rank_work figure of the launch's layer group pre-segment ((pre-segment) row, us per instance) times (n-1)/n "
+    "(from the other ranks' mean to all ranks' mean) minus the ranks' mean of it; the arrival wait mean_i max_a "
+    "(x[i,a] - s[a]) against the measured mean_i max_a x[i,a], ms per rank-step, for three figures: residual_us (every "
+    "rank as fast as the others at its own work: 'speed equalized'), predicted_dev_us (every rank at the others' work "
+    "at its own speed: 'work equalized') and dev_us (both). An estimate: a rank's pre-segment difference is moved to "
+    "its arrival in full at the launch it precedes")
+
+
+def _late_rank_counterfactual(launches, nsteps, ls):
+    """LATE_RANK_CF_RULE: launches {launch: dict(layer, group, rows=[(S, E, late)])} of one (step type, collective),
+    nsteps its steps, ls the late_split with per_rank rows."""
+    pre = {r["layer_group"]: r["per_rank"] for r in ls["kernel_slopes"]
+           if r["kernel"] is None and r["part"] == "(pre-segment)" and "per_rank" in r
+           and r["layer_group"] != LATE_STEP_GROUP}
+    keys = (("speed equalized", "residual_us"), ("work equalized", "predicted_dev_us"), ("both", "dev_us"))
+    out = dict(rule=LATE_RANK_CF_RULE, measured_wait_ms=0.0, launches=0,
+               scenarios={k: dict(figure=f, wait_ms=0.0) for k, f in keys})
+    for occ, L in sorted(launches.items()):
+        pr = pre.get(L["group"])
+        if not pr:
+            continue
+        agents = sorted(pr)
+        full = [S for S, _, _ in L["rows"] if all(a in S for a in agents)]
+        if not full:
+            continue
+        n, m = len(full), len(agents)
+        w = n / nsteps / 1e3
+        xs = []
+        for S in full:
+            mu = sum(S[a] for a in agents) / m
+            xs.append({a: (S[a] - mu) / 1e3 for a in agents})
+        out["measured_wait_ms"] += sum(max(x.values()) for x in xs) / n * w
+        out["launches"] += n / nsteps
+        for k, f in keys:
+            v = {a: (pr[a].get(f) or 0.0) * (m - 1) / m for a in agents}
+            mv = sum(v.values()) / m
+            sh = {a: v[a] - mv for a in agents}
+            out["scenarios"][k]["wait_ms"] += sum(max(x[a] - sh[a] for a in agents) for x in xs) / n * w
+    for v in out["scenarios"].values():
+        v["gain_ms"] = out["measured_wait_ms"] - v["wait_ms"]
+    return out
+
+
+LATE_RANK_GROUPS_RULE = (
+    "rank groups (--skew-late-rank-groups NAME=AGENT,...): per part total of the whole step, each group's mean over "
+    "its ranks of late_rank_work's mean time, rows and residual, and the last group's mean residual minus the "
+    "first's, also as a share of the first group's mean time (e.g. the GPUs of one NUMA node against the other's)")
+
+
+def late_rank_groups(ls, spec):
+    """LATE_RANK_GROUPS_RULE: spec [(group name, [agent names])] over late_split ls's per_rank rows."""
+    rows = []
+    for r in ls["kernel_slopes"]:
+        if r["kernel"] is not None or r["layer_group"] != LATE_STEP_GROUP or "per_rank" not in r:
+            continue
+        pr = r["per_rank"]
+        g = {}
+        for name, ags in spec:
+            have = [pr[a] for a in ags if a in pr and pr[a].get("residual_us") is not None]
+            if not have:
+                continue
+            n = len(have)
+            g[name] = dict(ranks=n, mean_us=sum(v["mean_us"] for v in have) / n, rows=sum(v["rows"] for v in have) / n,
+                           residual_us=sum(v["residual_us"] for v in have) / n)
+        first, last = spec[0][0], spec[-1][0]
+        diff = g[last]["residual_us"] - g[first]["residual_us"] if first in g and last in g else None
+        rows.append(dict(part=r["part"], groups=g, last_minus_first_residual_us=diff,
+                         last_minus_first_share=(diff / g[first]["mean_us"] if diff is not None and g[first]["mean_us"]
+                                                 else None)))
+    return dict(rule=LATE_RANK_GROUPS_RULE, groups=[[n, list(a)] for n, a in spec], parts=rows)
+
+
+def late_rank_work_markdown(ls, groups=(LATE_STEP_GROUP,), kernel_min_us=20.0):
+    """Markdown of late_split's per-rank work and residuals (--skew-late-rank-work, LATE_RANK_WORK_RULE)."""
+    f = lambda v, nd=1: "-" if v is None else f"{v:.{nd}f}"
+    g_ = lambda v, nd=1: "-" if v is None else f"{v:+.{nd}f}"
+    L = [f"Per-rank time at equal work ({ls.get('rank_work_rule', LATE_RANK_WORK_RULE)}); "
+         f"{ls['step_type_for_slopes']} steps, collective {ls['collective_for_slopes']}:", "",
+         "| layer group | part | rank | points | mean us | rows | context k | us per row | us per 1k ctx | dev us | "
+         "others' fit predicts us | residual us | residual ms a rank-step |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in ls["kernel_slopes"]:
+        if r["kernel"] is not None or "per_rank" not in r or (groups and r["layer_group"] not in groups):
+            continue   # part totals here; the whole step's kernels in the table below
+        for a, v in r["per_rank"].items():
+            L.append(f"| {r['layer_group']} | {r['part']} | {a} | {v['points']} | {f(v['mean_us'])} | {f(v['rows'], 2)} | "
+                     f"{f(v['context_k'], 1)} | {f(v['us_per_row'], 3)} | {f(v['us_per_1k_tokens'], 4)} | {g_(v['dev_us'])} | "
+                     f"{g_(v['predicted_dev_us'])} | {g_(v['residual_us'])} | {g_(v['residual_ms_per_rank_step'], 4)} |")
+    kr = [r for r in ls["kernel_slopes"] if r["kernel"] is not None and "per_rank" in r
+          and r["layer_group"] == LATE_STEP_GROUP and abs(r["mean_us"]) >= kernel_min_us]
+    if kr:
+        ags = sorted({a for r in kr for a in r["per_rank"]}, key=lambda a: (len(a), a))
+        L += ["", f"Kernels of the whole step (mean at least {kernel_min_us:g} us a rank-step), each rank's residual at "
+              "equal work, us a rank-step:", "",
+              "| part | kernel | mean us | " + " | ".join(ags) + " |", "|---|---|---|" + "---|" * len(ags)]
+        for r in sorted(kr, key=lambda r: (r["part"], -r["mean_us"])):
+            L.append(f"| {r['part']} | `{_short(r['kernel'])}` | {r['mean_us']:.1f} | "
+                     + " | ".join(g_(r["per_rank"].get(a, {}).get("residual_us")) for a in ags) + " |")
+    rg = ls.get("rank_groups")
+    if rg:
+        names = [n for n, _ in rg["groups"]]
+        L += ["", f"Rank groups ({rg['rule']}): " + "; ".join(f"{n} = {', '.join(a)}" for n, a in rg["groups"]), "",
+              "| part | " + " | ".join(f"{n} mean us / rows / residual" for n in names)
+              + f" | {names[-1]} - {names[0]} residual us (share) |", "|---|" + "---|" * (len(names) + 1)]
+        for r in rg["parts"]:
+            cells = [("-" if n not in r["groups"] else "%.1f / %.2f / %+.1f" % (
+                r["groups"][n]["mean_us"], r["groups"][n]["rows"], r["groups"][n]["residual_us"])) for n in names]
+            d, sh = r["last_minus_first_residual_us"], r["last_minus_first_share"]
+            L.append(f"| {r['part']} | " + " | ".join(cells) + " | "
+                     + ("-" if d is None else f"{d:+.1f} ({sh * 100:+.1f} %)" if sh is not None else f"{d:+.1f}") + " |")
+    cf = ls.get("counterfactual")
+    if cf:
+        L += ["", f"Arrival wait if each rank's pre-segment difference were removed ({cf['rule']}): measured "
+              f"{cf['measured_wait_ms']:.3f} ms a rank-step over {cf['launches']:.1f} launches a step", "",
+              "| scenario | figure removed | wait ms a rank-step | gain ms a rank-step |", "|---|---|---|---|"]
+        for k, v in cf["scenarios"].items():
+            L.append(f"| {k} | {v['figure']} | {v['wait_ms']:.3f} | {v['gain_ms']:+.3f} |")
+    return L
 
 
 def late_split_markdown(ls, top=12, slope_top=30):
@@ -2485,7 +2680,7 @@ def late_split_markdown(ls, top=12, slope_top=30):
 def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
                     verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False, static_split=False, loads=None,
-                    launch_layers=False, late_split=False, arrival_ranks=False):
+                    launch_layers=False, late_split=False, arrival_ranks=False, late_rank_work=False):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
     collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
@@ -2846,7 +3041,10 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
         res["static_dynamic"] = _static_dynamic_summary(sdi, steps_seen, loads, ranks, launch_layers, arrival_ranks)
     if late_split:   # only then: a result without --skew-late-split stays the one it was, key for key
         res["late_split"] = _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdefault,
-                                                colls[0][0])
+                                                colls[0][0], rank_work=late_rank_work)
+        if late_rank_work and static_split and (tdefault, colls[0][0]) in sdi:
+            res["late_split"]["counterfactual"] = _late_rank_counterfactual(
+                sdi[(tdefault, colls[0][0])], len(steps_seen[(tdefault, colls[0][0])]) or 1, res["late_split"])
     res.update(agents={a: ranks.get(a) for a in names},
                log_lag=log_lag if lines is not None else None,
                log_check={a: dict(decode_steps=log_check[a][0], log_running_equals_trace_batch=log_check[a][1],
@@ -6705,6 +6903,15 @@ def main():
                          "the ranks' mean, the median-arrival rank and the earliest rank by part, idle, overlap and "
                          "kernel, per layer group and per launch of the step, and per kernel the cross-rank slope of its "
                          "pre-segment time on the ranks' rows and contexts (default-type steps, first collective)")
+    ap.add_argument("--skew-late-rank-work", action="store_true",
+                    help="--skew-late-split: also each rank's time per part at equal work (LATE_RANK_WORK_RULE): per "
+                         "part total its mean time, rows, context, time per row and per 1k context, and its excess "
+                         "over the step's mean against what the other ranks' fit predicts at its rows and context "
+                         "(leave one rank out): slower at equal work, or longer because it carries more")
+    ap.add_argument("--skew-late-rank-groups", action="append", default=[], metavar="NAME=AGENT,...",
+                    help="--skew-late-rank-work: also each group's mean time, rows and residual per part and the last "
+                         "group's residual minus the first's (LATE_RANK_GROUPS_RULE; repeatable, in order; an AGENT is "
+                         "a name of the result, or N for 'Agent N')")
     ap.add_argument("--skew-static", action="store_true",
                     help="--collective-skew: also static_dynamic (STATIC_DYNAMIC_RULE): per launch each rank's start "
                          "and end lateness split into the static part (its mean lateness at that launch: what a static "
@@ -7158,6 +7365,12 @@ def main():
             ap.error("--collective-skew needs --parts")
         if a.skew_arrival_ranks and not a.skew_static:
             ap.error("--skew-arrival-ranks extends --skew-static: give --skew-static too")
+        if a.skew_late_rank_work and not a.skew_late_split:
+            ap.error("--skew-late-rank-work extends --skew-late-split: give --skew-late-split too")
+        if a.skew_late_rank_groups and not a.skew_late_rank_work:
+            ap.error("--skew-late-rank-groups extends --skew-late-rank-work: give --skew-late-rank-work too")
+        if any("=" not in g for g in a.skew_late_rank_groups):
+            ap.error("--skew-late-rank-groups NAME=AGENT,...")
         wins = window_set(a.aggregate_windows)
         ar = parse_agent_ranks(a.agent_ranks)
         res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
@@ -7167,7 +7380,8 @@ def main():
                               rows_spread=a.skew_rows, static_split=a.skew_static,
                               loads=load_rank_loads(a.skew_static_loads, a.skew_static_load_kind)
                               if a.skew_static_loads else None, launch_layers=a.skew_static_launch_layers,
-                              late_split=a.skew_late_split, arrival_ranks=a.skew_arrival_ranks)
+                              late_split=a.skew_late_split, arrival_ranks=a.skew_arrival_ranks,
+                              late_rank_work=a.skew_late_rank_work)
         out = skew_markdown(res)
         if a.skew_rows:
             out += [""] + rows_spread_markdown(res["rows_spread"])
@@ -7185,8 +7399,15 @@ def main():
         if a.skew_shares:
             res["cause_split"] = skew_cause_split(res, type_shares(a.skew_shares))
             out += [""] + skew_cause_markdown(res["cause_split"])
+        if a.skew_late_rank_groups:
+            names = set(res.get("agents") or {})
+            spec = [(g.split("=", 1)[0], [x if x in names or not x.isdigit() else f"Agent {x}"
+                                          for x in g.split("=", 1)[1].split(",") if x]) for g in a.skew_late_rank_groups]
+            res["late_split"]["rank_groups"] = late_rank_groups(res["late_split"], spec)
         if a.skew_late_split:
             out += [""] + late_split_markdown(res["late_split"])
+            if a.skew_late_rank_work:
+                out += [""] + late_rank_work_markdown(res["late_split"])
         if a.skew_json:
             with open(a.skew_json, "w") as f:
                 json.dump(res, f, indent=1)

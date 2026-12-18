@@ -3664,6 +3664,96 @@ def test_collective_skew_late_split_against_mean_median_earliest(tmp_path):
     assert full.startswith(base.rstrip("\n")) and "Late rank's pre-segment against three references" in full[len(base):]
 
 
+def test_collective_skew_late_rank_work_tells_slower_from_more_work(tmp_path):
+    """--skew-late-rank-work (LATE_RANK_WORK_RULE): agents 1 and 2 spend 1 us a request in attention, agent 3 1.5 us;
+    the other ranks' line predicts agent 3's excess from its rows alone, so its residual is the extra 0.5 us a
+    request times its mean requests (5, 4, 8 in the three decomposed steps), its time per row 1.5 us; topk (2 us on
+    every rank) leaves no residual; without the flag the late split is unchanged key for key."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "^attn$"}, {"part": "indexer+topk", "kernel": "^topk$"},
+                      {"part": "expert dispatch", "kernel": "^coll1$"},
+                      {"part": "routed experts", "kernel": "^st2$"}, {"part": "expert combine", "kernel": "^coll2$"},
+                      {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "indexer+topk", "expert dispatch", "routed experts", "expert combine", "glue"],
+            "default": "other", "anchor": "^prep$",
+            "step_shape": {"decode_requests": {"kernel": "^prep$", "from": "grid_wg"}}}
+    live = [(3, 4, 9), (4, 6, 5), (2, 9, 4), (5, 5, 8), (1, 1, 1)]
+    us_per_request = {1: 1000, 2: 1000, 3: 1500}
+    rows = []
+    t0 = 1_000_000_000
+    for step, trio in enumerate(live):
+        t = t0 + step * 100_000
+        for agent, n in zip((1, 2, 3), trio):
+            a = t + 2000 + n * us_per_request[agent]
+            rows += [(t, t + 1000, "prep", agent, 256 * n), (t + 2000, a, "attn", agent, 256),
+                     (a, a + 2000, "topk", agent, 256), (a + 2000, t + 40_000, "coll1", agent, 256),
+                     (t + 40_000, t + 50_000, "st2", agent, 256), (t + 50_000, t + 90_000, "coll2", agent, 256)]
+    p = tmp_path / "1_kernel_trace.csv"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id", "Kernel_Name",
+                    "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size", "Scratch_Size", "VGPR_Count",
+                    "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X", "Workgroup_Size_Y", "Workgroup_Size_Z",
+                    "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"])
+        for i, (s, e, n, a, gx) in enumerate(rows):
+            w.writerow(["KERNEL_DISPATCH", a, 1, 1, 1, i, i, n, i, s, e, 0, 0, 32, 0, 16, 256, 1, 1, gx, 1, 1])
+    colls = ("coll1=^coll1$", "coll2=^coll2$")
+    plain = kc.collective_skew([str(p)], spec, colls, late_split=True)
+    res = kc.collective_skew([str(p)], spec, colls, late_split=True, late_rank_work=True)
+    strip = lambda ls: {k: ([{kk: vv for kk, vv in r.items() if kk != "per_rank"} for r in v] if k == "kernel_slopes"
+                            else v) for k, v in ls.items() if k != "rank_work_rule"}
+    assert "rank_work_rule" not in plain["late_split"]
+    assert json.dumps(strip(res["late_split"]), sort_keys=True) == json.dumps(plain["late_split"], sort_keys=True)
+    sl = {(r["layer_group"], r["part"], r["kernel"]): r for r in res["late_split"]["kernel_slopes"]}
+    att = sl[(kc.LATE_STEP_GROUP, "attention", None)]["per_rank"]
+    a3 = att["3"]
+    assert a3["points"] == 3 and a3["rows"] == pytest.approx(17 / 3) and a3["context_k"] is None
+    assert a3["us_per_row"] == pytest.approx(1.5) and att["1"]["us_per_row"] == pytest.approx(1.0)
+    assert a3["others_fit"]["kind"] == "rows" and a3["others_fit"]["us_per_row"] == pytest.approx(1.0)
+    assert a3["residual_us"] == pytest.approx(0.5 * 17 / 3) and a3["residual_ms_per_rank_step"] == pytest.approx(0.5 * 17 / 3e3)
+    assert att["1"]["residual_us"] < 0 and att["2"]["residual_us"] < 0
+    topk = sl[(kc.LATE_STEP_GROUP, "indexer+topk", None)]["per_rank"]
+    assert all(v["residual_us"] is None or v["residual_us"] == pytest.approx(0.0) for v in topk.values())
+    md = "\n".join(kc.late_rank_work_markdown(res["late_split"]))
+    assert "| (the whole step) | attention | 3 | 3 |" in md and "+2.8" in md
+    kat = sl[(kc.LATE_STEP_GROUP, "attention", "attn")]["per_rank"]["3"]   # the whole step's kernels too
+    assert kat["residual_us"] == pytest.approx(0.5 * 17 / 3)
+    md0 = "\n".join(kc.late_rank_work_markdown(res["late_split"], kernel_min_us=0.0))
+    assert "Kernels of the whole step" in md0 and "| attention | `attn` |" in md0 and "+2.8" in md0.split("`attn`")[1]
+    rg = kc.late_rank_groups(res["late_split"], [("fast", ["1", "2"]), ("slow", ["3"])])
+    (att_g,) = [r for r in rg["parts"] if r["part"] == "attention"]
+    assert att_g["groups"]["slow"]["residual_us"] == pytest.approx(0.5 * 17 / 3)
+    assert att_g["last_minus_first_residual_us"] == pytest.approx(
+        0.5 * 17 / 3 - (att["1"]["residual_us"] + att["2"]["residual_us"]) / 2)
+    res["late_split"]["rank_groups"] = rg
+    assert "| attention | " in "\n".join(kc.late_rank_work_markdown(res["late_split"])).split("Rank groups")[1]
+    assert "counterfactual" not in res["late_split"]   # without --skew-static: no counterfactual
+    cf = kc.collective_skew([str(p)], spec, colls, late_split=True, late_rank_work=True,
+                            static_split=True)["late_split"]["counterfactual"]
+    sc = cf["scenarios"]
+    assert cf["measured_wait_ms"] > 0 and set(sc) == {"speed equalized", "work equalized", "both"}
+    assert sc["speed equalized"]["gain_ms"] > 0 and sc["both"]["wait_ms"] <= cf["measured_wait_ms"]
+    assert sc["both"]["gain_ms"] == pytest.approx(cf["measured_wait_ms"] - sc["both"]["wait_ms"])
+    sp = tmp_path / "parts.json"
+    sp.write_text(json.dumps(spec))
+    cmd = [sys.executable, os.path.join(HERE, "kernel_components.py"), "--trace", str(p), "--parts", str(sp),
+           "--collective-skew", "--skew-collective", colls[0], "--skew-collective", colls[1]]
+    env = dict(os.environ, PYTHONHASHSEED="0")
+    bad = subprocess.run(cmd + ["--skew-late-rank-work"], capture_output=True, text=True, env=env)
+    assert bad.returncode == 2 and "--skew-late-rank-work extends --skew-late-split" in bad.stderr
+    bad = subprocess.run(cmd + ["--skew-late-split", "--skew-late-rank-groups", "a=1"], capture_output=True, text=True,
+                         env=env)
+    assert bad.returncode == 2 and "--skew-late-rank-groups extends --skew-late-rank-work" in bad.stderr
+    grouped = subprocess.run(cmd + ["--skew-late-split", "--skew-late-rank-work", "--skew-late-rank-groups", "fast=1,2",
+                                    "--skew-late-rank-groups", "slow=3"], check=True, capture_output=True, text=True,
+                             env=env).stdout
+    assert "Rank groups" in grouped and "slow - fast residual us (share)" in grouped
+    base = subprocess.run(cmd + ["--skew-late-split"], check=True, capture_output=True, text=True, env=env).stdout
+    full = subprocess.run(cmd + ["--skew-late-split", "--skew-late-rank-work"], check=True, capture_output=True,
+                          text=True, env=env).stdout
+    assert full.startswith(base.rstrip("\n")) and "Per-rank time at equal work" in full[len(base):]
+
+
 def test_launch_timeline_mark_classes(tmp_path):
     """--launch-timeline-mark-classes: the marks' positions per arrival class and per rank (the early rank's combine
     mark starts 4 us later on its own clock); without it the result is unchanged key for key."""
