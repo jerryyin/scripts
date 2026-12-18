@@ -1079,6 +1079,29 @@ def test_grouped_options_reach_the_compile(tmp_path, monkeypatch, capsys):
     assert seen == {"kernel": "mxfp8_large", "mnk": (22408, 8192, 4096), "config": None}
 
 
+def test_b_preshuffled_reaches_the_three_gemms_only(tmp_path, monkeypatch):
+    """--b-preshuffled: compile_kernel gets b_preshuffled=True for mxfp8_decode, mxfp8_large and mxfp8_grouped;
+    refused for any other kernel and with --fp32-scales; absent, compile_kernel's call is unchanged."""
+    seen = {}
+
+    def fake_compile(ts_src, kernel, profile, mnk, config, *args, **kwargs):
+        seen.update(kernel=kernel, **kwargs)
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for kernel in ("mxfp8_decode", "mxfp8_large", "mxfp8_grouped"):
+        seen.clear()
+        pcc.main(base + [kernel, "--mnk", "450,1024,4096", "--b-preshuffled"])
+        assert seen["kernel"] == kernel and seen["b_preshuffled"] is True
+        seen.clear()
+        pcc.main(base + [kernel, "--mnk", "450,1024,4096"])
+        assert "b_preshuffled" not in seen
+    for argv in (["stage2", "--b-preshuffled"],
+                 ["mxfp8_large", "--mnk", "450,8192,4096", "--fp32-scales", "--b-preshuffled"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its grouped "
                     "MXFP8 GEMM")
 @pytest.mark.parametrize("rows,quant,path", [(450, True, "decode"), (22408, False, "large_tile")])

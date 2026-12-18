@@ -37,6 +37,10 @@ resources and instruction mix per source region.
                                                          mxfp8_grouped only)
                            [--fp32-scales]   (mxfp8_large without --config: the FP32 block-scale contract)
                            [--groups G] [--quant-out]   (mxfp8_grouped only)
+                           [--b-preshuffled]   (mxfp8_decode, mxfp8_large and mxfp8_grouped: B as the (16, 16)-
+                                               preshuffled weight, b_preshuffled=True, only on a tree whose
+                                               launchers take it; TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0 in the
+                                               environment keeps the decode kernel's B in LDS)
                            [--rows R] [--heads H] [--no-rope] [--swa-only] [--waves [--persistent | --fp8]]
                            [--query-rope] [--kv-e4m3]   (dsv41_selected only)
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope]]
@@ -307,10 +311,10 @@ STAGE1_TILES = {"m32": (False, False), "m64w4": (True, False), "m64w8": (True, T
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
-                   fp32_scales: bool = False, grouped=None, mhc=None, **switches):
+                   fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords; grouped:
-    _compile_mxfp8_grouped's; mhc: _compile_mhc's."""
+    _compile_mxfp8_grouped's; mhc: _compile_mhc's; b_preshuffled: the three mxfp8 kernels' preshuffled B."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
     if unknown:
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
@@ -329,12 +333,13 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     cpu_standin.apply_platform(conftest=ts_src / "tokenspeed-kernel/test/conftest.py")
     if kernel == "a4w4_ep_finalize":
         return _compile_a4w4_ep_finalize(profile)
+    pre = {"b_preshuffled": True} if b_preshuffled else {}
     if kernel == "mxfp8_decode":
-        return _compile_mxfp8_decode(*mnk, config)
+        return _compile_mxfp8_decode(*mnk, config, **pre)
     if kernel == "mxfp8_large":
-        return _compile_mxfp8_large(*mnk, config, fp32_scales)
+        return _compile_mxfp8_large(*mnk, config, fp32_scales, **pre)
     if kernel == "mxfp8_grouped":
-        return _compile_mxfp8_grouped(*mnk, config=config, **(grouped or {}))
+        return _compile_mxfp8_grouped(*mnk, config=config, **(grouped or {}), **pre)
     if kernel == "dsv41_selected":
         return _compile_dsv41_selected(**(selected or {}))
     if kernel == "dsv41_dense_prefill":
@@ -556,11 +561,21 @@ def _asm_field(asm: str, key: str):
     return next((l.split()[-1] for l in asm.splitlines() if l.strip().startswith(key)), "?")
 
 
-def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
+def _require_preshuffle(fn, what: str) -> None:
+    if "b_preshuffled" not in inspect.signature(fn).parameters:
+        raise SystemExit(f"compile_check.py --b-preshuffled needs a TokenSpeed whose {what} takes b_preshuffled")
+
+
+def _compile_mxfp8_decode(m: int, n: int, k: int, config=None, b_preshuffled: bool = False):
     """The decode GEMM as decode._launch launches it, with its JIT launch replaced by warmup() (compile only):
-    split-K scratch and the counter check, which need a device, become CPU stand-ins."""
+    split-K scratch and the counter check, which need a device, become CPU stand-ins. ``b_preshuffled``: B as the
+    preshuffled weight (decode._launch's b_preshuffled)."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
+    pre = {}
+    if b_preshuffled:
+        _require_preshuffle(dec._launch, "decode._launch")
+        pre = {"b_preshuffled": True}
     if not config:
         # a tree whose _choose_config takes fp32_scales (the FP32 block-scale contract) gets the UE8M0 one
         native = (False,) if "fp32_scales" in inspect.signature(dec._choose_config).parameters else ()
@@ -588,12 +603,13 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None):
     dec.check_splitk_counters = lambda *args: None
     t0 = time.time()
     try:
-        dec._launch(a, b, a_s, b_s, c, config, counters)
+        dec._launch(a, b, a_s, b_s, c, config, counters, **pre)
     finally:
         dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters = saved
     k_ = compiled["k"]
     asm = k_.asm["amdgcn"]
     return asm, {"kernel": "mxfp8_decode", "mnk": f"{m},{n},{k}", "config": ",".join(map(str, config)),
+                 **({"b_preshuffled": True} if b_preshuffled else {}),
                  "grid": compiled["grid"][0], "compile_s": round(time.time() - t0, 1),
                  "vgprs": _asm_field(asm, ".vgpr_count:"), "agprs": _asm_field(asm, ".agpr_count:"),
                  "sgprs": _asm_field(asm, ".sgpr_count:"), "vgpr_spill": _asm_field(asm, ".vgpr_spill_count:"),
@@ -626,15 +642,20 @@ def _listing_info(k_) -> tuple[str, dict]:
                  "mfma": sum(1 for i in listed if i.startswith("v_mfma"))}
 
 
-def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool = False):
+def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool = False,
+                         b_preshuffled: bool = False):
     """The UE8M0 large-tile GEMM as launch_gluon_mm_mxfp8_gfx950 launches it, with its JIT launches replaced by
     warmup() (compile only), its CUDA-device check seeing CPU tensors as device tensors and the split-K scratch a CPU
     stand-in. ``config`` (block_m, block_n, splits) is installed for row M only, as a one-row _NATIVE_TUNED_CONFIGS
     override (the kernel benchmark's large_tile_config); without it the tree's own _native_launch_config decides.
     ``fp32_scales``: the FP32 block-scale contract ([128, 128] blocks), its config from the tree's
-    _fp32_launch_config."""
+    _fp32_launch_config. ``b_preshuffled``: B as the preshuffled weight (b_preshuffled=True)."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm
+    pre = {}
+    if b_preshuffled:
+        _require_preshuffle(mm.launch_gluon_mm_mxfp8_gfx950, "launch_gluon_mm_mxfp8_gfx950")
+        pre = {"b_preshuffled": True}
     if not hasattr(mm, "_native_launch_config") and config:
         raise SystemExit("compile_check.py --kernel mxfp8_large --config needs a TokenSpeed whose mm.py has "
                          "_native_launch_config (_NATIVE_TUNED_CONFIGS)")
@@ -670,7 +691,7 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
     t0 = time.time()
     try:
         mm.launch_gluon_mm_mxfp8_gfx950(a, b, a_s, b_s, torch.bfloat16, alpha=None,
-                                        block_size=[128, 128] if fp32_scales else [1, 32], out=None)
+                                        block_size=[128, 128] if fp32_scales else [1, 32], out=None, **pre)
     except Exception as e:  # the compiler's refusal of a tile: its message (MLIR's diagnostics precede it on stderr)
         if type(e).__name__ != "CompilationError" and str(e) != "error encountered during parsing":
             raise
@@ -691,22 +712,31 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
     mfma = {i.split()[0] for i in instructions(asm) if i.startswith("v_mfma")}
     scale_mode = {0: "direct", 1: "async", 2: "preload"}.get(int(getattr(kw["SCALE_MODE"], "value", kw["SCALE_MODE"])))
     return asm, {"kernel": "mxfp8_large", "mnk": f"{m},{n},{k}", **({"scales": "fp32"} if fp32_scales else {}),
+                 **({"b_preshuffled": True} if b_preshuffled else {}),
                  "config": f"{kw['BLOCK_M']},{kw['BLOCK_N']},{kw['SPLITS']}",
                  "waves": f"{kw['WARPS_M']}x{kw['WARPS_N']}", "scale_mode": scale_mode, "grid": grid[0],
                  "reduce": "gluon_mm_mxfp8_reduce_gfx950" in compiled, "compile_s": round(time.time() - t0, 1),
                  **info, "mfma_op": ",".join(sorted(mfma))}
 
 
-def _compile_mxfp8_grouped(m: int, n: int, k: int, groups: int = 8, quant_out: bool = False, config=None):
+def _compile_mxfp8_grouped(m: int, n: int, k: int, groups: int = 8, quant_out: bool = False, config=None,
+                           b_preshuffled: bool = False):
     """The grouped GEMM of DeepSeek V4.1's wo_a as grouped._launch_grouped launches it (the launcher's device checks
     skipped: CPU tensors), its JIT launches replaced by warmup(): the decode kernel (``GROUP_N``, ``QUANT_OUT`` with
     quant_out) up to its row limit, else mxfp8_large's kernel (``GROUP_N``); the separate quantize after a
-    large-tile launch is not compiled. ``config`` (mxfp8_decode's 8 ints) replaces grouped_decode_config's tile."""
+    large-tile launch is not compiled. ``config`` (mxfp8_decode's 8 ints) replaces grouped_decode_config's tile.
+    ``b_preshuffled``: the stacked weight preshuffled (grouped._launch_grouped's b_preshuffled)."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import grouped as grp
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import mm
-    chosen = tuple(config) if config else grp.grouped_decode_config(m, groups, n, k)
+    pre = {}
+    if b_preshuffled:
+        _require_preshuffle(grp._launch_grouped, "grouped._launch_grouped")
+        pre = {"b_preshuffled": True}
+    # A preshuffled weight takes the tile table's own entries where the tree has them.
+    own = b_preshuffled and "b_preshuffled" in inspect.signature(grp.grouped_decode_config).parameters
+    chosen = tuple(config) if config else grp.grouped_decode_config(m, groups, n, k, *([True] if own else []))
     compiled = {}
     x = torch.empty((m, groups, k), dtype=torch.float8_e4m3fn)
     x_s = torch.empty((m, groups, k // 32), dtype=torch.uint8)
@@ -728,7 +758,7 @@ def _compile_mxfp8_grouped(m: int, n: int, k: int, groups: int = 8, quant_out: b
                                         "gluon_quantize_fp8_group32_ue8m0_gfx950": _NoLaunch()})
     t0 = time.time()
     try:
-        grp._launch_grouped(x, x_s, b, b_s, out, out_s)
+        grp._launch_grouped(x, x_s, b, b_s, out, out_s, **pre)
     finally:
         (dec.gluon_mm_mxfp8_decode_gfx950, mm.gluon_mm_mxfp8_gfx950, grp.grouped_decode_config,
          grp._quantization) = saved
@@ -736,6 +766,7 @@ def _compile_mxfp8_grouped(m: int, n: int, k: int, groups: int = 8, quant_out: b
     k_, grid, _ = compiled[path]
     asm, info = _listing_info(k_)
     return asm, {"kernel": "mxfp8_grouped", "mnk": f"{m},{n},{k}", "groups": groups, "quant_out": quant_out,
+                 **({"b_preshuffled": True} if b_preshuffled else {}),
                  "path": path, "config": ",".join(map(str, chosen)) if chosen is not None else "256,256,splits=1",
                  "grid": grid[0], "compile_s": round(time.time() - t0, 1), **info}
 
@@ -1168,6 +1199,9 @@ def main(argv=None) -> int:
     c.add_argument("--groups", type=int, default=None, help="mxfp8_grouped: groups (default 8)")
     c.add_argument("--quant-out", action="store_true",
                    help="mxfp8_grouped: the group-32 E4M3 output (the decode kernel's QUANT_OUT epilogue)")
+    c.add_argument("--b-preshuffled", action="store_true",
+                   help="mxfp8_decode, mxfp8_large, mxfp8_grouped: B as the (16, 16)-preshuffled weight "
+                        "(b_preshuffled=True; refused on a tree whose launchers lack it)")
     c.add_argument("--rows", type=int, default=None,
                    help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560); "
                         "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024)")
@@ -1250,6 +1284,10 @@ def main(argv=None) -> int:
         ap.error(f"--mnk and --config apply to --kernel {', '.join(CONFIG_INTS)} only, not {a.kernel}")
     if a.kernel != "mxfp8_grouped" and (a.groups is not None or a.quant_out):
         ap.error(f"--groups and --quant-out apply to --kernel mxfp8_grouped only, not {a.kernel}")
+    if a.b_preshuffled and a.kernel not in CONFIG_INTS:
+        ap.error(f"--b-preshuffled applies to --kernel {', '.join(CONFIG_INTS)} only, not {a.kernel}")
+    if a.b_preshuffled and a.fp32_scales:
+        ap.error("--b-preshuffled takes UE8M0 scales, not --fp32-scales")
     if a.groups is not None and a.groups < 1:
         ap.error("--groups must be positive")
     if a.fp32_scales and (a.kernel != "mxfp8_large" or a.config is not None):
@@ -1340,6 +1378,7 @@ def main(argv=None) -> int:
                                **({"fp32_scales": True} if a.fp32_scales else {}),
                                **({"grouped": grouped} if grouped is not None else {}),
                                **({"mhc": mhc} if mhc is not None else {}),
+                               **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
