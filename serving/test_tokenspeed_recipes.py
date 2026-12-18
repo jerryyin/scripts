@@ -422,12 +422,18 @@ class ExpertPlacementVariantTest(unittest.TestCase):
             self.assertEqual(got["variant"], {**base["variant"], **items})
             self.assertEqual(got["variant_id"], base["variant_id"] + "".join(f",{k}={v}" for k, v in items.items()))
             self.assertEqual(got["env"], base["env"])
-            # TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts; so does the recipe.
+            # The draft's own plan beside the target's redundant experts (a TokenSpeed whose draft keeps its own
+            # slots takes both; an older one refuses at start): the draft's flag after the target's, named last.
             draft = Path(name) / "draft-plan.pt"
             draft.write_bytes(b"pinned draft placement")
-            assert_refused(self, recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan), "RECIPE_EP_REDUNDANT_EXPERTS": "32",
-                                          "RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)},
-                           "TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts")
+            both = record(print_argv(recipe, {"RECIPE_EXPERT_PLACEMENT": str(plan), "RECIPE_EP_REDUNDANT_EXPERTS": "32",
+                                              "RECIPE_DRAFT_EXPERT_PLACEMENT": str(draft)}))
+            self.assertEqual(both["argv"], base["argv"][:at] + [
+                "--init-expert-location", str(plan), "--ep-num-redundant-experts", "32",
+                "--init-draft-expert-location", str(draft), "--ep-dispatch-algorithm", "static"] + base["argv"][at:])
+            ddigest = "sha256:" + __import__("hashlib").sha256(b"pinned draft placement").hexdigest()
+            self.assertEqual(both["variant"], {**base["variant"], **items, "draft_expert_placement": ddigest})
+            self.assertEqual(both["env"], base["env"])
 
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"

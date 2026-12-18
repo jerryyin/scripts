@@ -430,9 +430,10 @@
 #                          <the 8 *.draft-expert-load.pt files> --algorithm vector_lpt --objectives 2d --out FILE.pt`;
 #                          TokenSpeed "--init-draft-expert-location pins a DSpark draft's placement", a TokenSpeed
 #                          without it refuses the flag as unknown). Named draft_expert_placement=sha256:<the file's
-#                          SHA-256>, after the target's items. Refused beside RECIPE_EP_REDUNDANT_EXPERTS, as TokenSpeed
-#                          refuses --init-draft-expert-location with --ep-num-redundant-experts (the draft's plan is a
-#                          permutation; redundant experts would give the draft replicated slots it does not hold)
+#                          SHA-256>, after the target's items. Beside RECIPE_EP_REDUNDANT_EXPERTS it needs a TokenSpeed
+#                          whose draft placement keeps its own 128 slots while the target holds the redundant ones
+#                          ("a DSpark draft plan beside the target's redundant experts"); an older tree refuses
+#                          --init-draft-expert-location with --ep-num-redundant-experts at start
 #                          Any of them adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm
 #                          with a placement and DeepSeek V4 takes static only), all after --ep-size's value; refused
 #                          unless the recipe's --moe-backend is gluon_petit
@@ -1322,8 +1323,6 @@ recipe_apply_expert_placement_variant() {
   if [[ "${draft_plan}" != trivial ]]; then
     [[ "${draft_plan}" == *.pt && -f "${draft_plan}" ]] ||
       recipe_die "RECIPE_DRAFT_EXPERT_PLACEMENT=${draft_plan}: expected trivial or an existing .pt placement file (tokenspeed expert-placement --records <*.draft-expert-load.pt> --out)"
-    [[ "${redundant}" == off ]] ||
-      recipe_die "RECIPE_DRAFT_EXPERT_PLACEMENT=${draft_plan}: TokenSpeed refuses --init-draft-expert-location with --ep-num-redundant-experts (RECIPE_EP_REDUNDANT_EXPERTS=${redundant}): the draft's plan is a permutation of its routed experts"
     flags+=(--init-draft-expert-location "${draft_plan}")
     RECIPE_VARIANT_PLACEMENT+=("draft_expert_placement=sha256:$(sha256sum "${draft_plan}" | cut -d' ' -f1)")
   fi
