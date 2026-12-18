@@ -1,0 +1,12 @@
+{
+  "_doc": "Parts of a rocprofv3 kernel trace of the toolkit's tokenspeed/petit-layer/petit_layer.py --shared-expert fork|fork-join-main|fork-before-router|serial (Gluon Petit's MoE call beside DeepSeek V4.1 Flash's MXFP8 shared expert, then torch.add(routed, shared)): a step is one call from its fused MegaMoEStage12 launch; the shared expert's kernels (activation quantize, gate/up GEMM with its split-K reduce, SwiGLU, down GEMM) by symbol. kernel_components.py --trace CSV --launch-timeline '^MegaMoEStage1' --launch-timeline-mark '^MegaMoECombine' --launch-timeline-lanes gives the add's lane and graph segment against the combine's; with --router-standin, --anchor and --launch-timeline '^void at::native::bitonicSortKVInPlace' (the stand-in's last kernel) --launch-timeline-lanes give Petit's against the router's (r2-join, dsv41-mi355-dep8-token-time round 2).",
+  "classifier": "symbol",
+  "anchor": "^MegaMoEStage12$",
+  "parts": [
+    {"part": "shared expert", "kernel": "^gluon_quantize_fp8_group32|^gluon_mm_mxfp8|^gluon_silu_and_mul"},
+    {"part": "routed experts", "kernel": "^MegaMoE"},
+    {"part": "add", "kernel": "CUDAFunctor_add<c10::BFloat16>"}
+  ],
+  "rows": ["routed experts", "shared expert", "add", "other"],
+  "default": "other"
+}
