@@ -1218,6 +1218,9 @@ def test_shared_expert_arguments_and_labels():
     base = ["--ts-src", "/ts", "--out", "o.json", "--tokens", "1"]
     assert petit_layer.parse_args(base + ["--profile", "x"]).shared_expert == "none"
     assert petit_layer.parse_args(base + ["--profile", "dsv41_flash", "--shared-expert", "fork"]).shared_expert == "fork"
+    # the placed profile (384 experts on 416 slots) is the same target layer, so its shared expert is the model's
+    assert petit_layer.parse_args(base + ["--profile", "dsv41_flash_r32", "--shared-expert", "fork",
+                                          "--router-standin"]).shared_expert == "fork"
     for bad in (["--profile", "dsv41_flash", "--shared-expert", "x"],
                 ["--profile", "dsv41_flash_dspark", "--shared-expert", "fork"],  # the target's shared expert only
                 ["--profile", "dsv41_flash", "--shared-expert", "serial", "--post", "add"]):  # it adds itself

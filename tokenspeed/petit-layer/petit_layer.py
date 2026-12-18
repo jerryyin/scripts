@@ -620,7 +620,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (implies --router-standin); "
                          "serial = after the call on the same stream "
                          "(vLLM's placement). TokenSpeed's GatedMLP with the model's MXFP8 config, random weights "
-                         "per timed layer; dsv41_flash only, not with --post")
+                         "per timed layer; dsv41_flash and dsv41_flash_r32 (its placed form) only, not with --post")
     ap.add_argument("--hops", action="store_true",
                     help="per-hop trace (TokenSpeed TOKENSPEED_PETIT_TRACE=1, set by this flag): after the timed "
                          "replays, one traced replay between two clock pings; writes a hops section per result")
@@ -664,8 +664,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--shared-expert adds the shared expert itself: not with --post")
     if a.router_standin and a.shared_expert == "none":
         ap.error("--router-standin: only with a --shared-expert chain")
-    if a.shared_expert != "none" and a.profile != SHARED_EXPERT_PROFILE:
-        ap.error(f"--shared-expert: the shared expert's geometry is {SHARED_EXPERT_PROFILE}'s, not {a.profile}'s")
+    if a.shared_expert != "none" and a.profile not in SHARED_EXPERT_PROFILES:
+        ap.error(f"--shared-expert: the shared expert's geometry is {SHARED_EXPERT_PROFILE}'s (profiles "
+                 f"{', '.join(SHARED_EXPERT_PROFILES)}), not {a.profile}'s")
     if a.candidates is not None and a.candidates != "all":
         bad = [n for n in a.candidates.split(",") if n.count("/") != 1 or n.split("/")[0] not in GEOMETRIES
                or n.split("/")[1] not in STAGE1_TILES]
@@ -748,6 +749,10 @@ ROUTER_STANDIN = (384, 6)
 # DeepSeek V4.1 Flash's shared expert (config.json: moe_intermediate_size 2304, n_shared_experts 1, hidden_act
 # silu, swiglu_limit 10.0), dense TP1 under Petit's EP (DeepseekV4MoE builds it with mapping.dense).
 SHARED_EXPERT_PROFILE = "dsv41_flash"
+# Profiles whose layer is DeepSeek V4.1 Flash's target MoE, so the model's shared expert sits beside it:
+# dsv41_flash_r32 places the same 384 experts on 416 slots (32 redundant, the served --placement plans), hidden
+# 5120 and top-6 as dsv41_flash (the distributed test's _LOGICAL_PROFILE maps it to dsv41_flash).
+SHARED_EXPERT_PROFILES = (SHARED_EXPERT_PROFILE, "dsv41_flash_r32")
 SHARED_EXPERT_INTERMEDIATE = 2304
 SHARED_EXPERT_SWIGLU_LIMIT = 10.0
 # The checkpoint's FP8 quantization block (config.json quantization_config); v41_mxfp8_config turns it into the
