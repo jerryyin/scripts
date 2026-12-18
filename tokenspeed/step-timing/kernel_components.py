@@ -5609,11 +5609,14 @@ LAUNCH_OVERLAP_RULE = (
     "could not get a CU until OTHER left ends a few us after it). The race lead is the start of the OTHER launch on "
     "another lane whose start is nearest the launch's (within the reach, 2,000 us by default) minus the launch's start: "
     "at or below 0 OTHER started first. --launch-overlap-split REGEX splits the launches by whether their step holds a "
-    "kernel matching REGEX. --launch-overlap-split-wg REGEX splits them instead by the largest workgroup count among "
-    "their step's kernels matching REGEX ('wg N', 'wg -' when none): a GEMM whose grid follows the step's rows (e.g. "
-    "DeepSeek V4.1's wq_b, the step's largest gluon_mm_mxfp8_gfx950 grid) classes each step by its row range. "
-    "--launch-overlap-by-grid adds each launch's own workgroup count to its class ('own wg N'), so one symbol's "
-    "launches of several shapes (one GEMM kernel serving several projections) are read apart.")
+    "kernel matching REGEX.")
+# appended to LAUNCH_OVERLAP_RULE in a result that uses either flag, so a result without them keeps its rule text
+LAUNCH_OVERLAP_GRID_RULE = (
+    "--launch-overlap-split-wg REGEX splits them instead by the largest workgroup count among their step's kernels "
+    "matching REGEX ('wg N', 'wg -' when none): a GEMM whose grid follows the step's rows (e.g. DeepSeek V4.1's wq_b, "
+    "the step's largest gluon_mm_mxfp8_gfx950 grid) classes each step by its row range. --launch-overlap-by-grid adds "
+    "each launch's own workgroup count to its class ('own wg N'), so one symbol's launches of several shapes (one GEMM "
+    "kernel serving several projections) are read apart.")
 
 
 def _nearest_other_lead(idx, k, orx, reach_ns):
@@ -5718,7 +5721,9 @@ def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, wi
             per_rank={r: dict(launches=v[0], mean_us=v[1] / v[0], behind_share=v[2] / v[0])
                       for r, v in sorted(a["rank"].items())}))
     out = dict(rule=LAUNCH_OVERLAP_RULE, part=part, split=split_rx, steps=dict(steps), rows=rows, reach_us=reach_us)
-    if wrx is not None:   # only then: a result without --launch-overlap-split-wg stays the one it was
+    if wrx is not None or by_grid:   # only then: a result without either flag stays the one it was
+        out["rule"] = f"{LAUNCH_OVERLAP_RULE} {LAUNCH_OVERLAP_GRID_RULE}"
+    if wrx is not None:
         out["split"] = f"largest workgroups of {split_wg_rx}"
     if by_grid:
         out["split"] = (out["split"] + "; " if out["split"] else "") + "own workgroups"

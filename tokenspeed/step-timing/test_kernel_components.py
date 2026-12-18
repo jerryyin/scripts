@@ -683,6 +683,9 @@ def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tm
     sw = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^MegaMoE|^route$")
     assert [x["split"] for x in sw["rows"]] == ["wg 2"] and sw["rows"][0]["launches"] == 4
     assert sw["split"] == "largest workgroups of ^MegaMoE|^route$"
+    # the rule text names the new flags only in a result that uses one, so a result without them is unchanged
+    assert res["rule"] == kc.LAUNCH_OVERLAP_RULE and sp["rule"] == kc.LAUNCH_OVERLAP_RULE
+    assert sw["rule"] == f"{kc.LAUNCH_OVERLAP_RULE} {kc.LAUNCH_OVERLAP_GRID_RULE}"
     sn = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^route$")
     assert {x["split"]: x["launches"] for x in sn["rows"]} == {"wg 2": 2, "wg -": 2}
     with pytest.raises(ValueError):
@@ -690,6 +693,7 @@ def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tm
     sg = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^route$", by_grid=True)
     assert {x["split"]: x["launches"] for x in sg["rows"]} == {"wg 2 / own wg 2": 2, "wg - / own wg 2": 2}
     assert sg["split"] == "largest workgroups of ^route$; own workgroups"
+    assert sg["rule"].endswith(kc.LAUNCH_OVERLAP_GRID_RULE)
     assert [x["split"] for x in kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")],
                                                   by_grid=True)["rows"]] == ["own wg 2"]
     assert "| decode-only | `reduce` | - | 4 |" in "\n".join(kc.launch_overlap_markdown(res))
