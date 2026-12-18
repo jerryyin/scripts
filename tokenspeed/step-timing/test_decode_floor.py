@@ -669,3 +669,32 @@ def test_gemm_delta_verdict_counts_disjoint_repetitions_at_the_acting_rows(tmp_p
     with pytest.raises(SystemExit):
         df.main(["--gemm", "g=1024,4096,mxfp8", "--gemm-rows", "32", "--gemm-delta-verdict"])
     assert "--gemm-delta-verdict needs --gemm-delta" in capsys.readouterr().err
+
+
+def test_gemm_delta_verdict_names_an_acting_row_where_b_is_higher(tmp_path, capsys):
+    """DELTA_VERDICT_RULE on r2-preshuffle's case: one row of each verdict inside --gemm-delta-rows and a row above
+    them; the acting row where B is higher (600) is listed in JSON and markdown, the row outside (700, higher too) is
+    counted under 'all' only."""
+    rows = (300, 400, 600, 700)
+    us = {300: ((50.0, 51.0, 52.0), (40.0, 41.0, 42.0)), 400: ((50.0, 51.0, 52.0), (49.0, 51.5, 50.0)),
+          600: ((50.0, 51.0, 52.0), (53.0, 54.0, 55.0)), 700: ((50.0, 51.0, 52.0), (60.0, 61.0, 62.0))}
+    args = ["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", ",".join(map(str, rows)), "--gemm-delta", "old-new",
+            "--gemm-delta-verdict", "--gemm-delta-rows", "wo_b=257-650"]
+    for label, i in (("old", 0), ("new", 1)):
+        for rep in range(3):
+            cases = [{"id": f"s.gemm.mm/wo_b-n5120-k8192-mxfp8_{j}",
+                      "definition": {"parameters": {"M": m, "N": 5120, "K": 8192}},
+                      "result": {"samples_us": [us[m][i][rep]] * 3}} for j, m in enumerate(rows)]
+            path = tmp_path / f"{label}{rep}.json"
+            path.write_text(json.dumps({"cases": cases}))
+            args += ["--gemm-measured", f"{label}={path}"]
+    out = tmp_path / "v.json"
+    assert df.main(args + ["--out-json", str(out), "--markdown"]) == 0
+    res = json.loads(out.read_text())
+    assert {p["m"]: p["delta_verdict"] for p in res["points"]} == {
+        300: "lower", 400: "overlap", 600: "higher", 700: "higher"}
+    v = res["verdicts"]["gemms"]["wo_b"]
+    assert v["all"] == {"lower": 1, "overlap": 1, "higher": 2}
+    assert v["acting"] == {"lower": 1, "overlap": 1, "higher": 1} and v["acting_higher_rows"] == [600]
+    assert res["verdicts"]["acting"] == {"lower": 1, "overlap": 1, "higher": 1}
+    assert "| wo_b | 1 / 1 / 2 | 1 / 1 / 1 | 600 |" in capsys.readouterr().out
