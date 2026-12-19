@@ -1580,6 +1580,14 @@ def device_times(torch, replay, flush, samples: int) -> dict:
     return device_summary(profiled_kernels(torch, pairs), signatures, samples)
 
 
+def device_times_or_error(torch, replay, flush, samples: int) -> dict:
+    """device_times, or {"error": ...} when the profiler fails: the event timing of the case stands either way."""
+    try:
+        return device_times(torch, replay, flush, samples)
+    except Exception as error:  # noqa: BLE001 - a profiler failure never loses the case's event samples
+        return {"source": "torch.profiler kernel records (kineto)", "error": f"{type(error).__name__}: {error}"}
+
+
 def time_one(a, torch, dev, dist_timing):
     """One case of a, the one timing path of every subcommand: its call, --warmup eager calls, each after the L2
     flush; the reference check on one more call when the subcommand has one; then graph replays (eager calls with
@@ -1616,7 +1624,7 @@ def time_one(a, torch, dev, dist_timing):
                       "CUDA/HIP events")
     samples = dist_timing.time_calls(replay, a.samples, before=flush)
     if getattr(a, "device_time", "off") == "profiler":
-        checked["device"] = device_times(torch, replay, flush, a.samples)
+        checked["device"] = device_times_or_error(torch, replay, flush, a.samples)
     try:
         from importlib.metadata import version
         ak = version("amd_kernels")

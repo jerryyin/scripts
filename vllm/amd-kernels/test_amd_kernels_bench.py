@@ -613,3 +613,11 @@ def test_device_time_mode_records_device_beside_the_events(tmp_path, monkeypatch
     assert "device" not in json.loads(out.read_text()) and seen == [4, 4]
     with pytest.raises(SystemExit):
         bench.parse_args(["router", "--rows", "64", "--device-time", "rocprof"])
+    # a profiler that fails leaves the case's event samples and says why in "device"
+    def broken(torch, replay, flush, n):
+        raise RuntimeError("no kineto")
+    monkeypatch.setattr(bench, "device_times", broken)
+    assert bench.main(["router", "--rows", "64", "--part", "gemm", "--samples", "2", "--device-time", "profiler",
+                       "--out", str(out)]) == 0
+    r = json.loads(out.read_text())
+    assert r["device"]["error"] == "RuntimeError: no kineto" and r["p50_us"] == 1.0
