@@ -223,8 +223,8 @@ profiling/
   `.bss` variable is zero) and the default as a bool and a 32-bit integer, with the library's SHA-256; `--json` one
   object. Exit status 1 when a flag is absent from the table. Device settings may still act on the starting value;
   the runtime's own `AMD_LOG_LEVEL=3` log shows what it chose. Standard library only; a little-endian ELF64 x86-64
-  library. It answers which launch settings two engines' runtimes run with (r2-launch: `HIP_FORCE_DEV_KERNARG`
-  defaults to true in torch 2.13 / 2.15's `libamdhip64.so.7`), beside `numa_placement.py`'s host placement. Tests:
+  library. It answers which launch settings two engines' runtimes run with, beside `numa_placement.py`'s host
+  placement. Tests:
   `test_hip_flag_defaults.py` (a small library with CLR's table layout, built with the host's `cc`; skipped without
   one), including a run of the tool copied out of the checkout.
 
@@ -277,10 +277,9 @@ profiling/
 - `att_analyze.py` — parses the per-instruction stats CSV and reports the breakdown for the
   hot loop body. On gfx950 the decoder counts each executed `s_barrier` twice, so a loop's
   barriers carry twice the loop's hitcount and an exact match leaves them out:
-  `--barrier-hit-factor 2` counts them in the loop (`BARRIER_HIT_RULE`; dsv41-mi355-dep8-token-time
-  r2-mxfp8-att: 35.9 % of a Gluon GEMM's latency). The region is the hitcount with the largest hitcount x
-  instructions, which on two trees of one kernel can be the whole kernel on one and its K loop on the other
-  (r3-mixk): the choice is printed on stderr (with the first instruction's hitcount, and a warning when the whole
+  `--barrier-hit-factor 2` counts them in the loop (`BARRIER_HIT_RULE`). The region is the hitcount with the largest hitcount x
+  instructions, which on two trees of one kernel can be the whole kernel on one and its K loop on the other:
+  the choice is printed on stderr (with the first instruction's hitcount, and a warning when the whole
   kernel was chosen beside a loop), and `--loop-region loop|kernel` pins the kind of region (`LOOP_REGION_RULE`;
   `--loop-hitcount H` pins the number; `--json-out` records it as `loop_selection`). Global-to-LDS copies (gfx950's
   `buffer_load_* ... lds` and `global_load_lds_*`, gfx1250's `global_load_async_to_lds_*`) are the
@@ -307,16 +306,12 @@ profiling/
   longer than `--burst-gap` cycles (default 200), each burst's composition by load class (width, `+lds`
   for a global-to-LDS copy: `VMEM_CLASS_RULE`), its span, cycles per issue and the cycles its waves waited
   to issue (the decoder's stall column), grouped by composition (`VMEM_BURST_RULE`; `vmem_bursts` in
-  `--json-out`). dsv41-mi355-dep8-token-time r3-mxfp8: a 128x128x128 MXFP8 tile's 40-issue bursts (32
-  value copies and 8 per-K-tile scale copies, 64 lines each) waited 2,634 cycles a burst to issue against
-  aiter's 16-issue bursts' 14-72. `--waitcnt-counters` splits the loop's `s_waitcnt` time by the counters
+  `--json-out`). `--waitcnt-counters` splits the loop's `s_waitcnt` time by the counters
   each wait names (`vmcnt`, `lgkmcnt`, `vmcnt+lgkmcnt`; `WAITCNT_COUNTER_RULE`; `waitcnt_counters` in
   `--json-out`). `--mfma-regions` splits each kernel's executed instructions in address order into the
   prologue (before its first MFMA), the body (first to last MFMA) and the epilogue (after its last MFMA), each
   region's cycles a wave by category (waves: the entry instruction's hitcount; `MFMA_REGION_RULE`;
-  `mfma_regions` in `--json-out`), so a looped K walk and a fully unrolled one compare per wave.
-  dsv41-mi355-dep8-token-time r3-mixgemm: TokenSpeed's 256x256 MXFP8 tile at wo_b 22,408 rows ran 11,973 /
-  165,384 / 11,856 cycles a wave against aiter's 6,116 / 150,763 / 7,626. Rule format in the module
+  `mfma_regions` in `--json-out`), so a looped K walk and a fully unrolled one compare per wave. Rule format in the module
   docstring. Also the **shared opcode taxonomy**: `am/parse_am_itrace.py` and
   `am/compare_att_itrace.py` import it rather than restating it, and record its SHA-256, so
   a simulator-vs-hardware comparison cannot be measuring two different bucketings.
