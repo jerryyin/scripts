@@ -2123,6 +2123,34 @@ def test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_to
         assert json.loads(only.stdout)["chunk_detail"]["requests"] == 1
 
 
+def test_itl_budget_hold_replay_on_the_cli() -> None:
+    """--timeline --carried-view --hold-replay (HOLD_REPLAY_RULE) through itl-budget on the itl-budget fixture: its 2
+    Mix intervals (Mix passes of 1.0 and 0.6 s, then 4 decode-only passes of 0.1 s) at count floor 4 are replayed as
+    recorded; a hold of 0 ms at floor 4 is the count gate (no change); a hold of 1,450 ms opens after 6 and 10
+    decode-only passes (1.0 + 5 x 0.1 and 0.6 + 9 x 0.1 = 1.5 s read at the gather), each interval 1.6 s, and its
+    change splits exactly into its three terms. Refused without --carried-view, --hold-mix-slope or --acceptance."""
+    with tempfile.TemporaryDirectory() as d:
+        log, _, t = _itl_budget_fixture(Path(d))
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{T},{t[18]}",
+               "--acceptance", "3.5", "--timeline", "--carried-view", "--hold-floor", "4", "--hold-mix-slope", "100",
+               "--hold-replay", "h0=0", "--hold-replay", "h1450=1450"]
+        out = json.loads(subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True).stdout)
+        (hr,) = out["timeline"]["summary"]["carried_view"]["hold_replay"]
+        assert hr["left_out"] == {"stall": 0, "no_decode": 0}
+        assert hr["count"]["intervals"] == 2 and hr["count"]["decode_only_between"] == 4.0
+        h0, h1450 = hr["holds"]
+        assert h0["d_ms_per_token"] == 0.0 and h0["decode_only_between"] == 4.0
+        assert h1450["decode_only_between"] == 8.0 and h1450["floor"] == 4
+        assert abs(h1450["seconds_between"]["mean"] - 1.6) < 1e-5
+        assert abs(sum(h1450["d_parts"].values()) - h1450["d_ms_per_token"]) < 1e-9
+        text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        assert "time-held gate (HOLD_REPLAY_RULE)" in text and "| h1450 (hold 1450 ms, floor 4) | 2 | 8.00 |" in text
+        for drop in ("--carried-view", "--hold-mix-slope", "--acceptance"):
+            i = cmd.index(drop)
+            bad = subprocess.run(cmd[:i] + cmd[i + (1 if drop == "--carried-view" else 2):], capture_output=True,
+                                 text=True)
+            assert bad.returncode == 2 and "--hold-replay needs --carried-view" in bad.stderr, (drop, bad.stderr)
+
 def test_chunk_split_splits_a_pooled_itl_difference_exactly() -> None:
     """this run: 90 short gaps of 40 ms and 10 long of 600 over 350 tokens; ref: 95 short of 30 and 5 long of 500
     over 350 tokens: the four substituted terms sum to the difference, the tokens-a-chunk term is 0 at equal tokens,

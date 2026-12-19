@@ -343,6 +343,90 @@ class CarriedViewTest(unittest.TestCase):
         self.assertEqual(c2["difference_fit"]["n"], 2)
 
 
+class HoldReplayTest(unittest.TestCase):
+    def test_intervals_replayed_under_a_time_held_gate(self) -> None:
+        """hold_replay on hand-made passes: interval A (a 500 ms extend pass, 4 decode-only passes of 50 ms at 100 rows,
+        the next extend pass with 1,000 tokens at 100 rows, S 0.7 s) and B (4 of 100 ms at 200 rows, 2,000 tokens at
+        200 rows, S 0.9 s), then one interval with a 5,000 ms stall and two back-to-back extend passes (left out).
+        Count gate (floor 4): both as recorded. Held 800 ms, floor 4: A's gathers read 500, 550, ..., 800 ms at its
+        7th decode-only pass (3 more at its mean), S' 0.85 s, 1,000 x 850 / 700 tokens; B reads 800 ms at its 4th
+        and stays. Held 650 ms, floor 1: A stays at 4 (650 ms), B opens after 3 (700 ms), S' 0.8 s, 2,000 x 8 / 9."""
+        ps, t = [], 0.0
+
+        def add(kind, ms, T=0, R=0):
+            nonlocal t
+            ps.append({"kind": kind, "ms": ms, "t0": t, "T": T, "Tmax": T, "R": R, "Rmax": R, "n": 1})
+            t += ms / 1e3
+        add("extend", 500.0, 500, 100)
+        for _ in range(4):
+            add("decode-only", 50.0, R=100)
+        add("extend", 500.0, 1000, 100)
+        for _ in range(4):
+            add("decode-only", 100.0, R=200)
+        add("extend", 500.0, 2000, 200)
+        add("decode-only", 5000.0, R=200)
+        add("extend", 500.0, 2000, 200)
+        add("extend", 500.0, 2000, 200)
+        hold = {"holds": [("h800", 800.0, None), ("h650", 650.0, 1)], "floor": 4, "mix_slope_ms": 0.001,
+                "acceptance": 2.0}
+        hr = batch_log.carried_view(ps, 10.0, fit_max_ms=1000.0, hold=hold)["hold_replay"]
+        self.assertEqual(hr["left_out"], {"stall": 1, "no_decode": 1})
+        c = hr["count"]
+        self.assertEqual(c["intervals"], 2)
+        self.assertAlmostEqual(c["decode_only_between"], 4.0)
+        self.assertAlmostEqual(c["seconds_between"]["mean"], 0.8)
+        self.assertAlmostEqual(c["tokens_plain_mean"], 1500.0)
+        self.assertAlmostEqual(c["tokens_row_weighted"], (1000 * 100 + 2000 * 200) / 300)
+        self.assertAlmostEqual(c["extend_share_of_rows"], 300 / 1500)
+        p0 = (4 * 50 * 100 + 4 * 100 * 200 + 500 * 100 + 500 * 200) / (2.0 * 1500)
+        self.assertAlmostEqual(c["ms_per_token"], p0)
+        self.assertAlmostEqual(c["prompt_wait_s"], (0.7 ** 2 + 0.9 ** 2) / (2 * 1.6))
+        h800, h650 = hr["holds"]
+        self.assertEqual((h800["floor"], h650["floor"]), (4, 1))
+        self.assertAlmostEqual(h800["decode_only_between"], (7 + 4) / 2)
+        self.assertAlmostEqual(h800["seconds_between"]["mean"], (0.85 + 0.9) / 2)
+        ta = 1000 * 850 / 700
+        self.assertAlmostEqual(h800["tokens_plain_mean"], (ta + 2000) / 2)
+        p800 = (7 * 50 * 100 + 4 * 100 * 200 + (500 + 0.001 * (ta - 1000)) * 100 + 500 * 200) / (2.0 * 1800)
+        self.assertAlmostEqual(h800["ms_per_token"], p800)
+        self.assertAlmostEqual(h800["d_ms_per_token"], p800 - p0)
+        self.assertAlmostEqual(h650["decode_only_between"], (4 + 3) / 2)
+        tb = 2000 * 800 / 900
+        self.assertAlmostEqual(h650["tokens_row_weighted"], (1000 * 100 + tb * 200) / 300)
+        p650 = (4 * 50 * 100 + 3 * 100 * 200 + 500 * 100 + (500 + 0.001 * (tb - 2000)) * 200) / (2.0 * 1300)
+        self.assertAlmostEqual(h650["ms_per_token"], p650)
+        # the change splits exactly into the extend share of rows, the decode-only and the extend pass
+        for h in (h800, h650):
+            self.assertAlmostEqual(sum(h["d_parts"].values()), h["d_ms_per_token"])
+        # the count gate at 5 rounds: A 0.75 s, B 1.0 s; h800's mean 0.875 s is the count at 5's, so its reference is
+        # the count at 5's ms a token
+        self.assertEqual([c["floor"] for c in hr["count_by_floor"]], list(range(4, 11)))
+        self.assertAlmostEqual(hr["count_by_floor"][1]["seconds_mean"], 0.875)
+        c5 = (5 * 50 * 100 + 5 * 100 * 200 + (500 + 0.001 * (1000 * 750 / 700 - 1000)) * 100
+              + (500 + 0.001 * (2000 * 1000 / 900 - 2000)) * 200) / (2.0 * 1800)
+        self.assertAlmostEqual(hr["count_by_floor"][1]["ms_per_token"], c5)
+        self.assertAlmostEqual(h800["count_at_same_interval_ms_per_token"], c5)
+        self.assertAlmostEqual(h800["d_vs_count_at_same_interval"], p800 - c5)
+        # match: the smallest hold whose mean interval reaches the count's 0.8 s; floor 1 steps from 0.775 s (A at
+        # 5 passes, B at 3, holds to 700 ms) to 0.85 s (A at 6, B at 4) just above 700 ms
+        m = batch_log.hold_replay(ps, [("m", "match", 1)], floor=4, mix_slope_ms=0.001, acceptance=2.0,
+                                  fit_max_ms=1000.0)["holds"][0]
+        self.assertTrue(700.0 < m["hold_ms"] <= 700.02, m["hold_ms"])
+        self.assertAlmostEqual(m["seconds_between"]["mean"], 0.85)
+        # the cap holds the carried tokens: 1,100 summed tokens caps B always and A once held
+        capped = batch_log.hold_replay(ps, [("h800", 800.0, None)], floor=4, mix_slope_ms=0.001, acceptance=2.0,
+                                       cap=1100, fit_max_ms=1000.0)
+        self.assertEqual((capped["count"]["capped"], capped["holds"][0]["capped"]), (1, 2))
+        self.assertAlmostEqual(capped["holds"][0]["tokens_plain_mean"], 1100.0)
+        self.assertIn("hold 800 ms, floor 4", batch_log.render_hold_replay(hr, "t"))
+        # a list of holds (one per extend slope) gives a list of replays
+        two = batch_log.carried_view(ps, 10.0, fit_max_ms=1000.0, hold=[hold, dict(hold, mix_slope_ms=0.002)])
+        self.assertEqual([x["mix_slope_ms"] for x in two["hold_replay"]], [0.001, 0.002])
+        self.assertAlmostEqual(two["hold_replay"][0]["holds"][0]["ms_per_token"], p800)
+        with self.assertRaises(ValueError):
+            batch_log.hold_replay(ps, [], mix_slope_ms=None, acceptance=2.0)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--write-fixture"]:
         FIXTURE.write_text(build_fixture())

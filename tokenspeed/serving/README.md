@@ -359,8 +359,17 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   with their covariance with the rows and with the seconds since the previous extend pass, and the extend passes
   binned by the largest rank's and the summed prompt tokens and by rows; `batch_log.py carried-compare --a JSON...
   --b JSON... [--fit-from LO] [--show]` sets two engines' hours side by side per bin with the run-to-run sd, the
-  excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). Tests
-  `test_dp_steps_carried_view`, `CarriedViewTest` (`test_vllm_steps.py`).
+  excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). With `--carried-view`,
+  `--hold-replay LABEL=MS[@FLOOR]` (repeatable; `--hold-mix-slope US[,US...] --acceptance K [--hold-floor 14] [--hold-cap
+  262144]`) replays the recorded Mix intervals under TokenSpeed's prefill-delay gate held in time
+  (`--prefill-hold-ms`) against the count gate (`hold_replay`, `HOLD_REPLAY_RULE`, first order: each interval's
+  passes and arrival rate held): decode-only passes an interval, the seconds between Mix passes and their covariance
+  with the rows, the Mix prompt tokens plain and row-weighted, the Mix share of rows, the row-weighted pass lengths,
+  the prompt's mean wait and the pooled ms per output token with its change, split exactly into the Mix share of
+  rows, the decode-only and the Mix pass, and against the count gate at the same mean interval (the counts F to F + 6
+  interpolated); `MS` `match` replays the hold whose mean interval is the count gate's. Tests
+  `test_dp_steps_carried_view`, `CarriedViewTest`, `HoldReplayTest` (`test_vllm_steps.py`),
+  `test_itl_budget_hold_replay_on_the_cli` (`test_batch_log.py`).
   Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
   `test_chunk_split_splits_a_pooled_itl_difference_exactly`, `test_chunk_split_repeatable_with_its_mean_and_split_mean`,
   `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`.
