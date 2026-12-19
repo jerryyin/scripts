@@ -298,3 +298,8 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=296
     --reps 5 --hops --out hops-dp4-b1.json
 python3 petit_layer.py --hop-table hops-dp4-b1.json
 ```
+
+`--shared-expert` under `TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1` (a TokenSpeed with the switch): the shared expert's
+MXFP8 weights are preshuffled in place after loading, as the model's `post_load_weights` leaves every projection
+(`preshuffle_shared_expert`), so its GEMMs run the kernels that read the preshuffled weight; unset or `0` they stay
+row-major (the switch's default preshuffles only the FP8 wo_a, which the shared expert has not).

@@ -1631,3 +1631,20 @@ def test_rows_carry_the_shared_output_digest():
     assert petit_layer.record_rows(record(["bb", "aa"]))[0]["shared_out_sha256"] != row["shared_out_sha256"]
     assert petit_layer.record_rows(record(["aa", None]))[0]["shared_out_sha256"] == ""
     assert "shared_out_sha256" in petit_layer.ROW_FIELDS
+
+
+def test_preshuffle_shared_expert_follows_the_model_switch(monkeypatch) -> None:
+    # Stand-ins for TokenSpeed's switch and the model's hook: the shared expert is preshuffled only under
+    # TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all"), as the model's post_load_weights leaves its projections.
+    import types
+    calls = []
+    model = types.ModuleType("tokenspeed.runtime.models.deepseek_v41")
+    model._preshuffle_mxfp8_weights = lambda mlp, every_projection: calls.append((mlp, every_projection))
+    gemm = types.ModuleType("tokenspeed_kernel.ops.gemm")
+    mode = {"value": "wo_a"}
+    gemm.dsv41_mxfp8_preshuffle_mode = lambda: mode["value"]
+    monkeypatch.setitem(sys.modules, "tokenspeed.runtime.models.deepseek_v41", model)
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.ops.gemm", gemm)
+    assert not petit_layer.preshuffle_shared_expert("mlp") and calls == []
+    mode["value"] = "all"
+    assert petit_layer.preshuffle_shared_expert("mlp") and calls == [("mlp", True)]

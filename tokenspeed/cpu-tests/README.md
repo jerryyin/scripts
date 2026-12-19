@@ -263,6 +263,16 @@ board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py compile
     --kernel dsv41_dense_prefill --rows 512 --width 128 --kv-rows 2097152 --asm-out dense-prefill-2gib.s
 ```
 
+`compile_check.py compile --kernel mxfp8_large --b-preshuffled` lists the four-wave 128x256 tile on the preshuffled
+weight (`gemm/mxfp8/psh_tile.py`, `launch=gluon_mm_mxfp8_psh_gfx950` in the output line) where a tree selects it for
+the row count (`mm._PSH_TILE_ROWS`); elsewhere the large-tile kernel as before.
+
+`compile_check.py flydsl-meta ARTIFACT.pkl ... [--json]` prints the resources of kernels aiter JIT-compiled with
+FlyDSL (vLLM's dense MXFP8 GEMMs) from their cache entries (`<HOME>/flydsl-runtime/<entry>/<hash>.pkl`, e.g. under
+`bench-lease.py`'s `home-vllm`): kernel name, VGPRs, AGPRs, SGPRs, spills, scratch and LDS bytes, waves a workgroup,
+waves a SIMD its VGPRs allow (512 a SIMD lane) and workgroups a CU (VGPRs and 160 KiB of LDS). It reads the
+pickle's compressed IR with `pickletools`, loading no FlyDSL class, so it runs without the image's Python.
+
 `compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]` is generic
 too: for any AMDGCN listing with `.loc` lines (e.g. one `CPU_TESTS_ASM_DIR` wrote) it prints the kernel's
 resources (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD,

@@ -811,10 +811,28 @@ def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int 
                     raise RuntimeError(f"--shared-expert: {scales.dtype} scales, expected E8M0 bytes")
                 scales.view(torch.uint8).fill_(SHARED_EXPERT_SCALE_BYTE)
                 linear.quant_method.process_weights_after_loading(linear)
+            preshuffle_shared_expert(mlp)
             mlps.append(mlp)
     finally:
         torch.set_default_dtype(default)
     return mlps
+
+
+def preshuffle_shared_expert(mlp) -> bool:
+    """TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all"): the shared expert's MXFP8 weights in the (16, 16)-preshuffled
+    layout in place, as the model's post_load_weights hook leaves every projection (deepseek_v41.py
+    _preshuffle_mxfp8_weights, every_projection=True), so mm runs the kernels that read it. A TokenSpeed without
+    the switch, or the switch unset or "0" (the FP8 wo_a only, which the shared expert has not): nothing.
+    Returns whether the weights were preshuffled."""
+    try:
+        from tokenspeed.runtime.models.deepseek_v41 import _preshuffle_mxfp8_weights
+        from tokenspeed_kernel.ops.gemm import dsv41_mxfp8_preshuffle_mode
+    except ImportError:
+        return False
+    if dsv41_mxfp8_preshuffle_mode() != "all":
+        return False
+    _preshuffle_mxfp8_weights(mlp, every_projection=True)
+    return True
 
 
 def router_standin(hidden: int, device, seed: int = 0):

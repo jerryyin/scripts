@@ -1308,3 +1308,23 @@ def test_router_splitk_gemm_and_partials_topk_compile_on_the_tree_given(tmp_path
     assert plain.returncode == 0 and split.returncode == 0, split.stderr[-2000:]
     assert " splits=4 route_remap=8 " in split.stdout and " splits=" not in plain.stdout
     assert len(pcc.instructions((tmp_path / "s.s").read_text())) > len(pcc.instructions((tmp_path / "p.s").read_text()))
+
+
+def test_flydsl_meta_reads_the_cached_kernels_resources(tmp_path, capsys):
+    # A FlyDSL JIT cache entry: a pickled object whose zlib-compressed IR holds the kernel metadata (here a plain
+    # dict stands in for flydsl's CompiledArtifact; only its bytes are read).
+    import pickle
+    import zlib
+    ir = ('gpu.binary @kernels [#gpu.object<#rocdl.target<chip = "gfx950">, kernels = <[#gpu.kernel_metadata<'
+          '"flydsl_mxpsh_128x256x128_X", !llvm.func<void (i64)>, metadata = {agpr_count = 0 : i64, '
+          'group_segment_fixed_size = 46080 : i64, max_flat_workgroup_size = 256 : i64, '
+          'private_segment_fixed_size = 0 : i64, sgpr_count = 55 : i64, sgpr_spill_count = 0 : i64, '
+          'vgpr_count = 254 : i64, vgpr_spill_count = 0 : i64, wavefront_size = 64 : i64}>]>]')
+    art = tmp_path / "a.pkl"
+    art.write_bytes(pickle.dumps({"ir_zlib": zlib.compress(ir.encode()), "entry": "launch_gemm"}))
+    (k,) = pcc.flydsl_meta(art)
+    assert k["kernel"] == "flydsl_mxpsh_128x256x128_X"
+    assert (k["vgprs"], k["sgprs"], k["lds_bytes"], k["waves"]) == (254, 55, 46080, 4)
+    assert k["occupancy_waves_per_simd"] == 2 and k["workgroups_per_cu"] == 2
+    assert pcc.main(["flydsl-meta", str(art)]) == 0
+    assert "workgroups_per_cu=2" in capsys.readouterr().out

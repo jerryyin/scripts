@@ -55,6 +55,9 @@ resources and instruction mix per source region.
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
+  compile_check.py flydsl-meta ARTIFACT.pkl ... [--json]   (the resources of FlyDSL kernels aiter JIT-compiled: the
+                                                kernel metadata in each cached CompiledArtifact's IR, no GPU, no
+                                                FlyDSL import)
 
 compile: a stub Triton driver answers JITFunction.run's target queries (hip / gfx950 / wave 64) and the kernel's
 warmup() compiles one specialization; prints compile time, VGPRs, LDS bytes and the instruction count, and
@@ -820,6 +823,15 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
         b_s = cpu((n, k // 32), torch.uint8)
     names = ("gluon_mm_mxfp8_gfx950", "gluon_mm_mxfp8_reduce_gfx950")
     saved = {name: getattr(mm, name) for name in names}
+    # A tree with the four-wave 128x256 preshuffled tile (psh_tile.py) launches it from its own module where
+    # mm selects it (a preshuffled weight at _PSH_TILE_ROWS): compiled the same way, listed instead of the
+    # 256x256 kernel.
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import psh_tile
+    except ImportError:
+        psh_tile = None
+    psh_name = "gluon_mm_mxfp8_psh_gfx950"
+    psh_saved = getattr(psh_tile, psh_name, None)
     saved_scratch = mm.growing_stream_scratch
     table = getattr(mm, "_NATIVE_TUNED_CONFIGS", None)
     missing = object()
@@ -828,6 +840,8 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
         table[(n, k)] = ((m, m, mm._NativeLaunchConfig(*config)),)
     for name in names:
         setattr(mm, name, _WarmupLaunch(saved[name], compiled, name))
+    if psh_saved is not None:
+        setattr(psh_tile, psh_name, _WarmupLaunch(psh_saved, compiled, psh_name))
     mm.growing_stream_scratch = lambda key, numel, dtype, device: torch.empty((numel,), dtype=dtype)
     t0 = time.time()
     try:
@@ -842,12 +856,23 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
     finally:
         for name in names:
             setattr(mm, name, saved[name])
+        if psh_saved is not None:
+            setattr(psh_tile, psh_name, psh_saved)
         mm.growing_stream_scratch = saved_scratch
         if config:
             if saved_entry is missing:
                 table.pop((n, k), None)
             else:
                 table[(n, k)] = saved_entry
+    if psh_name in compiled:
+        k_, grid, kw = compiled[psh_name]
+        asm, info = _listing_info(k_)
+        mfma = {i.split()[0] for i in instructions(asm) if i.startswith("v_mfma")}
+        return asm, {"kernel": "mxfp8_large", "mnk": f"{m},{n},{k}", "b_preshuffled": bool(kw.get("B_PRESHUFFLED", True)), "launch": psh_name,
+                     "config": f"{kw['BLOCK_M']},{kw['BLOCK_N']},1", "waves": "1x4",
+                     "buffers": kw["NUM_BUFFERS"], "group_size_m": kw["GROUP_SIZE_M"], "grid": grid[0],
+                     "reduce": False, "compile_s": round(time.time() - t0, 1), **info,
+                     "mfma_op": ",".join(sorted(mfma))}
     k_, grid, kw = compiled["gluon_mm_mxfp8_gfx950"]
     asm, info = _listing_info(k_)
     mfma = {i.split()[0] for i in instructions(asm) if i.startswith("v_mfma")}
@@ -1290,6 +1315,46 @@ def facts(asm: str, regions: list[tuple[str, str]] = (), inherit: str = r"standa
             "regions": {name: _mix(ops) for name, ops in by_region.items()}}
 
 
+GFX950_LDS_BYTES = 160 * 1024
+GFX950_VGPRS_A_SIMD_LANE = 512
+
+
+def flydsl_meta(path: Path) -> list[dict]:
+    """The kernels of one FlyDSL JIT cache entry (``<cache>/flydsl-runtime/<entry>/<hash>.pkl``, a pickled
+    ``CompiledArtifact``): its zlib-compressed IR holds each kernel's ``gpu.kernel_metadata`` (name, VGPRs, AGPRs,
+    SGPRs, spills, LDS and workgroup size). Read with pickletools (no class is loaded); per kernel, the waves a
+    workgroup and the workgroups a CU its VGPRs (512 a SIMD lane, waves spread over 4 SIMDs) and LDS (160 KiB) allow."""
+    import io
+    import pickletools
+    import zlib
+    out = []
+    for op, arg, _ in pickletools.genops(io.BytesIO(path.read_bytes())):
+        if not (isinstance(arg, bytes) and arg[:2] in (b"x\x9c", b"x\x01", b"x\xda")):
+            continue
+        try:
+            ir = zlib.decompress(arg).decode("utf-8", "replace")
+        except zlib.error:
+            continue
+        for m in re.finditer(r'#gpu\.kernel_metadata<"([^"]+)".*?metadata = \{([^}]*)\}', ir, re.S):
+            fields = dict(re.findall(r"(\w+) = (\d+) : i64", m.group(2)))
+            vgprs = int(fields.get("vgpr_count", 0)) + int(fields.get("agpr_count", 0))
+            lds = int(fields.get("group_segment_fixed_size", 0))
+            threads = int(fields.get("max_flat_workgroup_size", 0))
+            waves = -(-threads // 64)
+            waves_per_simd = GFX950_VGPRS_A_SIMD_LANE // vgprs if vgprs else None
+            by_vgprs = (waves_per_simd * 4 // waves) if waves and waves_per_simd else None
+            by_lds = GFX950_LDS_BYTES // lds if lds else None
+            out.append({"kernel": m.group(1), "vgprs": int(fields.get("vgpr_count", 0)),
+                        "agprs": int(fields.get("agpr_count", 0)), "sgprs": int(fields.get("sgpr_count", 0)),
+                        "vgpr_spill": int(fields.get("vgpr_spill_count", 0)),
+                        "sgpr_spill": int(fields.get("sgpr_spill_count", 0)),
+                        "scratch_bytes": int(fields.get("private_segment_fixed_size", 0)), "lds_bytes": lds,
+                        "waves": waves, "occupancy_waves_per_simd": waves_per_simd,
+                        "workgroups_per_cu": min(x for x in (by_vgprs, by_lds) if x is not None)
+                        if (by_vgprs or by_lds) else None})
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1412,7 +1477,19 @@ def main(argv=None) -> int:
                    help="source files whose .loc keeps the current region")
     f.add_argument("--loops", action="store_true", help="also each innermost loop's mix (LOOP_RULE)")
     f.add_argument("--json", action="store_true", help="one JSON object instead of text lines")
+    fm = sub.add_parser("flydsl-meta")
+    fm.add_argument("artifacts", nargs="+", type=Path)
+    fm.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "flydsl-meta":
+        rows = [{"artifact": str(p), **k} for p in a.artifacts for k in flydsl_meta(p)]
+        if a.json:
+            import json
+            print(json.dumps(rows, indent=1))
+        else:
+            for r in rows:
+                print(" ".join(f"{k}={v}" for k, v in r.items()))
+        return 0 if rows else 1
     if a.cmd == "facts":
         regions = []
         for spec in a.region:
