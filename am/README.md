@@ -8,7 +8,7 @@ functional model used for correctness work.
 am/
 ├── README.md                      # this file
 ├── run_on_model.sh                # the canonical launcher: `--backend am|ffm`
-├── test_run_on_model_profiles.py  # pytest: profile/topology resolution, no simulator needed
+├── test_run_on_model_profiles.py  # pytest: profile/topology resolution (skips without /am-ffm or /ffm)
 ├── ffm_teardown.py                # pytest plugin working around the FFM exit hang
 ├── parse_am_itrace.py             # AM itrace -> per-opcode-class cycle attribution (JSON)
 └── compare_att_itrace.py          # put that attribution beside hardware ATT's, per category
@@ -103,4 +103,6 @@ cd am && python3 -m pytest test_run_on_model_profiles.py -q
 ```
 
 These tests read the AM package's environment files and version metadata from
-`/am-ffm` or `/ffm`; they execute no simulator workloads.
+`/am-ffm` or `/ffm`; they execute no simulator workloads. Without the AM package (`/am-ffm`) the profile
+tests skip, and without either package the FFM refusal test skips too (`run_on_model.sh` exits before reading
+its options when it finds neither); one test checks the skips follow the runner's detection.
