@@ -160,10 +160,20 @@ times at a stated decode shape; the image ships the package without its benchmar
       "check" holds each output's max abs error and min per-row cosine (the contract's tolerance: cosine >=
       0.99999) and the MXFP8 codes' dequantized error against the reference's. The layout (mhc_layout) holds the
       seam's fused HBM bytes. Several --rows and --path run in one process (rows outer), --out a JSON list.
-  common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
+  common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--device-time off|profiler] [--cache-dir DIR]
+          [--out FILE]
       --flush-mib: the L2 flush before every timed call is 512 MiB by default, while TokenSpeed's benchmark timer
       (tokenspeed_kernel.benchmark) flushes 256 MiB. A comparison with TokenSpeed's kernels passes --flush-mib 256
       (TokenSpeed's size); the default stays 512, which earlier recipes name.
+      --device-time profiler (default off): after the event-timed replays, --samples more replays (each after the
+      same flush) run under torch.profiler (kineto: the GPU's own kernel records, ROCm's tracer under HIP), and the
+      result's "device" holds each kernel's device duration beside the event timing (DEVICE_TIME_RULE): the flush's
+      kernels are found by profiling one flush alone first (name and grid) and split the profiled timeline into one
+      replay a flush; a replay's "kernel_sum" is the sum of its kernels' durations (no launch or graph gaps),
+      "span" its first kernel's start to its last kernel's end, and "kernels" each kernel name's launches a
+      replay and p50 / min / max duration over every launch. Graph-replay events time a launch's gaps and the
+      replay's own overhead too (about 4 us hid a router GEMM's difference, r3-router): a kernel under about 20 us
+      is compared by "device". "device" holds "error" instead when a replay count does not match.
 
 Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
 flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router, mhc unless --no-check) one more
@@ -484,6 +494,76 @@ def mhc_layout(rows: int, quant: bool) -> dict:
             "fused_bytes": streams + row + streams + row + quant_bytes + weight + gates}
 
 
+# ------------------------------------------------------------------------------- device time (no GPU to summarize)
+
+DEVICE_TIME_MODES = ("off", "profiler")
+DEVICE_TIME_RULE = ("one profiled replay a flush: the flush's kernels (name and grid, from one flush profiled "
+                    "alone) split the kernel records; kernel_sum = the sum of a replay's kernel durations, span = "
+                    "its first start to its last end; p50 the sample at rank n // 2")
+
+
+def stats_us(values: list) -> dict:
+    """p50 (the sample at rank n // 2, as dist_timing.samples_us), min, max and every value, in us."""
+    if not values:
+        raise ValueError("no values")
+    srt = sorted(values)
+    return {"p50_us": srt[len(srt) // 2], "min_us": srt[0], "max_us": srt[-1], "samples_us": list(values)}
+
+
+def trace_kernels(trace) -> list:
+    """The GPU kernel records of a Chrome trace (torch.profiler's export_chrome_trace: a dict with "traceEvents" or
+    the event list itself): events of category "kernel" (any case) with a duration, as {"name", "ts", "dur" (us),
+    "grid" (args.grid as a tuple, else None)}, sorted by start."""
+    events = trace.get("traceEvents", []) if isinstance(trace, dict) else trace
+    out = []
+    for ev in events:
+        if str(ev.get("cat", "")).lower() != "kernel" or ev.get("ph") not in (None, "X") or "dur" not in ev:
+            continue
+        grid = (ev.get("args") or {}).get("grid")
+        out.append({"name": ev.get("name", ""), "ts": float(ev["ts"]), "dur": float(ev["dur"]),
+                    "grid": tuple(grid) if isinstance(grid, (list, tuple)) else None})
+    return sorted(out, key=lambda k: k["ts"])
+
+
+def kernel_signature(kernel: dict) -> tuple:
+    return kernel["name"], kernel["grid"]
+
+
+def device_summary(kernels: list, flush_signatures, samples: int) -> dict:
+    """DEVICE_TIME_RULE over one profile of `samples` (flush, replay) pairs: kernels (trace_kernels, sorted) whose
+    signature is a flush's start a replay, the kernels after it up to the next flush are that replay's (any before
+    the first flush are dropped and counted). "error" instead of the timings when no flush signature is known, the
+    flushes found are not `samples`, or a replay has no kernel."""
+    flush_signatures = set(flush_signatures)
+    result = {"source": "torch.profiler kernel records (kineto)", "rule": DEVICE_TIME_RULE, "samples": samples,
+              "flush_kernels": sorted({name for name, _ in flush_signatures})}
+    if not flush_signatures:
+        return {**result, "error": "no flush kernel found in the flush's own profile"}
+    replays, before = [], 0
+    for k in kernels:
+        if kernel_signature(k) in flush_signatures:
+            replays.append([])
+        elif replays:
+            replays[-1].append(k)
+        else:
+            before += 1
+    result["kernels_before_first_flush"] = before
+    if len(replays) != samples or any(not r for r in replays):
+        return {**result, "error": f"{len(replays)} flushes found for {samples} replays; replays without a kernel: "
+                                   f"{sum(1 for r in replays if not r)}"}
+    names = {}
+    for r in replays:
+        for k in r:
+            names.setdefault(k["name"], []).append(k["dur"])
+    kernel_rows = [{"name": name, "launches_per_sample": len(durs) / samples,
+                    **{key: value for key, value in stats_us(durs).items() if key != "samples_us"}}
+                   for name, durs in names.items()]
+    return {**result,
+            "kernel_sum": stats_us([sum(k["dur"] for k in r) for r in replays]),
+            "span": stats_us([max(k["ts"] + k["dur"] for k in r) - r[0]["ts"] for r in replays]),
+            "kernels": sorted(kernel_rows, key=lambda row: -row["p50_us"] * row["launches_per_sample"])}
+
+
 # --------------------------------------------------------------------------------------------------- arguments
 
 def parse_args(argv=None):
@@ -495,6 +575,8 @@ def parse_args(argv=None):
         p.add_argument("--warmup", type=int, default=5, help="eager calls before the graph capture")
         p.add_argument("--seed", type=int, default=seed)
         p.add_argument("--flush-mib", type=int, default=512, help="L2 flush buffer zeroed before every call")
+        p.add_argument("--device-time", choices=DEVICE_TIME_MODES, default="off",
+                       help="profiler: also each kernel's device duration from torch.profiler's kernel records")
         p.add_argument("--cache-dir", help="HOME, XDG_CACHE_HOME, FLYDSL_AUTOTUNE_CACHE_DIR and TRITON_CACHE_DIR "
                                            "below this directory (else the environment's)")
         p.add_argument("--out", help="also write the JSON here")
@@ -1470,11 +1552,48 @@ def build_call(a, torch, dev):
     return (built, None, None) if callable(built) else built
 
 
+def profiled_kernels(torch, fn) -> list:
+    """trace_kernels of one torch.profiler session (GPU activity only) around fn() and a device sync; the trace is
+    written below TMPDIR and read back (the Chrome export holds each kernel's grid)."""
+    import tempfile
+    from torch.profiler import ProfilerActivity, profile
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "trace.json")
+        prof.export_chrome_trace(path)
+        with open(path) as fh:
+            return trace_kernels(json.load(fh))
+
+
+def device_times(torch, replay, flush, samples: int) -> dict:
+    """--device-time profiler: the flush profiled alone, three times (its kernels' signatures), then `samples`
+    (flush, replay) pairs in one profile, summarized by device_summary."""
+    signatures = {kernel_signature(k) for k in profiled_kernels(torch, lambda: [flush() for _ in range(3)])}
+
+    def pairs():
+        for _ in range(samples):
+            flush()
+            replay()
+    return device_summary(profiled_kernels(torch, pairs), signatures, samples)
+
+
+def device_times_or_error(torch, replay, flush, samples: int) -> dict:
+    """device_times, or {"error": ...} when the profiler fails: the event timing of the case stands either way."""
+    try:
+        return device_times(torch, replay, flush, samples)
+    except Exception as error:  # noqa: BLE001 - a profiler failure never loses the case's event samples
+        return {"source": "torch.profiler kernel records (kineto)", "error": f"{type(error).__name__}: {error}"}
+
+
 def time_one(a, torch, dev, dist_timing):
     """One case of a, the one timing path of every subcommand: its call, --warmup eager calls, each after the L2
     flush; the reference check on one more call when the subcommand has one; then graph replays (eager calls with
     a case's timing_mode "eager"; a prefill-indexer call that cannot be captured runs eagerly, and its "timing" says
-    so); the result dict."""
+    so); with --device-time profiler as many more replays under the profiler ("device", device_times); the result
+    dict."""
     call, check, record = build_call(a, torch, dev)
     flush = dist_timing.l2_flush(a.flush_mib << 20)
     for _ in range(a.warmup):
@@ -1504,6 +1623,8 @@ def time_one(a, torch, dev, dist_timing):
             timing = (f"eager calls (graph capture failed: {type(error).__name__}), L2 flush before each, "
                       "CUDA/HIP events")
     samples = dist_timing.time_calls(replay, a.samples, before=flush)
+    if getattr(a, "device_time", "off") == "profiler":
+        checked["device"] = device_times_or_error(torch, replay, flush, a.samples)
     try:
         from importlib.metadata import version
         ak = version("amd_kernels")
