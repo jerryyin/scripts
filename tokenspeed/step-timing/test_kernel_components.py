@@ -4205,6 +4205,19 @@ def test_step_records_share_books_the_concurrent_kernel_once(tmp_path):
         assert sum(r["parts_share"].values()) + r["idle_ms"] == pytest.approx(r["wall_ms"])
 
 
+def test_readme_books_copybuffer_before_stage1_only_with_direct_routes_off():
+    """r3-copy: the README called every __amd_rocclr_copyBuffer launch before MegaMoEStage1 Petit's dispatch
+    preparation, which r3-mixparts' handoff relied on; at the EP8 default (direct routes) Petit issues none and a Mix
+    pass's copies are the MIXED attention's prompt rows. The MegaMoE sentence names the condition and the copies'
+    owner, and keeps the position booking the code does."""
+    text = open(os.path.join(HERE, "README.md"), encoding="utf-8").read()
+    assert "`__amd_rocclr_copyBuffer` launches before it that prepare it" not in text
+    sentence = text[text.index("(`MegaMoEStage1` the expert dispatch"):text.index("`MegaMoEStage2` the routed experts")]
+    for words in ("`TOKENSPEED_PETIT_DIRECT_ROUTES` off", "at the default Petit issues none",
+                  "MIXED attention's prompt-row copies", "booked as the dispatch by position"):
+        assert words in sentence, words
+
+
 def test_copy_sites_by_site_call_bytes_and_anchor_position(tmp_path):
     """--copy-sites: every __amd_rocclr_copyBuffer launch by the kernel before it, the HIP call that issued it (joined by
     Correlation_Id) and its bytes bound (COPY_BYTES_RULE: grid x 16 below the 131,072-item cap); with an anchor, the
