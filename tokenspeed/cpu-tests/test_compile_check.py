@@ -908,7 +908,7 @@ def test_router_topk_options_apply_to_the_topk_kernels_only(tmp_path, capsys):
                       (["stage1", "--routing", "hash"], "--routing, --splits and --route-remap apply to"),
                       (["sqrt_softplus_topk", "--splits", "0"], "--splits applies to the top-k kernels"),
                       (["gluon_sqrt_softplus_topk", "--splits", "0"], "--splits applies to"),
-                      (["router_splitk_gemm", "--config", "32,64,256"], "--config takes 4 or 5 ints"),
+                      (["router_splitk_gemm", "--config", "32,64,256"], "--config takes 4 to 6 ints"),
                       (["router_splitk_gemm", "--mnk", "1,2,3"], "--mnk and --config apply to"),
                       (["router_splitk_gemm", "--splits", "4"], "--routing, --splits and --route-remap apply to"),
                       (["replica_hash", "--rows", "470"], "--rows applies to"),
@@ -1276,8 +1276,9 @@ def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
 def test_router_splitk_gemm_and_partials_topk_compile_on_the_tree_given(tmp_path):
     """--kernel router_splitk_gemm at --rows R (its bucket's config, or --config) and the Triton top-k reading its
     partials (--splits), on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: the GEMM's config,
-    k-slices and workgroups in the summary line (BLOCK_M 32 x BLOCK_N 64 over 470 rows, 4 k-slices of 5 x 256: 15 x
-    6 x 4 = 360; with WAVES 1 over 128 x 5: 15 x 6 x 8 = 720); a tree without them is refused with the reason (the
+    k-slices and workgroups in the summary line (BLOCK_M 32 x BLOCK_N 64 over 470 rows, 4 k-slices of 5 x 256, the
+    15 M tiles rounded up to 8 per-XCD slabs: 16 x 6 x 4 = 384; one wave over 8 k-slices: 16 x 6 x 8 = 768; without
+    the slabs: 15 x 6 x 8 = 720); a tree without them is refused with the reason (the
     test then skips)."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
@@ -1293,12 +1294,12 @@ def test_router_splitk_gemm_and_partials_topk_compile_on_the_tree_given(tmp_path
         pytest.skip(f"{tree} has no split-K router GEMM")
     assert done.returncode == 0, done.stderr[-2000:]
     assert done.stdout.startswith("kernel=router_splitk_gemm rows=470 config=32,64,256,5 splits=4 waves=4 "
-                                  "workgroups=360 ")
+                                  "workgroups=384 ")
     assert "gluon_router_splitk_gemm_gfx950" in (tmp_path / "g.s").read_text() and " lds_bytes=0 " in done.stdout
-    done = run("--kernel", "router_splitk_gemm", "--rows", "470", "--config", "32,64,128,5,1")
-    if " waves=1 " not in done.stdout and "WAVES" in done.stderr + done.stdout:
-        pytest.skip(f"{tree}'s split-K router GEMM takes no WAVES")
-    assert done.returncode == 0 and " splits=8 waves=1 workgroups=720 " in done.stdout, done.stderr[-2000:]
+    done = run("--kernel", "router_splitk_gemm", "--rows", "470", "--config", "32,64,128,5,1,1")
+    assert done.returncode == 0 and " splits=8 waves=1 workgroups=768 " in done.stdout, done.stderr[-2000:]
+    done = run("--kernel", "router_splitk_gemm", "--rows", "470", "--config", "32,64,128,5,4,0")
+    assert done.returncode == 0 and " splits=8 waves=4 workgroups=720 " in done.stdout, done.stderr[-2000:]
     done = run("--kernel", "router_splitk_gemm", "--rows", "1024")
     assert done.returncode == 0 and " rows=1024 config=" in done.stdout, done.stderr[-2000:]
     plain = run("--kernel", "sqrt_softplus_topk", "--route-remap", "8", "--asm-out", str(tmp_path / "p.s"))

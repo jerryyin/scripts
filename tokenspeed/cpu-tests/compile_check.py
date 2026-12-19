@@ -48,7 +48,8 @@ resources and instruction mix per source region.
                            [--routing bias|hash] [--splits S] [--route-remap R]
                            (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits on the Triton top-k: a
                            tree whose launcher takes partials)
-                           [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES]]   (router_splitk_gemm only)
+                           [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]]
+                           (router_splitk_gemm only)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
   compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]
   compile_check.py compare A.s B.s
@@ -97,7 +98,7 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                router_gemv.py, gluon_router_splitk_gemm_gfx950) as launch_gluon_router_splitk_gemm_gfx950
                                launches it for DeepSeek V4.1 Flash's gate (BF16 x [R, 5120] by [384, 5120], FP32
                                partials) at --rows R (default 470) with its row bucket's config or --config
-                               BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES], where the tree has it
+                               BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]], where the tree has it
   mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
                                mhc.py) at hidden 5120, --rows R decode rows (default 450: 6 x 75), each as its
@@ -223,6 +224,7 @@ import argparse
 import bisect
 import hashlib
 import inspect
+import math
 import os
 import re
 import sys
@@ -598,8 +600,8 @@ def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias"
 def _compile_router_splitk_gemm(ts_src: Path, rows: int = 470, config=None):
     """The gfx950 split-K router gate GEMM as launch_gluon_router_splitk_gemm_gfx950 launches it at ``rows`` rows of
     DeepSeek V4.1 Flash's gate (BF16 x [rows, 5120] by [384, 5120]) with its row bucket's config, or ``config``
-    (BLOCK_M, BLOCK_N, BLOCK_K, K_ITERS[, WAVES]), the JIT launch replaced by warmup() (compile only); CPU tensors.
-    The line's "waves" is the launch's num_warps."""
+    (BLOCK_M, BLOCK_N, BLOCK_K, K_ITERS[, WAVES[, XCD_SLABS]]), the JIT launch replaced by warmup() (compile only);
+    CPU tensors. The line's "waves" is the launch's num_warps, "workgroups" its grid's product."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.moe import router_gemv as mod
     if not hasattr(mod, "launch_gluon_router_splitk_gemm_gfx950"):
@@ -627,7 +629,7 @@ def _compile_router_splitk_gemm(ts_src: Path, rows: int = 470, config=None):
     asm = k.asm["amdgcn"]
     return asm, {"kernel": "router_splitk_gemm", "rows": rows, "config": ",".join(map(str, chosen)),
                  "splits": mod.router_splitk_splits(hidden, chosen), "waves": waves,
-                 "workgroups": grid[0] * grid[1] * grid[2],
+                 "workgroups": math.prod(grid),
                  "compile_s": round(time.time() - t0, 1), "vgprs": _asm_field(asm, ".vgpr_count:"),
                  "sgprs": _asm_field(asm, ".sgpr_count:"), "lds_bytes": getattr(k.metadata, "shared", None),
                  "instructions": len(instructions(asm))}
@@ -1352,7 +1354,7 @@ def main(argv=None) -> int:
                    help="mxfp8_decode: 8 ints instead of _choose_config's; mxfp8_large: BLOCK_M,BLOCK_N,SPLITS "
                         "instead of _native_launch_config's; mxfp8_grouped: 8 ints instead of "
                         "grouped_decode_config's decode tile; router_splitk_gemm: BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS"
-                        "[,WAVES] instead of router_splitk_config's")
+                        "[,WAVES[,XCD_SLABS]] instead of router_splitk_config's")
     c.add_argument("--fp32-scales", action="store_true",
                    help="mxfp8_large: the FP32 block-scale contract, _fp32_launch_config's tile (no --config)")
     c.add_argument("--groups", type=int, default=None, help="mxfp8_grouped: groups (default 8)")
@@ -1488,8 +1490,8 @@ def main(argv=None) -> int:
     if a.fp32_scales and (a.kernel != "mxfp8_large" or a.config is not None):
         ap.error("--fp32-scales applies to --kernel mxfp8_large without --config only")
     if a.kernel == "router_splitk_gemm":
-        if a.config is not None and len(a.config) not in (4, 5):
-            ap.error("--config takes 4 or 5 ints (BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES]) for --kernel "
+        if a.config is not None and len(a.config) not in (4, 5, 6):
+            ap.error("--config takes 4 to 6 ints (BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]) for --kernel "
                      "router_splitk_gemm")
     elif a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
         ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")

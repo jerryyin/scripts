@@ -220,7 +220,7 @@ grid and `mxfp8_large`'s resource fields (tests `test_mhc_options_apply_to_the_m
 `router_splitk_gemm` is the gfx950 split-K router gate GEMM (`ops/gfx950/moe/router_gemv.py`,
 `launch_gluon_router_splitk_gemm_gfx950`; a tree without it is refused) at DeepSeek V4.1 Flash's gate (BF16 `[R, 5120]`
 by `[384, 5120]`, FP32 k-slice partials) and `--rows R` (default 470), its row bucket's config or `--config
-BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES]`, the line naming the config, k-slices, waves and workgroups; `sqrt_softplus_topk --splits S`
+BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]`, the line naming the config, k-slices, waves and workgroups; `sqrt_softplus_topk --splits S`
 compiles the Triton top-k reading S such partials where the tree's kernel has `SPLITS` (else refused)
 (`test_router_splitk_gemm_and_partials_topk_compile_on_the_tree_given`).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
