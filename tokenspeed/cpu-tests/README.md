@@ -166,7 +166,9 @@ epilogue (`QUANT_OUT`); above, `mxfp8_large`'s kernel with `GROUP_N` (the separa
 a tree without `grouped.py` is refused with the reason. It prints `path=decode|large_tile`, the config, grid and
 `mxfp8_large`'s resources. `--b-preshuffled` (those three) launches them on a (16, 16)-preshuffled weight
 (`b_preshuffled=True`, TokenSpeed's `gemm/mxfp8/preshuffle.py`), refused on a tree whose launchers lack it;
-`TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0` in the environment keeps the decode kernel's B in LDS. Also not MoE,
+`TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0` in the environment keeps the decode kernel's B in LDS. Without `--config`,
+`mxfp8_decode --b-preshuffled` compiles the config the tree's `_choose_config` picks for a preshuffled weight (its
+`b_preshuffled` argument, where the tree has it; else the row-major weight's). Also not MoE,
 `dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as
 `launch_gluon_dsv41_selected_attention_gfx950` launches it at `--rows R` (default 768: a 128-request
 decode graph x 6 rows) x `--heads H` (default 64), 128 SWA + 512 global slots a row and the 64-dim RoPE epilogue

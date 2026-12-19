@@ -1634,8 +1634,9 @@ def test_rows_carry_the_shared_output_digest():
 
 
 def test_preshuffle_shared_expert_follows_the_model_switch(monkeypatch) -> None:
-    # Stand-ins for TokenSpeed's switch and the model's hook: the shared expert is preshuffled only under
-    # TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all"), as the model's post_load_weights leaves its projections.
+    """SHARED_PRESHUFFLE_RULE with stand-ins for TokenSpeed's switch and the model's hook: preshuffle_shared_expert
+    makes post_load_weights' own call (every_projection=mode == "all", none at "none"), so the shared expert is
+    preshuffled only under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all"); a tree without the hook leaves it row-major."""
     import types
     calls = []
     model = types.ModuleType("tokenspeed.runtime.models.deepseek_v41")
@@ -1645,6 +1646,23 @@ def test_preshuffle_shared_expert_follows_the_model_switch(monkeypatch) -> None:
     gemm.dsv41_mxfp8_preshuffle_mode = lambda: mode["value"]
     monkeypatch.setitem(sys.modules, "tokenspeed.runtime.models.deepseek_v41", model)
     monkeypatch.setitem(sys.modules, "tokenspeed_kernel.ops.gemm", gemm)
-    assert not petit_layer.preshuffle_shared_expert("mlp") and calls == []
+    assert not petit_layer.preshuffle_shared_expert("mlp") and calls == [("mlp", False)]
+    mode["value"] = "none"
+    assert not petit_layer.preshuffle_shared_expert("mlp") and calls == [("mlp", False)]
     mode["value"] = "all"
-    assert petit_layer.preshuffle_shared_expert("mlp") and calls == [("mlp", True)]
+    assert petit_layer.preshuffle_shared_expert("mlp") and calls == [("mlp", False), ("mlp", True)]
+    monkeypatch.setitem(sys.modules, "tokenspeed.runtime.models.deepseek_v41",
+                        types.ModuleType("tokenspeed.runtime.models.deepseek_v41"))
+    assert not petit_layer.preshuffle_shared_expert("mlp") and len(calls) == 2
+
+
+def test_shared_expert_preshuffle_mode_follows_the_tree(monkeypatch) -> None:
+    """SHARED_PRESHUFFLE_RULE: the mode the --shared-expert check records is the tree's
+    dsv41_mxfp8_preshuffle_mode; a tree without the switch reads "none"."""
+    import types
+    gemm = types.ModuleType("tokenspeed_kernel.ops.gemm")
+    gemm.dsv41_mxfp8_preshuffle_mode = lambda: "all"
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.ops.gemm", gemm)
+    assert petit_layer.shared_expert_preshuffle_mode() == "all"
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.ops.gemm", types.ModuleType("tokenspeed_kernel.ops.gemm"))
+    assert petit_layer.shared_expert_preshuffle_mode() == "none"

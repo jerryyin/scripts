@@ -1177,6 +1177,63 @@ def test_b_preshuffled_reaches_the_three_gemms_only(tmp_path, monkeypatch):
             pcc.main(base + argv)
 
 
+def test_mxfp8_decode_b_preshuffled_compiles_the_preshuffled_weights_config(monkeypatch):
+    """mxfp8_decode without --config takes the config decode._choose_config picks: with --b-preshuffled, on a tree
+    whose _choose_config takes b_preshuffled, the preshuffled weight's entry (b_preshuffled=True, the UE8M0
+    contract's fp32_scales=False beside it); on a tree whose _choose_config lacks it, the row-major weight's.
+    A stand-in decode module records the calls; nothing is compiled."""
+    import types
+    import torch  # noqa: F401  (the stand-in launch's tensors are torch's, as the real one's)
+    calls = []
+
+    class Compiled:
+        asm = {"amdgcn": "\t.vgpr_count: 64\n\tv_mov_b32 v0, v1\n"}
+        metadata = types.SimpleNamespace(shared=0)
+
+    class Kernel:
+        @staticmethod
+        def warmup(*args, grid, **kwargs):
+            return Compiled()
+
+    def tree(with_layout: bool):
+        dec = types.ModuleType("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
+        if with_layout:
+            def choose(M, N, K, fp32_scales, b_preshuffled=False):
+                calls.append(("choose", fp32_scales, b_preshuffled))
+                return (16, 64, 256, 1, 4, 2, 1, 4) if b_preshuffled else (16, 128, 128, 1, 4, 2, 1, 4)
+        else:
+            def choose(M, N, K, fp32_scales):
+                calls.append(("choose", fp32_scales, None))
+                return (16, 128, 128, 1, 4, 2, 1, 4)
+        dec._choose_config = choose
+
+        def launch(a, b, a_s, b_s, c, config, counters, b_preshuffled=False):
+            calls.append(("launch", tuple(config), b_preshuffled))
+            dec.gluon_mm_mxfp8_decode_gfx950[(7,)](a, b)
+        dec._launch = launch
+        dec.gluon_mm_mxfp8_decode_gfx950 = Kernel()
+        dec._get_partial_scratch = lambda device, numel: None
+        dec.check_splitk_counters = lambda *args: None
+        names = ["tokenspeed_kernel_amd", "tokenspeed_kernel_amd.ops", "tokenspeed_kernel_amd.ops.gfx950",
+                 "tokenspeed_kernel_amd.ops.gfx950.gemm", "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8"]
+        for name in names:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        sys.modules[names[-1]].decode = dec
+        monkeypatch.setitem(sys.modules, dec.__name__, dec)
+
+    tree(True)
+    _, info = pcc._compile_mxfp8_decode(450, 1024, 4096, b_preshuffled=True)
+    assert calls == [("choose", False, True), ("launch", (16, 64, 256, 1, 4, 2, 1, 4), True)]
+    assert info["config"] == "16,64,256,1,4,2,1,4" and info["b_preshuffled"] is True and info["grid"] == 7
+    calls.clear()
+    _, info = pcc._compile_mxfp8_decode(450, 1024, 4096)
+    assert calls == [("choose", False, False), ("launch", (16, 128, 128, 1, 4, 2, 1, 4), False)]
+    calls.clear()
+    tree(False)
+    _, info = pcc._compile_mxfp8_decode(450, 1024, 4096, b_preshuffled=True)
+    assert calls == [("choose", False, None), ("launch", (16, 128, 128, 1, 4, 2, 1, 4), True)]
+    assert info["config"] == "16,128,128,1,4,2,1,4"
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its grouped "
                     "MXFP8 GEMM")
 @pytest.mark.parametrize("rows,quant,path", [(450, True, "decode"), (22408, False, "large_tile")])

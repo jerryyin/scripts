@@ -781,10 +781,33 @@ SHARED_EXPERT_QUANT = {"quant_method": "fp8", "activation_scheme": "dynamic", "w
 SHARED_EXPERT_SCALE_BYTE = 122  # E8M0 2**-5, as test_deepseek_v41_petit_shared_stream.py's weights
 
 
+SHARED_PRESHUFFLE_RULE = (
+    "--shared-expert's MXFP8 weights take the layout the model's own loading leaves them in: after the loader's "
+    "process_weights_after_loading, preshuffle_shared_expert runs what DeepseekV41ForCausalLM.post_load_weights runs "
+    "last (mode = the tree's dsv41_mxfp8_preshuffle_mode(); unless 'none', the tree's "
+    "_preshuffle_mxfp8_weights(module, every_projection=mode == 'all')) on the shared expert's GatedMLP, so under "
+    "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ('all') its projections are preshuffled in place and their GEMMs take the "
+    "preshuffled weight's selection, and at the default ('wo_a', the FP8 wo_a only, which the MLP has not) or '0' "
+    "they stay row-major. A tree without the switch or the hook: row-major, mode 'none'. The --shared-expert "
+    "check records the mode (shared_expert_check.preshuffle_mode).")
+
+
+def shared_expert_preshuffle_mode() -> str:
+    """The model's dense-weight layout switch as the tree reads it (tokenspeed_kernel.ops.gemm
+    dsv41_mxfp8_preshuffle_mode: "all" with TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1), "none" on a tree without it
+    (SHARED_PRESHUFFLE_RULE)."""
+    try:
+        from tokenspeed_kernel.ops.gemm import dsv41_mxfp8_preshuffle_mode
+    except ImportError:
+        return "none"
+    return dsv41_mxfp8_preshuffle_mode()
+
+
 def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int = 0) -> list:
     """One TokenSpeed GatedMLP a timed layer, as DeepseekV4MoE builds its shared expert under Petit (dense TP1,
     the model's MXFP8 config, no fusion), with random FP8 weights and 2**-5 block scales (distinct per layer and
-    rank), post-processed as the loader does."""
+    rank), post-processed as the loader does, then laid out as the model's post_load_weights leaves them
+    (preshuffle_shared_expert, SHARED_PRESHUFFLE_RULE)."""
     import torch
     from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
     from tokenspeed.runtime.layers.quantization import Fp8Config
@@ -819,20 +842,20 @@ def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int 
 
 
 def preshuffle_shared_expert(mlp) -> bool:
-    """TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all"): the shared expert's MXFP8 weights in the (16, 16)-preshuffled
-    layout in place, as the model's post_load_weights hook leaves every projection (deepseek_v41.py
-    _preshuffle_mxfp8_weights, every_projection=True), so mm runs the kernels that read it. A TokenSpeed without
-    the switch, or the switch unset or "0" (the FP8 wo_a only, which the shared expert has not): nothing.
-    Returns whether the weights were preshuffled."""
+    """SHARED_PRESHUFFLE_RULE: the shared expert's MXFP8 weights laid out as the model's post_load_weights leaves
+    them, by the same call (deepseek_v41.py _preshuffle_mxfp8_weights(mlp, every_projection=mode == "all") unless
+    the mode is "none"): under TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 ("all") (16, 16)-preshuffled in place, so mm runs
+    the kernels that read it; at the default ("wo_a", the FP8 wo_a only, which the shared expert has not) or "0", and
+    on a TokenSpeed without the switch or the hook, row-major. Returns whether the weights were preshuffled."""
+    mode = shared_expert_preshuffle_mode()
+    if mode == "none":
+        return False
     try:
         from tokenspeed.runtime.models.deepseek_v41 import _preshuffle_mxfp8_weights
-        from tokenspeed_kernel.ops.gemm import dsv41_mxfp8_preshuffle_mode
     except ImportError:
         return False
-    if dsv41_mxfp8_preshuffle_mode() != "all":
-        return False
-    _preshuffle_mxfp8_weights(mlp, every_projection=True)
-    return True
+    _preshuffle_mxfp8_weights(mlp, every_projection=mode == "all")
+    return mode == "all"
 
 
 def router_standin(hidden: int, device, seed: int = 0):
@@ -2120,7 +2143,8 @@ def main(argv=None) -> int:
                 shared_check = {"mode": a.shared_expert, "layers": len(checks_), "rows": count,
                                 "equals_one_stream": all(c["equals_one_stream"] for c in checks_),
                                 "finite": all(c["finite"] for c in checks_),
-                                "out_sha256": output_digest(got)}
+                                "out_sha256": output_digest(got),
+                                "preshuffle_mode": shared_expert_preshuffle_mode()}
                 del got
             launched = sorted(Forcing.launched)
             if name is not None and launched != [expected_launch(name, profile.experts, Forcing.stage2)]:

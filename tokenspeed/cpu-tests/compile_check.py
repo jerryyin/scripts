@@ -740,9 +740,12 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None, b_preshuffled: bo
         _require_preshuffle(dec._launch, "decode._launch")
         pre = {"b_preshuffled": True}
     if not config:
-        # a tree whose _choose_config takes fp32_scales (the FP32 block-scale contract) gets the UE8M0 one
-        native = (False,) if "fp32_scales" in inspect.signature(dec._choose_config).parameters else ()
-        config = dec._choose_config(m, n, k, *native)
+        # a tree whose _choose_config takes fp32_scales (the FP32 block-scale contract) gets the UE8M0 one, and
+        # one whose _choose_config takes b_preshuffled (the preshuffled weight's own entries) the preshuffled one
+        params = inspect.signature(dec._choose_config).parameters
+        native = (False,) if "fp32_scales" in params else ()
+        layout = {"b_preshuffled": True} if b_preshuffled and "b_preshuffled" in params else {}
+        config = dec._choose_config(m, n, k, *native, **layout)
     config = tuple(config)
     kernel = dec.gluon_mm_mxfp8_decode_gfx950
     compiled = {}

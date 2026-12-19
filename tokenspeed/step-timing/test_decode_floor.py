@@ -845,3 +845,33 @@ def test_rule_texts_name_no_campaign_request():
     import re
     for rule in (df.MHC_RULE, df.GEMM_BOUND_RULE, df.PASS_BOUND_RULE):
         assert not re.search(r"\b(?:r\d+|c\d+)-[a-z][a-z0-9-]*\b|dsv41-mi355", rule), rule
+
+
+def test_gemm_series_replace_compares_one_forced_tile_across_labels(tmp_path, capsys):
+    """GEMM_SERIES_RULE with --gemm-series-replace: a decode-tile sweep's file holds the served selection and forced
+    tiles at the same rows; the forced tile NAME takes the served series' place (refused without the flag), so
+    --gemm-delta and its verdicts compare that tile of two trees."""
+    cid = "dsv41_flash.dep8_decode_tiles.gemm.mm/wo_b-n5120-k8192-mxfp8"
+    us = {"old": (54.0, 54.2, 54.4), "new": (51.8, 51.9, 52.0)}
+    files = []
+    for label in ("old", "new"):
+        for rep in range(3):
+            cases = [{"id": f"{cid}_0", "definition": {"parameters": {"M": 592, "N": 5120, "K": 8192}},
+                      "result": {"samples_us": [60.0] * 5}},
+                     {"id": f"{cid}-d128x128x128w1x4b4s1_0",
+                      "definition": {"parameters": {"M": 592, "N": 5120, "K": 8192}},
+                      "result": {"samples_us": [us[label][rep]] * 5}}]
+            path = tmp_path / f"{label}{rep}.json"
+            path.write_text(json.dumps({"cases": cases}))
+            files += ["--gemm-measured", f"{label}={path}"]
+    base = ["--gemm", "wo_b=5120,8192,mxfp8,40", "--gemm-rows", "592", *files, "--gemm-series",
+            "d128x128x128w1x4b4s1", "--gemm-delta", "old-new", "--gemm-delta-verdict"]
+    with pytest.raises(SystemExit):
+        df.main(base)
+    assert "has a served series beside" in capsys.readouterr().err
+    out = tmp_path / "d.json"
+    assert df.main(base + ["--gemm-series-replace", "--out-json", str(out)]) == 0
+    res = json.loads(out.read_text())
+    (point,) = res["points"]
+    assert point["series"]["old"]["p50_us"] == 54.2 and point["series"]["new"]["p50_us"] == 51.9
+    assert res["verdicts"]["acting"] == {"lower": 1, "overlap": 0, "higher": 0}

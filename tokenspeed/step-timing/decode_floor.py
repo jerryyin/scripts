@@ -799,7 +799,8 @@ GEMM_DTYPES = ("mxfp8", "bf16f32")
 GEMM_SERIES_RULE = ("--gemm-series [LABEL=]NAME: in each timing file of LABEL (every label without its own NAME when "
                     "LABEL is omitted) series NAME is the served series, its other series kept; refused when a file "
                     "has no series NAME or has NAME and a served series at one point, or LABEL is no --gemm-measured "
-                    "label")
+                    "label; with --gemm-series-replace a file's own served series gives way to NAME where both "
+                    "exist (a sweep's forced tile compared across labels as their served series)")
 
 
 GEMM_PICK_RULE = ("per GEMM and --gemm-pick segment: a forced series of the --gemm-best label qualifies when at "
@@ -939,14 +940,17 @@ def parse_gemm_series(specs: list, labels: set) -> dict:
     return out
 
 
-def served_series(points: dict, name: str, path: str) -> dict:
-    """One timing file's points (gemm_measured_points) with series NAME as the served one (GEMM_SERIES_RULE)."""
+def served_series(points: dict, name: str, path: str, replace: bool = False) -> dict:
+    """One timing file's points (gemm_measured_points) with series NAME as the served one (GEMM_SERIES_RULE;
+    replace: the file's own served series dropped where NAME exists)."""
     if not any(s == name for (_, _, _, s) in points):
         have = sorted({s for (_, _, _, s) in points})
         raise ValueError(f"--gemm-series {name}: {path} has no series {name!r} (its series: {have})")
     out = {}
     for (n, k, m, s), samples in points.items():
         if s == "" and (n, k, m, name) in points:
+            if replace:
+                continue
             raise ValueError(f"--gemm-series {name}: {path} has a served series beside {name!r} at N={n} K={k} M={m}")
         out[(n, k, m, "" if s == name else s)] = samples
     return out
@@ -976,7 +980,7 @@ def gemm_table(args) -> dict:
         pts = gemm_measured_points(path)
         name = series_of.get(label, series_of.get(""))
         if name:
-            pts = served_series(pts, name, path)
+            pts = served_series(pts, name, path, bool(getattr(args, "gemm_series_replace", False)))
         for key, samples in pts.items():
             measured.setdefault(label, {}).setdefault(key, []).append(samples)
     delta = args.gemm_delta.split("-", 1) if args.gemm_delta else None
@@ -1429,6 +1433,9 @@ def main(argv=None) -> int:
     p.add_argument("--gemm-series", action="append", default=[], metavar="[LABEL=]NAME",
                    help="--gemm: take series NAME (a case ID's tail, e.g. quant-buckets) as LABEL's served series, "
                    "without LABEL every label's without its own (GEMM_SERIES_RULE; repeatable)")
+    p.add_argument("--gemm-series-replace", action="store_true",
+                   help="--gemm-series: a file's own served series gives way to NAME where both exist "
+                   "(GEMM_SERIES_RULE), e.g. one forced decode tile of two trees compared as their served series")
     p.add_argument("--gemm-delta", metavar="A-B", help="--gemm: difference of two labels' served series")
     p.add_argument("--gemm-stat", choices=("pooled", "rep-median"), default="pooled",
                    help="--gemm: a series' value, the pooled p50 (default) or the median of per-file medians")

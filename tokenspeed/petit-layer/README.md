@@ -300,6 +300,9 @@ python3 petit_layer.py --hop-table hops-dp4-b1.json
 ```
 
 `--shared-expert` under `TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1` (a TokenSpeed with the switch): the shared expert's
-MXFP8 weights are preshuffled in place after loading, as the model's `post_load_weights` leaves every projection
-(`preshuffle_shared_expert`), so its GEMMs run the kernels that read the preshuffled weight; unset or `0` they stay
-row-major (the switch's default preshuffles only the FP8 wo_a, which the shared expert has not).
+MXFP8 weights are preshuffled in place after loading by the model's own call, the one its `post_load_weights` makes
+last (`preshuffle_shared_expert`: the tree's `_preshuffle_mxfp8_weights(mlp, every_projection=mode == "all")`,
+`SHARED_PRESHUFFLE_RULE`), so its GEMMs run the kernels that read the preshuffled weight; unset or `0` they stay
+row-major (the switch's default preshuffles only the FP8 wo_a, which the shared expert has not), as on a tree
+without the switch or the hook. The check records the mode (`shared_expert_check.preshuffle_mode`: `all`, `wo_a`,
+`none`); the shared expert's output digest under `all` equals the row-major weight's (bitwise, r5-decgemm).
