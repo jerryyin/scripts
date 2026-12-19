@@ -6,6 +6,8 @@ decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-p
                 [hardware and layout options]
 decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
                 [--out-json FILE] [--markdown] [hardware options]
+decode_floor.py --mhc-rows T[,T...] [--mhc-hidden H] [--markdown] [--out-json FILE] [hardware options]
+decode_floor.py --mhc-scan N
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
                 [--gemm-measured LABEL=FILE ...] [--gemm-series [LABEL=]NAME ...] [--gemm-stat pooled|rep-median]
                 [--gemm-delta A-B]
@@ -1261,6 +1263,74 @@ def gemm_markdown(res: dict) -> str:
     return "\n".join(L)
 
 
+# ---- mHC seam byte bounds (MHC_RULE) ------------------------------------------------------------------------------
+MHC_RULE = (
+    "DeepSeek V4.1's hc=4 mHC seam on gfx950 (TokenSpeed tokenspeed-kernel-amd ops/gfx950/mhc.py), per kernel, bytes "
+    "at --hbm-tbps x --hbm-achievable with the --min-kernel-us floor; TH = T x H: post 18TH + 80T; mixes project "
+    "8TH + 96H x 4 (the FP32 [24, 4H] weight) + 100 s T; mixes reduce 100 s T + 96T; apply-pre 10TH + 2H + 16T (+ TH + "
+    "TH/32 with the attention's group-32 codes and scales); the fused post + apply-pre 20TH + 96T + 2H (+ the codes); "
+    "the folded seam (the projection inside the fused launch, the reduce kept) the fused bytes + the weight + 2 x 100 s "
+    "T. s is _mhc_mixes_config's split count. A fold keeps the projection's bits when no split spans a stream: the "
+    "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles (dsv41-mi355-dep8-token-time r3-mhc, r3-mhc2)")
+
+
+def mhc_splits(tokens: int, hidden: int = 5120) -> int:
+    """mhc.py's _mhc_mixes_config split count: 64-row blocks up to 1,024 tokens (at least 160 CTAs up to 256 tokens,
+    512 above), 256-row blocks above (at least 256 CTAs); the least divisor of the 64-wide K tiles that reaches it."""
+    k_tiles = 4 * hidden // 64
+    block_m, min_ctas = (64, 160 if tokens <= 256 else 512) if tokens <= 1024 else (256, 256)
+    blocks = -(-tokens // block_m)
+    return next((d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and blocks * d >= min_ctas), k_tiles)
+
+
+def mhc_fold_bitwise(tokens: int, hidden: int = 5120) -> bool:
+    """MHC_RULE's fold condition: a split's tiles divide one stream's tiles."""
+    return (hidden // 64) % (4 * hidden // 64 // mhc_splits(tokens, hidden)) == 0
+
+
+def mhc_seam_bounds(tokens: int, args, hidden: int = 5120) -> dict:
+    """Each mHC seam kernel's bound in us at ``tokens`` rows (MHC_RULE), attention (codes) and FFN."""
+    bw = args.hbm_tbps * 1e12 * args.hbm_achievable
+    us = lambda b: max(b / bw * 1e6, args.min_kernel_us)
+    th, s, weight = tokens * hidden, mhc_splits(tokens, hidden), 24 * 4 * hidden * 4
+    codes = th + th // 32
+    post, project, reduce = 18 * th + 80 * tokens, 8 * th + weight + 100 * s * tokens, 100 * s * tokens + 96 * tokens
+    out = {"rows": tokens, "splits": s, "post": us(post), "project": us(project), "reduce": us(reduce),
+           "fold_bitwise": mhc_fold_bitwise(tokens, hidden)}
+    for name, q in (("attention", codes), ("ffn", 0)):
+        apply, fused = 10 * th + 2 * hidden + 16 * tokens + q, 20 * th + 96 * tokens + 2 * hidden + q
+        out[name] = {"apply_pre": us(apply), "four_kernel": us(post) + us(project) + us(reduce) + us(apply),
+                     "fused": us(fused), "fused_seam": us(fused) + us(project) + us(reduce),
+                     "folded_seam": us(fused + weight + 2 * 100 * s * tokens) + us(reduce),
+                     "fuse_saves": us(post) + us(apply) - us(fused)}
+    out["fuse_saves_layer"] = out["attention"]["fuse_saves"] + out["ffn"]["fuse_saves"]
+    return out
+
+
+def mhc_markdown(rows: list) -> str:
+    pair = lambda r, key: f"{r['attention'][key]:.2f} / {r['ffn'][key]:.2f}"
+    lines = ["| rows | s | post | project | reduce | apply-pre attn / FFN | four-kernel seam attn / FFN | fused kernel "
+             "attn / FFN | fused seam | folded seam (+ reduce) | fusing saves a layer | fold bitwise |",
+             "|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---|"]
+    for r in rows:
+        lines.append(f"| {r['rows']} | {r['splits']} | {r['post']:.2f} | {r['project']:.2f} | {r['reduce']:.2f} | "
+                     f"{pair(r, 'apply_pre')} | {pair(r, 'four_kernel')} | {pair(r, 'fused')} | "
+                     f"{pair(r, 'fused_seam')} | {pair(r, 'folded_seam')} | {r['fuse_saves_layer']:.2f} | "
+                     f"{r['fold_bitwise']} |")
+    return "\n".join(lines)
+
+
+def mhc_scan(limit: int, hidden: int = 5120) -> list:
+    """Row ranges 1..limit of equal fold_bitwise, with their split counts."""
+    ranges, start = [], 1
+    for t in range(2, limit + 2):
+        if t > limit or mhc_fold_bitwise(t, hidden) != mhc_fold_bitwise(start, hidden):
+            ranges.append({"rows": [start, t - 1], "splits": [mhc_splits(start, hidden), mhc_splits(t - 1, hidden)],
+                           "fold_bitwise": mhc_fold_bitwise(start, hidden)})
+            start = t
+    return ranges
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--checkpoint", help="required but with --gemm")
@@ -1361,9 +1431,35 @@ def main(argv=None) -> int:
     p.add_argument("--mix-share", type=float, metavar="S", help="--gemm-row-shares with --per-ms: the share of the "
                    "time per output token in Mix passes (0 <= S < 1); adds the following-Mix ms per output token, "
                    "fixed-Mix / (1 - S) (FOLLOWING_MIX_RULE)")
+    p.add_argument("--mhc-rows", metavar="T[,T...]", help="the mHC seam kernels' byte bounds at these rows (MHC_RULE)")
+    p.add_argument("--mhc-scan", type=int, metavar="N", help="MHC_RULE's fold condition over rows 1..N, as ranges")
+    p.add_argument("--mhc-hidden", type=int, default=5120, help="--mhc-rows / --mhc-scan: hidden size (multiple of 64)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
+    if args.mhc_rows or args.mhc_scan is not None:
+        if args.mhc_hidden <= 0 or args.mhc_hidden % 64:
+            p.error("--mhc-hidden must be a positive multiple of 64")
+        if args.mhc_scan is not None:
+            if args.mhc_scan <= 0:
+                p.error("--mhc-scan needs N > 0")
+            for r in mhc_scan(args.mhc_scan, args.mhc_hidden):
+                print(f"rows {r['rows'][0]}-{r['rows'][1]}: splits {r['splits'][0]}..{r['splits'][1]}, "
+                      f"fold bitwise {r['fold_bitwise']}")
+        if args.mhc_rows:
+            try:
+                rows = [int(t) for t in args.mhc_rows.split(",")]
+            except ValueError:
+                p.error("--mhc-rows: a comma list of row counts")
+            if any(t <= 0 for t in rows):
+                p.error("--mhc-rows: row counts above 0")
+            res = [mhc_seam_bounds(t, args, args.mhc_hidden) for t in rows]
+            if args.out_json:
+                with open(args.out_json, "w") as fh:
+                    json.dump({"rule": MHC_RULE, "rows": res}, fh, indent=1)
+                    fh.write("\n")
+            print(mhc_markdown(res) if args.markdown else json.dumps(res, indent=1))
+        return 0
     if args.gemm:
         if not args.gemm_rows:
             p.error("--gemm needs --gemm-rows")

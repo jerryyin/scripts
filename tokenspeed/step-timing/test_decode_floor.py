@@ -781,3 +781,29 @@ def test_gemm_series_takes_a_grouped_suites_tail_as_the_served_series(tmp_path, 
         df.main(["--gemm", "wo_a=1024,4096,mxfp8", "--gemm-rows", "450", "--gemm-measured",
                  f"a={tmp_path / 'both.json'}", "--gemm-series", "quant-buckets"])
     assert "has a served series beside" in capsys.readouterr().err
+
+
+def test_mhc_seam_bounds_and_fold_condition(tmp_path, capsys):
+    """MHC_RULE: r3-mhc's byte formulas at 6.32 TB/s, _mhc_mixes_config's splits and the fold's split condition."""
+    assert [df.mhc_splits(t) for t in (6, 450, 592, 1024, 8192, 22408, 32768)] == [160, 64, 64, 32, 8, 4, 2]
+    assert [df.mhc_fold_bitwise(t) for t in (592, 7000, 8192, 14336, 22408, 32768)] == [
+        True, False, True, False, True, False]
+    out = tmp_path / "mhc.json"
+    assert df.main(["--mhc-rows", "450,22408", "--out-json", str(out), "--markdown"]) == 0
+    table = capsys.readouterr().out
+    assert "| 450 | 64 | 6.57 | 3.68 | 1.50 | 4.02 / 3.65 | 15.78 / 15.40 | 7.68 / 7.30 |" in table
+    assert "| 22408 | 4 | 327.04 | 146.96 | 1.76 | 200.31 / 181.59 |" in table
+    rows = json.load(open(out))["rows"]
+    assert round(rows[1]["fuse_saves_layer"], 2) == 290.45
+    assert round(rows[1]["attention"]["folded_seam"], 2) == 387.04
+    assert df.main(["--mhc-scan", "16384"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "rows 1-6400: splits 160..16, fold bitwise True",
+        "rows 6401-7936: splits 10..10, fold bitwise False",
+        "rows 7937-13056: splits 8..8, fold bitwise True",
+        "rows 13057-16128: splits 5..5, fold bitwise False",
+        "rows 16129-16384: splits 4..4, fold bitwise True",
+    ]
+    for bad in (["--mhc-rows", "0"], ["--mhc-rows", "x"], ["--mhc-scan", "0"], ["--mhc-rows", "8", "--mhc-hidden", "100"]):
+        with pytest.raises(SystemExit):
+            df.main(bad)
