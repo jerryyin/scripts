@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -1431,6 +1432,95 @@ def test_traced_exit_leaves_through_libc_exit():
 
     petit_layer.traced_exit(3, Libc())
     assert calls == [3]
+
+
+def test_shared_expert_fork_after_topk_holds_the_shared_gemm_back_until_the_router():
+    """--shared-expert fork-after-topk: scope, router, an event after it, the quantize branch, the call, then the
+    shared expert on the quantized rows in a second branch that waits for the event, join, add, as forward_normal
+    with TOKENSPEED_DSV41_SHARED_AFTER_TOPK=1; an mlp without quantize_input_rows runs whole in the second branch."""
+    torch = pytest.importorskip("torch")
+    events = []
+
+    class Fork:
+        class _Scope:
+            def __enter__(self):
+                events.append("scope")
+                return self
+
+            def __exit__(self, *exc):
+                events.append("join")
+
+            def branch(self):
+                class _Branch:
+                    def __enter__(self):
+                        events.append("branch")
+
+                    def __exit__(self, *exc):
+                        events.append("branch-end")
+                return _Branch()
+
+        def scope(self, **kw):
+            assert kw == {"enable": True, "fork_in_hip_graph": True}
+            return Fork._Scope()
+
+    class Event:
+        def record(self):
+            events.append("record")
+
+    class Stream:
+        def wait_event(self, event):
+            assert isinstance(event, Event)
+            events.append("wait")
+
+    class Method:
+        def quantize_input_rows(self, layer, t):
+            events.append("quantize")
+            return ("rows", t)
+
+    class Mlp:
+        gate_up_proj = types.SimpleNamespace(quant_method=Method())
+
+        def __call__(self, t, x_fp8=None):
+            events.append("shared+rows" if x_fp8 is not None else "shared")
+            return x_fp8[1] * 2 if x_fp8 is not None else t * 2
+
+    routed = torch.randn(3, 8).to(torch.bfloat16)
+    x = torch.randn(3, 8).to(torch.bfloat16)
+
+    def fn():
+        events.append("petit")
+        return routed
+
+    def router(t):
+        events.append("router")
+
+    fake_cuda = types.SimpleNamespace(Event=Event, current_stream=lambda: Stream())
+    real_cuda = torch.cuda
+    torch.cuda = fake_cuda
+    try:
+        out = torch.empty(3, 8, dtype=torch.bfloat16)
+        call = petit_layer.with_shared_expert(fn, "fork-after-topk", Mlp(), x, out, Fork(), router)
+        assert call() is routed
+        assert events == ["scope", "router", "record", "branch", "quantize", "branch-end", "petit", "branch", "wait",
+                          "shared+rows", "branch-end", "join"]
+        assert torch.equal(out, routed + x * 2)
+        events.clear()
+        plain = types.SimpleNamespace()
+
+        def whole(t):
+            events.append("shared")
+            return t * 2
+        petit_layer.with_shared_expert(fn, "fork-after-topk", whole, x, out, Fork(), router)()
+        assert events == ["scope", "router", "record", "branch", "branch-end", "petit", "branch", "wait", "shared",
+                          "branch-end", "join"] and plain is not None
+    finally:
+        torch.cuda = real_cuda
+    with pytest.raises(ValueError):
+        petit_layer.with_shared_expert(fn, "fork-after-topk", Mlp(), x, out, Fork())  # needs the router stand-in
+    base = ["--ts-src", "/ts", "--out", "o.json", "--tokens", "1", "--profile", "dsv41_flash"]
+    assert petit_layer.parse_args(base + ["--shared-expert", "fork-after-topk"]).shared_expert == "fork-after-topk"
+    assert petit_layer.shared_label({"shared_expert": "fork-after-topk", "router_standin": True}) == \
+        "fork-after-topk"
 
 
 def test_shared_expert_fork_before_router_opens_the_scope_before_the_router():

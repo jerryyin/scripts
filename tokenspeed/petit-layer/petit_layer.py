@@ -127,7 +127,7 @@ def shared_label(args: dict) -> str:
     """The rows' --shared-expert chain: its mode, with '+router' when --router-standin adds the router stand-in
     before the fork (fork-before-router always has it inside), so a run with the stand-in keeps its own key."""
     mode = args.get("shared_expert") or "none"
-    if mode not in ("none", "fork-before-router") and args.get("router_standin"):
+    if mode not in ("none", "fork-before-router", "fork-after-topk") and args.get("router_standin"):
         return f"{mode}+router"
     return mode
 
@@ -628,7 +628,12 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "forward_normal with the branch issued after Petit (r2-join's first form, measured "
                          "slower); fork-before-router = the scope opened before --router-standin's router, the "
                          "router, then the branch, then the call, eager and captured, as forward_normal with "
-                         "TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (implies --router-standin); "
+                         "TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (implies --router-standin); fork-after-topk = "
+                         "fork-before-router with the shared expert's input quantized in a first branch at the fork "
+                         "(its gate/up linear's quantize_input_rows, where the tree has it) and the shared expert "
+                         "on those rows in a second branch issued after the call, waiting for an event recorded "
+                         "after the router, as forward_normal with TOKENSPEED_DSV41_SHARED_AFTER_TOPK=1 (implies "
+                         "--router-standin); "
                          "serial = after the call on the same stream "
                          "(vLLM's placement). TokenSpeed's GatedMLP with the model's MXFP8 config, random weights "
                          "per timed layer; dsv41_flash and dsv41_flash_r32 (its placed form) only, not with --post; "
@@ -755,8 +760,9 @@ def with_post(fn, mode: str, shared, out, start: int, count: int, combine_post=N
     return call
 
 
-SHARED_EXPERT_MODES = ("none", "fork", "fork-join-main", "fork-before-router", "serial")
-FORK_MODES = ("fork", "fork-join-main", "fork-before-router")
+SHARED_EXPERT_MODES = ("none", "fork", "fork-join-main", "fork-before-router", "fork-after-topk", "serial")
+FORK_MODES = ("fork", "fork-join-main", "fork-before-router", "fork-after-topk")
+ROUTER_INSIDE_MODES = ("fork-before-router", "fork-after-topk")  # the router stand-in inside the fork's scope
 # --router-standin: DeepSeek V4.1 Flash's router shape (hidden 5120 -> 384 experts, top 6), BF16
 ROUTER_STANDIN = (384, 6)
 # DeepSeek V4.1 Flash's shared expert (config.json: moe_intermediate_size 2304, n_shared_experts 1, hidden_act
@@ -835,8 +841,10 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
     (the branch still forks from the scope's entry), r2-join's first form of TokenSpeed's switch (not committed
     there), and runs as fork eagerly; fork-before-router opens the scope before router(x) (needed: --router-standin's
     stand-in), issues it on the calling stream, then the branch, then fn, eager and captured, as forward_normal with
-    TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (the router's top-k inside the fork's scope); serial runs it after fn on the
-    same stream. router (--router-standin) runs before the scope in the other modes, as the model's top-k before
+    TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (the router's top-k inside the fork's scope); fork-after-topk opens it so
+    too, records an event after router(x), quantizes x in a first branch (mlp.gate_up_proj's quantize_input_rows,
+    where the tree has it), issues fn, then the shared expert on those rows in a second branch that waits for the
+    event, as forward_normal with TOKENSPEED_DSV41_SHARED_AFTER_TOPK=1; serial runs it after fn on the same stream. router (--router-standin) runs before the scope in the other modes, as the model's top-k before
     its fork. A rank with no rows runs fn alone (the model's _forward_shared_experts returns None) after router."""
     import torch
     if mode == "none":
@@ -845,11 +853,12 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
         raise ValueError(f"--shared-expert {mode!r}")
     if mode != "serial" and fork is None:
         raise ValueError(f"--shared-expert {mode} needs a StreamFork")
-    if mode == "fork-before-router" and router is None:
-        raise ValueError("--shared-expert fork-before-router needs the router stand-in")
+    if mode in ROUTER_INSIDE_MODES and router is None:
+        raise ValueError(f"--shared-expert {mode} needs the router stand-in")
+    events = []  # fork-after-topk: each call's event after the router, kept while a captured graph replays it
 
     def call():
-        if router is not None and (mode != "fork-before-router" or x.shape[0] == 0):
+        if router is not None and (mode not in ROUTER_INSIDE_MODES or x.shape[0] == 0):
             router(x)
         if x.shape[0] == 0:
             return fn()
@@ -859,6 +868,23 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
                 with f.branch():
                     shared = mlp(x)
                 routed = fn()
+            torch.add(routed, shared, out=out)
+            return routed
+        if mode == "fork-after-topk":
+            proj = getattr(mlp, "gate_up_proj", None)
+            quantize = getattr(getattr(proj, "quant_method", None), "quantize_input_rows", None)
+            with fork.scope(enable=True, fork_in_hip_graph=True) as f:
+                router(x)
+                done = torch.cuda.Event()
+                done.record()
+                events.append(done)
+                rows = None
+                with f.branch():
+                    rows = quantize(proj, x) if quantize is not None else None
+                routed = fn()
+                with f.branch():
+                    torch.cuda.current_stream().wait_event(done)
+                    shared = mlp(x) if rows is None else mlp(x, x_fp8=rows)
             torch.add(routed, shared, out=out)
             return routed
         if mode == "serial":
@@ -2019,7 +2045,7 @@ def main(argv=None) -> int:
                 from tokenspeed.runtime.utils.cuda_stream import StreamFork
                 shared_fork = StreamFork(torch.cuda.Stream(device)) if a.shared_expert in FORK_MODES else None
                 router = (router_standin(profile.hidden, device, a.seed)
-                          if a.router_standin or a.shared_expert == "fork-before-router" else None)
+                          if a.router_standin or a.shared_expert in ROUTER_INSIDE_MODES else None)
             shared_outs = [torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16) for _ in runs]
             routed_runs = runs
             runs = [with_shared_expert(fn, a.shared_expert, mlp, x, o, shared_fork, router)
