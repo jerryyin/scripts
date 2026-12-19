@@ -90,6 +90,15 @@
 # extraction) and this toolkit's port (serving/, with AMD_TRACKING_ROOT that extraction), and --compare them: every
 # command the jobs run, server argv and environment included, is compared line by line. Needs TS_SRC and TS_COMMIT.
 #
+# capture-equivalence.sh --base-head MODE SRC BASE HEAD OUT_DIR: MODE (--toolkit, --decompose or --board) of two
+# commits of a jerryyin/scripts repository SRC (a path or URL), each captured by its own capture-equivalence.sh on a
+# detached clone at the one path OUT_DIR/tree in turn (this toolkit's testing/base_head.sh: the clone's TREE.jobs,
+# TREE.logs and TREE.stub siblings removed before each side), into OUT_DIR/base/capture and OUT_DIR/head/capture
+# (each side's output in OUT_DIR/<side>.{out,err,rc}); then `--compare OUT_DIR/base/capture OUT_DIR/head/capture
+# --all-records`, whose output and exit status are this mode's, after base_head.sh's two "<side> <commit> exit N"
+# lines. MODE's environment (AMD_TRACKING_ROOT, TS_SRC, SGLANG_RUN, ...) passes through to both captures. A capture
+# that exits non-zero is named on stderr and nothing is compared (exit 1).
+#
 # capture-equivalence.sh --compare OUT_A OUT_B [NAME... | --all-records]: compare two captures field by field (no
 # TS_SRC needed). It compares every argv/*.txt record, emit/*.job, start/*.txt, decompose/* file and file below
 # board/ of the two, or only those named: a NAME is argv/NAME.txt, emit/<model>__<config> is
@@ -139,7 +148,8 @@
 set -euo pipefail
 usage() {
   echo "usage: capture-equivalence.sh AT_TREE OUT_DIR | --toolkit TK_TREE OUT_DIR | --decompose TK_TREE OUT_DIR" \
-    "| --board TK_TREE OUT_DIR | --emit MANAGE_SERVER OUT_DIR CONFIG... | --compare OUT_A OUT_B [NAME... | --all-records]" >&2
+    "| --board TK_TREE OUT_DIR | --emit MANAGE_SERVER OUT_DIR CONFIG... | --compare OUT_A OUT_B [NAME... | --all-records]"\
+    "| --base-head --toolkit|--decompose|--board SRC BASE HEAD OUT_DIR" >&2
   exit 2
 }
 # toolkit TK_TREE OUT_DIR: the --toolkit capture (header)
@@ -603,6 +613,22 @@ serial-bad RECIPE_SHARED_EXPERT_SERIAL=1
 CASES
   done
 }
+# base_head MODE SRC BASE HEAD OUT: the --base-head mode (header)
+base_head() {
+  local mode="$1" src="$2" base="$3" head="$4" out="$5" side
+  case $mode in --toolkit|--decompose|--board) ;; *) usage ;; esac
+  # shellcheck disable=SC2016 # expanded by the side's shell, where base_head.sh sets them
+  bash "$(dirname "${BASH_SOURCE[0]}")/../testing/base_head.sh" "$src" "$base" "$head" "$out" -- bash -c \
+    'bash "$BASE_HEAD_TREE/serving/capture-equivalence.sh" "$1" "$BASE_HEAD_TREE" "$BASE_HEAD_OUT/capture"' _ "$mode"
+  for side in base head; do
+    if [[ $(cat "$out/$side.rc") != 0 ]]; then
+      echo "capture-equivalence.sh --base-head: the $side capture exited $(cat "$out/$side.rc") ($out/$side.err:" \
+        "$(tail -n 1 "$out/$side.err"))" >&2
+      exit 1
+    fi
+  done
+  main --compare "$out/base/capture" "$out/head/capture" --all-records
+}
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
 main() {
@@ -822,6 +848,7 @@ case "${1:-}" in
   --decompose) [[ $# -eq 3 ]] || usage; decompose "$2" "$3"; return ;;
   --board) [[ $# -eq 3 ]] || usage; board "$2" "$3"; return ;;
   --emit) [[ $# -ge 4 ]] || usage; shift; emit "$@"; return ;;
+  --base-head) [[ $# -eq 6 ]] || usage; base_head "$2" "$3" "$4" "$5" "$6"; return ;;
   -*|"") usage ;;
 esac
 AT="$(realpath "$1")"; OUT="$2"; TS_SRC="${TS_SRC:?TS_SRC: TokenSpeed source checkout}"

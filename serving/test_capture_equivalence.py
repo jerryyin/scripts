@@ -1,5 +1,6 @@
 """capture-equivalence.sh's toolkit modes: a capture compared with itself is all `same`, and a change shows as
-`differ` (or, on a changed fixture, `subset`) in exactly the records it touches. No GPU, no server.
+`differ` (or, on a changed fixture, `subset`) in exactly the records it touches; --base-head captures two commits
+of a stand-in repository and compares them. No GPU, no server.
 
 The trees are trimmed copies of this checkout: one reference layout (SGLang TP2, no serving configuration, so no
 job is emitted) for --toolkit, and tokenspeed/serving with numerics/range_compare.py and profiling/gpu_activity.py for --decompose (no
@@ -264,6 +265,62 @@ class ToolkitCaptureTest(unittest.TestCase):
             (tmp / "c" / "argv" / f"ref-{LAYOUT}-c32-aloff-logoff.rc").write_text("1\n")
             self.assertEqual(compare(tmp / "a", tmp / "c", f"ref-{LAYOUT}-c32-aloff-logoff")[1],
                              {f"argv/ref-{LAYOUT}-c32-aloff-logoff.txt": "differ:rc"})
+
+
+class BaseHeadTest(unittest.TestCase):
+    """--base-head: two commits of a repository, each captured by its own capture-equivalence.sh on a detached clone
+    at one path in turn (testing/base_head.sh), then compared with --all-records."""
+
+    def test_two_commits_captured_at_one_path_and_compared(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            src = tmp / "src"
+            recipes = src / "serving" / "recipes"
+            (recipes / "deepseek-v4.1-flash").mkdir(parents=True)
+            shutil.copy2(TOOL, src / "serving")
+            shutil.copy2(HERE / "recipes" / "reference-recipe-common.sh", recipes)
+            for f in ("sglang-dspark5-common.sh", f"{LAYOUT}.sh"):
+                shutil.copy2(HERE / "recipes" / "deepseek-v4.1-flash" / f, recipes / "deepseek-v4.1-flash")
+            git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_COMMITTER_EMAIL": "t@t"}
+            commits = []
+            for step in ("base", "head"):
+                if step == "head":  # one flag of one override block (C=16), as ToolkitCaptureTest changes it
+                    layout = recipes / "deepseek-v4.1-flash" / f"{LAYOUT}.sh"
+                    layout.write_text(layout.read_text().replace("--swa-prefix-tails 1024", "--swa-prefix-tails 2048"))
+                for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", step]):
+                    if cmd[0] != "init" or step == "base":
+                        subprocess.run(["git", "-C", str(src), *cmd], check=True, env=git_env, capture_output=True)
+                commits.append(subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], check=True, text=True,
+                                              capture_output=True).stdout.strip())
+            c1, c2 = commits
+            env = {"AMD_TRACKING_ROOT": "/dummy/amd-tracking", "TS_SRC": "/dummy/tokenspeed"}
+            records = 13 * 3 * 4 + 13 + 1 + 2
+            done = run("--base-head", "--toolkit", str(src), c1, c1, str(tmp / "same"), env=env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout, f"base {c1} exit 0\nhead {c1} exit 0\ncounts same={records}\n")
+            done = run("--base-head", "--toolkit", str(src), c1, c2, str(tmp / "diff"), env=env)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            lines = done.stdout.splitlines()
+            self.assertEqual(lines[:2], [f"base {c1} exit 0", f"head {c2} exit 0"])
+            verdicts = {line.split(" ", 1)[1]: line.split(" ", 1)[0] for line in lines[2:-1]}
+            c16 = {f"argv/ref-{LAYOUT}-c16-al{al}-log{log}.txt" for al in ("off", "3.51") for log in ("off", "1", "40")}
+            c16.add(f"argv/ref-{LAYOUT}-c16-state.txt")
+            self.assertEqual({r for r, v in verdicts.items() if v != "same-run"}, c16)
+            self.assertEqual({verdicts[r] for r in c16}, {"differ:text"})
+            self.assertEqual(lines[-1], f"counts differ={len(c16)} same={records - len(verdicts)} "
+                                        f"same-run={len(verdicts) - len(c16)}")
+            # each side captured at the one path, the clone left at the head
+            self.assertEqual(sorted(p.name for p in (tmp / "diff").iterdir()),
+                             ["base", "base.err", "base.out", "base.rc", "head", "head.err", "head.out", "head.rc",
+                              "tree", "tree.jobs"])
+            self.assertTrue((tmp / "diff" / "head" / "capture" / "argv" / f"ref-{LAYOUT}-default.txt").is_file())
+            # a capture that fails is named and nothing is compared; a mode it does not run is a usage error
+            done = run("--base-head", "--toolkit", str(src), c1, c2, str(tmp / "fail"), env={"TS_SRC": ""})
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("--base-head: the base capture exited 1", done.stderr)
+            self.assertNotIn("counts", done.stdout)
+            self.assertEqual(run("--base-head", "--emit", str(src), c1, c2, str(tmp / "x")).returncode, 2)
 
 
 @unittest.skipUnless(os.environ.get("AMD_TRACKING_ROOT"), "set AMD_TRACKING_ROOT (manage_server.py needs it)")
