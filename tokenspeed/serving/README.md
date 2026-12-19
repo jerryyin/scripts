@@ -383,6 +383,18 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   A - B, and each side's own mean and sd (the workload's bin-to-bin pattern, which the paired difference removes);
   `--repeat X Y` pools the RMS of X - Y over those parts, the same set's run-to-run spread to read a difference
   against (`gate_compare`, `gate_repeat_rms`; test `test_gate_compare_two_starts_bin_by_bin`).
+  `gate --equal-work decode|mix --weights [LABEL=]R.json --compare [LABEL=]X.json [LABEL=]Y.json [--repeat ...]
+  [--group NAME=BIN,...] [--min-rounds 100] [--median-decimals D] [--json]` makes the same comparison at equal work
+  instead of in time bins (`gate_equal_work`, `GATE_EQUAL_WORK_RULE`): each run's pass medians per bin of work
+  (`decode`: the decode-only kinds of an `e2e_decompose.py --step-kinds --out-json`, LABEL its run's `--label`;
+  `mix`: the by_sum Mix bins of an `itl-budget --out-json`, by summed prompt tokens, a group naming bins by their
+  lower edge), weighted by the `--weights` run's rounds per bin. A bin counts when the weights run and both runs of
+  the first pair hold `--min-rounds` rounds in it. Per `--compare` pair and `--group` it prints
+  sum n_ref x (med_X - med_Y) / sum n_ref with every term, and per group the `--repeat` pairs' weighted differences
+  and their RMS; `--median-decimals 1` differences the medians as the tables print them (0.1 ms) and takes the RMS
+  of the differences as printed (tests `test_gate_equal_work_weighs_bin_medians_by_the_reference_runs_rounds`,
+  `test_gate_equal_work_reproduces_r5_pairs_figures_on_its_kept_points` on `fixtures/equal-work`, from request
+  r5-pair's kept points).
 - `trace-steps STEPS_CSV LOG --dp-rank N [--rank LABEL] [--lead-ms 5] [--grid-index INDEX_CSV]
   [--grid-tol-s 3] [--out CSV]` puts the batch lines behind each step of a kernel trace: STEPS_CSV is
   `profiling/analyze_trace.py` `steps.csv` written with `--clock-offset` (its `start_utc`); a line of DP

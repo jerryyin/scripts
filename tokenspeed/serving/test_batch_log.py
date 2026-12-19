@@ -1037,6 +1037,103 @@ def test_gate_compare_two_starts_bin_by_bin() -> None:
         assert r.returncode == 2 and r.stdout == "" and word in r.stderr and "Traceback" not in r.stderr, r.stderr
 
 
+EQUAL_WORK = HERE / "fixtures" / "equal-work"
+EQUAL_WORK_DECODE_GROUPS = (
+    ("85-128", "dec-g88-c128k-256k,dec-g92-c128k-256k,dec-g96-c128k-256k,dec-g128-c128k-256k"),
+    ("77-84", "dec-g80-c128k-256k,dec-g84-c128k-256k"),
+    ("49-76", "dec-g64-c128k-256k,dec-g72-c128k-256k,dec-g76-c128k-256k"),
+    ("17-48", "dec-g32-c64k-128k,dec-g32-c128k-256k,dec-g48-c64k-128k,dec-g48-c128k-256k"),
+    ("all", "dec-g32-c64k-128k,dec-g32-c128k-256k,dec-g48-c64k-128k,dec-g48-c128k-256k,dec-g64-c128k-256k,"
+            "dec-g72-c128k-256k,dec-g76-c128k-256k,dec-g80-c128k-256k,dec-g84-c128k-256k,dec-g88-c128k-256k,"
+            "dec-g92-c128k-256k,dec-g96-c128k-256k,dec-g128-c128k-256k"))
+
+
+def test_gate_equal_work_weighs_bin_medians_by_the_reference_runs_rounds() -> None:
+    """gate_equal_work by hand: bins k1 (A 10 ms, B 11 ms, R 100 rounds), k2 (A 20, B 19.5, R 300) and k3, which B
+    holds in 99 rounds (under --min-rounds 100, so left out of every pair, also of the repeat that holds it in more):
+    A - B = (100 x -1 + 300 x 0.5) / 400 = +0.125 ms; the repeat pairs C - A (+0.2 in both bins) and A - C give
+    RMS 0.2; a group naming only k3 has no bins. A mix kind of a step-kinds run is not a decode bin."""
+    runs = {"A": {"k1": (100, 10.0), "k2": (300, 20.0), "k3": (500, 30.0)},
+            "B": {"k1": (190, 11.0), "k2": (310, 19.5), "k3": (99, 30.0)},
+            "C": {"k1": (80, 10.2), "k2": (280, 20.2), "k3": (400, 31.0)}}
+    res = batch_log.gate_equal_work(runs, [("A", "B")], [("C", "A"), ("A", "C")], "A",
+                                    [("both", ["k1", "k2", "k3"]), ("k3", ["k3"])])
+    assert res["weighed_bins"] == ["k1", "k2"]
+    assert res["groups"][0]["left_out"] == ["k3"] and res["groups"][1]["left_out"] == ["k3"]
+    d = res["compare"][0]["groups"]["both"]
+    assert [(t["bin"], t["n_ref"]) for t in d["terms"]] == [("k1", 100), ("k2", 300)]
+    assert abs(d["weighted_ms"] - 0.125) < 1e-12 and d["sum_n"] == 400
+    assert res["compare"][0]["groups"]["k3"]["weighted_ms"] is None
+    [rep, rep3] = res["repeats"]
+    assert [p["pair"] for p in rep["pairs"]] == ["C-A", "A-C"] and abs(rep["rms_ms"] - 0.2) < 1e-9
+    assert rep3["rms_ms"] is None and rep3["n"] == 0
+    doc = {"labels": ["x"], "runs": [{"kinds": {"dec-g8-c0k-32k": {"class": "decode", "rounds": 5,
+                                                                    "step_ms": {"median": 9.0}},
+                                                 "mix-d0-19-c0k-32k": {"class": "mixed", "rounds": 5,
+                                                                       "step_ms": {"median": 99.0}}}}]}
+    assert batch_log.equal_work_bins(doc, "x", "decode") == {"dec-g8-c0k-32k": (5, 9.0)}
+
+
+def test_gate_equal_work_reproduces_r5_pairs_figures_on_its_kept_points() -> None:
+    """gate --equal-work on fixtures/equal-work (README: e2e_decompose.py --step-kinds --out-json and itl-budget
+    --out-json of the kept points r5-pair-a, r5-pair-b, r5-gate-c, r3-night-b/-h1/-h2 over their 2,400-s profiles,
+    cut to the bins this mode reads). At --median-decimals 1 (the medians as the tables print them) it gives the
+    figures r5-pair computed from those printed tables: b - a decode-only at equal rows -0.475 / -0.334 / -0.500 /
+    -0.603 ms by request bin and -0.453 over all, the repeats' RMS 0.098 / 0.134 / 0.087 and 0.005 over all; Mix at
+    equal summed prompt tokens (bins from 131,072) +0.641, the repeats' RMS 1.865. Unrounded: decode-only -0.481
+    (repeat RMS 0.023), Mix +0.638 (RMS 1.849). Unknown labels, a missing --weights, a log beside --equal-work, its
+    options without it and a Mix group of names exit 2."""
+    bl = [sys.executable, str(HERE / "batch_log.py"), "gate"]
+    sk = EQUAL_WORK / "step-kinds-fine-pair.json"
+    groups = [x for name, ks in EQUAL_WORK_DECODE_GROUPS for x in ("--group", f"{name}={ks}")]
+    reps = ["--repeat", f"r3n-h1-2400={sk}", f"r3n-b={sk}", "--repeat", f"r3n-h2-2400={sk}", f"r3n-b={sk}",
+            "--repeat", f"r3n-h2-2400={sk}", f"r3n-h1-2400={sk}"]
+    dec = bl + ["--equal-work", "decode", "--weights", f"a={sk}", "--compare", f"b={sk}", f"a={sk}", *reps, *groups]
+    text = subprocess.run(dec + ["--median-decimals", "1"], capture_output=True, text=True, check=True).stdout
+    for group, value in (("85-128", "-0.475"), ("77-84", "-0.334"), ("49-76", "-0.500"), ("17-48", "-0.603"),
+                         ("all", "-0.453")):
+        assert any(x.startswith(f"b - a, {group} (weights a): ") and x.endswith(f"**{value} ms a decode-only pass**")
+                   for x in text.splitlines()), (group, text)
+    assert ("b - a, all (weights a): (2,949 x (-0.7) + 809 x (-0.4) + 1,547 x (-0.6) + 1,122 x (-0.5) + 1,119 x "
+            "(-0.5) + 5,181 x (-0.5) + 6,460 x (-0.2) + 5,798 x (-0.4) + 4,727 x (-0.4) + 2,938 x (-0.6) + 3,366 x "
+            "(-0.6)) / 36,016 = -16,311.5 / 36,016 = **-0.453 ms a decode-only pass**") in text
+    for group, rms in (("85-128", "0.098"), ("77-84", "0.134"), ("17-48", "0.087"), ("all", "0.005")):
+        assert any(x.startswith(f"repeats, {group} (weights a): ") and x.endswith(f"RMS **{rms} ms** (n=3)")
+                   for x in text.splitlines()), (group, text)
+    assert ("repeats, all (weights a): r3n-h1-2400-r3n-b +0.001, r3n-h2-2400-r3n-b +0.006, "
+            "r3n-h2-2400-r3n-h1-2400 +0.005; RMS **0.005 ms** (n=3)") in text
+    assert "group 49-76: left out (under 100 rounds in a, b): dec-g64-c128k-256k, dec-g72-c128k-256k" in text
+    assert "| dec-g128-c128k-256k | 36.7 (2,570) | 37.3 (3,366) | 37.1 (3,631) |" not in text  # no r5g-c here
+    full = json.loads(subprocess.run(dec + ["--json"], capture_output=True, text=True, check=True).stdout)
+    assert abs(full["compare"][0]["groups"]["all"]["weighted_ms"] - (-0.4805)) < 0.0005
+    assert abs(full["repeats"][-1]["rms_ms"] - 0.0228) < 0.0005
+    itl = {s: EQUAL_WORK / f"itl-{s}.json" for s in ("a", "b", "gc", "nb", "nh1", "nh2")}
+    mix = bl + ["--equal-work", "mix", "--weights", f"a={itl['a']}", "--compare", f"b={itl['b']}", f"a={itl['a']}",
+                "--repeat", f"nh1={itl['nh1']}", f"nb={itl['nb']}", "--repeat", f"nh2={itl['nh2']}", f"nb={itl['nb']}",
+                "--repeat", f"nh2={itl['nh2']}", f"nh1={itl['nh1']}", "--group", "ge131072=131072,163840,196608,229376"]
+    text = subprocess.run(mix + ["--median-decimals", "1"], capture_output=True, text=True, check=True).stdout
+    assert ("b - a, ge131072 (weights a): (217 x (+1.7) + 533 x (+0.1) + 650 x (+1.1) + 444 x (+0.1)) / 1,844 = "
+            "1,181.6 / 1,844 = **+0.641 ms a Mix pass**") in text
+    assert ("repeats, ge131072 (weights a): nh1-nb +1.294, nh2-nb +2.638, nh2-nh1 +1.344; RMS **1.865 ms** (n=3)"
+            in text)
+    assert "| 229,376 | 602.5 (420) | 602.4 (444) | 611.2 (276) | 613.6 (291) | 615.0 (292) |" in text
+    full = json.loads(subprocess.run(mix + ["--json"], capture_output=True, text=True, check=True).stdout)
+    assert abs(full["compare"][0]["groups"]["ge131072"]["weighted_ms"] - 0.6381) < 0.0005
+    assert abs(full["repeats"][0]["rms_ms"] - 1.8493) < 0.0005
+    bad = (
+        (bl + ["--equal-work", "decode", "--weights", f"z={sk}", "--compare", f"b={sk}", f"a={sk}"], "no run labelled z"),
+        (bl + ["--equal-work", "decode", "--compare", f"b={sk}", f"a={sk}"], "--weights"),
+        (bl + [str(sk), "--equal-work", "decode", "--weights", f"a={sk}", "--compare", f"b={sk}", f"a={sk}"],
+         "not a log"),
+        (bl + ["--compare", f"b={sk}", f"a={sk}", "--group", "x=k"], "go with --equal-work"),
+        (mix + ["--group", "x=dec-g88-c128k-256k"], "lower edge"),
+        (bl + ["--equal-work", "mix", "--weights", f"a={sk}", "--compare", f"b={sk}", f"a={sk}"], "no mix_fit"),
+    )
+    for argv, word in bad:
+        r = subprocess.run(argv, capture_output=True, text=True)
+        assert r.returncode == 2 and r.stdout == "" and word in r.stderr and "Traceback" not in r.stderr, r.stderr
+
+
 def test_gate_window_without_rounds_is_an_error_naming_it() -> None:
     """A window that holds none of the log's rounds (e.g. a local clock read as UTC) exits 3 with one line naming the
     window and the span of the log's round lines, not a TypeError from formatting a None share; JSON alike."""

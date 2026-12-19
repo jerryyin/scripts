@@ -285,6 +285,13 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            warm-up) the parts where A is longer, the mean and sd of A - B and each side's own mean and sd; --repeat X Y
            (pooled over its pairs) the RMS of X - Y over those parts, the same set's run-to-run spread
            (gate_repeat_rms).
+       batch_log.py gate --equal-work decode|mix --weights [LABEL=]R.json --compare [LABEL=]X.json [LABEL=]Y.json
+                    [--repeat ...] [--group NAME=BIN,...] [--min-rounds 100] [--median-decimals D] [--json]
+           the same comparison at equal work instead of in time bins (gate_equal_work, GATE_EQUAL_WORK_RULE): each
+           run's pass medians per bin of work (decode: the decode-only kinds of e2e_decompose.py --step-kinds
+           --out-json, LABEL its run; mix: itl-budget --out-json's Mix bins by summed prompt tokens), weighted by the
+           --weights run's rounds per bin: per --compare pair and --group sum n_ref x (med_X - med_Y) / sum n_ref with
+           every term, and per group the --repeat pairs' weighted differences and their RMS.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -2665,12 +2672,10 @@ def render_gate_compare(cmp=None, rep=None):
     return "\n".join(out)
 
 
-def gate_compare_main(ap, a):
-    """gate --compare / --repeat: read `gate --json` results (LABEL=PATH or PATH, label its file name without
-    .json) and print gate_compare per --compare pair and gate_repeat_rms over the --repeat pairs."""
+def gate_json_loader(ap, what="gate --json result"):
+    """The reader of --compare / --repeat specs: load(spec) -> (document, label) for LABEL=PATH or PATH (label: the
+    file name without .json), each file read once; a file that is not JSON is ap.error naming `what`."""
     import json
-    if a.log is not None or a.window is not None:
-        ap.error("--compare and --repeat read `gate --json` results, not a log: give no LOG and no --window")
     cache = {}
 
     def load(spec):
@@ -2680,8 +2685,214 @@ def gate_compare_main(ap, a):
                 with open(path) as fh:
                     cache[path] = json.load(fh)
             except (OSError, ValueError) as e:
-                ap.error(f"{spec}: not a readable gate --json result ({e})")
+                ap.error(f"{spec}: not a readable {what} ({e})")
         return cache[path], label
+
+    return load
+
+
+GATE_EQUAL_WORK_RULE = (
+    "Pass medians at equal work: each run's medians per bin of work, a decode-only kind of e2e_decompose.py "
+    "--step-kinds (dec-gN-cX: the largest rank's decode requests and its context, the round's step ms) or a Mix bin "
+    "of itl-budget's by_sum fit (the round's prompt tokens summed over its ranks, the round's ms). A bin is weighed "
+    "when the weights run and both runs of the first --compare pair (without one, the first --repeat pair) hold at "
+    "least --min-rounds rounds in it; a pair X, Y then weighs every such bin of a group that X, Y and the weights run "
+    "all hold: sum_k n_ref,k x (med_X,k - med_Y,k) / sum_k n_ref,k, n_ref the weights run's rounds (the same work "
+    "mix for every pair). --median-decimals D rounds each median to D decimals first, as the owners' tables print "
+    "them (1: 0.1 ms), and the repeats' RMS then from their weighted differences as printed (3 decimals), so every "
+    "printed figure can be recomputed from the printed ones. The repeats' RMS per group is sqrt(mean of the --repeat "
+    "pairs' squared weighted differences), the run-to-run spread to read a --compare difference against."
+)
+
+
+def equal_work_bins(doc, label, work, spec="run"):
+    """{bin: (rounds, median ms)} of one run for gate_equal_work. work "decode": doc an e2e_decompose.py --step-kinds
+    --out-json document ({"labels", "runs"}), the run named label (or its only run), its decode-only kinds (class
+    "decode", step_ms median); work "mix": doc an itl-budget --out-json / --json result, its mix_fit by_sum bins keyed
+    by their lower edge (summed prompt tokens; p50). ValueError when the run or its bins are missing."""
+    if work == "decode":
+        if not isinstance(doc, dict) or "runs" not in doc:
+            raise ValueError(f"{spec}: not an e2e_decompose.py --step-kinds --out-json document (no runs)")
+        labels = list(doc.get("labels") or [])
+        if label in labels:
+            run = doc["runs"][labels.index(label)]
+        elif len(doc["runs"]) == 1:
+            run = doc["runs"][0]
+        else:
+            raise ValueError(f"{spec}: no run labelled {label} (its runs: {', '.join(labels)})")
+        return {k: (int(v["rounds"]), float(v["step_ms"]["median"])) for k, v in (run.get("kinds") or {}).items()
+                if v.get("class") == "decode" and v.get("rounds") and v["step_ms"].get("median") is not None}
+    try:
+        bins = doc["mix_fit"]["by_sum"]["bins"]
+    except (KeyError, TypeError):
+        raise ValueError(f"{spec}: not an itl-budget --out-json result (no mix_fit by_sum bins)") from None
+    return {int(b["lo"]): (int(b["n"]), float(b["p50"])) for b in bins if b.get("n") and b.get("p50") is not None}
+
+
+def _equal_work_key(k):
+    """Bins in work order: Mix bins by their lower edge; decode kinds by request edge, then context, then name."""
+    if isinstance(k, int):
+        return (k, 0, "")
+    p = k.split("-")
+    g = re.sub(r"\D", "", p[1]) if len(p) > 1 else ""
+    c = re.sub(r"\D", "", p[2].split("k")[0]) if len(p) > 2 else ""
+    return (int(g) if g else 0, int(c) if c else 0, k)
+
+
+def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100, decimals=None, work="decode"):
+    """GATE_EQUAL_WORK_RULE over runs {label: equal_work_bins}: compare and repeat [(X, Y), ...] labels, weights the
+    reference run's label, groups [(name, [bin, ...])] (default one group "all" of every weighed bin). Per --compare
+    pair and group the terms [bin, n_ref, med_X, med_Y, delta], sum n x delta, sum n and the weighted difference;
+    per group the --repeat pairs' weighted differences and their RMS. ValueError on an unknown label, no pair, or
+    min_rounds below 1."""
+    pairs = list(compare or []) + list(repeat or [])
+    if not pairs:
+        raise ValueError("--equal-work needs a --compare or --repeat pair")
+    for lab in [weights] + [x for p in pairs for x in p]:
+        if lab not in runs:
+            raise ValueError(f"no run labelled {lab}")
+    if min_rounds < 1:
+        raise ValueError(f"--min-rounds {min_rounds}: expected at least 1")
+    first = pairs[0]
+    rnd = (lambda v: round(v, decimals)) if decimals is not None else (lambda v: v)
+    keys = sorted({k for lab in runs for k in runs[lab]}, key=_equal_work_key)
+    weighed = [k for k in keys if all(runs[lab].get(k, (0, 0.0))[0] >= min_rounds for lab in (weights, *first))]
+    if groups is None:
+        groups = [("all", list(weighed))]
+    left_out = {name: [k for k in ks if k not in weighed] for name, ks in groups}
+
+    def weigh(x, y, ks):
+        terms, num, den = [], 0.0, 0
+        for k in ks:
+            if k in weighed and k in runs[x] and k in runs[y]:
+                n = runs[weights][k][0]
+                mx, my = rnd(runs[x][k][1]), rnd(runs[y][k][1])
+                d = rnd(mx - my)
+                terms.append({"bin": k, "n_ref": n, "x_ms": mx, "y_ms": my, "delta_ms": d})
+                num += n * d
+                den += n
+        return {"x": x, "y": y, "terms": terms, "sum_n_delta": num, "sum_n": den,
+                "weighted_ms": num / den if den else None}
+
+    out = {"rule": GATE_EQUAL_WORK_RULE, "work": work, "weights": weights, "min_rounds": min_rounds,
+           "min_rounds_of": [weights, *first], "median_decimals": decimals, "weighed_bins": weighed,
+           "groups": [{"name": n, "bins": ks, "left_out": left_out[n]} for n, ks in groups],
+           "medians": {lab: {str(k): list(v) for k, v in runs[lab].items()} for lab in runs},
+           "compare": [], "repeats": []}
+    for x, y in compare or []:
+        out["compare"].append({"pair": f"{x}-{y}", "groups": {n: weigh(x, y, ks) for n, ks in groups}})
+    if repeat:
+        for name, ks in groups:
+            ds = [weigh(x, y, ks) for x, y in repeat]
+            # as printed (--median-decimals): the RMS of the differences at the 3 decimals they print with
+            vals = [d["weighted_ms"] if decimals is None else round(d["weighted_ms"], 3) for d in ds
+                    if d["weighted_ms"] is not None]
+            out["repeats"].append({"group": name, "pairs": [{"pair": f"{d['x']}-{d['y']}",
+                                                             "weighted_ms": d["weighted_ms"]} for d in ds],
+                                   "rms_ms": math.sqrt(sum(v * v for v in vals) / len(vals)) if vals else None,
+                                   "n": len(vals)})
+    return out
+
+
+def render_gate_equal_work(res, labels):
+    """Markdown of gate_equal_work: the medians table of the weighed bins (ms and rounds per run), then per --compare
+    pair and group the weighted difference with each term, then per group the repeats' differences and RMS."""
+    dec = res["median_decimals"]
+    fm = (lambda v: f"{v:.{dec}f}") if dec is not None else (lambda v: f"{v:.3f}")
+    fd = (lambda v: f"{v:+.{dec}f}") if dec is not None else (lambda v: f"{v:+.3f}")
+    unit = "ms a decode-only pass" if res["work"] == "decode" else "ms a Mix pass"
+    name = "decode-only kind" if res["work"] == "decode" else "summed prompt tokens from"
+    w, of = res["weights"], res["min_rounds_of"]
+    out = [f"## gate equal-work {res['work']}: pass medians ms (rounds), weights {w}; bins where "
+           f"{', '.join(dict.fromkeys(of))} hold at least {res['min_rounds']} rounds"
+           + (f"; medians at {dec} decimal(s)" if dec is not None else ""),
+           f"| {name} | " + " | ".join(labels) + " |", "|---" * (len(labels) + 1) + "|"]
+    for k in res["weighed_bins"]:
+        cells = []
+        for lab in labels:
+            v = res["medians"][lab].get(str(k))
+            cells.append("-" if v is None else f"{fm(round(v[1], dec) if dec is not None else v[1])} ({v[0]:,})")
+        out.append(f"| {k if isinstance(k, str) else format(k, ',')} | " + " | ".join(cells) + " |")
+    for g in res["groups"]:
+        if g["left_out"]:
+            out.append(f"group {g['name']}: left out (under {res['min_rounds']} rounds in "
+                       f"{', '.join(dict.fromkeys(of))}): {', '.join(map(str, g['left_out']))}")
+
+    def line(d):
+        if not d["sum_n"]:
+            return "no bins"
+        terms = " + ".join(f"{t['n_ref']:,} x ({fd(t['delta_ms'])})" for t in d["terms"])
+        return (f"({terms}) / {d['sum_n']:,} = {d['sum_n_delta']:,.1f} / {d['sum_n']:,} = "
+                f"**{d['weighted_ms']:+.3f} {unit}**")
+
+    for c in res["compare"]:
+        for gname, d in c["groups"].items():
+            out.append(f"{d['x']} - {d['y']}, {gname} (weights {w}): {line(d)}")
+    for r in res["repeats"]:
+        rms = "-" if r["rms_ms"] is None else f"{r['rms_ms']:.3f}"
+        out.append(f"repeats, {r['group']} (weights {w}): " + ", ".join(
+            f"{p['pair']} {'-' if p['weighted_ms'] is None else format(p['weighted_ms'], '+.3f')}" for p in r["pairs"])
+            + f"; RMS **{rms} ms** (n={r['n']})")
+    return "\n".join(out)
+
+
+def gate_equal_work_main(ap, a):
+    """gate --equal-work decode|mix: read the owners' per-run bin medians (--compare / --repeat / --weights
+    [LABEL=]PATH: e2e_decompose.py --step-kinds --out-json, LABEL its run; itl-budget --out-json) and print
+    gate_equal_work."""
+    import json
+    if a.log is not None or a.window is not None:
+        ap.error("--equal-work reads the owners' JSON results, not a log: give no LOG and no --window")
+    if not a.weights:
+        ap.error("--equal-work needs --weights [LABEL=]PATH, the run whose rounds weigh each bin")
+    what = ("e2e_decompose.py --step-kinds --out-json document" if a.equal_work == "decode"
+            else "itl-budget --out-json result")
+    load = gate_json_loader(ap, what)
+    runs, labels = {}, []
+    try:
+        def read(spec):
+            doc, label = load(spec)
+            bins = equal_work_bins(doc, label, a.equal_work, spec)
+            if label in runs and runs[label] != bins:
+                raise ValueError(f"{spec}: label {label} names another run already")
+            runs[label] = bins
+            if label not in labels:
+                labels.append(label)
+            return label
+
+        compare = [(read(x), read(y)) for x, y in a.compare or []]
+        repeat = [(read(x), read(y)) for x, y in a.repeat or []]
+        weights = read(a.weights)
+        groups = None
+        if a.group:
+            groups = []
+            for g in a.group:
+                gname, sep, items = g.partition("=")
+                if not sep or not gname or not items:
+                    raise ValueError(f"--group {g!r}: expected NAME=BIN,BIN,...")
+                ks = [x.strip() for x in items.split(",") if x.strip()]
+                if a.equal_work == "mix":
+                    try:
+                        ks = [int(x) for x in ks]
+                    except ValueError:
+                        raise ValueError(f"--group {g!r}: a Mix bin is its lower edge in summed prompt tokens") from None
+                groups.append((gname, ks))
+        res = gate_equal_work(runs, compare, repeat, weights, groups, a.min_rounds, a.median_decimals, a.equal_work)
+    except (ValueError, KeyError, TypeError) as e:
+        print(f"batch_log.py gate: {e}", file=sys.stderr)
+        return 2
+    res["labels"] = labels
+    print(json.dumps(res, indent=1) if a.json else render_gate_equal_work(res, labels))
+    return 0
+
+
+def gate_compare_main(ap, a):
+    """gate --compare / --repeat: read `gate --json` results (LABEL=PATH or PATH, label its file name without
+    .json) and print gate_compare per --compare pair and gate_repeat_rms over the --repeat pairs."""
+    import json
+    if a.log is not None or a.window is not None:
+        ap.error("--compare and --repeat read `gate --json` results, not a log: give no LOG and no --window")
+    load = gate_json_loader(ap)
 
     try:
         cmp = []
@@ -2739,8 +2950,32 @@ def gate_main(argv):
     ap.add_argument("--ramp-parts", type=int, default=1,
                     help="with --compare / --repeat: the first parts, the ramp after the warm-up, left out of the "
                          "counts, means, sds and RMS (default 1)")
+    ew = ap.add_argument_group("pass medians at equal work (--equal-work; GATE_EQUAL_WORK_RULE)")
+    ew.add_argument("--equal-work", choices=("decode", "mix"),
+                    help="--compare / --repeat / --weights read per-run bin medians instead of `gate --json`: decode, "
+                         "e2e_decompose.py --step-kinds --out-json ([LABEL=]PATH, LABEL its run's --label), its "
+                         "decode-only kinds; mix, itl-budget --out-json, its by_sum Mix bins (summed prompt tokens). "
+                         "Prints per --compare pair and --group the weighted difference sum n_ref x (med_X - med_Y) / "
+                         "sum n_ref with each term, and per group the --repeat pairs' differences and RMS "
+                         "(gate_equal_work)")
+    ew.add_argument("--weights", metavar="[LABEL=]PATH", help="with --equal-work: the run whose rounds weigh each bin")
+    ew.add_argument("--group", action="append", default=[], metavar="NAME=BIN,BIN,...",
+                    help="with --equal-work: a group of bins weighed together (decode: kind names, e.g. "
+                         "dec-g88-c128k-256k; mix: bins' lower edges in summed prompt tokens); repeatable; default "
+                         "one group 'all' of every weighed bin")
+    ew.add_argument("--min-rounds", type=int, default=100,
+                    help="with --equal-work: a bin is weighed when the weights run and both runs of the first pair "
+                         "hold at least this many rounds in it (default 100)")
+    ew.add_argument("--median-decimals", type=int, metavar="D",
+                    help="with --equal-work: round each median to D decimals before differencing, as the owners' "
+                         "tables print them (1: 0.1 ms), and take the repeats' RMS from their weighted differences as "
+                         "printed (3 decimals); default unrounded")
     add_engine_args(ap)
     a = ap.parse_args(argv)
+    if a.equal_work:
+        return gate_equal_work_main(ap, a)
+    if a.weights or a.group or a.median_decimals is not None:
+        ap.error("--weights, --group and --median-decimals go with --equal-work")
     if a.compare or a.repeat:
         return gate_compare_main(ap, a)
     missing = [n for n, v in (("log", a.log), ("--window", a.window)) if v is None]
