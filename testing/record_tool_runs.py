@@ -2,7 +2,7 @@
 """record_tool_runs.py: a tree's tool calls as its unit tests make them, to compare a base and a head tree's.
 
   record_tool_runs.py record --tool NAME [--tool NAME]... TESTS_DIR OUT.jsonl [TEST_FILE...]
-  record_tool_runs.py compare [--added-only REGEX]... BASE.jsonl HEAD.jsonl
+  record_tool_runs.py compare [--added-only REGEX]... [--mask REGEX]... BASE.jsonl HEAD.jsonl
 
 record runs the unittest files TEST_FILE (default every test_*.py) of TESTS_DIR (a directory of a detached clone) in
 this process with subprocess.run wrapped, and writes one JSON line per call whose first three words name a --tool
@@ -17,6 +17,10 @@ differ, and those of a test id and index only one side has, each non-identical c
 (repeatable), a call whose argv and status are equal and whose head stdout and stderr are the base's with lines
 inserted, each matching a REGEX (re.search) and none removed or changed, counts as added= (listed as "added TEST
 #INDEX"): a head that adds a variant or an option prints its line where the base's output is otherwise unchanged.
+With --mask REGEX (repeatable; e.g. "(?s)usage: .*?(?=\\n\\S+: error:)" for an argparse usage block, which every
+refusal prints and a new option rewraps, or 'line [0-9]+, in' for a traceback's line numbers), a call whose argv and
+status are equal and whose stdout and stderr are equal once every match of each REGEX is replaced by <MASK> on both
+sides counts as masked= (listed as "masked TEST #INDEX"); --added-only then reads the masked outputs (MASK_RULE).
 """
 import difflib, json, os, re, subprocess, sys, tempfile, unittest
 
@@ -32,7 +36,21 @@ def only_added(base, head, patterns):
     return True
 
 
-def compare(a_path, b_path, added_only=()):
+MASK_RULE = ("compare --mask REGEX: stdout and stderr of both sides with every match of each REGEX (in the order "
+             "given) replaced by <MASK>; a call not identical but equal so in argv, status, stdout and stderr counts "
+             "as masked=, and --added-only compares the masked outputs")
+
+
+def masked(text, masks):
+    """text with every match of each mask pattern replaced by <MASK> (MASK_RULE); None stays None."""
+    if text is None:
+        return None
+    for p in masks:
+        text = p.sub("<MASK>", text)
+    return text
+
+
+def compare(a_path, b_path, added_only=(), masks=()):
     load = lambda p: {(r["test"], r["index"]): r for r in map(json.loads, open(p))}
     a, b = load(a_path), load(b_path)
     keys = sorted(set(a) | set(b))
@@ -41,24 +59,30 @@ def compare(a_path, b_path, added_only=()):
         ra, rb = a.get(k), b.get(k)
         tool = (ra or rb)["tool"]
         dry = (ra or rb)["dry"]
-        s = by.setdefault((tool, dry), {"same": 0, "added": [], "differ": [], "only_base": [], "only_head": []})
+        s = by.setdefault((tool, dry), {"same": 0, "masked": [], "added": [], "differ": [], "only_base": [],
+                                        "only_head": []})
         if ra is None:
             s["only_head"].append(k)
         elif rb is None:
             s["only_base"].append(k)
         elif all(ra[f] == rb[f] for f in ("argv", "rc", "stdout", "stderr")):
             s["same"] += 1
+        elif masks and ra["argv"] == rb["argv"] and ra["rc"] == rb["rc"] and all(
+                masked(ra[f], masks) == masked(rb[f], masks) for f in ("stdout", "stderr")):
+            s["masked"].append(k)
         elif added_only and ra["argv"] == rb["argv"] and ra["rc"] == rb["rc"] and all(
-                only_added(ra[f], rb[f], added_only) for f in ("stdout", "stderr")):
+                only_added(masked(ra[f], masks), masked(rb[f], masks), added_only) for f in ("stdout", "stderr")):
             s["added"].append(k)
         else:
             s["differ"].append(k)
     for (tool, dry), s in sorted(by.items()):
-        added = f"\tadded={len(s['added'])}" if added_only else ""
+        added = (f"\tmasked={len(s['masked'])}" if masks else "") + (f"\tadded={len(s['added'])}" if added_only else "")
         print(f"{tool}\t{'dry-run' if dry else 'run'}\tidentical={s['same']}{added}\tdiffer={len(s['differ'])}"
               f"\tonly_base={len(s['only_base'])}\tonly_head={len(s['only_head'])}")
         for k in s["differ"] + s["only_base"] + s["only_head"]:
             print(f"  {k[0]} #{k[1]}")
+        for k in s["masked"]:
+            print(f"  masked {k[0]} #{k[1]}")
         for k in s["added"]:
             print(f"  added {k[0]} #{k[1]}")
 
@@ -74,11 +98,13 @@ def main():
     r.add_argument("test_file", nargs="*")
     c = sub.add_parser("compare")
     c.add_argument("--added-only", action="append", default=[], type=re.compile, metavar="REGEX")
+    c.add_argument("--mask", action="append", default=[], type=re.compile, metavar="REGEX",
+                   help="replace every match by <MASK> in both sides' stdout and stderr before comparing (MASK_RULE)")
     c.add_argument("base")
     c.add_argument("head")
     a = ap.parse_args()
     if a.mode == "compare":
-        return compare(a.base, a.head, a.added_only)
+        return compare(a.base, a.head, a.added_only, a.mask)
     tools = set(a.tool)
     here, out = os.path.realpath(a.tests_dir), os.path.abspath(a.out)
     repo = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True,

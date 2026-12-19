@@ -69,6 +69,18 @@ class RecordToolRunsTest(unittest.TestCase):
             self.assertIn("  added test_x.T.test_calls #0", added)
             other = self.run_tool("compare", "--added-only", "^extra", str(t / "a.jsonl"), str(t / "e.jsonl")).stdout
             self.assertIn("tool.sh\tdry-run\tidentical=0\tadded=0\tdiffer=1", other)
+            # MASK_RULE: "same" and "other" masked alike are masked=; with --added-only too, the masked "extra" line
+            # of e is added; a mask that leaves a difference still differs; no --mask, no masked= column
+            masked = self.run_tool("compare", "--mask", "same|other", str(t / "a.jsonl"), str(t / "c.jsonl")).stdout
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tmasked=1\tdiffer=0", masked)
+            self.assertIn("tool.sh\trun\tidentical=0\tmasked=1\tdiffer=0", masked)
+            self.assertIn("  masked test_x.T.test_calls #0", masked)
+            both = self.run_tool("compare", "--mask", "same|other", "--added-only", "^extra", str(t / "a.jsonl"),
+                                 str(t / "e.jsonl")).stdout
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tmasked=0\tadded=1\tdiffer=0", both)
+            partial = self.run_tool("compare", "--mask", "other", str(t / "a.jsonl"), str(t / "c.jsonl")).stdout
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tmasked=0\tdiffer=1", partial)
+            self.assertNotIn("masked=", other)
 
 
 if __name__ == "__main__":
