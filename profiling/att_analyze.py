@@ -316,7 +316,7 @@ LOOP_REGION_RULE = (
     "every wave runs once; loop takes the largest H x instructions among hitcounts above H0 (a loop's body). The choice "
     "is printed on stderr with H0 and the runner-up, and auto's choice of H0 while a loop region exists is warned "
     "about: auto compares a whole kernel's instruction count with a loop's, so captures of one kernel on two trees "
-    "can select different regions (r3-mixk: 1,250 and 1,212 instructions at 352 hits, 252 at 1,408)"
+    "can select different regions (the whole kernel on one, its loop on another, when the two products are close)"
 )
 
 

@@ -187,3 +187,9 @@ def test_effect_of_two_groups(tmp_path) -> None:
                          ("h1,h2:h3,h9", "no input labelled h9")):
         bad = subprocess.run(TOOL + ["--effect", bad_arg] + points, capture_output=True, text=True)
         assert bad.returncode != 0 and msg in bad.stderr
+
+
+def test_docstring_quotes_no_run():
+    """request_times.py's text (its --help) states the rules, not one run's numbers."""
+    import re
+    assert not re.search(r"\d+\.\d+ \+ \d+\.\d+|measured\)", request_times.__doc__)

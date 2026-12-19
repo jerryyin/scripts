@@ -552,8 +552,8 @@ def _run_main(capsys, *argv):
 
 
 def test_loop_region_is_printed_and_pinned(capsys, tmp_path) -> None:
-    """LOOP_REGION_RULE (r3-mixk: one kernel's captures on three trees gave 352 hits x 1,250 and 1,212 instructions,
-    the whole kernel, on two and 1,408 x 252, the K loop, on the third, with no word): the choice is printed on stderr
+    """LOOP_REGION_RULE (one kernel's captures on two trees can select the whole kernel on one and its loop on the
+    other, with no word): the choice is printed on stderr
     with the first instruction's hitcount, auto's choice of the whole kernel beside a loop is a warning naming the
     loop, and --loop-region loop / kernel select the same region on both trees; stdout is the report as before."""
     old, new = _kernel_csv(13), _kernel_csv(11)  # 13 x 4 = 52 > 3 x 16 = 48 > 11 x 4 = 44
@@ -623,3 +623,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def test_loop_region_rule_names_no_campaign_request() -> None:
+    """LOOP_REGION_RULE goes into --json-out's selection record: the method only, no request or run's numbers."""
+    assert not re.search(r"\b(?:r\d+|c\d+)-[a-z][a-z0-9-]*\b|\d,\d{3}", att_analyze.LOOP_REGION_RULE)

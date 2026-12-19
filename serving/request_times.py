@@ -28,8 +28,7 @@ requests.py, SHA-256 2f4eb221578994f57cb37301745a7ad515994e01c3bf4d0ef770544cbda
 token share and pooled ms per token (and the 1000+ bins pooled), the requests per second measured (requests / span),
 and the session rule (SESSION_RULE): busy sessions = (sum of request times + sum of in-session gaps) / span, pause per
 request = sum of gaps / requests, cycle = mean request time + pause per request; requests per second = busy sessions /
-cycle, so between two hours with the same busy sessions the rate ratio is the inverse cycle ratio (the explainer's
-(21.05 + 19.81) / (24.21 + 19.75) = 0.930 against 0.935 measured). The closed-loop accounting of agentx_probe.py requests --loop (LOOP_RULE) is the same idea over every
+cycle, so between two hours with the same busy sessions the rate ratio is the inverse cycle ratio. The closed-loop accounting of agentx_probe.py requests --loop (LOOP_RULE) is the same idea over every
 phase's records; this tool keeps the explainer's definitions.
 
 --pair A,B (labels of two inputs, repeatable; e.g. two hours of one build) prints after the text, per metric (PAIR_METRICS:

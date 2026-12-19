@@ -784,7 +784,7 @@ def test_gemm_series_takes_a_grouped_suites_tail_as_the_served_series(tmp_path, 
 
 
 def test_mhc_seam_bounds_and_fold_condition(tmp_path, capsys):
-    """MHC_RULE: r3-mhc's byte formulas at 6.32 TB/s, _mhc_mixes_config's splits and the fold's split condition."""
+    """MHC_RULE: the byte formulas at 6.32 TB/s, _mhc_mixes_config's splits and the fold's split condition."""
     assert [df.mhc_splits(t, 5120) for t in (6, 450, 592, 1024, 8192, 22408, 32768)] == [160, 64, 64, 32, 8, 4, 2]
     assert [df.mhc_fold_bitwise(t, 5120) for t in (592, 7000, 8192, 14336, 22408, 32768)] == [
         True, False, True, False, True, False]
@@ -837,3 +837,11 @@ def test_prompt_rows_book_their_logits(tmp_path):
     scanned_dec = 50 + 100 + 8  # full-scan layers 1 (ratio 2) and 2 (ratio 1) over 100, candidate layer 3 (8)
     scanned_ext = N * ((P + n / 2) / 2 + (P + n / 2) / 1 + min(8, P + n / 2))
     assert p["indexer+topk"]["bytes"] - q["indexer+topk"]["bytes"] == round((dec * scanned_dec + scanned_ext) * 8)
+
+
+def test_rule_texts_name_no_campaign_request():
+    """The rules written into the outputs (MHC_RULE into --mhc-rows' JSON) state the method, not the campaign
+    requests or runs it came from."""
+    import re
+    for rule in (df.MHC_RULE, df.GEMM_BOUND_RULE, df.PASS_BOUND_RULE):
+        assert not re.search(r"\b(?:r\d+|c\d+)-[a-z][a-z0-9-]*\b|dsv41-mi355", rule), rule

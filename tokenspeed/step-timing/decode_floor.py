@@ -1287,7 +1287,7 @@ MHC_RULE = (
     "TH/32 with the attention's group-32 codes and scales); the fused post + apply-pre 20TH + 96T + 2H (+ the codes); "
     "the folded seam (the projection inside the fused launch, the reduce kept) the fused bytes + the weight + 2 x 100 s "
     "T. s is _mhc_mixes_config's split count. A fold keeps the projection's bits when no split spans a stream: the "
-    "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles (dsv41-mi355-dep8-token-time r3-mhc, r3-mhc2)")
+    "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles")
 
 
 def mhc_splits(tokens: int, hidden: int) -> int:
