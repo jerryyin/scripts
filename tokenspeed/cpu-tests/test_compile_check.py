@@ -1284,12 +1284,86 @@ def test_mhc_options_apply_to_the_mhc_kernels_only(tmp_path, capsys):
     assert set(pcc.MHC_KERNELS) <= set(pcc.TREE_FILES)  # refused on a tree without mhc.py
 
 
+def test_mhc_fold_kernels_refuse_a_tree_without_them_and_restore_the_form_switch(tmp_path, monkeypatch):
+    """The folded seam's kernels (MHC_FOLD_KERNELS) on stand-in mhc modules: a tree without
+    launch_gluon_mhc_post_apply_pre_mixes_gfx950 (every TokenSpeed branch so far) refuses all five, naming it; a tree
+    with the launcher but without a form's kernel or module switch refuses that form; on a tree with all, a form's
+    switch is set for its compile (the folded launch then launches the form's kernel) and restored after it."""
+    import types
+    import torch  # noqa: F401  (the stand-in tensors are torch's, as the real launchers')
+    seen = []
+
+    class Compiled:
+        asm = {"amdgcn": "\t.vgpr_count: 64\n\tv_mfma_f32_16x16x32_bf16 v[0:3], v[4:7], v[8:11], 0\n"}
+        metadata = types.SimpleNamespace(shared=0)
+
+    class Jit:
+        def __init__(self, name):
+            self.name = name
+
+        def warmup(self, *args, grid, **kwargs):
+            seen.append(self.name)
+            return Compiled()
+
+    def tree(*names, switches=()):
+        mod = types.ModuleType("tokenspeed_kernel_amd.ops.gfx950.mhc")
+        for n in names:
+            setattr(mod, n, Jit(n))
+        for attr, value in switches:
+            setattr(mod, attr, value)
+        if "gluon_mhc_post_apply_pre_mixes_gfx950" in names:
+            def launch(*args):
+                if getattr(mod, "_FOLD_WEIGHTS_AHEAD", 0) == 3:
+                    mod.gluon_mhc_mixes_split_weight_gfx950[(480,)]()
+                fold = ("gluon_mhc_post_apply_pre_mixes_streams_gfx950" if getattr(mod, "_FOLD_STREAMS", False)
+                        else "gluon_mhc_post_apply_pre_mixes_gfx950")
+                getattr(mod, fold)[(16, 29)]()
+                norm = ("gluon_mhc_input_norm_reduce_gfx950" if getattr(mod, "_FOLD_NORM_REDUCE", False)
+                        else "gluon_mhc_input_norm_gfx950")
+                getattr(mod, norm)[(450,)]()
+            mod.launch_gluon_mhc_post_apply_pre_mixes_gfx950 = launch
+        for name in ("tokenspeed_kernel_amd", "tokenspeed_kernel_amd.ops", "tokenspeed_kernel_amd.ops.gfx950"):
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        sys.modules["tokenspeed_kernel_amd.ops.gfx950"].mhc = mod
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+        return mod
+
+    assert set(pcc.MHC_FOLD_KERNELS) <= set(pcc.MHC_KERNELS) and set(pcc.MHC_FOLD_FORMS) <= set(pcc.MHC_FOLD_KERNELS)
+    tree("gluon_mhc_post_gfx950", "gluon_mhc_post_apply_pre_gfx950")
+    for kernel in pcc.MHC_FOLD_KERNELS:
+        with pytest.raises(SystemExit, match="has no folded mHC seam [(]launch_gluon_mhc_post_apply_pre_mixes_gfx950"):
+            pcc._compile_mhc(tmp_path, kernel)
+    assert seen == []
+    base = ("gluon_mhc_post_apply_pre_mixes_gfx950", "gluon_mhc_input_norm_gfx950")
+    tree(*base)
+    for kernel in pcc.MHC_FOLD_FORMS:
+        with pytest.raises(SystemExit, match=f"has no folded mHC seam's .*{pcc.MHC_KERNELS[kernel]}"):
+            pcc._compile_mhc(tmp_path, kernel)
+    tree(*base, "gluon_mhc_post_apply_pre_mixes_streams_gfx950")  # the kernel without its switch
+    with pytest.raises(SystemExit, match="_FOLD_STREAMS"):
+        pcc._compile_mhc(tmp_path, "mhc_fold_streams")
+    mod = tree(*base, "gluon_mhc_post_apply_pre_mixes_streams_gfx950", "gluon_mhc_input_norm_reduce_gfx950",
+               "gluon_mhc_mixes_split_weight_gfx950",
+               switches=(("_FOLD_STREAMS", False), ("_FOLD_NORM_REDUCE", False), ("_FOLD_WEIGHTS_AHEAD", 0)))
+    grids = {"mhc_fold": "16x29", "mhc_input_norm": "450", "mhc_fold_streams": "16x29",
+             "mhc_input_norm_reduce": "450", "mhc_split_weight": "480"}
+    for kernel in pcc.MHC_FOLD_KERNELS:
+        seen.clear()
+        _, info = pcc._compile_mhc(tmp_path, kernel)
+        assert info["name"] == pcc.MHC_KERNELS[kernel] in seen and info["grid"] == grids[kernel], (kernel, seen)
+        assert info["mfma"] == 1
+        assert (mod._FOLD_STREAMS, mod._FOLD_NORM_REDUCE, mod._FOLD_WEIGHTS_AHEAD) == (False, False, 0)
+        assert isinstance(mod.gluon_mhc_post_apply_pre_mixes_gfx950, Jit)  # the JIT launches restored too
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its mHC "
                     "seam kernels")
 def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
     """The served four-kernel mHC seam (post, the mixes' project and reduce, apply-pre) and, on a tree that has them,
-    post and apply-pre in one launch (gluon_mhc_post_apply_pre_gfx950) and the one-launch seam
-    (gluon_mhc_seam_gfx950), at 450 rows for both consumers, on the tree
+    post and apply-pre in one launch (gluon_mhc_post_apply_pre_gfx950), the one-launch seam
+    (gluon_mhc_seam_gfx950) and the folded seam's two launches (gluon_mhc_post_apply_pre_mixes_gfx950: 16 column
+    groups x 29 16-row blocks at 450 rows; gluon_mhc_input_norm_gfx950; the opt-in one warp a stream,
+    gluon_mhc_post_apply_pre_mixes_streams_gfx950, and the norm with the mixes' reduce,
+    gluon_mhc_input_norm_reduce_gfx950), at 450 rows for both consumers, on the tree
     COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: each line names its kernel, rows, consumer and grid
     and no VGPR spills; the attention's quantized seam has more instructions than the FFN's BF16 one."""
     tree = Path(SELECTED_TREE).resolve()
@@ -1303,12 +1377,18 @@ def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
                                "--asm-out", str(out)], env=env, capture_output=True, text=True)
         return done, out
 
-    grids = {"mhc_post": "450x10", "mhc_apply_pre": "450", "mhc_post_apply_pre": "450"}
+    grids = {"mhc_post": "450x10", "mhc_apply_pre": "450", "mhc_post_apply_pre": "450", "mhc_fold": "16x29",
+             "mhc_input_norm": "450", "mhc_fold_streams": "16x29", "mhc_input_norm_reduce": "450",
+             "mhc_split_weight": "480"}
     # the optional kernels, each refused (exit 1, named) on a tree without it
-    absent = {"mhc_seam": "has no one-launch mHC seam", "mhc_post_apply_pre": "has no fused mHC post and apply-pre"}
+    absent = {"mhc_seam": "has no one-launch mHC seam", "mhc_post_apply_pre": "has no fused mHC post and apply-pre",
+              "mhc_fold": "has no folded mHC seam", "mhc_input_norm": "has no folded mHC seam",
+              "mhc_fold_streams": "has no folded mHC seam", "mhc_input_norm_reduce": "has no folded mHC seam",
+              "mhc_split_weight": "has no folded mHC seam"}
     refused = []
     for kernel in ("mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre", "mhc_post_apply_pre",
-                   "mhc_seam"):
+                   "mhc_seam", "mhc_fold", "mhc_input_norm", "mhc_fold_streams", "mhc_input_norm_reduce",
+                   "mhc_split_weight"):
         sizes = {}
         for consumer in ("attention", "ffn"):
             done, out = run(kernel, consumer)
@@ -1323,7 +1403,8 @@ def test_mhc_seam_kernels_compile_on_the_tree_given(tmp_path):
             if kernel in grids:
                 assert f" grid={grids[kernel]} " in done.stdout
             sizes[consumer] = len(pcc.instructions(out.read_text()))
-        if kernel in ("mhc_apply_pre", "mhc_post_apply_pre", "mhc_seam") and kernel not in refused:
+        if (kernel in ("mhc_apply_pre", "mhc_post_apply_pre", "mhc_seam", "mhc_input_norm", "mhc_input_norm_reduce")
+                and kernel not in refused):
             assert sizes["attention"] > sizes["ffn"]
     # a refused optional kernel was asserted above (exit 1, its message); the served four always compile
     assert not {"mhc_post", "mhc_mixes_project", "mhc_mixes_reduce", "mhc_apply_pre"} & set(refused)

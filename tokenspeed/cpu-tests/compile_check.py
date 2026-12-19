@@ -104,7 +104,8 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                launches it for DeepSeek V4.1 Flash's gate (BF16 x [R, 5120] by [384, 5120], FP32
                                partials) at --rows R (default 470) with its row bucket's config or --config
                                BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]], where the tree has it
-  mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre
+  mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre, mhc_fold, mhc_input_norm,
+  mhc_fold_streams, mhc_input_norm_reduce, mhc_split_weight
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
                                mhc.py) at hidden 5120, --rows R decode rows (default 450: 6 x 75), each as its
                                launcher launches it: the four kernels of the served path (launch_gluon_mhc_post_gfx950,
@@ -112,8 +113,17 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                launch_gluon_mhc_apply_pre_gfx950 with the RMSNorm) and mhc_seam, the one-launch seam
                                (launch_gluon_mhc_seam_gfx950, gluon_mhc_seam_gfx950; TOKENSPEED_DSV41_FUSED_MHC_SEAM,
                                at most 1,024 rows) and mhc_post_apply_pre, post and apply-pre in one launch
-                               (launch_gluon_mhc_post_apply_pre_gfx950), where the tree has it (a tree without it, or
-                               without mhc.py (TREE_FILES), is refused). --consumer attention (default): the layer input
+                               (launch_gluon_mhc_post_apply_pre_gfx950), and mhc_fold / mhc_input_norm, the folded
+                               seam's two new launches (launch_gluon_mhc_post_apply_pre_mixes_gfx950: post, the mixes'
+                               projection and the collapse, then the layer input's norm; TOKENSPEED_MHC_FOLD_WARPS
+                               read at import) and mhc_fold_streams, its folded launch of one warp a stream
+                               (TOKENSPEED_MHC_FOLD_STREAMS=1) and mhc_input_norm_reduce, its norm and the mixes'
+                               reduce in one launch (TOKENSPEED_MHC_FOLD_NORM_REDUCE=1) and mhc_split_weight, the
+                               mixes weight's BF16 terms made once a weight for TOKENSPEED_MHC_FOLD_WEIGHTS_AHEAD=3
+                               (the folded launch then compiles with them; each form's module switch set for the
+                               compile and restored, MHC_FOLD_FORMS), where the tree has it (a tree without it, a
+                               fold form on a tree without its kernel or switch, or a tree without mhc.py
+                               (TREE_FILES), is refused; the fold is no TokenSpeed branch's served path). --consumer attention (default): the layer input
                                with its group-32 E4M3 / UE8M0 codes (mhc_apply_pre's and mhc_seam's quantize=True); ffn:
                                BF16 only. 20 Sinkhorn iterations, rms_eps 1e-20, hc_eps 1e-6. Prints the grid, VGPRs,
                                AGPRs, SGPRs, spills, scratch, LDS, occupancy and MFMA count
@@ -251,7 +261,20 @@ from pathlib import Path
 # the mHC seam's kernels: the served four-kernel path's and the one-launch seam's, each by its Gluon kernel name
 MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_mhc_mixes_project_gfx950",
                "mhc_mixes_reduce": "gluon_mhc_mixes_reduce_gfx950", "mhc_apply_pre": "gluon_mhc_apply_pre_gfx950",
-               "mhc_seam": "gluon_mhc_seam_gfx950", "mhc_post_apply_pre": "gluon_mhc_post_apply_pre_gfx950"}
+               "mhc_seam": "gluon_mhc_seam_gfx950", "mhc_post_apply_pre": "gluon_mhc_post_apply_pre_gfx950",
+               "mhc_fold": "gluon_mhc_post_apply_pre_mixes_gfx950", "mhc_input_norm": "gluon_mhc_input_norm_gfx950",
+               "mhc_fold_streams": "gluon_mhc_post_apply_pre_mixes_streams_gfx950",
+               "mhc_input_norm_reduce": "gluon_mhc_input_norm_reduce_gfx950",
+               "mhc_split_weight": "gluon_mhc_mixes_split_weight_gfx950"}
+# the folded seam's launches (launch_gluon_mhc_post_apply_pre_mixes_gfx950, an opt-in TokenSpeed build, not on every
+# tree: refused on a tree without it) and its opt-in forms: kernel -> (the module switch the form's environment
+# variable sets at import, its value, what it is); a form is refused on a tree without its kernel or switch
+MHC_FOLD_KERNELS = ("mhc_fold", "mhc_input_norm", "mhc_fold_streams", "mhc_input_norm_reduce", "mhc_split_weight")
+MHC_FOLD_FORMS = {"mhc_fold_streams": ("_FOLD_STREAMS", True, "one warp a stream (TOKENSPEED_MHC_FOLD_STREAMS=1)"),
+                  "mhc_input_norm_reduce": ("_FOLD_NORM_REDUCE", True,
+                                            "norm and reduce launch (TOKENSPEED_MHC_FOLD_NORM_REDUCE=1)"),
+                  "mhc_split_weight": ("_FOLD_WEIGHTS_AHEAD", 3,
+                                       "weight terms (TOKENSPEED_MHC_FOLD_WEIGHTS_AHEAD=3)")}
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
@@ -668,6 +691,13 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
                          "TOKENSPEED_DSV41_FUSED_MHC_SEAM)")
     if kernel == "mhc_post_apply_pre" and not hasattr(mod, "launch_gluon_mhc_post_apply_pre_gfx950"):
         raise SystemExit(f"{ts_src} has no fused mHC post and apply-pre (launch_gluon_mhc_post_apply_pre_gfx950)")
+    form = None
+    if kernel in MHC_FOLD_KERNELS:
+        if not hasattr(mod, "launch_gluon_mhc_post_apply_pre_mixes_gfx950"):
+            raise SystemExit(f"{ts_src} has no folded mHC seam (launch_gluon_mhc_post_apply_pre_mixes_gfx950)")
+        form = MHC_FOLD_FORMS.get(kernel)
+        if form and not (hasattr(mod, MHC_KERNELS[kernel]) and hasattr(mod, form[0])):
+            raise SystemExit(f"{ts_src} has no folded mHC seam's {form[2]} ({MHC_KERNELS[kernel]}, {form[0]})")
     compiled = {}
     hidden, quant = 5120, consumer == "attention"
     bf = lambda *s: torch.zeros(*s, dtype=torch.bfloat16)  # noqa: E731
@@ -676,6 +706,7 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
     pre, post, comb = f32(rows, 4), f32(rows, 4, 1), f32(rows, 4, 4)
     fn, scale, base = f32(24, 4 * hidden), f32(3), f32(24)
     saved = {n: getattr(mod, n) for n in MHC_KERNELS.values() if hasattr(mod, n)}
+    switch = getattr(mod, form[0]) if form else None
     for n, jit in saved.items():
         setattr(mod, n, _WarmupLaunch(jit, compiled, n))
     t0 = time.time()
@@ -688,6 +719,11 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
             mod.launch_gluon_mhc_apply_pre_gfx950(residual, pre, weight, 1e-20, quant)
         elif kernel == "mhc_post_apply_pre":
             mod.launch_gluon_mhc_post_apply_pre_gfx950(x, residual, post, comb, pre, weight, 1e-20, quant)
+        elif kernel in MHC_FOLD_KERNELS:
+            if form:  # the form's module switch, as its environment variable sets it at import
+                setattr(mod, form[0], form[1])
+            mod.launch_gluon_mhc_post_apply_pre_mixes_gfx950(x, residual, post, comb, pre, weight, 1e-20, quant, fn,
+                                                             scale, base, 1e-20, 1e-6, 20)
         else:
             counters = torch.zeros(mod.SEAM_NUM_COUNTERS, dtype=torch.int32)
             mod.launch_gluon_mhc_seam_gfx950(x, residual, pre, post.view(rows, 4), comb, fn, scale, base, 1e-20,
@@ -695,6 +731,8 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
     finally:
         for n, jit in saved.items():
             setattr(mod, n, jit)
+        if form:
+            setattr(mod, form[0], switch)
     k_, grid, _ = compiled[MHC_KERNELS[kernel]]
     asm, info = _listing_info(k_)
     return asm, {"kernel": kernel, "name": MHC_KERNELS[kernel], "rows": rows, "consumer": consumer,

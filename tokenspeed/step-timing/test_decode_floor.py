@@ -796,6 +796,12 @@ def test_mhc_seam_bounds_and_fold_condition(tmp_path, capsys):
     rows = json.load(open(out))["rows"]
     assert round(rows[1]["fuse_saves_layer"], 2) == 290.45
     assert round(rows[1]["attention"]["folded_seam"], 2) == 387.04
+    # The staged fold (r5-mhc): the folded post, the in-place norm, the reduce.
+    assert df.main(["--mhc-rows", "592", "--mhc-hidden", "5120", "--out-json", str(out), "--markdown"]) == 0
+    assert "| 10.51 / 2.41, 10.51 / 1.92 | 14.43 / 13.93 |" in capsys.readouterr().out
+    staged = json.load(open(out))["rows"][0]
+    assert round(staged["attention"]["fold_kernel"], 2) == 10.51
+    assert round(staged["ffn"]["staged_fold_seam"], 2) == 13.93
     assert df.main(["--mhc-scan", "16384", "--mhc-hidden", "5120"]) == 0
     assert capsys.readouterr().out.splitlines() == [
         "rows 1-6400: splits 160..16, fold bitwise True",

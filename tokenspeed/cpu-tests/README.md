@@ -214,11 +214,19 @@ query and output tables: the query rotated in the prologue, the output rotated b
 Also not MoE, `mhc_post`, `mhc_mixes_project`, `mhc_mixes_reduce` and `mhc_apply_pre` are DeepSeek V4.1's served
 four-kernel hc=4 mHC seam on gfx950 (`ops/gfx950/mhc.py`), `mhc_post_apply_pre` its post and apply-pre in one
 launch (`launch_gluon_mhc_post_apply_pre_gfx950`, `TOKENSPEED_DSV41_MHC_POST_APPLY_PRE`) and `mhc_seam` its
-one-launch seam (`launch_gluon_mhc_seam_gfx950`, `TOKENSPEED_DSV41_FUSED_MHC_SEAM`; a tree without either, or
-without `mhc.py`, is refused), each as its launcher launches it at hidden 5120 and `--rows R` (default 450; `mhc_seam`
+one-launch seam (`launch_gluon_mhc_seam_gfx950`, `TOKENSPEED_DSV41_FUSED_MHC_SEAM`), and `mhc_fold`,
+`mhc_input_norm`, `mhc_fold_streams` and `mhc_input_norm_reduce` the decode seam with the mixes folded in
+(`launch_gluon_mhc_post_apply_pre_mixes_gfx950`, `TOKENSPEED_DSV41_MHC_FOLD_MIXES`: the folded launch of one warp a
+16-row block, the layer input's norm, the folded launch of one warp a stream with `TOKENSPEED_MHC_FOLD_STREAMS=1`, the
+norm and the mixes' reduce in one launch with `TOKENSPEED_MHC_FOLD_NORM_REDUCE=1`, and `mhc_split_weight` the mixes
+weight's BF16 terms made once a weight for `TOKENSPEED_MHC_FOLD_WEIGHTS_AHEAD=3`, each form's module switch set
+for its compile and restored, `MHC_FOLD_FORMS`; the fold is an opt-in TokenSpeed build on no branch, so a tree without
+its launcher refuses all five, and one without a form's kernel or switch that form; a tree without the others, or
+without `mhc.py`, is refused too), each as its launcher launches it at hidden 5120 and `--rows R` (default 450; `mhc_seam`
 at most 1024) with `--consumer attention` (default: the layer input's group-32 E4M3 / UE8M0 codes) or `ffn` (BF16 only), printing the
 grid and `mxfp8_large`'s resource fields (tests `test_mhc_options_apply_to_the_mhc_kernels_only`,
-`test_a_kernel_is_refused_on_a_tree_without_its_file`, `test_mhc_seam_kernels_compile_on_the_tree_given`).
+`test_a_kernel_is_refused_on_a_tree_without_its_file`, `test_mhc_fold_kernels_refuse_a_tree_without_them_and_restore_the_form_switch`,
+`test_mhc_seam_kernels_compile_on_the_tree_given`).
 `router_splitk_gemm` is the gfx950 split-K router gate GEMM (`ops/gfx950/moe/router_gemv.py`,
 `launch_gluon_router_splitk_gemm_gfx950`; a tree without it is refused) at DeepSeek V4.1 Flash's gate (BF16 `[R, 5120]`
 by `[384, 5120]`, FP32 k-slice partials) and `--rows R` (default 470), its row bucket's config or `--config

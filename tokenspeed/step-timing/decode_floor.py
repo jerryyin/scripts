@@ -1291,7 +1291,10 @@ MHC_RULE = (
     "TH/32 with the attention's group-32 codes and scales); the fused post + apply-pre 20TH + 96T + 2H (+ the codes); "
     "the folded seam (the projection inside the fused launch, the reduce kept) the fused bytes + the weight + 2 x 100 s "
     "T. s is _mhc_mixes_config's split count. A fold keeps the projection's bits when no split spans a stream: the "
-    "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles")
+    "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles. "
+    "The staged fold (the norm needs a whole row in apply-pre's layout, so the folded launch stores the collapsed "
+    "layer input and a second launch normalizes it in place) is three launches: the folded post 20TH + 96T + the "
+    "weight + 100 s T, the norm 4TH + 2H (+ the codes), the reduce")
 
 
 def mhc_splits(tokens: int, hidden: int) -> int:
@@ -1322,7 +1325,12 @@ def mhc_seam_bounds(tokens: int, args, hidden: int) -> dict:
         out[name] = {"apply_pre": us(apply), "four_kernel": us(post) + us(project) + us(reduce) + us(apply),
                      "fused": us(fused), "fused_seam": us(fused) + us(project) + us(reduce),
                      "folded_seam": us(fused + weight + 2 * 100 * s * tokens) + us(reduce),
+                     "fold_kernel": us(20 * th + 96 * tokens + weight + 100 * s * tokens),
+                     "fold_norm": us(4 * th + 2 * hidden + q),
                      "fuse_saves": us(post) + us(apply) - us(fused)}
+    for name in ("attention", "ffn"):
+        o = out[name]
+        o["staged_fold_seam"] = o["fold_kernel"] + o["fold_norm"] + out["reduce"]
     out["fuse_saves_layer"] = out["attention"]["fuse_saves"] + out["ffn"]["fuse_saves"]
     return out
 
@@ -1330,12 +1338,15 @@ def mhc_seam_bounds(tokens: int, args, hidden: int) -> dict:
 def mhc_markdown(rows: list) -> str:
     pair = lambda r, key: f"{r['attention'][key]:.2f} / {r['ffn'][key]:.2f}"
     lines = ["| rows | s | post | project | reduce | apply-pre attn / FFN | four-kernel seam attn / FFN | fused kernel "
-             "attn / FFN | fused seam | folded seam (+ reduce) | fusing saves a layer | fold bitwise |",
-             "|---:|---:|---:|---:|---:|---|---|---|---|---|---:|---|"]
+             "attn / FFN | fused seam | folded seam (+ reduce) | staged fold: fold / norm attn / FFN | staged fold seam "
+             "(+ reduce) | fusing saves a layer | fold bitwise |",
+             "|---:|---:|---:|---:|---:|---|---|---|---|---|---|---|---:|---|"]
     for r in rows:
         lines.append(f"| {r['rows']} | {r['splits']} | {r['post']:.2f} | {r['project']:.2f} | {r['reduce']:.2f} | "
                      f"{pair(r, 'apply_pre')} | {pair(r, 'four_kernel')} | {pair(r, 'fused')} | "
-                     f"{pair(r, 'fused_seam')} | {pair(r, 'folded_seam')} | {r['fuse_saves_layer']:.2f} | "
+                     f"{pair(r, 'fused_seam')} | {pair(r, 'folded_seam')} | {r['attention']['fold_kernel']:.2f} / "
+                     f"{r['attention']['fold_norm']:.2f}, {r['ffn']['fold_kernel']:.2f} / {r['ffn']['fold_norm']:.2f} | "
+                     f"{pair(r, 'staged_fold_seam')} | {r['fuse_saves_layer']:.2f} | "
                      f"{r['fold_bitwise']} |")
     return "\n".join(lines)
 
