@@ -162,9 +162,8 @@ times at a stated decode shape; the image ships the package without its benchmar
       seam's fused HBM bytes. Several --rows and --path run in one process (rows outer), --out a JSON list.
   common: [--samples 30] [--warmup 5] [--seed S] [--flush-mib 512] [--cache-dir DIR] [--out FILE]
       --flush-mib: the L2 flush before every timed call is 512 MiB by default, while TokenSpeed's benchmark timer
-      (tokenspeed_kernel.benchmark) flushes 256 MiB; the same aiter call read 0.1-23 us slower after 512 MiB than
-      after 256 (r2-dense, dense-gemm at DEP8 decode and Mix rows). A comparison with TokenSpeed's kernels passes
-      --flush-mib 256 (TokenSpeed's size); the default stays 512, which earlier recipes name.
+      (tokenspeed_kernel.benchmark) flushes 256 MiB. A comparison with TokenSpeed's kernels passes --flush-mib 256
+      (TokenSpeed's size); the default stays 512, which earlier recipes name.
 
 Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
 flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router, mhc unless --no-check) one more

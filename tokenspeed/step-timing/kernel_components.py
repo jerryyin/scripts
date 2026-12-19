@@ -239,7 +239,7 @@ INDEXER_LAYER_TYPES = (
 # __amd_rocclr_copyBuffer launches between it and MegaMoEStage1 count as the dispatch by position (a shared-expert
 # kernel among them stays the shared expert): Petit's id and weight copies sat there with TOKENSPEED_PETIT_DIRECT_ROUTES
 # off; at the EP8 default (direct routes) Petit issues none, and a Mix pass's copies are the MIXED attention's
-# prompt-row copies after the dense prefill kernel (r3-copy, --copy-sites). There is no post-MoE all-reduce:
+# prompt-row copies after the dense prefill kernel (--copy-sites lists them). There is no post-MoE all-reduce:
 # after the combine the layer closes at the next mHC post (the shared expert, on its auxiliary stream, may still run).
 # Petit's fused launches are booked as the dispatch launch they grow from: MegaMoEStage12
 # (TOKENSPEED_PETIT_FUSED_STAGE2, stage 2 inside the stage-1 launch) is the dispatch, the combine stays MegaMoECombine;
