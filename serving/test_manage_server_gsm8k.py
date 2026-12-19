@@ -23,6 +23,21 @@ HERE = Path(__file__).resolve().parent
 AMD = os.environ.get("AMD_TRACKING_ROOT")
 REV = "740312add88f781978c0658806c59bc2815b9866"
 OTHER = "1" * 40
+
+SHORT_TMPDIR_BYTES = 54
+
+
+def short_tmpdir() -> str:
+    """The directory a test makes an emitted job's TMPDIR in: SERVING_TEST_TMPDIR when set, else the caller's TMPDIR
+    when it is short (at most SHORT_TMPDIR_BYTES: the round loop's /tmp/lrl-<id> link, inside the worker's write roots),
+    else /tmp. The job's SMG_ZMQ_SOCKET_DIR below it (TMPDIR/tmpXXXXXXXX/smg-zmq-PORT, 26 bytes more) must stay within
+    the 80 bytes the job allows (r3-gsm8k-pin: dir="/tmp" was outside a worker's write roots)."""
+    own = os.environ.get("SERVING_TEST_TMPDIR")
+    if own:
+        return own
+    tmp = tempfile.gettempdir()
+    return tmp if len(tmp) <= SHORT_TMPDIR_BYTES else "/tmp"
+
 try:
     import datasets  # noqa: F401 - the pin's offline load reads a datasets cache
     DATASETS = True
@@ -100,7 +115,7 @@ class Gsm8kRevisionTest(unittest.TestCase):
         config = (Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash/tp4-fp8.json")
         relative = next(c["eval_config"] for c in json.loads(config.read_text())["clients"] if c["name"] == "gsm8k-1")
         env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=short_tmpdir()) as name:
             tmp = Path(name)
             argv = [sys.executable, str(HERE / "manage_server.py"), "run", "--config", str(config), "--model-path",
                     "/m", "--tokenspeed-source", str(tmp / "ts"), "--inferencex", str(tmp / "infx"), "--run-dir",
@@ -129,7 +144,7 @@ class Gsm8kRevisionTest(unittest.TestCase):
         config = (Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash/tp4-fp8.json")
         relative = next(c["eval_config"] for c in json.loads(config.read_text())["clients"] if c["name"] == "gsm8k-1")
         env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
-        with tempfile.TemporaryDirectory(dir="/tmp") as name:
+        with tempfile.TemporaryDirectory(dir=short_tmpdir()) as name:
             tmp = Path(name)
             (tmp / "ts" / relative).parent.mkdir(parents=True)
             (tmp / "ts" / relative).write_text(EVAL_CONFIG)

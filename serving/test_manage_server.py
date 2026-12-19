@@ -31,6 +31,45 @@ CONFIGS = HERE / "config" / "deepseek-v4.1-flash"
 # amd-tracking's tests of manage_server.py (test_tools.py), as selected for the port's check.
 ORIGINAL_TESTS = "server_manager or infx_acceptance or pythonpath or tokenspeed_source or client_stops"
 
+SHORT_TMPDIR_BYTES = 54
+
+
+def short_tmpdir() -> str:
+    """The directory a test makes an emitted job's TMPDIR in: SERVING_TEST_TMPDIR when set, else the caller's TMPDIR
+    when it is short (at most SHORT_TMPDIR_BYTES: the round loop's /tmp/lrl-<id> link, inside the worker's write roots),
+    else /tmp. The job's SMG_ZMQ_SOCKET_DIR below it (TMPDIR/tmpXXXXXXXX/smg-zmq-PORT, 26 bytes more) must stay within
+    the 80 bytes the job allows (r3-gsm8k-pin: dir="/tmp" was outside a worker's write roots)."""
+    own = os.environ.get("SERVING_TEST_TMPDIR")
+    if own:
+        return own
+    tmp = tempfile.gettempdir()
+    return tmp if len(tmp) <= SHORT_TMPDIR_BYTES else "/tmp"
+
+
+
+class ShortTmpdirTest(unittest.TestCase):
+    def test_job_tmpdirs_are_made_below_a_short_tmpdir_not_a_fixed_tmp(self) -> None:
+        """r3-gsm8k-pin: these tests made the emitted jobs' TMPDIR with tempfile's dir="/tmp", outside a round-loop
+        worker's write roots. short_tmpdir() is SERVING_TEST_TMPDIR, else the caller's TMPDIR when at most 54 bytes
+        (the round loop's /tmp/lrl-<id> link), else /tmp; neither test file names /tmp as a TemporaryDirectory."""
+        import test_manage_server_gsm8k as gsm8k
+        saved, env = tempfile.tempdir, os.environ.pop("SERVING_TEST_TMPDIR", None)
+        try:
+            for short in (short_tmpdir, gsm8k.short_tmpdir):
+                tempfile.tempdir = "/tmp/lrl-24ee30c8ce2dc0a5"
+                self.assertEqual(short(), "/tmp/lrl-24ee30c8ce2dc0a5")
+                tempfile.tempdir = "/root/.local/state/triton-investigations/x/workspace/.tmp"
+                self.assertEqual(short(), "/tmp")
+                os.environ["SERVING_TEST_TMPDIR"] = "/w/t"
+                self.assertEqual(short(), "/w/t")
+                del os.environ["SERVING_TEST_TMPDIR"]
+        finally:
+            tempfile.tempdir = saved
+            if env is not None:
+                os.environ["SERVING_TEST_TMPDIR"] = env
+        for f in ("test_manage_server.py", "test_manage_server_gsm8k.py"):
+            self.assertNotIn("TemporaryDirectory(dir=" + '"/tmp")', (HERE / f).read_text())
+
 
 @unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
 class ManageServerPortTest(unittest.TestCase):
@@ -483,8 +522,9 @@ class ManageServerPortTest(unittest.TestCase):
         }
         for config, client in cases.items():
             # the job's TMPDIR is this directory and the job refuses a socket directory longer than 80 characters,
-            # so it is made below /tmp whatever TMPDIR the test runs under (the long-TMPDIR refusal is checked below)
-            with self.subTest(config=config), tempfile.TemporaryDirectory(dir="/tmp") as name:
+            # so it is made below a short directory whatever TMPDIR the test runs under (short_tmpdir; the long-TMPDIR
+            # refusal is checked below)
+            with self.subTest(config=config), tempfile.TemporaryDirectory(dir=short_tmpdir()) as name:
                 tmp = Path(name)
                 env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
                 done = subprocess.run(
@@ -528,7 +568,7 @@ class ManageServerPortTest(unittest.TestCase):
         env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
         config = str(amd_configs / "agentic-dp2tp2-fp8-c256-mixed-gate10-16.json")
         for extra in ([], ["--server-port", "32600", "--recipe-env", "RECIPE_DECODE_LOG_INTERVAL=1"]):
-            with self.subTest(extra=extra), tempfile.TemporaryDirectory(dir="/tmp") as name:
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory(dir=short_tmpdir()) as name:
                 tmp = Path(name)
                 emitted = subprocess.run(
                     [sys.executable, str(PORT), "run", "--config", config, "--model-path", "/m", "--tokenspeed-source",
