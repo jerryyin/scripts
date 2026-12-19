@@ -5799,6 +5799,14 @@ def _rate(tokens, seconds, gpus):
     return tokens / seconds / gpus if seconds > 0 and gpus else None
 
 
+def _headline_theoretical(h, theoretical):
+    """prefix-share's headline beside the theoretical share (None without one): the share, its percent and the
+    reached share over it."""
+    h["theoretical_share"] = theoretical["fraction"] if theoretical else None
+    h["theoretical_percent"] = theoretical["percent"] if theoretical else None
+    h["ratio"] = h["share"] / theoretical["fraction"] if theoretical and h["share"] is not None and theoretical["fraction"] else None
+
+
 def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), theoretical=None):
     """The prefix-cache share a window reached, from the Prefill and Mix lines of `events` (parse_lines output)
     timestamped in window = (start, end) epoch seconds as in_windows does, [start, end) (aiperf_window
@@ -5827,10 +5835,7 @@ def prefix_share(events, window, gpus, verify_rows=None, slices=0, requests=(), 
                str(r): {"Prefill": v["prefill_lines"], "Mix": v["mix_lines"]} for r, v in sorted(tokens.items())}},
            "headline": {"new_tokens": new, "cached_tokens": cached, "share": _share(cached, new),
                         "computed_tok_s_gpu": _rate(new, secs, gpus)}}
-    h = out["headline"]
-    h["theoretical_share"] = theoretical["fraction"] if theoretical else None
-    h["theoretical_percent"] = theoretical["percent"] if theoretical else None
-    h["ratio"] = h["share"] / theoretical["fraction"] if theoretical and h["share"] is not None and theoretical["fraction"] else None
+    _headline_theoretical(out["headline"], theoretical)
     out["ranks"] = {str(r): {"new_tokens": v["new_token"], "cached_tokens": v["cached_token"],
                              "share": _share(v["cached_token"], v["new_token"])} for r, v in sorted(tokens.items())}
     if verify_rows is None:
@@ -5905,10 +5910,7 @@ def prefix_share_vllm(parts, gpus, theoretical=None, phase_ns=None):
            "gpus": gpus, "engines": len(out_ranks), "lines": None,
            "headline": {"new_tokens": new, "cached_tokens": cached, "share": _share(cached, new),
                         "computed_tok_s_gpu": _rate(new, secs, gpus) if secs else None}}
-    h = out["headline"]
-    h["theoretical_share"] = theoretical["fraction"] if theoretical else None
-    h["theoretical_percent"] = theoretical["percent"] if theoretical else None
-    h["ratio"] = h["share"] / theoretical["fraction"] if theoretical and h["share"] is not None and theoretical["fraction"] else None
+    _headline_theoretical(out["headline"], theoretical)
     out["ranks"] = out_ranks
     out["prometheus_hit"] = None if not have_hits else {
         "prefix_cache_hits": hits, "prefix_cache_queries": queries, "share": hits / queries if queries else None}
