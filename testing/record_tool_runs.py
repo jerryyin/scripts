@@ -2,7 +2,7 @@
 """record_tool_runs.py: a tree's tool calls as its unit tests make them, to compare a base and a head tree's.
 
   record_tool_runs.py record --tool NAME [--tool NAME]... TESTS_DIR OUT.jsonl [TEST_FILE...]
-  record_tool_runs.py compare BASE.jsonl HEAD.jsonl
+  record_tool_runs.py compare [--added-only REGEX]... BASE.jsonl HEAD.jsonl
 
 record runs the unittest files TEST_FILE (default every test_*.py) of TESTS_DIR (a directory of a detached clone) in
 this process with subprocess.run wrapped, and writes one JSON line per call whose first three words name a --tool
@@ -13,11 +13,26 @@ the clock (a date from yesterday to two days on), <PID> a pid= or pgid= value, <
 set as an attribute (a stand-in repository's commit) and <git> its 7- to 12-character prefix. It prints the counts
 of tests, failures, errors, skips, calls and dry runs; exit 1 when a test failed.
 compare prints, per tool and dry run or run, the calls identical in argv, status, stdout and stderr, those that
-differ, and those of a test id and index only one side has, each non-identical call by name.
+differ, and those of a test id and index only one side has, each non-identical call by name. With --added-only REGEX
+(repeatable), a call whose argv and status are equal and whose head stdout and stderr are the base's with lines
+inserted, each matching a REGEX (re.search) and none removed or changed, counts as added= (listed as "added TEST
+#INDEX"): a head that adds a variant or an option prints its line where the base's output is otherwise unchanged.
 """
-import json, os, re, subprocess, sys, tempfile, unittest
+import difflib, json, os, re, subprocess, sys, tempfile, unittest
 
-def compare(a_path, b_path):
+
+def only_added(base, head, patterns):
+    """head is base with lines inserted, each matching a pattern, none removed or changed."""
+    if base is None or head is None:
+        return base == head
+    x, y = base.splitlines(), head.splitlines()
+    for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes():
+        if tag != "equal" and (tag != "insert" or not all(any(p.search(l) for p in patterns) for l in y[j1:j2])):
+            return False
+    return True
+
+
+def compare(a_path, b_path, added_only=()):
     load = lambda p: {(r["test"], r["index"]): r for r in map(json.loads, open(p))}
     a, b = load(a_path), load(b_path)
     keys = sorted(set(a) | set(b))
@@ -26,20 +41,26 @@ def compare(a_path, b_path):
         ra, rb = a.get(k), b.get(k)
         tool = (ra or rb)["tool"]
         dry = (ra or rb)["dry"]
-        s = by.setdefault((tool, dry), {"same": 0, "differ": [], "only_base": [], "only_head": []})
+        s = by.setdefault((tool, dry), {"same": 0, "added": [], "differ": [], "only_base": [], "only_head": []})
         if ra is None:
             s["only_head"].append(k)
         elif rb is None:
             s["only_base"].append(k)
         elif all(ra[f] == rb[f] for f in ("argv", "rc", "stdout", "stderr")):
             s["same"] += 1
+        elif added_only and ra["argv"] == rb["argv"] and ra["rc"] == rb["rc"] and all(
+                only_added(ra[f], rb[f], added_only) for f in ("stdout", "stderr")):
+            s["added"].append(k)
         else:
             s["differ"].append(k)
     for (tool, dry), s in sorted(by.items()):
-        print(f"{tool}\t{'dry-run' if dry else 'run'}\tidentical={s['same']}\tdiffer={len(s['differ'])}"
+        added = f"\tadded={len(s['added'])}" if added_only else ""
+        print(f"{tool}\t{'dry-run' if dry else 'run'}\tidentical={s['same']}{added}\tdiffer={len(s['differ'])}"
               f"\tonly_base={len(s['only_base'])}\tonly_head={len(s['only_head'])}")
         for k in s["differ"] + s["only_base"] + s["only_head"]:
             print(f"  {k[0]} #{k[1]}")
+        for k in s["added"]:
+            print(f"  added {k[0]} #{k[1]}")
 
 
 def main():
@@ -52,11 +73,12 @@ def main():
     r.add_argument("out")
     r.add_argument("test_file", nargs="*")
     c = sub.add_parser("compare")
+    c.add_argument("--added-only", action="append", default=[], type=re.compile, metavar="REGEX")
     c.add_argument("base")
     c.add_argument("head")
     a = ap.parse_args()
     if a.mode == "compare":
-        return compare(a.base, a.head)
+        return compare(a.base, a.head, a.added_only)
     tools = set(a.tool)
     here, out = os.path.realpath(a.tests_dir), os.path.abspath(a.out)
     repo = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True,

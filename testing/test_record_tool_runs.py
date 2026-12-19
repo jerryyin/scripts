@@ -57,6 +57,18 @@ class RecordToolRunsTest(unittest.TestCase):
             other = self.run_tool("compare", str(t / "a.jsonl"), str(t / "c.jsonl")).stdout
             self.assertIn("tool.sh\tdry-run\tidentical=0\tdiffer=1", other)
             self.assertIn("test_x.T.test_calls #0", other)
+            # head prints a line more: added with --added-only naming it; a changed line still differs
+            for side, out in (("d", "extra\nsame"), ("e", "extra\nother")):
+                d = tree(t / side, out)
+                done = self.run_tool("record", "--tool", "tool.sh", str(d), str(t / f"{side}.jsonl"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tdiffer=1", self.run_tool("compare", str(t / "a.jsonl"),
+                                                                                str(t / "d.jsonl")).stdout)
+            added = self.run_tool("compare", "--added-only", "^extra", str(t / "a.jsonl"), str(t / "d.jsonl")).stdout
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tadded=1\tdiffer=0", added)
+            self.assertIn("  added test_x.T.test_calls #0", added)
+            other = self.run_tool("compare", "--added-only", "^extra", str(t / "a.jsonl"), str(t / "e.jsonl")).stdout
+            self.assertIn("tool.sh\tdry-run\tidentical=0\tadded=0\tdiffer=1", other)
 
 
 if __name__ == "__main__":
