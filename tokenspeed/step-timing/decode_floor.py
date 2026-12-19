@@ -109,7 +109,9 @@ draft running 5 rows a request against the target's 6) runs it at round(M x ROWS
 interpolated linearly between the measured rows of its N x K (0 outside them); --gemm-row-shares LO-HI=SHARE,...
 (the pass's share of launches per row bucket, e.g. from a trace) gives per GEMM the weighted delta = sum over buckets of
 SHARE x the mean delta at the --gemm-rows in the bucket, x LAUNCHES / 1000 = ms a pass, x --per-ms = ms per output
-token, and their sum. --mix-share S (with --per-ms; S the share of the time per output token spent in Mix passes, e.g.
+token, and their sum; every bucket needs a delta of each GEMM, but for a GEMM of LAUNCHES 0 (no part of the pass, e.g.
+a shape measured only at <= 512 rows): its ms a pass is 0, a bucket without rows has no mean ("-") and its weighted
+delta is given only when every bucket has one. --mix-share S (with --per-ms; S the share of the time per output token spent in Mix passes, e.g.
 0.5) adds the following-Mix prediction of a decode-only change (FOLLOWING_MIX_RULE): ms per output token / (1 - S),
 the upper end when a shorter decode-only pass brings the next Mix pass sooner with fewer prompt tokens; --per-ms's
 fixed-Mix figure stays the lower end.
@@ -1123,13 +1125,18 @@ def gemm_weighted(gemms: list, points: list, shares: list, per_ms, delta_rows: d
         means, weighted = [], 0.0
         for (lo, hi), share in shares:
             sel = [p["delta_us"] for p in pts if lo <= p["m"] <= hi]
+            if not sel and g["launches"] == 0:  # no part of the pass: a bucket without rows is no refusal
+                means.append(None)
+                continue
             if not sel:
                 raise ValueError(f"--gemm-row-shares: {g['name']} has no delta at rows {lo}-{hi}")
             means.append(statistics.mean(sel))
             weighted += share * means[-1]
+        if None in means:
+            weighted = None
         rec = {"bucket_mean_delta_us": means, "weighted_delta_us": weighted, "launches": g["launches"],
                "rows_scale": g["rows_scale"], "delta_rows": delta_rows.get(g["name"]),
-               "ms_per_pass": weighted * g["launches"] / 1000.0}
+               "ms_per_pass": 0.0 if weighted is None else weighted * g["launches"] / 1000.0}
         if per_ms is not None:
             rec["ms_per_token"] = rec["ms_per_pass"] * per_ms
         if follow is not None:
@@ -1245,7 +1252,7 @@ def gemm_markdown(res: dict) -> str:
                             if "following_mix_factor" in w else "")
         for name, v in w["gemms"].items():
             L.append(f"| {name} | {f(v['launches'], 2)} | {v['rows_scale']:.4f} | "
-                     f"{' / '.join(f'{x:.1f}' for x in v['bucket_mean_delta_us'])} | {v['weighted_delta_us']:.2f} | "
+                     f"{' / '.join(f(x) for x in v['bucket_mean_delta_us'])} | {f(v['weighted_delta_us'], 2)} | "
                      f"{v['ms_per_pass']:.3f} | {f(v.get('ms_per_token'), 3)} |" + follow(v))
         L.append(f"| **sum** | | | | | {w['ms_per_pass']:.3f} | {f(w.get('ms_per_token'), 3)} |" + follow(w))
         if "following_mix_factor" in w:

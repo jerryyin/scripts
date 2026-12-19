@@ -564,6 +564,33 @@ def test_gemm_row_shares_need_a_delta_and_rows_in_every_bucket(tmp_path):
         df.main(base + ["--gemm-delta-rows", "x=9-2"])
 
 
+def test_gemm_row_shares_take_a_zero_launch_gemm_without_rows_in_a_bucket(tmp_path, capsys):
+    """r3-mxfp8's call: a GEMM of LAUNCHES 0 (tp4_8192x1280, no part of the pass) measured only at <= 512 rows was
+    refused ("has no delta at rows 513-768") though it adds nothing; it is now listed with ms a pass 0, its empty
+    buckets "-" and no weighted delta, beside a GEMM with launches whose prediction is unchanged. A GEMM with
+    launches still needs a delta in every bucket."""
+    def side(us, rows):
+        return [{"id": f"s/{n}-m{m}-served", "definition": {"parameters": {"M": m, "N": nn, "K": 64}},
+                 "result": {"samples_us": [us + m / 100]}} for n, nn, ms in (("x", 64, (300, 600)), ("z", 128, rows))
+                for m in ms]
+    (tmp_path / "a.json").write_text(json.dumps({"cases": side(20.0, (300,))}))
+    (tmp_path / "b.json").write_text(json.dumps({"cases": side(10.0, (300,))}))
+    base = ["--gemm", "x=64,64,mxfp8,40", "--gemm-rows", "300,600", "--gemm-measured", f"a={tmp_path / 'a.json'}",
+            "--gemm-measured", f"b={tmp_path / 'b.json'}", "--gemm-delta", "a-b", "--per-ms", "0.2671",
+            "--gemm-row-shares", "257-512=0.25,513-768=0.75"]
+    out = tmp_path / "w.json"
+    assert df.main(base + ["--out-json", str(out)]) == 0
+    alone = json.loads(out.read_text())["weighted"]
+    assert df.main(base + ["--gemm", "z=128,64,mxfp8,0", "--out-json", str(out), "--markdown"]) == 0
+    w = json.loads(out.read_text())["weighted"]
+    assert w["gemms"]["z"] == {"bucket_mean_delta_us": [10.0, None], "weighted_delta_us": None, "launches": 0.0,
+                               "rows_scale": 1.0, "delta_rows": None, "ms_per_pass": 0.0, "ms_per_token": 0.0}
+    assert w["gemms"]["x"] == alone["gemms"]["x"] and w["ms_per_pass"] == alone["ms_per_pass"] == 0.4
+    assert "| z | 0.00 | 1.0000 | 10.0 / - | - | 0.000 | 0.000 |" in capsys.readouterr().out
+    with pytest.raises(SystemExit):  # the same shape with launches: refused as before
+        df.main(base + ["--gemm", "z=128,64,mxfp8,1"])
+
+
 def test_mix_share_adds_the_following_mix_prediction(tmp_path, capsys):
     """--mix-share S: the following-Mix ms per output token, fixed-Mix / (1 - S), per GEMM and summed
     (FOLLOWING_MIX_RULE); refused without --per-ms and --gemm-row-shares or outside 0 <= S < 1."""
