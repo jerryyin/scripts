@@ -1750,6 +1750,37 @@ def dp_padding_markdown(res):
 ROWS_SPREAD_BINS = (0, 5, 10, 15, 20, 30)
 
 
+def _rank_steps_at(d, ags, si, tol_ns=5e6):
+    """Each rank's own step that opens with the first rank's (ags[0]) step si of one window d ({agent: {"steps"}}):
+    the step whose start is nearest that one's, kept when within tol_ns; {agent: step}, a rank without one left out."""
+    ref_start = d[ags[0]]["steps"][si]["start"]
+    out = {}
+    for a in ags:
+        cand = min(d[a]["steps"], key=lambda s: abs(s["start"] - ref_start))
+        if abs(cand["start"] - ref_start) <= tol_ns:
+            out[a] = cand
+    return out
+
+
+def _rank_live_rows(d, ags, si):
+    """Per rank of _rank_steps_at(d, ags, si) its step's live rows (the trace's decode requests) and the decode
+    context in k tokens (decode requests x mean sequence of its log line, when that line is a Decode line of the
+    same requests; else None): ({agent: rows}, {agent: k tokens or None}), or (None, None) when a rank has no step
+    there or no rows."""
+    st = _rank_steps_at(d, ags, si)
+    if len(st) < len(ags):
+        return None, None
+    live, ctx = {}, {}
+    for a in ags:
+        live[a] = st[a]["shape"].get("decode_requests")
+        ln = st[a].get("line") or {}
+        ctx[a] = (ln["decode"] * ln["seq"] / 1e3 if ln.get("kind") == "Decode" and ln.get("seq") is not None
+                  and ln["decode"] == live[a] else None)
+    if None in live.values():
+        return None, None
+    return live, ctx
+
+
 def _rows_spread_summary(rowstep, per, tdefault, coll):
     """--skew-rows: the default-type (decode-only) steps of collective_skew with every rank's own step found (within 5 ms
     of the reference's), per step: each rank's traced decode requests (live rows), the DP maximum, the most-rows rank's
@@ -1770,17 +1801,8 @@ def _rows_spread_summary(rowstep, per, tdefault, coll):
         ags = sorted(d)
         if len(ags) < nall:
             continue
-        ref_start = d[ags[0]]["steps"][si]["start"]
-        live, ctx = {}, {}
-        for a in ags:
-            cand = min(d[a]["steps"], key=lambda s_: abs(s_["start"] - ref_start))
-            if abs(cand["start"] - ref_start) > 5e6:
-                break
-            live[a] = cand["shape"].get("decode_requests")
-            ln = cand.get("line") or {}
-            ctx[a] = (ln["decode"] * ln["seq"] / 1e3 if ln.get("kind") == "Decode" and ln.get("seq") is not None
-                      and ln["decode"] == live[a] else None)
-        if len(live) < len(ags) or None in live.values():
+        live, ctx = _rank_live_rows(d, ags, si)
+        if live is None:
             continue
         n = len(ags)
         mx, mn = max(live.values()), sum(live.values()) / n
@@ -2532,17 +2554,8 @@ def _late_split_summary(lsplit, kslope, per, groups, by_launch, steps_seen, tdef
         ags = sorted(d)
         if len(ags) < nall or set(ks["by"]) != set(ags):
             continue
-        ref_start = d[ags[0]]["steps"][si]["start"]
-        live, ctx = {}, {}
-        for a in ags:
-            cand = min(d[a]["steps"], key=lambda s_: abs(s_["start"] - ref_start))
-            if abs(cand["start"] - ref_start) > 5e6:
-                break
-            live[a] = cand["shape"].get("decode_requests")
-            ln = cand.get("line") or {}
-            ctx[a] = (ln["decode"] * ln["seq"] / 1e3 if ln.get("kind") == "Decode" and ln.get("seq") is not None
-                      and ln["decode"] == live[a] else None)
-        if len(live) < len(ags) or None in live.values():
+        live, ctx = _rank_live_rows(d, ags, si)
+        if live is None:
             continue
         n = len(ags)
         cx = None if None in ctx.values() else ctx
@@ -3005,14 +3018,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
         for (wi, si), insts in bystep.items():
             d = per[wi]
             ags = sorted(d)
-            ref_start = d[ags[0]]["steps"][si]["start"]
             lat = {a: sum(x[a] for x in insts) / len(insts) for a in ags}
-            # each rank's own step that opens with the reference's
-            st = {}
-            for a in ags:
-                cand = min(d[a]["steps"], key=lambda s: abs(s["start"] - ref_start))
-                if abs(cand["start"] - ref_start) <= 5e6:
-                    st[a] = cand
+            st = _rank_steps_at(d, ags, si)  # each rank's own step that opens with the reference's
             if len(st) < len(ags):
                 continue
             for key, get in (("trace decode requests", lambda s: s["shape"].get("decode_requests")),
