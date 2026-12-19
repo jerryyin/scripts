@@ -88,7 +88,7 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "prep_ms", "s1_ms", "s2_ms", "comb_ms", "post_ms", "marked_call_ms", "marker_cost_ms",
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
               "closure_ratio", "petit_switches", "post", "stage2_tile", "shared_expert",
-              "count_layer", "count_kind", "placement_sha256", "per_rank_spread")
+              "count_layer", "count_kind", "placement_sha256", "per_rank_spread", "shared_out_sha256")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
@@ -172,8 +172,19 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                                                 args.get("post") or "none", shared_label(args)),
                     "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
-                    **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"])})
+                    **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"]),
+                    "shared_out_sha256": shared_out_digest(r)})
     return rows
+
+
+def shared_out_digest(result: dict) -> str:
+    """--shared-expert runs: SHA-256 of the ranks' out_sha256 in rank order (the replay's routed + shared rows of
+    every rank), equal between two runs exactly when every rank's output is bit for bit equal; '' when a rank
+    recorded none (no --shared-expert, or a JSON from before out_sha256)."""
+    digests = [(v.get("shared_expert_check") or {}).get("out_sha256") for v in result.get("per_rank", [])]
+    if not digests or not all(digests):
+        return ""
+    return hashlib.sha256(" ".join(digests).encode()).hexdigest()
 
 
 def counts_columns(record: dict) -> dict:
@@ -620,7 +631,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1 (implies --router-standin); "
                          "serial = after the call on the same stream "
                          "(vLLM's placement). TokenSpeed's GatedMLP with the model's MXFP8 config, random weights "
-                         "per timed layer; dsv41_flash and dsv41_flash_r32 (its placed form) only, not with --post")
+                         "per timed layer; dsv41_flash and dsv41_flash_r32 (its placed form) only, not with --post; "
+                         "the JSON's shared_expert_check records each rank's out_sha256, the replay's routed + "
+                         "shared rows, to compare two trees' outputs bit for bit")
     ap.add_argument("--hops", action="store_true",
                     help="per-hop trace (TokenSpeed TOKENSPEED_PETIT_TRACE=1, set by this flag): after the timed "
                          "replays, one traced replay between two clock pings; writes a hops section per result")
@@ -868,6 +881,16 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
         torch.add(routed, shared, out=out)
         return routed
     return call
+
+
+def output_digest(outs) -> str:
+    """SHA-256 of tensors' bytes in order (a replay's routed + shared rows of every layer, one rank's): two trees'
+    runs with the same seed, routing and weights give the same digest exactly when their outputs are bit-equal."""
+    import torch
+    h = hashlib.sha256()
+    for t in outs:
+        h.update(t.detach().contiguous().view(-1).view(torch.uint8).cpu().numpy().tobytes())
+    return h.hexdigest()
 
 
 def with_shared_expert_check(fn, mlp, x, out) -> dict:
@@ -2052,7 +2075,8 @@ def main(argv=None) -> int:
                            for fn, mlp, o in zip(routed_runs, shared_mlps, got)]
                 shared_check = {"mode": a.shared_expert, "layers": len(checks_), "rows": count,
                                 "equals_one_stream": all(c["equals_one_stream"] for c in checks_),
-                                "finite": all(c["finite"] for c in checks_)}
+                                "finite": all(c["finite"] for c in checks_),
+                                "out_sha256": output_digest(got)}
                 del got
             launched = sorted(Forcing.launched)
             if name is not None and launched != [expected_launch(name, profile.experts, Forcing.stage2)]:

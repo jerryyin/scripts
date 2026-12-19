@@ -1223,6 +1223,7 @@ def test_shared_expert_arguments_and_labels():
                                           "--router-standin"]).shared_expert == "fork"
     for bad in (["--profile", "dsv41_flash", "--shared-expert", "x"],
                 ["--profile", "dsv41_flash_dspark", "--shared-expert", "fork"],  # the target's shared expert only
+                ["--profile", "dsv41_flash_r64", "--shared-expert", "fork"],
                 ["--profile", "dsv41_flash", "--shared-expert", "serial", "--post", "add"]):  # it adds itself
         with pytest.raises(SystemExit):
             petit_layer.parse_args(base + bad)
@@ -1507,3 +1508,36 @@ def test_router_standin_is_a_gate_gemm_and_a_top6():
     route = petit_layer.router_standin(16, "cpu", seed=0)
     values, ids = route(torch.randn(3, 16).to(torch.bfloat16))
     assert ids.shape == (3, 6) and int(ids.max()) < 384 and values.dtype == torch.bfloat16
+
+
+def test_output_digest_is_the_bytes_in_order():
+    torch = pytest.importorskip("torch")
+    a = torch.arange(6, dtype=torch.bfloat16).reshape(2, 3)
+    b = torch.ones(2, 3, dtype=torch.bfloat16)
+    import hashlib
+    want = hashlib.sha256(a.view(torch.uint8).numpy().tobytes() + b.view(torch.uint8).numpy().tobytes()).hexdigest()
+    assert petit_layer.output_digest([a, b]) == want
+    assert petit_layer.output_digest([b, a]) != want
+    c = a.clone()
+    c[0, 0] = torch.tensor(1e-3, dtype=torch.bfloat16)  # one element's bits
+    assert petit_layer.output_digest([c, b]) != want
+    assert petit_layer.output_digest([a.t().contiguous().t(), b]) == want  # layout aside, the values in order
+
+
+def test_rows_carry_the_shared_output_digest():
+    rep = {"max_over_ranks_median_ms": 1.0, "max_over_ranks_min_ms": 1.0, "max_over_ranks_max_ms": 1.0,
+           "per_rank_median_ms": [1.0, 1.0]}
+
+    def record(digests):
+        per_rank = [{"shared_expert_check": {"out_sha256": d}} if d else {} for d in digests]
+        return {"args": {"shared_expert": "fork"}, "profile": {"name": "p"}, "world_size": 2, "petit_switches": {},
+                "tokenspeed": {"test": {"sha256": "s"}},
+                "results": [{"tokens_per_gpu": 451, "pass": True, "per_rank": per_rank,
+                             "timing_ms": {"graph": {"per_repetition": [rep]}}}]}
+
+    import hashlib
+    row = petit_layer.record_rows(record(["aa", "bb"]))[0]
+    assert row["shared_out_sha256"] == hashlib.sha256(b"aa bb").hexdigest()
+    assert petit_layer.record_rows(record(["bb", "aa"]))[0]["shared_out_sha256"] != row["shared_out_sha256"]
+    assert petit_layer.record_rows(record(["aa", None]))[0]["shared_out_sha256"] == ""
+    assert "shared_out_sha256" in petit_layer.ROW_FIELDS

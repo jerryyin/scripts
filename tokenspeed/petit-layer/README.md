@@ -108,7 +108,8 @@ torchrun --nnodes=1 --nproc-per-node=4 --master-addr=127.0.0.1 --master-port=296
 `--rows ROWS.csv OUT.json [OUT.json ...]` writes one CSV row per profile x routing x mode x tokens x
 candidate x repetition (the repetition's max-over-ranks median, min and max over its calls, per-rank medians
 and their slowest/fastest ratio `per_rank_spread`; for `--routing counts` also `count_layer`, `count_kind` and
-`placement_sha256`, `none` without `--placement`, which key one layer's load across plans),
+`placement_sha256`, `none` without `--placement`, which key one layer's load across plans; for `--shared-expert`
+`shared_out_sha256`, below),
 from output JSONs of any version, so `numerics/range_compare.py summarize` gives the median and range
 over repetitions (add `candidate` to `--key` for a candidate sweep, and `--where candidate=NAME` to
 pull one candidate's summary for `compare`); `--summary` prints a markdown table of one JSON.
@@ -160,7 +161,10 @@ the shared expert's tail after the call plus the add, and the timed call is the 
 `dsv41_flash` layer and beside `dsv41_flash_r32` (the same 384 experts on 416 slots), so a served placement
 (`--routing counts --placement plan-2d-r32.pt --replica-dispatch hash`) is timed with its shared expert too.
 `--shared-expert fork-join-main` is `fork` with the call issued before the branch while the graph is captured (the branch still forks from the scope's entry): the HIP runtime then replays the call and the add on one queue and the branch on another, but Petit's launch takes the GPU before the shared expert's first kernel (eager runs as `fork`). `--shared-expert fork-before-router` opens the fork's scope before a router stand-in, issues the router on the calling stream, then the branch, then the call, eager and captured, as `forward_normal` with `TOKENSPEED_DSV41_SHARED_JOIN_MAIN=1`; `--router-standin` (implied there) is that stand-in, DeepSeek V4.1 Flash's router shape (a BF16 gate GEMM 5120 -> 384 and a top-6, output unused), and in the other modes runs before the fork as the model's top-k does (label `shared=<mode>+router`). `--traced-exit` ends every rank with the C library's `exit()` instead of `os._exit`, so rocprofv3 (`profiling/prof.sh trace`) writes its kernel trace; the ranks may then abort in the C++ teardown (`std::out_of_range`, exit -6) after the JSON and the trace are written. `../step-timing/parts-petit-layer.json` books such a trace for `kernel_components.py --launch-timeline '^MegaMoEStage1' --launch-timeline-mark '^MegaMoECombine' --launch-timeline-lanes` (the add's lane and graph segment against the combine's). `--shared-expert serial` runs the chain after the call on the same stream (vLLM's placement). Every replay's
-routed + shared rows must equal one stream's bit for bit (`shared_expert_check` per rank, in `pass`); the rows
+routed + shared rows must equal one stream's bit for bit (`shared_expert_check` per rank, in `pass`); each rank's
+`shared_expert_check.out_sha256` is the SHA-256 of the replay's routed + shared rows of every layer, equal between two
+trees' runs of the same seed, routing and weights exactly when their outputs are bit for bit equal, and `--rows` gives
+each row `shared_out_sha256`, the SHA-256 of the ranks' digests in rank order (`''` without them); the rows
 carry `shared_expert` and the label `shared=fork|fork-join-main|fork-before-router|serial`; `dsv41_flash` and `dsv41_flash_r32` only, not with `--post`). The
 points before the launches come from thin wrappers around the three launch objects
 `MegaMoEStage1/MegaMoEStage2/MegaMoECombine`, which `MegaMoESolutionAdapter.Invoke` looks up per call
