@@ -6647,6 +6647,31 @@ def render_prefix_misses(res):
     return "\n".join(rows)
 
 
+def _aiperf_request_logs(a):
+    """prefix-misses' and ttft-parts' inputs: the AIPerf export of --aiperf-dir and its window, and of the TokenSpeed
+    logs (--log, after apply_record_time_zone) the batch events, the request lines and the Cache profile lines, with
+    the page in tokens (--page, else the one page those lines give). Returns (export, window, events, requests,
+    cache profile lines, page)."""
+    apply_record_time_zone(a, a.log)
+    export = os.path.join(a.aiperf_dir, "profile_export.jsonl")
+    if not os.path.isfile(export):
+        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: no profile_export.jsonl")
+    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
+    window = aiperf_window(export)
+    events, requests, lines = [], [], []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            ls = fh.readlines()
+        events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
+        requests += request_lines(ls)
+        lines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
+        del ls
+    pages = {p["page_tokens"] for p in cache_profiles(lines)}
+    if a.page is None and len(pages) != 1:
+        raise SystemExit("the logs' Cache profile lines " + (f"give pages {sorted(pages)}" if pages else "are absent") + ": give --page N")
+    return export, window, events, requests, lines, (a.page if a.page is not None else pages.pop())
+
+
 def prefix_misses_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py prefix-misses", description=prefix_misses.__doc__ + "\n\n" + miss_requests.__doc__
@@ -6666,23 +6691,8 @@ def prefix_misses_main(argv):
         ap.error("--slices needs a non-negative count, --low-hit a fraction between 0 and 1 and --page a positive count")
     if a.engine != "tokenspeed":
         ap.error("prefix-misses reads TokenSpeed's request lines (--engine tokenspeed)")
-    apply_record_time_zone(a, a.log)
-    export = os.path.join(a.aiperf_dir, "profile_export.jsonl")
-    if not os.path.isfile(export):
-        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: no profile_export.jsonl")
-    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
-    window = aiperf_window(export)
-    events, requests, lines = [], [], []
-    for log in a.log:
-        with open(log, errors="replace") as fh:
-            ls = fh.readlines()
-        events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
-        requests += request_lines(ls)
-        lines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
-    pages = {p["page_tokens"] for p in cache_profiles(lines)}
-    if a.page is None and len(pages) != 1:
-        raise SystemExit("the logs' Cache profile lines " + (f"give pages {sorted(pages)}" if pages else "are absent") + ": give --page N")
-    rows, notes = miss_requests(aiperf_request_records(export), requests, a.page if a.page is not None else pages.pop(), a.low_hit)
+    export, window, events, requests, lines, page = _aiperf_request_logs(a)
+    rows, notes = miss_requests(aiperf_request_records(export), requests, page, a.low_hit)
     mpath = os.path.join(a.aiperf_dir, "server_metrics_export.json")
     metrics = aiperf_server_metrics(mpath) if os.path.isfile(mpath) else None
     res = prefix_misses(rows, events, window, metrics, lines, a.slices, a.low_hit)
@@ -7119,24 +7129,8 @@ def ttft_parts_main(argv):
     a = ap.parse_args(argv)
     if not 0 < a.tail_q < 1 or a.bin_s <= 0:
         ap.error("--tail-q needs a fraction between 0 and 1 and --bin-s a positive number")
-    apply_record_time_zone(a, a.log)
-    export = os.path.join(a.aiperf_dir, "profile_export.jsonl")
-    if not os.path.isfile(export):
-        raise SystemExit(f"--aiperf-dir {a.aiperf_dir}: no profile_export.jsonl")
-    from e2e_decompose import aiperf_window  # not at the top: e2e_decompose imports this module
-    window = aiperf_window(export)
-    events, requests, plines = [], [], []
-    for log in a.log:
-        with open(log, errors="replace") as fh:
-            ls = fh.readlines()
-        events += parse_lines(ls, a.engine, a.log_utc_offset, a.decode_log_interval)
-        requests += request_lines(ls)
-        plines += [ANSI.sub("", x) for x in ls if "Cache profile:" in x]
-        del ls
-    pages = {p["page_tokens"] for p in cache_profiles(plines)}
-    if a.page is None and len(pages) != 1:
-        raise SystemExit("the logs' Cache profile lines " + (f"give pages {sorted(pages)}" if pages else "are absent") + ": give --page N")
-    rows, notes = miss_requests(aiperf_request_records(export), requests, a.page if a.page is not None else pages.pop())
+    export, window, events, requests, _lines, page = _aiperf_request_logs(a)
+    rows, notes = miss_requests(aiperf_request_records(export), requests, page)
     for n in notes:
         print("WARNING: " + n, file=sys.stderr)
     spans = span_events(a.spans) if a.spans else None
