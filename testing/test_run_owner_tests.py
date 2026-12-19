@@ -148,6 +148,35 @@ def test_required_inputs_have_no_default(tmp_path, missing):
     assert r.returncode != 0 and missing in r.stderr and r.stdout == ""
 
 
+def test_inputs_are_required_only_when_a_selected_file_needs_them(tmp_path):
+    """INPUTS_RULE (r3-woa-default: the runner exited 2 for step-timing globs whose tests read neither input): globs
+    whose files are not the serving owners' and name neither variable run without them; a selected serving file, or
+    any file naming AMD_TRACKING_ROOT or INFERENCEX_E2E, still needs both (refused before anything is written, naming
+    the file); a set AMD_TRACKING_ROOT is still refused when it is no git checkout."""
+    t = tree(tmp_path)
+    (t / "numerics").mkdir()
+    (t / "numerics" / "test_reads.py").write_text("import os\ndef test_x():\n    assert os.environ['INFERENCEX_E2E']\n")
+    r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "out"), "tokenspeed/step-timing/test_*.py"],
+                       capture_output=True, text=True, env=env(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0].startswith("tokenspeed/step-timing/test_c.py: 1 passed")
+    for globs, missing, why in ((["numerics/test_*.py"], "AMD_TRACKING_ROOT", "numerics/test_reads.py (names"),
+                                (["tokenspeed/step-timing/test_*.py", "serving/test_a.py"], "AMD_TRACKING_ROOT",
+                                 "serving/test_a.py (the serving owners' list)"),
+                                (["numerics/test_*.py"], "INFERENCEX_E2E", "numerics/test_reads.py")):
+        given = {} if missing == "AMD_TRACKING_ROOT" else {"AMD_TRACKING_ROOT": checkout(tmp_path / "amd-tracking")}
+        out = tmp_path / f"out-{missing}-{len(globs)}"
+        r = subprocess.run(["bash", str(RUN), str(t), str(out), *globs], capture_output=True, text=True,
+                           env=env(tmp_path, **given))
+        assert r.returncode != 0 and missing in r.stderr and why in r.stderr and r.stdout == "", r.stderr
+        assert not out.exists()
+    extract = tmp_path / "amd-tracking-extract"
+    extract.mkdir()
+    r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "out-x"), "tokenspeed/step-timing/test_*.py"],
+                       capture_output=True, text=True, env=env(tmp_path, AMD_TRACKING_ROOT=str(extract)))
+    assert r.returncode == 2 and "not a git checkout" in r.stderr
+
+
 def test_an_extracted_amd_tracking_is_refused(tmp_path):
     """serving/'s tests read AMD_TRACKING_ROOT's HEAD: with an extract 22 of them failed."""
     extract = tmp_path / "amd-tracking-extract"
