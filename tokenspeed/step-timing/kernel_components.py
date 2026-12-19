@@ -5352,6 +5352,14 @@ def pindex_summary(calls, ps=None, models=None, layers=None):
     return res
 
 
+def pindex_windowed(kernels, windows, agent):
+    """The kernels starting inside one of agent's windows ({agent: [(start_ns, end_ns)]}, a --trace-json result's
+    windows; None keeps all): --prefill-index-calls' and --prefill-index-layers' --index-windows."""
+    if windows is None:
+        return kernels
+    return [k for k in kernels if any(a <= k["start"] < b for a, b in windows.get(agent, ()))]
+
+
 def prefill_index_calls(paths, windows=None, ps=None, models=None, layers=None):
     """--prefill-index-calls: the prefill indexer calls of rocprofv3 kernel traces (PINDEX_CALL_RULE), cut per GPU
     agent and pooled; windows {agent: [(start_ns, end_ns)]} (a --trace-json result's windows) keeps only the kernels
@@ -5359,9 +5367,7 @@ def prefill_index_calls(paths, windows=None, ps=None, models=None, layers=None):
     names = {PINDEX_PACK, PINDEX_QTILE, PINDEX_SELECT, PINDEX_BLOCK_MAX, PINDEX_PER_ROW}
     calls = []
     for agent, ks in sorted(load_rocprof(paths).items()):
-        ks = [k for k in ks if k["kernel"] in names]
-        if windows is not None:
-            ks = [k for k in ks if any(a <= k["start"] < b for a, b in windows.get(agent, ()))]
+        ks = pindex_windowed([k for k in ks if k["kernel"] in names], windows, agent)
         calls += [dict(c, agent=agent) for c in pindex_calls(ks)]
     return {"rule": PINDEX_CALL_RULE, "fit_model_rule": PINDEX_FIT_MODEL_RULE, "traces": len(paths),
             "agents": len({c["agent"] for c in calls}),
@@ -5431,6 +5437,268 @@ def prefill_index_args(ap, a):
             if keep is None or w.get("window_index") in keep:
                 windows.setdefault(w["agent"], []).append((w["steps_start_ns"], w["steps_end_ns"]))
     return windows, ps, models, layers
+
+
+# --prefill-index-layers: every indexer launch of the prefill-carrying steps by layer slot, both engines
+PILAYER_TS = re.compile(r"^(_pack_index_queries_padded|gluon_dsv41_index_[a-z0-9_]+)$")
+PILAYER_VLLM = re.compile(r"^(_pa_mqa_logits_mxfp4|radix_topk|indexer_mxfp4|_prepare_candidates|_remap_compact_topk|"
+                          r"_prefill_topk_global_slots)|topKPerRow")
+PILAYER_WALK32, PILAYER_PREFILL32 = "gluon_dsv41_index_walk32_gfx950", "gluon_dsv41_index_prefill32_gfx950"
+PILAYER_SCHED = "_pa_mqa_logits_mxfp4_sched_kernel"   # vLLM's per-step schedule, launched before layer 2's MoE
+PILAYER_ANCHOR = r"^MegaMoEStage1|^megamoe_stage1|^moe_fused_ep8"   # one launch a layer: the MoE's (first) stage
+PILAYER_SLOTS = (2, 8, 14, 20, 24, 28, 32, 36)   # the checkpoint's index_source_layer_ids: 3 ratio-2, source, 4 consumers
+PILAYER_RULE = (
+    "--prefill-index-layers (with --trace; --index-engine ts|vllm): per GPU agent, a layer group is a run of indexer "
+    "launches (ts: _pack_index_queries_padded and gluon_dsv41_index_*; vllm: _pa_mqa_logits_mxfp4*, radix_topk*, "
+    "indexer_mxfp4*, topKPerRow*, _prepare_candidates*, _remap_compact_topk*, _prefill_topk_global_slots*) between "
+    "two launches of --index-layer-anchor (default PILAYER_ANCHOR, the MoE's first stage, one launch a layer; a "
+    "group of vLLM's per-step schedule launch _pa_mqa_logits_mxfp4_sched_kernel alone joins the next one). A group "
+    "is a consumer group when it holds a candidate scorer (ts: gluon_dsv41_index_cand32_gfx950; vllm: a "
+    "_pa_mqa_logits_mxfp4 launch with GATHER_1, _prepare_candidates, _remap_compact_topk or indexer_mxfp4_candidate_*, "
+    "and no full scan: no indexer_mxfp4_block_scores_* and no _pa_mqa_logits_mxfp4 launch with GATHER_0); "
+    "the groups of a step are numbered from 0 after the last consumer group of the step before (slots 0-2 the ratio-2 "
+    "full-scan layers 2, 8, 14, slot 3 the candidate source, layer 20, slots 4-7 the consumers, layers 24-36). A step "
+    "is prefill-carrying when slot 0 holds a prompt launch (ts: a scorer call whose pack has rows not a multiple of 6, "
+    "or a prefill32 or qtile launch; vllm: a _pa_mqa_logits_mxfp4 launch with GATHER_0 and BLOCK_M above 1). Prompt rows of "
+    "a step = slot 0's prompt rows (ts: the packs' rows less the last call's when it is the decode call, i.e. its "
+    "rows are a multiple of 6 and it runs walk32 or the per-row scorer; vllm: the radix_topk launches' rows after "
+    "such launches), its key-rows sum rows x width over slot 0's prompt launches (ts: width = 4,096 x the "
+    "walk32 or prefill32 grid y, 256 x qtile y - 128; vllm: 4,096 x the _pa_mqa_logits grid z, the KV split's 64 "
+    "tiles of 64 keys), so a ratio-2 key-row is one compressed key a prompt row scores at layer 2. Reported per slot "
+    "and kernel: launches and ms per prefill-carrying step and us a launch; per step the prompt rows, key-rows and "
+    "the indexer ms of each slot; and fits (numerics/range_compare.py fit_line) of the step's indexer ms on key-rows "
+    "and on prompt rows; and the steps binned by key-rows (--index-keyrow-bin, pilayer_bins) with each bin's ms "
+    "per layer kind and kernel class (PILAYER_CLASSES).")
+
+
+def _pilayer_is_index(name, engine):
+    return bool((PILAYER_TS if engine == "ts" else PILAYER_VLLM).search(name))
+
+
+def _pilayer_consumer(group, engine):
+    names = [k["kernel"] for k in group]
+    if engine == "ts":
+        return "gluon_dsv41_index_cand32_gfx950" in names
+    if any(n.startswith("indexer_mxfp4_block_scores") or ("_pa_mqa_logits_mxfp4_kernel" in n and "GATHER_0" in n)
+           for n in names):
+        return False   # a full scan: the ratio-2 layers and the source (decode block scores or a dense walk)
+    return any(("_pa_mqa_logits_mxfp4_kernel" in n and "GATHER_1" in n) or n.startswith(
+        ("_prepare_candidates", "_remap_compact_topk", "indexer_mxfp4_candidate")) for n in names)
+
+
+def _pilayer_prompt(group, engine):
+    """(is prompt, prompt rows, key-rows) of slot 0's group (PILAYER_RULE)."""
+    if engine == "vllm":
+        rows = keyrows = 0
+        prompt = False
+        pending = None
+        for k in group:
+            n = k["kernel"]
+            if n.startswith("_pa_mqa_logits_mxfp4_kernel") and "GATHER_0" in n and not re.search(r"BLOCK_M_1_", n):
+                prompt = True
+                z = k["grid_wg"] // max(1, k["wg_x"] * k["wg_y"])
+                pending = 4096 * z
+            elif n.startswith("radix_topk") and pending is not None:
+                rows += k["wg_x"]
+                keyrows += k["wg_x"] * pending
+                pending = None
+        return prompt, rows, keyrows
+    calls = _pilayer_calls(group)
+    if not calls:
+        return False, 0, 0
+
+    def width(c):   # the first scorer's: 4,096 x the walk32 or prefill32 grid y, 256 x the qtile grid y - 128
+        for k in c["ks"][1:]:
+            if k["kernel"] in (PILAYER_WALK32, PILAYER_PREFILL32):
+                return 4096 * k["wg_y"]
+            if k["kernel"] == PINDEX_QTILE:
+                return 256 * k["wg_y"] - 128
+        return 0
+    pcalls = [c for c in calls if not c["decode"]]
+    prompt = any(c["rows"] % 6 for c in pcalls) or any(
+        k["kernel"] in (PILAYER_PREFILL32, PINDEX_QTILE) for c in calls for k in c["ks"][1:])
+    return prompt, sum(c["rows"] for c in pcalls), sum(c["rows"] * width(c) for c in pcalls)
+
+
+def _pilayer_calls(group):
+    """One TokenSpeed layer group's indexer calls, one _pack_index_queries_padded to the next (as pindex_calls cuts
+    them): [{"rows": the pack's grid x, "ks": the pack and the kernels after it, "decode"}], the last call the decode
+    call when its rows are a multiple of 6 and it runs walk32 or the per-row scorer (PILAYER_RULE, PILAYER_CALL_RULE)."""
+    calls, cur = [], None
+    for k in group:
+        if k["kernel"] == PINDEX_PACK:
+            cur = {"rows": k["wg_x"], "ks": [k], "decode": False}
+            calls.append(cur)
+        elif cur is not None:
+            cur["ks"].append(k)
+    if calls:
+        last = calls[-1]
+        last["decode"] = last["rows"] % 6 == 0 and any(k["kernel"] in (PILAYER_WALK32, PINDEX_PER_ROW)
+                                                       for k in last["ks"][1:])
+    return calls
+
+
+PILAYER_CALL_RULE = (
+    "ts call_ms: each layer group's calls (one _pack_index_queries_padded to the next), the last one the decode call "
+    "when its rows are a multiple of 6 and it runs walk32 or the per-row scorer, every other call a prompt window (a "
+    "consumer layer's cand32 decode call counts as a window); "
+    "per step the ms of the two-level select (gluon_dsv41_index_two_level_gfx950) in windows and in decode calls, and "
+    "of the row select (gluon_dsv41_index_topk_select_gfx950) in windows of at least 288 rows (the pack's rows), in "
+    "windows of fewer and in decode calls")
+
+
+def _pilayer_call_ms(step):
+    """PILAYER_CALL_RULE over one TokenSpeed step's layer groups."""
+    out = {}
+    for g in step:
+        for c in _pilayer_calls(g):
+            decode = c["decode"]
+            for k in c["ks"]:
+                ms = (k["end"] - k["start"]) / 1e6
+                if k["kernel"] == "gluon_dsv41_index_two_level_gfx950":
+                    key = "two_level decode" if decode else "two_level window"
+                elif k["kernel"] == PINDEX_SELECT:
+                    key = ("topk_select decode" if decode else
+                           "topk_select window >= 288 rows" if c["rows"] >= 288 else "topk_select window < 288 rows")
+                else:
+                    continue
+                out[key] = out.get(key, 0.0) + ms
+    return out
+
+
+def prefill_index_layers(paths, engine, windows=None, anchor=None, bin_width=0.25e9):
+    """PILAYER_RULE over rocprofv3 kernel traces: {"rule", "engine", "steps", "per_slot": {slot: {kernel: [launches,
+    ms] per prefill-carrying step}}, "per_step": [...], "fits": {...}}."""
+    anchor = re.compile(anchor or PILAYER_ANCHOR)
+    steps = []
+    for agent, ks in sorted(load_rocprof(paths).items()):
+        ks = pindex_windowed(ks, windows, agent)
+        groups, cur = [], []
+        for k in ks:
+            if _pilayer_is_index(k["kernel"], engine):
+                cur.append(k)
+            elif anchor.search(k["kernel"]) and cur and not all(x["kernel"] == PILAYER_SCHED for x in cur):
+                groups.append(cur)   # a group of vLLM's step schedule launch alone joins the next layer's
+                cur = []
+        if cur:
+            groups.append(cur)
+        step, prev_consumer = [], False
+        for g in groups:
+            cons = _pilayer_consumer(g, engine)
+            if prev_consumer and not cons and step:
+                steps.append((agent, step))
+                step = []
+            step.append(g)
+            prev_consumer = cons
+        if step:
+            steps.append((agent, step))
+    per_slot, per_step = {}, []
+    for agent, step in steps:
+        if len(step) != len(PILAYER_SLOTS):
+            continue
+        prompt, rows, keyrows = _pilayer_prompt(step[0], engine)
+        if not prompt:
+            continue
+        slot_ms, kernel_ms = [], {}
+        call_ms = _pilayer_call_ms(step) if engine == "ts" else {}
+        for i, g in enumerate(step):
+            d = per_slot.setdefault(str(PILAYER_SLOTS[i]), {})
+            ms = 0.0
+            for k in g:
+                us = (k["end"] - k["start"]) / 1e3
+                e = d.setdefault(k["kernel"], [0, 0.0])
+                e[0] += 1
+                e[1] += us / 1e3
+                ms += us / 1e3
+                kernel_ms[k["kernel"]] = kernel_ms.get(k["kernel"], 0.0) + us / 1e3
+            slot_ms.append(ms)
+        per_step.append({"agent": agent, "start_ns": step[0][0]["start"], "prompt_rows": rows, "keyrows": keyrows,
+                         "slot_ms": slot_ms, "index_ms": sum(slot_ms), "kernel_ms": kernel_ms, "call_ms": call_ms})
+    n = len(per_step)
+    out = {"rule": PILAYER_RULE, "engine": engine, "traces": len(paths), "steps": n,
+           "steps_seen": len(steps), "per_slot": {}, "per_step": per_step, "fits": {}}
+    for slot, d in per_slot.items():
+        out["per_slot"][slot] = {k: {"launches_per_step": c / n, "ms_per_step": ms / n, "us_per_launch": 1e3 * ms / c}
+                                 for k, (c, ms) in sorted(d.items(), key=lambda x: -x[1][1])}
+    if n >= 3:
+        ys = [s["index_ms"] for s in per_step]
+        for name, key, scale in (("index ms on key-rows (1e9)", "keyrows", 1e9), ("index ms on prompt rows (1k)",
+                                                                                  "prompt_rows", 1e3)):
+            xs = [s[key] / scale for s in per_step]
+            try:
+                out["fits"][name] = RANGE_COMPARE.fit_line(xs, ys)
+            except ValueError:
+                out["fits"][name] = None
+        out["means"] = {k: sum(s[k] for s in per_step) / n for k in ("prompt_rows", "keyrows", "index_ms")}
+        out["means"]["slot_ms"] = [sum(s["slot_ms"][i] for s in per_step) / n for i in range(len(PILAYER_SLOTS))]
+        keys = sorted({k for s in per_step for k in s["call_ms"]})
+        out["means"]["call_ms"] = {k: sum(s["call_ms"].get(k, 0.0) for s in per_step) / n for k in keys}
+    out["bins"] = pilayer_bins(per_step, engine, bin_width)
+    return out
+
+
+PILAYER_CLASSES = {"ts": (("scorer", r"walk32|prefill32|qtile|cand32|index_topk_gfx950$"),
+                          ("select", r"topk_select|two_level|block_max"), ("pack", r"^_pack_index")),
+                   "vllm": (("scorer", r"^_pa_mqa_logits_mxfp4_kernel|^indexer_mxfp4_(block_scores|candidate_logits)"),
+                            ("select", r"^radix_topk|topKPerRow|^indexer_mxfp4_(select|block_seg|block_merge|tokens_select)"),
+                            ("other", r"."))}
+
+
+def pilayer_bins(per_step, engine, width=0.25e9):
+    """Prefill-carrying steps binned by key-rows (bins of `width`, 3 steps at least): steps, mean prompt rows,
+    indexer ms, ms of the ratio-2 layers (2, 8, 14), the source (20) and the consumers (24-36), and ms per kernel
+    class (PILAYER_CLASSES: scorer, select, pack or other, the first class whose regex searches the name)."""
+    if not width or width <= 0:
+        return []
+    bins = {}
+    for s in per_step:
+        bins.setdefault(int(s["keyrows"] // width), []).append(s)
+    out = []
+    for b in sorted(bins):
+        v = bins[b]
+        if len(v) < 3:
+            continue
+        cls = {}
+        for s in v:
+            for k, ms in s.get("kernel_ms", {}).items():
+                name = next((c for c, rx in PILAYER_CLASSES[engine] if re.search(rx, k)), "other")
+                cls[name] = cls.get(name, 0.0) + ms / len(v)
+        mean = lambda f: sum(f(s) for s in v) / len(v)  # noqa: E731
+        out.append({"lo": b * width / 1e9, "hi": (b + 1) * width / 1e9, "steps": len(v),
+                    "prompt_rows": mean(lambda s: s["prompt_rows"]), "index_ms": mean(lambda s: s["index_ms"]),
+                    "ratio2_ms": mean(lambda s: sum(s["slot_ms"][:3])), "source_ms": mean(lambda s: s["slot_ms"][3]),
+                    "consumer_ms": mean(lambda s: sum(s["slot_ms"][4:])), "class_ms": dict(sorted(cls.items()))})
+    return out
+
+
+def prefill_index_layers_markdown(res):
+    out = [f"engine {res['engine']}: {res['steps']} prefill-carrying rank-steps of 8 indexer layer groups "
+           f"({res['steps_seen']} steps seen)", "",
+           "| layer | kernel | launches a step | ms a step | us a launch |", "|---|---|---|---|---|"]
+    for slot, d in res["per_slot"].items():
+        for k, v in d.items():
+            out.append(f"| {slot} | `{k[:110]}` | {v['launches_per_step']:.2f} | {v['ms_per_step']:.3f} | "
+                       f"{v['us_per_launch']:.1f} |")
+    if "means" in res:
+        m = res["means"]
+        out += ["", f"mean a step: prompt rows {m['prompt_rows']:,.0f}, key-rows {m['keyrows'] / 1e9:.3f}e9, indexer ms "
+                f"{m['index_ms']:.3f}; per layer " + ", ".join(f"{PILAYER_SLOTS[i]}: {v:.3f}"
+                                                                for i, v in enumerate(m["slot_ms"]))]
+        if m.get("call_ms"):
+            out.append("mean a step by call (PILAYER_CALL_RULE), ms: " + ", ".join(f"{k} {v:.3f}"
+                                                                               for k, v in m["call_ms"].items()))
+        if res.get("bins"):
+            out += ["", "| key-rows bin (1e9) | steps | prompt rows | indexer ms | layers 2-14 ms | layer 20 ms | "
+                    "layers 24-36 ms | by kernel class (ms) |", "|---|---|---|---|---|---|---|---|"]
+            for b in res["bins"]:
+                cls = ", ".join(f"{k} {v:.2f}" for k, v in b["class_ms"].items())
+                out.append(f"| {b['lo']:.2f}-{b['hi']:.2f} | {b['steps']} | {b['prompt_rows']:,.0f} | {b['index_ms']:.2f} | "
+                           f"{b['ratio2_ms']:.2f} | {b['source_ms']:.2f} | {b['consumer_ms']:.2f} | {cls} |")
+        for name, f in res["fits"].items():
+            if f:
+                out.append(f"fit {name}: intercept {f['intercept']:.3f} ms, slope {f['slope']:.4f}, r2 {f['r2']:.3f}, "
+                           f"n {f['n']}")
+    return out
 
 
 # --skew-shares: collective_skew's peer wait of Gluon Petit's MegaMoE split into its causes A-D, weighted by step-type shares
@@ -7219,6 +7487,18 @@ def main():
                     help="--prefill-index-calls: ratio-RATIO calls a computed token (default 2=3: the three ratio-2 "
                          "full-scan layers); every ms also per 1k computed tokens")
     ap.add_argument("--prefill-index-json", metavar="FILE", help="--prefill-index-calls: result JSON")
+    ap.add_argument("--prefill-index-layers", action="store_true",
+                    help="with --trace: every indexer launch of the prefill-carrying steps by layer slot, launches, "
+                         "ms a step, us a launch, and fits of the step's indexer ms on key-rows and prompt rows "
+                         "(PILAYER_RULE); --index-windows and --aggregate-windows pick windows, --prefill-index-json "
+                         "the result")
+    ap.add_argument("--index-engine", choices=("ts", "vllm"), default="ts",
+                    help="--prefill-index-layers: the engine whose kernels the traces hold")
+    ap.add_argument("--index-keyrow-bin", type=float, default=0.25e9,
+                    help="--prefill-index-layers: key-rows a bin of the step bins (default 0.25e9; 0: none)")
+    ap.add_argument("--index-layer-anchor", metavar="REGEX",
+                    help="--prefill-index-layers: the one launch a layer that closes a layer group (default "
+                         "PILAYER_ANCHOR, the MoE's first stage)")
     ap.add_argument("--host-gaps-json", help="--host-gaps: result JSON")
     ap.add_argument("--step-records", metavar="FILE", help="--trace: also write one record per rank-step of "
                     "--step-records-types with its own parts (STEP_RECORDS_RULE)")
@@ -7514,6 +7794,15 @@ def main():
             ap.error("--skew-in needs --skew-shares")
         sp = skew_cause_split(json.load(open(a.skew_in)), type_shares(a.skew_shares))
         print("\n".join(skew_cause_markdown(sp)))
+        return
+    if a.prefill_index_layers:
+        if not a.trace:
+            ap.error("--prefill-index-layers needs --trace")
+        windows = prefill_index_args(ap, a)[0]
+        res = prefill_index_layers(a.trace, a.index_engine, windows, a.index_layer_anchor, a.index_keyrow_bin)
+        if a.prefill_index_json:
+            json.dump(res, open(a.prefill_index_json, "w"), indent=1)
+        print("\n".join(prefill_index_layers_markdown(res)))
         return
     if a.prefill_index_calls:
         if not a.trace:

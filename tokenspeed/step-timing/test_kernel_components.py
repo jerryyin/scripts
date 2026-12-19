@@ -2884,6 +2884,68 @@ def test_prefill_index_calls_ratio_start_and_model(tmp_path):
     assert urow * 8192 + ps * 1e-6 * 8192 * 8193 / 4 == pytest.approx(216.1)
 
 
+def write_pilayer_trace(path, rows, agent="Agent 2"):
+    """A rocprofv3 kernel trace of (name, workgroups x, y, z, us) dispatches 1 ms apart, 64-thread workgroups."""
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(PINDEX_COLS + ["Workgroup_Size_Z", "Grid_Size_Z"])
+        for i, (name, wx, wy, wz, us) in enumerate(rows):
+            s = 1_000_000 * (i + 1)
+            w.writerow(["KERNEL_DISPATCH", agent, name, s, s + int(us * 1000), 64, 1, wx * 64, wy, 1, wz])
+
+
+def pilayer_ts_step(prompt=True):
+    """One TokenSpeed step: three ratio-2 layers (a 100-row prefill32 window over 2 x 4,096 keys, then the 12-row
+    decode call), the source (decode only) and four consumers (cand32), each closed by its MoE launch."""
+    moe = [("MegaMoEStage1", 256, 1, 1, 100.0)]
+    dec = [(kc.PINDEX_PACK, 12, 8, 1, 1.0), ("gluon_dsv41_index_walk32_gfx950", 4, 3, 1, 20.0),
+           ("gluon_dsv41_index_two_level_gfx950", 12, 1, 1, 10.0)]
+    win = [(kc.PINDEX_PACK, 100, 8, 1, 1.0), ("gluon_dsv41_index_prefill32_gfx950", 34, 2, 1, 50.0),
+           (kc.PINDEX_SELECT, 100, 1, 1, 30.0)] if prompt else []
+    cons = [(kc.PINDEX_PACK, 12, 8, 1, 1.0), ("gluon_dsv41_index_cand32_gfx950", 12, 16, 1, 5.0),
+            (kc.PINDEX_SELECT, 12, 1, 1, 5.0)]
+    return 3 * (win + dec + moe) + dec + moe + 4 * (cons + moe)
+
+
+def test_prefill_index_layers_ts_and_vllm(tmp_path):
+    """--prefill-index-layers (PILAYER_RULE): layer groups closed by the MoE launch, slots after the consumers, only
+    steps whose slot 0 holds a prompt launch, prompt rows and key-rows from the grids, per-slot launches; vLLM's
+    schedule launch joins the next layer and its consumers are told from its dense layers by the full scan."""
+    p = tmp_path / "1_kernel_trace.csv"
+    write_pilayer_trace(p, pilayer_ts_step() + pilayer_ts_step(False) + pilayer_ts_step() + pilayer_ts_step())
+    res = kc.prefill_index_layers([str(p)], "ts", bin_width=1e6)
+    assert res["steps"] == 3 and res["steps_seen"] == 4
+    s = res["per_step"][0]
+    assert s["prompt_rows"] == 100 and s["keyrows"] == 100 * 4096 * 2
+    assert s["index_ms"] == pytest.approx(3 * 0.112 + 0.031 + 4 * 0.011)
+    assert s["slot_ms"][0] == pytest.approx(0.112) and s["slot_ms"][4] == pytest.approx(0.011)
+    assert res["per_slot"]["2"]["gluon_dsv41_index_prefill32_gfx950"]["launches_per_step"] == 1
+    assert res["per_slot"]["20"][kc.PINDEX_PACK]["us_per_launch"] == pytest.approx(1.0)
+    assert "gluon_dsv41_index_cand32_gfx950" in res["per_slot"]["36"]
+    assert res["means"]["index_ms"] == pytest.approx(s["index_ms"]) and res["fits"]["index ms on key-rows (1e9)"] is None
+    assert s["call_ms"] == pytest.approx({"topk_select window < 288 rows": 0.09 + 0.02, "two_level decode": 0.04})
+    b = res["bins"][0]
+    assert b["steps"] == 3 and b["class_ms"]["pack"] == pytest.approx(0.011) and b["ratio2_ms"] == pytest.approx(0.336)
+    moe = [("megamoe_stage1_x", 256, 1, 1, 100.0)]
+    pa = "_pa_mqa_logits_mxfp4_kernel_NUM_HEADS_32_HEAD_SIZE_128_PAGE_SIZE_64_BLOCK_KV_64_BLOCK_M_{}_PRESHUFFLE_1_GATHER_{}_B"
+    dense = [(pa.format(3, 0), 10, 1, 2, 100.0), ("radix_topk_one_block_decode_mixed_k512", 30, 1, 1, 40.0),
+             ("indexer_mxfp4_block_scores_h32", 12, 1, 1, 20.0)]
+    cons = [("_prepare_candidates_kernel", 2, 1, 1, 5.0), (pa.format(1, 1), 1, 4, 64, 6.0),
+            ("_remap_compact_topk_kernel", 1, 1, 1, 4.0)]
+    step = [(kc.PILAYER_SCHED, 128, 1, 1, 5.0)] + moe + 3 * (dense + moe) + [dense[2]] + moe + 4 * (cons + moe)
+    v = tmp_path / "2_kernel_trace.csv"
+    write_pilayer_trace(v, step + step + step)
+    res = kc.prefill_index_layers([str(v)], "vllm")
+    assert res["steps"] == 3 and res["per_step"][0]["prompt_rows"] == 30
+    assert res["per_step"][0]["keyrows"] == 30 * 4096 * 2 and res["per_step"][0]["slot_ms"][0] == pytest.approx(0.165)
+    assert res["per_slot"]["24"]["_prepare_candidates_kernel"]["launches_per_step"] == 1
+    tool = os.path.join(HERE, "kernel_components.py")
+    done = subprocess.run([sys.executable, tool, "--trace", str(v), "--prefill-index-layers", "--index-engine", "vllm",
+                           "--index-keyrow-bin", "0"], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert "engine vllm: 3 prefill-carrying rank-steps" in done.stdout and "key-rows bin" not in done.stdout
+
+
 def test_prefill_index_calls_cli_windows_agents_and_refusals(tmp_path):
     """The CLI: --index-windows keeps an agent's kernels inside its windows (--aggregate-windows picks them), calls
     are cut per agent (two agents' traces, a .gz one), the JSON and the table; malformed options are usage errors."""

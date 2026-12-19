@@ -162,6 +162,31 @@ def test_prefill_indexer_layout_follows_vllm_split() -> None:
             bench.parse_args(argv)
 
 
+def test_prefill_indexer_check_rows_counts_overlap_and_ties() -> None:
+    """--check-rows (PREFILL_INDEXER_CHECK_RULE): parsed (0 by default, refused below 0); prefill_indexer_check
+    scores an exact selection 1.0 and exact, a tie at the boundary swapped for its equal still exact, a wrong pick
+    below 1.0 and not exact, and a row bound below k takes k = the bound."""
+    torch = pytest.importorskip("torch")
+    assert bench.parse_args(["prefill-indexer", "--chunk", "64", "--start", "0"]).check_rows == 0
+    assert bench.parse_args(["prefill-indexer", "--chunk", "64", "--start", "0", "--check-rows", "8"]).check_rows == 8
+    with pytest.raises(SystemExit):
+        bench.parse_args(["prefill-indexer", "--chunk", "64", "--start", "0", "--check-rows", "-1"])
+    vals = torch.arange(40, dtype=torch.float32).repeat(4, 1)   # row: 0 .. 39, the top 4 are 36 .. 39
+    vals[1, 10] = 36.0                                          # row 1: column 10 ties the 4th largest
+    bounds = torch.tensor([40, 40, 40, 2])
+    picks = torch.full((4, 4), -1, dtype=torch.int32)
+    picks[0] = torch.tensor([36, 37, 38, 39])
+    picks[1] = torch.tensor([10, 37, 38, 39])                    # the tie's other column: exact up to ties
+    picks[2] = torch.tensor([35, 37, 38, 39])                    # 35 is below the 4th: overlap 3 / 4
+    picks[3, :2] = torch.tensor([0, 1])                          # bound 2: k = 2
+    r = bench.prefill_indexer_check(torch, vals, bounds, picks, 4, 4)
+    assert r["rows"] == 4 and r["rows_exact_up_to_ties"] == 3 and r["k"] == 4
+    # row 1's overlap is 1 or 3 / 4 as torch.topk breaks the tie; the tie-aware count does not depend on it
+    assert r["min_overlap"] == 0.75 and r["mean_overlap"] in ((1 + 1 + 0.75 + 1) / 4, (1 + 0.75 + 0.75 + 1) / 4)
+    one = bench.prefill_indexer_check(torch, vals, bounds, picks, 4, 1, first_row=100)
+    assert one["rows"] == 1 and one["first_row"] == 100 and one["rows_exact_up_to_ties"] == 1
+
+
 def test_prefill_indexer_several_cases_write_json_lines(tmp_path, monkeypatch) -> None:
     """Several --start and --part values: one result a (start, part), starts outer, as a JSON list in --out."""
     import json

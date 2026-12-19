@@ -61,7 +61,8 @@ times at a stated decode shape; the image ships the package without its benchmar
       top-k over its logits, or both in one call; --source is the candidate-source layer: the same launch also
       writes the 8-token block maxima (calc_block_scores) and the top-k part adds the candidate top-2,048 over them
       before the top-k; --start and --part take comma lists, timed in one process (--out: a JSON list, one object
-      a case). Random MXFP4 bytes with e8m0 scales near 1 (timing only, no reference). The JSON's "case"
+      a case). Random MXFP4 bytes with e8m0 scales near 1 (no reference for the logits; --check-rows N compares the
+      top-k selections with torch.topk over the logits the launch wrote: PREFILL_INDEXER_CHECK_RULE). The JSON's "case"
       names the shape r<ratio>-c<chunk>-s<start>[-source] and "layout" its sizes (indexer_prefill_layout: rows,
       logits width, pages, keys scored = sum of row_ends, rows a launch within --logits-mb [512,
       VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime
@@ -552,6 +553,10 @@ def parse_args(argv=None):
     pf.add_argument("--topk", type=int, default=INDEXER_TOPK)
     pf.add_argument("--logits-mb", type=int, default=512, help="VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (default 512, as "
                                                                "served): rows a launch takes")
+    pf.add_argument("--check-rows", type=int, default=0,
+                    help="--part both: N rows of the last launch whose top-k (and with --source candidate top-2,048) "
+                         "are compared with torch.topk over the logits (block maxima) the launch wrote "
+                         "(PREFILL_INDEXER_CHECK_RULE); 0, the default, no check")
     common(pf, 7301)
     w = sub.add_parser("wo-a", help="vLLM's grouped MXFP8 wo_a (amd_kernels grouped GEMM or AITER's batched GEMM) "
                                     "with its quantizes")
@@ -607,6 +612,8 @@ def parse_args(argv=None):
         if bad or not a.part or not a.start:
             ap.error(f"--part takes logits, topk or both (got {bad or a.part}); --start at least one position")
         a.starts, a.parts = list(a.start), list(a.part)
+        if a.check_rows < 0:
+            ap.error("--check-rows >= 0")
         try:
             a.layouts = {s: indexer_prefill_layout(a.chunk, s, a.ratio, a.page_entries, a.source, a.logits_mb)
                          for s in a.starts}
@@ -999,10 +1006,66 @@ def prefill_indexer_call(a, torch, dev):
         qsl.setdefault(step, torch.tensor([0, step], dtype=torch.int32, device=dev))
         scores_call(0, step, full)  # every row scored to the full width: no unwritten column is read
         torch.cuda.synchronize()
-        return lambda: [topk_call(lo, hi) for lo, hi in pieces]
-    if a.part == "logits":
-        return lambda: [scores_call(lo, hi) for lo, hi in pieces]
-    return lambda: [(scores_call(lo, hi), topk_call(lo, hi)) for lo, hi in pieces]
+        fn = lambda: [topk_call(lo, hi) for lo, hi in pieces]  # noqa: E731
+    elif a.part == "logits":
+        fn = lambda: [scores_call(lo, hi) for lo, hi in pieces]  # noqa: E731
+    else:
+        fn = lambda: [(scores_call(lo, hi), topk_call(lo, hi)) for lo, hi in pieces]  # noqa: E731
+    if not getattr(a, "check_rows", 0):
+        return fn
+    if a.part != "both":
+        return fn, None, {}
+
+    def check(_):
+        lo, hi = pieces[-1]
+        try:
+            res = {"rule": PREFILL_INDEXER_CHECK_RULE,
+                   "topk": prefill_indexer_check(torch, logits[:hi - lo], row_ends[lo:hi], out[lo:hi], a.topk,
+                                                 a.check_rows, lo)}
+            if a.source:
+                res["candidates"] = prefill_indexer_check(torch, scores[:hi - lo], block_ends[lo:hi], cand[lo:hi],
+                                                          INDEXER_CANDIDATES, a.check_rows, lo)
+            res["passed"] = all(v["rows_exact_up_to_ties"] == v["rows"] for k, v in res.items()
+                                if k in ("topk", "candidates"))
+            return res
+        except Exception as error:  # noqa: BLE001 - a failed check is recorded, the timing goes on
+            return {"rule": PREFILL_INDEXER_CHECK_RULE, "error": f"{type(error).__name__}: {error}"}
+    return fn, check, {}
+
+
+PREFILL_INDEXER_CHECK_RULE = (
+    "prefill-indexer --check-rows N (--part both): after one call, N rows spread evenly over the last launch's rows; "
+    "row r's reference is torch.topk (k = min(K, bound)) over the FP32 values the launch wrote for it, columns "
+    "[0, bound) (logits: bound = row_ends[r], K = --topk; candidates: the 8-token block maxima, bound = "
+    "ceil(row_ends[r] / 8), K = 2,048); its selection is the kernel's output row without -1 entries. overlap = "
+    "|selection & reference| / k; a row is exact up to ties when it holds k distinct in-range columns, each with a "
+    "value >= the reference's k-th (a tie at the boundary may pick either column). Reported: rows, the mean and "
+    "minimum overlap and the rows exact up to ties; passed when every checked row is.")
+
+
+def prefill_indexer_check(torch, values, bounds, picks, k, n, first_row=0):
+    """PREFILL_INDEXER_CHECK_RULE over one launch: values [rows, width] FP32 the launch wrote, bounds [rows] its
+    rows' exclusive column bounds, picks [rows, >= k] the kernel's selections (-1 padded); n rows spread evenly."""
+    rows = values.shape[0]
+    take = sorted({int(i * (rows - 1) / max(1, n - 1)) for i in range(min(n, rows))}) if rows else []
+    overlaps, exact = [], 0
+    for i in take:
+        b = int(bounds[i])
+        kk = min(k, b)
+        if kk <= 0:
+            continue
+        x = values[i, :b].float()
+        ref_vals, ref_idx = torch.topk(x, kk)
+        sel = picks[i, :k].long()
+        sel = sel[sel >= 0]
+        ref_set, sel_list = set(ref_idx.tolist()), sel.tolist()
+        overlaps.append(len(ref_set & set(sel_list)) / kk)
+        ok = (len(sel_list) == kk and len(set(sel_list)) == kk and all(0 <= c < b for c in sel_list)
+              and bool((x[sel] >= ref_vals[-1]).all()))
+        exact += ok
+    return {"rows": len(overlaps), "first_row": first_row + (take[0] if take else 0), "k": k,
+            "mean_overlap": sum(overlaps) / len(overlaps) if overlaps else None,
+            "min_overlap": min(overlaps) if overlaps else None, "rows_exact_up_to_ties": exact}
 
 
 _WO_A_INPUTS = {}
