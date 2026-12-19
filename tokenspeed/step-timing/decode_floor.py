@@ -61,8 +61,9 @@ plus every decode row), its routed experts on the distinct experts of those rows
 a new token attends the SWA window and min(index_topk, (P + N/S/2)/ratio) compressed rows (its mean position), and
 the sparse-MLA KV bytes are each sequence's distinct rows, min(N/S x selected, (P + N/S)/ratio) compressed and
 window + N/S SWA rows, read once; the indexer scores (P + N/S/2)/ratio rows per new token on full-scan layers and
-min(candidates, that) on candidate layers, reading each sequence's index K rows once (the scores are not
-materialized: a fused top-k); the round writes its new tokens' SWA, compressed and index rows. With --attn-dp M,
+min(candidates, that) on candidate layers, reading each sequence's index K rows once and writing and reading back
+--index-score-bytes per scored (token, index row) pair (the FP32 logits the select reads; 0: a fused top-k); the
+round writes its new tokens' SWA, compressed and index rows. With --attn-dp M,
 --batch and --extend-tokens are one rank's and every rank is taken to run the same round.
 --pass-spec JSON bounds a kind of pass at its served shapes (PASS_BOUND_RULE): every rank shape given (decode requests
 and their mean context, prompt tokens, sequences, prefix, CED decoder rows; any compute() option by its PASS_SHAPE_KEYS
@@ -73,7 +74,10 @@ slope per 1k prompt tokens; with "measured_ms" the gap (ms, ratio) and with "tra
 JSON's per-step parts of one step type beside the floors by GAP_GROUPS. --exchange-dedup counts a row once per other
 rank holding any of its top-k experts (the least exchange); the EP exchange carries each MoE layer's own rows (the CED
 decoder layers' narrowed rows in an extend round) and the draft's at the draft's top-k. --attn-dtype fp8 books the
-attention MACs at the FP8 peak; --index-score-bytes 0 drops the decode rows' materialized scores (a fused top-k).
+attention MACs at the FP8 peak; --index-score-bytes 0 drops the materialized scores of decode and prompt rows (a
+fused top-k). The indexer's scoring MACs are booked at the peak of the index cache's dtype (--index-dtype; auto:
+fp4, the MXFP4 rate, when --index-row-bytes is an MXFP4 row of the index head dim, head_dim / 2 code bytes plus one
+E8M0 scale a 32, as TokenSpeed's v41 cache's 68-byte rows of 128 dims; fp8 otherwise, e.g. the 132-byte FP8 rows).
 --gemm bounds single GEMMs (GEMM_BOUND_RULE), no checkpoint needed: NAME is a projection [N, K] of DTYPE mxfp8
 (E4M3 codes, one E8M0 scale per 32 x 32 weight block and per 32 activation elements, BF16 out, at --fp8-tflops) or
 bf16f32 (BF16 x and weight, FP32 out, at --bf16-tflops), at each --gemm-rows M: bytes = weight + activation + output
@@ -206,6 +210,16 @@ def classify(name: str, tp: int, moe_tp: int | None = None) -> tuple[str, int, s
 def numel(shape: list[int]) -> int:
     return math.prod(shape) if shape else 1
 
+
+
+def index_dtype(option: str, row_bytes: int, head_dim: int) -> str:
+    """The dtype whose matrix peak prices the indexer's scoring MACs (--index-dtype): ``option`` unless "auto"; auto
+    is "fp4" when an index row of ``row_bytes`` is MXFP4 codes of ``head_dim`` (head_dim / 2 code bytes plus one E8M0
+    scale byte a 32: 68 for 128, TokenSpeed's v41 index cache, whose MXFP4 queries score it at the MXFP4 rate), else
+    "fp8" (e.g. the 132-byte FP8 rows: 128 E4M3 codes and an FP32 scale)."""
+    if option != "auto":
+        return option
+    return "fp4" if row_bytes == head_dim // 2 + head_dim // 32 else "fp8"
 
 def compute(args, cfg: dict, tensors: dict) -> dict:
     tc = cfg.get("text_config", cfg)
@@ -364,7 +378,8 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         f"KV: per layer B*{window}*{sr} B (SWA window) + rows*min({topk}, L/ratio)*{gr} B (selected compressed "
         f"rows); layers by ratio {n_ratio}; flops rows*{heads_local} heads*(window+sel)*2*2*{d_head}" + ext)
     ib = ifl = 0.0
-    sb = getattr(args, "index_score_bytes", 8.0)  # a decode row's score write + read per scanned row (0: fused top-k)
+    sb = getattr(args, "index_score_bytes", 8.0)  # a scoring row's logit write + read per scanned row (0: fused top-k)
+    idt = index_dtype(getattr(args, "index_dtype", "auto"), args.index_row_bytes, idim)
     full = [l for l in sorted(idx_src) if l in kv_src and l < n_layers]
     cands = [l for l in sorted(idx_src) if l not in kv_src and l < n_layers]
     for l in full:
@@ -373,7 +388,7 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         ifl += 2.0 * drows_v * ih * idim * n
         if N:
             q = q_ext[l]
-            ib += S * (P + n_seq) / ratios[l] * ir + N * ir / ratios[l]
+            ib += S * (P + n_seq) / ratios[l] * ir + N * ir / ratios[l] + q * (P + n_seq / 2) / ratios[l] * sb
             ifl += 2.0 * q * ih * idim * (P + n_seq / 2) / ratios[l]
     for l in cands:
         n = min(cand, L // ratios[l])
@@ -382,16 +397,17 @@ def compute(args, cfg: dict, tensors: dict) -> dict:
         if N:
             q = q_ext[l]
             en = min(cand, (P + n_seq / 2) / ratios[l])
-            ib += S * min(q / S * en, (P + n_seq) / ratios[l]) * ir
+            ib += S * min(q / S * en, (P + n_seq) / ratios[l]) * ir + q * en * sb
             ifl += 2.0 * q * ih * idim * en
     ext = ""
     if N:
-        ext = (f"; extend: full-scan layers S*(P+N/S)/ratio*{ir} B read once + N*{ir}/ratio written, flops "
-               f"2*N*{ih}*{idim}*(P+N/S/2)/ratio; candidate layers min({cand}, (P+N/S/2)/ratio) per token; scores "
-               f"not materialized")
-    add("indexer+topk", ib, ifl, "fp8",
+        ext = (f"; extend: full-scan layers S*(P+N/S)/ratio*{ir} B read once + N*{ir}/ratio written + "
+               f"N*(P+N/S/2)/ratio*{sb:g} B logits, flops 2*N*{ih}*{idim}*(P+N/S/2)/ratio; candidate layers "
+               f"min({cand}, (P+N/S/2)/ratio) per token, logits likewise")
+    add("indexer+topk", ib, ifl, idt,
         f"index K: full-scan layers {full}: B*(L/ratio)*{ir} B + rows*(L/ratio)*{sb:g} B scores; candidate layers "
-        f"{cands}: B*{cand}*{ir} B + rows*{cand}*{sb:g} B; flops 2*rows*{ih}*{idim}*scanned" + ext)
+        f"{cands}: B*{cand}*{ir} B + rows*{cand}*{sb:g} B; flops 2*rows*{ih}*{idim}*scanned at the {idt} peak"
+        + ext)
     if n_draft:
         db = n_draft * B * (window + args.draft_rows) * sr
         dfl = n_draft * drows * heads_local * (window + args.draft_rows) * attn_dot
@@ -626,7 +642,7 @@ GAP_GROUPS = {
 }
 PASS_SHAPE_KEYS = ("batch", "context", "extend_tokens", "extend_seqs", "prefix", "extend_decoder_rows",
                    "rows_per_seq", "draft_rows", "distinct_experts", "dispatch_dtype_bytes", "combine_dtype_bytes",
-                   "attn_dtype", "index_score_bytes", "exchange_dedup", "ep", "tp", "attn_dp")
+                   "attn_dtype", "index_score_bytes", "index_dtype", "exchange_dedup", "ep", "tp", "attn_dp")
 
 
 def rank_bounds(res: dict, args) -> dict:
@@ -1388,8 +1404,11 @@ def main(argv=None) -> int:
     p.add_argument("--attn-dtype", choices=("bf16", "fp8"), default="bf16",
                    help="the dtype of the attention MACs (QK and PV; the draft's window attention too): its peak rate")
     p.add_argument("--index-score-bytes", type=float, default=8.0,
-                   help="bytes a decode verify row writes and reads back per scanned index row (8: FP32 score write + "
-                   "read; 0: a fused top-k that never materializes scores)")
+                   help="bytes a scoring row (a decode verify row or a prompt token) writes and reads back per scanned "
+                   "index row (8: FP32 logits written and read once; 0: a fused top-k that never materializes them)")
+    p.add_argument("--index-dtype", choices=("auto", "fp4", "fp8"), default="auto",
+                   help="the peak the indexer's scoring MACs are booked at (auto: fp4 when --index-row-bytes is an "
+                   "MXFP4 row of the index head dim, head_dim / 2 + head_dim / 32 bytes, else fp8)")
     p.add_argument("--exchange-dedup", action="store_true",
                    help="--ep: a row goes once to each other rank holding any of its top-k experts and returns summed "
                    "(expected distinct ranks), not once per routed copy")

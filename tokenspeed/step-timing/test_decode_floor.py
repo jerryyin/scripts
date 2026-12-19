@@ -809,3 +809,31 @@ def test_mhc_seam_bounds_and_fold_condition(tmp_path, capsys):
                 ["--mhc-rows", "8"], ["--mhc-scan", "8"]):  # --mhc-hidden is required
         with pytest.raises(SystemExit):
             df.main(bad)
+
+
+def test_index_dtype_follows_the_index_row_format(tmp_path):
+    """--index-dtype auto prices the indexer's scoring MACs at the MXFP4 peak when an index row is MXFP4 codes of the
+    head dim (head_dim / 2 + head_dim / 32 bytes: 68 for 128, TokenSpeed's v41 index cache) and at the FP8 peak
+    otherwise (132 for 128: FP8 codes and an FP32 scale); an explicit dtype wins."""
+    assert df.index_dtype("auto", 68, 128) == "fp4" and df.index_dtype("auto", 132, 128) == "fp8"
+    assert df.index_dtype("fp8", 68, 128) == "fp8" and df.index_dtype("fp4", 132, 128) == "fp4"
+    _, p8 = run(tmp_path)  # the fixture's head dim is 16: a 68-byte row is not its MXFP4 row, so fp8
+    _, p4 = run(tmp_path, "--index-row-bytes", "8")  # 16 / 2 + 16 // 32 = 8: MXFP4
+    _, pf = run(tmp_path, "--index-dtype", "fp4")
+    assert set(p8["indexer+topk"]["flops_by_dtype"]) == {"fp8"} and set(p4["indexer+topk"]["flops_by_dtype"]) == {"fp4"}
+    assert pf["indexer+topk"]["flops_by_dtype"] == {"fp4": p8["indexer+topk"]["flops"]}
+    assert pf["indexer+topk"]["floor_compute_ms"] == pytest.approx(
+        p8["indexer+topk"]["floor_compute_ms"] * 5033.0 / 10066.0)
+
+
+def test_prompt_rows_book_their_logits(tmp_path):
+    """An extend round's prompt tokens write and read back --index-score-bytes per scored index row, as decode rows
+    do: N * (P + N/S/2) / ratio on full-scan layers and N * min(candidates, (P + N/S/2) / ratio) on candidate layers;
+    --index-score-bytes 0 drops both."""
+    _, p = run(tmp_path, "--tp", "1", "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60")
+    _, q = run(tmp_path, "--tp", "1", "--extend-tokens", "40", "--extend-seqs", "2", "--prefix", "60",
+               "--index-score-bytes", "0")
+    N, P, n, dec = 40, 60, 20, 6
+    scanned_dec = 50 + 100 + 8  # full-scan layers 1 (ratio 2) and 2 (ratio 1) over 100, candidate layer 3 (8)
+    scanned_ext = N * ((P + n / 2) / 2 + (P + n / 2) / 1 + min(8, P + n / 2))
+    assert p["indexer+topk"]["bytes"] - q["indexer+topk"]["bytes"] == round((dec * scanned_dec + scanned_ext) * 8)
