@@ -6869,12 +6869,17 @@ def parse_edges(text, default):
     return edges
 
 
+def _bin_names(edges):
+    """The labels of edges' bins in order: 'lo-hi' per [lo, hi) and 'last+' for the bin open above (_bin_of)."""
+    return [f"{lo}-{hi}" for lo, hi in zip(edges, edges[1:])] + [f"{edges[-1]}+"]
+
+
 def _bin_of(x, edges):
-    """The [lo, hi) bin of x over edges (the last open above), as 'lo-hi' / 'lo+'."""
-    for lo, hi in zip(edges, edges[1:]):
+    """The [lo, hi) bin of x over edges (the last open above), as 'lo-hi' / 'lo+' (_bin_names)."""
+    for (lo, hi), name in zip(zip(edges, edges[1:]), _bin_names(edges)):
         if lo <= x < hi:
-            return f"{lo}-{hi}"
-    return f"{edges[-1]}+"
+            return name
+    return _bin_names(edges)[-1]
 
 
 def _record_rows(x, rebook=(), sums=(), basis="kernel"):
@@ -7031,7 +7036,7 @@ def step_bins(sides, sum_edges=STEP_BINS_SUM_EDGES, max_edges=STEP_BINS_MAX_EDGE
             max=lags[-1]) if lags else None)
     for key, edges, field in (("sum_tokens", sum_edges, "T"), ("max_tokens", max_edges, "Tmax")):
         bins = []
-        for name in [f"{lo}-{hi}" for lo, hi in zip(edges, edges[1:])] + [f"{edges[-1]}+"]:
+        for name in _bin_names(edges):
             b = dict(bin=name, sides={})
             for lab, ps, _ in sides:
                 sel = [p for p in ps if _bin_of(p[field], edges) == name]
