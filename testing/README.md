@@ -52,6 +52,18 @@ testing/base_head.sh "$REPO" "$BASE" "$HEAD" rec -- bash -c 'python3 testing/rec
 python3 testing/record_tool_runs.py compare rec/base/calls.jsonl rec/head/calls.jsonl
 ```
 
+Before removing or renaming a file, option, default or output field, find the callers outside this toolkit: the
+investigations' tools of triton-investigations call it by path and option, e.g. for `decode_floor.py`'s
+`--mhc-hidden`:
+
+```bash
+git -C "$TI" grep -n -E -e '--mhc-(rows|scan|hidden)' "$REV" -- 'investigations/*/tools/*'
+```
+
+The pathspec needs its trailing `*`: `'investigations/*/tools/'` matches no file, so the search finds no caller
+and reads as "none". (`dead_defs.py` answers the opposite question, a definition no code of the given files names;
+a name it lists may still have a caller here.)
+
 List the fixtures of `serving/fixtures/` that the GPU admission tests never read:
 
 ```bash
