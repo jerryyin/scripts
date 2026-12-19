@@ -326,7 +326,7 @@ python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='deco
     --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
 ```
 
-`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]` lists, without a
+`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled]` lists, without a
 device and without compiling, which kernel TREE's `gemm.mm` selects for a canonical UE8M0 MXFP8 call (E4M3 codes
 with `[M, K/32]` uint8 scales against an E4M3 `[N, K]` weight with `[N, K/32]` scales, BF16 out) at every row of
 `--rows` (default 1-1024): `mm`'s own `_mm_traits` and `_gemm_format_signature` (block size `[1, 32]`), then the
@@ -335,6 +335,12 @@ decode kernel, the skinny Triton kernel, the large-tile kernel); where the large
 also the tile and K splits `_native_launch_config` picks (`ROUTE_RULE`). One line per run of consecutive rows with
 one kernel and tile (`NAME N,K rows LO-HI kernel=K tile=BMxBN splits=S[-S2]`; `--json` a list). It names the rows a
 change to one kernel or tile acts on, e.g. the 256x256 tile's decode rows (`decode_floor.py --gemm-delta-rows`).
+With `--b-preshuffled` each weight the tree's load would preshuffle (`N % 16 == 0`, `K % 32 == 0`, a large-tile
+shape: what `TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1` does to every projection at a server's weight load, where the switch
+acts) carries TokenSpeed's preshuffled mark, so the preshuffled weight's own decode buckets count, a large-tile row
+that the tree's `mm.psh_tile_config` takes prints `tile=128x256psh-gG-bB splits=1` (group size, stages), and a marked
+shape's lines end ` preshuffled` (`--json`: `"b_preshuffled"` in each run); without it the output is unchanged
+(`test_route_b_preshuffled_marks_the_weights_the_load_preshuffles`).
 `test_compile_check.py` checks its options and, with `COMPILE_CHECK_TS_SRC`, the runs on that tree. E.g.:
 
 ```bash

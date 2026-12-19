@@ -1123,6 +1123,48 @@ def test_route_lists_the_trees_selection(tmp_path):
                         line), line
 
 
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
+                    "routing")
+def test_route_b_preshuffled_marks_the_weights_the_load_preshuffles(tmp_path):
+    """route --b-preshuffled on COMPILE_CHECK_TS_SRC: a weight the tree's load would preshuffle (N % 16, K % 32, a
+    large-tile shape) is marked, so its lines end ' preshuffled' and only the two gfx950 MXFP8 kernels (which read
+    it) are selected; a tree with the four-wave 128x256 tile (mm.psh_tile_config) lists it at the rows it takes; the
+    run without the flag prints no mark."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+
+    def route(*args):
+        done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "route",
+                               "--ts-src", str(tree), *args],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr[-2000:]
+        return done.stdout
+
+    shapes = ["--shape", "wq_b=32768,1280", "--rows", "8190-8193"]
+    if "MXFP8_PRESHUFFLED_ATTR" not in (tree / "tokenspeed-kernel/python/tokenspeed_kernel/ops/gemm/__init__.py"
+                                         ).read_text():
+        pytest.skip(f"{tree} has no preshuffled MXFP8 weight")
+    plain = route(*shapes).splitlines()
+    marked = route(*shapes, "--b-preshuffled").splitlines()
+    assert plain and not any(line.endswith(" preshuffled") for line in plain)
+    assert marked and all(line.endswith(" preshuffled") for line in marked)
+    assert all("kernel=gluon_mm_mxfp8_gfx950 " in line or "kernel=gluon_mm_mxfp8_decode_gfx950 " in line
+               for line in marked)
+    import json
+    runs = json.loads(route(*shapes, "--b-preshuffled", "--json"))
+    assert all(r["b_preshuffled"] is True for r in runs)
+    assert all("b_preshuffled" not in r for r in json.loads(route(*shapes, "--json")))
+    psh = (tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/mm.py").read_text()
+    if "def psh_tile_config" in psh:
+        assert [r["tile"] for r in runs] == ["256x256", "128x256psh-g4-b2"], runs
+        assert [(r["first"], r["last"]) for r in runs] == [(8190, 8191), (8192, 8193)]
+    # A weight the load would not preshuffle (N not a multiple of 16) keeps its row-major route, unmarked.
+    odd = route("--shape", "odd=1000,1280", "--rows", "1-2", "--b-preshuffled").splitlines()
+    assert odd and not any(line.endswith(" preshuffled") for line in odd)
+
+
 def test_gemm_options_apply_to_their_kernels_only(tmp_path):
     """--mnk to the three MXFP8 GEMMs (required there), --config to each at its CONFIG_INTS length, --groups and
     --quant-out to mxfp8_grouped."""
