@@ -5551,7 +5551,12 @@ PILAYER_CALL_RULE = (
     "consumer layer's cand32 decode call counts as a window); "
     "per step the ms of the two-level select (gluon_dsv41_index_two_level_gfx950) in windows and in decode calls, and "
     "of the row select (gluon_dsv41_index_topk_select_gfx950) in windows of at least 288 rows (the pack's rows), in "
-    "windows of fewer and in decode calls")
+    "windows of fewer and in decode calls; and the row selects a TokenSpeed with the one-read radix select routes to "
+    "it by default (a call of at least 288 rows, window or decode, whose select follows "
+    "gluon_dsv41_index_cand32_gfx950 (candidate rows, 16,384 columns) or gluon_dsv41_index_block_max_gfx950 (the "
+    "source's block select, 2,048 picks over the call's scorer width / 8, the width 4,096 x the prefill32 grid y), "
+    "at most 36,864 columns: 'radix route >= 288 rows, candidates' and '..., block select')")
+PILAYER_RADIX_COLUMNS = 36864
 
 
 def _pilayer_call_ms(step):
@@ -5560,15 +5565,27 @@ def _pilayer_call_ms(step):
     for g in step:
         for c in _pilayer_calls(g):
             decode = c["decode"]
+            width, cand, previous = None, False, None
             for k in c["ks"]:
                 ms = (k["end"] - k["start"]) / 1e6
+                if k["kernel"] == PILAYER_PREFILL32:
+                    width = 4096 * k["wg_y"]
+                elif k["kernel"] == "gluon_dsv41_index_cand32_gfx950":
+                    width, cand = 16384, True
                 if k["kernel"] == "gluon_dsv41_index_two_level_gfx950":
                     key = "two_level decode" if decode else "two_level window"
                 elif k["kernel"] == PINDEX_SELECT:
                     key = ("topk_select decode" if decode else
                            "topk_select window >= 288 rows" if c["rows"] >= 288 else "topk_select window < 288 rows")
+                    block = previous == PINDEX_BLOCK_MAX
+                    columns = width // 8 if width and block else width
+                    if c["rows"] >= 288 and (cand or block) and columns and columns <= PILAYER_RADIX_COLUMNS:
+                        radix = "radix route >= 288 rows, " + ("block select" if block else "candidates")
+                        out[radix] = out.get(radix, 0.0) + ms
                 else:
+                    previous = k["kernel"]
                     continue
+                previous = k["kernel"]
                 out[key] = out.get(key, 0.0) + ms
     return out
 

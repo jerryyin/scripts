@@ -4355,3 +4355,27 @@ def test_copy_sites_by_site_call_bytes_and_anchor_position(tmp_path):
     assert aa["by_bin"]["2+"]["copies"] == 4 and aa["by_bin"]["2+"]["us_mean"] == pytest.approx(10.0)
     md = "\n".join(kc.copy_sites_markdown(res))
     assert "| `_pack_kernel` | hipMemcpyAsync | >= 2 MiB | 4 | 0.400 | 100.0 |" in md
+
+
+def test_prefill_index_call_ms_splits_the_radix_select_route():
+    """PILAYER_CALL_RULE: the row selects the radix select takes by default (288+ rows; candidate rows after
+    cand32, 16,384 columns, or the block select after block_max over the scorer width / 8, at most 36,864 columns)
+    are counted again under their route key; plain rows and wider block selects are not."""
+    def call(rows, *ks):
+        return [(kc.PINDEX_PACK, rows, 8, 1, 1.0), *ks]
+
+    def k(name, wx, wy, us):
+        return {"kernel": name, "wg_x": wx, "wg_y": wy, "start": 0, "end": int(us * 1000)}
+    group = [k(n, wx, wy, us) for n, wx, wy, _, us in (
+        call(300, ("gluon_dsv41_index_prefill32_gfx950", 100, 9, 1, 50.0), (kc.PINDEX_SELECT, 300, 1, 1, 30.0))
+        + call(500, ("gluon_dsv41_index_prefill32_gfx950", 167, 20, 1, 50.0), (kc.PINDEX_SELECT, 500, 1, 1, 7.0),
+               (kc.PINDEX_BLOCK_MAX, 500, 4, 1, 2.0), (kc.PINDEX_SELECT, 500, 1, 1, 11.0))
+        + call(500, ("gluon_dsv41_index_prefill32_gfx950", 167, 80, 1, 50.0), (kc.PINDEX_SELECT, 500, 1, 1, 9.0),
+               (kc.PINDEX_BLOCK_MAX, 500, 4, 1, 2.0), (kc.PINDEX_SELECT, 500, 1, 1, 19.0))
+        + call(301, ("gluon_dsv41_index_cand32_gfx950", 12, 16, 1, 5.0), (kc.PINDEX_SELECT, 301, 1, 1, 13.0))
+        + call(200, ("gluon_dsv41_index_cand32_gfx950", 12, 16, 1, 5.0), (kc.PINDEX_SELECT, 200, 1, 1, 3.0)))]
+    got = kc._pilayer_call_ms([group])
+    assert got == pytest.approx({"topk_select window >= 288 rows": 0.030 + 0.007 + 0.011 + 0.009 + 0.019 + 0.013,
+                                 "radix route >= 288 rows, block select": 0.011,
+                                 "radix route >= 288 rows, candidates": 0.013,
+                                 "topk_select window < 288 rows": 0.003})

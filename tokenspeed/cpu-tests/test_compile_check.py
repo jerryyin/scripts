@@ -1213,8 +1213,9 @@ def test_mhc_options_apply_to_the_mhc_kernels_only(tmp_path, capsys):
     base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
     for args, why in ((["stage1", "--consumer", "ffn"], "--consumer applies to the mhc_* kernels only"),
                       (["mhc_post", "--heads", "4"], "--heads applies to --kernel dsv41_selected"),
-                      (["combine", "--rows", "450"], "--rows applies to --kernel dsv41_selected, dsv41_dense_prefill "
-                                                     "and the mhc_* kernels only"),
+                      (["combine", "--rows", "450"], "--rows applies to --kernel dsv41_selected, dsv41_dense_prefill, "
+                                                     "dsv41_index_select, dsv41_index_qpack and the mhc_* kernels "
+                                                     "only"),
                       (["mhc_seam", "--rows", "1025"], "--rows of mhc_seam is at most 1024"),
                       (["mhc_apply_pre", "--rows", "0"], "--rows and --heads must be positive"),
                       (["mhc_post", "--mnk", "450,5120,4"], "--mnk and --config apply to --kernel mxfp8_decode"),
@@ -1328,3 +1329,60 @@ def test_flydsl_meta_reads_the_cached_kernels_resources(tmp_path, capsys):
     assert k["occupancy_waves_per_simd"] == 2 and k["workgroups_per_cu"] == 2
     assert pcc.main(["flydsl-meta", str(art)]) == 0
     assert "workgroups_per_cu=2" in capsys.readouterr().out
+
+
+def test_dsv41_index_options_apply_to_its_kernels_only(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["stage1", "--index-topk", "512"], ["dsv41_selected", "--index-candidates"],
+                 ["dsv41_dense_prefill", "--index-no-limits"], ["mxfp8_decode", "--index-path", "radix"],
+                 ["dsv41_index_qpack", "--index-path", "radix"], ["dsv41_index_select", "--index-topk", "4096"],
+                 ["dsv41_index_select", "--index-path", "fast"], ["dsv41_index_select", "--kv-fp8"],
+                 ["dsv41_index_select", "--heads", "32"], ["dsv41_index_qpack", "--width", "64"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+
+
+def test_dsv41_index_defaults_reach_the_compile(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    def fake_compile(ts_src, kernel, *args, index_select=None, **kwargs):
+        seen.append((kernel, index_select))
+        return "", {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    assert pcc.main(base + ["dsv41_index_select"]) == 0
+    assert pcc.main(base + ["dsv41_index_select", "--rows", "540", "--width", "16384", "--index-topk", "2048",
+                            "--index-candidates", "--index-no-limits", "--index-path", "two-pass"]) == 0
+    assert pcc.main(base + ["dsv41_index_qpack", "--rows", "96"]) == 0
+    assert seen == [("dsv41_index_select", {"rows": 8192, "width": 12288, "topk": 512, "candidates": False,
+                                            "limits": True, "path": "auto"}),
+                    ("dsv41_index_select", {"rows": 540, "width": 16384, "topk": 2048, "candidates": True,
+                                            "limits": False, "path": "two-pass"}),
+                    ("dsv41_index_qpack", {"rows": 96})]
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its indexer "
+                    "select and query pack")
+@pytest.mark.parametrize(("argv", "kernels"), [
+    (["dsv41_index_select", "--width", "12288", "--index-path", "two-pass"],
+     ("gluon_dsv41_index_topk_select_gfx950",)),
+    (["dsv41_index_select", "--width", "12288", "--index-path", "radix"],
+     ("gluon_dsv41_index_topk_radix_gfx950",)),
+    (["dsv41_index_select", "--width", "36864", "--index-path", "radix"],
+     ("gluon_dsv41_index_topk_radix_lds_gfx950",)),
+    (["dsv41_index_qpack"], ("_rope_pack_index_queries", "_pack_index_queries_padded")),
+])
+def test_dsv41_index_kernels_compile_on_the_tree_given(tmp_path, argv, kernels):
+    """The indexer's select and query pack on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run:
+    each compiles without spills; a tree without the radix select refuses --index-path radix and the test skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", *argv, "--asm-out", str(tmp_path / "k.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
+    if "needs a TokenSpeed with the radix select" in done.stderr:
+        pytest.skip(f"{tree} has no radix select")
+    assert done.returncode == 0, done.stderr[-2000:]
+    name = re.search(r"name=(\S+)", done.stdout).group(1)
+    assert name in kernels
+    assert " vgpr_spill=0 " in done.stdout and " scratch_bytes=0 " in done.stdout

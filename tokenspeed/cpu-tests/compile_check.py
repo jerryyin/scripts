@@ -51,6 +51,8 @@ resources and instruction mix per source region.
                            [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]]
                            (router_splitk_gemm only)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
+                           [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
+                           [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
   compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
@@ -184,6 +186,18 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                --qo-rope that kernel as the fused-RoPE call launches it (positions and the query's
                                and output's 64-dim tables: the query rotated in the prologue, the output back in the
                                epilogue), where the tree has it
+  dsv41_index_select           not MoE: the gfx950 DeepSeek V4.1 indexer's row select (attention/dsv41/indexer.py)
+                               as launch_gluon_dsv41_index_topk_select_gfx950 launches it: FP32 logits [--rows R
+                               (default 8192), --width W (default 12288)], --index-topk K picks (default 512), live
+                               widths (a full layer's call; --index-no-limits: none), --index-candidates: candidate
+                               blocks (a consumer layer's call); --index-path auto (default: the tree's route), radix
+                               (the one-read radix select, TOKENSPEED_DSV41_RADIX_SELECT=1) or two-pass (=0), where the
+                               tree has the radix select. Prints the kernel the launch compiles (a split call's chunk
+                               select), its grid and waves, the resources and its shared memory (metadata.shared)
+  dsv41_index_qpack            not MoE: the gfx950 indexer's query pack as an index call meets it: the folded RoPE and
+                               pack (attention/dsv41/_gluon/indexer.py rope_pack_index_q, _rope_pack_index_queries)
+                               where the tree has it, else the scorer's own pack (_pack_index_q,
+                               _pack_index_queries_padded), of BF16 q [--rows R (default 8192), 32, 128]
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4, with a petit_kernel first argument; upstream main from #4071, a04b9012, on,
 without it; compile says so and exits when the owner test has none), the opt-in kernels the commits that add
@@ -241,7 +255,8 @@ MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
-           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm")
+           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm",
+           "dsv41_index_select", "dsv41_index_qpack")
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -412,7 +427,7 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range) -> l
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
                    fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, router=None,
-                   **switches):
+                   index_select=None, **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords; grouped:
     _compile_mxfp8_grouped's; mhc: _compile_mhc's; b_preshuffled: the three mxfp8 kernels' preshuffled B; router:
@@ -448,6 +463,10 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_mhc(ts_src, kernel, **(mhc or {}))
     if kernel == "router_splitk_gemm":
         return _compile_router_splitk_gemm(ts_src, **(router or {}))
+    if kernel == "dsv41_index_select":
+        return _compile_dsv41_index_select(**(index_select or {}))
+    if kernel == "dsv41_index_qpack":
+        return _compile_dsv41_index_qpack(**(index_select or {}))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -1082,6 +1101,117 @@ def dense_prefill_kernels():
     return dp.launch_gluon_dsv41_dense_prefill_gfx950, names
 
 
+INDEX_SELECT_PATHS = ("auto", "radix", "two-pass")
+
+
+def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int = 512, candidates: bool = False,
+                                limits: bool = True, path: str = "auto"):
+    """The gfx950 DeepSeek V4.1 indexer's row select as launch_gluon_dsv41_index_topk_select_gfx950 launches it
+    (attention/dsv41/indexer.py), every JIT launch replaced by warmup() (compile only): FP32 logits [rows, width],
+    int32 rows [rows, topk] and lengths, with ``candidates`` int32 candidate blocks [rows, width / 8] (a consumer
+    layer's call), with ``limits`` int32 live widths [rows] (a full layer's call). ``path``: the tree's own route
+    ("auto"), or the register-resident radix select ("radix", TOKENSPEED_DSV41_RADIX_SELECT=1) or the two-pass
+    select ("two-pass", =0) where the tree has the radix select. Reports the one kernel the launch compiles (a
+    split call's chunk select, the first one launched, for rows past 64K columns)."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer as mod
+    has_radix = hasattr(mod, "gluon_dsv41_index_topk_radix_gfx950")
+    if path != "auto" and not has_radix:
+        raise SystemExit(f"compile_check.py --index-path {path} needs a TokenSpeed with the radix select "
+                         "(indexer.py gluon_dsv41_index_topk_radix_gfx950)")
+    names = ["gluon_dsv41_index_topk_select_gfx950", "_select_gather_gfx950"]
+    if has_radix:
+        names += [n for n in ("gluon_dsv41_index_topk_radix_gfx950", "gluon_dsv41_index_topk_radix_lds_gfx950")
+                  if hasattr(mod, n)]
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __init__(self, kernel, key):
+            self.kernel, self.key = kernel, key
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled.setdefault(self.key, (self.kernel.warmup(*args, grid=grid, **kwargs), grid))
+            return launch
+
+    class _Cpu(torch.Tensor):  # is_cuda for the launcher's device check only
+        @property
+        def is_cuda(self):
+            return True
+
+    def cpu(t):
+        return t.as_subclass(_Cpu)
+
+    logits = cpu(torch.zeros((rows, width), dtype=torch.float32))
+    blocks = cpu(torch.zeros((rows, -(-width // 8)), dtype=torch.int32)) if candidates else None
+    live = cpu(torch.full((rows,), width, dtype=torch.int32)) if limits else None
+    out = cpu(torch.zeros((rows, topk), dtype=torch.int32))
+    lens = cpu(torch.zeros((rows,), dtype=torch.int32))
+    saved = {n: getattr(mod, n) for n in names}
+    mode = getattr(mod, "_RADIX_MODE", None)
+    for n in names:
+        setattr(mod, n, _Warmup(saved[n], n))
+    if has_radix:
+        mod._RADIX_MODE = {"auto": mode, "radix": "1", "two-pass": "0"}[path]
+    t0 = time.time()
+    try:
+        mod.launch_gluon_dsv41_index_topk_select_gfx950(logits, blocks, live, topk, out, lens)
+    finally:
+        for n, k in saved.items():
+            setattr(mod, n, k)
+        if has_radix:
+            mod._RADIX_MODE = mode
+    name, (k_, grid) = next(iter(compiled.items()))
+    asm = k_.asm["amdgcn"]
+    return asm, {"kernel": "dsv41_index_select", "name": name, "rows": rows, "width": width, "topk": topk,
+                 "candidates": candidates, "limits": limits, "path": path, "grid": "x".join(map(str, grid)),
+                 "num_warps": getattr(k_.metadata, "num_warps", None), "compile_s": round(time.time() - t0, 1),
+                 **_resources(asm), "shared_bytes": getattr(k_.metadata, "shared", None),
+                 "instructions": len(instructions(asm))}
+
+
+def _compile_dsv41_index_qpack(rows: int = 8192, **_):
+    """The gfx950 indexer's query pack as the scorer's call launches it: the folded RoPE and pack
+    (tokenspeed_kernel/ops/attention/dsv41/_gluon/indexer.py rope_pack_index_q, _rope_pack_index_queries) where
+    the tree has it, else the pack alone (_pack_index_q, _pack_index_queries_padded); BF16 q [rows, 32, 128],
+    weights [rows, 32], int64 positions and an FP32 [65536, 64] RoPE table, compile only."""
+    import torch
+    from tokenspeed_kernel.ops.attention.dsv41._gluon import indexer as mod
+    folded = hasattr(mod, "_rope_pack_index_queries")
+    name = "_rope_pack_index_queries" if folded else "_pack_index_queries_padded"
+    jit = getattr(mod, name)
+    compiled = {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["k"] = (jit.warmup(*args, grid=grid, **kwargs), grid)
+            return launch
+
+    class _Cpu(torch.Tensor):  # is_cuda for the launcher's device check only
+        @property
+        def is_cuda(self):
+            return True
+
+    q = torch.zeros((rows, 32, 128), dtype=torch.bfloat16).as_subclass(_Cpu)
+    w = torch.zeros((rows, 32), dtype=torch.bfloat16).as_subclass(_Cpu)
+    setattr(mod, name, _Warmup())
+    t0 = time.time()
+    try:
+        if folded:
+            mod.rope_pack_index_q(q, torch.zeros(rows, dtype=torch.int64), torch.zeros((65536, 64)), w, 0.0156)
+        else:
+            mod._pack_index_q(q, w)
+    finally:
+        setattr(mod, name, jit)
+    k, grid = compiled["k"]
+    asm = k.asm["amdgcn"]
+    return asm, {"kernel": "dsv41_index_qpack", "name": name, "rows": rows, "grid": "x".join(map(str, grid)),
+                 "num_warps": getattr(k.metadata, "num_warps", None), "compile_s": round(time.time() - t0, 1),
+                 **_resources(asm), "shared_bytes": getattr(k.metadata, "shared", None),
+                 "instructions": len(instructions(asm))}
+
+
 def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int = 640, kv_rows: int = 4096,
                                  kv_fp8: bool = False, qo_rope: bool = False, out_group32: bool = False):
     """The dense-workspace prefill attention as its launcher launches it, every JIT launch replaced by warmup()
@@ -1438,7 +1568,16 @@ def main(argv=None) -> int:
     c.add_argument("--heads", type=int, default=None,
                    help="dsv41_selected, dsv41_dense_prefill: query heads (default 64)")
     c.add_argument("--width", type=int, default=None,
-                   help="dsv41_dense_prefill: selected rows a token (default 640)")
+                   help="dsv41_dense_prefill: selected rows a token (default 640); dsv41_index_select: logits "
+                        "columns (default 12288)")
+    c.add_argument("--index-topk", type=int, default=None, help="dsv41_index_select: picks a row (default 512)")
+    c.add_argument("--index-candidates", action="store_true",
+                   help="dsv41_index_select: a consumer layer's call (candidate blocks map columns to rows)")
+    c.add_argument("--index-no-limits", action="store_true",
+                   help="dsv41_index_select: no live widths (default: a full layer's call with them)")
+    c.add_argument("--index-path", choices=INDEX_SELECT_PATHS, default=None,
+                   help="dsv41_index_select: the tree's route (auto, default), the radix select or the two-pass "
+                        "select (where the tree has the radix select)")
     c.add_argument("--kv-rows", type=int, default=None, help="dsv41_dense_prefill: workspace rows (default 4096)")
     c.add_argument("--kv-fp8", action="store_true",
                    help="dsv41_dense_prefill: an E4M3 workspace (the opt-in FP8-dot kernel)")
@@ -1572,10 +1711,16 @@ def main(argv=None) -> int:
                      "router_splitk_gemm")
     elif a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
         ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")
-    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", "router_splitk_gemm", *MHC_KERNELS) and (
-            a.rows is not None):
-        ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill and the mhc_* kernels only (and "
-                 f"router_splitk_gemm), not {a.kernel}")
+    if (a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", "dsv41_index_select", "dsv41_index_qpack",
+                         "router_splitk_gemm", *MHC_KERNELS) and a.rows is not None):
+        ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill, dsv41_index_select, "
+                 f"dsv41_index_qpack and the mhc_* kernels only (and router_splitk_gemm), not {a.kernel}")
+    index_only = (a.index_topk is not None or a.index_candidates or a.index_no_limits or a.index_path is not None)
+    if a.kernel != "dsv41_index_select" and index_only:
+        ap.error(f"--index-topk, --index-candidates, --index-no-limits and --index-path apply to --kernel "
+                 f"dsv41_index_select only, not {a.kernel}")
+    if a.index_topk is not None and not 1 <= a.index_topk <= 2048:
+        ap.error("--index-topk must be in [1, 2048]")
     if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and a.heads is not None:
         ap.error(f"--heads applies to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
     if a.kernel not in MHC_KERNELS and a.consumer is not None:
@@ -1598,8 +1743,10 @@ def main(argv=None) -> int:
                               or (a.kernel == "dsv41_dense_prefill" and a.kv_fp8)):
         ap.error("--out-group32 applies to --kernel dsv41_selected with --waves --fp8 or dsv41_dense_prefill with "
                  "--kv-fp8 only")
-    if a.kernel != "dsv41_dense_prefill" and (a.width is not None or a.kv_rows is not None or a.kv_fp8):
-        ap.error(f"--width, --kv-rows and --kv-fp8 apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
+    if a.kernel not in ("dsv41_dense_prefill", "dsv41_index_select") and a.width is not None:
+        ap.error(f"--width applies to --kernel dsv41_dense_prefill and dsv41_index_select only, not {a.kernel}")
+    if a.kernel != "dsv41_dense_prefill" and (a.kv_rows is not None or a.kv_fp8):
+        ap.error(f"--kv-rows and --kv-fp8 apply to --kernel dsv41_dense_prefill only, not {a.kernel}")
     if a.kernel not in TOPK_KERNELS and (a.routing or a.splits is not None or a.route_remap):
         ap.error(f"--routing, --splits and --route-remap apply to --kernel {' and '.join(TOPK_KERNELS)} only, "
                  f"not {a.kernel}")
@@ -1657,6 +1804,10 @@ def main(argv=None) -> int:
     grouped = {"groups": a.groups or 8, "quant_out": a.quant_out} if a.kernel == "mxfp8_grouped" else None
     mhc = {"rows": a.rows or 450, "consumer": a.consumer or "attention"} if a.kernel in MHC_KERNELS else None
     router = ({"rows": a.rows or 470, "config": a.config} if a.kernel == "router_splitk_gemm" else None)
+    index_select = ({"rows": a.rows or 8192, "width": a.width or 12288, "topk": a.index_topk or 512,
+                     "candidates": a.index_candidates, "limits": not a.index_no_limits,
+                     "path": a.index_path or "auto"} if a.kernel == "dsv41_index_select"
+                    else {"rows": a.rows or 8192} if a.kernel == "dsv41_index_qpack" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without them keeps compile_kernel's earlier signature
@@ -1665,6 +1816,7 @@ def main(argv=None) -> int:
                                **({"grouped": grouped} if grouped is not None else {}),
                                **({"mhc": mhc} if mhc is not None else {}),
                                **({"router": router} if router is not None else {}),
+                               **({"index_select": index_select} if index_select is not None else {}),
                                **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:

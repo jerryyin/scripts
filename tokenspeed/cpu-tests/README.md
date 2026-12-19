@@ -223,6 +223,20 @@ by `[384, 5120]`, FP32 k-slice partials) and `--rows R` (default 470), its row b
 BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]`, the line naming the config, k-slices, waves and workgroups; `sqrt_softplus_topk --splits S`
 compiles the Triton top-k reading S such partials where the tree's kernel has `SPLITS` (else refused)
 (`test_router_splitk_gemm_and_partials_topk_compile_on_the_tree_given`).
+Also not MoE, `dsv41_index_select` is the gfx950 DeepSeek V4.1 indexer's row select (`attention/dsv41/indexer.py`) as
+`launch_gluon_dsv41_index_topk_select_gfx950` launches it over FP32 logits `--rows R` (default 8192) x `--width W`
+(default 12288) for `--index-topk K` picks (default 512), with live widths (a full layer's call; `--index-no-limits`:
+none) and with `--index-candidates` candidate blocks (a consumer's call); `--index-path radix` or `two-pass` forces the
+one-read radix select (`TOKENSPEED_DSV41_RADIX_SELECT=1`) or the two-pass select (`=0`) on a tree with the radix
+select (a tree without it is refused), `auto` (default) takes the tree's route. It prints the kernel the launch
+compiles (`name=`: `gluon_dsv41_index_topk_select_gfx950`, `gluon_dsv41_index_topk_radix_gfx950` or
+`gluon_dsv41_index_topk_radix_lds_gfx950`), its grid and waves, `mxfp8_large`'s resource fields and `shared_bytes`
+(the kernel's LDS, `metadata.shared`: Gluon allocates it dynamically, so the AMDHSA field reads 0).
+`dsv41_index_qpack` is the indexer's query pack as an index call meets it: the folded RoPE and pack
+(`attention/dsv41/_gluon/indexer.py` `rope_pack_index_q`, `_rope_pack_index_queries`) on a tree that has it, else
+the scorer's own pack (`_pack_index_q`, `_pack_index_queries_padded`), over BF16 q `[--rows R, 32, 128]` (tests
+`test_dsv41_index_options_apply_to_its_kernels_only`, `test_dsv41_index_defaults_reach_the_compile`,
+`test_dsv41_index_kernels_compile_on_the_tree_given`).
 TokenSpeed's switches in the environment apply as at a server's import. The Petit kernels need a TokenSpeed whose `tokenspeed_kernel.ops.moe.gluon` has
 `_megamoe_config`: 46671ec2c and later on `users/jerryyin/ep4-beats-tp4` (with a `petit_kernel` first argument)
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
