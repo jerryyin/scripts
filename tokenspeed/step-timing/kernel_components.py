@@ -152,7 +152,8 @@ OTHER launch, and the race lead to the nearest OTHER launch (launch_overlap, LAU
 the HC stream that cannot get a CU while a persistent MegaMoEStage1 holds them); --launch-overlap-part PART keeps the
 launches booked to PART, --launch-overlap-split REGEX splits them by whether their step holds a matching kernel,
 --launch-overlap-split-wg REGEX by the largest workgroup count of the step's kernels matching REGEX (its row range),
---launch-overlap-by-grid also by each launch's own workgroup count (one GEMM symbol's projections apart).
+--launch-overlap-by-grid also by each launch's own workgroup count (one GEMM symbol's projections apart);
+--launch-overlap-grid-bins NAME=LO-HI,... instead by named ranges of it (a one-workgroup-a-row kernel's row ranges).
 --launch-timeline ANCHOR_REGEX (with --trace) gives instead, per launch of a persistent kernel (e.g. Petit's fused MoE
 launch), the kernels of --launch-timeline-part (default the shared expert on the auxiliary stream) on the launch's own
 clock by position, their alone time before, during and after the launch, the tail they leave past its end and the
@@ -5619,6 +5620,30 @@ LAUNCH_OVERLAP_GRID_RULE = (
     "the step's largest gluon_mm_mxfp8_gfx950 grid) classes each step by its row range. --launch-overlap-by-grid adds "
     "each launch's own workgroup count to its class ('own wg N'), so one symbol's launches of several shapes (one GEMM "
     "kernel serving several projections) are read apart.")
+# appended in a result that uses --launch-overlap-grid-bins
+LAUNCH_OVERLAP_GRID_BINS_RULE = (
+    "--launch-overlap-grid-bins NAME=LO-HI,... classes each launch instead by the first named inclusive range holding "
+    "its own workgroup count ('own wg NAME', 'own wg other' outside every range): a kernel launching one workgroup a "
+    "row (e.g. a router top-k) is read by row range.")
+
+
+def parse_grid_bins(text):
+    """--launch-overlap-grid-bins: [(name, lo, hi)] from 'NAME=LO-HI,...' (inclusive workgroup bounds, LO <= HI)."""
+    out = []
+    for item in (x for x in text.split(",") if x.strip()):
+        name, _, rng = item.partition("=")
+        lo, _, hi = rng.partition("-")
+        if not name or not lo.strip().isdigit() or not hi.strip().isdigit() or int(lo) > int(hi):
+            raise ValueError(f"--launch-overlap-grid-bins: {item!r} is not NAME=LO-HI with LO <= HI")
+        out.append((name.strip(), int(lo), int(hi)))
+    if not out:
+        raise ValueError("--launch-overlap-grid-bins: no range")
+    return out
+
+
+def _grid_bin(bins, wg):
+    """The first of bins (parse_grid_bins) holding the workgroup count wg, else 'other'."""
+    return next((name for name, lo, hi in bins if lo <= wg <= hi), "other")
 
 
 def _nearest_other_lead(idx, k, orx, reach_ns):
@@ -5639,7 +5664,7 @@ def _nearest_other_lead(idx, k, orx, reach_ns):
 
 
 def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, window_gap_s=1.0, min_steps=3,
-                   windows=None, top=8, reach_us=2000.0, split_wg_rx=None, by_grid=False):
+                   windows=None, top=8, reach_us=2000.0, split_wg_rx=None, by_grid=False, grid_bins=None):
     """--launch-overlap SYMBOL_REGEX=OTHER_REGEX, one or more (with --trace; LAUNCH_OVERLAP_RULE): per item, step type, symbol
     (and --launch-overlap-split class) the launches of the symbols matching SYMBOL_REGEX (only those the parts file
     books to `part` when given): launches per rank-step, duration mean and p10/p50/p90, alone and overlapped us, the
@@ -5649,6 +5674,8 @@ def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, wi
     comp = [(sym, oth, re.compile(sym), re.compile(oth)) for sym, oth in items]
     if split_rx and split_wg_rx:
         raise ValueError("--launch-overlap-split and --launch-overlap-split-wg: one split at a time")
+    if by_grid and grid_bins:
+        raise ValueError("--launch-overlap-grid-bins and --launch-overlap-by-grid: one own-grid split at a time")
     srx = re.compile(split_rx) if split_rx else None
     wrx = re.compile(split_wg_rx) if split_wg_rx else None
     steps = defaultdict(int)
@@ -5669,8 +5696,9 @@ def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, wi
                     if not rx.search(k["kernel"]) or (part is not None and r.get("part") != part):
                         continue
                     ks_ = cls_split
-                    if by_grid:   # --launch-overlap-by-grid: the launch's own workgroups too
-                        ks_ = f"{cls_split} / own wg {k['grid_wg']}" if cls_split else f"own wg {k['grid_wg']}"
+                    if by_grid or grid_bins:   # --launch-overlap-by-grid (-grid-bins): the launch's own workgroups
+                        own = _grid_bin(grid_bins, k["grid_wg"]) if grid_bins else k["grid_wg"]
+                        ks_ = f"{cls_split} / own wg {own}" if cls_split else f"own wg {own}"
                     key = (sym, oth, t, k["kernel"], ks_)
                     a = acc.setdefault(key, dict(durs=[], alone=0.0, beside=defaultdict(float), cls=defaultdict(
                         lambda: [0, 0.0, 0.0]), wg=defaultdict(int), streams=defaultdict(int),
@@ -5725,10 +5753,15 @@ def launch_overlap(paths, spec, items, part=None, split_rx=None, anchor=None, wi
     out = dict(rule=LAUNCH_OVERLAP_RULE, part=part, split=split_rx, steps=dict(steps), rows=rows, reach_us=reach_us)
     if wrx is not None or by_grid:   # only then: a result without either flag stays the one it was
         out["rule"] = f"{LAUNCH_OVERLAP_RULE} {LAUNCH_OVERLAP_GRID_RULE}"
+    if grid_bins:
+        out["rule"] = f"{out['rule']} {LAUNCH_OVERLAP_GRID_BINS_RULE}"
     if wrx is not None:
         out["split"] = f"largest workgroups of {split_wg_rx}"
     if by_grid:
         out["split"] = (out["split"] + "; " if out["split"] else "") + "own workgroups"
+    if grid_bins:
+        out["split"] = (out["split"] + "; " if out["split"] else "") + "own workgroups by range " + ",".join(
+            f"{n}={lo}-{hi}" for n, lo, hi in grid_bins)
     return out
 
 
@@ -7115,6 +7148,9 @@ def main():
                     "kernels matching REGEX (a GEMM whose grid follows the step's rows; not with --launch-overlap-split)")
     ap.add_argument("--launch-overlap-by-grid", action="store_true",
                     help="--launch-overlap: also split each symbol's launches by their own workgroup count")
+    ap.add_argument("--launch-overlap-grid-bins", metavar="NAME=LO-HI[,NAME=LO-HI...]",
+                    help="--launch-overlap: split each symbol's launches by named inclusive ranges of their own "
+                    "workgroup count instead (LAUNCH_OVERLAP_GRID_BINS_RULE; not with --launch-overlap-by-grid)")
     ap.add_argument("--launch-overlap-json", metavar="FILE", help="--launch-overlap: the result as JSON")
     ap.add_argument("--launch-timeline", metavar="ANCHOR_REGEX",
                     help="--trace: instead of the parts tables, per launch matching ANCHOR_REGEX (e.g. Petit's "
@@ -7503,9 +7539,16 @@ def main():
             ap.error("--launch-overlap takes SYMBOL_REGEX=OTHER_REGEX")
         if a.launch_overlap_split and a.launch_overlap_split_wg:
             ap.error("--launch-overlap-split and --launch-overlap-split-wg: one split at a time")
+        if a.launch_overlap_grid_bins and a.launch_overlap_by_grid:
+            ap.error("--launch-overlap-grid-bins and --launch-overlap-by-grid: one own-grid split at a time")
+        try:
+            gbins = parse_grid_bins(a.launch_overlap_grid_bins) if a.launch_overlap_grid_bins else None
+        except ValueError as e:
+            ap.error(str(e))
         res = launch_overlap(a.trace, spec, items, a.launch_overlap_part, a.launch_overlap_split, a.anchor,
                              a.window_gap, a.min_steps, window_set(a.aggregate_windows),
-                             split_wg_rx=a.launch_overlap_split_wg, by_grid=a.launch_overlap_by_grid)
+                             split_wg_rx=a.launch_overlap_split_wg, by_grid=a.launch_overlap_by_grid,
+                             grid_bins=gbins)
         if a.launch_overlap_json:
             json.dump(res, open(a.launch_overlap_json, "w"), indent=1)
         print("\n".join(launch_overlap_markdown(res)))

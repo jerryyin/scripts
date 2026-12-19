@@ -696,6 +696,22 @@ def test_launch_overlap_classes_a_side_stream_launch_against_a_persistent_one(tm
     assert sg["rule"].endswith(kc.LAUNCH_OVERLAP_GRID_RULE)
     assert [x["split"] for x in kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")],
                                                   by_grid=True)["rows"]] == ["own wg 2"]
+    # --launch-overlap-grid-bins: the launch's own workgroups by named range (every launch here is 2 wg)
+    gb = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")],
+                           grid_bins=kc.parse_grid_bins("one=1-1,two=2-3"))
+    assert [(x["split"], x["launches"]) for x in gb["rows"]] == [("own wg two", 4)]
+    assert gb["split"] == "own workgroups by range one=1-1,two=2-3"
+    assert gb["rule"] == f"{kc.LAUNCH_OVERLAP_RULE} {kc.LAUNCH_OVERLAP_GRID_BINS_RULE}"
+    gw = kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], split_wg_rx="^route$",
+                           grid_bins=kc.parse_grid_bins("big=3-9"))
+    assert {x["split"]: x["launches"] for x in gw["rows"]} == {"wg 2 / own wg other": 2, "wg - / own wg other": 2}
+    assert gw["split"] == "largest workgroups of ^route$; own workgroups by range big=3-9"
+    with pytest.raises(ValueError):
+        kc.launch_overlap([str(p)], spec, [("^reduce$", "^MegaMoEStage1")], by_grid=True,
+                          grid_bins=kc.parse_grid_bins("one=1-1"))
+    for bad in ("", "a=3-2", "a=x-2", "=1-2"):
+        with pytest.raises(ValueError):
+            kc.parse_grid_bins(bad)
     assert "| decode-only | `reduce` | - | 4 |" in "\n".join(kc.launch_overlap_markdown(res))
     # one stream, two hardware queues (a captured graph's branch): the lanes differ, so the overlap is seen
     q = tmp_path / "2_kernel_trace.csv"
