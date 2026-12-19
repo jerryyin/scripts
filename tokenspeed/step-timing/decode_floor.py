@@ -6,8 +6,8 @@ decode_floor.py --checkpoint DIR --batch B --context L --tp N [--ep M] [--rows-p
                 [hardware and layout options]
 decode_floor.py --checkpoint DIR --pass-spec PASSES_JSON [--compute-achievable F] [--link-achievable F]
                 [--out-json FILE] [--markdown] [hardware options]
-decode_floor.py --mhc-rows T[,T...] [--mhc-hidden H] [--markdown] [--out-json FILE] [hardware options]
-decode_floor.py --mhc-scan N
+decode_floor.py --mhc-rows T[,T...] --mhc-hidden H [--markdown] [--out-json FILE] [hardware options]
+decode_floor.py --mhc-scan N --mhc-hidden H
 decode_floor.py --gemm NAME=N,K,DTYPE[,LAUNCHES[,ROWS_SCALE]] [--gemm ...] --gemm-rows M[,M...]
                 [--gemm-measured LABEL=FILE ...] [--gemm-series [LABEL=]NAME ...] [--gemm-stat pooled|rep-median]
                 [--gemm-delta A-B]
@@ -1274,7 +1274,7 @@ MHC_RULE = (
     "tiles a split takes (4H / 64 / s) divide a stream's H / 64 tiles (dsv41-mi355-dep8-token-time r3-mhc, r3-mhc2)")
 
 
-def mhc_splits(tokens: int, hidden: int = 5120) -> int:
+def mhc_splits(tokens: int, hidden: int) -> int:
     """mhc.py's _mhc_mixes_config split count: 64-row blocks up to 1,024 tokens (at least 160 CTAs up to 256 tokens,
     512 above), 256-row blocks above (at least 256 CTAs); the least divisor of the 64-wide K tiles that reaches it."""
     k_tiles = 4 * hidden // 64
@@ -1283,12 +1283,12 @@ def mhc_splits(tokens: int, hidden: int = 5120) -> int:
     return next((d for d in range(1, k_tiles + 1) if k_tiles % d == 0 and blocks * d >= min_ctas), k_tiles)
 
 
-def mhc_fold_bitwise(tokens: int, hidden: int = 5120) -> bool:
+def mhc_fold_bitwise(tokens: int, hidden: int) -> bool:
     """MHC_RULE's fold condition: a split's tiles divide one stream's tiles."""
     return (hidden // 64) % (4 * hidden // 64 // mhc_splits(tokens, hidden)) == 0
 
 
-def mhc_seam_bounds(tokens: int, args, hidden: int = 5120) -> dict:
+def mhc_seam_bounds(tokens: int, args, hidden: int) -> dict:
     """Each mHC seam kernel's bound in us at ``tokens`` rows (MHC_RULE), attention (codes) and FFN."""
     bw = args.hbm_tbps * 1e12 * args.hbm_achievable
     us = lambda b: max(b / bw * 1e6, args.min_kernel_us)
@@ -1320,7 +1320,7 @@ def mhc_markdown(rows: list) -> str:
     return "\n".join(lines)
 
 
-def mhc_scan(limit: int, hidden: int = 5120) -> list:
+def mhc_scan(limit: int, hidden: int) -> list:
     """Row ranges 1..limit of equal fold_bitwise, with their split counts."""
     ranges, start = [], 1
     for t in range(2, limit + 2):
@@ -1433,11 +1433,14 @@ def main(argv=None) -> int:
                    "fixed-Mix / (1 - S) (FOLLOWING_MIX_RULE)")
     p.add_argument("--mhc-rows", metavar="T[,T...]", help="the mHC seam kernels' byte bounds at these rows (MHC_RULE)")
     p.add_argument("--mhc-scan", type=int, metavar="N", help="MHC_RULE's fold condition over rows 1..N, as ranges")
-    p.add_argument("--mhc-hidden", type=int, default=5120, help="--mhc-rows / --mhc-scan: hidden size (multiple of 64)")
+    p.add_argument("--mhc-hidden", type=int, help="--mhc-rows / --mhc-scan, required: the model's hidden size (a "
+                   "multiple of 64; DeepSeek V4.1's is 5120)")
     p.add_argument("--out-json")
     p.add_argument("--markdown", action="store_true")
     args = p.parse_args(argv)
     if args.mhc_rows or args.mhc_scan is not None:
+        if args.mhc_hidden is None:
+            p.error("--mhc-rows / --mhc-scan need --mhc-hidden (DeepSeek V4.1: 5120)")
         if args.mhc_hidden <= 0 or args.mhc_hidden % 64:
             p.error("--mhc-hidden must be a positive multiple of 64")
         if args.mhc_scan is not None:
