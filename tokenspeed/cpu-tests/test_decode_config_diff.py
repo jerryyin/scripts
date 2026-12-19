@@ -90,3 +90,45 @@ def test_extra_takes_pairs(tmp_path):
     old, new = write(tmp_path)
     with pytest.raises(SystemExit):
         dcd.main([old, new, "--extra", "5120"])
+
+
+# decode.py from TokenSpeed d64f2b0bb on: _choose_config takes fp32_scales and an FP32 block-scale table comes first.
+FP32 = NEW.replace("def _choose_config(M: int, N: int, K: int) -> _Config:\n",
+                   "def _choose_config(M: int, N: int, K: int, fp32_scales: bool) -> _Config:\n").replace(
+    "    tuned = _DECODE_CONFIGS.get((N, K), {}).get(bucket)\n    if tuned is not None:",
+    "    tuned = (_FP32_DECODE_CONFIGS if fp32_scales else {}).get((N, K), {}).get(bucket)\n"
+    "    if tuned is None:\n        tuned = _DECODE_CONFIGS.get((N, K), {}).get(bucket)\n    if tuned is not None:").replace(
+    "_HEURISTIC_TILES: dict", "_FP32_DECODE_CONFIGS: dict[tuple[int, int], dict[int, _Config]] = {\n"
+    "    (1792, 5120): {16: (16, 64, 256, 1, 4, 2, 4, 8)},\n}\n\n_HEURISTIC_TILES: dict")
+
+
+def test_a_revision_whose_choose_config_takes_fp32_scales_is_read_as_ue8m0(tmp_path, capsys):
+    """A tree since d64f2b0bb (_choose_config(M, N, K, fp32_scales)) against one before it and against itself: each
+    is called as compile_check.py's mxfp8_decode calls it, fp32_scales=False, so its FP32-only entry is no change."""
+    old, new = write(tmp_path, new=FP32)
+    ns = dcd.load(new)
+    assert "fp32_scales" in dcd.inspect.signature(ns["_choose_config"]).parameters
+    assert ns["_choose_config"](3, 1792, 5120, True) == (16, 64, 256, 1, 4, 2, 4, 8)
+    assert dcd.choose(ns, 3, 1792, 5120) == (16, 32, 256, 1, 2, 2, 4, 8)
+    assert dcd.main([old, new]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "(N=1792, K=5120) [table in new] M=1..32: unchanged" in out
+    assert out[-1] == "changed (N, K, bucket): [(5120, 4096, 32)]"
+    assert dcd.main([new, new]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == "changed (N, K, bucket): []"
+
+
+def test_a_bucket_past_the_heuristic_tiles_without_a_tuned_config_has_none(tmp_path, capsys):
+    """Buckets past 256 rows (here 64 past 32) have no heuristic tile: a shape without a tuned config there is not
+    the decode GEMM's (None), not a KeyError; a tuned config added there is a change from None."""
+    wide = FP32.replace("DECODE_M_BUCKETS = (16, 32)", "DECODE_M_BUCKETS = (16, 32, 64)")
+    tuned = wide.replace("    (5120, 4096): {32: (32, 32, 256, 1, 2, 2, 4, 8)},\n",
+                         "    (5120, 4096): {32: (32, 32, 256, 1, 2, 2, 4, 8), 64: (64, 32, 128, 2, 1, 4, 1, 8)},\n")
+    old, new = write(tmp_path, old=wide, new=tuned)
+    ns = dcd.load(old)
+    assert dcd.choose(ns, 40, 1792, 5120) is None and dcd.choose(ns, 32, 1792, 5120) == (32, 32, 128, 1, 2, 6, 2, 8)
+    assert dcd.main([old, new]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "(N=1792, K=5120) [table in new] M=1..64: unchanged" in out
+    assert "    bucket 64 (M 33..64, 32 values): None -> (64, 32, 128, 2, 1, 4, 1, 8)" in out
+    assert out[-1] == "changed (N, K, bucket): [(5120, 4096, 64)]"

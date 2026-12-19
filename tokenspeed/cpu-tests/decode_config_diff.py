@@ -7,8 +7,12 @@ importing TokenSpeed (no device, no Triton).
 decode.py is tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py (read each
 revision with `git show REV:PATH`). From each file's AST it takes DECODE_M_BUCKETS, MAX_M, _DECODE_CONFIGS,
 _HEURISTIC_TILES, _MIN_PROGRAMS, _heuristic_config and _choose_config (annotations dropped, triton.cdiv
-stubbed), then evaluates _choose_config(M, N, K) of both for every M in 1..MAX_M and every (N, K) key of either
-table plus the --extra shapes (e.g. a shape that falls back to the heuristic). Prints the table keys added and
+stubbed; _FP32_DECODE_CONFIGS too where the file has it), then evaluates _choose_config(M, N, K) of both for every
+M in 1..MAX_M and every (N, K) key of either table plus the --extra shapes (e.g. a shape that falls back to the
+heuristic). A revision whose _choose_config takes fp32_scales (the FP32 block-scale contract, TokenSpeed d64f2b0bb
+on) is called with fp32_scales=False, the UE8M0 selection, as compile_check.py compile --kernel mxfp8_decode does.
+An M whose bucket has neither a tuned config for (N, K) nor a heuristic tile (the buckets past 256 rows, which
+supports_gluon_mm_mxfp8_decode_gfx950 refuses without a tuned config) has no config: printed as None. Prints the table keys added and
 removed, one line per (N, K) (`table` or `fallback` in the new revision; unchanged or the changed M buckets),
 each changed bucket's old -> new config, and the list of changed (N, K, bucket). Exit 0 after the report
 (changes are the report, not an error); 2 when a file lacks one of the names or the two use different buckets.
@@ -17,10 +21,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import inspect
 import sys
 
 NAMES = {"DECODE_M_BUCKETS", "MAX_M", "_DECODE_CONFIGS", "_HEURISTIC_TILES", "_MIN_PROGRAMS", "_heuristic_config",
          "_choose_config"}
+OPTIONAL = {"_FP32_DECODE_CONFIGS"}  # loaded where present: a revision with the FP32 block-scale contract
 
 
 class _Triton:
@@ -42,7 +48,7 @@ def load(path: str) -> dict:
             targets = [node.target.id]
         elif isinstance(node, ast.FunctionDef):
             targets = [node.name]
-        if set(targets) & NAMES:
+        if set(targets) & (NAMES | OPTIONAL):
             if isinstance(node, ast.AnnAssign):  # drop annotations that name module types
                 node = ast.copy_location(ast.Assign(targets=[node.target], value=node.value), node)
             if isinstance(node, ast.FunctionDef):
@@ -59,6 +65,18 @@ def load(path: str) -> dict:
     return ns
 
 
+def choose(ns: dict, m: int, n: int, k: int):
+    """One revision's _choose_config(M, N, K): with fp32_scales=False (the UE8M0 selection) where it takes
+    fp32_scales, as compile_check.py's mxfp8_decode calls it. None where the decode GEMM does not cover the shape:
+    the bucket has no tuned config for (N, K) and no heuristic tile."""
+    bucket = next(b for b in ns["DECODE_M_BUCKETS"] if m <= b)
+    if bucket not in ns["_HEURISTIC_TILES"] and bucket not in ns["_DECODE_CONFIGS"].get((n, k), {}):
+        return None
+    fn = ns["_choose_config"]
+    native = (False,) if "fp32_scales" in inspect.signature(fn).parameters else ()
+    return fn(m, n, k, *native)
+
+
 def diff(old: dict, new: dict, extra=()) -> list[str]:
     """The report's lines; the last is the list of changed (N, K, bucket)."""
     if old["DECODE_M_BUCKETS"] != new["DECODE_M_BUCKETS"]:
@@ -72,7 +90,7 @@ def diff(old: dict, new: dict, extra=()) -> list[str]:
     for n, k in keys:
         cells = {}
         for m in range(1, new["MAX_M"] + 1):
-            co, cn = old["_choose_config"](m, n, k), new["_choose_config"](m, n, k)
+            co, cn = choose(old, m, n, k), choose(new, m, n, k)
             if co != cn:
                 b = next(x for x in new["DECODE_M_BUCKETS"] if m <= x)
                 cells.setdefault(b, (co, cn, []))[2].append(m)

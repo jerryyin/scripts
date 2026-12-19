@@ -339,13 +339,18 @@ GEMM's config selection between two revisions of its `decode.py`
 `_DECODE_CONFIGS`, `_HEURISTIC_TILES`, `_MIN_PROGRAMS`, `_heuristic_config` and `_choose_config` from each
 file's AST (annotations dropped, `triton.cdiv` stubbed) and evaluates `_choose_config(M, N, K)` of both for
 every M in 1..`MAX_M` and every `(N, K)` key of either table plus `--extra` shapes (a shape that falls back to
-the heuristic). It prints the keys added and removed, one line per `(N, K)` (`table` or `fallback` in the new
+the heuristic). A revision whose `_choose_config` takes `fp32_scales` (TokenSpeed `d64f2b0bb` on; its
+`_FP32_DECODE_CONFIGS` is read too) is called with `fp32_scales=False`, the UE8M0 selection, as `compile_check.py
+compile --kernel mxfp8_decode` does; an M whose bucket has neither a tuned config nor a heuristic tile (the buckets
+past 256 rows without a tuned config, which the decode GEMM does not take) prints as `None`. It prints the keys
+added and removed, one line per `(N, K)` (`table` or `fallback` in the new
 revision, unchanged or the changed M buckets), each changed bucket's old -> new config and the list of
 changed `(N, K, bucket)`, so a table edit can be shown to change only the cells it means to; exit 0 after the
 report, 2 when a file lacks one of the names or the two revisions' buckets differ. `tools/py_ast_equal.py`
 proves code unchanged; this evaluates what the selection returns when it did change.
 `test_decode_config_diff.py` runs it on a reduced `decode.py` fixture (one added key changes one bucket, a
-fallback shape and identical revisions change nothing, a missing name and different buckets exit 2).
+fallback shape and identical revisions change nothing, a missing name and different buckets exit 2, a revision
+with `fp32_scales` against one without, a bucket without a tile is `None`).
 
 ```bash
 F=tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py
