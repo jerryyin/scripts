@@ -3,7 +3,11 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
+import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -528,6 +532,19 @@ def test_mfma_regions_flag_prints_and_writes_json(capsys) -> None:
     assert summary["rule"] == att_analyze.MFMA_REGION_RULE
 
 
+def test_script_mode_skips_the_pytest_fixture_tests(tmp_path) -> None:
+    """r3-promote-tk3: `python3 test_att_analyze.py` stopped with TypeError at the first test taking a pytest fixture
+    (capsys); script mode now runs every test without parameters, names each fixture test it skips, and exits 0. (This
+    test takes tmp_path, so the script run below skips it rather than starting itself again.)"""
+    done = subprocess.run([sys.executable, __file__], capture_output=True, text=True, cwd=tmp_path,
+                          env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "  SKIP  test_stage_report_unchanged_without_mnemonics (pytest fixtures: capsys)" in done.stdout
+    assert "  SKIP  test_script_mode_skips_the_pytest_fixture_tests (pytest fixtures: tmp_path)" in done.stdout
+    last = done.stdout.strip().splitlines()[-1]
+    assert re.fullmatch(r"(\d+)/\1 passed, \d+ skipped \(pytest fixtures: run under pytest\)", last), last
+
+
 def main() -> None:
     tests = sorted(
         (
@@ -537,10 +554,16 @@ def main() -> None:
         ),
         key=lambda test: test.__name__,
     )
+    ran = 0
     for test in tests:
+        fixtures = list(inspect.signature(test).parameters)
+        if fixtures:  # a pytest fixture (capsys, tmp_path): only pytest provides it
+            print(f"  SKIP  {test.__name__} (pytest fixtures: {', '.join(fixtures)})")
+            continue
         test()
+        ran += 1
         print(f"  PASS  {test.__name__}")
-    print(f"\n{len(tests)}/{len(tests)} passed")
+    print(f"\n{ran}/{ran} passed, {len(tests) - ran} skipped (pytest fixtures: run under pytest)")
 
 
 if __name__ == "__main__":
