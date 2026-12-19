@@ -121,6 +121,46 @@ class GapRuleTest(unittest.TestCase):
         (gap,) = verdict["gap_rule"]["gaps"]
         self.assertEqual((gap["before"]["own_vram"], gap["after"]["own_vram"]), ({"0": V}, {"0": V + (2 << 20)}))
 
+    def grown(self, delta: int, gpus: tuple[int, ...] = (0,)) -> list[dict]:
+        """A window whose own VRAM changes by ``delta`` bytes after its gap (our rank 1001 on each of ``gpus``)."""
+        samples = window(gaps={200: 2.14})
+        for sample in samples:
+            sample["kfd"]["1001"] = {str(gpu): dict(sample["kfd"]["1001"]["0"]) for gpu in gpus}
+        for sample in samples[200:]:
+            for gpu in gpus:
+                sample["kfd"]["1001"][str(gpu)]["vram"] = V + delta
+        return samples
+
+    def test_own_memory_growth_tolerance_is_an_explicit_option(self) -> None:
+        """sampler_gap_rule's own_vram_growth_mib: off by default (a 2 MiB growth voids, the rule text unchanged); at
+        2 MiB a growth of up to 2 MiB on every GPU passes condition 3 and is listed; a larger growth, a decrease (what
+        another process's memory pressure can do to ours: an eviction) or a process-set change still void."""
+        meta = {**META, "gpu_ids": [0, 1, 2]}
+        verdict = g.window_verdict(meta, self.grown(2 << 20, (0, 1, 2)))
+        self.assert_void_by(verdict, ["own_memory_across_gaps"])
+        self.assertEqual(verdict["gap_rule"]["rule"], g.SAMPLER_GAP_RULE)
+        self.assertNotIn("own_vram_growth_mib", verdict["gap_rule"])
+        self.assertEqual(g.sampler_gap_rule(0.0), g.SAMPLER_GAP_RULE)
+        judged = g.judge_gaps(verdict, self.grown(2 << 20, (0, 1, 2)), 2.0)
+        self.assertTrue(judged["admissible"])
+        rule = judged["gap_rule"]
+        self.assertEqual((rule["failed"], rule["own_vram_growth_mib"]), ([], 2.0))
+        self.assertTrue(rule["rule"].startswith(g.SAMPLER_GAP_RULE) and "own_vram_growth_mib=2" in rule["rule"])
+        memory = rule["conditions"]["own_memory_across_gaps"]
+        self.assertEqual(memory["growth_limit_mib"], 2.0)
+        self.assertEqual(memory["tolerated_growth"], [{"start_utc": rule["gaps"][0]["start_utc"],
+                                                       "growth_bytes": {"0": 2 << 20, "1": 2 << 20, "2": 2 << 20}}])
+        for delta, limit in (((2 << 20) + 1, 2.0), (-(1 << 20), 2.0), (2 << 20, 1.0)):
+            samples = self.grown(delta, (0, 1, 2))
+            judged = g.judge_gaps(g.window_verdict(meta, samples), samples, limit)
+            self.assert_void_by(judged, ["own_memory_across_gaps"])
+        samples = window(gaps={200: 2.0})
+        for sample in samples[200:]:  # a second own rank after the gap: the process set changed, whatever the limit
+            sample["kfd"]["1002"] = {"0": {"vram": 1 << 20, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
+            sample["own"]["502"] = {"comm": "python3", "drm_vram": 1 << 20, "kfd_open": True, "pgid": 500}
+        judged = g.judge_gaps(g.window_verdict(META, samples), samples, 2.0)
+        self.assertIn("process_set_across_gaps", judged["gap_rule"]["failed"])
+
     def test_gap_over_30_s_voids(self) -> None:
         samples = window(count=4200, gaps={2000: 30.5}, interval=0.9)  # 3809 s: 30.5 s is 0.8 %
         verdict = self.verdict(samples)
@@ -229,6 +269,30 @@ class RejudgeTest(unittest.TestCase):
             self.assertFalse(window_verdict["rejudged"]["stored_admissible"])
             self.assertEqual(window_verdict["rejudged"]["from"], "samples")
             self.assertTrue(result["points"]["agentic-c1"]["admissible"])
+
+    def test_rejudge_cli_own_vram_growth_option(self) -> None:
+        """rejudge --own-vram-growth-mib 2: a window void by a 2 MiB growth of our VRAM across its gap is admissible
+        under the option, which the window's gap_rule and rejudged record; without it the window stays void (exit 3)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            samples = window(gaps={200: 2.14})
+            for sample in samples[200:]:
+                sample["kfd"]["1001"]["0"]["vram"] = V + (2 << 20)
+            point = self.make_point(Path(tmp), samples, keep_samples=True)
+
+            def rejudge(*extra):
+                return subprocess.run([sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge",
+                                       "--point", str(point), *extra], capture_output=True, text=True, check=False)
+            run = rejudge()
+            self.assertEqual(run.returncode, 3, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["windows"]["agentic-c1"]["gap_rule"]["failed"],
+                             ["own_memory_across_gaps"])
+            run = rejudge("--own-vram-growth-mib", "2")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            verdict = json.loads(run.stdout)["windows"]["agentic-c1"]
+            self.assertTrue(verdict["admissible"])
+            self.assertEqual(verdict["rejudged"]["own_vram_growth_mib"], 2.0)
+            self.assertEqual(verdict["gap_rule"]["own_vram_growth_mib"], 2.0)
+            self.assertEqual(rejudge("--own-vram-growth-mib", "-1").returncode, 2)
 
     def test_rejudge_reads_gzipped_samples_checked_against_the_verdict(self) -> None:
         import gzip

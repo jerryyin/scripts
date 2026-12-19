@@ -2685,18 +2685,33 @@ SAMPLER_GAP_RULE = (
 )
 
 
+def sampler_gap_rule(own_vram_growth_mib: float = 0.0) -> str:
+    """SAMPLER_GAP_RULE as applied: unchanged at the default; with ``own_vram_growth_mib`` above 0 (rejudge
+    --own-vram-growth-mib, an explicit option) condition (3)'s tolerance is stated after it."""
+    if not own_vram_growth_mib:
+        return SAMPLER_GAP_RULE
+    return (
+        SAMPLER_GAP_RULE + f" Option own_vram_growth_mib={own_vram_growth_mib:g}: condition (3) also holds across a gap "
+        "where, on every measured GPU, our server's VRAM after it is at least the VRAM before it and at most "
+        f"{own_vram_growth_mib:g} MiB more (our own allocator growing; another process cannot add to our VRAM, and "
+        "its memory pressure can only evict ours, a decrease, which still fails); the process-set and foreign-PID "
+        "conditions are unchanged."
+    )
+
+
 def _gap_violations(verdict: dict) -> list[dict]:
     return [v for v in verdict.get("violations", []) if v.get("kind") == "sampler-gap"]
 
 
-def judge_gaps(verdict: dict, samples: list[dict] | None) -> dict:
+def judge_gaps(verdict: dict, samples: list[dict] | None, own_vram_growth_mib: float = 0.0) -> dict:
     """A window verdict's admissibility from its violations, in place: admissible when it has none, or, in a
     measurement window with sampler gaps, when SAMPLER_GAP_RULE tolerates them (gap_tolerance, recorded as
-    gap_rule). The one place the rule decides a window: window_verdict, span_verdict and rejudge_window."""
+    gap_rule; ``own_vram_growth_mib``: sampler_gap_rule's option, default 0, none). The one place the rule decides
+    a window: window_verdict, span_verdict and rejudge_window."""
     verdict.pop("gap_rule", None)
     verdict["admissible"] = not verdict.get("violations")
     if not verdict.get("load_window") and _gap_violations(verdict):
-        verdict["gap_rule"] = gap_tolerance(verdict, samples)
+        verdict["gap_rule"] = gap_tolerance(verdict, samples, own_vram_growth_mib)
         verdict["admissible"] = verdict["gap_rule"]["tolerated"]
     return verdict
 
@@ -2767,11 +2782,14 @@ def _samples_foreign_pids(verdict: dict, samples: list[dict]) -> list[str]:
     )
 
 
-def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None) -> dict:
+def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_vram_growth_mib: float = 0.0) -> dict:
     """SAMPLER_GAP_RULE on one window verdict (and its samples, which conditions 2 and 3 need): each condition's
     outcome (ok true/false; false with "unchecked" when the samples are not given), the gaps (tolerated_gaps)
     and ``tolerated``: the verdict has sampler gaps, they are its only violations and every condition holds.
-    The load-window rule (load_window_judgement) reads the same conditions."""
+    The load-window rule (load_window_judgement) reads the same conditions. ``own_vram_growth_mib`` above 0
+    (sampler_gap_rule's option; default 0: equal VRAM required) lets condition 3 hold where our server's VRAM
+    grew by at most that many MiB on each measured GPU across a gap and fell on none; the rule text, the limit and
+    each tolerated growth (bytes per GPU) are recorded."""
     if verdict is None:
         return {"rule": SAMPLER_GAP_RULE, "tolerated": False, "gaps": [], "conditions": {},
                 "failed": ["no-verdict"]}
@@ -2786,7 +2804,19 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None) -> di
     sided = [g for g in gaps if "before" in g]
     unchecked = len(sided) < len(gaps)
     changed_set = [g["start_utc"] for g in sided if g["before"]["processes"] != g["after"]["processes"]]
-    changed_vram = [g["start_utc"] for g in sided if g["before"]["own_vram"] != g["after"]["own_vram"]]
+    growth_limit = own_vram_growth_mib * (1 << 20)
+
+    def own_growth(gap: dict) -> dict:
+        return {gpu: gap["after"]["own_vram"].get(gpu, 0) - before
+                for gpu, before in gap["before"]["own_vram"].items()}
+
+    def growth_ok(gap: dict) -> bool:
+        return bool(growth_limit) and set(gap["before"]["own_vram"]) == set(gap["after"]["own_vram"]) and all(
+            0 <= delta <= growth_limit for delta in own_growth(gap).values())
+
+    vram_moved = [g for g in sided if g["before"]["own_vram"] != g["after"]["own_vram"]]
+    changed_vram = [g["start_utc"] for g in vram_moved if not growth_ok(g)]
+    grown = [{"start_utc": g["start_utc"], "growth_bytes": own_growth(g)} for g in vram_moved if growth_ok(g)]
     lengths = [g["gap_s"] for g in gaps]
     window = verdict.get("window") or {}
     if samples:
@@ -2842,9 +2872,21 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None) -> di
             if fraction is not None else "window length unknown",
         },
     }
+    if own_vram_growth_mib:
+        memory = conditions["own_memory_across_gaps"]
+        memory["growth_limit_mib"] = own_vram_growth_mib
+        if not memory["unchecked"]:
+            memory["tolerated_growth"] = grown
+            if memory["ok"] and grown:
+                memory["reason"] = (f"our server's VRAM per measured GPU the same on both sides of every gap or grown "
+                                    f"by at most {own_vram_growth_mib:g} MiB (own_vram_growth_mib) across the gap(s) "
+                                    "starting " + ", ".join(g["start_utc"] for g in grown))
     failed = [name for name, c in conditions.items() if not c["ok"]]
-    return {"rule": SAMPLER_GAP_RULE, "tolerated": not failed, "gaps": gaps,
-            "conditions": conditions, "failed": failed}
+    out = {"rule": sampler_gap_rule(own_vram_growth_mib), "tolerated": not failed, "gaps": gaps,
+           "conditions": conditions, "failed": failed}
+    if own_vram_growth_mib:
+        out["own_vram_growth_mib"] = own_vram_growth_mib
+    return out
 
 
 def load_window_judgement(verdict: dict | None, samples: list[dict] | None = None) -> dict:
@@ -3234,7 +3276,8 @@ def _point_main(argv: list[str]) -> int:
     return 0 if point["admissible"] else 3
 
 
-def rejudge_window(directory: Path, samples_path: Path | None = None, attribution: str | None = None) -> dict:
+def rejudge_window(directory: Path, samples_path: Path | None = None, attribution: str | None = None,
+                   own_vram_growth_mib: float = 0.0) -> dict:
     """A recorded window's verdict re-derived by this file's rules, writing nothing: by window_verdict from
     window.json and its samples, the window's samples.jsonl or samples.jsonl.gz (the uncompressed bytes checked
     against the stored verdict's samples_file.sha256 when it has one) or ``samples_path``, its samples.jsonl kept
@@ -3242,7 +3285,8 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
     from the stored verdict.json by judge_gaps (the across-gap conditions fail as unchecked). The result is the
     window verdict with "rejudged" naming its source and the stored verdict's admissibility. ``attribution`` (one
     of ATTRIBUTION_MODES) re-derives it under that attribution in place of window.json's, recorded as
-    rejudged.attribution beside the recorded one; it needs the samples."""
+    rejudged.attribution beside the recorded one; it needs the samples. ``own_vram_growth_mib`` (above 0) judges
+    the sampler gaps with sampler_gap_rule's option, recorded as rejudged.own_vram_growth_mib."""
     directory = Path(directory)
     if attribution is not None and attribution not in ATTRIBUTION_MODES:
         raise ValueError(f"attribution {attribution!r} not in {ATTRIBUTION_MODES}")
@@ -3283,14 +3327,20 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
         if attribution is not None:
             rejudged.update(attribution=attribution, recorded_attribution=meta.get("attribution", "drm-vram"))
             meta = {**meta, "attribution": attribution}
-        return {**window_verdict(meta, samples), "rejudged": rejudged}
+        verdict = window_verdict(meta, samples)
+        if own_vram_growth_mib:
+            verdict = judge_gaps(verdict, samples, own_vram_growth_mib)
+            rejudged["own_vram_growth_mib"] = own_vram_growth_mib
+        return {**verdict, "rejudged": rejudged}
     if attribution is not None:
         return {"admissible": False, "violations": [{"kind": "no-samples", "detail": "--attribution needs samples"}],
                 "rejudged": {**source, "from": "nothing (no samples for --attribution)", "attribution": attribution}}
     if stored is None:
         return {"admissible": False, "violations": [{"kind": "no-verdict"}],
                 "rejudged": {**source, "from": "nothing (no samples, no verdict.json)"}}
-    verdict = judge_gaps(dict(stored), None)
+    verdict = judge_gaps(dict(stored), None, own_vram_growth_mib)
+    if own_vram_growth_mib:
+        source["own_vram_growth_mib"] = own_vram_growth_mib
     return {**verdict, "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
 
 
@@ -3408,6 +3458,7 @@ def point_recipe_layout(point: Path, table: dict | None) -> tuple[str | None, st
 def rejudge_point(
     point: Path, measures: Iterable[str] | None = None, samples: Mapping[str, Path] | None = None,
     kv_table: Path | None = None, tokenspeed_source: Path | None = None, attribution: str | None = None,
+    own_vram_growth_mib: float = 0.0,
 ) -> dict:
     """A kept point (keep_point.sh: measure/NAME/admission/, load-window/, kv-capacity-check.json) re-judged
     without writing: each measurement window by rejudge_window (``samples``: NAME -> its samples.jsonl kept
@@ -3415,7 +3466,8 @@ def rejudge_point(
     window (its samples when kept) and KV check, or with ``kv_table`` the KV check recheck_kv derives against
     that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges). ``attribution``
     re-derives every window under it, the load window too (from its samples, in place of its stored verdict;
-    "load_window" names its source). {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
+    "load_window" names its source). ``own_vram_growth_mib``: the measurement windows' sampler gaps judged with
+    sampler_gap_rule's option (rejudge_window). {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
     point = Path(point)
     names = list(measures or sorted(p.name for p in (point / "measure").glob("*") if (p / "admission").is_dir()))
     load_dir = point / "load-window"
@@ -3437,7 +3489,8 @@ def rejudge_point(
         kv = recheck_kv(point, kv, json.loads(Path(kv_table).read_text(encoding="utf-8")), kv_table,
                         tokenspeed_source)
     windows = {
-        name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name), attribution)
+        name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name), attribution,
+                             own_vram_growth_mib)
         for name in names
     }
     points = {name: point_verdict(load_verdict, {name: windows[name]}, kv, load_samples) for name in names}
@@ -3451,11 +3504,12 @@ def rejudge_point(
     return result
 
 
-def window_summary(directory: Path) -> dict:
+def window_summary(directory: Path, own_vram_growth_mib: float = 0.0) -> dict:
     """rejudge_window of one recorded window, summarized beside its stored verdict: admissibility, violation kinds
-    and own KFD PIDs (the attribution) of each, and the sampler-gap rule's judgement of the re-derived one."""
+    and own KFD PIDs (the attribution) of each, and the sampler-gap rule's judgement of the re-derived one
+    (``own_vram_growth_mib``: with sampler_gap_rule's option)."""
     directory = Path(directory)
-    verdict = rejudge_window(directory)
+    verdict = rejudge_window(directory, own_vram_growth_mib=own_vram_growth_mib)
     stored_path = directory / "verdict.json"
     stored = json.loads(stored_path.read_text(encoding="utf-8")) if stored_path.is_file() else {}
     return {
@@ -3512,7 +3566,14 @@ def _rejudge_main(argv: list[str]) -> int:
                         "in place of the stored load verdict), under this attribution instead of the recorded one "
                         "(e.g. placement for a point recorded with drm-vram whose own workers DRM VRAM cannot "
                         "match); recorded as rejudged.attribution and the result's attribution and load_window")
+    parser.add_argument("--own-vram-growth-mib", type=float, default=0.0, metavar="MIB",
+                        help="judge the measurement windows' sampler gaps with the rule's explicit option "
+                        "(sampler_gap_rule): condition (3) also holds where our server's VRAM grew by at most MIB "
+                        "on each measured GPU across a gap and fell on none (default 0: the same VRAM on both "
+                        "sides, the rule as recorded); recorded in each window's gap_rule and rejudged")
     args = parser.parse_args(argv)
+    if args.own_vram_growth_mib < 0:
+        parser.error("--own-vram-growth-mib must be 0 or more")
     if args.tokenspeed_source is not None and args.kv_table is None:
         parser.error("--tokenspeed-source needs --kv-table")
     if not args.point and not args.window:
@@ -3522,12 +3583,12 @@ def _rejudge_main(argv: list[str]) -> int:
         parser.error("--samples needs exactly one --point")
     ok = True
     for directory in args.window:
-        summary = window_summary(directory)
+        summary = window_summary(directory, args.own_vram_growth_mib)
         print(json.dumps(summary, sort_keys=True))
         ok = ok and summary["admissible"] is True
     for directory in args.point:
         result = rejudge_point(directory, args.measure, samples, args.kv_table, args.tokenspeed_source,
-                               args.attribution)
+                               args.attribution, args.own_vram_growth_mib)
         if args.rule_only:
             keep = ("admissible", "window", "violations", "gap_rule", "rejudged", "foreign_at_start")
             result["windows"] = {
