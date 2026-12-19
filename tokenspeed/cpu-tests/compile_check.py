@@ -46,7 +46,10 @@ resources and instruction mix per source region.
                            [--rows R] [--heads H] [--width W] [--kv-rows N] [--kv-fp8 [--qo-rope] [--out-group32]]
                            (dsv41_dense_prefill only)
                            [--routing bias|hash] [--splits S] [--route-remap R]
-                           (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits: gluon only)
+                           (sqrt_softplus_topk and gluon_sqrt_softplus_topk only; --splits on the Triton top-k: a
+                           tree whose launcher takes partials)
+                           [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]]
+                           (router_splitk_gemm only)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
   compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json]
   compile_check.py compare A.s B.s
@@ -88,7 +91,14 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                sqrt_softplus_topk.py) as launch_gluon_sqrt_softplus_topk_gfx950 launches it, the same
                                shape and --routing / --route-remap; --splits S: FP32 split-K logit partials
                                [S, rows, 384] as the gfx950 router GEMV hands them over (S 8 at hidden 4096), default 1
-                               (plain logits, the unfused router)
+                               (plain logits, the unfused router); sqrt_softplus_topk --splits S the same partials
+                               (the gfx950 split-K router GEMM's), where the tree's launcher takes them (refused
+                               otherwise)
+  router_splitk_gemm           not MoE: the gfx950 split-K router gate GEMM (tokenspeed_kernel_amd/ops/gfx950/moe/
+                               router_gemv.py, gluon_router_splitk_gemm_gfx950) as launch_gluon_router_splitk_gemm_gfx950
+                               launches it for DeepSeek V4.1 Flash's gate (BF16 x [R, 5120] by [384, 5120], FP32
+                               partials) at --rows R (default 470) with its row bucket's config or --config
+                               BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]], where the tree has it
   mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
                                mhc.py) at hidden 5120, --rows R decode rows (default 450: 6 x 75), each as its
@@ -214,6 +224,7 @@ import argparse
 import bisect
 import hashlib
 import inspect
+import math
 import os
 import re
 import sys
@@ -227,7 +238,7 @@ MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_
 KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused_combine", "stage2", "stage2_n128",
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
-           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS)
+           "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm")
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -236,7 +247,8 @@ AMD_GFX950 = "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/"
 TREE_FILES = {"mxfp8_decode": (AMD_GFX950 + "gemm/mxfp8/decode.py", "the gfx950 MXFP8 decode GEMM"),
               "mxfp8_large": (AMD_GFX950 + "gemm/mxfp8/mm.py", "the gfx950 MXFP8 large-tile GEMM"),
               "mxfp8_grouped": (AMD_GFX950 + "gemm/mxfp8/grouped.py", "the gfx950 grouped FP8 wo_a"),
-              **{kernel: (AMD_GFX950 + "mhc.py", "DeepSeek V4.1's gfx950 mHC kernels") for kernel in MHC_KERNELS}}
+              **{kernel: (AMD_GFX950 + "mhc.py", "DeepSeek V4.1's gfx950 mHC kernels") for kernel in MHC_KERNELS},
+              "router_splitk_gemm": (AMD_GFX950 + "moe/router_gemv.py", "the gfx950 router GEMV")}
 TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
@@ -396,10 +408,12 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range) -> l
 
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
-                   fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, **switches):
+                   fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, router=None,
+                   **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords; grouped:
-    _compile_mxfp8_grouped's; mhc: _compile_mhc's; b_preshuffled: the three mxfp8 kernels' preshuffled B."""
+    _compile_mxfp8_grouped's; mhc: _compile_mhc's; b_preshuffled: the three mxfp8 kernels' preshuffled B; router:
+    _compile_router_splitk_gemm's."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
     if unknown:
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
@@ -429,6 +443,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_sqrt_softplus_topk(ts_src, kernel, **(topk or {}))
     if kernel in MHC_KERNELS:
         return _compile_mhc(ts_src, kernel, **(mhc or {}))
+    if kernel == "router_splitk_gemm":
+        return _compile_router_splitk_gemm(ts_src, **(router or {}))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -525,7 +541,8 @@ def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias"
     launch_gluon_sqrt_softplus_topk_gfx950), the JIT launch replaced by warmup() (compile only) and the launcher's
     device check bypassed: CPU tensors, 582 rows x 384 experts, top-6, renormalized, no scores. ``routing``: "bias"
     (the correction bias) or "hash" (a token-id table). ``splits`` (Gluon only): FP32 split-K partials. ``route_remap``
-    R > 0: the launch with route_remap, the ids mapped to expert slots over an R-column table in the epilogue."""
+    R > 0: the launch with route_remap, the ids mapped to expert slots over an R-column table in the epilogue.
+    ``splits`` on the Triton top-k: a tree whose kernel has SPLITS (refused otherwise)."""
     import torch
     if kernel == "sqrt_softplus_topk":
         from tokenspeed_kernel.ops.moe._triton import sqrt_softplus_topk as mod
@@ -534,6 +551,8 @@ def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias"
         from tokenspeed_kernel_amd.ops.gfx950.moe import sqrt_softplus_topk as mod
         jit, attr = mod.gluon_sqrt_softplus_topk_gfx950, "gluon_sqrt_softplus_topk_gfx950"
         launcher = "launch_gluon_sqrt_softplus_topk_gfx950"
+    if splits > 1 and kernel == "sqrt_softplus_topk" and "SPLITS" not in inspect.signature(jit.fn).parameters:
+        raise SystemExit(f"{ts_src} has no split-K partials in the Triton top-k (_sqrt_softplus_topk_kernel SPLITS)")
     if route_remap and "route_remap" not in inspect.signature(getattr(mod, launcher)).parameters:
         raise SystemExit(f"{ts_src} has no fused route remap ({launcher}(route_remap=), "
                          "TOKENSPEED_DSV41_ROUTER_FUSED_REMAP)")
@@ -571,10 +590,49 @@ def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias"
         setattr(mod, attr, jit)
     k = compiled["k"]
     asm = k.asm["amdgcn"]
-    return asm, {"kernel": kernel, "routing": routing, **({"splits": splits} if kernel != "sqrt_softplus_topk" else {}),
+    return asm, {"kernel": kernel, "routing": routing,
+                 **({"splits": splits} if kernel != "sqrt_softplus_topk" or splits > 1 else {}),
                  "route_remap": route_remap, "compile_s": round(time.time() - t0, 1),
                  "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_router_splitk_gemm(ts_src: Path, rows: int = 470, config=None):
+    """The gfx950 split-K router gate GEMM as launch_gluon_router_splitk_gemm_gfx950 launches it at ``rows`` rows of
+    DeepSeek V4.1 Flash's gate (BF16 x [rows, 5120] by [384, 5120]) with its row bucket's config, or ``config``
+    (BLOCK_M, BLOCK_N, BLOCK_K, K_ITERS[, WAVES[, XCD_SLABS]]), the JIT launch replaced by warmup() (compile only);
+    CPU tensors. The line's "waves" is the launch's num_warps, "workgroups" its grid's product."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.moe import router_gemv as mod
+    if not hasattr(mod, "launch_gluon_router_splitk_gemm_gfx950"):
+        raise SystemExit(f"{ts_src} has no split-K router GEMM (launch_gluon_router_splitk_gemm_gfx950)")
+    jit, compiled = mod.gluon_router_splitk_gemm_gfx950, {}
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled["k"], compiled["grid"] = jit.warmup(*args, grid=grid, **kwargs), grid
+            return launch
+
+    hidden, experts = 5120, 384
+    chosen = tuple(config) if config else mod.router_splitk_config(rows)
+    x = torch.zeros((rows, hidden), dtype=torch.bfloat16)
+    w = torch.zeros((experts, hidden), dtype=torch.bfloat16)
+    mod.gluon_router_splitk_gemm_gfx950 = _Warmup()
+    t0 = time.time()
+    try:
+        mod.launch_gluon_router_splitk_gemm_gfx950(x, w, chosen)
+    finally:
+        mod.gluon_router_splitk_gemm_gfx950 = jit
+    k, grid = compiled["k"], compiled["grid"]
+    waves = getattr(k.metadata, "num_warps", None)
+    asm = k.asm["amdgcn"]
+    return asm, {"kernel": "router_splitk_gemm", "rows": rows, "config": ",".join(map(str, chosen)),
+                 "splits": mod.router_splitk_splits(hidden, chosen), "waves": waves,
+                 "workgroups": math.prod(grid),
+                 "compile_s": round(time.time() - t0, 1), "vgprs": _asm_field(asm, ".vgpr_count:"),
+                 "sgprs": _asm_field(asm, ".sgpr_count:"), "lds_bytes": getattr(k.metadata, "shared", None),
+                 "instructions": len(instructions(asm))}
 
 
 def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "attention"):
@@ -1281,7 +1339,8 @@ def main(argv=None) -> int:
     c.add_argument("--routing", choices=("bias", "hash"), default=None,
                    help="sqrt_softplus_topk, gluon_sqrt_softplus_topk: the correction bias (default) or hash routing")
     c.add_argument("--splits", type=int, default=None, metavar="S",
-                   help="gluon_sqrt_softplus_topk: FP32 split-K logit partials (the gfx950 router GEMV's: 8), default 1")
+                   help="gluon_sqrt_softplus_topk: FP32 split-K logit partials (the gfx950 router GEMV's: 8), "
+                        "default 1; sqrt_softplus_topk: the same, where the tree's Triton top-k takes them")
     c.add_argument("--route-remap", type=int, default=None, metavar="R", choices=(1, 8),
                    help="sqrt_softplus_topk, gluon_sqrt_softplus_topk: the launch with route_remap of "
                    "TOKENSPEED_DSV41_ROUTER_FUSED_REMAP over an R-column table (1: a static placement's map, 8: "
@@ -1294,7 +1353,8 @@ def main(argv=None) -> int:
     c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
                    help="mxfp8_decode: 8 ints instead of _choose_config's; mxfp8_large: BLOCK_M,BLOCK_N,SPLITS "
                         "instead of _native_launch_config's; mxfp8_grouped: 8 ints instead of "
-                        "grouped_decode_config's decode tile")
+                        "grouped_decode_config's decode tile; router_splitk_gemm: BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS"
+                        "[,WAVES[,XCD_SLABS]] instead of router_splitk_config's")
     c.add_argument("--fp32-scales", action="store_true",
                    help="mxfp8_large: the FP32 block-scale contract, _fp32_launch_config's tile (no --config)")
     c.add_argument("--groups", type=int, default=None, help="mxfp8_grouped: groups (default 8)")
@@ -1305,7 +1365,8 @@ def main(argv=None) -> int:
                         "(b_preshuffled=True; refused on a tree whose launchers lack it)")
     c.add_argument("--rows", type=int, default=None,
                    help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560); "
-                        "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024)")
+                        "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024); router_splitk_gemm: "
+                        "the gate's rows (default 470)")
     c.add_argument("--consumer", choices=("attention", "ffn"), default=None,
                    help="the mhc_* kernels: the attention seam's layer input with group-32 codes (default) or the "
                         "FFN seam's BF16 one")
@@ -1414,8 +1475,10 @@ def main(argv=None) -> int:
         return 0 if r["identical"] else 1
     if a.kernel in CONFIG_INTS and (a.mnk is None or len(a.mnk) != 3):
         ap.error(f"--kernel {a.kernel} needs --mnk M,N,K")
-    if a.kernel not in CONFIG_INTS and (a.mnk is not None or a.config is not None):
-        ap.error(f"--mnk and --config apply to --kernel {', '.join(CONFIG_INTS)} only, not {a.kernel}")
+    if a.kernel not in CONFIG_INTS and (a.mnk is not None or (a.config is not None
+                                                             and a.kernel != "router_splitk_gemm")):
+        ap.error(f"--mnk and --config apply to --kernel {', '.join(CONFIG_INTS)} only (--config also to "
+                 f"router_splitk_gemm), not {a.kernel}")
     if a.kernel != "mxfp8_grouped" and (a.groups is not None or a.quant_out):
         ap.error(f"--groups and --quant-out apply to --kernel mxfp8_grouped only, not {a.kernel}")
     if a.b_preshuffled and a.kernel not in CONFIG_INTS:
@@ -1426,11 +1489,16 @@ def main(argv=None) -> int:
         ap.error("--groups must be positive")
     if a.fp32_scales and (a.kernel != "mxfp8_large" or a.config is not None):
         ap.error("--fp32-scales applies to --kernel mxfp8_large without --config only")
-    if a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
+    if a.kernel == "router_splitk_gemm":
+        if a.config is not None and len(a.config) not in (4, 5, 6):
+            ap.error("--config takes 4 to 6 ints (BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]) for --kernel "
+                     "router_splitk_gemm")
+    elif a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
         ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")
-    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", *MHC_KERNELS) and a.rows is not None:
-        ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill and the mhc_* kernels only, "
-                 f"not {a.kernel}")
+    if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", "router_splitk_gemm", *MHC_KERNELS) and (
+            a.rows is not None):
+        ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill and the mhc_* kernels only (and "
+                 f"router_splitk_gemm), not {a.kernel}")
     if a.kernel not in ("dsv41_selected", "dsv41_dense_prefill") and a.heads is not None:
         ap.error(f"--heads applies to --kernel dsv41_selected and dsv41_dense_prefill only, not {a.kernel}")
     if a.kernel not in MHC_KERNELS and a.consumer is not None:
@@ -1458,8 +1526,8 @@ def main(argv=None) -> int:
     if a.kernel not in TOPK_KERNELS and (a.routing or a.splits is not None or a.route_remap):
         ap.error(f"--routing, --splits and --route-remap apply to --kernel {' and '.join(TOPK_KERNELS)} only, "
                  f"not {a.kernel}")
-    if a.splits is not None and (a.kernel != "gluon_sqrt_softplus_topk" or a.splits < 1):
-        ap.error("--splits applies to --kernel gluon_sqrt_softplus_topk only and must be positive")
+    if a.splits is not None and a.splits < 1:
+        ap.error("--splits applies to the top-k kernels and must be positive")
     if (a.rows is not None and a.rows < 1) or (a.heads is not None and a.heads < 1):
         ap.error("--rows and --heads must be positive")
     if (a.width is not None and a.width < 1) or (a.kv_rows is not None and a.kv_rows < 1):
@@ -1511,6 +1579,7 @@ def main(argv=None) -> int:
             if a.kernel in TOPK_KERNELS else None)
     grouped = {"groups": a.groups or 8, "quant_out": a.quant_out} if a.kernel == "mxfp8_grouped" else None
     mhc = {"rows": a.rows or 450, "consumer": a.consumer or "attention"} if a.kernel in MHC_KERNELS else None
+    router = ({"rows": a.rows or 470, "config": a.config} if a.kernel == "router_splitk_gemm" else None)
     asm, info = compile_kernel(a.ts_src.resolve(), a.kernel, a.profile, a.mnk, a.config, selected,
                                a.stage1_tile or "m32", a.ep or 4, a.capacity or 1024, dense_prefill,
                                # passed only when given: a call without them keeps compile_kernel's earlier signature
@@ -1518,6 +1587,7 @@ def main(argv=None) -> int:
                                **({"fp32_scales": True} if a.fp32_scales else {}),
                                **({"grouped": grouped} if grouped is not None else {}),
                                **({"mhc": mhc} if mhc is not None else {}),
+                               **({"router": router} if router is not None else {}),
                                **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
