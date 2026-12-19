@@ -40,7 +40,13 @@
 #                                                    (gzip -n), so `gpu_admission.py rejudge` can check
 #                                                    the sampler-gap rule's across-gap conditions
 #   DEST/lease/                                      record *-before/after.txt, times.txt, settings.txt,
-#                                                    lock-requested-utc and the gpu-lease job files
+#                                                    lock-requested-utc and the gpu-lease job files; when the
+#                                                    lease sampled them (board/gpu-job.sh's
+#                                                    GPU_JOB_LEASE_STATUS_EVERY_S, GPU_JOB_HOST_CPU_EVERY_S),
+#                                                    lease-status-during.txt, host-cpu.err and host-cpu.jsonl
+#                                                    as host-cpu.jsonl.gz (gzip -n; profiling/numa_placement.py
+#                                                    host-window reads it), so a traced start's host placement
+#                                                    outlives the cache
 # A missing required file (aggregate, run.json, measure record) fails; optional ones are reported.
 #
 # --failed REASON keeps a point whose client wrote no aggregate (a server crash, an aborted client, a job
@@ -207,9 +213,11 @@ for m in "${clients[@]}"; do
     | xargs -0 -r cp -p --parents -t "$dest/measure") || { echo "keep_point: copying measure/$m failed" >&2; exit 1; }
   [ ! -d "$run/measure/$m/admission" ] || keep_samples "$run/measure/$m/admission" "$dest/measure/$m/admission"
 done
-for f in "$rec"/*-before.txt "$rec"/*-after.txt "$rec"/times.txt "$rec"/settings.txt "$rec"/lock-requested-utc; do
+for f in "$rec"/*-before.txt "$rec"/*-after.txt "$rec"/times.txt "$rec"/settings.txt "$rec"/lock-requested-utc \
+         "$rec"/lease-status-during.txt "$rec"/host-cpu.err; do
   [ -f "$f" ] && cp -p "$f" "$dest/lease/"
 done
+[ ! -f "$rec/host-cpu.jsonl" ] || gzip -n -c "$rec/host-cpu.jsonl" > "$dest/lease/host-cpu.jsonl.gz"
 for d in "$rec"/lease-*/; do
   [ -d "$d" ] && { mkdir -p "$dest/lease/$(basename "$d")"; cp -p "$d"/* "$dest/lease/$(basename "$d")/"; }
 done

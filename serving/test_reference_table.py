@@ -311,6 +311,32 @@ class FailedPoint(unittest.TestCase):
                 self.assertEqual(self.keep("--files", *refused, check=False).returncode, 2, refused)
             self.assertFalse((root / "x").exists() or (root / "y").exists())
 
+    def test_lease_host_records_are_kept(self):
+        """A lease's lease-status-during.txt and host-cpu.jsonl (board/gpu-job.sh's GPU_JOB_LEASE_STATUS_EVERY_S and
+        GPU_JOB_HOST_CPU_EVERY_S) are kept under DEST/lease/, the host record gzipped (gzip -n) as host-cpu.jsonl.gz,
+        both in SHA256SUMS (r3-late: a kept traced start had neither, so its host placement went with the cache)."""
+        with scratch() as root:
+            run, rec = self.make_run(root)
+            sample = '{"kind": "header", "format": 2}\n{"kind": "sample", "utc": "2026-12-18T10:00:00Z"}\n'
+            (rec / "host-cpu.jsonl").write_text(sample)
+            (rec / "lease-status-during.txt").write_text("=== 2026-12-18T10:00:00Z\nGPU 0 held by r2-trace\n")
+            (rec / "lease-status-before.txt").write_text("GPU 0 free\n")
+            dest = root / "point"
+            self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(dest))
+            self.assertEqual(gzip.decompress((dest / "lease/host-cpu.jsonl.gz").read_bytes()).decode(), sample)
+            self.assertEqual((dest / "lease/lease-status-during.txt").read_text(),
+                             (rec / "lease-status-during.txt").read_text())
+            self.assertTrue((dest / "lease/lease-status-before.txt").is_file())
+            self.assertFalse((dest / "lease/host-cpu.jsonl").exists())
+            sums = (dest / "SHA256SUMS").read_text()
+            for name in ("./lease/host-cpu.jsonl.gz", "./lease/lease-status-during.txt"):
+                self.assertIn(name, sums)
+            # gzip -n: the kept bytes do not depend on when the point was kept
+            again = root / "again"
+            self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(again))
+            self.assertEqual((again / "lease/host-cpu.jsonl.gz").read_bytes(),
+                             (dest / "lease/host-cpu.jsonl.gz").read_bytes())
+
     def test_eval_point_keeps_each_evalscope_client(self):
         """--eval keeps a GSM8K job (manage_server.py's gsm8k-N clients), which writes no AgentX aggregate: each
         client's EvalScope work directory and measurement files, beside the run's own files; a missing client

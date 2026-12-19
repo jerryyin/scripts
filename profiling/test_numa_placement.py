@@ -260,6 +260,26 @@ def test_host_window_loads_and_placement(tmp_path) -> None:
     _check_window(rec)
 
 
+def test_host_window_reads_a_kept_points_gzipped_record(tmp_path) -> None:
+    """serving/keep_point.sh keeps a lease's host-cpu.jsonl as lease/host-cpu.jsonl.gz (r3-late: the traced start's
+    host placement was lost with the cache): host-window reads that directory and the .gz file itself as it reads
+    the plain record (the same Markdown but the sampler's own CPU time, the first line, which each run measures)."""
+    import gzip
+    head, lines, _ = _samples(tmp_path)
+    plain = tmp_path / "rec"
+    plain.mkdir()
+    text = "".join(json.dumps(x) + "\n" for x in lines) + '{"kind": "sam'
+    (plain / "host-cpu.jsonl").write_text(text)
+    kept = tmp_path / "point" / "lease"
+    kept.mkdir(parents=True)
+    with gzip.open(kept / "host-cpu.jsonl.gz", "wt") as f:
+        f.write(text)
+    want = _check_window(plain).splitlines()[1:]
+    assert _check_window(kept).splitlines()[1:] == want
+    assert _check_window(kept / "host-cpu.jsonl.gz").splitlines()[1:] == want
+    assert numa_placement.load_host_record(str(kept)) == numa_placement.load_host_record(str(plain))
+
+
 def test_host_window_reads_format_1(tmp_path) -> None:
     """A format 1 record (toolkit 6034db88 through fdd727b7, as r1-hours recorded): the same window, the same
     numbers and the same Markdown as format 2's record of the same samples (but the sampler's own CPU time, the

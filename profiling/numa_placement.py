@@ -36,7 +36,8 @@ the job's (JOB_RULE).
 
 host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG]
 [--rank-parents] [--json]: from that record (RECORD_DIR's
-host-cpu.jsonl, or the file itself; format 2, or format 1 as toolkit 6034db88 through fdd727b7 wrote it) the samples
+host-cpu.jsonl, else its host-cpu.jsonl.gz (a kept point's lease/), or the file itself, gzipped or not; format 2, or
+format 1 as toolkit 6034db88 through fdd727b7 wrote it) the samples
 whose time falls in the window: the host's busy cores (/proc/stat),
 the job's, and the other processes' (host minus the job and the sampler; and the visible other processes'
 sum) as mean, p90 and max of the per-sample cores busy; the top other consumers by user and command (the first 60
@@ -54,7 +55,7 @@ the regex (RANK_PID_RULE); --rank-parents adds each one's parent (vLLM's EngineC
 The gpus and procs modes print Markdown, or JSON with --json; --sys-root and --proc-root (default /sys and /proc)
 read another tree, e.g. a recorded one (test_numa_placement.py reads fixtures/numa/).
 """
-import argparse, collections, datetime, json, os, re, signal, sys, time
+import argparse, collections, datetime, gzip, json, os, re, signal, sys, time
 from pathlib import Path
 
 sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "serving"))
@@ -633,11 +634,20 @@ def _decode_format2(lines):
 
 
 def load_host_record(path):
-    """A host-cpu.jsonl (or its record directory) of either format -> (header, samples in format 1's shape)."""
+    """A host-cpu.jsonl (or its record directory) of either format -> (header, samples in format 1's shape). A
+    gzipped record (host-cpu.jsonl.gz, as serving/keep_point.sh keeps it under a point's lease/) is read alike, and
+    a directory without host-cpu.jsonl is read from its host-cpu.jsonl.gz."""
     p = Path(path)
-    p = p / "host-cpu.jsonl" if p.is_dir() else p
+    if p.is_dir():
+        p = p / "host-cpu.jsonl" if (p / "host-cpu.jsonl").exists() or not (p / "host-cpu.jsonl.gz").exists() \
+            else p / "host-cpu.jsonl.gz"
+    if p.suffix == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8") as f:
+            text = f.read()
+    else:
+        text = p.read_text(encoding="utf-8")
     lines = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if not line.strip():
             continue
         try:
