@@ -547,3 +547,69 @@ def test_mhc_main_checks_unless_no_check_and_records_the_kernarg_setting(tmp_pat
     assert rows[2]["layout"] == bench.mhc_layout(5000, True) and rows[0]["flush_mib"] == 256
     assert bench.main(["mhc", "--rows", "64", "--path", "mega", "--no-check", "--samples", "1", "--out", str(out)]) == 0
     assert json.loads(out.read_text())["check"] is None
+
+
+def _kernel_event(name, ts, dur, grid=(1, 1, 1)):
+    return {"ph": "X", "cat": "kernel", "name": name, "ts": ts, "dur": dur,
+            "args": {} if grid is None else {"grid": list(grid)}}
+
+
+def test_device_summary_splits_replays_at_the_flush_and_sums_their_kernels() -> None:
+    """DEVICE_TIME_RULE: the flush's kernels (name and grid) start each replay; kernel_sum adds a replay's kernel
+    durations, span runs from its first start to its last end; CPU events and kernels before the first flush are
+    not a replay's; a same-named kernel with another grid is the replay's own."""
+    flush = ("fill", (65536, 1, 1))
+    trace = {"traceEvents": [
+        {"ph": "X", "cat": "cpu_op", "name": "aten::zero_", "ts": 0.0, "dur": 50.0},
+        _kernel_event("warm", 1.0, 2.0),
+        _kernel_event("fill", 10.0, 40.0, flush[1]), _kernel_event("gemm", 60.0, 8.0),
+        _kernel_event("topk", 70.0, 4.0), _kernel_event("fill", 75.0, 1.0, (1, 1, 1)),
+        _kernel_event("fill", 100.0, 40.0, flush[1]), _kernel_event("gemm", 150.0, 10.0),
+        _kernel_event("topk", 161.0, 5.0)]}
+    kernels = bench.trace_kernels(trace)
+    assert [k["name"] for k in kernels] == ["warm", "fill", "gemm", "topk", "fill", "fill", "gemm", "topk"]
+    assert kernels[1]["grid"] == (65536, 1, 1) and bench.kernel_signature(kernels[1]) == flush
+    d = bench.device_summary(kernels, {flush}, 2)
+    assert "error" not in d and d["kernels_before_first_flush"] == 1 and d["flush_kernels"] == ["fill"]
+    assert d["kernel_sum"]["samples_us"] == [13.0, 15.0] and d["kernel_sum"]["p50_us"] == 15.0
+    assert d["span"]["samples_us"] == [16.0, 16.0]
+    rows = {r["name"]: r for r in d["kernels"]}
+    assert rows["gemm"]["launches_per_sample"] == 1.0 and (rows["gemm"]["min_us"], rows["gemm"]["max_us"]) == (8.0,
+                                                                                                             10.0)
+    assert rows["fill"]["launches_per_sample"] == 0.5 and [r["name"] for r in d["kernels"]][0] == "gemm"
+    # a replay count that does not match, an empty replay, no flush signature: "error", no timings
+    assert "error" in bench.device_summary(kernels, {flush}, 3) and "kernel_sum" not in bench.device_summary(
+        kernels, {flush}, 3)
+    assert "error" in bench.device_summary(kernels[:2] + kernels[5:6], {flush}, 2)
+    assert "error" in bench.device_summary(kernels, set(), 2)
+    assert bench.trace_kernels([_kernel_event("k", 3.0, 1.0, grid=None)])[0]["grid"] is None
+
+
+def test_device_time_mode_records_device_beside_the_events(tmp_path, monkeypatch) -> None:
+    """--device-time profiler (default off) adds "device" (device_times on the same replay and flush, as many
+    samples) to each case's result beside the event samples; off adds nothing."""
+    import json
+    import types
+    fake_torch = types.SimpleNamespace(device=lambda name: name, cuda=types.SimpleNamespace(
+        empty_cache=lambda: None, synchronize=lambda: None))
+    fake_timing = types.SimpleNamespace(
+        l2_flush=lambda size: (lambda: None), graph_capture=lambda call: types.SimpleNamespace(replay=call),
+        time_calls=lambda fn, n, before: [1.0e-6] * n, runtime_versions=lambda: {"torch": "stand-in"},
+        samples_us=lambda samples: {"p50_us": 1.0, "samples_us": [1.0] * len(samples)})
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "dist_timing", fake_timing)
+    monkeypatch.setattr(bench, "aiter_private_dirs", lambda d: {})
+    monkeypatch.setattr(bench, "router_call", lambda a, torch, dev: ((lambda: None), (lambda out: {}), {}))
+    seen = []
+    monkeypatch.setattr(bench, "device_times", lambda torch, replay, flush, n: seen.append(n) or {"kernel_sum": n})
+    assert bench.parse_args(["router", "--rows", "64"]).device_time == "off"
+    out = tmp_path / "res.json"
+    assert bench.main(["router", "--rows", "64,470", "--part", "gemm", "--samples", "4", "--device-time", "profiler",
+                       "--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    assert seen == [4, 4] and [r["device"] for r in rows] == [{"kernel_sum": 4}] * 2
+    assert rows[0]["device_time"] == "profiler" and rows[0]["p50_us"] == 1.0
+    assert bench.main(["router", "--rows", "64", "--part", "gemm", "--samples", "2", "--out", str(out)]) == 0
+    assert "device" not in json.loads(out.read_text()) and seen == [4, 4]
+    with pytest.raises(SystemExit):
+        bench.parse_args(["router", "--rows", "64", "--device-time", "rocprof"])
