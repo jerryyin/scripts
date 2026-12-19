@@ -4,7 +4,10 @@ recorded beside the timeout (run.json startup_stop, server.json startup_stop_err
 traced start read "RuntimeError: server process group ... did not stop" while rocprofv3 finalized. No GPU: a stand-in
 server (a bash leader and one member, both ignoring SIGINT and SIGTERM) on a stand-in GPU sysfs; for the group that
 outlives the stop, run's parent is a child subreaper that does not reap, so the member's zombie keeps the group alive
-after SIGKILL, as a rank stuck in the driver does. run_never_ready() runs one such start with any manage_server.py
+after SIGKILL, as a rank stuck in the driver does. The member is orphaned at its start (forked by a subshell that
+exits), so the subreaper is its parent from then on: a member the leader forked and waited for could be reaped by the
+leader itself in the SIGKILL race (the leader's wait4 reaps a child that dies first, before its own SIGKILL ends it),
+which left no zombie and made the second stop succeed (r3-promote4: 1 failed under `taskset -c 125`). run_never_ready() runs one such start with any manage_server.py
 (a base tree's, to read its run.json before the rule)."""
 
 from __future__ import annotations
@@ -48,8 +51,8 @@ RUNNER = textwrap.dedent(
 SERVER = """#!/usr/bin/env bash
 : "${GPU_IDS:?}"
 trap '' INT TERM
-python3 -c 'import time; time.sleep(600)' &
-wait
+( python3 -c 'import time; time.sleep(600)' & )
+python3 -c 'import time; time.sleep(600)'
 """
 QUICK_SERVER = """#!/usr/bin/env bash
 : "${GPU_IDS:?}"
@@ -113,7 +116,7 @@ class StartupTimeoutTest(unittest.TestCase):
             self.assertEqual(run["startup_stop"]["grace_seconds"], 1.0)
             self.assertIn("readiness timeout", run["startup_stop"]["rule"])
             # run's own stop tried the group again and says it still lives
-            self.assertIn("did not stop", run["stop"]["error"])
+            self.assertIn("did not stop", run["stop"].get("error", ""), run["stop"])
             self.assertEqual(run["stop"]["reason"], "run startup-timeout")
             self.assertFalse(run["stop"]["process_group_empty"])
             self.assertEqual(server["status"], "startup-timeout")
