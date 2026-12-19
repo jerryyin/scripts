@@ -1569,8 +1569,8 @@ def profiled_kernels(torch, fn) -> list:
 
 
 def device_times(torch, replay, flush, samples: int) -> dict:
-    """--device-time profiler: the flush profiled alone, three times (its kernels' signatures), then `samples` (flush, replay)
-    pairs in one profile, summarized by device_summary."""
+    """--device-time profiler: the flush profiled alone, three times (its kernels' signatures), then `samples`
+    (flush, replay) pairs in one profile, summarized by device_summary."""
     signatures = {kernel_signature(k) for k in profiled_kernels(torch, lambda: [flush() for _ in range(3)])}
 
     def pairs():
