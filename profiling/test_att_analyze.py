@@ -532,6 +532,61 @@ def test_mfma_regions_flag_prints_and_writes_json(capsys) -> None:
     assert summary["rule"] == att_analyze.MFMA_REGION_RULE
 
 
+def _kernel_csv(kernel_instructions: int) -> Path:
+    """One kernel's capture: kernel_instructions run once a wave (4 waves, the first at the lowest Vaddr), a K loop
+    of 3 instructions runs 4 times a wave (16 hits), its s_barrier counted twice (32)."""
+    rows = [f"7,{4096 + 4 * i},v_add_u32,4,10,1,0,k.py:1" for i in range(kernel_instructions)]
+    rows += ["7,8192,v_mfma_f32_16x16x32_f8f6f4,16,400,40,0,k.py:2", "7,8196,s_waitcnt,16,300,200,0,k.py:3",
+             "7,8200,s_cbranch_scc1,16,20,0,0,k.py:4", "7,8204,s_barrier,32,50,10,0,k.py:5"]
+    return write_csv("\n".join(rows) + "\n")
+
+
+def _run_main(capsys, *argv):
+    saved = sys.argv
+    sys.argv = ["att_analyze.py", *map(str, argv)]
+    try:
+        att_analyze.main()
+    finally:
+        sys.argv = saved
+    return capsys.readouterr()
+
+
+def test_loop_region_is_printed_and_pinned(capsys, tmp_path) -> None:
+    """LOOP_REGION_RULE (r3-mixk: one kernel's captures on three trees gave 352 hits x 1,250 and 1,212 instructions,
+    the whole kernel, on two and 1,408 x 252, the K loop, on the third, with no word): the choice is printed on stderr
+    with the first instruction's hitcount, auto's choice of the whole kernel beside a loop is a warning naming the
+    loop, and --loop-region loop / kernel select the same region on both trees; stdout is the report as before."""
+    old, new = _kernel_csv(13), _kernel_csv(11)  # 13 x 4 = 52 > 3 x 16 = 48 > 11 x 4 = 44
+    auto = _run_main(capsys, old, new, "--labels", "old", "new", "--json-out", tmp_path / "auto.json")
+    assert "Loop hitcount: 4  |  Instructions per iteration: 13" in auto.out
+    assert "Loop hitcount: 16  |  Instructions per iteration: 3" in auto.out
+    assert ("att_analyze.py: old: hitcount 4 (13 instructions) by --loop-region auto: whole kernel (the first "
+            "instruction's hitcount); first instruction 4 hits; others (hitcount x instructions) 16 x 3, 32 x 1") in auto.err
+    assert ("att_analyze.py: old: warning: the selected region holds the kernel's first instruction (the whole kernel, "
+            "13 instructions), not a loop; the largest loop region is hitcount 16 (3 instructions): --loop-region loop "
+            "selects it") in auto.err
+    assert "att_analyze.py: new: hitcount 16 (3 instructions) by --loop-region auto: loop: 4 hits per" in auto.err
+    assert "new: warning" not in auto.err
+    sel = [c["loop_selection"] for c in json.loads((tmp_path / "auto.json").read_text())["captures"]]
+    assert [(x["hitcount"], x["first_instruction_hitcount"], "warning" in x) for x in sel] == [(4, 4, True), (16, 4, False)]
+    pinned = _run_main(capsys, old, new, "--labels", "old", "new", "--loop-region", "loop")
+    assert pinned.out.count("Loop hitcount: 16  |  Instructions per iteration: 3") == 2 and "warning" not in pinned.err
+    kernel = _run_main(capsys, old, new, "--labels", "old", "new", "--loop-region", "kernel")
+    assert "Loop hitcount: 4  |  Instructions per iteration: 13" in kernel.out
+    assert "Loop hitcount: 4  |  Instructions per iteration: 11" in kernel.out
+    # pinning by number is as before; the two ways together are refused, and a loop where there is none
+    assert _run_main(capsys, old, "--loop-hitcount", "16").out == _run_main(capsys, old, "--loop-region", "loop").out
+    for argv in ((old, "--loop-hitcount", "16", "--loop-region", "loop"),
+                 (write_csv("7,4096,v_add_u32,4,10,1,0,k.py:1\n7,4100,s_endpgm,4,1,0,0,k.py:2\n"), "--loop-region", "loop")):
+        try:
+            _run_main(capsys, *argv)
+        except SystemExit as error:
+            assert error.code == 2
+        else:
+            raise AssertionError(argv)
+    assert "the kernel has no loop region" in capsys.readouterr().err
+
+
 def test_script_mode_skips_the_pytest_fixture_tests(tmp_path) -> None:
     """r3-promote-tk3: `python3 test_att_analyze.py` stopped with TypeError at the first test taking a pytest fixture
     (capsys); script mode now runs every test without parameters, names each fixture test it skips, and exits 0. (This

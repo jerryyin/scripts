@@ -19,6 +19,10 @@ Usage:
   # Filter to a code-object load ID and explicitly select a loop hitcount:
   att_analyze.py <stats_csv> --codeobj 2 --loop-hitcount 200
 
+  # Pin the region by kind rather than by number (LOOP_REGION_RULE), so two trees'
+  # captures of one kernel compare the same region; the choice is printed on stderr:
+  att_analyze.py <old_csv> <new_csv> --loop-region loop
+
   # gfx950: the decoder counts each executed s_barrier twice, so a loop's
   # barriers sit at twice its hitcount; count them in the loop body:
   att_analyze.py <stats_csv> --barrier-hit-factor 2
@@ -62,6 +66,7 @@ import csv
 import json
 import re
 import statistics
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -303,6 +308,59 @@ def find_loop_hitcount(records):
     if not counts:
         return 0
     return max(counts, key=lambda h: h * counts[h])
+
+
+LOOP_REGION_RULE = (
+    "--loop-region: auto (default) takes the hitcount H with the largest H x instructions at H (find_loop_hitcount); "
+    "kernel takes H0, the hitcount of the kernel's first executed instruction (lowest Vaddr), i.e. the instructions "
+    "every wave runs once; loop takes the largest H x instructions among hitcounts above H0 (a loop's body). The choice "
+    "is printed on stderr with H0 and the runner-up, and auto's choice of H0 while a loop region exists is warned "
+    "about: auto compares a whole kernel's instruction count with a loop's, so captures of one kernel on two trees "
+    "can select different regions (r3-mixk: 1,250 and 1,212 instructions at 352 hits, 252 at 1,408)"
+)
+
+
+def loop_selection(records, region="auto", requested_hitcount=None):
+    """LOOP_REGION_RULE: (hitcount, record of the choice)."""
+    counts = defaultdict(int)
+    for r in records:
+        if r["hitcount"] > 0:
+            counts[r["hitcount"]] += 1
+    executed = [r for r in records if r["hitcount"] > 0]
+    h0 = min(executed, key=lambda r: r["vaddr"])["hitcount"] if executed else 0
+    ranked = sorted(counts, key=lambda h: (-h * counts[h], h))
+    loops = [h for h in ranked if h > h0]
+    if requested_hitcount is not None:
+        how, hitcount = "--loop-hitcount", requested_hitcount
+    elif region == "kernel":
+        how, hitcount = "--loop-region kernel", h0
+    elif region == "loop":
+        if not loops:
+            raise ValueError(f"--loop-region loop: no instruction runs more often than the first one ({h0} hits): "
+                             "the kernel has no loop region")
+        how, hitcount = "--loop-region loop", loops[0]
+    else:
+        how, hitcount = "--loop-region auto", find_loop_hitcount(records)
+    info = {"rule": LOOP_REGION_RULE, "selected_by": how, "hitcount": hitcount,
+            "instructions": counts.get(hitcount, 0), "first_instruction_hitcount": h0,
+            "region": ("whole kernel (the first instruction's hitcount)" if hitcount == h0 else
+                       f"loop: {hitcount / h0:g} hits per first-instruction hit" if h0 else "loop"),
+            "candidates": [{"hitcount": h, "instructions": counts[h], "score": h * counts[h]} for h in ranked[:3]]}
+    if hitcount == h0 and loops and requested_hitcount is None and region == "auto":
+        info["warning"] = (f"the selected region holds the kernel's first instruction (the whole kernel, "
+                           f"{counts[h0]} instructions), not a loop; the largest loop region is hitcount {loops[0]} "
+                           f"({counts[loops[0]]} instructions): --loop-region loop selects it")
+    return hitcount, info
+
+
+def print_loop_selection(info, label=""):
+    """LOOP_REGION_RULE's choice on stderr (the report on stdout is unchanged)."""
+    others = ", ".join(f"{c['hitcount']} x {c['instructions']}" for c in info["candidates"] if c["hitcount"] != info["hitcount"])
+    print(f"att_analyze.py: {label}: hitcount {info['hitcount']} ({info['instructions']} instructions) by "
+          f"{info['selected_by']}: {info['region']}; first instruction {info['first_instruction_hitcount']} hits"
+          + (f"; others (hitcount x instructions) {others}" if others else ""), file=sys.stderr)
+    if "warning" in info:
+        print(f"att_analyze.py: {label}: warning: {info['warning']}", file=sys.stderr)
 
 
 def select_code_object(records, requested_code_object_id=None):
@@ -1006,6 +1064,11 @@ def main():
         help="explicit hot-loop hitcount; pass once for all CSVs or once per CSV",
     )
     parser.add_argument(
+        "--loop-region", choices=("auto", "loop", "kernel"), default="auto",
+        help="the region analyzed (LOOP_REGION_RULE): auto, the largest hitcount x instructions (default); loop, the "
+             "same among hitcounts above the first instruction's; kernel, the first instruction's hitcount",
+    )
+    parser.add_argument(
         "--barrier-hit-factor", type=int, default=1, metavar="F",
         help="count an s_barrier at F x the loop hitcount in the loop body (gfx950's decoder counts each "
              "executed s_barrier twice: F = 2; default 1, exact hitcount only)",
@@ -1073,6 +1136,8 @@ def main():
         )
     if args.loop_hitcount and len(args.loop_hitcount) not in (1, len(args.csv_files)):
         parser.error("--loop-hitcount must be supplied once or once per CSV")
+    if args.loop_hitcount and args.loop_region != "auto":
+        parser.error("--loop-region and --loop-hitcount: give one")
     if args.barrier_hit_factor < 1:
         parser.error("--barrier-hit-factor takes 1 or more")
     if args.vmem_bursts is not None and len(args.vmem_bursts) != len(args.csv_files):
@@ -1080,7 +1145,7 @@ def main():
     if args.burst_gap < 0:
         parser.error("--burst-gap takes 0 or more")
 
-    all_data = []
+    all_data, selections = [], []
     for i, path in enumerate(args.csv_files):
         try:
             records = parse_att_csv(path)
@@ -1095,10 +1160,16 @@ def main():
         requested_hitcount = None
         if args.loop_hitcount:
             requested_hitcount = args.loop_hitcount[0 if len(args.loop_hitcount) == 1 else i]
+        label = args.labels[i] if args.labels and i < len(args.labels) else path
+        try:
+            requested_hitcount, selection = loop_selection(records, args.loop_region, requested_hitcount)
+        except ValueError as error:
+            parser.error(f"{path}: {error}")
         cats, hc, coverage_pct = analyze(records, requested_hitcount, args.barrier_hit_factor)
         if hc <= 0 or not cats:
             parser.error(f"{path}: no positive-hitcount loop body was found")
-        label = args.labels[i] if args.labels and i < len(args.labels) else path
+        print_loop_selection(selection, label)
+        selections.append(selection)
         all_data.append(
             (cats, hc, coverage_pct, label, records, path, selected_code_object_id)
         )
@@ -1162,6 +1233,8 @@ def main():
                 code_object_id,
             ) in all_data
         ]
+        for summary, selection in zip(summaries, selections):
+            summary["loop_selection"] = selection
         for summary, rows in zip(summaries, wait_rows):
             summary["waitcnt_counters"] = {"rule": WAITCNT_COUNTER_RULE, "rows": rows}
         for summary, res in zip(summaries, region_rows):

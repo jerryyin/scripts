@@ -278,7 +278,11 @@ profiling/
   hot loop body. On gfx950 the decoder counts each executed `s_barrier` twice, so a loop's
   barriers carry twice the loop's hitcount and an exact match leaves them out:
   `--barrier-hit-factor 2` counts them in the loop (`BARRIER_HIT_RULE`; dsv41-mi355-dep8-token-time
-  r2-mxfp8-att: 35.9 % of a Gluon GEMM's latency). Global-to-LDS copies (gfx950's
+  r2-mxfp8-att: 35.9 % of a Gluon GEMM's latency). The region is the hitcount with the largest hitcount x
+  instructions, which on two trees of one kernel can be the whole kernel on one and its K loop on the other
+  (r3-mixk): the choice is printed on stderr (with the first instruction's hitcount, and a warning when the whole
+  kernel was chosen beside a loop), and `--loop-region loop|kernel` pins the kind of region (`LOOP_REGION_RULE`;
+  `--loop-hitcount H` pins the number; `--json-out` records it as `loop_selection`). Global-to-LDS copies (gfx950's
   `buffer_load_* ... lds` and `global_load_lds_*`, gfx1250's `global_load_async_to_lds_*`) are the
   `DMA (global→LDS)` category, not `buffer_load` (`GLOBAL_TO_LDS_RULE`). `--stages RULES.json` instead splits every
   executed instruction of a kernel
