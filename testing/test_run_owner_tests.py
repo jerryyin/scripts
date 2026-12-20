@@ -150,8 +150,9 @@ def test_required_inputs_have_no_default(tmp_path, missing):
 
 def test_inputs_are_required_only_when_a_selected_file_needs_them(tmp_path):
     """INPUTS_RULE (r3-woa-default: the runner exited 2 for step-timing globs whose tests read neither input): globs
-    whose files are not the serving owners' and name neither variable run without them; a selected serving file, or
-    any file naming AMD_TRACKING_ROOT or INFERENCEX_E2E, still needs both (refused before anything is written, naming
+    whose files are not the serving owners' and read neither variable run without them (a file that only names one,
+    in a fixture string, too); a selected serving file, or any file reading AMD_TRACKING_ROOT or INFERENCEX_E2E,
+    still needs both (refused before anything is written, naming
     the file); a set AMD_TRACKING_ROOT is still refused when it is no git checkout."""
     t = tree(tmp_path)
     (t / "numerics").mkdir()
@@ -160,7 +161,13 @@ def test_inputs_are_required_only_when_a_selected_file_needs_them(tmp_path):
                        capture_output=True, text=True, env=env(tmp_path))
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines()[0].startswith("tokenspeed/step-timing/test_c.py: 1 passed")
-    for globs, missing, why in ((["numerics/test_*.py"], "AMD_TRACKING_ROOT", "numerics/test_reads.py (names"),
+    (t / "numerics" / "test_records.py").write_text(
+        'CALLS = \'{"env": {"AMD_TRACKING_ROOT": "<ROOT>/amdt", "INFERENCEX_E2E": "<ROOT>/ix"}}\'  # recorded calls\n'
+        "def test_y():\n    assert 'AMD_TRACKING_ROOT' in CALLS\n")
+    r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "out-rec"), "numerics/test_records.py"],
+                       capture_output=True, text=True, env=env(tmp_path))
+    assert r.returncode == 0, r.stderr  # r5-ct-trace: names the variables in a fixture string, reads neither
+    for globs, missing, why in ((["numerics/test_*.py"], "AMD_TRACKING_ROOT", "numerics/test_reads.py (reads"),
                                 (["tokenspeed/step-timing/test_*.py", "serving/test_a.py"], "AMD_TRACKING_ROOT",
                                  "serving/test_a.py (the serving owners' list)"),
                                 (["numerics/test_*.py"], "INFERENCEX_E2E", "numerics/test_reads.py")):

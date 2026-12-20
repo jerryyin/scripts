@@ -12,7 +12,7 @@
 # 'tokenspeed/step-timing/test_*.py': another owner's tests, run the same way). C collation; a pattern that
 # matches no file is skipped.
 # Required environment, no default, when a selected file needs it (INPUTS_RULE: a file the default list above
-# matches, or one whose text names AMD_TRACKING_ROOT or INFERENCEX_E2E; checked after the globs are expanded, before
+# matches, or one that reads AMD_TRACKING_ROOT or INFERENCEX_E2E (below); checked after the globs are expanded, before
 # anything is written): AMD_TRACKING_ROOT (an amd-tracking git checkout, serving/'s ports read it and record its
 # `git rev-parse HEAD`, so a `git archive` extract fails their tests: refused, exit 2, whenever it is set) and
 # INFERENCEX_E2E (InferenceX's inferencex-e2e directory, serving/test_agentx_probe.py reads it). Globs whose files
@@ -46,14 +46,20 @@ for pattern in "${patterns[@]}"; do
     [[ -f $f ]] && files+=("$f")
   done
 done
-# INPUTS_RULE: the two inputs are required when a selected file is one of the default list's or names either
+# INPUTS_RULE: the two inputs are required when a selected file is one of the default list's or reads either
+# variable: os.environ[...], os.environ.get(...), os.getenv(...), `"VAR" in os.environ`, $VAR or ${VAR...}. A mention
+# elsewhere (a recorded call's env in a fixture string, a docstring) does not count (dsv41-mi355-dep8-token-time
+# r5-ct-trace: the campaign tools' test_probe_pair.py names AMD_TRACKING_ROOT only in recorded calls).
+INPUT_VAR='(AMD_TRACKING_ROOT|INFERENCEX_E2E)'
+INPUT_READ="environ(\.get)?[[:space:]]*[[(][[:space:]]*['\"]$INPUT_VAR['\"]|getenv[[:space:]]*\([[:space:]]*['\"]$INPUT_VAR['\"]"
+INPUT_READ+="|['\"]$INPUT_VAR['\"][[:space:]]+(not[[:space:]]+)?in[[:space:]]+(os\.)?environ|\\\$\{?$INPUT_VAR([^A-Za-z0-9_]|\$)"
 needs=
 for f in ${files[@]+"${files[@]}"}; do
   for p in "${serving_patterns[@]}"; do
     # shellcheck disable=SC2053
     [[ $f == $p ]] && { needs="$f (the serving owners' list)"; break 2; }
   done
-  grep -qE 'AMD_TRACKING_ROOT|INFERENCEX_E2E' "$f" && { needs="$f (names AMD_TRACKING_ROOT or INFERENCEX_E2E)"; break; }
+  grep -qE "$INPUT_READ" "$f" && { needs="$f (reads AMD_TRACKING_ROOT or INFERENCEX_E2E)"; break; }
 done
 if [[ -n $needs ]]; then
   : "${AMD_TRACKING_ROOT:?run_owner_tests.sh: set AMD_TRACKING_ROOT to an amd-tracking checkout (needed by $needs)}"
