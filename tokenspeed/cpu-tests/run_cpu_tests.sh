@@ -36,11 +36,13 @@
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 # A TokenSpeed file registered for GPU CI (`register_cuda_ci`) may hold cases that allocate on the device: here they
 # fail with "No CUDA GPUs are available" at every tree (test/runtime/test_device_handle.py: 11 of 109 at 4bd8be75),
+# or with "tokenspeed-kernel requires an NVIDIA CUDA, AMD ROCm, or Ascend NPU device" where a dispatch asks the
+# platform (tokenspeed-kernel/test/test_selection.py::TestGemmDispatchProfiling's two tests at every tree: r5-decgemm),
 # which is no regression. Deselect those nodes (`--deselect PATH::NODE` in CPU_TESTS_ONLY) or run the file on a GPU.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,39p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,41p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
