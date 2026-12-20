@@ -286,12 +286,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            (pooled over its pairs) the RMS of X - Y over those parts, the same set's run-to-run spread
            (gate_repeat_rms).
        batch_log.py gate --equal-work decode|mix --weights [LABEL=]R.json --compare [LABEL=]X.json [LABEL=]Y.json
-                    [--repeat ...] [--group NAME=BIN,...] [--min-rounds 100] [--median-decimals D] [--json]
+                    [--repeat ...] [--group NAME=BIN,...] [--min-rounds 100] [--median-decimals D]
+                    [--pool NAME=[LABEL=]R1.json,[LABEL=]R2.json[,...]]... [--json]
            the same comparison at equal work instead of in time bins (gate_equal_work, GATE_EQUAL_WORK_RULE): each
            run's pass medians per bin of work (decode: the decode-only kinds of e2e_decompose.py --step-kinds
            --out-json, LABEL its run; mix: itl-budget --out-json's Mix bins by summed prompt tokens), weighted by the
            --weights run's rounds per bin: per --compare pair and --group sum n_ref x (med_X - med_Y) / sum n_ref with
-           every term, and per group the --repeat pairs' weighted differences and their RMS.
+           every term, and per group the --repeat pairs' weighted differences and their RMS. --pool NAME=... is a
+           pseudo-run of repeats (per bin every member holds, the mean of their medians), usable as a --compare side,
+           with its members' pair RMS and the SE of the difference, RMS / sqrt(2) x sqrt(1 + 1/n), beside each pair.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -2701,7 +2704,13 @@ GATE_EQUAL_WORK_RULE = (
     "mix for every pair). --median-decimals D rounds each median to D decimals first, as the owners' tables print "
     "them (1: 0.1 ms), and the repeats' RMS then from their weighted differences as printed (3 decimals), so every "
     "printed figure can be recomputed from the printed ones. The repeats' RMS per group is sqrt(mean of the --repeat "
-    "pairs' squared weighted differences), the run-to-run spread to read a --compare difference against."
+    "pairs' squared weighted differences), the run-to-run spread to read a --compare difference against. "
+    "--pool NAME=R1,R2[,...] is a pseudo-run of n repeats: in each bin that every member holds at --min-rounds or "
+    "more its median is the mean of the members' medians and its rounds their sum (a bin some member holds in fewer "
+    "is left out of the pool and listed), so X - NAME weighs X against the repeats' mean (with every bin pooled, the "
+    "mean of the n differences X - R_i). Beside each --compare pair with a pool: per group the RMS of the weighted "
+    "differences of every pair of its members (as the --repeat RMS, a pair's difference has variance 2 s^2) and the "
+    "standard error of X - mean(R) as one run against the mean of n, SE = RMS / sqrt(2) x sqrt(1 + 1/n)."
 )
 
 
@@ -2739,20 +2748,48 @@ def _equal_work_key(k):
     return (int(g) if g else 0, int(c) if c else 0, k)
 
 
-def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100, decimals=None, work="decode"):
+def equal_work_pool(runs, members, min_rounds):
+    """--pool's pseudo-run (GATE_EQUAL_WORK_RULE): ({bin: (sum of rounds, mean of medians)} over the bins every member
+    holds at min_rounds or more, [(bin, [member rounds, 0 where absent])] of the bins left out)."""
+    keys = sorted({k for m in members for k in runs[m]}, key=_equal_work_key)
+    bins, left = {}, []
+    for k in keys:
+        held = [runs[m].get(k, (0, 0.0)) for m in members]
+        if all(n >= min_rounds for n, _ in held):
+            bins[k] = (sum(n for n, _ in held), sum(v for _, v in held) / len(held))
+        else:
+            left.append((k, [n for n, _ in held]))
+    return bins, left
+
+
+def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100, decimals=None, work="decode",
+                    pools=None):
     """GATE_EQUAL_WORK_RULE over runs {label: equal_work_bins}: compare and repeat [(X, Y), ...] labels, weights the
-    reference run's label, groups [(name, [bin, ...])] (default one group "all" of every weighed bin). Per --compare
-    pair and group the terms [bin, n_ref, med_X, med_Y, delta], sum n x delta, sum n and the weighted difference;
-    per group the --repeat pairs' weighted differences and their RMS. ValueError on an unknown label, no pair, or
-    min_rounds below 1."""
+    reference run's label, groups [(name, [bin, ...])] (default one group "all" of every weighed bin), pools
+    [(name, [member label, ...])] pseudo-runs of repeats (equal_work_pool). Per --compare pair and group the terms
+    [bin, n_ref, med_X, med_Y, delta], sum n x delta, sum n and the weighted difference, and with a pool in the pair
+    its members' pair RMS and the SE of the difference; per group the --repeat pairs' weighted differences and their
+    RMS. ValueError on an unknown label, no pair, or min_rounds below 1."""
     pairs = list(compare or []) + list(repeat or [])
     if not pairs:
         raise ValueError("--equal-work needs a --compare or --repeat pair")
+    if min_rounds < 1:
+        raise ValueError(f"--min-rounds {min_rounds}: expected at least 1")
+    pool_left = {}
+    if pools:
+        runs = dict(runs)
+        for name, members in pools:
+            if name in runs:
+                raise ValueError(f"--pool {name}: the name of a run already")
+            if not members or len(set(members)) != len(members):
+                raise ValueError(f"--pool {name}: needs one or more distinct members")
+            for m in members:
+                if m not in runs:
+                    raise ValueError(f"--pool {name}: no run labelled {m}")
+            runs[name], pool_left[name] = equal_work_pool(runs, members, min_rounds)
     for lab in [weights] + [x for p in pairs for x in p]:
         if lab not in runs:
             raise ValueError(f"no run labelled {lab}")
-    if min_rounds < 1:
-        raise ValueError(f"--min-rounds {min_rounds}: expected at least 1")
     first = pairs[0]
     rnd = (lambda v: round(v, decimals)) if decimals is not None else (lambda v: v)
     keys = sorted({k for lab in runs for k in runs[lab]}, key=_equal_work_key)
@@ -2779,8 +2816,27 @@ def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100,
            "groups": [{"name": n, "bins": ks, "left_out": left_out[n]} for n, ks in groups],
            "medians": {lab: {str(k): list(v) for k, v in runs[lab].items()} for lab in runs},
            "compare": [], "repeats": []}
+    pool_of = dict(pools or [])
+    if pools:
+        out["pools"] = [{"name": n, "members": list(ms), "left_out": [[k, rs] for k, rs in pool_left[n]]}
+                        for n, ms in pools]
+
+    def pool_spread(name, ks):
+        ms = pool_of[name]
+        ds = [weigh(x, y, ks) for i, x in enumerate(ms) for y in ms[i + 1:]]
+        vals = [d["weighted_ms"] if decimals is None else round(d["weighted_ms"], 3) for d in ds
+                if d["weighted_ms"] is not None]
+        rms = math.sqrt(sum(v * v for v in vals) / len(vals)) if vals else None
+        return {"pairs": [{"pair": f"{d['x']}-{d['y']}", "weighted_ms": d["weighted_ms"]} for d in ds],
+                "rms_ms": rms, "n_pairs": len(vals),
+                "se_ms": None if rms is None else rms / math.sqrt(2) * math.sqrt(1 + 1 / len(ms))}
+
     for x, y in compare or []:
-        out["compare"].append({"pair": f"{x}-{y}", "groups": {n: weigh(x, y, ks) for n, ks in groups}})
+        c = {"pair": f"{x}-{y}", "groups": {n: weigh(x, y, ks) for n, ks in groups}}
+        for name in dict.fromkeys(z for z in (x, y) if z in pool_of):
+            c.setdefault("pools", []).append({"name": name, "n": len(pool_of[name]),
+                                              "groups": {n: pool_spread(name, ks) for n, ks in groups}})
+        out["compare"].append(c)
     if repeat:
         for name, ks in groups:
             ds = [weigh(x, y, ks) for x, y in repeat]
@@ -2817,6 +2873,11 @@ def render_gate_equal_work(res, labels):
         if g["left_out"]:
             out.append(f"group {g['name']}: left out (under {res['min_rounds']} rounds in "
                        f"{', '.join(dict.fromkeys(of))}): {', '.join(map(str, g['left_out']))}")
+    for p in res.get("pools", []):
+        left = "; ".join(f"{k} ({', '.join(f'{m} {n:,}' for m, n in zip(p['members'], rs))})"
+                         for k, rs in p["left_out"])
+        out.append(f"pool {p['name']} = mean of {', '.join(p['members'])}: left out (a member under "
+                   f"{res['min_rounds']} rounds): {left or 'none'}")
 
     def line(d):
         if not d["sum_n"]:
@@ -2827,7 +2888,16 @@ def render_gate_equal_work(res, labels):
 
     for c in res["compare"]:
         for gname, d in c["groups"].items():
-            out.append(f"{d['x']} - {d['y']}, {gname} (weights {w}): {line(d)}")
+            beside = ""
+            for p in c.get("pools", []):
+                ps = p["groups"][gname]
+                if ps["rms_ms"] is None:
+                    beside += f"; pool {p['name']} of {p['n']}: no member pairs, no SE"
+                else:
+                    beside += (f"; pool {p['name']} of {p['n']}: members' pair RMS {ps['rms_ms']:.3f} ms "
+                               f"(n={ps['n_pairs']}), SE = RMS / sqrt(2) x sqrt(1 + 1/{p['n']}) = "
+                               f"**{ps['se_ms']:.3f} ms**")
+            out.append(f"{d['x']} - {d['y']}, {gname} (weights {w}): {line(d)}{beside}")
     for r in res["repeats"]:
         rms = "-" if r["rms_ms"] is None else f"{r['rms_ms']:.3f}"
         out.append(f"repeats, {r['group']} (weights {w}): " + ", ".join(
@@ -2860,9 +2930,28 @@ def gate_equal_work_main(ap, a):
                 labels.append(label)
             return label
 
-        compare = [(read(x), read(y)) for x, y in a.compare or []]
-        repeat = [(read(x), read(y)) for x, y in a.repeat or []]
-        weights = read(a.weights)
+        pools = []
+        for p in a.pool:
+            pname, sep, items = p.partition("=")
+            specs = [x.strip() for x in items.split(",") if x.strip()]
+            if not sep or not pname or not specs:
+                raise ValueError(f"--pool {p!r}: expected NAME=[LABEL=]PATH,[LABEL=]PATH,...")
+            if pname in dict(pools):
+                raise ValueError(f"--pool {pname}: named twice")
+            pools.append((pname, specs))
+        pooled = dict(pools)
+
+        def side(spec):  # a pool's name stands for its pseudo-run
+            if spec in pooled:
+                if spec not in labels:
+                    labels.append(spec)
+                return spec
+            return read(spec)
+
+        compare = [(side(x), side(y)) for x, y in a.compare or []]
+        repeat = [(side(x), side(y)) for x, y in a.repeat or []]
+        weights = side(a.weights)
+        pools = [(pname, [read(x) for x in specs]) for pname, specs in pools]
         groups = None
         if a.group:
             groups = []
@@ -2877,7 +2966,8 @@ def gate_equal_work_main(ap, a):
                     except ValueError:
                         raise ValueError(f"--group {g!r}: a Mix bin is its lower edge in summed prompt tokens") from None
                 groups.append((gname, ks))
-        res = gate_equal_work(runs, compare, repeat, weights, groups, a.min_rounds, a.median_decimals, a.equal_work)
+        res = gate_equal_work(runs, compare, repeat, weights, groups, a.min_rounds, a.median_decimals, a.equal_work,
+                              pools or None)
     except (ValueError, KeyError, TypeError) as e:
         print(f"batch_log.py gate: {e}", file=sys.stderr)
         return 2
@@ -2970,12 +3060,17 @@ def gate_main(argv):
                     help="with --equal-work: round each median to D decimals before differencing, as the owners' "
                          "tables print them (1: 0.1 ms), and take the repeats' RMS from their weighted differences as "
                          "printed (3 decimals); default unrounded")
+    ew.add_argument("--pool", action="append", default=[], metavar="NAME=[LABEL=]PATH,[LABEL=]PATH,...",
+                    help="with --equal-work: a pseudo-run NAME of repeats, usable in --compare / --repeat / --weights: "
+                         "per bin every member holds at --min-rounds or more, the mean of their medians (the others "
+                         "left out and listed); beside each --compare pair with NAME the members' pair RMS and "
+                         "SE = RMS / sqrt(2) x sqrt(1 + 1/n) (GATE_EQUAL_WORK_RULE); repeatable")
     add_engine_args(ap)
     a = ap.parse_args(argv)
     if a.equal_work:
         return gate_equal_work_main(ap, a)
-    if a.weights or a.group or a.median_decimals is not None:
-        ap.error("--weights, --group and --median-decimals go with --equal-work")
+    if a.weights or a.group or a.median_decimals is not None or a.pool:
+        ap.error("--weights, --group, --median-decimals and --pool go with --equal-work")
     if a.compare or a.repeat:
         return gate_compare_main(ap, a)
     missing = [n for n, v in (("log", a.log), ("--window", a.window)) if v is None]
@@ -3537,6 +3632,11 @@ def itl_budget_main(argv):
                          "the Mix passes' share of decode rows (cadence) and acceptance, with the cadence, edges and "
                          "gaps beside it (step_split, STEP_SPLIT_RULE); repeatable: one split per reference and "
                          "their mean (split_mean)")
+    ap.add_argument("--step-split-pool", metavar="NAME=[LABEL=]JSON,[LABEL=]JSON[,...]", action="append", default=[],
+                    help="with LOG and --timeline: this run's decode-only and Mix pass lengths at equal work against "
+                         "the mean of several other TokenSpeed runs' (their itl-budget --timeline --out-json, e.g. a "
+                         "configuration's repeats), every run's fit read at this run's x, with the references' sd and "
+                         "SE = sd sqrt(1 + 1/n) (step_split_pool, STEP_SPLIT_POOL_RULE); repeatable")
     ap.add_argument("--split-json", metavar="FILE",
                     help="--chunk-split / --step-split: the splits and their means as JSON (batch_log.py split-mean "
                          "averages such files, e.g. over hours)")
@@ -3548,6 +3648,13 @@ def itl_budget_main(argv):
         ap.error("--chunk-split LABEL=JSON needs --aiperf")
     if a.step_split and (a.log is None or not a.timeline or any("=" not in x for x in a.step_split)):
         ap.error("--step-split LABEL=JSON needs LOG and --timeline")
+    pools = []
+    for x in a.step_split_pool:
+        pname, sep, items = x.partition("=")
+        paths = [p for p in items.split(",") if p]
+        if a.log is None or not a.timeline or not sep or not pname or not paths:
+            ap.error("--step-split-pool NAME=JSON,JSON[,...] needs LOG and --timeline")
+        pools.append((pname, paths))
     hold = None
     if a.hold_replay:
         if not a.carried_view or a.hold_mix_slope is None or a.acceptance is None or a.hold_floor < 1:
@@ -3621,6 +3728,18 @@ def itl_budget_main(argv):
         ss = step_split(res["timeline"], ref[0] if isinstance(ref, list) else ref, lab)
         splits.setdefault("step_split", []).append(ss)
         text += "\n\n" + render_step_split(ss, a.name)
+    for pname, paths in pools:
+        refs = []
+        for item in paths:
+            lab, path = item.split("=", 1) if "=" in item else (os.path.basename(item).removesuffix(".json"), item)
+            with open(path) as fh:
+                refs.append((lab, json.load(fh)))
+        try:
+            sp = step_split_pool(res["timeline"], refs, pname)
+        except ValueError as e:
+            ap.error(str(e))
+        res.setdefault("step_split_pool", []).append(sp)
+        text += "\n\n" + render_step_split_pool(sp, a.name)
     if splits:
         # one --chunk-split keeps its result where it was (res["chunk_split"], a dict)
         if "chunk_split" in splits:
@@ -3946,6 +4065,69 @@ def render_step_split(ss, name=""):
             f"between Mix passes, {f(c['this_seconds_between'])} s, {f(c['this_mix_per_s'])} Mix passes a second; ref "
             f"{f(c['ref_prompt_dp_steps_per_s'])} prompt DP steps a second, {f(c['ref_dp_steps_between_prompt'], 2)} DP "
             f"steps a prompt DP step, engines' own prompt spacing {f(c['ref_engine_prompt_spacing_steps_mean'], 2)} steps"]
+    return "\n".join(out)
+
+
+STEP_SPLIT_POOL_RULE = (
+    "A TokenSpeed run's pass lengths at equal work against a pool of n other TokenSpeed runs (e.g. the pooled repeats "
+    "of a configuration), each an itl-budget --timeline --out-json: per pass kind (decode-only: ms on summed decode "
+    "rows; Mix: ms on summed prompt tokens) every run's round-level fit (step_split's) is evaluated at one common work "
+    "point, this run's row-weighted x; d = this run's fit at x minus the mean of the references' fits at x, the "
+    "references' sample sd s at x (n - 1 degrees of freedom) and SE = s x sqrt(1 + 1/n), one run against the mean of "
+    "n; d in ms per output token is d x the kind's share of decode rows (Mix s, decode-only 1 - s) / this run's "
+    "acceptance, as step_split's 'at equal work'. Unlike --step-split's mean of splits, which evaluates each pair at "
+    "its own reference's x, every reference here is read at the same x. Read the decode-only row from runs whose fit "
+    "leaves the host-gap passes out (--fit-max-ms 68) and the Mix row from runs fitted over every Mix pass "
+    "(--fit-max-ms 3000), as r5-split did; a kind whose fit is degenerate in any run has no figures.")
+
+
+def step_split_pool(tl, refs, name="pool"):
+    """STEP_SPLIT_POOL_RULE: tl a TokenSpeed --timeline result, refs [(label, itl-budget --timeline --out-json)]."""
+    this = _ts_split_side(tl)
+    sides = []
+    for lab, doc in refs:
+        doc = doc[0] if isinstance(doc, list) else doc
+        if not (isinstance(doc.get("timeline"), dict) and "reconciliation" in doc["timeline"]):
+            raise ValueError(f"--step-split-pool {name}: {lab} is not an itl-budget --timeline --out-json result")
+        sides.append((lab, _ts_split_side(doc["timeline"])))
+    rows = []
+    for kind, fit, xk, share in (("decode-only", "fd", "xr", 1 - this["s"]), ("Mix", "fm", "xt", this["s"])):
+        x = this[xk]
+        mine = _fit_at(this[fit], x)
+        at = [(lab, _fit_at(r[fit], x), r[xk]) for lab, r in sides]
+        row = {"kind": kind, "x": x, "this_ms": mine, "refs": [{"label": lab, "ms_at_x": v, "own_x": ox}
+                                                               for lab, v, ox in at]}
+        vals = [v for _, v, _ in at]
+        if mine is None or None in vals:
+            row["split"] = "no fit"
+        else:
+            n = len(vals)
+            mean = sum(vals) / n
+            sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / (n - 1)) if n > 1 else None
+            row.update(mean_ms=mean, d_ms=mine - mean, sd_ms=sd, n=n,
+                       se_ms=None if sd is None else sd * math.sqrt(1 + 1 / n),
+                       d_ms_per_token=share * (mine - mean) / this["k"])
+        rows.append(row)
+    return {"rule": STEP_SPLIT_POOL_RULE, "pool": name, "refs": [lab for lab, _ in refs], "rows": rows,
+            "x": "row-weighted" if this["xw"] and all(r["xw"] for _, r in sides) else
+                 "mean (a record without the row-weighted work)"}
+
+
+def render_step_split_pool(sp, name=""):
+    f = lambda v, d=3: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    labs = sp["refs"]
+    out = [f"## {name} pass length at equal work against pool {sp['pool']} (the mean of {len(labs)} runs' fits at "
+           f"this run's {sp['x']} x; STEP_SPLIT_POOL_RULE)", "",
+           "| pass kind | x (this run) | this | " + " | ".join(labs) + " | mean | this - mean | sd | "
+           "SE = sd sqrt(1 + 1/n) | this - mean, ms per output token |",
+           "|---" * (len(labs) + 8) + "|"]
+    for r in sp["rows"]:
+        refs = " | ".join(f(x["ms_at_x"]) for x in r["refs"])
+        if r.get("split") == "no fit":
+            out.append(f"| {r['kind']} | {r['x']:,.1f} | {f(r['this_ms'])} | {refs} | no fit | | | | |")
+            continue
+        out.append(f"| {r['kind']} | {r['x']:,.1f} | {r['this_ms']:.3f} | {refs} | {r['mean_ms']:.3f} | "
+                   f"{r['d_ms']:+.3f} | {f(r['sd_ms'])} | {f(r['se_ms'])} | {r['d_ms_per_token']:+.4f} |")
     return "\n".join(out)
 
 

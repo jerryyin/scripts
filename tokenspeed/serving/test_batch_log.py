@@ -1074,6 +1074,88 @@ def test_gate_equal_work_weighs_bin_medians_by_the_reference_runs_rounds() -> No
     assert batch_log.equal_work_bins(doc, "x", "decode") == {"dec-g8-c0k-32k": (5, 9.0)}
 
 
+def test_gate_equal_work_pool_of_repeats() -> None:
+    """--pool NAME=R1,...: (a) a pool of one run gives the --compare figures of that run, term by term; (b) with every
+    bin pooled, S - pool = the mean of S - R_i (to 1e-9); (c) a bin one member holds under --min-rounds is left out
+    of the pool and listed. By hand, S against R1, R2, R3 over k1 (S 10.0, R 10.3 / 10.1 / 10.2, weights S 100
+    rounds) and k2 (S 20.0, R 19.4 / 19.7 / 19.4, 300 rounds): the pool's medians 10.2 and 19.5, S - pool =
+    (100 x -0.2 + 300 x 0.5) / 400 = +0.325 ms; S - R_i = +0.375, +0.2, +0.4 (mean 0.325). The members' pairs
+    R1-R2 (100 x 0.2 + 300 x -0.3) / 400 = -0.175, R1-R3 +0.025, R2-R3 +0.2: RMS sqrt((0.030625 + 0.000625 + 0.04)
+    / 3) = 0.154110, SE = 0.154110 / sqrt(2) x sqrt(4/3) = 0.125831 ms. (d): without --pool no "pools" key."""
+    runs = {"S": {"k1": (100, 10.0), "k2": (300, 20.0), "k3": (200, 30.0)},
+            "R1": {"k1": (110, 10.3), "k2": (310, 19.4), "k3": (210, 30.5)},
+            "R2": {"k1": (120, 10.1), "k2": (320, 19.7), "k3": (99, 30.1)},
+            "R3": {"k1": (130, 10.2), "k2": (330, 19.4), "k3": (230, 30.2)}}
+    # (a) a pool of one
+    one = batch_log.gate_equal_work(runs, [("S", "P")], None, "S", pools=[("P", ["R1"])])
+    ref = batch_log.gate_equal_work(runs, [("S", "R1")], None, "S")
+    assert "pools" not in ref and one["weighed_bins"] == ref["weighed_bins"] == ["k1", "k2", "k3"]
+    g1, g0 = one["compare"][0]["groups"]["all"], ref["compare"][0]["groups"]["all"]
+    assert [(t["bin"], t["n_ref"], t["y_ms"], t["delta_ms"]) for t in g1["terms"]] == \
+        [(t["bin"], t["n_ref"], t["y_ms"], t["delta_ms"]) for t in g0["terms"]]
+    assert g1["weighted_ms"] == g0["weighted_ms"]
+    pp = one["compare"][0]["pools"][0]
+    assert (pp["name"], pp["n"], pp["groups"]["all"]["rms_ms"], pp["groups"]["all"]["se_ms"]) == ("P", 1, None, None)
+    # (b) every bin pooled (k1, k2 only, where all three hold 100 rounds or more)
+    two = {k: {b: v for b, v in r.items() if b != "k3"} for k, r in runs.items()}
+    res = batch_log.gate_equal_work(two, [("S", "REP")], None, "S", pools=[("REP", ["R1", "R2", "R3"])])
+    d = res["compare"][0]["groups"]["all"]
+    assert abs(d["weighted_ms"] - 0.325) < 1e-12
+    assert [round(t["y_ms"], 9) for t in d["terms"]] == [10.2, 19.5]
+    each = [batch_log.gate_equal_work(two, [("S", r)], None, "S")["compare"][0]["groups"]["all"]["weighted_ms"]
+            for r in ("R1", "R2", "R3")]
+    assert [round(x, 9) for x in each] == [0.375, 0.2, 0.4] and abs(d["weighted_ms"] - sum(each) / 3) < 1e-9
+    ps = res["compare"][0]["pools"][0]["groups"]["all"]
+    assert [round(p["weighted_ms"], 9) for p in ps["pairs"]] == [-0.175, 0.025, 0.2] and ps["n_pairs"] == 3
+    assert abs(ps["rms_ms"] - 0.154110) < 1e-6 and abs(ps["se_ms"] - 0.125831) < 1e-6
+    assert res["pools"] == [{"name": "REP", "members": ["R1", "R2", "R3"], "left_out": []}]
+    # (c) k3: R2 holds 99 rounds, so the pool leaves it out and lists it; S - REP weighs k1, k2 as in (b)
+    res = batch_log.gate_equal_work(runs, [("S", "REP")], None, "S", pools=[("REP", ["R1", "R2", "R3"])])
+    assert res["weighed_bins"] == ["k1", "k2"] and "k3" not in res["medians"]["REP"]
+    assert res["pools"][0]["left_out"] == [["k3", [210, 99, 230]]]
+    assert abs(res["compare"][0]["groups"]["all"]["weighted_ms"] - 0.325) < 1e-12
+    text = batch_log.render_gate_equal_work(res, ["S", "REP", "R1", "R2", "R3"])
+    assert "pool REP = mean of R1, R2, R3: left out (a member under 100 rounds): k3 (R1 210, R2 99, R3 230)" in text
+    assert ("S - REP, all (weights S): (100 x (-0.200) + 300 x (+0.500)) / 400 = 130.0 / 400 = **+0.325 ms a "
+            "decode-only pass**; pool REP of 3: members' pair RMS 0.154 ms (n=3), SE = RMS / sqrt(2) x sqrt(1 + 1/3) "
+            "= **0.126 ms**") in text
+    assert "| k1 | 10.000 (100) | 10.200 (360) | 10.300 (110) | 10.100 (120) | 10.200 (130) |" in text
+    for bad, msg in (([("REP", ["R1", "R9"])], "no run labelled R9"), ([("S", ["R1"])], "the name of a run already"),
+                     ([("REP", ["R1", "R1"])], "distinct members")):
+        try:
+            batch_log.gate_equal_work(runs, [("S", "REP")], None, "S", pools=bad)
+        except ValueError as e:
+            assert msg in str(e)
+        else:
+            raise AssertionError(f"--pool {bad}: no ValueError")
+
+
+def test_gate_equal_work_pool_on_the_command_line(tmp_path) -> None:
+    """gate --equal-work decode --pool REP=r1=F,r2=F --compare s=F REP: the pool's name is a --compare side, its
+    members are read as [LABEL=]PATH; the output without --pool is byte-identical to before; --pool without
+    --equal-work exits 2."""
+    kinds = lambda meds: {"class": "decode", "rounds": 500, "step_ms": {"median": meds}}  # noqa: E731
+    doc = {"labels": ["s", "r1", "r2"], "runs": [{"kinds": {"dec-g8-c0k-32k": kinds(10.0)}},
+                                                  {"kinds": {"dec-g8-c0k-32k": kinds(10.4)}},
+                                                  {"kinds": {"dec-g8-c0k-32k": kinds(10.0)}}]}
+    f = tmp_path / "kinds.json"
+    f.write_text(json.dumps(doc))
+    bl = [sys.executable, str(HERE / "batch_log.py"), "gate", "--equal-work", "decode", "--weights", f"s={f}"]
+    out = subprocess.run(bl + ["--compare", f"s={f}", "REP", "--pool", f"REP=r1={f},r2={f}"], capture_output=True,
+                         text=True, check=True).stdout
+    assert "| decode-only kind | s | REP | r1 | r2 |" in out
+    assert ("s - REP, all (weights s): (500 x (-0.200)) / 500 = -100.0 / 500 = **-0.200 ms a decode-only pass**; "
+            "pool REP of 2: members' pair RMS 0.400 ms (n=1), SE = RMS / sqrt(2) x sqrt(1 + 1/2) = **0.346 ms**") in out
+    plain = subprocess.run(bl + ["--compare", f"s={f}", f"r1={f}"], capture_output=True, text=True, check=True).stdout
+    assert plain == ("## gate equal-work decode: pass medians ms (rounds), weights s; bins where s, r1 hold at least "
+                     "100 rounds\n| decode-only kind | s | r1 |\n|---|---|---|\n| dec-g8-c0k-32k | 10.000 (500) | "
+                     "10.400 (500) |\ns - r1, all (weights s): (500 x (-0.400)) / 500 = -200.0 / 500 = **-0.400 ms a "
+                     "decode-only pass**\n")
+    bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "gate", "--pool", f"REP=r1={f}"],
+                         capture_output=True, text=True)
+    assert bad.returncode == 2 and "--pool go with --equal-work" in bad.stderr
+
+
 def test_gate_equal_work_reproduces_r5_pairs_figures_on_its_kept_points() -> None:
     """gate --equal-work on fixtures/equal-work (README: e2e_decompose.py --step-kinds --out-json and itl-budget
     --out-json of the kept points r5-pair-a, r5-pair-b, r5-gate-c, r3-night-b/-h1/-h2 over their 2,400-s profiles,
@@ -2405,6 +2487,64 @@ def test_step_split_against_another_tokenspeed_run() -> None:
         # the fixture's decode-only passes all carry 20 rows: no decode-only fit, so that term stays unsplit
         assert sp["terms"][0]["split"] == "no fit" and "equal_work_ms_per_token" not in sp["terms"][0]
         assert abs(sp["terms"][1]["equal_work_ms_a_pass"]) < 1e-9
+
+
+def test_step_split_pool_reads_every_reference_at_this_runs_work() -> None:
+    """step_split_pool (STEP_SPLIT_POOL_RULE) by hand: this run s 0.1, acceptance 3.5, decode-only fit 20 + 0.02 x at
+    x 1,000 rows = 40.0 ms; three references' fits at that x (their own x 900 rows, not used): 19 + 0.02 x = 39.0,
+    19.5 + 0.0205 x = 40.0, 18.6 + 0.021 x = 39.6; mean 39.533333, d +0.466667, sd sqrt(0.506667 / 2) = 0.503322,
+    SE = sd sqrt(4/3) = 0.581187, d per output token 0.9 x 0.466667 / 3.5 = 0.12. Mix at 200,000 prompt tokens: this
+    300 + 0.0015 x = 600, references 590, 590, 600 (290 + 0.0015 x, 310 + 0.0014 x, 280 + 0.0016 x): mean 593.333333,
+    d +6.666667, sd 5.773503, SE 6.666667, per token 0.1 x 6.666667 / 3.5 = 0.190476. The CLI's --step-split-pool on
+    the itl-budget fixture against itself twice: d 0, sd 0; a reference that is no --timeline result is refused."""
+    def tl(fd, fm, xr, xt, s=0.1, k=3.5):
+        rows_m, n_m = 1000.0, 10
+        return {"reconciliation": {"acceptance": k, "decode_rows_summed": rows_m / s,
+                                   "parts_ms_per_token": {"mix": s * 600.0 / k, "decode-only": (1 - s) * 40.0 / k},
+                                   "rows_per_round": {"mix": rows_m / n_m}, "predicted_pooled_ms_per_token": 27.0},
+                "summary": {"kinds": {"mix": {"n": n_m, "per_s": 1.0}},
+                            "fits": {"decode_by_sum_rows": fd, "extend_by_sum_tokens": fm},
+                            "carried": {"decode-only": {"decode_rows_sum": {"mean": xr}, "decode_rows_sum_row_weighted": xr},
+                                        "mix": {"prompt_tokens_sum": {"mean": xt}, "prompt_tokens_sum_row_weighted": xt}}}}
+    this = tl({"a": 20.0, "b": 0.02}, {"a": 300.0, "b": 0.0015}, 1000.0, 200000.0)
+    refs = [(lab, {"timeline": tl({"a": a, "b": b}, {"a": ma, "b": mb}, 900.0, 180000.0)})
+            for lab, a, b, ma, mb in (("r1", 19.0, 0.02, 290.0, 0.0015), ("r2", 19.5, 0.0205, 310.0, 0.0014),
+                                      ("r3", 18.6, 0.021, 280.0, 0.0016))]
+    sp = batch_log.step_split_pool(this, refs, "REP")
+    dec, mix = sp["rows"]
+    assert (dec["kind"], dec["x"], dec["n"], sp["x"]) == ("decode-only", 1000.0, 3, "row-weighted")
+    assert [round(r["ms_at_x"], 9) for r in dec["refs"]] == [39.0, 40.0, 39.6] and abs(dec["this_ms"] - 40.0) < 1e-9
+    assert abs(dec["mean_ms"] - 39.533333) < 1e-6 and abs(dec["d_ms"] - 0.466667) < 1e-6
+    assert abs(dec["sd_ms"] - 0.503322) < 1e-6 and abs(dec["se_ms"] - 0.581187) < 1e-6
+    assert abs(dec["d_ms_per_token"] - 0.12) < 1e-9
+    assert [round(r["ms_at_x"], 9) for r in mix["refs"]] == [590.0, 590.0, 600.0]
+    assert abs(mix["d_ms"] - 6.666667) < 1e-6 and abs(mix["sd_ms"] - 5.773503) < 1e-6
+    assert abs(mix["se_ms"] - 6.666667) < 1e-6 and abs(mix["d_ms_per_token"] - 0.190476) < 1e-6
+    text = batch_log.render_step_split_pool(sp, "x")
+    assert "| decode-only | 1,000.0 | 40.000 | 39.000 | 40.000 | 39.600 | 39.533 | +0.467 | 0.503 | 0.581 | +0.1200 |" in text
+    try:
+        batch_log.step_split_pool(this, [("v", {"dp_steps": {}})], "REP")
+    except ValueError as e:
+        assert "v is not an itl-budget --timeline --out-json result" in str(e)
+    else:
+        raise AssertionError("a vLLM reference was taken")
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        bl = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{T},{t[18]}",
+              "--aiperf", str(export), "--acceptance", "3.5", "--timeline"]
+        rj = Path(d) / "ref.json"
+        subprocess.run(bl + ["--out-json", str(rj)], capture_output=True, text=True, check=True)
+        oj = Path(d) / "out.json"
+        out = subprocess.run(bl + ["--step-split-pool", f"P=a={rj},b={rj}", "--name", "x", "--out-json", str(oj)],
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        assert "## x pass length at equal work against pool P (the mean of 2 runs' fits" in out.stdout
+        mixrow = json.loads(oj.read_text())["step_split_pool"][0]["rows"][1]
+        assert mixrow["kind"] == "Mix" and abs(mixrow["d_ms"]) < 1e-9 and abs(mixrow["sd_ms"]) < 1e-9
+        assert json.loads(oj.read_text())["step_split_pool"][0]["rows"][0]["split"] == "no fit"  # 20 rows each
+        bad = subprocess.run(bl[:3] + ["--window", f"{T},{t[18]}", "--step-split-pool", f"P={rj}"],
+                             capture_output=True, text=True)
+        assert bad.returncode == 2 and "needs LOG and --timeline" in bad.stderr
 
 
 STEP_SPLIT = HERE / "fixtures" / "step-split"
