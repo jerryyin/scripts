@@ -3,7 +3,8 @@
 by answer length, with the session rule (requests per second from request time and the client's pauses).
 
   request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [--group A,B[,C...]]...
-                   [--effect A1,A2[,...]:B1,B2[,...]]... [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
+                   [--effect A1,A2[,...]:B1[,B2,...]]... [--window [LABEL=]START,END]...
+                   [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
 result/aiperf_artifacts/profile_export.jsonl), or a kept point's directory (its aiperf/profile_export.jsonl, else
@@ -44,13 +45,23 @@ metric (GROUP_METRICS: PAIR_METRICS and, from a kept point's aggregate, P90 inte
 input's value and their mean, sample sd, min, max, range, sd / mean and range / mean (GROUP_RULE). The --json record
 carries the aggregate's ttft_p50_s, ttft_p90_s and intvty_p90 per point input, and the tables as "groups".
 
---effect A1,A2[,...]:B1,B2[,...] (two groups of input labels, each of two or more, repeatable; e.g. hours without and
-with a server option) prints after the groups, per metric (GROUP_METRICS), the effect of B against A (EFFECT_RULE):
-each group's mean and sample sd, the difference of means B - A and (B - A) / mean(A), the pooled within-group sd
-s_p (one hour's sd, from both groups, nA + nB - 2 degrees of freedom), the standard error of the difference
-s_p sqrt(1/nA + 1/nB), the difference in standard errors (t) and the degrees of freedom; and for pooled decode ms
-per token the relative one-hour spread s = s_p / mean(A) with the hours per side that resolve each d of --resolve,
-(s/d)^2 and 8 (s/d)^2 (SPREAD_RULE's convention). --json carries them as "effects".
+--effect A1,A2[,...]:B1[,B2,...] (two groups of input labels, A of two or more, B of one or more, repeatable; e.g.
+hours without and with a server option, or a configuration's pooled repeats and one side) prints after the groups,
+per metric (GROUP_METRICS), the effect of B against A (EFFECT_RULE): each group's mean and sample sd (B's "-" when
+it is one input), the difference of means B - A and (B - A) / mean(A), the pooled within-group sd s_p (one hour's
+sd, from both groups, nA + nB - 2 degrees of freedom; with one B input, A's sd alone, nA - 1 degrees of freedom), the
+standard error of the difference s_p sqrt(1/nA + 1/nB) (one B: s_p sqrt(1/nA + 1)), the difference in standard
+errors (t) and the degrees of freedom; and for pooled decode ms per token the relative one-hour spread
+s = s_p / mean(A) with the hours per side that resolve each d of --resolve, (s/d)^2 and 8 (s/d)^2 (SPREAD_RULE's
+convention). --json carries them as "effects".
+
+--window [LABEL=]START,END (UTC, ISO 8601 with or without a Z, e.g. a probe window line of a point's windows-*.txt;
+repeatable: LABEL= for one input, without it for every input that has none of its own) keeps an input's profiling
+requests that END inside [START, END] (WINDOW_RULE), so an hour's first 2,400 s of profile reads as a probe-length
+repeat. Every figure is then over those requests (the span from their first start to their last end), and a kept
+point's aggregate figures (total and output tok/s/GPU, P90 interactivity, TTFT p50 and p90) are recomputed over them
+by InferenceX's formulas with the aggregate's num_gpus, in place of the whole profile's. The --json record carries
+the window and the requests it left out.
 """
 import math
 import argparse
@@ -167,6 +178,75 @@ PAIR_METRICS = (("total tok/s/GPU", "total_tput_per_gpu"), ("output tok/s/GPU", 
                 ("requests/s", "requests_per_s"))
 
 
+WINDOW_RULE = ("--window START,END keeps an input's profiling requests (not cancelled, not failed) whose request end "
+               "lies in [START, END] (UTC); every figure is then over the kept requests, the span from their first "
+               "start to their last end, so a window that starts at the profile's start (a probe-length cut of an "
+               "hour) reads as that probe; one that starts later also counts the requests carried into it over a span "
+               "reaching back to their starts. A point's aggregate figures are recomputed over the kept requests by "
+               "InferenceX's formulas (infx/results/agentic request_metrics: total and output tok/s = token sums / "
+               "span, per GPU over the aggregate's num_gpus; TTFT p50, p90 and the P90 interactivity 1 / p90 of the "
+               "inter-token latency, linearly interpolated percentiles of the values above 0)")
+
+
+def utc_ns(text):
+    """Nanoseconds since the epoch of a UTC ISO 8601 time (a trailing Z, an offset, or none: UTC)."""
+    from datetime import datetime, timezone
+    t = text.strip()
+    if t.endswith("Z"):
+        t = t[:-1] + "+00:00"
+    dt = datetime.fromisoformat(t)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    td = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return ((td.days * 86400 + td.seconds) * 10**6 + td.microseconds) * 1000
+
+
+def parse_window(arg):
+    """(label or None, start text, end text, start ns, end ns) of a --window [LABEL=]START,END."""
+    label, sep, span = arg.rpartition("=")
+    if not sep:
+        label, span = None, arg
+    a, comma, b = span.partition(",")
+    if not comma:
+        raise ValueError(f"--window {arg}: takes [LABEL=]START,END")
+    try:
+        s0, s1 = utc_ns(a), utc_ns(b)
+    except ValueError:
+        raise ValueError(f"--window {arg}: START and END are UTC ISO 8601 times") from None
+    if s1 <= s0:
+        raise ValueError(f"--window {arg}: END is not after START")
+    return label or None, a.strip(), b.strip(), s0, s1
+
+
+def _percentile(values, p):
+    """InferenceX's percentile (infx/results/agentic/common.py): linear interpolation, 0.0 when empty."""
+    if not values:
+        return 0.0
+    v = sorted(values)
+    k = (len(v) - 1) * (p / 100)
+    f = int(k)
+    if f + 1 >= len(v):
+        return v[f]
+    return v[f] + (k - f) * (v[f + 1] - v[f])
+
+
+def window_aggregate(rows, num_gpus):
+    """The aggregate's figures that --json and the tables read, by InferenceX's formulas over rows (WINDOW_RULE)."""
+    out = {}
+    span = (max(r["end"] for r in rows) - min(r["start"] for r in rows)) / 1e9
+    if num_gpus and span > 0:
+        tin = sum(int(r["isl"]) for r in rows if r["isl"] is not None)
+        tout = sum(int(r["osl"]) for r in rows if r["osl"] is not None)
+        out.update(total_tput_per_gpu=(tin + tout) / span / num_gpus, output_tput_per_gpu=tout / span / num_gpus)
+    pos = lambda k: [r[k] / 1e3 for r in rows if r[k] is not None and math.isfinite(r[k]) and r[k] > 0]  # noqa: E731
+    ttft, itl = pos("ttft"), pos("itl")
+    if ttft:
+        out.update(ttft_p50_s=_percentile(ttft, 50), ttft_p90_s=_percentile(ttft, 90))
+    if itl and _percentile(itl, 90) > 0:
+        out["intvty_p90"] = 1.0 / _percentile(itl, 90)
+    return out
+
+
 def point_files(path):
     """(profile export, InferenceX aggregate or None) of a kept point's directory."""
     from pathlib import Path
@@ -242,6 +322,8 @@ def group_stats(recs, groups):
 EFFECT_RULE = ("per metric: mean and sample sd of group A and of group B; effect = mean(B) - mean(A), relative to "
                "mean(A); pooled within-group sd s_p = sqrt(((nA - 1) sdA^2 + (nB - 1) sdB^2) / (nA + nB - 2)), one "
                "hour's sd with nA + nB - 2 degrees of freedom; standard error of the effect s_p sqrt(1/nA + 1/nB); "
+               "with one B input (one side against A's pooled repeats, nA >= 2) s_p = sdA with nA - 1 degrees of "
+               "freedom and the standard error s_p sqrt(1/nA + 1); "
                "t = effect / standard error; for pooled decode ms per token s = s_p / mean(A) and the hours per side "
                "that resolve d, (s/d)^2 and 8 (s/d)^2")
 
@@ -260,10 +342,16 @@ def effects(recs, contrasts, resolve):
             if any(v is None for v in va + vb):
                 continue
             ma, mb = st.mean(va), st.mean(vb)
-            sa, sb = st.stdev(va), st.stdev(vb)
-            df = len(va) + len(vb) - 2
-            sp = math.sqrt(((len(va) - 1) * sa * sa + (len(vb) - 1) * sb * sb) / df)
-            se = sp * math.sqrt(1 / len(va) + 1 / len(vb))
+            if len(vb) == 1:  # one side against A's repeats: A's sd alone, nA - 1 degrees of freedom
+                sa, sb = st.stdev(va), None
+                df = len(va) - 1
+                sp = sa
+                se = sp * math.sqrt(1 / len(va) + 1)
+            else:
+                sa, sb = st.stdev(va), st.stdev(vb)
+                df = len(va) + len(vb) - 2
+                sp = math.sqrt(((len(va) - 1) * sa * sa + (len(vb) - 1) * sb * sb) / df)
+                se = sp * math.sqrt(1 / len(va) + 1 / len(vb))
             rows.append({"metric": name, "a": va, "b": vb, "mean_a": ma, "mean_b": mb, "sd_a": sa, "sd_b": sb,
                          "effect": mb - ma, "effect_rel": (mb - ma) / ma if ma else None, "sd_pooled": sp,
                          "se": se, "se_rel": se / ma if ma else None, "t": (mb - ma) / se if se else None, "df": df})
@@ -284,7 +372,8 @@ def render_effects(out):
                   "|---|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in e["rows"]:
             rel = lambda x: "-" if x is None else f"{100 * x:+.3f} %"  # noqa: E731
-            lines.append(f"| {r['metric']} | {r['mean_a']:.4f} | {r['sd_a']:.4f} | {r['mean_b']:.4f} | {r['sd_b']:.4f} | "
+            sdb = "-" if r["sd_b"] is None else f"{r['sd_b']:.4f}"
+            lines.append(f"| {r['metric']} | {r['mean_a']:.4f} | {r['sd_a']:.4f} | {r['mean_b']:.4f} | {sdb} | "
                          f"{r['effect']:+.4f} | {rel(r['effect_rel'])} | {r['sd_pooled']:.4f} | {r['se']:.4f} | "
                          f"{rel(r['se_rel'])} | {f(r['t'])} | {r['df']} |")
         sp = e["spread"]
@@ -340,20 +429,51 @@ def main(argv=None):
     ap.add_argument("--resolve", default="1,2,5", help="differences d in percent for the hours per side")
     ap.add_argument("--group", action="append", default=[], metavar="A,B[,C...]",
                     help="input labels whose spread per metric to tabulate (GROUP_RULE; repeatable)")
-    ap.add_argument("--effect", action="append", default=[], metavar="A1,A2[,...]:B1,B2[,...]",
-                    help="two groups of input labels: the effect of B against A per metric (EFFECT_RULE; repeatable)")
+    ap.add_argument("--effect", action="append", default=[], metavar="A1,A2[,...]:B1[,B2,...]",
+                    help="two groups of input labels, A of two or more and B of one or more: the effect of B against "
+                         "A per metric (EFFECT_RULE; one B: s_p = sd of A, nA - 1 degrees of freedom; repeatable)")
+    ap.add_argument("--window", action="append", default=[], metavar="[LABEL=]START,END",
+                    help="keep the profiling requests that END inside [START, END] (UTC ISO 8601, e.g. a window line "
+                         "of a point's windows-*.txt; WINDOW_RULE): LABEL= for that input, without it for every input "
+                         "without its own; a point's aggregate figures are recomputed over the kept requests")
     a = ap.parse_args(argv)
     quiet = a.json == "-"
+    windows = {}
+    for w in a.window:
+        try:
+            win = parse_window(w)
+        except ValueError as e:
+            ap.error(str(e))
+        if win[0] in windows:
+            ap.error(f"--window {w}: a second window for {win[0] or 'every input'}")
+        windows[win[0]] = win
+    labels = [parse_input(x)[0] for x in a.inputs]
+    for lab in windows:
+        if lab is not None and lab not in labels:
+            ap.error(f"--window {lab}=...: no input labelled {lab}")
     recs = []
     for arg in a.inputs:
         label, path = parse_input(arg)
         agg = None
         if os.path.isdir(path):
             path, agg = point_files(path)
-        rec = summarize(label, load(path), out=(lambda s: None) if quiet else print)
+        rows = load(path)
+        win = windows.get(label) or windows.get(None)
+        if win:
+            n_all = len(rows)
+            rows = [r for r in rows if win[3] <= r["end"] <= win[4]]
+            if not rows:
+                raise SystemExit(f"request_times.py: --window {win[1]},{win[2]}: no request of {label} ends inside it")
+        say = (lambda s: None) if quiet else print
+        rec = summarize(label, rows, out=say)
         rec["path"] = path
+        if win:
+            say(f"   window {win[1]},{win[2]} (WINDOW_RULE): {len(rows)} of {n_all} profiling requests end inside it")
+            rec["window"] = {"start": win[1], "end": win[2], "rule": WINDOW_RULE, "requests": len(rows),
+                             "left_out": n_all - len(rows)}
         if agg:
-            rm = json.load(open(agg))["request_metrics"]
+            doc_ = json.load(open(agg))
+            rm = doc_["request_metrics"]
             pg = rm["throughput"]["per_gpu"]
             rec.update(aggregate=agg, total_tput_per_gpu=pg["total_tput_tps"], output_tput_per_gpu=pg["output_tput_tps"])
             lat_ = rm.get("latency") or {}
@@ -362,6 +482,11 @@ def main(argv=None):
                 v = (lat_.get(m) or {}).get(q)
                 if v is not None:
                     rec[k] = v
+            if win:  # the whole profile's figures do not describe the window: recompute them over its requests
+                for k in ("total_tput_per_gpu", "output_tput_per_gpu", "ttft_p50_s", "ttft_p90_s", "intvty_p90"):
+                    rec.pop(k, None)
+                rec.update(window_aggregate(rows, doc_.get("num_gpus")))
+                rec["aggregate_over"] = "window"
         recs.append(rec)
     pairs = [tuple(p.split(",", 1)) for p in a.pair]
     if any(len(p) != 2 for p in pairs):
@@ -373,8 +498,8 @@ def main(argv=None):
     for e in a.effect:
         ga, sep, gb = e.partition(":")
         ga, gb = tuple(x for x in ga.split(",") if x), tuple(x for x in gb.split(",") if x)
-        if not sep or len(ga) < 2 or len(gb) < 2:
-            ap.error(f"--effect {e}: takes A1,A2[,...]:B1,B2[,...], two or more labels a side")
+        if not sep or len(ga) < 2 or len(gb) < 1:
+            ap.error(f"--effect {e}: takes A1,A2[,...]:B1[,B2,...], two or more labels in A and one or more in B")
         contrasts.append((ga, gb))
     resolve = [float(x) for x in a.resolve.split(",")]
     pair_out, spread = pairs_and_spread(recs, pairs, resolve)
