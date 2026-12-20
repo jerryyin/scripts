@@ -43,6 +43,10 @@
 # for a namespace package), and writes that line (or `imports: failed rc=N: <last output>`) as the file's log's
 # first line and at the end of its results.txt line after " | ", recording which TokenSpeed tree the tests
 # imported (pytest's capture hides PYTHONVERBOSE). Readers split it on spaces: three paths after `imports:`.
+# TREE_RULE: <tokenspeed-worktree> is only pytest's directory; the packages are whatever python3 imports, the installed
+# build unless PYTHONPATH puts the worktree's python directories first (r2-ts-dense's lease 5 tested the installed
+# baseline, its new tests failing against code without the change). When the imported tokenspeed is not below the
+# worktree, a line on stderr names the file, the imported path and the PYTHONPATH that tests the worktree.
 # --select EXPR: run (or collect) only the tests pytest's `-k EXPR` selects, in every mode.
 # TESTS_JOB_WRAP="CMD [ARG...]" (space-separated words, never globbed) runs each file's pytest (or torchrun) as
 # CMD ARG... <the run>, e.g. a kernel tracer's wrapper (profiling/prof.sh trace, whose rocprofv3 then traces every
@@ -112,6 +116,7 @@ done
 HIP_VISIBLE_DEVICES=$(IFS=,; echo "${leased[*]:0:need}")
 export HIP_VISIBLE_DEVICES
 logd=$1; ts=$2; shift 2
+tsroot=$(cd "$ts" 2>/dev/null && pwd -P) || tsroot=$ts
 # SOAK_REPORT_RULE (header): a graph soak's selection keeps its passing output by default, and its lines as they print
 soak_capture=()
 if [ -z "${TESTS_JOB_REPORT_CHARS:-}" ] && [ "$collect" = 0 ]; then
@@ -279,6 +284,11 @@ for f in "$@"; do
     imports="imports: failed rc=$irc: $(last_line < "$log.imports")"
   fi
   rm -f "$log.imports"; echo "$imports" >> "$log"
+  read -r _ tsfile _ <<<"$imports"  # TREE_RULE (header): which tree the tests import, said on stderr when not <ts>'s
+  case $tsfile in
+    failed|"$tsroot"/*) ;;
+    *) echo "tests-job.sh: $f imports tokenspeed from $tsfile, not from $ts (TREE_RULE: put $tsroot/python:$tsroot/tokenspeed-kernel/python:$tsroot/tokenspeed-kernel-amd/python first on PYTHONPATH to test this worktree)" >&2;;
+  esac
   if [ "$np" -gt 0 ] && [ "$collect" = 0 ] && [ -n "$master_port" ]; then
     echo "rendezvous: static 127.0.0.1:$master_port" >> "$log"
   elif [ "$np" -gt 0 ] && [ "$collect" = 0 ]; then

@@ -70,8 +70,10 @@ unset HIP_VISIBLE_DEVICES  # cases 1-7 run as under the default all-eight lease
 
 # 1. single-process mode: GPU 0, python3 -m pytest from tokenspeed-kernel, one line per file; a failed file
 #    makes the script exit 1 even when a later file passes, and all passing exits 0
-rc=0; "$here/tests-job.sh" "$t/a" "$t/ts" test/test_one.py test/fail_two.py || rc=$?
+rc=0; "$here/tests-job.sh" "$t/a" "$t/ts" test/test_one.py test/fail_two.py 2> "$t/a.err" || rc=$?
 [ "$rc" -eq 1 ] || fail "a failed file exit $rc, expected 1"
+# TREE_RULE: the fake imports /fake/ts/..., not $t/ts: said on stderr for each file, the results lines unchanged
+[ "$(grep -c "imports tokenspeed from /fake/ts/tokenspeed/__init__.py, not from $t/ts (TREE_RULE: put " "$t/a.err")" -eq 2 ] || fail "tree warning: $(cat "$t/a.err")"
 rc=0; "$here/tests-job.sh" "$t/a1" "$t/ts" test/fail_two.py test/test_one.py >/dev/null || rc=$?
 [ "$rc" -eq 1 ] || fail "a failed first file exit $rc, expected 1"
 [ "$(wc -l < "$t/a1/results.txt")" -eq 2 ] || fail "a failed file stopped the run: $(cat "$t/a1/results.txt")"
