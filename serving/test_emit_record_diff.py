@@ -173,6 +173,31 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(plain.returncode, 1)  # server_env differs; the variant id itself decides nothing
             self.assertNotIn("== env", plain.stdout)
 
+    def test_path_masks_apply_to_env_files_and_the_effective_env(self) -> None:
+        """r5-ct-gate16: two emissions into different workspaces read 'argv changes: none' under --mask-path, yet
+        --effective-env listed HF_HOME, HOME and the cache variables as changed with their unmasked paths."""
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+
+            def rec(stem, out):
+                path = d / f"{stem}.emit.json"
+                path.write_text(json.dumps({
+                    "recipe_argv": {"argv": ["ts", "serve", "--log-dir", f"{out}/log"], "env": {}},
+                    "server_env": {"MODEL_PATH": "/m", "HF_HOME": f"{out}/hf"}, "clients": [{"name": "smoke"}]}))
+                (d / f"{stem}.env").write_text(f"HOME={out}/home\nXDG_CACHE_HOME={out}/xdg\nTOKENSPEED_X=1\n")
+                return str(path)
+
+            a, b = rec("a", "/w/OUT/g14"), rec("b", "/w/OUT/g16")
+            masks = ["--mask-path", "/w/OUT/g14=<OUT>", "--mask-path", "/w/OUT/g16=<OUT>"]
+            for flag in ("--effective-env", "--env-beside"):
+                done = run(a, b, flag, *masks)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            done = run(a, b, "--env", str(d / "a.env"), str(d / "b.env"), "--mask-re", "/w/OUT/g1[46]=<OUT>", "--json")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertTrue(json.loads(done.stdout)["env_files"][0]["same"])
+            unmasked = json.loads(run(a, b, "--effective-env", "--json").stdout)["records"][b]["effective_env"]
+            self.assertEqual(sorted(unmasked["changed"]), ["HF_HOME", "HOME", "XDG_CACHE_HOME"])
+
 
 if __name__ == "__main__":
     unittest.main()

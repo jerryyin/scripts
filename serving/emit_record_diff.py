@@ -131,9 +131,11 @@ def compare(ref: dict, other: dict) -> dict:
             "same": not words and not names}
 
 
-def source_env(path: str, masks: list[str], mask_values: dict | None = None) -> dict:
+def source_env(path: str, masks: list[str], mask_values: dict | None = None,
+               paths: list[tuple[re.Pattern, str]] = ()) -> dict:
     """ENV_FILE_RULE: the variables PATH leaves after `set -a; . PATH` in a clean shell, masked: each VAR of masks
-    whose value (the file's own, else mask_values[VAR]) is non-empty is replaced by <VAR> in every value."""
+    whose value (the file's own, else mask_values[VAR]) is non-empty is replaced by <VAR> in every value, then each
+    --mask-path / --mask-re mask is applied to every value, as load() does for argv and server_env."""
     if not os.path.isfile(path):
         raise ValueError(f"{path}: no env file")
     done = subprocess.run(["env", "-i", f"PATH={CLEAN_PATH}", "bash", "--noprofile", "--norc", "-c",
@@ -154,7 +156,7 @@ def source_env(path: str, masks: list[str], mask_values: dict | None = None) -> 
         value = env.get(var) or (mask_values or {}).get(var)
         if value:
             env = {k: v.replace(value, f"<{var}>") for k, v in env.items()}
-    return env
+    return {k: masked(v, paths) for k, v in env.items()} if paths else env
 
 
 def compare_env(ref_path: str, ref: dict, rec_path: str, rec: dict) -> dict:
@@ -165,7 +167,7 @@ def compare_env(ref_path: str, ref: dict, rec_path: str, rec: dict) -> dict:
             "same": not (added or removed or changed)}
 
 
-def effective_env(env_file: dict, rec: dict, masks: list[str]) -> dict:
+def effective_env(env_file: dict, rec: dict, masks: list[str], paths: list[tuple[re.Pattern, str]] = ()) -> dict:
     """EFFECTIVE_ENV_RULE over a sourced (masked) env file and a loaded record, masked as source_env masks."""
     env = {**env_file, **{k: v for k, v in rec["raw_server_env"].items() if isinstance(v, str)}}
     for k, v in rec["recipe_env"].items():
@@ -177,7 +179,7 @@ def effective_env(env_file: dict, rec: dict, masks: list[str]) -> dict:
         value = rec["raw_server_env"].get(var)
         if value:
             env = {k: v.replace(value, f"<{var}>") for k, v in env.items()}
-    return env
+    return {k: masked(v, paths) for k, v in env.items()} if paths else env
 
 
 def beside(record_path: str) -> str:
@@ -227,13 +229,13 @@ def main(argv: list[str] | None = None) -> int:
             pairs += [(beside(a.ref), beside(p), ref["raw_server_env"], loaded[p]["raw_server_env"]) for p in a.record]
         sourced = {}
         for ref_env, rec_env, ref_vals, rec_vals in pairs:
-            sourced[ref_env] = source_env(ref_env, a.mask_env, ref_vals)
-            sourced[rec_env] = source_env(rec_env, a.mask_env, rec_vals)
+            sourced[ref_env] = source_env(ref_env, a.mask_env, ref_vals, paths)
+            sourced[rec_env] = source_env(rec_env, a.mask_env, rec_vals, paths)
             envs.append(compare_env(ref_env, sourced[ref_env], rec_env, sourced[rec_env]))
         for path, res in results.items():
             if a.effective_env:
-                eff = compare_env(a.ref, effective_env(sourced[beside(a.ref)], ref, a.mask_env),
-                                  path, effective_env(sourced[beside(path)], loaded[path], a.mask_env))
+                eff = compare_env(a.ref, effective_env(sourced[beside(a.ref)], ref, a.mask_env, paths),
+                                  path, effective_env(sourced[beside(path)], loaded[path], a.mask_env, paths))
                 res["effective_env"] = eff
                 res["same"] = res["same"] and eff["same"]
             if a.variant_id:
