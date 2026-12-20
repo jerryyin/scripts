@@ -1,0 +1,60 @@
+{
+ "timeline": {
+  "reconciliation": {
+   "acceptance": 3.4924503690776163,
+   "decode_rows_summed": 20952299,
+   "host_gap_excess_ms_per_token": 0.017779928171275085,
+   "parts_ms_per_token": {
+    "decode-only": 9.198385300573156,
+    "mix": 8.89319555227175,
+    "prefill-only": 0.0
+   },
+   "predicted_pooled_ms_per_token": 18.091580852844906,
+   "rows_per_round": {
+    "mix": 519.7263249348392
+   }
+  },
+  "summary": {
+   "cadence": {
+    "decode_only_between": {
+     "mean": 15.980485689505638
+    },
+    "seconds_between": {
+     "mean": 1.0404903854583516
+    }
+   },
+   "carried": {
+    "decode-only": {
+     "decode_rows_sum": {
+      "mean": 536.0727484872331
+     },
+     "decode_rows_sum_row_weighted": 587.3987057226328
+    },
+    "mix": {
+     "prompt_tokens_sum": {
+      "mean": 180525.78236316246
+     },
+     "prompt_tokens_sum_row_weighted": 193210.8146956311
+    }
+   },
+   "fits": {
+    "decode_by_sum_rows": {
+     "a": 15.231301515972113,
+     "b": 0.03207204210572049,
+     "n": 36853
+    },
+    "extend_by_sum_tokens": {
+     "a": 249.32619188146305,
+     "b": 0.001512290696640626,
+     "n": 2307
+    }
+   },
+   "kinds": {
+    "mix": {
+     "n": 2302,
+     "per_s": 0.9591666666666666
+    }
+   }
+  }
+ }
+}

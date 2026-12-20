@@ -3531,7 +3531,8 @@ def itl_budget_main(argv):
     ap.add_argument("--step-split", metavar="LABEL=JSON", action="append", default=[],
                     help="with LOG and --timeline: this run's pooled ms per output token, rebuilt from its passes, "
                          "minus a vLLM run's rebuilt from its DP steps (a batch_log.py vllm-steps --dp-steps "
-                         "--acceptance A --json), split into decode-only pass length (at equal rows, the rows carried, "
+                         "--acceptance A --json) or another TokenSpeed run's rebuilt from its passes (its itl-budget "
+                         "--timeline --out-json), split into decode-only pass length (at equal rows, the rows carried, "
                          "the rest), Mix pass length (at equal summed prompt tokens, the tokens carried, the rest), "
                          "the Mix passes' share of decode rows (cadence) and acceptance, with the cadence, edges and "
                          "gaps beside it (step_split, STEP_SPLIT_RULE); repeatable: one split per reference and "
@@ -3785,47 +3786,69 @@ STEP_SPLIT_RULE = (
     "this run's host-gap excess (inside its decode-only term), the reference's time outside steps, and the cadence: "
     "decode-only passes between Mix passes and seconds between them (this run), DP steps a second, steps between "
     "prompt DP steps and the engines' own prompt spacing (reference). An arithmetic split of two measurements, not a "
-    "measurement.")
+    "measurement. With another TokenSpeed run's itl-budget --timeline result as the reference (two builds or settings of "
+    "one engine), its s, LM, LD, k, fits and x are read as this run's are, and the cadence beside it is both runs' own.")
 
 
 def _fit_at(fit, x):
-    return None if not fit or x is None else fit["a"] + fit["b"] * x
+    return None if not fit or x is None or fit.get("a") is None else fit["a"] + fit["b"] * x
+
+
+def _ts_split_side(tl):
+    """One TokenSpeed --timeline result's STEP_SPLIT_RULE terms: the Mix share of decode rows s, the Mix and decode-only
+    row-weighted lengths LM and LD, acceptance k, the rebuilt P, the round-level fits and the row-weighted work x (the
+    plain mean where a record predates it; xw False then)."""
+    rec, summ = tl.get("reconciliation"), tl["summary"]
+    if not rec:
+        raise ValueError("step_split: needs --timeline's reconciliation")
+    k = rec["acceptance"]
+    parts = rec["parts_ms_per_token"]
+    s = summ["kinds"]["mix"]["n"] * rec["rows_per_round"]["mix"] / rec["decode_rows_summed"]
+    cd, cm = summ["carried"]["decode-only"], summ["carried"]["mix"]
+    return {"s": s, "lm": (parts["mix"] + parts.get("prefill-only", 0.0)) * k / s,
+            "ld": parts["decode-only"] * k / (1 - s), "k": k, "p": rec["predicted_pooled_ms_per_token"],
+            "fd": summ["fits"]["decode_by_sum_rows"], "fm": summ["fits"]["extend_by_sum_tokens"],
+            "xr": cd.get("decode_rows_sum_row_weighted") or cd["decode_rows_sum"]["mean"],
+            "xt": cm.get("prompt_tokens_sum_row_weighted") or cm["prompt_tokens_sum"]["mean"],
+            "xw": bool(cd.get("decode_rows_sum_row_weighted") and cm.get("prompt_tokens_sum_row_weighted"))}
 
 
 def step_split(tl, vs, label="ref"):
-    """A TokenSpeed --timeline result against a vllm-steps --dp-steps result (STEP_SPLIT_RULE)."""
+    """A TokenSpeed --timeline result against a vllm-steps --dp-steps result, or against another TokenSpeed run's
+    itl-budget --timeline --out-json (its "timeline"; two builds or settings of one engine), by STEP_SPLIT_RULE."""
     rec, summ = tl["reconciliation"], tl["summary"]
-    dp = vs.get("dp_steps") or {}
-    # the DP steps' own kinds (row_weighted_dp_steps), as TokenSpeed's rounds are booked; a record without them: the
-    # engines' own kinds (row_weighted_pooled)
-    pw = dp.get("row_weighted_dp_steps") or {}
-    weighting = "DP steps by their own kind"
-    if "per_token" not in pw:
-        pw, weighting = dp.get("row_weighted_pooled") or {}, "engine steps by the engine's own kind"
-    if not rec or "per_token" not in pw:
-        raise ValueError("step_split: needs --timeline's reconciliation and vllm-steps --dp-steps --acceptance")
-    k0 = rec["acceptance"]
-    parts = rec["parts_ms_per_token"]
-    rows = rec["decode_rows_summed"]
-    n_mix = summ["kinds"]["mix"]["n"]
-    s0 = n_mix * rec["rows_per_round"]["mix"] / rows
-    lm0 = (parts["mix"] + parts.get("prefill-only", 0.0)) * k0 / s0
-    ld0 = parts["decode-only"] * k0 / (1 - s0)
-    p0 = rec["predicted_pooled_ms_per_token"]
-    k1 = pw["per_token"]["acceptance"]
-    s1, lm1, ld1, p1 = pw["prompt"]["row_share"], pw["prompt"]["ms"], pw["decode_only"]["ms"], pw["per_token"]["ms_per_token"]
+    this = _ts_split_side(tl)
+    k0, s0, lm0, ld0, p0 = this["k"], this["s"], this["lm"], this["ld"], this["p"]
+    f0, g0, xr0, xt0 = this["fd"], this["fm"], this["xr"], this["xt"]
+    ts_ref = isinstance(vs.get("timeline"), dict) and "reconciliation" in vs["timeline"]
+    if ts_ref:
+        ref = _ts_split_side(vs["timeline"])
+        k1, s1, lm1, ld1, p1 = ref["k"], ref["s"], ref["lm"], ref["ld"], ref["p"]
+        f1, g1, xr1, xt1 = ref["fd"], ref["fm"], ref["xr"], ref["xt"]
+        weighting = "TokenSpeed passes by their own kind (another itl-budget --timeline result)"
+        xw = this["xw"] and ref["xw"]
+    else:
+        dp = vs.get("dp_steps") or {}
+        # the DP steps' own kinds (row_weighted_dp_steps), as TokenSpeed's rounds are booked; a record without them:
+        # the engines' own kinds (row_weighted_pooled)
+        pw = dp.get("row_weighted_dp_steps") or {}
+        weighting = "DP steps by their own kind"
+        if "per_token" not in pw:
+            pw, weighting = dp.get("row_weighted_pooled") or {}, "engine steps by the engine's own kind"
+        if not rec or "per_token" not in pw:
+            raise ValueError("step_split: needs --timeline's reconciliation and vllm-steps --dp-steps --acceptance, or "
+                             "another itl-budget --timeline --out-json")
+        k1 = pw["per_token"]["acceptance"]
+        s1, lm1, ld1 = pw["prompt"]["row_share"], pw["prompt"]["ms"], pw["decode_only"]["ms"]
+        p1 = pw["per_token"]["ms_per_token"]
+        f1, g1 = dp["fits"]["decode_by_sum_rows"], dp["fits"]["prompt_by_sum_tokens"]
+        # x: the decode-row-weighted mean work (_row_weighted_work), at which a linear fit gives the row-weighted
+        # length; the plain mean where a record predates it
+        kd_, kp_ = dp["kinds"]["decode_only"], dp["kinds"]["prompt"]
+        xr1 = kd_.get("sum_decode_rows_row_weighted") or kd_["sum_decode_rows"]["mean"]
+        xt1 = kp_.get("sum_prompt_tokens_row_weighted") or kp_["sum_prompt_tokens"]["mean"]
+        xw = this["xw"] and bool(kd_.get("sum_decode_rows_row_weighted") and kp_.get("sum_prompt_tokens_row_weighted"))
     P = lambda s, lm, ld, k: (s * lm + (1 - s) * ld) / k  # noqa: E731
-    f0, f1 = summ["fits"]["decode_by_sum_rows"], dp["fits"]["decode_by_sum_rows"]
-    g0, g1 = summ["fits"]["extend_by_sum_tokens"], dp["fits"]["prompt_by_sum_tokens"]
-    # x: the decode-row-weighted mean work (_row_weighted_work), at which a linear fit gives the row-weighted length;
-    # the plain mean where a record predates it
-    cd, cm, kd_, kp_ = summ["carried"]["decode-only"], summ["carried"]["mix"], dp["kinds"]["decode_only"], dp["kinds"]["prompt"]
-    xr0 = cd.get("decode_rows_sum_row_weighted") or cd["decode_rows_sum"]["mean"]
-    xr1 = kd_.get("sum_decode_rows_row_weighted") or kd_["sum_decode_rows"]["mean"]
-    xt0 = cm.get("prompt_tokens_sum_row_weighted") or cm["prompt_tokens_sum"]["mean"]
-    xt1 = kp_.get("sum_prompt_tokens_row_weighted") or kp_["sum_prompt_tokens"]["mean"]
-    xw = all(x.get(key) for x, key in ((cd, "decode_rows_sum_row_weighted"), (kd_, "sum_decode_rows_row_weighted"),
-                                      (cm, "prompt_tokens_sum_row_weighted"), (kp_, "sum_prompt_tokens_row_weighted")))
     terms = []
     cur = [s0, lm0, ld0, k0]
     for name, idx, val in (("decode_only_length", 2, ld1), ("mix_length", 1, lm1), ("mix_row_share", 0, s1),
@@ -3833,8 +3856,13 @@ def step_split(tl, vs, label="ref"):
         nxt = list(cur)
         nxt[idx] = val
         t = {"term": name, "this": [s0, lm0, ld0, k0][idx], "ref": val, "ms_per_token": P(*cur) - P(*nxt)}
+        fits_at = None
         if name in ("decode_only_length", "mix_length"):
             fa, fb, xa, xb, w = (f0, f1, xr0, xr1, 1 - s0) if idx == 2 else (g0, g1, xt0, xt1, s0)
+            fits_at = (_fit_at(fa, xb), _fit_at(fb, xb), _fit_at(fa, xa), _fit_at(fb, xa))
+            if None in fits_at:  # a degenerate fit (one work value): the term stays whole, unsplit
+                t.update(x_this=xa, x_ref=xb, split="no fit")
+        if fits_at and None not in fits_at:
             eq = _fit_at(fa, xb) - _fit_at(fb, xb)
             work = _fit_at(fa, xa) - _fit_at(fa, xb)
             t.update(x_this=xa, x_ref=xb, fit_this=[fa["a"], fa["b"]], fit_ref=[fb["a"], fb["b"]],
@@ -3844,12 +3872,25 @@ def step_split(tl, vs, label="ref"):
             t["rest_ms_per_token"] = t["ms_per_token"] - t["equal_work_ms_per_token"] - t["work_ms_per_token"]
         terms.append(t)
         cur = nxt
-    eng = (vs.get("ranks") or {}).values()
-    outside = [e.get("not_in_a_step_share") for e in eng if e.get("not_in_a_step_share") is not None]
-    spacing = [e["prompt_spacing_steps"]["mean"] for e in eng if (e.get("prompt_spacing_steps") or {}).get("mean")]
-    kp, kd = dp["kinds"]["prompt"], dp["kinds"]["decode_only"]
     cad = summ["cadence"]
-    return {"rule": STEP_SPLIT_RULE, "ref": label, "this_rebuilt_ms": p0, "ref_rebuilt_ms": p1,
+    cadence = {"this_decode_only_between": cad["decode_only_between"]["mean"],
+               "this_seconds_between": cad["seconds_between"]["mean"], "this_mix_per_s": summ["kinds"]["mix"]["per_s"]}
+    if ts_ref:
+        rs = vs["timeline"]["summary"]
+        outside = []
+        cadence.update(ref_decode_only_between=rs["cadence"]["decode_only_between"]["mean"],
+                       ref_seconds_between=rs["cadence"]["seconds_between"]["mean"],
+                       ref_mix_per_s=rs["kinds"]["mix"]["per_s"])
+    else:
+        eng = (vs.get("ranks") or {}).values()
+        outside = [e.get("not_in_a_step_share") for e in eng if e.get("not_in_a_step_share") is not None]
+        spacing = [e["prompt_spacing_steps"]["mean"] for e in eng if (e.get("prompt_spacing_steps") or {}).get("mean")]
+        kp, kd = dp["kinds"]["prompt"], dp["kinds"]["decode_only"]
+        cadence.update(ref_prompt_dp_steps_per_s=kp["per_s"],
+                       ref_dp_steps_between_prompt=(kd["steps"] + kp["steps"]) / kp["steps"] if kp["steps"] else None,
+                       ref_engine_prompt_spacing_steps_mean=sum(spacing) / len(spacing) if spacing else None)
+    return {"rule": STEP_SPLIT_RULE, "ref": label, "ref_engine": "tokenspeed" if ts_ref else "vllm",
+            "this_rebuilt_ms": p0, "ref_rebuilt_ms": p1,
             "difference_ms": p0 - p1, "identity_check_ms": [P(s0, lm0, ld0, k0), P(s1, lm1, ld1, k1)],
             "terms": terms, "x": "row-weighted" if xw else "mean (a record without the row-weighted work)",
             "ref_weighting": weighting,
@@ -3858,17 +3899,16 @@ def step_split(tl, vs, label="ref"):
                                                if rec.get("measured_pooled_ms_per_token") is not None else None),
             "this_host_gap_excess_ms_per_token": rec.get("host_gap_excess_ms_per_token"),
             "ref_outside_steps_share_mean": sum(outside) / len(outside) if outside else None,
-            "cadence": {"this_decode_only_between": cad["decode_only_between"]["mean"],
-                        "this_seconds_between": cad["seconds_between"]["mean"],
-                        "this_mix_per_s": summ["kinds"]["mix"]["per_s"],
-                        "ref_prompt_dp_steps_per_s": kp["per_s"],
-                        "ref_dp_steps_between_prompt": (kd["steps"] + kp["steps"]) / kp["steps"] if kp["steps"] else None,
-                        "ref_engine_prompt_spacing_steps_mean": sum(spacing) / len(spacing) if spacing else None}}
+            "ref_measured_ms": (vs["timeline"]["reconciliation"].get("measured_pooled_ms_per_token") if ts_ref else None),
+            "ref_host_gap_excess_ms_per_token": (vs["timeline"]["reconciliation"].get("host_gap_excess_ms_per_token")
+                                                 if ts_ref else None),
+            "cadence": cadence}
 
 
 def render_step_split(ss, name=""):
     wt = ss.get("ref_weighting", "engine steps by the engine's own kind")
-    out = [f"## {name} pooled ms per output token rebuilt from passes against {ss['ref']}'s DP steps ({wt}): "
+    what = "passes" if ss.get("ref_engine") == "tokenspeed" else "DP steps"
+    out = [f"## {name} pooled ms per output token rebuilt from passes against {ss['ref']}'s {what} ({wt}): "
            f"{ss['this_rebuilt_ms']:.3f} - {ss['ref_rebuilt_ms']:.3f} = {ss['difference_ms']:.3f} (identity "
            f"{ss['identity_check_ms'][0]:.3f} / {ss['identity_check_ms'][1]:.3f})", "",
            "| term (in substitution order) | this | ref | ms per token | at equal work | work carried | rest |",
@@ -3889,6 +3929,16 @@ def render_step_split(ss, name=""):
                        f"{t['equal_work_at_this_x_ms_a_pass']:.2f} / {t['work_ms_a_pass']:.2f} / {t['rest_ms_a_pass']:.2f} |")
     c = ss["cadence"]
     f = lambda x, d=3: "-" if x is None else f"{x:.{d}f}"  # noqa: E731
+    if ss.get("ref_engine") == "tokenspeed":
+        rm, rh = ss.get("ref_measured_ms"), ss.get("ref_host_gap_excess_ms_per_token")
+        out += ["", f"beside it: this run measured {f(ss['this_measured_ms'])} ms (measured - rebuilt "
+                f"{f(ss['this_measured_minus_rebuilt_ms'])}), ref measured {f(rm)} ms (measured - rebuilt "
+                f"{f(None if rm is None else rm - ss['ref_rebuilt_ms'])}); host-gap excess this {f(ss['this_host_gap_excess_ms_per_token'])}, "
+                f"ref {f(rh)} ms per token (inside decode_only_length); cadence: this {f(c['this_decode_only_between'], 2)} "
+                f"decode-only passes between Mix passes, {f(c['this_seconds_between'])} s, {f(c['this_mix_per_s'])} Mix "
+                f"passes a second; ref {f(c['ref_decode_only_between'], 2)}, {f(c['ref_seconds_between'])} s, "
+                f"{f(c['ref_mix_per_s'])}"]
+        return "\n".join(out)
     out += ["", f"beside it: this run measured {f(ss['this_measured_ms'])} ms (measured - rebuilt "
             f"{f(ss['this_measured_minus_rebuilt_ms'])}), host-gap excess {f(ss['this_host_gap_excess_ms_per_token'])} "
             f"ms per token (inside decode_only_length); ref time outside steps {f(ss['ref_outside_steps_share_mean'], 5)} "

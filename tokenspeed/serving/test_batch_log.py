@@ -2349,6 +2349,106 @@ def test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work()
         "prompt_tokens_sum_row_weighted": 17.5, "decode_rows_sum_row_weighted": 2.5}
 
 
+def test_step_split_against_another_tokenspeed_run() -> None:
+    """step_split with another TokenSpeed run's itl-budget --timeline --out-json as the reference: the reference's s,
+    LM, LD, fits and x are read as this run's (s 0.1, 600 / 40 ms against s 0.08, 590 / 39 ms, acceptance 3.5); the
+    terms sum to the difference, the length terms split at the reference's row-weighted work, the cadence beside it is
+    both runs' own; the CLI takes the reference's --out-json and writes the split."""
+    k = 3.5
+
+    def tl(s, lm, ld, fd, fm, xr, xt, between, per_s):
+        rows_m, n_m = 1000.0, 10
+        rows = rows_m / s
+        return {"reconciliation": {"acceptance": k, "decode_rows_summed": rows,
+                                   "parts_ms_per_token": {"mix": s * lm / k, "prefill-only": 0.0,
+                                                          "decode-only": (1 - s) * ld / k},
+                                   "rows_per_round": {"mix": rows_m / n_m},
+                                   "predicted_pooled_ms_per_token": (s * lm + (1 - s) * ld) / k,
+                                   "measured_pooled_ms_per_token": 27.0, "host_gap_excess_ms_per_token": 0.02},
+                "summary": {"kinds": {"mix": {"n": n_m, "per_s": per_s}},
+                            "fits": {"decode_by_sum_rows": fd, "extend_by_sum_tokens": fm},
+                            "carried": {"decode-only": {"decode_rows_sum": {"mean": xr - 50.0},
+                                                        "decode_rows_sum_row_weighted": xr},
+                                        "mix": {"prompt_tokens_sum": {"mean": xt}, "prompt_tokens_sum_row_weighted": xt}},
+                            "cadence": {"decode_only_between": {"mean": between}, "seconds_between": {"mean": 1.0 / per_s}}}}
+    this = tl(0.1, 600.0, 40.0, {"a": 20.0, "b": 0.02}, {"a": 300.0, "b": 0.0015}, 1000.0, 200000.0, 16.0, 0.95)
+    ref = tl(0.08, 590.0, 39.0, {"a": 19.0, "b": 0.02}, {"a": 290.0, "b": 0.0015}, 1000.0, 200000.0, 14.0, 1.0)
+    ss = batch_log.step_split(this, {"timeline": ref}, "a")
+    p0, p1 = (0.1 * 600 + 0.9 * 40) / k, (0.08 * 590 + 0.92 * 39) / k
+    assert ss["ref_engine"] == "tokenspeed" and abs(ss["difference_ms"] - (p0 - p1)) < 1e-9
+    assert abs(sum(t["ms_per_token"] for t in ss["terms"]) - ss["difference_ms"]) < 1e-9
+    t = {x["term"]: x for x in ss["terms"]}
+    assert abs(t["decode_only_length"]["ms_per_token"] - 0.9 * 1.0 / k) < 1e-9
+    # equal x: the whole length difference is at equal work (fits 1 ms and 10 ms apart), nothing carried
+    assert abs(t["decode_only_length"]["equal_work_ms_a_pass"] - 1.0) < 1e-9
+    assert abs(t["decode_only_length"]["work_ms_a_pass"]) < 1e-12
+    assert abs(t["mix_length"]["equal_work_ms_a_pass"] - 10.0) < 1e-9
+    assert abs(t["mix_row_share"]["ms_per_token"] - 0.02 * (590 - 39) / k) < 1e-9
+    assert ss["x"] == "row-weighted" and ss["cadence"]["ref_decode_only_between"] == 14.0
+    assert ss["cadence"]["this_mix_per_s"] == 0.95 and ss["cadence"]["ref_mix_per_s"] == 1.0
+    assert ss["ref_measured_ms"] == 27.0 and ss["ref_host_gap_excess_ms_per_token"] == 0.02
+    text = batch_log.render_step_split(ss, "x")
+    assert "against a's passes" in text and "ref 14.00, 1.000 s, 1.000" in text
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        bl = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{T},{t[18]}",
+              "--aiperf", str(export), "--acceptance", "3.5", "--timeline"]
+        rj = Path(d) / "ref.json"
+        subprocess.run(bl + ["--out-json", str(rj)], capture_output=True, text=True, check=True)
+        sj = Path(d) / "split.json"
+        out = subprocess.run(bl + ["--step-split", f"same={rj}", "--split-json", str(sj), "--name", "x"],
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        assert "against same's passes" in out.stdout
+        sp = json.loads(sj.read_text())["splits"]["step_split"][0]
+        assert sp["ref_engine"] == "tokenspeed" and abs(sp["difference_ms"]) < 1e-12
+        # the fixture's decode-only passes all carry 20 rows: no decode-only fit, so that term stays unsplit
+        assert sp["terms"][0]["split"] == "no fit" and "equal_work_ms_per_token" not in sp["terms"][0]
+        assert abs(sp["terms"][1]["equal_work_ms_a_pass"]) < 1e-9
+
+
+STEP_SPLIT = HERE / "fixtures" / "step-split"
+
+
+def test_step_split_reproduces_r5_splits_figures_on_its_kept_points() -> None:
+    """step_split against another TokenSpeed run on fixtures/step-split (README: itl-budget --timeline --out-json of
+    request r5-split's kept points s1, s2, s3, cut to the fields step_split reads) gives r5-split's figures: decode-only
+    at equal rows with passes >= 68 ms out of the fits, s2 - s1 +0.056 and s3 - s2 -0.195 ms a pass (with them in,
+    -0.305 and -0.202); Mix at equal summed prompt tokens at --fit-max-ms 3000, +0.77 and +2.46 ms a pass. At 68 ms
+    the Mix fit of s2 and s3 holds one pass (a null), so that term stays whole ("no fit"); the terms sum to the
+    rebuilt difference, -0.172 and +0.041 ms per output token, both runs' host-gap excess beside it."""
+    def tl(fm, s):
+        return json.loads((STEP_SPLIT / f"tl{fm}-{s}.json").read_text())
+
+    want = {  # (this, ref): fit-max-ms -> (decode-only, Mix) ms a pass at the reference's work, None: no fit
+        ("s2", "s1"): {68: (0.055888, None), 3000: (-0.305464, 0.771251)},
+        ("s3", "s2"): {68: (-0.195267, None), 3000: (-0.202048, 2.455264)},
+    }
+    diff = {("s2", "s1"): -0.171799, ("s3", "s2"): 0.041268}
+    hge = {"s1": 0.116, "s2": 0.018, "s3": 0.016}
+    for (x, y), by_fm in want.items():
+        for fm, (dec, mix) in by_fm.items():
+            ss = batch_log.step_split(tl(fm, x)["timeline"], tl(fm, y), y)
+            assert ss["ref_engine"] == "tokenspeed" and ss["x"] == "row-weighted"
+            assert abs(ss["difference_ms"] - diff[(x, y)]) < 1e-6
+            assert abs(sum(t["ms_per_token"] for t in ss["terms"]) - ss["difference_ms"]) < 1e-12
+            t = {u["term"]: u for u in ss["terms"]}
+            assert abs(t["decode_only_length"]["equal_work_ms_a_pass"] - dec) < 1e-6
+            if mix is None:
+                assert t["mix_length"]["split"] == "no fit" and "equal_work_ms_a_pass" not in t["mix_length"]
+            else:
+                assert abs(t["mix_length"]["equal_work_ms_a_pass"] - mix) < 1e-6
+            assert round(ss["this_host_gap_excess_ms_per_token"], 3) == hge[x]
+            assert round(ss["ref_host_gap_excess_ms_per_token"], 3) == hge[y]
+            text = batch_log.render_step_split(ss, x)
+            assert f"against {y}'s passes" in text
+    # r5-split's table, as it printed them
+    s21 = batch_log.step_split(tl(68, "s2")["timeline"], tl(68, "s1"), "s1")
+    assert round(s21["terms"][0]["equal_work_ms_a_pass"], 3) == 0.056
+    s32 = batch_log.step_split(tl(3000, "s3")["timeline"], tl(3000, "s2"), "s2")
+    assert round(s32["terms"][1]["equal_work_ms_a_pass"], 2) == 2.46
+
+
 def test_itl_budget_rebuilds_the_itl_of_a_round_budget() -> None:
     """The round budget (decode-only and Mix rounds, per-rank own-extend and peer-held rounds, lockstep own gaps), the
     Mix-round fit (0.1 ms a prompt token over 200 ms), the rebuilt ITL (mean round / acceptance) and the request's

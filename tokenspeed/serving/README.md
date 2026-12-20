@@ -342,14 +342,27 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   decode, gaps by length), which `--aiperf --timeline` alone gives for any engine. `--chunk-split LABEL=JSON` splits
   this run's pooled ITL minus another run's (its `--out-json` `chunk_gaps`, same `--long-gap-ms`) into short-gap length,
   long-gap length, long-gap share and tokens a chunk by substitution in that order (`chunk_split`, `CHUNK_SPLIT_RULE`).
-  `--step-split LABEL=JSON` (LOG and `--timeline`; JSON a `vllm-steps --dp-steps --acceptance A --json`) splits the
+  `--step-split LABEL=JSON` (LOG and `--timeline`; JSON a `vllm-steps --dp-steps --acceptance A --json`, or another
+  TokenSpeed run's `itl-budget --timeline --out-json`, two builds or settings of one engine) splits the
   pooled ms per output token both engines' own pass records rebuild (this run's passes, vLLM's DP steps) into
   decode-only length, Mix length, the Mix passes' share of decode rows and acceptance, each length term split by the
   two engines' round-level fits at the row-weighted work into at equal work, work carried and rest, with the cadence,
   measured-minus-rebuilt edges and gaps beside it (`step_split`, `STEP_SPLIT_RULE`; `--timeline`'s carried work and
   `--dp-steps`' kinds gain the decode-row-weighted work, `prompt_tokens_sum_row_weighted` /
-  `decode_rows_sum_row_weighted` and `sum_prompt_tokens_row_weighted` / `sum_decode_rows_row_weighted`). Both split
-  options repeat (one split per reference and their term-by-term mean, `split_mean`, `SPLIT_MEAN_RULE`; `--split-json
+  `decode_rows_sum_row_weighted` and `sum_prompt_tokens_row_weighted` / `sum_decode_rows_row_weighted`). Against
+  another TokenSpeed run (`ref_engine` `tokenspeed`) the reference's s, LM, LD, acceptance, fits and work are read as
+  this run's (`_ts_split_side`), and both runs' cadence, measured pooled ms and host-gap excess print beside the split;
+  a fit with no slope (all its passes at one work value, `a` null) leaves its term whole (`split: "no fit"`). Take
+  long decode-only passes out of the decode fit with `--fit-max-ms` (e.g. 2 x the decode-only median, the timeline's
+  host-gap rule; they then land in rest) and read the Mix term from a run at the default: below a Mix pass's length
+  the Mix fit holds a few short passes, not the Mix pass. `--step-split` and `gate --equal-work` (below) answer
+  different questions: `--step-split` says how much of a pooled ms per output token difference each term carries
+  (decode-only and Mix length at equal work from linear fits at the reference's row-weighted work, the Mix share of
+  rows, acceptance), so its length terms are means that tails move; `gate --equal-work` says whether one run's pass of
+  a kind is longer than another's bin by bin (medians per work bin, weighted by a reference run's rounds, robust to
+  tails, with the repeats' RMS), and converts nothing to ms per output token. Test
+  `test_step_split_reproduces_r5_splits_figures_on_its_kept_points` on `fixtures/step-split` (request r5-split's kept
+  points). Both split options repeat (one split per reference and their term-by-term mean, `split_mean`, `SPLIT_MEAN_RULE`; `--split-json
   FILE` writes them), and `batch_log.py split-mean FILE... [--kind chunk_split|step_split] [--per-file-mean]` averages
   several runs' files (e.g. two hours against the same references).
   `--timeline --carried-view` (and `vllm-steps --dp-steps --carried-view` for vLLM's DP steps) adds `carried_view`
@@ -372,7 +385,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `test_itl_budget_hold_replay_on_the_cli` (`test_batch_log.py`).
   Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
   `test_chunk_split_splits_a_pooled_itl_difference_exactly`, `test_chunk_split_repeatable_with_its_mean_and_split_mean`,
-  `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`.
+  `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`, `test_step_split_against_another_tokenspeed_run`.
   A window that holds no round exits 3 with one line naming the window and the span of the log's round lines
   (e.g. a local clock read as UTC; test `test_gate_window_without_rounds_is_an_error_naming_it`).
   `gate --compare [LABEL=]A.json [LABEL=]B.json [--repeat X.json Y.json] [--ramp-parts 1] [--json]` (repeatable,
