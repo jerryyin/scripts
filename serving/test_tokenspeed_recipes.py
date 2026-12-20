@@ -818,10 +818,11 @@ class IndexBalancedVariantTest(unittest.TestCase):
 
 
 class KvE4m3VariantTest(unittest.TestCase):
-    """RECIPE_KV_E4M3 (the port's own variant; no amd-tracking needed): on exports TOKENSPEED_DSV41_KV_E4M3=1 on every
-    layout with the argv unchanged, named in variant and variant_id after the indexer balance variants; off adds
-    nothing; other values are refused, and so is off with the variable in the caller's environment (it sizes the KV
-    pool, which the KV-capacity table keys on recipe_env); the server receives it only when on."""
+    """RECIPE_KV_E4M3 (the port's own variant; no amd-tracking needed): on exports TOKENSPEED_DSV41_KV_E4M3=1 and v41
+    TOKENSPEED_DSV41_KV_E4M3=0 on every layout with the argv unchanged, named in variant and variant_id after the
+    indexer balance variants; off adds nothing; other values are refused, and so is off with the variable in the
+    caller's environment (it sizes the KV pool, which the KV-capacity table keys on recipe_env); the server receives
+    it only when on or v41."""
 
     def test_on_exports_its_variable_and_is_named_last(self) -> None:
         for layout in LAYOUTS:
@@ -835,6 +836,27 @@ class KvE4m3VariantTest(unittest.TestCase):
                 self.assertEqual(list(got["env"])[-1], "TOKENSPEED_DSV41_KV_E4M3")
                 self.assertEqual(got["variant"], {**base["variant"], "kv_e4m3": "on"})
                 self.assertEqual(got["variant_id"], base["variant_id"] + ",kv_e4m3=on")
+
+    def test_v41_exports_zero_and_is_named_last(self) -> None:
+        """RECIPE_KV_E4M3=v41: only TOKENSPEED_DSV41_KV_E4M3=0 added to the environment, argv unchanged, named
+        kv_e4m3=v41 where on is named; with the final configuration's other variants, in the same place."""
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            got = record(print_argv(recipe, {"RECIPE_KV_E4M3": "v41"}))
+            with self.subTest(layout=layout):
+                self.assertEqual(got["argv"], base["argv"])
+                self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_KV_E4M3": "0"})
+                self.assertEqual(list(got["env"])[-1], "TOKENSPEED_DSV41_KV_E4M3")
+                self.assertEqual(got["variant"], {**base["variant"], "kv_e4m3": "v41"})
+                self.assertEqual(got["variant_id"], base["variant_id"] + ",kv_e4m3=v41")
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        env = {"RECIPE_MIXED_BATCH": "on", "RECIPE_SELECTED_WAVES": "on", "RECIPE_GPU_MEMORY_UTILIZATION": "0.9"}
+        base, on = record(print_argv(recipe, env)), record(print_argv(recipe, {**env, "RECIPE_KV_E4M3": "on"}))
+        got = record(print_argv(recipe, {**env, "RECIPE_KV_E4M3": "v41"}))
+        self.assertEqual(got["argv"], base["argv"])
+        self.assertEqual(got["variant_id"], on["variant_id"].replace("kv_e4m3=on", "kv_e4m3=v41"))
+        self.assertEqual(list(got["env"]), list(on["env"]))
 
     def test_after_the_indexer_balance_and_before_the_memory_variants(self) -> None:
         recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
@@ -855,7 +877,8 @@ class KvE4m3VariantTest(unittest.TestCase):
             stub.write_text('#!/bin/sh\nenv | LC_ALL=C sort\n')
             stub.chmod(0o755)
             for value, caller, rc, exported in (("on", None, 0, True), ("on", "1", 0, True), ("off", None, 0, False),
-                                                (None, None, 0, False), ("off", "1", 2, False), (None, "0", 2, False)):
+                                                (None, None, 0, False), ("off", "1", 2, False), (None, "0", 2, False),
+                                                ("v41", None, 0, False), ("v41", "1", 0, False)):
                 env = {"PATH": "/usr/bin:/bin", **HOST, "GPU_IDS": "0,1,2,3,4,5,6,7", "TS_BIN": str(stub)}
                 if caller is not None:
                     env["TOKENSPEED_DSV41_KV_E4M3"] = caller
@@ -866,14 +889,15 @@ class KvE4m3VariantTest(unittest.TestCase):
                 with self.subTest(value=value, caller=caller):
                     self.assertEqual(done.returncode, rc, done.stderr)
                     self.assertEqual("TOKENSPEED_DSV41_KV_E4M3=1\n" in done.stdout, exported)
+                    self.assertEqual("TOKENSPEED_DSV41_KV_E4M3=0\n" in done.stdout, value == "v41")
                     if rc:
-                        self.assertIn("set RECIPE_KV_E4M3=on instead", done.stderr)
+                        self.assertIn(f"set RECIPE_KV_E4M3={'on' if caller == '1' else 'v41'} instead", done.stderr)
 
     def test_each_refusal_exits_2_with_its_reason(self) -> None:
         for layout in ("dp2tp2", "dp8ep8-petit"):
-            for value in ("1", "e4m3", "ON"):
+            for value in ("1", "e4m3", "ON", "V41", "0"):
                 assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", {"RECIPE_KV_E4M3": value},
-                               f"RECIPE_KV_E4M3={value}: expected off or on")
+                               f"RECIPE_KV_E4M3={value}: expected off, on or v41")
             assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", {"TOKENSPEED_DSV41_KV_E4M3": "1"},
                            "TOKENSPEED_DSV41_KV_E4M3=1 is set in the caller's environment")
 

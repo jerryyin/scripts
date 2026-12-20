@@ -17,7 +17,7 @@
 # recipe_apply_host_variant, its own header group, and its item in recipe_json), the eight-wave selected
 # attention (RECIPE_SELECTED_WAVES; recipe_apply_selected_waves_variant, its own header group, and its item in
 # recipe_json), the balanced CSA2 indexer (RECIPE_INDEX_BALANCED_SELECT, RECIPE_INDEX_BALANCED_SCORE;
-# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json), the E4M3 KV rows
+# recipe_apply_index_balanced_variant, its own header group, and its items in recipe_json), the KV row format
 # (RECIPE_KV_E4M3; recipe_apply_kv_e4m3_variant, its own header group, and its item in recipe_json) and the device-memory
 # variants (RECIPE_GPU_MEMORY_UTILIZATION, RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
 # RECIPE_PYTORCH_ALLOC_CONF; recipe_apply_memory_variant, its own header group, and their items in
@@ -495,19 +495,28 @@
 #                          Named index_balanced_score=on, after index_balanced_select
 #   KV row format variant (toolkit port only; a server-environment variant on every layout: no flag changes,
 #   --print-argv reports it under "env"):
-#   RECIPE_KV_E4M3         off (default) | on -> TOKENSPEED_DSV41_KV_E4M3=1: the SWA and global KV rows are 512 E4M3
-#                          codes at unit scale (vLLM's per-tensor FP8 rows) in place of the V4.1 rows, read once at
-#                          server start (the format sizes the cache): a global token costs 1,480 parent bytes
-#                          instead of 920 with DSpark, so the same pool holds about 38 % fewer tokens (DP8 C=1024:
-#                          token_capacity 92,487,680 a rank against 148,467,840). TokenSpeed
-#                          python/tokenspeed/runtime/layers/attention/configs/deepseek_v41.py v41_e4m3_cache_format,
-#                          "feat(dsv41): opt-in E4M3 unit-scale attention KV rows (TOKENSPEED_DSV41_KV_E4M3=1)"
+#   RECIPE_KV_E4M3         off (default) | on | v41: the SWA and global KV row format, read once at server start
+#                          (the format sizes the cache). TokenSpeed
+#                          python/tokenspeed/runtime/layers/attention/configs/deepseek_v41.py v41_e4m3_cache_format.
+#                          off adds nothing, so the served TokenSpeed's own default holds: since "perf(dsv41): E4M3
+#                          attention KV rows by default on gfx950 at attention DP 8 with MoE EP 8"
+#                          (3dbf41a9db1b4a14196f8a38b7013bb4eac2b3f5, v41_kv_e4m3_default_layout) the E4M3 rows on
+#                          gfx950 at DP8/EP8 (dp8ep8-petit) and the V4.1 rows elsewhere; before it, the V4.1 rows.
+#                          on -> TOKENSPEED_DSV41_KV_E4M3=1: the E4M3 rows on every layout, 512 E4M3 codes at unit
+#                          scale (vLLM's per-tensor FP8 rows) in place of the V4.1 rows: a global token costs 1,480
+#                          parent bytes instead of 920 with DSpark, so the same pool holds about 38 % fewer tokens
+#                          (DP8 C=1024: token_capacity 92,487,680 a rank against 148,467,840); "feat(dsv41): opt-in
+#                          E4M3 unit-scale attention KV rows (TOKENSPEED_DSV41_KV_E4M3=1)"
 #                          (ea43704e0e0e229b803a32ac6ca295496a9478ef); the server refuses it off gfx950 and with KV
-#                          parallelism; a TokenSpeed without the commit ignores it. Not pool-neutral, so it is a
-#                          RECIPE_* variable: the KV-capacity table (serving/config/kv-capacity) keys on recipe_env.
-#                          off with TOKENSPEED_DSV41_KV_E4M3 in the caller's environment is refused (set
-#                          RECIPE_KV_E4M3=on instead), so a job's own environment cannot change the pool behind a
-#                          recipe_env that does not say so. Named kv_e4m3=on, after the indexer balance variants
+#                          parallelism; a TokenSpeed without the commit ignores it.
+#                          v41 -> TOKENSPEED_DSV41_KV_E4M3=0: the V4.1 rows on every layout, the E4M3 default's off
+#                          switch (any value other than 1 keeps the V4.1 rows; a TokenSpeed without the variable
+#                          serves them anyway), so at DP8/EP8 on gfx950 the same pool holds about 60 % more tokens.
+#                          Not pool-neutral, so it is a RECIPE_* variable: the KV-capacity table
+#                          (serving/config/kv-capacity) keys on recipe_env. off with TOKENSPEED_DSV41_KV_E4M3 in the
+#                          caller's environment is refused (set RECIPE_KV_E4M3=on or v41 instead), so a job's own
+#                          environment cannot change the pool behind a recipe_env that does not say so. Named
+#                          kv_e4m3=on or kv_e4m3=v41, after the indexer balance variants
 #   Device-memory variants (toolkit port only; on every layout; named last, in this order):
 #   RECIPE_GPU_MEMORY_UTILIZATION default | F -> --gpu-memory-utilization F in place of the baseline's 0.9: the
 #                          fraction of each GPU's memory the server may take, model weights and KV pool included,
@@ -1404,14 +1413,22 @@ recipe_apply_index_balanced_variant() {
 }
 
 # KV row format variant (see the header): RECIPE_VARIANT_KV_E4M3 holds its item, named last; its variable is appended
-# to RECIPE_SERVER_ENV. Off refuses the variable in the caller's environment rather than unsetting it, so a job that
-# set it by hand learns that its recipe_env must name it.
+# to RECIPE_SERVER_ENV (on: =1, v41: =0). Off refuses the variable in the caller's environment rather than unsetting
+# it, so a job that set it by hand learns that its recipe_env must name it.
 recipe_apply_kv_e4m3_variant() {
   RECIPE_VARIANT_KV_E4M3=()
-  if [[ "${RECIPE_KV_E4M3:-off}" == off && -n "${TOKENSPEED_DSV41_KV_E4M3+set}" ]]; then
-    recipe_die "TOKENSPEED_DSV41_KV_E4M3=${TOKENSPEED_DSV41_KV_E4M3} is set in the caller's environment: it sizes the KV pool, so set RECIPE_KV_E4M3=on instead (or unset it)"
+  local value="${RECIPE_KV_E4M3:-off}"
+  if [[ "${value}" == off && -n "${TOKENSPEED_DSV41_KV_E4M3+set}" ]]; then
+    if [[ "${TOKENSPEED_DSV41_KV_E4M3}" == 1 ]]; then
+      recipe_die "TOKENSPEED_DSV41_KV_E4M3=${TOKENSPEED_DSV41_KV_E4M3} is set in the caller's environment: it sizes the KV pool, so set RECIPE_KV_E4M3=on instead (or unset it)"
+    fi
+    recipe_die "TOKENSPEED_DSV41_KV_E4M3=${TOKENSPEED_DSV41_KV_E4M3} is set in the caller's environment: it sizes the KV pool, so set RECIPE_KV_E4M3=v41 instead (the V4.1 rows; or unset it)"
   fi
-  recipe_env_switch RECIPE_KV_E4M3 TOKENSPEED_DSV41_KV_E4M3 kv_e4m3=on RECIPE_VARIANT_KV_E4M3
+  case "${value}" in
+    off | on) recipe_env_switch RECIPE_KV_E4M3 TOKENSPEED_DSV41_KV_E4M3 kv_e4m3=on RECIPE_VARIANT_KV_E4M3 ;;
+    v41) RECIPE_SERVER_ENV+=("TOKENSPEED_DSV41_KV_E4M3=0"); RECIPE_VARIANT_KV_E4M3+=("kv_e4m3=v41") ;;
+    *) recipe_die "RECIPE_KV_E4M3=${value}: expected off, on or v41" ;;
+  esac
 }
 
 # Device-memory variants (see the header): RECIPE_VARIANT_MEMORY holds their items, named last; the runtime and
