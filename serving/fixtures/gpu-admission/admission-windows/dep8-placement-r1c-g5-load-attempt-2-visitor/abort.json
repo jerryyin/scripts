@@ -1,0 +1,13 @@
+{
+ "utc": "2026-12-20T23:00:51.506315Z",
+ "pid": 305307,
+ "gpu": 7,
+ "vram": 132672049152,
+ "foreign_for_s": 3.0,
+ "signalled_pgid": 111781,
+ "process": {
+  "cmdline": null,
+  "cgroup": null,
+  "uid": null
+ }
+}

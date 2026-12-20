@@ -70,7 +70,8 @@ at 312e8f3099daeebd3105280acee3369d1f104b16, the owner of GPU admission for the 
 "Beside this file" means amd-tracking's apps/shared/ for measurement_record.py, which the toolkit takes from the
 AMD_TRACKING_ROOT checkout. PLACEMENT_RULE's peer-row amendment (a PID placed by its home GPUs, where it holds more
 than 1 GiB; small load-window newcomers ours by count) is the port's, for vLLM DEP8 workers that hold 2 MiB on every
-peer GPU. Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
+peer GPU, and so is its incumbent amendment (PLACEMENT_INCUMBENT_RULE: in a load window a process that joins our rank's
+GPU is foreign without making our rank foreign). Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
 """
 
 from __future__ import annotations
@@ -1231,6 +1232,26 @@ PLACEMENT_RULE = (
     "any other PID without a home GPU is placed as before"
 )
 PLACEMENT_PEER_MAX_VRAM_BYTES = RESIDENT_MAX_VRAM_BYTES
+# Stated in a load window's verdict only when it attributes a KFD PID the rule above leaves foreign, so every other
+# verdict keeps its bytes (as EXPORTER_RULE).
+PLACEMENT_INCUMBENT_RULE = (
+    "placement incumbent amendment (load windows): a PID with a home GPU is that GPU's incumbent over another PID "
+    "on it when it has been in every judged sample since a sample before the other's arrival (the first sample of "
+    "the other's current run of consecutive samples) and its own arrival sample had no more KFD PIDs than our "
+    "processes with /dev/kfd open (of that sample and the one before: every KFD PID there can be ours); a later "
+    "arrival does not make its incumbent share the GPU, while it shares the GPU itself (foreign: it appears, holds "
+    "VRAM, is active). So another user's process that joins our rank's GPU during the load still voids the window "
+    "and, holding more than 1 GiB for the abort time, still aborts the start, naming itself; our rank stays own. "
+    "Two PIDs that arrive in the same sample share the GPU, as before. A load window's pre-window sample has no KFD "
+    "owner (placement-owner-before-start), so our rank, the first PID on its GPU after our start, is its incumbent "
+    "unless another process came there first: then our rank is the later arrival and foreign, the start still "
+    "aborts and the window fails, and the earlier process, while it stays, may be taken for that GPU's rank "
+    "(placement cannot tell them apart). The amendment makes no window admissible that PLACEMENT_RULE alone does "
+    "not: a waived share leaves its later arrival foreign. Before it, another user's processes that came and went "
+    "on our GPUs (r1-lease-b and r1-lease-c, 2026-12-20: 8 at a time, one per GPU, 1.8-3.6 GB for 2-20 s) made "
+    "our ranks foreign for the rest of the window, and the abort named one of our own ranks (PID 305307, GPU 7, "
+    "132672049152 bytes) after the visitors had gone"
+)
 
 
 # A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it, seconds later (a DEP8 rank
@@ -1289,9 +1310,10 @@ def _rank_exited(pid: int, judged: list[dict], kfd_open_counts: list[int]) -> bo
     )
 
 
-def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict]]:
+def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict], set[int]]:
     """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}, and in a load window the small newcomers of
-    the peer-row amendment as "placement-newcomer:gpu<N>") and the placement violations."""
+    the peer-row amendment as "placement-newcomer:gpu<N>"), the placement violations and the own PIDs that only
+    PLACEMENT_INCUMBENT_RULE makes own (a load window's incumbents that a later arrival would have made share)."""
     gpu_ids = list(meta["gpu_ids"])
     gpu_count = int(meta.get("gpu_count", 8))
     violations: list[dict] = []
@@ -1340,7 +1362,21 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
         }
     gpus_of: dict[int, set[int]] = {}
     shared: set[int] = set()
-    for sample in judged:
+    # PLACEMENT_INCUMBENT_RULE (load windows): the judged sample each PID's current run of consecutive samples began,
+    # and the judged samples with more KFD PIDs than our processes with /dev/kfd open (no incumbent arrives in one)
+    arrived: dict[int, int] = {}
+    waived: set[int] = set()  # PIDs a later arrival would have made share their GPU under PLACEMENT_RULE alone
+    crowded_at = {
+        index
+        for index, (sample, count) in enumerate(zip(judged, kfd_open_counts[len(samples) - len(judged):]))
+        if len(sample["kfd"]) > count
+    }
+
+    def incumbent(pid: int, other: int) -> bool:
+        return load and pid in home and arrived[pid] < arrived[other] and arrived[pid] not in crowded_at
+
+    for index, sample in enumerate(judged):
+        arrived = {pid: arrived.get(pid, index) for pid in sample["kfd"]}
         on_gpu: dict[int, list[int]] = {}
         for pid, row in sample["kfd"].items():
             gpus = placed(pid, row)
@@ -1349,8 +1385,11 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
                 on_gpu.setdefault(gpu, []).append(pid)
         for pids in on_gpu.values():
             for pid in pids:
-                if any(other != pid and not (pid in home and other in newcomers) for other in pids):
+                others = [other for other in pids if other != pid and not (pid in home and other in newcomers)]
+                if any(not incumbent(pid, other) for other in others):
                     shared.add(pid)
+                elif others:
+                    waived.add(pid)
     own: dict[int, str] = {}
     exited: dict[int, int] = {}  # a measurement window's own rank that exited during it: its first absent sample
     for pid, gpus in sorted(gpus_of.items()):
@@ -1433,7 +1472,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
                         "detail": "no own KFD PID alone on this GPU",
                     }
                 )
-    return own, violations
+    return own, violations, {pid for pid in waived - shared if own.get(pid, "").startswith("placement:gpu")}
 
 
 def owners_after_stop(
@@ -1496,8 +1535,9 @@ def window_verdict(
     if attribution not in ATTRIBUTION_MODES:
         raise ValueError(f"attribution {attribution!r} not in {ATTRIBUTION_MODES}")
     cross_check = None
+    incumbents: set[int] = set()
     if attribution == "placement":
-        own_kfd, placed = _placement(meta, samples)
+        own_kfd, placed, incumbents = _placement(meta, samples)
         violations.extend(placed)
         # the cross-check is drm-vram's first three passes, as before the exporter pass (EXPORTER_RULE), so a
         # placement verdict keeps its bytes: it records what those passes say of the window, not the decision
@@ -1680,6 +1720,15 @@ def window_verdict(
         **(
             {"placement_rule": PLACEMENT_RULE, "cross_check": cross_check}
             if attribution == "placement"
+            else {}
+        ),
+        # only in a verdict the incumbent amendment attributed in, so every other verdict keeps its bytes
+        **(
+            {
+                "placement_incumbent_rule": PLACEMENT_INCUMBENT_RULE,
+                "placement_incumbents": [str(pid) for pid in sorted(incumbents)],
+            }
+            if incumbents
             else {}
         ),
         # only in a verdict the exporter pass attributed in, so every other verdict keeps its bytes
