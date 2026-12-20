@@ -67,6 +67,24 @@
 #                        the stop is dropped), checked each second for the start; then, once
 #                        gpu-lease has exited, one `=== <UTC> ended: gpu-job.sh started <lock_acquired_utc>` or
 #                        `=== <UTC> ended: gpu-lease exited <rc> before gpu-job.sh started` line
+# A re-queue (another leased-job.sh with the same <record-dir>) keeps the earlier lease's records:
+#   once-per-lease records, which each lease writes anew (lock-requested-utc, pgid, lease-dir, gpus, rc,
+#                        lock-released-utc, lock-wait-seconds, and gpu-job.sh's times.txt, settings.txt, gpucore.txt and
+#                        its amd-smi-, rocm-smi-, df-, meminfo- and lease-status- -before.txt and -after.txt; the
+#                        claim .lease-winner/ is not a record and is removed as before), are moved, before the new lease
+#                        is requested, into the
+#                        earlier lease's own job directory <record-dir>/<basename of its lease-dir record> (created
+#                        when gpu-lease never made it; <record-dir>/lease-<UTC now>-earlier when lease-dir is absent
+#                        or not such a name, or the directory already holds one of those names), and one
+#                        `leased-job: kept the earlier lease's records in DIR (N files)` line goes to stderr. So the
+#                        top-level names are always the latest lease's, as readers expect, and every earlier lease's
+#                        are under its lease-<UTC>/ with the same names (a record dir of its own for a reader, e.g.
+#                        tokenspeed/serving/step_proxy.py --lease-record; serving/keep_point.sh keeps lease-*/).
+#                        Only after the checks above (a usage error or GPU_LEASE_SOLE refusal moves nothing)
+#   time series, which every lease appends to with a UTC stamp per sample (lease-status-waiting.txt, gpu-job.sh's
+#                        lease-status-during.txt, host-cpu.jsonl with one header per lease, host-cpu.err), stay
+#                        where they are and hold every lease's samples: readers select them by time window
+#   GPU core files (gpucore.<pid>) stay where gpu-job.sh's HSA_COREDUMP_PATTERN put them
 # Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, when the command (past
 # leading `env VAR=V` and `timeout ... DURATION` words) is no executable file or command, or when
 # HIP_VISIBLE_DEVICES or a GPU_LEASE_SETS set is not a comma list such as 0,1,2,3: gpu-lease takes a range
@@ -124,6 +142,23 @@ fi
 if [ -n "${GPU_LEASE_SOLE:-}" ]; then
     exec {sole_fd}>>"$GPU_LEASE_SOLE"
     flock -n "$sole_fd" || { echo "leased-job.sh: another job holds GPU_LEASE_SOLE $GPU_LEASE_SOLE (waiting for or holding its lease); one at a time" >&2; exit 2; }
+fi
+
+# a re-queue: the earlier lease's once-per-lease records into its own lease directory (header)
+once=(lock-requested-utc pgid lease-dir gpus rc lock-released-utc lock-wait-seconds times.txt settings.txt gpucore.txt
+      amd-smi-before.txt amd-smi-after.txt rocm-smi-before.txt rocm-smi-after.txt df-before.txt df-after.txt
+      meminfo-before.txt meminfo-after.txt lease-status-before.txt lease-status-after.txt)
+found=()
+for f in "${once[@]}"; do [ ! -e "$rec/$f" ] || found+=("$f"); done
+if [ "${#found[@]}" -gt 0 ]; then
+    earlier=$(head -n 1 "$rec/lease-dir" 2>/dev/null) || earlier=""
+    earlier=${earlier##*/}
+    [[ "$earlier" =~ ^lease-[0-9]{8}T[0-9]+(-g[0-9]+(-[0-9]+)*)?$ ]] || earlier=""
+    for f in "${found[@]}"; do [ -z "$earlier" ] || [ ! -e "$rec/$earlier/$f" ] || earlier=""; done
+    [ -n "$earlier" ] || earlier="lease-$(date -u +%Y%m%dT%H%M%S%N)-earlier"
+    mkdir -p "$rec/$earlier"
+    for f in "${found[@]}"; do mv "$rec/$f" "$rec/$earlier/"; done
+    echo "leased-job: kept the earlier lease's records in $rec/$earlier (${#found[@]} files)" >&2
 fi
 
 stamp_ns() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }

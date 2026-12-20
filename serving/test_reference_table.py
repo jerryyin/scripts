@@ -337,6 +337,37 @@ class FailedPoint(unittest.TestCase):
             self.assertEqual((again / "lease/host-cpu.jsonl.gz").read_bytes(),
                              (dest / "lease/host-cpu.jsonl.gz").read_bytes())
 
+    def test_a_requeued_record_dirs_earlier_lease_is_kept(self):
+        """A record dir queued twice through board/leased-job.sh (its stand-ins: no GPU, no lock) moves the first
+        lease's once-per-lease records into that lease's lease-<UTC>/ (r1-tk-lease); a point kept afterwards holds
+        both leases' times.txt and *-before.txt, the first under DEST/lease/lease-<UTC>/, the time series whole."""
+        with scratch() as root:
+            run, _ = self.make_run(root)
+            rec, stand = root / "lease", HERE.parent / "board" / "stand-ins"
+            env = {**os.environ, "GPU_LEASE_BIN": str(stand / "gpu-lease"), "FAKE_LEASE_LOG": str(root / "lease.log"),
+                   "GPU_LEASE_PREFIX": "test-", "GPU_JOB_AMD_SMI": str(stand / "smi"),
+                   "GPU_JOB_ROCM_SMI": str(stand / "smi"), "GPU_JOB_DF_PATH": str(root), "GPU_JOB_MIN_FREE_GB": "0",
+                   "GPU_JOB_LEASE_STATUS_EVERY_S": "1"}
+            for k in ("HIP_VISIBLE_DEVICES", "GPU_LEASE_SETS", "GPU_LEASE_LOCK", "GPU_LEASE_SOLE", "FAKE_FREE"):
+                env.pop(k, None)
+            leases = []
+            for status in (3, 0):
+                done = subprocess.run(["bash", str(HERE.parent / "board" / "leased-job.sh"), str(rec), "bash", "-c",
+                                       f"sleep 0.3; exit {status}"], env=env, text=True, capture_output=True)
+                self.assertEqual(done.returncode, status, done.stderr)
+                leases.append(Path((rec / "lease-dir").read_text().strip()).name)
+                (rec / leases[-1] / "status.json").write_text("{}")  # gpu-lease's own record (the stand-in writes none)
+            dest = root / "point"
+            self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(dest))
+            self.assertIn("exit_status 0", (dest / "lease/times.txt").read_text())
+            self.assertIn("exit_status 3", (dest / "lease" / leases[0] / "times.txt").read_text())
+            for name in ("lease-status-before.txt", "amd-smi-before.txt", "lock-requested-utc", "settings.txt"):
+                self.assertTrue((dest / "lease" / leases[0] / name).is_file(), name)
+                self.assertIn(f"./lease/{leases[0]}/{name}", (dest / "SHA256SUMS").read_text())
+            during = (dest / "lease/lease-status-during.txt").read_text()
+            self.assertEqual(during, (rec / "lease-status-during.txt").read_text())
+            self.assertGreaterEqual(during.count("=== "), 2)
+
     def test_eval_point_keeps_each_evalscope_client(self):
         """--eval keeps a GSM8K job (manage_server.py's gsm8k-N clients), which writes no AgentX aggregate: each
         client's EvalScope work directory and measurement files, beside the run's own files; a missing client

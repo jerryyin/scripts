@@ -358,3 +358,33 @@ def test_host_window_ranks_by_pid_and_vllm_anchors(tmp_path) -> None:
     assert bad.returncode == 2 and "expected N=PID" in bad.stderr
     bad = subprocess.run(tool + ["--rank-parents"], capture_output=True, text=True)
     assert bad.returncode == 2 and "--rank-parents needs" in bad.stderr
+
+
+def test_host_window_of_a_requeued_lease_reads_its_own_header(tmp_path) -> None:
+    """HEADERS_RULE (r1-tk-lease): board/leased-job.sh queued again with the same record dir appends a second
+    sampler's header and samples to host-cpu.jsonl. A window in the second lease maps ranks to GPUs by the second
+    header's visible devices (here 0,2 against the first's 2,0); a window over both leases pairs no samples of
+    different samplers; the first lease's window reads as the record of that lease alone."""
+    head, lines, _ = _samples(tmp_path)
+    second = []
+    for r in [dict(head, visible_devices="0,2")] + lines[1:]:
+        r = json.loads(json.dumps(r))
+        if r["kind"] in ("header", "sample"):
+            r["utc"] = r["utc"].replace("T19:00:", "T19:01:")
+        second.append(r)
+    alone = tmp_path / "alone"
+    alone.mkdir()
+    (alone / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines + second))
+    a = ("2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
+    b = ("2026-12-16T19:01:00Z", "2026-12-16T19:01:20Z")
+    first = numa_placement.host_window(str(rec), *a)
+    assert {k: v for k, v in first.items() if k != "record"} == \
+        {k: v for k, v in numa_placement.host_window(str(alone), *a).items() if k != "record"}
+    assert [(k["rank"], k["gpu"]) for k in first["ranks"]] == [(0, 2), (1, 0)]
+    later = numa_placement.host_window(str(rec), *b)
+    assert [(k["rank"], k["gpu"]) for k in later["ranks"]] == [(0, 0), (1, 2)] and later["samples"] == 2
+    both = numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:01:20Z")
+    assert both["samples"] == 4

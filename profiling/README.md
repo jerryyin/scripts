@@ -194,8 +194,10 @@ profiling/
   (`FORMAT_RULE`: each process's full argv, each job thread's name and each affinity list written once in a table
   line, a sample naming processes by pid and listing only the job threads that ran or moved) or format 1 (toolkit
   `6034db88` through `fdd727b7`, every process's command cut at 120 characters and every job thread in every
-  sample). The job is `JOB_RULE`'s: the command's tree, every process whose environment holds the job's
-  `GPU_JOB_HOST_CPU_JOB` token (a process that detached and was reparented, such as `gpu_admission.py window
+  sample). A record of a lease queued again with the same record dir (`board/leased-job.sh`) holds one header per
+  lease (`HEADERS_RULE`): a window takes the GPUs and visible devices of its own lease's header and pairs no two
+  samples of different leases. The job is `JOB_RULE`'s: the command's tree, every process whose environment holds
+  the job's `GPU_JOB_HOST_CPU_JOB` token (a process that detached and was reparented, such as `gpu_admission.py window
   start`'s sampler, and gpu-job.sh's lease poller), every process once booked to the job, and their descendants; a
   format 1 record counted only the command's tree, so the admission sampler is among its other processes. Over the
   samples in the window: cores busy (mean, p90, max of the per-sample values) for the host (`/proc/stat`), the job,

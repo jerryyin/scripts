@@ -54,6 +54,9 @@
 # TokenSpeed's `python3 -m tokenspeed_kernel.benchmark.ci` uses by default. Exit 2 when it is set without
 # HIP_VISIBLE_DEVICES. Default 0: the command sees HIP_VISIBLE_DEVICES as leased.
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
+# The once-per-job files above (all but lease-status-during.txt, host-cpu.jsonl and host-cpu.err, which are appended
+# to) are written anew: a re-queue of board/leased-job.sh with the same <record-dir> first moves the earlier lease's
+# into that lease's own lease-<UTC>/ (leased-job.sh's header); two runs of this script alone replace them.
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
 # command, and the after-step still runs once it exits: times.txt then also has `signal TERM|INT`.
 # Exits with the command's status (3 when the disk check refuses, 2 on usage, GPU_JOB_LEASE_STATUS_EVERY_S,

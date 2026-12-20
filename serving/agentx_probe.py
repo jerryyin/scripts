@@ -852,8 +852,10 @@ def window_metrics(ix, profile: list[dict], warm: list[dict], gpus: int, t0: int
 def run_cost(agg_path: Path, t0_ns: int, warm: list[dict], profile: list[dict]) -> dict:
     """What the full point cost, from the files keep_point.sh keeps beside the aggregate: the server load
     (run.json load_window, spawn to ready), the measured client (its run.json entry, start to finish), the
-    lease (lease/times.txt, start to end), and from the records the warmup (first warmup request start to t0),
-    the profile (t0 to the last profiling request's end) and records per lane (warmup records / C)."""
+    lease (lease/times.txt, start to end; when board/leased-job.sh kept an earlier lease's records of a re-queued
+    record directory in lease/lease-<UTC>/, the times.txt of those and the top one whose start..end holds t0, else
+    the top one), and from the records the warmup (first warmup request start to t0), the profile (t0 to the last
+    profiling request's end) and records per lane (warmup records / C)."""
     out: dict = {}
     parse = lambda s: dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()  # noqa: E731
     run = agg_path.parent / "run.json"
@@ -865,13 +867,19 @@ def run_cost(agg_path: Path, t0_ns: int, warm: list[dict], profile: list[dict]) 
         for c in r.get("clients") or []:
             if c.get("measure") and c.get("started_at") and c.get("finished_at"):
                 out["client_s"] = parse(c["finished_at"]) - parse(c["started_at"])
-    times = agg_path.parent / "lease" / "times.txt"
-    if times.is_file():
+    lease = agg_path.parent / "lease"
+    spans = []
+    for times in [lease / "times.txt", *sorted(lease.glob("lease-*/times.txt"))]:
+        if not times.is_file():
+            continue
         kv = dict(line.split(None, 1) for line in times.read_text().splitlines() if " " in line)
         try:
-            out["lease_s"] = parse(kv["end_utc"].strip()) - parse(kv["start_utc"].strip())
+            spans.append((parse(kv["start_utc"].strip()), parse(kv["end_utc"].strip()), times.parent == lease))
         except (KeyError, ValueError):
-            pass
+            continue
+    held = [s for s in spans if s[0] <= t0_ns / 1e9 <= s[1]] or [s for s in spans if s[2]]
+    if held:
+        out["lease_s"] = held[0][1] - held[0][0]
     if warm:
         out["warmup_s"] = (t0_ns - min(_ns(r, "request_start_ns") for r in warm)) / 1e9
         out["warmup_records"] = len(warm)

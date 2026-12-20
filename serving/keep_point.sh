@@ -46,7 +46,10 @@
 #                                                    lease-status-during.txt, host-cpu.err and host-cpu.jsonl
 #                                                    as host-cpu.jsonl.gz (gzip -n; profiling/numa_placement.py
 #                                                    host-window reads it), so a traced start's host placement
-#                                                    outlives the cache
+#                                                    outlives the cache; the record's lease-*/ directories, with
+#                                                    an earlier lease's once-per-lease records when the record
+#                                                    directory was queued again (board/leased-job.sh's header),
+#                                                    as DEST/lease/lease-<UTC>/
 # A missing required file (aggregate, run.json, measure record) fails; optional ones are reported.
 #
 # --failed REASON keeps a point whose client wrote no aggregate (a server crash, an aborted client, a job

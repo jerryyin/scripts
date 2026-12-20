@@ -38,8 +38,8 @@ FAKE_LOCK_LOG=$t/lock.log HIP_VISIBLE_DEVICES=3 "$here/leased-job.sh" "$t/rec2" 
 grep -q 'then no lock)' "$t/err2" || fail "no-lock label: $(cat "$t/err2")"
 awk -v w="$(cat "$t/rec2/lock-wait-seconds")" 'BEGIN { exit !(w >= 0 && w < 0.9) }' || fail "immediate wait $(cat "$t/rec2/lock-wait-seconds")"
 
-# 3. the lock fails before granting: its status is returned, the command never ran, wait is NA (a stale
-#    times.txt from an earlier job in the same record dir is not used)
+# 3. the lock fails before granting: its status is returned, the command never ran, wait is NA (job 1's records in
+#    the same record dir moved into its lease dir first, R1 below; its times.txt is not used)
 rc=0
 GPU_LEASE_LOCK=$S/broken-lock "$here/leased-job.sh" "$t/rec1" touch "$t/ran" 2>/dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "broken lock exit $rc, expected 2"
@@ -176,5 +176,71 @@ done
 [ ! -s "$t/lease.log" ] || fail "S9 a lease was requested: $(cat "$t/lease.log")"
 chmod +x "$t/noexec.sh"
 "$here/leased-job.sh" "$t/recs9b" timeout 60 "$t/noexec.sh" > "$t/outs9b" 2> /dev/null || fail "S9 executable through timeout"
+
+# re-queues of one record dir (r1-tk-lease): the earlier lease's once-per-lease records move into its own lease-<UTC>/,
+# the time series keep every lease's samples, the top-level names are the latest lease's
+# R1. two leases with every record on: each top-level file of lease A that is not a time series is in A's lease dir,
+#     byte-equal, after lease B; B's are at the top; the series hold both leases' samples
+series=" lease-status-waiting.txt lease-status-during.txt host-cpu.jsonl host-cpu.err "
+lease_a() {
+  GPU_LEASE_WAIT_STATUS_EVERY_S=1 GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_HOST_CPU_EVERY_S=1 GPU_JOB_HOST_CPU_TOP=3 \
+    "$here/leased-job.sh" "$t/rq1" bash -c "sleep 1.3; exit $1"
+}
+lease_a 6 2> "$t/errq1a" && fail "R1 lease A exit 0" || true
+da=$(basename "$(cat "$t/rq1/lease-dir")")
+cp -a "$t/rq1" "$t/rq1-a"
+once_a=()
+for f in "$t"/rq1/* "$t"/rq1/.[!.]*; do
+  [ -f "$f" ] || continue; n=$(basename "$f")
+  [[ "$series" == *" $n "* ]] || once_a+=("$n")
+done
+[ "${#once_a[@]}" -ge 17 ] || fail "R1 lease A wrote only ${#once_a[@]} once-per-lease files: ${once_a[*]}"
+grep -q "kept the earlier lease" "$t/errq1a" && fail "R1 a first lease moved records: $(cat "$t/errq1a")"
+lease_a 0 2> "$t/errq1b" || fail "R1 lease B: $(cat "$t/errq1b")"
+db=$(basename "$(cat "$t/rq1/lease-dir")")
+[ "$da" != "$db" ] || fail "R1 one lease dir for both leases: $da"
+grep -qx "leased-job: kept the earlier lease's records in $t/rq1/$da (${#once_a[@]} files)" "$t/errq1b" \
+  || fail "R1 the move not said: $(cat "$t/errq1b")"
+for n in "${once_a[@]}"; do
+  cmp -s "$t/rq1-a/$n" "$t/rq1/$da/$n" || fail "R1 lease A's $n not kept in $da"
+  [ -f "$t/rq1/$n" ] || fail "R1 lease B wrote no $n"
+done
+grep -q '^exit_status 6$' "$t/rq1/$da/times.txt" && grep -q '^exit_status 0$' "$t/rq1/times.txt" || fail "R1 times.txt"
+[ "$(cat "$t/rq1/$da/rc")" = 6 ] && [ "$(cat "$t/rq1/rc")" = 0 ] || fail "R1 rc records"
+for n in lease-status-during.txt lease-status-waiting.txt host-cpu.jsonl; do
+  head -c "$(stat -c %s "$t/rq1-a/$n")" "$t/rq1/$n" | cmp -s - "$t/rq1-a/$n" || fail "R1 $n does not begin with lease A's"
+  [ "$(stat -c %s "$t/rq1/$n")" -gt "$(stat -c %s "$t/rq1-a/$n")" ] || fail "R1 $n has no lease B samples"
+done
+[ "$(grep -c ' ended: gpu-job.sh started ' "$t/rq1/lease-status-waiting.txt")" -eq 2 ] || fail "R1 waiting file ends"
+[ "$(grep -c '"kind":"header"' "$t/rq1/host-cpu.jsonl")" -eq 2 ] || fail "R1 host-cpu.jsonl headers"
+for f in "$t"/rq1/lease-*/*; do [ ! -e "$f" ] || [ -f "$f" ] || fail "R1 not a file: $f"; done  # keep_point.sh copies them flat
+# R2. a third lease, refused (75): B's records move into B's dir, A's stay in A's; nothing ran, so no times.txt on top
+rc=0; FAKE_LEASE_REFUSE=1 "$here/leased-job.sh" "$t/rq1" touch "$t/ranq2" 2> "$t/errq2" || rc=$?
+[ "$rc" -eq 75 ] && [ ! -e "$t/ranq2" ] || fail "R2 refused lease exit $rc"
+grep -q '^exit_status 0$' "$t/rq1/$db/times.txt" && grep -q '^exit_status 6$' "$t/rq1/$da/times.txt" || fail "R2 kept times"
+[ ! -e "$t/rq1/times.txt" ] && [ "$(cat "$t/rq1/rc")" = 75 ] && [ "$(cat "$t/rq1/lock-wait-seconds")" = NA ] || fail "R2 top"
+dc=$(basename "$(cat "$t/rq1/lease-dir")")
+# R3. a fourth: the refused lease's records go to its never-made lease dir (created now)
+"$here/leased-job.sh" "$t/rq1" true 2> "$t/errq3" || fail "R3: $(cat "$t/errq3")"
+[ "$(cat "$t/rq1/$dc/rc")" = 75 ] && [ ! -e "$t/rq1/$dc/times.txt" ] || fail "R3 refused lease's records in $dc"
+# R4. no lease-dir record (a record dir from before it, or a lost one): the records go to lease-<UTC>-earlier
+rm "$t/rq1/lease-dir"; before=$(cat "$t/rq1/lock-requested-utc")
+"$here/leased-job.sh" "$t/rq1" true 2> "$t/errq4" || fail "R4: $(cat "$t/errq4")"
+e=$(sed -n "s|^leased-job: kept the earlier lease's records in $t/rq1/\(lease-[0-9T]*-earlier\) (.*|\1|p" "$t/errq4")
+[ -n "$e" ] && [ "$(cat "$t/rq1/$e/lock-requested-utc")" = "$before" ] || fail "R4 fallback dir: $(cat "$t/errq4")"
+# R5. a re-queue with candidate sets: the earlier records go to the granted set's dir (lease-<UTC>-g2-3)
+FAKE_FREE="2,3" GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 "$here/leased-job.sh" "$t/rq5" true 2> /dev/null || fail "R5 a"
+g=$(basename "$(cat "$t/rq5/lease-dir")"); [[ "$g" == *-g2-3 ]] || fail "R5 lease-dir $g"
+FAKE_FREE="0,1" GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=0.2 "$here/leased-job.sh" "$t/rq5" true 2> /dev/null || fail "R5 b"
+[ "$(cat "$t/rq5/$g/gpus")" = 2,3 ] && [ "$(cat "$t/rq5/gpus")" = 0,1 ] || fail "R5 gpus records"
+# R6. a usage error or a GPU_LEASE_SOLE refusal moves nothing
+GPU_LEASE_SOLE=$t/soleq FAKE_LEASE_DELAY=2 "$here/leased-job.sh" "$t/rq6" true 2> "$t/errq6a" &
+first=$!
+for _ in $(seq 50); do [ -s "$t/rq6/lease-dir" ] && break; sleep 0.1; done
+rc=0; HIP_VISIBLE_DEVICES=0-3 "$here/leased-job.sh" "$t/rq6" true 2> /dev/null || rc=$?
+rc2=0; GPU_LEASE_SOLE=$t/soleq "$here/leased-job.sh" "$t/rq6" true 2> /dev/null || rc2=$?
+[ "$rc" -eq 2 ] && [ "$rc2" -eq 2 ] || fail "R6 refusals exit $rc, $rc2"
+wait "$first" || fail "R6 first job: $(cat "$t/errq6a")"
+[ -z "$(find "$t/rq6" -mindepth 2 -name lock-requested-utc)" ] && [ -f "$t/rq6/times.txt" ] || fail "R6 a refusal moved records"
 
 echo "test_leased_job.sh: all passed"

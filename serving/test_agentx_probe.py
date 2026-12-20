@@ -622,6 +622,32 @@ class AgentxProbeTest(unittest.TestCase):
             self.assertEqual(p["cost"]["warmup_records"], 11)
             self.assertGreater(p["cost"]["profile_s"], 3000)
 
+    def test_run_cost_takes_the_kept_lease_that_holds_t0_of_a_requeued_record_dir(self) -> None:
+        """board/leased-job.sh keeps an earlier lease's times.txt in lease-<UTC>/ when the record dir is queued
+        again (r1-tk-lease): a point served in that earlier lease costs that lease, not the latest (top) one; a t0 no
+        lease holds falls back to the top one, as before."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            agg = self.point(tmp, "p", TS384, 384)
+            t0 = AP.load_full(self.ix, AP.parse_point(str(agg), False))["t0_ns"] / 1e9
+            def utc(s: float) -> str:
+                return datetime.datetime.fromtimestamp(s, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+            def times(a: float, b: float) -> str:
+                return f"lock_acquired_utc {utc(a)}\nstart_utc {utc(a)}\nend_utc {utc(b)}\nexit_status 0\n"
+
+            lease = agg.parent / "lease"
+            (lease / "lease-20261205T010000000000000").mkdir(parents=True)
+            (lease / "lease-20261205T020000000000000").mkdir()
+            (lease / "lease-20261205T010000000000000" / "times.txt").write_text(times(t0 - 9000, t0 - 5000))
+            (lease / "lease-20261205T020000000000000" / "times.txt").write_text(times(t0 - 100, t0 + 4000))
+            (lease / "times.txt").write_text(times(t0 + 5000, t0 + 6000))
+            p = AP.load_full(self.ix, AP.parse_point(str(agg), False))
+            self.assertAlmostEqual(p["cost"]["lease_s"], 4100.0, places=3)
+            (lease / "lease-20261205T020000000000000" / "times.txt").unlink()
+            p = AP.load_full(self.ix, AP.parse_point(str(agg), False))
+            self.assertAlmostEqual(p["cost"]["lease_s"], 1000.0, places=3)
+
     def probe_of(self, tmp: Path, name: str, source: Path, conc: int, duration: int, osl_scale: int = 1,
                  warmup: str = "standard") -> Path:
         """A probe: the point with the agentx argv of a --client-duration NAME=duration run (InferenceX's

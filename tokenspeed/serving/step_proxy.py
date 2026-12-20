@@ -93,7 +93,8 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            p10 / median / p90 / mean (ms), with the matched fraction per rank, the composition achieved and the
            wall time of every phase; --run-json (manage_server.py run.json: server start to its first client = load)
            and --lease-record (board/leased-job.sh's record: lock-requested-utc to times.txt lock_acquired_utc =
-           lease wait) add the job's own phases
+           lease wait; the record dir is the latest lease's, an earlier lease of a re-queued record dir is its
+           lease-<UTC>/ subdirectory) add the job's own phases
        step_proxy.py estimate --spec SPEC (--before PROXY_JSON ... --after PROXY_JSON ... | --speedup KIND=S ...)
                     [--touches KIND ...] [--stat median] [--json]
            a fix's estimated full-run throughput change, estimate(): 1 / (1 - sum over the kinds k it touches of

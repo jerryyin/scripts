@@ -37,8 +37,8 @@ the job's (JOB_RULE).
 host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG]
 [--rank-parents] [--json]: from that record (RECORD_DIR's
 host-cpu.jsonl, else its host-cpu.jsonl.gz (a kept point's lease/), or the file itself, gzipped or not; format 2, or
-format 1 as toolkit 6034db88 through fdd727b7 wrote it) the samples
-whose time falls in the window: the host's busy cores (/proc/stat),
+format 1 as toolkit 6034db88 through fdd727b7 wrote it; a re-queued lease's record, one header per lease, read by
+HEADERS_RULE) the samples whose time falls in the window: the host's busy cores (/proc/stat),
 the job's, and the other processes' (host minus the job and the sampler; and the visible other processes'
 sum) as mean, p90 and max of the per-sample cores busy; the top other consumers by user and command (the first 60
 characters; CPU s, mean cores over the window and, in --json, their pids, whose full argv a format 2 record's proc
@@ -584,16 +584,17 @@ def _stats(values):
             "max": round(max(values), 3) if values else None}
 
 
-def _decode_format2(lines):
+def _decode_format2(lines, sample_headers=None):
     """Format 2 lines (FORMAT_RULE) -> (header, samples in format 1's shape): each sample's others' top rows and job
     processes get their user, comm and command from the proc table and every live thread of a job process its row,
-    a thread the sample left out being the one last written with 0.0 CPU s; "aff" is the record's affinity table."""
-    header, samples = None, []
+    a thread the sample left out being the one last written with 0.0 CPU s; "aff" is the record's affinity table.
+    SAMPLE_HEADERS, a list, gets each sample's header (the last one before it: HEADERS_RULE)."""
+    header, samples, current = None, [], None
     procs, tcomm, affs, state = {}, {}, [], {}
     for r in lines:
         kind = r.get("kind")
         if kind == "header":
-            header = header or r
+            header, current = header or r, r
         elif kind == "proc":
             procs[r["pid"]] = r
         elif kind == "thread":
@@ -630,13 +631,23 @@ def _decode_format2(lines):
             state = live
             s = dict(r, others=dict(r["others"], top=top), job=dict(r["job"], procs=job), aff=list(affs))
             samples.append(s)
+            if sample_headers is not None:
+                sample_headers.append(current)
     return header or {}, samples
 
 
-def load_host_record(path):
+HEADERS_RULE = (
+    "a record of a re-queued lease (board/leased-job.sh queued again with the same record dir) holds one header per "
+    "lease, each sampler appending its own: a sample belongs to the last header before it, host-window reads the GPUs, "
+    "visible devices, nodes and clk_tck of the header of the window's first sample, and pairs no two samples of "
+    "different headers (another sampler's counters)")
+
+
+def load_host_record(path, sample_headers=None):
     """A host-cpu.jsonl (or its record directory) of either format -> (header, samples in format 1's shape). A
     gzipped record (host-cpu.jsonl.gz, as serving/keep_point.sh keeps it under a point's lease/) is read alike, and
-    a directory without host-cpu.jsonl is read from its host-cpu.jsonl.gz."""
+    a directory without host-cpu.jsonl is read from its host-cpu.jsonl.gz. The header returned is the first;
+    SAMPLE_HEADERS, a list, gets each sample's own (HEADERS_RULE)."""
     p = Path(path)
     if p.is_dir():
         p = p / "host-cpu.jsonl" if (p / "host-cpu.jsonl").exists() or not (p / "host-cpu.jsonl.gz").exists() \
@@ -655,13 +666,15 @@ def load_host_record(path):
         except json.JSONDecodeError:  # a line cut by the job's end
             continue
     if any(r.get("format") == 2 or r.get("kind") in ("proc", "thread", "aff") for r in lines[:3]):
-        return _decode_format2(lines)
-    header, samples = None, []
+        return _decode_format2(lines, sample_headers)
+    header, samples, current = None, [], None
     for r in lines:
         if r.get("kind") == "header":
-            header = header or r
+            header, current = header or r, r
         elif r.get("kind") == "sample":
             samples.append(r)
+            if sample_headers is not None:
+                sample_headers.append(current)
     return header or {}, samples
 
 
@@ -690,13 +703,16 @@ def vllm_anchor_pids(path):
 def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, rank_pids=None, rank_parents=False):
     """The host-window mode's record (module docstring). RANK_PIDS ({pid: rank}) names rank processes by process ID
     in place of RANK_REGEX (RANK_PID_RULE); with RANK_PARENTS each such process's parent joins its rank."""
-    header, samples = load_host_record(record)
+    headers = []
+    header, samples = load_host_record(record, headers)
     lo, hi = _utc(start), _utc(end)
-    prev, rows = None, []
-    for s in samples:  # a sample's deltas cover (previous sample, this one]: busy jiffies need the previous one
-        if prev is not None and s.get("dt") and lo < _utc(s["utc"]) <= hi:
-            rows.append((prev, s))
-        prev = s
+    prev, rows, own = None, [], []
+    for s, h in zip(samples, headers):  # a sample's deltas cover (previous sample, this one]: busy jiffies need it
+        if prev is not None and s.get("dt") and prev[1] is h and lo < _utc(s["utc"]) <= hi:
+            rows.append((prev[0], s))
+            own.append(h)
+        prev = (s, h)
+    header = (own[0] if own else None) or header  # HEADERS_RULE
     clk = float(header.get("clk_tck") or 100)
     gpu_rows = (gpu_map or {}).get("gpus") if gpu_map else header.get("gpus") or []
     gpu_node = {g["ordinal"]: g.get("numa_node") for g in gpu_rows if "ordinal" in g}
