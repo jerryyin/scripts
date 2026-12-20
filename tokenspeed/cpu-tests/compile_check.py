@@ -54,6 +54,7 @@ resources and instruction mix per source region.
                            [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
                            [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
   compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled]
+                         [--configs]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
@@ -226,6 +227,12 @@ instead. Nothing is compiled or launched. E.g. the decode rows at which a change
 TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 does to every projection; the switch itself acts only at a server's weight load)
 carries the preshuffled mark, so the preshuffled weight's own decode buckets count, a large-tile row the tree's
 mm.psh_tile_config takes prints tile=128x256psh-gG-bB splits=1, and a marked shape's lines end ' preshuffled'.
+With --configs each run also carries its config where the default prints '-': a decode-kernel row
+(gluon_mm_mxfp8_decode_gfx950) the config the tree's decode._choose_config picks for it (UE8M0 scales; with
+--b-preshuffled the marked weight's), as tile=dec<BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,NUM_BUFFERS,SPLIT_K,NUM_XCDS>
+splits=<SPLIT_K>, and a large-tile row of a tree without _native_launch_config (before TokenSpeed aa21aedf) its
+MXFP8_BLOCK_M x MXFP8_BLOCK_N tile with _mxfp8_num_splits' splits, so two trees' whole selections compare line for
+line. Without --configs the output is unchanged.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
@@ -398,9 +405,12 @@ ROUTE_RULE = ("route: at each row M the kernel TREE's gemm.mm selects for E4M3 [
               "takes is the four-wave 128x256 tile (tile 128x256psh-gG-bB, its group size and stages)")
 
 
-def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_preshuffled: bool = False) -> list[dict]:
+def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_preshuffled: bool = False,
+             configs: bool = False) -> list[dict]:
     """ROUTE_RULE's runs for each (name, N, K) of shapes over rows; b_preshuffled: each weight the tree's load would
-    preshuffle carries its preshuffled mark (each run then records "b_preshuffled")."""
+    preshuffle carries its preshuffled mark (each run then records "b_preshuffled"); configs: a decode-kernel row's
+    tile is its decode config ("dec" and the 8 ints, splits its SPLIT_K) and a large-tile row of a tree without
+    _native_launch_config its MXFP8_BLOCK_M x MXFP8_BLOCK_N tile with _mxfp8_num_splits' splits."""
     if not (ts_src / TREE_FILES["mxfp8_large"][0]).is_file():
         raise SystemExit(f"compile_check.py route needs a TokenSpeed with {TREE_FILES['mxfp8_large'][0]}; "
                          f"{ts_src} has none")
@@ -441,6 +451,14 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
 
         return supports_preshuffled_mxfp8_weight(n, k) and mm.supports_mxfp8_gemm_shape(1, n, k)
 
+    def decode_config(m, n, k, marked):  # the tree's decode._choose_config for UE8M0 scales
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as mm_decode
+
+        choose = mm_decode._choose_config
+        if marked and "b_preshuffled" in inspect.signature(choose).parameters:
+            return tuple(choose(m, n, k, False, b_preshuffled=True))
+        return tuple(choose(m, n, k, False))
+
     runs = []
     for name, n, k in shapes:
         b, b_s = cpu((n, k), torch.float8_e4m3fn), cpu((n, k // 32), torch.uint8)
@@ -457,6 +475,11 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
             elif kernel == "gluon_mm_mxfp8_gfx950" and hasattr(mm, "_native_launch_config"):
                 c = mm._native_launch_config(m, n, k)
                 tile, splits = f"{c.block_m}x{c.block_n}", c.splits
+            elif configs and kernel == "gluon_mm_mxfp8_gfx950":
+                tile, splits = f"{mm.MXFP8_BLOCK_M}x{mm.MXFP8_BLOCK_N}", mm._mxfp8_num_splits(m, n, k)
+            elif configs and kernel == "gluon_mm_mxfp8_decode_gfx950":
+                c = decode_config(m, n, k, marked)
+                tile, splits = "dec" + ",".join(map(str, c)), c[6]
             last = runs[-1] if runs else None
             if (last and last["name"] == name and last["last"] == m - 1 and last["kernel"] == kernel
                     and last["tile"] == tile):
@@ -1670,6 +1693,10 @@ def main(argv=None) -> int:
                    help="each weight the tree's load would preshuffle (as TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 loads "
                         "every projection) carries the preshuffled mark: the preshuffled weight's decode buckets and "
                         "the 128x256psh tile where the tree has them; a marked shape's lines end ' preshuffled'")
+    r.add_argument("--configs", action="store_true",
+                   help="also each decode-kernel row's decode config (tile=dec<8 ints>, splits its SPLIT_K) and, on a "
+                        "tree without _native_launch_config, a large-tile row's MXFP8_BLOCK_M x MXFP8_BLOCK_N tile and "
+                        "_mxfp8_num_splits")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -1732,7 +1759,8 @@ def main(argv=None) -> int:
         if not sep or not lo.isdigit() or not hi.isdigit() or not 1 <= int(lo) <= int(hi):
             ap.error(f"--rows takes LO-HI with 1 <= LO <= HI, not {a.rows!r}")
         os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-        runs = mm_route(a.ts_src.resolve(), shapes, range(int(lo), int(hi) + 1), b_preshuffled=a.b_preshuffled)
+        runs = mm_route(a.ts_src.resolve(), shapes, range(int(lo), int(hi) + 1), b_preshuffled=a.b_preshuffled,
+                        configs=a.configs)
         if a.json:
             import json
             print(json.dumps(runs))

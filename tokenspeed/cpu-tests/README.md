@@ -326,7 +326,7 @@ python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='deco
     --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
 ```
 
-`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled]` lists, without a
+`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled] [--configs]` lists, without a
 device and without compiling, which kernel TREE's `gemm.mm` selects for a canonical UE8M0 MXFP8 call (E4M3 codes
 with `[M, K/32]` uint8 scales against an E4M3 `[N, K]` weight with `[N, K/32]` scales, BF16 out) at every row of
 `--rows` (default 1-1024): `mm`'s own `_mm_traits` and `_gemm_format_signature` (block size `[1, 32]`), then the
@@ -341,6 +341,12 @@ acts) carries TokenSpeed's preshuffled mark, so the preshuffled weight's own dec
 that the tree's `mm.psh_tile_config` takes prints `tile=128x256psh-gG-bB splits=1` (group size, stages), and a marked
 shape's lines end ` preshuffled` (`--json`: `"b_preshuffled"` in each run); without it the output is unchanged
 (`test_route_b_preshuffled_marks_the_weights_the_load_preshuffles`).
+With `--configs` a run also carries what the default prints as `-`: a decode-kernel row's config, the one the tree's
+`decode._choose_config` picks for UE8M0 scales (`tile=dec<BLOCK_M,BLOCK_N,BLOCK_K,WARPS_M,WARPS_N,NUM_BUFFERS,SPLIT_K,NUM_XCDS>
+splits=<SPLIT_K>`, the marked weight's with `--b-preshuffled`), and on a tree without `_native_launch_config` (before
+TokenSpeed `aa21aedf`) a large-tile row's `MXFP8_BLOCK_M x MXFP8_BLOCK_N` tile with `_mxfp8_num_splits`' splits, so
+two trees' whole MXFP8 selections (an off switch against the commit before its feature) compare line for line; without
+it the output is unchanged (`test_route_configs_names_each_rows_config`).
 `test_compile_check.py` checks its options and, with `COMPILE_CHECK_TS_SRC`, the runs on that tree. E.g.:
 
 ```bash

@@ -1125,6 +1125,41 @@ def test_route_lists_the_trees_selection(tmp_path):
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
                     "routing")
+def test_route_configs_names_each_rows_config(tmp_path):
+    """route --configs on COMPILE_CHECK_TS_SRC: the same kernels at the same rows as without it, each decode-kernel
+    run's tile its decode config (8 ints, splits its SPLIT_K) and each large-tile run a tile and its splits."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+
+    def runs(*extra):
+        done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "route",
+                               "--ts-src", str(tree), "--shape", "wq_a_wkv=1792,5120", "--shape", "wq_b=32768,1280",
+                               "--rows", "1-1100", "--json", *extra],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr[-2000:]
+        import json
+        return json.loads(done.stdout)
+
+    plain, configs = runs(), runs("--configs")
+
+    def kernel_at(rs):
+        return {(r["name"], m): r["kernel"] for r in rs for m in range(r["first"], r["last"] + 1)}
+
+    assert kernel_at(plain) == kernel_at(configs)
+    for r in configs:
+        if r["kernel"] == "gluon_mm_mxfp8_decode_gfx950":
+            ints = r["tile"].removeprefix("dec").split(",")
+            assert r["tile"].startswith("dec") and len(ints) == 8 and r["splits"] == [int(ints[6])] * 2, r
+        elif r["kernel"] == "gluon_mm_mxfp8_gfx950":
+            assert re.fullmatch(r"\d+x\d+(psh-g\d+-b\d+)?", r["tile"]) and r["splits"], r
+    assert any(r["kernel"] == "gluon_mm_mxfp8_decode_gfx950" for r in configs)
+    assert all(r["tile"] == "-" for r in plain if r["kernel"] == "gluon_mm_mxfp8_decode_gfx950")
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
+                    "routing")
 def test_route_b_preshuffled_marks_the_weights_the_load_preshuffles(tmp_path):
     """route --b-preshuffled on COMPILE_CHECK_TS_SRC: a weight the tree's load would preshuffle (N % 16, K % 32, a
     large-tile shape) is marked, so its lines end ' preshuffled' and only the two gfx950 MXFP8 kernels (which read
