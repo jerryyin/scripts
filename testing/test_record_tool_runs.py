@@ -37,6 +37,37 @@ class RecordToolRunsTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(TOOL), *args], capture_output=True, text=True,
                               env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
 
+    def test_a_process_groups_id_is_masked_in_argv_and_output(self):
+        """PID_RULE (r5-ct-gate16, r5-ct-trace): prio-watch.sh takes its group as a positional word and prints
+        'pgid N'; two recordings of one tree compared 'differ' on every such call."""
+        test = '''import subprocess, unittest
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+class T(unittest.TestCase):
+    def test_group(self):
+        g = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        try:
+            subprocess.run(["bash", str(HERE / "tool.sh"), "--core", "126", str(g.pid)], capture_output=True, text=True)
+        finally:
+            g.kill(); g.wait()
+'''
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            recs = []
+            for side in ("a", "b"):
+                d = t / side / "repo" / "tools"
+                d.mkdir(parents=True)
+                (d / "tool.sh").write_text('echo "watch pgid ${@: -1}: low on $2"\n')
+                (d / "test_g.py").write_text(test)
+                subprocess.run(["git", "init", "-q", str(t / side / "repo")], check=True)
+                done = self.run_tool("record", "--tool", "tool.sh", str(d), str(t / f"{side}.jsonl"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                recs.append(json.loads((t / f"{side}.jsonl").read_text()))
+            self.assertEqual(recs[0]["argv"][-3:], ["--core", "126", "<PID>"])
+            self.assertEqual(recs[0]["stdout"], "watch pgid <PID>: low on 126\n")
+            done = self.run_tool("compare", str(t / "a.jsonl"), str(t / "b.jsonl"))
+            self.assertIn("identical=1\tdiffer=0", done.stdout)
+
     def test_record_and_compare(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)

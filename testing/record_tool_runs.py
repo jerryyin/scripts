@@ -9,7 +9,9 @@ this process with subprocess.run wrapped, and writes one JSON line per call whos
 (its basename): the test's id, the call's index in that test, the tool, whether it is a dry run (--dry-run among its
 words or DRY_RUN=1 in its environment), its exit status, and its argv, stdout and stderr with the run's own values
 masked: <HERE> TESTS_DIR, <REPO> its checkout, <TMP> a path under the temporary directory, <NOW> a time read from
-the clock (a date from yesterday to two days on), <PID> a pid= or pgid= value, <GIT> a 40-hex string a test's setUp
+the clock (a date from yesterday to two days on), <PID> a pid= or pgid= value, the number after a word `pid` or
+`pgid`, and a word equal to the id of a process the tests started or of the recording process or its group (4 digits
+or more: PID_RULE; prio-watch.sh's calls take their group as a positional word), <GIT> a 40-hex string a test's setUp
 set as an attribute (a stand-in repository's commit) and <git> its 7- to 12-character prefix. It prints the counts
 of tests, failures, errors, skips, calls and dry runs; exit 1 when a test failed.
 compare prints, per tool and dry run or run, the calls identical in argv, status, stdout and stderr, those that
@@ -129,6 +131,23 @@ def main():
                 state["hashes"].add(v)
     unittest.TestCase._callSetUp = call_setup
 
+    # PID_RULE: the ids of processes the tests start (every Popen, so subprocess.run's too) and the recorder's own
+    orig_popen_init = subprocess.Popen.__init__
+
+    def popen_init(self, *args, **kw):
+        orig_popen_init(self, *args, **kw)
+        state["pids"].add(str(self.pid))
+    subprocess.Popen.__init__ = popen_init
+    state["pids"] = {str(os.getpid()), str(os.getpgid(0))}
+    pid_re = {}
+
+    def pid_pattern():
+        key = frozenset(p for p in state["pids"] if len(p) >= 4)
+        if pid_re.get("key") != key:
+            pid_re.update(key=key, re=re.compile(r"(?<![\w.])(?:" + "|".join(sorted(key, key=len, reverse=True))
+                                                 + r")(?!\w)") if key else None)
+        return pid_re["re"]
+
     def mask(s):
         if s is None:
             return None
@@ -143,8 +162,9 @@ def main():
             s = re.sub(re.escape(t) + r"/[A-Za-z0-9_.-]+", "<TMP>", s)
         for d in days:  # a time the run read from the clock (the tests' own times are fixed, days before)
             s = re.sub(d + r"[T ][0-9:]{8}(\.[0-9]+)?Z?", "<NOW>", s)
-        s = re.sub(r"\b(pgid|pid)=[0-9]+", r"\1=<PID>", s)
-        return s
+        s = re.sub(r"\b(pgid|pid)([= ])[0-9]+\b", r"\1\2<PID>", s)
+        pids = pid_pattern()
+        return pids.sub("<PID>", s) if pids else s
 
     orig_run = subprocess.run
 
