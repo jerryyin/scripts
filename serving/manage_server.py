@@ -2786,12 +2786,15 @@ def _kv_capacity(args: argparse.Namespace, summary: dict, capacity: dict) -> dic
     table = None
     if getattr(args, "kv_table", None) is not None:
         table = json.loads(Path(args.kv_table).read_text(encoding="utf-8"))
+    # an entry's served_env guard (the toolkit port's KV_SERVED_ENV_RULE; amd-tracking's own port has none)
+    served = {"served_env": server_environment(args)} if hasattr(GPU_ADMISSION, "served_env_meets") else {}
     expected = GPU_ADMISSION.kv_expected(
         table,
         getattr(args, "kv_layout", None),
         _start_method(args),
         _tokenspeed_commit(args, summary),
         getattr(args, "tokenspeed_source", None),
+        **served,
     )
     check = GPU_ADMISSION.kv_capacity_check(capacity, expected)
     check["kv_table"] = str(Path(args.kv_table).resolve()) if table is not None else None

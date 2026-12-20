@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "model": "deepseek-v4.1-flash",
-  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` and by `manage_server.py run --config` when it holds the configuration's layout (else amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE). Layouts bind to builds by ancestry (gpu_admission KV_CAPACITY_RULE): an entry applies to a TokenSpeed commit c when tokenspeed_from is an ancestor of c and c an ancestor of tokenspeed_through (git merge-base --is-ancestor in the --tokenspeed-source checkout; without one only the two named commits), so a range names one line of history; a history rewritten by a fold is another line and gets its own entry. A layout is found from a configuration's recipe and recipe_env; the variables in pool_neutral_recipe_env (each with its evidence) are left out of that match on both sides, so a run that adds only them (a job's --recipe-env, --otlp-sink) reads its configuration's layout.",
+  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` and by `manage_server.py run --config` when it holds the configuration's layout (else amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE). Layouts bind to builds by ancestry (gpu_admission KV_CAPACITY_RULE): an entry applies to a TokenSpeed commit c when tokenspeed_from is an ancestor of c and c an ancestor of tokenspeed_through (git merge-base --is-ancestor in the --tokenspeed-source checkout; without one only the two named commits), so a range names one line of history; a history rewritten by a fold is another line and gets its own entry. A layout is found from a configuration's recipe and recipe_env; the variables in pool_neutral_recipe_env (each with its evidence) are left out of that match on both sides, so a run that adds only them (a job's --recipe-env, --otlp-sink) reads its configuration's layout. An entry may name served_env (gpu_admission KV_SERVED_ENV_RULE): engine environment variables the recipe does not set (a build's opt-in switch) with the value a start must serve them with for the entry to apply, null for unset or empty (the engine's default); a run reads manage_server.py's environment, a kept point its emit record's server_env, its job's --env-files and its recipe's env (point_served_env), and an unknown served environment meets none.",
   "tolerance_gib": 0.5,
   "pool_neutral_recipe_env": {
     "RECIPE_DECODE_LOG_INTERVAL": "the engine's decode log line interval: host logging only. Every measured DP8 C=1024 point of TokenSpeed 8ff75853 and later ran with it at 1; f6e1f5d2's entry (without it) and 8ff75853's (with it) are both parents=61113",
@@ -590,10 +590,115 @@
             "source": "measured campaign dsv41-mi355-dep8-token-time's set R: serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate14-c1024-vllm-baseline-rev23f152f6 (the campaign tools' serving-config/) with the job's --recipe-env RECIPE_SELECTED_WAVES=on RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_PREFILL_ATTEMPT_INTERVAL=16 RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=16 (the last three pool-neutral) and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024: Cache profile parents=29537 x parent_bytes=4546560 B on all 8 DP ranks, unguarded start, load window admissible (campaign dsv41-mi355-dep8-token-time round 0005, request r5-gate, point r5-gate-b); the other starts of this commit lie within 0.25 GiB: r5-gate-a 29596 parents (125.319 GiB, load window admissible), r5-gate-c 29592 (125.302), r5-pair-a 29537 (125.069; load windows tolerable, sampler gaps only)"
           },
           {
+            "kv_pool_gib_per_rank": 125.069,
+            "tokenspeed_from": "f1061d251511db24f0069eaf6fe9d235020cbea2",
+            "tokenspeed_through": "4974ee1b15ac9b76570ff84eb9585061b71ad273",
+            "served_env": {
+              "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE": null
+            },
+            "source": "measured: the final configuration of campaign dsv41-mi355-dep8-token-time (r5-hours) at its defaults, serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-rev23f152f6 (campaign dsv41-mi355-dep8-feature-ablation's tools, serving-config/) with the job's --recipe-env RECIPE_GPU_MEMORY_UTILIZATION=0.9 RECIPE_SELECTED_WAVES=on RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024, TOKENSPEED_DSV41_MXFP8_PRESHUFFLE unset (its default: only the FP8 wo_a preshuffled): Cache profile parents=29537 x parent_bytes=4546560 B on all 8 DP ranks, unguarded starts, load windows admissible (campaign dsv41-mi355-dep8-feature-ablation round 0001 request r1-lease-a, point r1a-R2; campaign dsv41-mi355-dep8-token-time round 0005 request r5-split, point r5-split-s1). The other starts of this layout at the defaults lie within 0.31 GiB: r1a-R1 29473 parents (124.798 GiB), r1a-S8 29601 (125.340; --env TOKENSPEED_DSV41_INDEX_ROUTE=off TOKENSPEED_DSV41_PREFILL_ROUTE=off), r1a-g8 29593 (125.306; the same), r1a-T10 29596 (125.319; the pool-neutral gate 14/14, load window tolerable), r5-hours-h1 29610 (125.378), r5-hours-h2 29530 (125.039). TokenSpeed f1061d251511db24f0069eaf6fe9d235020cbea2 served (shared tree 9e1d52f6deb5de797847eec3c356b5529c48b66d); through 4974ee1b15ac9b76570ff84eb9585061b71ad273 by ancestry: its base 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755 is f1061d25 plus formatting (every module AST-equal, campaign dsv41-mi355-dep8-feature-ablation round 0001 r1-spread) and each commit above it only adds a switch that turns a feature off, its default unchanged (the campaign's rule). The same parents as 7db64263's entry"
+          },
+          {
             "kv_pool_gib_per_rank": 127.262,
             "tokenspeed_from": "f1061d251511db24f0069eaf6fe9d235020cbea2",
-            "tokenspeed_through": "f1061d251511db24f0069eaf6fe9d235020cbea2",
-            "source": "measured campaign dsv41-mi355-dep8-token-time's set R: serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate14-c1024-vllm-baseline-rev23f152f6 (the campaign tools' serving-config/) with the job's --recipe-env RECIPE_SELECTED_WAVES=on RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_PREFILL_ATTEMPT_INTERVAL=16 RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=16 (the last three pool-neutral) and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024, and the build's opt-in switches TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 TOKENSPEED_DSV41_ROUTER_SPLITK=1 TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY=3: Cache profile parents=30055 x parent_bytes=4546560 B on all 8 DP ranks, unguarded starts, load windows admissible (campaign dsv41-mi355-dep8-token-time round 0005, request r5-pair, points r5-pair-b, r5-pair-h1 and r5-pair-h2; r5-pair-g 30048 parents, 127.233 GiB). 518 parents (2.193 GiB) above 7db64263's: no start of this commit without the three switches was measured, so the layout key (recipe and RECIPE_* only) cannot tell the switches apart, and such a start may read mismatch here (it fails closed)"
+            "tokenspeed_through": "4974ee1b15ac9b76570ff84eb9585061b71ad273",
+            "served_env": {
+              "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE": "1"
+            },
+            "source": "measured campaign dsv41-mi355-dep8-token-time's set R: serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate14-c1024-vllm-baseline-rev23f152f6 (the campaign tools' serving-config/) with the job's --recipe-env RECIPE_SELECTED_WAVES=on RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_PREFILL_ATTEMPT_INTERVAL=16 RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL=16 (the last three pool-neutral) and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024, and the build's opt-in switches TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 TOKENSPEED_DSV41_ROUTER_SPLITK=1 TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY=3: Cache profile parents=30055 x parent_bytes=4546560 B on all 8 DP ranks, unguarded starts, load windows admissible (campaign dsv41-mi355-dep8-token-time round 0005, request r5-pair, points r5-pair-b, r5-pair-h1 and r5-pair-h2; r5-pair-g 30048 parents, 127.233 GiB); r5-split-s3 (the three switches, round 0005 request r5-split) 30055 parents (127.262 GiB) and r5-split-s2 (TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 alone) 30122 (127.546): the switch preshuffles every MXFP8 projection at the weight load and moves the pool by +518 to +585 parents (+2.193 to +2.477 GiB) over the defaults (r5-split-s1, 29537, one lease), the other two by -67 parents (0.284 GiB, s3 against s2), within tolerance_gib, so served_env names it alone. TokenSpeed f1061d251511db24f0069eaf6fe9d235020cbea2 served (shared tree 9e1d52f6deb5de797847eec3c356b5529c48b66d); through 4974ee1b15ac9b76570ff84eb9585061b71ad273 by ancestry: its base 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755 is f1061d25 plus formatting (every module AST-equal, campaign dsv41-mi355-dep8-feature-ablation round 0001 r1-spread) and each commit above it only adds a switch that turns a feature off, its default unchanged (the campaign's rule). Up to toolkit 30f1cec2dba1e279868b418155019456e41498e2 this entry applied to f1061d251511db24f0069eaf6fe9d235020cbea2 without a served_env, so every start at the defaults read mismatch (r1-tk-kv)"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-corrid-waves": {
+      "recipe": "tokenspeed-dspark5-dp8ep8-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "32768",
+        "RECIPE_PETIT_CHUNK_BOUND": "32768",
+        "RECIPE_PREFIX_CACHING": "on",
+        "RECIPE_PARSERS": "deepseek_v41",
+        "RECIPE_METRICS": "on",
+        "RECIPE_MAX_MODEL_LEN": "1048558",
+        "RECIPE_IDLE_CONNECTION_TIMEOUT": "900",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MAX_NUM_SEQS": "1280",
+        "RECIPE_CUDAGRAPH_MAX_BS": "160",
+        "RECIPE_CUDAGRAPH_DENSE_BS": "max",
+        "RECIPE_SESSION_AFFINITY": "correlation-id",
+        "RECIPE_MIXED_BATCH": "on",
+        "RECIPE_PREFILL_ATTEMPT_INTERVAL": "16",
+        "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
+        "RECIPE_PREFILL_SINGLE_ROUND": "on",
+        "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192",
+        "RECIPE_LANGUAGE_MODEL_ONLY": "on",
+        "RECIPE_DECODE_LOG_INTERVAL": "1",
+        "RECIPE_REQUEST_TIMEOUT_SECS": "14400",
+        "RECIPE_HSA_NO_SCRATCH_RECLAIM": "1",
+        "RECIPE_GPU_MEMORY_UTILIZATION": "0.9",
+        "RECIPE_PREFILL_GRAPH": "on",
+        "RECIPE_ENGRAM_HOST_TABLE": "off",
+        "RECIPE_SELECTED_WAVES": "on",
+        "RECIPE_EP_REDUNDANT_EXPERTS": "32"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 125.378,
+            "tokenspeed_from": "f1061d251511db24f0069eaf6fe9d235020cbea2",
+            "tokenspeed_through": "4974ee1b15ac9b76570ff84eb9585061b71ad273",
+            "served_env": {
+              "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE": null
+            },
+            "source": "measured campaign dsv41-mi355-dep8-feature-ablation's side G (group off: the min-load session affinity): serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-rev23f152f6 (campaign dsv41-mi355-dep8-feature-ablation's tools, serving-config/) with the job's --recipe-env RECIPE_GPU_MEMORY_UTILIZATION=0.9 RECIPE_SELECTED_WAVES=on RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load then --recipe-env RECIPE_SESSION_AFFINITY=correlation-id (the gateway's consistent hashing; the later value wins) and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024, TOKENSPEED_DSV41_MXFP8_PRESHUFFLE unset: Cache profile parents=29610 x parent_bytes=4546560 B on all 8 DP ranks, unguarded start, load window admissible (round 0001 request r1-lease-a, point r1a-G). The affinity is a gateway routing policy and this pool lies within the defaults' starts (r5-hours-h1 29610 parents), but RECIPE_SESSION_AFFINITY is not in pool_neutral_recipe_env, which would widen every layout's match, so it is a layout of its own. TokenSpeed f1061d251511db24f0069eaf6fe9d235020cbea2 served (shared tree 9e1d52f6deb5de797847eec3c356b5529c48b66d); through 4974ee1b15ac9b76570ff84eb9585061b71ad273 by ancestry: its base 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755 is f1061d25 plus formatting (every module AST-equal, campaign dsv41-mi355-dep8-feature-ablation round 0001 r1-spread) and each commit above it only adds a switch that turns a feature off, its default unchanged (the campaign's rule)"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-kve4m3v41": {
+      "recipe": "tokenspeed-dspark5-dp8ep8-petit.sh",
+      "recipe_env": {
+        "RECIPE_KV_CACHE_DTYPE": "fp8",
+        "RECIPE_PREFILL_CHUNK": "32768",
+        "RECIPE_PETIT_CHUNK_BOUND": "32768",
+        "RECIPE_PREFIX_CACHING": "on",
+        "RECIPE_PARSERS": "deepseek_v41",
+        "RECIPE_METRICS": "on",
+        "RECIPE_MAX_MODEL_LEN": "1048558",
+        "RECIPE_IDLE_CONNECTION_TIMEOUT": "900",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MAX_NUM_SEQS": "1280",
+        "RECIPE_CUDAGRAPH_MAX_BS": "160",
+        "RECIPE_CUDAGRAPH_DENSE_BS": "max",
+        "RECIPE_SESSION_AFFINITY": "correlation-id-min-load",
+        "RECIPE_MIXED_BATCH": "on",
+        "RECIPE_PREFILL_ATTEMPT_INTERVAL": "16",
+        "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16",
+        "RECIPE_PREFILL_SINGLE_ROUND": "on",
+        "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192",
+        "RECIPE_LANGUAGE_MODEL_ONLY": "on",
+        "RECIPE_DECODE_LOG_INTERVAL": "1",
+        "RECIPE_REQUEST_TIMEOUT_SECS": "14400",
+        "RECIPE_HSA_NO_SCRATCH_RECLAIM": "1",
+        "RECIPE_GPU_MEMORY_UTILIZATION": "0.9",
+        "RECIPE_PREFILL_GRAPH": "on",
+        "RECIPE_ENGRAM_HOST_TABLE": "off",
+        "RECIPE_SELECTED_WAVES": "off",
+        "RECIPE_EP_REDUNDANT_EXPERTS": "32",
+        "RECIPE_KV_E4M3": "v41"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "kv_pool_gib_per_rank": 125.216,
+            "tokenspeed_from": "f1061d251511db24f0069eaf6fe9d235020cbea2",
+            "tokenspeed_through": "4974ee1b15ac9b76570ff84eb9585061b71ad273",
+            "served_env": {
+              "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE": null
+            },
+            "source": "measured campaign dsv41-mi355-dep8-feature-ablation's side S67 (groups 6 and 7 off): serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-rev23f152f6 (campaign dsv41-mi355-dep8-feature-ablation's tools, serving-config/) with the job's --recipe-env RECIPE_GPU_MEMORY_UTILIZATION=0.9 RECIPE_SELECTED_WAVES=on RECIPE_EXPERT_PLACEMENT=<r7-rep plan-2d-r32.pt> RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_SESSION_AFFINITY=correlation-id-min-load then --recipe-env RECIPE_KV_E4M3=v41 RECIPE_SELECTED_WAVES=off (the recipe then exports TOKENSPEED_DSV41_KV_E4M3=0 and not TOKENSPEED_DSV41_SELECTED_WAVES=1: V4.1's own KV cache layout, 3225600 B a parent) and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024 TOKENSPEED_DSV41_SELECTED_FP8=0 TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=0 TOKENSPEED_DSV41_FUSED_ATTN_ROPE=0 TOKENSPEED_DSV41_PREFILL_FP8=0 (the later values win), TOKENSPEED_DSV41_MXFP8_PRESHUFFLE unset: Cache profile parents=41682 x parent_bytes=3225600 B on all 8 DP ranks, unguarded start, load window admissible (round 0001 request r1-lease-a, point r1a-S67; its GSM8K start r1a-g67 41639 parents, 125.087 GiB, load window admissible). No start of this recipe environment with those four TokenSpeed switches at their defaults was measured. TokenSpeed f1061d251511db24f0069eaf6fe9d235020cbea2 served (shared tree 9e1d52f6deb5de797847eec3c356b5529c48b66d); through 4974ee1b15ac9b76570ff84eb9585061b71ad273 by ancestry: its base 5eb31db62738c0ecc9a75b2633cf76dcd1e5d755 is f1061d25 plus formatting (every module AST-equal, campaign dsv41-mi355-dep8-feature-ablation round 0001 r1-spread) and each commit above it only adds a switch that turns a feature off, its default unchanged (the campaign's rule)"
           }
         ],
         "guarded": []

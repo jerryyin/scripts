@@ -36,16 +36,17 @@ table's KV cache GB and the load-time free memory (server_capacity(); exit 4 bel
 
   gpu_admission.py point --load-window DIR [--measure NAME=DIR ...] --capacity server-capacity.json
       --kv-table config/kv-capacity/<model>.json --layout KEY --start-method unguarded|guarded
-      --tokenspeed-commit SHA [--tokenspeed-source CHECKOUT] [--out F]
+      --tokenspeed-commit SHA [--tokenspeed-source CHECKOUT] [--served-env NAME=VALUE ...] [--out F]
 
 judges one server load by LOAD_WINDOW_RULE (point_verdict(); exit 0 the point counts, 3 not): a load
 window whose only violations are sampler gaps, with no foreign process, is tolerable
 (load_window_judgement()), and its point counts when no foreign process appears in the load window or
 any measurement window, the KV pool matches the expected value for the layout, start method and
-TokenSpeed commit (kv_expected(), kv_capacity_check(), KV_CAPACITY_RULE) and every measurement window
-is admissible; the tolerated gaps are listed. A measurement window whose only violations are sampler gaps
-is admissible when they pass SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window
-rule reads); its verdict lists every gap and each condition's outcome (gap_rule).
+TokenSpeed commit (kv_expected(), kv_capacity_check(), KV_CAPACITY_RULE; an entry with served_env also for
+the served environment, KV_SERVED_ENV_RULE) and every measurement window is admissible; the tolerated gaps
+are listed. A measurement window whose only violations are sampler gaps is admissible when they pass
+SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window rule reads); its verdict
+lists every gap and each condition's outcome (gap_rule).
 
   gpu_admission.py rejudge --point DIR [--measure NAME ...] [--attribution drm-vram|placement]
 
@@ -2932,6 +2933,16 @@ KV_CAPACITY_RULE = (
     "range and applies at any TokenSpeed commit; for vLLM the pool is its 'Available KV cache memory' (GiB)."
 )
 
+KV_SERVED_ENV_RULE = (
+    "An entry with served_env (toolkit port addition: an engine environment variable the recipe does not set, such "
+    "as a build's opt-in switch, that moves the pool) applies only to a start whose served environment gives each "
+    "named variable its value; null names the variable unset or empty (the engine's default). The served "
+    "environment is manage_server.py's own (with --server-env) for a run, and for a kept point its emit record's "
+    "server_env, then the --env-files its job sourced (kept beside the job), then the recipe's own env "
+    "(point_served_env); an unknown served environment meets no served_env, so such an entry then gives "
+    "no-expected-value. An entry without served_env applies whatever the served environment."
+)
+
 
 def kv_pool_gib(capacity: dict) -> float | None:
     """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its
@@ -2963,15 +2974,29 @@ def _commit_in_range(commit: str, first: str, last: str, source: Path | str | No
     return ancestor(first, commit) and ancestor(commit, last)
 
 
+def served_env_meets(guard: Mapping[str, str | None], served_env: Mapping[str, str] | None) -> bool:
+    """KV_SERVED_ENV_RULE: whether a served environment gives every variable of an entry's served_env its value
+    (None: unset or empty); an unknown served environment (None) meets no guard."""
+    if served_env is None:
+        return False
+    return all(
+        (served_env.get(name) or "") == "" if value is None else served_env.get(name) == str(value)
+        for name, value in guard.items()
+    )
+
+
 def kv_expected(
     table: dict | None,
     layout: str | None,
     start_method: str | None,
     commit: str | None,
     source: Path | str | None = None,
+    served_env: Mapping[str, str] | None = None,
 ) -> dict:
     """The expected KV pool entry of a kv-capacity table (config/kv-capacity/<model>.json) for a layout, start
-    method and TokenSpeed commit; {"status": "no-expected-value", "reason": ...} when there is none."""
+    method and TokenSpeed commit; {"status": "no-expected-value", "reason": ...} when there is none.
+    ``served_env``: the start's served environment, which an entry with served_env must meet (KV_SERVED_ENV_RULE;
+    None, unknown, meets none)."""
 
     def none(reason: str) -> dict:
         return {
@@ -3007,10 +3032,14 @@ def kv_expected(
             }
     if not commit:
         return none("TokenSpeed commit unknown")
+    unmet = []
     for entry in entries:
         if "tokenspeed_from" not in entry:
             continue
         if _commit_in_range(commit, entry["tokenspeed_from"], entry["tokenspeed_through"], source):
+            if "served_env" in entry and not served_env_meets(entry["served_env"], served_env):
+                unmet.append(entry["served_env"])
+                continue
             return {
                 "status": "expected",
                 "layout": layout,
@@ -3020,6 +3049,15 @@ def kv_expected(
                 "tolerance_gib": float(entry.get("tolerance_gib", table.get("tolerance_gib", 0.0))),
                 "entry": entry,
             }
+    if unmet:
+        named = sorted({name for guard in unmet for name in guard})
+        shown = "unknown" if served_env is None else json.dumps(
+            {name: served_env.get(name) for name in named}, sort_keys=True)
+        return {
+            **none(f"no entry of {layout} started {start_method} at {commit} whose served_env the served "
+                   f"environment meets (served_env {json.dumps(unmet, sort_keys=True)}; served {shown})"),
+            "served_env_rule": KV_SERVED_ENV_RULE,
+        }
     return none(f"commit {commit} outside the measured range of {layout} started {start_method}")
 
 
@@ -3038,6 +3076,9 @@ def kv_capacity_check(capacity: dict | None, expected: dict) -> dict:
         "kv_pool_gib_min_rank": value,
         "source": expected["entry"].get("source"),
     }
+    if "served_env" in expected["entry"]:
+        out["served_env"] = expected["entry"]["served_env"]
+        out["served_env_rule"] = KV_SERVED_ENV_RULE
     if value is None:
         return {**out, "status": "capacity-unknown"}
     out["difference_gib"] = round(value - expected["kv_pool_gib_per_rank"], 3)
@@ -3230,6 +3271,14 @@ def _point_main(argv: list[str]) -> int:
         help="with --recipe: the recipe variant (repeatable; the layout matches exactly)",
     )
     parser.add_argument("--start-method", choices=("unguarded", "guarded"))
+    parser.add_argument(
+        "--served-env",
+        action="append",
+        default=None,
+        metavar="NAME=VALUE",
+        help="the server's environment for an entry with served_env (KV_SERVED_ENV_RULE; repeatable; without "
+        "it the served environment is unknown and meets no served_env)",
+    )
     parser.add_argument("--tokenspeed-commit", help="TokenSpeed commit the server ran (full hash)")
     parser.add_argument(
         "--tokenspeed-source", type=Path, help="TokenSpeed checkout for commit ancestry"
@@ -3258,8 +3307,13 @@ def _point_main(argv: list[str]) -> int:
         layout = kv_layout(
             table, args.recipe, dict(item.partition("=")[::2] for item in args.recipe_env)
         )
+    served_env = (
+        None
+        if args.served_env is None
+        else dict(item.partition("=")[::2] for item in args.served_env)
+    )
     expected = kv_expected(
-        table, layout, args.start_method, args.tokenspeed_commit, args.tokenspeed_source
+        table, layout, args.start_method, args.tokenspeed_commit, args.tokenspeed_source, served_env
     )
     point = point_verdict(load_verdict, measures, kv_capacity_check(capacity, expected), samples)
     point["inputs"] = {
@@ -3423,13 +3477,89 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
         if by_recipe is not None:  # a copy of a configuration under another name (e.g. one with dataset_revision)
             layout = by_recipe
             layout_from = f"emit record's recipe and recipe_env ({recipe_in}, kv_layout)"
-    expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source)
+    # KV_SERVED_ENV_RULE: the point's served environment, read only for a layout with a served_env entry
+    entries = (((table or {}).get("layouts") or {}).get(layout) or {}).get("expected") or {}
+    guarded = any("served_env" in entry for method in entries.values() for entry in method)
+    served_env, served_env_from = point_served_env(point) if guarded else (None, None)
+    expected = kv_expected(table, layout, stored.get("start_method"), stored.get("tokenspeed_commit"), source,
+                           served_env)
     check = kv_capacity_check(capacity, expected)
     check["kv_table"] = str(table_path)
     check["rechecked"] = {"kv_table_sha256": _sha256(Path(table_path)), "layout_from": layout_from,
                           "stored_status": stored.get("status"), "capacity_from": capacity_from,
                           "stored_kv_table": stored.get("kv_table")}
+    if guarded:
+        check["rechecked"]["served_env_from"] = served_env_from
     return check
+
+
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_JOB_ENV_FILES = re.compile(r'^for env_file in (.*); do set -a; \. "\$env_file"; set \+a; done$')
+
+
+def env_file_assignments(text: str) -> dict[str, str]:
+    """The NAME=VALUE assignments of a job's --env-file as the job's `set -a; . FILE; set +a` exports them: each
+    line of only assignments, with or without `export`, its values as written (not expanded); a line holding
+    anything else (a command, a command substitution) is skipped."""
+    import shlex
+
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        try:
+            words = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+        if words[:1] == ["export"]:
+            words = words[1:]
+        if words and all(_ENV_ASSIGNMENT.match(word) for word in words):
+            out.update(word.partition("=")[::2] for word in words)
+    return out
+
+
+def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
+    """(served environment, its source) of a kept point by KV_SERVED_ENV_RULE: its emit record's server_env
+    (*.emit.json, then emit.json), then the assignments (env_file_assignments) of each --env-file its emitted job
+    sources (the job's `for env_file in ...` line; each kept in the point under its own file name), then the
+    recipe's own env (the record's recipe_argv.env; null unsets). (None, reason) when the point lacks the record,
+    its emitted job or one of the job's env files."""
+    import shlex
+
+    point = Path(point)
+    for emit in sorted(point.glob("*.emit.json")) + [point / "emit.json"]:
+        if not emit.is_file():
+            continue
+        try:
+            record = json.loads(emit.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("server_env"), dict):
+            continue
+        env = {name: str(value) for name, value in record["server_env"].items()}
+        job_name = Path(str(record.get("emitted_job") or "")).name
+        job = point / job_name if job_name else None
+        if job is None or not job.is_file():
+            return None, f"{emit.name}: its emitted job {job_name or '(none named)'} is not kept in the point"
+        files: list[str] = []
+        for line in job.read_text(encoding="utf-8").splitlines():
+            match = _JOB_ENV_FILES.match(line.strip())
+            if match:
+                files = shlex.split(match.group(1))
+                break
+        used = []
+        for path in files:
+            kept = point / Path(path).name
+            if not kept.is_file():
+                return None, f"{job_name} sources {path}, which the point does not keep as {kept.name}"
+            env.update(env_file_assignments(kept.read_text(encoding="utf-8")))
+            used.append(kept.name)
+        for name, value in ((record.get("recipe_argv") or {}).get("env") or {}).items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = str(value)
+        return env, (f"{emit.name} server_env, then {', '.join(used) or 'no env file'} ({job_name}'s --env-file), "
+                     "then its recipe_argv env")
+    return None, "no emit record (*.emit.json or emit.json) with a server_env"
 
 
 def point_recipe_layout(point: Path, table: dict | None) -> tuple[str | None, str | None]:
