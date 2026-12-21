@@ -866,6 +866,9 @@ class AdmissionWindowTest(unittest.TestCase):
             self.host.kfd(9301, 1, 500 * MiB)  # small: never aborts
             time.sleep(0.5)
             self.assertIsNone(server.poll())
+            # the host's own PID namespace, whose PIDs KFD reports (ABORT_RECORD_RULE)
+            (self.host.roots["proc"] / "self" / "ns").mkdir(parents=True)
+            (self.host.roots["proc"] / "self" / "ns" / "pid").symlink_to("pid:[4026531836]")
             proc = self.host.roots["proc"] / "9300"
             proc.mkdir(parents=True, exist_ok=True)
             (proc / "cmdline").write_bytes(b"python3\0probe.py\0--gpu\0001")

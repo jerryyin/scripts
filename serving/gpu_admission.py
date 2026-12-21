@@ -17,7 +17,8 @@ measurement_record.py beside this file (``finish --admission DIR/verdict.json``)
 A load window (started at the server's spawn, stopped at readiness) is the same window; its verdict goes
 to ``finish --load-admission``. Opened with an abort process group (``AdmissionWindow(abort_pgid=...,
 abort_after=...)``, as manage_server opens a load window), its sampler stops a load that a foreign
-process disturbs (ABORT_RULE);
+process disturbs (ABORT_RULE) and records why in abort.json (ABORT_RECORD_RULE: the KFD PID described only from
+the host's PID namespace, and the abort GPU's other KFD PIDs with the sample each first appeared in);
 
   gpu_admission.py window replay-abort --out DIR [--match-slack BYTES]
 
@@ -2193,9 +2194,48 @@ def _abort_due(
     return None
 
 
+# The host's initial PID namespace as /proc/self/ns/pid names it (the kernel's PROC_PID_INIT_INO, 0xEFFFFFFC): KFD
+# names its processes (/sys/class/kfd/kfd/proc/<pid>) by their PID in that namespace, so only a /proc of that namespace
+# can resolve a KFD PID.
+INITIAL_PID_NAMESPACE = "pid:[4026531836]"
+ABORT_RECORD_RULE = (
+    "abort.json's process describes the aborted KFD PID from /proc (command line, cgroups, real user ID) only when "
+    "that /proc is the host's initial PID namespace (its self/ns/pid is pid:[4026531836]), the namespace whose PIDs "
+    "KFD reports; from any other PID namespace (a container's), or when the namespace cannot be read, the same number "
+    "names another process or none, and process is {\"resolvable\": false} with the namespace read. gpu_kfd_pids "
+    "lists the other KFD PIDs on the abort GPU at the abort sample, each with the window sample (index in "
+    "samples.jsonl, and its UTC) in which it first appeared on that GPU, its VRAM there at the abort and its "
+    "attribution under the abort's rule over the samples so far (an own label, such as placement:gpu<N> or "
+    "drm-vram-match:<own PID>: in our process tree; else foreign); first_sample and first_utc give the same for the "
+    "aborted PID (toolkit amendment, 2026-12-21: from a container every abort of r1-lease-b and r1-lease-c recorded "
+    "a null command line, cgroup and user, and a host PID equal to one of the container's would have been "
+    "described as that unrelated process)"
+)
+
+
+def kfd_pid_namespace(proc_root: Path) -> tuple[bool, str | None]:
+    """(whether ``proc_root`` can resolve KFD PIDs, its PID namespace link): only a /proc of the host's initial PID
+    namespace can (INITIAL_PID_NAMESPACE); an unreadable namespace cannot."""
+    try:
+        link = os.readlink(proc_root / "self" / "ns" / "pid")
+    except OSError:
+        return False, None
+    return link == INITIAL_PID_NAMESPACE, link
+
+
 def process_description(proc_root: Path, pid: int) -> dict:
     """Who a foreign PID is, read from /proc while it runs: its command line, cgroups and real user ID (None
-    where unreadable), so an abort for a short-lived PID, gone before anyone could look, still names its owner."""
+    where unreadable), so an abort for a short-lived PID, gone before anyone could look, still names its owner.
+    Only from the host's initial PID namespace (ABORT_RECORD_RULE): from another one ``pid``, a KFD host PID, is
+    not this /proc's, and the description is {"resolvable": False, "pid_namespace": ..., "reason": ...}."""
+    resolvable, namespace = kfd_pid_namespace(proc_root)
+    if not resolvable:
+        return {
+            "resolvable": False,
+            "pid_namespace": namespace,
+            "reason": "KFD names processes by host PID; this /proc is not the host's initial PID namespace "
+            f"({INITIAL_PID_NAMESPACE}), so PID {pid} here is not that process",
+        }
     base = proc_root / str(pid)
 
     def text(name: str) -> str | None:
@@ -2211,6 +2251,33 @@ def process_description(proc_root: Path, pid: int) -> dict:
         "cgroup": cgroup.strip() if cgroup is not None else None,
         "uid": int(uid) if uid is not None and uid.isdigit() else None,
     }
+
+
+def abort_gpu_pids(meta: dict, samples: list[dict], due: dict, match_slack: int = ABORT_MATCH_SLACK_BYTES) -> dict:
+    """ABORT_RECORD_RULE's additions to an abort record ``due`` (pid, gpu) at the last of ``samples`` (the window's
+    samples so far, from its first): the aborted PID's first sample on the abort GPU and the GPU's other KFD PIDs
+    at the abort, each with its first sample there, its VRAM and its attribution (the abort's, over ``samples``)."""
+    samples = [_norm_sample(sample) for sample in samples]
+    verdict = window_verdict(meta, samples, match_slack, near_slack=match_slack)
+    own = verdict.get("own", {}).get("kfd_pids", {})
+    gpu = int(due["gpu"])
+
+    def first(pid: int) -> dict:
+        index = next(i for i, sample in enumerate(samples) if gpu in sample["kfd"].get(pid, {}))
+        return {"first_sample": index, "first_utc": samples[index]["utc"]}
+
+    last = samples[-1]["kfd"]
+    others = [
+        {
+            "pid": pid,
+            **first(pid),
+            "vram": last[pid][gpu]["vram"],
+            "attribution": own.get(str(pid), "foreign"),
+        }
+        for pid in sorted(last)
+        if pid != int(due["pid"]) and gpu in last[pid]
+    ]
+    return {**first(int(due["pid"])), "gpu_kfd_pids": others, "record_rule": ABORT_RECORD_RULE}
 
 
 def replay_abort(
@@ -2341,7 +2408,8 @@ class AdmissionWindow:
         due = _abort_due(self._foreign_since, large, now, self.abort_after)
         if due is None:
             return
-        self.aborted = {**due, "signalled_pgid": self.abort_pgid, "process": self._foreign_process.get(due["pid"])}
+        self.aborted = {**due, "signalled_pgid": self.abort_pgid, "process": self._foreign_process.get(due["pid"]),
+                        **abort_gpu_pids(self.meta, self._kept, due)}
         (self.out / "abort.json").write_text(
             json.dumps(self.aborted, indent=1) + "\n", encoding="utf-8"
         )
