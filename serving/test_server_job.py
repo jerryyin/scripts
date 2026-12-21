@@ -65,6 +65,10 @@ args = sys.argv[1:]
 exs = [args[i + 1] for i, a in enumerate(args) if a == "-ex"]
 with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write("rocgdb " + " ".join(args) + "\\n")
+if os.environ.get("FAKE_KFD"):  # an attach moves the waves: a reading after it differs
+    import glob
+    for path in glob.glob(os.path.join(os.environ["FAKE_KFD"], "*", "stats_*", "cu_occupancy")):
+        open(path, "w").write("attached\\n")
 READ, BASE, SLOTS = {READ}, {BASE}, {SLOTS}
 def packet(at):
     slot = (at - BASE) // 64
@@ -251,23 +255,28 @@ class StallStop(_Case):
         self.assertFalse(any("info threads" in c for c in listings), listings)
 
     def test_cu_occupancy_is_read_before_any_attach(self):
+        # KFD names processes by host PID, which the container's pgrep does not see (r1-lease-c S7: an empty file):
+        # a stand-in proc tree of host PIDs that are none of the ranks', two GPUs each, a visitor beside them, and a
+        # process with no vram file; the rocgdb stand-in overwrites every cu_occupancy when it attaches
         kfd = self.d / "kfd"
-        self.env.update(SERVER_JOB_KFD_PROC=str(kfd))
-        # the stand-in ranks' pids are known only once they run: a stats tree for every pid that may be a rank
-        p = subprocess.Popen(["bash", str(SERVER_JOB), str(self.d / "job.job"), str(self.run_dir)], env=self.env,
-                             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        deadline = time.time() + 60
-        while time.time() < deadline and len({l.split()[2] for l in (self.events.read_text().splitlines()
-                                                if self.events.exists() else [])}) < 3:
-            time.sleep(0.1)
-        pids = sorted({l.split()[2] for l in self.events.read_text().splitlines()})
-        for i, pid in enumerate(pids):
-            (kfd / pid / "stats_51771").mkdir(parents=True)
-            (kfd / pid / "stats_51771" / "cu_occupancy").write_text(f"{10 * i}\n")
-        p.communicate(timeout=90)
+        tree = {"774450": {"51771": (15, 287762808832), "8133": (0, 2097152)},
+                "774451": {"8133": (32, 287098011648)},
+                "1020557": {"51771": (4, 794820608)}}
+        for pid, gpus in tree.items():
+            for gpu, (occupancy, vram) in gpus.items():
+                (kfd / pid / f"stats_{gpu}").mkdir(parents=True)
+                (kfd / pid / f"stats_{gpu}" / "cu_occupancy").write_text(f"{occupancy}\n")
+                (kfd / pid / f"vram_{gpu}").write_text(f"{vram}\n")
+        (kfd / "1020558" / "stats_8133").mkdir(parents=True)
+        (kfd / "1020558" / "stats_8133" / "cu_occupancy").write_text("4\n")
+        self.env.update(SERVER_JOB_KFD_PROC=str(kfd), FAKE_KFD=str(kfd))
+        self.run_job()
         stall = Path(f"{self.run_dir}.stall")
         rows = sorted((stall / "cu-occupancy.txt").read_text().splitlines())
-        self.assertEqual(rows, sorted(f"{pid} stats_51771 {10 * i}" for i, pid in enumerate(pids)))
+        expected = [f"{pid} stats_{gpu} {occupancy} {vram}" for pid, gpus in tree.items()
+                    for gpu, (occupancy, vram) in gpus.items()]
+        self.assertEqual(rows, sorted([*expected, "1020558 stats_8133 4 -"]))
+        self.assertIn("attached", (kfd / "774450" / "stats_51771" / "cu_occupancy").read_text())
 
     def test_waves_adds_every_resident_wave(self):
         # SERVER_JOB_STALL_WAVES=1: each rank's listing also runs `info threads` (each wave's kernel+offset)

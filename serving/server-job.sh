@@ -38,10 +38,14 @@
 #   lines (dmesg -T, else journalctl -k) in kernel-log.txt.
 # - SERVER_JOB_STALL_WAVES=1 adds rocgdb's 'info threads' (every resident wave, its dispatch and program counter) to
 #   the dump's rocgdb listing.
-# - Before any tool attaches, cu-occupancy.txt records each scheduler process's KFD cu_occupancy per GPU
-#   (`<pid> <stats dir> <value>` from SERVER_JOB_KFD_PROC, default /sys/class/kfd/kfd/proc, <pid>/stats_*/cu_occupancy):
-#   a rocgdb attach suspends the queues and saves and restores the waves, which can move a stall on, so a reading
-#   taken after it may name the wrong rank as behind (dsv41-mi355-dep8-top3 round 0006, r6-petit2).
+# - Before any tool attaches, cu-occupancy.txt records every KFD process's cu_occupancy and VRAM per GPU
+#   (`<pid> stats_<gpu id> <cu_occupancy> <vram bytes or -> from every directory of SERVER_JOB_KFD_PROC, default
+#   /sys/class/kfd/kfd/proc: <pid>/stats_<id>/cu_occupancy and <pid>/vram_<id>): a rocgdb attach suspends the queues
+#   and saves and restores the waves, which can move a stall on, so a reading taken after it may name the wrong rank
+#   as behind (dsv41-mi355-dep8-top3 round 0006, r6-petit2). KFD names processes by their host PIDs, which a
+#   PID-namespaced container's pgrep does not see, so every KFD process is listed (ours by their VRAM, one large PID
+#   per GPU; another user's beside them); reading only the scheduler PIDs left the file empty in the container
+#   (dsv41-mi355-dep8-feature-ablation r1-lease-c S7, 2026-12-20).
 # - The stall stop (SERVER_JOB_STALL_STOP=1) lets a profiler finalize before it kills: once the dump is written it
 #   sends every rank (the SERVER_JOB_STALL_PATTERN processes of the server group) SIGTERM, the ranks still alive
 #   SERVER_JOB_RANK_TERM_WAIT s (10) later SIGINT, and waits until SERVER_JOB_FINALIZE_WAIT s (60) after the SIGTERM
@@ -82,10 +86,12 @@ stall_dump() {  # one dump of the server group's scheduler processes into <run-d
   local pg p out=$run.stall
   mkdir -p "$out"; date -u +%FT%TZ > "$out/stall-detected.txt"
   pg=$(server_pg) || return 0
-  local kfd=${SERVER_JOB_KFD_PROC:-/sys/class/kfd/kfd/proc} f
-  for p in $(pgrep -g "$pg" -f "$stall_pattern" || true); do  # before any attach (header)
-    for f in "$kfd/$p"/stats_*/cu_occupancy; do
-      [ -r "$f" ] && echo "$p $(basename "$(dirname "$f")") $(cat "$f" 2>/dev/null)"
+  local kfd=${SERVER_JOB_KFD_PROC:-/sys/class/kfd/kfd/proc} d f id
+  for d in "$kfd"/*/; do  # every KFD process by its host PID, before any attach (header)
+    for f in "$d"stats_*/cu_occupancy; do
+      [ -r "$f" ] || continue
+      id=$(basename "$(dirname "$f")"); id=${id#stats_}
+      echo "$(basename "$d") stats_$id $(cat "$f" 2>/dev/null) $(cat "$d/vram_$id" 2>/dev/null || echo -)"
     done
   done > "$out/cu-occupancy.txt"
   for p in $(pgrep -g "$pg" -f "$stall_pattern" || true); do
