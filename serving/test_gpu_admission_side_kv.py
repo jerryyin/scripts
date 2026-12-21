@@ -6,7 +6,9 @@ agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-wave
 TOKENSPEED_DSV41_PREFILL_FP8=0), ...-minload-kve4m3v41-waves. Up to toolkit 2ad2c580 `rejudge --kv-table` read
 mismatch for r1b-T1b (+0.525 GiB), r1b-T2 (-0.614), r1b-gT1b, r1b-gT2 and r1c-T3 (+0.889), and no-expected-value
 for r1c-S7 and r1c-g7. The parents below are each kept point's server-capacity.json (the same on all 8 DP ranks);
-every point served TokenSpeed 4974ee1b, unguarded. No GPU."""
+every point served TokenSpeed 4974ee1b, unguarded. Side S3's layout (trivial expert placement, no redundant experts,
+RECIPE_EP_REDUNDANT_EXPERTS=off), ...-r0-minload-waves: up to toolkit 0e96dfb8 r2a-S3 and r2a-g3 read no-expected-value.
+No GPU."""
 
 from __future__ import annotations
 
@@ -56,6 +58,13 @@ S7_RECIPE_ENV = {
 S7_SERVED = {**R_ENV, "TOKENSPEED_DSV41_PREFILL_FP8": "0", "TOKENSPEED_DSV41_KV_E4M3": "0"}
 S7_STARTS = {"r1c-S7": 41627, "r1c-g7": 41800}
 S7_PARENT_BYTES = 3225600
+# side S3 (group 3 off): trivial expert placement, no redundant experts (r2a-S3's S3.emit.json recipe_env_overrides
+# RECIPE_EXPERT_PLACEMENT=trivial RECIPE_EP_REDUNDANT_EXPERTS=off); served with set R's environment
+S3_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r0-minload-waves"
+S3_RECIPE_ENV = {**{k: v for k, v in S7_RECIPE_ENV.items() if k != "RECIPE_KV_E4M3"},
+                 "RECIPE_EXPERT_PLACEMENT": "trivial", "RECIPE_EP_REDUNDANT_EXPERTS": "off"}
+S3_STARTS = {"r2a-S3": 30968, "r2a-g3": 30968}
+S3_GIB = 131.128
 
 
 def load_module(name: str, path: Path):
@@ -134,6 +143,35 @@ class SideKvTest(unittest.TestCase):
         self.assertNotEqual(self.g.kv_layout(self.table, RECIPE, {**S7_RECIPE_ENV, "RECIPE_SELECTED_WAVES": "off"}),
                             S7_LAYOUT)
 
+    def test_side_s3_layout(self) -> None:
+        # S3's recipe environment (placement trivial, redundant experts off) finds its own layout; up to toolkit
+        # 0e96dfb8 it found none, and rejudge --kv-table read no-expected-value for r2a-S3 and r2a-g3
+        self.assertEqual(self.g.kv_layout(self.table, RECIPE, S3_RECIPE_ENV), S3_LAYOUT)
+        # the placement is pool-neutral: a plan file in its place finds the same layout
+        self.assertEqual(self.g.kv_layout(self.table, RECIPE, {**S3_RECIPE_ENV,
+                                                               "RECIPE_EXPERT_PLACEMENT": "/c/plan.pt"}), S3_LAYOUT)
+        # set R's 32 redundant experts keep set R's layout
+        self.assertEqual(self.g.kv_layout(self.table, RECIPE, {**S3_RECIPE_ENV, "RECIPE_EP_REDUNDANT_EXPERTS": "32"}),
+                         LAYOUT)
+        for commit in (F, HEAD):
+            expected = self.g.kv_expected(self.table, S3_LAYOUT, "unguarded", commit, None, R_ENV)
+            self.assertEqual((expected["status"], expected["kv_pool_gib_per_rank"], expected["entry"]["served_env"]),
+                             ("expected", S3_GIB, {PRESHUFFLE: None}))
+        for point, parents in S3_STARTS.items():
+            with self.subTest(point=point):
+                check = self.check(S3_LAYOUT, HEAD, R_ENV, parents)
+                self.assertEqual((check["status"], check["difference_gib"]), ("match", 0.0))
+                self.assertEqual(S3_GIB, round(parents * PARENT_BYTES / GIB, 3))
+                # set R's defaults' value is more than tolerance_gib away: S3's pool is its own
+                self.assertGreater(abs(S3_GIB - DEFAULTS_GIB), 0.5)
+                self.assertEqual(self.check(LAYOUT, HEAD, R_ENV, parents)["status"], "mismatch")
+        # the preshuffle opt-in (not measured), an unknown served environment or a commit before f1061d25: no value
+        for served, commit in (({**R_ENV, PRESHUFFLE: "1"}, HEAD), (None, HEAD),
+                               (R_ENV, "7db6426302b79e11c66f27cd84d51e25b498fa27")):
+            self.assertEqual(self.g.kv_expected(self.table, S3_LAYOUT, "unguarded", commit, None, served)["status"],
+                             "no-expected-value")
+        self.assertEqual(self.table["layouts"][S3_LAYOUT]["expected"]["guarded"], [])
+
     def test_rejudge_rechecks_a_kept_side_point(self) -> None:
         # a synthetic r1c-T3-like point: its emit record, job, env file and capacity, as keep_point.sh keeps them
         with tempfile.TemporaryDirectory() as name:
@@ -156,6 +194,31 @@ class SideKvTest(unittest.TestCase):
             check = self.g.recheck_kv(point, stored, self.table, KV_TABLE)
             self.assertEqual((check["status"], check["layout"], check["expected_gib"], check["kv_pool_gib_min_rank"],
                               check["difference_gib"]), ("match", LAYOUT, 125.958, 125.958, 0.0))
+
+    def test_rejudge_rechecks_a_kept_s3_point(self) -> None:
+        # a synthetic r2a-S3-like point: the configuration's stem names no layout, its emit record's recipe and RECIPE_*
+        # server_env give S3's (point_recipe_layout); its served environment is set R's
+        with tempfile.TemporaryDirectory() as name:
+            point = Path(name) / "r2a-S3"
+            point.mkdir()
+            env = {k: v for k, v in R_ENV.items() if k not in ("TOKENSPEED_DSV41_SELECTED_WAVES",
+                                                                "TOKENSPEED_JIT_COMPILE_CHECK")}
+            (point / "S3.env").write_text("".join(f"export {k}={v}\n" for k, v in env.items()))
+            (point / "S3.job").write_text('#!/bin/bash\nfor env_file in /c/jobs/S3.env; do set -a; . "$env_file"; '
+                                          'set +a; done\n')
+            (point / "S3.emit.json").write_text(json.dumps({
+                "config": "/ct/serving-config/agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-"
+                          "rev23f152f6.json",
+                "recipe": f"/tk/serving/recipes/deepseek-v4.1-flash/{RECIPE}", "emitted_job": "/c/jobs/S3.job",
+                "server_env": S3_RECIPE_ENV,
+                "recipe_argv": {"env": {"TOKENSPEED_DSV41_SELECTED_WAVES": "1"}}}))
+            (point / "server-capacity.json").write_text(json.dumps({"attention_dp": 8, **capacity(30968)}))
+            self.assertEqual(self.g.point_recipe_layout(point, self.table), (S3_LAYOUT, "S3.emit.json"))
+            stored = {"status": "no-expected-value", "reason": "layout None not in the kv-capacity table",
+                      "layout": None, "start_method": "unguarded", "tokenspeed_commit": HEAD}
+            check = self.g.recheck_kv(point, stored, self.table, KV_TABLE)
+            self.assertEqual((check["status"], check["layout"], check["expected_gib"], check["kv_pool_gib_min_rank"],
+                              check["difference_gib"]), ("match", S3_LAYOUT, S3_GIB, S3_GIB, 0.0))
 
 
 if __name__ == "__main__":
