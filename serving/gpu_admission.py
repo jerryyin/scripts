@@ -25,10 +25,12 @@ the host's PID namespace, and the abort GPU's other KFD PIDs with the sample eac
 replays that abort rule over a recorded window (replay_abort()) without writing anything.
 
   gpu_admission.py window memory --out DIR [--out DIR ...] --vram-total BYTES [--text] [--no-series]
+      [--foreign-starts]
 
 reads recorded windows' samples (memory_timeline()): per measured GPU our server's, our memory holder's,
 foreign and free VRAM over the window, foreign grabs (>= 32 GiB in one step, with the free memory before)
-and short foreign jobs.
+and short foreign jobs; --foreign-starts prints instead the foreign PIDs grouped by first sample
+(render_foreign_starts(): another tenant's job that opens every GPU at once is one row).
 
   gpu_admission.py capacity --log server.stderr.log [--attention-dp 4] [--min-token-capacity N] [--out F]
 
@@ -2773,6 +2775,49 @@ def render_memory(timeline: dict, every: float = 2.0) -> str:
     return "\n".join(lines)
 
 
+def render_foreign_starts(timeline: dict, gap: float = 1.0) -> str:
+    """The foreign KFD PIDs of ``memory_timeline`` (short jobs and large ones) grouped by first sample, a table:
+    one row per start (the PIDs whose first sample lies within ``gap`` s of the group's first) with its first
+    and last sample (s from the window start, and UTC when the window's start_utc is ISO 8601), its GPUs, PIDs,
+    largest VRAM in GiB and how many of its PIDs were active. Another tenant's job that opens every GPU at once
+    shows as one row; a process present from the window start shows at 0.0 s."""
+    try:
+        t0 = datetime.datetime.fromisoformat(str(timeline.get("start_utc")).replace("Z", "+00:00"))
+    except ValueError:
+        t0 = None
+
+    def utc(t: float) -> str:
+        if t0 is None:
+            return "-"
+        return (t0 + datetime.timedelta(seconds=t)).strftime("%H:%M:%S.%f")[:-4] + "Z"
+
+    jobs = sorted(
+        [*timeline["short_jobs"], *timeline["large_foreign"]], key=lambda j: (j["first_t"], j["gpu"])
+    )
+    groups: list[list[dict]] = []
+    for job in jobs:
+        if groups and job["first_t"] - groups[-1][0]["first_t"] <= gap:
+            groups[-1].append(job)
+        else:
+            groups.append([job])
+    lines = [
+        f"{len(jobs)} foreign PID-GPU pairs ({len(timeline['short_jobs'])} short) in {len(groups)} starts; "
+        f"window start {timeline.get('start_utc')}, span {timeline.get('span_s')} s",
+        "first_s  last_s  first_utc  last_utc  gpus  pids  max_GiB  active",
+    ]
+    for group in groups:
+        first = group[0]["first_t"]
+        last = max(j["last_t"] for j in group)
+        pids = sorted({j["pid"] for j in group})
+        span = str(pids[0]) if len(pids) == 1 else f"{pids[0]}-{pids[-1]}({len(pids)})"
+        lines.append(
+            f"{first:8.1f} {last:8.1f}  {utc(first)}  {utc(last)}  "
+            f"{','.join(str(g) for g in sorted({j['gpu'] for j in group}))}  {span}  "
+            f"{max(j['max_vram_gib'] for j in group)}  {sum(1 for j in group if j['active'])}/{len(group)}"
+        )
+    return "\n".join(lines)
+
+
 LOAD_WINDOW_RULE = (
     "load-window verdict: admissible = the window verdict is admissible (ADMISSIBILITY_RULE); tolerable = its "
     "only violations are sampler-gap and no other user's process appears in it (no foreign KFD PID in any sample: "
@@ -4000,6 +4045,11 @@ def _window_main(argv: list[str]) -> int:
     memory.add_argument(
         "--no-series", action="store_true", help="JSON without the per-sample series"
     )
+    memory.add_argument(
+        "--foreign-starts",
+        action="store_true",
+        help="instead of JSON or --text: the foreign PIDs grouped by first sample, a table (render_foreign_starts)",
+    )
     gaps = sub.add_parser(
         "gaps",
         help="the sample gaps over the limit of finished windows: each with the read time of the sample "
@@ -4071,7 +4121,10 @@ def _window_main(argv: list[str]) -> int:
     if args.action == "memory":
         for out in args.out:
             timeline = memory_timeline(*read_window(out), args.vram_total, args.holder_pgid)
-            if args.text:
+            if args.foreign_starts:
+                print(f"== {out}")
+                print(render_foreign_starts(timeline))
+            elif args.text:
                 print(f"== {out}")
                 print(render_memory(timeline, args.every))
             else:

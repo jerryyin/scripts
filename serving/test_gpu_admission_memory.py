@@ -93,6 +93,22 @@ class MemoryTimelineTest(unittest.TestCase):
         self.assertEqual(grab["fraction_of_free"], round(36 / 38, 3))
         self.assertEqual(grab["holder_gib"], 250.0)
 
+    def test_foreign_starts_groups_a_tenant_job_by_its_first_sample(self) -> None:
+        samples = [
+            sample(0.0, 286 * GiB, 0, {}),
+            sample(0.5, 47 * GiB, 0, {77: (1 * GiB, True)}),
+            sample(1.0, 47 * GiB, 0, {77: (1 * GiB, True), 78: (1 * GiB, False)}),
+            sample(1.5, 47 * GiB, 0, {}),
+            sample(5.0, 47 * GiB, 0, {79: (2 * GiB, True)}),
+        ]
+        timeline = self.admission.memory_timeline(META, samples, TOTAL)
+        lines = self.admission.render_foreign_starts(timeline).splitlines()
+        self.assertTrue(lines[0].startswith("3 foreign PID-GPU pairs (3 short) in 2 starts"))
+        self.assertEqual(lines[2].split(), ["0.5", "1.0", "-", "-", "5", "77-78(2)", "1.0", "1/2"])
+        self.assertEqual(lines[3].split(), ["5.0", "5.0", "-", "-", "5", "79", "2.0", "1/1"])
+        timeline["start_utc"] = "2026-12-20T23:26:39.995927Z"
+        self.assertIn("23:26:40.49Z", self.admission.render_foreign_starts(timeline))
+
     def test_cli_reads_a_recorded_window(self) -> None:
         samples = [
             sample(0.0, 286 * GiB, 0, {}),
