@@ -109,6 +109,40 @@ class MemoryTimelineTest(unittest.TestCase):
         timeline["start_utc"] = "2026-12-20T23:26:39.995927Z"
         self.assertIn("23:26:40.49Z", self.admission.render_foreign_starts(timeline))
 
+    def test_placement_window_counts_our_ranks_as_the_servers(self) -> None:
+        # A PID-namespaced container: the ranks' KFD host PIDs (774450, 774451) match no own process's DRM VRAM,
+        # each is alone on its GPU from the first sample; a visitor opens both GPUs later (r1-lease-c S7 run 2).
+        def placed(t: float, visitors: bool) -> dict:
+            kfd = {
+                774450: {0: {"vram": 267 * GiB, "cu_occupancy": 30, "queues": 0, "sdma_us": 0}},
+                774451: {1: {"vram": 267 * GiB, "cu_occupancy": 30, "queues": 0, "sdma_us": 0}},
+            }
+            if visitors:
+                kfd[1020557] = {0: {"vram": GiB // 2, "cu_occupancy": 4, "queues": 0, "sdma_us": 0}}
+                kfd[1020558] = {1: {"vram": GiB // 2, "cu_occupancy": 4, "queues": 0, "sdma_us": 0}}
+            own = {
+                pid: {"comm": "python3", "drm_vram": 57344, "kfd_open": True, "pgid": 1} for pid in (20, 21, 22)
+            }
+            return {"t": 1000.0 + t, "utc": "x", "busy": {0: 0, 1: 0}, "kfd": kfd, "own": own}
+
+        samples = [placed(0.0, False), placed(0.5, False), placed(1.0, True), placed(1.5, False)]
+        meta = {"gpu_ids": [0, 1], "gpu_count": 2, "own_pgids": [1], "match_tolerance": 0.02}
+        before = self.admission.memory_timeline(meta, samples, TOTAL)  # drm-vram: unchanged
+        self.assertEqual(before["own_kfd"], {})
+        self.assertNotIn("attribution", before)
+        self.assertEqual([j["pid"] for j in before["large_foreign"]], [774450, 774451])
+        timeline = self.admission.memory_timeline({**meta, "attribution": "placement"}, samples, TOTAL)
+        self.assertEqual(timeline["attribution"], "placement")
+        self.assertEqual(timeline["placement_rule"], self.admission.MEMORY_PLACEMENT_RULE)
+        self.assertEqual(timeline["own_kfd"], {"774450": "server", "774451": "server"})
+        self.assertEqual(timeline["large_foreign"], [])
+        self.assertEqual([j["pid"] for j in timeline["short_jobs"]], [1020557, 1020558])
+        self.assertEqual(timeline["series"]["0"][0]["server"], 267 * GiB)
+        self.assertEqual(timeline["server"][1]["server_max_gib"], 267.0)
+        lines = self.admission.render_foreign_starts(timeline).splitlines()
+        self.assertTrue(lines[0].startswith("2 foreign PID-GPU pairs (2 short) in 1 starts"))
+        self.assertEqual(lines[2].split()[:6], ["1.0", "1.0", "-", "-", "0,1", "1020557-1020558(2)"])
+
     def test_cli_reads_a_recorded_window(self) -> None:
         samples = [
             sample(0.0, 286 * GiB, 0, {}),

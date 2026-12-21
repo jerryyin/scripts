@@ -2614,6 +2614,18 @@ MEMORY_SHORT_MAX_BYTES = (
 )  # a foreign PID never above this is a "short job" (activity, small VRAM)
 
 
+# Stated in memory_timeline's result only for a window recorded under placement attribution (every other result
+# keeps its bytes).
+MEMORY_PLACEMENT_RULE = (
+    "window memory under placement attribution (toolkit, 2026-12-21): a KFD PID that the window's placement "
+    "attribution (PLACEMENT_RULE with its amendments, as window_verdict judges the window) makes own and that the "
+    "DRM-VRAM match leaves unattributed is the server's (our ranks, each alone on its GPU from the window's first "
+    "sample, and a load window's own newcomers); it is neither a short job nor a large foreign PID. Before it, a "
+    "PID-namespaced container's ranks were listed as large foreign PIDs (r1-lease-c S7 run 2: 8 ranks of about "
+    "268 GiB each beside 192 visitor PID-GPU pairs, counted as 200 foreign)"
+)
+
+
 def memory_timeline(
     meta: dict, samples: list[dict], vram_total: int, holder_pgids: Iterable[int] | None = None
 ) -> dict:
@@ -2630,6 +2642,9 @@ def memory_timeline(
     first sample when free memory was above 8 GiB from the start, so then a lower bound) up to the sample
     before the grab, and the rise as a fraction of the free memory before. A short job is a foreign PID never above
     MEMORY_SHORT_MAX_BYTES on the GPU; reported with first and last appearance and whether it was active.
+    A window recorded under placement attribution (window.json attribution) also counts the own PIDs of
+    PLACEMENT_RULE as the server's (MEMORY_PLACEMENT_RULE), so they are not foreign; the result then names the
+    attribution and that rule.
     """
     samples = [_norm_sample(s) for s in samples]
     gpu_ids = [int(g) for g in meta["gpu_ids"]]
@@ -2648,6 +2663,11 @@ def memory_timeline(
         kfd: ("holder" if pgid_of.get(int(label.split(":")[1])) in holders else "server")
         for kfd, label in own_kfd.items()
     }
+    placement = meta.get("attribution") == "placement" and bool(samples)
+    if placement:
+        # MEMORY_PLACEMENT_RULE: the window's own attribution adds the server's ranks DRM VRAM cannot match
+        for kfd in _placement(meta, samples)[0]:
+            role.setdefault(kfd, "server")
     t0 = samples[0]["t"] if samples else 0.0
     gib = float(1 << 30)
     series: dict[int, list[dict]] = {g: [] for g in gpu_ids}
@@ -2743,6 +2763,7 @@ def memory_timeline(
         "start_utc": samples[0].get("utc") if samples else None,
         "vram_total": vram_total,
         "holder_pgids": sorted(holders),
+        **({"attribution": "placement", "placement_rule": MEMORY_PLACEMENT_RULE} if placement else {}),
         "own_kfd": {str(k): role[k] for k in sorted(role)},
         "grabs": grabs,
         "large_foreign": large,
