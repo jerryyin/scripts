@@ -37,6 +37,7 @@ R_ENV = {"TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS": "1", "TOKENSPEED_DSV41_PRE
 SWITCHES = {PRESHUFFLE: "1", "TOKENSPEED_DSV41_ROUTER_SPLITK": "1", "TOKENSPEED_SQRT_SOFTPLUS_TOPK_PRIORITY": "3"}
 G_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-corrid-waves"
 S67_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-kve4m3v41"
+S7_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-kve4m3v41-waves"
 PARENT_BYTES = 4546560
 GIB = 2**30
 # the configuration's recipe_env (the campaign tools' serving-config/ file, gate 14/14)
@@ -193,7 +194,7 @@ class SetRLayoutTest(unittest.TestCase):
                                  "no-expected-value")
         # no other layout of the table names a served_env: their entries apply whatever the served environment
         for name, layout in self.table["layouts"].items():
-            if name in (LAYOUT, G_LAYOUT, S67_LAYOUT):
+            if name in (LAYOUT, G_LAYOUT, S67_LAYOUT, S7_LAYOUT):  # S7: test_gpu_admission_side_kv.py
                 continue
             for method in layout.get("expected", {}).values():
                 for entry in method:
