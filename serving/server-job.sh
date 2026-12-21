@@ -32,7 +32,8 @@
 # emits; serving/screen-lane.sh runs it). Its differences from the original:
 # - The stall dump also reads what holds each HSA queue: for every `info queues` row of a scheduler process
 #   (rocgdb-<pid>.txt), the first 8 AQL packets after the queue's read index (type, barrier bit; a kernel
-#   dispatch's grid, kernel object and completion signal; a barrier's dependency signals), decoded, and those
+#   dispatch's grid, kernel object and completion signal; a barrier's dependency signals; an AMD barrier-value
+#   packet's signal, value, mask, condition and completion signal), decoded, and those dependency and barrier-value
 #   signals' values (amd_signal_t: kind at +0, value at +8), by two more rocgdb -batch passes, in
 #   rocgdb-packets-<pid>.txt (each pass bounded by 170 s, the whole by 360 s); and the host kernel log's last 400
 #   lines (dmesg -T, else journalctl -k) in kernel-log.txt.
@@ -127,6 +128,7 @@ for line in out.splitlines():
         for k, w in enumerate(m.group(2).split()):
             memory[int(m.group(1), 16) + 4 * k] = int(w, 16)
 kinds = {1: "INVALID", 2: "KERNEL_DISPATCH", 3: "BARRIER_AND", 4: "AGENT_DISPATCH", 5: "BARRIER_OR"}
+conditions = {0: "EQ", 1: "NE", 2: "LT", 3: "GTE"}  # hsa_signal_condition_t
 signals = []
 for name, index, at in keys:
     w = [memory.get(at + 4 * k) for k in range(16)]
@@ -135,12 +137,20 @@ for name, index, at in keys:
         continue
     q = [w[2 * i] | (w[2 * i + 1] << 32) for i in range(8)]
     kind = kinds.get(w[0] & 0xFF, f"type{w[0] & 0xFF}")
+    if w[0] & 0xFF == 0 and (w[0] >> 16) & 0xFF == 2:  # vendor-specific, AMD format 2: hsa_amd_barrier_value_packet_t
+        kind = "AMD_BARRIER_VALUE"
     if kind == "KERNEL_DISPATCH":
         detail = f"grid {w[3]}x{w[4]}x{w[5]} kernel_object {q[4]:#x} completion {q[7]:#x}"
     elif kind.startswith("BARRIER"):
         deps = [d for d in q[1:6] if d]
         signals += [d for d in deps if d not in signals]
         detail = f"deps {[hex(d) for d in deps]} completion {q[7]:#x}"
+    elif kind == "AMD_BARRIER_VALUE":  # waits until (signal value & mask) <condition> value
+        if q[1] and q[1] not in signals:
+            signals.append(q[1])
+        value = q[2] - (1 << 64) if q[2] >> 63 else q[2]
+        detail = (f"signal {q[1]:#x} value {value} mask {q[3]:#x} condition {conditions.get(w[8], w[8])} "
+                  f"completion {q[7]:#x}")
     else:
         detail = " ".join(f"{x:#010x}" for x in w)
     print(f"queue {name} packet {index}: {kind} barrier={(w[0] >> 8) & 1} {detail}")

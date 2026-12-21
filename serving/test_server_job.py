@@ -23,6 +23,9 @@ exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it 
 - FaultStop: a memory-fault line stops the server group as before, with no rank step (the fault watchdog's stop is
   amd-tracking's).
 
+- PacketDecoder: the dump's packet decoder alone (the Python it embeds), on AMD barrier-value packets with the words
+  r1-lease-c's S7 dump recorded (rank 0, rocgdb-packets-265261.txt): decoded, and the waited signal read.
+
 SERVER_JOB_UNDER_TEST names another server-job.sh to run instead (e.g. amd-tracking 312e8f30's, which fails the
 packet and finalization checks). No GPU, no lease, no server.
 """
@@ -32,6 +35,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -341,6 +345,74 @@ class FaultStop(_Case):
         self.assertEqual(events["rank0"], ["started", "SIGTERM", "finalized"])
         self.assertEqual(events["rank1"][:2], ["started", "SIGTERM"])
         self.assertNotIn("SIGINT", events["rank1"])
+
+
+# r1-lease-c S7 stall dump (dsv41-mi355-dep8-feature-ablation, 2026-12-20), rank 0 (pid 265261),
+# rocgdb-packets-265261.txt: the AQL words of three AMD barrier-value packets (header type 0, AMD format 2), each
+# with its queue's `info queues` row (rocgdb-265261.txt) and the read index set to the packet
+BARRIER_VALUE_PACKETS = {
+    ("1:3", "QID 4", 0x7147F9A00000, 3059998): "0x00020100 0x00000000 0x710bb580 0x00007106 0x00000001 0x00000000 "
+    "0xffffffff 0x7fffffff 0x00000002 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x710b1f80 0x00007106",
+    ("1:5", "QID 2", 0x718808800000, 235937): "0x00021500 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 "
+    "0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x679dfb00 0x00007108",
+    ("1:5", "QID 2", 0x718808800000, 235938): "0x00020100 0x00000000 0x710bb080 0x00007106 0x00000001 0x00000000 "
+    "0xffffffff 0x7fffffff 0x00000002 0x00000000 0x00000000 0x00000000 0x00000000 0x00000000 0x1b7ce100 0x00007188",
+}
+
+# rocgdb stand-in for the decoder: x/16xw from FAKE_WORDS (address -> 16 words), x/2gx a signal of kind 0, value 1
+DECODER_ROCGDB = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+exs = [args[i + 1] for i, a in enumerate(args) if a == "-ex"]
+words = {int(k): v for k, v in json.load(open(os.environ["FAKE_WORDS"])).items()}
+with open(os.environ["FAKE_CALLS"], "a") as log:
+    log.write("rocgdb " + " ".join(args) + "\\n")
+for e in exs:
+    at = int(e.split()[1], 16)
+    if e.startswith("x/16xw "):
+        w = words[at]
+        for line in range(4):
+            print(f"{at + 16 * line:#x}:\\t" + "\\t".join(f"{x:#010x}" for x in w[4 * line:4 * line + 4]))
+    elif e.startswith("x/2gx "):
+        print(f"{at:#x}:\\t0x0000000000000000\\t0x0000000000000001")
+"""
+
+
+class PacketDecoder(unittest.TestCase):
+    def test_amd_barrier_value_packets_are_decoded_and_their_signals_read(self):
+        script = re.search(r"<<'PY' \|\| true\n(.*?)\nPY\n", SERVER_JOB.read_text(), re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rows, words = [], {}
+            queues: dict[tuple, list[int]] = {}
+            for (name, qid, base, index), text in BARRIER_VALUE_PACKETS.items():
+                queues.setdefault((name, qid, base), []).append(index)
+                words[base + (index % (1048576 // 64)) * 64] = [int(x, 16) for x in text.split()]
+            for (name, qid, base), indices in queues.items():
+                rows.append(f"  3    AMDGPU Queue {name} ({qid}) HSA          {min(indices)} {max(indices) + 1} "
+                            f"1048576  {base:#018x} ")
+            (d / "rocgdb-265261.txt").write_text("\n".join(rows) + "\n")
+            (d / "words.json").write_text(json.dumps({str(k): v for k, v in words.items()}))
+            _exe(d / "bin" / "rocgdb", DECODER_ROCGDB)
+            env = {**os.environ, "PATH": f"{d / 'bin'}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                   "FAKE_WORDS": str(d / "words.json"), "FAKE_CALLS": str(d / "calls.log")}
+            out = subprocess.run([sys.executable, "-", "265261", str(d / "rocgdb-265261.txt")], input=script,
+                                 env=env, text=True, capture_output=True, timeout=60, check=True).stdout
+            calls = (d / "calls.log").read_text().splitlines()
+        lines = out.splitlines()
+        self.assertEqual(lines[:3], [
+            "queue 1:3 packet 3059998: AMD_BARRIER_VALUE barrier=1 signal 0x7106710bb580 value 1 "
+            "mask 0x7fffffffffffffff condition LT completion 0x7106710b1f80",
+            "queue 1:5 packet 235937: AMD_BARRIER_VALUE barrier=1 signal 0x0 value 0 mask 0x0 condition EQ "
+            "completion 0x7108679dfb00",
+            "queue 1:5 packet 235938: AMD_BARRIER_VALUE barrier=1 signal 0x7106710bb080 value 1 "
+            "mask 0x7fffffffffffffff condition LT completion 0x71881b7ce100",
+        ])
+        # the second pass reads each waited signal once (a null signal is no wait)
+        self.assertEqual(lines[3], "signals (kind, value):")
+        self.assertIn("0x7106710bb580:\t0x0000000000000000\t0x0000000000000001", lines)
+        self.assertIn("0x7106710bb080:\t0x0000000000000000\t0x0000000000000001", lines)
+        self.assertEqual(re.findall(r"x/2gx (0x[0-9a-f]+)", calls[-1]), ["0x7106710bb580", "0x7106710bb080"])
 
 
 if __name__ == "__main__":
