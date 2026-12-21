@@ -888,6 +888,19 @@ class AdmissionWindowTest(unittest.TestCase):
         self.assertEqual(window.aborted, aborted)
         self.assertFalse(window.verdict["admissible"])
 
+    def test_a_window_started_in_a_used_directory_drops_its_abort_record(self) -> None:
+        # an earlier window's abort.json is not this window's (LOAD_WINDOW_EARLIER_RUN_RULE, manage_server.py)
+        out = Path(self.temporary.name) / "load-window"
+        out.mkdir()
+        (out / "abort.json").write_text('{"pid": 1349942}\n')
+        with self.admission.AdmissionWindow(
+            out, [0, 1], [11], interval=0.05, roots=self.host.roots, idle_reads=1,
+            abort_pgid=999999, abort_after=60, load=True,
+        ) as window:
+            self.assertFalse((out / "abort.json").exists())
+        self.assertIsNone(window.aborted)
+        self.assertFalse((out / "abort.json").exists())
+
     def test_ready_signal_waits_for_the_holder_to_stop(self) -> None:
         root = Path(self.temporary.name)
         ready, state = root / "hold.ready", root / "hold.state"

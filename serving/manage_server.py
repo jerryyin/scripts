@@ -20,7 +20,9 @@ measure/NAME/admission-measured/verdict.json, the whole window's verdict kept in
 process is kept (not retried); every measured client gets a point verdict
 (measure/NAME/point-verdict.json, gpu_admission.point_verdict: load window, tolerated gaps, the KV pool against
 the --kv-table value for --kv-layout, --start-method and the TokenSpeed commit, the measurement window), passed
-to measurement_record finish --point-verdict and listed in run.json "points". run --config FILE expands a serving configuration
+to measurement_record finish --point-verdict and listed in run.json "points". A run with --load-window into a
+--run-dir that holds an earlier run's load windows first renames them to load-window.run-<UTC>[.attempt-N]
+(LOAD_WINDOW_EARLIER_RUN_RULE, run.json load_window_earlier_run). run --config FILE expands a serving configuration
 (config/serving/<model>/*.json: layout recipe + recipe_env variant, server settings, clients; a matrix
 client with workload "model" takes the model configuration's canonical workload, random-token prompts
 by default) into run options (--client-command / --measure steps given beside it run after the
@@ -2582,8 +2584,44 @@ def _set_aside_attempt(args: argparse.Namespace, attempt: int) -> dict[str, str]
     return moved
 
 
+LOAD_WINDOW_EARLIER_RUN_RULE = (
+    "a run with --load-window into a run directory that already holds an earlier run's load windows (load-window and "
+    "its load-window.attempt-N, a job run again into the same directory) first renames them to "
+    "load-window.run-<UTC>[-N] and load-window.run-<UTC>[-N].attempt-N (UTC: when they are set aside), so the new run "
+    "writes into a new load-window: a window directory reused in place kept the earlier run's abort.json beside the "
+    "new run's verdict (r1-lease-b gR3, run 1's attempt-3 abort.json beside run 2's admissible verdict) and lost the "
+    "earlier samples (overwritten), and an attempt's set-aside rename onto the earlier run's load-window.attempt-N "
+    "fails; the renames are recorded in run.json load_window_earlier_run"
+)
+
+
+def _set_aside_earlier_run(args: argparse.Namespace) -> dict[str, str]:
+    """LOAD_WINDOW_EARLIER_RUN_RULE: rename an earlier run's load windows in args.run_dir aside before this run's
+    first start; {old path: new path} (empty when there is none)."""
+    found = [path for path in [args.run_dir / "load-window", *sorted(args.run_dir.glob("load-window.attempt-*"))]
+             if path.exists() or path.is_symlink()]
+    if not found:
+        return {}
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    base, count = f"load-window.run-{stamp}", 1
+    while any(path.name.startswith(base) for path in args.run_dir.iterdir()):
+        count += 1
+        base = f"load-window.run-{stamp}-{count}"
+    moved = {}
+    for path in found:
+        target = args.run_dir / (base + path.name.removeprefix("load-window"))
+        path.rename(target)
+        moved[str(path)] = str(target)
+    return moved
+
+
 def _start_with_retries(args: argparse.Namespace, summary: dict, load_window: dict) -> dict:
-    """Start the server up to START_ATTEMPTS times; returns the KV capacity of the kept start."""
+    """Start the server up to START_ATTEMPTS times; returns the KV capacity of the kept start. With --load-window,
+    an earlier run's load windows in the run directory are first set aside (LOAD_WINDOW_EARLIER_RUN_RULE)."""
+    if args.load_window:
+        earlier = _set_aside_earlier_run(args)
+        if earlier:
+            summary["load_window_earlier_run"] = {"moved": earlier, "rule": LOAD_WINDOW_EARLIER_RUN_RULE}
     rule = dict(load_window)
     attempts: list[dict] = []
     summary["start_attempts"] = attempts

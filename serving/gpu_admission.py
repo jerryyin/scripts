@@ -2369,6 +2369,8 @@ class AdmissionWindow:
 
     def start(self) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
+        # A window started in a directory an earlier window used has not aborted (yet): its abort.json is not ours.
+        (self.out / "abort.json").unlink(missing_ok=True)
         # A window opened on a server that already holds GPU memory measures it: the queue's holder
         # must stop keeping the GPUs busy first. A load window opens before the server allocates.
         holder = set(own_pgids_from_environment())
