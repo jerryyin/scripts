@@ -3859,6 +3859,18 @@ def window_summary(directory: Path, own_vram_growth_mib: float = 0.0) -> dict:
     }
 
 
+def _rule_only_conditions(point_verdict_: Mapping) -> dict:
+    """The KV condition a `rejudge --rule-only` summary keeps of a point verdict (toolkit port addition): its
+    status and the layout it was checked for (the stored check's, or --kv-table's recheck), {"conditions":
+    {"kv_capacity": {"status", "layout"}}}, so a load window judged tolerable shows why its point holds or fails
+    on the KV pool; {} for a verdict without a KV condition."""
+    kv = (point_verdict_.get("conditions") or {}).get("kv_capacity")
+    if not isinstance(kv, Mapping):
+        return {}
+    return {"conditions": {"kv_capacity": {"status": kv.get("status"),
+                                           "layout": (kv.get("check") or {}).get("layout")}}}
+
+
 def _rejudge_main(argv: list[str]) -> int:
     import argparse
 
@@ -3881,7 +3893,8 @@ def _rejudge_main(argv: list[str]) -> int:
                         help="a measure's samples.jsonl kept outside the point (keep_point.sh leaves it out); "
                         "used only when its SHA-256 equals the stored verdict's samples_file.sha256 (one --point)")
     parser.add_argument("--rule-only", action="store_true",
-                        help="omit the window verdicts' rule texts and per-PID details (summary fields only)")
+                        help="omit the window verdicts' rule texts and per-PID details (summary fields only; a "
+                        "point keeps its KV condition's status and layout, conditions.kv_capacity)")
     parser.add_argument("--kv-table", type=Path,
                         help="re-derive each point's KV check (KV_CAPACITY_RULE) against this kv-capacity table "
                         "instead of reading its stored kv-capacity-check.json: layout = the stem of the point's "
@@ -3926,8 +3939,11 @@ def _rejudge_main(argv: list[str]) -> int:
                 name: {k: v for k, v in w.items() if k in keep} for name, w in result["windows"].items()
             }
             result["points"] = {
-                name: {k: v for k, v in pv.items() if k in ("admissible", "basis", "measurement_windows",
-                                                              "tolerated_gaps")}
+                name: {
+                    **{k: v for k, v in pv.items() if k in ("admissible", "basis", "measurement_windows",
+                                                              "tolerated_gaps")},
+                    **_rule_only_conditions(pv),
+                }
                 for name, pv in result["points"].items()
             }
         ok = ok and all(pv["admissible"] for pv in result["points"].values()) and bool(result["points"])

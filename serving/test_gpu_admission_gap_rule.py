@@ -366,6 +366,32 @@ class RejudgeTest(unittest.TestCase):
             bad = subprocess.run(cmd + ["--tokenspeed-source", tmp], capture_output=True, text=True, check=False)
             self.assertEqual(bad.returncode, 2)
 
+    def test_rejudge_cli_rule_only_keeps_the_kv_status(self) -> None:
+        # a tolerable load window: the point holds or fails on the KV pool, so --rule-only keeps that condition's
+        # status and layout (and nothing else of conditions); every other field as the full output's
+        layout = "agentic-dp2tp2-fp8-c384-slots256"
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.kv_point(Path(tmp))
+            cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)]
+            for extra, code, kv in (
+                ([], 3, {"status": "no-expected-value", "layout": None}),  # the stored check
+                (["--kv-table", str(self.kv_table(Path(tmp), 76.844))], 0, {"status": "match", "layout": layout}),
+                (["--kv-table", str(self.kv_table(Path(tmp), 80.0))], 3, {"status": "mismatch", "layout": layout}),
+            ):
+                with self.subTest(extra=extra):
+                    short = subprocess.run(cmd + ["--rule-only"] + extra, capture_output=True, text=True, check=False)
+                    full = subprocess.run(cmd + extra, capture_output=True, text=True, check=False)
+                    self.assertEqual((short.returncode, full.returncode), (code, code), short.stderr)
+                    pv, fv = (json.loads(r.stdout)["points"]["agentic-c1"] for r in (short, full))
+                    self.assertEqual(pv["conditions"], {"kv_capacity": kv})
+                    self.assertEqual(fv["conditions"]["kv_capacity"]["status"], kv["status"])
+                    self.assertEqual(pv["admissible"], code == 0)
+                    self.assertEqual(
+                        {k: v for k, v in pv.items() if k != "conditions"},
+                        {k: fv[k] for k in ("admissible", "basis", "measurement_windows", "tolerated_gaps")})
+            # a verdict without a KV condition keeps no conditions
+            self.assertEqual(g._rule_only_conditions({"admissible": True}), {})
+
     # DP2TP2 starts (unguarded, load window admissible): layout, TokenSpeed commit, Cache profile parents (parent_bytes
     # 3,225,600 on both DP ranks), and the run each entry cites.
     DP2TP2_STARTS = (
