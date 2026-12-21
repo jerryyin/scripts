@@ -1810,7 +1810,9 @@ class PlacementAttributionTest(unittest.TestCase):
         foreign = self.admission.window_verdict(self.meta(False), [*samples, self.sample(1.0)])
         self.assertFalse(foreign["admissible"])
         self.assertIn("5555", self.admission.window_foreign_pids(foreign))
-        self.assertIn("placement-rank-missing", self.kinds(foreign))
+        # GPU 2's rank, there since the first sample, stays its own KFD PID (PLACEMENT_INCUMBENT_MEASUREMENT_RULE)
+        self.assertEqual(foreign["own"]["kfd_pids"]["9002"], "placement:gpu2")
+        self.assertNotIn("placement-rank-missing", self.kinds(foreign))
         self.host.kfd_gone(5555)
         self.host.kfd_gone(9006)  # a rank exits during the window
         missing = self.admission.window_verdict(self.meta(False), [*samples, self.sample(1.0)])

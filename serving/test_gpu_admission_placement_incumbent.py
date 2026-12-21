@@ -150,15 +150,22 @@ class PlacementIncumbentTest(unittest.TestCase):
         self.assertIn("4025995", self.g.window_foreign_pids(verdict))
         self.assertIn("4033077", self.g.window_foreign_pids(verdict))
 
-    def test_measurement_windows_are_judged_as_before(self) -> None:
-        # The amendment is the load window's: in a measurement window a rank that shares its GPU is not own.
+    def test_measurement_windows_keep_the_incumbent_rank(self) -> None:
+        # PLACEMENT_INCUMBENT_MEASUREMENT_RULE: in a measurement window as in a load window, the visitors are foreign
+        # and our ranks, alone on their GPUs in the window's first sample, stay own (until 2026-12-21 a rank that
+        # shared its GPU in a measurement window was not own: 305307 foreign, every GPU's rank missing).
         meta, samples = self.g.read_window(VISITOR)
         measure = {**meta, "load": False}
         measure.pop("abort")
         verdict = self.g.window_verdict(measure, samples[3:])
-        self.assertNotIn("placement_incumbent_rule", verdict)
-        self.assertIn("305307", self.g.window_foreign_pids(verdict))
-        self.assertIn("placement-rank-missing", self.kinds(verdict))
+        self.assertEqual(verdict["placement_incumbent_rule"], self.g.PLACEMENT_INCUMBENT_RULE)
+        self.assertEqual(verdict["placement_incumbent_measurement_rule"], self.g.PLACEMENT_INCUMBENT_MEASUREMENT_RULE)
+        self.assertEqual(verdict["own"]["kfd_pids"], {pid: f"placement:gpu{gpu}" for pid, gpu in G5_RANKS.items()})
+        self.assertFalse(verdict["admissible"])
+        self.assertEqual(self.g.window_foreign_pids(verdict), G5_VISITORS)
+        self.assertNotIn("placement-rank-missing", self.kinds(verdict))
+        # a load window's verdict states no measurement amendment
+        self.assertNotIn("placement_incumbent_measurement_rule", self.g.window_verdict(meta, samples))
 
 
 if __name__ == "__main__":

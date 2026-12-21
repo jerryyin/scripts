@@ -108,6 +108,15 @@ class PlacementPeerRowsTest(unittest.TestCase):
         verdict = self.g.window_verdict(meta, samples)
         self.assertFalse(verdict["admissible"])
         self.assertIn("5555", self.g.window_foreign_pids(verdict))
+        # the worker, alone on GPU 2 in the first sample, is that GPU's incumbent (PLACEMENT_INCUMBENT_MEASUREMENT_RULE)
+        self.assertEqual(verdict["own"]["kfd_pids"]["2942886"], "placement:gpu2")
+        self.assertNotIn("placement-rank-missing", self.kinds(verdict))
+        # a tenant there from the first sample shares the GPU with the worker: the worker is not placed
+        for sample in samples:
+            sample["kfd"]["5555"] = {"2": {"cu_occupancy": 0, "queues": 1, "sdma_us": 0, "vram": 40 * GiB}}
+        verdict = self.g.window_verdict(meta, samples)
+        self.assertFalse(verdict["admissible"])
+        self.assertIn("5555", self.g.window_foreign_pids(verdict))
         self.assertNotIn("2942886", verdict["own"]["kfd_pids"])
         self.assertIn("placement-rank-missing", self.kinds(verdict))
 

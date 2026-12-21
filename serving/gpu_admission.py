@@ -1254,6 +1254,18 @@ PLACEMENT_INCUMBENT_RULE = (
     "132672049152 bytes) after the visitors had gone"
 )
 
+# Stated beside PLACEMENT_INCUMBENT_RULE only in a measurement window's verdict it changes (every other verdict keeps
+# its bytes).
+PLACEMENT_INCUMBENT_MEASUREMENT_RULE = (
+    "placement incumbent amendment in measurement windows (toolkit, 2026-12-21): the incumbent amendment applies to a "
+    "measurement window as to a load window. Our rank, alone on its GPU from the window's first sample (or since "
+    "before the other's arrival), stays own when another PID joins its GPU later; the later arrival is foreign "
+    "from the sample it appears in and voids the window (foreign-appeared, foreign-vram), so no window becomes "
+    "admissible. Before it, a visitor late in the window made our ranks shared for the whole window: foreign from "
+    "the first sample (foreign_at_start), each GPU missing its rank in every sample (r1d-R5, 2026-12-21: visitors only "
+    "from 04:49:13Z of a window from 03:52:23Z, 56221 foreign-vram and 55520 placement-rank-missing violations "
+    "from its first sample; with the amendment 701 foreign-vram, from the visitors' first sample)"
+)
 
 # A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it, seconds later (a DEP8 rank
 # that aborted out of device memory, eight EP8 ranks ending a torchrun bench at 0.5 s samples): counted against the
@@ -1314,7 +1326,8 @@ def _rank_exited(pid: int, judged: list[dict], kfd_open_counts: list[int]) -> bo
 def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict], set[int]]:
     """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}, and in a load window the small newcomers of
     the peer-row amendment as "placement-newcomer:gpu<N>"), the placement violations and the own PIDs that only
-    PLACEMENT_INCUMBENT_RULE makes own (a load window's incumbents that a later arrival would have made share)."""
+    PLACEMENT_INCUMBENT_RULE makes own (incumbents that a later arrival would have made share; in a measurement
+    window too, PLACEMENT_INCUMBENT_MEASUREMENT_RULE)."""
     gpu_ids = list(meta["gpu_ids"])
     gpu_count = int(meta.get("gpu_count", 8))
     violations: list[dict] = []
@@ -1374,7 +1387,8 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
     }
 
     def incumbent(pid: int, other: int) -> bool:
-        return load and pid in home and arrived[pid] < arrived[other] and arrived[pid] not in crowded_at
+        # PLACEMENT_INCUMBENT_MEASUREMENT_RULE: in a measurement window too
+        return pid in home and arrived[pid] < arrived[other] and arrived[pid] not in crowded_at
 
     for index, sample in enumerate(judged):
         arrived = {pid: arrived.get(pid, index) for pid in sample["kfd"]}
@@ -1728,6 +1742,8 @@ def window_verdict(
             {
                 "placement_incumbent_rule": PLACEMENT_INCUMBENT_RULE,
                 "placement_incumbents": [str(pid) for pid in sorted(incumbents)],
+                **({} if meta.get("load") else {"placement_incumbent_measurement_rule":
+                                                PLACEMENT_INCUMBENT_MEASUREMENT_RULE}),
             }
             if incumbents
             else {}
