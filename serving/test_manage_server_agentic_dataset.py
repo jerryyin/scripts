@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -135,6 +136,47 @@ class AgentxDatasetPinTest(unittest.TestCase):
                               "datasets cache: ConnectionError: offline")):
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 m.infx_datasets_cache(DATASET, REV, load=stub)
+
+    def test_a_rate_limited_download_is_retried_only_when_asked(self) -> None:
+        """HUB_RATE_LIMIT_RULE (r1-data: two pins exited 4 on the hub's HTTP 429): HUB_RATE_LIMIT_RETRIES=N retries a
+        429 after the wait the hub names, at most N times; unset, the 429 is the refusal it was; another error is
+        never retried"""
+        m = self.module()
+        limited = Exception("429 Client Error: Too Many Requests for url: https://huggingface.co/api/datasets/x "
+                            "(you have reached your 'api' rate limit. Retry after 209 seconds)")
+        with tempfile.TemporaryDirectory() as name:
+            snap = Path(name) / "datasets--x" / "snapshots" / REV
+            snap.mkdir(parents=True)
+
+            def fake(failures, error=limited):
+                calls = []
+
+                def download(dataset, repo_type, revision=None, local_files_only=False):
+                    calls.append(local_files_only)
+                    if not local_files_only and len(calls) <= failures:
+                        raise error
+                    return str(snap)
+                return download, calls
+
+            waits = []
+            for retries, failures, ok in (("2", 2, True), ("1", 2, False), ("", 1, False), ("3", 1, False)):
+                (snap.parent.parent / "refs").mkdir(exist_ok=True)
+                (snap.parent.parent / "refs" / "main").unlink(missing_ok=True)
+                download, calls = fake(failures, limited if retries != "3" else ConnectionError("down"))
+                waits.clear()
+                with self.subTest(retries=retries), unittest.mock.patch.dict(
+                        os.environ, {"HUB_RATE_LIMIT_RETRIES": retries, "HF_HUB_OFFLINE": ""}):
+                    if ok:
+                        self.assertEqual(m.hub_dataset_snapshot("x", REV, download=download, sleep=waits.append),
+                                         (snap, True))
+                        self.assertEqual(waits, [209.0, 209.0])
+                    else:
+                        with self.assertRaisesRegex(ValueError, "ConnectionError: down" if retries == "3" else "429"):
+                            m.hub_dataset_snapshot("x", REV, download=download, sleep=waits.append)
+                        self.assertEqual(len(waits), {"1": 1, "": 0, "3": 0}[retries])
+        self.assertEqual(m.hub_rate_limited(Exception("429 Too Many Requests")), 60.0)
+        self.assertEqual(m.hub_rate_limited(Exception("Too Many Requests (429). Retry after 9000 seconds")), 600.0)
+        self.assertIsNone(m.hub_rate_limited(Exception("404 Not Found")))
 
     def test_the_pin_record_offline_has_no_datasets_cache(self) -> None:
         with tempfile.TemporaryDirectory() as name:

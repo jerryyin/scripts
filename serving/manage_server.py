@@ -3759,20 +3759,53 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
             "snapshot": str(offline), "main_written": main_written, "datasets_cache": cache}
 
 
-def hub_dataset_snapshot(dataset: str, revision: str) -> tuple[Path, bool]:
+# HUB_RATE_LIMIT_RULE: with HUB_RATE_LIMIT_RETRIES=N (N > 0; unset or 0, no retry, as before), a hub download that
+# fails with HTTP 429 (an unauthenticated IP's API rate limit) is tried again up to N times, each after the wait the
+# hub names ("Retry after S seconds"; 60 s when it names none), at most 600 s a wait, each wait said on stderr.
+# dsv41-mi355-dep8-feature-ablation r1-data: two pin runs exited 4 on "429 Too Many Requests ... Retry after 209
+# seconds", the third, minutes later, went through.
+HUB_RATE_LIMIT_MAX_WAIT_S = 600.0
+
+
+def hub_rate_limited(error: BaseException) -> float | None:
+    """The seconds to wait before retrying `error` when it is a hub HTTP 429, else None (HUB_RATE_LIMIT_RULE)."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    text = str(error)
+    if status != 429 and not re.search(r"\b429\b.*Too Many Requests|Too Many Requests.*\b429\b", text, re.S):
+        return None
+    named = re.search(r"Retry after (\d+(?:\.\d+)?) seconds?", text)
+    return min(float(named.group(1)) if named else 60.0, HUB_RATE_LIMIT_MAX_WAIT_S)
+
+
+def hub_dataset_snapshot(dataset: str, revision: str, download=None, sleep=time.sleep) -> tuple[Path, bool]:
     """Fetch the Hugging Face dataset repository `dataset` at `revision` into the hub cache in use (HF_HUB_CACHE)
     and point that cache's `main` at it; under HF_HUB_OFFLINE only an already cached snapshot is accepted. A cache
     whose `main` already names another commit is refused rather than rewritten (a shared cache: give the job its own
     HF_HOME). Returns the snapshot that `main` resolves to offline and whether `main` was written. Raises ValueError
-    with the reason. The pins of infx_dataset_pin and gsm8k_dataset_pin."""
-    from huggingface_hub import constants, snapshot_download
+    with the reason. The pins of infx_dataset_pin and gsm8k_dataset_pin. HUB_RATE_LIMIT_RETRIES retries an HTTP 429
+    (HUB_RATE_LIMIT_RULE). `download` and `sleep` stand in for snapshot_download and time.sleep in tests."""
+    from huggingface_hub import constants
+    if download is None:
+        from huggingface_hub import snapshot_download as download
+    retries_text = os.environ.get("HUB_RATE_LIMIT_RETRIES", "") or "0"
+    if not retries_text.isdigit():
+        raise ValueError(f"HUB_RATE_LIMIT_RETRIES: a count of retries, not {retries_text!r}")
+    retries = int(retries_text)
 
     # online the download completes the snapshot; under HF_HUB_OFFLINE only a cached one is read
-    try:
-        snapshot = Path(snapshot_download(dataset, repo_type="dataset", revision=revision,
-                                          local_files_only=constants.HF_HUB_OFFLINE))
-    except Exception as error:  # the hub's errors (not found, offline, network) as one refusal
-        raise ValueError(f"{dataset} at {revision}: {type(error).__name__}: {error}") from None
+    while True:
+        try:
+            snapshot = Path(download(dataset, repo_type="dataset", revision=revision,
+                                     local_files_only=constants.HF_HUB_OFFLINE))
+            break
+        except Exception as error:  # the hub's errors (not found, offline, network) as one refusal
+            wait = hub_rate_limited(error) if retries > 0 else None
+            if wait is None:
+                raise ValueError(f"{dataset} at {revision}: {type(error).__name__}: {error}") from None
+            retries -= 1
+            print(f"manage_server.py: {dataset} at {revision}: the hub's rate limit (HTTP 429); retrying in "
+                  f"{wait:g} s ({retries} retries left after it)", file=sys.stderr)
+            sleep(wait)
     main = snapshot.parent.parent / "refs" / "main"
     held = main.read_text().strip() if main.is_file() else None
     if held is None:
@@ -3783,7 +3816,7 @@ def hub_dataset_snapshot(dataset: str, revision: str) -> tuple[Path, bool]:
             f"{dataset}: the cache's main ({main}) names {held}, not {revision}; "
             "run the client with its own HF_HOME"
         )
-    offline = Path(snapshot_download(dataset, repo_type="dataset", local_files_only=True))
+    offline = Path(download(dataset, repo_type="dataset", local_files_only=True))
     if offline.name != revision:
         raise ValueError(f"{dataset}: offline main resolves to {offline.name}, not {revision}")
     return offline, held is None
