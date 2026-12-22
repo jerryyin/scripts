@@ -1206,6 +1206,68 @@ class AtomDep8RecipeTest(unittest.TestCase):
                 self.assertEqual(every["frontend"], off["frontend"])
                 self.assertEqual([s["env"] for s in every["services"]], [s["env"] for s in off["services"]])
 
+    def test_store_settings_are_opt_in_and_change_only_their_process(self) -> None:
+        """The Mooncake Store's settings (atom-dspark5-dep8.sh header): off by default (the record is the published
+        one); each set changes only the process that reads it and is recorded in the variant: the TCP I/O threads
+        the engine's and both owners' environment, the lanes a peer the engine's, the object lease the master's
+        argv, the transfer pools the engine's ATOM_KV_OFFLOAD_EXTRA_CONFIG."""
+        for conc in ("256", "512"):
+            with self.subTest(conc=conc):
+                tcp = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp")
+                self.assertEqual(tcp, atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp",
+                                                  RECIPE_MC_TCP_IO_THREADS="off", RECIPE_MC_TCP_LANES_PER_PEER="off",
+                                                  RECIPE_MC_KV_LEASE_TTL_MS="off", RECIPE_MOONCAKE_LOAD_POOL_MIB="off",
+                                                  RECIPE_MOONCAKE_SAVE_POOL_MIB="off"))
+                self.assertNotIn("MC_NUM_TCP_IO_THREADS", tcp["env"])
+                self.assertNotIn("MC_TCP_LANES_PER_PEER", tcp["env"])
+                same = lambda rec: {k: v for k, v in rec.items() if k not in ("env", "services", "variant",  # noqa: E731
+                                                                               "variant_id")}
+                base_id = f"conc={conc},al=off,mooncake_protocol=tcp"
+                io = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp", RECIPE_MC_TCP_IO_THREADS="8")
+                self.assertEqual(io["env"], {**tcp["env"], "MC_NUM_TCP_IO_THREADS": "8"})
+                self.assertEqual(io["services"][0], tcp["services"][0])
+                for node in (1, 2):
+                    self.assertEqual(io["services"][node],
+                                     {**tcp["services"][node],
+                                      "env": {**tcp["services"][node]["env"], "MC_NUM_TCP_IO_THREADS": "8"}})
+                self.assertEqual(io["variant"], {**tcp["variant"], "mc_tcp_io_threads": "8"})
+                self.assertEqual(io["variant_id"], base_id + ",mc_tcp_io_threads=8")
+                self.assertEqual(same(io), same(tcp))
+                lanes = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp", RECIPE_MC_TCP_LANES_PER_PEER="16")
+                self.assertEqual(lanes["env"], {**tcp["env"], "MC_TCP_LANES_PER_PEER": "16"})
+                self.assertEqual(lanes["services"], tcp["services"])
+                self.assertEqual(lanes["variant_id"], base_id + ",mc_tcp_lanes_per_peer=16")
+                self.assertEqual(same(lanes), same(tcp))
+                lease = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp", RECIPE_MC_KV_LEASE_TTL_MS="60000")
+                self.assertEqual(lease["env"], tcp["env"])
+                self.assertEqual(lease["services"][1:], tcp["services"][1:])
+                argv = tcp["services"][0]["argv"]
+                self.assertEqual(lease["services"][0], {**tcp["services"][0], "argv": [
+                    "--default_kv_lease_ttl=60000" if a == "--default_kv_lease_ttl=10000" else a for a in argv]})
+                self.assertIn("--default_kv_lease_ttl=10000", argv)
+                self.assertEqual(lease["variant_id"], base_id + ",mc_kv_lease_ttl_ms=60000")
+                self.assertEqual(same(lease), same(tcp))
+                pools = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp",
+                                    RECIPE_MOONCAKE_LOAD_POOL_MIB="4096", RECIPE_MOONCAKE_SAVE_POOL_MIB="512")
+                config = (ATOM_STORE_CONFIG % "tcp").replace('"mooncake_store.load_pool_mib":1024',
+                                                             '"mooncake_store.load_pool_mib":4096').replace(
+                    '"mooncake_store.save_pool_mib":256', '"mooncake_store.save_pool_mib":512')
+                self.assertEqual(pools["env"], {**tcp["env"], "ATOM_KV_OFFLOAD_EXTRA_CONFIG": config})
+                self.assertEqual(pools["services"], tcp["services"])
+                self.assertEqual(pools["variant_id"], base_id + ",mooncake_load_pool_mib=4096,mooncake_save_pool_mib=512")
+                self.assertEqual(same(pools), same(tcp))
+                # the lease and the pools are not tied to the transport (a Store's read lease and transfer pool)
+                rdma = atom_record(RECIPE_CONC=conc, RECIPE_MC_KV_LEASE_TTL_MS="60000", RECIPE_MOONCAKE_LOAD_POOL_MIB="2048")
+                self.assertEqual(rdma["variant_id"], f"conc={conc},al=off,mc_kv_lease_ttl_ms=60000,"
+                                 "mooncake_load_pool_mib=2048")
+                every = atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp", RECIPE_MC_TCP_IO_THREADS="8",
+                                    RECIPE_MC_TCP_LANES_PER_PEER="16", RECIPE_MC_KV_LEASE_TTL_MS="60000",
+                                    RECIPE_MOONCAKE_LOAD_POOL_MIB="4096", RECIPE_ENGRAM_UVA="off")
+                self.assertEqual(every["variant_id"], base_id + ",mc_tcp_io_threads=8,mc_tcp_lanes_per_peer=16,"
+                                 "mc_kv_lease_ttl_ms=60000,mooncake_load_pool_mib=4096,engram_uva=off")
+                self.assertEqual(every["argv"], tcp["argv"])
+                self.assertEqual(every["frontend"], tcp["frontend"])
+
     def test_refusals(self) -> None:
         for extra, text in (
             ({"RECIPE_CONC": "256", "RECIPE_THROUGHPUT_LOG_STEPS": "0"}, "RECIPE_THROUGHPUT_LOG_STEPS must be off or a "
@@ -1217,6 +1279,18 @@ class AtomDep8RecipeTest(unittest.TestCase):
             ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "ib"}, "rdma or tcp"),
             ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "lmcache"}, "mooncake_store or off"),
             ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "off", "RECIPE_MOONCAKE_PROTOCOL": "tcp"}, "starts no Store"),
+            ({"RECIPE_CONC": "256", "RECIPE_MC_TCP_IO_THREADS": "8"}, "only with RECIPE_MOONCAKE_PROTOCOL=tcp"),
+            ({"RECIPE_CONC": "256", "RECIPE_MC_TCP_LANES_PER_PEER": "8", "RECIPE_MOONCAKE_PROTOCOL": "rdma"},
+             "only with RECIPE_MOONCAKE_PROTOCOL=tcp"),
+            ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "tcp", "RECIPE_MC_TCP_IO_THREADS": "33"}, "1 to 32"),
+            ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "tcp", "RECIPE_MC_TCP_IO_THREADS": "0"}, "1 to 32"),
+            ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "tcp", "RECIPE_MC_TCP_LANES_PER_PEER": "17"}, "1 to 16"),
+            ({"RECIPE_CONC": "256", "RECIPE_MC_KV_LEASE_TTL_MS": "60s"}, "RECIPE_MC_KV_LEASE_TTL_MS must be off or an"),
+            ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_LOAD_POOL_MIB": "-1"}, "RECIPE_MOONCAKE_LOAD_POOL_MIB must be off"),
+            ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "off", "RECIPE_MOONCAKE_SAVE_POOL_MIB": "512"},
+             "RECIPE_KV_OFFLOAD=off starts no Store"),
+            ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "off", "RECIPE_MC_KV_LEASE_TTL_MS": "60000"},
+             "RECIPE_KV_OFFLOAD=off starts no Store"),
         ):
             with self.subTest(extra=extra):
                 done = print_argv("atom-dspark5-dep8.sh", RECIPE_NODE_IP="10.0.0.7", **extra)
