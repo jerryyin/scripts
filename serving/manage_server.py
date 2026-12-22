@@ -1924,9 +1924,23 @@ def _shell_output(
         return {"command": command, "rc": None, "output": f"timeout after {timeout} s"}
 
 
+SERVER_RUN_DIR_ENV = "SERVER_RUN_DIR"
+SERVER_RUN_DIR_RULE = (
+    "run gives the server command, its --record commands and (run --config, --emit-job) the recipe's --print-argv "
+    "record the run's directory as SERVER_RUN_DIR (absolute), not a --server-env word: a recipe may keep logs of its "
+    "own processes below it (atom-dspark5-dep8.sh's Mooncake services: <run dir>/mooncake), where serving/keep_point.sh "
+    "keeps them with the point; a recipe that does not read it emits and records as before. A --server-env "
+    "SERVER_RUN_DIR=... replaces it"
+)
+
+
 def server_environment(args: argparse.Namespace) -> dict[str, str]:
-    """os.environ with the --server-env variables applied: what the server command and the --record commands see."""
+    """os.environ with the --server-env variables applied: what the server command and the --record commands see;
+    under run, with the run's directory as SERVER_RUN_DIR first (SERVER_RUN_DIR_RULE)."""
     environment = os.environ.copy()
+    run_dir = getattr(args, "run_dir", None)
+    if getattr(args, "command", None) == "run" and run_dir is not None:
+        environment[SERVER_RUN_DIR_ENV] = str(Path(run_dir).resolve())
     for item in getattr(args, "server_env", None) or []:
         name, _, value = item.partition("=")
         environment[name] = value
@@ -4011,9 +4025,11 @@ def derived_dist_init_addr(
     return f"127.0.0.1:{port}"
 
 
-def recipe_print_argv(recipe: Path, server_env: dict[str, str]) -> dict:
-    """The recipe's own resolution of its variant (bash <recipe> --print-argv; starts nothing)."""
-    environment = {**os.environ, **server_env}
+def recipe_print_argv(recipe: Path, server_env: dict[str, str], run_dir: Path | None = None) -> dict:
+    """The recipe's own resolution of its variant (bash <recipe> --print-argv; starts nothing); ``run_dir``: the run's
+    directory, given as SERVER_RUN_DIR as run gives it to the server (SERVER_RUN_DIR_RULE)."""
+    environment = {**os.environ, **({SERVER_RUN_DIR_ENV: str(Path(run_dir).resolve())} if run_dir else {}),
+                   **server_env}
     done = subprocess.run(
         ["bash", str(recipe), "--print-argv"], env=environment, capture_output=True, text=True
     )
@@ -4258,7 +4274,7 @@ def moved_dist_init(args: argparse.Namespace, recipe: Path, config_port: int, se
     if dist_init_addr is None:
         return resolved
     server_env["DIST_INIT_ADDR"] = dist_init_addr
-    resolved = recipe_print_argv(recipe, server_env)
+    resolved = recipe_print_argv(recipe, server_env, getattr(args, "run_dir", None))
     words = resolved.get("argv") or []
     if words[words.index("--dist-init-addr") + 1] != dist_init_addr:
         raise ValueError(
@@ -4276,7 +4292,7 @@ def config_print_argv(args: argparse.Namespace) -> dict:
     port = args.server_port or config["server"]["port"]
     recipe = recipe_path(config, getattr(args, "recipe_root", None))
     server_env = config_server_env(args, config, config_path, Path(os.path.abspath(args.model_path)), port)
-    resolved = recipe_print_argv(recipe, server_env)
+    resolved = recipe_print_argv(recipe, server_env, getattr(args, "run_dir", None))
     return moved_dist_init(args, recipe, config["server"]["port"], server_env, resolved)
 
 
@@ -4461,7 +4477,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     bank = absolute(args.token_corpus) if args.token_corpus is not None else None
     python, evalscope = venv / "bin/python", venv / "bin/evalscope"
     server_env = config_server_env(args, config, config_path, model_path, port)
-    resolved = recipe_print_argv(recipe, server_env)
+    # the record the run's own --record recipe_argv gives: SERVER_RUN_DIR as run sets it (SERVER_RUN_DIR_RULE)
+    resolved = recipe_print_argv(recipe, server_env, run_dir)
     env_file_refusal(recipe, server_env,
                      [Path(path) for path in getattr(args, "env_file", None) or [] if Path(path).is_file()])
     if sink_listen is not None and (resolved.get("variant") or {}).get("otlp_traces_endpoint") != \

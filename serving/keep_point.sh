@@ -23,6 +23,13 @@
 #                                                    benchmark_command.txt, aiperf.log (AIPerf's log)
 #   DEST/run.json server-capacity.json kv-capacity-check.json server.json job-events.log
 #   DEST/server.stdout.log server.stderr.log client-<i>.stdout.log client-<i>.stderr.log
+#   DEST/services/<log name>                         the logs of the recipe's own services (a reference recipe's
+#                                                    services/service in the run's recipe record, run.json
+#                                                    records.recipe_argv: ATOM's Mooncake master and owners, vLLM's
+#                                                    UMBP sidecar), wherever the record names them (ATOM's recipe
+#                                                    keeps them under the run directory by default, SERVER_RUN_DIR),
+#                                                    when present; a name two services share is kept as
+#                                                    <service>-<name>
 #   DEST/otlp-traces.jsonl otlp-sink.json otlp-sink.log  the job's OTLP spans, the sink's counters and log
 #                                                    (manage_server.py run --otlp-sink), when the run has them
 #   DEST/smoke/smoke.json DEST/routing.txt           the start's smoke completion (the client named smoke) and
@@ -187,6 +194,39 @@ done
 for f in "$run"/client-*.stdout.log "$run"/client-*.stderr.log; do
   [ -f "$f" ] && cp -p "$f" "$dest/"
 done
+# the logs of the recipe's own services (its record's services[].log and service.log), when the run names any
+if [ -f "$run/run.json" ]; then
+  while IFS=$'\t' read -r src kept; do
+    [ -n "$src" ] || continue
+    if [ -f "$src" ]; then mkdir -p "$dest/services" && cp -p "$src" "$dest/services/$kept"
+    else echo "keep_point: absent (optional) service log $src" >&2; fi
+  done < <(python3 - "$run/run.json" <<'PY'
+import json, os, sys
+try:
+    out = str(((json.load(open(sys.argv[1])).get("records") or {}).get("recipe_argv") or {}).get("output") or "")
+except (OSError, ValueError, AttributeError):
+    out = ""
+record = None
+for line in reversed(out.strip().splitlines()):
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(record, dict):
+        break
+    record = None
+logs = []
+if record:
+    logs += [(s.get("name") or "service", s.get("log")) for s in record.get("services") or [] if isinstance(s, dict)]
+    if isinstance(record.get("service"), dict):
+        logs.append(("service", record["service"].get("log")))
+logs = [(n, l) for n, l in logs if l]
+names = [os.path.basename(l) for _, l in logs]
+for (n, l), b in zip(logs, names):
+    print(f"{l}\t{b if names.count(b) == 1 else n + '-' + b}")
+PY
+)
+fi
 # the OTLP sink's files (manage_server.py run --otlp-sink, OTLP_SINK_FILES): only a traced run has them
 for f in otlp-traces.jsonl otlp-sink.json otlp-sink.log; do
   [ ! -f "$run/$f" ] || cp -p "$run/$f" "$dest/"

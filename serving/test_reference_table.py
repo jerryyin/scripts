@@ -337,6 +337,43 @@ class FailedPoint(unittest.TestCase):
             self.assertEqual((again / "lease/host-cpu.jsonl.gz").read_bytes(),
                              (dest / "lease/host-cpu.jsonl.gz").read_bytes())
 
+    def test_the_recipes_service_logs_are_kept(self):
+        """The logs the run's recipe record names for its own services (ATOM's Mooncake master and owners, under the
+        run directory by default, SERVER_RUN_DIR; or elsewhere, as RECIPE_MOONCAKE_DIR named them) are kept under
+        DEST/services/ and in SHA256SUMS (r1-atom-hours' Mooncake logs went to the job's TMPDIR, the shared kernel
+        cache, and its kept points had none); a named log that is absent is reported, not required."""
+        with scratch() as root:
+            run, rec = self.make_run(root)
+            elsewhere = root / "tmp" / "atom-mooncake-21000" / "mc-owner-numa1.log"
+            logs = [run / "mooncake" / "mc-master.log", run / "mooncake" / "mc-owner-numa0.log", elsewhere]
+            for path in logs:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"{path.name}\n")
+            services = [{"name": f"svc{i}", "log": str(path)} for i, path in enumerate(logs)]
+            services.append({"name": "gone", "log": str(run / "mooncake" / "absent.log")})
+            record = {"engine": "atom", "services": services, "service": None}
+            (run / "run.json").write_text(json.dumps({"status": "failed", "points": [], "records": {
+                "recipe_argv": {"command": "bash r --print-argv", "rc": 0, "output": "argv\n" + json.dumps(record)}}}))
+            dest = root / "point"
+            done = self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(dest))
+            self.assertEqual(sorted(p.name for p in (dest / "services").iterdir()),
+                             ["mc-master.log", "mc-owner-numa0.log", "mc-owner-numa1.log"])
+            self.assertEqual((dest / "services" / "mc-owner-numa1.log").read_text(), "mc-owner-numa1.log\n")
+            self.assertIn("absent (optional) service log", done.stderr)
+            self.assertIn("./services/mc-master.log", (dest / "SHA256SUMS").read_text())
+            # two services' logs of one name keep both, named by their service
+            record = {"services": [{"name": "a", "log": str(logs[0])}, {"name": "b", "log": str(elsewhere.parent /
+                                                                                              "mc-master.log")}]}
+            (elsewhere.parent / "mc-master.log").write_text("other\n")
+            (run / "run.json").write_text(json.dumps({"records": {"recipe_argv": {"output": json.dumps(record)}}}))
+            self.keep("--failed", "x", str(run), str(rec), "agentic-c64", str(root / "point2"))
+            self.assertEqual(sorted(p.name for p in (root / "point2" / "services").iterdir()),
+                             ["a-mc-master.log", "b-mc-master.log"])
+            # a run without a recipe record (or without services) keeps no services/ directory
+            (run / "run.json").write_text(json.dumps({"status": "failed"}))
+            self.keep("--failed", "x", str(run), str(rec), "agentic-c64", str(root / "point3"))
+            self.assertFalse((root / "point3" / "services").exists())
+
     def test_a_requeued_record_dirs_earlier_lease_is_kept(self):
         """A record dir queued twice through board/leased-job.sh (its stand-ins: no GPU, no lock) moves the first
         lease's once-per-lease records into that lease's lease-<UTC>/ (r1-tk-lease); a point kept afterwards holds

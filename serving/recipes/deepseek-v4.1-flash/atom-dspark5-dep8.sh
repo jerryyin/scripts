@@ -30,7 +30,11 @@ set -euo pipefail
 #                      frontend serves SERVER_PORT (InferenceX: 8000)
 #   RECIPE_FRONTEND_METRICS_PORT  atomesh's --prometheus-port (default SERVER_PORT + 2; InferenceX sets none: atomesh's
 #                      default 29000)
-#   RECIPE_MOONCAKE_DIR  the directory of the Mooncake services' logs (default ${TMPDIR:-/tmp}/atom-mooncake-SERVER_PORT)
+#   RECIPE_MOONCAKE_DIR  the directory of the Mooncake services' logs (mc-master.log, mc-owner-numa0.log,
+#                      mc-owner-numa1.log; recorded as each service's log). Default: SERVER_RUN_DIR/mooncake when
+#                      SERVER_RUN_DIR is set (manage_server.py run gives the server command and its --print-argv record
+#                      the run's directory there, so serving/keep_point.sh keeps the logs with the point), else
+#                      ${TMPDIR:-/tmp}/atom-mooncake-SERVER_PORT
 # The Mooncake ports are InferenceX's, fixed: master RPC 26051, owners 26052 and 26053, HTTP metadata 26080, metrics
 # 26090. Opt-in deviations this host forces, each off by default (the record is then the published one) and recorded in
 # the record's variant when set:
@@ -113,10 +117,17 @@ recipe_node_ip() {
   echo "${ip:-127.0.0.1}"
 }
 
+# recipe_mooncake_dir: RECIPE_MOONCAKE_DIR, else the run's directory's mooncake/ (SERVER_RUN_DIR), else below TMPDIR.
+recipe_mooncake_dir() {
+  if [[ -n ${RECIPE_MOONCAKE_DIR:-} ]]; then echo "$RECIPE_MOONCAKE_DIR"
+  elif [[ -n ${SERVER_RUN_DIR:-} ]]; then echo "${SERVER_RUN_DIR%/}/mooncake"
+  else echo "${TMPDIR:-/tmp}/atom-mooncake-${SERVER_PORT}"; fi
+}
+
 # The Mooncake Store of &mc_store (agentic.yaml 166-205): the master, then the owners on NUMA nodes 0 and 1.
 recipe_mooncake_services() {
   local ip=$1 protocol=$2 dir node port devices=() owner_extra=()
-  dir=${RECIPE_MOONCAKE_DIR:-${TMPDIR:-/tmp}/atom-mooncake-${SERVER_PORT}}
+  dir=$(recipe_mooncake_dir)
   [[ $protocol == rdma ]] && devices=(--device_names=rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7)
   local numa_exec=@RT_ROOTFS@/app/ATOM/.github/scripts/atomesh/numa_exec.py
   local mc_env=(HIP_VISIBLE_DEVICES=-1 CUDA_VISIBLE_DEVICES=-1 MC_NUM_QP_PER_EP=1 MC_GID_INDEX=1)
