@@ -94,7 +94,7 @@ class ReferenceRecipeTest(unittest.TestCase):
                 self.assertEqual(on["variant_id"], f"conc={conc},al=off,log=decode_log_interval=1")
                 self.assertEqual(print_argv(name, RECIPE_CONC=conc, RECIPE_DECODE_LOG_INTERVAL="0").returncode, 2)
         for name, conc in (("vllm-dspark5-dp2.sh", "256"), ("vllm-dspark5-tp2.sh", "64"),
-                           ("vllm-dspark5-dep8.sh", "1024")):
+                           ("vllm-dspark5-dep8.sh", "1024"), ("vllm-dspark5-dep8-ee51a202.sh", "1024")):
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
                 self.assertNotIn("VLLM_LOG_STATS_INTERVAL", off["env"])
@@ -153,7 +153,7 @@ class ReferenceRecipeTest(unittest.TestCase):
         for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh")
                            if not p.name.endswith("-common.sh") and p.name.startswith(REFERENCE_ENGINES)):
             conc = {"vllm-dspark5-dp2.sh": "256", "vllm-dspark5-dep8.sh": "256", "atom-dspark5-dep8.sh": "256",
-                    "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
+                    "vllm-dspark5-dep8-ee51a202.sh": "256", "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
                 self.assertNotIn("state", off)
@@ -313,6 +313,52 @@ class ReferenceRecipeTest(unittest.TestCase):
         # a layout without a frontend environment records none (the published DP2 record is unchanged)
         self.assertNotIn("env", record("vllm-dspark5-dp2.sh", RECIPE_CONC="128")["frontend"])
 
+    def test_vllm_dep8_ee51a202_layout_is_infx_override_dep8(self) -> None:
+        """override_dep8_c256 / c512 / c1024 at InferenceX ee51a2022960 (450084 / 450085 / 450081): the 47e883bb99d2
+        layout's flags but the delayer and the static placement, with the cross-DP prefill hold (its weight and longest
+        wait per concurrency), every amd_kernels route on, dynamic lpt_2d EPLB, UCX_TLS and the inherited
+        MORI_RDMA_TC; vllm-router 0.1.18.1 without the shim, --listen-backlog 4096 at C=1024, on the router's and the
+        engine's PYTHONPATH; the setup script's RLIMIT_MEMLOCK raise."""
+        old = {conc: record("vllm-dspark5-dep8.sh", RECIPE_CONC=conc, RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
+               for conc in ("256", "512", "1024")}
+        for conc, weight, wait in (("256", "0.15", "1.5"), ("512", "0.16", "1.0"), ("1024", "0.16", "3.0")):
+            with self.subTest(conc=conc):
+                rec = record("vllm-dspark5-dep8-ee51a202.sh", RECIPE_CONC=conc, RECIPE_SYNTHETIC_ACCEPTANCE="3.51",
+                             VLLM_ROUTER_PATH="/opt/router")
+                argv, before = flags(rec["argv"]), flags(old[conc]["argv"])
+                self.assertEqual((rec["engine"], rec["layout"]), ("vllm", "dep8-ee51a202"))
+                self.assertEqual(rec["variant"], {"conc": conc, "synthetic_acceptance": "3.51", "data_parallel_size": 8})
+                for flag in ("--prefill-schedule-interval", "--prefill-schedule-policy", "--prefill-max-wait-ms"):
+                    before.pop(flag)
+                before["--kernel-config"] = '{"amd_kernels":{"enabled":true}}'
+                self.assertEqual(argv, {**before, "--enable-prefill-hold": None, "--prefill-hold-ttft-weight": weight,
+                                        "--prefill-hold-max-wait": wait, "--enable-eplb": None,
+                                        "--eplb-config": '{"policy":"lpt_2d","num_redundant_experts":8,'
+                                                         '"window_size":1000,"step_interval":1000}'})
+                self.assertNotIn("--monokernel", rec["argv"])
+                self.assertEqual(rec["env"], {**old[conc]["env"], "UCX_TLS": "self,sm,rocm_copy,rocm_ipc,tcp",
+                                              "MORI_RDMA_TC": "104"})
+                self.assertTrue(rec["raise_memlock"])
+                self.assertEqual(rec["engine_pythonpath"], ["/opt/router"])
+                front = rec["frontend"]
+                self.assertEqual(front["argv"][0], "vllm_router.launch_router")
+                self.assertEqual(flags(front["argv"][1:]), {
+                    **flags(old[conc]["frontend"]["argv"][1:]), **({"--listen-backlog": "4096"} if conc == "1024" else {})})
+                self.assertNotIn("env", front)
+                self.assertEqual(front["pythonpath"], "/opt/router")
+                # RECIPE_STEP_RECORD=on puts the hook first, the router after it
+                sr = record("vllm-dspark5-dep8-ee51a202.sh", RECIPE_CONC=conc, RECIPE_STEP_RECORD="on",
+                            VLLM_ROUTER_PATH="/opt/router")
+                self.assertEqual(sr["engine_pythonpath"], [str(RECIPES.parent / "vllm-step-record"), "/opt/router"])
+                self.assertEqual(sr["env"]["VLLM_STEP_RECORD"], "1")
+        # without VLLM_ROUTER_PATH the record names no router path (the job's env file gives it)
+        self.assertNotIn("engine_pythonpath", record("vllm-dspark5-dep8-ee51a202.sh", RECIPE_CONC="256"))
+        for conc in ("1", "128", "1280", "2048"):
+            with self.subTest(conc=conc):
+                done = print_argv("vllm-dspark5-dep8-ee51a202.sh", RECIPE_CONC=conc)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("override_dep8_c256, override_dep8_c512, override_dep8_c1024", done.stderr)
+
     def test_sglang_dp2tp2_layout_is_infx_override_tp2_c64_dp(self) -> None:
         rec = record("sglang-dspark5-dp2tp2.sh", RECIPE_CONC="64", RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
         argv = flags(rec["argv"])
@@ -444,6 +490,47 @@ class StepRecordStartTest(unittest.TestCase):
             self.assertEqual(env["PYTHONPATH"], f"{RECIPES.parent / 'vllm-step-record'}:/rt/site")
             self.assertEqual(env["VLLM_STEP_RECORD"], "1")
             self.assertIn("recipe: engine PYTHONPATH:", self.stderr)
+
+
+class RouterOnEnginePathStartTest(StepRecordStartTest):
+    """vllm-dspark5-dep8-ee51a202.sh on the start path: the engine starts with VLLM_ROUTER_PATH on its PYTHONPATH (the
+    router pip-installed into the image is the engine's too), after the hook directory under RECIPE_STEP_RECORD=on."""
+
+    def start(self, tmp: Path, **extra: str) -> dict[str, str]:
+        rt = tmp / "rt"
+        rt.mkdir()
+        python = rt / "python"
+        python.write_text(FAKE_RUNTIME_PYTHON)
+        python.chmod(0o755)
+        (rt / "runtime.env").write_text(f"export RT_PYTHON='{python}'\n")
+        env = {"PATH": os.environ["PATH"], "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "1",
+               "GPU_IDS": "0", "RECIPE_CONC": "256", "VLLM_ENV_FILE": str(rt / "runtime.env"),
+               "VLLM_ROUTER_PATH": "/opt/router", "FAKE_PKG": str(tmp), "FAKE_ENV_OUT": str(tmp / "env.out"), **extra}
+        script = RECIPES / "vllm-dspark5-dep8-ee51a202.sh"
+        # the engine alone: a copy of the layout whose overrides then drop the router (and the memlock raise), so
+        # recipe_main execs the engine as it starts a layout without a frontend
+        stub = tmp / "layout.sh"
+        stub.write_text(script.read_text().replace(
+            "recipe_main \"${BASH_SOURCE[0]}\" \"$@\"",
+            'eval "orig_$(declare -f recipe_conc_overrides)"\n'
+            "recipe_conc_overrides() { orig_recipe_conc_overrides \"$@\"; RECIPE_FRONTEND=(); RECIPE_RAISE_MEMLOCK=0; }\n"
+            "recipe_main \"${BASH_SOURCE[0]}\" \"$@\"").replace(
+            'source "$(dirname "${BASH_SOURCE[0]}")/vllm-dspark5-common.sh"', f'source "{RECIPES}/vllm-dspark5-common.sh"'))
+        done = subprocess.run(["bash", str(stub)], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.stderr = done.stderr
+        return dict(line.split("=", 1) for line in (tmp / "env.out").read_text().splitlines() if "=" in line)
+
+    def test_off_and_on(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            env = self.start(Path(name))
+            self.assertEqual(env["PYTHONPATH"], "/opt/router")
+            self.assertEqual(env["UCX_TLS"], "self,sm,rocm_copy,rocm_ipc,tcp")
+            self.assertNotIn("VLLM_STEP_RECORD", env)
+        with tempfile.TemporaryDirectory() as name:
+            env = self.start(Path(name), RECIPE_STEP_RECORD="on")
+            self.assertEqual(env["PYTHONPATH"], f"{RECIPES.parent / 'vllm-step-record'}:/opt/router")
+            self.assertEqual(env["VLLM_STEP_RECORD"], "1")
 
 
 class StateDirStartTest(unittest.TestCase):
