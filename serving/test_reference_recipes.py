@@ -793,5 +793,150 @@ class SupervisorTest(unittest.TestCase):
                 proc.communicate()
 
 
+
+# A layout of the shared part alone (no engine's common file): two recipe_service_add sidecars (one ready on a port,
+# one on a log line, with a preamble), a command frontend (RECIPE_FRONTEND_EXEC=1) and a recorded deviation.
+SERVICES_LAYOUT = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source "$COMMON"
+    RECIPE_MODEL_NAME=test
+    RECIPE_ENGINE=FAKE
+    RECIPE_PORT_FLAG=--port
+    recipe_base_argv() { RECIPE_ARGV=(-m engine --model "$MODEL_PATH"); RECIPE_ENV=(E=1); }
+    recipe_synthetic_acceptance() { :; }
+    recipe_conc_overrides() {
+      recipe_service_add first port:"$SVC_PORT" 30 "" "$SVC_DIR/first.log" -- S1=a -- \\
+        @ENGINE_PYTHON@ first "$SVC_PORT"
+      recipe_service_add second 'log:^second ready' 30 'echo "preamble $S2" >> "$FAKE_LOG"' "$SVC_DIR/second.log" \\
+        -- S2=b -- @ENGINE_PYTHON@ second @RT_ROOTFS@/x
+      RECIPE_FRONTEND=(@ENGINE_PYTHON@ frontend)
+      RECIPE_FRONTEND_EXEC=1
+      RECIPE_FRONTEND_WAIT=1
+      RECIPE_VARIANT=(transport=tcp)
+    }
+    recipe_main "${BASH_SOURCE[0]}" "$@"
+    """
+)
+
+# Its stand-in Python: `first PORT` listens on PORT, `second` logs its line, `frontend` and `-m engine` answer HTTP.
+SERVICES_PYTHON = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    port=""; prev=""; for a in "$@"; do [[ $prev == --port ]] && port=$a; prev=$a; done
+    serve() {
+      exec python3 -c 'import http.server, sys
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+        def log_message(self, *a): pass
+    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()' "$1"
+    }
+    case $1 in
+      first) echo "first S1=$S1 E=${E:-}" >> "$FAKE_LOG"; serve "$2" ;;
+      second) echo "second S2=$S2 S1=${S1:-} $2" >> "$FAKE_LOG"; echo "second ready"; exec sleep 300 ;;
+      frontend) echo "frontend $*" >> "$FAKE_LOG"; serve "$port" ;;
+      -m) echo "engine $port E=$E S1=${S1:-}" >> "$FAKE_LOG"; serve "$port" ;;
+    esac
+    echo "unknown $*" >> "$FAKE_LOG"; exit 9
+    """
+)
+
+
+class ServicesTest(unittest.TestCase):
+    """reference-recipe-common.sh's recipe_service_add sidecars, command frontend and RECIPE_VARIANT."""
+
+    def setup_layout(self, tmp: Path) -> dict[str, str]:
+        (tmp / "layout").mkdir()
+        layout = tmp / "layout" / "fake-dspark5-svc.sh"
+        layout.write_text(SERVICES_LAYOUT)
+        python = tmp / "python"
+        python.write_text(SERVICES_PYTHON)
+        python.chmod(0o755)
+        self.port = free_port()
+        env = {**os.environ, "COMMON": str(RECIPES.parent / "reference-recipe-common.sh"), "MODEL_PATH": "/m",
+               "SERVER_HOST": "127.0.0.1", "SERVER_PORT": str(self.port), "RECIPE_ENGINE_PORT": str(free_port()),
+               "SVC_PORT": str(free_port()), "SVC_DIR": str(tmp / "svc"), "FAKE_PYTHON": str(python),
+               "FAKE_LOG": str(tmp / "log"), "GPU_IDS": "0", "RT_ROOTFS": f"{tmp}/rootfs/"}
+        self.layout = layout
+        return env
+
+    def test_record_names_each_service_the_exec_frontend_and_the_deviation(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            env = self.setup_layout(tmp)
+            done = subprocess.run(["bash", str(self.layout), "--print-argv"], env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            rec = json.loads(done.stdout.splitlines()[-1])
+            self.assertEqual(rec["variant"]["transport"], "tcp")
+            self.assertTrue(rec["variant_id"].endswith(",transport=tcp"), rec["variant_id"])
+            self.assertEqual([s["name"] for s in rec["services"]], ["first", "second"])
+            first, second = rec["services"]
+            self.assertEqual(first, {"name": "first", "argv": ["@ENGINE_PYTHON@", "first", env["SVC_PORT"]],
+                                     "env": {"S1": "a"}, "ready": f"port:{env['SVC_PORT']}", "timeout": 30,
+                                     "preamble": "", "log": f"{tmp}/svc/first.log"})
+            self.assertEqual(second["ready"], "log:^second ready")
+            self.assertEqual(second["preamble"], 'echo "preamble $S2" >> "$FAKE_LOG"')
+            self.assertEqual(rec["frontend"]["argv"][:2], ["@ENGINE_PYTHON@", "frontend"])
+            self.assertTrue(rec["frontend"]["exec"])
+            self.assertIsNone(rec["service"])
+
+    def test_services_start_in_order_before_the_engine_and_stop_with_the_group(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            env = self.setup_layout(tmp)
+            proc = subprocess.Popen(["bash", str(self.layout)], env=env,
+                                    start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            log = tmp / "log"
+            try:
+                SupervisorTest.wait_for(self, log, "frontend ")
+                lines = log.read_text().splitlines()
+                # first (on its port), then second (its preamble in its own shell, then its log line), the engine, and
+                # the command frontend once the engine answers; each service sees only its own environment
+                self.assertEqual(lines[0], "first S1=a E=")
+                self.assertEqual(lines[1], "preamble b")
+                self.assertEqual(lines[2], f"second S2=b S1= {tmp}/rootfs/x")
+                self.assertEqual(lines[3], f"engine {env['RECIPE_ENGINE_PORT']} E=1 S1=")
+                self.assertTrue(lines[4].startswith("frontend frontend --worker-urls"), lines)
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.wait(timeout=30)
+                deadline = time.monotonic() + 10
+                while SupervisorTest.group_alive(self, proc.pid) and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                self.assertFalse(SupervisorTest.group_alive(self, proc.pid), "children outlived the stop")
+                self.assertEqual(proc.returncode, 143)
+            finally:
+                if SupervisorTest.group_alive(self, proc.pid):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out = proc.communicate()[0] if proc.stdout else ""
+            self.assertIn("recipe: service first ready after", out)
+            self.assertIn("recipe: service second ready after", out)
+
+    def test_a_service_that_exits_before_ready_ends_the_start(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            env = self.setup_layout(tmp)
+            self.layout.write_text(SERVICES_LAYOUT.replace("'log:^second ready'", "'log:^never'").replace(
+                "exec sleep 300", "exit 3"))
+            (tmp / "python").write_text(SERVICES_PYTHON.replace('echo "second ready"; exec sleep 300', "exit 3"))
+            proc = subprocess.Popen(["bash", str(self.layout)], env={**env, "FAKE_PYTHON": str(tmp / "python")},
+                                    start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            try:
+                proc.wait(timeout=60)
+                deadline = time.monotonic() + 10
+                while SupervisorTest.group_alive(self, proc.pid) and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                self.assertEqual(proc.returncode, 1)
+                self.assertFalse(SupervisorTest.group_alive(self, proc.pid))
+            finally:
+                if SupervisorTest.group_alive(self, proc.pid):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                out = proc.communicate()[0] if proc.stdout else ""
+            self.assertIn("recipe: service second exited before ready", out)
+            self.assertNotIn("engine ", (tmp / "log").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,21 @@
 #                      that log matches RECIPE_SERVICE_READY (within RECIPE_SERVICE_TIMEOUT s, default 1800);
 #                      RECIPE_SERVICE_PREAMBLE is a directory created first (InferenceX `preamble: mkdir -p`);
 #                      the word @ENGINE_PYTHON@ in RECIPE_SERVICE becomes the engine's Python at start
+#   recipe_service_add NAME READY TIMEOUT PREAMBLE LOG -- NAME=VALUE... -- ARGV...
+#                      one more sidecar (srt-slurm `services: [{start: before_workers}]`, several of them, e.g. ATOM's
+#                      Mooncake master and owners), started after RECIPE_SERVICE in the order added, each once the one
+#                      before it is ready, with only its own environment added (the NAME=VALUE words) and its output in
+#                      LOG; READY is `log:REGEX` (LOG matches the extended regex, checked every 5 s: srt-slurm
+#                      `readiness.log`) or `port:N` (a TCP connect to 127.0.0.1:N succeeds, checked every 1 s:
+#                      `readiness.port`), within TIMEOUT s; PREAMBLE is shell run before the service's exec in the
+#                      service's own shell (srt-slurm `preamble`, e.g. a ulimit), empty for none; the words
+#                      @ENGINE_PYTHON@ and @RT_ROOTFS@ in ARGV become the engine's Python and the image runtime's root
+#                      (empty inside the image itself) at start. Recorded as the record's "services" (absent when none)
+#   RECIPE_FRONTEND_EXEC=1             RECIPE_FRONTEND is a command (its first word an executable on the runtime's
+#                      PATH, e.g. ATOM's `atomesh launch`), not a `<python> -m` module; @ENGINE_PYTHON@ and @RT_ROOTFS@
+#                      are resolved in its words at start. Recorded as frontend.exec (absent when 0)
+#   RECIPE_VARIANT=(NAME=VALUE...)     opt-in deviations a layout records (e.g. a transport this host forces): each
+#                      becomes a key of the record's variant and `,NAME=VALUE` of its variant_id (absent when empty)
 #   RECIPE_RAISE_MEMLOCK=1             raise the soft RLIMIT_MEMLOCK to the hard limit before starting
 #                      (InferenceX vllm-router.sh does this for the worker)
 #   RECIPE_DATA_PARALLEL_SIZE=N        the attention data-parallel size recorded in the record's variant
@@ -85,8 +100,9 @@
 #                      (the record): {"schema_version":1,"engine","layout","variant":{"conc",
 #                      "synthetic_acceptance","data_parallel_size"[,"log_detail"]},"variant_id","recipe",
 #                      "recipe_sha256","common","common_sha256","argv","env","engine_port","metrics_url",
-#                      "frontend":{"argv","pythonpath","wait_for_engine","port"[,"env"]}|null,"service":{"argv","env",
-#                      "ready","log"}|null,"raise_memlock"[,"state":{"dir","env","seed"}]}; start nothing
+#                      "frontend":{"argv","pythonpath","wait_for_engine","port"[,"env"][,"exec"]}|null,"service":{"argv","env",
+#                      "ready","log"}|null[,"services":[{"name","argv","env","ready","timeout","preamble","log"}]],
+#                      "raise_memlock"[,"state":{"dir","env","seed"}]}; start nothing
 
 RECIPE_ARGV=()
 RECIPE_ENV=()
@@ -103,6 +119,49 @@ RECIPE_SERVICE_PREAMBLE=""
 RECIPE_RAISE_MEMLOCK=0
 RECIPE_DATA_PARALLEL_SIZE=1
 RECIPE_ENGINE_PYTHONPATH=""
+RECIPE_FRONTEND_EXEC=0
+RECIPE_VARIANT=()
+# recipe_service_add's services: names in start order; per index i the arrays RECIPE_SVC_ENV_i and RECIPE_SVC_ARGV_i.
+RECIPE_SERVICES=()
+RECIPE_SVC_READY=()
+RECIPE_SVC_TIMEOUT=()
+RECIPE_SVC_PREAMBLE=()
+RECIPE_SVC_LOG=()
+
+# recipe_service_add NAME READY TIMEOUT PREAMBLE LOG -- NAME=VALUE... -- ARGV...: one more sidecar (see the header).
+recipe_service_add() {
+  local name=$1 ready=$2 timeout=$3 preamble=$4 log=$5 i=${#RECIPE_SERVICES[@]}
+  shift 5
+  [[ ${1:-} == -- ]] || { echo "recipe_service_add $name: -- NAME=VALUE... -- ARGV..." >&2; exit 2; }
+  shift
+  [[ $ready =~ ^(log:.+|port:[0-9]+)$ ]] || { echo "recipe_service_add $name: READY is log:REGEX or port:N: $ready" >&2; exit 2; }
+  [[ $timeout =~ ^[1-9][0-9]*$ ]] || { echo "recipe_service_add $name: TIMEOUT is seconds: $timeout" >&2; exit 2; }
+  local env=()
+  while (($#)) && [[ $1 != -- ]]; do env+=("$1"); shift; done
+  [[ ${1:-} == -- ]] || { echo "recipe_service_add $name: -- NAME=VALUE... -- ARGV..." >&2; exit 2; }
+  shift
+  (($#)) || { echo "recipe_service_add $name: no ARGV" >&2; exit 2; }
+  RECIPE_SERVICES+=("$name")
+  RECIPE_SVC_READY+=("$ready")
+  RECIPE_SVC_TIMEOUT+=("$timeout")
+  RECIPE_SVC_PREAMBLE+=("$preamble")
+  RECIPE_SVC_LOG+=("$log")
+  declare -g -a "RECIPE_SVC_ENV_$i=()" "RECIPE_SVC_ARGV_$i=()"
+  local -n env_ref="RECIPE_SVC_ENV_$i" argv_ref="RECIPE_SVC_ARGV_$i"
+  env_ref=("${env[@]}")
+  argv_ref=("$@")
+}
+
+# recipe_service_words: the counted words of every recipe_service_add service, for recipe_record.
+recipe_service_words() {
+  local i
+  RECIPE_SERVICE_WORDS=("${#RECIPE_SERVICES[@]}")
+  for ((i = 0; i < ${#RECIPE_SERVICES[@]}; i++)); do
+    local -n env_ref="RECIPE_SVC_ENV_$i" argv_ref="RECIPE_SVC_ARGV_$i"
+    RECIPE_SERVICE_WORDS+=("${RECIPE_SERVICES[i]}" "${RECIPE_SVC_READY[i]}" "${RECIPE_SVC_TIMEOUT[i]}"
+      "${RECIPE_SVC_PREAMBLE[i]}" "${RECIPE_SVC_LOG[i]}" "${#env_ref[@]}" "${env_ref[@]}" "${#argv_ref[@]}" "${argv_ref[@]}")
+  done
+}
 
 # recipe_set FLAG VALUE: replace FLAG's value, or append FLAG VALUE (an override block's key).
 recipe_set() {
@@ -247,15 +306,18 @@ recipe_record() {
   layout=${layout#*-*-}
   local state=""
   if [[ -n ${RECIPE_STATE_DIR:-} ]]; then state=$(printf '%s\n' "${RECIPE_STATE_DIR%/}" "${RECIPE_STATE_ENV[@]}"); fi
+  recipe_service_words
   RECIPE_LOG_DETAIL_RESOLVED=${RECIPE_LOG_DETAIL_RESOLVED:-} RECIPE_STATE_RESOLVED=$state \
-    RECIPE_ENGINE_PYTHONPATH_RESOLVED=${RECIPE_ENGINE_PYTHONPATH} \
+    RECIPE_ENGINE_PYTHONPATH_RESOLVED=${RECIPE_ENGINE_PYTHONPATH} RECIPE_FRONTEND_EXEC_RESOLVED=${RECIPE_FRONTEND_EXEC} \
+    RECIPE_VARIANT_RESOLVED="$(((${#RECIPE_VARIANT[@]})) && printf '%s\n' "${RECIPE_VARIANT[@]}")" \
     RECIPE_STATE_SEED_RESOLVED="${RECIPE_STATE_SEED_HOME_EXCLUDES[*]}|${RECIPE_STATE_SEED_JIT_EXCLUDES[*]}" python3 - "$engine" "$layout" "$script" "$common" "${RECIPE_CONC:-1}" "${RECIPE_SYNTHETIC_ACCEPTANCE:-off}" \
     "${RECIPE_DATA_PARALLEL_SIZE}" "${RECIPE_ENGINE_PORT_RESOLVED}" \
     "http://${SERVER_HOST}:${RECIPE_ENGINE_PORT_RESOLVED}/metrics" "${SERVER_PORT}" "${RECIPE_FRONTEND_PYTHONPATH}" \
     "${RECIPE_FRONTEND_WAIT}" "${RECIPE_SERVICE_READY}" "${RECIPE_SERVICE_LOG}" "${RECIPE_RAISE_MEMLOCK}" \
     "${#RECIPE_ARGV[@]}" "${RECIPE_ARGV[@]}" "${#RECIPE_ENV[@]}" "${RECIPE_ENV[@]}" \
     "${#RECIPE_FRONTEND[@]}" "${RECIPE_FRONTEND[@]}" "${#RECIPE_SERVICE[@]}" "${RECIPE_SERVICE[@]}" \
-    "${#RECIPE_SERVICE_ENV[@]}" "${RECIPE_SERVICE_ENV[@]}" "${#RECIPE_FRONTEND_ENV[@]}" "${RECIPE_FRONTEND_ENV[@]}" <<'PY'
+    "${#RECIPE_SERVICE_ENV[@]}" "${RECIPE_SERVICE_ENV[@]}" "${#RECIPE_FRONTEND_ENV[@]}" "${RECIPE_FRONTEND_ENV[@]}" \
+    "${RECIPE_SERVICE_WORDS[@]}" <<'PY'
 import hashlib, json, os, sys
 a = sys.argv[1:]
 (engine, layout, script, common, conc, acceptance, dp, engine_port, metrics_url, server_port, fpath, fwait,
@@ -265,15 +327,26 @@ def take():
     global rest
     n = int(rest[0]); out = rest[1:1 + n]; rest = rest[1 + n:]; return out
 argv, env, frontend, service, service_env, frontend_env = take(), take(), take(), take(), take(), take()
+services = []
+for _ in range(int(rest.pop(0))):  # recipe_service_add's services, in start order
+    name, ready, timeout, preamble, log = rest[:5]
+    rest = rest[5:]
+    services.append({"name": name, "argv": None, "env": None, "ready": ready, "timeout": int(timeout),
+                     "preamble": preamble, "log": log})
+    services[-1]["env"] = dict(item.split("=", 1) for item in take())
+    services[-1]["argv"] = take()
 sha = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
 pairs = lambda items: dict(item.split("=", 1) for item in items)
 variant = {"conc": conc, "synthetic_acceptance": acceptance, "data_parallel_size": int(dp)}
 log_detail = os.environ.get("RECIPE_LOG_DETAIL_RESOLVED")
 if log_detail:  # an opt-in logging variant (recipe_log_detail); absent from the published recipe's record
     variant["log_detail"] = log_detail
+deviations = [line.split("=", 1) for line in os.environ.get("RECIPE_VARIANT_RESOLVED", "").splitlines() if line]
+variant.update(deviations)  # RECIPE_VARIANT: opt-in deviations; absent from the published recipe's record
 record = {
     "schema_version": 1, "engine": engine, "layout": layout, "variant": variant,
-    "variant_id": f"conc={conc},al={acceptance}" + (f",log={log_detail}" if log_detail else ""), "recipe": script, "recipe_sha256": sha(script),
+    "variant_id": f"conc={conc},al={acceptance}" + (f",log={log_detail}" if log_detail else "")
+    + "".join(f",{k}={v}" for k, v in deviations), "recipe": script, "recipe_sha256": sha(script),
     "common": common, "common_sha256": sha(common), "argv": argv, "env": pairs(env),
     "engine_port": int(engine_port), "metrics_url": metrics_url,
     "frontend": {"argv": frontend, "pythonpath": fpath or None, "wait_for_engine": fwait == "1",
@@ -281,8 +354,13 @@ record = {
     "service": {"argv": service, "env": pairs(service_env), "ready": ready, "log": slog} if service else None,
     "raise_memlock": memlock == "1",
 }
+if services:  # recipe_service_add's sidecars; absent when a layout has none
+    record = {**{k: v for k, v in record.items() if k != "raise_memlock"}, "services": services,
+              "raise_memlock": record["raise_memlock"]}
 if frontend and frontend_env:  # the router's own environment (RECIPE_FRONTEND_ENV); absent when it has none
     record["frontend"]["env"] = pairs(frontend_env)
+if frontend and os.environ.get("RECIPE_FRONTEND_EXEC_RESOLVED") == "1":  # a command, not `<python> -m`
+    record["frontend"]["exec"] = True
 engine_pythonpath = os.environ.get("RECIPE_ENGINE_PYTHONPATH_RESOLVED")
 if engine_pythonpath:  # an opt-in hook directory (recipe_log_detail); absent from the published recipe's record
     record["engine_pythonpath"] = engine_pythonpath.split(":")
@@ -297,6 +375,31 @@ if state:  # the opt-in RECIPE_STATE_DIR (recipe_state_env); absent from the pub
         "rustup_home": "the runtime HOME's .rustup, read in place", "when": "no .recipe-state-seed marker yet"}}
 print(json.dumps(record, separators=(",", ":")))
 PY
+}
+
+# recipe_service_start PYTHON I: start recipe_service_add's service I as a child of the supervisor (pids, stop_children
+# are recipe_supervise's) and wait until it is ready; a service that exits or is not ready in time stops the others.
+recipe_service_start() {
+  local python=$1 i=$2 root=${RT_ROOTFS:-} word argv=() name=${RECIPE_SERVICES[$2]} ready=${RECIPE_SVC_READY[$2]}
+  local timeout=${RECIPE_SVC_TIMEOUT[$2]} log=${RECIPE_SVC_LOG[$2]} preamble=${RECIPE_SVC_PREAMBLE[$2]} waited=0 pid
+  local -n env_ref="RECIPE_SVC_ENV_$i" argv_ref="RECIPE_SVC_ARGV_$i"
+  for word in "${argv_ref[@]}"; do word=${word//@ENGINE_PYTHON@/$python}; argv+=("${word//@RT_ROOTFS@/${root%/}}"); done
+  mkdir -p "$(dirname "$log")"
+  echo "recipe: service $name: ${env_ref[*]:+${env_ref[*]} }${preamble:+[$preamble] }${argv[*]} (log $log)" >&2
+  env "${env_ref[@]}" bash -c "${preamble:+$preamble}"$'\n''exec "$@"' "$name" "${argv[@]}" > "$log" 2>&1 &
+  pid=$!
+  pids+=("$pid")
+  while :; do
+    if [[ $ready == log:* ]]; then
+      grep -Eq "${ready#log:}" "$log" 2>/dev/null && break
+    elif (exec 3<> "/dev/tcp/127.0.0.1/${ready#port:}") 2>/dev/null; then
+      break
+    fi
+    kill -0 "$pid" 2>/dev/null || { echo "recipe: service $name exited before ready" >&2; tail -n 20 "$log" >&2; stop_children; wait; exit 1; }
+    ((waited < timeout)) || { echo "recipe: service $name not ready in ${timeout} s" >&2; tail -n 20 "$log" >&2; stop_children; wait; exit 1; }
+    if [[ $ready == log:* ]]; then sleep 5; waited=$((waited + 5)); else sleep 1; waited=$((waited + 1)); fi
+  done
+  echo "recipe: service $name ready after ${waited} s" >&2
 }
 
 # recipe_supervise PYTHON: start the service, the engine and the frontend as children of this process (the
@@ -331,6 +434,10 @@ recipe_supervise() {
     done
     echo "recipe: service ready after ${waited} s" >&2
   fi
+  local i
+  for ((i = 0; i < ${#RECIPE_SERVICES[@]}; i++)); do
+    recipe_service_start "$python" "$i"
+  done
   ( export "${RECIPE_ENV[@]}"; exec "${RECIPE_ENGINE_WRAP_ARGV[@]}" "$python" "${RECIPE_ARGV[@]}" ) &
   engine_pid=$!
   pids+=("$engine_pid")
@@ -342,10 +449,16 @@ recipe_supervise() {
       done
       echo "recipe: engine healthy; starting the frontend" >&2
     fi
-    echo "recipe: frontend: ${frontend_env[*]:+${frontend_env[*]} }$python -m ${RECIPE_FRONTEND[*]}" >&2
+    local frontend=() fword
+    if [[ ${RECIPE_FRONTEND_EXEC} == 1 ]]; then
+      for fword in "${RECIPE_FRONTEND[@]}"; do fword=${fword//@ENGINE_PYTHON@/$python}; frontend+=("${fword//@RT_ROOTFS@/${root%/}}"); done
+    else
+      frontend=("$python" -m "${RECIPE_FRONTEND[@]}")
+    fi
+    echo "recipe: frontend: ${frontend_env[*]:+${frontend_env[*]} }${frontend[*]}" >&2
     ( [[ -z ${RECIPE_FRONTEND_PYTHONPATH} ]] || export PYTHONPATH="${RECIPE_FRONTEND_PYTHONPATH}${PYTHONPATH:+:$PYTHONPATH}"
       ((${#frontend_env[@]} == 0)) || export "${frontend_env[@]}"
-      exec "$python" -m "${RECIPE_FRONTEND[@]}" ) &
+      exec "${frontend[@]}" ) &
     pids+=($!)
   fi
   wait -n "${pids[@]}" || rc=$?
@@ -418,7 +531,7 @@ recipe_main() {
   if [[ ${RECIPE_RAISE_MEMLOCK} == 1 ]]; then
     ulimit -S -l "$(ulimit -H -l)"
   fi
-  if ((${#RECIPE_FRONTEND[@]} + ${#RECIPE_SERVICE[@]})); then
+  if ((${#RECIPE_FRONTEND[@]} + ${#RECIPE_SERVICE[@]} + ${#RECIPE_SERVICES[@]})); then
     recipe_supervise "$python"
   fi
   export "${RECIPE_ENV[@]}"
