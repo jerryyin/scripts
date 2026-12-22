@@ -8,7 +8,9 @@ mismatch for r1b-T1b (+0.525 GiB), r1b-T2 (-0.614), r1b-gT1b, r1b-gT2 and r1c-T3
 for r1c-S7 and r1c-g7. The parents below are each kept point's server-capacity.json (the same on all 8 DP ranks);
 every point served TokenSpeed 4974ee1b, unguarded. Side S3's layout (trivial expert placement, no redundant experts,
 RECIPE_EP_REDUNDANT_EXPERTS=off), ...-r0-minload-waves: up to toolkit 0e96dfb8 r2a-S3 and r2a-g3 read no-expected-value.
-No GPU."""
+Sides S0a (RECIPE_ENGRAM_HOST_TABLE=on), S0b (RECIPE_PREFILL_GRAPH=off) and S1 (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=
+default), ...-r32-minload-waves-engramhost, -noprefillgraph and -nocap: up to toolkit b57269f their sides and GSM8K starts
+read no-expected-value (r2-lease-b, r2-lease-c, r2-pool-c). No GPU."""
 
 from __future__ import annotations
 
@@ -65,6 +67,13 @@ S3_RECIPE_ENV = {**{k: v for k, v in S7_RECIPE_ENV.items() if k != "RECIPE_KV_E4
                  "RECIPE_EXPERT_PLACEMENT": "trivial", "RECIPE_EP_REDUNDANT_EXPERTS": "off"}
 S3_STARTS = {"r2a-S3": 30968, "r2a-g3": 30968}
 S3_GIB = 131.128
+# sides S0a, S0b, S1 (groups 0a, 0b, 1 off): set R's recipe environment with one variable changed, served with set R's
+# environment; (variable, value, entry's GiB, {kept point: parents})
+S0_SIDES = {
+    "engramhost": ("RECIPE_ENGRAM_HOST_TABLE", "on", 148.688, {"r2b-S0a": 35115, "r2b-g0a": 35167}),
+    "noprefillgraph": ("RECIPE_PREFILL_GRAPH", "off", 135.278, {"r2c-S0b": 31948, "r2c-g0b": 31948}),
+    "nocap": ("RECIPE_LONG_PREFILL_TOKEN_THRESHOLD", "default", 125.319, {"r2c-S1": 29596, "r2c-g1": 29537}),
+}
 
 
 def load_module(name: str, path: Path):
@@ -171,6 +180,27 @@ class SideKvTest(unittest.TestCase):
             self.assertEqual(self.g.kv_expected(self.table, S3_LAYOUT, "unguarded", commit, None, served)["status"],
                              "no-expected-value")
         self.assertEqual(self.table["layouts"][S3_LAYOUT]["expected"]["guarded"], [])
+
+    def test_sides_s0a_s0b_s1_layouts(self) -> None:
+        r_env = {k: v for k, v in S7_RECIPE_ENV.items() if k != "RECIPE_KV_E4M3"}
+        self.assertEqual(self.g.kv_layout(self.table, RECIPE, r_env), LAYOUT)
+        for suffix, (var, value, gib, starts) in S0_SIDES.items():
+            name = f"{LAYOUT}-{suffix}"
+            with self.subTest(layout=name):
+                self.assertEqual(self.g.kv_layout(self.table, RECIPE, {**r_env, var: value}), name)
+                for commit in (F, HEAD):
+                    expected = self.g.kv_expected(self.table, name, "unguarded", commit, None, R_ENV)
+                    self.assertEqual((expected["status"], expected["kv_pool_gib_per_rank"],
+                                      expected["entry"]["served_env"]), ("expected", gib, {PRESHUFFLE: None}))
+                for point, parents in starts.items():  # the side and its GSM8K start, within tolerance_gib
+                    self.assertEqual(self.check(name, HEAD, R_ENV, parents)["status"], "match", point)
+                self.assertEqual(gib, round(starts[min(starts, key=lambda p: "-g" in p)] * PARENT_BYTES / GIB, 3))
+                self.assertEqual(self.g.kv_expected(self.table, name, "unguarded", HEAD, None,
+                                                    {**R_ENV, PRESHUFFLE: "1"})["status"], "no-expected-value")
+                self.assertEqual(self.table["layouts"][name]["expected"]["guarded"], [])
+        # S0a's and S0b's pools are their own: set R's defaults' value is more than tolerance_gib away
+        for suffix in ("engramhost", "noprefillgraph"):
+            self.assertGreater(abs(S0_SIDES[suffix][2] - DEFAULTS_GIB), 0.5)
 
     def test_rejudge_rechecks_a_kept_side_point(self) -> None:
         # a synthetic r1c-T3-like point: its emit record, job, env file and capacity, as keep_point.sh keeps them

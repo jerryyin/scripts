@@ -39,6 +39,9 @@ G_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-
 S67_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-kve4m3v41"
 S7_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-kve4m3v41-waves"
 S3_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r0-minload-waves"
+# sides S0a, S0b, S1 (test_gpu_admission_side_kv.py)
+S0_LAYOUTS = tuple(f"agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-waves-{x}"
+                   for x in ("engramhost", "noprefillgraph", "nocap"))
 PARENT_BYTES = 4546560
 GIB = 2**30
 # the configuration's recipe_env (the campaign tools' serving-config/ file, gate 14/14)
@@ -195,7 +198,8 @@ class SetRLayoutTest(unittest.TestCase):
                                  "no-expected-value")
         # no other layout of the table names a served_env: their entries apply whatever the served environment
         for name, layout in self.table["layouts"].items():
-            if name in (LAYOUT, G_LAYOUT, S67_LAYOUT, S7_LAYOUT, S3_LAYOUT):  # S7, S3: test_gpu_admission_side_kv.py
+            if name in (LAYOUT, G_LAYOUT, S67_LAYOUT, S7_LAYOUT, S3_LAYOUT, *S0_LAYOUTS):  # S7, S3, S0a, S0b, S1:
+                # test_gpu_admission_side_kv.py
                 continue
             for method in layout.get("expected", {}).values():
                 for entry in method:
