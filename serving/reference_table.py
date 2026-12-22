@@ -18,6 +18,11 @@ Writes <out>/table.json, <out>/table.csv and <out>/table.md; prints the markdown
 response is saved under <out>/responses/ (decoded body by SHA-256, and an index by URL with the read
 time); --replay <dir> rebuilds the table from such a saved read instead of the live API.
 
+--as-of DATE reads the rows the dashboard showed as of that day instead of its latest ones (the benchmarks read with
+date=DATE and exact=false, as InferenceX's infx.workflows.signoff_facts reads them): a row a later run of the same
+configuration has replaced since (its id gone from the latest read) is read again from the API. table.json records
+"as_of"; the saved responses keep the dated URL, so --replay with the same --as-of rebuilds it.
+
 --bind-at-producer <InferenceX Git clone> binds each row at its own producing commit instead of the --inferencex
 checkout (one checkout's matrix holds only the recipes current at it, so no single commit binds every engine's rows
 "exact"): per producer commit, `git archive` of that commit of the clone, with the utils/srt-slurm commit its gitlink
@@ -1957,6 +1962,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="output directory")
     parser.add_argument("--replay", type=Path,
                         help="a responses/ directory a previous run saved: rebuild from it, no API read")
+    parser.add_argument("--as-of", metavar="YYYY-MM-DD",
+                        help="table mode: the rows the dashboard showed as of this day (benchmarks read with "
+                             "date=DATE, exact=false), not its latest")
     parser.add_argument("--bind-at-producer", type=Path, metavar="INFERENCEX_CLONE",
                         help="table mode: bind each row at its own producing commit (producer_commit), not at the "
                              "--inferencex checkout: `git archive` of that commit of this InferenceX Git clone, with "
@@ -2093,6 +2101,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("table mode needs " + ", ".join(missing))
     if args.srt_slurm and not args.bind_at_producer:
         parser.error("--srt-slurm needs --bind-at-producer")
+    if args.as_of is not None:
+        try:
+            if datetime.strptime(args.as_of, "%Y-%m-%d").date().isoformat() != args.as_of:
+                raise ValueError(args.as_of)
+        except ValueError:
+            parser.error(f"--as-of {args.as_of}: not a YYYY-MM-DD date")
     return run_table(args)
 
 
@@ -2304,7 +2318,8 @@ def run_table(args) -> int:
 
     responses = Responses(args.replay)
     read_at = responses.index["read_at"] if args.replay else datetime.now(UTC).isoformat(timespec="seconds")
-    bench = fetch("benchmarks", model=args.model, opener=responses.opener)
+    bench = fetch("benchmarks", model=args.model, opener=responses.opener,
+                  **({"date": args.as_of, "exact": False} if args.as_of else {}))
     rows = [r for r in bench.payload if r.get("hardware") == args.hardware]
     infos = {}
     for day in sorted({d for r in rows for d in run_dates(r)}):
@@ -2415,7 +2430,7 @@ def run_table(args) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     responses.save(args.out / "responses", read_at)
     doc = {"read_at": read_at, "replayed_from": str(args.replay) if args.replay else None,
-           "source": {bench.url: bench.sha256}, "rows": table,
+           "as_of": args.as_of, "source": {bench.url: bench.sha256}, "rows": table,
            "binding": {"mode": "producer commit" if producers is not None else "checkout",
                        "clone": str(args.bind_at_producer) if producers is not None else None,
                        "inferencex": str(args.inferencex), "inferencex_commit": checkout_head,

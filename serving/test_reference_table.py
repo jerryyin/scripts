@@ -1927,14 +1927,16 @@ def api_row(rid, framework, fingerprint, run, date, tp=2):
                                         "median_intvty": 60.0, "kv_offloading": "none"}}
 
 
-def saved_responses(root: Path, rows: list[dict], infos: dict[str, dict]) -> Path:
-    """A responses/ directory as Responses.save writes it, for the benchmarks read and each day's workflow-info."""
+def saved_responses(root: Path, rows: list[dict], infos: dict[str, dict], as_of: str | None = None) -> Path:
+    """A responses/ directory as Responses.save writes it, for the benchmarks read (as of AS_OF: date=AS_OF,
+    exact=false) and each day's workflow-info."""
     from infx.klaud.api import ENDPOINTS
     import urllib.parse
 
     out = root / "responses"
     out.mkdir(parents=True)
-    bodies = {ENDPOINTS["benchmarks"] + "?" + urllib.parse.urlencode({"model": "DeepSeek-V4.1-Flash"}): rows}
+    query = {"model": "DeepSeek-V4.1-Flash", **({"date": as_of} if as_of else {})}
+    bodies = {ENDPOINTS["benchmarks"] + "?" + urllib.parse.urlencode(query): rows}
     for day, info in infos.items():
         query = urllib.parse.urlencode({"date": day, "benchmarkType": "agentic_traces"})
         bodies[ENDPOINTS["workflow-info"] + "?" + query] = info
@@ -2006,7 +2008,7 @@ class BindAtProducer(unittest.TestCase):
         for name, value in self.saved.items():
             setattr(rt, name, value)
 
-    def table(self, root: Path, *extra: str) -> dict:
+    def table(self, root: Path, *extra: str, as_of: str | None = None) -> dict:
         rows = [api_row("1", "vllm", "fv", "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/11", "2026-12-03"),
                 api_row("2", "sglang", "fs", "https://github.com/SemiAnalysisAI/InferenceX/actions/runs/22", "2026-11-17"),
                 api_row("3", "tilert", "ft", "https://github.com/someone/fork/actions/runs/33", "2026-11-07")]
@@ -2015,8 +2017,20 @@ class BindAtProducer(unittest.TestCase):
         out = root / f"out{len(list(root.glob('out*')))}"
         quiet_main(["--inferencex", str(INFERENCEX), "--model", "DeepSeek-V4.1-Flash", "--model-key", "dsv41flash",
                     "--hardware", "mi355x", "--precision", "fp4", "--replay",
-                    str(saved_responses(root / f"in-{out.name}", rows, infos)), "--out", str(out), *extra])
+                    str(saved_responses(root / f"in-{out.name}", rows, infos, as_of)), "--out", str(out),
+                    *(["--as-of", as_of] if as_of else []), *extra])
         return json.loads((out / "table.json").read_text())
+
+    def test_as_of_reads_the_dated_benchmarks_url_and_records_it(self):
+        with scratch() as tmp:
+            doc = self.table(tmp, as_of="2026-12-19")
+            self.assertEqual(doc["as_of"], "2026-12-19")
+            (url,) = doc["source"]
+            self.assertTrue(url.endswith("?model=DeepSeek-V4.1-Flash&date=2026-12-19"), url)  # exact=false: no flag
+            self.assertEqual(self.table(tmp)["as_of"], None)
+        for bad in ("2026-12-1", "19-12-2026", "yesterday"):
+            with self.subTest(bad=bad), scratch() as tmp, self.assertRaises(SystemExit), quiet_stderr():
+                self.table(tmp, as_of=bad)
 
     def test_each_row_binds_exact_at_its_own_producer_commit(self):
         with scratch() as tmp:
