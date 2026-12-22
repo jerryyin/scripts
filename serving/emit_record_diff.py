@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--mask-path OLD=NEW ...] [--mask-re REGEX=NEW ...]
                      [--text-diff REF_FILE NEW_FILE ...] [--env REF_ENV RECORD_ENV ...] [--env-beside]
-                     [--effective-env] [--variant-id] [--json]
+                     [--effective-env] [--variant-id] [--processes] [--json]
 
 What each emitted job runs beside a reference job: REF and every RECORD are emit records of `manage_server.py run
 --config C --emit-job` (its stdout, or the `<job>.emit.json` that `keep_point.sh` keeps). For each RECORD it prints
@@ -41,6 +41,16 @@ compared. --variant-id adds the recipe's variant_id items (comma-separated) adde
 (information: it does not change the exit status, the argv and environment decide it). Both are printed per RECORD
 after its clients line, and in --json as the RECORD's "effective_env" and "variant_id_changes".
 
+The recipe's other processes (PROCESSES_RULE): --processes also compares, per process the recipe record names, what
+it runs: the engine's own exports (recipe_argv.env, as "engine env"), the frontend (recipe_argv.frontend: argv words
+by difflib, env, and its other fields: pythonpath, wait_for_engine, port, exec), the sidecar (recipe_argv.service) and
+each recipe_service_add service by name (recipe_argv.services[]: argv words, env, ready, timeout, preamble, log); a
+process only one record has is added or removed. --mask-env and the path masks apply to every word and value. Printed
+per RECORD as "processes:" lines; in --json the RECORD's "processes" ({NAME: {"added"|"removed"} or {"argv_changes",
+"env_added", "env_removed", "env_changed", "fields_changed"}} for every process that differs); a difference counts
+toward exit 1. Without it the output is unchanged: reference jobs whose router or Mooncake services differ (ATOM's
+RECIPE_MOONCAKE_PROTOCOL=tcp changes only its owners' words and an engine export) need it to show the change.
+
 Promoted from round 16's r16-confirm argv-diff.py (dsv41-mi355-c64-384), which checked that a short run, its fix
 and the confirming hour ran r16-hour1's argv but for the watchdog directory."""
 from __future__ import annotations
@@ -58,6 +68,8 @@ ENV_FILE_RULE = ("a job env file's variables: `set -a; . FILE` in `env -i PATH=/
                  "--norc`, then `env -0`, less PWD, SHLVL, _ and PATH when it stays /usr/bin:/bin")
 CLEAN_PATH = "/usr/bin:/bin"
 SHELL_VARS = ("PWD", "SHLVL", "_")
+PROCESS_FIELDS = {"frontend": ("pythonpath", "wait_for_engine", "port", "exec"), "service": ("ready", "log"),
+                  "services": ("ready", "timeout", "preamble", "log")}
 EFFECTIVE_ENV_RULE = ("the server's environment as the records define it: the <job>.env's variables (ENV_FILE_RULE), "
                       "overlaid by the record's server_env, overlaid by the recipe's recipe_argv.env (null: unset)")
 
@@ -120,7 +132,59 @@ def load(path: str, masks: list[str], paths: list[tuple[re.Pattern, str]] = ()) 
     recipe_env = record["recipe_argv"].get("env") or {}
     variant_id = record["recipe_argv"].get("variant_id") or ""
     return {"argv": argv, "server_env": env, "clients": clients, "raw_server_env": raw, "recipe_env": recipe_env,
-            "variant_id": variant_id}
+            "variant_id": variant_id, "processes": processes(record["recipe_argv"], raw, masks, paths)}
+
+
+def processes(recipe: dict, raw_env: dict, masks: list[str], paths: list[tuple[re.Pattern, str]]) -> dict:
+    """PROCESSES_RULE: {NAME: {"argv", "env", "fields"}} of the recipe record's processes besides the engine argv,
+    each word and value masked as load() masks argv (the --mask-env values of the record's server_env, then paths)."""
+    def mask(value):
+        if not isinstance(value, str):
+            return value
+        for var in masks:
+            if raw_env.get(var):
+                value = value.replace(raw_env[var], f"<{var}>")
+        return masked(value, paths) if paths else value
+
+    def entry(argv, env, fields):
+        return {"argv": [mask(w) for w in argv or []], "env": {k: mask(v) for k, v in (env or {}).items()},
+                "fields": {k: mask(v) for k, v in fields.items()}}
+
+    out = {"engine env": entry([], recipe.get("env"), {})}
+    if recipe.get("frontend"):
+        f = recipe["frontend"]
+        out["frontend"] = entry(f.get("argv"), f.get("env"), {k: f.get(k) for k in PROCESS_FIELDS["frontend"]})
+    if recipe.get("service"):
+        s = recipe["service"]
+        out["service"] = entry(s.get("argv"), s.get("env"), {k: s.get(k) for k in PROCESS_FIELDS["service"]})
+    for s in recipe.get("services") or []:
+        out[f"services[{s.get('name')}]"] = entry(s.get("argv"), s.get("env"),
+                                                   {k: s.get(k) for k in PROCESS_FIELDS["services"]})
+    return out
+
+
+def compare_processes(ref: dict, other: dict) -> dict:
+    """PROCESSES_RULE: the processes of two loaded records that differ, by name."""
+    out = {}
+    for name in sorted(set(ref) | set(other), key=lambda n: (n not in ref, list(ref).index(n) if n in ref else 0, n)):
+        if name not in other:
+            out[name] = {"removed": True}
+            continue
+        if name not in ref:
+            out[name] = {"added": True}
+            continue
+        a, b = ref[name], other[name]
+        res = {"argv_changes": [w for w in difflib.ndiff(a["argv"], b["argv"]) if w[:1] in "+-"],
+               "env_added": {k: b["env"][k] for k in sorted(set(b["env"]) - set(a["env"]))},
+               "env_removed": {k: a["env"][k] for k in sorted(set(a["env"]) - set(b["env"]))},
+               "env_changed": {k: [a["env"][k], b["env"][k]] for k in sorted(set(a["env"]) & set(b["env"]))
+                               if a["env"][k] != b["env"][k]},
+               "fields_changed": {k: [a["fields"].get(k), b["fields"].get(k)]
+                                  for k in sorted(set(a["fields"]) | set(b["fields"]))
+                                  if a["fields"].get(k) != b["fields"].get(k)}}
+        if any(res.values()):
+            out[name] = {k: v for k, v in res.items() if v}
+    return out
 
 
 def compare(ref: dict, other: dict) -> dict:
@@ -215,6 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--effective-env", action="store_true",
                     help="compare the server's environment: <job>.env + server_env + recipe_argv.env (EFFECTIVE_ENV_RULE)")
     ap.add_argument("--variant-id", action="store_true", help="print the recipe variant_id items added and removed")
+    ap.add_argument("--processes", action="store_true",
+                    help="also compare the engine's exports, the frontend, the sidecar and each service (PROCESSES_RULE)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -238,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
                                   path, effective_env(sourced[beside(path)], loaded[path], a.mask_env, paths))
                 res["effective_env"] = eff
                 res["same"] = res["same"] and eff["same"]
+            if a.processes:
+                res["processes"] = compare_processes(ref["processes"], loaded[path]["processes"])
+                res["same"] = res["same"] and not res["processes"]
             if a.variant_id:
                 res["variant_id_changes"] = [w for w in difflib.ndiff(ref["variant_id"].split(","),
                                                                       loaded[path]["variant_id"].split(","))
@@ -260,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
                 print("  variant_id changes:", res["variant_id_changes"] or "none")
             if "effective_env" in res:
                 print_env_diff(res["effective_env"], "  effective server env (EFFECTIVE_ENV_RULE)")
+            if "processes" in res:
+                print("  processes:" + ("" if res["processes"] else " none differ"))
+                for name, diff in res["processes"].items():
+                    print(f"    {name}: " + "; ".join(f"{k} {v}" for k, v in diff.items()))
         for res in envs:
             print_env_diff(res, f"== env {res['record']}: {'same as' if res['same'] else 'differs from'} {res['ref']}")
         for pair, lines in texts.items():

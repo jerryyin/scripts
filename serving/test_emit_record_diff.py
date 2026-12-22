@@ -85,6 +85,45 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(run(ref, new, "--mask-re", "(=x").returncode, 2)
             self.assertEqual(run(ref, new, "--text-diff", str(d / "ref.env"), str(d / "missing.env")).returncode, 2)
 
+    def test_processes_compare_the_frontend_and_each_service(self) -> None:
+        """--processes (PROCESSES_RULE): two records with the same engine argv whose Mooncake owner's words, an engine
+        export and the frontend's port differ; without it they are the same, with it each difference is named, a
+        service only one record has is added, and --mask-env reaches the services' words."""
+        def rec(path: Path, protocol: str, port: str, extra_service: bool = False, wd: str = "/runs/a") -> str:
+            owner = {"name": "mc-owner-numa0", "argv": ["mooncake_client", f"--protocol={protocol}",
+                                                        f"--log={wd}/o.log"],
+                     "env": {"MC_GID_INDEX": "1"}, "ready": "log:Starting", "timeout": 1800, "preamble": "", "log": "x"}
+            services = [owner] + ([{**owner, "name": "mc-owner-numa1"}] if extra_service else [])
+            recipe = {"argv": ["-m", "atom"], "env": {"ATOM_KV_OFFLOAD_EXTRA_CONFIG": protocol},
+                      "frontend": {"argv": ["atomesh", "launch", "--port", port], "pythonpath": None,
+                                   "wait_for_engine": True, "port": int(port), "exec": True},
+                      "service": None, "services": services}
+            path.write_text(json.dumps({"recipe_argv": recipe, "server_env": {"RECIPE_DIR": wd},
+                                        "clients": [{"name": "smoke"}]}))
+            return str(path)
+
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            ref = rec(d / "ref.json", "rdma", "8000")
+            tcp = rec(d / "tcp.json", "tcp", "8000", wd="/runs/b")
+            more = rec(d / "more.json", "rdma", "8001", extra_service=True)
+            plain = run(ref, tcp, "--mask-env", "RECIPE_DIR")
+            self.assertEqual(plain.returncode, 0, plain.stdout)
+            done = run(ref, tcp, more, "--mask-env", "RECIPE_DIR", "--processes", "--json")
+            self.assertEqual(done.returncode, 1)
+            res = json.loads(done.stdout)
+            self.assertEqual(res[tcp]["processes"], {
+                "engine env": {"env_changed": {"ATOM_KV_OFFLOAD_EXTRA_CONFIG": ["rdma", "tcp"]}},
+                "services[mc-owner-numa0]": {"argv_changes": ["- --protocol=rdma", "+ --protocol=tcp"]}})
+            self.assertEqual(res[more]["processes"], {
+                "frontend": {"argv_changes": ["- 8000", "+ 8001"], "fields_changed": {"port": [8000, 8001]}},
+                "services[mc-owner-numa1]": {"added": True}})
+            same = run(ref, ref, "--processes")
+            self.assertEqual(same.returncode, 0, same.stdout)
+            self.assertIn("processes: none differ", same.stdout)
+            text = run(ref, tcp, "--mask-env", "RECIPE_DIR", "--processes")
+            self.assertIn("services[mc-owner-numa0]: argv_changes ['- --protocol=rdma', '+ --protocol=tcp']", text.stdout)
+
     def test_refuses_a_file_that_is_no_emit_record(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             d = Path(name)
