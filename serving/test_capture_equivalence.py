@@ -149,6 +149,27 @@ class PortCompareTest(unittest.TestCase):
             (tmp / "b" / "argv" / "r.rc").write_text("2\n")
             self.assertEqual(compare(tmp / "a", tmp / "b", "r")[1], {"argv/r.txt": "differ:rc"})
 
+    def test_an_emission_that_failed_is_named_not_differ_text(self) -> None:
+        """r2-tk-fix2: with TS_SRC not a git checkout both captures' emissions ended in a CalledProcessError and rc=1,
+        and --compare printed differ:text for byte-identical outputs; it is differ:rc, each failed side named"""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            fail = ("Traceback (most recent call last):\nsubprocess.CalledProcessError: Command '['git', '-C', "
+                    "'/dummy/tokenspeed', 'rev-parse', 'HEAD']' returned non-zero exit status 128.\nrc=1\n")
+            ok = json.dumps({"recipe_argv": {"argv": ["serve"], "env": {}}}) + "\nrc=0\n"
+            for side, text in (("a", fail), ("b", fail), ("c", ok)):
+                (tmp / side / "emit").mkdir(parents=True)
+                (tmp / side / "emit" / "m__x.out").write_text(text)
+            for other, failed in (("b", ("a", "b")), ("c", ("a",))):
+                done = run("--compare", str(tmp / "a"), str(tmp / other), "out/m__x")
+                self.assertEqual(done.returncode, 1, done.stdout)
+                lines = done.stdout.splitlines()
+                self.assertEqual(lines[0], "differ:rc out/m__x.out")
+                self.assertEqual([x.strip()[:28] for x in lines[1:1 + len(failed)]],
+                                 [f"emission failed in {x}: rc=1: " for x in failed])
+                self.assertIn("CalledProcessError", lines[1])
+            self.assertEqual(compare(tmp / "c", tmp / "c", "out/m__x")[:2], (0, {"out/m__x.out": "same"}))
+
 
 @unittest.skipUnless(os.environ.get("AMD_TRACKING_ROOT"), "set AMD_TRACKING_ROOT (the port's original recipes)")
 class TokenSpeedPortCaptureTest(unittest.TestCase):

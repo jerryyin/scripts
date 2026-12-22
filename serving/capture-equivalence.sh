@@ -127,8 +127,9 @@
 # 80) or `only-a`/`only-b`; a NAME in neither capture is `missing`. A NAME out/<model>__<config>
 # compares the `recipe_argv` record of emit/<model>__<config>.out (the --print-argv record
 # manage_server.py resolved for that configuration: its argv, env, variant and variant_id) with the
-# argv records' verdicts (`differ:text` when a side has no such record: an .out that is not UTF-8, holds no
-# JSON object, or whose recipe_argv is not an object; `same-port` when the two records differ only in recipe,
+# argv records' verdicts (`differ:rc` when either side's .out ends in `rc=N`, N not 0: an emission that failed,
+# each failed side named with its last error line, e.g. a TS_SRC that is no git checkout; `differ:text` when a side
+# has no such record: an .out that is not UTF-8, holds no JSON object, or whose recipe_argv is not an object; `same-port` when the two records differ only in recipe,
 # common and their digests); it is compared only when named, or with --all-records
 # (in place of NAMEs), which compares every argv, emit, start, out, decompose and board record. A NAME
 # start/<model>__<config> compares start/<model>__<config>.txt (`same` or `differ`). A decompose/ file is `same`
@@ -718,6 +719,10 @@ def walk(sub):  # every file below sub/ of either capture, by its path relative 
             files |= {os.path.relpath(os.path.join(d, f), top) for f in fs}
     return files
 boards = named_board if names else sorted(walk("board"))
+def out_rc(raw):  # (N of the .out's last line rc=N, its last line before it that is not blank) or (None, "")
+    lines = [line.strip() for line in raw.decode(errors="replace").splitlines() if line.strip()]
+    m = re.fullmatch(r"rc=(\d+)", lines[-1]) if lines else None
+    return (int(m.group(1)), lines[-2][:200] if len(lines) > 1 else "") if m else (None, "")
 def out_record(raw):  # the recipe_argv record of a manage_server.py --emit-job stdout (.out)
     try:  # not UTF-8, no JSON value, or a last value that is not an object: no record
         text = raw.decode()
@@ -781,6 +786,10 @@ def verdict(sub, f):  # (verdict, detail lines) of one record
         return ("only-a" if os.path.exists(pa) else "only-b"), []
     ra, rb = load(pa), load(pb)
     if sub == "out":
+        failed = [(side, rc, err) for side, (rc, err) in zip("ab", (out_rc(ra), out_rc(rb))) if rc not in (None, 0)]
+        if failed:  # an emission that failed on either side is named, not compared (r2-tk-fix2)
+            return "differ:rc", [f"emission failed in {side}: rc={rc}" + (f": {err}" if err else "")
+                                 for side, rc, err in failed]
         ra, rb = out_record(ra) or b"", out_record(rb) or b""
         if not (ra and rb):
             return "differ:text", []
