@@ -254,7 +254,9 @@ def point_files(path):
     for rel in ("aiperf/profile_export.jsonl", "result/aiperf_artifacts/profile_export.jsonl"):
         if (d / rel).is_file():
             agg = sorted(d.glob("agentic-c*.json"))
-            agg = [a for a in agg if not a.name.endswith(".acceptance.json")]
+            # the run directory's acceptance and dataset records sort beside the aggregate (agentic-c1024.dataset.json
+            # before agentic-c1024.json: r2-pool-b's KeyError 'request_metrics' on a job's run directory)
+            agg = [a for a in agg if not a.name.endswith((".acceptance.json", ".dataset.json"))]
             return str(d / rel), (str(agg[0]) if agg else None)
     raise SystemExit(f"request_times.py: {path}: no aiperf/profile_export.jsonl or result/aiperf_artifacts/profile_export.jsonl")
 

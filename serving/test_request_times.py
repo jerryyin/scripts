@@ -89,6 +89,8 @@ def test_point_directories_pairs_and_spread(tmp_path) -> None:
         agg = {"request_metrics": {"throughput": {"per_gpu": {"total_tput_tps": tput, "output_tput_tps": tput / 100}}}}
         (d / "agentic-c1024.json").write_text(json.dumps(agg))
         (d / "agentic-c1024.acceptance.json").write_text("{}")
+        if name == "h1":  # a job's run directory also holds the dataset record, which sorts first (r2-pool-b)
+            (d / "agentic-c1024.dataset.json").write_text(json.dumps({"conversations": []}))
         points.append(f"{name}={d}")
     out = subprocess.run(TOOL + ["--json", "-", "--pair", "h1,h2", "--resolve", "1,2"] + points,
                          capture_output=True, text=True, check=True).stdout
