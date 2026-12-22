@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "description": "vLLM with InferenceX's recipe of its published point 450084 (2026-12-21; it replaces 448801, agentic-vllm-dep8-c256.json, kept as context) (DeepSeek V4.1 Flash MI355X FP4 AgentX, vLLM DEP8: TP1 x DP8 attention with expert parallelism over the 8 ranks, dynamic lpt_2d EPLB, the cross-DP prefill hold, behind vllm-router 0.1.18.1 consistent_hash, no KV offload, C=256, 8 GPUs; amd-master.yaml dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8, search space {gpus-per-worker 8, tp 8, ep 8, dp-attn true, kv-offloading none, conc-list [256, 512, 1024, 1280], router vllm-router 0.1.18.1}, agentic.yaml block override_dep8_c256 (lines 211-255 at InferenceX ee51a2022960c2d1ca199b1085e93b1c13bf05a5, the row's producing commit, PR 5416, actions run 50246232215, srt-slurm ecadb98b869fd2820708ce2f1a3c42ec18a1fa3f), image vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d): recipe vllm-dspark5-dep8-ee51a202.sh (serving/recipes, --recipe-root) at RECIPE_CONC=256 (max-num-seqs 128 a rank, prefill-hold-ttft-weight 0.15, prefill-hold-max-wait 1.5) with InferenceX's forced acceptance 3.51 (golden AL, thinking on, 5 DSpark tokens). The server job needs VLLM_ENV_FILE, the runtime.env of that image's runtime (prepare_runtime.py --kind image; on this host cache/runtimes/vllm-fa6a0f2be0cd of campaign dsv41-mi355-c256-1024-vs-vllm-atom; the deepseek-v41-flash-8a13616 runtime of agentic-vllm-dep8-c256.json does not serve this argv), and VLLM_ROUTER_PATH (vllm-router==0.1.18.1 pip install --no-deps --target, the abi3 wheel vllm_router-0.1.18.1-cp38-abi3-manylinux_2_28_x86_64.whl, SHA-256 cd6cdbbcd427ea09aeacf8d1e1f37eee740e5eb4f113f58f91e16d1093995301; on this host cache/runtimes/vllm-router-0.1.18.1), on the router's and the engine's PYTHONPATH, in its environment (an --env-file). Host memory: Engram tables in HBM sharded over the 8 ranks, no UMBP pool, the MoRI heap device memory: no GB-scale pinned host memory. gpu_attribution placement: the server holds every GPU of the host. Clients: smoke, the 600 s AgentX smoke and the 3600 s InferenceX-length run (choose with --client); the AgentX clients read the corpus semianalysisai/cc-traces-weka-062126 at 23f152f6f0f9399a85901b89a6458def0ef16729 (dataset_revision), the Hub's main since 2026-06-21 and so the revision the published run read on 2026-12-18.",
+  "model": "deepseek-v4.1-flash",
+  "gpu_count": 8,
+  "recipe": "vllm-dspark5-dep8-ee51a202.sh",
+  "recipe_env": {
+    "RECIPE_CONC": "256",
+    "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+  },
+  "served_model_name": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "server": {
+    "port": 31980,
+    "health_path": "/health",
+    "timeout_seconds": 3600,
+    "poll_seconds": 5,
+    "stop_grace_seconds": 120,
+    "gpu_poll_seconds": 10,
+    "gpu_timeout_seconds": 1800,
+    "ignore_owner_max_vram_bytes": 1073741824,
+    "keep_going": true,
+    "window_interval": 0.5,
+    "gpu_attribution": "placement"
+  },
+  "clients": [
+    {
+      "name": "smoke",
+      "kind": "smoke"
+    },
+    {
+      "name": "snapshot-first",
+      "kind": "snapshot",
+      "seconds": 2
+    },
+    {
+      "name": "smoke-agentic-c256",
+      "kind": "infx-agentic",
+      "concurrency": 256,
+      "duration": 600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 8,
+      "ep": 8,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.18.1\"}"
+      },
+      "dataset_revision": "23f152f6f0f9399a85901b89a6458def0ef16729"
+    },
+    {
+      "name": "agentic-c256",
+      "kind": "infx-agentic",
+      "concurrency": 256,
+      "duration": 3600,
+      "model_prefix": "dsv41flash",
+      "precision": "fp4",
+      "framework": "vllm",
+      "tp": 8,
+      "ep": 8,
+      "dp_attention": true,
+      "spec_decoding": "mtp",
+      "env": {
+        "ROUTER_METADATA": "{\"name\":\"vllm-router\",\"version\":\"0.1.18.1\"}"
+      },
+      "dataset_revision": "23f152f6f0f9399a85901b89a6458def0ef16729"
+    },
+    {
+      "name": "snapshot-last",
+      "kind": "snapshot",
+      "seconds": 2
+    }
+  ]
+}

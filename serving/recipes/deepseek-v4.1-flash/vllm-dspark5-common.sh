@@ -39,12 +39,15 @@
 #                      a per-step record needs RECIPE_STEP_RECORD=on
 #   RECIPE_STEP_RECORD off (default, as InferenceX serves) | on -> vLLM's per-step record printed by the engine's own
 #                      processes: --enable-logging-iteration-details (the GPU-timed records above) plus
-#                      VLLM_STEP_RECORD=1 and ../vllm-step-record first on the engine's PYTHONPATH
+#                      VLLM_STEP_RECORD=1 and ../vllm-step-record first on the engine's PYTHONPATH (before a
+#                      layout's own RECIPE_ENGINE_PYTHONPATH)
 #                      (RECIPE_ENGINE_PYTHONPATH of ../reference-recipe-common.sh, the record's "engine_pythonpath";
 #                      not the router's), whose sitecustomize.py prints, per DP engine, one `vllm-step` line per
 #                      step (GPU start and end in Unix seconds from one anchor event per worker, vLLM's elapsed_ms,
 #                      context and generation requests and tokens, dummy) and one `vllm-delayer` line per prefill
-#                      delayer decision change or release (its reason); read by tokenspeed/serving/batch_log.py
+#                      delayer decision change or release (its reason), or on vLLM main (the nightly-124544149 image
+#                      of vllm-dspark5-dep8-ee51a202.sh) one `vllm-hold` line per change of the cross-DP prefill
+#                      hold's decision (DP rank 0); read by tokenspeed/serving/batch_log.py
 #                      vllm-steps. The served vLLM must have vllm/v1/worker/iteration_timing.py (the
 #                      deepseek-v41-flash-8a13616 image's vLLM main 647a76866 has it): the hook refuses the engine's
 #                      start (ImportError) otherwise. Composes with RECIPE_LOG_STATS_INTERVAL: the variant's
@@ -117,7 +120,8 @@ recipe_log_detail() {
     on)
       recipe_flag --enable-logging-iteration-details
       recipe_env_set VLLM_STEP_RECORD=1
-      RECIPE_ENGINE_PYTHONPATH=$(cd "$(dirname "${BASH_SOURCE[0]}")/../vllm-step-record" && pwd)
+      # first on the engine's path, before what the layout put there (vllm-dspark5-dep8-ee51a202.sh: the router)
+      RECIPE_ENGINE_PYTHONPATH=$(cd "$(dirname "${BASH_SOURCE[0]}")/../vllm-step-record" && pwd)${RECIPE_ENGINE_PYTHONPATH:+:$RECIPE_ENGINE_PYTHONPATH}
       parts+=(step_record) ;;
     *) echo "RECIPE_STEP_RECORD must be off or on: $sr" >&2; exit 2 ;;
   esac
