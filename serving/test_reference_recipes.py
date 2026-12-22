@@ -20,7 +20,7 @@ from pathlib import Path
 
 RECIPES = Path(__file__).resolve().parent / "recipes" / "deepseek-v4.1-flash"
 # the reference engines' recipes; TokenSpeed's port beside them is test_tokenspeed_recipes.py's
-REFERENCE_ENGINES = ("vllm-", "sglang-")
+REFERENCE_ENGINES = ("vllm-", "sglang-", "atom-")
 CONCS = {
     "sglang-dspark5-tp2.sh": (1, 2, 4, 8, 16, 32, 64),
     "sglang-dspark5-tp4.sh": (1, 2, 4, 8, 16),
@@ -152,7 +152,7 @@ class ReferenceRecipeTest(unittest.TestCase):
         cache variable below it; a relative directory or / is refused."""
         for name in sorted(p.name for p in RECIPES.glob("*-dspark5-*.sh")
                            if not p.name.endswith("-common.sh") and p.name.startswith(REFERENCE_ENGINES)):
-            conc = {"vllm-dspark5-dp2.sh": "256", "vllm-dspark5-dep8.sh": "256",
+            conc = {"vllm-dspark5-dp2.sh": "256", "vllm-dspark5-dep8.sh": "256", "atom-dspark5-dep8.sh": "256",
                     "sglang-dspark5-dp2tp2.sh": "64"}.get(name, "1")
             with self.subTest(name=name):
                 off = record(name, RECIPE_CONC=conc)
@@ -936,6 +936,262 @@ class ServicesTest(unittest.TestCase):
                 out = proc.communicate()[0] if proc.stdout else ""
             self.assertIn("recipe: service second exited before ready", out)
             self.assertNotIn("engine ", (tmp / "log").read_text())
+
+
+
+# InferenceX 2948ce28a40aaf9fd9207ad9e370989c19fd2d48 agentic.yaml (dsv41flash/atom/mi355x-fp4-mtp): base.roles.agg.args
+# merged with &dep8_agg's args, as srt-slurm's AtomBackend passes them (--key value; true a bare flag), and
+# &dep8_env over base.roles.agg.env with srt-slurm's format_map ({{...}} -> {...}) and @fabric.rdma-gid-index = 1.
+ATOM_DEP8_ARGS = {
+    "--served-model-name": "deepseek-ai/DeepSeek-V4.1-Flash", "--trust-remote-code": None, "--kv_cache_dtype": "fp8",
+    "--index-cache-dtype": "fp4", "--gpu-memory-utilization": "0.9", "--max-num-batched-tokens": "16384",
+    "--attn-prefill-chunk-size": "16384", "--enable_prefix_caching": None, "--block-size": "16",
+    "--state-checkpoint-interval-tokens": "8192", "--level": "3", "--cudagraph-mode": "FULL",
+    "--cudagraph-capture-sizes": "[" + ",".join(str(n) for n in [*range(1, 49), 56, 64, 72, 80, 96, 128]) + "]",
+    "--method": "dspark", "--num-speculative-tokens": "5", "--tool-call-parser": "dsml_v41",
+    "--timeout-keep-alive": "900", "--enable-dp-attention": None, "--enable-expert-parallel": None,
+    "--moe-backend": "mega", "--prefill-admit-policy": "adaptive", "--api-server-count": "4",
+    "--dp-load-balance": "share_cache", "--dp-share-cache-lockstep": None, "--enable-eplb": None,
+    "--eplb-config": '{"num_redundant_experts":0,"load_window_size":200,"rebalance_interval":800,'
+                     '"rebalance_layers_per_chunk":4}',
+}
+ATOM_STORE_CONFIG = ('{"mooncake_store.master":"127.0.0.1:26051","mooncake_store.metadata":'
+                     '"http://127.0.0.1:26080/metadata","mooncake_store.protocol":"%s","mooncake_store.load_pool_mib":1024,'
+                     '"mooncake_store.save_pool_mib":256}')
+ATOM_DEP8_ENV = {
+    "OMP_NUM_THREADS": "4", "ATOM_NUMA_BIND": "0", "ATOM_DISABLE_MMAP": "true", "AITER_LOG_LEVEL": "WARNING",
+    "GPU_MAX_HW_QUEUES": "5", "MORI_SHMEM_HEAP_SIZE": "16G", "ATOM_DP_SESSION_AFFINITY": "0",
+    "ATOM_DP_LB_REQ_EQUIV": "512", "ATOM_ENABLE_PREFILL_DELAYER": "1", "ATOM_PREFILL_DECODE_INTERVAL": "0",
+    "ATOM_FRONTEND_PREFIX_HASH": "1", "ATOM_DP_LM_HEAD_MODE": "off", "ATOM_PRELOAD": "0",
+    "ATOM_KV_OFFLOAD": "mooncake_store", "ATOM_KV_OFFLOAD_EXTRA_CONFIG": ATOM_STORE_CONFIG % "rdma",
+    "MOONCAKE_DISABLE_HIP_DMABUF": "0", "MC_NUM_QP_PER_EP": "1", "MC_MAX_MR_SIZE": "1073741824", "MC_GID_INDEX": "1",
+    "MC_ENABLE_DEST_DEVICE_AFFINITY": "1", "OFFLOAD_MIN_LOAD_TOKENS": "512", "OFFLOAD_MIN_SAVE_TOKENS": "512",
+    "OFFLOAD_MAX_PENDING_SAVES": "8", "AITER_MEGA_SHARED_IN": "1", "ATOM_GRAPH_SIDE_STREAMS": "0",
+    # srt-slurm's worker environment and the mi355x-amds cluster's
+    "HEAD_NODE_IP": "10.0.0.7", "ATOM_HOST_IP": "10.0.0.7", "MORI_RDMA_TC": "104",
+}
+ATOM_MC_ENV = {"HIP_VISIBLE_DEVICES": "-1", "CUDA_VISIBLE_DEVICES": "-1", "MC_NUM_QP_PER_EP": "1", "MC_GID_INDEX": "1"}
+NUMA_EXEC = "@RT_ROOTFS@/app/ATOM/.github/scripts/atomesh/numa_exec.py"
+
+
+def atom_owner(node: int, protocol: str = "rdma") -> list[str]:
+    devices = ["--device_names=rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7"] if protocol == "rdma" else []
+    return ["@ENGINE_PYTHON@", NUMA_EXEC, str(node), "mooncake_client", "--host=10.0.0.7", f"--port={26052 + node}",
+            "--master_server_address=127.0.0.1:26051", "--metadata_server=http://127.0.0.1:26080/metadata",
+            f"--protocol={protocol}", *devices, "--global_segment_size=274877906944", "--local_buffer_size=0",
+            "--threads=4"]
+
+
+def atom_record(**extra: str) -> dict:
+    return record("atom-dspark5-dep8.sh", RECIPE_NODE_IP="10.0.0.7", RECIPE_MOONCAKE_DIR="/mc", **extra)
+
+
+class AtomDep8RecipeTest(unittest.TestCase):
+    """atom-dspark5-dep8.sh: InferenceX 2948ce28's override_dep8_c256/c512 as srt-slurm runs them, and its opt-ins."""
+
+    def test_published_argv_env_services_and_frontend_at_256_and_512(self) -> None:
+        for conc in ("256", "512"):
+            with self.subTest(conc=conc):
+                rec = atom_record(RECIPE_CONC=conc)
+                argv = rec["argv"]
+                self.assertEqual(argv[:4], ["-m", "atom.entrypoints.openai_server", "--model", "/m"])
+                got = flags(argv)
+                self.assertEqual({k: v for k, v in got.items() if k not in ("--model", "--host", "--server-port")},
+                                 ATOM_DEP8_ARGS)
+                self.assertEqual(argv[argv.index("-tp") + 1], "8")
+                self.assertEqual(argv[-4:], ["--host", "127.0.0.1", "--server-port", "40872"])
+                self.assertEqual(rec["env"], ATOM_DEP8_ENV)
+                self.assertEqual(rec["variant"], {"conc": conc, "synthetic_acceptance": "off", "data_parallel_size": 8})
+                self.assertEqual(rec["variant_id"], f"conc={conc},al=off")
+                self.assertEqual((rec["engine"], rec["layout"]), ("atom", "dep8"))
+                self.assertEqual(rec["metrics_url"], "http://127.0.0.1:40872/metrics")
+                self.assertTrue(rec["raise_memlock"])
+                self.assertEqual(rec["frontend"], {
+                    "argv": ["atomesh", "launch", "--worker-urls", "http://127.0.0.1:40872", "--host", "127.0.0.1",
+                             "--port", "40871", "--backend", "atom", "--prometheus-port", "40873"],
+                    "pythonpath": None, "wait_for_engine": True, "port": 40871, "exec": True})
+                master, owner0, owner1 = rec["services"]
+                self.assertEqual(master, {
+                    "name": "mc-master", "ready": "port:26051", "timeout": 300, "preamble": "", "log": "/mc/mc-master.log",
+                    "env": ATOM_MC_ENV,
+                    "argv": ["@ENGINE_PYTHON@", NUMA_EXEC, "1", "mooncake_master", "--rpc_port=26051",
+                             "--rpc_thread_num=32", "--enable_http_metadata_server=true",
+                             "--http_metadata_server_host=0.0.0.0", "--http_metadata_server_port=26080",
+                             "--metrics_port=26090", "--default_kv_lease_ttl=10000",
+                             "--eviction_high_watermark_ratio=0.90", "--eviction_ratio=0.05",
+                             "--allocation_strategy=random", "--memory_allocator=offset", "--client_ttl=10"]})
+                for node, owner in ((0, owner0), (1, owner1)):
+                    self.assertEqual(owner, {
+                        "name": f"mc-owner-numa{node}", "ready": "log:Starting real client service", "timeout": 1800,
+                        "preamble": 'ulimit -l unlimited 2>/dev/null || ulimit -S -l "$(ulimit -H -l)"',
+                        "log": f"/mc/mc-owner-numa{node}.log",
+                        "env": {**ATOM_MC_ENV, "GLIBC_TUNABLES": "glibc.malloc.hugetlb=1",
+                                "MC_MAX_MR_SIZE": "68719476736", "MC_TCP_BIND_ADDRESS": "10.0.0.7"},
+                        "argv": atom_owner(node)})
+                self.assertIsNone(rec["service"])
+
+    def test_forced_acceptance_and_ports(self) -> None:
+        rec = atom_record(RECIPE_CONC="256", RECIPE_SYNTHETIC_ACCEPTANCE="3.51", RECIPE_ENGINE_PORT="40990",
+                          RECIPE_FRONTEND_METRICS_PORT="40991")
+        self.assertEqual(flags(rec["argv"])["--spec-decode-acceptance-length"], "3.51")
+        self.assertEqual(rec["variant_id"], "conc=256,al=3.51")
+        self.assertEqual(rec["frontend"]["argv"][2:4], ["--worker-urls", "http://127.0.0.1:40990"])
+        self.assertEqual(rec["frontend"]["argv"][-2:], ["--prometheus-port", "40991"])
+        # the Mooncake ports stay InferenceX's whatever the server's
+        self.assertEqual([s["argv"][5] for s in rec["services"][1:]], ["--port=26052", "--port=26053"])
+
+    def test_tcp_transport_is_opt_in_and_recorded(self) -> None:
+        for conc in ("256", "512"):
+            with self.subTest(conc=conc):
+                published, tcp = atom_record(RECIPE_CONC=conc), atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="tcp")
+                self.assertEqual(published, atom_record(RECIPE_CONC=conc, RECIPE_MOONCAKE_PROTOCOL="rdma"))
+                self.assertEqual(tcp["variant"]["mooncake_protocol"], "tcp")
+                self.assertEqual(tcp["variant_id"], f"conc={conc},al=off,mooncake_protocol=tcp")
+                self.assertEqual(tcp["argv"], published["argv"])
+                self.assertEqual(tcp["env"], {**ATOM_DEP8_ENV, "ATOM_KV_OFFLOAD_EXTRA_CONFIG": ATOM_STORE_CONFIG % "tcp"})
+                self.assertEqual(tcp["services"][0], published["services"][0])
+                self.assertEqual([s["argv"] for s in tcp["services"][1:]], [atom_owner(0, "tcp"), atom_owner(1, "tcp")])
+                self.assertEqual([s["env"] for s in tcp["services"]], [s["env"] for s in published["services"]])
+                self.assertEqual(tcp["frontend"], published["frontend"])
+
+    def test_offload_off_is_opt_in_and_starts_no_store(self) -> None:
+        rec = atom_record(RECIPE_CONC="512", RECIPE_KV_OFFLOAD="off")
+        self.assertNotIn("services", rec)
+        self.assertEqual(rec["variant"]["kv_offload"], "off")
+        self.assertEqual(rec["variant_id"], "conc=512,al=off,kv_offload=off")
+        env = {k: v for k, v in ATOM_DEP8_ENV.items() if k not in ("ATOM_KV_OFFLOAD", "ATOM_KV_OFFLOAD_EXTRA_CONFIG")}
+        self.assertEqual(rec["env"], env)
+        got = flags(rec["argv"])
+        self.assertEqual(got["--dp-load-balance"], "prefix_spread")
+        self.assertNotIn("--dp-share-cache-lockstep", got)
+        self.assertEqual({k: v for k, v in got.items() if k not in ("--model", "--host", "--server-port",
+                                                                     "--dp-load-balance")},
+                         {k: v for k, v in ATOM_DEP8_ARGS.items() if k not in ("--dp-load-balance",
+                                                                                "--dp-share-cache-lockstep")})
+
+    def test_engram_uva_off_is_opt_in_and_recorded(self) -> None:
+        rec = atom_record(RECIPE_CONC="256", RECIPE_ENGRAM_UVA="off", RECIPE_MOONCAKE_PROTOCOL="tcp")
+        self.assertEqual(rec["env"]["ATOM_ENGRAM_UVA"], "0")
+        self.assertEqual(rec["variant_id"], "conc=256,al=off,mooncake_protocol=tcp,engram_uva=off")
+        self.assertNotIn("ATOM_ENGRAM_UVA", atom_record(RECIPE_CONC="256", RECIPE_ENGRAM_UVA="on")["env"])
+
+    def test_refusals(self) -> None:
+        for extra, text in (
+            ({"RECIPE_CONC": "256", "RECIPE_ENGRAM_UVA": "no"}, "on or off"),
+            ({"RECIPE_CONC": "128"}, "override_dep8_c256 and override_dep8_c512"),
+            ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "ib"}, "rdma or tcp"),
+            ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "lmcache"}, "mooncake_store or off"),
+            ({"RECIPE_CONC": "256", "RECIPE_KV_OFFLOAD": "off", "RECIPE_MOONCAKE_PROTOCOL": "tcp"}, "starts no Store"),
+        ):
+            with self.subTest(extra=extra):
+                done = print_argv("atom-dspark5-dep8.sh", RECIPE_NODE_IP="10.0.0.7", **extra)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(text, done.stderr)
+
+
+# Stand-ins for the ATOM job's processes: the engine's Python (numa_exec.py execs the rest of its words, the engine
+# answers HTTP on --server-port), and mooncake_master (listens on its --rpc_port), mooncake_client (logs InferenceX's
+# readiness line) and atomesh (answers HTTP on --port) on PATH. Each logs its words and the environment it was given.
+ATOM_FAKE_PYTHON = textwrap.dedent(
+    """\
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ $1 == */numa_exec.py ]]; then echo "numa $2 $3" >> "$FAKE_LOG"; shift 2; exec "$@"; fi
+    port=""; prev=""; for a in "$@"; do [[ $prev == --server-port ]] && port=$a; prev=$a; done
+    echo "engine $port HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES ATOM_KV_OFFLOAD=${ATOM_KV_OFFLOAD:-}" >> "$FAKE_LOG"
+    exec "$FAKE_SERVE" "$port"
+    """
+)
+ATOM_FAKE_BIN = {
+    "mooncake_master": '#!/usr/bin/env bash\necho "master HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES" >> "$FAKE_LOG"\n'
+                       'exec "$FAKE_SERVE" 26051\n',
+    "mooncake_client": '#!/usr/bin/env bash\nfor a in "$@"; do case $a in --port=*|--protocol=*) w+=" $a";; esac; done\n'
+                       'echo "owner$w memlock=$(ulimit -S -l) bind=$MC_TCP_BIND_ADDRESS" >> "$FAKE_LOG"\n'
+                       'echo "I1222 real_client_main.cpp:168] Starting real client service on x:1"\nexec sleep 300\n',
+    "atomesh": '#!/usr/bin/env bash\nport=""; prev=""; for a in "$@"; do [[ $prev == --port ]] && port=$a; prev=$a; done\n'
+               'echo "atomesh $1 $port" >> "$FAKE_LOG"\nexec "$FAKE_SERVE" "$port"\n',
+    "serve": "#!/usr/bin/env python3\nimport http.server, sys\nclass H(http.server.BaseHTTPRequestHandler):\n"
+             "    def do_GET(self):\n        self.send_response(200); self.end_headers(); self.wfile.write(b'{}')\n"
+             "    def log_message(self, *a): pass\nhttp.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)"
+             ".serve_forever()\n",
+}
+# The job runs in a network namespace of its own (`unshare -rn`, loopback brought up), so the fixed Mooncake ports
+# 26051-26053 of a real ATOM job on the host are never touched.
+NETNS = ("import fcntl, os, socket, struct, sys\n"
+         "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+         "fcntl.ioctl(s, 0x8914, struct.pack('16sH14s', b'lo', 0x1 | 0x8 | 0x40, b''))\n"
+         "os.execvp(sys.argv[1], sys.argv[1:])\n")
+
+
+class AtomDep8StartTest(unittest.TestCase):
+    """The ATOM job's process group with stand-ins: the Mooncake master, then each owner once the one before it is
+    ready, then the engine, then atomesh once the engine answers; a stop of the group stops them all."""
+
+    def setUp(self) -> None:
+        if subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode != 0:
+            self.skipTest("no unprivileged network namespace (unshare -rn)")
+
+    def run_job(self, tmp: Path, **extra: str) -> tuple[list[str], str, int]:
+        bindir = tmp / "bin"
+        bindir.mkdir()
+        for name, text in ATOM_FAKE_BIN.items():
+            (bindir / name).write_text(text)
+            (bindir / name).chmod(0o755)
+        python = tmp / "python"
+        python.write_text(ATOM_FAKE_PYTHON)
+        python.chmod(0o755)
+        numa = tmp / "rootfs" / "app" / "ATOM" / ".github" / "scripts" / "atomesh" / "numa_exec.py"
+        numa.parent.mkdir(parents=True)
+        numa.write_text("")
+        env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "MODEL_PATH": "/m", "SERVER_HOST": "127.0.0.1",
+               "SERVER_PORT": "40871", "GPU_IDS": "0,1,2,3,4,5,6,7", "RECIPE_CONC": "256", "ATOM_PYTHON": str(python),
+               "RT_ROOTFS": f"{tmp}/rootfs/", "RECIPE_NODE_IP": "127.0.0.1", "RECIPE_MOONCAKE_DIR": str(tmp / "mc"),
+               "FAKE_LOG": str(tmp / "log"), "FAKE_SERVE": str(bindir / "serve"), **extra}
+        env.pop("ATOM_ENV_FILE", None)
+        proc = subprocess.Popen(["unshare", "-rn", "python3", "-c", NETNS, "bash",
+                                 str(RECIPES / "atom-dspark5-dep8.sh")], env=env, start_new_session=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log = tmp / "log"
+        try:
+            SupervisorTest.wait_for(self, log, "atomesh launch 40871", seconds=90)
+            lines = log.read_text().splitlines()
+            os.killpg(proc.pid, signal.SIGTERM)              # manage_server.py stop signals the whole group
+            proc.wait(timeout=30)
+            deadline = time.monotonic() + 10
+            while SupervisorTest.group_alive(self, proc.pid) and time.monotonic() < deadline:
+                time.sleep(0.2)
+            self.assertFalse(SupervisorTest.group_alive(self, proc.pid), "children outlived the stop")
+        finally:
+            if SupervisorTest.group_alive(self, proc.pid):
+                os.killpg(proc.pid, signal.SIGKILL)
+            out = proc.communicate()[0] if proc.stdout else ""
+        return lines, out, proc.returncode
+
+    def test_published_and_tcp_start_in_srt_slurm_order_and_stop_with_the_group(self) -> None:
+        for protocol in ("rdma", "tcp"):
+            with self.subTest(protocol=protocol), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                lines, out, rc = self.run_job(tmp, RECIPE_MOONCAKE_PROTOCOL=protocol)
+                memlock = subprocess.run(["unshare", "-rn", "bash", "-c", "ulimit -S -l"], capture_output=True,
+                                         text=True).stdout.strip()
+                self.assertEqual(lines, [
+                    "numa 1 mooncake_master", "master HIP_VISIBLE_DEVICES=-1",
+                    "numa 0 mooncake_client", f"owner --port=26052 --protocol={protocol} memlock={memlock} bind=127.0.0.1",
+                    "numa 1 mooncake_client", f"owner --port=26053 --protocol={protocol} memlock={memlock} bind=127.0.0.1",
+                    "engine 40872 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 ATOM_KV_OFFLOAD=mooncake_store",
+                    "atomesh launch 40871"])
+                self.assertEqual(rc, 143)
+                for name in ("mc-master", "mc-owner-numa0", "mc-owner-numa1"):
+                    self.assertIn(f"recipe: service {name} ready after", out)
+                self.assertIn("recipe: engine healthy; starting the frontend", out)
+
+    def test_offload_off_starts_no_store(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            lines, out, rc = self.run_job(tmp, RECIPE_KV_OFFLOAD="off")
+            self.assertEqual(lines, ["engine 40872 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 ATOM_KV_OFFLOAD=",
+                                     "atomesh launch 40871"])
+            self.assertNotIn("recipe: service", out)
 
 
 if __name__ == "__main__":

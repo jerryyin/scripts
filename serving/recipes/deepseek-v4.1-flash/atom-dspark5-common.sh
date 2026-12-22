@@ -10,7 +10,10 @@
 # inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/dsv41flash/atom/mi355x-fp4-mtp/agentic.yaml at
 # InferenceX commit d490919c996b5169a3e9345ae3c64e32ccfba357 (amd-master.yaml entry
 # dsv41flash-fp4-mi355x-atom-agentic-dspark, image rocm/atom-dev:nightly_202611101510 =
-# rocm/atom-dev@sha256:160a4ec49379e7f1980a4e783254366b1d5c643b012abca57a21c0bcbbfe83a7).
+# rocm/atom-dev@sha256:160a4ec49379e7f1980a4e783254366b1d5c643b012abca57a21c0bcbbfe83a7). Its `base` block
+# (lines 1-52) is the same at 2948ce28a40aaf9fd9207ad9e370989c19fd2d48 but for the frontend's image
+# (rocm/atom-dev:nightly_202612050750@sha256:926389878ea2f309ad10158597e9ae7d3a394a426f80724247a4e4b1d687d8b0), which
+# atom-dspark5-dep8.sh serves.
 # recipe_base_argv is its `base.roles.agg.args`, recipe_env its `base.roles.agg.env`; each layout script's
 # recipe_conc_overrides is its `override_tp<N>_c<C>` block. The tensor-parallel size is the role's GPU count
 # (infx/srt_slurm/single_node.py "ATOM TP"). ATOM's HTTP port is --server-port (--port is its engine port).

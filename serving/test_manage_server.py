@@ -315,6 +315,61 @@ class ManageServerPortTest(unittest.TestCase):
                 self.assertIn("--health-url http://127.0.0.1:32300/health", job)
                 self.assertIn("--attention-dp 8 \\", job)
 
+    def test_atom_dep8_configurations_emit_their_blocks_clients_and_store(self) -> None:
+        """The configurations of InferenceX's ATOM DEP8 points 448969 (C=256) and 448973 (C=512) emit an 8-GPU job:
+        the recipe record is override_dep8_c<C> of agentic.yaml at 2948ce28 with the forced acceptance 3.51, the
+        Mooncake Store's three services and the atomesh frontend; the AgentX clients carry the recipe's benchmark.env
+        (KV_OFFLOADING dram, the matrix's mooncake backend) at the corpus revision 23f152f6; readiness is atomesh's
+        /readiness; the host-memory need is the Store's 2 x 256 GiB over 8 ranks; --recipe-env
+        RECIPE_MOONCAKE_PROTOCOL=tcp is recorded."""
+        metadata = '{"name": "mooncake", "version": "206d6340a8b578f44519ccef90bdbfe8483d0231"}'
+        for conc in (256, 512):
+            with self.subTest(conc=conc), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name)
+                done = self.emit(tmp, f"agentic-atom-dep8-c{conc}.json")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                meta = json.loads(done.stdout)
+                self.assertEqual((meta["engine"], meta["gpu_count"], meta["attention_dp"]), ("atom", 8, 8))
+                self.assertEqual(Path(meta["recipe"]), HERE / "recipes" / "deepseek-v4.1-flash" / "atom-dspark5-dep8.sh")
+                record = meta["recipe_argv"]
+                self.assertEqual(record["variant"], {"conc": str(conc), "synthetic_acceptance": "3.51",
+                                                     "data_parallel_size": 8})
+                argv = record["argv"]
+                value = {flag: argv[i + 1] for i, flag in enumerate(argv[:-1]) if flag.startswith("-")}
+                self.assertEqual((value["-tp"], value["--moe-backend"], value["--api-server-count"],
+                                  value["--dp-load-balance"], value["--spec-decode-acceptance-length"]),
+                                 ("8", "mega", "4", "share_cache", "3.51"))
+                self.assertEqual([s["name"] for s in record["services"]], ["mc-master", "mc-owner-numa0", "mc-owner-numa1"])
+                self.assertEqual(record["frontend"]["argv"][:2], ["atomesh", "launch"])
+                self.assertEqual(record["metrics_url"], "http://127.0.0.1:32301/metrics")
+                job = (tmp / "job.sh").read_text()
+                subprocess.run(["bash", "-n", str(tmp / "job.sh")], check=True)
+                self.assertIn('[ "${#GPU_LIST[@]}" -eq 8 ] ||', job)
+                for client, duration in ((f"smoke-agentic-c{conc}", "600"), (f"agentic-c{conc}", "3600")):
+                    entry = next(c for c in meta["clients"] if c["name"] == client)
+                    expected = {"CONC": str(conc), "DURATION": duration, "TP": "8", "EP_SIZE": "8",
+                                "DP_ATTENTION": "true", "FRAMEWORK": "atom", "SPEC_DECODING": "draft_model",
+                                "GPU_COUNT": "8", "MODEL_PREFIX": "dsv41flash", "PRECISION": "fp4",
+                                "KV_OFFLOADING": "dram", "KV_OFFLOAD_BACKEND": "mooncake",
+                                "KV_OFFLOAD_BACKEND_METADATA": metadata, "AIPERF_HTTP_TCP_USER_TIMEOUT": "900000",
+                                "AIPERF_TIMING_CANCEL_DRAIN_TIMEOUT": "300", "AIPERF_REQUIRED_SERVER_METRIC_PREFIX": "atom:",
+                                "AIPERF_SERVER_METRICS_URLS": record["metrics_url"]}
+                    self.assertEqual({k: entry["env"].get(k) for k in expected}, expected)
+                    self.assertIn(f"--measure '{client}=", job)
+                self.assertIn("23f152f6f0f9399a85901b89a6458def0ef16729", job)
+                self.assertIn("--gpu-attribution placement \\", job)
+                self.assertIn("--host-memory-need-bytes 68719476736 \\", job)
+                self.assertIn("--health-url http://127.0.0.1:32300/readiness", job)
+                self.assertIn("--attention-dp 8 \\", job)
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            done = self.emit(tmp, "agentic-atom-dep8-c256.json", "--recipe-env", "RECIPE_MOONCAKE_PROTOCOL=tcp",
+                             "--client", "smoke")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            record = json.loads(done.stdout)["recipe_argv"]
+            self.assertEqual(record["variant"]["mooncake_protocol"], "tcp")
+            self.assertIn("--protocol=tcp", record["services"][1]["argv"])
+
     def test_the_vllm_dp2_configuration_runs_end_to_end_on_a_stand_in_engine(self) -> None:
         """run --config --execute: the recipe's UMBP service, engine and router start (a stand-in Python answers
         HTTP), the smoke client goes through the router, and the stop leaves the server group empty."""
