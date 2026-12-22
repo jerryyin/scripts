@@ -278,6 +278,20 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertEqual(res["client_env"]["changed"], {"P": ["1", "0"]})
             self.assertEqual(res["client_names"], ["benchmark", "agentic-c1024"])
 
+    def test_canonical_flags_take_a_short_option_as_its_own_item(self) -> None:
+        """ATOM's worker command puts `-tp 8` after `--server-port 6100` (srt-slurm) where the toolkit's recipe puts it
+        elsewhere: a short option starts an item of its own, so the two orders compare equal; the leading `-m MODULE`
+        before the first `--` word stays the head."""
+        sys.path.insert(0, str(TOOL.parent))
+        import emit_record_diff as erd
+        published = ["-m", "atom.entrypoints.openai_server", "--model", "/m", "--server-port", "6100", "-tp", "8",
+                     "--block-size", "16"]
+        toolkit = ["-m", "atom.entrypoints.openai_server", "--model", "/m", "-tp", "8", "--block-size", "16",
+                   "--server-port", "6100"]
+        self.assertEqual(erd.canonical_argv(published), erd.canonical_argv(toolkit))
+        self.assertEqual(erd.canonical_argv(toolkit)[:2], ["-m", "atom.entrypoints.openai_server"])
+        self.assertEqual(erd.canonical_argv(["serve", "--x", "-1", "--y"]), ["serve", "--x", "-1", "--y"])
+
     def test_published_record_from_srun_calls(self) -> None:
         """PUBLISHED_RULE's conversion: the engine's `vllm serve /model` as the module invocation on the model path, the
         router's console script as its module, env_to_set over the inherited environment, the benchmark call as the

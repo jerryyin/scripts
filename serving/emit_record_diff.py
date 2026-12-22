@@ -54,8 +54,8 @@ toward exit 1. Without it the output is unchanged: reference jobs whose router o
 RECIPE_MOONCAKE_PROTOCOL=tcp changes only its owners' words and an engine export) need it to show the change.
 
 Flag order and the whole job: --canonical-flags compares every argv (the engine's and, with --whole-job, the
-router's) as its leading words (up to the first "--" word) followed by its "--flag [value ...]" items sorted by flag
-(CANONICAL_FLAGS_RULE; argparse reads them in any order), so a record whose flags are another order, such as a
+router's) as its leading words (up to the first "--" word) followed by its "--flag [value ...]" items (a short option
+such as "-tp" starts one too) sorted by flag (CANONICAL_FLAGS_RULE; argparse reads them in any order), so a record whose flags are another order, such as a
 published record, differs only where a flag or value does. --whole-job also compares, per RECORD, the router
 (recipe_argv.frontend: its argv and env), the engine's own environment (recipe_argv.env) and the measured AgentX
 client's environment (the selected infx-agentic client of longest duration, its whole env; REF's own such client),
@@ -117,7 +117,9 @@ PROCESS_FIELDS = {"frontend": ("pythonpath", "wait_for_engine", "port", "exec"),
 EFFECTIVE_ENV_RULE = ("the server's environment as the records define it: the <job>.env's variables (ENV_FILE_RULE), "
                       "overlaid by the record's server_env, overlaid by the recipe's recipe_argv.env (null: unset)")
 CANONICAL_FLAGS_RULE = ("an argv's leading words up to its first '--' word, then its '--flag [value ...]' items (a "
-                        "value is each following word that does not start with '--') sorted by flag, stable")
+                        "short option such as ATOM's '-tp', a '-' and a letter, starts an item too; a value is each "
+                        "following word that starts no item) sorted by flag, stable")
+SHORT_OPTION = re.compile(r"^-[A-Za-z][A-Za-z0-9_-]*$")
 PUBLISHED_RULE = ("InferenceX's own binder and acceptance planner at the producing commit, srtctl's --set overrides "
                   "and srt-slurm's mock orchestrator at the pinned commit; power telemetry off; the engine's and the "
                   "router's console scripts as their modules; env_to_set over --inherit-env")
@@ -178,7 +180,7 @@ def canonical_argv(words: list[str]) -> list[str]:
     head, items = words[:i], []
     while i < len(words):
         j = i + 1
-        while j < len(words) and not words[j].startswith("--"):
+        while j < len(words) and not words[j].startswith("--") and not SHORT_OPTION.match(words[j]):
             j += 1
         items.append(words[i:j])
         i = j
