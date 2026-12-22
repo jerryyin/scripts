@@ -34,7 +34,7 @@ the host counters). --job-env NAME=TOKEN: board/gpu-job.sh exports NAME=TOKEN (a
 to the command and its lease poller, so a process that left the command's tree (detached and reparented) is still
 the job's (JOB_RULE).
 
-host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG]
+host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--threads N]
 [--rank-parents] [--json]: from that record (RECORD_DIR's
 host-cpu.jsonl, else its host-cpu.jsonl.gz (a kept point's lease/), or the file itself, gzipped or not; format 2, or
 format 1 as toolkit 6034db88 through fdd727b7 wrote it; a re-queued lease's record, one header per lease, read by
@@ -700,9 +700,11 @@ def vllm_anchor_pids(path):
     return out
 
 
-def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, rank_pids=None, rank_parents=False):
+def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, rank_pids=None, rank_parents=False,
+                threads_top=0):
     """The host-window mode's record (module docstring). RANK_PIDS ({pid: rank}) names rank processes by process ID
-    in place of RANK_REGEX (RANK_PID_RULE); with RANK_PARENTS each such process's parent joins its rank."""
+    in place of RANK_REGEX (RANK_PID_RULE); with RANK_PARENTS each such process's parent joins its rank. THREADS_TOP
+    N > 0 adds the job's threads (THREADS_RULE)."""
     headers = []
     header, samples = load_host_record(record, headers)
     lo, hi = _utc(start), _utc(end)
@@ -725,6 +727,7 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
     rank_pids = dict(rank_pids or {})
     ranks = {}
     last_node = {}
+    by_thread = collections.defaultdict(float)
     for a, b in rows:
         dt = b["dt"]
         host_s = (busy(b["cpu"]) - busy(a["cpu"])) / clk
@@ -742,6 +745,11 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
             for th in p["threads"]:
                 if th[4] is not None:
                     last_node.setdefault((p["pid"], th[0]), th[4])
+        if threads_top:
+            for p in b["job"]["procs"]:
+                for th in p["threads"]:
+                    if th[5]:
+                        by_thread[(p["pid"], p["comm"], th[0], th[1])] += th[5]
         by_pid = dict(rank_pids)
         if rank_pids and rank_parents:
             for p in b["job"]["procs"]:
@@ -801,6 +809,20 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
                  "local_share": round(g["local_s"] / g["busy_thread_s"], 4) if g["busy_thread_s"] and
                  g["numa_node"] is not None else None, "numa_migrations": g["numa_migrations"]}
                 for _, g in sorted(per_gpu.items())]
+    threads_out = None
+    if threads_top:
+        names = collections.defaultdict(list)
+        for (pid, pcomm, tid, tcomm), v in by_thread.items():
+            names[(pcomm, tcomm)].append(v)
+        threads_out = {
+            "rule": THREADS_RULE,
+            "top": [{"pid": pid, "comm": pcomm, "tid": tid, "thread": tcomm, "cpu_s": round(v, 2),
+                     "cores_mean": round(v / wall, 3) if wall else None}
+                    for (pid, pcomm, tid, tcomm), v in sorted(by_thread.items(), key=lambda kv: -kv[1])[:threads_top]],
+            "by_name": [{"comm": pc, "thread": tc, "threads": len(vs), "cpu_s": round(sum(vs), 2),
+                         "cores_mean": round(sum(vs) / wall, 3) if wall else None,
+                         "busiest_thread_cores": round(max(vs) / wall, 3) if wall else None}
+                        for (pc, tc), vs in sorted(names.items(), key=lambda kv: -sum(kv[1]))[:threads_top]]}
     return {"record": str(record), "window": [start, end], "samples": len(rows), "seconds": round(wall, 3),
             "rank_by": ({"rule": RANK_PID_RULE, "pids": {str(k): v for k, v in sorted(rank_pids.items())},
                          "parents": bool(rank_parents)} if rank_pids else {"regex": rank_regex}),
@@ -813,7 +835,14 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
                             "cores_mean": round(v / wall, 3) if wall else None,
                             "pids": sorted(by_pids.get((u, c, cmd), ()))}
                            for (u, c, cmd), v in top[:15] if v > 0],
-            "ranks": out_ranks, "gpus": gpus_out}
+            "ranks": out_ranks, "gpus": gpus_out, **({"threads": threads_out} if threads_out else {})}
+
+
+THREADS_RULE = (
+    "--threads N: every job thread's CPU seconds summed over the window's samples (format 2's per-thread rows: CPU s "
+    "since the previous sample; a thread the sample left out ran no tick), the top N threads with their process "
+    "(pid, comm) and thread name, and the top N (process comm, thread name) pairs summed over their threads with the "
+    "busiest one's cores: a single thread near 1.0 core is a serial stage (e.g. a transport's one I/O thread)")
 
 
 def render_host_window(r):
@@ -837,6 +866,16 @@ def render_host_window(r):
     for g in r["gpus"]:
         lines.append(f"| {g['gpu']} | {g['numa_node']} | {g['ranks']} | {g['busy_thread_s']} | {g['local_share']} | "
                      f"{g['numa_migrations']} |")
+    t = r.get("threads")
+    if t:
+        lines += ["", "| job thread: pid | comm | tid | thread | CPU s | cores mean |", "|---|---|---|---|---|---|"]
+        for x in t["top"]:
+            lines.append(f"| {x['pid']} | {x['comm']} | {x['tid']} | {x['thread']} | {x['cpu_s']} | {x['cores_mean']} |")
+        lines += ["", "| process comm | thread name | threads | CPU s | cores mean | busiest thread cores |",
+                  "|---|---|---|---|---|---|"]
+        for x in t["by_name"]:
+            lines.append(f"| {x['comm']} | {x['thread']} | {x['threads']} | {x['cpu_s']} | {x['cores_mean']} | "
+                         f"{x['busiest_thread_cores']} |")
     return "\n".join(lines)
 
 
@@ -897,6 +936,8 @@ def main(argv=None):
                    help="the rank processes from a vLLM log's vllm-step-anchor lines (RECIPE_STEP_RECORD=on)")
     p.add_argument("--rank-parents", action="store_true",
                    help="with --rank-pid / --vllm-anchors: each rank process's parent joins its rank")
+    p.add_argument("--threads", type=int, default=0, metavar="N",
+                   help="also the job's top N threads and thread names by CPU seconds (THREADS_RULE)")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.mode == "host-sample":
@@ -913,7 +954,7 @@ def main(argv=None):
             ap.error(f"--vllm-anchors {a.vllm_anchors}: no vllm-step-anchor line")
         if a.rank_parents and not rank_pids:
             ap.error("--rank-parents needs --rank-pid or --vllm-anchors")
-        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm, rank_pids, a.rank_parents)
+        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm, rank_pids, a.rank_parents, a.threads)
         print(json.dumps(r, indent=1) if a.json else render_host_window(r))
         if not r["samples"]:
             print("numa_placement: no sample in the window", file=sys.stderr)

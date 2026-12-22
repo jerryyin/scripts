@@ -155,6 +155,20 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `RANK_JOIN_RULE`: the round's only exact partition of its ranks' `#cached-token` over its new cached requests, sessions
   pinning the rest); without it the first chunk is estimated from the first token (`FIRST_CHUNK_ESTIMATE_RULE`: the last prefill round before it, less ceil(new / `--request-cap`) - 1 rounds) and kept only where the same join confirms that round. `otlp_sink.py join --parts / --wait`
   stays the check of the spans against the log and AIPerf.
+  `ttft-parts --engine atom --server-metrics EXPORT [LOG ...] [--phase profiling|warmup] [--max-pending-saves 8] [--json]`
+  is the same job for ATOM, whose log has no per-request event (`engine_logs.atom_ttft_parts`, `ATOM_TTFT_PARTS_RULE`):
+  from the `atom:` metrics of AIPerf's `server_metrics_export.json` (its warm-up phase's `warmup_metrics` with
+  `--phase warmup`), per DP rank the arrivals, the mean queue (engine receipt to first forward) and its Little's-law
+  parts (mean occupancy of `atom:scheduler_requests{state=waiting_kv|waiting|running}` over the arrival rate: waiting
+  for an offload Store load, waiting for prefill, running), in-flight requests, queued prefill tokens and computed
+  prompt tokens; TTFT less the queue (first forward to first token), with `little_check` (the `atom:requests_waiting`
+  queue against the histogram's mean); the Store's loads, failures, loaded tokens and pending loads, its saves and
+  pending saves against the cap (DP ranks x `OFFLOAD_MAX_PENDING_SAVES`); prompt tokens by source (GPU prefix, Store,
+  computed); `share_cache` placement with its stale hints; and with the server log the Store's failure lines (Mooncake's
+  `lease_expired_before_data_transfer_completed`, loads fallen back to prefill, abandoned saves, `TRANSFER_FAIL`, quarantined
+  transfer slots and the Store taint marker after which no client loads from the Store) and the Engram mlock refusals
+  (`atom_store_log_counts`). Fixtures `fixtures/engine-logs/aiperf-server-metrics-atom-store-dp2.json`,
+  `atom-dp2-store-lines.log`; tests `test_atom_ttft_parts_little_and_store`, `test_batch_log_ttft_parts_engine_atom`.
 - `prefix-misses LOG [LOG ...] --aiperf-dir DIR [--slices K] [--low-hit F] [--page N] [--json]` is the one reader of where an
   AIPerf profiling window's recomputed prompt tokens (prompt - cached) are, request by request (`prefix_misses`). DIR holds
   `profile_export.jsonl` (the records and the window, as in `prefix-share`) and, when present, `server_metrics_export.json`

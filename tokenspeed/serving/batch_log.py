@@ -356,6 +356,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            bin with the bin's full-budget Prefill/Mix lines (by_rank).
            Without --spans the first chunk is estimated from the first token (FIRST_CHUNK_ESTIMATE_RULE, --request-cap N: the
            server's --long-prefill-token-threshold) and kept where the rank join confirms its round.
+       batch_log.py ttft-parts --engine atom --server-metrics EXPORT [LOG ...] [--phase profiling|warmup]
+                    [--max-pending-saves 8] [--json]
+           ATOM (no per-request event in its log): where the time to first token goes from the atom: metrics
+           (engine_logs.atom_ttft_parts, ATOM_TTFT_PARTS_RULE): per DP rank the arrivals, the mean queue (receipt to
+           first forward) and its Little's-law parts (waiting for a Store load, waiting for prefill, running), in-flight
+           requests and computed prompt tokens; TTFT; the offload Store's loads, failures, pending loads and saves
+           against the save cap; prompt tokens by source (GPU prefix, Store, computed); share_cache placement and its
+           stale hints; with the server log, the Store's failure lines (lease expiries, loads fallen back to prefill,
+           abandoned saves) and the Engram mlock refusals.
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
@@ -7926,8 +7935,98 @@ TTFT_ROW_FIELDS = ("rid", "cid", "conversation_id", "turn_index", "agent_depth",
                    "passed", "chunks", "prompt", "cached", "new", "rank", "rank_source", "rank_queue", "rank_running", "bin")
 
 
+def render_atom_ttft_parts(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    g = lambda x: "-" if not x else f"{f(x.get('avg'), 1)} / {f(x.get('p50'), 1)} / {f(x.get('p90'), 1)} / {f(x.get('max'), 1)}"  # noqa: E731
+    p, t = res["parts"], res["ttft"] or {}
+    out = [f"## {name} ATOM time to first token over {f(res['seconds'])} s of the {res.get('phase') or 'profiling'} phase "
+           "(engine_logs.ATOM_TTFT_PARTS_RULE)",
+           "| TTFT mean (p50 / p90 est) s | queue mean (p50 / p90 est) s | waiting for a Store load (Little) s | "
+           "waiting for prefill (Little) s | first forward to first token s |", "|---|---|---|---|---|",
+           f"| {f(t.get('mean_s'), 3)} ({f(t.get('p50_s_estimate'), 2)} / {f(t.get('p90_s_estimate'), 2)}) | "
+           f"{f(p['queue_s_mean'], 3)} ({f(res['ranks']['all'].get('queue_s_p50_estimate'), 2)} / "
+           f"{f(res['ranks']['all'].get('queue_s_p90_estimate'), 2)}) | {f(p['waiting_kv_s'], 3)} | {f(p['waiting_s'], 3)} | "
+           f"{f(p['first_forward_to_first_token_s'], 3)} |"]
+    lc = res.get("little_check")
+    if lc:
+        out.append(f"little_check: atom:requests_waiting / arrivals {f(lc['queue_s_little'], 3)} s against the queue "
+                   f"histogram's mean {f(lc['queue_s_histogram'], 3)} s (ratio {f(lc['ratio'], 3)})")
+    out += ["", "| rank | arrivals (a second) | routed | queue mean s | waiting_kv avg (s) | waiting avg (s) | running avg (s) | "
+            "in flight avg | queued prefill tokens avg | prompt forwards a second | computed prompt tokens a second | "
+            "computed prompt tokens a request |", "|" + "---|" * 12]
+    for k, x in res["ranks"].items():
+        out.append(f"| {k} | {x['arrivals']} ({f(x['arrivals_per_s'], 3)}) | {f(x.get('routed'), 0)} | {f(x['queue_s_mean'], 3)} | "
+                   f"{f(x.get('waiting_kv_avg'), 2)} ({f(x.get('waiting_kv_s_little'), 2)}) | "
+                   f"{f(x.get('waiting_avg'), 2)} ({f(x.get('waiting_s_little'), 2)}) | "
+                   f"{f(x.get('running_avg'), 2)} ({f(x.get('running_s_little'), 2)}) | {f(x.get('inflight_avg'), 2)} | "
+                   f"{f(x.get('queued_prefill_tokens_avg'), 0)} | {f(x['prompt_forwards_per_s'], 3)} | "
+                   f"{f(x['computed_prompt_tokens_per_s'], 0)} | {f(x.get('computed_prompt_tokens_per_request'), 0)} |")
+    e = res["engine_gauges"]
+    out += ["", "| engine-wide gauge | avg / p50 / p90 / max | avg / arrivals (s) |", "|---|---|---|"]
+    for k in ("requests_waiting", "requests_parked_kv_load", "requests_running", "loads_pending", "saves_pending",
+              "kv_cache_usage_ratio"):
+        if k in e:
+            out.append(f"| {k} | {g(e[k]) if k != 'kv_cache_usage_ratio' else f(e[k].get('avg'), 4)} | {f(e.get(k + '_s_little'), 2)} |")
+    s = res["store"]
+    out += ["", f"Store: loads {f(s['loads'], 0)} ({f(s['loads_per_s'], 2)} a second), failures {f(s['load_failures'], 0)} "
+            f"(share {f(s.get('load_failure_share'), 4)}), loaded tokens {f(s['loaded_tokens'], 0)} ({f(s['loaded_tokens_per_s'], 0)} "
+            f"a second, {f(s.get('tokens_per_load'), 0)} a load); saves {f(s['saves'], 0)} ({f(s['saves_per_s'], 2)} a second), "
+            f"saved tokens {f(s['saved_tokens'], 0)} ({f(s['saved_tokens_per_s'], 0)} a second); saves pending avg / cap "
+            f"{f((s.get('saves_pending') or {}).get('avg'), 1)} / {s['save_cap']} (= ranks x OFFLOAD_MAX_PENDING_SAVES "
+            f"{s['max_pending_saves']}; share {f(s.get('saves_pending_avg_over_cap'), 3)})"]
+    src = res.get("prompt_sources")
+    if src:
+        out.append(f"prompt tokens {f(src['prompt_tokens'], 0)} over {f(src['requests'], 0)} requests "
+                   f"({f(src['prompt_tokens_per_request'], 0)} a request): GPU prefix {f(src['gpu_share'], 4)}, Store "
+                   f"{f(src['store_share'], 4)}, computed {f(src['computed_share'], 4)} ({f(src['computed_tokens'], 0)}; "
+                   f"{f(src['computed_tokens_per_request'], 0)} a request; summed prefill_batch_tokens "
+                   f"{f(src['prefill_batch_tokens_sum'], 0)})")
+    pl = res.get("share_cache") or {}
+    if pl.get("placed") is not None:
+        out.append(f"share_cache placement: {f(pl['placed'], 0)} placed (hit {f(pl['hit'], 0)}, cold {f(pl['cold'], 0)}, "
+                   f"on the source rank {f(pl['source_rank'], 0)}), stale hints corrected {f(pl['stale'], 0)} "
+                   f"(share {f(pl.get('stale_share'), 4)})")
+    lc = res.get("log_counts")
+    if lc:
+        out.append("server log (whole log): " + ", ".join(f"{k} {v:,}" for k, v in lc.items()))
+    return "\n".join(out)
+
+
+def atom_ttft_parts_main(argv):
+    import argparse, json
+    import engine_logs
+    ap = argparse.ArgumentParser(prog="batch_log.py ttft-parts --engine atom", description=engine_logs.ATOM_TTFT_PARTS_RULE)
+    ap.add_argument("log", nargs="*", help="the ATOM server log(s) (server.stderr.log): the Store's failure lines")
+    ap.add_argument("--engine", choices=("atom",), required=True)
+    ap.add_argument("--server-metrics", metavar="EXPORT", required=True, help="AIPerf's server_metrics_export.json")
+    ap.add_argument("--metrics-endpoint", help="the scraped endpoint to keep (a substring)")
+    ap.add_argument("--max-pending-saves", type=int, default=8,
+                    help="the engine's OFFLOAD_MAX_PENDING_SAVES (InferenceX's ATOM DEP8 recipe: 8): the save cap a rank")
+    ap.add_argument("--phase", choices=("profiling", "warmup"), default="profiling",
+                    help="the export's phase (warmup: AIPerf's warmup_metrics over the warm-up's span)")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    counts = None
+    if a.log:
+        counts = collections.Counter()
+        for log in a.log:
+            with open(log, errors="replace") as fh:
+                counts.update(engine_logs.atom_store_log_counts(fh))
+        counts = dict(counts)
+    res = engine_logs.atom_ttft_parts(engine_logs.read_aiperf_server_metrics(a.server_metrics, a.metrics_endpoint, a.phase),
+                                      None, a.max_pending_saves, counts)
+    res["logs"], res["phase"] = a.log, a.phase
+    print(json.dumps(res, indent=1) if a.json else render_atom_ttft_parts(res, a.name))
+    return 0
+
+
 def ttft_parts_main(argv):
     import argparse, csv, json
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--engine")
+    if pre.parse_known_args(argv)[0].engine == "atom":  # ATOM logs no per-request event: its metrics
+        return atom_ttft_parts_main(argv)
     ap = argparse.ArgumentParser(prog="batch_log.py ttft-parts", description=TTFT_PARTS_RULE + "\n\n" + RANK_JOIN_RULE,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("log", nargs="+", help="TokenSpeed server log(s) of the run (--decode-log-interval 1: every round's line)")

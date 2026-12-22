@@ -330,12 +330,17 @@ def prom_snapshot_pair(first_text, last_text):
             "metrics": {n: {"type": f["type"], "series": list(f["series"].values())} for n, f in fam.items()}}
 
 
-def read_aiperf_server_metrics(path, endpoint=None):
+def read_aiperf_server_metrics(path, endpoint=None, phase=None):
     """AIPerf server_metrics_export.json (profiling phase) -> {"source", "endpoint", "phase_ns", "metrics": {name:
     {"type", "series": [{"labels", "stats", "buckets"?}]}}}. Several scraped endpoints (a router proxying the engine's
     /metrics and the engine) carry the same series: one endpoint is kept, `endpoint` (a substring) or else the one
-    with the most series, ties to an endpoint that is not the client's target URL (the engine, not its router)."""
+    with the most series, ties to an endpoint that is not the client's target URL (the engine, not its router).
+    phase "warmup" reads the export's warmup_metrics and the warm-up phase's span instead (AIPerf 1.0.14 keeps both)."""
     d = json.load(open(path))
+    if phase == "warmup":
+        if "warmup_metrics" not in d:
+            raise SystemExit(f"{path}: no warmup_metrics")
+        d = {**d, "metrics": d["warmup_metrics"], "metrics_phase": "warmup"}
     count = collections.Counter(s.get("endpoint_url") for m in d["metrics"].values() for s in m["series"])
     target = set((d.get("input_config", {}).get("endpoint", {}) or {}).get("urls", []) or [])
     if endpoint:
@@ -1009,6 +1014,202 @@ def atom_decompose(log, window, norm=None, date=None, offset_s=None):
                            "prefill_time_s": None, "decode_time_s": None, "idle_s": None,
                            "missing": "prefill_time_s, decode_time_s, idle_s: " + SETTINGS["atom"]}
     return res
+
+
+ATOM_TTFT_PARTS_RULE = (
+    "Where an ATOM request's time to first token goes, from the atom: Prometheus metrics of AIPerf's "
+    "server_metrics_export.json (ATOM 55f811b4 logs no per-request event). Per DP rank r: arrivals lambda_r = "
+    "atom:request_queue_time_seconds count over the export's phase seconds; queue = its sum / count (engine receipt "
+    "to first real forward dispatch, KV-load waits included). The queue's parts by Little's law, mean time in a "
+    "state = the state's mean occupancy (the gauge's scrape average) / lambda: atom:scheduler_requests{state="
+    "waiting_kv} (parked for an external KV load: the offload Store), {state=waiting} (admitted to the scheduler, "
+    "waiting for a prefill slot), {state=running} (prefill chunks and decode); the engine-wide gauges "
+    "atom:requests_waiting (= waiting + waiting_kv) and atom:requests_parked_kv_load give the same over all ranks, and "
+    "little_check sets the Little queue (requests_waiting / lambda) beside the histogram's mean queue. TTFT = "
+    "atom:time_to_first_token_seconds{streaming=true} sum / count (API arrival to first SSE payload); first forward "
+    "to first token = TTFT mean - queue mean (prefill chunks, the frontend). The offload Store: "
+    "atom:lmcache_load_requests / _failures / _loaded_tokens and atom:lmcache_loads_pending (loads in flight), "
+    "atom:lmcache_save_requests / _saved_tokens and atom:lmcache_saves_pending against the save cap (DP ranks x "
+    "OFFLOAD_MAX_PENDING_SAVES); prompt tokens by source: atom:prefix_cache_full_tokens = GPU-admitted prefix "
+    "(atom:prefix_cache_cached_tokens) + Store-served beyond it (atom:prefix_cache_offload_tokens) + computed (the "
+    "rest; cross-check: the summed atom:prefill_batch_tokens); share_cache placement: atom:dp_share_cache_{hit,cold,"
+    "stale,source_rank} (stale: a placement hint the actual reuse corrected). With the server log, the Store's "
+    "failure lines over the whole log (load, warm-up and profile): Mooncake's lease_expired_before_data_transfer_"
+    "completed (a read whose object lease, the master's --default_kv_lease_ttl, ran out before its transfer ended), "
+    "ATOM's 'Offload KV load failed ... falling back to prefill', 'a load failed (get_failed', the abandoned saves "
+    "('Abandoned N offload save(s)', N summed), Mooncake's TRANSFER_FAIL lines, ATOM's quarantined transfer slots (a "
+    "transfer that gave up, its slot out of use for good) and its Store taint marker lines (from then on no client "
+    "loads from the Store until it restarts), and the Engram mlock refusals.")
+
+ATOM_STORE_LOG_PATTERNS = (
+    ("lease_expired_before_data_transfer_completed", "lease_expired_before_data_transfer_completed"),
+    ("batchget_failed", "BatchGet failed for key"),
+    ("load_failed_fallback_to_prefill", "Offload KV load failed for request"),
+    ("load_failed_get_failed", "Mooncake Store offload: a load failed (get_failed"),
+    ("abandoned_save_lines", "offload save(s) still deferred after"),
+    ("transfer_fail", "TRANSFER_FAIL"),
+    ("slots_quarantined_lines", "transfer slot(s) for good"),
+    ("store_tainted_lines", "taint marker atomkv/store-tainted"),
+    ("engram_mlock_refused", "engram: mlock of"),
+    ("engram_page_locked", "engram: page-locked"),
+)
+ATOM_ABANDONED = re.compile(r"Abandoned (\d+) offload save\(s\)")
+
+
+def atom_store_log_counts(lines):
+    """The Store's failure lines of an ATOM server log (ATOM_TTFT_PARTS_RULE), counted over every line given, and the
+    abandoned saves summed from 'Abandoned N offload save(s)'."""
+    out = {k: 0 for k, _ in ATOM_STORE_LOG_PATTERNS}
+    out["abandoned_saves"] = 0
+    for line in lines:
+        for k, pat in ATOM_STORE_LOG_PATTERNS:
+            if pat in line:
+                out[k] += 1
+        m = ATOM_ABANDONED.search(line)
+        if m:
+            out["abandoned_saves"] += int(m.group(1))
+    return out
+
+
+def _atom_total(norm, name):
+    ss = _atom_series(norm, name)
+    return sum(s["stats"].get("total") or 0 for s in ss) if ss else None
+
+
+def _atom_gauge(norm, name, **labels):
+    """Engine-wide gauge statistics: the scrape average summed over the series matching labels (avg), and the single
+    series' p50, p90 and max when one series matches."""
+    ss = [s for s in _atom_series(norm, name) if all(str(s["labels"].get(k)) == str(v) for k, v in labels.items())]
+    if not ss:
+        return None
+    out = {"avg": sum(s["stats"].get("avg") or 0.0 for s in ss)}
+    if len(ss) == 1:
+        out.update({k: ss[0]["stats"].get(k) for k in ("p50", "p90", "max")})
+    return out
+
+
+def atom_ttft_parts(norm, seconds=None, max_pending_saves=8, log_counts=None):
+    """ATOM_TTFT_PARTS_RULE over read_aiperf_server_metrics(...): per DP rank and "all" the arrivals, the mean queue
+    and its Little's-law parts, the prefill computed a second; engine-wide TTFT, the Store's loads and saves, prompt
+    tokens by source and share_cache placement; log_counts (atom_store_log_counts) is carried as given."""
+    if seconds is None and norm.get("phase_ns"):
+        seconds = (norm["phase_ns"]["end_ns"] - norm["phase_ns"]["start_ns"]) / 1e9
+    if not seconds:
+        raise ValueError("atom_ttft_parts: no phase seconds (give seconds)")
+    states = collections.defaultdict(dict)
+    for s in _atom_series(norm, "atom:scheduler_requests"):
+        states[str(s["labels"].get("dp_rank", "all"))][s["labels"].get("state", "")] = s["stats"].get("avg")
+    gauges = {}
+    for name, key in (("atom:dp_inflight_requests", "inflight"), ("atom:dp_queued_prefill_tokens", "queued_prefill_tokens")):
+        for s in _atom_series(norm, name):
+            r = str(s["labels"].get("rank", s["labels"].get("dp_rank", "all")))
+            gauges.setdefault(r, {})[key] = s["stats"].get("avg")
+    routed = {str(s["labels"].get("rank", s["labels"].get("dp_rank", "all"))): s["stats"].get("total")
+              for s in _atom_series(norm, "atom:dp_requests_routed")}
+    queue = {r: _sum_hists(ss) for r, ss in _atom_by_rank(norm, "atom:request_queue_time_seconds").items()}
+    prompt = {r: _sum_hists(ss) for r, ss in _atom_by_rank(norm, "atom:prefill_batch_tokens").items()}
+    ranks = sorted((r for r in queue if r != "all"), key=lambda k: (not k.isdigit(), int(k) if k.isdigit() else k))
+    per = {}
+    for r in ranks:
+        q = queue[r]["stats"]
+        n = q["count"]
+        lam = n / seconds
+        st = states.get(r, {})
+        o = {"arrivals": n, "arrivals_per_s": lam, "routed": routed.get(r),
+             "queue_s_mean": q["sum"] / n if n else None,
+             "inflight_avg": (gauges.get(r) or {}).get("inflight"),
+             "queued_prefill_tokens_avg": (gauges.get(r) or {}).get("queued_prefill_tokens"),
+             "waiting_kv_avg": st.get("waiting_kv"), "waiting_avg": st.get("waiting"), "running_avg": st.get("running")}
+        for k in ("waiting_kv", "waiting", "running"):
+            o[f"{k}_s_little"] = st[k] / lam if lam and st.get(k) is not None else None
+        o["inflight_s_little"] = o["inflight_avg"] / lam if lam and o["inflight_avg"] is not None else None
+        p = (prompt.get(r) or {}).get("stats") or {}
+        o["prompt_forwards_per_s"] = (p.get("count") or 0) / seconds
+        o["computed_prompt_tokens_per_s"] = (p.get("sum") or 0.0) / seconds
+        o["computed_prompt_tokens_per_request"] = (p.get("sum") or 0.0) / n if n else None
+        per[r] = o
+    allq = _sum_hists([x for r in ranks for x in _atom_by_rank(norm, "atom:request_queue_time_seconds")[r]])
+    n_all = allq["stats"]["count"]
+    lam_all = n_all / seconds
+    tot = {"arrivals": n_all, "arrivals_per_s": lam_all,
+           "queue_s_mean": allq["stats"]["sum"] / n_all if n_all else None,
+           "queue_s_p50_estimate": prom_quantile(dict(allq["buckets"]), .5) if n_all and allq["buckets"] else None,
+           "queue_s_p90_estimate": prom_quantile(dict(allq["buckets"]), .9) if n_all and allq["buckets"] else None}
+    for k in ("waiting_kv", "waiting", "running"):
+        xs = [per[r][f"{k}_avg"] for r in ranks if per[r][f"{k}_avg"] is not None]
+        tot[f"{k}_avg"] = sum(xs) if xs else None
+        tot[f"{k}_s_little"] = tot[f"{k}_avg"] / lam_all if xs and lam_all else None
+    xs = [per[r]["inflight_avg"] for r in ranks if per[r]["inflight_avg"] is not None]
+    tot["inflight_avg"] = sum(xs) if xs else None
+    tot["computed_prompt_tokens_per_s"] = sum(per[r]["computed_prompt_tokens_per_s"] for r in ranks)
+    tot["prompt_forwards_per_s"] = sum(per[r]["prompt_forwards_per_s"] for r in ranks)
+    tot["computed_prompt_tokens_per_request"] = (tot["computed_prompt_tokens_per_s"] * seconds / n_all) if n_all else None
+    if ranks:
+        tot["computed_prompt_tokens_per_s_per_rank"] = tot["computed_prompt_tokens_per_s"] / len(ranks)
+        tot["prompt_forwards_per_s_per_rank"] = tot["prompt_forwards_per_s"] / len(ranks)
+    per["all"] = tot
+    eng = {}
+    for name, key in (("atom:requests_waiting", "requests_waiting"), ("atom:requests_parked_kv_load", "requests_parked_kv_load"),
+                      ("atom:requests_running", "requests_running"), ("atom:lmcache_loads_pending", "loads_pending"),
+                      ("atom:lmcache_saves_pending", "saves_pending"), ("atom:kv_cache_usage_ratio", "kv_cache_usage_ratio")):
+        g = _atom_gauge(norm, name)
+        if g is not None:
+            eng[key] = g
+            if key.startswith("requests_") and lam_all:
+                eng[key + "_s_little"] = g["avg"] / lam_all
+    ttft = None
+    tt = [s for s in _atom_series(norm, "atom:time_to_first_token_seconds") if str(s["labels"].get("streaming", "true")) == "true"]
+    if tt:
+        h = _sum_hists(tt)
+        n = h["stats"]["count"]
+        if n:
+            b = dict(h["buckets"])
+            ttft = {"count": n, "mean_s": h["stats"]["sum"] / n,
+                    "p50_s_estimate": prom_quantile(b, .5) if b else None, "p90_s_estimate": prom_quantile(b, .9) if b else None}
+    little = None
+    if eng.get("requests_waiting") and tot["queue_s_mean"]:
+        little = {"queue_s_little": eng["requests_waiting_s_little"], "queue_s_histogram": tot["queue_s_mean"],
+                  "ratio": eng["requests_waiting_s_little"] / tot["queue_s_mean"]}
+    parts = {"ttft_s_mean": ttft and ttft["mean_s"], "queue_s_mean": tot["queue_s_mean"],
+             "waiting_kv_s": tot.get("waiting_kv_s_little"), "waiting_s": tot.get("waiting_s_little"),
+             "first_forward_to_first_token_s": (ttft["mean_s"] - tot["queue_s_mean"]) if ttft and tot["queue_s_mean"] is not None else None}
+    loads = _atom_total(norm, "atom:lmcache_load_requests")
+    saves = _atom_total(norm, "atom:lmcache_save_requests")
+    store = {"loads": loads, "loads_per_s": loads / seconds if loads is not None else None,
+             "load_failures": _atom_total(norm, "atom:lmcache_load_failures"),
+             "loaded_tokens": _atom_total(norm, "atom:lmcache_loaded_tokens"),
+             "saves": saves, "saves_per_s": saves / seconds if saves is not None else None,
+             "saved_tokens": _atom_total(norm, "atom:lmcache_saved_tokens"),
+             "loads_pending": eng.get("loads_pending"), "saves_pending": eng.get("saves_pending"),
+             "save_cap": len(ranks) * max_pending_saves if ranks else None, "max_pending_saves": max_pending_saves}
+    for k in ("loaded_tokens", "saved_tokens"):
+        store[k + "_per_s"] = store[k] / seconds if store[k] is not None else None
+    if loads:
+        store["tokens_per_load"] = (store["loaded_tokens"] or 0) / loads
+        store["load_failure_share"] = (store["load_failures"] or 0) / loads
+    if store["save_cap"] and eng.get("saves_pending"):
+        store["saves_pending_avg_over_cap"] = eng["saves_pending"]["avg"] / store["save_cap"]
+    full = _atom_total(norm, "atom:prefix_cache_full_tokens")
+    cached = _atom_total(norm, "atom:prefix_cache_cached_tokens")
+    offl = _atom_total(norm, "atom:prefix_cache_offload_tokens")
+    reqs = _atom_total(norm, "atom:prefix_cache_requests")
+    src = None
+    if full:
+        comp = full - (cached or 0) - (offl or 0)
+        src = {"prompt_tokens": full, "gpu_prefix_tokens": cached, "store_tokens": offl, "computed_tokens": comp,
+               "gpu_share": (cached or 0) / full, "store_share": (offl or 0) / full, "computed_share": comp / full,
+               "requests": reqs, "prompt_tokens_per_request": full / reqs if reqs else None,
+               "computed_tokens_per_request": comp / reqs if reqs else None,
+               "prefill_batch_tokens_sum": tot["computed_prompt_tokens_per_s"] * seconds}
+    place = {k: _atom_total(norm, f"atom:dp_share_cache_{k}") for k in ("hit", "cold", "stale", "source_rank")}
+    if place.get("hit") is not None:
+        n = (place["hit"] or 0) + (place["cold"] or 0) + (place["source_rank"] or 0)
+        place["placed"] = n
+        place["stale_share"] = (place["stale"] or 0) / n if n else None
+    return {"engine": "atom", "rule": ATOM_TTFT_PARTS_RULE, "path": norm.get("path"), "endpoint": norm.get("endpoint"),
+            "phase_ns": norm.get("phase_ns"), "seconds": seconds, "ttft": ttft, "parts": parts, "little_check": little,
+            "ranks": per, "engine_gauges": eng, "store": store, "prompt_sources": src, "share_cache": place,
+            "log_counts": log_counts}
 
 
 # ----------------------------------------------------------------------------------------- the parts and their source

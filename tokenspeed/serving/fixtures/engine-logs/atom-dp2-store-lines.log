@@ -1,0 +1,16 @@
+[atom 09:19:25] engram: mlock of 94.42 GiB refused (Cannot allocate memory); RLIMIT_MEMLOCK is 0.01 GiB, raise it; reclaim can then stall the GPU queues under host memory pressure
+[atom 09:19:29] engram: page-locked 94.42 GiB for this GPU alone
+[atom 09:29:27] [OFFLOAD-PROMOTE] seq=67108984 loaded_range=0:16128 gpu_indexed_tokens=16128
+W20261222 09:35:16.104303 1310129 client_service.cpp:2022] lease_expired_before_data_transfer_completed key=atomkv1-c604a783437ba714fbea6c81/w0of1/e910b483a4567f8c4fba6cd36e0192ce
+W20261222 09:35:16.104354 1310129 client_service.cpp:2022] lease_expired_before_data_transfer_completed key=atomkv1-c604a783437ba714fbea6c81/w0of1/ecc7295fab9d9e2e5ceac873848f0582
+E20261222 09:35:16.105364 1310129 real_client.cpp:6979] BatchGet failed for key 'atomkv1-c604a783437ba714fbea6c81/w0of1/e910b483a4567f8c4fba6cd36e0192ce': LEASE_EXPIRED
+E20261222 09:35:16.105371 1310129 real_client.cpp:6979] BatchGet failed for key 'atomkv1-c604a783437ba714fbea6c81/w0of1/ecc7295fab9d9e2e5ceac873848f0582': LEASE_EXPIRED
+[atom 09:35:16] Mooncake Store offload: a load failed (get_failed: 697 of 697 chunks, first LEASE_EXPIRED(-707)), req=33554614; it is prefilled instead (0 more since the last warning)
+[atom 09:35:16] Offload KV load failed for request 33554614; falling back to prefill.
+[atom 09:35:19] Offload KV load failed for request 67109033; falling back to prefill.
+[atom 09:39:56] Abandoned 1 offload save(s) still deferred after 300s with no completion report (LMCache force-unpins a stalled save without reporting it); released 1 of 1 stalled allocation(s), retrying the rest while a P/D send still owns the source. total abandoned_saves=1
+[atom 09:39:58] Abandoned 5 offload save(s) still deferred after 300s with no completion report (LMCache force-unpins a stalled save without reporting it); released 5 of 5 stalled allocation(s), retrying the rest while a P/D send still owns the source. total abandoned_saves=5
+E20261222 11:31:48.475872 1453945 client_service.cpp:3616] Operation for key atomkv1-c604a783437ba714fbea6c81/w0of1/40c54a07eae441f26dd2131bbbcb0950 failed: TRANSFER_FAIL (Transfer 0 failed)
+[atom 11:31:48] Mooncake Store offload: quarantined 9 transfer slot(s) for good (a Store transfer gave up after 60s with its RDMA work possibly still posted); out of use now: save 9/697, load 0/2788
+[atom 11:31:48] Mooncake Store offload: the Store at 127.0.0.1:26051 holds the taint marker atomkv/store-tainted: no client of it loads from it again until it restarts
+[atom 11:31:48] Mooncake Store offload: a load failed (store_distrusted: the Store carries the taint marker atomkv/store-tainted), req=33556360; it is prefilled instead (0 more since the last warning)

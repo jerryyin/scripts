@@ -260,6 +260,27 @@ def test_host_window_loads_and_placement(tmp_path) -> None:
     _check_window(rec)
 
 
+def test_host_window_threads(tmp_path) -> None:
+    """--threads N: the job's threads by CPU seconds over the window (THREADS_RULE): rank dp0's forward thread ran
+    5 s in each 10 s interval, its main thread 2 s then 1 s, the others none."""
+    head, lines, _ = _samples(tmp_path)
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    r = numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z", threads_top=5)
+    t = r["threads"]
+    assert [(x["pid"], x["tid"], x["thread"], x["cpu_s"], x["cores_mean"]) for x in t["top"]] == [
+        (200, 201, "ts-forward", 10.0, 0.5), (200, 200, "tokenspeed::sch", 3.0, 0.15)]
+    assert [(x["comm"], x["thread"], x["threads"], x["cpu_s"], x["busiest_thread_cores"]) for x in t["by_name"]] == [
+        ("tokenspeed::sch", "ts-forward", 1, 10.0, 0.5), ("tokenspeed::sch", "tokenspeed::sch", 1, 3.0, 0.15)]
+    assert "threads" not in numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
+    out = subprocess.run([sys.executable, str(HERE / "numa_placement.py"), "host-window", str(rec), "--window",
+                          "2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z", "--threads", "2"],
+                         capture_output=True, text=True, check=True).stdout
+    assert "| 200 | tokenspeed::sch | 201 | ts-forward | 10.0 | 0.5 |" in out
+    assert "| tokenspeed::sch | ts-forward | 1 | 10.0 | 0.5 | 0.5 |" in out
+
+
 def test_host_window_reads_a_kept_points_gzipped_record(tmp_path) -> None:
     """serving/keep_point.sh keeps a lease's host-cpu.jsonl as lease/host-cpu.jsonl.gz (r3-late: the traced start's
     host placement was lost with the cache): host-window reads that directory and the .gz file itself as it reads

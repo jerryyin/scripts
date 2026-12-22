@@ -446,3 +446,60 @@ def test_batch_log_and_e2e_decompose_engine_atom() -> None:
     assert abs(x["dummy_forwards_per_s_est"] - (25.0 - 23.0)) < 1e-3
     assert {p["part"] for p in r["parts"]} == {row[0] for row in EL.PARTS} and all(p["source"] for p in r["parts"])
     assert "| part | TokenSpeed | SGLang | vLLM | ATOM |" in run("e2e_decompose.py", "--parts-table")
+
+
+ATOM_STORE_M = FX / "aiperf-server-metrics-atom-store-dp2.json"
+ATOM_STORE_LOG = FX / "atom-dp2-store-lines.log"
+
+
+def test_atom_ttft_parts_little_and_store() -> None:
+    """atom_ttft_parts (ATOM_TTFT_PARTS_RULE) on a synthetic export of two ranks over 400 s: rank 0's 800 arrivals
+    (2 a second) queue 10 s on average, its waiting_kv / waiting / running occupancies 12 / 8 / 6 give 6 / 4 / 3 s;
+    over both ranks 3 arrivals a second, 15 waiting_kv and 10 waiting give 5 s and 3.333 s, requests_waiting 25 the
+    Little queue 8.333 s equal to the histogram's mean (10,000 s / 1,200); TTFT 10,600 s / 1,200 less the queue is 0.5 s;
+    the Store's 400 loads with 20 failures, 16 M tokens (40,000 a load), saves pending 12 of 2 x 8; prompt tokens
+    70 % GPU prefix, 25 % Store, 5 % computed (= the summed prefill_batch_tokens); 300 stale hints of 1,200 placements;
+    the warm-up phase reads warmup_metrics over its own 100 s; the log's Store failure lines are counted."""
+    n = EL.read_aiperf_server_metrics(str(ATOM_STORE_M))
+    res = EL.atom_ttft_parts(n)
+    r0, a, p = res["ranks"]["0"], res["ranks"]["all"], res["parts"]
+    assert res["seconds"] == 400.0 and (r0["arrivals"], r0["arrivals_per_s"], r0["queue_s_mean"]) == (800, 2.0, 10.0)
+    assert (r0["waiting_kv_s_little"], r0["waiting_s_little"], r0["running_s_little"]) == (6.0, 4.0, 3.0)
+    assert (r0["inflight_s_little"], r0["routed"], r0["computed_prompt_tokens_per_s"]) == (13.0, 800.0, 10000.0)
+    assert r0["computed_prompt_tokens_per_request"] == 5000.0 and res["ranks"]["1"]["queue_s_mean"] == 5.0
+    assert (a["arrivals"], a["arrivals_per_s"], a["waiting_kv_s_little"]) == (1200, 3.0, 5.0)
+    assert abs(a["waiting_s_little"] - 10 / 3) < 1e-12 and abs(a["queue_s_mean"] - 10000 / 1200) < 1e-12
+    assert abs(res["little_check"]["ratio"] - 1.0) < 1e-12 and abs(p["first_forward_to_first_token_s"] - 0.5) < 1e-12
+    assert abs(p["ttft_s_mean"] - 10600 / 1200) < 1e-12 and res["engine_gauges"]["requests_parked_kv_load_s_little"] == 5.0
+    s = res["store"]
+    assert (s["loads"], s["load_failures"], s["load_failure_share"], s["tokens_per_load"]) == (400, 20, 0.05, 40000.0)
+    assert (s["loaded_tokens_per_s"], s["save_cap"], s["saves_pending_avg_over_cap"]) == (40000.0, 16, 0.75)
+    src = res["prompt_sources"]
+    assert (src["gpu_share"], src["store_share"], src["computed_tokens"]) == (0.7, 0.25, 5000000.0)
+    assert src["prefill_batch_tokens_sum"] == 5000000.0 and src["computed_tokens_per_request"] == 5000000 / 1200
+    assert (res["share_cache"]["placed"], res["share_cache"]["stale_share"]) == (1200.0, 0.25)
+    w = EL.atom_ttft_parts(EL.read_aiperf_server_metrics(str(ATOM_STORE_M), phase="warmup"))
+    assert (w["seconds"], w["ranks"]["all"]["arrivals_per_s"], w["parts"]["queue_s_mean"], w["ttft"]) == (100.0, 1.0, 1.0, None)
+    with open(ATOM_STORE_LOG) as fh:
+        c = EL.atom_store_log_counts(fh)
+    assert (c["lease_expired_before_data_transfer_completed"], c["batchget_failed"], c["load_failed_fallback_to_prefill"],
+            c["load_failed_get_failed"], c["abandoned_save_lines"], c["abandoned_saves"], c["engram_mlock_refused"],
+            c["engram_page_locked"]) == (2, 2, 2, 1, 2, 6, 1, 1)
+    assert (c["transfer_fail"], c["slots_quarantined_lines"], c["store_tainted_lines"]) == (1, 1, 2)
+
+
+def test_batch_log_ttft_parts_engine_atom() -> None:
+    """batch_log.py ttft-parts --engine atom: the metrics-only TTFT parts, with the log's Store failure lines, and the
+    warm-up phase; a TokenSpeed ttft-parts still needs --aiperf-dir."""
+    text = run("batch_log.py", "ttft-parts", "--engine", "atom", "--server-metrics", str(ATOM_STORE_M), str(ATOM_STORE_LOG))
+    assert "| 8.833 (" in text and "| 8.333 (" in text and "| 5.000 | 3.333 | 0.500 |" in text
+    assert "| 0 | 800 (2.000) | 800 | 10.000 | 12.00 (6.00) | 8.00 (4.00) | 6.00 (3.00) | 26.00 | 100,000 |" in text
+    assert "saves pending avg / cap 12.0 / 16" in text and "stale hints corrected 300 (share 0.2500)" in text
+    assert "lease_expired_before_data_transfer_completed 2" in text and "abandoned_saves 6" in text
+    assert "transfer_fail 1, slots_quarantined_lines 1, store_tainted_lines 2" in text
+    js = json.loads(run("batch_log.py", "ttft-parts", "--engine", "atom", "--phase", "warmup", "--server-metrics",
+                        str(ATOM_STORE_M), "--json"))
+    assert js["phase"] == "warmup" and js["seconds"] == 100.0 and js["log_counts"] is None
+    bad = subprocess.run([sys.executable, "batch_log.py", "ttft-parts", str(ATOM_STORE_LOG)], cwd=HERE,
+                         capture_output=True, text=True)
+    assert bad.returncode == 2 and "--aiperf-dir" in bad.stderr

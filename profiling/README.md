@@ -188,7 +188,7 @@ profiling/
   `--pgid` of its `server.json` `process_group`, while it serves. `serving/manage_server.py`'s host-memory record
   (`gpu_numa_nodes`, each node's meminfo) is taken before the start and judges memory; this reads where the
   running processes' CPUs and pages are.
-- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--rank-parents] [--gpu-map GPUS_JSON] [--json]`
+- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--rank-parents] [--gpu-map GPUS_JSON] [--threads N] [--json]`
   — reads the `host-cpu.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_HOST_CPU_EVERY_S=N` (its sampler is
   `numa_placement.py host-sample`, started by gpu-job.sh, not by hand), in either format: format 2
   (`FORMAT_RULE`: each process's full argv, each job thread's name and each affinity list written once in a table
@@ -215,6 +215,7 @@ profiling/
   change recorded a process's command line once, at first sight, so vLLM's ranks, which rename themselves after
   spawning, kept their spawn line and match no regex. The sampler now reads a process's command line again when
   its comm changes.
+  `--threads N` adds the job's threads by CPU seconds over the window (`THREADS_RULE`): the top N threads with their process and thread name, and the top N (process, thread name) pairs summed over their threads with the busiest one's cores, so a serial stage (one thread near 1.0 core, e.g. a Mooncake TCP transport's one `mc-tcp-io-0` I/O thread a rank) shows apart from its process (test `test_host_window_threads`).
 - `hip_flag_defaults.py LIB FLAG [FLAG...] [--json]` — the default a HIP runtime starts from for an environment
   flag that is unset (for example `HIP_FORCE_DEV_KERNARG`, `GPU_MAX_HW_QUEUES`), read from the `libamdhip64` shared
   library itself: ROCm's CLR (`rocclr/utils/flags.hpp`, `flags.cpp`) defines each flag as a global initialized to
