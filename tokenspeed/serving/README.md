@@ -52,7 +52,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   forward, rows and context a decode forward, and with `ATOM_ENABLE_METRICS_DEVICE_TIMER=1` (`RECIPE_DEVICE_TIMER=on`)
   every real forward and its device time (`atom:gpu_forward_seconds`), so decode-only, mixed and prompt-only forwards
   exactly (bounds without); speculative steps against rows and the acceptance. Not in ATOM's records: device time by
-  forward kind (pooled in one histogram) and dummy forwards (the lines count them, the histograms do not). Tests
+  forward kind (pooled in one histogram) and dummy forwards (the lines count them, the histograms do not). With a KV
+  offload store (the rule's ATOM_OFFLOAD_RULE part, in `global`): the store's loads, saves, tokens and load failures
+  (`atom:lmcache_*` counters), loads and saves in flight and requests parked on a KV load (gauges), and the
+  prefix-cache hit split into HBM and store (`atom:prefix_cache_offload_tokens` of `atom:prefix_cache_cached_tokens`).
+  Tests
   `test_engine_logs.py` `test_atom_*` on `fixtures/engine-logs/atom-dp2-status-*.log` and
   `aiperf-server-metrics-atom-dp2.json`, written from ATOM 55f811b4's formats (README there).
 

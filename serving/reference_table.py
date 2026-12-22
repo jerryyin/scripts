@@ -87,8 +87,8 @@ any other path is refused. --equivalent-tokenspeed-additions / --equivalent-amd-
 accept paths B adds (a new serving configuration and its test): no file of A other than documentation is modified,
 deleted or renamed, so nothing a repetition at A ran has changed.
 
---engine-point lets --position read a reference engine's run (the toolkit's serving/manage_server.py serving SGLang or
-vLLM by an InferenceX recipe): a repetition whose aggregate's framework is sglang or vllm (ENGINE_POINT_FRAMEWORKS) and
+--engine-point lets --position read a reference engine's run (the toolkit's serving/manage_server.py serving ATOM, SGLang
+or vLLM by an InferenceX recipe): a repetition whose aggregate's framework is atom, sglang or vllm (ENGINE_POINT_FRAMEWORKS) and
 whose run.json has no tokenspeed_source_check is not refused for that check (a present check that is not "ok" still is),
 and each repetition records its "framework" and, from the aggregate's server_metrics, "requests" (completed in the
 profile) and "server_gpu_cache_hit_rate". positioning.json's "repetition_ratios" and a positioning.md section list
@@ -311,7 +311,7 @@ POSITION_METRICS = [
 # Repetitions pool only at the same code: the commits of source_commits are part of the key.
 GROUP_KEY = ["config", "gpus", "conc", "tokenspeed_commit", "amd_tracking_commit"]
 # --engine-point: the InferenceX aggregate frameworks of the reference engines the toolkit's serving/ serves
-ENGINE_POINT_FRAMEWORKS = ("sglang", "vllm")
+ENGINE_POINT_FRAMEWORKS = ("atom", "sglang", "vllm")
 # --engine-point's ratios beyond POSITION_METRICS (key, label, digits), from the aggregate's server_metrics as InferenceX
 # publishes them (infx/results/agentic/server_metrics.py: total_requests_completed, server_gpu_cache_hit_rate)
 ENGINE_POINT_METRICS = [
@@ -1983,7 +1983,7 @@ def main(argv: list[str] | None = None) -> int:
                           "one per repetition")
     pos.add_argument("--engine-point", action="store_true",
                      help="the --point directories may hold a reference engine's run (InferenceX aggregate framework "
-                          "sglang or vllm, served by the toolkit's serving/manage_server.py; its run.json has no "
+                          "atom, sglang or vllm, served by the toolkit's serving/manage_server.py; its run.json has no "
                           "tokenspeed_source_check, which then is no reason), and every repetition, admissible or not, "
                           "is listed beside the published rows at its GPU count and concurrency with run / row ratios "
                           "(repetition_ratios); the summary and verdicts are unchanged")

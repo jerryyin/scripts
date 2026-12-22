@@ -848,7 +848,12 @@ ATOM_STEP_MAKEUP_RULE = (
     "and mixed P + D - F exactly; without it F lies in [max(P, D), P + D] and decode-only in [max(D - P, 0), D]. The "
     "device time is pooled over every kind (no per-kind split in the histogram). atom:mtp_decode_steps (summed over "
     "ranks and accepted_tokens) counts speculative verifications, one per decode row a forward, against the summed "
-    "decode rows; acceptance = 1 + atom:mtp_accepted_tokens / those steps.")
+    "decode rows; acceptance = 1 + atom:mtp_accepted_tokens / those steps. ATOM_OFFLOAD_RULE (global): the KV offload "
+    "store's traffic over the window from the atom:lmcache_* counters (load and save operations, tokens, load failures) "
+    "and gauges (loads and saves in flight, requests parked on a KV load: summed over series, the window's mean and "
+    "the sum of each series' largest sample, a bound on the largest total when several series); the prefix-cache hit "
+    "atom:prefix_cache_cached_tokens / prefix_cache_full_tokens, of which atom:prefix_cache_offload_tokens came from "
+    "the store (the scheduler counts offload = cached - HBM cached) and the rest from HBM.")
 
 
 def _atom_series(norm, name):
@@ -955,10 +960,29 @@ def atom_step_makeup(norm, seconds=None):
     glob = {}
     for name, key in (("atom:prompt_tokens", "prompt_tokens_finished"), ("atom:generation_tokens", "generation_tokens_finished"),
                       ("atom:requests_finished", "requests_finished"), ("atom:prefix_cache_cached_tokens", "prefix_cached_tokens"),
-                      ("atom:prefix_cache_full_tokens", "prefix_full_tokens"), ("atom:preemptions", "preemptions")):
+                      ("atom:prefix_cache_full_tokens", "prefix_full_tokens"), ("atom:preemptions", "preemptions"),
+                      ("atom:prefix_cache_offload_tokens", "prefix_offload_tokens"),
+                      ("atom:lmcache_load_requests", "offload_load_requests"),
+                      ("atom:lmcache_loaded_tokens", "offload_loaded_tokens"),
+                      ("atom:lmcache_load_failures", "offload_load_failures"),
+                      ("atom:lmcache_save_requests", "offload_save_requests"),
+                      ("atom:lmcache_saved_tokens", "offload_saved_tokens")):
         ss = _atom_series(norm, name)
         if ss:
             glob[key] = sum(s["stats"].get("total") or 0 for s in ss)
+    full = glob.get("prefix_full_tokens")
+    if full:  # ATOM_OFFLOAD_RULE: cached tokens include the offload store's (scheduler: offload = cached - HBM cached)
+        glob["prefix_hit"] = (glob.get("prefix_cached_tokens") or 0) / full
+        if "prefix_offload_tokens" in glob:
+            glob["prefix_hit_offload"] = glob["prefix_offload_tokens"] / full
+            glob["prefix_hit_hbm"] = ((glob.get("prefix_cached_tokens") or 0) - glob["prefix_offload_tokens"]) / full
+    for name, key in (("atom:lmcache_loads_pending", "offload_loads_pending"),
+                      ("atom:lmcache_saves_pending", "offload_saves_pending"),
+                      ("atom:requests_parked_kv_load", "requests_parked_kv_load")):
+        ss = _atom_series(norm, name)
+        if ss:  # gauges, summed over series: the window's mean and the sum of the series' largest samples (a bound)
+            glob[key] = {"avg": sum(s["stats"].get("avg") or 0 for s in ss),
+                         "max": sum(s["stats"].get("max") or 0 for s in ss)}
     return {"engine": "atom", "rule": ATOM_STEP_MAKEUP_RULE, "source": norm.get("source"), "path": norm.get("path"),
             "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"), "seconds": seconds,
             "ranks": out, "spec": spec, "global": glob,

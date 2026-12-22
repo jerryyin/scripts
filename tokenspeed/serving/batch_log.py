@@ -161,7 +161,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            forwards carrying prompt tokens and decode rows, prompt tokens a prompt forward, decode rows and context a
            decode forward, and with ATOM_ENABLE_METRICS_DEVICE_TIMER=1 (the toolkit recipe's RECIPE_DEVICE_TIMER=on)
            every real forward and its device time, so decode-only, mixed and prompt-only forwards exactly (bounds
-           without); the speculative steps and acceptance.
+           without); the speculative steps and acceptance; the KV offload store's loads, saves, failures and
+           in-flight operations, and the prefix-cache hit split into HBM and store (ATOM_OFFLOAD_RULE).
            --chunk-positions CAP adds the computed prefill chunks' positions in their requests (CHUNK_POSITIONS_RULE:
            finished-request lines split at the per-request cap; token-weighted start percentiles, the mean
            position of a computed token, chunk sizes): the position sweep of a prefill indexer bench.
@@ -5944,6 +5945,18 @@ def render_atom_step_makeup(res, name=""):
     out.append(f"speculative: decode steps {f(sp['decode_steps'], 0)}, accepted tokens {f(sp['accepted_tokens'], 0)}, "
                f"acceptance length {f(sp['acceptance_length'], 4)}, decode steps a decode row "
                f"{f(sp.get('decode_steps_per_decode_row'), 4)}")
+    g = res.get("global") or {}
+    if g:
+        gv = lambda k, d=0: f(g.get(k), d) if not isinstance(g.get(k), dict) else (  # noqa: E731
+            f"mean {f(g[k].get('avg'), 1)}, max {f(g[k].get('max'), 0)}")
+        out.append(f"prefix cache: hit {gv('prefix_hit', 4)} (HBM {gv('prefix_hit_hbm', 4)}, offload store "
+                   f"{gv('prefix_hit_offload', 4)}); cached tokens {gv('prefix_cached_tokens')} of {gv('prefix_full_tokens')}, "
+                   f"from the store {gv('prefix_offload_tokens')}; preemptions {gv('preemptions')}")
+        if any(k.startswith("offload_") for k in g):
+            out.append(f"offload store: loads {gv('offload_load_requests')} ({gv('offload_loaded_tokens')} tokens, failures "
+                       f"{gv('offload_load_failures')}), saves {gv('offload_save_requests')} ({gv('offload_saved_tokens')} "
+                       f"tokens); in flight: loads {gv('offload_loads_pending')}, saves {gv('offload_saves_pending')}; "
+                       f"requests parked on a KV load {gv('requests_parked_kv_load')}")
     out += [f"not in ATOM's records: {k}: {v}" for k, v in res["missing"].items()]
     return "\n".join(out)
 

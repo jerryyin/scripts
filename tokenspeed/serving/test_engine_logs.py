@@ -396,6 +396,12 @@ def test_atom_step_makeup_with_and_without_device_timer() -> None:
     speculative steps equal the decode rows; without the timer the forwards are bounds; a counter exported as
     family_total reads the same."""
     n = EL.read_aiperf_server_metrics(str(ATOM_M))
+    c = lambda t: {"type": "counter", "series": [{"labels": {}, "stats": {"total": t}}]}  # noqa: E731
+    g = lambda a, m: {"type": "gauge", "series": [{"labels": {}, "stats": {"avg": a, "max": m}}]}  # noqa: E731
+    n["metrics"].update({"atom:prefix_cache_offload_tokens": c(6e6), "atom:lmcache_load_requests": c(300.0),
+                         "atom:lmcache_loaded_tokens": c(6.1e6), "atom:lmcache_load_failures": c(2.0),
+                         "atom:lmcache_save_requests": c(5000.0), "atom:lmcache_saved_tokens": c(6e7),
+                         "atom:lmcache_loads_pending": g(12.5, 40.0), "atom:requests_parked_kv_load": g(12.0, 41.0)})
     res = EL.atom_step_makeup(n)
     r0, a = res["ranks"]["0"], res["ranks"]["all"]
     assert res["seconds"] == 400.0 and res["endpoint"] == "http://127.0.0.1:40872/metrics"
@@ -410,6 +416,12 @@ def test_atom_step_makeup_with_and_without_device_timer() -> None:
     assert sp["decode_steps"] == 371100 and sp["decode_steps_per_decode_row"] == 1.0
     assert abs(sp["acceptance_length"] - (1 + 900000 / 371100)) < 1e-12
     assert res["global"]["prefix_cached_tokens"] == 66000000 and "real_forwards" not in res["missing"]
+    gl = res["global"]  # ATOM_OFFLOAD_RULE: the store's traffic, and its share of the prefix-cache hit
+    assert (gl["offload_load_requests"], gl["offload_loaded_tokens"], gl["offload_load_failures"]) == (300, 6100000, 2)
+    assert (gl["offload_save_requests"], gl["offload_saved_tokens"]) == (5000, 60000000)
+    assert gl["offload_loads_pending"] == {"avg": 12.5, "max": 40.0} and gl["requests_parked_kv_load"]["max"] == 41.0
+    assert abs(gl["prefix_hit"] - 66 / 70) < 1e-12 and abs(gl["prefix_hit_offload"] - 6 / 70) < 1e-12
+    assert abs(gl["prefix_hit_hbm"] - 60 / 70) < 1e-12
     n["metrics"].pop("atom:gpu_forward_seconds")
     n["metrics"]["atom:mtp_decode_steps_total"] = n["metrics"].pop("atom:mtp_decode_steps")
     res = EL.atom_step_makeup(n, seconds=100.0)

@@ -983,23 +983,25 @@ class PositionEndToEnd(unittest.TestCase):
             smoke = engine_point(root, 300, "vllm-smoke", "vllm", measured=299.5)
             other = engine_point(root, 3600, "other-full", "tokenspeed")
             dirty = engine_point(root, 3600, "sglang-dirty", "sglang", check={"status": "dirty"})
+            atom = engine_point(root, 3600, "atom-full", "atom")
             doc, md = self.position(root, [full], "--min-repetitions", "1")
             self.assertEqual(doc["repetitions"][0]["reasons"], ["tokenspeed_source_check None"])
             self.assertNotIn("repetition_ratios", doc)
             self.assertNotIn("engine_point_frameworks", doc["rule"])
             self.assertNotIn("framework", doc["repetitions"][0])
             self.assertNotIn("--engine-point", md)
-            doc, md = self.position(root, [full, smoke, other, dirty], "--min-repetitions", "1", "--engine-point")
-            self.assertEqual(doc["rule"]["engine_point_frameworks"], ["sglang", "vllm"])
+            doc, md = self.position(root, [full, smoke, other, dirty, atom], "--min-repetitions", "1", "--engine-point")
+            self.assertEqual(doc["rule"]["engine_point_frameworks"], ["atom", "sglang", "vllm"])
             reps = {r["point"]: r for r in doc["repetitions"]}
             self.assertEqual((reps["sglang-full"]["admissible"], reps["sglang-full"]["reasons"],
                               reps["sglang-full"]["framework"]), (True, [], "sglang"))
+            self.assertEqual((reps["atom-full"]["admissible"], reps["atom-full"]["framework"]), (True, "atom"))
             self.assertEqual(reps["vllm-smoke"]["reasons"], ["configured --benchmark-duration 300 s < 3600 s "
                                                              "(not the scenario's AgentX profile)"])
             self.assertEqual(reps["other-full"]["reasons"], ["tokenspeed_source_check None"])
             self.assertEqual(reps["sglang-dirty"]["reasons"], ["tokenspeed_source_check 'dirty'"])
             ratios = {x["point"]: x for x in doc["repetition_ratios"]}
-            self.assertEqual(sorted(ratios), ["other-full", "sglang-dirty", "sglang-full", "vllm-smoke"])
+            self.assertEqual(sorted(ratios), ["atom-full", "other-full", "sglang-dirty", "sglang-full", "vllm-smoke"])
             for name, x in ratios.items():
                 self.assertEqual((x["id"], x["admissible"], x["framework"]),
                                  (REF["id"], reps[name]["admissible"], reps[name]["framework"]))
