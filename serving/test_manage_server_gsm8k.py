@@ -279,5 +279,30 @@ class Gsm8kDatasetPinTest(unittest.TestCase):
                     self.assertEqual((repo / "refs" / "main").read_text(), OTHER)  # not rewritten
 
 
+
+@unittest.skipUnless(AMD and shutil.which("uv"), "set AMD_TRACKING_ROOT to an amd-tracking checkout; needs uv")
+class ClientVenvCheckTest(unittest.TestCase):
+    """CLIENT_VENV_CHECK_RULE (r1-data): the emitted job's freeze-equals-lock check as a subcommand, on a venv uv makes
+    offline (no packages, so its freeze is empty)"""
+
+    def test_equal_and_differing_locks(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            subprocess.run(["uv", "venv", "-q", str(tmp / "venv")], check=True, capture_output=True)
+            (tmp / "empty.lock").write_text("")
+            (tmp / "one.lock").write_text("evalscope==1.11.1\n")
+            run = lambda lock: subprocess.run(
+                [sys.executable, str(HERE / "manage_server.py"), "client-venv-check", "--venv", str(tmp / "venv"),
+                 "--lock", str(tmp / lock)], text=True, capture_output=True)
+            done = run("empty.lock")
+            self.assertEqual((done.returncode, done.stdout), (0, "client venv freeze equals the lock\n"), done.stderr)
+            done = run("one.lock")
+            self.assertEqual((done.returncode, done.stdout), (4, "client venv differs from the lock\n"))
+            self.assertIn("-evalscope==1.11.1", done.stderr.splitlines())
+        # the job template keeps its own check
+        self.assertIn('frozen() { diff <(NO_COLOR=1 uv_ pip freeze --python "$VENV/bin/python" 2>/dev/null | sort) '
+                      '<(sort "$LOCK") >/dev/null; }', (HERE / "manage_server.py").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

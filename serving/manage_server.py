@@ -643,6 +643,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     gsm8k_pin.add_argument("--config", default=None, help="its configuration (default GSM8K_DATASET_CONFIG, main)")
     gsm8k_pin.add_argument("--revision", required=True, help="the dataset's full 40-hex commit")
     gsm8k_pin.add_argument("--output", type=Path, required=True)
+    venv_check = subparsers.add_parser(
+        "client-venv-check",
+        help="the emitted job's client venv check alone: exit 0 when VENV's pip freeze equals LOCK (sorted), else "
+             "the differing lines and exit 4 (CLIENT_VENV_CHECK_RULE)",
+    )
+    venv_check.add_argument("--venv", type=Path, required=True, help="the client venv (its bin/python)")
+    venv_check.add_argument("--lock", type=Path, required=True, help="the lock file (pip freeze lines)")
     args = parser.parse_args(argv)
     if args.command == "run" and args.fast_warmup_measure:
         measured = {step["name"] for step in args.steps if step["measure"]}
@@ -4156,6 +4163,28 @@ def gsm8k_command(
         [*out[:at], "HF_HUB_OFFLINE=1", *out[at:], "--work-dir", q(str(work_dir))])
 
 
+# CLIENT_VENV_CHECK_RULE: `client-venv-check --venv V --lock L` is the emitted job's frozen() check run alone (its
+# job template keeps its own copy, byte for byte): uv (python3's uv module when it has one, else the uv on PATH)
+# `pip freeze --python V/bin/python`, sorted, against L sorted; equal or not, with the differing lines. A worker that
+# checks a venv outside a job had to cut the line out of the template and eval it (dsv41-mi355-dep8-feature-ablation
+# r1-data).
+def client_venv_check(venv: Path, lock: Path) -> tuple[bool, list[str]]:
+    """(freeze equals lock, the unified diff's lines, lock "-" and freeze "+", when not) (CLIENT_VENV_CHECK_RULE)"""
+    import difflib
+    uv = ["python3", "-m", "uv"]
+    if subprocess.run([*uv, "--version"], capture_output=True).returncode != 0:
+        uv = ["uv"]
+    try:
+        frozen = subprocess.run([*uv, "pip", "freeze", "--python", str(venv / "bin" / "python")], capture_output=True,
+                                text=True, env={**os.environ, "NO_COLOR": "1"}).stdout
+    except OSError:
+        frozen = ""
+    have, want = sorted(frozen.splitlines()), sorted(lock.read_text().splitlines())
+    if have == want:
+        return True, []
+    return False, list(difflib.unified_diff(want, have, "lock", "freeze", lineterm="", n=0))
+
+
 # EvalScope 1.11.1's gsm8k adapter (evalscope/benchmarks/gsm8k/gsm8k_adapter.py): subset_list ["main"], eval_split
 # "test", train_split "train" (its default 4 few-shot examples); the splits gsm8k_dataset_pin fills.
 GSM8K_DATASET_CONFIG = "main"
@@ -5012,6 +5041,12 @@ def main() -> None:
             print(f"gsm8k-dataset-pin: {error}", file=sys.stderr)
             raise SystemExit(4) from None
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    elif args.command == "client-venv-check":
+        same, lines = client_venv_check(args.venv, args.lock)
+        for line in lines:
+            print(line, file=sys.stderr)
+        print("client venv freeze equals the lock" if same else "client venv differs from the lock")
+        raise SystemExit(0 if same else 4)
     elif args.command == "infx-acceptance":
         result = infx_acceptance(args.result_dir.resolve(), args.inferencex.resolve(), args.engine)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
