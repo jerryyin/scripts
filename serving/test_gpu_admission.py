@@ -300,6 +300,17 @@ class GpuAdmissionTest(unittest.TestCase):
         # a quiet time that cannot end before the give-up time is not reached either
         self.assertEqual(self.quiet_wait(lambda t: {}, give_up_after=60)["status"], "deadline")
 
+    def test_quiet_wait_hands_every_observation_to_on_sample(self) -> None:
+        """r1-ct-quiet2: a caller that logs each sample's visitors gets every observation, quiet ones too, before
+        the wait judges it; the verdict is the one without on_sample"""
+        tenant = {1: [{"pid": 4242, "name": "python3"}]}
+        owners_at = lambda t: tenant if t < 30 else {}
+        samples = []
+        verdict = self.quiet_wait(owners_at, on_sample=lambda now, obs: samples.append((now - 1_000_000.0, obs)))
+        self.assertEqual(verdict, self.quiet_wait(owners_at))
+        self.assertEqual([t for t, _ in samples], [3.0 * i for i in range(50)])  # 0 .. 147 s, every 3 s
+        self.assertEqual([obs["owners"] for _, obs in samples[:11]], [tenant] * 10 + [{}])
+
     def test_quiet_wait_stops_at_the_first_foreign_sighting_when_asked(self) -> None:
         tenant = {1: [{"pid": 8, "name": "x"}]}
         verdict = self.quiet_wait(lambda t: tenant if t >= 6 else {}, stop_on_foreign=True)

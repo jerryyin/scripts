@@ -367,6 +367,7 @@ def wait_quiet(
     log: Callable[[str], None] | None = None,
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    on_sample: Callable[[float, dict[str, object]], None] | None = None,
 ) -> dict[str, object]:
     """Wait until ``gpu_ids`` have shown no foreign process for ``quiet_seconds`` (QUIET_RULE).
 
@@ -374,7 +375,10 @@ def wait_quiet(
     "quiet", "foreign" (only with ``stop_on_foreign``: at the first sighting) or "deadline";
     ``foreign_seen`` lists each distinct set of foreign owners in order (``owners`` as
     summarize_owners renders them, ``pids``), ``foreign_pids`` all of their PIDs. A "quiet"
-    verdict may follow foreign sightings; ``foreign_seen`` says so.
+    verdict may follow foreign sightings; ``foreign_seen`` says so. ``on_sample(now, observation)``, when
+    given, is called with every observe_gpu_set observation, before it is judged, so a caller that logs each
+    sample's visitors (the campaign tools' quiet_wait.py, which repeated this loop for that, r1-ct-quiet2)
+    can use this wait; without it the wait is as before.
     """
     if quiet_seconds < 0 or poll_seconds <= 0:
         raise ValueError("quiet_seconds must be non-negative and poll_seconds positive")
@@ -412,6 +416,8 @@ def wait_quiet(
             ignore_owner_max_vram_bytes=ignore_owner_max_vram_bytes,
             own_pgids=own_pgids,
         )
+        if on_sample is not None:
+            on_sample(now, observation)
         if observation["owners"]:
             quiet_since = now
             owners = summarize_owners(observation)
