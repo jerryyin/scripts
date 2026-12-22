@@ -1,6 +1,6 @@
 """vLLM's per-step record for a served hour: one line per engine step with its wall-clock start and end, its GPU
-time and its prompt and decode work, and one line per prefill-delayer decision change, printed by the engine's own
-processes. The toolkit's vLLM recipes put this directory first on the engine's PYTHONPATH with VLLM_STEP_RECORD=1
+time and its prompt and decode work, and one line per prefill-delayer or prefill-hold decision change, printed by the
+engine's own processes. The toolkit's vLLM recipes put this directory first on the engine's PYTHONPATH with VLLM_STEP_RECORD=1
 (serving/recipes/deepseek-v4.1-flash/vllm-dspark5-common.sh, RECIPE_STEP_RECORD=on), together with vLLM's
 --enable-logging-iteration-details; read by tokenspeed/serving/batch_log.py vllm-steps.
 
@@ -9,7 +9,7 @@ Why a hook: --enable-logging-iteration-details makes the output worker time ever
 only vLLM's Python frontend prints them (vllm/v1/metrics/loggers.py LoggingStatLogger._log_iteration); the Rust
 frontend the recipes serve (VLLM_USE_RUST_FRONTEND=1, vllm-rs) prints only its 10 s stats lines (src/llm/src/
 log_stats.rs) and drops the records. This hook prints them where they are made, and adds what the records lack: a
-wall-clock time for each step (from one GPU anchor event per worker) and the delayer's decisions.
+wall-clock time for each step (from one GPU anchor event per worker) and the delayer's or the hold's decisions.
 
 Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most every FLUSH_S seconds):
   vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R
@@ -24,7 +24,19 @@ Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most e
   vllm-delayer dp=D t=T step=K reason=R fire=0|1 prev=Q run=N prefillable=P pending=X decodes=Y queue_hot=H partial=Z
     each decision of vLLM's PrefillDelayer (vllm/v1/core/sched/prefill_delayer.py decide) whose reason differs from
     the previous one, and every FIRE with prefillable ranks (a release); K counts this engine's decisions, N is how
-    many consecutive decisions had reason Q, P..Z the DP-summed state the decision read.
+    many consecutive decisions had reason Q, P..Z the DP-summed state the decision read. (The prefill delayer, vLLM
+    #65655, is in the deepseek-v41-flash-8a13616 image; vLLM main's images have the hold below instead.)
+  vllm-hold dp=D t=T step=K reason=R hold=0|1 prev=Q run=N held_s=H work=W x=X x_max=M queued=U decodes=Y t_dec_ms=TD
+            f_ms=F a_ms_ktok=A b_ms_ktok=B
+    each decision of vLLM's cross-DP prefill hold (vllm/v1/core/sched/dp_prefill_hold.py PrefillHoldPolicy.update,
+    vLLM #66927, --enable-prefill-hold; e.g. the nightly-124544149 image) whose reason differs from the previous one:
+    R wait or idle holds every rank's prefill, any other reason (cost, deadline, cold, no_decode, no_local_decode,
+    blocked, nothing, invalid) releases; K counts this policy's decisions, N how many consecutive ones had reason Q,
+    H how long the hold had lasted before this decision (s; -1 when none), W the ranks with prefill to run, X and M the
+    prefill tokens all ranks and the busiest rank would run if released, U the requests with prefill that could run,
+    Y the running decodes (DP sums of the ranks' rows), TD the policy's pure-decode step estimate and F, A, B its fitted
+    mixed-step overhead (F + A * M/1000 + B * X/1000 ms). Every rank runs the same policy on the same rows, so only
+    DP rank 0 (the policy's log_stats rank) prints.
 
 Cost per step: the worker reads one more event interval (both events complete) and formats one line; a line batch is
 one os.write. The anchor costs two torch.cuda.synchronize() calls once per worker, at its first timed step. Lines are
@@ -40,6 +52,9 @@ STEP_LINE = ("vllm-step dp={dp} i={i} start={start:.6f} end={end:.6f} gpu_ms={gp
 ANCHOR_LINE = "vllm-step-anchor dp={dp} wall={wall:.6f} sync_us={sync_us:.0f} pid={pid}"
 DELAYER_LINE = ("vllm-delayer dp={dp} t={t:.6f} step={step} reason={reason} fire={fire} prev={prev} run={run} "
                 "prefillable={prefillable} pending={pending} decodes={decodes} queue_hot={queue_hot} partial={partial}")
+HOLD_LINE = ("vllm-hold dp={dp} t={t:.6f} step={step} reason={reason} hold={hold} prev={prev} run={run} "
+             "held_s={held_s:.6f} work={work:.0f} x={x:.0f} x_max={x_max:.0f} queued={queued:.0f} decodes={decodes:.0f} "
+             "t_dec_ms={t_dec_ms:.3f} f_ms={f_ms:.3f} a_ms_ktok={a_ms_ktok:.3f} b_ms_ktok={b_ms_ktok:.3f}")
 FLUSH_S = 1.0
 REANCHOR_MS = 30000.0
 MAX_BUFFER = 4096
@@ -47,6 +62,7 @@ MAX_BUFFER = 4096
 TARGETS = {
     "vllm.v1.worker.iteration_timing": ("IterationTimer", "_TimedIteration"),
     "vllm.v1.core.sched.prefill_delayer": ("PrefillDelayer",),
+    "vllm.v1.core.sched.dp_prefill_hold": ("PrefillHoldPolicy",),
 }
 
 
@@ -144,6 +160,40 @@ def patch_prefill_delayer(mod, wall=time.time, dp_rank=None):
     mod.PrefillDelayer.decide = decide
 
 
+def patch_prefill_hold(mod, wall=time.time):
+    """Print each change of the cross-DP prefill hold's decision (DP rank 0's policy; every rank decides alike)."""
+    if not hasattr(mod, "PrefillHoldPolicy"):
+        raise ImportError(f"VLLM_STEP_RECORD=1: {mod.__name__} has no PrefillHoldPolicy")
+    update0 = mod.PrefillHoldPolicy.update
+
+    def update(self, rows):
+        held = getattr(self, "_held", None)
+        reason = update0(self, rows)
+        if not getattr(self, "log_stats", False):
+            return reason
+        k = getattr(self, "_srec_step", 0) + 1
+        prev, run = getattr(self, "_srec_prev", None), getattr(self, "_srec_run", 0)
+        if reason != prev:
+            try:
+                cols = list(zip(*rows)) if rows else [()] * 7
+                work, x, decodes, queued = (sum(cols[i]) for i in (3, 4, 5, 6))
+                x_max = max(cols[4], default=0.0)
+            except (TypeError, IndexError, ValueError):  # an invalid row set: the policy said so too
+                work = x = x_max = queued = decodes = -1.0
+            cost = getattr(self, "_cost", None)
+            OUT.put(HOLD_LINE.format(dp=0, t=wall(), step=k, reason=reason, hold=int(bool(self.hold)), prev=prev,
+                                     run=run, held_s=-1.0 if held is None else held, work=work, x=x, x_max=x_max,
+                                     queued=queued, decodes=decodes,
+                                     t_dec_ms=(getattr(self, "_t_dec", None) or 0.0) * 1e3,
+                                     f_ms=getattr(cost, "f", -1.0), a_ms_ktok=getattr(cost, "a", -1.0),
+                                     b_ms_ktok=getattr(cost, "b", -1.0)))
+            run = 0
+        self._srec_step, self._srec_prev, self._srec_run = k, reason, run + 1
+        return reason
+
+    mod.PrefillHoldPolicy.update = update
+
+
 def patch_engine_core(mod):
     """Give each DP engine core's delayer its rank (DPEngineCoreProc.dp_rank)."""
     cls = getattr(mod, "DPEngineCoreProc", None)
@@ -162,6 +212,7 @@ def patch_engine_core(mod):
 PATCHES = {
     "vllm.v1.worker.iteration_timing": patch_iteration_timing,
     "vllm.v1.core.sched.prefill_delayer": patch_prefill_delayer,
+    "vllm.v1.core.sched.dp_prefill_hold": patch_prefill_hold,
     "vllm.v1.engine.core": patch_engine_core,
 }
 
