@@ -2031,9 +2031,20 @@ VLLM_CAPACITY_RULE = (
 )
 
 
+ATOM_CAPACITY_RULE = (
+    "ATOM (toolkit port addition): a log without TokenSpeed's Cache profile lines and without vLLM's lines takes each "
+    "'Memory budget: ... block_bytes=B, num_kvcache_blocks=N' line (ATOM model_runner.py, one a DP rank's "
+    "ModelRunner once it sizes its KV cache, after the KV connector's buffers are reserved) as a rank's KV pool, N x B "
+    "bytes in GiB, and N x S tokens as its token capacity, S the block_size of the 'Concurrent capacity vs context "
+    "length (... block_size=S, ... pool_blocks=N)' line of the same N (atom_kv_pools; ATOM 55f811b4 of "
+    "rocm/atom-dev:nightly_202612050750); the keys are absent when the log has no such line"
+)
+
+
 def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
     """KV token capacity per rank and in total, KV cache GB and load-time free memory, from server logs; for vLLM
-    (no Cache profile line) its KV cache size and available KV memory lines (VLLM_CAPACITY_RULE)."""
+    (no Cache profile line) its KV cache size and available KV memory lines (VLLM_CAPACITY_RULE); for ATOM its
+    Memory budget lines (ATOM_CAPACITY_RULE)."""
     import re
 
     profile = re.compile(
@@ -2044,8 +2055,12 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
     end = re.compile(r"Load weight end\..*avail mem=([0-9.]+) GB")
     vllm_tokens = re.compile(r"(?:\((\S+) pid=\d+\).*)?GPU KV cache size: ([0-9,]+) tokens")
     vllm_memory = re.compile(r"(?:\((\S+) pid=\d+\).*)?Available KV cache memory: ([0-9.]+) GiB")
+    atom_budget = re.compile(r"Memory budget: .*\bblock_bytes=(\d+), num_kvcache_blocks=(\d+)")
+    atom_blocks = re.compile(r"Concurrent capacity vs context length \(.*\bblock_size=(\d+),.*\bpool_blocks=(\d+)\)")
     tokens: list[dict] = []
     memory: list[dict] = []
+    atom_pools: list[dict] = []
+    atom_block_size: dict[int, int] = {}
     out: dict = {
         "logs": [],
         "cache_profiles": [],
@@ -2080,6 +2095,10 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
                 tokens.append({"tokens": int(m[2].replace(",", "")), "rank": m[1], "log": log.name})
             elif m := vllm_memory.search(line):
                 memory.append({"gib": float(m[2]), "rank": m[1], "log": log.name})
+            elif m := atom_budget.search(line):
+                atom_pools.append({"blocks": int(m[2]), "block_bytes": int(m[1]), "log": log.name})
+            elif m := atom_blocks.search(line):
+                atom_block_size.setdefault(int(m[2]), int(m[1]))
     per_rank = [p["token_capacity"] for p in out["cache_profiles"]]
     out["token_capacity_per_rank"] = per_rank
     out["kv_pool_gib_per_rank"] = [
@@ -2091,6 +2110,16 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
         out["kv_pool_gib_per_rank"] = [entry["gib"] for entry in memory]
         out["vllm_kv_cache_tokens"], out["vllm_available_kv_gib"] = tokens, memory
         out["vllm_capacity_rule"] = VLLM_CAPACITY_RULE
+    elif not out["cache_profiles"] and atom_pools:  # ATOM (ATOM_CAPACITY_RULE)
+        for pool in atom_pools:
+            pool["gib"] = round(pool["blocks"] * pool["block_bytes"] / 2**30, 3)
+            size = atom_block_size.get(pool["blocks"])
+            pool["block_size"], pool["tokens"] = size, (pool["blocks"] * size if size else None)
+        out["atom_kv_pools"] = atom_pools
+        out["kv_pool_gib_per_rank"] = [pool["gib"] for pool in atom_pools]
+        per_rank = [pool["tokens"] for pool in atom_pools if pool["tokens"] is not None]
+        out["token_capacity_per_rank"] = per_rank
+        out["atom_capacity_rule"] = ATOM_CAPACITY_RULE
     out["kv_pool_gib_min_rank"] = kv_pool_gib(out)
     out["ranks"] = len(per_rank)
     out["total_rule"] = CAPACITY_TOTAL_RULE
@@ -3205,10 +3234,12 @@ KV_SERVED_ENV_RULE = (
 
 def kv_pool_gib(capacity: dict) -> float | None:
     """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its
-    'Available KV cache memory' lines, VLLM_CAPACITY_RULE)."""
+    'Available KV cache memory' lines, VLLM_CAPACITY_RULE; for ATOM, its Memory budget lines, ATOM_CAPACITY_RULE)."""
     pools = [p["parents"] * p["parent_bytes"] for p in capacity.get("cache_profiles") or []]
     if not pools and capacity.get("vllm_available_kv_gib"):
         return round(min(float(entry["gib"]) for entry in capacity["vllm_available_kv_gib"]), 3)
+    if not pools and capacity.get("atom_kv_pools"):  # ATOM_CAPACITY_RULE
+        return round(min(p["blocks"] * p["block_bytes"] for p in capacity["atom_kv_pools"]) / 2**30, 3)
     return round(min(pools) / 2**30, 3) if pools else None
 
 
@@ -3660,7 +3691,16 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
 JOB_CONFIG_HEADER = "# config: "  # manage_server.py JOB's header: "# config: <path> sha256 <hex>"
 
 
-def point_layout_source(point: Path) -> tuple[str | None, str | None]:
+def _emit_records(point: Path, emit: Path | None = None) -> list[Path]:
+    """The emit records a point's layout and recipe are read from: ``emit`` alone when given (rejudge --emit, a run
+    directory whose emit record lies outside it), else the point's *.emit.json, then emit.json."""
+    if emit is not None:
+        return [Path(emit)]
+    point = Path(point)
+    return sorted(point.glob("*.emit.json")) + [point / "emit.json"]
+
+
+def point_layout_source(point: Path, emit: Path | None = None) -> tuple[str | None, str | None]:
     """(layout, source) of a kept point: the kv-capacity layout key is the stem of the serving configuration
     its emitted job names (a kv-capacity table names a configuration's layout by that stem). Sources, first
     found: the emit record's "config" (*.emit.json, then emit.json; manage_server.py run --emit-job's stdout
@@ -3668,16 +3708,17 @@ def point_layout_source(point: Path) -> tuple[str | None, str | None]:
     then a file named job). source is "<file name>" or "<file name> # config: header"; (None, None) when the
     point holds no such record."""
     point = Path(point)
-    records = sorted(point.glob("*.emit.json")) + [point / "emit.json"]
-    for emit in records:
-        if not emit.is_file():
+    for record in _emit_records(point, emit):
+        if not record.is_file():
             continue
         try:
-            config = json.loads(emit.read_text(encoding="utf-8")).get("config")
+            config = json.loads(record.read_text(encoding="utf-8")).get("config")
         except (OSError, ValueError, AttributeError):
             continue
         if config:
-            return Path(config).stem, emit.name
+            return Path(config).stem, (f"--emit {record}" if emit is not None else record.name)
+    if emit is not None:
+        return None, None
     for job in sorted(point.glob("*.job")) + [point / "job"]:
         if not job.is_file():
             continue
@@ -3700,11 +3741,11 @@ def point_layout(point: Path, warn: bool = True) -> str | None:
     return _point_layout_warned(point, warn)[0]
 
 
-def _point_layout_warned(point: Path, warn: bool) -> tuple[str | None, str | None]:
+def _point_layout_warned(point: Path, warn: bool, emit: Path | None = None) -> tuple[str | None, str | None]:
     """point_layout_source, with point_layout's stderr warning when there is no layout source."""
     import sys
 
-    layout, source = point_layout_source(point)
+    layout, source = point_layout_source(point, emit)
     if layout is None and warn:
         print(f"gpu_admission: no layout source in {point} (no *.emit.json or emit.json with \"config\", no *.job "
               f"with a '{JOB_CONFIG_HEADER.strip()}' header); the KV check falls back to the stored layout",
@@ -3713,7 +3754,7 @@ def _point_layout_warned(point: Path, warn: bool) -> tuple[str | None, str | Non
 
 
 def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path | str,
-               source: Path | str | None = None) -> dict:
+               source: Path | str | None = None, emit: Path | None = None) -> dict:
     """A kept point's KV check (KV_CAPACITY_RULE) re-derived against ``table`` (a kv-capacity table in the
     config/kv-capacity/<model>.json format, e.g. one kept beside the toolkit when the server's layout has no
     entry in amd-tracking's): layout point_layout(point), start method and TokenSpeed commit from the stored
@@ -3725,14 +3766,15 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     capacity_from = "server-capacity.json"
     logs = [Path(point) / name for name in ("server.stdout.log", "server.stderr.log")]
     if kv_pool_gib(capacity or {}) is None and any(log.is_file() for log in logs):
-        # a point kept before its engine's lines were parsed (VLLM_CAPACITY_RULE): its kept server logs, re-parsed
+        # a point kept before its engine's lines were parsed (VLLM_CAPACITY_RULE, ATOM_CAPACITY_RULE): its kept
+        # server logs, re-parsed
         capacity = server_capacity(logs, int((capacity or {}).get("attention_dp") or 1))
         capacity_from = "the point's server logs, re-parsed (server-capacity.json names no KV pool)"
-    found, found_in = _point_layout_warned(point, True)
+    found, found_in = _point_layout_warned(point, True, emit)
     layout = found or stored.get("layout")
     layout_from = f"emitted job's config stem ({found_in})" if found else "stored check"
     if layout not in (table or {}).get("layouts", {}):
-        by_recipe, recipe_in = point_recipe_layout(point, table)
+        by_recipe, recipe_in = point_recipe_layout(point, table, emit)
         if by_recipe is not None:  # a copy of a configuration under another name (e.g. one with dataset_revision)
             layout = by_recipe
             layout_from = f"emit record's recipe and recipe_env ({recipe_in}, kv_layout)"
@@ -3821,33 +3863,34 @@ def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
     return None, "no emit record (*.emit.json or emit.json) with a server_env"
 
 
-def point_recipe_layout(point: Path, table: dict | None) -> tuple[str | None, str | None]:
+def point_recipe_layout(point: Path, table: dict | None, emit: Path | None = None) -> tuple[str | None, str | None]:
     """(layout, source) of a kept point by what its server ran, for a point whose configuration's stem names no
     layout of ``table`` (a configuration copied under another name, e.g. the throughput campaign's
     agentic-vllm-dep8-c1024-rev23f152f6, which adds only dataset_revision to its clients): kv_layout of the emit
     record's (*.emit.json, then emit.json) recipe file name and the RECIPE_* variables of its server_env (the
     configuration's recipe_env with the job's --recipe-env overrides; the table's pool_neutral_recipe_env left out
-    on both sides). (None, None) without an emit record naming a recipe or without a matching layout."""
-    point = Path(point)
-    for emit in sorted(point.glob("*.emit.json")) + [point / "emit.json"]:
-        if not emit.is_file():
+    on both sides). (None, None) without an emit record naming a recipe or without a matching layout. ``emit``:
+    the one emit record to read (rejudge --emit)."""
+    for record_path in _emit_records(point, emit):
+        if not record_path.is_file():
             continue
         try:
-            record = json.loads(emit.read_text(encoding="utf-8"))
+            record = json.loads(record_path.read_text(encoding="utf-8"))
             recipe, env = record.get("recipe"), record.get("server_env") or {}
         except (OSError, ValueError, AttributeError):
             continue
         if not recipe or not isinstance(env, dict):
             continue
         layout = kv_layout(table, Path(recipe).name, {k: str(v) for k, v in env.items() if k.startswith("RECIPE_")})
-        return (layout, emit.name) if layout is not None else (None, None)
+        name = f"--emit {record_path}" if emit is not None else record_path.name
+        return (layout, name) if layout is not None else (None, None)
     return None, None
 
 
 def rejudge_point(
     point: Path, measures: Iterable[str] | None = None, samples: Mapping[str, Path] | None = None,
     kv_table: Path | None = None, tokenspeed_source: Path | None = None, attribution: str | None = None,
-    own_vram_growth_mib: float = 0.0,
+    own_vram_growth_mib: float = 0.0, emit: Path | None = None,
 ) -> dict:
     """A kept point (keep_point.sh: measure/NAME/admission/, load-window/, kv-capacity-check.json) re-judged
     without writing: each measurement window by rejudge_window (``samples``: NAME -> its samples.jsonl kept
@@ -3856,7 +3899,9 @@ def rejudge_point(
     that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges). ``attribution``
     re-derives every window under it, the load window too (from its samples, in place of its stored verdict;
     "load_window" names its source). ``own_vram_growth_mib``: the measurement windows' sampler gaps judged with
-    sampler_gap_rule's option (rejudge_window). {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
+    sampler_gap_rule's option (rejudge_window). ``emit``: with ``kv_table``, the emit record the layout is read
+    from instead of the point's own (a run directory whose emit record lies beside it, e.g. <job>.job.emit.json).
+    {"windows": {NAME: verdict}, "points": {NAME: point verdict}}."""
     point = Path(point)
     names = list(measures or sorted(p.name for p in (point / "measure").glob("*") if (p / "admission").is_dir()))
     load_dir = point / "load-window"
@@ -3876,7 +3921,7 @@ def rejudge_point(
     kv = json.loads(kv_path.read_text(encoding="utf-8")) if kv_path.is_file() else None
     if kv_table is not None:
         kv = recheck_kv(point, kv, json.loads(Path(kv_table).read_text(encoding="utf-8")), kv_table,
-                        tokenspeed_source)
+                        tokenspeed_source, emit)
     windows = {
         name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name), attribution,
                              own_vram_growth_mib)
@@ -3963,6 +4008,10 @@ def _rejudge_main(argv: list[str]) -> int:
                         "layout amd-tracking's table lacks)")
     parser.add_argument("--tokenspeed-source", type=Path,
                         help="with --kv-table: TokenSpeed checkout for the table's commit-range ancestry")
+    parser.add_argument("--emit", type=Path, metavar="FILE",
+                        help="with --kv-table and one --point: the emit record (manage_server.py run --emit-job's "
+                        "JSON) the point's layout is read from, for a run directory that does not hold its own "
+                        "(e.g. the job's <job>.job.emit.json beside it)")
     parser.add_argument("--attribution", choices=ATTRIBUTION_MODES,
                         help="re-derive every window of each point, its load window included (from the samples, "
                         "in place of the stored load verdict), under this attribution instead of the recorded one "
@@ -3978,6 +4027,10 @@ def _rejudge_main(argv: list[str]) -> int:
         parser.error("--own-vram-growth-mib must be 0 or more")
     if args.tokenspeed_source is not None and args.kv_table is None:
         parser.error("--tokenspeed-source needs --kv-table")
+    if args.emit is not None and (args.kv_table is None or len(args.point) != 1):
+        parser.error("--emit needs --kv-table and exactly one --point")
+    if args.emit is not None and not args.emit.is_file():
+        parser.error(f"--emit {args.emit}: no such file")
     if not args.point and not args.window:
         parser.error("give --point or --window")
     samples = {name: Path(path) for name, _, path in (item.partition("=") for item in args.samples)}
@@ -3990,7 +4043,7 @@ def _rejudge_main(argv: list[str]) -> int:
         ok = ok and summary["admissible"] is True
     for directory in args.point:
         result = rejudge_point(directory, args.measure, samples, args.kv_table, args.tokenspeed_source,
-                               args.attribution, args.own_vram_growth_mib)
+                               args.attribution, args.own_vram_growth_mib, args.emit)
         if args.rule_only:
             keep = ("admissible", "window", "violations", "gap_rule", "rejudged", "foreign_at_start")
             result["windows"] = {

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "model": "deepseek-v4.1-flash",
-  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` and by `manage_server.py run --config` when it holds the configuration's layout (else amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE). Layouts bind to builds by ancestry (gpu_admission KV_CAPACITY_RULE): an entry applies to a TokenSpeed commit c when tokenspeed_from is an ancestor of c and c an ancestor of tokenspeed_through (git merge-base --is-ancestor in the --tokenspeed-source checkout; without one only the two named commits), so a range names one line of history; a history rewritten by a fold is another line and gets its own entry. A layout is found from a configuration's recipe and recipe_env; the variables in pool_neutral_recipe_env (each with its evidence) are left out of that match on both sides, so a run that adds only them (a job's --recipe-env, --otlp-sink) reads its configuration's layout. An entry may name served_env (gpu_admission KV_SERVED_ENV_RULE): engine environment variables the recipe does not set (a build's opt-in switch) with the value a start must serve them with for the entry to apply, null for unset or empty (the engine's default); a run reads manage_server.py's environment, a kept point its emit record's server_env, its job's --env-files and its recipe's env (point_served_env), and an unknown served environment meets none.",
+  "description": "Toolkit-side expected KV pool per rank (gpu_admission.kv_expected; KV_CAPACITY_RULE) for deepseek-v4.1-flash layouts amd-tracking's apps/inference_engine_benchmark/config/kv-capacity/deepseek-v4.1-flash.json (at 312e8f3099daeebd3105280acee3369d1f104b16) has no entry for at the TokenSpeed commit measured, in the same format, each layout named by its serving configuration and repeating its recipe and recipe_env; read by `gpu_admission.py rejudge --kv-table` and by `manage_server.py run --config` when it holds the configuration's layout (else amd-tracking's table). Each entry is the pool of an unguarded start whose load window was admissible. A reference engine's layout (a vLLM configuration's) has entries naming its engine and image in place of a TokenSpeed commit range (tokenspeed_from/through): they apply at any TokenSpeed commit, the pool being the engine's own (vLLM: 'Available KV cache memory', gpu_admission VLLM_CAPACITY_RULE; ATOM: num_kvcache_blocks x block_bytes of its 'Memory budget' line, ATOM_CAPACITY_RULE). Layouts bind to builds by ancestry (gpu_admission KV_CAPACITY_RULE): an entry applies to a TokenSpeed commit c when tokenspeed_from is an ancestor of c and c an ancestor of tokenspeed_through (git merge-base --is-ancestor in the --tokenspeed-source checkout; without one only the two named commits), so a range names one line of history; a history rewritten by a fold is another line and gets its own entry. A layout is found from a configuration's recipe and recipe_env; the variables in pool_neutral_recipe_env (each with its evidence) are left out of that match on both sides, so a run that adds only them (a job's --recipe-env, --otlp-sink) reads its configuration's layout. An entry may name served_env (gpu_admission KV_SERVED_ENV_RULE): engine environment variables the recipe does not set (a build's opt-in switch) with the value a start must serve them with for the entry to apply, null for unset or empty (the engine's default); a run reads manage_server.py's environment, a kept point its emit record's server_env, its job's --env-files and its recipe's env (point_served_env), and an unknown served environment meets none.",
   "tolerance_gib": 0.5,
   "pool_neutral_recipe_env": {
     "RECIPE_DECODE_LOG_INTERVAL": "the engine's decode log line interval: host logging only. Every measured DP8 C=1024 point of TokenSpeed 8ff75853 and later ran with it at 1; f6e1f5d2's entry (without it) and 8ff75853's (with it) are both parents=61113",
@@ -19,7 +19,11 @@
     "RECIPE_MEMORY_WATCHDOG_HISTORY": "with RECIPE_MEMORY_LOG: the same measurement",
     "RECIPE_TORCH_MEMORY_RESERVE_GIB": "the cap on PyTorch's caching allocator (--torch-memory-reserve-gib; TokenSpeed dev users/jerryyin/dsv41-mi355-c64-384-dev 801842e8 with fixup 0ea3d84c): applied in HostBootstrap.enter_serving, after the KV pool is sized and the CUDA graphs captured, and read nowhere else (ServerArgs.torch_memory_reserve_gib's one reader is rust_host._apply_torch_memory_cap), so it cannot move the pool. By construction (campaign dsv41-mi355-c64-384 request r16-cap-dev); no start with it has been measured yet: its first served start should log the same parents as without",
     "RECIPE_STATE_DIR": "a reference recipe's engine state and cache directory (serving/recipes/reference-recipe-common.sh: HOME, the compile, JIT and kernel caches, seeded at its first start; host files only, every job names its own): vLLM DEP8 C=1024 (agentic-vllm-dep8-c1024's recipe vllm-dspark5-dep8.sh and recipe_env, image vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616@sha256:656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961) logged 'Available KV cache memory: 163.76 GiB' (Worker_DP0_EP0) in four starts with three state directories, fresh and warm: dsv41-mi355-c64-384 round 0009 point r9-c-vllm-c1024 (a warm restart, the layout entry's measurement) and dsv41-mi355-dep8-token-time round 0001 points r1-vllm-hour (fresh), r1-vllm-pair-a (fresh) and r1-vllm-pair-b (a warm restart in a's directory); every manage_server.py emission of these four set it with --recipe-env, so without it here the emitted job found no layout (kv-capacity-check.json 'layout None not in the kv-capacity table')",
-    "RECIPE_STEP_RECORD": "vLLM's per-step record (vllm-dspark5-common.sh: --enable-logging-iteration-details and the serving/recipes/vllm-step-record/sitecustomize.py hook, host-side logging): 'Available KV cache memory: 163.76 GiB' with it on (dsv41-mi355-dep8-token-time round 0001 points r1-vllm-hour, r1-vllm-pair-b) and off (r1-vllm-pair-a, dsv41-mi355-c64-384 r9-c-vllm-c1024), the same image and layout as RECIPE_STATE_DIR's evidence"
+    "RECIPE_STEP_RECORD": "vLLM's per-step record (vllm-dspark5-common.sh: --enable-logging-iteration-details and the serving/recipes/vllm-step-record/sitecustomize.py hook, host-side logging): 'Available KV cache memory: 163.76 GiB' with it on (dsv41-mi355-dep8-token-time round 0001 points r1-vllm-hour, r1-vllm-pair-b) and off (r1-vllm-pair-a, dsv41-mi355-c64-384 r9-c-vllm-c1024), the same image and layout as RECIPE_STATE_DIR's evidence",
+    "RECIPE_MOONCAKE_DIR": "atom-dspark5-dep8.sh's Mooncake log directory (host files only): r1-ref-up's atom-c256 with it and r1-atom-hours' atom-c256-h1 without it read 159.031 and 159.038 GiB on their smallest ranks (layout agentic-atom-dep8-c256-tcp)",
+    "RECIPE_MC_TCP_IO_THREADS": "atom-dspark5-dep8.sh's MC_NUM_TCP_IO_THREADS (host threads of Mooncake's TCP transport), by source, not yet measured: ATOM 55f811b4's KV budget (model_runner.py) is the utilization budget less the peak torch, non-torch, CUDA-graph and safety bytes and the KV connector's reserve (kv_store/worker.py kv_budget_reserve_bytes: the transfer pools and one staging buffer a save and load thread), none of which this setting changes; the first start with it is still checked against its layout's entry, so a pool it moved reads mismatch",
+    "RECIPE_MC_TCP_LANES_PER_PEER": "atom-dspark5-dep8.sh's MC_TCP_LANES_PER_PEER (host sockets of Mooncake's TCP transport), by source, not yet measured: ATOM 55f811b4's KV budget (model_runner.py) is the utilization budget less the peak torch, non-torch, CUDA-graph and safety bytes and the KV connector's reserve (kv_store/worker.py kv_budget_reserve_bytes: the transfer pools and one staging buffer a save and load thread), none of which this setting changes; the first start with it is still checked against its layout's entry, so a pool it moved reads mismatch",
+    "RECIPE_MC_KV_LEASE_TTL_MS": "atom-dspark5-dep8.sh's master --default_kv_lease_ttl (a host process's setting), by source, not yet measured: ATOM 55f811b4's KV budget (model_runner.py) is the utilization budget less the peak torch, non-torch, CUDA-graph and safety bytes and the KV connector's reserve (kv_store/worker.py kv_budget_reserve_bytes: the transfer pools and one staging buffer a save and load thread), none of which this setting changes; the first start with it is still checked against its layout's entry, so a pool it moved reads mismatch"
   },
   "layouts": {
     "agentic-dp2tp2-fp8-mixed-gate10-16": {
@@ -961,6 +965,65 @@
               "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE": null
             },
             "source": "measured campaign dsv41-mi355-dep8-feature-ablation's side S1 (group 1 off: no per-request prefill cap, the engine's default threshold): serving configuration agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-rev23f152f6 (campaign dsv41-mi355-dep8-feature-ablation's tools, serving-config/) with set R's --recipe-env RECIPE_GPU_MEMORY_UTILIZATION=0.9 RECIPE_SELECTED_WAVES=on RECIPE_SESSION_AFFINITY=correlation-id-min-load RECIPE_EXPERT_PLACEMENT=<plan-2d-r32.pt> RECIPE_EP_REDUNDANT_EXPERTS=32 and RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=default, and --env TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_COMBINE_ZERO_FILLER=1 TOKENSPEED_PETIT_WEIGHT_POLICY=1024, TOKENSPEED_DSV41_MXFP8_PRESHUFFLE unset: Cache profile parents=29596 x parent_bytes=4546560 B on all 8 DP ranks (134559989760 B = 125.319 GiB) of the side r2c-S1, and 29537 parents (125.069 GiB) of its GSM8K start r2c-g1, within tolerance_gib; unguarded starts, load windows admissible (round 0002 request r2-lease-c); +59 parents over set R's defaults' 29537. Served at TokenSpeed 4974ee1b15ac9b76570ff84eb9585061b71ad273 (campaign dsv41-mi355-dep8-feature-ablation's head, served path identical to f1061d251511db24f0069eaf6fe9d235020cbea2 at its defaults); from f1061d25 by ancestry, as side S3's entry. Up to toolkit b57269f its layout was none: rejudge --kv-table read no-expected-value for r2c-S1 and r2c-g1 (r2-lease-b, r2-lease-c, r2-pool-c; added by the post-run step of run 20261220T075126Z-cd83b83b63)"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-atom-dep8-c256-tcp": {
+      "recipe": "atom-dspark5-dep8.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "256",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MOONCAKE_PROTOCOL": "tcp"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "atom",
+            "image": "rocm/atom-dev:nightly_202612050750@sha256:926389878ea2f309ad10158597e9ae7d3a394a426f80724247a4e4b1d687d8b0",
+            "kv_pool_gib_per_rank": 159.031,
+            "kv_cache_tokens_per_rank": 114602496,
+            "source": "measured deepseek-v4.1-flash agentic-atom-dep8-c256 with --recipe-env RECIPE_MOONCAKE_PROTOCOL=tcp (ATOM 0.1.12.dev101+g55f811b4c of that image, --gpu-memory-utilization 0.9, --kv_cache_dtype fp8, --block-size 16, the Store's transfer pools 1024 + 256 MiB (each rank logs 'Reserving 1.35GB for KV connector buffers'); the pool by gpu_admission ATOM_CAPACITY_RULE, num_kvcache_blocks x block_bytes (190720) of the smallest rank's 'Memory budget' line, tokens its pool_blocks x block_size 128; the eight ranks' pools are 159.031 to 160.351 GiB in every start (non_torch 27.93 to 29.25 GB a rank), the smallest rank's within 0.007 GiB across the four unguarded starts of the layout at C=256 and C=512 (r1-ref-up atom-c256 159.031, r1-atom-hours atom-c512-h1 159.038, atom-c512-h2 159.031, atom-c256-h1 159.038: the argv and environment are the same at both concurrencies), so within tolerance_gib; campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, every start with RECIPE_MOONCAKE_PROTOCOL=tcp, the only transport this host has (no RDMA device); load windows tolerable, sampler gaps only): 'Memory budget: ... block_bytes=190720, num_kvcache_blocks=895332' on the smallest rank of r1-ref-up's atom-c256 (with RECIPE_MOONCAKE_DIR, a log directory), 895376 (159.038 GiB) in r1-atom-hours' atom-c256-h1"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-atom-dep8-c512-tcp": {
+      "recipe": "atom-dspark5-dep8.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "512",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51",
+        "RECIPE_MOONCAKE_PROTOCOL": "tcp"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "atom",
+            "image": "rocm/atom-dev:nightly_202612050750@sha256:926389878ea2f309ad10158597e9ae7d3a394a426f80724247a4e4b1d687d8b0",
+            "kv_pool_gib_per_rank": 159.038,
+            "kv_cache_tokens_per_rank": 114608128,
+            "source": "measured deepseek-v4.1-flash agentic-atom-dep8-c512 with --recipe-env RECIPE_MOONCAKE_PROTOCOL=tcp (ATOM 0.1.12.dev101+g55f811b4c of that image, --gpu-memory-utilization 0.9, --kv_cache_dtype fp8, --block-size 16, the Store's transfer pools 1024 + 256 MiB (each rank logs 'Reserving 1.35GB for KV connector buffers'); the pool by gpu_admission ATOM_CAPACITY_RULE, num_kvcache_blocks x block_bytes (190720) of the smallest rank's 'Memory budget' line, tokens its pool_blocks x block_size 128; the eight ranks' pools are 159.031 to 160.351 GiB in every start (non_torch 27.93 to 29.25 GB a rank), the smallest rank's within 0.007 GiB across the four unguarded starts of the layout at C=256 and C=512 (r1-ref-up atom-c256 159.031, r1-atom-hours atom-c512-h1 159.038, atom-c512-h2 159.031, atom-c256-h1 159.038: the argv and environment are the same at both concurrencies), so within tolerance_gib; campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, every start with RECIPE_MOONCAKE_PROTOCOL=tcp, the only transport this host has (no RDMA device); load windows tolerable, sampler gaps only): 'Memory budget: ... block_bytes=190720, num_kvcache_blocks=895376' on the smallest rank of r1-atom-hours' atom-c512-h1, 895332 (159.031 GiB) in atom-c512-h2"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-vllm-dep8-ee51a202-c256": {
+      "recipe": "vllm-dspark5-dep8-ee51a202.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "256",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "vllm",
+            "image": "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d",
+            "kv_pool_gib_per_rank": 162.48,
+            "kv_cache_tokens_per_rank": 34688146,
+            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-ee51a202-c256 (vLLM 0.36.0rc1.dev217+g124544149 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128): 'Available KV cache memory: 162.48 GiB' (Worker_DP0_EP0, the only rank that logs it) and 'GPU KV cache size: 34,688,146 tokens' on all 8 engine cores (EngineCore_DP0-7), one unguarded start (campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, r1-ref-up's vllm-c256-r2, with RECIPE_STEP_RECORD=on and RECIPE_STATE_DIR, both pool-neutral; load window tolerable, sampler gaps only); no second start of the layout yet, and none at C=512 or 1024, whose layouts have no entry"
           }
         ],
         "guarded": []
