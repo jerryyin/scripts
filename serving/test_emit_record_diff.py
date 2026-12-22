@@ -334,5 +334,115 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertIn("--intra-node-data-parallel-size", rec["recipe_argv"]["frontend"]["argv"])
 
 
+    def test_published_record_services_and_a_command_frontend(self) -> None:
+        """PUBLISHED_PROCESS_RULE on an ATOM-shaped job: the worker step's `env NAME=VALUE python3 -m M` as `-m M` with
+        the prefix in its env, /model as the model path, atomesh's command as written, each service_NAME call as
+        recipe_argv.services[] with its env over the inherited one, its preamble and the recipe's readiness."""
+        sys.path.insert(0, str(TOOL.parent))
+        import emit_record_diff as erd
+        calls = [
+            {"step_name": "service_mc-master", "env_to_set": {"MC_GID_INDEX": "1"},
+             "command": ["python3", "/app/numa_exec.py", "1", "mooncake_master", "--rpc_port=26051"]},
+            {"step_name": "service_mc-owner", "env_to_set": {"MC_TCP_BIND_ADDRESS": "127.0.0.1"},
+             "bash_preamble": "ulimit -l unlimited\n", "command": ["python3", "/app/numa_exec.py", "0", "mooncake_client"]},
+            {"step_name": "agg_0_node-01", "env_to_set": {"HEAD_NODE_IP": "127.0.0.1"},
+             "command": ["env", "ATOM_HOST_IP=127.0.0.1", "python3", "-m", "atom.entrypoints.openai_server",
+                         "--model", "/model", "--server-port", "6100"]},
+            {"step_name": "atomesh_0", "env_to_set": {},
+             "command": ["atomesh", "launch", "--worker-urls", "http://127.0.0.1:6100", "--backend", "atom"]},
+            {"step_name": "benchmark", "env_to_set": {"CONC": "256"},
+             "command": ["bash", "-lc", "bash /infmax-workspace/benchmarks/srt_agentic.sh"]},
+        ]
+        services = [{"name": "mc-master", "readiness": {"port": 26051, "timeout_seconds": 300}},
+                    {"name": "mc-owner", "readiness": {"log": {"pattern": "Starting real client service"},
+                                                       "timeout_seconds": 1800, "interval_seconds": 5}}]
+        rec = erd.published_record(calls, "/models/m", {"MORI_RDMA_TC": "104"}, {}, services)["recipe_argv"]
+        self.assertEqual(rec["argv"], ["-m", "atom.entrypoints.openai_server", "--model", "/models/m",
+                                       "--server-port", "6100"])
+        self.assertEqual(rec["env"], {"MORI_RDMA_TC": "104", "ATOM_HOST_IP": "127.0.0.1", "HEAD_NODE_IP": "127.0.0.1"})
+        self.assertEqual(rec["frontend"], {"argv": ["atomesh", "launch", "--worker-urls", "http://127.0.0.1:6100",
+                                                    "--backend", "atom"], "env": {"MORI_RDMA_TC": "104"}})
+        master, owner = rec["services"]
+        self.assertEqual((master["name"], master["ready"], master["timeout"], master["preamble"]),
+                         ("mc-master", "port:26051", 300, ""))
+        self.assertEqual(master["argv"][:2], ["python3", "/app/numa_exec.py"])
+        self.assertEqual(master["env"], {"MORI_RDMA_TC": "104", "MC_GID_INDEX": "1"})
+        self.assertEqual((owner["ready"], owner["timeout"], owner["preamble"]),
+                         ("log:Starting real client service", 1800, "ulimit -l unlimited"))
+
+    @unittest.skipUnless(os.environ.get("INFERENCEX_E2E_ATOM_PRODUCER") and os.environ.get("SRT_SLURM_ATOM_TREE"),
+                         "INFERENCEX_E2E_ATOM_PRODUCER (InferenceX 2948ce28a40a inferencex-e2e) and SRT_SLURM_ATOM_TREE "
+                         "(srt-slurm 26d75be98fae) not set")
+    def test_published_renders_the_atom_dep8_c256_point_on_its_cluster(self) -> None:
+        """ATOM's published DEP8 C=256 point (448969): its recipe reads @fabric.rdma-gid-index, so it renders only with
+        --cluster (CLUSTER_RULE), which binds it (1 on mi355x-amds) and exports the cluster's MORI_RDMA_TC 104 to every
+        step: the engine, atomesh and the three Mooncake services."""
+        ix, srt = Path(os.environ["INFERENCEX_E2E_ATOM_PRODUCER"]), Path(os.environ["SRT_SLURM_ATOM_TREE"])
+        point = {"IMAGE": "rocm/atom-dev:nightly_202612050750@sha256:"
+                          "926389878ea2f309ad10158597e9ae7d3a394a426f80724247a4e4b1d687d8b0",
+                 "MODEL": "deepseek-ai/DeepSeek-V4.1-Flash", "MODEL_PREFIX": "dsv41flash", "PRECISION": "fp4",
+                 "FRAMEWORK": "atom", "TP": "8", "EP_SIZE": "8", "DP_ATTENTION": "true", "GPU_COUNT": "8",
+                 "IS_MULTINODE": "false", "CONC": "256", "SPEC_DECODING": "draft_model", "IS_AGENTIC": "1",
+                 "EVAL_ONLY": "false", "RUN_EVAL": "false", "PP_SIZE": "1", "DCP_SIZE": "1", "PCP_SIZE": "1",
+                 "KV_OFFLOADING": "dram", "TOTAL_CPU_DRAM_GB": "0", "THINKING_MODE": "thinking_on", "DURATION": "3600",
+                 "RESULT_FILENAME": "r"}
+        args = ["published", "--inferencex-e2e", str(ix), "--srt-slurm", str(srt), "--recipe",
+                str(ix / "benchmarks/single_node/srt-slurm-recipes/dsv41flash/atom/mi355x-fp4-mtp/agentic.yaml"),
+                *[w for k, v in point.items() for w in ("--point", f"{k}={v}")], "--model-path", "/m"]
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name) / "ref.emit.json"
+            refused = run(*args, "--out", str(out))
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("--cluster", refused.stderr)
+            done = run(*args, "--cluster", "mi355x-amds", "--out", str(out))
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            rec = json.loads(out.read_text())["recipe_argv"]
+            self.assertEqual(rec["argv"][:4], ["-m", "atom.entrypoints.openai_server", "--model", "/m"])
+            self.assertEqual(rec["env"]["MC_GID_INDEX"], "1")
+            self.assertEqual(rec["frontend"]["argv"][:2], ["atomesh", "launch"])
+            self.assertEqual([s["name"] for s in rec["services"]], ["mc-master", "mc-owner-numa0", "mc-owner-numa1"])
+            for env in (rec["env"], rec["frontend"]["env"], *[s["env"] for s in rec["services"]]):
+                self.assertEqual(env["MORI_RDMA_TC"], "104")
+            self.assertIn("--protocol=rdma", rec["services"][1]["argv"])
+
+    @unittest.skipUnless(os.environ.get("INFERENCEX_E2E_VLLM_EE51") and os.environ.get("SRT_SLURM_VLLM_EE51"),
+                         "INFERENCEX_E2E_VLLM_EE51 (InferenceX ee51a2022960 inferencex-e2e) and SRT_SLURM_VLLM_EE51 "
+                         "(srt-slurm ecadb98b869f) not set")
+    def test_published_renders_the_ee51a202_dep8_c1024_point(self) -> None:
+        """vLLM's DEP8 C=1024 point of 450081 (InferenceX ee51a202, srt-slurm ecadb98b): dynamic lpt_2d EPLB, the
+        prefill hold at 0.16 / 3.0, UCX_TLS, every amd_kernels route on without expert_perm, the router's
+        --listen-backlog 4096; the binder of that commit needs IS_MULTINODE."""
+        ix, srt = Path(os.environ["INFERENCEX_E2E_VLLM_EE51"]), Path(os.environ["SRT_SLURM_VLLM_EE51"])
+        point = {"IMAGE": "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:"
+                          "fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d",
+                 "MODEL": "deepseek-ai/DeepSeek-V4.1-Flash", "MODEL_PREFIX": "dsv41flash", "PRECISION": "fp4",
+                 "FRAMEWORK": "vllm", "TP": "8", "EP_SIZE": "8", "DP_ATTENTION": "true", "GPU_COUNT": "8",
+                 "IS_MULTINODE": "false", "CONC": "1024", "SPEC_DECODING": "mtp", "IS_AGENTIC": "1",
+                 "EVAL_ONLY": "false", "RUN_EVAL": "false", "PP_SIZE": "1", "DCP_SIZE": "1", "PCP_SIZE": "1",
+                 "KV_OFFLOADING": "none", "TOTAL_CPU_DRAM_GB": "0", "THINKING_MODE": "thinking_on", "DURATION": "3600",
+                 "RESULT_FILENAME": "r", "ROUTER_METADATA": '{"name": "vllm-router", "version": "0.1.18.1"}'}
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name) / "ref.emit.json"
+            done = run("published", "--inferencex-e2e", str(ix), "--srt-slurm", str(srt), "--recipe",
+                       str(ix / "benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml"),
+                       *[w for k, v in point.items() for w in ("--point", f"{k}={v}")], "--cluster", "mi355x-amds",
+                       "--inherit-env", str(ix / "benchmarks/runtime_settings.sh"), "--model-path", "/m",
+                       "--out", str(out))
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            rec = json.loads(out.read_text())["recipe_argv"]
+            argv = rec["argv"]
+            flag = lambda f: argv[argv.index(f) + 1]
+            self.assertEqual(argv[:4], ["-m", "vllm.entrypoints.cli.main", "serve", "/m"])
+            self.assertEqual((flag("--prefill-hold-max-wait"), flag("--prefill-hold-ttft-weight")), ("3.0", "0.16"))
+            self.assertEqual(flag("--kernel-config"), '{"amd_kernels":{"enabled":true}}')
+            self.assertIn('"policy":"lpt_2d"', flag("--eplb-config"))
+            self.assertIn("--enable-eplb", argv)
+            self.assertNotIn("--prefill-schedule-policy", argv)
+            self.assertEqual(rec["env"]["UCX_TLS"], "self,sm,rocm_copy,rocm_ipc,tcp")
+            self.assertEqual(rec["env"]["MORI_RDMA_TC"], "104")
+            front = rec["frontend"]["argv"]
+            self.assertEqual(front[front.index("--listen-backlog") + 1], "4096")
+            self.assertNotIn("LD_PRELOAD", rec["frontend"]["env"])
+
 if __name__ == "__main__":
     unittest.main()

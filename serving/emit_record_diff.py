@@ -3,7 +3,7 @@
                      [--text-diff REF_FILE NEW_FILE ...] [--env REF_ENV RECORD_ENV ...] [--env-beside]
                      [--effective-env] [--variant-id] [--processes] [--canonical-flags] [--whole-job] [--json]
 emit_record_diff.py published --inferencex-e2e DIR --srt-slurm DIR --recipe FILE --point NAME=VALUE ...
-                    [--inherit-env FILE] --model-path PATH --out REF.emit.json [--plan PLAN.txt]
+                    [--inherit-env FILE] [--cluster ID] --model-path PATH --out REF.emit.json [--plan PLAN.txt]
 
 What each emitted job runs beside a reference job: REF and every RECORD are emit records of `manage_server.py run
 --config C --emit-job` (its stdout, or the `<job>.emit.json` that `keep_point.sh` keeps). For each RECORD it prints
@@ -86,6 +86,13 @@ propagates the submitting job's environment to every step, e.g. InferenceX's ben
 the benchmark call's env is the record's one infx-agentic client "benchmark". --plan writes the rendered launch plan
 (the harness' text: per srun call its image, mounts, env, preamble and command). It needs a Python with srt-slurm's
 dependencies importable (PYTHONPATH). Compare it with --canonical-flags --whole-job.
+--cluster ID (CLUSTER_RULE) names the InferenceX cluster that ran the point (configs/runners.yaml at the producing
+commit, read with its own infx.clusters): its srt-slurm fabric binds the recipe's '@fabric.<name>' values (a recipe
+that reads one is refused without it, e.g. ATOM's MC_GID_INDEX) and its env (mi355x-amds: MORI_RDMA_TC 104) is exported
+to every step beneath --inherit-env. Every process of the job is recorded (PUBLISHED_PROCESS_RULE): a worker step's
+leading `env NAME=VALUE` joins its env and `python3 -m M` is `-m M` (ATOM's engine), a frontend that is a command
+(atomesh) is kept as written, and each srt-slurm service (step service_NAME, e.g. ATOM's Mooncake master and owners)
+becomes recipe_argv.services[] with its env, bash_preamble and the recipe's readiness, for --processes to compare.
 
 Promoted from round 16's r16-confirm argv-diff.py (dsv41-mi355-c64-384), which checked that a short run, its fix
 and the confirming hour ran r16-hour1's argv but for the watchdog directory."""
@@ -114,6 +121,17 @@ CANONICAL_FLAGS_RULE = ("an argv's leading words up to its first '--' word, then
 PUBLISHED_RULE = ("InferenceX's own binder and acceptance planner at the producing commit, srtctl's --set overrides "
                   "and srt-slurm's mock orchestrator at the pinned commit; power telemetry off; the engine's and the "
                   "router's console scripts as their modules; env_to_set over --inherit-env")
+CLUSTER_RULE = ("--cluster ID: the producing commit's infx.clusters.load_clusters() record ID (configs/runners.yaml): "
+                "its srt-slurm fabric binds the recipe's '@fabric.<name>' values with the commit's resolve_fabric, as "
+                "single_node prepare --fabric does, and its env (fabric resolved) is exported to every srun step "
+                "beneath --inherit-env (InferenceX launch policy runtime_env: the cluster's env, then the settings); "
+                "Slurm's memory binding (bind_memory: srun memory options) is not applied")
+PUBLISHED_PROCESS_RULE = ("each call's env is --inherit-env's (and --cluster's) environment, then its srun_export_env, "
+                          "then a leading `env NAME=VALUE` of its command, then env_to_set; the engine's and the "
+                          "frontend's command as the toolkit's recipes start them (`python3 -m M` as `-m M`, a console "
+                          "script as its module, /model as --model-path), every other word as srt-slurm wrote it; each "
+                          "srt-slurm service (step service_NAME) as recipe_argv.services[] with its command as written, "
+                          "its bash_preamble, and the recipe's readiness (log:PATTERN or port:N, timeout_seconds)")
 # The console scripts a published srun command starts, and the module the toolkit's recipes start them as.
 CONSOLE_SCRIPTS = {"vllm": ["-m", "vllm.entrypoints.cli.main"], "vllm-router": ["vllm_router.launch_router"]}
 
@@ -370,43 +388,105 @@ def print_env_diff(res: dict, header: str) -> None:
 
 
 def published_record(calls: list[dict], model_path: str, inherited: dict | None = None,
-                     source: dict | None = None) -> dict:
+                     source: dict | None = None, services: list[dict] | None = None) -> dict:
     """PUBLISHED_RULE: an emit-record-shaped reference from a published job's srun calls (the launch-snapshot
-    harness' records: step_name, env_to_set, command): the engine call (its command runs "serve"), the router call
-    (step_name with "router") and the benchmark call (the rest whose command names a benchmark script)."""
+    harness' records: step_name, env_to_set, command, and bash_preamble and srun_export_env where set): the one engine
+    call (a worker step, agg_/prefill_/decode_, or a command that runs "serve"), the benchmark call (step "benchmark",
+    or the rest whose command names a benchmark script), each srt-slurm service (step service_NAME) and at most one
+    other call, the frontend (vllm-router, atomesh, ...). services is the bound recipe's `services` list, whose
+    readiness and preamble each service's record takes (PUBLISHED_PROCESS_RULE)."""
     inherited = dict(inherited or {})
-    engine = [c for c in calls if "serve" in [str(w) for w in c.get("command") or []]]
-    router = [c for c in calls if "router" in str(c.get("step_name") or "")]
-    bench = [c for c in calls if c not in engine and c not in router
-             and any("benchmark" in str(w) for w in c.get("command") or [])]
+    worker = re.compile(r"^(agg|prefill|decode)_\d+_")
+    engine = [c for c in calls if worker.match(str(c.get("step_name") or ""))
+              or "serve" in [str(w) for w in c.get("command") or []]]
+    service_calls = [c for c in calls if c not in engine and str(c.get("step_name") or "").startswith("service_")]
+    bench = [c for c in calls if c not in engine and c not in service_calls
+             and (c.get("step_name") == "benchmark" or any("benchmark" in str(w) for w in c.get("command") or []))]
+    router = [c for c in calls if c not in engine and c not in service_calls and c not in bench]
     if len(engine) != 1 or len(router) > 1 or len(bench) != 1:
         raise ValueError(f"published job: {len(engine)} engine, {len(router)} router and {len(bench)} benchmark "
                          "srun calls (want 1, at most 1 and 1)")
 
-    def env_of(call: dict) -> dict:
-        return {**inherited, **{str(k): str(v) for k, v in (call.get("env_to_set") or {}).items()}}
+    def env_of(call: dict, extra: dict | None = None) -> dict:
+        return {**inherited, **{str(k): str(v) for k, v in (call.get("srun_export_env") or {}).items()},
+                **(extra or {}), **{str(k): str(v) for k, v in (call.get("env_to_set") or {}).items()}}
 
-    def as_module(command: list) -> list[str]:
-        words = [str(w) for w in command]
-        return CONSOLE_SCRIPTS.get(words[0], words[:1]) + words[1:] if words else words
+    def as_module(command: list) -> tuple[list[str], dict]:
+        """PUBLISHED_PROCESS_RULE: a leading `env NAME=VALUE...` into the env; a console script as its module
+        (CONSOLE_SCRIPTS), `python3 -m MODULE` as `-m MODULE`; the job's /model mount as the model path."""
+        words, env = [str(w) for w in command], {}
+        if words[:1] == ["env"]:
+            words = words[1:]
+            while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
+                name, _, value = words.pop(0).partition("=")
+                env[name] = value
+        if words[:1] and re.fullmatch(r"python3?(\.\d+)?", words[0]) and words[1:2] == ["-m"]:
+            words = words[1:]
+        elif words:
+            words = CONSOLE_SCRIPTS.get(words[0], words[:1]) + words[1:]
+        return [model_path if w == "/model" else w for w in words], env
 
-    argv = as_module(engine[0]["command"])
-    if "serve" in argv and argv.index("serve") + 1 < len(argv):
-        argv[argv.index("serve") + 1] = model_path
+    argv, prefix_env = as_module(engine[0]["command"])
     frontend = None
     if router:
-        frontend = {"argv": as_module(router[0]["command"]), "env": env_of(router[0])}
+        fargv, fenv = as_module(router[0]["command"])
+        frontend = {"argv": fargv, "env": env_of(router[0], fenv)}
+    by_name = {str(svc.get("name")): svc for svc in services or [] if isinstance(svc, dict)}
+    published_services = []
+    for call in service_calls:
+        name = str(call["step_name"])[len("service_"):]
+        spec = by_name.get(name, {})
+        readiness = spec.get("readiness") or {}
+        ready = None
+        if isinstance(readiness.get("log"), dict):
+            ready = "log:" + str(readiness["log"].get("pattern"))
+        elif readiness.get("port") is not None:
+            port = readiness["port"]
+            ready = "port:" + str(port.get("port") if isinstance(port, dict) else port)
+        published_services.append({
+            "name": name, "argv": [str(w) for w in call.get("command") or []], "env": env_of(call),
+            "ready": ready, "timeout": readiness.get("timeout_seconds"),
+            "preamble": str(call.get("bash_preamble") or spec.get("preamble") or "").strip(), "log": None})
     client = {"name": "benchmark", "kind": "infx-agentic", "env": env_of(bench[0]),
               "command": [str(w) for w in bench[0]["command"]]}
+    recipe_argv = {"argv": argv, "env": env_of(engine[0], prefix_env), "frontend": frontend}
+    if published_services:
+        recipe_argv["services"] = published_services
     return {"schema_version": 1, "published": {**(source or {}), "rule": PUBLISHED_RULE},
-            "recipe_argv": {"argv": argv, "env": env_of(engine[0]), "frontend": frontend},
-            "server_env": {}, "clients": [client], "selected_clients": ["benchmark"]}
+            "recipe_argv": recipe_argv, "server_env": {}, "clients": [client], "selected_clients": ["benchmark"]}
 
 
-def render_published(inferencex_e2e: Path, srt_slurm: Path, recipe: Path, point: dict) -> dict:
-    """PUBLISHED_RULE's binding and mock launch: {"selected", "overrides", "bound", "calls", "plan", "exit_code"}.
-    Imports InferenceX's infx (from inferencex_e2e) and srt-slurm's srtctl (srt_slurm/src) and its launch-snapshot
-    harness (srt_slurm/tests); sets the point's variables in this process' environment."""
+def cluster_inputs(cluster_id: str) -> tuple[dict, dict]:
+    """CLUSTER_RULE: (env, fabric) of InferenceX's cluster record cluster_id (configs/runners.yaml through the
+    producing commit's own infx.clusters.load_clusters: its env with @fabric values resolved, and its srt-slurm
+    fabric as recipes read it). Needs the producing commit's infx importable."""
+    from infx.clusters import load_clusters
+    from infx.clusters.slurm import slurm_settings
+
+    clusters = load_clusters()
+    if cluster_id not in clusters:
+        raise ValueError(f"--cluster {cluster_id}: not a cluster of configs/runners.yaml ({', '.join(sorted(clusters))})")
+    cluster = clusters[cluster_id]
+    srt = slurm_settings(cluster).srt_slurm
+    return dict(cluster.env), (srt.fabric.rendered() if srt is not None else {})
+
+
+def fabric_resolver():
+    """The producing commit's resolve_fabric (infx.core.cluster, or infx.srt_slurm.workload before it moved)."""
+    try:
+        from infx.core.cluster import resolve_fabric
+    except ImportError:
+        from infx.srt_slurm.workload import resolve_fabric
+    return resolve_fabric
+
+
+def render_published(inferencex_e2e: Path, srt_slurm: Path, recipe: Path, point: dict,
+                     cluster: str | None = None) -> dict:
+    """PUBLISHED_RULE's binding and mock launch: {"selected", "overrides", "bound", "calls", "plan", "exit_code",
+    "cluster_env"}. Imports InferenceX's infx (from inferencex_e2e) and srt-slurm's srtctl (srt_slurm/src) and its
+    launch-snapshot harness (srt_slurm/tests); sets the point's variables in this process' environment. With cluster
+    (CLUSTER_RULE) the recipe's @fabric values are that cluster's, as `single_node prepare --fabric` binds them, and
+    "cluster_env" is its env; without it a recipe that reads one is refused."""
     import contextlib
     import copy
     import logging
@@ -424,6 +504,12 @@ def render_published(inferencex_e2e: Path, srt_slurm: Path, recipe: Path, point:
     from tests import launch_snapshots
 
     selected, recipe_doc = single_node.select_recipe(str(recipe), point, root=inferencex_e2e)
+    cluster_env: dict = {}
+    if cluster is not None:
+        cluster_env, fabric = cluster_inputs(cluster)
+        recipe_doc = fabric_resolver()(recipe_doc, fabric)
+    elif "@fabric." in json.dumps(recipe_doc):
+        raise ValueError("the recipe reads '@fabric.<name>' values: name the cluster that ran it (--cluster)")
     args = [*single_node.runtime_arguments(str(recipe), point),
             *synthetic_acceptance.build_overrides(recipe_doc, point["FRAMEWORK"], point)]
     sets = ['srun_options.container-workdir="/infmax-workspace"', "benchmark.stream_output=true"]
@@ -459,9 +545,10 @@ def render_published(inferencex_e2e: Path, srt_slurm: Path, recipe: Path, point:
             str(model_dir): "<model>", str(container): "<container>", str(tmp_path / "output"): "<output>",
             str(tmp_path): "<tmp>", str(srt_slurm.resolve()): "<srt-slurm>"})
     calls = [{"step_name": c.get("step_name"), "env_to_set": dict(c.get("env_to_set") or {}),
-              "command": [str(w) for w in c.get("command") or []]} for c in calls]
+              "command": [str(w) for w in c.get("command") or []],
+              **{k: c[k] for k in ("bash_preamble", "srun_export_env") if c.get(k)}} for c in calls]
     return {"selected": selected, "overrides": applied, "bound": bound, "calls": calls, "plan": plan,
-            "exit_code": code}
+            "exit_code": code, "cluster_env": cluster_env}
 
 
 def published_main(argv: list[str]) -> int:
@@ -472,6 +559,9 @@ def published_main(argv: list[str]) -> int:
     ap.add_argument("--recipe", type=Path, required=True)
     ap.add_argument("--point", action="append", default=[], metavar="NAME=VALUE", required=True)
     ap.add_argument("--inherit-env", metavar="FILE")
+    ap.add_argument("--cluster", metavar="ID",
+                    help="the InferenceX cluster that ran the point (configs/runners.yaml clusters.ID): its @fabric "
+                         "values bind the recipe and its env joins the inherited environment (CLUSTER_RULE)")
     ap.add_argument("--model-path", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--plan", type=Path)
@@ -484,12 +574,16 @@ def published_main(argv: list[str]) -> int:
         point[name] = value
     try:
         inherited = source_env(a.inherit_env, []) if a.inherit_env else {}
-        done = render_published(a.inferencex_e2e.resolve(), a.srt_slurm.resolve(), a.recipe.resolve(), point)
+        done = render_published(a.inferencex_e2e.resolve(), a.srt_slurm.resolve(), a.recipe.resolve(), point,
+                                a.cluster)
         if done["exit_code"] != 0:
             raise ValueError(f"srt-slurm's mock orchestrator exited {done['exit_code']}")
+        inherited = {**done["cluster_env"], **inherited}  # InferenceX's runtime_env: the cluster's env, then settings
         source = {"selected": os.path.relpath(done["selected"], a.inferencex_e2e.resolve()),
                   "overrides": done["overrides"], "point": point, "inherit_env": a.inherit_env}
-        record = published_record(done["calls"], a.model_path, inherited, source)
+        if a.cluster is not None:
+            source["cluster"] = {"id": a.cluster, "env": done["cluster_env"]}
+        record = published_record(done["calls"], a.model_path, inherited, source, done["bound"].get("services"))
     except (ValueError, KeyError) as error:
         print(f"emit_record_diff.py published: {error}", file=sys.stderr)
         return 2
