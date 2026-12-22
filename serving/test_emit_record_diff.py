@@ -3,6 +3,7 @@ No GPU, no server: synthetic emit records shaped as manage_server.py run --confi
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -236,6 +237,101 @@ class EmitRecordDiff(unittest.TestCase):
             self.assertTrue(json.loads(done.stdout)["env_files"][0]["same"])
             unmasked = json.loads(run(a, b, "--effective-env", "--json").stdout)["records"][b]["effective_env"]
             self.assertEqual(sorted(unmasked["changed"]), ["HF_HOME", "HOME", "XDG_CACHE_HOME"])
+
+
+    def test_canonical_flags_and_the_whole_job(self) -> None:
+        """A published record lists its flags in srt-slurm's sorted order and runs the router and client the
+        published way: --canonical-flags leaves only the words that differ, and --whole-job adds the router's argv and
+        env, the engine's env and the measured client's env (the selected infx-agentic client of longest duration)."""
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            ref = d / "ref.emit.json"
+            ref.write_text(json.dumps({
+                "recipe_argv": {"argv": ["-m", "vllm.entrypoints.cli.main", "serve", "/m", "--port", "6100",
+                                         "--b", "2", "--a", "--c", "{\"x\": 1}"],
+                                "env": {"E": "1", "T": "3600"},
+                                "frontend": {"argv": ["vllm_router.launch_router", "--port", "8000", "--policy", "p"],
+                                             "env": {"L": "x"}}},
+                "server_env": {}, "selected_clients": ["benchmark"],
+                "clients": [{"name": "benchmark", "kind": "infx-agentic", "env": {"DURATION": "3600", "P": "1"}}]}))
+            rec = d / "rec.emit.json"
+            rec.write_text(json.dumps({
+                "recipe_argv": {"argv": ["-m", "vllm.entrypoints.cli.main", "serve", "/m", "--a", "--b", "2",
+                                         "--c", "{\"x\": 1}", "--port", "6100"],
+                                "env": {"E": "1"},
+                                "frontend": {"argv": ["vllm_router.launch_router", "--policy", "p", "--port", "9000"],
+                                             "env": {"L": "x"}}},
+                "server_env": {}, "selected_clients": ["smoke", "agentic-c1024"],
+                "clients": [{"name": "smoke", "kind": "smoke"},
+                            {"name": "smoke-agentic-c1024", "kind": "infx-agentic", "duration": 600, "env": {}},
+                            {"name": "agentic-c1024", "kind": "infx-agentic", "duration": 3600,
+                             "env": {"DURATION": "3600", "P": "0"}}]}))
+            self.assertEqual(run(str(ref), str(rec)).returncode, 1)           # flag order alone differs
+            done = run(str(ref), str(rec), "--canonical-flags")
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            done = run(str(ref), str(rec), "--canonical-flags", "--whole-job", "--json")
+            self.assertEqual(done.returncode, 1)
+            res = json.loads(done.stdout)[str(rec)]
+            self.assertEqual(res["argv_changes"], [])
+            self.assertEqual(res["frontend_argv_changes"], ["- 8000", "+ 9000"])
+            self.assertEqual(res["engine_env"], {"added": {}, "removed": {"T": "3600"}, "changed": {}})
+            self.assertEqual(res["client_env"]["changed"], {"P": ["1", "0"]})
+            self.assertEqual(res["client_names"], ["benchmark", "agentic-c1024"])
+
+    def test_published_record_from_srun_calls(self) -> None:
+        """PUBLISHED_RULE's conversion: the engine's `vllm serve /model` as the module invocation on the model path, the
+        router's console script as its module, env_to_set over the inherited environment, the benchmark call as the
+        one infx-agentic client; a job without one engine call is refused."""
+        sys.path.insert(0, str(TOOL.parent))
+        import emit_record_diff as erd
+        calls = [
+            {"step_name": "agg_0_node-01", "env_to_set": {"A": "1", "T": "1"},
+             "command": ["vllm", "serve", "/model", "--port", "6100", "--x", "1"]},
+            {"step_name": "vllm_router_0", "env_to_set": {"L": "x"},
+             "command": ["vllm-router", "--worker-urls", "http://127.0.0.1:6100", "--port", "8000"]},
+            {"step_name": None, "env_to_set": {"CONC": "256"},
+             "command": ["bash", "-lc", "bash /infmax-workspace/benchmarks/srt_agentic.sh"]},
+        ]
+        rec = erd.published_record(calls, "/models/m", {"T": "0", "I": "2"}, {"selected": "agentic.yaml:x"})
+        self.assertEqual(rec["recipe_argv"]["argv"],
+                         ["-m", "vllm.entrypoints.cli.main", "serve", "/models/m", "--port", "6100", "--x", "1"])
+        self.assertEqual(rec["recipe_argv"]["env"], {"T": "1", "I": "2", "A": "1"})
+        self.assertEqual(rec["recipe_argv"]["frontend"]["argv"][:2], ["vllm_router.launch_router", "--worker-urls"])
+        self.assertEqual(rec["clients"][0]["env"], {"T": "0", "I": "2", "CONC": "256"})
+        self.assertEqual(rec["selected_clients"], ["benchmark"])
+        self.assertEqual(rec["published"]["selected"], "agentic.yaml:x")
+        with self.assertRaises(ValueError):
+            erd.published_record(calls[1:], "/models/m")
+
+    @unittest.skipUnless(os.environ.get("INFERENCEX_E2E_PRODUCER") and os.environ.get("SRT_SLURM_TREE"),
+                         "INFERENCEX_E2E_PRODUCER (InferenceX 47e883bb99d2 inferencex-e2e) and SRT_SLURM_TREE "
+                         "(srt-slurm 2d9079c678e0) not set")
+    def test_published_renders_the_dep8_c1024_point(self) -> None:
+        """The published vLLM DEP8 C=1024 point, rendered from its producing commit: InferenceX's forced acceptance in
+        the speculative config, the block's max-num-seqs, srt-slurm's --device-ids and router flags."""
+        ix, srt = Path(os.environ["INFERENCEX_E2E_PRODUCER"]), Path(os.environ["SRT_SLURM_TREE"])
+        point = {"IMAGE": "vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616", "MODEL": "deepseek-ai/DeepSeek-V4.1-Flash",
+                 "MODEL_PREFIX": "dsv41flash", "PRECISION": "fp4", "FRAMEWORK": "vllm", "TP": "8", "EP_SIZE": "8",
+                 "DP_ATTENTION": "true", "GPU_COUNT": "8", "CONC": "1024", "SPEC_DECODING": "mtp", "IS_AGENTIC": "1",
+                 "EVAL_ONLY": "false", "RUN_EVAL": "false", "PP_SIZE": "1", "DCP_SIZE": "1", "PCP_SIZE": "1",
+                 "KV_OFFLOADING": "none", "TOTAL_CPU_DRAM_GB": "0", "THINKING_MODE": "thinking_on", "DURATION": "3600",
+                 "RESULT_FILENAME": "r", "ROUTER_METADATA": '{"name": "vllm-router", "version": "0.1.14"}'}
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name) / "ref.emit.json"
+            done = run("published", "--inferencex-e2e", str(ix), "--srt-slurm", str(srt), "--recipe",
+                       str(ix / "benchmarks/single_node/srt-slurm-recipes/dsv41flash/vllm/mi355x-fp4-mtp/agentic.yaml"),
+                       *[w for k, v in point.items() for w in ("--point", f"{k}={v}")],
+                       "--inherit-env", str(ix / "benchmarks/runtime_settings.sh"), "--model-path", "/m", "--out", str(out))
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            rec = json.loads(out.read_text())
+            argv = rec["recipe_argv"]["argv"]
+            self.assertEqual(argv[:4], ["-m", "vllm.entrypoints.cli.main", "serve", "/m"])
+            self.assertEqual(argv[argv.index("--max-num-seqs") + 1], "160")
+            self.assertEqual(argv[argv.index("--device-ids") + 1], "0,1,2,3,4,5,6,7")
+            self.assertIn('"synthetic_acceptance_length": 3.51', argv[argv.index("--speculative-config") + 1])
+            self.assertNotIn("--monokernel", argv)
+            self.assertEqual(rec["recipe_argv"]["env"]["VLLM_ENGINE_READY_TIMEOUT_S"], "3600")
+            self.assertIn("--intra-node-data-parallel-size", rec["recipe_argv"]["frontend"]["argv"])
 
 
 if __name__ == "__main__":

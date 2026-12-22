@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """emit_record_diff.py REF RECORD... [--mask-env VAR ...] [--mask-path OLD=NEW ...] [--mask-re REGEX=NEW ...]
                      [--text-diff REF_FILE NEW_FILE ...] [--env REF_ENV RECORD_ENV ...] [--env-beside]
-                     [--effective-env] [--variant-id] [--processes] [--json]
+                     [--effective-env] [--variant-id] [--processes] [--canonical-flags] [--whole-job] [--json]
+emit_record_diff.py published --inferencex-e2e DIR --srt-slurm DIR --recipe FILE --point NAME=VALUE ...
+                    [--inherit-env FILE] --model-path PATH --out REF.emit.json [--plan PLAN.txt]
 
 What each emitted job runs beside a reference job: REF and every RECORD are emit records of `manage_server.py run
 --config C --emit-job` (its stdout, or the `<job>.emit.json` that `keep_point.sh` keeps). For each RECORD it prints
@@ -51,6 +53,40 @@ per RECORD as "processes:" lines; in --json the RECORD's "processes" ({NAME: {"a
 toward exit 1. Without it the output is unchanged: reference jobs whose router or Mooncake services differ (ATOM's
 RECIPE_MOONCAKE_PROTOCOL=tcp changes only its owners' words and an engine export) need it to show the change.
 
+Flag order and the whole job: --canonical-flags compares every argv (the engine's and, with --whole-job, the
+router's) as its leading words (up to the first "--" word) followed by its "--flag [value ...]" items sorted by flag
+(CANONICAL_FLAGS_RULE; argparse reads them in any order), so a record whose flags are another order, such as a
+published record, differs only where a flag or value does. --whole-job also compares, per RECORD, the router
+(recipe_argv.frontend: its argv and env), the engine's own environment (recipe_argv.env) and the measured AgentX
+client's environment (the selected infx-agentic client of longest duration, its whole env; REF's own such client),
+with the masks applied: each as argv words added and removed or variables added, removed and changed, printed after
+the clients line and in --json as "frontend_argv_changes", "frontend_env", "engine_env" and "client_env"; a
+difference counts toward exit 1.
+
+Published records (PUBLISHED_RULE): `emit_record_diff.py published --inferencex-e2e DIR --srt-slurm DIR --recipe
+FILE --point NAME=VALUE ... [--inherit-env FILE] --model-path PATH --out REF.emit.json [--plan PLAN.txt]` writes the
+reference record of an InferenceX single-node srt-slurm point as InferenceX ran it: DIR the inferencex-e2e directory
+of the producing commit (a `git archive` extract) and the srt-slurm tree its gitlink pins, FILE the recipe (an
+agentic.yaml), each --point the workflow variable the launcher reads (IMAGE, MODEL, MODEL_PREFIX, PRECISION,
+FRAMEWORK, TP, EP_SIZE, DP_ATTENTION, GPU_COUNT, CONC, SPEC_DECODING, IS_AGENTIC, EVAL_ONLY, RUN_EVAL, PP_SIZE,
+DCP_SIZE, PCP_SIZE, KV_OFFLOADING, TOTAL_CPU_DRAM_GB, THINKING_MODE, DURATION, RESULT_FILENAME, ROUTER_METADATA; no
+default: the point is the caller's input). It binds the point with that tree's own code
+(infx.srt_slurm.single_node select_recipe and runtime_arguments, infx.srt_slurm.synthetic_acceptance
+build_overrides: the variant, the workload and the forced acceptance), applies the `srtctl apply --set` overrides
+InferenceX's launcher passes (srun_options.container-workdir, benchmark.stream_output, the runtime arguments, the
+acceptance) with srt-slurm's own srtctl.core.overrides, turns the recipe's power telemetry off (a sidecar that needs
+the cluster's configuration and starts no engine, router or client process) and runs srt-slurm's mock orchestrator
+(srtctl.mock.run_mock_sweep under the launch-snapshot harness tests/launch_snapshots.py, every srun call recorded).
+The engine's srun call (the vLLM `vllm serve /model ...` command, whose console script is vllm.entrypoints.cli.main)
+becomes recipe_argv.argv `-m vllm.entrypoints.cli.main serve PATH ...` (PATH the --model-path; the job's /model
+mount), the router's (`vllm-router ...`, console script vllm_router.launch_router) recipe_argv.frontend.argv
+`vllm_router.launch_router ...`, every other word as srt-slurm wrote it (its own --host, --port and --device-ids
+included); each call's env is its env_to_set over --inherit-env (a file sourced as ENV_FILE_RULE sources it: srun
+propagates the submitting job's environment to every step, e.g. InferenceX's benchmarks/runtime_settings.sh), and
+the benchmark call's env is the record's one infx-agentic client "benchmark". --plan writes the rendered launch plan
+(the harness' text: per srun call its image, mounts, env, preamble and command). It needs a Python with srt-slurm's
+dependencies importable (PYTHONPATH). Compare it with --canonical-flags --whole-job.
+
 Promoted from round 16's r16-confirm argv-diff.py (dsv41-mi355-c64-384), which checked that a short run, its fix
 and the confirming hour ran r16-hour1's argv but for the watchdog directory."""
 from __future__ import annotations
@@ -62,6 +98,7 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 CLIENT_ENV = ("DURATION", "AIPERF_EXTRA_INPUTS", "AIPERF_EXPERIMENTAL_FAST", "WARMUP_REQUESTS")
 ENV_FILE_RULE = ("a job env file's variables: `set -a; . FILE` in `env -i PATH=/usr/bin:/bin bash --noprofile "
@@ -72,6 +109,13 @@ PROCESS_FIELDS = {"frontend": ("pythonpath", "wait_for_engine", "port", "exec"),
                   "services": ("ready", "timeout", "preamble", "log")}
 EFFECTIVE_ENV_RULE = ("the server's environment as the records define it: the <job>.env's variables (ENV_FILE_RULE), "
                       "overlaid by the record's server_env, overlaid by the recipe's recipe_argv.env (null: unset)")
+CANONICAL_FLAGS_RULE = ("an argv's leading words up to its first '--' word, then its '--flag [value ...]' items (a "
+                        "value is each following word that does not start with '--') sorted by flag, stable")
+PUBLISHED_RULE = ("InferenceX's own binder and acceptance planner at the producing commit, srtctl's --set overrides "
+                  "and srt-slurm's mock orchestrator at the pinned commit; power telemetry off; the engine's and the "
+                  "router's console scripts as their modules; env_to_set over --inherit-env")
+# The console scripts a published srun command starts, and the module the toolkit's recipes start them as.
+CONSOLE_SCRIPTS = {"vllm": ["-m", "vllm.entrypoints.cli.main"], "vllm-router": ["vllm_router.launch_router"]}
 
 
 def path_masks(mask_path: list[str], mask_re: list[str]) -> list[tuple[re.Pattern, str]]:
@@ -107,8 +151,49 @@ def text_diff(ref_path: str, new_path: str, paths: list[tuple[re.Pattern, str]])
     return list(difflib.unified_diff(ref, new, ref_path, new_path, n=0, lineterm=""))
 
 
-def load(path: str, masks: list[str], paths: list[tuple[re.Pattern, str]] = ()) -> dict:
-    """An emit record's argv, server_env and clients, each masked variable's value as <VAR>, then each path mask."""
+def canonical_argv(words: list[str]) -> list[str]:
+    """CANONICAL_FLAGS_RULE: the leading words, then the "--flag [value ...]" items sorted by flag (stable)."""
+    words = list(words)
+    i = 0
+    while i < len(words) and not words[i].startswith("--"):
+        i += 1
+    head, items = words[:i], []
+    while i < len(words):
+        j = i + 1
+        while j < len(words) and not words[j].startswith("--"):
+            j += 1
+        items.append(words[i:j])
+        i = j
+    items.sort(key=lambda item: item[0])
+    return head + [word for item in items for word in item]
+
+
+def measured_client(record: dict) -> dict | None:
+    """The record's measured AgentX client: of its selected (else all) infx-agentic clients, the longest."""
+    selected = record.get("selected_clients")
+    agentic = [c for c in record.get("clients") or [] if isinstance(c, dict) and c.get("kind") == "infx-agentic"
+               and (selected is None or c.get("name") in selected)]
+    return max(agentic, key=lambda c: c.get("duration") or 0, default=None)
+
+
+def mask_words(words: list[str], values: dict, masks: list[str], paths: list[tuple[re.Pattern, str]]) -> list[str]:
+    """Each masked variable's value (from values) as <VAR> in every word, then each path mask."""
+    for var in masks:
+        value = values.get(var)
+        if value:
+            words = [word.replace(value, f"<{var}>") for word in words]
+    return [masked(word, paths) for word in words] if paths else list(words)
+
+
+def mask_env(env: dict, values: dict, masks: list[str], paths: list[tuple[re.Pattern, str]]) -> dict:
+    """mask_words over every string value of env (None and other values kept)."""
+    return {k: mask_words([v], values, masks, paths)[0] if isinstance(v, str) else v for k, v in env.items()}
+
+
+def load(path: str, masks: list[str], paths: list[tuple[re.Pattern, str]] = (), canonical: bool = False) -> dict:
+    """An emit record's argv, server_env and clients, each masked variable's value as <VAR>, then each path mask;
+    with canonical, its argv (and its router's) in CANONICAL_FLAGS_RULE order. Also the router's argv and env, the
+    engine's env and the measured client's whole env, masked alike (for --whole-job)."""
     try:
         with open(path, encoding="utf-8") as fh:
             record = json.load(fh)
@@ -117,22 +202,26 @@ def load(path: str, masks: list[str], paths: list[tuple[re.Pattern, str]] = ()) 
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise ValueError(f"{path}: not an emit record ({type(error).__name__}: {error})") from None
     raw = dict(env)
-    for var in masks:
-        value = env.get(var)
-        if value:
-            argv = [word.replace(value, f"<{var}>") for word in argv]
-            env = {k: v.replace(value, f"<{var}>") if isinstance(v, str) else v for k, v in env.items()}
-    if paths:
-        argv = [masked(word, paths) for word in argv]
-        env = {k: masked(v, paths) if isinstance(v, str) else v for k, v in env.items()}
+    argv = mask_words(argv, raw, masks, paths)
+    env = mask_env(env, raw, masks, paths)
     clients = [{"name": c.get("name"),
                 "env": {k: masked(c["env"][k], paths) if isinstance(c["env"][k], str) else c["env"][k]
                         for k in CLIENT_ENV if k in (c.get("env") or {})}}
                for c in record.get("clients") or []]
     recipe_env = record["recipe_argv"].get("env") or {}
     variant_id = record["recipe_argv"].get("variant_id") or ""
+    frontend = record["recipe_argv"].get("frontend") or {}
+    frontend_argv = mask_words(list(frontend.get("argv") or []), raw, masks, paths)
+    client = measured_client(record)
+    if canonical:
+        argv, frontend_argv = canonical_argv(argv), canonical_argv(frontend_argv)
     return {"argv": argv, "server_env": env, "clients": clients, "raw_server_env": raw, "recipe_env": recipe_env,
-            "variant_id": variant_id, "processes": processes(record["recipe_argv"], raw, masks, paths)}
+            "variant_id": variant_id, "processes": processes(record["recipe_argv"], raw, masks, paths),
+            "frontend_argv": frontend_argv,
+            "frontend_env": mask_env(dict(frontend.get("env") or {}), raw, masks, paths),
+            "engine_env": mask_env(dict(recipe_env), raw, masks, paths),
+            "client_name": client.get("name") if client else None,
+            "client_env": mask_env(dict(client.get("env") or {}), raw, masks, paths) if client else {}}
 
 
 def processes(recipe: dict, raw_env: dict, masks: list[str], paths: list[tuple[re.Pattern, str]]) -> dict:
@@ -187,12 +276,28 @@ def compare_processes(ref: dict, other: dict) -> dict:
     return out
 
 
-def compare(ref: dict, other: dict) -> dict:
+def dict_changes(ref: dict, rec: dict) -> dict:
+    """Variables added, removed and changed from ref to rec."""
+    return {"added": {k: rec[k] for k in sorted(set(rec) - set(ref))},
+            "removed": {k: ref[k] for k in sorted(set(ref) - set(rec))},
+            "changed": {k: [ref[k], rec[k]] for k in sorted(set(ref) & set(rec)) if ref[k] != rec[k]}}
+
+
+def compare(ref: dict, other: dict, whole_job: bool = False) -> dict:
     words = [w for w in difflib.ndiff(ref["argv"], other["argv"]) if w[:1] in "+-"]
     names = sorted(k for k in set(ref["server_env"]) | set(other["server_env"])
                    if ref["server_env"].get(k) != other["server_env"].get(k))
-    return {"argv_changes": words, "server_env_differs": names, "clients": other["clients"],
-            "same": not words and not names}
+    res = {"argv_changes": words, "server_env_differs": names, "clients": other["clients"],
+           "same": not words and not names}
+    if whole_job:
+        res["frontend_argv_changes"] = [w for w in difflib.ndiff(ref["frontend_argv"], other["frontend_argv"])
+                                        if w[:1] in "+-"]
+        for key in ("frontend_env", "engine_env", "client_env"):
+            res[key] = dict_changes(ref[key], other[key])
+        res["client_names"] = [ref["client_name"], other["client_name"]]
+        res["same"] = res["same"] and not res["frontend_argv_changes"] and not any(
+            any(res[key].values()) for key in ("frontend_env", "engine_env", "client_env"))
+    return res
 
 
 def source_env(path: str, masks: list[str], mask_values: dict | None = None,
@@ -264,7 +369,140 @@ def print_env_diff(res: dict, header: str) -> None:
         print(f"    {k}: {old} -> {new}")
 
 
+def published_record(calls: list[dict], model_path: str, inherited: dict | None = None,
+                     source: dict | None = None) -> dict:
+    """PUBLISHED_RULE: an emit-record-shaped reference from a published job's srun calls (the launch-snapshot
+    harness' records: step_name, env_to_set, command): the engine call (its command runs "serve"), the router call
+    (step_name with "router") and the benchmark call (the rest whose command names a benchmark script)."""
+    inherited = dict(inherited or {})
+    engine = [c for c in calls if "serve" in [str(w) for w in c.get("command") or []]]
+    router = [c for c in calls if "router" in str(c.get("step_name") or "")]
+    bench = [c for c in calls if c not in engine and c not in router
+             and any("benchmark" in str(w) for w in c.get("command") or [])]
+    if len(engine) != 1 or len(router) > 1 or len(bench) != 1:
+        raise ValueError(f"published job: {len(engine)} engine, {len(router)} router and {len(bench)} benchmark "
+                         "srun calls (want 1, at most 1 and 1)")
+
+    def env_of(call: dict) -> dict:
+        return {**inherited, **{str(k): str(v) for k, v in (call.get("env_to_set") or {}).items()}}
+
+    def as_module(command: list) -> list[str]:
+        words = [str(w) for w in command]
+        return CONSOLE_SCRIPTS.get(words[0], words[:1]) + words[1:] if words else words
+
+    argv = as_module(engine[0]["command"])
+    if "serve" in argv and argv.index("serve") + 1 < len(argv):
+        argv[argv.index("serve") + 1] = model_path
+    frontend = None
+    if router:
+        frontend = {"argv": as_module(router[0]["command"]), "env": env_of(router[0])}
+    client = {"name": "benchmark", "kind": "infx-agentic", "env": env_of(bench[0]),
+              "command": [str(w) for w in bench[0]["command"]]}
+    return {"schema_version": 1, "published": {**(source or {}), "rule": PUBLISHED_RULE},
+            "recipe_argv": {"argv": argv, "env": env_of(engine[0]), "frontend": frontend},
+            "server_env": {}, "clients": [client], "selected_clients": ["benchmark"]}
+
+
+def render_published(inferencex_e2e: Path, srt_slurm: Path, recipe: Path, point: dict) -> dict:
+    """PUBLISHED_RULE's binding and mock launch: {"selected", "overrides", "bound", "calls", "plan", "exit_code"}.
+    Imports InferenceX's infx (from inferencex_e2e) and srt-slurm's srtctl (srt_slurm/src) and its launch-snapshot
+    harness (srt_slurm/tests); sets the point's variables in this process' environment."""
+    import contextlib
+    import copy
+    import logging
+    import tempfile
+    from unittest.mock import patch
+
+    import yaml
+
+    sys.path[:0] = [str(inferencex_e2e), str(srt_slurm / "src"), str(srt_slurm)]
+    os.environ.update(point)
+    from infx.srt_slurm import single_node, synthetic_acceptance
+    from srtctl.core.config import load_config
+    from srtctl.core.overrides import apply_overrides_to_recipe, parse_overrides
+    from srtctl.mock import MockOptions, run_mock_sweep
+    from tests import launch_snapshots
+
+    selected, recipe_doc = single_node.select_recipe(str(recipe), point, root=inferencex_e2e)
+    args = [*single_node.runtime_arguments(str(recipe), point),
+            *synthetic_acceptance.build_overrides(recipe_doc, point["FRAMEWORK"], point)]
+    sets = ['srun_options.container-workdir="/infmax-workspace"', "benchmark.stream_output=true"]
+    sets += [word for i, word in enumerate(args) if i and args[i - 1] == "--set"]
+    unsets = [word for i, word in enumerate(args) if i and args[i - 1] == "--unset"]
+    bound = copy.deepcopy(recipe_doc)
+    applied = apply_overrides_to_recipe(bound, parse_overrides(sets, unsets))
+    if isinstance(bound.get("telemetry"), dict):
+        bound["telemetry"]["enabled"] = False
+    calls: list[dict] = []
+    logging.disable(logging.CRITICAL)
+    with tempfile.TemporaryDirectory(prefix="published-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        config = tmp_path / "recipe.yaml"
+        config.write_text(yaml.safe_dump(bound, sort_keys=False))
+        model_dir, container = tmp_path / "model", tmp_path / "container.sqsh"
+        model_dir.mkdir()
+        container.touch()
+        prior = Path.cwd()
+        os.chdir(tmp_path)
+        try:
+            with launch_snapshots._isolated_cluster(model_dir, container), patch(
+                    "srtctl.core.power.session.PowerTelemetrySession.start_and_wait_for_readiness",
+                    return_value=True), contextlib.redirect_stdout(sys.stderr):
+                load_config(config)
+                options = MockOptions(child_duration_s=0.0, phase_pause_s=0.0, nodelist=("node-01",),
+                                      on_srun=calls.append, end_manual_hold=True)
+                code = run_mock_sweep(config_path=config, output_dir=tmp_path / "output", job_id="4242",
+                                      options=options)
+        finally:
+            os.chdir(prior)
+        plan = launch_snapshots._normalize("\n\n".join(launch_snapshots._render_call(c) for c in calls), {
+            str(model_dir): "<model>", str(container): "<container>", str(tmp_path / "output"): "<output>",
+            str(tmp_path): "<tmp>", str(srt_slurm.resolve()): "<srt-slurm>"})
+    calls = [{"step_name": c.get("step_name"), "env_to_set": dict(c.get("env_to_set") or {}),
+              "command": [str(w) for w in c.get("command") or []]} for c in calls]
+    return {"selected": selected, "overrides": applied, "bound": bound, "calls": calls, "plan": plan,
+            "exit_code": code}
+
+
+def published_main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="emit_record_diff.py published",
+                                 description="write a published srt-slurm point's reference record (PUBLISHED_RULE)")
+    ap.add_argument("--inferencex-e2e", type=Path, required=True)
+    ap.add_argument("--srt-slurm", type=Path, required=True)
+    ap.add_argument("--recipe", type=Path, required=True)
+    ap.add_argument("--point", action="append", default=[], metavar="NAME=VALUE", required=True)
+    ap.add_argument("--inherit-env", metavar="FILE")
+    ap.add_argument("--model-path", required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--plan", type=Path)
+    a = ap.parse_args(argv)
+    point = {}
+    for item in a.point:
+        name, sep, value = item.partition("=")
+        if not sep or not name:
+            ap.error(f"--point {item!r} is not NAME=VALUE")
+        point[name] = value
+    try:
+        inherited = source_env(a.inherit_env, []) if a.inherit_env else {}
+        done = render_published(a.inferencex_e2e.resolve(), a.srt_slurm.resolve(), a.recipe.resolve(), point)
+        if done["exit_code"] != 0:
+            raise ValueError(f"srt-slurm's mock orchestrator exited {done['exit_code']}")
+        source = {"selected": os.path.relpath(done["selected"], a.inferencex_e2e.resolve()),
+                  "overrides": done["overrides"], "point": point, "inherit_env": a.inherit_env}
+        record = published_record(done["calls"], a.model_path, inherited, source)
+    except (ValueError, KeyError) as error:
+        print(f"emit_record_diff.py published: {error}", file=sys.stderr)
+        return 2
+    a.out.write_text(json.dumps(record, indent=1) + "\n")
+    if a.plan:
+        a.plan.write_text(done["plan"] + "\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["published"]:
+        return published_main(argv[1:])
     ap = argparse.ArgumentParser(prog="emit_record_diff.py", description=__doc__.split("\n\n")[1])
     ap.add_argument("ref")
     ap.add_argument("record", nargs="+")
@@ -281,13 +519,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--variant-id", action="store_true", help="print the recipe variant_id items added and removed")
     ap.add_argument("--processes", action="store_true",
                     help="also compare the engine's exports, the frontend, the sidecar and each service (PROCESSES_RULE)")
+    ap.add_argument("--canonical-flags", action="store_true",
+                    help="compare argv with its flags sorted (CANONICAL_FLAGS_RULE)")
+    ap.add_argument("--whole-job", action="store_true",
+                    help="also compare the router's argv and env, the engine's env and the measured client's env")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         paths = path_masks(a.mask_path, a.mask_re)
-        ref = load(a.ref, a.mask_env, paths)
-        loaded = {path: load(path, a.mask_env, paths) for path in a.record}
-        results = {path: compare(ref, rec) for path, rec in loaded.items()}
+        ref = load(a.ref, a.mask_env, paths, a.canonical_flags)
+        loaded = {path: load(path, a.mask_env, paths, a.canonical_flags) for path in a.record}
+        results = {path: compare(ref, rec, a.whole_job) for path, rec in loaded.items()}
         texts = {f"{r} -> {n}": text_diff(r, n, paths) for r, n in a.text_diff}
         envs = []
         pairs = [(r, o, None, None) for r, o in a.env]
@@ -327,6 +569,11 @@ def main(argv: list[str] | None = None) -> int:
             print("  clients:", ", ".join(c["name"] + (f" {c['env']}" if c["env"] else "") for c in res["clients"]))
             if "variant_id_changes" in res:
                 print("  variant_id changes:", res["variant_id_changes"] or "none")
+            if "frontend_argv_changes" in res:
+                print("  router argv changes:", res["frontend_argv_changes"] or "none")
+                print_env_diff(res["frontend_env"], "  router env")
+                print_env_diff(res["engine_env"], "  engine env (recipe_argv.env)")
+                print_env_diff(res["client_env"], "  measured client env (%s -> %s)" % tuple(res["client_names"]))
             if "effective_env" in res:
                 print_env_diff(res["effective_env"], "  effective server env (EFFECTIVE_ENV_RULE)")
             if "processes" in res:

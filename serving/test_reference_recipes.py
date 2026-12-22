@@ -257,9 +257,11 @@ class ReferenceRecipeTest(unittest.TestCase):
         self.assertEqual(print_argv("vllm-dspark5-dp2.sh", RECIPE_CONC="64").returncode, 2)
 
     def test_vllm_dep8_layout_is_infx_override_dep8(self) -> None:
-        """override_dep8_c256 / c512 / c1024 (InferenceX f848810587f6): TP1 x DP8 with expert parallelism, AITER MegaMoE
-        over MoRI, Engram in HBM across DP, the delayer prefill scheduler, amd_kernels with the static 49-slot expert
-        placement, no monokernel, fp8_e4m3 KV; vllm-router with the listen-backlog shim in its own environment."""
+        """override_dep8_c256 / c512 / c1024 (InferenceX 47e883bb99d2, the rows' producing commit): TP1 x DP8 with expert
+        parallelism, AITER MegaMoE over MoRI, Engram in HBM across DP, the delayer prefill scheduler, amd_kernels with
+        the static 49-slot expert placement, no monokernel, fp8_e4m3 KV, the engine-ready timeout the job inherits from
+        runtime_settings.sh; vllm-router with the listen-backlog shim in its own environment; no RLIMIT_MEMLOCK raise
+        (47e883bb99d2's vllm-router.sh has none)."""
         base = record("vllm-dspark5-tp2.sh", RECIPE_CONC="64", RECIPE_SYNTHETIC_ACCEPTANCE="3.51")
         for conc, seqs in (("256", "128"), ("512", "128"), ("1024", "160")):
             with self.subTest(conc=conc):
@@ -287,10 +289,11 @@ class ReferenceRecipeTest(unittest.TestCase):
                 self.assertEqual({flag: argv[flag] for flag in tp2}, tp2)
                 self.assertEqual(set(argv) - set(tp2) - set(block), {"--port"})
                 self.assertEqual(rec["env"], {**base["env"], "MORI_SHMEM_HEAP_SIZE": "64G",
-                                              "VLLM_RPC_TIMEOUT": "600000", "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1"})
+                                              "VLLM_RPC_TIMEOUT": "600000", "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": "1",
+                                              "VLLM_ENGINE_READY_TIMEOUT_S": "3600"})
                 self.assertEqual(argv["--port"], "40872")             # the engine behind the router
                 self.assertEqual(rec["metrics_url"], "http://127.0.0.1:40872/metrics")
-                self.assertTrue(rec["raise_memlock"])
+                self.assertFalse(rec["raise_memlock"])
                 self.assertIsNone(rec["service"])
                 front = rec["frontend"]
                 self.assertEqual(front["argv"][0], "vllm_router.launch_router")
