@@ -1165,8 +1165,53 @@ class AtomDep8RecipeTest(unittest.TestCase):
         self.assertEqual(rec["variant_id"], "conc=256,al=off,mooncake_protocol=tcp,engram_uva=off")
         self.assertNotIn("ATOM_ENGRAM_UVA", atom_record(RECIPE_CONC="256", RECIPE_ENGRAM_UVA="on")["env"])
 
+    def test_per_step_records_are_opt_in_and_recorded(self) -> None:
+        """RECIPE_THROUGHPUT_LOG_STEPS, RECIPE_DEVICE_TIMER and RECIPE_LOG_MORE (atom-dspark5-common.sh
+        recipe_log_detail): off by default (argv, environment and record as published, no log_detail); each set adds
+        one flag before --host or one engine variable, nothing else of the job, and is recorded as the variant's
+        log_detail; together they join with "+"."""
+        for conc in ("256", "512"):
+            with self.subTest(conc=conc):
+                off = atom_record(RECIPE_CONC=conc)
+                self.assertNotIn("log_detail", off["variant"])
+                self.assertNotIn("--throughput-log-interval-steps", off["argv"])
+                self.assertFalse({"ATOM_ENABLE_METRICS_DEVICE_TIMER", "ATOM_LOG_MORE"} & set(off["env"]))
+                self.assertEqual(off, atom_record(RECIPE_CONC=conc, RECIPE_THROUGHPUT_LOG_STEPS="off",
+                                                  RECIPE_DEVICE_TIMER="off", RECIPE_LOG_MORE="off"))
+                same = lambda rec: {k: v for k, v in rec.items() if k not in ("argv", "env", "variant", "variant_id")}  # noqa: E731
+                steps = atom_record(RECIPE_CONC=conc, RECIPE_THROUGHPUT_LOG_STEPS="1")
+                i = steps["argv"].index("--throughput-log-interval-steps")
+                self.assertEqual(steps["argv"][i:i + 3], ["--throughput-log-interval-steps", "1", "--host"])
+                self.assertEqual(steps["argv"][:i] + steps["argv"][i + 2:], off["argv"])
+                self.assertEqual(steps["env"], off["env"])
+                self.assertEqual(steps["variant"], {**off["variant"], "log_detail": "throughput_log_steps=1"})
+                self.assertEqual(steps["variant_id"], f"conc={conc},al=off,log=throughput_log_steps=1")
+                self.assertEqual(same(steps), same(off))
+                timer = atom_record(RECIPE_CONC=conc, RECIPE_DEVICE_TIMER="on")
+                self.assertEqual(timer["argv"], off["argv"])
+                self.assertEqual(timer["env"], {**off["env"], "ATOM_ENABLE_METRICS_DEVICE_TIMER": "1"})
+                self.assertEqual(timer["variant"]["log_detail"], "device_timer")
+                self.assertEqual(same(timer), same(off))
+                more = atom_record(RECIPE_CONC=conc, RECIPE_LOG_MORE="on")
+                self.assertEqual(more["argv"], off["argv"])
+                self.assertEqual(more["env"], {**off["env"], "ATOM_LOG_MORE": "1"})
+                self.assertEqual(more["variant"]["log_detail"], "log_more")
+                every = atom_record(RECIPE_CONC=conc, RECIPE_THROUGHPUT_LOG_STEPS="40", RECIPE_DEVICE_TIMER="on",
+                                    RECIPE_LOG_MORE="on", RECIPE_MOONCAKE_PROTOCOL="tcp")
+                self.assertEqual(every["variant_id"], f"conc={conc},al=off,log=throughput_log_steps=40+device_timer"
+                                 "+log_more,mooncake_protocol=tcp")
+                self.assertEqual(every["env"], {**off["env"], "ATOM_ENABLE_METRICS_DEVICE_TIMER": "1",
+                                                "ATOM_LOG_MORE": "1",
+                                                "ATOM_KV_OFFLOAD_EXTRA_CONFIG": ATOM_STORE_CONFIG % "tcp"})
+                self.assertEqual(every["frontend"], off["frontend"])
+                self.assertEqual([s["env"] for s in every["services"]], [s["env"] for s in off["services"]])
+
     def test_refusals(self) -> None:
         for extra, text in (
+            ({"RECIPE_CONC": "256", "RECIPE_THROUGHPUT_LOG_STEPS": "0"}, "RECIPE_THROUGHPUT_LOG_STEPS must be off or a "
+                                                                          "positive integer"),
+            ({"RECIPE_CONC": "256", "RECIPE_DEVICE_TIMER": "1"}, "RECIPE_DEVICE_TIMER must be off or on"),
+            ({"RECIPE_CONC": "256", "RECIPE_LOG_MORE": "yes"}, "RECIPE_LOG_MORE must be off or on"),
             ({"RECIPE_CONC": "256", "RECIPE_ENGRAM_UVA": "no"}, "on or off"),
             ({"RECIPE_CONC": "128"}, "override_dep8_c256 and override_dep8_c512"),
             ({"RECIPE_CONC": "256", "RECIPE_MOONCAKE_PROTOCOL": "ib"}, "rdma or tcp"),
@@ -1282,6 +1327,34 @@ class AtomDep8StartTest(unittest.TestCase):
             self.assertEqual(lines, ["engine 40872 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 ATOM_KV_OFFLOAD=",
                                      "atomesh launch 40871"])
             self.assertNotIn("recipe: service", out)
+
+    def test_engine_wrap_prefixes_the_engine_only(self) -> None:
+        """ATOM_ENGINE_WRAP (e.g. the toolkit's profiling/prof.sh trace) runs before the engine's Python only: the
+        Mooncake master and owners (numa_exec.py under the same Python) and atomesh start unwrapped, in the same order;
+        the wrap is logged and the record (recipe-resolved) is the unwrapped job's."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            wrap = tmp / "wrap"
+            wrap.write_text('#!/usr/bin/env bash\necho "wrap $1 $3 $4" >> "$FAKE_LOG"\nshift\nexec "$@"\n')
+            wrap.chmod(0o755)
+            lines, out, rc = self.run_job(tmp, RECIPE_MOONCAKE_PROTOCOL="tcp", ATOM_ENGINE_WRAP=f"{wrap} trace")
+            self.assertEqual(lines, [
+                "numa 1 mooncake_master", "master HIP_VISIBLE_DEVICES=-1",
+                "numa 0 mooncake_client", lines[3], "numa 1 mooncake_client", lines[5],
+                "wrap trace -m atom.entrypoints.openai_server",
+                "engine 40872 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 ATOM_KV_OFFLOAD=mooncake_store",
+                "atomesh launch 40871"])
+            self.assertEqual(rc, 143)
+            self.assertIn(f"recipe: engine wrap: {wrap} trace", out)
+            resolved = [l for l in out.splitlines() if l.startswith("recipe-resolved ")]
+            self.assertEqual(len(resolved), 1)
+            rec = json.loads(resolved[0].split(" ", 1)[1])
+            self.assertNotIn(str(wrap), json.dumps(rec))
+            self.assertEqual({k: v for k, v in rec.items() if k not in ("recipe", "common")},
+                             {k: v for k, v in record("atom-dspark5-dep8.sh", RECIPE_CONC="256", RECIPE_NODE_IP="127.0.0.1",
+                                                      RECIPE_MOONCAKE_DIR=str(tmp / "mc"),
+                                                      RECIPE_MOONCAKE_PROTOCOL="tcp").items()
+                              if k not in ("recipe", "common")})
 
 
 if __name__ == "__main__":

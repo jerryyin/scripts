@@ -25,6 +25,48 @@
 #   RECIPE_CONC        a concurrency without an override block runs the base
 #   RECIPE_SYNTHETIC_ACCEPTANCE off (default) | AL -> --spec-decode-acceptance-length AL, InferenceX's forced
 #                      acceptance for an ATOM role (infx/srt_slurm/synthetic_acceptance.py)
+#   ATOM_ENGINE_WRAP   off (default) | a command prefix before the engine's Python (../reference-recipe-common.sh
+#                      <ENGINE>_ENGINE_WRAP), e.g. "<toolkit>/profiling/prof.sh trace" with PROF_TRACE_OUT and
+#                      PROF_TRACE_EXTRA for a traced start; absent from --print-argv and the record. It wraps
+#                      `python3 -m atom.entrypoints.openai_server ...` only, never atomesh (RECIPE_FRONTEND) or the
+#                      Mooncake master and owners (recipe_service_add). What rocprofv3 then reaches (ATOM 55f811b4): it
+#                      injects its tool by environment (LD_PRELOAD, ROCP_TOOL_LIBRARIES), which every child inherits,
+#                      and the engine's processes are all children of that Python: the API server and CoreManager
+#                      (atom/entrypoints/openai/api_server.py main, model_engine/engine_core_mgr.py CoreManager), one
+#                      EngineCore-DP<r> process a DP rank (launch_engine_core, multiprocessing spawn: the scheduler),
+#                      each of which spawns its ModelRunner0/1 worker (model_engine/async_proc.py AsyncIOProcManager,
+#                      tp_world_size 1 under --enable-dp-attention: the process on the GPU, whose kernels the trace
+#                      holds), and the --api-server-count 4 front-end workers ATOM-APIServer-<i>
+#                      (_start_frontend_workers, spawned with LD_PRELOAD=<jemalloc>:<the inherited LD_PRELOAD>, so the
+#                      tool's library stays loaded in them). The front-end workers tokenize and stream on the CPU and
+#                      dispatch no kernel; a kernel trace records dispatches only, so they add no row to it and are
+#                      not excluded (their cost is the tool library's load at their start); no wrap can drop them
+#                      without changing ATOM (they inherit the engine process's environment)
+#   RECIPE_THROUGHPUT_LOG_STEPS off (default, as InferenceX serves: ATOM's engine-status line every
+#                      --throughput-log-interval 10 s per DP engine) | N -> --throughput-log-interval-steps N: the line
+#                      "Engine RRR: step S: Avg prompt throughput: P tokens/s, Avg generation throughput: G tokens/s,
+#                      Running: R reqs, Waiting: W reqs, GPU KV cache usage: K%, Prefix cache hit rate: H%" every N
+#                      forwards of each DP engine (atom/model_engine/engine_stats.py maybe_log_throughput; S the
+#                      cumulative forward count, dummies included, equal across DP ranks while they run in lockstep;
+#                      P and G the window's scheduled prompt and committed tokens over its busy wall time). At N=1 one
+#                      line per forward: the forward's kind (P > 0: it carried prompt tokens) and, with
+#                      RECIPE_LOG_MORE=on, its loop time from consecutive lines. Cost: the per-pass check and counters
+#                      run with the default too; a closed window adds len(running)/len(waiting), the KV-use and hit-rate
+#                      reads (O(1)) and one log record (format and write to the server log), every N forwards; no
+#                      device work, no synchronization. Read by tokenspeed/serving/batch_log.py atom-steps
+#   RECIPE_DEVICE_TIMER off (default, as InferenceX serves) | on -> ATOM_ENABLE_METRICS_DEVICE_TIMER=1: the
+#                      atom:gpu_forward_seconds histogram (labels dp_rank, pp_rank, tp_rank, engine_role) of each real
+#                      target forward's device time, two reused timing events recorded around run_model
+#                      (atom/metrics/gpu.py GPUForwardMetrics.measure), polled without blocking (event query, FIFO,
+#                      at most 256 pending) at the next forward and by a 1 s poll RPC, then one histogram observation
+#                      (prometheus multiprocess file); no synchronization; dummy forwards are not timed. Read from the
+#                      AgentX client's server_metrics_export.json by batch_log.py step-makeup --engine atom
+#   RECIPE_LOG_MORE    off (default, as InferenceX serves: "[atom HH:MM:SS] message", whole seconds) | on ->
+#                      ATOM_LOG_MORE=1: every atom log record is "[atom LEVEL] YYYY-MM-DD HH:MM:SS.<ms> - <process
+#                      name>:<pid> - <file>:<line> - <function>" and the message on the next line (atom/utils/__init__.py
+#                      getLogger; <ms> is an integer of milliseconds, not zero-padded), which gives the engine-status
+#                      lines their millisecond times; formatting only
+# The three are recorded as the variant's log_detail, joined with "+" (e.g. throughput_log_steps=1+device_timer+log_more).
 
 # shellcheck source=../reference-recipe-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../reference-recipe-common.sh"
@@ -74,4 +116,26 @@ recipe_synthetic_acceptance() {
   [[ $al == off ]] && return
   recipe_check_acceptance "$al"
   recipe_set --spec-decode-acceptance-length "$al"
+}
+
+# The opt-in per-step records (header): off by default, so the published argv and environment are unchanged.
+recipe_log_detail() {
+  local n=${RECIPE_THROUGHPUT_LOG_STEPS:-off} timer=${RECIPE_DEVICE_TIMER:-off} more=${RECIPE_LOG_MORE:-off} parts=()
+  if [[ $n != off ]]; then
+    recipe_check_count RECIPE_THROUGHPUT_LOG_STEPS "$n"
+    recipe_set --throughput-log-interval-steps "$n"
+    parts+=("throughput_log_steps=$n")
+  fi
+  case $timer in
+    off) ;;
+    on) recipe_env_set ATOM_ENABLE_METRICS_DEVICE_TIMER=1; parts+=(device_timer) ;;
+    *) echo "RECIPE_DEVICE_TIMER must be off or on: $timer" >&2; exit 2 ;;
+  esac
+  case $more in
+    off) ;;
+    on) recipe_env_set ATOM_LOG_MORE=1; parts+=(log_more) ;;
+    *) echo "RECIPE_LOG_MORE must be off or on: $more" >&2; exit 2 ;;
+  esac
+  ((${#parts[@]})) || return 0
+  RECIPE_LOG_DETAIL_RESOLVED=$(IFS=+; echo "${parts[*]}")
 }
