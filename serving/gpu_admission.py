@@ -74,7 +74,9 @@ at 312e8f3099daeebd3105280acee3369d1f104b16, the owner of GPU admission for the 
 AMD_TRACKING_ROOT checkout. PLACEMENT_RULE's peer-row amendment (a PID placed by its home GPUs, where it holds more
 than 1 GiB; small load-window newcomers ours by count) is the port's, for vLLM DEP8 workers that hold 2 MiB on every
 peer GPU, and so is its incumbent amendment (PLACEMENT_INCUMBENT_RULE: in a load window a process that joins our rank's
-GPU is foreign without making our rank foreign). Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
+GPU is foreign without making our rank foreign), and so is its satellite amendment (PLACEMENT_SATELLITE_RULE: in a
+measurement window a small process on several GPUs that the drm-vram cross-check attributes to ours, as ATOM DEP8's
+engine-core and API-server processes, is own and does not make our ranks share their GPUs). Tests: serving/test_gpu_admission*.py (fixtures in serving/fixtures/gpu-admission/).
 """
 
 from __future__ import annotations
@@ -1275,6 +1277,26 @@ PLACEMENT_INCUMBENT_MEASUREMENT_RULE = (
     "from its first sample; with the amendment 701 foreign-vram, from the visitors' first sample)"
 )
 
+# Stated in a measurement window's verdict only when it attributes a satellite (every other verdict keeps its bytes).
+PLACEMENT_SATELLITE_RULE = (
+    "placement satellite amendment in measurement windows (toolkit, 2026-12-22): a KFD PID of a measurement window "
+    "that has no home GPU (never more than placement_peer_max_vram_bytes on any GPU in any judged sample), has rows "
+    "on more than one GPU in some sample, and that the window's drm-vram cross-check (drm-vram's first three passes "
+    "over the same samples: a one-to-one pairing of KFD VRAM with the DRM fdinfo VRAM of our process groups' "
+    "processes that have /dev/kfd open and at least 1 MiB DRM VRAM, our KFD PIDs placed first, with its drop rule) "
+    "attributes to one of our processes is own as placement-satellite:<that attribution>. A satellite is not a rank "
+    "(it counts for no GPU's one own KFD PID), does not make a PID with a home GPU share its GPU, and counts among "
+    "the own KFD PIDs of the more-owners check. So ATOM DEP8's engine-core and API-server processes, which open all "
+    "eight GPUs at 2 MiB each beside one rank per GPU, are own. A visitor is not: one above the bound on some GPU "
+    "has a home GPU and shares it with our rank (or, arriving later, is foreign by the incumbent amendment); a small "
+    "one is attributed by the cross-check only to one of our processes that no KFD PID of ours keeps, within 1 GiB of "
+    "that process's DRM VRAM, and else stays foreign (foreign-vram, foreign-appeared), as does a small process of ours "
+    "the visitor displaced, whose rows then make every rank share its GPU. Before it, r1-ref-up's ATOM DEP8 C=256 "
+    "AgentX window (2026-12-22, 3680 samples) read not admissible with 25 foreign KFD PIDs, all the server's own: "
+    "the 8 ranks (262-265 GiB, one per GPU) and 17 processes at 2 MiB on every GPU that the cross-check attributed "
+    "to the server's process group"
+)
+
 # A rank that exits (or closes /dev/kfd) keeps its KFD entry until the driver reaps it, seconds later (a DEP8 rank
 # that aborted out of device memory, eight EP8 ranks ending a torchrun bench at 0.5 s samples): counted against the
 # own processes of that sample and the one before only, the KFD PIDs outnumber them, the drop rule takes every
@@ -1331,11 +1353,15 @@ def _rank_exited(pid: int, judged: list[dict], kfd_open_counts: list[int]) -> bo
     )
 
 
-def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[dict], set[int]]:
+def _placement(
+    meta: dict, samples: list[dict], cross_own: Mapping[int, str] | None = None
+) -> tuple[dict[int, str], list[dict], set[int]]:
     """PLACEMENT_RULE: the own KFD PIDs ({pid: "placement:gpu<N>"}, and in a load window the small newcomers of
     the peer-row amendment as "placement-newcomer:gpu<N>"), the placement violations and the own PIDs that only
     PLACEMENT_INCUMBENT_RULE makes own (incumbents that a later arrival would have made share; in a measurement
-    window too, PLACEMENT_INCUMBENT_MEASUREMENT_RULE)."""
+    window too, PLACEMENT_INCUMBENT_MEASUREMENT_RULE). ``cross_own``: the window's drm-vram cross-check
+    attribution ({KFD PID: label}); in a measurement window its small multi-GPU PIDs without a home GPU are own
+    as "placement-satellite:<label>" (PLACEMENT_SATELLITE_RULE). None (or empty) leaves the rule as before."""
     gpu_ids = list(meta["gpu_ids"])
     gpu_count = int(meta.get("gpu_count", 8))
     violations: list[dict] = []
@@ -1382,6 +1408,17 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
             for pid in sample["kfd"]
             if pid not in home and pid not in before and pid not in crowded
         }
+    # PLACEMENT_SATELLITE_RULE (measurement windows): small PIDs on several GPUs that the drm-vram cross-check
+    # attributes to one of our processes
+    satellites: set[int] = set()
+    if not load and cross_own:
+        satellites = {
+            pid
+            for sample in judged
+            for pid, row in sample["kfd"].items()
+            if len(row) > 1 and pid not in home and pid in cross_own
+        }
+    beside = newcomers | satellites  # PIDs that do not make a PID with a home GPU share its GPU
     gpus_of: dict[int, set[int]] = {}
     shared: set[int] = set()
     # PLACEMENT_INCUMBENT_RULE (load windows): the judged sample each PID's current run of consecutive samples began,
@@ -1408,7 +1445,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
                 on_gpu.setdefault(gpu, []).append(pid)
         for pids in on_gpu.values():
             for pid in pids:
-                others = [other for other in pids if other != pid and not (pid in home and other in newcomers)]
+                others = [other for other in pids if other != pid and not (pid in home and other in beside)]
                 if any(not incumbent(pid, other) for other in others):
                     shared.add(pid)
                 elif others:
@@ -1416,7 +1453,7 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
     own: dict[int, str] = {}
     exited: dict[int, int] = {}  # a measurement window's own rank that exited during it: its first absent sample
     for pid, gpus in sorted(gpus_of.items()):
-        if pid in before or pid in shared or pid in newcomers or len(gpus) != 1:
+        if pid in before or pid in shared or pid in beside or len(gpus) != 1:
             continue
         if final is not None and pid not in final:
             continue
@@ -1432,6 +1469,8 @@ def _placement(meta: dict, samples: list[dict]) -> tuple[dict[int, str], list[di
     for pid in sorted(newcomers):
         gpus = gpus_of[pid]
         own[pid] = f"placement-newcomer:gpu{next(iter(gpus))}" if len(gpus) == 1 else "placement-newcomer"
+    for pid in sorted(satellites):
+        own[pid] = f"placement-satellite:{cross_own[pid]}"
     if load:
         for pid, row in sorted(samples[0]["kfd"].items()):
             violations.append(
@@ -1560,11 +1599,14 @@ def window_verdict(
     cross_check = None
     incumbents: set[int] = set()
     if attribution == "placement":
-        own_kfd, placed, incumbents = _placement(meta, samples)
-        violations.extend(placed)
         # the cross-check is drm-vram's first three passes, as before the exporter pass (EXPORTER_RULE), so a
-        # placement verdict keeps its bytes: it records what those passes say of the window, not the decision
+        # placement verdict keeps its bytes: it records what those passes say of the window; the decision takes
+        # from it only a measurement window's satellites (PLACEMENT_SATELLITE_RULE)
         drm = window_verdict({**meta, "attribution": "drm-vram"}, samples, match_slack, near_slack, exporters=False)
+        own_kfd, placed, incumbents = _placement(
+            meta, samples, {int(pid): how for pid, how in drm["own"]["kfd_pids"].items()}
+        )
+        violations.extend(placed)
         cross_check = {
             "attribution": "drm-vram",
             "admissible": drm["admissible"],
@@ -1754,6 +1796,12 @@ def window_verdict(
                                                 PLACEMENT_INCUMBENT_MEASUREMENT_RULE}),
             }
             if incumbents
+            else {}
+        ),
+        # only in a verdict the satellite amendment attributed in, so every other verdict keeps its bytes
+        **(
+            {"placement_satellite_rule": PLACEMENT_SATELLITE_RULE}
+            if any(how.startswith("placement-satellite:") for how in own_kfd.values())
             else {}
         ),
         # only in a verdict the exporter pass attributed in, so every other verdict keeps its bytes
@@ -2672,7 +2720,11 @@ def memory_timeline(
     placement = meta.get("attribution") == "placement" and bool(samples)
     if placement:
         # MEMORY_PLACEMENT_RULE: the window's own attribution adds the server's ranks DRM VRAM cannot match
-        for kfd in _placement(meta, samples)[0]:
+        # with its satellites (PLACEMENT_SATELLITE_RULE), from the drm-vram cross-check window_verdict takes them from
+        # (its attribution only: a window without max_gap_s is judged here without a gap limit)
+        drm_meta = {**meta, "attribution": "drm-vram", "max_gap_s": meta.get("max_gap_s", float("inf"))}
+        cross = window_verdict(drm_meta, samples, exporters=False)["own"]["kfd_pids"]
+        for kfd in _placement(meta, samples, {int(pid): how for pid, how in cross.items()})[0]:
             role.setdefault(kfd, "server")
     t0 = samples[0]["t"] if samples else 0.0
     gib = float(1 << 30)
