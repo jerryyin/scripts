@@ -9,7 +9,9 @@ image's Python from the host with the host's glibc and the image's other librari
 rewritten into the root, and the image's absolute paths (``/opt/rocm``, ``/sgl-workspace``, ...)
 redirected by ``PATH``/``LD_LIBRARY_PATH``/``PYTHONPATH``. ``runtime.env`` leaves ``HOME`` to the caller (the image's
 ``Env`` HOME is dropped, and the image's ``/root`` is ``RT_HOME``), so users of one shared, read-only runtime write
-their homes where they point them, never into the runtime.
+their homes where they point them, never into the runtime. A complete image runtime gets ``READY`` (write_ready:
+image, digests, layer count) after ``runtime.json``; other jobs wait for it, and a rerun adds it to a runtime built
+without it.
 """
 
 from __future__ import annotations
@@ -555,6 +557,34 @@ def record_runtime(manifest_path: Path, plan: dict[str, object]) -> dict[str, ob
     return plan
 
 
+READY_FIELDS = (
+    ("image", "image"),
+    ("digest", "digest"),
+    ("amd64_manifest", "manifest_digest"),
+    ("config", "config_digest"),
+)
+
+
+def write_ready(runtime_dir: Path, record: dict[str, object]) -> Path:
+    """Write RUNTIME/READY, the marker other jobs wait for, from the runtime.json RECORD of a complete image runtime.
+
+    One `key value` line each: the image reference, its digest, the platform manifest and config digests, the layer
+    count, the runtime.json's created_at, and the tool (`built_by`). Written after runtime.json (a runtime without
+    READY may still be unpacking); a runtime.json written before READY existed gets it on the next run.
+    """
+    lines = [f"{key} {record.get(field)}" for key, field in READY_FIELDS]
+    lines += [
+        f"layers {len(record.get('layers') or [])}",
+        f"created_at {record.get('created_at')}",
+        "built_by serving/prepare_runtime.py --kind image --execute",
+    ]
+    ready = runtime_dir / "READY"
+    tmp = runtime_dir / "READY.tmp"
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    tmp.replace(ready)
+    return ready
+
+
 def resolve_image(args: argparse.Namespace, client: "Registry | None" = None) -> dict[str, object]:
     """--resolve-only: the image's manifest for --platform and its config, read from the registry; no layer."""
     ref = parse_image_ref(args.from_image)
@@ -603,6 +633,8 @@ def prepare_image(args: argparse.Namespace) -> dict[str, object]:
     }
     existing = recorded_runtime(manifest_path, {"kind": "image", "engine": args.engine, "image": args.from_image})
     if existing is not None:
+        if args.execute and existing.get("execute") and not (runtime_dir / "READY").is_file():
+            write_ready(runtime_dir, existing)
         return existing
     if not args.execute:
         return plan
@@ -663,7 +695,9 @@ def prepare_image(args: argparse.Namespace) -> dict[str, object]:
             "total_seconds": round(time.monotonic() - started, 1),
         }
     )
-    return record_runtime(manifest_path, plan)
+    record = record_runtime(manifest_path, plan)
+    write_ready(runtime_dir, record)
+    return record
 
 
 # ---------------------------------------------------------------- venv / docker
