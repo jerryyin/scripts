@@ -32,3 +32,21 @@ def test_an_index_outside_the_file_changes_nothing(tmp_path):
     done = run(str(tmp_path), "1,9")
     assert done.returncode == 2 and "not lines 0-4" in done.stderr
     assert (tmp_path / "samples.jsonl.gz").read_bytes() == before
+
+
+def test_plain_writes_samples_jsonl_and_no_gz(tmp_path):
+    """r2-ct-fix: triton-investigations tracks no .gz, so a fixture cut there had to be decompressed by hand"""
+    window(tmp_path)
+    done = run(str(tmp_path), "4,1", "--plain")
+    assert done.returncode == 0 and done.stdout.strip().endswith("samples.jsonl")
+    assert (tmp_path / "samples.jsonl").read_bytes() == b'{"t": 4}\n{"t": 1}\n'
+    assert not (tmp_path / "samples.jsonl.gz").exists()
+    # a plain window is cut in place, plain
+    assert run(str(tmp_path), "1").returncode == 0
+    assert (tmp_path / "samples.jsonl").read_bytes() == b'{"t": 1}\n'
+    assert not (tmp_path / "samples.jsonl.gz").exists()
+
+
+def test_a_window_without_samples_is_refused(tmp_path):
+    done = run(str(tmp_path), "0")
+    assert done.returncode == 2 and "no samples.jsonl.gz or samples.jsonl" in done.stderr
