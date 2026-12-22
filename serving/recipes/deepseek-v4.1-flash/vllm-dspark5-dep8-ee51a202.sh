@@ -19,7 +19,11 @@ set -euo pipefail
 # lpt_2d EPLB policy and the nightly-124544149 one has no --prefill-schedule-policy delayer and no expert_perm.
 # Environment and --print-argv: vllm-dspark5-common.sh and ../reference-recipe-common.sh, and
 #   VLLM_ROUTER_PATH   directory holding vllm-router 0.1.18.1 installed with `pip install --no-deps --target` (an abi3
-#                      wheel, cp38-abi3; its dependencies are the image's): put first on the router's PYTHONPATH (the
+#                      wheel, cp38-abi3) together with the one dependency the image's Python 3.14 lacks, orjson (a
+#                      cp314 manylinux wheel, 3.13.0, in the same --target: 0.1.18.1's launch_router imports mini_lb,
+#                      which imports orjson, so the router exits at start without it); its other Requires-Dist
+#                      (setproctitle, aiohttp, uvicorn, fastapi, requests>=2.25.0) are the image's: put first on the
+#                      router's PYTHONPATH (the
 #                      router runs as `<engine python> -m vllm_router.launch_router`, the `vllm-router` console
 #                      script's module) and on the engine's (RECIPE_ENGINE_PYTHONPATH, the record's
 #                      "engine_pythonpath"): InferenceX's setup_script vllm-router.sh pip-installs the router into the
