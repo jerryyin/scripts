@@ -29,14 +29,18 @@
 #                      (vLLM ObservabilityConfig.enable_logging_iteration_details): vLLM times every engine step with
 #                      two GPU events on the output worker (vllm/v1/worker/iteration_timing.py; config/vllm.py
 #                      gpu_iteration_timing: one API server, mp executor, device type cuda, which ROCm is) and ships
-#                      the records to the frontend in SchedulerStats.iteration_records, but only vLLM's Python
-#                      frontend prints them ("Engine NNN: Iteration(i): ...", v1/metrics/loggers.py
-#                      _log_iteration). Every layout here serves the Rust frontend (VLLM_USE_RUST_FRONTEND=1,
-#                      vllm-rs), whose src/llm/src/log_stats.rs prints no such line: dsv41-mi355-c64-384's
-#                      r9-c-trace-vllm served the flag (enable_logging_iteration_details=True) and its server log
-#                      holds no Iteration line. So `on` adds the GPU timing and logs no step on every layout here
-#                      (kept, not refused: the traced-start jobs of dsv41-mi355-dep8-top3's emit-trace-jobs.sh set it);
-#                      a per-step record needs RECIPE_STEP_RECORD=on
+#                      the records to the frontend in SchedulerStats.iteration_records. Every layout here serves the
+#                      Rust frontend (VLLM_USE_RUST_FRONTEND=1, vllm-rs), and whether it prints them depends on the
+#                      image: the deepseek-v41-flash-8a13616 image's vllm-rs prints no Iteration line (its binary
+#                      holds no such format; dsv41-mi355-c64-384's r9-c-trace-vllm served the flag and its server
+#                      log holds none), so `on` adds the GPU timing and logs no step there; the nightly-124544149
+#                      image's prints one "Engine 00N: Iteration(k): ..." line on stderr per DP engine step
+#                      (src/engine-core-client/src/metrics.rs:132: requests, tokens, elapsed GPU ms, KV usage, no
+#                      wall-clock time; r1-ref-up 2026-12-22, vllm-dspark5-dep8-ee51a202.sh at C=256: 493,168 lines,
+#                      134,690,077 B in 1,150 s of serving). Kept, not refused (the traced-start jobs of
+#                      dsv41-mi355-dep8-top3's emit-trace-jobs.sh set it); a per-step record with wall-clock times
+#                      needs RECIPE_STEP_RECORD=on, which sets this flag too (the hook reads the IterationTimer vLLM
+#                      makes only with it), so on the nightly-124544149 image it writes both kinds of line
 #   RECIPE_STEP_RECORD off (default, as InferenceX serves) | on -> vLLM's per-step record printed by the engine's own
 #                      processes: --enable-logging-iteration-details (the GPU-timed records above) plus
 #                      VLLM_STEP_RECORD=1 and ../vllm-step-record first on the engine's PYTHONPATH (before a

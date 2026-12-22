@@ -5,11 +5,13 @@ engine's own processes. The toolkit's vLLM recipes put this directory first on t
 --enable-logging-iteration-details; read by tokenspeed/serving/batch_log.py vllm-steps.
 
 Why a hook: --enable-logging-iteration-details makes the output worker time every iteration with two GPU events
-(vllm/v1/worker/iteration_timing.py) and ships the records to the frontend in SchedulerStats.iteration_records, but
-only vLLM's Python frontend prints them (vllm/v1/metrics/loggers.py LoggingStatLogger._log_iteration); the Rust
-frontend the recipes serve (VLLM_USE_RUST_FRONTEND=1, vllm-rs) prints only its 10 s stats lines (src/llm/src/
-log_stats.rs) and drops the records. This hook prints them where they are made, and adds what the records lack: a
-wall-clock time for each step (from one GPU anchor event per worker) and the delayer's or the hold's decisions.
+(vllm/v1/worker/iteration_timing.py) and ships the records to the frontend in SchedulerStats.iteration_records; the
+Rust frontend the recipes serve (VLLM_USE_RUST_FRONTEND=1, vllm-rs) drops them on the deepseek-v41-flash-8a13616 image
+(only its 10 s stats lines, src/llm/src/log_stats.rs) and prints one "Iteration(k)" line per step on the
+nightly-124544149 image (src/engine-core-client/src/metrics.rs:132), without a wall-clock time. This hook prints them
+where they are made, on every image, and adds what the records lack: a wall-clock time for each step (from one GPU
+anchor event per worker) and the delayer's or the hold's decisions. It needs the flag: vLLM makes the IterationTimer
+it reads only when gpu_iteration_timing holds (vllm/config/vllm.py), which needs --enable-logging-iteration-details.
 
 Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most every FLUSH_S seconds):
   vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R

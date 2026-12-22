@@ -1066,8 +1066,9 @@ SETTINGS = {
             "times every step with two GPU events on the output worker, plus serving/recipes/vllm-step-record's "
             "sitecustomize.py, which prints the records from the engine's own processes as vllm-step lines with "
             "their wall-clock start and end, and the prefill delayer's decisions as vllm-delayer lines; the Rust "
-            "frontend every toolkit vLLM layout serves drops vLLM's own Iteration lines, so RECIPE_ITERATION_DETAILS=on "
-            "alone logs no step), read by e2e_decompose.py --vllm-step-log and batch_log.py vllm-steps; "
+            "frontend every toolkit vLLM layout serves drops vLLM's own Iteration lines on the deepseek-v41-flash-8a13616 "
+            "image, so RECIPE_ITERATION_DETAILS=on alone logs no step there, and prints them without a wall-clock time "
+            "on the nightly-124544149 image), read by e2e_decompose.py --vllm-step-log and batch_log.py vllm-steps; "
             "VLLM_LOG_STATS_INTERVAL=1 (RECIPE_LOG_STATS_INTERVAL=1) only shortens the stats lines to 1 s (still "
             "summed over engines, no step time); the record adds one line per step per engine: screen its cost "
             "against the default before relying on it, never on a reported point",
