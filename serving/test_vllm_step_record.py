@@ -1,10 +1,12 @@
 """serving/recipes/vllm-step-record/sitecustomize.py (RECIPE_STEP_RECORD=on): on stand-ins of the vLLM modules it
 patches (vllm/v1/worker/iteration_timing.py, vllm/v1/core/sched/prefill_delayer.py and vllm/v1/engine/core.py of
-the deepseek-v41-flash-8a13616 image's vLLM, reduced to what the hook touches) and of torch, in a fresh Python whose
-PYTHONPATH starts with the hook directory, as the recipe starts the engine. No GPU, no vLLM.
+the deepseek-v41-flash-8a13616 image's vLLM, and vllm/v1/core/sched/dp_prefill_hold.py of the nightly-124544149
+image's, reduced to what the hook touches) and of torch, in a fresh Python whose PYTHONPATH starts with the hook
+directory, as the recipe starts the engine. No GPU, no vLLM.
 
 With RECIPE_TEST_VLLM_RUNTIME=<an unpacked image runtime> (serving/prepare_runtime.py --kind image) it also checks
-that runtime's vLLM sources define every name and signature the hook patches (read with ast, nothing imported).
+that runtime's vLLM sources define every name and signature the hook patches (read with ast, nothing imported): the
+iteration timing always, and the prefill delayer or the prefill hold, whichever that vLLM has.
 """
 
 from __future__ import annotations
@@ -135,6 +137,25 @@ FAKE = {
                     return True, "no_prefill"
                 return False, "hold_fill"
         """,
+    # the nightly-124544149 image's dp_prefill_hold.py: the policy's state the hook reads, decisions scripted
+    "vllm/v1/core/sched/dp_prefill_hold.py": """\
+        class _Cost3D:
+            f, a, b = 2.0, 1.5, 0.25
+
+        class PrefillHoldPolicy:
+            def __init__(self, log_stats, script):
+                self.log_stats, self.script = log_stats, list(script)
+                self.hold, self._held, self._t_dec, self._cost = False, None, 0.0345, _Cost3D()
+
+            def update(self, rows):
+                reason = self.script.pop(0)
+                self.hold = reason in ("wait", "idle")
+                if reason == "wait":
+                    self._held = 0.0 if self._held is None else self._held + 0.001
+                else:
+                    self._held = None
+                return reason
+        """,
     "vllm/v1/engine/core.py": """\
         from vllm.v1.core.sched.prefill_delayer import PrefillDelayer
 
@@ -165,6 +186,18 @@ print("driver done", flush=True)
 """
 
 
+DRIVER_HOLD = """\
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy
+script = ["no_decode", "no_decode", "wait", "wait", "wait", "cost", "no_decode"]
+ranks = [PrefillHoldPolicy(log_stats=True, script=script), PrefillHoldPolicy(log_stats=False, script=script)]
+rows = [(1.0, 0.03, 0.0, 1.0, 4000.0, 100.0, 3.0), (1.0, 0.03, 0.0, 0.0, 0.0, 90.0, 0.0)]
+for _ in script:
+    for policy in ranks:
+        policy.update(rows)
+print("driver done", flush=True)
+"""
+
+
 def write_tree(root: Path, files: dict[str, str]) -> None:
     for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -185,11 +218,12 @@ def load_hook():
 
 
 class StepRecordHookTest(unittest.TestCase):
-    def run_driver(self, tmp: Path, switch: str | None, files: dict[str, str] = FAKE) -> subprocess.CompletedProcess:
+    def run_driver(self, tmp: Path, switch: str | None, files: dict[str, str] = FAKE,
+                   driver: str = DRIVER) -> subprocess.CompletedProcess:
         write_tree(tmp / "site", files)
         # the image's own sitecustomize, later on the path: the hook runs it too
         write_tree(tmp / "image", {"sitecustomize.py": "import os\nos.environ['IMAGE_SITECUSTOMIZE'] = 'ran'\n"})
-        (tmp / "driver.py").write_text(DRIVER + "import os\nprint('image', os.environ.get('IMAGE_SITECUSTOMIZE'))\n")
+        (tmp / "driver.py").write_text(driver + "import os\nprint('image', os.environ.get('IMAGE_SITECUSTOMIZE'))\n")
         env = {"PATH": os.environ["PATH"], "PYTHONPATH": f"{HOOK}:{tmp / 'site'}:{tmp / 'image'}"}
         if switch is not None:
             env["VLLM_STEP_RECORD"] = switch
@@ -230,6 +264,29 @@ class StepRecordHookTest(unittest.TestCase):
         self.assertEqual([(g["dp"], g["step"], g["reason"], g["prev"], g["run"]) for g in got],
                          [("5", "1", "no_prefill", "None", "0"), ("5", "3", "hold_fill", "no_prefill", "2"),
                           ("5", "5", "max_wait", "hold_fill", "2"), ("5", "6", "no_prefill", "max_wait", "1")])
+
+    def test_on_prints_prefill_hold_changes_from_rank_0(self) -> None:
+        """vLLM main's cross-DP prefill hold (--enable-prefill-hold): a vllm-hold line at each change of the policy's
+        reason, from the rank whose policy logs (DP rank 0) only, with the hold's length before the decision, the
+        ranks' summed rows and the fitted step model."""
+        hook = load_hook()
+        with tempfile.TemporaryDirectory() as name:
+            done = self.run_driver(Path(name), "1", driver=DRIVER_HOLD)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [x for x in done.stdout.splitlines() if x.startswith("vllm-hold ")]
+        got = [dict(kv.split("=", 1) for kv in x.split()[1:]) for x in lines]
+        self.assertEqual([(g["dp"], g["step"], g["reason"], g["hold"], g["prev"], g["run"], g["held_s"]) for g in got],
+                         [("0", "1", "no_decode", "0", "None", "0", "-1.000000"),
+                          ("0", "3", "wait", "1", "no_decode", "2", "-1.000000"),
+                          ("0", "6", "cost", "0", "wait", "3", "0.002000"),
+                          ("0", "7", "no_decode", "0", "cost", "1", "-1.000000")])
+        self.assertEqual({(g["work"], g["x"], g["x_max"], g["queued"], g["decodes"]) for g in got},
+                         {("1", "4000", "4000", "3", "190")})
+        self.assertEqual((got[0]["t_dec_ms"], got[0]["f_ms"], got[0]["a_ms_ktok"], got[0]["b_ms_ktok"]),
+                         ("34.500", "2.000", "1.500", "0.250"))
+        f0 = {k: (float(v) if "." in v else (None if v == "None" else (int(v) if v.lstrip("-").isdigit() else v)))
+              for k, v in got[0].items()}
+        self.assertEqual(hook.HOLD_LINE.format(**f0), lines[0])
 
     def test_off_patches_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as name:
@@ -350,8 +407,19 @@ class StepRecordHookTest(unittest.TestCase):
         self.assertIn("read", methods(it["_TimedIteration"]))
         fields = [n.target.id for n in it["_TimedIteration"].body if isinstance(n, ast.AnnAssign)]
         self.assertEqual(fields, ["index", "details", "is_dummy", "start", "end"])
-        self.assertEqual(methods(classes("v1/core/sched/prefill_delayer.py")["PrefillDelayer"])["decide"],
-                         ["self", "state"])
+        # the prefill delayer (the deepseek-v41-flash-8a13616 image) or the cross-DP prefill hold (vLLM main's)
+        if (vllm / "v1/core/sched/prefill_delayer.py").exists():
+            self.assertEqual(methods(classes("v1/core/sched/prefill_delayer.py")["PrefillDelayer"])["decide"],
+                             ["self", "state"])
+        else:
+            hold = classes("v1/core/sched/dp_prefill_hold.py")
+            self.assertEqual(methods(hold["PrefillHoldPolicy"])["update"], ["self", "rows"])
+            init = (vllm / "v1/core/sched/dp_prefill_hold.py").read_text()
+            for attr in ("self.hold = ", "self.log_stats = ", "self._held: float | None = None", "self._t_dec: ",
+                         "self._cost = _Cost3D()", "self.f = ", "self.a = ", "self.b = "):
+                self.assertIn(attr, init)
+            fields = [n.target.id for n in hold["_RankRow"].body if isinstance(n, ast.AnnAssign)]
+            self.assertEqual(fields, ["done", "period", "done_tokens", "work", "x", "decodes", "queued"])
         core = (vllm / "v1/engine/core.py").read_text()
         self.assertIn("class DPEngineCoreProc(EngineCoreProc):", core)
         self.assertRegex(core, r"self\.dp_rank = dp_rank")
