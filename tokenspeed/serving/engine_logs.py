@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference-engine (SGLang, vLLM) server records for e2e_decompose.py and batch_log.py (--engine sglang|vllm).
+"""Reference-engine (SGLang, vLLM, ATOM) server records for e2e_decompose.py and batch_log.py (--engine sglang|vllm|atom).
 
 The TokenSpeed breakdown (per attention-DP rank over an AIPerf window: prefill/extend and decode rounds, their
 sizes and times, queueing, KV and prefix-cache use) reads TokenSpeed's batch lines. This module turns what SGLang and
@@ -35,6 +35,13 @@ Prometheus (both engines, per DP rank: SGLang label dp_rank, vLLM label engine):
   snapshots of /metrics (curl at window start and end) into the same form; metric_parts turns either into per-rank
   parts (rounds, scheduler stage time, tokens by source, queue time, request prefill/decode time, KV use, prefix
   cache, acceptance). Histogram percentiles are bucket estimates (prom_quantile, Prometheus histogram_quantile rule).
+ATOM (`python3 -m atom.entrypoints.openai_server`, DP ranks = EngineCore-DP<r>; the ATOM section below): parse_atom_lines
+  reads the engine-status lines (every 10 s per DP engine as InferenceX serves, every N forwards with the toolkit
+  recipe's RECIPE_THROUGHPUT_LOG_STEPS=N, millisecond stamps with RECIPE_LOG_MORE=on) and atom_steps turns them into
+  forwards, loop time and, at one line a forward, the forwards by kind (ATOM_STEPS_RULE); atom_step_makeup reads the
+  atom: histograms of the AIPerf export per dp_rank (forwards carrying prompt tokens and decode rows, prompt tokens,
+  rows, contexts, and with RECIPE_DEVICE_TIMER=on every real forward's device time: ATOM_STEP_MAKEUP_RULE);
+  atom_decompose joins both for e2e_decompose.py --engine atom.
 """
 import collections, datetime as dt, json, math, re, statistics, time
 
@@ -664,6 +671,346 @@ def vllm_step_makeup(norm, threshold=None, min_tokens=2048.0, seconds=None):
             "ranks": {r: per[r] for r in sorted(per, key=lambda k: (k == "all", k))}}
 
 
+# ------------------------------------------------------------------------------------------------------------ ATOM
+# ATOM (`python3 -m atom.entrypoints.openai_server`, ATOM 55f811b4 of rocm/atom-dev:nightly_202612050750; DP ranks =
+# EngineCore-DP<r> processes). Its log has no per-round batch line; each DP engine writes the engine-status line
+# (atom/model_engine/engine_stats.py EngineStats.maybe_log_throughput)
+#   [Engine RRR: ][step S: ]Avg prompt throughput: P tokens/s, Avg generation throughput: G tokens/s, Running: R reqs,
+#   Waiting: W reqs, GPU KV cache usage: K%|n/a, Prefix cache hit rate: H%|n/a
+# every --throughput-log-interval s (10, as InferenceX serves) or, with --throughput-log-interval-steps N (the toolkit
+# recipe's RECIPE_THROUGHPUT_LOG_STEPS=N), every N forwards, led by `step S:`, S the engine's cumulative forward count
+# (dummy forwards of an idle DP rank included, so equal across ranks in lockstep). The line closes a window in the
+# engine loop's heartbeat, before the next schedule(): with N=1 the line of step S holds exactly forward S's scheduled
+# prompt tokens (schedule() -> _record_throughput) and its committed tokens (postprocess, synchronous in the same
+# pass), each over the window's wall time from the previous line (idle stretches excluded: note_idle/note_busy), which
+# the line does not print. Format (atom/utils/__init__.py getLogger, records of the EngineCore processes): default
+# "[atom HH:MM:SS] message" (whole seconds, no date); ATOM_LOG_MORE=1 (RECIPE_LOG_MORE=on) "[atom LEVEL] YYYY-MM-DD
+# HH:MM:SS.<ms> - <process>:<pid> - <file>:<line> - <function>" and the message on the next line, <ms> the integer
+# milliseconds, not zero-padded ("05.7" is 5 s 7 ms).
+ATOM_STATUS = re.compile(r"(?:(\S*)Engine (\d+): )(?:step (\d+): )?Avg prompt throughput: " + NUM + r" tokens/s, "
+                         r"Avg generation throughput: " + NUM + r" tokens/s, Running: (\d+) reqs, Waiting: (\d+) reqs, "
+                         r"GPU KV cache usage: (n/a|" + NUM[1:-1] + r")%?, Prefix cache hit rate: (n/a|" + NUM[1:-1] + r")%?")
+ATOM_TS = re.compile(r"^\[atom (\d{2}):(\d{2}):(\d{2})\] ")
+ATOM_MORE = re.compile(r"^\[atom [A-Z]+\] (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.(\d+) - (.+?):(\d+) - ")
+ATOM_STEPS_RULE = (
+    "Per DP engine over the window, from the engine-status lines (engine_logs ATOM comment): a line in step mode "
+    "(`step S:`) closes S - S_prev forwards. Forwards = the last line's S - the first line's S (dummies included); "
+    "loop time a forward = the lines' time span / forwards (with whole-second stamps bounded by span -+ 1 s). When "
+    "every consecutive pair of an engine's lines is one forward apart (N=1), each line is one forward: kind prompt "
+    "(P > 0: it scheduled prompt tokens), decode-only (P = 0, G > 0: it committed tokens and scheduled none) or empty "
+    "(P = G = 0: a dummy forward for busy peers, or one that committed nothing); with millisecond stamps "
+    "(ATOM_LOG_MORE) its loop time is the gap to the previous line (schedule, forward, postprocess and the DP "
+    "synchronisation of the engine loop, not the device time alone) and its prompt and committed tokens are P and G "
+    "x that gap (estimates: the line prints rates to 0.1 token/s over a window that excludes idle stretches, so they "
+    "overstate tokens when the engine idled inside the gap). Rows (decode requests a forward) are not on the line: "
+    "they are in the atom:decode_batch_size histogram (atom_step_makeup).")
+
+
+def parse_atom_lines(lines, date=None, offset_s=None):
+    """ATOM engine-status lines -> events {"ts" (epoch s or None), "subsec", "kind": "AtomStatus", "engine": "atom",
+    "dp_rank", "step" (None in time mode), "prompt_tput", "gen_tput", "running", "waiting", "kv_used_pct",
+    "prefix_hit_pct" (None for n/a), "process", "pid", "label", "line"}. A default-format stamp has no date: `date`
+    (a datetime.date, the server's local date of the first line) supplies it and a stamp more than 12 h before the
+    previous one starts the next day; without `date` those lines get ts None. ATOM_LOG_MORE headers carry their date."""
+    out, header, day, last_tod = [], None, date, None
+    for raw in lines:
+        line = ANSI.sub("", raw.rstrip("\n"))
+        hm = ATOM_MORE.match(line)
+        if hm:
+            header = hm
+            continue
+        m = ATOM_STATUS.search(line)
+        if not m:
+            header = None
+            continue
+        ts, subsec, proc, pid = None, False, None, None
+        tm = ATOM_TS.match(line)
+        if tm:
+            tod = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + int(tm.group(3))
+            if day is not None:
+                if last_tod is not None and tod < last_tod - 43200:
+                    day += dt.timedelta(days=1)
+                last_tod = tod
+                ts = naive_epoch(dt.datetime.combine(day, dt.time(0)) + dt.timedelta(seconds=tod), offset_s)
+        elif header is not None:
+            d = dt.datetime.strptime(header.group(1), "%Y-%m-%d %H:%M:%S")
+            ts = naive_epoch(d, offset_s) + int(header.group(2)) / 1000.0
+            subsec, proc, pid = True, header.group(3), int(header.group(4))
+        header = None
+        pct = lambda v: None if v == "n/a" else float(v)  # noqa: E731
+        out.append({"ts": ts, "subsec": subsec, "kind": "AtomStatus", "engine": "atom", "label": m.group(1) or "",
+                    "dp_rank": int(m.group(2)), "step": int(m.group(3)) if m.group(3) else None,
+                    "prompt_tput": float(m.group(4)), "gen_tput": float(m.group(5)), "running": int(m.group(6)),
+                    "waiting": int(m.group(7)), "kv_used_pct": pct(m.group(8)), "prefix_hit_pct": pct(m.group(9)),
+                    "process": proc, "pid": pid, "line": line})
+    return out
+
+
+def _dist(xs):
+    xs = sorted(xs)
+    if not xs:
+        return {"n": 0, "mean": None, "p50": None, "p90": None, "max": None}
+    q = lambda p: xs[min(len(xs) - 1, int(p * (len(xs) - 1) + 0.5))]  # noqa: E731
+    return {"n": len(xs), "mean": statistics.mean(xs), "p50": q(0.5), "p90": q(0.9), "max": xs[-1]}
+
+
+def atom_steps(events, window=None):
+    """ATOM_STEPS_RULE over parse_atom_lines events in window (t0, t1) (all with a ts when None): per DP engine the
+    lines, mode, forwards, loop time, and with one line a forward the forwards by kind with their loop times and
+    tokens; running / waiting / KV use (median, max) and the prefix-cache hit rate's mean."""
+    t0, t1 = window or (-math.inf, math.inf)
+    by = collections.defaultdict(list)
+    for e in events:
+        if e["ts"] is not None and t0 <= e["ts"] <= t1:
+            by[e["dp_rank"]].append(e)
+    ranks = {}
+    for r in sorted(by):
+        ev = sorted(by[r], key=lambda e: (e["ts"], e["step"] or 0))
+        steps = [e for e in ev if e["step"] is not None]
+        sub = all(e["subsec"] for e in ev)
+        o = {"lines": len(ev), "step_lines": len(steps), "subsec": sub,
+             "mode": "steps" if steps and len(steps) == len(ev) else "time" if not steps else "mixed",
+             "processes": sorted({f"{e['process']}:{e['pid']}" for e in ev if e["process"]})}
+        for k in ("running", "waiting", "kv_used_pct"):
+            v = [e[k] for e in ev if e[k] is not None]
+            o[k] = {"median": statistics.median(v) if v else None, "max": max(v, default=None)}
+        hit = [e["prefix_hit_pct"] for e in ev if e["prefix_hit_pct"] is not None]
+        o["prefix_hit_pct_mean"] = statistics.mean(hit) if hit else None
+        if len(ev) > 1:
+            span = ev[-1]["ts"] - ev[0]["ts"]
+            o["span_s"] = span
+            o["line_gap_s_median"] = statistics.median(b["ts"] - a["ts"] for a, b in zip(ev, ev[1:]))
+        if len(steps) > 1:
+            diffs = [b["step"] - a["step"] for a, b in zip(steps, steps[1:])]
+            fw = steps[-1]["step"] - steps[0]["step"]
+            span = steps[-1]["ts"] - steps[0]["ts"]
+            o["forwards"] = fw
+            o["first_step"], o["last_step"] = steps[0]["step"], steps[-1]["step"]
+            o["steps_per_line"] = statistics.median(diffs)
+            o["step_gaps_not_interval"] = sum(1 for d in diffs if d != o["steps_per_line"])
+            if fw > 0:
+                o["loop_ms_mean"] = span / fw * 1e3
+                o["loop_ms_mean_bounds"] = ([span / fw * 1e3] * 2 if sub else
+                                            [max(span - 1.0, 0.0) / fw * 1e3, (span + 1.0) / fw * 1e3])
+                o["forwards_per_s"] = fw / span if span > 0 else None
+            if all(d == 1 for d in diffs):
+                kinds = {k: {"forwards": 0, "loop_ms": [], "prompt_tokens_est": 0.0, "gen_tokens_est": 0.0}
+                         for k in ("prompt", "decode_only", "empty")}
+                for i, e in enumerate(steps):
+                    k = "prompt" if e["prompt_tput"] > 0 else "decode_only" if e["gen_tput"] > 0 else "empty"
+                    x = kinds[k]
+                    if i == 0:
+                        continue  # its window opened before the first line in the window
+                    x["forwards"] += 1
+                    if sub:
+                        gap = e["ts"] - steps[i - 1]["ts"]
+                        x["loop_ms"].append(gap * 1e3)
+                        x["prompt_tokens_est"] += e["prompt_tput"] * gap
+                        x["gen_tokens_est"] += e["gen_tput"] * gap
+                n = sum(x["forwards"] for x in kinds.values())
+                for k, x in kinds.items():
+                    x["share"] = x["forwards"] / n if n else None
+                    ms = x.pop("loop_ms")
+                    x["loop_ms"] = _dist(ms) if sub else None
+                    x["seconds"] = sum(ms) / 1e3 if sub else None
+                    if not sub:
+                        x["prompt_tokens_est"] = x["gen_tokens_est"] = None
+                    x["prompt_tokens_per_forward_est"] = (x["prompt_tokens_est"] / x["forwards"]
+                                                          if sub and x["forwards"] else None)
+                o["per_forward"] = kinds
+                if sub:
+                    o["time_share"] = {k: (x["seconds"] / (span or 1.0)) for k, x in kinds.items()}
+        else:
+            # time mode: rate x the gap to the previous line approximates the tokens of that window
+            pts = [b["prompt_tput"] * (b["ts"] - a["ts"]) for a, b in zip(ev, ev[1:])]
+            gts = [b["gen_tput"] * (b["ts"] - a["ts"]) for a, b in zip(ev, ev[1:])]
+            o["prompt_tokens_est"] = sum(pts) if pts else None
+            o["gen_tokens_est"] = sum(gts) if gts else None
+        ranks[str(r)] = o
+    return {"engine": "atom", "rule": ATOM_STEPS_RULE, "window": None if window is None else list(window),
+            "ranks": ranks}
+
+
+ATOM_STEP_MAKEUP_RULE = (
+    "Per DP rank (label dp_rank) over the scraped window, from ATOM's Prometheus histograms in AIPerf's "
+    "server_metrics_export.json (atom/metrics/scheduler.py SchedulerMetrics.record_forward, once per real forward; "
+    "dummy forwards are never observed): atom:prefill_batch_tokens counts the forwards that carry prompt tokens and "
+    "sums their scheduled (uncached) prompt tokens; atom:decode_batch_size counts the forwards with decode rows and "
+    "sums the rows; atom:prefill_context_tokens / atom:decode_context_tokens sum the contexts of those rows. With "
+    "ATOM_ENABLE_METRICS_DEVICE_TIMER=1 (RECIPE_DEVICE_TIMER=on) atom:gpu_forward_seconds (tp_rank 0 of the rank) "
+    "counts every real forward and sums its device time (target model only: no input preparation, sampling or "
+    "drafting), so real forwards F, prompt-carrying P and decode-carrying D give decode-only F - P, prompt-only F - D "
+    "and mixed P + D - F exactly; without it F lies in [max(P, D), P + D] and decode-only in [max(D - P, 0), D]. The "
+    "device time is pooled over every kind (no per-kind split in the histogram). atom:mtp_decode_steps (summed over "
+    "ranks and accepted_tokens) counts speculative verifications, one per decode row a forward, against the summed "
+    "decode rows; acceptance = 1 + atom:mtp_accepted_tokens / those steps.")
+
+
+def _atom_series(norm, name):
+    return _series(norm, name) or _series(norm, name + "_total")
+
+
+def _atom_by_rank(norm, name):
+    """{dp_rank: [series]} of an ATOM histogram (rank "all" for series without dp_rank)."""
+    out = collections.defaultdict(list)
+    for s in _atom_series(norm, name):
+        out[str(s["labels"].get("dp_rank", "all"))].append(s)
+    return out
+
+
+def atom_step_makeup(norm, seconds=None):
+    """ATOM_STEP_MAKEUP_RULE over read_aiperf_server_metrics(...) (or prom_snapshot_pair's form): per DP rank and
+    "all" (summed) the forwards by kind with prompt tokens, decode rows and contexts per forward, the device forward
+    time with the timer, and the global speculative counters; seconds (default the export's phase span) gives rates."""
+    if seconds is None and norm.get("phase_ns"):
+        seconds = (norm["phase_ns"]["end_ns"] - norm["phase_ns"]["start_ns"]) / 1e9
+
+    def hist(ss):
+        h = _sum_hists(ss)
+        return h["stats"]["count"], h["stats"]["sum"], dict(h["buckets"])
+    per = collections.defaultdict(dict)
+    names = (("atom:prefill_batch_tokens", "prompt"), ("atom:decode_batch_size", "decode"),
+             ("atom:prefill_context_tokens", "prefill_context"), ("atom:decode_context_tokens", "decode_context"),
+             ("atom:prefill_request_tokens", "prefill_request"), ("atom:request_queue_time_seconds", "queue"))
+    for name, key in names:
+        for r, ss in _atom_by_rank(norm, name).items():
+            n, s, b = hist(ss)
+            per[r][key] = {"count": n, "sum": s, "mean": s / n if n else None,
+                           **({"p50_estimate": prom_quantile(b, .5), "p90_estimate": prom_quantile(b, .9)} if b and n else {})}
+    timed = collections.defaultdict(list)
+    for s in _atom_series(norm, "atom:gpu_forward_seconds"):
+        lab = s["labels"]
+        if str(lab.get("pp_rank", "0")) == "0" and str(lab.get("tp_rank", "0")) == "0":
+            timed[str(lab.get("dp_rank", "all"))].append(s)
+    for r, ss in timed.items():
+        n, s, b = hist(ss)
+        per[r]["forward_device"] = {"count": n, "sum_s": s, "mean_ms": s / n * 1e3 if n else None,
+                                    "p50_ms_estimate": (prom_quantile(b, .5) or 0) * 1e3 if b and n else None,
+                                    "p90_ms_estimate": (prom_quantile(b, .9) or 0) * 1e3 if b and n else None,
+                                    "p50_ms_bounds": [x * 1e3 for x in prom_quantile_bounds(b, .5)] if b and n else None}
+    ranks = sorted((r for r in per if r != "all"), key=lambda k: (not k.isdigit(), int(k) if k.isdigit() else k))
+    if ranks:
+        tot = {}
+        for key in ("prompt", "decode", "prefill_context", "decode_context", "prefill_request", "queue"):
+            xs = [per[r][key] for r in ranks if key in per[r]]
+            if xs:
+                n, s = sum(x["count"] for x in xs), sum(x["sum"] for x in xs)
+                tot[key] = {"count": n, "sum": s, "mean": s / n if n else None}
+        xs = [per[r]["forward_device"] for r in ranks if "forward_device" in per[r]]
+        if xs:
+            n, s = sum(x["count"] for x in xs), sum(x["sum_s"] for x in xs)
+            tot["forward_device"] = {"count": n, "sum_s": s, "mean_ms": s / n * 1e3 if n else None}
+        per["all"].update(tot)
+    out = {}
+    for r in ranks + (["all"] if ranks else []):
+        x = per[r]
+        P = (x.get("prompt") or {}).get("count") or 0
+        D = (x.get("decode") or {}).get("count") or 0
+        F = (x.get("forward_device") or {}).get("count")
+        div = len(ranks) if r == "all" else 1
+        o = {"prompt_forwards": P, "decode_forwards": D,
+             "prompt_tokens": (x.get("prompt") or {}).get("sum"),
+             "prompt_tokens_per_prompt_forward": (x.get("prompt") or {}).get("mean"),
+             "decode_rows": (x.get("decode") or {}).get("sum"),
+             "decode_rows_per_decode_forward": (x.get("decode") or {}).get("mean"),
+             "prefill_context_tokens_per_prompt_forward": (x.get("prefill_context") or {}).get("mean"),
+             "decode_context_tokens_per_decode_forward": (x.get("decode_context") or {}).get("mean"),
+             "decode_context_per_row": ((x.get("decode_context") or {}).get("sum") / x["decode"]["sum"]
+                                        if (x.get("decode") or {}).get("sum") and x.get("decode_context") else None),
+             "requests_prefilled": (x.get("prefill_request") or {}).get("count"),
+             "uncached_prompt_tokens_per_request": (x.get("prefill_request") or {}).get("mean"),
+             "queue_s_mean": (x.get("queue") or {}).get("mean"),
+             "forward_device": x.get("forward_device"), "device_timer": F is not None}
+        if F is not None:
+            o.update({"real_forwards": F, "decode_only_forwards": F - P, "prompt_only_forwards": F - D,
+                      "mixed_forwards": P + D - F,
+                      "consistent": F - P >= 0 and F - D >= 0 and P + D - F >= 0})
+        else:
+            o.update({"real_forwards_bounds": [max(P, D), P + D], "decode_only_forwards_bounds": [max(D - P, 0), D]})
+        if seconds:
+            o["seconds"] = seconds
+            o["prompt_forwards_per_s"] = P / seconds / div
+            o["decode_forwards_per_s"] = D / seconds / div
+            if F is not None:
+                o["real_forwards_per_s"] = F / seconds / div
+                o["device_busy_share"] = (x["forward_device"]["sum_s"] / seconds / div) if x["forward_device"]["sum_s"] else 0.0
+        out[r] = o
+    spec = {"decode_steps": None, "accepted_tokens": None, "acceptance_length": None}
+    st = _atom_series(norm, "atom:mtp_decode_steps")
+    if st:
+        spec["decode_steps"] = sum(s["stats"].get("total") or 0 for s in st)
+        spec["by_accepted_tokens"] = {s["labels"].get("accepted_tokens", ""): s["stats"].get("total") for s in st}
+    acc = _atom_series(norm, "atom:mtp_accepted_tokens")
+    if acc:
+        spec["accepted_tokens"] = sum(s["stats"].get("total") or 0 for s in acc)
+    if spec["decode_steps"]:
+        spec["acceptance_length"] = 1 + (spec["accepted_tokens"] or 0) / spec["decode_steps"]
+        rows = (out.get("all") or {}).get("decode_rows")
+        spec["decode_steps_per_decode_row"] = spec["decode_steps"] / rows if rows else None
+    glob = {}
+    for name, key in (("atom:prompt_tokens", "prompt_tokens_finished"), ("atom:generation_tokens", "generation_tokens_finished"),
+                      ("atom:requests_finished", "requests_finished"), ("atom:prefix_cache_cached_tokens", "prefix_cached_tokens"),
+                      ("atom:prefix_cache_full_tokens", "prefix_full_tokens"), ("atom:preemptions", "preemptions")):
+        ss = _atom_series(norm, name)
+        if ss:
+            glob[key] = sum(s["stats"].get("total") or 0 for s in ss)
+    return {"engine": "atom", "rule": ATOM_STEP_MAKEUP_RULE, "source": norm.get("source"), "path": norm.get("path"),
+            "endpoint": norm.get("endpoint"), "phase_ns": norm.get("phase_ns"), "seconds": seconds,
+            "ranks": out, "spec": spec, "global": glob,
+            "missing": {"per_forward_device_time_by_kind": "atom:gpu_forward_seconds pools every kind (one histogram a "
+                        "worker): per-kind loop time comes from the engine-status lines at one line a forward with "
+                        "ATOM_LOG_MORE (batch_log.py atom-steps), device time per kind from a kernel trace",
+                        "dummy_forwards": "never observed by the histograms: the engine-status lines' step count "
+                        "(RECIPE_THROUGHPUT_LOG_STEPS) less real_forwards"}
+            | ({} if any(v.get("device_timer") for v in out.values()) else
+               {"real_forwards": "atom:gpu_forward_seconds absent (serve with RECIPE_DEVICE_TIMER=on): bounds only"})}
+
+
+def atom_decompose(log, window, norm=None, date=None, offset_s=None):
+    """An ATOM run over window (t0, t1): the engine-status lines per DP engine (atom_steps) and, from the Prometheus
+    export, the per-rank step makeup (atom_step_makeup). prefill_time_s, decode_time_s and idle_s per rank are None:
+    ATOM's records give loop time per forward kind only at one line a forward with millisecond stamps
+    (SETTINGS["atom"])."""
+    t0, t1 = window if window else (None, None)
+    if date is None and t0 is not None:
+        tz = dt.timezone(dt.timedelta(seconds=offset_s)) if offset_s is not None else None
+        date = dt.datetime.fromtimestamp(t0, tz).date()
+    with open(log, errors="replace") as fh:
+        ev = parse_atom_lines(fh, date, offset_s)
+    timed = [e["ts"] for e in ev if e["ts"] is not None]
+    if t0 is None and timed:
+        t0, t1 = min(timed), max(timed)
+    res = {"engine": "atom", "log": log, "run_start_utc_epoch": t0, "run_end_utc_epoch": t1,
+           "server_span_s": (t1 - t0) if t0 is not None else None,
+           "run_start_rule": "given window" if window else "first and last engine-status line",
+           "status_lines": len(ev), "status_lines_without_time": len(ev) - len(timed),
+           "log_steps": atom_steps(ev, (t0, t1) if t0 is not None else None), "ranks": {}, "warnings": []}
+    if len(ev) > len(timed):
+        res["warnings"].append(f"{len(ev) - len(timed)} engine-status lines without a date (give the log's date)")
+    if norm is None:
+        res["warnings"].append("no --server-metrics: per-rank forwards, rows and prompt tokens need ATOM's Prometheus "
+                               "metrics (AIPerf's server_metrics_export.json)")
+        return res
+    sm = atom_step_makeup(norm, None)  # rates over the export's phase span
+    res["step_makeup"] = sm
+    for r, x in sm["ranks"].items():
+        ls = res["log_steps"]["ranks"].get(r, {})
+        res["ranks"][r] = {**{k: x.get(k) for k in ("prompt_forwards", "decode_forwards", "real_forwards",
+                                                      "decode_only_forwards", "mixed_forwards", "prompt_tokens",
+                                                      "decode_rows", "decode_rows_per_decode_forward",
+                                                      "prompt_tokens_per_prompt_forward")},
+                           "forward_device_s": (x.get("forward_device") or {}).get("sum_s"),
+                           "forwards_from_lines": ls.get("forwards"), "loop_ms_mean_from_lines": ls.get("loop_ms_mean"),
+                           # the lines count dummies, the histograms do not; their windows differ (the lines' window,
+                           # the export's phase), so the estimate compares rates
+                           "dummy_forwards_per_s_est": (ls["forwards_per_s"] - x["real_forwards_per_s"]
+                                                        if ls.get("forwards_per_s") is not None
+                                                        and x.get("real_forwards_per_s") is not None else None),
+                           "prefill_time_s": None, "decode_time_s": None, "idle_s": None,
+                           "missing": "prefill_time_s, decode_time_s, idle_s: " + SETTINGS["atom"]}
+    return res
+
+
 # ----------------------------------------------------------------------------------------- the parts and their source
 # One row per part of the TokenSpeed breakdown: how each engine's records give it at the InferenceX settings (SGLang
 # decode-log-interval 40, vLLM stats every 10 s, both with Prometheus metrics), and what would make it exact.
@@ -724,16 +1071,50 @@ SETTINGS = {
             "VLLM_LOG_STATS_INTERVAL=1 (RECIPE_LOG_STATS_INTERVAL=1) only shortens the stats lines to 1 s (still "
             "summed over engines, no step time); the record adds one line per step per engine: screen its cost "
             "against the default before relying on it, never on a reported point",
+    "atom": "per-step records (the toolkit recipe's opt-ins, atom-dspark5-common.sh): RECIPE_THROUGHPUT_LOG_STEPS=1 "
+            "(--throughput-log-interval-steps 1: one engine-status line a forward and DP engine, its kind from the "
+            "prompt throughput) with RECIPE_LOG_MORE=on (ATOM_LOG_MORE=1: millisecond stamps, so a forward's loop time "
+            "is the gap to the previous line), read by batch_log.py atom-steps; RECIPE_DEVICE_TIMER=on "
+            "(ATOM_ENABLE_METRICS_DEVICE_TIMER=1: atom:gpu_forward_seconds, every real forward's device time per DP "
+            "rank, pooled over kinds), read by batch_log.py step-makeup --engine atom; each adds host work a forward "
+            "(a log record; two timing events and a non-blocking query) and no synchronization: screen its cost "
+            "against the default once before relying on it on a reported point",
+}
+# How ATOM's records give each part (ATOM 55f811b4 at the InferenceX recipe's settings: engine-status line every 10 s
+# per DP engine, the atom: Prometheus metrics the AgentX client scrapes), by part name of PARTS.
+ATOM_PARTS = {
+    "prefill (extend) rounds per rank": "exact: atom:prefill_batch_tokens count (forwards carrying prompt tokens; "
+    "prompt-only and mixed apart only with atom:gpu_forward_seconds, RECIPE_DEVICE_TIMER=on)",
+    "prefill tokens / prefix-cached tokens per rank": "exact per rank: atom:prefill_batch_tokens sum (uncached "
+    "scheduled); prefix-cached: atom:prefix_cache_cached_tokens / full_tokens, summed over ranks",
+    "prefill round size distribution": "approximate: atom:prefill_batch_tokens histogram (buckets)",
+    "prefill time per rank": "missing at the published settings; loop time of prompt-carrying forwards with "
+    "RECIPE_THROUGHPUT_LOG_STEPS=1 and RECIPE_LOG_MORE=on (batch_log.py atom-steps)",
+    "decode rounds per rank": "exact: atom:decode_batch_size count (forwards with decode rows); decode-only = "
+    "atom:gpu_forward_seconds count - prompt forwards with the device timer, else bounds",
+    "decode time / decode round time by batch": "missing: loop time of decode-only forwards with "
+    "RECIPE_THROUGHPUT_LOG_STEPS=1 and RECIPE_LOG_MORE=on; not by batch (rows are not on the line)",
+    "idle per rank": "approximate: span - forwards x mean loop time from the step lines; dummy forwards = step "
+    "count - real forwards (device timer)",
+    "busy (forward) time per rank": "exact with RECIPE_DEVICE_TIMER=on: atom:gpu_forward_seconds sum (target "
+    "forward device time, every kind pooled)",
+    "queueing": "exact: atom:request_queue_time_seconds per rank (sum/count); Waiting on the status lines",
+    "running batch / slots": "exact mean: atom:decode_batch_size sum / count per rank; Running on the status lines",
+    "KV use": "approximate: GPU KV cache usage on the status lines; atom:kv_cache_usage_ratio gauge (all ranks)",
+    "prefix-cache hit share": "exact over ranks: atom:prefix_cache_cached_tokens / prefix_cache_full_tokens",
+    "acceptance length": "exact: 1 + atom:mtp_accepted_tokens / atom:mtp_decode_steps (summed over ranks)",
+    "DP-rank split of all above": "exact for the histograms (dp_rank label) and the status lines (Engine RRR); the "
+    "counters and gauges of the engine snapshot are summed over ranks",
 }
 
 
 def parts_table():
-    return [{"part": p, "tokenspeed": t, "sglang": s, "vllm": v} for p, t, s, v in PARTS]
+    return [{"part": p, "tokenspeed": t, "sglang": s, "vllm": v, "atom": ATOM_PARTS.get(p)} for p, t, s, v in PARTS]
 
 
 def parts_markdown():
-    out = ["| part | TokenSpeed | SGLang | vLLM |", "|---|---|---|---|"]
-    out += [f"| {p} | {t} | {s} | {v} |" for p, t, s, v in PARTS]
+    out = ["| part | TokenSpeed | SGLang | vLLM | ATOM |", "|---|---|---|---|---|"]
+    out += [f"| {p} | {t} | {s} | {v} | {ATOM_PARTS.get(p, '-')} |" for p, t, s, v in PARTS]
     out += ["", "Missing or approximate parts become exact with:"]
     out += [f"- {k}: {v}" for k, v in SETTINGS.items()]
     return "\n".join(out) + "\n"

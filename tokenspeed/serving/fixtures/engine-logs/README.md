@@ -29,3 +29,14 @@ record with an error or without an input length, with only the fields InferenceX
 fixtures are `serving/fixtures/agentx-probe/` (README there). `cut_aiperf_export.py --sessions SOURCE OUT ID[,ID...]` keeps every record of the sessions
 (`x_correlation_id`) listed, every phase, with those fields and `x_correlation_id`; its fixture is
 `serving/fixtures/request-times/` (README there).
+
+ATOM fixtures for `test_engine_logs.py` `test_atom_*`, written by hand from ATOM 55f811b4's formats (the runtime of
+`rocm/atom-dev:nightly_202612050750@sha256:926389878ea2f309ad10158597e9ae7d3a394a426f80724247a4e4b1d687d8b0`, `/app/ATOM`)
+and AIPerf 1.0.14's export model; no ATOM run had been kept when they were written. Synthetic values: they test parsing
+and arithmetic, never a reported number.
+
+| file | format source | content |
+| --- | --- | --- |
+| `atom-dp2-status-logmore.log` | `atom/model_engine/engine_stats.py` `maybe_log_throughput` (the line, `step S:` with `--throughput-log-interval-steps`) and `atom/utils/__init__.py` `getLogger` with `ATOM_LOG_MORE=1` (header `[atom INFO] YYYY-MM-DD HH:MM:SS.<ms> - <process>:<pid> - <file>:<line> - <function>`, unpadded integer milliseconds, the message on the next line) | two DP engines, forwards 100-105 at one line a forward (engine 0: two prompt-carrying, two decode-only, one empty; engine 1 decode-only), an `[MTP Stats Interval]` record and a uvicorn access line between them |
+| `atom-dp2-status-default.log` | the same line in the default format `[atom HH:MM:SS] message` | two engines' 10 s lines across midnight, then engine 0's lines every 40 forwards in whole seconds |
+| `aiperf-server-metrics-atom-dp2.json` | AIPerf 1.0.14 `common/models/server_metrics_models.py` `ServerMetricsExportData` (histogram `count`/`sum`/`avg` and cumulative `buckets`, counter `total`); names, labels and buckets of `atom/metrics/scheduler.py`, `metrics/gpu.py`, `metrics/exporter.py`, `metrics/histogram.py` | two DP ranks over a 400 s profiling phase: `atom:prefill_batch_tokens`, `atom:decode_batch_size`, the context histograms, `atom:prefill_request_tokens`, `atom:request_queue_time_seconds`, `atom:gpu_forward_seconds` (tp_rank 0), `atom:mtp_decode_steps` by `accepted_tokens`, `atom:mtp_accepted_tokens` and the engine counters |

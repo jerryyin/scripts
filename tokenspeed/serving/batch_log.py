@@ -150,15 +150,29 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py step-makeup LOG --window START,END [--verify-rows N] [--threshold T] [--no-memory]
                     [--chunk-positions CAP] [--json]
        batch_log.py step-makeup --engine vllm --server-metrics EXPORT [--threshold T] [--prefill-step-min-tokens M]
+       batch_log.py step-makeup --engine atom --server-metrics EXPORT [--window START,END | --window-from-aiperf PE]
            what a prefill-carrying step holds, per rank and over all ranks (step_makeup, STEP_MAKEUP_RULE): steps and
            a second, prompt tokens a step (mean, p10, median, p90, max), requests with prompt tokens a step (#new-seq:
            every extend row, a running request's chunk or a new admission), capped steps and requests from a capped
            log's #capped-req, and at --threshold T the steps a per-request cap would have capped (STEP_CAP_RULE: exact
            where the line decides, else bounds); the window's MemoryStep records (--memory-log) are checked against
            the lines. --engine vllm: the same from vLLM's Prometheus histograms (engine_logs.vllm_step_makeup).
+           --engine atom: ATOM's atom: histograms per DP rank (engine_logs.atom_step_makeup, ATOM_STEP_MAKEUP_RULE):
+           forwards carrying prompt tokens and decode rows, prompt tokens a prompt forward, decode rows and context a
+           decode forward, and with ATOM_ENABLE_METRICS_DEVICE_TIMER=1 (the toolkit recipe's RECIPE_DEVICE_TIMER=on)
+           every real forward and its device time, so decode-only, mixed and prompt-only forwards exactly (bounds
+           without); the speculative steps and acceptance.
            --chunk-positions CAP adds the computed prefill chunks' positions in their requests (CHUNK_POSITIONS_RULE:
            finished-request lines split at the per-request cap; token-weighted start percentiles, the mean
            position of a computed token, chunk sizes): the position sweep of a prefill indexer bench.
+       batch_log.py atom-steps LOG... (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--log-date YYYY-MM-DD]
+                    [--log-utc-offset +HH:MM] [--run-record RUN_JSON] [--server-metrics EXPORT] [--json]
+           ATOM's engine-status lines per DP engine (engine_logs.atom_steps, ATOM_STEPS_RULE): lines, mode (time: every
+           --throughput-log-interval s, InferenceX's 10; steps: every N forwards, the toolkit recipe's
+           RECIPE_THROUGHPUT_LOG_STEPS=N), forwards (the lines' step counts, dummies included), mean loop time a
+           forward, and at N=1 each forward's kind (prompt-carrying, decode-only, empty) with, at millisecond stamps
+           (RECIPE_LOG_MORE=on), its loop time and estimated prompt and committed tokens; running, waiting, KV use and
+           prefix hit; --server-metrics adds step-makeup --engine atom over the window's seconds.
        batch_log.py vllm-steps LOG... (--window START,END | --window-from-aiperf PROFILE_EXPORT) [--release-window S]
                     [--json]
            vLLM's per-step records (serving/recipes/vllm-step-record/sitecustomize.py, served with the toolkit recipe's
@@ -5876,6 +5890,109 @@ def render_vllm_step_makeup(res, name=""):
     return "\n".join(out)
 
 
+def render_atom_steps(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    out = [f"## {name} ATOM engine-status lines per DP engine (engine_logs.ATOM_STEPS_RULE)",
+           "| engine | lines | mode | forwards (a second) | forwards a line | loop ms mean [bounds] | prompt / decode-only / "
+           "empty forwards (share) | loop ms mean / p90 by kind | prompt tokens a prompt forward (est) | running med/max | "
+           "waiting med/max | KV used % med/max |", "|" + "---|" * 12]
+    for k, x in res["ranks"].items():
+        pf = x.get("per_forward") or {}
+        kinds = " / ".join(f"{pf[c]['forwards']} ({f(pf[c]['share'], 3)})" for c in ("prompt", "decode_only", "empty")) if pf else "-"
+        ms = "; ".join(f"{c} {f((pf[c]['loop_ms'] or {}).get('mean'))}/{f((pf[c]['loop_ms'] or {}).get('p90'))}"
+                       for c in ("prompt", "decode_only", "empty")) if pf else "-"
+        b = x.get("loop_ms_mean_bounds")
+        out.append(f"| {k} | {x['lines']} | {x['mode']} | {x.get('forwards', '-')} ({f(x.get('forwards_per_s'), 2)}) | "
+                   f"{x.get('steps_per_line', '-')} | {f(x.get('loop_ms_mean'), 2)} "
+                   f"{'[' + f(b[0], 2) + ', ' + f(b[1], 2) + ']' if b else ''} | {kinds} | {ms} | "
+                   f"{f((pf.get('prompt') or {}).get('prompt_tokens_per_forward_est'), 0)} | "
+                   f"{x['running']['median']}/{x['running']['max']} | {x['waiting']['median']}/{x['waiting']['max']} | "
+                   f"{x['kv_used_pct']['median']}/{x['kv_used_pct']['max']} |")
+    sm = res.get("step_makeup")
+    if sm:
+        out += ["", render_atom_step_makeup(sm, name)]
+    return "\n".join(out)
+
+
+def render_atom_step_makeup(res, name=""):
+    f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
+    b2 = lambda v, d=0: "-" if not v else f"[{f(v[0], d)}, {f(v[1], d)}]"  # noqa: E731
+    out = [f"## {name} ATOM step makeup over {f(res['seconds'])} s (engine_logs.ATOM_STEP_MAKEUP_RULE)",
+           "| rank | real forwards (a second) | prompt-carrying (a second) | decode-carrying | decode-only | mixed | "
+           "prompt-only | prompt tokens a prompt forward | decode rows a decode forward | decode context a row | "
+           "device ms a forward mean (p50 est) | device busy share |", "|" + "---|" * 12]
+    for k, x in res["ranks"].items():
+        fd = x.get("forward_device") or {}
+        real = (f"{x['real_forwards']} ({f(x.get('real_forwards_per_s'), 2)})" if x.get("device_timer")
+                else b2(x.get("real_forwards_bounds")))
+        dec = x["decode_only_forwards"] if x.get("device_timer") else b2(x.get("decode_only_forwards_bounds"))
+        out.append(f"| {k} | {real} | {x['prompt_forwards']} ({f(x.get('prompt_forwards_per_s'), 2)}) | "
+                   f"{x['decode_forwards']} | {dec} | {x.get('mixed_forwards', '-')} | {x.get('prompt_only_forwards', '-')} | "
+                   f"{f(x['prompt_tokens_per_prompt_forward'], 0)} | {f(x['decode_rows_per_decode_forward'], 2)} | "
+                   f"{f(x['decode_context_per_row'], 0)} | {f(fd.get('mean_ms'), 2)} ({f(fd.get('p50_ms_estimate'), 2)}) | "
+                   f"{f(x.get('device_busy_share'), 3)} |")
+    sp = res["spec"]
+    out.append(f"speculative: decode steps {f(sp['decode_steps'], 0)}, accepted tokens {f(sp['accepted_tokens'], 0)}, "
+               f"acceptance length {f(sp['acceptance_length'], 4)}, decode steps a decode row "
+               f"{f(sp.get('decode_steps_per_decode_row'), 4)}")
+    out += [f"not in ATOM's records: {k}: {v}" for k, v in res["missing"].items()]
+    return "\n".join(out)
+
+
+def atom_steps_main(argv):
+    import argparse, json
+    import engine_logs
+    ap = argparse.ArgumentParser(prog="batch_log.py atom-steps", description="ATOM's engine-status lines per DP "
+                                 "engine over a window (engine_logs.ATOM_STEPS_RULE): forwards, loop time, and at one "
+                                 "line a forward (the toolkit recipe's RECIPE_THROUGHPUT_LOG_STEPS=1) the forwards by "
+                                 "kind, with their loop times and tokens when the stamps have milliseconds "
+                                 "(RECIPE_LOG_MORE=on); --server-metrics adds the atom: histograms' step makeup "
+                                 "(engine_logs.atom_step_makeup)")
+    ap.add_argument("log", nargs="+", help="the ATOM server log(s) (server.stderr.log)")
+    ap.add_argument("--window", help="START,END (ISO 8601, UTC without an offset, or epoch seconds)")
+    ap.add_argument("--window-from-aiperf", metavar="PROFILE_EXPORT",
+                    help="in place of --window: AIPerf profile_export.jsonl's profiling phase (aiperf_window)")
+    ap.add_argument("--log-date", metavar="YYYY-MM-DD",
+                    help="the server's local date of the log's first default-format line ('[atom HH:MM:SS]' has no "
+                         "date; default the window start's local date)")
+    ap.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the log's local times (default the run record's time zone, else this process's)")
+    ap.add_argument("--run-record", metavar="RUN_JSON", help="run.json / server.json with server_time_zone")
+    ap.add_argument("--server-metrics", metavar="EXPORT",
+                    help="AIPerf's server_metrics_export.json: also the step makeup of ATOM's atom: histograms")
+    ap.add_argument("--metrics-endpoint", help="the scraped endpoint to keep (a substring)")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if bool(a.window) == bool(a.window_from_aiperf):
+        ap.error("give --window or --window-from-aiperf")
+    apply_record_time_zone(a, a.log)
+    if a.window_from_aiperf:
+        start, end = aiperf_window(a.window_from_aiperf)
+    else:
+        _, start, end = closed_window(ap, "atom-steps=" + a.window)
+    off = engine_logs.utc_offset_s(a.log_utc_offset)
+    if a.log_date:
+        date = dt.date.fromisoformat(a.log_date)
+    else:
+        tz = dt.timezone(dt.timedelta(seconds=off)) if off is not None else None
+        date = dt.datetime.fromtimestamp(start, tz).date()
+    events = []
+    for log in a.log:
+        with open(log, errors="replace") as fh:
+            events += engine_logs.parse_atom_lines(fh, date, off)
+    if not events:
+        raise SystemExit(f"{', '.join(a.log)}: no ATOM engine-status line ('Engine NNN: ... Avg prompt throughput')")
+    res = engine_logs.atom_steps(events, (start, end))
+    res["logs"], res["log_date"] = a.log, date.isoformat()
+    if a.server_metrics:  # rates over the AIPerf window when given, else the export's own phase span
+        res["step_makeup"] = engine_logs.atom_step_makeup(
+            engine_logs.read_aiperf_server_metrics(a.server_metrics, a.metrics_endpoint),
+            end - start if a.window_from_aiperf else None)
+    print(json.dumps(res, indent=1) if a.json else render_atom_steps(res, a.name))
+    return 0
+
+
 def step_makeup_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py step-makeup", description="what a prefill-carrying step holds, "
@@ -5905,7 +6022,10 @@ def step_makeup_main(argv):
                          "(1 + speculative tokens) (default 2048, round 12's rule; DEP8's 160 x 6 = 960 needs M >= 1024)")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
+    ap.add_argument("--engine", choices=("tokenspeed", "vllm", "atom"), default="tokenspeed",
+                    help="atom: ATOM's atom: Prometheus histograms per DP rank instead (engine_logs.atom_step_makeup: "
+                         "forwards carrying prompt tokens and decode rows, prompt tokens, rows and, served with the "
+                         "toolkit recipe's RECIPE_DEVICE_TIMER=on, every real forward and its device time)")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM")
     ap.add_argument("--run-record", metavar="RUN_JSON")
     a = ap.parse_args(argv)
@@ -5916,6 +6036,24 @@ def step_makeup_main(argv):
     aiperf_win = aiperf_window(a.window_from_aiperf) if a.window_from_aiperf else None
     if a.chunk_positions is not None and a.chunk_positions < 1:
         ap.error(f"--chunk-positions {a.chunk_positions}: expected the per-request cap, a positive number of tokens")
+    if a.engine == "atom":
+        import engine_logs
+        if not a.server_metrics or a.log:
+            ap.error("--engine atom reads --server-metrics EXPORT and no LOG (its lines: batch_log.py atom-steps)")
+        if a.chunk_positions or a.threshold is not None:
+            ap.error("--engine atom: no --chunk-positions or --threshold (ATOM's records hold no per-request cap)")
+        seconds = None
+        if a.window:
+            _, start, end = closed_window(ap, "w=" + a.window)
+            seconds = end - start
+        elif aiperf_win:
+            seconds = aiperf_win[1] - aiperf_win[0]
+        res = engine_logs.atom_step_makeup(engine_logs.read_aiperf_server_metrics(a.server_metrics,
+                                                                                  a.metrics_endpoint), seconds)
+        if aiperf_win:
+            res["window_from_aiperf"] = {"path": a.window_from_aiperf, "start": aiperf_win[0], "end": aiperf_win[1]}
+        print(json.dumps(res, indent=1) if a.json else render_atom_step_makeup(res, a.name))
+        return 0
     if a.engine == "vllm":
         import engine_logs
         if not a.server_metrics or a.log:
@@ -8051,6 +8189,8 @@ def gateway_workers_main(argv):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["vllm-steps"]:
         sys.exit(vllm_steps_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["atom-steps"]:
+        sys.exit(atom_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["step-makeup"]:
         sys.exit(step_makeup_main(sys.argv[2:]))
     if sys.argv[1:2] == ["memory-dump"]:

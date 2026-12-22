@@ -320,3 +320,129 @@ def test_vllm_step_makeup_window_from_aiperf() -> None:
     assert abs(got["ranks"]["0"]["steps_per_s"] * 3100.0 - plain["ranks"]["0"]["steps_per_s"] * span) < 1e-6
     assert "s (the AIPerf profiling window), records above M = 1024 tokens" in text
     assert bad.returncode == 2 and "not both" in bad.stderr
+
+
+ATOM_MORE = FX / "atom-dp2-status-logmore.log"
+ATOM_DEFAULT = FX / "atom-dp2-status-default.log"
+ATOM_M = FX / "aiperf-server-metrics-atom-dp2.json"
+UTC = datetime.timezone.utc
+
+
+def test_atom_status_lines_both_formats() -> None:
+    """parse_atom_lines (fixtures written from ATOM 55f811b4's formats: engine_stats.py maybe_log_throughput, utils
+    getLogger): ATOM_LOG_MORE headers give the date, the unpadded integer milliseconds ("00.5" is 5 ms) and the
+    process; other records between them are skipped; default stamps take the given date and roll over at midnight,
+    and without a date have no time."""
+    with open(ATOM_MORE) as fh:
+        ev = EL.parse_atom_lines(fh, offset_s=0)
+    assert len(ev) == 12 and {e["dp_rank"] for e in ev} == {0, 1} and all(e["subsec"] for e in ev)
+    e0 = ev[0]
+    assert abs(e0["ts"] - datetime.datetime(2026, 12, 22, 10, 0, 0, 5000, tzinfo=UTC).timestamp()) < 1e-6
+    assert (e0["step"], e0["prompt_tput"], e0["gen_tput"], e0["running"], e0["waiting"], e0["kv_used_pct"],
+            e0["prefix_hit_pct"], e0["process"], e0["pid"]) == (100, 0.0, 2000.0, 20, 2, 41.0, 95.0, "EngineCore-DP0", 4101)
+    last0 = [e for e in ev if e["dp_rank"] == 0][-1]
+    assert last0["prefix_hit_pct"] is None and abs(last0["ts"] - e0["ts"] - 0.200) < 1e-6
+    with open(ATOM_DEFAULT) as fh:
+        lines = fh.readlines()
+    dated = EL.parse_atom_lines(lines, datetime.date(2026, 12, 21), 0)
+    assert [e["step"] for e in dated] == [None] * 6 + [4000, 4040, 4080] and not any(e["subsec"] for e in dated)
+    assert dated[4]["ts"] == datetime.datetime(2026, 12, 22, 0, 0, 5, tzinfo=UTC).timestamp()
+    assert dated[0]["ts"] == datetime.datetime(2026, 12, 21, 23, 59, 45, tzinfo=UTC).timestamp()
+    assert all(e["ts"] is None for e in EL.parse_atom_lines(lines))
+
+
+def test_atom_steps_one_line_a_forward() -> None:
+    """atom_steps at one line a forward with millisecond stamps: engine 0's forwards 101-105 are two prompt-carrying
+    (50 and 60 ms; 160,000 x 0.050 + 68,000 x 0.060 = 12,080 prompt tokens), two decode-only (30 ms each) and one empty
+    (30 ms); the first line in the window only opens it; engine 1 decodes only; mean loop 200 ms / 5 forwards."""
+    with open(ATOM_MORE) as fh:
+        ev = EL.parse_atom_lines(fh, offset_s=0)
+    r = EL.atom_steps(ev)["ranks"]
+    x = r["0"]
+    assert (x["mode"], x["forwards"], x["steps_per_line"], x["processes"]) == ("steps", 5, 1, ["EngineCore-DP0:4101"])
+    assert abs(x["loop_ms_mean"] - 40.0) < 1e-3 and x["loop_ms_mean_bounds"][0] == x["loop_ms_mean_bounds"][1]
+    pf = x["per_forward"]
+    assert [pf[k]["forwards"] for k in ("prompt", "decode_only", "empty")] == [2, 2, 1]
+    assert abs(pf["prompt"]["loop_ms"]["mean"] - 55.0) < 1e-3 and abs(pf["empty"]["loop_ms"]["mean"] - 30.0) < 1e-3
+    assert abs(pf["prompt"]["prompt_tokens_est"] - 12080.0) < 0.1
+    assert abs(pf["prompt"]["prompt_tokens_per_forward_est"] - 6040.0) < 0.1
+    assert abs(pf["decode_only"]["gen_tokens_est"] - (3000.0 * 0.03 + 3200.0 * 0.03)) < 1e-2
+    assert abs(x["time_share"]["prompt"] - 0.55) < 1e-5
+    assert [r["1"]["per_forward"][k]["forwards"] for k in ("prompt", "decode_only", "empty")] == [0, 5, 0]
+
+
+def test_atom_steps_time_and_interval_modes() -> None:
+    """Default stamps: InferenceX's 10 s lines (time mode: no forward count; tokens = rate x gap, 24,000 x 10 +
+    26,000 x 10 for engine 0) and lines every 40 forwards (80 forwards in 4 whole seconds: 50 ms, bounded by
+    [3 s, 5 s] / 80 = [37.5, 62.5] ms), no per-forward kinds."""
+    with open(ATOM_DEFAULT) as fh:
+        ev = EL.parse_atom_lines(fh, datetime.date(2026, 12, 21), 0)
+    t = lambda *a: datetime.datetime(*a, tzinfo=UTC).timestamp()  # noqa: E731
+    tm = EL.atom_steps(ev, (t(2026, 12, 21, 23, 59, 40), t(2026, 12, 22, 0, 0, 30)))["ranks"]
+    assert tm["0"]["mode"] == "time" and "forwards" not in tm["0"] and tm["0"]["prompt_tokens_est"] == 500000.0
+    assert tm["1"]["running"] == {"median": 30, "max": 31} and tm["0"]["line_gap_s_median"] == 10.0
+    st = EL.atom_steps(ev, (t(2026, 12, 22, 0, 0, 50), t(2026, 12, 22, 0, 1, 10)))["ranks"]
+    assert set(st) == {"0"} and (st["0"]["mode"], st["0"]["forwards"], st["0"]["steps_per_line"]) == ("steps", 80, 40)
+    assert st["0"]["loop_ms_mean"] == 50.0 and st["0"]["loop_ms_mean_bounds"] == [37.5, 62.5]
+    assert "per_forward" not in st["0"]
+    assert EL.atom_steps(ev)["ranks"]["0"]["mode"] == "mixed"
+
+
+def test_atom_step_makeup_with_and_without_device_timer() -> None:
+    """atom_step_makeup on a synthetic AIPerf export (AIPerf 1.0.14's ServerMetricsExportData; ATOM's metric names
+    and labels): with atom:gpu_forward_seconds, rank 0's 9,200 real forwards of which 400 carry prompt tokens and
+    9,000 decode rows give 8,800 decode-only, 200 mixed and 200 prompt-only; 5,000 prompt tokens a prompt forward,
+    20 rows a decode forward, 60,000 context a row, 35 ms device time a forward over 400 s (0.805 busy); the
+    speculative steps equal the decode rows; without the timer the forwards are bounds; a counter exported as
+    family_total reads the same."""
+    n = EL.read_aiperf_server_metrics(str(ATOM_M))
+    res = EL.atom_step_makeup(n)
+    r0, a = res["ranks"]["0"], res["ranks"]["all"]
+    assert res["seconds"] == 400.0 and res["endpoint"] == "http://127.0.0.1:40872/metrics"
+    assert (r0["real_forwards"], r0["prompt_forwards"], r0["decode_forwards"], r0["decode_only_forwards"],
+            r0["mixed_forwards"], r0["prompt_only_forwards"], r0["consistent"]) == (9200, 400, 9000, 8800, 200, 200, True)
+    assert (r0["prompt_tokens_per_prompt_forward"], r0["decode_rows_per_decode_forward"], r0["decode_context_per_row"]) == (5000.0, 20.0, 60000.0)
+    assert abs(r0["forward_device"]["mean_ms"] - 35.0) < 1e-9 and abs(r0["device_busy_share"] - 0.805) < 1e-9
+    assert r0["forward_device"]["p50_ms_bounds"] == [20.0, 50.0]
+    assert (a["real_forwards"], a["decode_only_forwards"], a["mixed_forwards"]) == (18400, 17620, 480)
+    assert abs(a["real_forwards_per_s"] - 23.0) < 1e-9 and abs(a["decode_rows_per_decode_forward"] - 371100 / 18100) < 1e-9
+    sp = res["spec"]
+    assert sp["decode_steps"] == 371100 and sp["decode_steps_per_decode_row"] == 1.0
+    assert abs(sp["acceptance_length"] - (1 + 900000 / 371100)) < 1e-12
+    assert res["global"]["prefix_cached_tokens"] == 66000000 and "real_forwards" not in res["missing"]
+    n["metrics"].pop("atom:gpu_forward_seconds")
+    n["metrics"]["atom:mtp_decode_steps_total"] = n["metrics"].pop("atom:mtp_decode_steps")
+    res = EL.atom_step_makeup(n, seconds=100.0)
+    r1 = res["ranks"]["1"]
+    assert not r1["device_timer"] and r1["real_forwards_bounds"] == [9100, 9480]
+    assert r1["decode_only_forwards_bounds"] == [8720, 9100] and "real_forwards" in res["missing"]
+    assert res["spec"]["decode_steps"] == 371100 and abs(r1["prompt_forwards_per_s"] - 3.8) < 1e-9
+
+
+def test_batch_log_and_e2e_decompose_engine_atom() -> None:
+    """The CLIs: batch_log.py atom-steps (lines, with --server-metrics the step makeup), step-makeup --engine atom
+    (refuses a LOG), and e2e_decompose.py --engine atom (lines per engine and histograms per rank, prefill/decode
+    time None, dummy forwards a second from the lines' rate less the histograms'); its parts table has an ATOM column."""
+    js = json.loads(run("batch_log.py", "atom-steps", str(ATOM_MORE), "--window", "2026-12-22T09:59:59Z,2026-12-22T10:00:01Z",
+                        "--log-utc-offset", "+00:00", "--server-metrics", str(ATOM_M), "--json"))
+    assert js["ranks"]["0"]["per_forward"]["prompt"]["forwards"] == 2 and js["step_makeup"]["seconds"] == 400.0
+    text = run("batch_log.py", "atom-steps", str(ATOM_DEFAULT), "--window", "2026-12-22T00:00:50Z,2026-12-22T00:01:10Z",
+               "--log-utc-offset", "+00:00", "--log-date", "2026-12-21")
+    assert "| 0 | 3 | steps | 80 (20.00) | 40.0 | 50.00 [37.50, 62.50] |" in text
+    text = run("batch_log.py", "step-makeup", "--engine", "atom", "--server-metrics", str(ATOM_M))
+    assert "| 0 | 9200 (23.00) | 400 (1.00) | 9000 | 8800 | 200 | 200 | 5,000 | 20.00 | 60,000 | 35.00" in text
+    bad = subprocess.run([sys.executable, "batch_log.py", "step-makeup", "--engine", "atom", str(ATOM_MORE),
+                          "--server-metrics", str(ATOM_M)], cwd=HERE, capture_output=True, text=True)
+    assert bad.returncode == 2 and "--engine atom reads --server-metrics EXPORT and no LOG" in bad.stderr
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "atom.json"
+        text = run("e2e_decompose.py", "--engine", "atom", "--log", str(ATOM_MORE), "--log-utc-offset=+00:00",
+                   "--window", "2026-12-22T09:59:59Z,2026-12-22T10:00:01Z", "--server-metrics", str(ATOM_M),
+                   "--out-json", str(out))
+        r = json.loads(out.read_text())[0]
+    assert r["engine"] == "atom" and r["log_steps"]["ranks"]["0"]["forwards"] == 5 and "(atom)" in text
+    x = r["ranks"]["0"]
+    assert (x["real_forwards"], x["decode_only_forwards"], x["prefill_time_s"]) == (9200, 8800, None)
+    assert abs(x["dummy_forwards_per_s_est"] - (25.0 - 23.0)) < 1e-3
+    assert {p["part"] for p in r["parts"]} == {row[0] for row in EL.PARTS} and all(p["source"] for p in r["parts"])
+    assert "| part | TokenSpeed | SGLang | vLLM | ATOM |" in run("e2e_decompose.py", "--parts-table")

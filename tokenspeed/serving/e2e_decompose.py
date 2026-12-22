@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Decompose one serving run (e.g. an evalscope perf run of R requests of L/O tokens at concurrency C)
-from a TokenSpeed server log slice into per-DP-rank prefill / decode / idle time. --engine sglang|vllm reads a
+from a TokenSpeed server log slice into per-DP-rank prefill / decode / idle time. --engine sglang|vllm|atom reads a
 reference engine's records instead (engine_logs.py: SGLang's batch lines through the same rules, vLLM's Prometheus
-parts; --server-metrics adds either engine's Prometheus parts; --parts-table says per part how each engine gives it).
+parts, ATOM's engine-status lines and atom: histograms; --server-metrics adds the engine's Prometheus parts;
+--parts-table says per part how each engine gives it).
 
 Works for DP>1 logs (#dp-rank) and TP single-rank logs (no #dp-rank -> rank 0),
 reads avg_accept_len when present (speculative configs).
@@ -2686,8 +2687,14 @@ def engine_run(a, i, lg, win):
     elif i < len(a.metrics_snapshot):
         first, _, last = a.metrics_snapshot[i].partition(",")
         norm = EL.prom_snapshot_pair(open(first).read(), open(last).read())
-    parts = EL.metric_parts(norm, a.engine) if norm else None
     sources = [{"part": x["part"], "source": x[a.engine]} for x in EL.parts_table()]
+    if a.engine == "atom":
+        date = dt.date.fromisoformat(a.log_date) if a.log_date else None
+        r = EL.atom_decompose(lg, win, norm, date, off)
+        r.update({"parts": sources, "setting_for_missing": EL.SETTINGS["atom"],
+                  "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
+        return r
+    parts = EL.metric_parts(norm, a.engine) if norm else None
     if a.engine == "vllm":
         r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
         r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
@@ -2730,8 +2737,24 @@ def vllm_step_parts(path, win):
 
 
 def engine_summary_lines(r):
-    """Short text of an --engine sglang|vllm run: per rank the Prometheus parts and, for vLLM, the log summary."""
+    """Short text of an --engine sglang|vllm|atom run: per rank the Prometheus parts and, for vLLM and ATOM, the log
+    summary."""
     out = []
+    if r["engine"] == "atom":
+        out.append(f"== {r['label']} (atom) span {fmt(r['server_span_s'], '.2f')} s, {r['status_lines']} engine-status lines")
+        for k, x in r["log_steps"]["ranks"].items():
+            pf = x.get("per_forward") or {}
+            out.append(f" log[engine {k}]: {x['lines']} lines ({x['mode']}), forwards {x.get('forwards')}, loop "
+                       f"{fmt(x.get('loop_ms_mean'), '.2f')} ms, running med/max {x['running']['median']}/{x['running']['max']}"
+                       + ("".join(f", {c} {pf[c]['forwards']} ({fmt((pf[c]['loop_ms'] or {}).get('mean'), '.2f')} ms)"
+                                  for c in ("prompt", "decode_only", "empty")) if pf else ""))
+        for k, x in r["ranks"].items():
+            out.append(f" rank{k}: prompt forwards {x['prompt_forwards']} ({fmt(x['prompt_tokens_per_prompt_forward'], '.0f')} "
+                       f"tok) decode forwards {x['decode_forwards']} ({fmt(x['decode_rows_per_decode_forward'], '.2f')} rows) "
+                       f"real {x['real_forwards']} decode-only {x['decode_only_forwards']} mixed {x['mixed_forwards']} "
+                       f"device {fmt(x['forward_device_s'], '.1f')} s, from lines {x['forwards_from_lines']} forwards "
+                       f"({fmt(x['loop_ms_mean_from_lines'], '.2f')} ms), dummies {fmt(x['dummy_forwards_per_s_est'], '.2f')} a second")
+        return "\n".join(out)
     if r["engine"] == "vllm":
         out.append(f"== {r['label']} (vllm) span {fmt(r['server_span_s'], '.2f')} s")
         for k, x in r["log_stats"].items():
@@ -2773,7 +2796,7 @@ def engine_summary_lines(r):
 
 def log_engine(log, year=None):
     """Which server wrote ``log``, by its batch lines: "tokenspeed", "sglang" (scheduler Prefill/Decode batch lines),
-    "vllm" (periodic stats lines) or None (none of them). ``year`` completes vLLM's MM-DD stamps (the window's year;
+    "vllm" (periodic stats lines), "atom" (engine-status lines) or None (none of them). ``year`` completes vLLM's MM-DD stamps (the window's year;
     default this year, as engine_logs.vllm_decompose); a stamp that year cannot hold (02-29 outside a leap year) is
     still a vLLM line."""
     import engine_logs as EL
@@ -2792,6 +2815,8 @@ def log_engine(log, year=None):
             return True
     if any(vllm_line(line) for line in lines):
         return "vllm"
+    if any(EL.ATOM_STATUS.search(line) for line in lines):
+        return "atom"
     return None
 
 
@@ -2803,7 +2828,8 @@ def refuse_foreign_log(log, year=None):
         return
     hint = {"sglang": "it looks like an SGLang log (scheduler 'Prefill batch' / 'Decode batch' lines): give --engine "
                       "sglang --decode-log-interval N",
-            "vllm": "it looks like a vLLM log (periodic stats lines): give --engine vllm (with --server-metrics)"}
+            "vllm": "it looks like a vLLM log (periodic stats lines): give --engine vllm (with --server-metrics)",
+            "atom": "it looks like an ATOM log (engine-status lines): give --engine atom (with --server-metrics)"}
     raise SystemExit(f"e2e_decompose.py: --engine tokenspeed: {log} has no TokenSpeed batch line; "
                      + hint.get(engine, "no SGLang or vLLM batch/stats line either"))
 
@@ -2837,10 +2863,15 @@ def main():
                     help="also give decode round time by running batch and context (needs --decode-log-interval)")
     ap.add_argument("--out-json")
     eg = ap.add_argument_group("reference engines (engine_logs.py)")
-    eg.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm"), default="tokenspeed",
+    eg.add_argument("--engine", choices=("tokenspeed", "sglang", "vllm", "atom"), default="tokenspeed",
                     help="the server whose log --log is (default tokenspeed). sglang: its scheduler batch "
                          "lines (needs --decode-log-interval, SGLang's default 40), same fields and modes; vllm: its "
-                         "stats lines and, per DP rank, its Prometheus metrics (--server-metrics)")
+                         "stats lines and, per DP rank, its Prometheus metrics (--server-metrics); atom: its "
+                         "engine-status lines per DP engine (engine_logs.atom_steps) and, per DP rank, its atom: "
+                         "histograms (--server-metrics; engine_logs.atom_step_makeup)")
+    eg.add_argument("--log-date", metavar="YYYY-MM-DD",
+                    help="--engine atom: the server's local date of the log's first '[atom HH:MM:SS]' line (default "
+                         "the window start's)")
     eg.add_argument("--log-utc-offset", metavar="+HH:MM",
                     help="UTC offset of the reference engine's naive local log times (default the run record's time "
                          "zone, else this process's TZ)")
@@ -3095,13 +3126,15 @@ def main():
     if a.predict_intvty and (not a.step_table or len(a.intvty_export or a.window_from_aiperf) < len(a.log)):
         ap.error("--predict-intvty needs --step-table and, per --log, --intvty-export or --window-from-aiperf")
     if a.engine == "tokenspeed" and (a.server_metrics or a.metrics_snapshot):
-        ap.error("--server-metrics / --metrics-snapshot are read for --engine sglang or vllm")
+        ap.error("--server-metrics / --metrics-snapshot are read for --engine sglang, vllm or atom")
+    if a.log_date and a.engine != "atom":
+        ap.error("--log-date dates ATOM's '[atom HH:MM:SS]' lines (--engine atom)")
     if a.engine == "sglang" and not a.decode_log_interval:
         ap.error("--engine sglang needs --decode-log-interval (the server's --decode-log-interval; SGLang's default 40)")
     if a.vllm_step_log and a.engine != "vllm":
         ap.error("--vllm-step-log reads vLLM's per-step records (--engine vllm)")
-    if a.engine == "vllm" and (a.step_table or a.predict_intvty):
-        ap.error("--engine vllm: no per-round lines for --step-table / --predict-intvty")
+    if a.engine in ("vllm", "atom") and (a.step_table or a.predict_intvty):
+        ap.error(f"--engine {a.engine}: no per-round lines for --step-table / --predict-intvty")
     if a.window and a.window_from_aiperf:
         ap.error("give --window or --window-from-aiperf, not both")
     given = [explicit_window(w, ap) for w in a.window]
@@ -3113,7 +3146,7 @@ def main():
             win = given[i]
         if a.engine != "tokenspeed":
             r = engine_run(a, i, lg, win)
-            if r["engine"] == "vllm":
+            if r["engine"] in ("vllm", "atom"):
                 runs.append(r)
                 continue
             evs = r.pop("_events")
@@ -3156,12 +3189,12 @@ def main():
                     "req_per_s_server_span": n / r["server_span_s"],
                     "req_per_s_predicted_busiest_rank": n / pred}
         runs.append(r)
-    line_runs = [r for r in runs if r.get("engine") != "vllm"]  # runs with per-round lines (not vLLM's)
+    line_runs = [r for r in runs if r.get("engine") not in ("vllm", "atom")]  # runs with per-round lines
     if a.samples:
         attach_samples(line_runs, load_samples(a.samples), a.samples_window, a.samples_margin)
     json.dump(runs, open(a.out_json, "w"), indent=1, default=str)
     for r in runs:
-        if r.get("engine") == "vllm":
+        if r.get("engine") in ("vllm", "atom"):
             print(engine_summary_lines(r))
             continue
         print("==", r["label"], "span %.2f s" % r["server_span_s"], json.dumps(r.get("reconciliation"), default=str))
