@@ -248,3 +248,35 @@ def test_no_tests_collected_is_not_a_pass_and_main_scripts_run(tmp_path):
     pytest_part, script_part = log.split("== run_owner_tests.sh: pytest collected no test; python3 test_script_ok.py\n")
     assert pytest_part.strip() and script_part == "noise\nrule agreement PASS (2 checks)\n"  # pytest's output kept
     assert "ran as a script" not in (out / "numerics_test_tests_and_main.py.log").read_text()
+
+
+PORT_TEST = """
+import socket
+def test_port_zero_lands_in_the_block():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    assert 14000 <= s.getsockname()[1] <= 14099, s.getsockname()
+    t = socket.socket()
+    t.bind(("127.0.0.1", 14999))  # a fixed port outside the block: allowed, logged
+    s.close(); t.close()
+"""
+
+
+def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
+    """r2-tk-fix3: owner tests bind port 0, which the kernel takes from the ephemeral range, outside a request's
+    port block; OWNER_TESTS_PORT_RANGE loads portshim/sitecustomize.py so they bind inside it and logs fixed binds"""
+    t, out = tmp_path / "tree", tmp_path / "out"
+    (t / "numerics").mkdir(parents=True)
+    (t / "numerics" / "test_port.py").write_text(PORT_TEST)
+    r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
+                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+    assert r.stdout.splitlines()[0].startswith("numerics/test_port.py: 1 passed"), r.stdout
+    assert "14999" in (out / "port-binds.log").read_text()
+    # without it nothing is loaded, so port 0 lands in the ephemeral range and the test fails
+    r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "plain"), "numerics/test_*.py"], capture_output=True,
+                       text=True, check=True, env=env(tmp_path))
+    assert "1 failed" in r.stdout and not (tmp_path / "plain" / "port-binds.log").exists()
+    for bad in ("14000", "200-100", "0-10", "1-70000"):
+        r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "bad"), "numerics/test_*.py"], capture_output=True,
+                           text=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=bad))
+        assert r.returncode == 2 and "is not LO-HI" in r.stderr, bad

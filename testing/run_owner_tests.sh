@@ -25,6 +25,11 @@
 # same log, and the line is "PATH: no tests collected (pytest exit 5); as a script, exit N: <its last line>".
 # No test queries the GPUs: OUTDIR/stub-bin, first on PATH, holds amd-smi and rocm-smi stubs that append their
 # call to OUTDIR/smi-calls.log, say so on stderr and exit 1.
+# OWNER_TESTS_PORT_RANGE=LO-HI (optional; unset, nothing of it): the tests' Python processes load this script's
+# portshim/sitecustomize.py (first on PYTHONPATH), so a bind to port 0 takes a free port of LO-HI instead of the
+# kernel's ephemeral range, and a bind to a fixed port outside it is appended to OUTDIR/port-binds.log (pid,
+# address): a campaign's port block holds for every owner-test run (dsv41-mi355-dep8-feature-ablation r2-tk-fix3,
+# where unshare -n was not permitted). Exit 2 on a range that is not LO-HI, 1 <= LO <= HI <= 65535.
 # Exit 0 once every file ran (a failing file is a line, not the exit status); 2 on a usage error.
 set -euo pipefail
 [[ $# -ge 2 ]] || { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2; }
@@ -72,6 +77,12 @@ if [[ -n ${AMD_TRACKING_ROOT:-} ]]; then
   export AMD_TRACKING_ROOT
 fi
 [[ -z ${INFERENCEX_E2E:-} ]] || export INFERENCEX_E2E
+if [[ -n ${OWNER_TESTS_PORT_RANGE:-} ]]; then
+  [[ $OWNER_TESTS_PORT_RANGE =~ ^([0-9]+)-([0-9]+)$ ]] && (( 1 <= BASH_REMATCH[1] && BASH_REMATCH[1] <= BASH_REMATCH[2]
+    && BASH_REMATCH[2] <= 65535 )) || {
+    echo "run_owner_tests.sh: OWNER_TESTS_PORT_RANGE=$OWNER_TESTS_PORT_RANGE is not LO-HI (1 <= LO <= HI <= 65535)" >&2
+    exit 2; }
+fi
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 mkdir -p "$OUT/stub-bin"
@@ -85,6 +96,11 @@ STUB
   chmod +x "$OUT/stub-bin/$name"
 done
 export PATH="$OUT/stub-bin:$PATH" PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
+if [[ -n ${OWNER_TESTS_PORT_RANGE:-} ]]; then
+  shim=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/portshim
+  export PORT_SHIM_RANGE=$OWNER_TESTS_PORT_RANGE PORT_SHIM_LOG=$OUT/port-binds.log
+  export PYTHONPATH="$shim${PYTHONPATH:+:$PYTHONPATH}"
+fi
 for f in ${files[@]+"${files[@]}"}; do
   log=$OUT/$(printf '%s' "$f" | tr / _).log
   case $(basename "$f") in
