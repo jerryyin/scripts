@@ -554,3 +554,19 @@ def test_vllm_dp_balance_from_timeslices() -> None:
     assert abs(b["mean_rows_a_step"] - 2.0) < 1e-12 and abs(b["max_engine_rows_a_step"] - 2.5) < 1e-12
     assert abs(b["max_over_mean"] - 1.25) < 1e-12 and abs(b["max_minus_mean_rows"] - 0.5) < 1e-12
     assert EL.vllm_dp_balance({"metrics": {}}) is None
+
+
+def test_vllm_pooled_over_engines() -> None:
+    """VLLM_POOLED_RULE: tokens summed, engine 0's steps over the metrics phase, request-weighted TPOT and ITL means."""
+    ranks = {"0": {"prefill_tokens": 100, "decode_tokens": 30, "step_records": 50},
+             "1": {"prefill_tokens": 300, "decode_tokens": 10, "step_records": 40}}
+    parts = {"phase_ns": {"start_ns": 0, "end_ns": 10 * 10**9},
+             "ranks": {"0": {"time_per_output_token_s": {"count": 3, "sum": 0.012},
+                             "inter_token_latency_s": {"count": 10, "sum": 0.2}},
+                       "1": {"time_per_output_token_s": {"count": 1, "sum": 0.008},
+                             "inter_token_latency_s": {"count": 10, "sum": 0.4}}}}
+    p = EL.vllm_pooled(ranks, parts)
+    assert (p["engines"], p["prefill_tokens"], p["decode_tokens"]) == (2, 400, 40)
+    assert (p["steps_engine0"], p["steps_min"], p["steps_max"], p["steps_per_s_engine0"]) == (50, 40, 50, 5.0)
+    assert abs(p["tpot_ms"] - 5.0) < 1e-12 and abs(p["itl_chunk_ms"] - 30.0) < 1e-12 and p["rule"] == EL.VLLM_POOLED_RULE
+    assert EL.vllm_pooled({}, parts) is None

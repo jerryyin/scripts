@@ -2781,6 +2781,12 @@ def engine_summary_lines(r):
                        f"queue time n/mean/p90 {q.get('count')}/{fmt(q.get('mean'), '.3f')}/{fmt(q.get('p90_estimate'), '.3f')} s "
                        f"request prefill sum/mean {fmt(pf.get('sum'), '.1f')}/{fmt(pf.get('mean'), '.3f')} s decode sum/mean "
                        f"{fmt(dc.get('sum'), '.1f')}/{fmt(dc.get('mean'), '.2f')} s AL {fmt(x['acceptance_length'], '.4f')}")
+        po = r.get("pooled")
+        if po:
+            out.append(f" engines pooled (metrics phase {fmt(po['phase_s'], '.1f')} s): computed prompt tokens "
+                       f"{po['prefill_tokens']}, decode tokens {po['decode_tokens']}, steps engine 0 {po['steps_engine0']} "
+                       f"({fmt(po['steps_per_s_engine0'], '.3f')} a second; engines {po['steps_min']}-{po['steps_max']}), "
+                       f"server TPOT mean {fmt(po['tpot_ms'], '.3f')} ms, ITL mean a chunk {fmt(po['itl_chunk_ms'], '.3f')} ms")
         b = r.get("dp_balance")
         if b:
             out.append(f" DP balance (1 s slices, {b['slices']}): decode rows a step mean {fmt(b['mean_rows_a_step'], '.2f')}, "

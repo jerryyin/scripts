@@ -1480,4 +1480,38 @@ def vllm_decompose(log, window, parts=None, year=None, offset_s=None):
             "preemptions": x.get("preemptions"),
             "prefill_time_s": None, "decode_time_s": None, "idle_s": None,
             "missing": "prefill_time_s, decode_time_s, idle_s: no per-step time in vLLM's records (" + SETTINGS["vllm"] + ")"}
+    res["pooled"] = vllm_pooled(res["ranks"], parts)
     return res
+
+
+VLLM_POOLED_RULE = (
+    "pooled over the DP engines, from the Prometheus parts of the metrics phase: computed prompt tokens and decode "
+    "tokens summed; the step counter (vllm:iteration_tokens_total's count) of engine 0 and of the busiest and least busy "
+    "engine, and engine 0's steps a second over the metrics phase (phase_ns: AIPerf's profiling phase, not the "
+    "client's request span); the server's own decode time per output token, sum over engines of "
+    "vllm:request_time_per_output_token_seconds' sum / the sum of its counts (a request-weighted mean, the server-side "
+    "twin of the client's ITL mean), and the inter-token latency a chunk likewise (vllm:inter_token_latency_seconds)")
+
+
+def vllm_pooled(ranks, parts):
+    """VLLM_POOLED_RULE over vllm_decompose's ranks and metric_parts' parts (None without ranks)."""
+    if not ranks:
+        return None
+    ks = sorted(ranks, key=lambda k: (len(k), k))
+    tot = lambda f: sum(ranks[k][f] or 0 for k in ks) if all(ranks[k].get(f) is not None for k in ks) else None  # noqa: E731
+    steps = {k: ranks[k]["step_records"] for k in ks if ranks[k].get("step_records") is not None}
+    ph = (parts or {}).get("phase_ns") or {}
+    secs = (ph["end_ns"] - ph["start_ns"]) / 1e9 if ph.get("start_ns") is not None and ph.get("end_ns") is not None else None
+
+    def pooled_mean_ms(name):
+        xs = [((parts["ranks"].get(k) or {}).get(name) or {}) for k in ks]
+        n, s = sum(x.get("count") or 0 for x in xs), sum(x.get("sum") or 0.0 for x in xs)
+        return s / n * 1e3 if n else None
+    first = ks[0]
+    return {"rule": VLLM_POOLED_RULE, "engines": len(ks), "phase_s": secs,
+            "prefill_tokens": tot("prefill_tokens"), "decode_tokens": tot("decode_tokens"),
+            "steps_engine0": steps.get(first), "steps_max": max(steps.values()) if steps else None,
+            "steps_min": min(steps.values()) if steps else None,
+            "steps_per_s_engine0": steps[first] / secs if secs and steps.get(first) else None,
+            "tpot_ms": pooled_mean_ms("time_per_output_token_s") if parts else None,
+            "itl_chunk_ms": pooled_mean_ms("inter_token_latency_s") if parts else None}
