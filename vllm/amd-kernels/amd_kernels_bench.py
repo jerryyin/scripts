@@ -1,11 +1,54 @@
 #!/usr/bin/env python3
 """Time vLLM's ROCm DeepSeek V4.1 kernels (the `amd_kernels` package its image ships) alone on one GPU.
 
-vLLM's deepseek_v41 ROCm backend (models/deepseek_v41/amd/akr_kernels.py) calls two `amd_kernels` entries this
-times at a stated decode shape; the image ships the package without its benchmark scripts:
+The routes are those of the image InferenceX 04b7240 pins for vLLM's DeepSeek V4.1 Flash MI355X DEP8 entry,
+vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f, digest
+sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d (vLLM 0.36.0rc1.dev217, amd_kernels
+20261215.1+4e5d7fd, aiter 0.1.31.post1), served at DEP8 C=1024 with every amd_kernels route on (kernel-config
+amd_kernels.enabled), indexer_sparse_logits, block size 128, max model length 1,048,576, an FP8 E4M3 KV cache and
+DSpark (6 rows a request). Its routes are vllm/model_executor/amd_kernels_routes.py
+(AmdKernelsRoutes: a route is on unless disabled; the op's own `<op>_blocker` / `prepare_<op>` decides the shapes) and
+vllm/models/deepseek_v41/amd/akr_*.py (akr_routes.py: a route serves decode-sized steps of 1-MAX_ROWS = 1,024 rows; a
+prompt-carrying step keeps the stock kernels). The earlier image 656af39d's akr_kernels.py, akr_config.py and
+akr_eplb.py are gone. Per subcommand, what that image serves at DEP8 C=1024 (decode steps of 426-570 rows a rank, p10
+to p90, at most 762, in TokenSpeed's served hours: r1-shapes) and what the bench times:
+  sparse-mla          route sparse_mla (akr_mla.sparse_mla_decode -> amd_kernels.attention.sparse_mla_decode, whose
+                      blocker takes 1-768 rows); above 768 rows aiter's sparse_mla_fwd with the inverse-RoPE + MXFP8
+                      store. Timed: sparse_mla_decode (--contexts-list: a step's per-request contexts). Not timed:
+                      the writer (route rope_insert, amd_kernels.attention.rope_fp8_kv_insert).
+  sparse-mla-prefill  aiter's sparse_mla_fwd through _plain_fp8_sparse_mla, with inv_rope_positions and out_mxfp8 on
+                      gfx950 (rocm.py _alloc_attn_out). Timed: that call with --store mxfp8 (the BF16 store, the
+                      default, is the call without the epilogue).
+  indexer             route indexer (akr_indexer._run_decode -> amd_kernels.indexer.prepare_mxfp4_indexer_topk:
+                      indexer_mxfp4_h32_d128_top512 indexer_topk / indexer_candidate_topk with ragged= slot lists and
+                      the shared scores= workspace) at 1-768 decode rows (dense layers with rows longer than 262,144
+                      entries from 128 rows); above, aiter's paged_mxfp4_mqa_logits + _topk (stock decode). Timed: the
+                      entries (--ragged: the route's call). Not timed: the stock decode path, the query's
+                      fused_indexer_q_rope_quant.
+  prefill-indexer     stock: v1/attention/ops/rocm_paged_mxfp4_indexer.py _dense_prefill over vLLM's chunks, and for
+                      the candidate consumers (indexer_sparse_logits) _gather_prefill on chunks 1.5 pools wide.
+                      Timed: one request's chunk, a step (--requests) and the consumer (--consumer).
+  wo-a                route wo_a (akr_mla.wo_a -> amd_kernels.gemm.prepare_mxfp8_grouped_gemm, MXFP8 out) at 1-1,024
+                      rows; route wo_b replaces wo_a's MXFP8 epilogue + AITER's wo_b with wo_a's BF16 output + the
+                      dense entry from 769 rows (WO_B_MIN_ROWS); above 1,024 rows rocm_mxfp8_wo_a_bmm. Timed:
+                      grouped-mxfp8, grouped-bf16, aiter-bmm, the quantizes. Not timed: the wo_b dense entry.
+  dense-gemm          route dense_gemm (akr_attn.dense_gemm / indexer_wq_b -> akr_routes.mxfp8_linear ->
+                      prepare_mxfp8_linear on the stock linear's preshuffled weight) and wq_b, where the prepared
+                      linear's blocker (_rows_blocker) takes the rows; else AITER's stock GEMM. Timed: the stock call
+                      (aiter) and the entry (akr-linear, akr-gemm), "akr_blocker" the route's answer.
+  router              route router (akr_moe.router_topk -> amd_kernels.moe.prepare_router_topk, the shuffled gate) at
+                      1-1,024 rows; above, the stock gate GEMM and topk_hash_softplus_sqrt; the replica choice is
+                      vLLM's EPLB (lpt_2d, 8 redundant experts: eplb_map_and_record). Timed: both, gemm, topk,
+                      torch-mm, prompt-topk; remap needs image 656af39d's akr_eplb.py and exits 2 here. Not timed:
+                      eplb_map_and_record.
+  mhc                 route mhc_seam (akr_mhc.AkrMhc -> amd_kernels.norm.mhc_post_pre_rmsnorm, whose blocker takes
+                      1-288 and 513-720 rows, any rows up to 4,096 with the DSpark aux mean); else aiter's mega mHC
+                      (_aiter_ops.mhc_mega_post_pre_delayed_rms_norm_mxfp8). Timed: seam and mega. Not timed: the
+                      fused routes mhc_wo_b / mhc_ffn (prepare_mxfp8_postmix_gemm + mhc_gate_finish) and mhc_tail.
+The image ships amd_kernels without its benchmark scripts; this times its entries:
 
-  amd_kernels_bench.py sparse-mla [--requests 83] [--rows-per-request 6] [--context 196608] [--ratio 2]
-                       [--window 128] [--topk 512] [--block 64] [--live-rows L] [--launched-rows N]
+  amd_kernels_bench.py sparse-mla [--requests 83] [--rows-per-request 6] [--context 196608 | --contexts-list L]
+                       [--ratio 2] [--window 128] [--topk 512] [--block 64] [--live-rows L] [--launched-rows N]
                        [common options]
       amd_kernels.attention.sparse_mla_decode on R requests x Q rows (T = R x Q), 64 heads x 512, per-tensor E4M3 q
       and KV: each row attends a sliding window of --window rows (a ring of ring_rows() per request, page aligned)
@@ -16,10 +59,14 @@ times at a stated decode shape; the image ships the package without its benchmar
       (cut or padded): rows past L have empty lists, as a captured decode graph's padded rows do, so a served mean
       such as 539 live rows launched as 676 is timed as such (TokenSpeed's live_rows / query_rows). The JSON's
       "case" names the shape r<ratio>-l<live>-q<launched> (one key column for numerics/range_compare.py, which
-      reads the --out files of several runs concatenated as JSON Lines).
+      reads the --out files of several runs concatenated as JSON Lines). --contexts-list (a comma list or a JSON
+      list file, as indexer's --entries-list; it sets --requests) gives request i the i-th context: its rows'
+      positions, window and selected rows and its own compressed history (placed after the earlier requests'), so a
+      decode step with the served context distribution is timed; the layout then holds "contexts", per-request
+      "history_rows" and per-row lists a request, and the case ends in -cmean<mean context>.
   amd_kernels_bench.py sparse-mla-prefill --requests PREFIX:TOKENS[,PREFIX:TOKENS...] [--ratio 2] [--window 128]
                        [--topk 512] [--block 64] [--pool-gib 2.5] [--selection spread|shared] [--q-dtype fp8|bf16]
-                       [common options]
+                       [--store bf16|mxfp8] [common options]
       aiter's sparse MLA (aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd) as vLLM's DeepSeek V4.1 ROCm prefill
       calls it (models/deepseek_v4/amd/rocm.py _forward_prefill_aiter -> _plain_fp8_sparse_mla: per-tensor E4M3 q and
       both caches at unit scale, dot_precision fp8, qk_rope_head_dim 0, has_invalid False, the attention sink, plain
@@ -33,6 +80,10 @@ times at a stated decode shape; the image ships the package without its benchmar
       once the history outgrows --topk), as TokenSpeed's dsv41_dense_prefill `selection` does. --q-dtype bf16 (a
       diagnostic, not vLLM's call) passes BF16 q, which the kernel quantizes in its prologue with one E4M3 scale per
       head (Program.q_bf16), as TokenSpeed's BF16 q would need; the case name then ends in -qbf16.
+      --store mxfp8 is the store image fa6a0f2b serves on gfx950 (rocm.py _alloc_attn_out: the attention output is
+      wo_a's MXFP8 input): inv_rope_positions (each query's position) with a [max position, 64] FP32 cos/sin table
+      and out_mxfp8 (E4M3 [T, 32768], E8M0 [T, 1024]) in place of out, so the launch rotates and quantizes in its
+      store; the case ends in -mxfp8. The default, bf16, is the call without that epilogue.
       --ratio 0 is an SWA-only layer (no extra list). Both caches are views of one --pool-gib GiB allocation (the
       compressed one placed at its end) under one scale, as vLLM's KV pool is: aiter then reads both lists in one
       loop with 64-bit addressing (ADDR64), the kernel vLLM's trace shows
@@ -40,7 +91,7 @@ times at a stated decode shape; the image ships the package without its benchmar
       p<ratio>-t<tokens>-n<requests>[-shared][-qbf16] and its runtime names aiter's version. With --cache-dir aiter's
       JIT dir and FlyDSL runtime cache go below it (aiter_private_dirs, as for prefill-indexer).
   amd_kernels_bench.py indexer --mode dense|source|consumer|walk|consumer-scores (--entries N | --entries-list L)
-                       --max-ctx N [--requests 83] [--next-n 6] [--page-entries 64|128] [common options]
+                       --max-ctx N [--requests 83] [--next-n 6] [--page-entries 64|128] [--ragged] [common options]
       amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (MXFP4, 32 heads x 128, top-512) on the package's own
       random_inputs, every request at N compressed index entries (--entries-list: request i at the i-th of a comma
       list or a JSON list file of entries, which sets --requests), --page-entries entries a page (vLLM serves 64 at
@@ -48,9 +99,14 @@ times at a stated decode shape; the image ships the package without its benchmar
       compression ratio): dense = indexer_topk, source = indexer_topk with the 2,048 candidate blocks written,
       consumer = indexer_candidate_topk on a source call's candidates, walk = indexer_block_scores (the dense and
       source layers' block-maxima walk alone), consumer-scores = the consumer's candidate scorer
-      (kernel_cand_logits) alone, as the consumer launches it.
-  amd_kernels_bench.py prefill-indexer --chunk C --start S [--ratio 2] [--page-entries 64|128] [--part logits|topk|both]
-                       [--source] [--topk 512] [common options]
+      (kernel_cand_logits) alone, as the consumer launches it. --ragged (dense, source, consumer; 1-768 rows) is the
+      call image fa6a0f2b's indexer route makes (akr_indexer._run_decode): ragged= slot lists for the sparse attention
+      (mxfp4_indexer_ragged over [1,024 x 512] slots, indptr and lens sliced to the rows, every row valid, the index
+      block table and --page-entries as the slot table and page) and, dense and source, scores= one shared
+      [1,024, mxfp4_indexer_scores_cols(max_ctx)] FP32 workspace (None on the token path).
+  amd_kernels_bench.py prefill-indexer (--chunk C --start S | --requests PREFIX:TOKENS[,...]) [--ratio 2]
+                       [--page-entries 64|128] [--part logits|topk|both|pool] [--source | --consumer [--gather off]]
+                       [--topk 512] [common options]
       vLLM's dense prefill indexer for one request's prefill chunk (vllm/v1/attention/ops/rocm_paged_mxfp4_indexer.py
       _dense_prefill, the calls a chunk of the served image launches), not amd_kernels: aiter's Gluon
       paged_mxfp4_mqa_logits over the chunk's C rows at positions S .. S + C - 1 (varlen: query_start_loc [0, C], row
@@ -67,6 +123,23 @@ times at a stated decode shape; the image ships the package without its benchmar
       logits width, pages, keys scored = sum of row_ends, rows a launch within --logits-mb [512,
       VLLM_SPARSE_INDEXER_MAX_LOGITS_MB as served], launches). With --cache-dir aiter's JIT dir and FlyDSL runtime
       cache go below it too (aiter_private_dirs), so the image's package is never written.
+      --requests PREFIX:TOKENS,... (as sparse-mla-prefill takes) is a prefill step of several requests: vLLM's
+      split_prefill_chunks over them (prefill_step_chunks: requests join a chunk in order while its rows fit the
+      logits budget at its widest context, a request too wide is cut on its rows), each chunk one varlen launch over
+      its requests (query_start_loc, each request's context (PREFIX + TOKENS) // ratio and block-table row; logits
+      [rows, widest context]) and _topk over its rows (prefill_indexer_step_call); one request gives the --chunk /
+      --start layout's launches. --consumer is a candidate-consumer layer with indexer_sparse_logits on (InferenceX
+      04b7240's DEP8 recipe): a chunk at least GATHER_MIN_CUT_PREFILL = 1.5 pools (2,048 candidate blocks x 8 =
+      16,384 columns) wide gathers: its request's rows (joined across the chunks that cut them, at most --logits-mb
+      // (4 x 16,384) rows a launch, plan_gather_launches) run aiter's build_candidate_gather (the pool, built once a
+      launch for every consumer layer: --part pool times it alone), paged_mxfp4_mqa_logits(use_gather=True) over
+      the pool and vLLM's _compact_topk; narrower chunks run the dense launch, vLLM's apply_candidate_mask (part of
+      the logits part) and _topk. The source's candidates are spread_candidates (min(blocks, 2,048) block ids spread
+      over each row's visible blocks). --gather off is indexer_sparse_logits off (dense + mask only). Their layout
+      (indexer_prefill_step_layout) lists the chunks and gather launches with the top-k kernel each takes
+      (VLLM_TOPK_RULE, checked against the image's _topk; compact_topk_kernel); the case is
+      r<ratio>-t<tokens>-n<requests>[-source|-consumer][-nogather] (--chunk/--start: r<ratio>-c<chunk>-s<start>...).
+      --check-rows takes the one-request dense mode only.
   amd_kernels_bench.py wo-a --rows M[,M...] [--part SEQ[,SEQ...]] [--timing graph|eager[,...]] [--check]
                        [common options]
       DeepSeek V4.1's grouped wo_a at attention DP (8 groups x K 4,096 -> N 1,024 a rank, E4M3 weight with the
@@ -76,8 +149,10 @@ times at a stated decode shape; the image ships the package without its benchmar
       store quantize it), so vLLM launches no input quantize. A SEQ is atoms joined by "+", run in that order on one
       stream, the GEMMs reading the codes the previous input-quant wrote (else the prepared codes):
         grouped-mxfp8  amd_kernels.gemm.mxfp8_grouped_gemm_mxfp8 (mxfp8_grouped_g8_n1024_k4096 with its MXFP8
-                       epilogue: codes and scales for wo_b), the akr wo_a route at 1-1,024 rows (akr_mla.wo_a);
-        grouped-bf16   amd_kernels.gemm.mxfp8_grouped_gemm, BF16 out (akr_mla.wo_a_wo_b's, at 769-1,024 rows);
+                       epilogue: codes and scales for wo_b), the wo_a route at 1-1,024 rows (akr_mla.wo_a ->
+                       prepare_mxfp8_grouped_gemm, akr_routes.MAX_ROWS);
+        grouped-bf16   amd_kernels.gemm.mxfp8_grouped_gemm, BF16 out (route wo_b's, akr_mla.wo_a_wo_b, at 769-1,024
+                       rows, before the dense entry on wo_b, which this does not time);
         aiter-bmm      aiter batched_gemm_a8w8_mxscale_bpreshuffle, BF16 out, as rocm_mxfp8_wo_a_bmm runs it above
                        1,024 rows (v1/attention/ops/rocm_aiter_mla_sparse.py _aiter_wo_a_bmm, one chunk below 65,536
                        rows);
@@ -110,8 +185,9 @@ times at a stated decode shape; the image ships the package without its benchmar
       from aiter's tuned table per (M, N, K, "32x32"); the JSON's "aiter_row" names the row picked. akr-linear is
       amd_kernels.gemm.mxfp8_common.gemm.mxfp8_linear on BF16 x [M, K] (its activation quantizer included; the
       dense_gemm route's call for wq_a_wkv on the layer input), akr-gemm is mxfp8_gemm on the row-major codes
-      (the route's call on norm_dual's codes, e.g. the indexer wq_b), both on the weight as akr_kernels.mxfp8_weight
-      prepares it (preshuffle_mxfp8_weight of the per-row scales); "akr_blocker" is mxfp8_linear_blocker's answer
+      (the route's call on norm_dual's codes, e.g. the indexer wq_b), both on the weight as prepare_mxfp8_linear
+      prepares it (preshuffle_mxfp8_weight of the per-row scales); "akr_blocker" is the route's answer
+      (akr_linear_blocker: the prepared linear's _rows_blocker in image fa6a0f2b)
       (None: the route serves M; else vLLM runs the stock call). Inputs are seeded: x ~ N(0, 1) BF16, quantized by
       amd_kernels' reference quantize_mxfp8; the weight ~ N(0, 0.02) quantized per 32 x 32 block. Each output is
       checked against amd_kernels' reference (mxfp8_gemm_reference, exact dequantization, FP32 sums, one BF16
@@ -120,8 +196,8 @@ times at a stated decode shape; the image ships the package without its benchmar
   amd_kernels_bench.py router --rows M[,M...] [--part both|gemm|torch-mm|topk|prompt-topk|remap] [--check-rows R]
                        [--dump DIR] [common options]
       vLLM's DeepSeek V4.1 router gate (bf16 x [M, 5120] @ gate [384, 5120]^T, FP32 logits): both is the
-      router route's call (akr_moe -> akr_kernels.router_topk -> amd_kernels.moe.router_topk with the load-time
-      shuffled gate, weight_shuffled=True, a padding mask, top 6, scale 1.5: the GEMM launch
+      router route's call (akr_moe.router_topk -> prepare_router_topk's RouterTopk -> amd_kernels.moe.router_topk
+      with the load-time shuffled gate, weight_shuffled=True, a padding mask, top 6, scale 1.5: the GEMM launch
       router_gemm_bf16_h5120_e384_* and the top-6 launch), gemm its first launch alone (the package's
       host._gemm_exe at host._tile(M, shuffled), writing the FP32 k-slice partials), torch-mm the stock router
       above the route's 1,024 rows (gate_linear.fp32_router_gemm_dispatch_impl on ROCm: torch.mm(x, W.T,
@@ -134,7 +210,8 @@ times at a stated decode shape; the image ships the package without its benchmar
       k-slices: the logits in slice 0, zeros in the others, so it reads the served bytes and sums the logits exactly);
       prompt-topk vLLM's stock router top-k above the route's 1,024 rows (fused_topk_bias_router.py
       vllm_topk_softplus_sqrt -> _custom_ops.topk_hash_softplus_sqrt, topkGatingSoftplusSqrt); remap the hashed
-      replica choice after the top-k under an expert plan with replicas (akr_eplb.py LayerPerm.remap, _remap_kernel)
+      replica choice after the top-k under an expert plan with replicas (akr_eplb.py LayerPerm.remap, _remap_kernel;
+      only image 656af39d ships akr_eplb.py: without it remap exits 2 with a message, before any GPU work)
       over seeded distinct logical ids [M, 6] and a seeded plan of 384 + 32 slots (32 seeded experts with a second
       replica, the slots shuffled: remap_plan), salted as layer 5 of EP rank 0 of 8. "check" (topk, prompt-topk):
       the ids against the torch contract (sqrt(softplus), x past 20; the 6 largest score + bias, ties to the lower
@@ -145,11 +222,11 @@ times at a stated decode shape; the image ships the package without its benchmar
       tokenspeed/kernel-outputs/dsv41_router_outputs.py reads to run TokenSpeed's kernels on the same inputs.
   amd_kernels_bench.py mhc --rows M[,M...] [--path seam,mega] [--no-quant] [--no-check] [common options]
       DeepSeek V4.1's mHC seam as vLLM's ROCm backend runs it (models/deepseek_v41/amd/akr_mhc.py AkrMhc.pre ->
-      akr_kernels.mhc_seam, else mhc.py mhc_pre_delayed_mxfp8 -> _aiter_ops.mhc_mega_post_pre_delayed_rms_norm_mxfp8):
+      amd_kernels.norm.mhc_post_pre_rmsnorm where seam_ok, else _aiter_ops.mhc_mega_post_pre_delayed_rms_norm_mxfp8):
       at M rows, 4 streams x 5,120, one launch does the previous sublayer's post-mix into the streams, the gate
       projection fn [24, 20480] FP32, the pre/post/Sinkhorn comb gates (20 rounds), the collapse with the carried
       pre gate and the RMSNorm, and (quant, as served) the layer input's MXFP8 codes and E8M0 bytes. --path seam is
-      amd_kernels.norm.mhc_post_pre_rmsnorm (mhc_seam_h5120_*; vLLM's GATES["mhc_seam"] serves it at 1-288 and
+      amd_kernels.norm.mhc_post_pre_rmsnorm (mhc_seam_h5120_*; its blocker (_SEAM_ROWS) serves it at 1-288 and
       513-720 rows, MHC_MAX_ROWS 4,096), mega aiter's mega_mhc (mega_mhc_kernel, out_dtype mxfp8, row-major scales;
       the other rows, the prompt pass's among them); both take the bf16 hi/lo packed fn of their own packer.
       Constants as DeepSeek-V4.1-Flash's config: rms_eps = norm_eps = 1e-20, hc_eps 1e-6, hc_post_mult 2,
@@ -202,6 +279,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROFILING = os.path.join(os.path.dirname(os.path.dirname(HERE)), "profiling")
 HEADS, HEAD_DIM = 64, 512          # sparse_mla_decode_fp8kv_h64_d512_rot64
 INDEXER_TOPK, INDEXER_CANDIDATES, INDEXER_PAGE = 512, 2048, 64
+
+
+SUBCOMMANDS = ("sparse-mla", "sparse-mla-prefill", "indexer", "prefill-indexer", "wo-a", "dense-gemm", "router", "mhc")
+
+
+def served_route(name: str) -> str:
+    """The module docstring's line for subcommand `name` under "Per subcommand": what image fa6a0f2b serves at DEP8
+    C=1024 and what the bench times (its --help description)."""
+    table = __doc__.split("what the bench times:\n", 1)[1].split("\nThe image ships", 1)[0].splitlines()
+    out, keep = [], False
+    for line in table:
+        head = line[2:22].strip() if line.startswith("  ") and not line.startswith("   ") else None
+        if head:
+            keep = head == name
+        if keep:
+            out.append(line[22:].strip())
+    if not out:
+        raise KeyError(name)
+    return " ".join(out)
 
 
 # ------------------------------------------------------------------------------------- shape arithmetic (no GPU)
@@ -494,7 +590,7 @@ def mxfp8_block_weight_bytes(n: int, k: int, groups: int = 1) -> int:
 
 WO_A_GROUPS, WO_A_N, WO_A_K = 8, 1024, 4096
 WO_A_ATOMS = ("grouped-mxfp8", "grouped-bf16", "aiter-bmm", "out-quant", "input-quant")
-WO_A_GROUPED_MAX_ROWS = 1024  # amd_kernels' MAX_M and akr_config.GATES["wo_a"]
+WO_A_GROUPED_MAX_ROWS = 1024  # amd_kernels' MAX_M and akr_routes.MAX_ROWS (image fa6a0f2b)
 # decode_floor.py's MI355X defaults
 HBM_TBPS, HBM_ACHIEVABLE, BF16_TFLOPS, FP8_TFLOPS = 8.0, 0.79, 2516.0, 5033.0
 
@@ -719,6 +815,9 @@ def device_summary(kernels: list, flush_signatures, samples: int) -> dict:
 
 # --------------------------------------------------------------------------------------------------- arguments
 
+SERVED = "Image fa6a0f2b at DEP8 C=1024 (the module docstring's routes): "
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="kernel", required=True)
@@ -737,7 +836,8 @@ def parse_args(argv=None):
     def row_counts(p):
         p.add_argument("--rows", dest="rows_list", type=entries_list, required=True, metavar="M[,M...]",
                        help="rows M a call: a comma list or a JSON list file, one case each (rows outer)")
-    m = sub.add_parser("sparse-mla", help="amd_kernels.attention.sparse_mla_decode")
+    m = sub.add_parser("sparse-mla", description=SERVED + served_route("sparse-mla"),
+                        help="amd_kernels.attention.sparse_mla_decode")
     m.add_argument("--requests", type=int, default=83)
     m.add_argument("--rows-per-request", type=int, default=6, help="decode rows a request feeds (1 + DSpark 5)")
     ctx = m.add_mutually_exclusive_group()
@@ -751,7 +851,8 @@ def parse_args(argv=None):
     m.add_argument("--live-rows", type=int, help="live rows (default requests x rows per request)")
     m.add_argument("--launched-rows", type=int, help="launched rows, >= live (default max(R x Q, live))")
     common(m, 7001)
-    pf = sub.add_parser("sparse-mla-prefill", help="aiter sparse_mla_fwd (Gluon _sparse_mla_fp8), vLLM's prefill")
+    pf = sub.add_parser("sparse-mla-prefill", description=SERVED + served_route("sparse-mla-prefill"),
+                         help="aiter sparse_mla_fwd (Gluon _sparse_mla_fp8), vLLM's prefill")
     pf.add_argument("--requests", type=prefill_requests, required=True, help="PREFIX:TOKENS[,PREFIX:TOKENS...]")
     pf.add_argument("--ratio", type=int, default=2, help="compression ratio of the selected field (0: SWA-only)")
     pf.add_argument("--window", type=int, default=128)
@@ -768,7 +869,8 @@ def parse_args(argv=None):
     pf.add_argument("--pool-gib", type=float, default=2.5,
                     help="the one allocation holding both caches (>= 2 GiB: 64-bit addressing, as served)")
     common(pf, 7201)
-    i = sub.add_parser("indexer", help="amd_kernels.indexer.indexer_mxfp4_h32_d128_top512")
+    i = sub.add_parser("indexer", description=SERVED + served_route("indexer"),
+                        help="amd_kernels.indexer.indexer_mxfp4_h32_d128_top512")
     i.add_argument("--mode", choices=("dense", "source", "consumer", "walk", "consumer-scores"), required=True)
     i.add_argument("--requests", type=int, default=83)
     i.add_argument("--next-n", type=int, default=6)
@@ -780,12 +882,13 @@ def parse_args(argv=None):
                    help="entries a cache page (vLLM: 64 at ratio 2, 128 at ratio 1)")
     i.add_argument("--max-ctx", type=int, required=True, help="the launch's static bound (max model len // ratio)")
     i.add_argument("--ragged", action="store_true",
-                   help="dense, source, consumer: the indexer route's call (akr_indexer._run_decode), which also writes "
-                        "the sparse attention's ragged slot lists and (dense, source) takes the shared block-maxima "
-                        "workspace")
+                   help="dense, source, consumer: the indexer route's call (akr_indexer._run_decode), which also "
+                        "writes the sparse attention's ragged slot lists and (dense, source) takes the shared "
+                        "block-maxima workspace")
     common(i, 7101)
-    pf = sub.add_parser("prefill-indexer", help="vLLM's dense prefill indexer chunk: aiter paged_mxfp4_mqa_logits + "
-                                                "top_k_per_row_decode")
+    pf = sub.add_parser("prefill-indexer", description=SERVED + served_route("prefill-indexer"),
+                         help="vLLM's dense prefill indexer chunk: aiter paged_mxfp4_mqa_logits + "
+                              "top_k_per_row_decode")
     pf.add_argument("--chunk", type=int, help="the request's rows in the chunk (with --start)")
     pf.add_argument("--start", type=entries_list,
                     help="the chunk's first position in its request; a comma list times each in one process")
@@ -810,8 +913,9 @@ def parse_args(argv=None):
                          "are compared with torch.topk over the logits (block maxima) the launch wrote "
                          "(PREFILL_INDEXER_CHECK_RULE); 0, the default, no check")
     common(pf, 7301)
-    w = sub.add_parser("wo-a", help="vLLM's grouped MXFP8 wo_a (amd_kernels grouped GEMM or AITER's batched GEMM) "
-                                    "with its quantizes")
+    w = sub.add_parser("wo-a", description=SERVED + served_route("wo-a"),
+                        help="vLLM's grouped MXFP8 wo_a (amd_kernels grouped GEMM or AITER's batched GEMM) "
+                             "with its quantizes")
     row_counts(w)
     w.add_argument("--part", dest="parts", type=wo_a_parts, default=["served"], metavar="SEQ[,SEQ...]",
                    help="atoms joined by '+', or served (the default)")
@@ -820,20 +924,23 @@ def parse_args(argv=None):
     w.add_argument("--check", dest="reference_check", action="store_true",
                    help="error of each SEQ against the FP32 references")
     common(w, 7401)
-    g = sub.add_parser("dense-gemm", help="vLLM's MXFP8 dense projection (aiter stock call or amd_kernels entry)")
+    g = sub.add_parser("dense-gemm", description=SERVED + served_route("dense-gemm"),
+                        help="vLLM's MXFP8 dense projection (aiter stock call or amd_kernels entry)")
     g.add_argument("--n", type=int, required=True, help="weight rows N (output features)")
     g.add_argument("--k", type=int, required=True, help="weight columns K (input features)")
     row_counts(g)
     g.add_argument("--entry", choices=DENSE_ENTRIES, default="aiter")
     g.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
     common(g, 7401)
-    r = sub.add_parser("router", help="vLLM's router gate: amd_kernels router_topk, its GEMM alone, or torch.mm")
+    r = sub.add_parser("router", description=SERVED + served_route("router"),
+                        help="vLLM's router gate: amd_kernels router_topk, its GEMM alone, or torch.mm")
     row_counts(r)
     r.add_argument("--part", choices=ROUTER_PARTS, default="both")
     r.add_argument("--check-rows", type=int, default=1024, help="rows checked against the reference")
     r.add_argument("--dump", help="topk, prompt-topk, remap: write each case's inputs and outputs below this directory")
     common(r, 7501)
-    mh = sub.add_parser("mhc", help="DeepSeek V4.1's mHC seam: amd_kernels mhc_post_pre_rmsnorm or aiter mega_mhc")
+    mh = sub.add_parser("mhc", description=SERVED + served_route("mhc"),
+                         help="DeepSeek V4.1's mHC seam: amd_kernels mhc_post_pre_rmsnorm or aiter mega_mhc")
     row_counts(mh)
     mh.add_argument("--path", dest="paths", type=comma_list, default=["seam", "mega"], metavar="seam|mega[,...]",
                     help="seam (amd_kernels), mega (aiter); a comma list times each")
