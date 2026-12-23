@@ -6,7 +6,7 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 smi=$here/stand-ins/smi  # the amd-smi/rocm-smi stand-in, here gpu-lease too (its status prints "fake-smi status")
 export GPU_JOB_AMD_SMI=$smi GPU_JOB_ROCM_SMI=$smi GPU_JOB_DF_PATH=$t GPU_LEASE_BIN=$smi
-unset GPU_JOB_LEASE_STATUS_EVERY_S GPU_JOB_HOST_CPU_EVERY_S GPU_JOB_HOST_CPU_TOP GPU_JOB_HOST_CPU_JOB  # the defaults (off) unless a test sets them
+unset GPU_JOB_LEASE_STATUS_EVERY_S GPU_JOB_HOST_CPU_EVERY_S GPU_JOB_HOST_CPU_TOP GPU_JOB_HOST_CPU_JOB GPU_JOB_GPU_METRICS_EVERY_S  # the defaults (off) unless a test sets them
 
 # 1. the command sees core dumps disabled and its exit status is passed through
 rc=0
@@ -145,4 +145,33 @@ for bad in GPU_JOB_HOST_CPU_EVERY_S=0.5 GPU_JOB_HOST_CPU_TOP=x; do
     [ "$rc" -eq 2 ] || fail "$bad: exit $rc, expected 2"
     [ ! -e "$t/rec17" ] || fail "$bad created the record directory"
 done
+# 8. GPU_JOB_GPU_METRICS_EVERY_S=N: gpu-metrics.jsonl (gpu_activity.py GPU_METRICS_RULE) of the job's GPUs, from a
+# fake sysfs (GPU_JOB_SYS; profiling/test_gpu_activity_metrics.py make_sys): a header and a sample every N s while the
+# command runs, none after it ends, only the leased GPUs (HIP_VISIBLE_DEVICES, or ROCR_VISIBLE_DEVICES with
+# GPU_JOB_ROCR_VISIBLE=1); off by default
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_gpu_activity_metrics as m; from pathlib import Path; m.make_sys(Path(sys.argv[2]))' \
+    "$here/../profiling" "$t/sys"
+rc=0; GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_SYS=$t/sys HIP_VISIBLE_DEVICES=1 GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec19" \
+    bash -c 'sleep 2.3; exit 4' || rc=$?
+[ "$rc" -eq 4 ] || fail "with the GPU metrics sampler on: exit status $rc, expected 4"
+python3 - "$t/rec19/gpu-metrics.jsonl" <<'PYT' || fail "rec19: gpu-metrics.jsonl: $(head -c 600 "$t/rec19/gpu-metrics.jsonl")"
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+h, s = rows[0], rows[1:]
+assert h["kind"] == "header" and h["every_s"] == 1 and [g["hip"] for g in h["gpus"]] == [1], h
+assert 2 <= len(s) <= 4 and all(r["kind"] == "sample" and list(r["gpus"]) == ["1"] for r in s), s
+assert s[0]["gpus"]["1"]["power_w"] == 640.0 and s[0]["gpus"]["1"]["temp_c"]["junction"] == 47.0, s[0]
+PYT
+[ ! -e "$t/rec19/gpu-metrics.err" ] || fail "rec19: gpu-metrics.err kept: $(cat "$t/rec19/gpu-metrics.err")"
+n=$(wc -l < "$t/rec19/gpu-metrics.jsonl"); sleep 1.5
+[ "$(wc -l < "$t/rec19/gpu-metrics.jsonl")" -eq "$n" ] || fail "GPU metrics samples went on after the command ended"
+GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_SYS=$t/sys GPU_JOB_ROCR_VISIBLE=1 HIP_VISIBLE_DEVICES=0 GPU_JOB_MIN_FREE_GB=0 \
+    "$here/gpu-job.sh" "$t/rec20" sleep 1.2
+python3 -c 'import json, sys; h = json.loads(open(sys.argv[1]).readline()); assert [g["hip"] for g in h["gpus"]] == [0], h' \
+    "$t/rec20/gpu-metrics.jsonl" || fail "rec20: GPU_JOB_ROCR_VISIBLE=1 did not sample the leased GPU"
+GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_SYS=$t/none GPU_JOB_MIN_FREE_GB=0 "$here/gpu-job.sh" "$t/rec21" sleep 1.2
+grep -q 'No such file' "$t/rec21/gpu-metrics.err" || fail "rec21: a sampler failure not kept in gpu-metrics.err"
+for r in rec1 rec3 rec8 rec11 rec16; do [ ! -e "$t/$r/gpu-metrics.jsonl" ] && [ ! -e "$t/$r/gpu-metrics.err" ] || fail "$r: GPU metrics record without GPU_JOB_GPU_METRICS_EVERY_S"; done
+rc=0; GPU_JOB_GPU_METRICS_EVERY_S=0.5 "$here/gpu-job.sh" "$t/rec22" true 2>/dev/null || rc=$?
+[ "$rc" -eq 2 ] && [ ! -e "$t/rec22" ] || fail "GPU_JOB_GPU_METRICS_EVERY_S=0.5: exit $rc, expected 2 and no record directory"
 echo "test_gpu_job.sh: all passed"

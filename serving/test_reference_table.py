@@ -337,6 +337,32 @@ class FailedPoint(unittest.TestCase):
             self.assertEqual((again / "lease/host-cpu.jsonl.gz").read_bytes(),
                              (dest / "lease/host-cpu.jsonl.gz").read_bytes())
 
+    def test_lease_gpu_metrics_are_kept(self):
+        """A lease's gpu-metrics.jsonl (board/gpu-job.sh's GPU_JOB_GPU_METRICS_EVERY_S: the GPUs' power, clocks and
+        temperatures) is kept gzipped (gzip -n) as DEST/lease/gpu-metrics.jsonl.gz and its gpu-metrics.err as it is,
+        both in SHA256SUMS; a lease without them keeps neither (r1c-gpu-power)."""
+        with scratch() as root:
+            run, rec = self.make_run(root)
+            sample = '{"kind":"header","format":1}\n{"kind":"sample","t":1.0,"gpus":{"0":{"power_w":800.0}}}\n'
+            (rec / "gpu-metrics.jsonl").write_text(sample)
+            (rec / "gpu-metrics.err").write_text("gpu-sample: x: error\n")
+            dest = root / "point"
+            self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(dest))
+            self.assertEqual(gzip.decompress((dest / "lease/gpu-metrics.jsonl.gz").read_bytes()).decode(), sample)
+            self.assertFalse((dest / "lease/gpu-metrics.jsonl").exists())
+            self.assertEqual((dest / "lease/gpu-metrics.err").read_text(), "gpu-sample: x: error\n")
+            sums = (dest / "SHA256SUMS").read_text()
+            for name in ("./lease/gpu-metrics.jsonl.gz", "./lease/gpu-metrics.err"):
+                self.assertIn(name, sums)
+            again = root / "again"
+            self.keep("--failed", "server crashed", str(run), str(rec), "agentic-c64", str(again))
+            self.assertEqual((again / "lease/gpu-metrics.jsonl.gz").read_bytes(),
+                             (dest / "lease/gpu-metrics.jsonl.gz").read_bytes())
+            run2, rec2 = self.make_run(root / "plain")
+            plain = root / "plain-point"
+            self.keep("--failed", "server crashed", str(run2), str(rec2), "agentic-c64", str(plain))
+            self.assertFalse((plain / "lease/gpu-metrics.jsonl.gz").exists() or (plain / "lease/gpu-metrics.err").exists())
+
     def test_the_recipes_service_logs_are_kept(self):
         """The logs the run's recipe record names for its own services (ATOM's Mooncake master and owners, under the
         run directory by default, SERVER_RUN_DIR; or elsewhere, as RECIPE_MOONCAKE_DIR named them) are kept under

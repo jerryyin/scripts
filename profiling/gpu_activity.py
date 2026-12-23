@@ -853,5 +853,373 @@ def main(argv=None):
     return 0
 
 
+# ---- gpu-sample / gpu-window: the GPUs' power, clocks, temperatures and busy share from the amdgpu hwmon sysfs ----
+# (board/gpu-job.sh's GPU_JOB_GPU_METRICS_EVERY_S record, gpu-metrics.jsonl). Modes of their own, dispatched before
+# main()'s option parser, so they share nothing with the admission-sample windows above.
+
+GPU_METRICS_FORMAT = 1
+GPU_METRICS_RULE = (
+    "gpu-metrics.jsonl (gpu_activity.py gpu-sample, run by board/gpu-job.sh with GPU_JOB_GPU_METRICS_EVERY_S=N): JSON "
+    "lines appended per lease. A header line (kind header, format, utc, every_s, sampler_pid, root_pid, gpus, read_ms: "
+    "the header's own read time) with per GPU (in HIP ordinal order, serving/gpu_admission.py gpu_id_map / "
+    "pci_ordinals: hip, pci, card, hwmon) the hwmon labels (power1, freq<n>, temp<n>), power1_cap_w, "
+    "power1_cap_max_w, power1_cap_default_w, power_dpm_force_performance_level, pp_dpm_sclk and pp_dpm_mclk (their "
+    "level lines, '*' the current one), current_compute_partition, current_memory_partition, product_name, "
+    "vbios_version and fw_version {file: value} (the device's fw_version/ directory); then per sample (kind sample) "
+    "t (epoch s), utc, read_ms (the sample's whole read), max_read_ms (its slowest single file), slow ([hip, file, "
+    "ms] for each read over 100 ms) and gpus {hip: {power_w (power1_input), <freq label>_mhz (freq<n>_input, e.g. "
+    "sclk_mhz, mclk_mhz), temp_c {<temp label>: C} (temp<n>_input, junction and mem among them), busy_pct "
+    "(gpu_busy_percent)}}; a value that could not be read is null and its error goes once per file to stderr. Only "
+    "sysfs is read: no amd-smi or rocm-smi process, nothing that opens /dev/kfd or /dev/dri, so the sampler is never "
+    "a process on a GPU.")
+GPU_WINDOW_RULE = (
+    "gpu-window: per window [START, END] (untrimmed, inclusive, as POWER_CSV_RULE reads srt-slurm's power/samples.csv) "
+    "the gpu-metrics.jsonl samples with t in it, per GPU and pooled over GPUs (each GPU's sample one row): rows, "
+    "power W mean / p50 / p90 / p99 / max, sclk and mclk MHz mean / min / p1, each temperature label's C mean / max "
+    "(junction among them), busy_pct mean and busy share (rows with busy_pct > 0); per window the sample interval "
+    "(median, max: a gap shows a stalled sampler), the samples' read_ms mean and max, and the device settings of the "
+    "headers (power cap, performance level, VBIOS, SMC firmware: their distinct values). Percentiles nearest-rank.")
+GPU_SLOW_READ_MS = 100.0
+
+
+def _gpu_admission():
+    """serving/gpu_admission.py (the toolkit's one HIP ordinal <-> KFD node <-> PCI address mapping)."""
+    import os, sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(here, "..", "serving"))
+    import gpu_admission
+    return gpu_admission
+
+
+def gpu_metrics_devices(sys_root="/sys", gpus=None):
+    """[(hip, pci, card dir, hwmon dir)] for the GPUs `gpus` (HIP ordinals; None or empty: all), in HIP order: each
+    KFD GPU node's PCI address (gpu_admission.pci_ordinals) matched to the DRM card whose device is that address."""
+    import os
+    from pathlib import Path
+    ga_ = _gpu_admission()
+    topo = Path(sys_root) / "class/kfd/kfd/topology/nodes"
+    count = 0
+    for node in topo.iterdir():
+        try:
+            count += node.name.isdigit() and int((node / "gpu_id").read_text().strip()) != 0
+        except (OSError, ValueError):
+            pass
+    by_pci = ga_.pci_ordinals(topo, count)
+    want = set(range(count)) if not gpus else set(gpus)
+    out = []
+    drm = Path(sys_root) / "class/drm"
+    for card in drm.iterdir():
+        if not (card.name.startswith("card") and card.name[4:].isdigit()):
+            continue
+        pci = os.path.basename(os.path.realpath(card / "device")).lower()
+        hip = by_pci.get(pci)
+        if hip is None or hip not in want:
+            continue
+        hw = sorted((card / "device" / "hwmon").glob("hwmon*"))
+        out.append((hip, pci, str(card), str(hw[0]) if hw else None))
+    missing = want - {r[0] for r in out}
+    if missing:
+        raise RuntimeError(f"no DRM card for HIP GPU(s) {sorted(missing)} under {drm}")
+    return sorted(out)
+
+
+class GpuMetricsSampler:
+    """gpu-sample's reads (GPU_METRICS_RULE): the device list and file paths fixed at the header, then one pass per
+    sample. A failed read is None and its error is reported once per file (to `err`)."""
+
+    def __init__(self, sys_root="/sys", gpus=None, err=None):
+        import sys
+        self.err = err or sys.stderr
+        self.devices = gpu_metrics_devices(sys_root, gpus)
+        self.told = set()
+        self.reads = []  # per GPU: [(key, label, path, scale)]
+
+    def _read(self, path):
+        import time
+        t = time.perf_counter()
+        try:
+            with open(path, "rb", buffering=0) as f:
+                text = f.read(65536).decode(errors="replace").strip()
+        except OSError as e:
+            text = None
+            if path not in self.told:
+                self.told.add(path)
+                print(f"gpu-sample: {path}: {e}", file=self.err, flush=True)
+        return text, (time.perf_counter() - t) * 1000.0
+
+    def header(self):
+        import glob, os, re, time
+        t0 = time.perf_counter()
+        rows = []
+        self.reads = []
+        for hip, pci, card, hw in self.devices:
+            dev = os.path.join(card, "device")
+            row = {"hip": hip, "pci": pci, "card": os.path.basename(card), "hwmon": os.path.basename(hw) if hw else None,
+                   "labels": {}}
+            reads = []
+            if hw:
+                for p in sorted(glob.glob(os.path.join(hw, "*_label"))):
+                    name = os.path.basename(p)[:-6]
+                    row["labels"][name] = self._read(p)[0]
+                if os.path.exists(os.path.join(hw, "power1_input")):
+                    reads.append(("power_w", None, os.path.join(hw, "power1_input"), 1e-6))
+                for p in sorted(glob.glob(os.path.join(hw, "freq*_input")), key=lambda s: int(re.sub(r"\D", "", os.path.basename(s)) or 0)):
+                    n = os.path.basename(p)[:-6]
+                    reads.append((f"{row['labels'].get(n) or n}_mhz", None, p, 1e-6))
+                for p in sorted(glob.glob(os.path.join(hw, "temp*_input")), key=lambda s: int(re.sub(r"\D", "", os.path.basename(s)) or 0)):
+                    n = os.path.basename(p)[:-6]
+                    reads.append(("temp_c", row["labels"].get(n) or n, p, 1e-3))
+                for k in ("power1_cap", "power1_cap_max", "power1_cap_default"):
+                    v = self._read(os.path.join(hw, k))[0] if os.path.exists(os.path.join(hw, k)) else None
+                    row[k + "_w"] = _num(v, 1e-6)
+            reads.append(("busy_pct", None, os.path.join(dev, "gpu_busy_percent"), 1))
+            for k in ("power_dpm_force_performance_level", "current_compute_partition", "current_memory_partition",
+                      "product_name", "vbios_version"):
+                row[k] = self._read(os.path.join(dev, k))[0] if os.path.exists(os.path.join(dev, k)) else None
+            for k in ("pp_dpm_sclk", "pp_dpm_mclk"):
+                v = self._read(os.path.join(dev, k))[0] if os.path.exists(os.path.join(dev, k)) else None
+                row[k] = v.splitlines() if v is not None else None
+            row["fw_version"] = {os.path.basename(p): self._read(p)[0]
+                                 for p in sorted(glob.glob(os.path.join(dev, "fw_version", "*")))}
+            rows.append(row)
+            self.reads.append((hip, reads))
+        return {"kind": "header", "format": GPU_METRICS_FORMAT, "utc": _utc(time.time()), "gpus": rows,
+                "read_ms": round((time.perf_counter() - t0) * 1000.0, 3), "rule": GPU_METRICS_RULE}
+
+    def sample(self):
+        import time
+        t = time.time()
+        t0 = time.perf_counter()
+        gpus, worst, slow = {}, 0.0, []
+        for hip, reads in self.reads:
+            g = {}
+            for key, label, path, scale in reads:
+                text, ms = self._read(path)
+                worst = max(worst, ms)
+                if ms > GPU_SLOW_READ_MS:
+                    slow.append([hip, path, round(ms, 3)])
+                v = _num(text, scale)
+                if label is None:
+                    g[key] = v
+                else:
+                    g.setdefault(key, {})[label] = v
+            gpus[str(hip)] = g
+        return {"kind": "sample", "t": round(t, 3), "utc": _utc(t), "read_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "max_read_ms": round(worst, 3), "slow": slow, "gpus": gpus}
+
+
+def _num(text, scale):
+    if text is None:
+        return None
+    try:
+        v = float(text.split()[0]) * scale
+    except (ValueError, IndexError):
+        return None
+    return round(v, 3)
+
+
+def gpu_sample(out, every, root_pid=None, duration=None, sys_root="/sys", gpus=None):
+    """gpu-sample's loop: the header, then a sample every `every` s while root_pid lives (and until `duration` s
+    have passed, when given); ends on SIGTERM. Lines are appended to `out` and flushed one by one."""
+    import os, signal, time
+    stop = []
+    signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+    s = GpuMetricsSampler(sys_root, gpus)
+    h = s.header()
+    h.update({"every_s": every, "sampler_pid": os.getpid(), "root_pid": root_pid, "gpus_requested": gpus or "all"})
+    dump = lambda r: json.dumps(r, separators=(",", ":")) + "\n"  # noqa: E731
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(dump(h))
+        f.flush()
+        start = nxt = time.monotonic()
+        while not stop:
+            if root_pid and not _alive(root_pid):
+                break
+            if duration is not None and time.monotonic() - start >= duration:
+                break
+            f.write(dump(s.sample()))
+            f.flush()
+            nxt += every
+            while not stop and time.monotonic() < nxt:
+                time.sleep(min(0.5, max(0.0, nxt - time.monotonic())))
+    return 0
+
+
+def _alive(pid):
+    """Whether pid is a running process (a zombie, exited but not yet reaped, is not)."""
+    import os
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def load_gpu_metrics(path):
+    """(headers, samples) of a gpu-metrics.jsonl: a record directory (its gpu-metrics.jsonl, else the
+    gpu-metrics.jsonl.gz keep_point.sh keeps under a point's lease/), or the file itself, gzipped or not. Samples
+    sorted by t; a line that is not JSON (a write cut by the job's end) is skipped."""
+    import os
+    if os.path.isdir(path):
+        for name in ("gpu-metrics.jsonl", "gpu-metrics.jsonl.gz", "lease/gpu-metrics.jsonl.gz"):
+            if os.path.exists(os.path.join(path, name)):
+                path = os.path.join(path, name)
+                break
+        else:
+            raise FileNotFoundError(f"no gpu-metrics.jsonl(.gz) in {path}")
+    headers, samples = [], []
+    with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            (headers if r.get("kind") == "header" else samples if r.get("kind") == "sample" else []).append(r)
+    samples.sort(key=lambda r: r["t"])
+    return headers, samples
+
+
+def _nearest(sorted_xs, f):
+    import math
+    return sorted_xs[min(len(sorted_xs) - 1, max(0, math.ceil(f * len(sorted_xs)) - 1))]
+
+
+def _gpu_rows_stats(rows):
+    """GPU_WINDOW_RULE's numbers over per-GPU rows (each a sample's {power_w, *_mhz, temp_c, busy_pct})."""
+    def col(key):
+        return sorted(r[key] for r in rows if isinstance(r.get(key), (int, float)))
+    out = {"rows": len(rows)}
+    p = col("power_w")
+    out["power_w"] = ({"mean": round(sum(p) / len(p), 1), "p50": _nearest(p, 0.5), "p90": _nearest(p, 0.9),
+                       "p99": _nearest(p, 0.99), "max": p[-1]} if p else None)
+    for key in sorted({k for r in rows for k in r if k.endswith("_mhz")}):
+        c = col(key)
+        out[key] = {"mean": round(sum(c) / len(c), 1), "min": c[0], "p1": _nearest(c, 0.01)} if c else None
+    temps = {}
+    for label in sorted({k for r in rows for k in (r.get("temp_c") or {})}):
+        c = [r["temp_c"][label] for r in rows if isinstance((r.get("temp_c") or {}).get(label), (int, float))]
+        temps[label] = {"mean": round(sum(c) / len(c), 2), "max": max(c)} if c else None
+    out["temp_c"] = temps
+    b = col("busy_pct")
+    out["busy"] = {"mean_pct": round(sum(b) / len(b), 2), "share": round(sum(1 for x in b if x > 0) / len(b), 4)} if b else None
+    return out
+
+
+def gpu_metrics_windows(headers, samples, specs):
+    """GPU_WINDOW_RULE over (label, 'START,END') specs."""
+    res = []
+    dev = {}
+    for h in headers:
+        for g in h.get("gpus", []):
+            for k in ("power1_cap_w", "power_dpm_force_performance_level", "vbios_version"):
+                dev.setdefault(k, set()).add(g.get(k))
+            dev.setdefault("smc_fw_version", set()).add((g.get("fw_version") or {}).get("smc_fw_version"))
+            dev.setdefault("current_compute_partition", set()).add(g.get("current_compute_partition"))
+    device = {k: sorted(v, key=str) for k, v in dev.items()}
+    for label, span in specs:
+        a_txt, b_txt = span.split(",")
+        a, b = parse_iso(a_txt), parse_iso(b_txt)
+        sel = [s for s in samples if a <= s["t"] <= b]
+        per = {}
+        for s in sel:
+            for g, r in s.get("gpus", {}).items():
+                per.setdefault(g, []).append(r)
+        dts = sorted(y["t"] - x["t"] for x, y in zip(sel, sel[1:]))
+        rm = [s.get("read_ms") for s in sel if isinstance(s.get("read_ms"), (int, float))]
+        res.append({"label": label, "start_utc": a_txt, "end_utc": b_txt, "rule": GPU_WINDOW_RULE, "samples": len(sel),
+                    "interval_s": {"median": round(statistics.median(dts), 3), "max": round(dts[-1], 3)} if dts else None,
+                    "read_ms": {"mean": round(sum(rm) / len(rm), 3), "max": max(rm),
+                                "max_single": max((s.get("max_read_ms") or 0) for s in sel),
+                                "slow_reads": sum(len(s.get("slow") or []) for s in sel)} if rm else None,
+                    "device": device,
+                    "all": _gpu_rows_stats([r for rows in per.values() for r in rows]) if sel else None,
+                    "gpus": {g: _gpu_rows_stats(per[g]) for g in sorted(per, key=lambda v: (len(v), v))}})
+    return res
+
+
+def gpu_metrics_lines(windows):
+    def f(x, nd=0):
+        return "-" if x is None else f"{x:.{nd}f}"
+
+    def cell(st):
+        p, sc, mc = st.get("power_w") or {}, st.get("sclk_mhz") or {}, st.get("mclk_mhz") or {}
+        j = (st.get("temp_c") or {}).get("junction") or {}
+        bz = st.get("busy") or {}
+        return (f"W mean {f(p.get('mean'))} p50 {f(p.get('p50'))} p90 {f(p.get('p90'))} p99 {f(p.get('p99'))} "
+                f"max {f(p.get('max'))}; sclk MHz mean {f(sc.get('mean'))} min {f(sc.get('min'))} p1 {f(sc.get('p1'))}; "
+                f"mclk MHz mean {f(mc.get('mean'))} min {f(mc.get('min'))} p1 {f(mc.get('p1'))}; junction C mean "
+                f"{f(j.get('mean'), 1)} max {f(j.get('max'), 0)}; busy mean {f(bz.get('mean_pct'), 1)} % share "
+                f"{f(bz.get('share'), 3)}")
+    out = []
+    for w in windows:
+        if not w["samples"]:
+            out.append(f"gpu-metrics {w['label']}: no samples in {w['start_utc']} .. {w['end_utc']}")
+            continue
+        iv, rm = w["interval_s"] or {}, w["read_ms"] or {}
+        out.append(f"gpu-metrics {w['label']}: {w['samples']} samples, interval median {f(iv.get('median'), 2)} max "
+                   f"{f(iv.get('max'), 2)} s, read ms mean {f(rm.get('mean'), 2)} max {f(rm.get('max'), 2)} "
+                   f"(slow reads {rm.get('slow_reads', 0)}); device {json.dumps(w['device'], separators=(',', ':'))}")
+        out.append(f"  all ({w['all']['rows']} rows): " + cell(w["all"]))
+        for g, st in w["gpus"].items():
+            out.append(f"  gpu {g} ({st['rows']} rows): " + cell(st))
+    return out
+
+
+def gpu_metrics_main(argv):
+    """gpu-sample and gpu-window (see GPU_METRICS_RULE and GPU_WINDOW_RULE)."""
+    import sys
+    ap = argparse.ArgumentParser(prog="gpu_activity.py", description="gpu-sample: " + GPU_METRICS_RULE
+                                 + "\n\ngpu-window: " + GPU_WINDOW_RULE)
+    sub = ap.add_subparsers(dest="mode", required=True)
+    p = sub.add_parser("gpu-sample", help="write gpu-metrics.jsonl (board/gpu-job.sh runs it)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--every", type=float, required=True, help="seconds between samples")
+    p.add_argument("--root-pid", type=int, help="stop when this process ends (gpu-job.sh: the job's command)")
+    p.add_argument("--duration", type=float, help="stop after this many seconds")
+    p.add_argument("--gpus", default="", help="HIP ordinals, comma list (the job's HIP_VISIBLE_DEVICES; empty: all)")
+    p.add_argument("--sys-root", default="/sys")
+    w = sub.add_parser("gpu-window", help="summarize windows of a gpu-metrics.jsonl")
+    w.add_argument("record", help="gpu-metrics.jsonl(.gz), or a record / kept point directory holding it")
+    w.add_argument("--window", action="append", required=True, metavar="LABEL=START_UTC,END_UTC")
+    w.add_argument("--json", metavar="OUT", help="write the windows as JSON")
+    a = ap.parse_args(argv)
+    if a.mode == "gpu-sample":
+        if a.every <= 0:
+            ap.error("--every must be > 0")
+        try:
+            gpus = [int(x) for x in a.gpus.split(",") if x.strip()]
+        except ValueError:
+            ap.error(f"--gpus {a.gpus!r}: a comma list of HIP ordinals")
+        if a.root_pid is None and a.duration is None:
+            ap.error("gpu-sample needs --root-pid or --duration")
+        return gpu_sample(a.out, a.every, a.root_pid, a.duration, a.sys_root, gpus)
+    specs = []
+    for x in a.window:
+        label, sep, span = x.partition("=")
+        if not sep or not label or span.count(",") != 1:
+            ap.error(f"--window {x!r}: expected LABEL=START_UTC,END_UTC")
+        specs.append((label, span))
+    headers, samples = load_gpu_metrics(a.record)
+    res = gpu_metrics_windows(headers, samples, specs)
+    if a.json:
+        with open(a.json, "w") as fh:
+            json.dump({"windows": res}, fh, indent=1)
+    print("\n".join(gpu_metrics_lines(res)))
+    sys.stdout.flush()
+    return 0
+
+
+GPU_METRICS_MODES = ("gpu-sample", "gpu-window")
+
+
 if __name__ == "__main__":
+    import sys as _sys
+    if _sys.argv[1:2] and _sys.argv[1] in GPU_METRICS_MODES:
+        raise SystemExit(gpu_metrics_main(_sys.argv[1:]))
     raise SystemExit(main())

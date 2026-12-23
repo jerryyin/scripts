@@ -181,8 +181,11 @@ chmod +x "$t/noexec.sh"
 # the time series keep every lease's samples, the top-level names are the latest lease's
 # R1. two leases with every record on: each top-level file of lease A that is not a time series is in A's lease dir,
 #     byte-equal, after lease B; B's are at the top; the series hold both leases' samples
-series=" lease-status-waiting.txt lease-status-during.txt host-cpu.jsonl host-cpu.err "
+series=" lease-status-waiting.txt lease-status-during.txt host-cpu.jsonl host-cpu.err gpu-metrics.jsonl gpu-metrics.err "
+python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_gpu_activity_metrics as m; from pathlib import Path; m.make_sys(Path(sys.argv[2]))' \
+  "$here/../profiling" "$t/gsys"  # a fake sysfs for gpu-job.sh's GPU metrics sampler (GPU_JOB_GPU_METRICS_SYS)
 lease_a() {
+  HIP_VISIBLE_DEVICES=0,1 GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_GPU_METRICS_SYS=$t/gsys \
   GPU_LEASE_WAIT_STATUS_EVERY_S=1 GPU_JOB_LEASE_STATUS_EVERY_S=1 GPU_JOB_HOST_CPU_EVERY_S=1 GPU_JOB_HOST_CPU_TOP=3 \
     "$here/leased-job.sh" "$t/rq1" bash -c "sleep 1.3; exit $1"
 }
@@ -207,12 +210,13 @@ for n in "${once_a[@]}"; do
 done
 grep -q '^exit_status 6$' "$t/rq1/$da/times.txt" && grep -q '^exit_status 0$' "$t/rq1/times.txt" || fail "R1 times.txt"
 [ "$(cat "$t/rq1/$da/rc")" = 6 ] && [ "$(cat "$t/rq1/rc")" = 0 ] || fail "R1 rc records"
-for n in lease-status-during.txt lease-status-waiting.txt host-cpu.jsonl; do
+for n in lease-status-during.txt lease-status-waiting.txt host-cpu.jsonl gpu-metrics.jsonl; do
   head -c "$(stat -c %s "$t/rq1-a/$n")" "$t/rq1/$n" | cmp -s - "$t/rq1-a/$n" || fail "R1 $n does not begin with lease A's"
   [ "$(stat -c %s "$t/rq1/$n")" -gt "$(stat -c %s "$t/rq1-a/$n")" ] || fail "R1 $n has no lease B samples"
 done
 [ "$(grep -c ' ended: gpu-job.sh started ' "$t/rq1/lease-status-waiting.txt")" -eq 2 ] || fail "R1 waiting file ends"
 [ "$(grep -c '"kind":"header"' "$t/rq1/host-cpu.jsonl")" -eq 2 ] || fail "R1 host-cpu.jsonl headers"
+[ "$(grep -c '"kind":"header"' "$t/rq1/gpu-metrics.jsonl")" -eq 2 ] || fail "R1 gpu-metrics.jsonl headers"
 for f in "$t"/rq1/lease-*/*; do [ ! -e "$f" ] || [ -f "$f" ] || fail "R1 not a file: $f"; done  # keep_point.sh copies them flat
 # R2. a third lease, refused (75): B's records move into B's dir, A's stay in A's; nothing ran, so no times.txt on top
 rc=0; FAKE_LEASE_REFUSE=1 "$here/leased-job.sh" "$t/rq1" touch "$t/ranq2" 2> "$t/errq2" || rc=$?

@@ -53,7 +53,11 @@
 #                                                    lease-status-during.txt, host-cpu.err and host-cpu.jsonl
 #                                                    as host-cpu.jsonl.gz (gzip -n; profiling/numa_placement.py
 #                                                    host-window reads it), so a traced start's host placement
-#                                                    outlives the cache; the record's lease-*/ directories, with
+#                                                    outlives the cache; with GPU_JOB_GPU_METRICS_EVERY_S,
+#                                                    gpu-metrics.err and gpu-metrics.jsonl as gpu-metrics.jsonl.gz
+#                                                    (gzip -n; profiling/gpu_activity.py gpu-window reads it):
+#                                                    the GPUs' power, clocks and temperatures over the job;
+#                                                    the record's lease-*/ directories, with
 #                                                    an earlier lease's once-per-lease records when the record
 #                                                    directory was queued again (board/leased-job.sh's header),
 #                                                    as DEST/lease/lease-<UTC>/
@@ -257,10 +261,11 @@ for m in "${clients[@]}"; do
   [ ! -d "$run/measure/$m/admission" ] || keep_samples "$run/measure/$m/admission" "$dest/measure/$m/admission"
 done
 for f in "$rec"/*-before.txt "$rec"/*-after.txt "$rec"/times.txt "$rec"/settings.txt "$rec"/lock-requested-utc \
-         "$rec"/lease-status-during.txt "$rec"/host-cpu.err; do
+         "$rec"/lease-status-during.txt "$rec"/host-cpu.err "$rec"/gpu-metrics.err; do
   [ -f "$f" ] && cp -p "$f" "$dest/lease/"
 done
 [ ! -f "$rec/host-cpu.jsonl" ] || gzip -n -c "$rec/host-cpu.jsonl" > "$dest/lease/host-cpu.jsonl.gz"
+[ ! -f "$rec/gpu-metrics.jsonl" ] || gzip -n -c "$rec/gpu-metrics.jsonl" > "$dest/lease/gpu-metrics.jsonl.gz"
 for d in "$rec"/lease-*/; do
   [ -d "$d" ] && { mkdir -p "$dest/lease/$(basename "$d")"; cp -p "$d"/* "$dest/lease/$(basename "$d")/"; }
 done

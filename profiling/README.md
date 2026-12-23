@@ -28,7 +28,8 @@ profiling/
 ├── test_hip_flag_defaults.py # its tests on a small library built with the host's C compiler (unittest, pytest runs it)
 ├── soak-rocprof.sh       # tokenspeed/tests-job.sh's TESTS_JOB_WRAP: a test run under prof.sh trace in collection windows
 ├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
-├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples
+├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples; gpu-sample/gpu-window: gpu-job.sh's GPU power, clock and temperature record (hwmon sysfs) and its reader
+├── test_gpu_activity_metrics.py # CPU tests of gpu-sample/gpu-window on a fake sysfs tree (pytest)
 └── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all` (pytest)
 ```
 
@@ -155,6 +156,18 @@ profiling/
   skipped) adds to each episode (with the `--host-lead S` seconds before it, default 10) and each bin the host
   counters' increases (compaction, THP, migration, reclaim, NUMA) and the minimum free memory per node, and to the
   summary each counter's rate in the episodes against elsewhere: whether the evictions follow host memory management.
+- `gpu_activity.py gpu-window RECORD --window LABEL=START_UTC,END_UTC [--window ...] [--json OUT]` — reads the
+  `gpu-metrics.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_GPU_METRICS_EVERY_S=N` (its sampler is
+  `gpu_activity.py gpu-sample --out F --every N (--root-pid PID | --duration S) [--gpus LIST] [--sys-root DIR]`,
+  started by gpu-job.sh; `GPU_METRICS_RULE`: per GPU by HIP ordinal and PCI bus, from the amdgpu hwmon sysfs alone,
+  `power1_input`, `freq<n>_input` by label (sclk, mclk), `temp<n>_input` by label (junction, mem) and
+  `gpu_busy_percent`, each sample's own read time, and a header per lease with the power cap, performance level,
+  `pp_dpm_sclk`/`pp_dpm_mclk` levels, partitions, VBIOS and firmware versions; it never opens `/dev/kfd` or runs
+  amd-smi, so it is never a GPU process). RECORD is the file (gzipped or not), a record directory or a kept point
+  (`keep_point.sh` keeps it as `lease/gpu-metrics.jsonl.gz`). Per window, untrimmed (`GPU_WINDOW_RULE`, the window
+  semantics of srt-slurm's `power/samples.csv`), per GPU and pooled: power W mean / p50 / p90 / p99 / max, sclk and
+  mclk MHz mean / min / p1, each temperature's mean / max, busy mean and share, the sample interval and read time,
+  and the headers' device settings.
 - `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
   [--native | --nonblocking] --out STACKS.jsonl` — where a running program's host side is: every interval
   it runs `py-spy dump --json` on every process of the process groups (rescanned each sample, so ranks that
@@ -392,5 +405,5 @@ grep -q -- "$FLAG" <<<"$out"
 ## Tests
 
 ```bash
-cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py test_hip_flag_defaults.py -q    # no GPU required
+cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_gpu_activity_metrics.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py test_hip_flag_defaults.py -q    # no GPU required
 ```

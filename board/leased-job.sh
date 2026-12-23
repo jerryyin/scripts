@@ -82,7 +82,8 @@
 #                        tokenspeed/serving/step_proxy.py --lease-record; serving/keep_point.sh keeps lease-*/).
 #                        Only after the checks above (a usage error or GPU_LEASE_SOLE refusal moves nothing)
 #   time series, which every lease appends to with a UTC stamp per sample (lease-status-waiting.txt, gpu-job.sh's
-#                        lease-status-during.txt, host-cpu.jsonl with one header per lease, host-cpu.err), stay
+#                        lease-status-during.txt, host-cpu.jsonl and gpu-metrics.jsonl with one header per lease,
+#                        host-cpu.err, gpu-metrics.err), stay
 #                        where they are and hold every lease's samples: readers select them by time window
 #   GPU core files (gpucore.<pid>) stay where gpu-job.sh's HSA_COREDUMP_PATTERN put them
 # Prints the wait at the end and exits with that status (2 on usage, without GPU_LEASE_PREFIX, when the command (past

@@ -46,6 +46,18 @@
 #                        GPU_JOB_PYTHON (default python3) runs the sampler; GPU_JOB_PROC and GPU_JOB_SYS (default
 #                        /proc and /sys) are the trees it reads; its errors go to host-cpu.err (removed when empty).
 #                        A command that ends within the sampler's start (about 0.1 s) leaves no host-cpu.jsonl
+#   gpu-metrics.jsonl    with GPU_JOB_GPU_METRICS_EVERY_S=N (default 0: off, and no file), every N s while the command
+#                        runs a sample from profiling/gpu_activity.py gpu-sample (GPU_METRICS_RULE), of the job's GPUs
+#                        (HIP_VISIBLE_DEVICES, or ROCR_VISIBLE_DEVICES with GPU_JOB_ROCR_VISIBLE=1; all without), each
+#                        labelled by HIP ordinal and PCI bus: from the amdgpu hwmon sysfs power1_input (W), every
+#                        freq<n>_input by its label (sclk, mclk; MHz), every temp<n>_input by its label (junction, mem;
+#                        C) and gpu_busy_percent, with each sample's own read time; once per lease a header line with
+#                        power1_cap, power1_cap_max, power_dpm_force_performance_level, the pp_dpm_sclk and pp_dpm_mclk
+#                        levels, the compute and memory partitions, VBIOS and every fw_version/ file. Only sysfs is
+#                        read (no amd-smi or rocm-smi, nothing opens /dev/kfd): the sampler is never a GPU process.
+#                        Read a window with `profiling/gpu_activity.py gpu-window <record-dir> --window
+#                        LABEL=START_UTC,END_UTC`. GPU_JOB_GPU_METRICS_SYS (default GPU_JOB_SYS, else /sys) is the
+#                        tree it reads; its errors go to gpu-metrics.err (removed when empty)
 #   settings.txt         the core-dump settings the command runs with, the cwd and the command's argv (and, with
 #                        GPU_JOB_ROCR_VISIBLE=1, the ROCR_VISIBLE_DEVICES it runs with)
 # GPU_JOB_ROCR_VISIBLE=1 runs the command with the leased GPUs as ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES
@@ -54,13 +66,14 @@
 # TokenSpeed's `python3 -m tokenspeed_kernel.benchmark.ci` uses by default. Exit 2 when it is set without
 # HIP_VISIBLE_DEVICES. Default 0: the command sees HIP_VISIBLE_DEVICES as leased.
 #   gpucore.txt          GPU core files found under <record-dir> and the cwd after the command
-# The once-per-job files above (all but lease-status-during.txt, host-cpu.jsonl and host-cpu.err, which are appended
+# The once-per-job files above (all but lease-status-during.txt, host-cpu.jsonl, host-cpu.err, gpu-metrics.jsonl and
+# gpu-metrics.err, which are appended
 # to) are written anew: a re-queue of board/leased-job.sh with the same <record-dir> first moves the earlier lease's
 # into that lease's own lease-<UTC>/ (leased-job.sh's header); two runs of this script alone replace them.
 # A SIGTERM or SIGINT (gpu-lease stopping the job as idle or on `gpu-lease stop`) is passed to the
 # command, and the after-step still runs once it exits: times.txt then also has `signal TERM|INT`.
 # Exits with the command's status (3 when the disk check refuses, 2 on usage, GPU_JOB_LEASE_STATUS_EVERY_S,
-# GPU_JOB_HOST_CPU_EVERY_S or GPU_JOB_HOST_CPU_TOP not whole numbers included).
+# GPU_JOB_HOST_CPU_EVERY_S, GPU_JOB_HOST_CPU_TOP or GPU_JOB_GPU_METRICS_EVERY_S not whole numbers included).
 set -euo pipefail
 # The body is one function that the last line runs, so bash has read the whole file before any of it
 # runs: a checkout or commit that rewrites this file while a job runs does not change that job.
@@ -82,6 +95,8 @@ host_cpu_every=${GPU_JOB_HOST_CPU_EVERY_S:-0}
 host_cpu_top=${GPU_JOB_HOST_CPU_TOP:-50}
 case "$host_cpu_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_HOST_CPU_EVERY_S must be whole seconds, got '$host_cpu_every'" >&2; exit 2 ;; esac
 case "$host_cpu_top" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_HOST_CPU_TOP must be a whole number, got '$host_cpu_top'" >&2; exit 2 ;; esac
+gpu_metrics_every=${GPU_JOB_GPU_METRICS_EVERY_S:-0}
+case "$gpu_metrics_every" in ''|*[!0-9]*) echo "gpu-job: GPU_JOB_GPU_METRICS_EVERY_S must be whole seconds, got '$gpu_metrics_every'" >&2; exit 2 ;; esac
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 rec=$1; shift
 mkdir -p "$rec"
@@ -213,6 +228,16 @@ if [ "$host_cpu_every" -gt 0 ]; then
         </dev/null >/dev/null 2>>"$rec/host-cpu.err" &
     sampler=$!
 fi
+gpu_sampler=
+if [ "$gpu_metrics_every" -gt 0 ]; then
+    # The job's GPUs' power, clocks, temperatures and busy share from sysfs alone (no GPU process): one Python
+    # process for the whole job, stopped below once the command has exited; it also ends by itself when the command does.
+    "${GPU_JOB_PYTHON:-python3}" "$here/../profiling/gpu_activity.py" gpu-sample --root-pid "$child" \
+        --every "$gpu_metrics_every" --gpus "${HIP_VISIBLE_DEVICES:-${ROCR_VISIBLE_DEVICES:-}}" \
+        --out "$rec/gpu-metrics.jsonl" --sys-root "${GPU_JOB_GPU_METRICS_SYS:-${GPU_JOB_SYS:-/sys}}" \
+        </dev/null >/dev/null 2>>"$rec/gpu-metrics.err" &
+    gpu_sampler=$!
+fi
 forward() { echo "signal $1" >> "$rec/times.txt"; kill -"$1" "$child" 2>/dev/null || true; }
 trap 'forward TERM' TERM
 trap 'forward INT' INT
@@ -224,6 +249,10 @@ if [ -n "$poller" ]; then kill "$poller" 2>/dev/null || true; wait "$poller" 2>/
 if [ -n "$sampler" ]; then
     kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true
     [ -s "$rec/host-cpu.err" ] || rm -f "$rec/host-cpu.err"  # kept only when the sampler said something
+fi
+if [ -n "$gpu_sampler" ]; then
+    kill "$gpu_sampler" 2>/dev/null || true; wait "$gpu_sampler" 2>/dev/null || true
+    [ -s "$rec/gpu-metrics.err" ] || rm -f "$rec/gpu-metrics.err"  # kept only when the sampler said something
 fi
 echo "end_utc $(stamp)" >> "$rec/times.txt"
 echo "exit_status $rc" >> "$rec/times.txt"
