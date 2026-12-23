@@ -1414,6 +1414,37 @@ def test_vllm_dep8_parts_decode_and_prefill_layers():
     assert re.search(spec["collective_kernel"], "moe_fused_ep8x49_a8w4") and re.search(spec["collective_kernel"], "ep_combine_intranode_0")
 
 
+
+def test_vllm_dep8_ee51a202_parts_book_the_new_image_symbols():
+    """parts-vllm-dep8-ee51a202.json on image fa6a0f2be0cd's symbols (as r1g-trace traced them at C=512), which
+    parts-vllm-dep8.json books by position to norms+elementwise: the prefill MegaMoE in one launch
+    (megamoe_large_stage1) is the fused MoE row and a collective; dynamic EPLB's expert map is router; clamp_silu_mul_mxfp8
+    and the GEMMs beside it are the shared expert; the activation quantize and scale shuffle are dense projections; the
+    two topk kernels are indexer+topk. parts-vllm-dep8.json itself is unchanged (its bookings of that trace stand)."""
+    target = ["_gather_replay_batch_kernel", "_hash_ids_kernel", "_eplb_place_experts_kernel",
+              "flydsl_mxpsh_96x128x256_F8_F8_B16_w0_x4_sk1_slrr_wb32x32_pf3", "clamp_silu_mul_mxfp8_i2304",
+              "flydsl_mxpsh_96x128x128_F8_F8_B16_w2_x4_sk1_slrr_wb32x32_pf3", "per_1x32_mx_quant_fp8_n5120",
+              "_shuffle_scale_rm_kernel", "_dsv4_topk_kernel", "_pack_topk_ragged_from_lens_kernel",
+              "megamoe_large_stage1_t128x512x256_w8_gm1_dcu96_pw1ma1sw1aa1_tr1wpe2_bnt0_ws4_pc384_pmb8_sl",
+              "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>",
+              "_hc_head_reduce_store_kernel"]
+    new = kc.read_parts(os.path.join(HERE, "parts-vllm-dep8-ee51a202.json"))
+    old = kc.read_parts(os.path.join(HERE, "parts-vllm-dep8.json"))
+    got = {}
+    for name, spec in (("new", new), ("old", old)):
+        rules, default, _ = kc.load_parts(spec)
+        got[name] = [r["part"] for r in kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in target], spec),
+                                                         rules, default)]
+    assert got["new"] == ["glue", "dense projections", "router", "shared expert", "shared expert", "shared expert",
+                          "dense projections", "dense projections", "indexer+topk", "indexer+topk",
+                          "MoE fused (dispatch+experts+combine)", "norms+elementwise", "norms+elementwise"]
+    assert got["old"][2:11] == ["norms+elementwise", "dense projections", "norms+elementwise", "dense projections"] + [
+        "norms+elementwise"] * 5
+    assert re.search(new["collective_kernel"], target[10]) and not re.search(old["collective_kernel"], target[10])
+    assert {k: v for k, v in new.items() if k not in ("_doc", "parts", "collective_kernel")} == {
+        k: v for k, v in old.items() if k not in ("_doc", "parts", "collective_kernel")}
+
+
 # One target layer of a TokenSpeed DP8EP8 Mix round (8ff75853, gfx950) without its indexer kernels
 TS_DP8EP8_LAYER = [
     "gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "_rmsnorm_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
