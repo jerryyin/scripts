@@ -890,3 +890,44 @@ def test_prefill_indexer_step_call_launches_as_vllm_on_cpu(monkeypatch) -> None:
 def types_ns(**kw):
     import types
     return types.SimpleNamespace(**kw)
+
+
+def test_indexer_ragged_is_the_routes_call(monkeypatch) -> None:
+    """--ragged (dense, source, consumer; at most 768 rows, the route's): the call akr_indexer._run_decode makes, the
+    ragged slot lists over the index block table and, dense and source, the shared [1024, cols] block maxima; the
+    entry names it; earlier commands' JSON has no ragged key."""
+    torch = pytest.importorskip("torch")
+    a = bench.parse_args(["indexer", "--mode", "source", "--entries", "98304", "--max-ctx", "524288", "--ragged",
+                          "--requests", "90"])
+    assert bench.describe(a)["kernel"] == "amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 (source, ragged)"
+    assert "ragged" not in bench.describe(bench.parse_args(["indexer", "--mode", "dense", "--entries", "64",
+                                                            "--max-ctx", "64"]))
+    for argv in (["--mode", "walk", "--ragged"], ["--mode", "dense", "--ragged", "--requests", "129"]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(["indexer", "--entries", "64", "--max-ctx", "64", *argv])
+    seen = []
+
+    def random_inputs(lengths, next_n, page, dev, seed=0):
+        n, rows = len(lengths), len(lengths) * next_n
+        return (torch.zeros(rows, 32, 64, dtype=torch.uint8), torch.zeros(rows, 32, 4, dtype=torch.uint8),
+                torch.zeros(rows, 32), torch.zeros(8, page, 68, dtype=torch.uint8),
+                torch.zeros(n, 8, dtype=torch.int32), torch.ones(rows, dtype=torch.int32))
+    _stub_module(monkeypatch, "amd_kernels.indexer.indexer_mxfp4_h32_d128_top512", host=None,
+                 indexer_block_scores=None, random_inputs=random_inputs,
+                 indexer_topk=lambda *args, **kw: seen.append(("topk", kw)),
+                 indexer_candidate_topk=lambda *args, **kw: seen.append(("cand", kw)))
+    _stub_module(monkeypatch, "amd_kernels.indexer", mxfp4_indexer_ragged=lambda **f: f,
+                 mxfp4_indexer_scores_cols=lambda max_ctx: None if max_ctx <= 16384 else 65600)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    bench.indexer_call(a, torch, torch.device("cpu"))()
+    kind, kw = seen[-1]
+    r = kw["ragged"]
+    assert kind == "topk" and kw["candidates_out"].shape == (540, 2048) and kw["scores"].shape == (1024, 65600)
+    assert r["slots"].shape == (540 * 512,) and r["indptr"].shape == (541,) and r["lens"].shape == (540,)
+    assert r["is_valid"].tolist() == [1] * 540 and r["slot_block_table"].shape == (90, 8) and r["slot_block_size"] == 64
+    c = bench.parse_args(["indexer", "--mode", "consumer", "--entries", "4096", "--max-ctx", "8192", "--ragged",
+                          "--requests", "4"])
+    seen.clear()
+    bench.indexer_call(c, torch, torch.device("cpu"))()
+    assert [k for k, _ in seen] == ["topk", "cand"] and "ragged" not in seen[0][1]
+    assert set(seen[1][1]) == {"next_n", "max_ctx", "ragged"}
