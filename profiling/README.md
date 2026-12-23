@@ -30,7 +30,7 @@ profiling/
 ├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples; gpu-sample/gpu-window: gpu-job.sh's GPU power, clock and temperature record (hwmon sysfs) and its reader
 ├── test_gpu_activity_metrics.py # CPU tests of gpu-sample/gpu-window on a fake sysfs tree (pytest)
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all`, `--power-csv` alone (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all`, `--own-kfd placement` on an ATOM DEP8 window, `--power-csv` alone (pytest)
 ```
 
 ## Files
@@ -142,7 +142,9 @@ profiling/
   unobserved (samples may be gzip-compressed, `*.gz`, as `keep_point.sh` keeps them; the own KFD processes are those
   within 5 % of an own process's DRM VRAM, or with `--own-kfd all` every sampled KFD process, for an admissible
   placement window of a server that maps peer GPUs' memory, such as an Iris heap, whose DRM VRAM exceeds the device
-  and matches none); with `--cache-listing`
+  and matches none, or with `--own-kfd placement` the ranks `serving/gpu_admission.py`'s placement attribution finds
+  in each samples file's window (its `window.json` beside it), its satellites, such as ATOM DEP8's API servers and
+  Mooncake clients, listed apart as `own_kfd_satellites`, so the eviction time is the ranks'); with `--cache-listing`
   (a Triton cache file listing) the cache files written in each window grouped per kernel, to tell a JIT
   compile from a hang; with `--vram-timeline` each GPU's device VRAM in use (`memory.vram_used`, DRM
   `mem_info_vram_used`: first, min, max and its time, last) and the samples where any GPU's value moved by

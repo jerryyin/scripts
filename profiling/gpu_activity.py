@@ -94,7 +94,36 @@ def load_samples(paths):
     return [rows[t] for t in sorted(rows)]
 
 
-OWN_KFD_MODES = ("drm-vram", "all")
+OWN_KFD_MODES = ("drm-vram", "all", "placement")
+OWN_KFD_PLACEMENT_RULE = (
+    "--own-kfd placement: per --samples file, gpu_admission.py's placement attribution of the window it was "
+    "recorded in (window.json beside it, the window judged with attribution placement): the own KFD PIDs it labels "
+    "placement:gpu<N> (one rank alone on each GPU) are the server's; those it labels placement-satellite (small "
+    "processes of the server on every GPU, e.g. ATOM DEP8's API servers and Mooncake clients) are listed apart as "
+    "own_kfd_satellites and count for nothing, so the eviction time is the ranks' own (dsv41-mi355-c256-1024-vs-"
+    "vllm-atom r1-atom-optin: drm-vram labelled ATOM's 17 satellites and none of its 8 ranks, all a non-rank counter "
+    "that grows with wall time)")
+
+
+def placement_own_kfd(paths):
+    """OWN_KFD_PLACEMENT_RULE: (ranks, satellites), the KFD PIDs (as the samples' keys) placement attribution makes
+    the server's ranks and satellites over the windows of `paths` (each a samples.jsonl[.gz] with its window.json)."""
+    import os
+    ga = _gpu_admission()
+    ranks, satellites = set(), set()
+    for path in paths:
+        meta_path = os.path.join(os.path.dirname(os.path.abspath(path)), "window.json")
+        if not os.path.isfile(meta_path):
+            raise ValueError(f"--own-kfd placement: no window.json beside {path}")
+        with open(meta_path) as fh:
+            meta = json.load(fh)
+        verdict = ga.window_verdict({**meta, "attribution": "placement"}, load_samples([path]))
+        for pid, how in verdict.get("own", {}).get("kfd_pids", {}).items():
+            if str(how).startswith("placement:"):
+                ranks.add(str(pid))
+            elif str(how).startswith("placement-satellite"):
+                satellites.add(str(pid))
+    return ranks, satellites - ranks
 
 
 def own_kfd_pids(samples, tolerance=0.05, mode="drm-vram"):
@@ -256,13 +285,18 @@ def window_state(act, busy_share=0.5):
     return {"state": state, "busy_gpus": busy, "idle_gpus": idle, "per_gpu": per}
 
 
-def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram"):
+def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram", own=None, satellites=None):
     """Windows (LABEL, "START_UTC,END_UTC") of GPU activity (e.g. a stall a server log shows as a gap between
     two lines): per window, window_activity and window_state
     from START + margin to END - margin and window_timeline over [START, END]; plus 'observed', the state of
-    every GPU over all samples, so a GPU no own KFD process was seen on is reported 'unobserved'."""
-    own = own_kfd_pids(samples, mode=own_mode)
+    every GPU over all samples, so a GPU no own KFD process was seen on is reported 'unobserved'. ``own`` (with
+    ``satellites``, listed apart): own KFD PIDs given by the caller (--own-kfd placement) instead of own_kfd_pids."""
+    if own is None:
+        own = own_kfd_pids(samples, mode=own_mode)
     out = {"own_kfd_pids": sorted(own), "own_kfd_mode": own_mode, "windows": []}
+    if satellites is not None:
+        out["own_kfd_satellites"] = sorted(satellites)
+        out["own_kfd_rule"] = OWN_KFD_PLACEMENT_RULE
     if samples:
         whole = window_activity(samples, samples[0]["t"], samples[-1]["t"], own)
         out["observed"] = {**whole, **window_state(whole, busy_share=0.0)}
@@ -841,7 +875,9 @@ def main(argv=None):
     ap.add_argument("--own-kfd", choices=OWN_KFD_MODES, default="drm-vram",
                     help="which KFD processes are the server's: drm-vram (default; within 5 %% of an own process's "
                          "DRM VRAM) or all (every KFD process sampled: an admissible placement window, when the "
-                         "server maps peer GPUs' memory and its DRM VRAM exceeds the device, e.g. an Iris heap)")
+                         "server maps peer GPUs' memory and its DRM VRAM exceeds the device, e.g. an Iris heap) or "
+                         "placement (gpu_admission.py's placement attribution of each samples file's window, its "
+                         "window.json beside it: the ranks alone on their GPUs, satellites listed apart)")
     ap.add_argument("--cache-listing", action="append", default=[], metavar="LISTING",
                     help="Triton cache listing (find DIR -type f -printf '%%T@ %%s %%p\\n', repeatable)")
     ap.add_argument("--vram-timeline", nargs="?", type=float, const=0.1, default=None, metavar="GIB",
@@ -900,7 +936,13 @@ def main(argv=None):
             ap.error(f"--window {w!r}: expected LABEL=START_UTC,END_UTC")
         specs.append((label, span))
     samples = load_samples(a.samples)
-    res = activity_windows(samples, specs, a.margin, a.own_kfd)
+    own = satellites = None
+    if a.own_kfd == "placement":
+        try:
+            own, satellites = placement_own_kfd(a.samples)
+        except ValueError as exc:
+            ap.error(str(exc))
+    res = activity_windows(samples, specs, a.margin, a.own_kfd, own, satellites)
     if a.vram_timeline is not None:
         for w in res["windows"]:
             w.update(vram_window(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), a.vram_timeline))

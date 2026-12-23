@@ -390,3 +390,43 @@ def test_power_csv_alone() -> None:
     assert w["all"]["rows"] == 8 and w["gpus"]["0"]["power_w"]["mean"] == 803.5 and w["gpus"]["1"]["power_w"]["max"] == 905
     assert w["all"]["temperature_c"]["max"] == 41 and w["all"]["util_pct_mean"] == 99
     assert "power w: 8 rows" in buf.getvalue()
+
+
+ATOM_WINDOW = (Path(__file__).resolve().parent.parent / "serving" / "fixtures" / "gpu-admission" / "admission-windows"
+               / "atom-dep8-c256-r1-ref-up-measure")
+
+
+def test_own_kfd_placement_takes_the_ranks_and_lists_the_satellites_apart() -> None:
+    """r1-atom-optin: in an ATOM DEP8 measurement window drm-vram labels the 17 satellites (API servers, Mooncake
+    clients: 2 MiB on every GPU) as own and none of the 8 ranks; --own-kfd placement takes gpu_admission.py's
+    placement attribution of the window (window.json beside the samples): the 8 ranks, one a GPU, own, the
+    satellites listed apart."""
+    samples = ga.load_samples([str(ATOM_WINDOW / "samples.jsonl.gz")])
+    drm = ga.own_kfd_pids(samples)
+    ranks, satellites = ga.placement_own_kfd([str(ATOM_WINDOW / "samples.jsonl.gz")])
+    assert (len(ranks), len(satellites), ranks & satellites) == (8, 17, set())
+    assert drm == satellites  # the default labels the satellites, not a rank
+    per_gpu = {g for s in samples for pid, row in s["kfd"].items() if pid in ranks for g in row}
+    assert len(per_gpu) == 8
+    with tempfile.TemporaryDirectory() as d:
+        out = Path(d) / "placement.json"
+        span = f"{samples[0]['utc']},{samples[-1]['utc']}"
+        with redirect_stdout(io.StringIO()):
+            ga.main(["--samples", str(ATOM_WINDOW / "samples.jsonl.gz"), "--out-json", str(out), "--window",
+                     f"w={span}", "--margin", "0", "--own-kfd", "placement"])
+        res = json.loads(out.read_text())
+        assert res["own_kfd_mode"] == "placement" and set(res["own_kfd_pids"]) == ranks
+        assert set(res["own_kfd_satellites"]) == satellites and "placement" in res["own_kfd_rule"]
+        # a samples file without its window.json is refused
+        lone = Path(d) / "lone" / "samples.jsonl.gz"
+        lone.parent.mkdir()
+        lone.write_bytes((ATOM_WINDOW / "samples.jsonl.gz").read_bytes())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                ga.main(["--samples", str(lone), "--out-json", str(out), "--window", f"w={span}", "--own-kfd",
+                         "placement"])
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError("no window.json was accepted")
+        assert "no window.json" in err.getvalue()
