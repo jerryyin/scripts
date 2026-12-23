@@ -1701,3 +1701,165 @@ def test_shared_expert_preshuffle_mode_follows_the_tree(monkeypatch) -> None:
     assert petit_layer.shared_expert_preshuffle_mode() == "all"
     monkeypatch.setitem(sys.modules, "tokenspeed_kernel.ops.gemm", types.ModuleType("tokenspeed_kernel.ops.gemm"))
     assert petit_layer.shared_expert_preshuffle_mode() == "none"
+
+
+def test_row_dispatch_is_mains_per_row_hash(tmp_path) -> None:
+    """--replica-dispatch row: main's live replica column ((row + rank) x 2654435769 mod 2^32) mod copies, one column
+    for all of a row's routes (mega_moe_stage.py 194-195); replica_router needs no TokenSpeed function for it."""
+    torch = pytest.importorskip("torch")
+    rows = torch.arange(6)
+    for rank in (0, 3):
+        want = [(((r + rank) * 2654435769) % 2**32) % 3 for r in range(6)]
+        assert petit_layer.row_hash_columns(rows, rank, torch.tensor(3)).tolist() == want
+    # 10 slots for 8 experts over 2 ranks: expert 2 in slots 2 and 7, expert 5 in slots 4 and 5
+    row = torch.tensor([0, 1, 2, 3, 5, 5, 4, 2, 6, 7])
+    ids = torch.tensor([[2, 5], [5, 2], [2, 0], [5, 1], [2, 5], [1, 2]])
+    for rank in (0, 1):
+        slots = petit_layer.replica_router(row, 8, "row", 0, rank, 2, None)(ids)
+        assert torch.equal(row[slots], ids) and slots.dtype == torch.int64
+        for t in range(ids.shape[0]):
+            col = (((t + rank) * 2654435769) % 2**32) % 2
+            for k, e in enumerate(ids[t].tolist()):
+                if e in (2, 5):
+                    assert slots[t, k] == {2: (2, 7), 5: (4, 5)}[e][col]
+    # the shares of the columns over T rows; None is the even limit
+    shares = petit_layer.row_column_shares(4, 1, 2)
+    cols = [(((t + 1) * 2654435769) % 2**32) % 2 for t in range(4)]
+    assert shares.tolist() == [cols.count(0) / 4, cols.count(1) / 4]
+    assert petit_layer.row_column_shares(None, 0, 4).tolist() == [0.25] * 4
+
+
+def test_replica_balance_row_dispatch_splits_by_the_rows_hashed_columns(tmp_path, capsys) -> None:
+    """--replica-balance --replica-dispatch row: without --row-tokens each replica takes 1/copies (as hash); with T
+    rows a step a source's routes of an expert follow the shares of the columns its rows hash to, the replicas in
+    slot order."""
+    torch = pytest.importorskip("torch")
+    row = torch.tensor([0, 1, 2, 3, 5, 5, 4, 2, 6, 7])
+    torch.save({"physical_to_logical_map": torch.stack([row, row])}, tmp_path / "r.pt")
+    for rank, routes_of_2 in ((0, 100), (1, 20)):
+        count = torch.ones((2, 8), dtype=torch.int64)
+        count[:, 2] = routes_of_2
+        torch.save({"logical_count": count, "ep_rank": rank}, tmp_path / f"r-DP{rank}.expert-load.pt")
+    sources = [torch.load(tmp_path / f"r-DP{r}.expert-load.pt")["logical_count"][1] for r in (0, 1)]
+    hashed = petit_layer.replica_rank_loads(sources, row, 8, "hash", 1, 2, None)
+    by_row = petit_layer.replica_rank_loads(sources, row, 8, "row", 1, 2, None)
+    assert by_row[0] == pytest.approx(hashed[0]) and by_row[1] == pytest.approx(hashed[1])
+    routes, _ = petit_layer.replica_rank_loads(sources, row, 8, "row", 1, 2, None, row_tokens=1)
+    # one row a step: source r's routes of expert 2 all go to column ((0 + r) x K mod 2^32) mod 2
+    c0, c1 = ((0 * 2654435769) % 2**32) % 2, ((1 * 2654435769) % 2**32) % 2
+    want0 = 6 + 100 * (c0 == 0) + 20 * (c1 == 0) + (c0 == 0) + (c1 == 0)
+    assert routes[0] == pytest.approx(want0) and sum(routes) == pytest.approx(6 + 6 + 120 + 2)
+    out = tmp_path / "b.json"
+    assert petit_layer.main(["--replica-balance", "--counts", str(tmp_path), "--placement", str(tmp_path / "r.pt"),
+                             "--layers", "1", "--replica-dispatch", "row", "--replica-dispatch", "hash",
+                             "--json-out", str(out)]) == 0
+    got = json.loads(out.read_text())
+    assert got["layers"][0]["row"]["busiest_over_mean"] == pytest.approx(got["layers"][0]["hash"]["busiest_over_mean"])
+    assert got["row_tokens"] is None and "row: mean busiest/mean" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        petit_layer.main(["--replica-balance", "--counts", str(tmp_path), "--placement", str(tmp_path / "r.pt"),
+                          "--choice", "hash", "--row-tokens", "8"])
+
+
+def test_step_draw_row_choice_takes_each_rows_hashed_column() -> None:
+    """--stage-balance --replica-dispatch row: a drawn token's routes to a replicated expert take the column its row
+    in its source rank hashes to; with one replicated expert of every route, the slot rows follow the columns."""
+    torch = pytest.importorskip("torch")
+    phys2log = [0, 1, 0, 1]  # experts 0 and 1, each on both ranks (2 slots a rank)
+    weight = torch.tensor([1.0, 1.0])
+    gen = torch.Generator().manual_seed(0)
+    routes, hot = petit_layer.step_draw_loads(weight, phys2log, 2, 3, 2, 2, gen, "row")
+    # every token routes to both experts; its row t on source s takes column ((t + s) K mod 2^32) mod 2 for both
+    cols = [(((t + s) * 2654435769) % 2**32) % 2 for s in range(2) for t in range(3)]
+    assert routes == [2 * cols.count(0), 2 * cols.count(1)] and sum(routes) == 12
+    with pytest.raises(SystemExit):
+        petit_layer.stage_balance_main(["x.json", "--replica-dispatch", "random"])
+
+
+def _fake_tree(root, updater=True, plan=True, accessor=True):
+    """A TokenSpeed tree stand-in with the files switch_refusals reads; its expert_rebalance.py has a minimal
+    plan_slot_moves (contract of main's: unchanged, same-GPU copy, else a receive from the first holding rank)."""
+    moe = root / "python/tokenspeed/runtime/moe"
+    moe.mkdir(parents=True)
+    if updater:
+        (moe / "expert_location_updater.py").write_text("class ExpertLocationUpdater:\n    pass\n")
+    if plan:
+        (moe / "expert_rebalance.py").write_text('''
+from types import SimpleNamespace
+def plan_slot_moves(old_row, new_row, *, ep_rank, ep_rank_nodes, num_local):
+    old, new = [int(v) for v in old_row], [int(v) for v in new_row]
+    first, recv, send, local, free = ep_rank * num_local, [], [], [], []
+    for d in range(num_local):
+        e = new[first + d]
+        if old[first + d] == e:
+            continue
+        held = [s for s in range(num_local) if old[first + s] == e]
+        if held:
+            local.append((d, held[0]))
+        else:
+            recv.append((d, next(p for p, x in enumerate(old) if x == e) // num_local))
+    for p, e in enumerate(new):
+        r = p // num_local
+        if r != ep_rank and old[p] != e and e not in old[r * num_local:(r + 1) * num_local]:
+            src = next(q for q, x in enumerate(old) if x == e)
+            if src // num_local == ep_rank:
+                send.append((src - first, r))
+    return SimpleNamespace(recv=recv, send=send, local_copy=local, free_rider=free)
+''')
+    gluon = root / "tokenspeed-kernel/python/tokenspeed_kernel/ops/moe"
+    gluon.mkdir(parents=True)
+    (gluon / "gluon.py").write_text("def gluon_petit_slot_tensors(layer):\n    return ()\n" if accessor else "x = 1\n")
+    return root
+
+
+def test_switch_plan_diffs_two_placements_and_counts_the_moves_bytes(tmp_path, capsys) -> None:
+    """--switch-plan: per layer and rank the changed slots, and with --ts-src the tree's plan_slot_moves (loaded by
+    path) as receives, sends, same-GPU copies and their bytes."""
+    torch = pytest.importorskip("torch")
+    a = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]])
+    b = torch.tensor([[0, 1, 2, 3], [2, 1, 0, 3]])  # layer 1: experts 0 and 2 swap ranks
+    torch.save({"physical_to_logical_map": a}, tmp_path / "a.pt")
+    torch.save({"physical_to_logical_map": b}, tmp_path / "b.pt")
+    assert petit_layer.plan_switch_diff(a[1], b[1], 2) == {"slots_per_rank": 2, "changed_by_rank": [1, 1],
+                                                           "changed": 2}
+    with pytest.raises(ValueError):
+        petit_layer.plan_switch_diff(a[1], b[1], 3)
+    moves = types.SimpleNamespace(recv=[(0, 1)], send=[(0, 1)], local_copy=[(1, 0)], free_rider=[(1, 0)])
+    assert petit_layer.moves_bytes(moves, 10) == {"recv": 1, "send": 1, "local_copy": 1, "free_rider": 1,
+                                                  "changed": 3, "bytes_received": 10, "bytes_sent": 10,
+                                                  "bytes_local_written": 40}
+    tree = _fake_tree(tmp_path / "ts")
+    out = tmp_path / "s.json"
+    assert petit_layer.main(["--switch-plan", str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), "--ranks", "2",
+                             "--ts-src", str(tree), "--slot-bytes", "100", "--json-out", str(out)]) == 0
+    got = json.loads(out.read_text())
+    assert [r["changed"] for r in got["layers"]] == [0, 2]
+    assert got["layers"][1]["moves_by_rank"][0]["recv"] == 1 and got["layers"][1]["moves_by_rank"][0]["send"] == 1
+    assert got["summary"]["bytes_received_by_rank"] == [100, 100] and got["summary"]["max_bytes_received"] == 100
+    assert "2 slots change over 2 layers; the busiest rank receives 0.000 GB" in capsys.readouterr().out
+    assert petit_layer.main(["--switch-plan", str(tmp_path / "a.pt"), str(tmp_path / "b.pt"), "--ranks", "2"]) == 0
+
+
+def test_switch_to_refuses_a_tree_without_the_mover_or_the_slot_accessor(tmp_path) -> None:
+    """--switch-to: the arguments it needs, and a TokenSpeed tree lacking main's updater, its move plan or the Petit
+    slot accessor (Part 1's code, --slot-accessor) is refused at argument parsing, before any GPU work."""
+    full = _fake_tree(tmp_path / "full")
+    assert petit_layer.switch_refusals(full) == []
+    no_acc = _fake_tree(tmp_path / "noacc", accessor=False)
+    assert any("slot accessor tokenspeed_kernel.ops.moe.gluon:gluon_petit_slot_tensors" in m
+               for m in petit_layer.switch_refusals(no_acc))
+    assert len(petit_layer.switch_refusals(full, "tokenspeed_kernel.ops.moe.gluon:petit_slots")) == 1
+    bare = _fake_tree(tmp_path / "bare", updater=False, plan=False)
+    missing = petit_layer.switch_refusals(bare)
+    assert any("ExpertLocationUpdater" in m for m in missing) and any("plan_slot_moves" in m for m in missing)
+    assert petit_layer.switch_refusals(full, "nocolon") == ["--slot-accessor 'nocolon': expected MODULE:FUNCTION"]
+    base = ["--out", "o.json", "--profile", "dsv41_flash", "--tokens", "256", "--routing", "counts", "--counts",
+            str(tmp_path), "--count-layer", "3", "--placement", "a.pt", "--switch-to", "b.pt"]
+    a = petit_layer.parse_args(["--ts-src", str(full), *base, "--replica-dispatch", "row", "--mode", "graph"])
+    assert a.switch_to == "b.pt" and a.slot_accessor == petit_layer.SLOT_ACCESSOR
+    for bad in (["--ts-src", str(no_acc), *base, "--replica-dispatch", "row", "--mode", "graph"],
+                ["--ts-src", str(full), *base, "--mode", "graph"],
+                ["--ts-src", str(full), *base, "--replica-dispatch", "row"],
+                ["--ts-src", str(full), *base, "--replica-dispatch", "row", "--mode", "graph", "--stages"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(bad)

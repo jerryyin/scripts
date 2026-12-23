@@ -90,7 +90,20 @@ slots than the records' experts) needs a `--profile` with its slot count (the To
 by TokenSpeed's own choice in `--ts-src`: `--replica-dispatch hash` (default; `dispatch_topk_ids_hashed`,
 vLLM's per-route hash salted by the layer and the source rank, what Gluon Petit serves with redundant experts)
 or `static` (`compute_logical_to_rank_dispatch_physical_map`: a rank sends an expert's routes to its own
-replica, else the node's first); `routing_inputs` records the choice, slots and experts. Without a GPU, `--replica-balance --counts REC...
+replica, else the node's first) or `row` (TokenSpeed main's live per-row hash under `--enable-eplb`,
+`((row + rank) x 2654435769) mod 2^32 mod copies`, one column a token row, `mega_moe_stage.py` at `2e9b2d76`;
+`row_hash_columns`, no TokenSpeed function); `routing_inputs` records the choice, slots and experts.
+`--replica-balance --replica-dispatch row [--row-tokens T]` weighs the row hash (the shares of the columns T rows
+hash to; without T the even limit, as `hash`), and `--stage-balance --replica-dispatch row` draws it per token row.
+`--switch-to PLAN2` (with `--routing counts --placement PLAN --replica-dispatch row --mode graph`) times main's
+live rebalancing move on the layer: a layer built at PLAN behind the row dispatch over the placement's device
+tables is captured in one graph, its slots move to PLAN2 and back `--reps` times by main's `ExpertLocationUpdater`
+over the EP group (per rank: the apply's time, its P2P batch's, the rest, host time, slots and bytes), and each
+replay is checked bit for bit against a layer built at the target plan; it needs a TokenSpeed with the updater
+and the Petit slot accessor `--slot-accessor MODULE:FUNCTION` (default
+`tokenspeed_kernel.ops.moe.gluon:gluon_petit_slot_tensors`, Part 1's code) and refuses one without at argument
+parsing. `--switch-plan PLAN1 PLAN2 --ranks R [--ts-src TS]` is its CPU side: the slots that change per layer
+and rank and, with `--ts-src`, TokenSpeed's `plan_slot_moves` (loaded by path) as P2P and local slots and bytes. Without a GPU, `--replica-balance --counts REC...
 --placement PLAN [--count-kind K]` weighs a plan's expected destination-rank balance per layer under both
 choices, the records read one source rank each (TokenSpeed's functions from `--ts-src`'s roots on `PYTHONPATH`,
 under `board/no-gpu/no-gpu-run` and the cpu-tests stand-in). The records and the

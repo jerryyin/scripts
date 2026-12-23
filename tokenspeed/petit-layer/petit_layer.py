@@ -9,8 +9,9 @@ Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 The layer, its reference and its tolerance come from TokenSpeed's distributed test
 (tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py in --ts-src), imported by
 path, never copied. Every token count passes the test's check before it is timed. --candidates,
---stage2-tile, --post, --stages, --hops and --placement (a permutation, or redundant experts with
---replica-dispatch hash|static) are described in --help and in README.md.
+--stage2-tile, --post, --stages, --hops, --placement (a permutation, or redundant experts with
+--replica-dispatch hash|static|row) and --switch-to PLAN2 (main's live rebalancing move between two placements,
+timed and checked on the layer) are described in --help and in README.md.
 
 Analysis modes (no GPU):
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
@@ -32,11 +33,14 @@ Analysis modes (no GPU):
                  copy (TOKENSPEED_PETIT_PIPELINED_DISPATCH: always one a wave, an expert of 64 rows or more split
                  over its destination's producers at every P), its lists with rows and rows
   petit_layer.py --replica-balance --counts REC ... --placement PLAN [--count-kind K] [--layers L ...]
-                 [--choice hash|static] [--json-out F] [--mix-permuted A --mix-seed S]
+                 [--choice hash|static|row [--row-tokens T]] [--json-out F] [--mix-permuted A --mix-seed S]
                  a placement's expected destination-rank balance per layer under TokenSpeed's replica choices
                  (the hashed per-route choice and the static all-to-all map), records read one source rank each;
                  --mix-permuted weighs it on the records mixed with a seeded permutation of themselves (a load
                  drifted away from the recorded hot experts). --choice hash alone imports no TokenSpeed
+  petit_layer.py --switch-plan PLAN1 PLAN2 --ranks R [--layers L ...] [--slot-bytes B] [--ts-src TS] [--json-out F]
+                 the move between two placements per layer and rank: slots whose expert changes and, with --ts-src,
+                 TokenSpeed's plan_slot_moves (loaded by path, no TokenSpeed import) as P2P and local slots and bytes
   petit_layer.py --hop-table OUT.json [OUT.json ...]       the --hops chain per rank and max over ranks (us)
   petit_layer.py --hop-summary OUT.json [OUT.json ...]     max over ranks of every interval, one column per run
 
@@ -588,7 +592,19 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "hash salted by (--count-layer, rank), which Gluon Petit serves with redundant "
                          "experts; static = the static all-to-all map (compute_logical_to_rank_dispatch_"
                          "physical_map: a rank's routes of an expert all go to its own replica, else the "
-                         "node's first)")
+                         "node's first); row = main's live per-row hash under --enable-eplb (row_hash_columns: "
+                         "((row + rank) x 2654435769) mod 2^32 mod copies, one column a token row)")
+    ap.add_argument("--switch-to", default=None, metavar="PLAN2",
+                    help="time main's live rebalancing move on the layer (switch_run): capture the graph at "
+                         "--placement behind main's per-row dispatch over the placement's device tables, move the "
+                         "slots to PLAN2 and back --reps times with ExpertLocationUpdater over the EP group (each "
+                         "move's P2P, local copies and bytes, per rank), replaying after each and checking the "
+                         "output and the slot bytes against a layer built at the target plan, bit for bit. Needs "
+                         "--routing counts, --placement, --replica-dispatch row and --mode graph, and a TokenSpeed "
+                         "with the updater and --slot-accessor (refused otherwise, switch_refusals)")
+    ap.add_argument("--slot-accessor", default=SLOT_ACCESSOR, metavar="MODULE:FUNCTION",
+                    help=f"with --switch-to: TokenSpeed's function returning a Petit layer's slot tensors, the "
+                         f"mover's weights (default {SLOT_ACCESSOR})")
     ap.add_argument("--stage2-tile", choices=STAGE2_TILES, default="petit",
                     help="force stage 2's tile: n256 or n128 (needs a TokenSpeed whose "
                          "MegaMoESolutionAdapter.Kernels takes stage2_n128); petit keeps Petit's own")
@@ -678,6 +694,17 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--replica-dispatch needs a --placement (with redundant experts)")
     if a.count_kind != "all" and a.routing != "counts":
         ap.error("--count-kind needs --routing counts")
+    if a.switch_to is not None:
+        if a.placement is None or a.replica_dispatch != "row" or a.mode != "graph":
+            ap.error("--switch-to needs --routing counts, --placement, --replica-dispatch row (main's live dispatch, "
+                     "which reads the tables a rebalance rewrites) and --mode graph")
+        if a.stages or a.hops or a.shared_expert != "none" or a.post != "none" or a.candidates is not None:
+            ap.error("--switch-to times the move alone: not with --stages, --hops, --shared-expert, --post or "
+                     "--candidates")
+        if a.ts_src:
+            missing = switch_refusals(a.ts_src, a.slot_accessor)
+            if missing:
+                ap.error(f"--switch-to: TokenSpeed {a.ts_src} lacks " + "; ".join(missing))
     if a.marker_us is not None and (not a.stages or a.marker_us < 0):
         ap.error("--marker-us needs --stages and must be >= 0")
     if a.shared_expert != "none" and a.post != "none":
@@ -1084,7 +1111,31 @@ def placement_slots(path: str, layer: int, experts: int):
     return slots
 
 
-REPLICA_DISPATCHES = ("hash", "static")
+REPLICA_DISPATCHES = ("hash", "static", "row")
+# --replica-dispatch row: TokenSpeed main's live replica choice under --enable-eplb (2e9b2d76,
+# tokenspeed-kernel/python/tokenspeed_kernel/ops/moe/_deep_gemm/mega_moe_stage.py 194-195: row_hash =
+# ((token_row + source_rank) * 2654435769) as uint32, column = row_hash % copies, one column for all of a row's routes;
+# its test's reference, test_deep_gemm_mega_moe_stage.py 180, is the same arithmetic). The token row is the row's index
+# in the source rank's MoE input.
+ROW_HASH_MULTIPLIER = 2654435769
+
+
+def row_hash_columns(rows, rank: int, copies):
+    """main's per-row replica column: ((rows + rank) * 2654435769 mod 2^32) mod copies (int64 tensors, broadcast:
+    rows [T] or [T, 1] against copies [T, K] gives each route of a row its column; CPU or device)."""
+    hashed = ((rows.long() + rank) * ROW_HASH_MULTIPLIER) & 0xFFFFFFFF
+    return hashed % copies.long()
+
+
+def row_column_shares(tokens: int, rank: int, copies: int):
+    """[copies] float64: the share of rows 0..tokens-1 of source ``rank`` that main's per-row hash sends to each column
+    of an expert with ``copies`` replicas (rows uniform over the step's rows: each route of a row takes its row's
+    column). tokens None gives the limit 1/copies each (the hash is a bijection of 2^32)."""
+    import torch
+    if tokens is None:
+        return torch.full((copies,), 1.0 / copies, dtype=torch.float64)
+    cols = row_hash_columns(torch.arange(tokens), rank, torch.tensor(copies))
+    return torch.bincount(cols, minlength=copies).to(torch.float64) / tokens
 
 
 def placement_row(path: str, layer: int, slots: int):
@@ -1108,7 +1159,9 @@ def replica_router(row, experts: int, choice: str, layer: int, rank: int, ranks:
     placement_row) as TokenSpeed routes them on source ``rank``: ``ts_ops`` gives TokenSpeed's own functions
     (ts_replica_ops). hash: dispatch_topk_ids_hashed (its tensor-op form) with replica_hash_salt(layer, rank),
     one replica per route; static: compute_logical_to_rank_dispatch_physical_map's slot for this rank, one
-    replica per (rank, expert). A permutation's single replicas make both the slot holding the expert."""
+    replica per (rank, expert); row: main's live per-row hash (row_hash_columns, the row's index in the call), one
+    column per row, needing no TokenSpeed function (ts_ops may be None). A permutation's single replicas make every
+    choice the slot holding the expert."""
     import torch
     if choice not in REPLICA_DISPATCHES:
         raise ValueError(f"replica dispatch {choice!r}: one of {REPLICA_DISPATCHES}")
@@ -1117,6 +1170,14 @@ def replica_router(row, experts: int, choice: str, layer: int, rank: int, ranks:
     for e in range(experts):
         found = (row == e).nonzero().flatten()
         replicas[e, :found.numel()] = found.to(torch.int32)
+    if choice == "row":  # main's live per-row hash over the replica table (row_hash_columns); no TokenSpeed function
+        table, copies = replicas.to(torch.int64), count.to(torch.int64)
+
+        def per_row(ids):
+            ids = ids.to(torch.int64)
+            cols = row_hash_columns(torch.arange(ids.shape[0]).unsqueeze(1), rank, copies[ids])
+            return table[ids, cols]
+        return per_row
     if choice == "hash":
         tables = ts_ops["ExpertDispatch"](replicas.contiguous(), count.to(torch.int32))
         salt = ts_ops["replica_hash_salt"](layer, rank)
@@ -1270,8 +1331,10 @@ def predict_balance(fits, routes, hot) -> dict:
 def step_draw_loads(weight, phys2log, slots_per_rank, tokens_per_rank, ranks, top_k, gen, choice="route"):
     """One drawn step: tokens_per_rank x ranks tokens each take top_k distinct logical experts drawn with ``weight``
     (draw_counts); a route to a replicated expert takes a replica uniformly at random (choice "route", vLLM's hash and
-    TokenSpeed's per-route alternation alike) or its source rank's own replica, else one fixed by the source rank
-    (choice "source", TokenSpeed's static all-to-all dispatch). Per rank: routes and its busiest slot's rows."""
+    TokenSpeed's per-route alternation alike), its source rank's own replica, else one fixed by the source rank
+    (choice "source", TokenSpeed's static all-to-all dispatch), or the column main's live per-row hash gives the token's
+    row in its source rank (choice "row", row_hash_columns; every route of a row the same column). Per rank: routes and
+    its busiest slot's rows."""
     import torch
     reps = {}
     for slot, e in enumerate(phys2log):
@@ -1281,12 +1344,15 @@ def step_draw_loads(weight, phys2log, slots_per_rank, tokens_per_rank, ranks, to
     slot_rows = [0] * len(phys2log)
     flat, srcs = ids.flatten().tolist(), src.repeat_interleave(top_k).tolist()
     rnd = torch.rand(len(flat), generator=gen).tolist()
-    for e, s, u in zip(flat, srcs, rnd):
+    for pos, (e, s, u) in enumerate(zip(flat, srcs, rnd)):
         r = reps[e]
         if len(r) == 1:
             slot_rows[r[0]] += 1
         elif choice == "route":
             slot_rows[r[int(u * len(r))]] += 1
+        elif choice == "row":  # main's live per-row hash: the token's row in its source rank's input
+            t_row = (pos // top_k) % tokens_per_rank
+            slot_rows[r[(((t_row + s) * ROW_HASH_MULTIPLIER) & 0xFFFFFFFF) % len(r)]] += 1
         else:
             own = [x for x in r if x // slots_per_rank == s]
             slot_rows[own[0] if own else r[s % len(r)]] += 1
@@ -1424,19 +1490,34 @@ def push_chain_step(weight, slots, tokens: int, ranks: int, top_k: int, cases_pw
     return out
 
 
-def replica_rank_loads(source_counts, row, experts: int, choice: str, layer: int, ranks: int, ts_ops):
+def replica_rank_loads(source_counts, row, experts: int, choice: str, layer: int, ranks: int, ts_ops,
+                       row_tokens=None):
     """Expected routes of every destination rank and of its busiest slot for one layer of a placement row
     (phys2log, placement_row) when source rank r sends source_counts[r][e] routes of each logical expert e and
     TokenSpeed picks replicas by ``choice`` (replica_router): hash spreads each route uniformly over the expert's
     replicas, so in expectation each replica takes 1/count of every source's routes; static sends a source's routes
-    of an expert to its rank's slot of the static all-to-all map. Returns (routes per rank, busiest slot per rank)."""
+    of an expert to its rank's slot of the static all-to-all map; row (main's live per-row hash) gives a source's
+    routes of an expert to its replicas in the shares of the columns its rows hash to (row_column_shares over
+    row_tokens rows a step, the replicas in slot order as the replica table lists them; row_tokens None: the limit,
+    1/count each, the same as hash). Returns (routes per rank, busiest slot per rank)."""
     import torch
     per_slot = torch.zeros(row.numel(), dtype=torch.float64)
     count = torch.bincount(row, minlength=experts).to(torch.float64)
+    column = None
+    if choice == "row":  # each slot's column in its expert's replica row (slot order)
+        column = torch.zeros(row.numel(), dtype=torch.int64)
+        seen = {}
+        for j, e in enumerate(row.tolist()):
+            column[j] = seen.get(e, 0)
+            seen[e] = seen.get(e, 0) + 1
     for r in range(ranks):
         c = source_counts[r].to(torch.float64)
         if choice == "hash":
             per_slot += c[row] / count[row]
+        elif choice == "row":
+            shares = {n: row_column_shares(row_tokens, r, n) for n in sorted(set(count.long().tolist()))}
+            per_slot += c[row] * torch.stack([shares[int(count[e])][int(k)] for e, k in zip(row.tolist(),
+                                                                                            column.tolist())])
         else:
             slot = replica_router(row, experts, "static", layer, r, ranks, ts_ops)(torch.arange(experts))
             per_slot.index_add_(0, slot, c)
@@ -1475,8 +1556,13 @@ def replica_balance_main(argv) -> int:
     ap.add_argument("--count-kind", choices=COUNT_KINDS, default="all")
     ap.add_argument("--placement", required=True, help="a plan (physical_to_logical_map [layers, slots])")
     ap.add_argument("--layers", type=int, nargs="+", default=None, help="the layers (default: all)")
-    ap.add_argument("--choice", choices=REPLICA_DISPATCHES, action="append", default=None,
-                    help="replica choices to weigh (repeatable; default both)")
+    ap.add_argument("--choice", "--replica-dispatch", dest="choice", choices=REPLICA_DISPATCHES, action="append",
+                    default=None, help="replica choices to weigh (repeatable; default hash and static): hash (the "
+                    "per-route hash), static (the static all-to-all map), row (main's live per-row hash, "
+                    "row_column_shares)")
+    ap.add_argument("--row-tokens", type=int, default=None, metavar="T",
+                    help="with row: rows a source rank feeds a step, whose hashed columns split each expert's routes "
+                    "(default: the limit of many rows, an even split)")
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--mix-permuted", type=float, default=0.0, metavar="A",
                     help="weigh the placement on the records' routes mixed with a seeded per-layer permutation of "
@@ -1491,7 +1577,9 @@ def replica_balance_main(argv) -> int:
     p2l = torch.load(a.placement, weights_only=True)["physical_to_logical_map"].to(torch.int64)
     if p2l.shape[1] % ranks:
         raise SystemExit(f"{a.placement}: {p2l.shape[1]} slots do not divide over the records' {ranks} source ranks")
-    choices = a.choice or list(REPLICA_DISPATCHES)
+    choices = a.choice or ["hash", "static"]
+    if a.row_tokens is not None and (a.row_tokens < 1 or "row" not in choices):
+        ap.error("--row-tokens T: a positive row count, with --replica-dispatch row")
     ts_ops = ts_replica_ops() if "static" in choices else None
     layers = a.layers if a.layers is not None else list(range(p2l.shape[0]))
     out = []
@@ -1504,7 +1592,8 @@ def replica_balance_main(argv) -> int:
         rec = {"layer": layer, "replicated_experts": int((reps > 1).sum()), "max_replicas": int(reps.max())}
         cells = [str(layer), str(rec["replicated_experts"]), str(rec["max_replicas"])]
         for c in choices:
-            routes, hot = replica_rank_loads([src[layer] for src in sources], row, experts, c, layer, ranks, ts_ops)
+            routes, hot = replica_rank_loads([src[layer] for src in sources], row, experts, c, layer, ranks, ts_ops,
+                                             a.row_tokens)
             mean = sum(routes) / ranks
             busiest = max(range(ranks), key=lambda k: routes[k])
             rec[c] = {"routes": routes, "hot_slot": hot, "busiest_over_mean": routes[busiest] / mean,
@@ -1521,10 +1610,310 @@ def replica_balance_main(argv) -> int:
               f"mean hot slot/mean {v['mean_hot_slot_over_mean']:.4f} over {len(out)} layers")
     if a.json_out:
         Path(a.json_out).write_text(json.dumps({"placement": a.placement, "count_kind": a.count_kind,
+                                                **({"row_tokens": a.row_tokens} if "row" in choices else {}),
                                                 "mix_permuted": a.mix_permuted, "mix_seed": a.mix_seed,
                                                 "records": [str(f) for f in files], "layers": out,
                                                 "summary": summary}, indent=1) + "\n")
     return 0
+
+
+# --switch-to PLAN2: main's live rebalancing mover (2e9b2d76) on the Petit layer. ExpertLocationUpdater
+# (python/tokenspeed/runtime/moe/expert_location_updater.py) moves whole slots of the tensors a model hands it
+# (routed_experts_weights_of_layer); under Gluon Petit those are the backend's repacked slot tensors
+# (_moe_backend_state.(w13_weight, w13_scale, w2_weight, w2_scale)), which main does not hand over (Petit deletes the
+# module parameters main's DeepSeek V4.1 returns; dsv41-mi355-dep8-rebuild-on-main r1-eplb section 5b step 2). The
+# accessor that returns them is TokenSpeed's, named by --slot-accessor MODULE:FUNCTION (FUNCTION(layer) -> the slot
+# tensors, each [local slots, ...]); a tree without it, or without the updater and plan_slot_moves, is refused.
+SLOT_ACCESSOR = "tokenspeed_kernel.ops.moe.gluon:gluon_petit_slot_tensors"
+UPDATER_REL = "python/tokenspeed/runtime/moe/expert_location_updater.py"
+REBALANCE_REL = "python/tokenspeed/runtime/moe/expert_rebalance.py"
+TS_PYTHON_ROOTS = ("python", "tokenspeed-kernel/python", "tokenspeed-kernel-amd/python")
+# Gluon Petit's DeepSeek V4.1 Flash slot: w13 13,107,200 + w13 scale 819,200 + w2 6,553,600 + w2 scale 409,600 bytes
+# (r1-eplb section 2); --switch-to measures the slot tensors' own bytes instead.
+PETIT_DSV41_SLOT_BYTES = 20889600
+
+
+def switch_refusals(ts_src, accessor: str = SLOT_ACCESSOR) -> list[str]:
+    """What a TokenSpeed tree lacks for --switch-to, read from its source (no import): main's updater class, its move
+    plan, and the slot accessor MODULE:FUNCTION (a def of FUNCTION in MODULE's file under one of the tree's Python
+    roots). Empty when it has everything."""
+    ts_src = Path(ts_src)
+    missing = []
+    for rel, needle in ((UPDATER_REL, "class ExpertLocationUpdater"), (REBALANCE_REL, "def plan_slot_moves(")):
+        path = ts_src / rel
+        if not path.is_file() or needle not in path.read_text(errors="replace"):
+            missing.append(f"{needle.split()[1].rstrip('(')} ({rel}: main's live rebalancing, 9304cff1 and later)")
+    module, _, function = accessor.partition(":")
+    if not module or not function:
+        missing.append(f"--slot-accessor {accessor!r}: expected MODULE:FUNCTION")
+        return missing
+    rel = module.replace(".", "/")
+    files = [ts_src / root / f"{rel}.py" for root in TS_PYTHON_ROOTS] + \
+        [ts_src / root / rel / "__init__.py" for root in TS_PYTHON_ROOTS]
+    if not any(f.is_file() and re.search(rf"^\s*def {re.escape(function)}\(", f.read_text(errors="replace"), re.M)
+               for f in files):
+        missing.append(f"the slot accessor {accessor} (FUNCTION(layer) -> Gluon Petit's slot tensors, the mover's "
+                       "weights_of_layer under Petit: r1-eplb section 5b step 2, Part 1's TokenSpeed code)")
+    return missing
+
+
+def load_plan_slot_moves(ts_src):
+    """TokenSpeed's plan_slot_moves, loaded from REBALANCE_REL by path (the file imports torch alone, so the
+    TokenSpeed package and its GPU runtime are not imported)."""
+    path = Path(ts_src) / REBALANCE_REL
+    spec = importlib.util.spec_from_file_location("ts_expert_rebalance", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look the module up
+    spec.loader.exec_module(module)
+    return module.plan_slot_moves
+
+
+def plan_switch_diff(row_a, row_b, ranks: int) -> dict:
+    """One layer's plan change: per rank the slots whose logical expert differs between the two rows (each
+    [slots], contiguous slots a rank), their sum and the slots a rank."""
+    a, b = [int(x) for x in row_a], [int(x) for x in row_b]
+    if len(a) != len(b) or len(a) % ranks:
+        raise ValueError(f"plans of {len(a)} and {len(b)} slots do not both divide over {ranks} ranks")
+    per = len(a) // ranks
+    changed = [sum(1 for j in range(r * per, (r + 1) * per) if a[j] != b[j]) for r in range(ranks)]
+    return {"slots_per_rank": per, "changed_by_rank": changed, "changed": sum(changed)}
+
+
+def moves_bytes(moves, slot_bytes: int) -> dict:
+    """One rank's SlotMoves (recv, send, local_copy, free_rider) as counts and bytes: P2P received into staging and
+    sent, and the bytes its local copies write (a same-GPU move live -> staging -> live: twice; a received slot
+    staging -> live; a free-rider live -> live)."""
+    recv, send, local, free = (len(moves.recv), len(moves.send), len(moves.local_copy), len(moves.free_rider))
+    return {"recv": recv, "send": send, "local_copy": local, "free_rider": free, "changed": recv + local + free,
+            "bytes_received": recv * slot_bytes, "bytes_sent": send * slot_bytes,
+            "bytes_local_written": (2 * local + recv + free) * slot_bytes}
+
+
+def switch_plan_main(argv) -> int:
+    ap = argparse.ArgumentParser(prog="petit_layer.py --switch-plan", description=(
+        "The move between two placements per layer and rank, no GPU: the slots whose expert changes "
+        "(plan_switch_diff) and, with --ts-src, TokenSpeed's own move plan (plan_slot_moves, loaded by path) as P2P "
+        "and local slots and bytes (moves_bytes): what one live rebalance from PLAN1 to PLAN2 moves."))
+    ap.add_argument("plan1")
+    ap.add_argument("plan2")
+    ap.add_argument("--ranks", type=int, required=True, help="EP ranks the slots are spread over")
+    ap.add_argument("--layers", type=int, nargs="+", default=None, help="the layers (default: all)")
+    ap.add_argument("--slot-bytes", type=int, default=PETIT_DSV41_SLOT_BYTES,
+                    help=f"bytes of one slot (default {PETIT_DSV41_SLOT_BYTES}, Gluon Petit's DeepSeek V4.1 Flash)")
+    ap.add_argument("--ts-src", default=None, help="TokenSpeed tree whose plan_slot_moves plans the moves")
+    ap.add_argument("--json-out", default=None)
+    a = ap.parse_args(argv)
+    import torch
+    maps = [torch.load(p, weights_only=True)["physical_to_logical_map"].to(torch.int64) for p in (a.plan1, a.plan2)]
+    if maps[0].shape != maps[1].shape:
+        raise SystemExit(f"plans of shape {tuple(maps[0].shape)} and {tuple(maps[1].shape)}: one slot count only")
+    if a.ranks < 1 or maps[0].shape[1] % a.ranks:
+        ap.error(f"--ranks {a.ranks} does not divide {maps[0].shape[1]} slots")
+    plan = load_plan_slot_moves(a.ts_src) if a.ts_src else None
+    layers = a.layers if a.layers is not None else list(range(maps[0].shape[0]))
+    out = []
+    cols = ["layer", "changed slots", "busiest rank's changed"] + (
+        ["max recv", "max send", "max local", "max free-riders", "max received GB"] if plan else [])
+    print("| " + " | ".join(cols) + " |\n|" + "---|" * len(cols))
+    for layer in layers:
+        d = plan_switch_diff(maps[0][layer], maps[1][layer], a.ranks)
+        rec = {"layer": layer, **d}
+        cells = [str(layer), str(d["changed"]), str(max(d["changed_by_rank"]))]
+        if plan:
+            per = [moves_bytes(plan(maps[0][layer], maps[1][layer], ep_rank=r, ep_rank_nodes=(0,) * a.ranks,
+                                    num_local=d["slots_per_rank"]), a.slot_bytes) for r in range(a.ranks)]
+            rec["moves_by_rank"] = per
+            cells += [str(max(m[k] for m in per)) for k in ("recv", "send", "local_copy", "free_rider")]
+            cells.append("%.3f" % (max(m["bytes_received"] for m in per) / 1e9))
+        out.append(rec)
+        print("| " + " | ".join(cells) + " |")
+    summary = {"changed": sum(r["changed"] for r in out), "layers": len(out)}
+    if plan:
+        by_rank = [sum(r["moves_by_rank"][k]["bytes_received"] for r in out) for k in range(a.ranks)]
+        summary.update(bytes_received_by_rank=by_rank, max_bytes_received=max(by_rank),
+                       bytes_local_written_by_rank=[sum(r["moves_by_rank"][k]["bytes_local_written"] for r in out)
+                                                    for k in range(a.ranks)])
+    print(f"\n{summary['changed']} slots change over {summary['layers']} layers"
+          + (f"; the busiest rank receives {summary['max_bytes_received'] / 1e9:.3f} GB" if plan else ""))
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps({"plans": [a.plan1, a.plan2], "ranks": a.ranks,
+                                                "slot_bytes": a.slot_bytes, "layers": out, "summary": summary},
+                                               indent=1) + "\n")
+    return 0
+
+
+def resolve_accessor(accessor: str):
+    """The slot accessor function MODULE:FUNCTION from the TokenSpeed on sys.path."""
+    module, _, function = accessor.partition(":")
+    return getattr(importlib.import_module(module), function)
+
+
+def plan_profile(mod, profile, logical: int):
+    """The test profile of a plan's logical experts: the timed profile itself for a permutation, else the profile of
+    the same geometry with ``logical`` experts (dsv41_flash for a replicated dsv41_flash_r32)."""
+    if logical == profile.experts:
+        return profile
+    for p in mod._PROFILES.values():
+        if (p.experts, p.top_k, p.hidden, p.logical_intermediate, p.compute_intermediate) == (
+                logical, profile.top_k, profile.hidden, profile.logical_intermediate, profile.compute_intermediate):
+            return p
+    raise SystemExit(f"--switch-to: no test profile of {logical} experts with {profile.name}'s geometry")
+
+
+def plan_layer(mod, profile, plan, row, rank: int, ws: int, device):
+    """A test layer whose slot j holds the test's weights of logical expert row[j] (the test's _weights of the
+    logical profile, computed for the rank that owns that expert under the trivial placement), processed by
+    kernel_moe_process_weights: the layer a plan's placement serves."""
+    import torch
+    logical = int(row.max()) + 1
+    lp = plan_profile(mod, profile, logical)
+    layer = mod._TestMoeLayer(profile, ws, device)
+    local, lepr = profile.experts // ws, logical // ws
+    names = [n for n in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale", "w13_weight_bias",
+                         "w2_weight_bias") if getattr(layer, n, None) is not None]
+    sources = {}
+    with torch.no_grad():
+        for j in range(local):
+            e = int(row[rank * local + j])
+            if e // lepr not in sources:
+                tmp = mod._TestMoeLayer(lp, ws, device)
+                mod._weights(tmp, lp, e // lepr, ws)
+                sources[e // lepr] = tmp
+            for n in names:
+                getattr(layer, n).data[j].copy_(getattr(sources[e // lepr], n).data[e % lepr])
+    del sources
+    mod.kernel_moe_process_weights(plan, layer)
+    return layer
+
+
+class P2PTimer:
+    """Events around the P2P batch of ExpertLocationUpdater._move_weights: wraps torch.distributed.batch_isend_irecv
+    while active, recording an event before the batch and one after its last work's wait() on the current stream."""
+
+    def __init__(self, dist):
+        self.dist, self.pairs = dist, []
+
+    def __enter__(self):
+        import torch
+        self.orig = self.dist.batch_isend_irecv
+        timer = self
+
+        def batch(ops):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            works = timer.orig(ops)
+            timer.pairs.append((start, end))
+
+            class Timed:
+                def __init__(self, work, last):
+                    self.work, self.last = work, last
+
+                def wait(self):
+                    out = self.work.wait()
+                    if self.last:
+                        end.record()
+                    return out
+            return [Timed(w, i == len(works) - 1) for i, w in enumerate(works)]
+        self.dist.batch_isend_irecv = batch
+        return self
+
+    def __exit__(self, *exc):
+        self.dist.batch_isend_irecv = self.orig
+        return False
+
+    def ms(self):
+        return sum(s.elapsed_time(e) for s, e in self.pairs)
+
+
+def switch_run(a, mod, profile, plan, rank: int, ws: int, device, ts_src) -> dict:
+    """--switch-to: per rank, a layer built at --placement (plan_layer) behind main's live dispatch (the per-row hash
+    over the placement's device replica table, row_hash_columns) captured in one graph; then --reps moves between
+    the two plans (A->B, B->A, ...) of that layer's slots by ExpertLocationUpdater over the EP group (plan_slot_moves, every rank's slot
+    tensors from --slot-accessor), each timed (the apply's events, its P2P batch's events (P2PTimer), the rest local
+    copies and the table switch, and host time) and followed by a replay checked bit for bit against a layer built
+    at the target plan (eager) and by the slot tensors' bytes against that layer's. Returns this rank's record."""
+    import torch
+    import torch.distributed as dist
+    from tokenspeed.runtime.moe import expert_location_updater as elu
+    from tokenspeed.runtime.moe.expert_location import ExpertLocationMetadata
+    from tokenspeed.runtime.moe.expert_rebalance import plan_slot_moves
+    accessor = resolve_accessor(a.slot_accessor)
+    rows = {}
+    for name, path in (("A", a.placement), ("B", a.switch_to)):
+        rows[name], logical = placement_row(path, a.count_layer, profile.experts)
+    if int(rows["B"].max()) + 1 != logical:
+        raise SystemExit("--switch-to: the two plans place different expert counts")
+    live = plan_layer(mod, profile, plan, rows["A"], rank, ws, device)  # the layer whose slots move
+    refs = {k: plan_layer(mod, profile, plan, rows[k], rank, ws, device) for k in rows}  # built at each plan
+    tensors = tuple(accessor(live))
+    slot_bytes = sum(t[0].numel() * t.element_size() for t in tensors)
+    nodes = (0,) * ws
+    placement = ExpertLocationMetadata.from_physical_to_logical_map(
+        rows["A"].view(1, -1).to(device), logical, ep_size=ws, ep_rank=rank, ep_rank_nodes=nodes)
+    updater = elu.ExpertLocationUpdater(placement, {0: tensors}, process_group=dist.group.WORLD,
+                                        peer_ranks=list(range(ws)), ep_rank=rank, all_to_all_ep=True,
+                                        num_groups=None, num_nodes=1)
+    updater.prewarm()
+    count = a.tokens[0]
+    counts = [count] * ws
+    x = torch.empty((count, profile.hidden), device=device, dtype=torch.bfloat16)
+    ids, weights = mod._routing(count, rank, profile, ws, device)
+    refresh, run = mod._closures(x, ids, weights, profile, rank, ws, device, count, counts, plan, live)
+    refresh(0)
+    gen = torch.Generator(device="cpu").manual_seed(a.seed * 1009 + rank)
+    recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, logical)
+    logical_ids = draw_counts(recorded, None, count, profile.top_k, gen).to(device)
+    row_index = torch.arange(count, device=device).unsqueeze(1)
+    table = placement.logical_to_all_physical_map[0]  # views the switch rewrites in place
+    valid = placement.logical_to_all_physical_map_num_valid[0]
+
+    def dispatch_and_run():
+        cols = row_hash_columns(row_index, rank, valid[logical_ids].long())
+        ids.copy_(table[logical_ids, cols].to(ids.dtype))
+        return run()
+
+    dispatch_and_run()
+    torch.cuda.synchronize()
+    dist.barrier()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = dispatch_and_run()
+
+    def reference(name):
+        ref_ids = replica_router(rows[name], logical, "row", a.count_layer, rank, ws, None)(logical_ids.cpu())
+        ids_b = ref_ids.to(ids.dtype).to(device)
+        return mod._closures(x, ids_b, weights, profile, rank, ws, device, count, counts, plan, refs[name])[1]()
+
+    graph.replay()
+    torch.cuda.synchronize()
+    before = {"replay_equals_plan": bool(torch.equal(captured, reference("A")))}
+    reps, current = [], "A"
+    for i in range(a.reps):
+        target = "B" if current == "A" else "A"
+        moves = plan_slot_moves(rows[current], rows[target], ep_rank=rank, ep_rank_nodes=nodes,
+                                num_local=profile.experts // ws)
+        torch.cuda.synchronize()
+        dist.barrier()
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        with P2PTimer(elu.dist) as p2p:
+            t0 = time.perf_counter()
+            start.record()
+            updater.apply([0], rows[target].view(1, -1).clone(), {0: moves})
+            end.record()
+            torch.cuda.synchronize()
+            host_ms = (time.perf_counter() - t0) * 1e3
+        apply_ms, p2p_ms = start.elapsed_time(end), p2p.ms()
+        graph.replay()
+        torch.cuda.synchronize()
+        reps.append({"rep": i, "from": current, "to": target, **moves_bytes(moves, slot_bytes), "apply_ms": apply_ms,
+                     "p2p_ms": p2p_ms, "local_ms": apply_ms - p2p_ms, "host_ms": host_ms,
+                     "replay_equals_target": bool(torch.equal(captured, reference(target))),
+                     "slots_equal_target": all(bool(torch.equal(t, u)) for t, u in
+                                               zip(accessor(live), accessor(refs[target])))})
+        current = target
+        dist.barrier()
+    return {"rank": rank, "slot_bytes": slot_bytes, "before": before, "reps": reps,
+            "plan_diff": plan_switch_diff(rows["A"], rows["B"], ws)}
 
 
 def push_chain_main(argv) -> int:
@@ -1591,7 +1980,10 @@ def stage_balance_main(argv) -> int:
                          "replicas:N (TokenSpeed vector_lpt over the records' decode and prefill counts, 384 + N slots)")
     ap.add_argument("--predict-tokens", type=int, help="rows a rank of the predicted steps (required with --predict)")
     ap.add_argument("--predict-steps", type=int, default=0, help="drawn steps a layer (0: expected loads only)")
-    ap.add_argument("--replica-choice", default="route", choices=("route", "source"))
+    ap.add_argument("--replica-choice", "--replica-dispatch", dest="replica_choice", default="route",
+                    choices=("route", "source", "row"),
+                    help="a drawn route's replica: route (uniform per route: the per-route hash), source (the static "
+                         "all-to-all map) or row (main's live per-row hash of the token's row)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--ts-src", default=os.environ.get("TS_SRC"), help="TokenSpeed tree for replicas:N")
     ap.add_argument("--json-out", help="the runs, fits and predictions as JSON")
@@ -1869,6 +2261,8 @@ def main(argv=None) -> int:
         return push_chain_main(argv[1:])
     if argv and argv[0] == "--replica-balance":  # petit_layer.py --replica-balance --counts REC ... --placement P
         return replica_balance_main(argv[1:])
+    if argv and argv[0] == "--switch-plan":  # petit_layer.py --switch-plan PLAN1 PLAN2 --ranks R [--ts-src TS]
+        return switch_plan_main(argv[1:])
     if argv and argv[0] == "--stage-table":  # petit_layer.py --stage-table OUT.json [OUT.json ...]
         for path in argv[1:]:
             record = json.loads(Path(path).read_text())
@@ -1932,6 +2326,29 @@ def main(argv=None) -> int:
     layer = mod._TestMoeLayer(profile, ws, device)
     mod._weights(layer, profile, rank, ws)
     plan = apply_capacity(mod._make_plan(profile, ws), a.capacity)
+    if a.switch_to is not None:  # main's live rebalancing move on the layer, its own record (switch_run)
+        mine = switch_run(a, mod, profile, plan, rank, ws, device, ts_src)
+        gathered = [None] * ws
+        dist.all_gather_object(gathered, mine)
+        all_pass = all(g["before"]["replay_equals_plan"] for g in gathered) and all(
+            r["replay_equals_target"] and r["slots_equal_target"] for g in gathered for r in g["reps"])
+        if rank == 0:
+            reps = [{"rep": i, "from": gathered[0]["reps"][i]["from"], "to": gathered[0]["reps"][i]["to"],
+                     **{f"max_{k}": max(g["reps"][i][k] for g in gathered)
+                        for k in ("apply_ms", "p2p_ms", "local_ms", "host_ms", "bytes_received", "bytes_sent",
+                                  "bytes_local_written")}} for i in range(a.reps)]
+            record = {"mode": "switch", "args": vars(a), "profile": {"name": profile.name, "experts": profile.experts},
+                      "world_size": ws, "all_pass": all_pass,
+                      "plans": {p: dist_timing.file_sha256(p) for p in (a.placement, a.switch_to)},
+                      "counts": {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)},
+                      "tokenspeed": {"src": str(ts_src), **dist_timing.git_head(ts_src), "test": test_info},
+                      "max_over_ranks": reps, "per_rank": gathered, "gpus": gpus_before,
+                      "seconds": time.time() - t_start}
+            Path(a.out).write_text(json.dumps(record, indent=1, default=str))
+        dist.barrier()
+        if a.traced_exit:
+            traced_exit(0 if all_pass else 1)
+        os._exit(0 if all_pass else 1)
     mod.kernel_moe_process_weights(plan, layer)
     state_capacity = petit_state_capacity(layer, plan, device)
     if a.capacity != PETIT_MAX_TOKENS_PER_RANK and state_capacity != a.capacity:
@@ -2058,7 +2475,7 @@ def main(argv=None) -> int:
                 slots = placement_slots(a.placement, a.count_layer, profile.experts)
             else:  # redundant experts: each drawn route takes a replica as TokenSpeed serves it
                 to_slots = replica_router(row, logical, a.replica_dispatch, a.count_layer, rank, ws,
-                                          ts_replica_ops())
+                                          None if a.replica_dispatch == "row" else ts_replica_ops())
                 routing_inputs["replica_dispatch"] = a.replica_dispatch
                 routing_inputs["slots"] = profile.experts
                 routing_inputs["experts"] = logical
