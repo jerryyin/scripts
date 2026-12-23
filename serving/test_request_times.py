@@ -3,6 +3,7 @@
 Run: cd serving && python3 -m pytest -q -p no:cacheprovider test_request_times.py
 """
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -332,3 +333,47 @@ def test_decoding_in_flight_json_only() -> None:
     dec = sum((r["metrics"]["request_latency"]["value"] - r["metrics"]["time_to_first_token"]["value"]) / 1e3
               for r in keep if (r["metrics"].get("time_to_first_token") or {}).get("value") is not None)
     assert abs(d["mean"] - dec / span) < 1e-9 and d["requests"] > 0 and d["before_first_token_mean"] > 0
+
+
+def test_throughput_split_factors_multiply_to_the_ratio(tmp_path) -> None:
+    """--throughput-split A,B=SPLIT (THROUGHPUT_SPLIT_RULE): B is the fixture with every request 1.5 x longer after its
+    first token; the factors' logarithms add up to ln(B / A) on the client basis, the cycle's TTFT and pause factors
+    are 1 apart from the span's effect on busy sessions, and the decode parts (the split's terms x B's decode tokens, the
+    split's pooled ITL against the requests', decode tokens a request, the rest) add up to the decode difference."""
+    recs = [json.loads(line) for line in F.read_text().splitlines()]
+    slow = []
+    for r in recs:
+        r = json.loads(json.dumps(r))
+        m = r["metrics"]
+        if (m.get("request_latency") or {}).get("value") is not None and (m.get("time_to_first_token") or {}).get("value") is not None:
+            dec = m["request_latency"]["value"] - m["time_to_first_token"]["value"]
+            m["request_latency"]["value"] += 0.5 * dec
+            r["metadata"]["request_end_ns"] += int(0.5 * dec * 1e6)
+        slow.append(r)
+    pb = tmp_path / "b.jsonl"
+    pb.write_text("".join(json.dumps(r) + "\n" for r in slow))
+    split = {"chunk_split": {"ref": "A", "terms": [{"term": "short_gap_length", "ms_per_token": 1.0},
+                                                   {"term": "long_gap_length", "ms_per_token": 0.5}]}}
+    sp = tmp_path / "split.json"
+    sp.write_text(json.dumps(split))
+    out = json.loads(subprocess.run(TOOL + ["--json", "-", "--throughput-split", f"A,B={sp}", f"A={F}", f"B={pb}"],
+                                    capture_output=True, text=True, check=True).stdout)
+    a, b = out["inputs"]
+    ts = out["throughput_splits"][0]
+    tpr = lambda r: r["throughput_terms"]["input_tokens_mean"] + r["throughput_terms"]["output_tokens_mean"]  # noqa: E731
+    ratio = b["requests_per_s"] * tpr(b) / (a["requests_per_s"] * tpr(a))
+    assert ts["basis"] == "client" and abs(ts["ratio"] - ratio) < 1e-12
+    assert abs(ts["sum_ln"] - math.log(ratio)) < 1e-9
+    f = {x["factor"]: x for x in ts["factors"]}
+    assert abs(f["cycle: ttft"]["ln"]) < 1e-12 and abs(f["tokens a request: prompt"]["ln"]) < 1e-12
+    d = ts["decode"]
+    assert abs(d["sum_s"] - d["delta_s"]) < 1e-9 and d["delta_s"] > 0
+    parts = {p["part"]: p for p in d["parts"]}
+    nb = d["decode_tokens_per_request"][1]
+    assert abs(parts["short_gap_length"]["s"] - 1.0 * nb / 1e3) < 1e-12
+    assert abs(sum(p["ln"] for p in d["parts"]) - f["cycle: decode"]["ln"]) < 1e-9
+    txt = subprocess.run(TOOL + ["--throughput-split", "A,B", f"A={F}", f"B={pb}"], capture_output=True, text=True,
+                         check=True).stdout
+    assert "== throughput split (THROUGHPUT_SPLIT_RULE, client basis): B / A" in txt
+    bad = subprocess.run(TOOL + ["--throughput-split", "A,C", f"A={F}", f"B={pb}"], capture_output=True, text=True)
+    assert bad.returncode == 2

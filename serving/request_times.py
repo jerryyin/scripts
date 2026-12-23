@@ -3,7 +3,8 @@
 by answer length, with the session rule (requests per second from request time and the client's pauses).
 
   request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [--group A,B[,C...]]...
-                   [--effect A1,A2[,...]:B1[,B2,...]]... [--window [LABEL=]START,END]...
+                   [--effect A1,A2[,...]:B1[,B2,...]]... [--throughput-split A,B[=SPLIT_JSON]]...
+                   [--window [LABEL=]START,END]...
                    [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
@@ -54,6 +55,11 @@ standard error of the difference s_p sqrt(1/nA + 1/nB) (one B: s_p sqrt(1/nA + 1
 errors (t) and the degrees of freedom; and for pooled decode ms per token the relative one-hour spread
 s = s_p / mean(A) with the hours per side that resolve each d of --resolve, (s/d)^2 and 8 (s/d)^2 (SPREAD_RULE's
 convention). --json carries them as "effects".
+
+--throughput-split A,B[=SPLIT_JSON] (repeatable) prints B's total tok/s/GPU over A's as factors whose logarithms add
+up to the ratio's: busy sessions, the cycle's TTFT, decode and pause, tokens a request (prompt, output) and the
+aggregate against the client (THROUGHPUT_SPLIT_RULE); SPLIT_JSON, B's itl-budget chunk_split against A, splits the
+decode factor by the ITL split's terms. --json carries "throughput_splits" and each input's "throughput_terms".
 
 --window [LABEL=]START,END (UTC, ISO 8601 with or without a Z, e.g. a probe window line of a point's windows-*.txt;
 repeatable: LABEL= for one input, without it for every input that has none of its own) keeps an input's profiling
@@ -174,6 +180,17 @@ def summarize(label, rows, out=print):
     rec["requests_per_s"] = len(rows) / span
     rec["session_rule"] = {"rule": SESSION_RULE, "busy_sessions": busy, "pause_per_request_s": pause,
                            "cycle_s": st.mean(lat) + pause}
+    # --json only: what THROUGHPUT_SPLIT_RULE reads (every term over all rows, so they add up exactly)
+    n = len(rows)
+    isl = [r["isl"] for r in rows if r["isl"] is not None]
+    dec_rows = [r for r in rows if r["osl"] and r["osl"] > 1 and r["ttft"] is not None]
+    rec["throughput_terms"] = {
+        "input_tokens_mean": sum(isl) / n, "output_tokens_mean": sum(r["osl"] or 0 for r in rows) / n,
+        "rows_with_isl": len(isl), "ttft_part_s": sum((r["ttft"] or 0.0) for r in rows) / 1e3 / n,
+        "decode_part_s": st.mean(lat) - sum((r["ttft"] or 0.0) for r in rows) / 1e3 / n,
+        "decode_tokens_per_request": sum(r["osl"] - 1 for r in dec_rows) / n,
+        "pooled_ms_per_token": (sum(r["lat"] - r["ttft"] for r in dec_rows) / sum(r["osl"] - 1 for r in dec_rows)
+                                if dec_rows else None)}
     return rec
 
 
@@ -374,6 +391,116 @@ def effects(recs, contrasts, resolve):
     return out
 
 
+THROUGHPUT_SPLIT_RULE = (
+    "B's total tok/s/GPU over A's (a kept point's InferenceX aggregate, else the client's own) as a product of factors "
+    "whose logarithms add up to the ratio's exactly. Client side, total tok/s/GPU = requests/s x tokens a request / GPUs "
+    "and requests/s = busy sessions / cycle (SESSION_RULE, exact on one hour); cycle = TTFT + decode + pause a request "
+    "(TTFT and decode over every request: request time = TTFT part + decode part); tokens a request = prompt (ISL) + "
+    "output (OSL) means. ln(B/A) = ln(busy ratio) - ln(cycle ratio) + ln(tokens-a-request ratio) + ln(aggregate / client "
+    "ratio, the aggregate's own span and GPUs) [+ ln(GPUs A / B)]; ln(cycle ratio) is shared among TTFT, decode and pause "
+    "by their differences' shares of the cycle difference, ln(tokens ratio) among prompt and output likewise. With "
+    "--throughput-split A,B=SPLIT (an itl-budget --split-json or --out-json holding B's chunk_split against A, B minus A "
+    "ms per token), the decode difference is split further: decode part = pooled ms per token P x decode tokens a "
+    "request N + rest, so its difference = each split term x N_B (with length_parts' at-equal-work and load parts, sum "
+    "model, where present) + (P_B - P_A - the terms' sum) x N_B (the split's pooled ITL against this pooled decode time) "
+    "+ P_A x (N_B - N_A) (decode tokens a request) + the rest's difference (requests with no decode tokens); each part "
+    "then takes its share of the decode factor. An arithmetic split of two measurements, not a measurement.")
+
+
+def throughput_split(ra, rb, split=None):
+    """B over A by THROUGHPUT_SPLIT_RULE (two summarize records; split: B's chunk_split against A)."""
+    ta, tb = ra["throughput_terms"], rb["throughput_terms"]
+    sa, sb = ra["session_rule"], rb["session_rule"]
+    tpr = lambda t: t["input_tokens_mean"] + t["output_tokens_mean"]  # noqa: E731
+    gpus_a, gpus_b = ra.get("num_gpus"), rb.get("num_gpus")
+    client = lambda r, t, g: r["requests_per_s"] * tpr(t) / g if g else None  # noqa: E731
+    ca, cb = client(ra, ta, gpus_a), client(rb, tb, gpus_b)
+    agg_a, agg_b = ra.get("total_tput_per_gpu"), rb.get("total_tput_per_gpu")
+    use_agg = agg_a is not None and agg_b is not None and ca and cb
+    ratio = (agg_b / agg_a) if use_agg else (rb["requests_per_s"] * tpr(tb)) / (ra["requests_per_s"] * tpr(ta))
+    lr = math.log(ratio)
+    ln_busy = math.log(sb["busy_sessions"] / sa["busy_sessions"])
+    ln_cycle = math.log(sb["cycle_s"] / sa["cycle_s"])
+    ln_tpr = math.log(tpr(tb) / tpr(ta))
+    ln_agg = math.log((agg_b / cb) / (agg_a / ca)) if use_agg else 0.0
+    ln_gpus = math.log(gpus_a / gpus_b) if (use_agg and gpus_a and gpus_b) else 0.0
+    dc = sb["cycle_s"] - sa["cycle_s"]
+    cyc = {"ttft": tb["ttft_part_s"] - ta["ttft_part_s"], "decode": tb["decode_part_s"] - ta["decode_part_s"],
+           "pause": sb["pause_per_request_s"] - sa["pause_per_request_s"]}
+    dtok = {"prompt": tb["input_tokens_mean"] - ta["input_tokens_mean"],
+            "output": tb["output_tokens_mean"] - ta["output_tokens_mean"]}
+    dt = sum(dtok.values())
+    factors = [{"factor": "busy sessions", "a": sa["busy_sessions"], "b": sb["busy_sessions"], "ln": ln_busy}]
+    for k, v in cyc.items():
+        factors.append({"factor": f"cycle: {k}", "a_s": None, "delta_s": v, "ln": -ln_cycle * v / dc if dc else 0.0})
+    for k, v in dtok.items():
+        factors.append({"factor": f"tokens a request: {k}", "delta": v, "ln": ln_tpr * v / dt if dt else 0.0})
+    factors.append({"factor": "aggregate / client", "ln": ln_agg})
+    if ln_gpus:
+        factors.append({"factor": "GPUs", "ln": ln_gpus})
+    for f in factors:
+        f["x"] = math.exp(f["ln"])
+    out = {"rule": THROUGHPUT_SPLIT_RULE, "a": ra["label"], "b": rb["label"], "ratio": ratio,
+           "basis": "aggregate" if use_agg else "client", "a_total": agg_a if use_agg else ca,
+           "b_total": agg_b if use_agg else cb, "ln_ratio": lr, "factors": factors,
+           "sum_ln": sum(f["ln"] for f in factors),
+           "cycle": {"a": {"ttft_s": ta["ttft_part_s"], "decode_s": ta["decode_part_s"],
+                           "pause_s": sa["pause_per_request_s"], "cycle_s": sa["cycle_s"]},
+                     "b": {"ttft_s": tb["ttft_part_s"], "decode_s": tb["decode_part_s"],
+                           "pause_s": sb["pause_per_request_s"], "cycle_s": sb["cycle_s"]}},
+           "requests_per_s": [ra["requests_per_s"], rb["requests_per_s"]],
+           "tokens_a_request": [{"prompt": ta["input_tokens_mean"], "output": ta["output_tokens_mean"]},
+                                {"prompt": tb["input_tokens_mean"], "output": tb["output_tokens_mean"]}]}
+    # the decode difference by the ITL split's terms
+    pa, pb, na, nb = ta["pooled_ms_per_token"], tb["pooled_ms_per_token"], ta["decode_tokens_per_request"], tb["decode_tokens_per_request"]
+    rest_a, rest_b = ta["decode_part_s"] - pa * na / 1e3, tb["decode_part_s"] - pb * nb / 1e3
+    ln_dec = -ln_cycle * cyc["decode"] / dc if dc else 0.0
+    parts = []
+    if split is not None:
+        lp = next((x for x in split.get("length_parts") or [] if x.get("model") == "sum"), None)
+        for t in split["terms"]:
+            sub = (lp or {}).get(t["term"]) or {}
+            if "equal_work" in sub:
+                for k in ("equal_work", "work", "rest"):
+                    parts.append({"part": f"{t['term']}: {k}", "s": sub[k] * nb / 1e3})
+            else:
+                parts.append({"part": t["term"], "s": t["ms_per_token"] * nb / 1e3})
+        parts.append({"part": "pooled decode time against the split's pooled ITL",
+                      "s": ((pb - pa) - sum(t["ms_per_token"] for t in split["terms"])) * nb / 1e3})
+    else:
+        parts.append({"part": "pooled ms per token", "s": (pb - pa) * nb / 1e3})
+    parts.append({"part": "decode tokens a request", "s": pa * (nb - na) / 1e3})
+    parts.append({"part": "requests without decode tokens (rest)", "s": rest_b - rest_a})
+    for p_ in parts:
+        p_["ln"] = ln_dec * p_["s"] / cyc["decode"] if cyc["decode"] else 0.0
+        p_["x"] = math.exp(p_["ln"])
+    out["decode"] = {"pooled_ms_per_token": [pa, pb], "decode_tokens_per_request": [na, nb], "delta_s": cyc["decode"],
+                     "sum_s": sum(p_["s"] for p_ in parts), "parts": parts}
+    return out
+
+
+def render_throughput_split(ts):
+    f = lambda v, d=4: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    out = [f"== throughput split (THROUGHPUT_SPLIT_RULE, {ts['basis']} basis): {ts['b']} / {ts['a']} = "
+           f"{f(ts['b_total'], 2)} / {f(ts['a_total'], 2)} = {ts['ratio']:.4f} (ln {ts['ln_ratio']:.4f}; factors' ln sum "
+           f"{ts['sum_ln']:.4f})", "| factor | ln | x |", "|---|---|---|"]
+    for x in ts["factors"]:
+        out.append(f"| {x['factor']} | {x['ln']:.4f} | {x['x']:.4f} |")
+    ca, cb = ts["cycle"]["a"], ts["cycle"]["b"]
+    out.append(f"cycle s ({ts['a']} / {ts['b']}): TTFT {ca['ttft_s']:.4f} / {cb['ttft_s']:.4f}, decode {ca['decode_s']:.4f} / "
+               f"{cb['decode_s']:.4f}, pause {ca['pause_s']:.4f} / {cb['pause_s']:.4f}, cycle {ca['cycle_s']:.4f} / "
+               f"{cb['cycle_s']:.4f}; requests/s {ts['requests_per_s'][0]:.4f} / {ts['requests_per_s'][1]:.4f}; tokens a "
+               f"request prompt {ts['tokens_a_request'][0]['prompt']:.1f} / {ts['tokens_a_request'][1]['prompt']:.1f}, output "
+               f"{ts['tokens_a_request'][0]['output']:.2f} / {ts['tokens_a_request'][1]['output']:.2f}")
+    d = ts["decode"]
+    out += [f"decode part: pooled ms per token {d['pooled_ms_per_token'][0]:.4f} / {d['pooled_ms_per_token'][1]:.4f}, decode "
+            f"tokens a request {d['decode_tokens_per_request'][0]:.2f} / {d['decode_tokens_per_request'][1]:.2f}; difference "
+            f"{d['delta_s']:.4f} s (parts sum {d['sum_s']:.4f})", "| decode part | s a request | ln | x |", "|---|---|---|---|"]
+    for p_ in d["parts"]:
+        out.append(f"| {p_['part']} | {p_['s']:.4f} | {p_['ln']:.4f} | {p_['x']:.4f} |")
+    return "\n".join(out)
+
+
 def render_effects(out):
     lines = []
     f = lambda x: "-" if x is None else f"{x:+.3f}"  # noqa: E731
@@ -443,6 +570,10 @@ def main(argv=None):
     ap.add_argument("--effect", action="append", default=[], metavar="A1,A2[,...]:B1[,B2,...]",
                     help="two groups of input labels, A of two or more and B of one or more: the effect of B against "
                          "A per metric (EFFECT_RULE; one B: s_p = sd of A, nA - 1 degrees of freedom; repeatable)")
+    ap.add_argument("--throughput-split", action="append", default=[], metavar="A,B[=SPLIT_JSON]",
+                    help="B's total tok/s/GPU over A's as factors (THROUGHPUT_SPLIT_RULE): busy sessions, the cycle's "
+                         "TTFT, decode and pause, tokens a request; SPLIT_JSON (an itl-budget --split-json or --out-json "
+                         "with B's chunk_split against A) splits the decode part by its terms (repeatable)")
     ap.add_argument("--window", action="append", default=[], metavar="[LABEL=]START,END",
                     help="keep the profiling requests that END inside [START, END] (UTC ISO 8601, e.g. a window line "
                          "of a point's windows-*.txt; WINDOW_RULE): LABEL= for that input, without it for every input "
@@ -486,7 +617,8 @@ def main(argv=None):
             doc_ = json.load(open(agg))
             rm = doc_["request_metrics"]
             pg = rm["throughput"]["per_gpu"]
-            rec.update(aggregate=agg, total_tput_per_gpu=pg["total_tput_tps"], output_tput_per_gpu=pg["output_tput_tps"])
+            rec.update(aggregate=agg, total_tput_per_gpu=pg["total_tput_tps"], output_tput_per_gpu=pg["output_tput_tps"],
+                       num_gpus=doc_.get("num_gpus"))
             lat_ = rm.get("latency") or {}
             for k, (m, q) in (("ttft_p50_s", ("ttft", "p50")), ("ttft_p90_s", ("ttft", "p90")),
                               ("intvty_p90", ("intvty", "p90"))):
@@ -522,6 +654,23 @@ def main(argv=None):
         print(render_groups(group_out))
     if contrasts and not quiet:
         print(render_effects(effect_out))
+    tsplits = []
+    by_label = {r["label"]: r for r in recs}
+    for x in a.throughput_split:
+        pair, _, sp = x.partition("=")
+        ab = pair.split(",")
+        if len(ab) != 2 or any(y not in by_label for y in ab):
+            ap.error(f"--throughput-split {x}: A,B[=SPLIT_JSON], two input labels")
+        split = None
+        if sp:
+            doc_ = json.load(open(sp))
+            cands = (doc_.get("splits") or {}).get("chunk_split") or doc_.get("chunk_split")
+            split = cands[0] if isinstance(cands, list) else cands
+            if not split:
+                ap.error(f"--throughput-split {x}: {sp} holds no chunk_split")
+        tsplits.append(throughput_split(by_label[ab[0]], by_label[ab[1]], split))
+        if not quiet:
+            print(render_throughput_split(tsplits[-1]))
     if a.json:
         doc = {"session_rule": SESSION_RULE, "inputs": recs}
         if pairs:
@@ -530,6 +679,8 @@ def main(argv=None):
             doc.update(groups=group_out)
         if contrasts:
             doc.update(effects=effect_out)
+        if tsplits:
+            doc.update(throughput_splits=tsplits)
         text = json.dumps(doc, indent=1)
         if quiet:
             print(text)
