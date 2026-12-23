@@ -685,3 +685,84 @@ def test_akr_linear_blocker_asks_each_images_signature() -> None:
     old = types.SimpleNamespace(mxfp8_linear_blocker=lambda *args: f"declined {args}")
     got = bench.akr_linear_blocker(old, 2048, 1792, 5120, "bf16", False)
     assert got == "declined (2048, 1792, 5120, 'bf16', False)"
+
+
+def test_sparse_mla_contexts_list_sizes_each_request(tmp_path) -> None:
+    """--contexts-list: one context a request (sets --requests): per-request history rows and per-row window and
+    selected rows, totals over the live rows; a list of equal contexts has the uniform call's totals; the case
+    name adds the mean context; an earlier command's JSON has no contexts_list key."""
+    a = bench.parse_args(["sparse-mla", "--contexts-list", "100,196608,1000"])
+    L = a.layout
+    assert a.requests == 3 and a.context is None and L["contexts"] == [100, 196608, 1000]
+    assert L["history_rows"] == [64, 98304, 512] and L["extra_cache_pages"] == (64 + 98304 + 512) // 64
+    assert L["window_rows_per_row"][0] == [95, 96, 97, 98, 99, 100] and L["window_rows_per_row"][1] == [128] * 6
+    assert L["selected_rows_per_row"][0] == [47, 48, 48, 49, 49, 50] and L["selected_rows_per_row"][2] == [
+        min((p + 1) // 2, 512) for p in range(994, 1000)]
+    assert L["main_indices"] == sum(range(95, 101)) + 6 * 128 + 6 * 128
+    assert L["extra_indices"] == sum([47, 48, 48, 49, 49, 50]) + 6 * 512 + sum([497, 498, 498, 499, 499, 500])
+    assert L["extra_cache_bytes"] == (64 + 98304 + 512) * 512 and L["main_cache_pages"] == 3 * 256 // 64
+    assert bench.case_name(a) == "r2-l18-q18-cmean65902"
+    d = bench.describe(a)
+    assert d["contexts_list"] == [100, 196608, 1000] and d["requests"] == 3
+    # equal contexts: the uniform call's sizes; live rows count the requests in order
+    u = bench.parse_args(["sparse-mla", "--requests", "4", "--context", "5000", "--live-rows", "20"]).layout
+    v = bench.parse_args(["sparse-mla", "--contexts-list", "5000,5000,5000,5000", "--live-rows", "20"]).layout
+    for key in ("rows", "live_rows", "main_cache_pages", "extra_cache_pages", "main_indices", "extra_indices",
+                "q_bytes", "main_cache_bytes", "extra_cache_bytes"):
+        assert u[key] == v[key], key
+    assert v["history_rows"] == [u["history_rows"]] * 4 and "contexts" not in u
+    f = tmp_path / "ctx.json"
+    f.write_text("[300, 400]")
+    assert bench.parse_args(["sparse-mla", "--contexts-list", str(f), "--ratio", "0"]).layout["history_rows"] == [0, 0]
+    assert "contexts_list" not in bench.describe(bench.parse_args(["sparse-mla"]))
+    for argv in (["--contexts-list", "5"], ["--contexts-list", "100", "--context", "100"], ["--contexts-list", ""]):
+        with pytest.raises(SystemExit):
+            bench.parse_args(["sparse-mla", *argv])
+
+
+def _stub_module(monkeypatch, name, **attrs):
+    import types
+    parts = name.split(".")
+    for i in range(1, len(parts) + 1):
+        mod_name = ".".join(parts[:i])
+        mod = sys.modules.get(mod_name)
+        if not isinstance(mod, types.ModuleType) or getattr(mod, "_stub", False) is False:
+            mod = types.ModuleType(mod_name)
+            mod.__path__ = []
+            mod._stub = True
+            monkeypatch.setitem(sys.modules, mod_name, mod)
+        if i > 1:
+            setattr(sys.modules[".".join(parts[:i - 1])], parts[i - 1], mod)
+    for key, value in attrs.items():
+        setattr(sys.modules[name], key, value)
+
+
+def test_sparse_mla_call_builds_per_request_lists_on_cpu(monkeypatch) -> None:
+    """sparse_mla_call on the CPU with a stand-in kernel: --contexts-list gives each row its request's positions and
+    compressed rows at its request's offset; equal contexts build the uniform call's tensors exactly."""
+    torch = pytest.importorskip("torch")
+    seen = []
+    _stub_module(monkeypatch, "amd_kernels.attention", sparse_mla_decode=lambda *args: seen.append(args))
+    dev = torch.device("cpu")
+    a = bench.parse_args(["sparse-mla", "--contexts-list", "300,700", "--live-rows", "11", "--launched-rows", "16"])
+    bench.sparse_mla_call(a, torch, dev)()
+    (q, main_cache, main_indptr, main_indices, extra_cache, extra_indptr, extra_indices, sink, scale, qs, ks, pos,
+     cos_sin, codes, scales) = seen[-1]
+    assert q.shape[0] == 16 and pos[:11].tolist() == [294, 295, 296, 297, 298, 299, 694, 695, 696, 697, 698]
+    assert pos[11:].tolist() == [0] * 5 and cos_sin.shape == (700, 64)   # rows past the 11 live ones: empty
+    assert int(main_indptr[-1]) == a.layout["main_indices"] and int(extra_indptr[-1]) == a.layout["extra_indices"]
+    # request 1's compressed rows start after request 0's history_rows (192 = 300 // 2 page aligned)
+    first1 = int(extra_indptr[6])
+    assert a.layout["history_rows"] == [192, 384] and int(extra_indices[first1]) == 192
+    assert int(extra_indices[:first1].max()) < 192 and int(extra_indices.max()) < 192 + 384
+    assert extra_cache.shape[0] == (192 + 384) // 64
+    u = bench.parse_args(["sparse-mla", "--requests", "2", "--context", "700"])
+    v = bench.parse_args(["sparse-mla", "--contexts-list", "700,700"])
+    bench.sparse_mla_call(u, torch, dev)()
+    bench.sparse_mla_call(v, torch, dev)()
+    for x, y in zip(seen[-2][:13], seen[-1][:13]):   # the inputs (the last two are the outputs, torch.empty)
+        if isinstance(x, torch.Tensor):
+            assert torch.equal(x.view(torch.uint8) if x.dtype == torch.float8_e4m3fn else x,
+                               y.view(torch.uint8) if y.dtype == torch.float8_e4m3fn else y)
+        else:
+            assert x == y
