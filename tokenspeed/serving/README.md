@@ -608,6 +608,13 @@ model and fit.
     regenerated after the kernel traces are gone) the trace's part model (`trace_decode_share`: per-request parts at the decode-only step's ms scaled
     by decode requests, the other parts by the decode rows' share of the round's rows), the decode-row-only kernels'
     share and kernel_components' attribution (a decode-only step's parts, the upper end);
+  - `--step-kinds-shapes` adds, per class (decode, mixed), the shapes each attention-DP rank's kernels see weighted by
+    time (`STEP_SHAPES_RULE`: each rank-round weighs its round's ms): the rank's rows (decode requests, `--verify-rows`
+    query tokens each), the graph rows (the round's DP maximum, which every rank replays with DP-local graphs off), the
+    context (Decode line `avg_seq_len`), the rank's KV tokens, and for mixed rounds the rank's prompt tokens, the
+    round's largest rank's prompt tokens and `#cached-token`; each as weighted p10 / p25 / p50 / p75 / p90 / p99, mean
+    and max, a histogram of time shares, and the rows x context cells largest first (the representative shapes of a
+    kernel suite); in the JSON as `shapes` per run;
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`
     FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`;
     `--spec-recipe-env RECIPE_X=V`, repeatable, records as `recipe_env` the recipe variables the run set beyond its

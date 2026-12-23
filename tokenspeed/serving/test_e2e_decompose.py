@@ -1287,6 +1287,33 @@ def test_step_kinds_cut_rounds_lag_kinds_and_requests() -> None:
     assert sum(t["rounds"] for t in res["thirds"]) == 12 and res["thirds"][0]["class_share"]["decode"] > 0
 
 
+def test_step_kinds_shapes_weight_each_rank_by_its_round_time() -> None:
+    """--step-kinds-shapes: weighted quantiles take the smallest value whose cumulative weight reaches q; on the cut,
+    every decode and mixed rank-round is counted once per rank, weighted by its round's ms, and the shares of each
+    histogram and of the rows x context cells sum to 1."""
+    e2e = load("e2e_decompose.py")
+    q = e2e._wq([(10, 1.0), (20, 1.0), (30, 2.0)], (.25, .5, .75))
+    assert q["p25"] == 10 and q["p50"] == 20 and q["p75"] == 30 and abs(q["mean"] - 22.5) < 1e-12
+    assert e2e._bin_label(64, (16, 32, 64, 128)) == "[64,128)" and e2e._bin_label(200, (16, 128)) == "[128,inf)"
+    import batch_log
+    events = batch_log.parse_lines(open(STEP_KINDS_FX / "dp8-c1024-cut.log"))
+    win = (batch_log.parse_ts("2026-12-05T13:14:58.121558Z")[0], batch_log.parse_ts("2026-12-05T13:14:59.216172Z")[0])
+    res = e2e.step_kinds(events, win, shapes=True)
+    sh = res["shapes"]
+    assert set(sh) == {"decode", "mixed"}
+    assert sh["decode"]["rank_rounds"] == 2 * 7 and sh["mixed"]["rank_rounds"] == 2 * 5
+    for c in sh.values():
+        assert abs(sum(c["rows_hist"].values()) - 1) < 1e-9 and abs(sum(x["share"] for x in c["rows_x_context"]) - 1) < 1e-9
+    # the busiest rank holds 37-39 decode requests in every mixed round: the graph rows lie there, rank 1's 12-16 below
+    assert 37 <= sh["mixed"]["graph_rows"]["p10"] <= sh["mixed"]["graph_rows"]["max"] <= 39
+    assert 12 <= sh["mixed"]["rows"]["p10"] <= 16 and sh["mixed"]["prompt_tokens"]["max"] >= 2338
+    assert sh["mixed"]["prompt_tokens_max_rank"]["p10"] >= sh["mixed"]["prompt_tokens"]["p10"]
+    assert sh["mixed"]["prompt_tokens_max_rank"]["max"] == sh["mixed"]["prompt_tokens"]["max"]
+    assert "shapes" not in e2e.step_kinds(events, win)
+    md = e2e.step_shapes_markdown("cut", sh, 6)
+    assert "| decode | rows (decode requests) a rank |" in md and "mixed rows x context, largest cells:" in md
+
+
 def test_step_kinds_lag0_is_step_table_convention_and_stall() -> None:
     e2e = load("e2e_decompose.py")
     import batch_log
