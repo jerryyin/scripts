@@ -92,6 +92,12 @@ owner of server start/stop and of the serving job. Its differences from that fil
   clients line says it, and run --warmup-requests-measure NAME-warmup-N=N records it in run.json (warmup_requests,
   and "warmup" "per-lane-N" in the point's entry of "points"). A configuration's client env may not put an agentx
   option (a "--" word) in AIPERF_EXTRA_INPUTS: a warmup change is this option, so it is always labelled.
+- Client kind aiperf-dataset (AIPERF_DATASET_RULE): AIPerf on a dataset file (input_file, its SHA-256 input_sha256
+  checked before AIPerf starts, dataset_type multi_turn or single_turn) at one concurrency, with infx-agentic's
+  artifacts, server metrics, acceptance and warmup (warmup_requests_per_lane x concurrency) plumbing: the drift
+  check's WildChat-1M traffic. An infx-agentic client's agentx_args (AGENTX_ARGS_RULE) are appended to InferenceX's
+  `agentx profile` through a wrapper, InferenceX unchanged (the drift check's --prompt-corpus sonnet fallback), and
+  recorded in run.json.
 - run --client-max-seconds NAME=S (CLIENT_MAX_SECONDS_RULE) stops the measured client NAME, exactly its own process
   group, S seconds after it starts, and goes on to the next client: the client's record says stopped
   "client-max-seconds", run.json client_max_seconds lists it, and its point is labelled a cut screen ("cut", never
@@ -3338,7 +3344,7 @@ HOST_MEMORY_OPTIONS = {
     "host_memory_scope": ("--host-memory-scope", "gpu-node"),
     "host_memory_stall_seconds": ("--host-memory-stall-seconds", HOST_MEMORY_STALL_SECONDS),
 }
-CLIENT_KINDS = {"smoke", "snapshot", "matrix", "gsm8k", "vram", "infx-agentic"}
+CLIENT_KINDS = {"smoke", "snapshot", "matrix", "gsm8k", "vram", "infx-agentic", "aiperf-dataset"}
 # Client kinds that run in the EvalScope venv (--client-venv); the others need none.
 VENV_CLIENT_KINDS = {"matrix", "gsm8k"}
 # infx-agentic: InferenceX's `python3 -m infx.bench agentic` (the AgentX trace replay through AIPerf, then
@@ -3430,6 +3436,37 @@ INFX_AGENTIC_FIELDS = {
     "spec_decoding",
     "env",
     "dataset_revision",
+    "agentx_args",
+}
+# AGENTX_ARGS_RULE: an infx-agentic client's "agentx_args" (a list of words, e.g. ["--prompt-corpus", "sonnet"]: the
+# AgentX traces with AIPerf's Shakespeare prompt text, the drift check's fallback traffic, dsv41-mi355-dep8-rebuild-on-
+# main r1-drift section 5.2) are appended to the `agentx profile` command InferenceX runs, InferenceX unchanged: the
+# job's AIPERF_RUNTIME_DIR/venv/bin/agentx is then a wrapper that runs the real agentx with the words after a
+# `profile` command's own (any other command unchanged). The words are recorded in run.json (the client's entry,
+# agentx_args) and the wrapper beside the result (<name>.agentx-wrapper.sh). Options InferenceX or this job already
+# set (AGENTX_ARGS_OWNED) are refused, as are warmup options (labelled by --client-warmup-requests).
+AGENTX_ARGS_OWNED = {"--url", "--model", "--tokenizer", "--concurrency", "--benchmark-duration", "--public-dataset",
+                     "--custom-dataset-type", "--input-file", "--output-artifact-dir", "--artifact-dir", "--scenario",
+                     "--config", "--server-metrics", "--extra-inputs", "--warmup-requests-per-lane",
+                     "--warmup-request-count", "--unsafe-override"}
+# aiperf-dataset (AIPERF_DATASET_RULE): AIPerf on a dataset file at one concurrency (the drift check's traffic: a
+# WildChat-1M multi_turn file of serving/wildchat_multi_turn.py, r1-drift section 5.1). The agentx
+# scenario takes only the AgentX traces (aiperf/common/scenario/inferencex_agentx_mvp.py require_loader, refused
+# even with --unsafe-override), so the job runs `aiperf profile` (the same CLI without the agentx scenario) with
+# the agentx scenario's request settings written out (chat endpoint, streaming, random seed, server token counts,
+# no GPU telemetry, conversation-aware routing as InferenceX passes it), --custom-dataset-type T --input-file F,
+# --warmup-request-count of warmup_requests_per_lane x concurrency, and infx-agentic's plumbing: the artifacts in
+# <out>/result/aiperf_artifacts, the recipe's metrics endpoint as --server-metrics, the acceptance the point achieved
+# (infx-acceptance, <name>.acceptance.json) and INFX_AGENTIC_DEFAULT_ENV's HTTP settings. The file's SHA-256
+# (input_sha256, required) is checked before AIPerf starts and recorded with the file in <name>.dataset.json and
+# run.json.
+AIPERF_DATASET_FIELDS = {"name", "kind", "concurrency", "duration", "input_file", "input_sha256", "dataset_type",
+                         "warmup_requests_per_lane", "framework", "env", "extra_inputs", "random_seed"}
+AIPERF_DATASET_TYPES = ("multi_turn", "single_turn")
+AIPERF_DATASET_DEFAULT_ENV = {
+    "AIPERF_HTTP_TCP_USER_TIMEOUT": INFX_AGENTIC_DEFAULT_ENV["AIPERF_HTTP_TCP_USER_TIMEOUT"],
+    "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID":
+        INFX_AGENTIC_DEFAULT_ENV["AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID"],
 }
 SMOKE_TIMEOUT_SECONDS = 120  # a smoke client's curl -m without its own timeout_seconds
 # Matrix prompt sources: run_evalscope_matrix.py's random-token prompts (the canonical workload of
@@ -3633,6 +3670,10 @@ def load_serving_config(path: Path) -> dict:
             problem = infx_agentic_problem(client)
             if problem:
                 raise ValueError(f"{path}: {client['name']}: {problem}")
+        if client["kind"] == "aiperf-dataset":
+            problem = aiperf_dataset_problem(client)
+            if problem:
+                raise ValueError(f"{path}: {client['name']}: {problem}")
         timeout = client.get("timeout_seconds", SMOKE_TIMEOUT_SECONDS)
         if client["kind"] == "smoke" and not (isinstance(timeout, int) and timeout > 0):
             raise ValueError(f"{path}: {client['name']}: timeout_seconds is a positive integer")
@@ -3674,7 +3715,107 @@ def infx_agentic_problem(client: dict) -> str | None:
         return (f"env {WARMUP_REQUESTS['variable']} passes agentx options {options}: InferenceX splices its words into "
                 "`agentx profile --extra-inputs`, so an option there changes the run unlabelled; fewer warmup "
                 "requests per lane are run --client-warmup-requests NAME=N, which labels the point")
+    words = client.get("agentx_args")
+    if words is not None:
+        if not (isinstance(words, list) and words and all(isinstance(w, str) and w for w in words)):
+            return "agentx_args is a non-empty list of words (AGENTX_ARGS_RULE)"
+        owned = sorted({w.split("=", 1)[0] for w in words} & AGENTX_ARGS_OWNED)
+        if owned:
+            return f"agentx_args sets {owned}, which InferenceX or the job sets (AGENTX_ARGS_RULE)"
     return None
+
+
+def aiperf_dataset_problem(client: dict) -> str | None:
+    """Why an aiperf-dataset client entry is malformed, or None (AIPERF_DATASET_RULE)."""
+    unknown = set(client) - AIPERF_DATASET_FIELDS
+    if unknown:
+        return f"unknown aiperf-dataset fields {sorted(unknown)} (allowed {sorted(AIPERF_DATASET_FIELDS)})"
+    for field in ("concurrency", "duration"):
+        value = client.get(field)
+        if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            return f"{field} is a positive integer"
+    lanes = client.get("warmup_requests_per_lane", 1)
+    if not (isinstance(lanes, int) and not isinstance(lanes, bool) and lanes >= 0):
+        return "warmup_requests_per_lane is a count >= 0 (0: no warmup phase)"
+    if not (isinstance(client.get("input_file"), str) and os.path.isabs(client["input_file"])):
+        return "input_file is the dataset file's absolute path"
+    if not re.fullmatch(r"[0-9a-f]{64}", str(client.get("input_sha256", ""))):
+        return "input_sha256 is the dataset file's SHA-256 (64 hex), checked before AIPerf starts"
+    if client.get("dataset_type", "multi_turn") not in AIPERF_DATASET_TYPES:
+        return f"dataset_type is one of {list(AIPERF_DATASET_TYPES)}"
+    if not isinstance(client.get("random_seed", 42), int):
+        return "random_seed is an integer"
+    if not isinstance(client.get("extra_inputs", "ignore_eos:true"), str):
+        return "extra_inputs is AIPerf's --extra-inputs words, one string"
+    env = client.get("env", {})
+    if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())):
+        return "env maps variable names to strings"
+    return None
+
+
+def agentx_wrapper(words: list[str]) -> str:
+    """The AIPERF_RUNTIME_DIR/venv/bin/agentx of a client with agentx_args (AGENTX_ARGS_RULE): `profile` runs the real
+    agentx (agentx.real beside it) with ``words`` after its own arguments; any other command unchanged."""
+    extra = " ".join(shlex.quote(w) for w in words)
+    return ("#!/usr/bin/env bash\n# manage_server.py AGENTX_ARGS_RULE: agentx profile with the client's agentx_args\n"
+            'real="$(dirname "$0")/agentx.real"\n'
+            f'if [ "${{1:-}}" = profile ]; then exec "$real" "$@" {extra}; fi\nexec "$real" "$@"\n')
+
+
+def aiperf_dataset_command(
+    client: dict,
+    *,
+    out: Path,
+    inferencex: Path,
+    served: str,
+    model_path: Path,
+    metrics_url: str | None,
+    client_python: Path | None = None,
+) -> tuple[str, dict[str, str], dict]:
+    """The bash command of one aiperf-dataset client, the variables it sets and its dataset record
+    (AIPERF_DATASET_RULE). ``client_python`` (--agentic-python): the aiperf beside that python instead of PATH's."""
+    q = shlex.quote
+    concurrency = client["concurrency"]
+    lanes = client.get("warmup_requests_per_lane", 1)
+    dataset = {"input_file": client["input_file"], "input_sha256": client["input_sha256"],
+               "dataset_type": client.get("dataset_type", "multi_turn")}
+    env = {**AIPERF_DATASET_DEFAULT_ENV, **client.get("env", {})}
+    artifacts = out / "result" / "aiperf_artifacts"
+    words = ["profile", "--url", "$SERVER_BASE_URL", "--model", served, "--tokenizer", str(model_path),
+             "--tokenizer-trust-remote-code", "--endpoint-type", "chat", "--streaming",
+             "--concurrency", str(concurrency), "--benchmark-duration", str(client["duration"]),
+             "--custom-dataset-type", dataset["dataset_type"], "--input-file", dataset["input_file"],
+             "--extra-inputs", *client.get("extra_inputs", "ignore_eos:true").split(),
+             "--random-seed", str(client.get("random_seed", 42)), "--use-server-token-count", "--no-gpu-telemetry",
+             "--use-dynamo-conv-aware-routing", "--dynamo-session-timeout-seconds",
+             INFX_AGENTIC_DEFAULT_ENV["AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS"]]
+    if lanes:
+        words += ["--warmup-request-count", str(lanes * concurrency)]
+    if metrics_url:
+        words += ["--server-metrics", metrics_url]
+    words += ["--output-artifact-dir", str(artifacts)]
+    argv = " ".join('"$SERVER_BASE_URL"' if w == "$SERVER_BASE_URL" else q(w) for w in words)
+    find = (f"tool={q(str(client_python.parent / 'aiperf'))}" if client_python is not None else
+            '{ tool=$(command -v aiperf) || { echo "aiperf-dataset: aiperf is not on PATH (pip install agentx-harness)"'
+            ' >&2; exit 4; }; }')
+    record = q(json.dumps({"schema_version": 1, **dataset}, sort_keys=True) + "\n")
+    assignments = " ".join(f"{name}={q(value)}" for name, value in sorted(env.items()))
+    command = (
+        f"mkdir -p {q(str(artifacts))} && printf '%s  %s\\n' {q(dataset['input_sha256'])} {q(dataset['input_file'])}"
+        f" | sha256sum -c --strict - > {q(str(out / (client['name'] + '.dataset-check.txt')))} 2>&1"
+        f" || {{ echo \"aiperf-dataset: {client['name']}: {dataset['input_file']} is not SHA-256"
+        f" {dataset['input_sha256']}\" >&2; exit 4; }}"
+        f" && printf '%s' {record} > {q(str(out / (client['name'] + '.dataset.json')))}"
+        f" && {find} && env {assignments} \"$tool\" {argv} > {q(str(out / 'result' / 'benchmark.log'))} 2>&1"
+    )
+    if metrics_url:
+        command += (
+            f" && {q(sys.executable)} {q(str(Path(__file__).resolve()))} infx-acceptance"
+            f" --result-dir {q(str(out / 'result'))} --inferencex {q(str(inferencex))}"
+            f" --engine {q(client.get('framework', 'tokenspeed'))}"
+            f" --output {q(str(out / (client['name'] + '.acceptance.json')))}"
+        )
+    return command, env, dataset
 
 
 # AGENTIC_PYTHON_RULE: by default an infx-agentic client runs in the python3 that runs this script, with
@@ -3762,6 +3903,15 @@ def infx_agentic_command(
         ) + (
             f" && {q(str(client_python))} -m pip freeze --all"
             f" > {q(str(out / (client['name'] + '.client-freeze.txt')))}"
+        )
+    if client.get("agentx_args"):
+        # AGENTX_ARGS_RULE: the agentx link moves to venv/bin/agentx.real and venv/bin/agentx becomes the wrapper,
+        # kept beside the result
+        wrapper, kept = venv_bin / "agentx", out / (client["name"] + ".agentx-wrapper.sh")
+        links += (
+            f" && ln -sfn \"$(readlink {q(str(wrapper))})\" {q(str(venv_bin / 'agentx.real'))} && rm -f {q(str(wrapper))}"
+            f" && printf '%s' {q(agentx_wrapper(client['agentx_args']))} > {q(str(wrapper))} && chmod +x {q(str(wrapper))}"
+            f" && mkdir -p {q(str(out))} && cp {q(str(wrapper))} {q(str(kept))}"
         )
     assignments = " ".join(f"{name}={q(value)}" for name, value in sorted(env.items()))
     pin = offline = ""
@@ -4462,7 +4612,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
     for item in getattr(args, "client_max_seconds", None) or []:
         name, _, seconds = item.partition("=")
         kind = next((c["kind"] for c in load_serving_config(config_path)["clients"] if c["name"] == name), None)
-        if kind not in ("matrix", "gsm8k", "infx-agentic"):
+        if kind not in ("matrix", "gsm8k", "infx-agentic", "aiperf-dataset"):
             raise ValueError(f"--client-max-seconds {item}: {name!r} is not a measured client of {config_path.name}")
         measure = warm[name]["measure"] if name in warm else fast.get(name, name)
         if measure not in selected:
@@ -4475,7 +4625,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         "model_path",
         "tokenspeed_source",
         *(["client_venv"] if need_venv else []),
-        *(["inferencex"] if "infx-agentic" in kinds else []),
+        *(["inferencex"] if kinds & {"infx-agentic", "aiperf-dataset"} else []),
         "run_dir",
     ):
         if getattr(args, name, None) is None:
@@ -4771,6 +4921,26 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             if record not in argv:
                 # InferenceX is a measured repository: its commit and clean state go into each record.
                 argv += ["--record", record, "--measure-repo", f"inferencex={inferencex}"]
+        elif kind == "aiperf-dataset":
+            # AIPERF_DATASET_RULE: AIPerf on the client's dataset file, infx-agentic's result and acceptance plumbing
+            inferencex = absolute(args.inferencex)
+            client_python = absolute(args.agentic_python) if args.agentic_python is not None else None
+            command, agentic_env, dataset_record = aiperf_dataset_command(
+                client, out=out, inferencex=inferencex, served=served, model_path=model_path,
+                metrics_url=recipe_metrics_url(resolved), client_python=client_python)
+            argv += [
+                "--measure",
+                f"{name}={command}",
+                "--measure-result",
+                f"{name}={out}/result/aiperf_artifacts/profile_export_aiperf.json",
+                "--measure-result",
+                f"{name}={out}/{name}.dataset.json",
+                "--measure-result",
+                f"{name}={out}/{name}.acceptance.json",
+            ]
+            record = f"inferencex_head=git -C {shlex.quote(str(inferencex))} rev-parse HEAD"
+            if record not in argv:
+                argv += ["--record", record, "--measure-repo", f"inferencex={inferencex}"]
         else:
             eval_config = source / client["eval_config"]
             if not eval_config.is_file():
@@ -4793,10 +4963,14 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             ]
         if name in cut_by_measure:
             argv += ["--client-max-seconds", f"{name}={cut_by_measure[name]:g}"]
-        entry = {"name": name, "kind": kind, "measured": kind in ("matrix", "gsm8k", "infx-agentic")}
+        entry = {"name": name, "kind": kind, "measured": kind in ("matrix", "gsm8k", "infx-agentic", "aiperf-dataset")}
         if kind == "infx-agentic":
             entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env,
                          dataset_revision=client.get("dataset_revision"))
+            if client.get("agentx_args"):
+                entry["agentx_args"] = list(client["agentx_args"])  # AGENTX_ARGS_RULE
+        if kind == "aiperf-dataset":
+            entry.update(inferencex=str(absolute(args.inferencex)), env=agentic_env, dataset=dataset_record)
         if kind == "gsm8k":
             entry["dataset_dir"] = str(gsm8k_dataset_dir(gsm8k_temp))
             entry["dataset_revision"] = client.get("dataset_revision", GSM8K_DATASET_REVISION)
