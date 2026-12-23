@@ -2,7 +2,8 @@
 """Check a safetensors checkpoint: completeness against its index (stat and headers), optionally identity with a Hub revision.
 
 ckpt_index_check.py [--split-bytes] [--by-pattern] [--json] [--hub-repo REPO [--hub-revision REV] [--hub-endpoint URL]
-                    [--hash-shards] [--jobs N] [--sample N] [--sample-shard NAME]... [--seed S]] CHECKPOINT...
+                    [--hash-shards] [--jobs N] [--sample N] [--sample-shard NAME]... [--seed S]
+                    [--sample-tensor REGEX]... [--sample-bytes B]] CHECKPOINT...
 
 For each checkpoint directory (a Hugging Face snapshot's symlinks are followed): the index's shard count and
 tensor count, shards named by the index that are missing or empty, *.safetensors files the index does not
@@ -27,7 +28,13 @@ both sides (local files are walked recursively, skipping __pycache__ and a top-l
 blob SHA-1 of the bytes for the rest; the local side is hashed, *.safetensors only with --hash-shards, which
 reads every shard). It fetches each common shard's safetensors header with HTTP Range requests and compares it
 with the local header, and for each --sample-shard byte-compares --sample tensors (the smallest min(4, N),
-then a --seed'ed random choice of the rest; at most the first 64 MiB of each) over HTTP Range. A file inside
+then a --seed'ed random choice of the rest; at most the first --sample-bytes, default and limit 64 MiB, of each)
+over HTTP Range; --sample-tensor REGEX (repeatable) also byte-compares every tensor of any common shard whose name
+the regex matches (re.search), so a comparison can cover chosen kinds (experts, router, attention, draft layers).
+Each sample records its kind (as --split-bytes) and, when its bytes differ, how much: the bytes that differ and,
+with numpy importable, per element of its dtype the elements that differ, for BF16/F16/F32/F8_E4M3 the relative
+L2 difference |theirs - ours| / |ours| and the cosine, for F8_E8M0 (power-of-two scales) the mean absolute exponent
+change, for I8/U8 the 4-bit nibbles that differ (an MXFP4 tensor packs two FP4 codes a byte). A file inside
 a Hugging Face cache snapshot also reports the cache blob it links to, the identity the download recorded
 (not a hash of the bytes). HF_TOKEN (or HUGGING_FACE_HUB_TOKEN), when set, is sent for gated repos; without it a gated or missing repo
 is reported as an error, not a crash. The endpoint is HF_ENDPOINT or https://huggingface.co.
@@ -277,6 +284,65 @@ def git_blob_sha1(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _e4m3_table():
+    """The 256 float values of FP8 E4M3 (fn: no infinities, 0x7f and 0xff NaN)."""
+    values = []
+    for code in range(256):
+        sign = -1.0 if code & 0x80 else 1.0
+        exp, man = (code >> 3) & 0xF, code & 0x7
+        if exp == 0xF and man == 0x7:
+            values.append(float("nan"))
+        elif exp == 0:
+            values.append(sign * man / 8 * 2.0**-6)
+        else:
+            values.append(sign * (1 + man / 8) * 2.0 ** (exp - 7))
+    return values
+
+
+def sample_difference(ours: bytes, theirs: bytes, dtype: str) -> dict:
+    """How two equally long byte strings of one tensor's data differ: bytes, and per element of its dtype."""
+    try:
+        import numpy as np
+    except ImportError:  # the standard library alone: count the differing bytes only
+        return {"bytes_differing": sum(a != b for a, b in zip(ours, theirs))}
+    a8, b8 = np.frombuffer(ours, np.uint8), np.frombuffer(theirs, np.uint8)
+    out: dict = {"bytes_differing": int((a8 != b8).sum())}
+    size = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "F8_E8M0": 1, "I8": 1, "U8": 1}.get(dtype)
+    if size is None:
+        return out
+    n = len(ours) // size
+    if dtype in ("I8", "U8"):
+        nibbles = np.concatenate([a8 & 0xF, a8 >> 4]) != np.concatenate([b8 & 0xF, b8 >> 4])
+        out.update(elements=n, elements_differing=out["bytes_differing"],
+                   nibbles=2 * n, nibbles_differing=int(nibbles.sum()))
+        return out
+    if dtype == "F8_E8M0":
+        valid = (a8 != 255) & (b8 != 255)
+        delta = np.abs(a8[valid].astype(np.int64) - b8[valid].astype(np.int64))
+        out.update(elements=n, elements_differing=out["bytes_differing"],
+                   mean_abs_exponent_change=float(delta.mean()) if delta.size else 0.0,
+                   max_abs_exponent_change=int(delta.max()) if delta.size else 0)
+        return out
+    if dtype == "BF16":
+        decode = lambda raw: (np.frombuffer(raw[: 2 * n], np.uint16).astype(np.uint32) << 16).view(np.float32)  # noqa: E731
+    elif dtype == "F8_E4M3":
+        table = np.array(_e4m3_table(), np.float64)
+        decode = lambda raw: table[np.frombuffer(raw[:n], np.uint8)]  # noqa: E731
+    else:
+        decode = lambda raw: np.frombuffer(raw[: size * n], np.float16 if dtype == "F16" else np.float32)  # noqa: E731
+    a, b = decode(ours).astype(np.float64), decode(theirs).astype(np.float64)
+    finite = np.isfinite(a) & np.isfinite(b)
+    a, b = a[finite], b[finite]
+    norm_a, norm_b = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    out.update(
+        elements=n,
+        elements_differing=int((a != b).sum()),
+        rel_l2=float(np.linalg.norm(b - a)) / norm_a if norm_a else None,
+        cosine=float(a @ b) / (norm_a * norm_b) if norm_a and norm_b else None,
+    )
+    return out
+
+
 def hub_reader(url: str, token: str | None):
     """read(offset, count) -> bytes of a Hub file, over HTTP Range."""
     return lambda offset, count: hub_get(url, token, offset, offset + count - 1)
@@ -320,6 +386,8 @@ def hub_identity(
     sample: int = 10,
     sample_shards: tuple[str, ...] = (),
     seed: int = 0,
+    sample_tensors: tuple[str, ...] = (),
+    sample_bytes: int = SAMPLE_CAP,
 ) -> dict:
     """Compare a local checkpoint with the Hub's repo@revision; returns the facts (or {"error": ...})."""
     endpoint = endpoint.rstrip("/")
@@ -365,28 +433,39 @@ def hub_identity(
             )
         headers, samples = {}, []
         rng = random.Random(seed)
+        layers = num_hidden_layers(checkpoint)
+        regexes = [re.compile(r) for r in sample_tensors]
+        matched: set[str] = set()
+        cap = max(1, min(sample_bytes, SAMPLE_CAP))
         for name in shards:
             local_length, local_header = safetensors_header(local_reader(local[name]))
             headers[name] = remote[name][1] == local_header
-            if name not in sample_shards:
-                continue
-            for tensor in pick_tensors(local_header, sample, rng):
+            chosen = pick_tensors(local_header, sample, rng) if name in sample_shards else []
+            for tensor in sorted(k for k in local_header if k != "__metadata__" and nbytes(local_header[k]) > 0):
+                hits = [r.pattern for r in regexes if r.search(tensor)]
+                matched.update(hits)
+                if hits and tensor not in chosen:
+                    chosen.append(tensor)
+            for tensor in chosen:
                 spec = local_header[tensor]
                 start = 8 + local_length + spec["data_offsets"][0]
-                count = min(nbytes(spec), SAMPLE_CAP)
+                count = min(nbytes(spec), cap)
                 theirs = hub_reader(url(name), token)(start, count)
                 ours = local_reader(local[name])(start, count)
-                samples.append(
-                    {
-                        "shard": name,
-                        "tensor": tensor,
-                        "dtype": spec["dtype"],
-                        "shape": spec["shape"],
-                        "offset": start,
-                        "bytes": count,
-                        "equal": ours == theirs,
-                    }
-                )
+                sample_doc = {
+                    "shard": name,
+                    "tensor": tensor,
+                    "kind": kind_of(tensor, layers),
+                    "dtype": spec["dtype"],
+                    "shape": spec["shape"],
+                    "offset": start,
+                    "bytes": count,
+                    "tensor_bytes": nbytes(spec),
+                    "equal": ours == theirs,
+                }
+                if ours != theirs:
+                    sample_doc["difference"] = sample_difference(ours, theirs, spec["dtype"])
+                samples.append(sample_doc)
     except HubError as error:
         doc["error"] = str(error)
         doc["all_checked_equal"] = False
@@ -404,6 +483,12 @@ def hub_identity(
         "shard_headers_equal": sum(headers.values()),
         "samples": len(samples),
         "samples_equal": sum(s["equal"] for s in samples),
+        "sample_bytes": sum(s["bytes"] for s in samples),
+        "samples_by_kind": {
+            kind: [sum(s["equal"] for s in samples if s["kind"] == kind), sum(s["kind"] == kind for s in samples)]
+            for kind in KINDS
+            if any(s["kind"] == kind for s in samples)
+        },
     }
     doc.update(
         revision=resolved,
@@ -411,6 +496,7 @@ def hub_identity(
         only_hub=only_hub,
         only_local=only_local,
         sample_shards_not_found=sorted(set(sample_shards) - set(shards)),
+        sample_tensors_not_found=sorted(set(sample_tensors) - matched),
         files=files,
         headers_equal=headers,
         tensor_samples=samples,
@@ -439,17 +525,33 @@ def render_hub(doc: dict) -> str:
         f"equal {s['cache_blob_equal']}/{s['cache_blob_checked']}; shard headers equal "
         f"{s['shard_headers_equal']}/{s['shards']}; sampled tensors equal {s['samples_equal']}/{s['samples']}"
     ]
-    for key in ("only_hub", "only_local", "sample_shards_not_found"):
+    if s["samples"]:
+        by_kind = ", ".join(f"{k} {eq}/{n}" for k, (eq, n) in s["samples_by_kind"].items())
+        lines.append(f"    samples equal by kind: {by_kind}; {s['sample_bytes']:,} bytes compared")
+    for key in ("only_hub", "only_local", "sample_shards_not_found", "sample_tensors_not_found"):
         if doc[key]:
             lines.append(f"    {key}: {' '.join(doc[key])}")
     differ = [n for n, v in doc["files"].items() if v["id_equal"] is False or not v["size_equal"]]
     if differ:
         lines.append(f"    differing files: {' '.join(differ)}")
     for sample in doc["tensor_samples"]:
-        lines.append(
-            f"    sample {sample['shard']} {sample['tensor']} {sample['dtype']} {sample['shape']} "
+        line = (
+            f"    sample {sample['shard']} {sample['tensor']} ({sample['kind']}) {sample['dtype']} {sample['shape']} "
             f"{sample['bytes']:,} bytes: {'equal' if sample['equal'] else 'DIFFERS'}"
         )
+        diff = sample.get("difference")
+        if diff:
+            line += f"; bytes differing {diff['bytes_differing'] / sample['bytes']:.4f}"
+            if "elements" in diff:
+                line += f", elements differing {diff['elements_differing'] / max(1, diff['elements']):.4f}"
+            if "nibbles" in diff:
+                line += f", nibbles differing {diff['nibbles_differing'] / max(1, diff['nibbles']):.4f}"
+            if "mean_abs_exponent_change" in diff:
+                line += (f", mean |exponent change| {diff['mean_abs_exponent_change']:.4f}"
+                         f" (max {diff['max_abs_exponent_change']})")
+            if diff.get("rel_l2") is not None:
+                line += f", rel L2 {diff['rel_l2']:.4f}, cosine {diff['cosine']:.6f}"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -482,9 +584,27 @@ def main(argv: list[str] | None = None) -> int:
     hub.add_argument("--sample", type=int, default=10, help="tensors compared per --sample-shard")
     hub.add_argument("--sample-shard", action="append", default=[], help="shard file name to sample (repeatable)")
     hub.add_argument("--seed", type=int, default=0, help="seed of the random tensor choice")
+    hub.add_argument(
+        "--sample-tensor",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="also byte-compare every tensor (any common shard) whose name matches REGEX (repeatable)",
+    )
+    hub.add_argument(
+        "--sample-bytes",
+        type=int,
+        default=SAMPLE_CAP,
+        help=f"bytes compared from the start of each sampled tensor (default and limit {SAMPLE_CAP})",
+    )
     args = parser.parse_args(argv)
-    if not args.hub_repo and (args.hash_shards or args.sample_shard):
-        parser.error("--hash-shards and --sample-shard need --hub-repo")
+    if not args.hub_repo and (args.hash_shards or args.sample_shard or args.sample_tensor):
+        parser.error("--hash-shards, --sample-shard and --sample-tensor need --hub-repo")
+    try:
+        for regex in args.sample_tensor:
+            re.compile(regex)
+    except re.error as error:
+        parser.error(f"--sample-tensor: {error}")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
     ok = True
     for checkpoint in args.checkpoints:
@@ -502,6 +622,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.sample,
                 tuple(args.sample_shard),
                 args.seed,
+                tuple(args.sample_tensor),
+                args.sample_bytes,
             )
             ok = ok and result["hub"]["all_checked_equal"]
         if args.json:

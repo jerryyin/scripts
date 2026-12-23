@@ -333,6 +333,51 @@ class HubIdentityTests(unittest.TestCase):
         self.assertEqual(names[:4], ["t0", "t1", "t2", "t3"])
         self.assertEqual(names, [x["tensor"] for x in again["tensor_samples"]])
 
+    def test_sample_tensor_regex_kind_and_difference(self):
+        shard = self.remote / self.SHARD
+        raw = bytearray(shard.read_bytes())
+        length = struct.unpack("<Q", raw[:8])[0]
+        header = json.loads(raw[8 : 8 + length])
+        begin, end = header["model.layers.1.mlp.experts.w13_weight"]["data_offsets"]
+        for i in range(8 + length + begin, 8 + length + begin + 50):  # first 50 of its 200 bytes: low nibble only
+            raw[i] = 0x01
+        shard.write_bytes(bytes(raw))
+        doc = self.identity(sample_tensors=(r"experts", r"embed_tokens", r"^nomatch$"), sample_bytes=100)
+        got = {x["tensor"]: x for x in doc["tensor_samples"]}
+        self.assertEqual(
+            sorted(got),
+            sorted(n for n in TENSORS if "experts" in n or "embed_tokens" in n),  # both shards searched
+        )
+        self.assertEqual(doc["sample_tensors_not_found"], ["^nomatch$"])
+        changed = got["model.layers.1.mlp.experts.w13_weight"]
+        self.assertEqual((changed["kind"], changed["bytes"], changed["tensor_bytes"]), ("routed_expert", 100, 200))
+        self.assertFalse(changed["equal"])
+        self.assertEqual(changed["difference"]["bytes_differing"], 50)
+        if "nibbles" in changed["difference"]:  # numpy importable: U8 bytes count as two 4-bit codes
+            self.assertEqual(changed["difference"]["nibbles_differing"], 50)
+        self.assertEqual(got["model.layers.2.mlp.experts.0.up_proj.weight"]["kind"], "mtp")
+        self.assertTrue(got["model.embed_tokens.weight"]["equal"])
+        self.assertEqual(doc["summary"]["samples_by_kind"], {"routed_expert": [2, 3], "shared_expert": [1, 1], "mtp": [1, 1], "other": [1, 1]})
+        self.assertFalse(doc["all_checked_equal"])
+
+    def test_float_difference_statistics(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not importable: only bytes_differing is reported")
+        ours = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+        theirs = struct.pack("<4f", 1.0, 2.0, 3.0, 5.0)
+        diff = cic.sample_difference(ours, theirs, "F32")
+        self.assertEqual((diff["elements"], diff["elements_differing"]), (4, 1))
+        self.assertAlmostEqual(diff["rel_l2"], 1 / 30**0.5)
+        bf16 = lambda *v: b"".join(struct.pack("<f", x)[2:] for x in v)  # noqa: E731 - the top half of an F32
+        self.assertEqual(cic.sample_difference(bf16(1.0, -2.0), bf16(1.0, -2.0), "BF16")["rel_l2"], 0.0)
+        e4m3 = cic.sample_difference(bytes([0x38, 0x40]), bytes([0x38, 0x48]), "F8_E4M3")  # 1.0, 2.0 -> 1.0, 4.0
+        self.assertAlmostEqual(e4m3["rel_l2"], 2 / 5**0.5)
+        e8m0 = cic.sample_difference(bytes([127, 130, 255]), bytes([128, 130, 255]), "F8_E8M0")
+        self.assertEqual((e8m0["elements_differing"], e8m0["max_abs_exponent_change"]), (1, 1))
+        self.assertAlmostEqual(e8m0["mean_abs_exponent_change"], 0.5)
+
     def test_cache_blob_of_a_snapshot_symlink(self):
         blobs = self.root / "cache" / "blobs"
         blobs.mkdir(parents=True)
@@ -385,6 +430,12 @@ class HubIdentityTests(unittest.TestCase):
         self.assertIn("differing files: config.json", done.stdout)
         bad = subprocess.run([sys.executable, str(copied), "--hash-shards", str(self.local)], capture_output=True)
         self.assertEqual(bad.returncode, 2)
+        bad = subprocess.run([sys.executable, str(copied), "--sample-tensor", "x", str(self.local)], capture_output=True)
+        self.assertEqual(bad.returncode, 2)
+        done = subprocess.run(argv + ["--sample-tensor", "experts", "--sample-bytes", "8", str(self.local)],
+                              capture_output=True, text=True, env=env)
+        self.assertIn("samples equal by kind: routed_expert 3/3, shared_expert 1/1, mtp 2/2; 44 bytes compared", done.stdout)
+        self.assertIn("(routed_expert) U8 [200] 8 bytes: equal", done.stdout)
 
 
 if __name__ == "__main__":
