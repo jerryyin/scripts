@@ -315,6 +315,9 @@ def mla_prefill_layout(requests: list, ratio: int, window: int, topk: int, block
             "main_cache_bytes": sum(swa_rows) * HEAD_DIM, "extra_cache_bytes": sum(hist_rows) * HEAD_DIM}
 
 
+INDEXER_ROUTE_MAX_ROWS, AKR_MAX_ROWS = 768, 1024  # amd_kernels mxfp4_indexer_topk _ROWS; akr_routes.MAX_ROWS
+
+
 def indexer_layout(requests: int, next_n: int, entries, max_ctx: int, page: int = INDEXER_PAGE) -> dict:
     """Sizes of the indexer call: rows, pages per request, the top-k output and the candidate blocks; ``entries``
     one count for every request or a list of one a request."""
@@ -772,6 +775,10 @@ def parse_args(argv=None):
     i.add_argument("--page-entries", type=int, choices=(64, 128), default=INDEXER_PAGE,
                    help="entries a cache page (vLLM: 64 at ratio 2, 128 at ratio 1)")
     i.add_argument("--max-ctx", type=int, required=True, help="the launch's static bound (max model len // ratio)")
+    i.add_argument("--ragged", action="store_true",
+                   help="dense, source, consumer: the indexer route's call (akr_indexer._run_decode), which also writes "
+                        "the sparse attention's ragged slot lists and (dense, source) takes the shared block-maxima "
+                        "workspace")
     common(i, 7101)
     pf = sub.add_parser("prefill-indexer", help="vLLM's dense prefill indexer chunk: aiter paged_mxfp4_mqa_logits + "
                                                 "top_k_per_row_decode")
@@ -846,6 +853,12 @@ def parse_args(argv=None):
         return a
     if a.kernel == "indexer" and a.entries_list is not None:
         a.requests = len(a.entries_list)
+    if a.kernel == "indexer" and a.ragged:
+        if a.mode not in ("dense", "source", "consumer"):
+            ap.error("--ragged takes --mode dense, source or consumer (the route's calls)")
+        if not 1 <= a.requests * a.next_n <= INDEXER_ROUTE_MAX_ROWS:
+            ap.error(f"--ragged: the indexer route serves 1-{INDEXER_ROUTE_MAX_ROWS} decode rows (mxfp4_indexer_topk "
+                     "_ROWS); above them vLLM runs aiter's stock decode indexer, which this bench does not time")
     if a.kernel == "prefill-indexer":
         if a.page_entries is None:
             a.page_entries = 64 if a.ratio == 2 else 128
@@ -990,7 +1003,7 @@ DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "sta
                  "paths")
 # options added after a subcommand's results were first recorded: left out of the result while unset (None or
 # False), so every earlier command's JSON keeps its keys
-DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather")
+DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather", "ragged")
 
 
 def describe(a) -> dict:
@@ -1008,7 +1021,8 @@ def describe(a) -> dict:
              if a.kernel == "prefill-indexer" and a.consumer else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
-             else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
+             else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode}"
+                  + (", ragged" if getattr(a, "ragged", False) else "") + ")")
     args = {k: v for k, v in vars(a).items()
             if k not in DESCRIBE_SKIP and not (k in DESCRIBE_SKIP_UNSET and v in (None, False))}
     if a.kernel == "sparse-mla-prefill" or (a.kernel == "prefill-indexer" and a.requests is not None):
@@ -1220,11 +1234,25 @@ def indexer_call(a, torch, dev):
         logits = host._workspace(q.device, rows, INDEXER_CANDIDATES * host.BLOCK, True)  # tokens per block
         exe = host._cand_logits_exe(a.next_n, a.page_entries, 0, INDEXER_CANDIDATES)
 
+    route = {}
+    if getattr(a, "ragged", False):  # akr_indexer._run_decode's call: Buffers' slices, is_valid, the slot table
+        from amd_kernels.indexer import mxfp4_indexer_ragged, mxfp4_indexer_scores_cols
+        i32 = torch.int32
+        route["ragged"] = mxfp4_indexer_ragged(
+            slots=torch.zeros(AKR_MAX_ROWS * INDEXER_TOPK, dtype=i32, device=dev)[:rows * INDEXER_TOPK],
+            indptr=torch.zeros(AKR_MAX_ROWS + 1, dtype=i32, device=dev)[:rows + 1],
+            lens=torch.zeros(AKR_MAX_ROWS, dtype=i32, device=dev)[:rows],
+            is_valid=torch.ones(rows, dtype=i32, device=dev), slot_block_table=bt, slot_block_size=a.page_entries)
+        cols = mxfp4_indexer_scores_cols(a.max_ctx)
+        if cols is not None and a.mode != "consumer":
+            route["scores"] = torch.empty(AKR_MAX_ROWS, cols, dtype=torch.float32, device=dev)
+
     def call():
         if a.mode == "dense":
-            indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx)
+            indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx, **route)
         elif a.mode == "source":
-            indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx, candidates_out=cand)
+            indexer_topk(q, qs, w, cache, bt, ends, out, next_n=a.next_n, max_ctx=a.max_ctx, candidates_out=cand,
+                         **route)
         elif a.mode == "walk":
             indexer_block_scores(q, qs, w, cache, bt, ends, next_n=a.next_n, max_ctx=a.max_ctx)
         elif a.mode == "consumer-scores":
@@ -1232,7 +1260,7 @@ def indexer_call(a, torch, dev):
                       ends.data_ptr(), cand.data_ptr(), logits.data_ptr(), cache.stride(0), bt.stride(0),
                       logits.stride(0), rows, torch.cuda.current_stream())
         else:
-            indexer_candidate_topk(q, qs, w, cache, bt, ends, cand, out, next_n=a.next_n, max_ctx=a.max_ctx)
+            indexer_candidate_topk(q, qs, w, cache, bt, ends, cand, out, next_n=a.next_n, max_ctx=a.max_ctx, **route)
     return call
 
 
