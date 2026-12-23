@@ -20,6 +20,9 @@ exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it 
   SIGKILL for rank 2, which got both signals first).
 - LoggingServer: a server that keeps logging is never dumped nor stopped (no RUN.stall, no stall line, no rank
   signalled by server-job.sh; the job ends on its own and its status is the script's).
+- StepRateStall: a server whose log keeps growing but whose step lines stop (SERVER_JOB_STALL_STEP_WINDOW=3,
+  SERVER_JOB_STALL_STEP_PATTERN, no silence rule) is dumped and stopped by the step-rate rule; its usage errors exit 2.
+- SteadySteps: a server that keeps writing step lines is never dumped by it.
 - FaultStop: a memory-fault line stops the server group as before, with no rank step (the fault watchdog's stop is
   amd-tracking's).
 
@@ -142,8 +145,13 @@ echo "server started" >> "$run/server.stderr.log"
 case $mode in
   fault) echo "Memory access fault by GPU node-2" >> "$run/server.stderr.log" ;;
 esac
+start=$(date +%s)
 while true; do
-  [ "$mode" != logging ] || echo "decode round $(date +%s.%N)" >> "$run/server.stderr.log"
+  case $mode in logging|steps|slowsteps) echo "decode round $(date +%s.%N)" >> "$run/server.stderr.log" ;; esac
+  # steps: a step line every 0.3 s; slowsteps: for 2 s only, then the log goes on growing without them
+  if [ "$mode" = steps ] || { [ "$mode" = slowsteps ] && [ $(( $(date +%s) - start )) -lt 2 ]; }; then
+    echo "vllm-step $(date +%s.%N)" >> "$run/server.stdout.log"
+  fi
   sleep 0.3
 done
 """
@@ -158,7 +166,7 @@ until [ -s "$run/server.json" ]; do sleep 0.1; done
 pg=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["process_group"])' "$run/server.json")
 start=$(date +%s)
 while kill -0 -- "-$pg" 2>/dev/null; do
-  if [ {mode} = logging ] && [ $(( $(date +%s) - start )) -ge {seconds} ]; then
+  if [ {seconds} -gt 0 ] && [ $(( $(date +%s) - start )) -ge {seconds} ]; then
     kill -KILL -- "-$pg"; sleep 0.5; echo "job stopped its server" >> "$here/job.log"; exit 0
   fi
   sleep 0.2
@@ -327,6 +335,51 @@ class LoggingServer(_Case):
                          {f"rank{i}": ["started"] for i in range(3)})
         self.assertEqual((self.d / "job.log").read_text(), "job stopped its server\n")
         self.assertEqual(list((self.d / "traces").iterdir()), [])
+
+
+class StepRateStall(_Case):
+    """r1g-trace: a server whose log keeps growing while its steps nearly stop. The step-rate rule
+    (SERVER_JOB_STALL_STEP_WINDOW, _PATTERN, _RATE) dumps and stops it; the silence rule alone never fires."""
+    mode = "slowsteps"
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STEP_WINDOW="3",
+                        SERVER_JOB_STALL_STEP_PATTERN="^vllm-step ", SERVER_JOB_STALL_STEP_RATE="1")
+
+    def test_few_step_lines_dump_and_stop(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 1, p.stderr)  # the job saw its server stopped
+        log = self.disk_log()
+        fired = [line for line in log if line.startswith("server step lines ")]
+        self.assertEqual(len(fired), 1, log)
+        self.assertRegex(fired[0], r"^server step lines \d+ in 3 s, under 1 a second: stall dump to ")
+        self.assertTrue((Path(f"{self.run_dir}.stall") / "stall-detected.txt").is_file())
+        self.assertTrue(any(line.startswith("stall: SIGTERM to our ranks") for line in log), log)
+
+    def test_usage_errors(self):
+        for env, text in (({"SERVER_JOB_STALL_STEP_PATTERN": ""}, "needs SERVER_JOB_STALL_STEP_PATTERN"),
+                          ({"SERVER_JOB_STALL_STEP_WINDOW": "1.5"}, "must be whole seconds"),
+                          ({"SERVER_JOB_STALL_STEP_RATE": "-1"}, "must be a positive number"),
+                          ({"SERVER_JOB_STALL_STEP_WINDOW": "0"}, "needs SERVER_JOB_STALL_DUMP=N or")):
+            p = subprocess.run(["bash", str(SERVER_JOB), str(self.d / "job.job"), str(self.run_dir)],
+                               env={**self.env, **env}, text=True, capture_output=True, timeout=30)
+            self.assertEqual(p.returncode, 2, (env, p.stderr))
+            self.assertIn(text, p.stderr)
+
+
+class SteadySteps(_Case):
+    """A server that keeps stepping is never dumped by the step-rate rule."""
+    mode = "steps"
+    seconds = 8
+
+    def test_steady_steps_are_not_a_stall(self):
+        self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STEP_WINDOW="2",
+                        SERVER_JOB_STALL_STEP_PATTERN="^vllm-step ")
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(Path(f"{self.run_dir}.stall").exists())
+        self.assertEqual([line for line in self.disk_log() if "stall" in line or "SIG" in line], [])
 
 
 class FaultStop(_Case):

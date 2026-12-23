@@ -22,6 +22,14 @@
 # wait: below), then the server's process group as the fault watchdog does (SIGTERM, then SIGKILL), logging
 # "stall: SIGTERM to our server group", so a hang inside a collective
 # (no log line, GPUs busy) ends the job instead of holding the lease until the engine's own watchdog fires.
+# SERVER_JOB_STALL_STEP_WINDOW=S (whole seconds; 0, the default, is off) with SERVER_JOB_STALL_STEP_PATTERN=REGEX
+# (grep -E, required with it) is the step-rate stall rule: once the server has answered its readiness URL, every S s it
+# counts the lines matching REGEX that <run-dir>/SERVER_JOB_STALL_STEP_LOG (default server.stdout.log) gained, and when
+# they are fewer than SERVER_JOB_STALL_STEP_RATE (default 1, lines a second, a decimal) times S it dumps (and with
+# SERVER_JOB_STALL_STOP=1 stops) exactly as the silence rule does, logging "server step lines N in S s, under R a
+# second". A server whose log keeps growing while its steps nearly stop (dsv41-mi355-c256-1024-vs-vllm-atom r1g-trace:
+# vLLM DEP8 in a KFD eviction storm, 10 steps an engine in 501 s, a line every 30-60 s) is caught by it, where the
+# silence rule waits for a log that never goes quiet. The two rules may be set together; the first to fire dumps.
 # A SIGTERM, SIGINT or SIGHUP to this script (gpu-lease stop) sends the job one SIGTERM and waits for it (its
 # manage_server stops the server), then stops the server group from server.json if it is still alive (SIGTERM,
 # SIGKILL) and exits 143, so the lease is not released while the server runs.
@@ -63,12 +71,21 @@ poll=${SERVER_JOB_POLL:-5}; fault_wait=${SERVER_JOB_FAULT_WAIT:-45}; kill_wait=$
 grace=${GPU_LEASE_GRACE_FILE:-}
 stall=${SERVER_JOB_STALL_DUMP:-0}; served=""; log_size=-1; grew_at=$(date +%s); dump_pid=""
 stall_stop=${SERVER_JOB_STALL_STOP:-0}
+step_window=${SERVER_JOB_STALL_STEP_WINDOW:-0}; step_pattern=${SERVER_JOB_STALL_STEP_PATTERN:-}
+step_rate=${SERVER_JOB_STALL_STEP_RATE:-1}; step_log=${SERVER_JOB_STALL_STEP_LOG:-server.stdout.log}; step_at=0; step_off=0
 stall_pattern=${SERVER_JOB_STALL_PATTERN:-^tokenspeed::scheduler}
 rank_term_wait=${SERVER_JOB_RANK_TERM_WAIT:-10}; finalize_wait=${SERVER_JOB_FINALIZE_WAIT:-60}
 case $stall in ''|*[!0-9]*) echo "server-job.sh: SERVER_JOB_STALL_DUMP must be whole seconds, got '$stall'" >&2; exit 2 ;; esac
 case $stall_stop in 0|1) ;; *) echo "server-job.sh: SERVER_JOB_STALL_STOP must be 0 or 1, got '$stall_stop'" >&2; exit 2 ;; esac
-if [ "$stall_stop" = 1 ] && [ "$stall" = 0 ]; then
-  echo "server-job.sh: SERVER_JOB_STALL_STOP=1 needs SERVER_JOB_STALL_DUMP=N" >&2; exit 2
+case $step_window in ''|*[!0-9]*)
+  echo "server-job.sh: SERVER_JOB_STALL_STEP_WINDOW must be whole seconds, got '$step_window'" >&2; exit 2 ;; esac
+if [ "$step_window" -gt 0 ] && [ -z "$step_pattern" ]; then
+  echo "server-job.sh: SERVER_JOB_STALL_STEP_WINDOW=S needs SERVER_JOB_STALL_STEP_PATTERN=REGEX" >&2; exit 2
+fi
+awk -v r="$step_rate" 'BEGIN { exit !(r ~ /^[0-9]+(\.[0-9]+)?$/ && r + 0 > 0) }' || {
+  echo "server-job.sh: SERVER_JOB_STALL_STEP_RATE must be a positive number, got '$step_rate'" >&2; exit 2; }
+if [ "$stall_stop" = 1 ] && [ "$stall" = 0 ] && [ "$step_window" = 0 ]; then
+  echo "server-job.sh: SERVER_JOB_STALL_STOP=1 needs SERVER_JOB_STALL_DUMP=N or SERVER_JOB_STALL_STEP_WINDOW=S" >&2; exit 2
 fi
 case $rank_term_wait$finalize_wait in *[!0-9]*)
   echo "server-job.sh: SERVER_JOB_RANK_TERM_WAIT and SERVER_JOB_FINALIZE_WAIT must be whole seconds" >&2; exit 2 ;; esac
@@ -223,12 +240,30 @@ fault_at=""
 while kill -0 "$jpid" 2>/dev/null; do
   echo "$(date -u +%FT%TZ) avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')" >> "$run.disk.log"
   if [ -n "$grace" ] && ! ready; then touch "$grace"; fi
-  if [ "$stall" -gt 0 ] && [ "$served" != dumped ]; then
+  if { [ "$stall" -gt 0 ] || [ "$step_window" -gt 0 ]; } && [ "$served" != dumped ]; then
     size=$(stat -c %s "$run/server.stderr.log" 2>/dev/null || echo -1)
     if [ "$size" != "$log_size" ]; then log_size=$size; grew_at=$(date +%s); fi
-    if [ -z "$served" ] && ready; then served=yes; grew_at=$(date +%s); fi
-    if [ "$served" = yes ] && [ $(( $(date +%s) - grew_at )) -ge "$stall" ]; then
-      echo "$(date -u +%FT%TZ) server log still for $stall s: stall dump to $run.stall" >> "$run.disk.log"
+    if [ -z "$served" ] && ready; then
+      served=yes; grew_at=$(date +%s); step_at=$grew_at
+      step_off=$(stat -c %s "$run/$step_log" 2>/dev/null || echo 0)
+    fi
+    why=""
+    if [ "$stall" -gt 0 ] && [ "$served" = yes ] && [ $(( $(date +%s) - grew_at )) -ge "$stall" ]; then
+      why="server log still for $stall s"
+    fi
+    if [ -z "$why" ] && [ "$step_window" -gt 0 ] && [ "$served" = yes ] && [ $(( $(date +%s) - step_at )) -ge "$step_window" ]; then
+      step_size=$(stat -c %s "$run/$step_log" 2>/dev/null || echo 0)
+      if [ "$step_size" -lt "$step_off" ]; then step_off=0; fi  # a new log under the same name
+      lines=$(tail -c "+$(( step_off + 1 ))" "$run/$step_log" 2>/dev/null | head -c "$(( step_size - step_off ))" \
+        | grep -cE -- "$step_pattern" || true)
+      lines=${lines:-0}
+      if awk -v n="$lines" -v r="$step_rate" -v s="$step_window" 'BEGIN { exit !(n < r * s) }'; then
+        why="server step lines $lines in $step_window s, under $step_rate a second"
+      fi
+      step_at=$(date +%s); step_off=$step_size
+    fi
+    if [ -n "$why" ]; then
+      echo "$(date -u +%FT%TZ) $why: stall dump to $run.stall" >> "$run.disk.log"
       if [ "$stall_stop" = 1 ]; then
         stall_dump; stop_ranks; stop_group "stall"
       else
