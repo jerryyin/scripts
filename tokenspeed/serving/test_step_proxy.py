@@ -224,6 +224,30 @@ def test_check_spec_refuses_missing_keys() -> None:
         raise AssertionError("missing kind key accepted")
 
 
+def test_plan_refuses_a_kind_without_a_prompt_length(tmp_path) -> None:
+    """A spec written without request spans and without --step-kinds-finished-fallback has a mixed kind with null
+    prefill_prompt_tokens and prefill_prefix_hit_share: plan (and drive, which plans) refuses it naming the flag,
+    instead of a TypeError at round(None); measure, estimate and scale still read it (shares and step times only)."""
+    spec = json.loads(SPEC.read_text())
+    spec["kinds"][0]["prefill_prompt_tokens"] = None
+    spec["kinds"][0]["prefill_prefix_hit_share"] = None
+    assert step_proxy.kinds_without_prompt(spec) == ["mix-d87-c128k"]
+    assert step_proxy.kinds_without_prompt(step_proxy.load_spec(SPEC)) == []
+    path = tmp_path / "spanless.json"
+    path.write_text(json.dumps(spec))
+    loaded = step_proxy.load_spec(path)
+    try:
+        step_proxy.plan(loaded)
+    except SystemExit as e:
+        assert "mix-d87-c128k" in str(e) and "--step-kinds-finished-fallback" in str(e)
+    else:
+        raise AssertionError("a mixed kind without a prompt length planned")
+    assert math.isclose(step_proxy.estimate(loaded, {"mix-d87-c128k": 1.25})["throughput_ratio"], 1 / (1 - 0.1612))
+    out = subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "plan", str(path)], capture_output=True,
+                         text=True)
+    assert out.returncode == 1 and "--step-kinds-finished-fallback" in out.stderr and "Traceback" not in out.stderr
+
+
 def lockstep_lines():
     """Two ranks: 30 Mix rounds (87 decode rows + a 2,038-token chunk, 150 ms; round 10 has only 60 decode rows on
     rank 1, round 20 a Mix line on rank 0 only), then 40 decode-only rounds (73 rows, 130k context, 90 ms; rank 1

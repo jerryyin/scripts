@@ -2743,6 +2743,14 @@ def main_step_kinds(a, ap):
             meta["recipe_env"] = env
         spec = step_kinds_spec(results[0], meta, trace, dict(zip(labels[1:], results[1:])) or None,
                                a.step_kinds_finished_fallback, a.step_kinds_request_sample)
+        # a mixed or prefill kind without a prompt length is a spec step_proxy.py cannot plan (its PROMPT_RULE)
+        from step_proxy import PROMPT_RULE, kinds_without_prompt
+        missing = kinds_without_prompt(spec)
+        if missing:
+            ap.error(f"--step-kinds-spec: kinds {missing} have no prefill_prompt_tokens or prefill_prefix_hit_share "
+                     f"(no request span{'' if a.step_kinds_finished_fallback else ' and no fallback'}"
+                     f"{', and the window has no finished request' if a.step_kinds_finished_fallback else ''}); "
+                     f"{PROMPT_RULE}; nothing written")
         with open(a.step_kinds_spec, "w") as fh:
             json.dump(spec, fh, indent=1)
             fh.write("\n")

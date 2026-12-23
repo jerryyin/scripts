@@ -214,6 +214,29 @@ def check_spec(spec, where="spec"):
     return spec
 
 
+# A mixed or prefill kind's prompt stream needs its prompt length and prefix hit share. e2e_decompose.py --step-kinds
+# takes them from request spans (--step-kinds-spans) or, with --step-kinds-finished-fallback, from the window's
+# finished requests; a run with neither leaves them null. Such a spec still serves measure, estimate and scale (they
+# read shares and step times only), but a plan (plan, drive) has no prompt to send: PROMPT_RULE.
+PROMPT_RULE = ("give e2e_decompose.py --step-kinds-spans OTLP_JSONL, or --step-kinds-finished-fallback for a run "
+               "without request spans, so the kind takes a prompt length and prefix hit share")
+
+
+def kinds_without_prompt(spec):
+    """The names of the spec's mixed and prefill kinds whose prefill_prompt_tokens or prefill_prefix_hit_share is
+    null (PROMPT_RULE)."""
+    return [k["name"] for k in spec["kinds"] if k["type"] != "decode" and
+            (k.get("prefill_prompt_tokens") is None or k.get("prefill_prefix_hit_share") is None)]
+
+
+def check_prompts(spec, where="spec"):
+    missing = kinds_without_prompt(spec)
+    if missing:
+        raise SystemExit(f"{where}: kinds {missing} have no prefill_prompt_tokens or prefill_prefix_hit_share, so "
+                         f"the plan has no prompt stream for them: {PROMPT_RULE}")
+    return spec
+
+
 def resample_profile(prof, n):
     """A busiest-first per-rank profile of m ranks on n ranks: position i takes the profile at i x (m-1)/(n-1),
     linear between neighbours (the busiest and the least busy rank are kept)."""
@@ -295,7 +318,9 @@ def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.
     run's time estimate (time_estimate). A kind's stream draws its requests' [prompt, cached] from the kind's
     prefill_request_sample when the spec has one and stream_sample is set (entries above stream_max_prompt dropped):
     each request is a prefix of its rank's stream base (one per rank, filled once, as long as the largest cached
-    prefix drawn) and a distinct suffix; otherwise every request has the kind's median prompt and prefix-hit share."""
+    prefix drawn) and a distinct suffix; otherwise every request has the kind's median prompt and prefix-hit share.
+    A mixed or prefill kind without a prompt length or prefix hit share is refused (check_prompts, PROMPT_RULE)."""
+    check_prompts(spec)
     n = int(spec["layout"]["dp"])
     by = {k["name"]: kind_decode_by_rank(k, n) for k in spec["kinds"]}
     kinds = sorted(spec["kinds"], key=lambda k: -sum(by[k["name"]]))
