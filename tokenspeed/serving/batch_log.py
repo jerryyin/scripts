@@ -198,6 +198,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            row-weighted, the ranks' balance with its imbalance cost, the extend passes' prompt tokens against their
            rows and the seconds since the previous extend pass, and the extend passes binned by the largest rank's and
            the summed prompt tokens and by decode rows.
+           --phase-marks NAME=PATH [--phase-bin-s 0.025] (repeatable) adds the decode-only steps by their phase after
+           a periodic activity's marks (a gpu_admission.py samples.jsonl(.gz), a lease status log, or epoch seconds):
+           per phase bin the steps' mean ms and rows, and steps starting inside a sampler read against the rest
+           (phase_marks, VLLM_PHASE_MARKS_RULE).
        batch_log.py carried-compare --a JSON [--a JSON ...] --b JSON [--b JSON ...] [--labels A,B] [--key K] [--show]
                     [--json FILE]
            two engines' hours of carried views (CARRIED_COMPARE_RULE): per extend-pass bin each side's mean ms over
@@ -6535,6 +6539,100 @@ def render_vllm_steps(res, name=""):
     return "\n".join(out)
 
 
+VLLM_PHASE_MARKS_RULE = (
+    "phase marks: the decode-only steps (not dummy, no prompt tokens) of every engine in the window, each by its start's "
+    "phase, the seconds since the latest mark at or before it (marks: an external periodic activity, e.g. the "
+    "admission sampler's reads, a status poll), binned by --phase-bin-s up to the marks' median period: per bin the "
+    "steps, their mean GPU-timed ms and mean decode rows (gen_reqs). A periodic activity that slows the engine shows "
+    "as longer steps in the bins it covers. When the marks carry their own length (gpu_admission.py samples: t and "
+    "cost_ms), the steps starting inside a read [t, t + cost] against those starting outside it, with each side's "
+    "mean ms, mean rows and the difference (in - out); the bins' spread (max - min of the bin means) and the "
+    "standard error of one bin's mean (the steps' sd / sqrt of the bin's steps, the median over bins) bound what the "
+    "records can resolve.")
+
+
+def read_phase_marks(path):
+    """Marks for --phase-marks: [(t, length_s or None)] sorted, from a gpu_admission.py samples.jsonl(.gz) (t, cost_ms),
+    a lease status log (lines '=== <ISO 8601 UTC>'), or a file of epoch seconds (one a line)."""
+    import gzip, json
+    opener = gzip.open if path.endswith(".gz") else open
+    out = []
+    with opener(path, "rt", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("{"):
+                d = json.loads(line)
+                if "t" in d:
+                    out.append((float(d["t"]), d["cost_ms"] / 1e3 if d.get("cost_ms") is not None else None))
+            elif line.startswith("=== "):
+                out.append((dt.datetime.fromisoformat(line[4:].strip().replace("Z", "+00:00")).timestamp(), None))
+            else:
+                try:
+                    out.append((float(line), None))
+                except ValueError:
+                    continue
+    return sorted(out)
+
+
+def vllm_phase_marks(steps, marks, start, end, bin_s=0.025):
+    """VLLM_PHASE_MARKS_RULE over parse_vllm_steps steps and read_phase_marks marks."""
+    ts = [t for t, _ in marks]
+    periods = sorted(b - a for a, b in zip(ts, ts[1:]))
+    if not periods:
+        raise ValueError("phase marks: fewer than two marks")
+    period = periods[len(periods) // 2]
+    bins, inside, outside = collections.defaultdict(list), [], []
+    for st in steps:
+        if not (start <= st["start"] < end) or vllm_step_kind(st) != "decode_only":
+            continue
+        k = bisect.bisect_right(ts, st["start"]) - 1
+        if k < 0:
+            continue
+        ph = st["start"] - ts[k]
+        if ph >= period:
+            continue
+        x = (st["gpu_ms"], st["gen_reqs"])
+        bins[int(ph / bin_s)].append(x)
+        if marks[k][1] is not None:
+            (inside if ph <= marks[k][1] else outside).append(x)
+    mean = lambda xs, i: sum(x[i] for x in xs) / len(xs) if xs else None  # noqa: E731
+    rows = [{"phase_s": b * bin_s, "steps": len(v), "ms_mean": mean(v, 0), "rows_mean": mean(v, 1)}
+            for b, v in sorted(bins.items())]
+    allms = [x[0] for v in bins.values() for x in v]
+    sd = statistics.pstdev(allms) if len(allms) > 1 else None
+    ses = sorted(sd / math.sqrt(r["steps"]) for r in rows if r["steps"]) if sd is not None else []
+    bm = [r["ms_mean"] for r in rows if r["ms_mean"] is not None]
+    res = {"rule": VLLM_PHASE_MARKS_RULE, "marks": len(marks), "period_s": period, "bin_s": bin_s, "bins": rows,
+           "steps": len(allms), "ms_mean": sum(allms) / len(allms) if allms else None, "ms_sd": sd,
+           "bin_spread_ms": (max(bm) - min(bm)) if bm else None, "bin_se_ms": ses[len(ses) // 2] if ses else None}
+    if inside or outside:
+        lens = sorted(m[1] for m in marks if m[1] is not None)
+        res["read"] = {"read_s_median": lens[len(lens) // 2], "inside": {"steps": len(inside), "ms_mean": mean(inside, 0),
+                       "rows_mean": mean(inside, 1)}, "outside": {"steps": len(outside), "ms_mean": mean(outside, 0),
+                       "rows_mean": mean(outside, 1)},
+                       "diff_ms": (mean(inside, 0) - mean(outside, 0)) if inside and outside else None}
+    return res
+
+
+def render_vllm_phase_marks(name, r):
+    out = [f"## phase marks {name}: {r['marks']} marks, median period {r['period_s']:.3f} s; {r['steps']} decode-only "
+           f"steps, mean {r['ms_mean']:.3f} ms (sd {r['ms_sd']:.3f}); bin means spread {r['bin_spread_ms']:.3f} ms, "
+           f"one bin's SE {r['bin_se_ms']:.3f} ms"]
+    if "read" in r:
+        x = r["read"]
+        out.append(f"steps starting inside a read (median {x['read_s_median'] * 1e3:.1f} ms): {x['inside']['steps']}, "
+                   f"{x['inside']['ms_mean']:.3f} ms, rows {x['inside']['rows_mean']:.2f}; outside: "
+                   f"{x['outside']['steps']}, {x['outside']['ms_mean']:.3f} ms, rows {x['outside']['rows_mean']:.2f}; "
+                   f"inside - outside {x['diff_ms']:+.3f} ms")
+    out.append("| phase s | steps | decode-only ms mean | rows mean |")
+    out.append("|---|---|---|---|")
+    for b in r["bins"]:
+        out.append(f"| {b['phase_s']:.3f} | {b['steps']} | {b['ms_mean']:.3f} | {b['rows_mean']:.2f} |")
+    return "\n".join(out)
+
+
 def vllm_steps_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py vllm-steps", description="vLLM's per-step records "
@@ -6564,9 +6662,19 @@ def vllm_steps_main(argv):
     ap.add_argument("--carried-view", action="store_true",
                     help="--dp-steps: also the DP steps as a decoding request carries them (carried_view, "
                          "CARRIED_VIEW_RULE)")
+    ap.add_argument("--phase-marks", action="append", default=[], metavar="NAME=PATH",
+                    help="the decode-only steps by their phase after the marks in PATH (a gpu_admission.py "
+                         "samples.jsonl(.gz), a lease status log's '=== <UTC>' lines, or epoch seconds a line): does a "
+                         "periodic activity slow the steps (VLLM_PHASE_MARKS_RULE); repeatable")
+    ap.add_argument("--phase-bin-s", type=float, default=0.025, metavar="S",
+                    help="--phase-marks: phase bin width in seconds (default 0.025)")
     ap.add_argument("--name", default="")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.phase_bin_s <= 0:
+        ap.error("--phase-bin-s: expected seconds above 0")
+    if any("=" not in x for x in a.phase_marks):
+        ap.error("--phase-marks NAME=PATH")
     if a.carried_view and not a.dp_steps:
         ap.error("--carried-view needs --dp-steps")
     if bool(a.window) == bool(a.window_from_aiperf):
@@ -6597,7 +6705,17 @@ def vllm_steps_main(argv):
         text = render_vllm_steps(res, a.name) + "\n" + render_vllm_dp_steps(res["dp_steps"])
         if a.carried_view:
             text += "\n\n" + render_carried_view(res["dp_steps"]["carried_view"], a.name)
-    print(json.dumps(res, indent=1) if a.json else (text or render_vllm_steps(res, a.name)))
+    text = text or render_vllm_steps(res, a.name)
+    for item in a.phase_marks:
+        nm, path = item.split("=", 1)
+        try:
+            pm = vllm_phase_marks(steps, read_phase_marks(path), start, end, a.phase_bin_s)
+        except ValueError as e:
+            ap.error(f"--phase-marks {item}: {e}")
+        pm["path"] = path
+        res.setdefault("phase_marks", {})[nm] = pm
+        text += "\n\n" + render_vllm_phase_marks(nm, pm)
+    print(json.dumps(res, indent=1) if a.json else text)
     return 0
 
 

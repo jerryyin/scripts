@@ -48,6 +48,11 @@ episode (and the --host-lead s before it) and each bin the host counters' increa
 reclaim, NUMA) and the minimum free memory per node, and to the summary each counter's rate in the episodes against
 elsewhere: whether the evictions follow host memory management. Which
 process holds the memory (server, holder, foreign KFD PIDs) is serving/gpu_admission.py memory's job.
+--power-csv SAMPLES_CSV (repeatable; alone, without --samples, it needs only --window and --out-json) reads a
+published InferenceX job's GPU power samples (srt-slurm's LOGS/power/samples.csv) per window (POWER_CSV_RULE): the
+published side of a power comparison. The local side is gpu-window over board/gpu-job.sh's gpu-metrics.jsonl
+(GPU_WINDOW_RULE, below), which reads its windows the same way (untrimmed, inclusive, nearest-rank percentiles), so
+the same profiling window compares power W mean / p50 / p90 / p99 / max, the temperature and the busy share one to one.
 
   gpu_activity.py --samples load/samples.jsonl --samples measure/samples.jsonl \\
       --window stall=2026-01-01T00:00:05Z,2026-01-01T00:00:15Z --out-json activity.json
@@ -55,7 +60,7 @@ process holds the memory (server, holder, foreign KFD PIDs) is serving/gpu_admis
 tokenspeed/serving/e2e_decompose.py --samples applies the same windows around each stall it finds
 in a server log. Standard library only.
 """
-import argparse, datetime as dt, gzip, json, statistics
+import argparse, datetime as dt, gzip, json, math, statistics
 
 
 def parse_iso(text):
@@ -763,10 +768,73 @@ def activity_window_lines(res):
     return out
 
 
+POWER_CSV_RULE = ("power: per window (untrimmed), srt-slurm's GPU power samples (an InferenceX job's "
+                  "LOGS/power/samples.csv: timestamp_unix, gpu_index, power_w, gpu_util_pct, temperature_c, one row per "
+                  "GPU about every second, from AMD's device metrics exporter: power_w its gpu_power_usage, "
+                  "temperature_c its gpu_junction_temperature, gpu_util_pct its gpu_gfx_activity, by the job's "
+                  "LOGS/power/manifest.json) with a timestamp in [START, END]: per GPU "
+                  "and over all GPUs the rows, power W mean / p50 / p90 / p99 / max, temperature C mean / max and "
+                  "utilization mean (nearest-rank percentiles)")
+
+
+def power_csv_windows(paths, specs):
+    """POWER_CSV_RULE over the CSV files and (label, 'START,END') specs."""
+    import csv
+    rows = []
+    for path in paths:
+        with open(path, newline="") as fh:
+            for r in csv.DictReader(fh):
+                try:
+                    rows.append((float(r["timestamp_unix"]), str(r["gpu_index"]), float(r["power_w"]),
+                                 float(r["temperature_c"]) if r.get("temperature_c") not in (None, "") else None,
+                                 float(r["gpu_util_pct"]) if r.get("gpu_util_pct") not in (None, "") else None))
+                except (KeyError, ValueError):
+                    continue
+
+    def stats(xs):
+        p = sorted(x[2] for x in xs)
+        q = lambda f: p[min(len(p) - 1, max(0, math.ceil(f * len(p)) - 1))]  # noqa: E731
+        tc = [x[3] for x in xs if x[3] is not None]
+        ut = [x[4] for x in xs if x[4] is not None]
+        return {"rows": len(p), "power_w": {"mean": sum(p) / len(p), "p50": q(0.5), "p90": q(0.9), "p99": q(0.99),
+                                            "max": p[-1]},
+                "temperature_c": {"mean": sum(tc) / len(tc) if tc else None, "max": max(tc) if tc else None},
+                "util_pct_mean": sum(ut) / len(ut) if ut else None}
+    out = []
+    for label, span in specs:
+        a, b = (parse_iso(x) for x in span.split(","))
+        sel = [x for x in rows if a <= x[0] <= b]
+        w = {"label": label, "start_utc": span.split(",")[0], "end_utc": span.split(",")[1], "rule": POWER_CSV_RULE,
+             "all": stats(sel) if sel else None, "gpus": {}}
+        for g in sorted({x[1] for x in sel}, key=lambda v: (len(v), v)):
+            w["gpus"][g] = stats([x for x in sel if x[1] == g])
+        out.append(w)
+    return out
+
+
+def power_lines(windows):
+    out = []
+    for w in windows:
+        x = w["all"]
+        if x is None:
+            out.append(f"power {w['label']}: no rows")
+            continue
+        p, t = x["power_w"], x["temperature_c"]
+        out.append(f"power {w['label']}: {x['rows']} rows, W mean {p['mean']:.0f} p50 {p['p50']:.0f} p90 {p['p90']:.0f} "
+                   f"p99 {p['p99']:.0f} max {p['max']:.0f}; temperature C mean {t['mean']:.1f} max {t['max']:.0f}; "
+                   f"util mean {x['util_pct_mean']:.1f} %; per GPU W mean "
+                   + " ".join(f"{g}:{v['power_w']['mean']:.0f}" for g, v in w["gpus"].items()))
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--samples", action="append", required=True, metavar="SAMPLES_JSONL",
-                    help="gpu_admission.py samples.jsonl (repeatable)")
+    ap.add_argument("--samples", action="append", default=[], metavar="SAMPLES_JSONL",
+                    help="gpu_admission.py samples.jsonl (repeatable; required unless --power-csv)")
+    ap.add_argument("--power-csv", action="append", default=[], metavar="SAMPLES_CSV",
+                    help="srt-slurm GPU power samples (an InferenceX job's LOGS/power/samples.csv, repeatable): each "
+                         "window's power, temperature and utilization (POWER_CSV_RULE); alone, without --samples, "
+                         "only these")
     ap.add_argument("--window", action="append", required=True, metavar="LABEL=START_UTC,END_UTC")
     ap.add_argument("--margin", type=float, default=1.0, help="seconds trimmed from each end of a window (default 1)")
     ap.add_argument("--own-kfd", choices=OWN_KFD_MODES, default="drm-vram",
@@ -804,6 +872,20 @@ def main(argv=None):
                     help="--host-mem: seconds before an episode counted with it (default 10)")
     ap.add_argument("--out-json", required=True)
     a = ap.parse_args(argv)
+    if not a.samples and not a.power_csv:
+        ap.error("give --samples (or --power-csv)")
+    if a.power_csv and not a.samples:
+        specs = []
+        for w in a.window:
+            label, sep, span = w.partition("=")
+            if not sep or not label or span.count(",") != 1:
+                ap.error(f"--window {w!r}: expected LABEL=START_UTC,END_UTC")
+            specs.append((label, span))
+        res = {"power": power_csv_windows(a.power_csv, specs)}
+        with open(a.out_json, "w") as fh:
+            json.dump(res, fh, indent=1)
+        print("\n".join(power_lines(res["power"])))
+        return 0
     if (a.stalls or a.vram_full_gib is not None or a.log_pressure or a.host_mem) and a.eviction_timeline is None:
         ap.error("--stalls, --vram-full-gib, --log-pressure and --host-mem need --eviction-timeline")
     if a.eviction_timeline is not None and a.eviction_timeline <= 0:
@@ -847,6 +929,9 @@ def main(argv=None):
             if w["label"] in pressure:
                 join_log_pressure(w["evictions"]["bins"], pressure[w["label"]])
             extra += eviction_lines(w["label"], w["evictions"])
+    if a.power_csv:
+        res["power"] = power_csv_windows(a.power_csv, specs)
+        extra += power_lines(res["power"])
     with open(a.out_json, "w") as fh:
         json.dump(res, fh, indent=1)
     print("\n".join(activity_window_lines(res) + extra))

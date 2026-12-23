@@ -30,7 +30,7 @@ profiling/
 ├── test_soak_rocprof.py  # its tests: prof.sh and rocprofv3 stand-ins (unittest)
 ├── gpu_activity.py       # per-GPU activity of stated time windows from amd-tracking admission samples; gpu-sample/gpu-window: gpu-job.sh's GPU power, clock and temperature record (hwmon sysfs) and its reader
 ├── test_gpu_activity_metrics.py # CPU tests of gpu-sample/gpu-window on a fake sysfs tree (pytest)
-└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all` (pytest)
+└── test_gpu_activity.py  # CPU tests: window activity, unobserved GPUs not called idle, cache writes, KFD eviction and device VRAM per window, eviction classes and stalls, VRAM-full onset and drops, host memory counters, `--own-kfd all`, `--power-csv` alone (pytest)
 ```
 
 ## Files
@@ -126,6 +126,14 @@ profiling/
   `HIP_VISIBLE_DEVICES`, the matching amd-smi indices and the GPU processes there, through
   `board/gpu-wait.py`; `appeared` lists the PIDs (host PIDs) that showed up between two snapshots. Run alone it prints `gpu_context()`. Project wrappers supply the call and
   its correctness check, for example `tokenspeed/petit-layer/petit_layer.py`. `dist_timing.py copy --rows R,... --row-shape 64,512 [--extra-rows N] [--mode eager|graph|both]` times one device-to-device tensor copy alone (one GPU, under the lease): `dst[:R].copy_(src)`, PyTorch's same-dtype contiguous copy (one hipMemcpyAsync, the `__amd_rocclr_copyBuffer` blit kernel), L2 flushed before each call, a JSON line per R and mode with the bytes, the repetitions' median call, us per 1k rows and GB/s read plus written: the time a removed copy of R rows gives back.
+- `gpu_activity.py --power-csv SAMPLES_CSV --window LABEL=START_UTC,END_UTC --out-json OUT` — an InferenceX job's GPU power
+  samples (srt-slurm's `LOGS/power/samples.csv`, about one row per GPU a second) per window: power W mean / p50 / p90 /
+  p99 / max, temperature and utilization, per GPU and pooled (`POWER_CSV_RULE`); `--power-csv` beside `--samples` adds
+  the same block to each window. Its columns, by the job's `LOGS/power/manifest.json`: `power_w` the device metrics
+  exporter's `gpu_power_usage`, `temperature_c` its `gpu_junction_temperature`, `gpu_util_pct` its `gpu_gfx_activity`;
+  no clock. The published side of a power comparison: `gpu-window` (below) reads a local `gpu-metrics.jsonl` with the
+  same window semantics, so the same profiling window compares power, junction temperature and busy one to one (the
+  clocks are local only).
 - `gpu_activity.py --samples SAMPLES_JSONL --window LABEL=START_UTC,END_UTC [--margin S] [--cache-listing
   LISTING] [--vram-timeline [GIB]] --out-json OUT` — what the GPUs did in a stated window, from amd-tracking `gpu_admission.py`
   admission samples: per GPU device busy and, for the measured process's own KFD processes, `cu_occupancy`,
@@ -165,7 +173,7 @@ profiling/
   `pp_dpm_sclk`/`pp_dpm_mclk` levels, partitions, VBIOS and firmware versions; it never opens `/dev/kfd` or runs
   amd-smi, so it is never a GPU process). RECORD is the file (gzipped or not), a record directory or a kept point
   (`keep_point.sh` keeps it as `lease/gpu-metrics.jsonl.gz`). Per window, untrimmed (`GPU_WINDOW_RULE`, the window
-  semantics of srt-slurm's `power/samples.csv`), per GPU and pooled: power W mean / p50 / p90 / p99 / max, sclk and
+  semantics of srt-slurm's `power/samples.csv` as `--power-csv` reads it), per GPU and pooled: power W mean / p50 / p90 / p99 / max, sclk and
   mclk MHz mean / min / p1, each temperature's mean / max, busy mean and share, the sample interval and read time,
   and the headers' device settings.
 - `stack_sample.py run --pgid PGID [--pid PID] [--comm-regex RE] --interval S (--duration S | --stop-file F)
@@ -201,7 +209,9 @@ profiling/
   `--pgid` of its `server.json` `process_group`, while it serves. `serving/manage_server.py`'s host-memory record
   (`gpu_numa_nodes`, each node's meminfo) is taken before the start and judges memory; this reads where the
   running processes' CPUs and pages are.
-- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--rank-parents] [--gpu-map GPUS_JSON] [--threads N] [--json]`
+- `numa_placement.py host-window RECORD_DIR --window START_UTC END_UTC [--rank-regex RE | --rank-pid N=PID... | --vllm-anchors LOG] [--rank-parents] [--gpu-map GPUS_JSON] [--threads N] [--smt-offset N [--smt-busy 0.5]] [--json]`
+  (`--smt-offset N`, `SMT_RULE`: how often the job's busy threads last ran on a physical core shared with another
+  busy job thread, CPUs c and c + N being one core's SMT threads; a host without SMT cannot do it)
   — reads the `host-cpu.jsonl` that `board/gpu-job.sh` writes with `GPU_JOB_HOST_CPU_EVERY_S=N` (its sampler is
   `numa_placement.py host-sample`, started by gpu-job.sh, not by hand), in either format: format 2
   (`FORMAT_RULE`: each process's full argv, each job thread's name and each affinity list written once in a table

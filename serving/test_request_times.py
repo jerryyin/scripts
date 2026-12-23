@@ -317,3 +317,18 @@ def test_docstring_quotes_no_run():
     """request_times.py's text (its --help) states the rules, not one run's numbers."""
     import re
     assert not re.search(r"\d+\.\d+ \+ \d+\.\d+|measured\)", request_times.__doc__)
+
+
+def test_decoding_in_flight_json_only() -> None:
+    out = subprocess.run(TOOL + ["--json", "-", f"A={F}"], capture_output=True, check=True, text=True).stdout
+    rec = json.loads(out)
+    rec = rec["inputs"][0]
+    d = rec["decoding_in_flight"]
+    recs = [json.loads(x) for x in open(F)]
+    keep = [r for r in recs if r["metadata"].get("benchmark_phase") == "profiling" and not r["metadata"].get("was_cancelled")
+            and (r["metrics"].get("request_latency") or {}).get("value") is not None]
+    t0 = min(r["metadata"]["request_start_ns"] for r in keep); t1 = max(r["metadata"]["request_end_ns"] for r in keep)
+    span = (t1 - t0) / 1e9
+    dec = sum((r["metrics"]["request_latency"]["value"] - r["metrics"]["time_to_first_token"]["value"]) / 1e3
+              for r in keep if (r["metrics"].get("time_to_first_token") or {}).get("value") is not None)
+    assert abs(d["mean"] - dec / span) < 1e-9 and d["requests"] > 0 and d["before_first_token_mean"] > 0

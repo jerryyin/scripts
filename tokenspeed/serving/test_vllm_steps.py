@@ -432,3 +432,42 @@ if __name__ == "__main__":
         FIXTURE.write_text(build_fixture())
         sys.exit(0)
     unittest.main()
+
+
+class PhaseMarksTest(unittest.TestCase):
+    """--phase-marks: synthetic decode-only steps of 10 ms, 12 ms when they start inside a 100 ms read that begins
+    every 0.5 s (gpu_admission.py samples: t, cost_ms), and prompt and dummy steps that the rule leaves out."""
+
+    def test_reads_slow_steps(self) -> None:
+        import gzip
+        import tempfile
+        marks = [{"t": T0 + 0.5 * k, "cost_ms": 100.0} for k in range(21)]
+        steps, t = [], T0
+        while t < T0 + 10.0:
+            inside = (t - T0) % 0.5 <= 0.1
+            ms = 12.0 if inside else 10.0
+            steps.append({"dp": 0, "i": len(steps), "start": t, "end": t + ms / 1e3, "gpu_ms": ms, "ctx_reqs": 0,
+                          "ctx_tokens": 0, "gen_reqs": 7, "gen_tokens": 21, "dummy": 0, "read": t + ms / 1e3})
+            t += ms / 1e3
+        steps.append({"dp": 0, "i": 9999, "start": T0 + 0.01, "end": T0 + 0.5, "gpu_ms": 490.0, "ctx_reqs": 1,
+                      "ctx_tokens": 4000, "gen_reqs": 7, "gen_tokens": 21, "dummy": 0, "read": T0 + 0.5})
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "samples.jsonl.gz"
+            with gzip.open(p, "wt") as fh:
+                fh.write("".join(json.dumps(m) + "\n" for m in marks))
+            got = batch_log.read_phase_marks(str(p))
+            self.assertEqual(len(got), 21)
+            self.assertAlmostEqual(got[0][1], 0.1)
+            r = batch_log.vllm_phase_marks(steps, got, T0, T0 + 10.0, bin_s=0.05)
+            lease = Path(d) / "lease-status-during.txt"
+            lease.write_text("=== 2027-01-15T08:00:00.000Z\ngpu 0: busy\n=== 2027-01-15T08:00:05.000Z\n")
+            self.assertEqual([x[0] for x in batch_log.read_phase_marks(str(lease))],
+                             [1800000000.0, 1800000005.0])
+        self.assertAlmostEqual(r["period_s"], 0.5)
+        self.assertAlmostEqual(r["read"]["diff_ms"], 2.0)
+        self.assertEqual(r["read"]["inside"]["rows_mean"], 7)
+        self.assertAlmostEqual(r["bins"][0]["ms_mean"], 12.0)
+        self.assertAlmostEqual(r["bins"][-1]["ms_mean"], 10.0)
+        self.assertEqual(r["steps"], len(steps) - 1)
+        text = batch_log.render_vllm_phase_marks("adm", r)
+        self.assertIn("inside - outside +2.000 ms", text)

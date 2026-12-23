@@ -205,19 +205,41 @@ VLLM_STATS = {"prompt_tput": r"Avg prompt (?:throughput|tput): " + NUM, "gen_tpu
 VLLM_SPEC = {"mean_acceptance_length": r"Mean acceptance length: " + NUM, "accepted": r"Accepted: (\d+) tokens",
              "drafted": r"Drafted: (\d+) tokens"}
 VLLM_ENGINE = re.compile(r"Engine (\d+):")
+# vLLM's cross-DP prefill hold (vllm/v1/core/sched/dp_prefill_hold.py PrefillHoldPolicy._log, --enable-prefill-hold;
+# e.g. the nightly-124544149 image): DP rank 0's summary every 30 s, with no flag beyond the hold itself,
+#   DP prefill hold: <reason>=<count> ... | t_dec=<ms>ms F=<ms>ms a=<ms>ms/ktok b=<ms>ms/ktok w=<steps>
+# t_dec the policy's pure-decode step period (an EWMA with a 10 s time constant of rank 0's wall-clock step period,
+# stalls rejected), F + a * M + b * S its fitted mixed-step overhead (M the slowest rank's and S all ranks' prompt
+# ktokens; w the fit's weight in steps), the reasons the decisions taken since the previous summary (VLLM_HOLD_RULE).
+VLLM_HOLD = re.compile(r"DP prefill hold: (.*?) \| t_dec=" + NUM + r"ms F=" + NUM + r"ms a=" + NUM + r"ms/ktok b="
+                       + NUM + r"ms/ktok w=" + NUM)
+VLLM_HOLD_RULE = ("hold lines: vLLM's cross-DP prefill hold summary (DP rank 0, every 30 s; a server log with "
+                  "--enable-prefill-hold needs no other flag) over the window: lines; t_dec, the policy's own estimate "
+                  "of a pure-decode step period (EWMA, 10 s time constant), as the mean, median and p10 / p90 of the "
+                  "lines with t_dec > 0 (the cold lines before its first estimate print 0); the mixed-step fit F, a, b "
+                  "(means over the lines with w >= 1); and the decisions by reason summed over the lines")
 
 
 def parse_vllm_line(raw, year, offset_s=None):
     """A vLLM periodic stats line (kind "Stats") or SpecDecoding line (kind "Spec") -> event, else None. vLLM stamps
     carry no year: `year` supplies it."""
     line = ANSI.sub("", raw.rstrip("\n"))
-    kind = "Stats" if re.search(VLLM_STATS["prompt_tput"], line) else "Spec" if "SpecDecoding metrics" in line else None
+    kind = ("Stats" if re.search(VLLM_STATS["prompt_tput"], line) else "Spec" if "SpecDecoding metrics" in line
+            else "Hold" if "DP prefill hold: " in line else None)
     m = VLLM_TS.search(line) if kind else None
     if not m:
         return None
     mo, da, hh, mi, ss = (int(x) for x in m.groups())
     ev = {"ts": naive_epoch(dt.datetime(year, mo, da, hh, mi, ss), offset_s), "subsec": False, "line": line,
           "kind": kind, "engine": "vllm"}
+    if kind == "Hold":
+        hm = VLLM_HOLD.search(line)
+        if not hm:
+            return None
+        ev["dp_rank"] = None  # the policy is global: one summary, from DP rank 0
+        ev["reasons"] = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", hm.group(1))}
+        ev["t_dec_ms"], ev["f_ms"], ev["a_ms_ktok"], ev["b_ms_ktok"], ev["w"] = (_value(x) for x in hm.groups()[1:])
+        return ev
     em = VLLM_ENGINE.search(line)
     ev["dp_rank"] = int(em.group(1)) if em else None  # None: the Rust frontend's sum over engines
     for k, rx in (VLLM_STATS if kind == "Stats" else VLLM_SPEC).items():
@@ -254,8 +276,27 @@ def vllm_log_summary(events, window=None):
         o["spec"] = {"lines": len(sp), "accepted": acc, "drafted": dra,
                      "mean_acceptance_length_drafted_weighted": (sum(a * d for a, d in w) / sum(d for _, d in w)
                                                                  if w and sum(d for _, d in w) else None)}
+        ho = [e for e in grp if e["kind"] == "Hold"]
+        if ho:
+            o["hold"] = vllm_hold_summary(ho)
         out[key] = o
     return out
+
+
+def vllm_hold_summary(lines):
+    """VLLM_HOLD_RULE over parse_vllm_line "Hold" events."""
+    td = sorted(e["t_dec_ms"] for e in lines if e["t_dec_ms"] > 0)
+    fit = [e for e in lines if e["w"] >= 1]
+    q = lambda xs, p: xs[min(len(xs) - 1, int(p * (len(xs) - 1) + 0.5))] if xs else None  # noqa: E731
+    reasons = collections.Counter()
+    for e in lines:
+        reasons.update(e["reasons"])
+    return {"rule": VLLM_HOLD_RULE, "lines": len(lines), "t_dec_lines": len(td),
+            "t_dec_ms": {"mean": statistics.mean(td) if td else None, "median": statistics.median(td) if td else None,
+                         "p10": q(td, 0.1), "p90": q(td, 0.9)},
+            "fit_lines": len(fit), **{k + "_mean": statistics.mean(e[k] for e in fit) if fit else None
+                                      for k in ("f_ms", "a_ms_ktok", "b_ms_ktok")},
+            "reasons": dict(sorted(reasons.items()))}
 
 
 def _group(events):
@@ -330,6 +371,55 @@ def prom_snapshot_pair(first_text, last_text):
             "metrics": {n: {"type": f["type"], "series": list(f["series"].values())} for n, f in fam.items()}}
 
 
+# the metrics whose 1 s timeslices read_aiperf_server_metrics keeps (vllm_dp_balance); the others' are dropped
+TIMESLICE_METRICS = ("vllm:generation_tokens", "vllm:iteration_tokens_total")
+VLLM_DP_BALANCE_RULE = (
+    "dp_balance: per 1 s timeslice of AIPerf's server-metrics export inside the phase, each DP engine's decode rows a "
+    "step = its vllm:generation_tokens in the slice / (its acceptance length x its vllm:iteration_tokens_total count in "
+    "the slice, its steps); per slice the largest engine's rows and the engines' mean, and the slices' step-weighted "
+    "means of both, their ratio and difference (the rows a lockstep DP step waits on beyond the mean, at 1 s "
+    "resolution: within-second imbalance is not seen). Slices where an engine ran no step are left out")
+
+
+def vllm_dp_balance(norm):
+    """VLLM_DP_BALANCE_RULE over a read_aiperf_server_metrics result (None without the timeslices)."""
+    gen = {s["labels"].get("engine"): s for s in (norm["metrics"].get("vllm:generation_tokens") or {}).get("series", [])
+           if s.get("timeslices")}
+    it = {s["labels"].get("engine"): s for s in (norm["metrics"].get("vllm:iteration_tokens_total") or {}).get("series", [])
+          if s.get("timeslices")}
+    acc, dra = {}, {}
+    for name, store in (("vllm:spec_decode_num_accepted_tokens", acc), ("vllm:spec_decode_num_drafts", dra)):
+        for s in (norm["metrics"].get(name) or {}).get("series", []):
+            store[s["labels"].get("engine")] = (s.get("stats") or {}).get("total") or 0.0
+    engines = sorted(set(gen) & set(it), key=lambda e: (e is None, str(e)))
+    if not engines:
+        return None
+    al = {e: (1 + acc[e] / dra[e]) if dra.get(e) else 1.0 for e in engines}
+    ph = norm.get("phase_ns") or {}
+    lo, hi = ph.get("start_ns", -math.inf), ph.get("end_ns", math.inf)
+    slices = collections.defaultdict(dict)
+    for e in engines:
+        steps = {x["start_ns"]: x.get("count") or 0 for x in it[e]["timeslices"]}
+        for x in gen[e]["timeslices"]:
+            t = x["start_ns"]
+            if lo <= t and x["end_ns"] <= hi and steps.get(t):
+                slices[t][e] = ((x.get("total") or 0.0) / (al[e] * steps[t]), steps[t])
+    w = sm = sx = 0.0
+    n = 0
+    for t, v in slices.items():
+        if len(v) != len(engines):
+            continue
+        rows = [r for r, _ in v.values()]
+        k = sum(c for _, c in v.values()) / len(v)
+        w += k; sm += k * sum(rows) / len(rows); sx += k * max(rows); n += 1
+    if not n or not sm:
+        return None
+    return {"rule": VLLM_DP_BALANCE_RULE, "engines": len(engines), "slices": n,
+            "acceptance_length": {str(e): al[e] for e in engines},
+            "mean_rows_a_step": sm / w, "max_engine_rows_a_step": sx / w, "max_over_mean": sx / sm,
+            "max_minus_mean_rows": (sx - sm) / w}
+
+
 def read_aiperf_server_metrics(path, endpoint=None, phase=None):
     """AIPerf server_metrics_export.json (profiling phase) -> {"source", "endpoint", "phase_ns", "metrics": {name:
     {"type", "series": [{"labels", "stats", "buckets"?}]}}}. Several scraped endpoints (a router proxying the engine's
@@ -354,7 +444,9 @@ def read_aiperf_server_metrics(path, endpoint=None, phase=None):
            "endpoints": dict(count), "phase_ns": d.get("summary", {}).get("phase_time_ranges", {}).get(d.get("metrics_phase", "profiling")),
            "metrics": {}}
     for name, m in d["metrics"].items():
-        ser = [{"labels": s.get("labels") or {}, "stats": s.get("stats") or {}, **({"buckets": s["buckets"]} if "buckets" in s else {})}
+        ser = [{"labels": s.get("labels") or {}, "stats": s.get("stats") or {}, **({"buckets": s["buckets"]} if "buckets" in s else {}),
+                **({"timeslices": [{k: x.get(k) for k in ("start_ns", "end_ns", "total", "count")} for x in s["timeslices"]]}
+                   if name in TIMESLICE_METRICS and "timeslices" in s else {})}
                for s in m["series"] if s.get("endpoint_url") == best]
         if ser:
             out["metrics"][name] = {"type": m["type"], "series": ser}

@@ -371,3 +371,22 @@ def test_own_kfd_all_counts_a_server_whose_drm_vram_exceeds_the_device() -> None
     assert sum(sum(c.values()) for c in by(res["drm-vram"]).values()) == 0
     assert by(res["all"])["3"]["co-evicted"] == 250 and by(res["all"])["0"]["co-evicted"] == 0
 
+
+
+def test_power_csv_alone() -> None:
+    """--power-csv without --samples: an InferenceX job's GPU power samples per window."""
+    t0 = 1_800_000_000.0
+    head = "schema_version,timestamp_unix,scrape_seq,hostname,gpu_index,gpu_uuid,power_w,gpu_util_pct,sm_active,temperature_c\n"
+    rows = [f"3,{t0 + k},{k},h,{g},u{g},{800 + 100 * g + k},99,,{40 + g}\n" for k in range(10) for g in range(2)]
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "samples.csv"
+        p.write_text(head + "".join(rows))
+        out = Path(d) / "o.json"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            assert ga.main(["--power-csv", str(p), "--window", f"w={ts(t0 + 2)},{ts(t0 + 5)}", "--out-json", str(out)]) == 0
+        res = json.loads(out.read_text())
+    w = res["power"][0]
+    assert w["all"]["rows"] == 8 and w["gpus"]["0"]["power_w"]["mean"] == 803.5 and w["gpus"]["1"]["power_w"]["max"] == 905
+    assert w["all"]["temperature_c"]["max"] == 41 and w["all"]["util_pct_mean"] == 99
+    assert "power w: 8 rows" in buf.getvalue()

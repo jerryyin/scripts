@@ -2697,6 +2697,8 @@ def engine_run(a, i, lg, win):
     parts = EL.metric_parts(norm, a.engine) if norm else None
     if a.engine == "vllm":
         r = EL.vllm_decompose(lg, win, parts, a.log_year, off)
+        if norm and norm.get("source") == "aiperf server_metrics_export.json":
+            r["dp_balance"] = EL.vllm_dp_balance(norm)
         r.update({"server_metrics": parts, "parts": sources, "setting_for_missing": EL.SETTINGS["vllm"],
                   "label": a.label[i] if i < len(a.label) else os.path.basename(lg)})
         if i < len(a.vllm_step_log):
@@ -2762,6 +2764,14 @@ def engine_summary_lines(r):
                        f"med/max {x['running']['median']}/{x['running']['max']}, waiting med/max {x['waiting']['median']}/"
                        f"{x['waiting']['max']}, KV used med/max {x['kv_used_pct']['median']}/{x['kv_used_pct']['max']} %, "
                        f"prefix hit mean {fmt(x['prefix_hit_pct_mean'], '.1f')} %, AL {fmt(x['spec']['mean_acceptance_length_drafted_weighted'], '.3f')}")
+            h = x.get("hold")
+            if h:
+                out.append(f" log[{k}] prefill hold: {h['lines']} lines, t_dec ms mean/median/p10/p90 "
+                           f"{fmt(h['t_dec_ms']['mean'], '.2f')}/{fmt(h['t_dec_ms']['median'], '.2f')}/"
+                           f"{fmt(h['t_dec_ms']['p10'], '.2f')}/{fmt(h['t_dec_ms']['p90'], '.2f')} ({h['t_dec_lines']} lines), "
+                           f"fit means F {fmt(h['f_ms_mean'], '.2f')} ms a {fmt(h['a_ms_ktok_mean'], '.2f')} ms/ktok b "
+                           f"{fmt(h['b_ms_ktok_mean'], '.2f')} ms/ktok ({h['fit_lines']} lines), decisions "
+                           + " ".join(f"{r}={n}" for r, n in h["reasons"].items()))
         for k, x in r["ranks"].items():
             q, pf, dc = x["queue_time_s"] or {}, x["request_prefill_time_s"] or {}, x["request_decode_time_s"] or {}
             out.append(f" rank{k}: prefill tokens {x['prefill_tokens']} cached {x['prefix_cached_tokens']} "
@@ -2771,6 +2781,11 @@ def engine_summary_lines(r):
                        f"queue time n/mean/p90 {q.get('count')}/{fmt(q.get('mean'), '.3f')}/{fmt(q.get('p90_estimate'), '.3f')} s "
                        f"request prefill sum/mean {fmt(pf.get('sum'), '.1f')}/{fmt(pf.get('mean'), '.3f')} s decode sum/mean "
                        f"{fmt(dc.get('sum'), '.1f')}/{fmt(dc.get('mean'), '.2f')} s AL {fmt(x['acceptance_length'], '.4f')}")
+        b = r.get("dp_balance")
+        if b:
+            out.append(f" DP balance (1 s slices, {b['slices']}): decode rows a step mean {fmt(b['mean_rows_a_step'], '.2f')}, "
+                       f"largest engine {fmt(b['max_engine_rows_a_step'], '.2f')} (x{fmt(b['max_over_mean'], '.3f')}, "
+                       f"+{fmt(b['max_minus_mean_rows'], '.2f')} rows)")
         vs = r.get("vllm_steps")
         if vs:
             out.append(f" step records ({vs['window_source']}, {fmt(vs['seconds'], '.1f')} s): per engine prompt-step / "

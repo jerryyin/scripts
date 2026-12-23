@@ -71,6 +71,9 @@ import statistics as st
 import sys
 from collections import defaultdict
 
+DECODING_IN_FLIGHT_RULE = ("time-averaged requests after their first token, sum over requests of (request_latency - "
+                           "TTFT) / span: the decode rows a server carries summed over its DP ranks, client-side; "
+                           "before_first_token_mean likewise sum of TTFT / span (queued or in prefill); --json only")
 SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps end->next start) / span; pause per "
                 "request = sum of those gaps / requests; cycle = mean request time + pause per request; requests per "
                 "second = busy sessions / cycle (on one hour this is requests / span exactly); between two hours that "
@@ -115,6 +118,12 @@ def summarize(label, rows, out=print):
         f"p90 {sorted(samples)[9*len(samples)//10]}")
     rec["in_flight"] = {"mean": st.mean(samples), "p10": sorted(samples)[len(samples) // 10],
                         "p90": sorted(samples)[9 * len(samples) // 10]}
+    # --json only (the text stays the explainer's): DECODING_IN_FLIGHT_RULE
+    dec = [(r["lat"] - r["ttft"]) / 1e3 for r in rows if r["ttft"] is not None and r["lat"] is not None]
+    pre = [r["ttft"] / 1e3 for r in rows if r["ttft"] is not None]
+    rec["decoding_in_flight"] = {"rule": DECODING_IN_FLIGHT_RULE, "mean": sum(dec) / span if span > 0 else None,
+                                 "before_first_token_mean": sum(pre) / span if span > 0 else None,
+                                 "requests": len(dec)}
     # client-side gap between a session's request end and its next request start
     by = defaultdict(list)
     for r in rows: by[r["sess"]].append(r)  # noqa: E701

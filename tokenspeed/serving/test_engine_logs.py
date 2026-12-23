@@ -179,6 +179,23 @@ def test_vllm_stats_lines() -> None:
     assert summ["all"]["stats_lines"] == 3 and summ["all"]["spec"]["drafted"] == 58660 + 72325 + 34930
 
 
+def test_vllm_prefill_hold_lines() -> None:
+    lines = ["(EngineCore_DP0 pid=7) INFO 12-18 08:17:44 [dp_prefill_hold.py:463] DP prefill hold: cold=49 no_decode=12 "
+             "| t_dec=0.0ms F=0.0ms a=0.0ms/ktok b=0.0ms/ktok w=0",
+             "\x1b[0;36m(EngineCore_DP0 pid=7)\x1b[0m INFO 12-18 08:42:19 [dp_prefill_hold.py:463] DP prefill hold: cost=2 "
+             "deadline=21 wait=1423 | t_dec=16.6ms F=3.6ms a=8.9ms/ktok b=0.5ms/ktok w=197",
+             "(EngineCore_DP0 pid=7) INFO 12-18 08:42:49 [dp_prefill_hold.py:463] DP prefill hold: cost=20 deadline=6 "
+             "wait=1258 | t_dec=17.3ms F=7.0ms a=9.1ms/ktok b=0.4ms/ktok w=197"]
+    ev = EL.parse_vllm_lines(lines, 2026, 0)
+    assert [e["kind"] for e in ev] == ["Hold"] * 3 and ev[1]["dp_rank"] is None
+    assert ev[1]["reasons"] == {"cost": 2, "deadline": 21, "wait": 1423} and ev[2]["a_ms_ktok"] == 9.1
+    h = EL.vllm_log_summary(ev)["all"]["hold"]
+    assert (h["lines"], h["t_dec_lines"], h["fit_lines"]) == (3, 2, 2)
+    assert abs(h["t_dec_ms"]["mean"] - 16.95) < 1e-9 and abs(h["a_ms_ktok_mean"] - 9.0) < 1e-9
+    assert h["reasons"] == {"cold": 49, "cost": 22, "deadline": 27, "no_decode": 12, "wait": 2681}
+    assert EL.vllm_log_summary(ev)["all"]["stats_lines"] == 0
+
+
 def aiperf_export(path: Path, t0: float, t1: float) -> None:
     recs = [{"metadata": {"benchmark_phase": "profiling", "request_start_ns": int(t0 * 1e9),
                           "request_end_ns": int((t0 + 1) * 1e9)}},
@@ -515,3 +532,25 @@ def test_batch_log_ttft_parts_engine_atom() -> None:
     bad = subprocess.run([sys.executable, "batch_log.py", "ttft-parts", str(ATOM_STORE_LOG)], cwd=HERE,
                          capture_output=True, text=True)
     assert bad.returncode == 2 and "--aiperf-dir" in bad.stderr
+
+
+def test_vllm_dp_balance_from_timeslices() -> None:
+    """VLLM_DP_BALANCE_RULE: two engines, acceptance 3 (1 + 20 accepted / 10 drafts), 10 steps a slice each; slice 1
+    rows 3 and 1 (90 and 30 tokens), slice 2 rows 2 and 2, slice 3 outside the phase, slice 4 with engine 1 idle."""
+    ts = lambda tot, cnt: [{"start_ns": i * 10**9, "end_ns": (i + 1) * 10**9, "total": t, "count": c}  # noqa: E731
+                           for i, (t, c) in enumerate(zip(tot, cnt))]
+    def ser(e, tot=None, cnt=None, total=None):
+        return {"labels": {"engine": e}, "stats": {"total": total} if total is not None else {},
+                **({"timeslices": ts(tot, cnt)} if tot else {})}
+    norm = {"phase_ns": {"start_ns": 0, "end_ns": 2 * 10**9 + 1},
+            "metrics": {"vllm:generation_tokens": {"type": "counter", "series": [
+                ser("0", [90, 60, 5, 30], [0] * 4), ser("1", [30, 60, 5, 0], [0] * 4)]},
+                "vllm:iteration_tokens_total": {"type": "histogram", "series": [
+                    ser("0", [1] * 4, [10, 10, 10, 10]), ser("1", [1] * 4, [10, 10, 10, 0])]},
+                "vllm:spec_decode_num_accepted_tokens": {"type": "counter", "series": [ser("0", total=20), ser("1", total=20)]},
+                "vllm:spec_decode_num_drafts": {"type": "counter", "series": [ser("0", total=10), ser("1", total=10)]}}}
+    b = EL.vllm_dp_balance(norm)
+    assert b["slices"] == 2 and b["acceptance_length"] == {"0": 3.0, "1": 3.0}
+    assert abs(b["mean_rows_a_step"] - 2.0) < 1e-12 and abs(b["max_engine_rows_a_step"] - 2.5) < 1e-12
+    assert abs(b["max_over_mean"] - 1.25) < 1e-12 and abs(b["max_minus_mean_rows"] - 0.5) < 1e-12
+    assert EL.vllm_dp_balance({"metrics": {}}) is None

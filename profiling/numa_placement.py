@@ -701,7 +701,7 @@ def vllm_anchor_pids(path):
 
 
 def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, rank_pids=None, rank_parents=False,
-                threads_top=0):
+                threads_top=0, smt_offset=None, smt_busy=0.5):
     """The host-window mode's record (module docstring). RANK_PIDS ({pid: rank}) names rank processes by process ID
     in place of RANK_REGEX (RANK_PID_RULE); with RANK_PARENTS each such process's parent joins its rank. THREADS_TOP
     N > 0 adds the job's threads (THREADS_RULE)."""
@@ -728,8 +728,21 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
     ranks = {}
     last_node = {}
     by_thread = collections.defaultdict(float)
+    smt = {"samples": 0, "busy": 0, "shared": 0, "by_name": collections.defaultdict(lambda: [0, 0])}
     for a, b in rows:
         dt = b["dt"]
+        if smt_offset:  # SMT_RULE
+            busy_th = [(p["comm"], th[1], th[3]) for p in b["job"]["procs"] for th in p["threads"]
+                       if th[5] is not None and th[3] is not None and th[5] >= smt_busy * dt]
+            core = collections.Counter(c % smt_offset for _, _, c in busy_th)
+            smt["samples"] += 1
+            smt["busy"] += len(busy_th)
+            for pc, tc, c in busy_th:
+                sh = core[c % smt_offset] > 1
+                smt["shared"] += sh
+                x = smt["by_name"][(pc, tc)]
+                x[0] += 1
+                x[1] += sh
         host_s = (busy(b["cpu"]) - busy(a["cpu"])) / clk
         job_s = b["job"]["cpu_s"] or 0.0
         self_s = b.get("self_cpu_s") or 0.0
@@ -823,6 +836,16 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
                          "cores_mean": round(sum(vs) / wall, 3) if wall else None,
                          "busiest_thread_cores": round(max(vs) / wall, 3) if wall else None}
                         for (pc, tc), vs in sorted(names.items(), key=lambda kv: -sum(kv[1]))[:threads_top]]}
+    smt_out = None
+    if smt_offset:
+        n = smt["samples"]
+        smt_out = {"rule": SMT_RULE, "offset": smt_offset, "busy_share": smt_busy,
+                   "busy_threads_mean": round(smt["busy"] / n, 2) if n else None,
+                   "shared_threads_mean": round(smt["shared"] / n, 2) if n else None,
+                   "shared_share": round(smt["shared"] / smt["busy"], 4) if smt["busy"] else None,
+                   "by_name": [{"comm": pc, "thread": tc, "busy_thread_samples": v[0], "shared": v[1],
+                                "shared_share": round(v[1] / v[0], 4) if v[0] else None}
+                               for (pc, tc), v in sorted(smt["by_name"].items(), key=lambda kv: -kv[1][0])]}
     return {"record": str(record), "window": [start, end], "samples": len(rows), "seconds": round(wall, 3),
             "rank_by": ({"rule": RANK_PID_RULE, "pids": {str(k): v for k, v in sorted(rank_pids.items())},
                          "parents": bool(rank_parents)} if rank_pids else {"regex": rank_regex}),
@@ -835,7 +858,18 @@ def host_window(record, start, end, rank_regex=r"(?i)_dp(\d+)", gpu_map=None, ra
                             "cores_mean": round(v / wall, 3) if wall else None,
                             "pids": sorted(by_pids.get((u, c, cmd), ()))}
                            for (u, c, cmd), v in top[:15] if v > 0],
-            "ranks": out_ranks, "gpus": gpus_out, **({"threads": threads_out} if threads_out else {})}
+            "ranks": out_ranks, "gpus": gpus_out, **({"threads": threads_out} if threads_out else {}),
+            **({"smt": smt_out} if smt_out else {})}
+
+
+SMT_RULE = (
+    "--smt-offset N (a host whose logical CPU c and c + N are one physical core's two threads, e.g. 128 on two "
+    "64-core sockets with SMT on): in each sample, the job's busy threads (CPU s since the previous sample at least "
+    "--smt-busy x the interval) by the CPU each last ran on; a busy thread is shared when another busy job thread's last "
+    "CPU is on the same physical core (c mod N). Per sample the busy threads and the shared ones (means), their share, "
+    "and per (process comm, thread name) the busy-thread samples and the shared share. A last-CPU snapshot, not a "
+    "schedule: it estimates how often two of the job's busy threads ran as SMT siblings, which a host without SMT "
+    "cannot do; other processes' threads on the sibling are not counted")
 
 
 THREADS_RULE = (
@@ -866,6 +900,14 @@ def render_host_window(r):
     for g in r["gpus"]:
         lines.append(f"| {g['gpu']} | {g['numa_node']} | {g['ranks']} | {g['busy_thread_s']} | {g['local_share']} | "
                      f"{g['numa_migrations']} |")
+    m = r.get("smt")
+    if m:
+        lines += ["", f"SMT (offset {m['offset']}, busy >= {m['busy_share']} of the interval): busy job threads mean "
+                  f"{m['busy_threads_mean']}, on a physical core shared with another busy job thread {m['shared_threads_mean']} "
+                  f"(share {m['shared_share']})", "", "| process comm | thread name | busy thread samples | shared | shared share |",
+                  "|---|---|---|---|---|"]
+        lines += [f"| {x['comm']} | {x['thread']} | {x['busy_thread_samples']} | {x['shared']} | {x['shared_share']} |"
+                  for x in m["by_name"][:15]]
     t = r.get("threads")
     if t:
         lines += ["", "| job thread: pid | comm | tid | thread | CPU s | cores mean |", "|---|---|---|---|---|---|"]
@@ -938,6 +980,11 @@ def main(argv=None):
                    help="with --rank-pid / --vllm-anchors: each rank process's parent joins its rank")
     p.add_argument("--threads", type=int, default=0, metavar="N",
                    help="also the job's top N threads and thread names by CPU seconds (THREADS_RULE)")
+    p.add_argument("--smt-offset", type=int, metavar="N",
+                   help="logical CPUs c and c + N are one core's SMT threads: how often the job's busy threads sat "
+                        "on a shared core (SMT_RULE)")
+    p.add_argument("--smt-busy", type=float, default=0.5, metavar="F",
+                   help="--smt-offset: a thread is busy at F x the sample interval of CPU or more (default 0.5)")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if a.mode == "host-sample":
@@ -954,7 +1001,10 @@ def main(argv=None):
             ap.error(f"--vllm-anchors {a.vllm_anchors}: no vllm-step-anchor line")
         if a.rank_parents and not rank_pids:
             ap.error("--rank-parents needs --rank-pid or --vllm-anchors")
-        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm, rank_pids, a.rank_parents, a.threads)
+        if a.smt_offset is not None and a.smt_offset < 1:
+            ap.error("--smt-offset N: N >= 1")
+        r = host_window(a.record, a.window[0], a.window[1], a.rank_regex, gm, rank_pids, a.rank_parents, a.threads,
+                        a.smt_offset, a.smt_busy)
         print(json.dumps(r, indent=1) if a.json else render_host_window(r))
         if not r["samples"]:
             print("numa_placement: no sample in the window", file=sys.stderr)

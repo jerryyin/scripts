@@ -409,3 +409,25 @@ def test_host_window_of_a_requeued_lease_reads_its_own_header(tmp_path) -> None:
     assert [(k["rank"], k["gpu"]) for k in later["ranks"]] == [(0, 0), (1, 2)] and later["samples"] == 2
     both = numa_placement.host_window(str(rec), "2026-12-16T19:00:00Z", "2026-12-16T19:01:20Z")
     assert both["samples"] == 4
+
+
+def test_host_window_smt(tmp_path) -> None:
+    """--smt-offset N (SMT_RULE): in the second interval rank dp0's main thread (1 s, CPU 0) and its forward thread
+    (5 s, CPU 64) sit on one physical core when CPU c and c + 64 are siblings; in the first (CPUs 0 and 70) they do
+    not. At --smt-busy 0.5 only the forward thread is busy, and with offset 128 nothing is shared."""
+    head, lines, _ = _samples(tmp_path)
+    rec = tmp_path / "rec"
+    rec.mkdir()
+    (rec / "host-cpu.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    w = ("2026-12-16T19:00:00Z", "2026-12-16T19:00:20Z")
+    m = numa_placement.host_window(str(rec), *w, smt_offset=64, smt_busy=0.1)["smt"]
+    assert (m["busy_threads_mean"], m["shared_threads_mean"], m["shared_share"]) == (2.0, 1.0, 0.5)
+    assert {(x["thread"], x["busy_thread_samples"], x["shared"]) for x in m["by_name"]} == {
+        ("ts-forward", 2, 1), ("tokenspeed::sch", 2, 1)}
+    m = numa_placement.host_window(str(rec), *w, smt_offset=64, smt_busy=0.5)["smt"]
+    assert (m["busy_threads_mean"], m["shared_threads_mean"]) == (1.0, 0.0)
+    assert numa_placement.host_window(str(rec), *w, smt_offset=128, smt_busy=0.1)["smt"]["shared_share"] == 0.0
+    assert "smt" not in numa_placement.host_window(str(rec), *w)
+    out = subprocess.run([sys.executable, str(HERE / "numa_placement.py"), "host-window", str(rec), "--window", *w,
+                          "--smt-offset", "64", "--smt-busy", "0.1"], capture_output=True, text=True, check=True).stdout
+    assert "on a physical core shared with another busy job thread 1.0 (share 0.5)" in out
