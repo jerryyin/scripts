@@ -766,3 +766,127 @@ def test_sparse_mla_call_builds_per_request_lists_on_cpu(monkeypatch) -> None:
                                y.view(torch.uint8) if y.dtype == torch.float8_e4m3fn else y)
         else:
             assert x == y
+
+
+def test_prefill_step_chunks_follow_vllms_split() -> None:
+    """prefill_step_chunks is image fa6a0f2b's split_prefill_chunks: requests join a chunk while its rows fit the
+    logits budget at its widest context; a request too wide is cut on its rows; one request reproduces the
+    one-request layout's launches."""
+    reqs = [(1000, 100), (2000, 200), (300000, 8192), (10, 30)]
+    chunks = bench.prefill_step_chunks(reqs, 2, 512)
+    # 512 MiB at width 154,096 is 871 rows: request 2 alone, in 10 launches; requests 0-1 and 3 each fit one launch
+    assert chunks[0] == {"requests": [0, 2], "rows": [0, 300], "width": 1100}
+    assert [c["rows"] for c in chunks[1:3]] == [[300, 1171], [1171, 2042]] and chunks[1]["requests"] == [2, 3]
+    assert len(chunks) == 1 + 10 + 1 and chunks[-1] == {"requests": [3, 4], "rows": [8492, 8522], "width": 20}
+    one = bench.indexer_prefill_step_layout([(294912, 8192)], 2, 64)
+    ref = bench.indexer_prefill_layout(8192, 294912, 2, 64)
+    assert one["launches"] == ref["launches"] == 10 and one["keys_scored"] == ref["keys_scored"]
+    assert one["widths"] == [ref["width"]] and one["pages"] == [ref["pages"]]
+    assert {c["rows"][1] - c["rows"][0] for c in one["chunks"][:-1]} == {ref["rows_per_launch"]}
+    assert one["chunks"][0]["topk"] == "aiter" and "gather_launches" not in one
+
+
+def test_prefill_consumer_gathers_wide_chunks_and_joins_cut_requests() -> None:
+    """--consumer: a chunk at least 1.5 pools (24,576 columns) wide gathers; its request's rows join again across
+    the chunks that cut it and go out at most gather_rows a launch (512 MiB // (4 x 16,384) = 8,192); narrower
+    chunks stay dense (masked); --gather off gathers none; _compact_topk's kernel by rows."""
+    reqs = [(67328, 8192), (24832, 8192), (238080, 8192), (0, 2711)]
+    L = bench.indexer_prefill_step_layout(reqs, 2, 64, consumer=True)
+    assert (L["pool_cols"], L["gather_min_width"], L["gather_rows"]) == (16384, 24576.0, 8192)
+    assert L["widths"] == [37760, 16512, 123136, 1355]
+    assert [c["gather"] for c in L["chunks"]] == [True] * 3 + [False] * 2 + [True] * 8 + [False]
+    assert L["gather_launches"] == [{"request": 0, "rows": [0, 8192], "topk": "aiter+remap"},
+                                    {"request": 2, "rows": [16384, 24576], "topk": "aiter+remap"}]
+    assert L["launches"] == 3 + 2
+    small = bench.indexer_prefill_step_layout([(60000, 300)], 2, 64, consumer=True, logits_mb=1)
+    assert small["gather_rows"] == 16 and [g["rows"] for g in small["gather_launches"]][:2] == [[0, 16], [16, 32]]
+    assert small["gather_launches"][0]["topk"] == "vllm-remap" and len(small["gather_launches"]) == 19
+    off = bench.indexer_prefill_step_layout(reqs, 2, 64, consumer=True, gather="off")
+    assert not any(c["gather"] for c in off["chunks"]) and off["gather_launches"] == [] and off["launches"] == 14
+    assert bench.compact_topk_kernel(127, 16384, 512) == "vllm-remap"
+    assert bench.compact_topk_kernel(128, 16384, 512) == "aiter+remap"
+    assert bench.compact_topk_kernel(64, 16384, 1024) == "vllm+remap"
+
+
+def test_prefill_indexer_requests_and_consumer_parse_and_name() -> None:
+    """--requests (a step) and --consumer parse into one case a part (consumer with --chunk/--start: a start and a
+    part each); the case names say so; earlier commands' JSON has none of the new keys; refusals."""
+    a = bench.parse_args(["prefill-indexer", "--requests", "67328:8192,0:2711", "--part", "logits,both"])
+    assert [(c["part"], c["start"]) for c in a.cases] == [("logits", None), ("both", None)]
+    assert bench.case_name(a) == "r2-t10903-n2" and a.layout["requests"] == 2
+    d = bench.describe(a)
+    assert d["requests"] == "67328:8192,0:2711" and "consumer" not in d and "layouts" not in d
+    assert d["kernel"] == "aiter paged_mxfp4_mqa_logits + top_k_per_row_decode (logits)"
+    c = bench.parse_args(["prefill-indexer", "--chunk", "8192", "--start", "0,57344", "--consumer"])
+    assert [(x["start"], x["part"]) for x in c.cases] == [(0, "both"), (57344, "both")]
+    assert bench.case_name(c) == "r2-c8192-s0-consumer" and "_compact_topk" in bench.describe(c)["kernel"]
+    assert c.layouts[57344]["gather_launches"] == [{"request": 0, "rows": [0, 8192], "topk": "aiter+remap"}]
+    p = bench.parse_args(["prefill-indexer", "--chunk", "8192", "--start", "57344", "--consumer", "--part", "pool"])
+    assert p.parts == ["pool"]
+    n = bench.parse_args(["prefill-indexer", "--requests", "100:50", "--consumer", "--gather", "off"])
+    assert bench.case_name(n) == "r2-t50-n1-consumer-nogather" and bench.describe(n)["gather"] == "off"
+    old = bench.describe(bench.parse_args(["prefill-indexer", "--chunk", "64", "--start", "0"]))
+    assert not {"requests", "consumer", "gather"} & set(old) and old["case"] == "r2-c64-s0"
+    for argv in (["--chunk", "64"], ["--start", "0"], ["--requests", "0:64", "--chunk", "64"],
+                 ["--requests", "0:64", "--start", "0"], ["--requests", "0:64", "--consumer", "--source"],
+                 ["--requests", "0:64", "--gather", "off"], ["--requests", "0:64", "--part", "pool"],
+                 ["--requests", "0:64", "--consumer", "--part", "pool"],
+                 ["--requests", "0:64", "--check-rows", "4"], ["--requests", "0:1"], ["--chunk", "0", "--start", "4",
+                                                                                     "--consumer"], []):
+        with pytest.raises(SystemExit):
+            bench.parse_args(["prefill-indexer", *argv])
+
+
+def test_prefill_indexer_step_call_launches_as_vllm_on_cpu(monkeypatch) -> None:
+    """prefill_indexer_step_call with stand-ins for aiter and vLLM on the CPU: each dense chunk one varlen launch
+    with its requests' query_start_loc, contexts and block-table rows, its logits view [rows, width] and its rows'
+    bounds, the consumer's mask before its select; each gather launch its pool from the request's candidates, one
+    [1, rows] launch over the pool columns and _compact_topk; part pool builds the pools alone."""
+    torch = pytest.importorskip("torch")
+    calls = []
+
+    def logits(q, qs, kv, w, ctx, bt, width, **kw):
+        calls.append(("logits", tuple(q.shape), ctx.tolist(), bt.shape[0], width, tuple(kw["out_logits"].shape),
+                      kw["row_ends"].tolist()[:2], None if "query_start_loc" not in kw else
+                      kw["query_start_loc"].tolist(), kw.get("use_gather", False)))
+
+    def pool(cand, ends, bt, kv, heads, dim, block):
+        calls.append(("pool", tuple(cand.shape), tuple(bt.shape), block))
+        return {"slots": cand, "positions": cand, "block": block}, ends
+
+    _stub_module(monkeypatch, "aiter.ops.triton.attention.pa_mqa_logits_mxfp4", paged_mxfp4_mqa_logits=logits,
+                 build_candidate_gather=pool)
+    _stub_module(monkeypatch, "aiter.ops.triton.attention", pa_mqa_logits_mxfp4=sys.modules[
+        "aiter.ops.triton.attention.pa_mqa_logits_mxfp4"])
+    _stub_module(monkeypatch, "aiter.ops.topk", top_k_per_row_decode=lambda x, *r, **k: calls.append(
+        ("aiter-topk", tuple(x.shape))))
+    _stub_module(monkeypatch, "vllm._C_stable_libtorch")
+    monkeypatch.setitem(sys.modules, "vllm._C", None)
+    _stub_module(monkeypatch, "vllm.model_executor.kernels.attention.dsa.candidate_blocks",
+                 apply_candidate_mask=lambda x, ks, ke, c, b: calls.append(("mask", tuple(x.shape), tuple(c.shape))))
+    _stub_module(monkeypatch, "vllm.v1.attention.ops.rocm_paged_mxfp4_indexer",
+                 _compact_topk=lambda x, ends, out, pos, b: calls.append(("compact", tuple(x.shape), tuple(out.shape))))
+    vtopk = []
+    monkeypatch.setattr(torch.ops, "_C", types_ns(top_k_per_row_decode=lambda x, *r: vtopk.append(tuple(x.shape))),
+                        raising=False)
+    dev = torch.device("cpu")
+    a = bench.parse_args(["prefill-indexer", "--requests", "60000:20,100:30,40:10", "--consumer", "--logits-mb", "1"])
+    a.layout["chunks"]  # requests 1 and 2 share a chunk; request 0 (width 30,010) gathers
+    bench.prefill_indexer_call(a, torch, dev)()
+    dense = [x for x in calls if x[0] == "logits" and not x[-1]]
+    assert dense == [("logits", (40, 32, 64), [65, 25], 2, 65, (40, 65), [50, 51], [0, 30, 40], False)]
+    assert ("mask", (40, 65), (40, 2048)) in calls and vtopk == [(40, 65)]
+    assert ("pool", (16, 2048), (16, 469), 8) in calls and ("pool", (4, 2048), (4, 469), 8) in calls
+    gathered = [x for x in calls if x[0] == "logits" and x[-1]]
+    assert gathered[0][1] == (1, 16, 32, 64) and gathered[0][4] == 16384 and gathered[0][5] == (16, 16384)
+    assert [x for x in calls if x[0] == "compact"] == [("compact", (16, 16384), (16, 512)),
+                                                       ("compact", (4, 16384), (4, 512))]
+    calls.clear()
+    vars(a).update(part="pool")
+    bench.prefill_indexer_call(a, torch, dev)()
+    assert [x[0] for x in calls] == ["pool", "pool"]
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
