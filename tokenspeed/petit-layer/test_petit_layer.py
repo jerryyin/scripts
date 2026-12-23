@@ -307,6 +307,41 @@ def test_replica_balance_weighs_each_choice_per_source_rank(tmp_path, monkeypatc
     assert "static: mean busiest/mean 1.5970" in capsys.readouterr().out
 
 
+def test_replica_balance_mix_permuted_drifts_the_load_off_the_plan(tmp_path) -> None:
+    """--mix-permuted: alpha 0 leaves the counts; alpha 1 is a per-layer permutation shared by every source, so
+    the summed load is permuted and its total kept; a plan that balanced the records balances the drifted load
+    less well. Two ranks, four experts, one layer: the plan puts the two hot experts on different ranks."""
+    torch = pytest.importorskip("torch")
+    plan = torch.tensor([[0, 3, 1, 2]])  # rank 0 holds experts 0 and 3, rank 1 experts 1 and 2
+    torch.save({"physical_to_logical_map": plan}, tmp_path / "plan.pt")
+    for rank in (0, 1):
+        torch.save({"logical_count": torch.tensor([[40, 40, 1, 1]]), "ep_rank": rank},
+                   tmp_path / f"r-DP{rank}.expert-load.pt")
+    sources = [petit_layer.load_counts([str(tmp_path / f"r-DP{r}.expert-load.pt")]) for r in (0, 1)]
+    assert petit_layer.mix_permuted(sources, 0.0, 0) is sources
+    mixed = petit_layer.mix_permuted(sources, 1.0, 3)
+    assert torch.equal(mixed[0], mixed[1]) and float(mixed[0].sum()) == pytest.approx(82)
+    assert sorted(mixed[0][0].tolist()) == [1, 1, 40, 40]
+    half = petit_layer.mix_permuted(sources, 0.5, 3)
+    assert half[0][0].tolist() == pytest.approx([(a + b) / 2 for a, b in zip([40, 40, 1, 1], mixed[0][0].tolist())])
+    with pytest.raises(ValueError):
+        petit_layer.mix_permuted(sources, 1.5, 0)
+    outs = {}
+    for alpha in (0.0, 1.0):
+        out = tmp_path / f"b{alpha}.json"
+        assert petit_layer.main(["--replica-balance", "--counts", str(tmp_path / "r-DP0.expert-load.pt"),
+                                 str(tmp_path / "r-DP1.expert-load.pt"), "--placement", str(tmp_path / "plan.pt"),
+                                 "--choice", "hash", "--mix-permuted", str(alpha), "--mix-seed", "3",
+                                 "--json-out", str(out)]) == 0
+        got = json.loads(out.read_text())
+        assert got["mix_permuted"] == alpha and got["mix_seed"] == 3
+        outs[alpha] = got["layers"][0]["hash"]["busiest_over_mean"]
+    assert outs[0.0] == pytest.approx(1.0)
+    # rank 0 carries experts 0 and 3: balanced when one of the permuted hot experts is there, else 80 of 82 routes
+    hot = {i for i in range(4) if mixed[0][0][i] == 40}
+    assert outs[1.0] == pytest.approx(1.0 if len({0, 3} & hot) == 1 else 80 / 41)
+
+
 def test_counts_routing_draws_one_step_kind_of_split_records(tmp_path) -> None:
     torch = pytest.importorskip("torch")
     base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
