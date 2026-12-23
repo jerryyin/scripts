@@ -671,3 +671,17 @@ def test_router_remap_refuses_an_image_without_akr_eplb(tmp_path) -> None:
     assert out.stdout.strip() == "None"
     # other router parts never look for it
     assert bench.parse_args(["router", "--rows", "64", "--part", "topk"]).part == "topk"
+
+
+def test_akr_linear_blocker_asks_each_images_signature() -> None:
+    """dense-gemm's akr_blocker: image fa6a0f2b's row blocker _rows_blocker(m, n, k, dtype, prequant) (its
+    mxfp8_linear_blocker takes tensors), else image 656af39d's mxfp8_linear_blocker(m, n, k, dtype, prequant)."""
+    import types
+    seen = []
+    new = types.SimpleNamespace(_rows_blocker=lambda *args: seen.append(("rows", args)) or None,
+                                mxfp8_linear_blocker=lambda x, w, s, *rest, **kw: x.shape)
+    assert bench.akr_linear_blocker(new, 450, 1792, 5120, "bf16", True) is None
+    assert seen == [("rows", (450, 1792, 5120, "bf16", True))]
+    old = types.SimpleNamespace(mxfp8_linear_blocker=lambda *args: f"declined {args}")
+    got = bench.akr_linear_blocker(old, 2048, 1792, 5120, "bf16", False)
+    assert got == "declined (2048, 1792, 5120, 'bf16', False)"

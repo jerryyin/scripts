@@ -1315,6 +1315,17 @@ def mxfp8_block32_weight(torch, n, k, gen, dev):
     return codes, e.to(torch.uint8)
 
 
+def akr_linear_blocker(G, m: int, n: int, k: int, out_dtype, prequant: bool):
+    """The dense_gemm route's answer at M x N x K (None: the route serves it), from amd_kernels.gemm.mxfp8_common.gemm
+    `G`: image fa6a0f2b's prepared linear asks G._rows_blocker(m, n, k, out_dtype, prequant) (Mxfp8Linear.blocker;
+    its mxfp8_linear_blocker takes tensors, x, weight, weight_scale), image 656af39d's G.mxfp8_linear_blocker took
+    (m, n, k, out_dtype, prequant)."""
+    rows = getattr(G, "_rows_blocker", None)
+    if rows is not None:
+        return rows(m, n, k, out_dtype, prequant)
+    return G.mxfp8_linear_blocker(m, n, k, out_dtype, prequant)
+
+
 def dense_gemm_call(a, torch, dev):
     """The dense-gemm case: (call, check, record), check the output against amd_kernels' reference on --check-rows
     rows, record "aiter_row" (aiter's tuned row for M, N, K, 32x32) and "akr_blocker" (the amd_kernels route's
@@ -1348,7 +1359,7 @@ def dense_gemm_call(a, torch, dev):
     else:
         from amd_kernels.gemm.mxfp8_common import gemm as G
         w_p, ws_p = G.preshuffle_mxfp8_weight(w_codes, w_rows)
-        record["akr_blocker"] = G.mxfp8_linear_blocker(m, n, k, torch.bfloat16, a.entry == "akr-gemm")
+        record["akr_blocker"] = akr_linear_blocker(G, m, n, k, torch.bfloat16, a.entry == "akr-gemm")
         G.warmup_mxfp8_gemm_weight(w_p, ws_p, max(m, 1024), torch.bfloat16)
         if a.entry == "akr-linear":
             def call():
