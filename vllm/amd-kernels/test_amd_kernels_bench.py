@@ -621,3 +621,31 @@ def test_device_time_mode_records_device_beside_the_events(tmp_path, monkeypatch
                        "--out", str(out)]) == 0
     r = json.loads(out.read_text())
     assert r["device"]["error"] == "RuntimeError: no kineto" and r["p50_us"] == 1.0
+
+
+def test_vllm_topk_rule_follows_the_images_topk() -> None:
+    """VLLM_TOPK_RULE, as image fa6a0f2b's _topk / _vllm_topk: aiter from 128 rows (or k >= 2048) when the logits are
+    k wide, vLLM's op below 128 rows at k < 2048 or on logits narrower than k; step_rows decides in place of rows."""
+    assert bench.vllm_topk_kernel(128, 4096, 512) == "aiter" and bench.vllm_topk_kernel(127, 4096, 512) == "vllm"
+    assert bench.vllm_topk_kernel(1, 4096, 2048) == "aiter" and bench.vllm_topk_kernel(4096, 511, 512) == "vllm"
+    assert bench.vllm_topk_kernel(1, 2047, 2048) == "vllm"
+    assert bench.vllm_topk_kernel(16, 4096, 512, step_rows=128) == "aiter"
+    assert bench.vllm_topk_kernel(200, 4096, 512, step_rows=100) == "vllm"
+    assert "rows < 128 and k < 2048" in bench.VLLM_TOPK_RULE
+
+
+def test_load_vllm_ops_guards_vllm_c_and_loads_the_stable_ops(monkeypatch) -> None:
+    """vllm._C is imported as vLLM's platform does (an ImportError is passed over: image fa6a0f2b has no vllm._C);
+    vllm._C_stable_libtorch, which registers torch.ops._C.top_k_per_row_decode, is always loaded."""
+    import types
+    pkg = types.ModuleType("vllm")
+    pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "vllm", pkg)
+    monkeypatch.setitem(sys.modules, "vllm._C", None)            # import vllm._C raises ImportError
+    monkeypatch.setitem(sys.modules, "vllm._C_stable_libtorch", types.ModuleType("vllm._C_stable_libtorch"))
+    assert bench.load_vllm_ops() == ["vllm._C_stable_libtorch"]
+    monkeypatch.setitem(sys.modules, "vllm._C", types.ModuleType("vllm._C"))
+    assert bench.load_vllm_ops() == ["vllm._C", "vllm._C_stable_libtorch"]
+    monkeypatch.setitem(sys.modules, "vllm._C_stable_libtorch", None)
+    with pytest.raises(ImportError):
+        bench.load_vllm_ops()

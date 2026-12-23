@@ -1059,13 +1059,12 @@ def prefill_indexer_call(a, torch, dev):
         block_ends = ((row_ends + 7) // 8).to(torch.int32)
         cand = torch.empty((T, INDEXER_CANDIDATES), dtype=torch.int32, device=dev)
 
-    def vtopk(x, lengths, dst, k):   # vLLM's _topk (rocm_paged_mxfp4_indexer.py)
+    def vtopk(x, lengths, dst, k):   # vLLM's _topk (rocm_paged_mxfp4_indexer.py; VLLM_TOPK_RULE)
         rows = x.shape[0]
-        if x.shape[1] >= k and not (rows < 128 and k < 2048):
+        if vllm_topk_kernel(rows, x.shape[1], k) == "aiter":
             top_k_per_row_decode(x, 1, lengths.reshape(-1), dst, rows, x.stride(0), x.stride(1), k=k)
         else:
-            import vllm._C  # noqa: F401
-            import vllm._C_stable_libtorch  # noqa: F401  (registers torch.ops._C.top_k_per_row_decode)
+            load_vllm_ops()
             torch.ops._C.top_k_per_row_decode(x, 1, lengths, dst, rows, x.stride(0), x.stride(1), k)
 
     def scores_call(lo, hi, ends=None):
@@ -1112,6 +1111,35 @@ def prefill_indexer_call(a, torch, dev):
         except Exception as error:  # noqa: BLE001 - a failed check is recorded, the timing goes on
             return {"rule": PREFILL_INDEXER_CHECK_RULE, "error": f"{type(error).__name__}: {error}"}
     return fn, check, {}
+
+
+VLLM_TOPK_RULE = (
+    "vLLM's _topk (v1/attention/ops/rocm_paged_mxfp4_indexer.py, image fa6a0f2b l.580-618): aiter's "
+    "top_k_per_row_decode when the logits are at least k wide and not (kernel rows < 128 and k < 2048), else vLLM's "
+    "torch.ops._C.top_k_per_row_decode; kernel rows = the rows of the call, or its step_rows argument (a decode "
+    "step's rows when the logits hold one TP rank's slice; _dense_prefill passes none)")
+
+
+def vllm_topk_kernel(rows: int, width: int, k: int, step_rows=None) -> str:
+    """VLLM_TOPK_RULE: "aiter" or "vllm", the top-k the image's _topk launches on [rows, width] logits for k."""
+    kernel_rows = rows if step_rows is None else step_rows
+    return "aiter" if width >= k and not (kernel_rows < 128 and k < 2048) else "vllm"
+
+
+def load_vllm_ops() -> list:
+    """vLLM's custom ops as its ROCm platform loads them: vllm._C guarded (vllm/platforms/interface.py
+    import_kernels: try / except ImportError; image fa6a0f2b ships no vllm._C, only vllm/_C_stable_libtorch.abi3.so),
+    then vllm._C_stable_libtorch (platforms/rocm.py), which registers torch.ops._C.top_k_per_row_decode and
+    top_k_per_row_decode_remap. Returns the modules loaded."""
+    loaded = []
+    try:
+        import vllm._C  # noqa: F401
+        loaded.append("vllm._C")
+    except ImportError:
+        pass
+    import vllm._C_stable_libtorch  # noqa: F401
+    loaded.append("vllm._C_stable_libtorch")
+    return loaded
 
 
 PREFILL_INDEXER_CHECK_RULE = (
