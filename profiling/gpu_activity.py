@@ -52,7 +52,8 @@ process holds the memory (server, holder, foreign KFD PIDs) is serving/gpu_admis
 published InferenceX job's GPU power samples (srt-slurm's LOGS/power/samples.csv) per window (POWER_CSV_RULE): the
 published side of a power comparison. The local side is gpu-window over board/gpu-job.sh's gpu-metrics.jsonl
 (GPU_WINDOW_RULE, below), which reads its windows the same way (untrimmed, inclusive, nearest-rank percentiles), so
-the same profiling window compares power W mean / p50 / p90 / p99 / max, the temperature and the busy share one to one.
+the same profiling window compares power W mean / p50 / p90 / p99 / max, the junction temperature's mean / max and
+the utilization mean (gpu-window's busy mean_pct) one to one; gpu-window's busy share and clocks have no published twin.
 
   gpu_activity.py --samples load/samples.jsonl --samples measure/samples.jsonl \\
       --window stall=2026-01-01T00:00:05Z,2026-01-01T00:00:15Z --out-json activity.json
