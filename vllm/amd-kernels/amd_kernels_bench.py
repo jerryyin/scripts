@@ -355,6 +355,114 @@ def indexer_prefill_layout(chunk: int, start: int, ratio: int, page: int, source
     return out
 
 
+# DeepSeek V4.1's two-level indexer: candidate blocks of 8 entries, 2,048 of them a row (the config's
+# candidate_block_size and candidate_topk_blocks), so a consumer's pool is 16,384 columns; image fa6a0f2b's
+# builder gathers a prefill chunk once its width is 1.5 pools (backends/mla/rocm_paged_mxfp4_indexer.py
+# _GATHER_MIN_CUT_PREFILL) with attention_config.indexer_sparse_logits on (InferenceX 04b7240's recipe sets it)
+CANDIDATE_BLOCK, GATHER_MIN_CUT_PREFILL = 8, 1.5
+PREFILL_INDEXER_PARTS = ("logits", "topk", "both")
+PREFILL_CONSUMER_PARTS = ("logits", "topk", "both", "pool")
+
+
+def compact_topk_kernel(rows: int, cols: int, k: int) -> str:
+    """The top-k image fa6a0f2b's _compact_topk runs on a consumer's gathered [rows, cols] logits: vLLM's fused
+    torch.ops._C.top_k_per_row_decode_remap at k 512 below 128 rows, else VLLM_TOPK_RULE's then the slot remap."""
+    if k == 512 and rows < 128:  # _compact_topk: k == 512 and _vllm_topk(rows, k)
+        return "vllm-remap"
+    return vllm_topk_kernel(rows, cols, k) + "+remap"
+
+
+def prefill_step_chunks(requests: list, ratio: int, logits_mb: int) -> list:
+    """vLLM's split_prefill_chunks (image fa6a0f2b, backends/mla/rocm_paged_mxfp4_indexer.py) over a step's prefill
+    requests (PREFIX, TOKENS), each request's compressed context (PREFIX + TOKENS) // ratio: requests join a chunk in
+    order while its rows stay within the logits budget at the chunk's widest context (rows <= budget // (4 x width));
+    a request too wide to launch whole is cut on its rows. One dict a chunk (one launch): "requests" [first, end),
+    "rows" [first, end) over the step's rows, "width" the widest context of its requests."""
+    budget = logits_mb << 20
+
+    def max_rows(width):
+        return max(1, budget // (4 * max(width, 1)))
+    ctx = [(p + t) // ratio for p, t in requests]
+    first = [sum(t for _, t in requests[:i]) for i in range(len(requests))]
+    chunks, end = [], 0
+    while end < len(requests):
+        start, rows, width = end, 0, 0
+        while end < len(requests):
+            q, w = requests[end][1], max(width, ctx[end])
+            if rows and rows + q > max_rows(w):
+                break
+            rows, width = rows + q, w
+            end += 1
+        step = max_rows(width)
+        chunks.extend({"requests": [start, end], "rows": [first[start] + lo, first[start] + min(lo + step, rows)],
+                       "width": width} for lo in range(0, rows, step))
+    return chunks
+
+
+def prefill_gather_launches(requests: list, chunks: list, gather_rows: int) -> list:
+    """vLLM's plan_gather_launches: the rows of the chunks that gather, a request's rows joined again across the
+    chunks that cut them and launched at most gather_rows a launch; one dict a launch: "request", "rows"."""
+    first = [sum(t for _, t in requests[:i]) for i in range(len(requests))]
+    runs, last = [], None
+    for c in chunks:
+        if not c["gather"]:
+            last = None
+            continue
+        t0, t1 = c["rows"]
+        for r in range(*c["requests"]):
+            lo, hi = max(first[r], t0), min(first[r] + requests[r][1], t1)
+            if hi <= lo:
+                continue
+            if last != (r, lo):
+                runs.append([r, lo, hi])
+            runs[-1][2] = hi
+            last = (r, hi)
+    return [{"request": r, "rows": [lo, min(lo + gather_rows, hi)]} for r, a, hi in runs
+            for lo in range(a, hi, gather_rows)]
+
+
+def indexer_prefill_step_layout(requests: list, ratio: int, page: int, source: bool = False, consumer: bool = False,
+                                gather=None, logits_mb: int = 512, topk: int = INDEXER_TOPK) -> dict:
+    """Sizes of a prefill step's indexer launches (prefill-indexer --requests, and --consumer): the rows, each
+    request's context width (PREFIX + TOKENS) // ratio and its pages, the keys scored (row r of a request bounded by
+    (PREFIX + r + 1) // ratio), the chunks (prefill_step_chunks, one scorer launch each, with the top-k kernel
+    VLLM_TOPK_RULE picks for its rows and width; --source: its block-maxima width and the candidate top-2,048's
+    kernel). --consumer: a chunk "gather"s when gather is not "off" and its width is at least GATHER_MIN_CUT_PREFILL
+    pools of CANDIDATE_BLOCK x 2,048 columns; its rows then run as prefill_gather_launches (at most
+    VLLM_SPARSE_INDEXER_MAX_LOGITS_MB // (4 x pool) rows a launch, compact_topk_kernel), the other chunks as a dense
+    launch masked to the candidates. "launches" counts the scorer launches."""
+    if not requests or min(ratio, page, logits_mb, topk) < 1:
+        raise ValueError("at least one request; ratio, page entries, logits MiB and topk must be >= 1")
+    if any((p + t) // ratio < 1 for p, t in requests):
+        raise ValueError("every request must see a key: (PREFIX + TOKENS) // ratio >= 1")
+    widths = [(p + t) // ratio for p, t in requests]
+    chunks = prefill_step_chunks(requests, ratio, logits_mb)
+    pool = INDEXER_CANDIDATES * CANDIDATE_BLOCK
+    for c in chunks:
+        n = c["rows"][1] - c["rows"][0]
+        c["gather"] = bool(consumer and gather != "off" and c["width"] >= GATHER_MIN_CUT_PREFILL * pool)
+        c["topk"] = vllm_topk_kernel(n, c["width"], topk)
+        if source:
+            c["block_width"] = math.ceil(c["width"] / CANDIDATE_BLOCK)
+            c["candidates_topk"] = vllm_topk_kernel(n, c["block_width"], INDEXER_CANDIDATES)
+    out = {"rows": sum(t for _, t in requests), "requests": len(requests),
+           "request_list": [list(r) for r in requests], "ratio": ratio, "page_entries": page, "widths": widths,
+           "pages": [math.ceil(w / page) for w in widths],
+           "keys_scored": sum((p + r + 1) // ratio for p, t in requests for r in range(t)), "logits_mb": logits_mb,
+           "chunks": chunks}
+    dense = [c for c in chunks if not c["gather"]]
+    out["launches"] = len(dense)
+    if consumer:
+        gather_rows = max(1, (logits_mb << 20) // (4 * pool))
+        launches = prefill_gather_launches(requests, chunks, gather_rows)
+        for g in launches:
+            g["topk"] = compact_topk_kernel(g["rows"][1] - g["rows"][0], pool, topk)
+        out.update({"pool_cols": pool, "gather_min_width": GATHER_MIN_CUT_PREFILL * pool, "gather_rows": gather_rows,
+                    "gather_launches": launches})
+        out["launches"] += len(launches)
+    return out
+
+
 def entries_list(text: str) -> list[int]:
     """--entries-list: a comma list of integers, or a file holding a JSON list of them."""
     if os.path.isfile(text):
@@ -667,14 +775,21 @@ def parse_args(argv=None):
     common(i, 7101)
     pf = sub.add_parser("prefill-indexer", help="vLLM's dense prefill indexer chunk: aiter paged_mxfp4_mqa_logits + "
                                                 "top_k_per_row_decode")
-    pf.add_argument("--chunk", type=int, required=True, help="the request's rows in the chunk")
-    pf.add_argument("--start", type=entries_list, required=True,
+    pf.add_argument("--chunk", type=int, help="the request's rows in the chunk (with --start)")
+    pf.add_argument("--start", type=entries_list,
                     help="the chunk's first position in its request; a comma list times each in one process")
+    pf.add_argument("--requests", type=prefill_requests, metavar="PREFIX:TOKENS[,PREFIX:TOKENS...]",
+                    help="a prefill step of several requests instead of --chunk/--start (vLLM's chunks over them)")
+    pf.add_argument("--consumer", action="store_true",
+                    help="a candidate-consumer layer: the candidate-pool gather where the chunk is wide enough, else "
+                         "the dense launch masked to the candidates")
+    pf.add_argument("--gather", choices=("auto", "off"),
+                    help="--consumer: auto (default, indexer_sparse_logits on, as served) or off (dense + mask only)")
     pf.add_argument("--ratio", type=int, choices=(1, 2), default=2, help="the layer's compression ratio")
     pf.add_argument("--page-entries", type=int, choices=(64, 128), help="entries a cache page (default 64 at ratio 2, "
                                                                          "128 at ratio 1, as vLLM serves)")
     pf.add_argument("--part", type=comma_list, default=["both"],
-                    help="logits, topk or both; a comma list times each in one process")
+                    help="logits, topk or both (--consumer also pool); a comma list times each in one process")
     pf.add_argument("--source", action="store_true", help="the candidate-source layer (block maxima + top-2,048)")
     pf.add_argument("--topk", type=int, default=INDEXER_TOPK)
     pf.add_argument("--logits-mb", type=int, default=512, help="VLLM_SPARSE_INDEXER_MAX_LOGITS_MB (default 512, as "
@@ -734,7 +849,16 @@ def parse_args(argv=None):
     if a.kernel == "prefill-indexer":
         if a.page_entries is None:
             a.page_entries = 64 if a.ratio == 2 else 128
-        bad = [x for x in a.part if x not in ("logits", "topk", "both")]
+        if (a.requests is None) == (a.chunk is None or a.start is None) or (
+                a.requests is not None and (a.chunk is not None or a.start is not None)):
+            ap.error("give --chunk with --start (one request's chunk), or --requests PREFIX:TOKENS,... (a step)")
+        if a.consumer and a.source:
+            ap.error("--consumer and --source are different layers")
+        if a.gather is not None and not a.consumer:
+            ap.error("--gather takes --consumer")
+        if a.requests is not None or a.consumer:
+            return prefill_indexer_step_args(ap, a)
+        bad = [x for x in a.part if x not in PREFILL_INDEXER_PARTS]
         if bad or not a.part or not a.start:
             ap.error(f"--part takes logits, topk or both (got {bad or a.part}); --start at least one position")
         a.starts, a.parts = list(a.start), list(a.part)
@@ -768,6 +892,32 @@ def parse_args(argv=None):
 
 
 ROW_KERNELS = ("wo-a", "dense-gemm", "router", "mhc")
+
+
+def prefill_indexer_step_args(ap, a):
+    """parse_args for prefill-indexer --requests (one step) or --consumer: one case a part (with --chunk/--start
+    --consumer, a start and a part, starts outer), each with indexer_prefill_step_layout's layout."""
+    allowed = PREFILL_CONSUMER_PARTS if a.consumer else PREFILL_INDEXER_PARTS
+    bad = [x for x in a.part if x not in allowed]
+    if bad or not a.part or (a.requests is None and not a.start):
+        ap.error(f"--part takes {', '.join(allowed)} (got {bad or a.part}); --start at least one position")
+    if a.check_rows:
+        ap.error("--check-rows takes the one-request dense chunk (--chunk/--start without --consumer)")
+    a.parts = list(a.part)
+    steps = [(None, a.requests)] if a.requests is not None else [(s, [(s, a.chunk)]) for s in a.start]
+    if a.requests is None and a.chunk < 1:
+        ap.error("--chunk >= 1")
+    try:
+        a.layouts = {s: indexer_prefill_step_layout(reqs, a.ratio, a.page_entries, a.source, a.consumer, a.gather,
+                                                    a.logits_mb, a.topk) for s, reqs in steps}
+    except ValueError as e:
+        ap.error(str(e))
+    if "pool" in a.parts and not all(L.get("gather_launches") for L in a.layouts.values()):
+        ap.error("--part pool: no chunk of this step gathers (its widths are below gather_min_width, or --gather off)")
+    a.starts = [s for s, _ in steps]
+    a.cases = [{"start": s, "part": p, "layout": a.layouts[s]} for s in a.starts for p in a.parts]
+    vars(a).update(a.cases[0])
+    return a
 
 
 def row_cases(a) -> list[dict]:
@@ -811,7 +961,11 @@ def case_name(a) -> str:
     if a.kernel == "mhc":
         return f"{a.mhc_path}-m{a.rows}" + ("" if a.quant else "-bf16")
     if a.kernel == "prefill-indexer":
-        return f"r{a.ratio}-c{a.chunk}-s{a.start}" + ("-source" if a.source else "")
+        kind = ("-source" if a.source else "") + ("-consumer" if a.consumer else "") + (
+            "-nogather" if a.gather == "off" else "")
+        if a.requests is not None:
+            return f"r{a.ratio}-t{a.layout['rows']}-n{a.layout['requests']}{kind}"
+        return f"r{a.ratio}-c{a.chunk}-s{a.start}{kind}"
     if a.kernel == "sparse-mla-prefill":
         shared = "-shared" if a.selection == "shared" else ""
         qbf16 = "-qbf16" if a.q_dtype == "bf16" else ""
@@ -836,7 +990,7 @@ DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "sta
                  "paths")
 # options added after a subcommand's results were first recorded: left out of the result while unset (None or
 # False), so every earlier command's JSON keeps its keys
-DESCRIBE_SKIP_UNSET = ("contexts_list",)
+DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather")
 
 
 def describe(a) -> dict:
@@ -850,12 +1004,14 @@ def describe(a) -> dict:
              "amd_kernels.norm.mhc_post_pre_rmsnorm" if a.kernel == "mhc" and a.mhc_path == "seam" else
              "aiter.ops.mega_mhc.mega_mhc" if a.kernel == "mhc" else
              "amd_kernels.attention.sparse_mla_decode" if a.kernel == "sparse-mla" else
+             f"aiter paged_mxfp4_mqa_logits (candidate gather) + vLLM _compact_topk ({a.part})"
+             if a.kernel == "prefill-indexer" and a.consumer else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
              else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
     args = {k: v for k, v in vars(a).items()
             if k not in DESCRIBE_SKIP and not (k in DESCRIBE_SKIP_UNSET and v in (None, False))}
-    if a.kernel == "sparse-mla-prefill":
+    if a.kernel == "sparse-mla-prefill" or (a.kernel == "prefill-indexer" and a.requests is not None):
         args["requests"] = ",".join(f"{p}:{t}" for p, t in a.requests)
     if a.kernel != "indexer":
         args["case"] = case_name(a)
@@ -1086,6 +1242,8 @@ def prefill_indexer_call(a, torch, dev):
     topk runs every launch's top-k over one logits buffer that one untimed scorer launch filled for all its rows to
     the full width (row bounds = width, so every column a launch's top-k reads holds a score; with --source the
     block maxima likewise), timed after an L2 flush: the select alone, its input read from memory."""
+    if getattr(a, "requests", None) is not None or getattr(a, "consumer", False):
+        return prefill_indexer_step_call(a, torch, dev)
     from aiter.ops.triton.attention import pa_mqa_logits_mxfp4 as pa
     from aiter.ops.topk import top_k_per_row_decode
     L = a.layout
@@ -1169,6 +1327,162 @@ def prefill_indexer_call(a, torch, dev):
         except Exception as error:  # noqa: BLE001 - a failed check is recorded, the timing goes on
             return {"rule": PREFILL_INDEXER_CHECK_RULE, "error": f"{type(error).__name__}: {error}"}
     return fn, check, {}
+
+
+def prefill_step_rows(torch, requests: list, ratio: int, dev):
+    """Each row of a step's requests (PREFIX, TOKENS) in order: its request and its exclusive compressed key bound
+    (PREFIX + r + 1) // ratio, as int64 / int32 tensors on dev."""
+    req = torch.cat([torch.full((t,), i, dtype=torch.int64) for i, (_, t) in enumerate(requests)])
+    pos = torch.cat([torch.arange(p, p + t, dtype=torch.int64) for p, t in requests])
+    return req.to(dev), ((pos + 1) // ratio).to(torch.int32).to(dev)
+
+
+def spread_candidates(torch, row_ends, blocks: int = INDEXER_CANDIDATES, block: int = CANDIDATE_BLOCK):
+    """A candidate source's lists for rows bounded by row_ends: min(visible blocks, `blocks`) distinct block ids
+    spread evenly over each row's visible blocks ceil(end / block) (spread_rows), -1 padded, [rows, blocks] int32."""
+    nb = (row_ends.to(torch.int64) + block - 1) // block
+    n = nb.clamp_max(blocks)
+    sc = torch.arange(blocks, dtype=torch.int64, device=row_ends.device)
+    ids = sc[None, :] * nb[:, None] // n.clamp_min(1)[:, None]
+    return torch.where(sc[None, :] < n[:, None], ids, torch.full_like(ids, -1)).to(torch.int32).contiguous()
+
+
+def prefill_indexer_step_call(a, torch, dev):
+    """prefill-indexer --requests / --consumer: vLLM's indexer over a prefill step as image fa6a0f2b launches it
+    (v1/attention/ops/rocm_paged_mxfp4_indexer.py). Every dense chunk (layout "chunks") is one varlen launch of
+    paged_mxfp4_mqa_logits over its rows and requests (query_start_loc, each request's compressed context and block
+    table row; --source with the block maxima), FP32 logits [rows, chunk width], then _topk (VLLM_TOPK_RULE; --source
+    the candidate top-2,048 first) or, --consumer, apply_candidate_mask to the candidates before it
+    (_dense_prefill). --consumer's gathering chunks run as "gather_launches" (_gather_prefill): the request's pool
+    (aiter build_candidate_gather, built once a launch and reused by every consumer layer), the gather launch over
+    its pool columns, and _compact_topk. Inputs: random MXFP4 bytes with e8m0 scales near 1, each request's pages a
+    seeded permutation of its own; the source's candidates spread_candidates. Parts: logits (the scorer launches;
+    with --consumer the mask too), topk (the selects, over logits one untimed scorer pass wrote at the full width,
+    masked for consumers), both, pool (--consumer: build_candidate_gather of every launch alone). Logits share one
+    buffer sized for the largest chunk, as vLLM's allocator reuses one."""
+    from aiter.ops.triton.attention import pa_mqa_logits_mxfp4 as pa
+    from aiter.ops.topk import top_k_per_row_decode
+    L = a.layout
+    reqs = [tuple(r) for r in L["request_list"]]
+    T, page, ratio = L["rows"], L["page_entries"], L["ratio"]
+    g = torch.Generator(device=dev).manual_seed(a.seed)
+    heads, dim = 32, 128
+    nbytes = dim // 2 + dim // 32
+
+    def rbytes(shape, lo=0, hi=256):
+        return torch.randint(lo, hi, shape, device=dev, dtype=torch.int32, generator=g).to(torch.uint8)
+
+    q = rbytes((T, heads, dim // 2))
+    q_scale = rbytes((T, heads, dim // 32), 124, 128)            # e8m0 2^-3 .. 2^0
+    weights = torch.randn((T, heads), device=dev, generator=g, dtype=torch.float32)
+    total = sum(L["pages"])
+    flat = torch.empty((total, page * nbytes), dtype=torch.uint8, device=dev)
+    flat[:, :page * dim // 2] = rbytes((total, page * dim // 2))
+    flat[:, page * dim // 2:] = rbytes((total, page * dim // 32), 124, 128)
+    kv = flat.view(total, page, 1, nbytes)
+    perm = torch.randperm(total, device=dev, generator=g).to(torch.int32)
+    block_table = torch.zeros((len(reqs), max(L["pages"])), dtype=torch.int32, device=dev)
+    off = 0
+    for i, n in enumerate(L["pages"]):
+        block_table[i, :n] = perm[off:off + n]
+        off += n
+    context_lens = torch.tensor(L["widths"], dtype=torch.int32, device=dev)
+    first = [sum(t for _, t in reqs[:i]) for i in range(len(reqs))] + [T]
+    _, row_ends = prefill_step_rows(torch, reqs, ratio, dev)
+    dense = [c for c in L["chunks"] if not c["gather"]]
+    logits = torch.empty(max([(c["rows"][1] - c["rows"][0]) * c["width"] for c in dense] or [1]),
+                         dtype=torch.float32, device=dev)
+    out = torch.empty((T, a.topk), dtype=torch.int32, device=dev)
+    scores = block_ends = cand = None
+    if a.source:
+        scores = torch.empty(max((c["rows"][1] - c["rows"][0]) * c["block_width"] for c in dense),
+                             dtype=torch.float32, device=dev)
+        block_ends = ((row_ends + CANDIDATE_BLOCK - 1) // CANDIDATE_BLOCK).to(torch.int32)
+        cand = torch.empty((T, INDEXER_CANDIDATES), dtype=torch.int32, device=dev)
+    if a.consumer:
+        cand = spread_candidates(torch, row_ends)
+    mask = compact_topk = None
+    if a.consumer and dense:
+        from vllm.model_executor.kernels.attention.dsa.candidate_blocks import apply_candidate_mask as mask
+    if a.consumer and L.get("gather_launches"):
+        from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _compact_topk as compact_topk
+
+    def vtopk(x, lengths, dst, k):   # vLLM's _topk (VLLM_TOPK_RULE)
+        rows = x.shape[0]
+        if vllm_topk_kernel(rows, x.shape[1], k) == "aiter":
+            top_k_per_row_decode(x, 1, lengths.reshape(-1), dst, rows, x.stride(0), x.stride(1), k=k)
+        else:
+            torch.ops._C.top_k_per_row_decode(x, 1, lengths, dst, rows, x.stride(0), x.stride(1), k)
+
+    load_vllm_ops()
+    plans = []
+    for c in dense:
+        (t0, t1), (r0, r1), w = c["rows"], c["requests"], c["width"]
+        qsl = (torch.tensor(first[r0:r1 + 1], dtype=torch.int32, device=dev).clamp(t0, t1) - t0).contiguous()
+        view = logits[:(t1 - t0) * w].view(t1 - t0, w)
+        sview = None if scores is None else scores[:(t1 - t0) * c["block_width"]].view(t1 - t0, c["block_width"])
+        plans.append((t0, t1, r0, r1, w, qsl, view, sview))
+
+    def scorer(plan, ends=None):
+        t0, t1, r0, r1, w, qsl, view, sview = plan
+        extra = {} if sview is None else dict(calc_block_scores=True, block_scores=sview,
+                                               candidate_block_size=CANDIDATE_BLOCK)
+        pa.paged_mxfp4_mqa_logits(q[t0:t1], q_scale[t0:t1], kv, weights[t0:t1], context_lens[r0:r1],
+                                  block_table[r0:r1], w, out_logits=view, clean_logits=False,
+                                  row_ends=row_ends[t0:t1] if ends is None else ends, query_start_loc=qsl, **extra)
+        if mask is not None:
+            mask(view, None, row_ends[t0:t1], cand[t0:t1], CANDIDATE_BLOCK)
+
+    def select(plan):
+        t0, t1, _, _, _, _, view, sview = plan
+        if sview is not None:
+            vtopk(sview, block_ends[t0:t1], cand[t0:t1], INDEXER_CANDIDATES)
+        vtopk(view, row_ends[t0:t1], out[t0:t1], a.topk)
+
+    pool_cols = L.get("pool_cols", 0)
+    launches = []
+    for gl in L.get("gather_launches", []):
+        (t0, t1), i = gl["rows"], gl["request"]
+        launches.append((t0, t1, i, block_table[i:i + 1]))
+    compact = torch.empty(max([t1 - t0 for t0, t1, _, _ in launches] or [1]) * max(pool_cols, 1),
+                          dtype=torch.float32, device=dev)
+
+    def build_pool(gl):
+        t0, t1, i, bt = gl
+        return pa.build_candidate_gather(cand[t0:t1], row_ends[t0:t1], bt.expand(t1 - t0, -1), kv, heads, dim,
+                                         CANDIDATE_BLOCK)
+
+    pools = [build_pool(gl) for gl in launches] if a.part != "pool" else []
+
+    def gather_scorer(gl, pool):
+        t0, t1, i, bt = gl
+        n = t1 - t0
+        gather, slot_ends = pool
+        pa.paged_mxfp4_mqa_logits(q[t0:t1].view(1, n, heads, dim // 2), q_scale[t0:t1].view(1, n, heads, dim // 32),
+                                  kv, weights[t0:t1], context_lens[i:i + 1], bt, pool_cols,
+                                  out_logits=compact[:n * pool_cols].view(n, pool_cols), clean_logits=False,
+                                  row_ends=slot_ends, use_gather=True, candidates=gather)
+
+    def gather_select(gl, pool):
+        t0, t1, _, _ = gl
+        gather, slot_ends = pool
+        compact_topk(compact[:(t1 - t0) * pool_cols].view(t1 - t0, pool_cols), slot_ends, out[t0:t1],
+                     gather["positions"], CANDIDATE_BLOCK)
+
+    if a.part == "pool":
+        return lambda: [build_pool(gl) for gl in launches]
+    if a.part == "topk":
+        for plan in plans:   # every column a select reads holds a score (masked for consumers), untimed
+            full = torch.full((plan[1] - plan[0],), plan[4], dtype=torch.int32, device=dev)
+            scorer(plan, full)
+        for gl, pool in zip(launches, pools):
+            gather_scorer(gl, pool)
+        torch.cuda.synchronize()
+        return lambda: ([select(p) for p in plans], [gather_select(gl, pool) for gl, pool in zip(launches, pools)])
+    if a.part == "logits":
+        return lambda: ([scorer(p) for p in plans], [gather_scorer(gl, pool) for gl, pool in zip(launches, pools)])
+    return lambda: ([(scorer(p), select(p)) for p in plans],
+                    [(gather_scorer(gl, pool), gather_select(gl, pool)) for gl, pool in zip(launches, pools)])
 
 
 VLLM_TOPK_RULE = (
