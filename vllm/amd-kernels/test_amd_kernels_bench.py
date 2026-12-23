@@ -955,3 +955,19 @@ def test_sparse_mla_prefill_store_mxfp8_is_the_served_epilogue(monkeypatch) -> N
     assert seen[-1]["out"].shape == (3, 64, 512) and "out_mxfp8" not in seen[-1]
     d = bench.describe(b)
     assert "store" not in d and d["case"] == "p2-t3-n1" and d["kernel"].endswith("(fp8 dots)")
+
+
+def test_every_subcommand_help_states_the_images_route() -> None:
+    """Each subcommand's --help describes what image fa6a0f2b serves at DEP8 C=1024 and what the bench times (the
+    module docstring's table, served_route); the docstring no longer names image 656af39d's akr_kernels.py routes."""
+    for name in bench.SUBCOMMANDS:
+        text = bench.served_route(name)
+        assert "Timed:" in text, name
+        h = subprocess.run([sys.executable, str(HERE / "amd_kernels_bench.py"), name, "--help"], capture_output=True,
+                           text=True)
+        assert h.returncode == 0 and "Image fa6a0f2b at DEP8 C=1024" in h.stdout and "Timed:" in h.stdout, name
+    assert "remap needs image 656af39d's akr_eplb.py" in bench.served_route("router")
+    assert "_gather_prefill" in bench.served_route("prefill-indexer")
+    assert "akr_kernels.py" not in bench.__doc__.replace("akr_kernels.py, akr_config.py and", "")
+    with pytest.raises(KeyError):
+        bench.served_route("nothing")
