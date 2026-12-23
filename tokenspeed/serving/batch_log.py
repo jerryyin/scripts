@@ -314,6 +314,24 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            every term, and per group the --repeat pairs' weighted differences and their RMS. --pool NAME=... is a
            pseudo-run of repeats (per bin every member holds, the mean of their medians), usable as a --compare side,
            with its members' pair RMS and the SE of the difference, RMS / sqrt(2) x sqrt(1 + 1/n), beside each pair.
+       batch_log.py rebalance LOG [--slot-bytes 20889600] [--layers-per-chunk 8] [--window START,END] [--span 1]
+                    [--context-rounds 50] [--size-tol 0.1] [--peer-tol-ms 20] [--log-utc-offset +HH:MM] [--json]
+                    [--out-json PATH]
+           TokenSpeed's live expert rebalances (main's --enable-eplb) tied to the rounds they ran in (rebalance_table):
+           the Rust controller's lines (EPLB recording window closed forward= sampled_forwards=; Expert rebalance
+           <model>: snapshot of R routes over L layers; balancedness min A mean B; ... committed placement moves N
+           local slots; expected balancedness min A mean B; Expert rebalance K applied; one copy a rank, UTC to the
+           microsecond) and the Python updater's (Expert rebalance layer L: I slots in, O slots out, C same-GPU, F
+           free-riders, one line a rank for each layer it exchanges by P2P, local time to the second; the startup
+           staging line) grouped into rebalances and chunks of --layers-per-chunk layers. Per rebalance: the window's
+           forwards, observed (snapshot) and expected (commit) balancedness and their inverses (busiest/mean of the
+           worst layer and of the layers' mean balancedness), moved slots (every rank's commit copy) and bytes
+           (--slot-bytes, Gluon Petit's DeepSeek V4.1 Flash slot by default), per chunk its P2P and local bytes; and
+           the Snapshot, Commit and each ApplyChunk round (one blocking op a round after the Commit, the last the
+           round of the 'applied' line) with its excess over the median of the same rank's rounds of the same kind and
+           size (--size-tol) among --context-rounds on each side, per rank and max, summed over --span rounds around
+           it (rebalance_cost; rounds from dp_rounds at lag 0, so --decode-log-interval 1), the rebalance's cost (sum
+           of the ops' max) and its share of the interval (forwards x the median round). Markdown, or --json.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -725,6 +743,362 @@ def rounds_main(argv):
             fh.write(text + "\n")
     else:
         print(text)
+    return 0
+
+
+# TokenSpeed main's live expert rebalancing lines (--enable-eplb; 2e9b2d7692e0a29f1fa0c9587dd2e4ee28d45231): the Rust
+# controller's tracing lines (tokenspeed-engine/crates/ts-control/src/eplb/mod.rs: begin_snapshot 369, on_snapshot 430,
+# on_commit 535, on_chunk_applied 594; ISO 8601 UTC with microseconds, one copy per rank and no rank field) and the
+# Python updater's (python/tokenspeed/runtime/moe/expert_location_updater.py: _move_weights 238, only for a layer whose
+# rank exchanges slots by P2P; build_expert_location_updater 302; python logging "[%(asctime)s<prefix>] %(message)s"
+# with datefmt "%Y-%m-%d %H:%M:%S", so local time to the second and no rank under attention TP 1).
+EPLB_WINDOW_RE = re.compile(r"EPLB recording window closed")
+EPLB_FORWARD_RE = re.compile(r"(?<![\w])forward=(\d+)")
+EPLB_SAMPLED_RE = re.compile(r"(?<![\w])sampled_forwards=(\d+)")
+EPLB_SNAPSHOT_RE = re.compile(r"Expert rebalance (\w+): snapshot of (\d+) routes over (\d+) layers; balancedness min "
+                              + NUM + " mean " + NUM)
+EPLB_COMMIT_RE = re.compile(r"Expert rebalance (\w+): committed placement moves (\d+) local slots; expected "
+                            r"balancedness min " + NUM + " mean " + NUM)
+EPLB_APPLIED_RE = re.compile(r"Expert rebalance (\d+) applied")
+EPLB_LAYER_RE = re.compile(r"Expert rebalance layer (\d+): (\d+) slots in, (\d+) slots out, (\d+) same-GPU, (\d+) "
+                           r"free-riders(?: \(plan ([0-9a-f]+)\))?")
+EPLB_STAGING_RE = re.compile(r"Expert rebalance: staging buffer of " + NUM + r" MiB reserved; P2P channels warmed over "
+                             r"(\d+) EP ranks")
+# One slot of Gluon Petit's DeepSeek V4.1 Flash MoE layer: w13 13,107,200 + w13 scale 819,200 + w2 6,553,600 + w2 scale
+# 409,600 bytes (r1-eplb section 2, dsv41-mi355-dep8-rebuild-on-main round 1).
+EPLB_SLOT_BYTES = 20889600
+
+
+def parse_rebalance_line(raw):
+    """One live-rebalancing line (EPLB_*_RE) as a dict with "ts" (epoch seconds; a Python line's is to the second, in
+    this process's TZ) and "event": window (forward, sampled_forwards), snapshot (model, routes, layers, min, mean),
+    commit (model, moved, min, mean), applied (k), layer (layer, slots_in, slots_out, same_gpu, free_riders, plan) or
+    staging (mib, ep_ranks); None for any other line."""
+    line = ANSI.sub("", raw.rstrip("\n"))
+    if "EPLB" not in line and "Expert rebalance" not in line:
+        return None
+    ts = parse_ts(line)[0]
+    if EPLB_WINDOW_RE.search(line):
+        f, s = EPLB_FORWARD_RE.search(line), EPLB_SAMPLED_RE.search(line)
+        return {"ts": ts, "event": "window", "forward": int(f.group(1)) if f else None,
+                "sampled_forwards": int(s.group(1)) if s else None}
+    m = EPLB_SNAPSHOT_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "snapshot", "model": m.group(1), "routes": int(m.group(2)),
+                "layers": int(m.group(3)), "min": float(m.group(4)), "mean": float(m.group(5))}
+    m = EPLB_COMMIT_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "commit", "model": m.group(1), "moved": int(m.group(2)),
+                "min": float(m.group(3)), "mean": float(m.group(4))}
+    m = EPLB_APPLIED_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "applied", "k": int(m.group(1))}
+    m = EPLB_LAYER_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "layer", "layer": int(m.group(1)), "slots_in": int(m.group(2)),
+                "slots_out": int(m.group(3)), "same_gpu": int(m.group(4)), "free_riders": int(m.group(5)),
+                "plan": m.group(6)}
+    m = EPLB_STAGING_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "staging", "mib": float(m.group(1)), "ep_ranks": int(m.group(2))}
+    return None
+
+
+def rebalance_events(lines):
+    """parse_rebalance_line over lines, in log order."""
+    return [e for e in (parse_rebalance_line(l) for l in lines) if e is not None]
+
+
+def inverse(x):
+    """1 / x (None for 0 or None): balancedness = mean rank load / busiest rank load, so its inverse is busiest/mean."""
+    return 1.0 / x if x else None
+
+
+def group_rebalances(events, layers_per_chunk=8):
+    """The live-rebalancing events of a log (rebalance_events, log order) grouped into rebalances. Every rank writes
+    its own copy of each Rust line, so a rebalance's window, snapshot and commit are the copies seen since the last
+    'applied' line, and its 'applied' copies close it (the copies of one rebalance share k). Returns (staging,
+    rebalances): staging the startup lines; per rebalance k (the applied count; None while unfinished), per model the
+    copies' window forwards, observed (snapshot) and expected (commit) balancedness with their inverses, the commit
+    copies' moved slots (one per rank, unattributed), and the Python per-layer lines in chunks of layers_per_chunk
+    layers (layer // layers_per_chunk): their slot counts summed over the ranks' lines and their log times."""
+    staging = [e for e in events if e["event"] == "staging"]
+    out, cur = [], None
+
+    def fresh():
+        return {"k": None, "window": [], "snapshot": [], "commit": [], "applied": [], "layer": []}
+
+    for e in events:
+        if e["event"] == "staging":
+            continue
+        if cur is None or (cur["applied"] and e["event"] != "applied"):
+            if cur is not None:
+                out.append(cur)
+            cur = fresh()
+        if e["event"] == "applied" and cur["applied"] and e["k"] != cur["applied"][0]["k"]:
+            out.append(cur)
+            cur = fresh()
+        cur[e["event"]].append(e)
+    if cur is not None:
+        out.append(cur)
+    return staging, [summarize_rebalance(r, layers_per_chunk) for r in out]
+
+
+def summarize_rebalance(r, layers_per_chunk):
+    """One group_rebalances group as its summary (see there)."""
+    def times(es):
+        ts = sorted(e["ts"] for e in es if e["ts"] is not None)
+        return {"first": ts[0], "last": ts[-1], "copies": len(es)} if ts else {"first": None, "last": None,
+                                                                              "copies": len(es)}
+    res = {"k": r["applied"][0]["k"] if r["applied"] else None,
+           "window": dict(times(r["window"]), forward=sorted({e["forward"] for e in r["window"]}),
+                          sampled_forwards=sorted({e["sampled_forwards"] for e in r["window"]})),
+           "applied": times(r["applied"]), "models": {}}
+    for e in r["snapshot"] + r["commit"]:
+        m = res["models"].setdefault(e["model"], {"snapshot": [], "commit": []})
+        m[e["event"]].append(e)
+    for name, m in res["models"].items():
+        snap, com = m["snapshot"], m["commit"]
+        res["models"][name] = {
+            "snapshot": dict(times(snap), routes=sorted({e["routes"] for e in snap}),
+                             layers=sorted({e["layers"] for e in snap}),
+                             min=snap[0]["min"] if snap else None, mean=snap[0]["mean"] if snap else None,
+                             busiest_over_mean_worst=inverse(snap[0]["min"]) if snap else None,
+                             busiest_over_mean_of_mean=inverse(snap[0]["mean"]) if snap else None,
+                             agree=len({(e["min"], e["mean"], e["routes"]) for e in snap}) <= 1),
+            "commit": dict(times(com), moved_per_copy=sorted(e["moved"] for e in com),
+                           moved_slots=sum(e["moved"] for e in com),
+                           min=com[0]["min"] if com else None, mean=com[0]["mean"] if com else None,
+                           busiest_over_mean_worst=inverse(com[0]["min"]) if com else None,
+                           busiest_over_mean_of_mean=inverse(com[0]["mean"]) if com else None,
+                           agree=len({(e["min"], e["mean"]) for e in com}) <= 1)}
+    chunks = {}
+    for e in r["layer"]:
+        c = chunks.setdefault(e["layer"] // layers_per_chunk, {"chunk": e["layer"] // layers_per_chunk, "lines": 0,
+                                                               "layers": set(), "slots_in": 0, "slots_out": 0,
+                                                               "same_gpu": 0, "free_riders": 0, "ts": []})
+        c["lines"] += 1
+        c["layers"].add(e["layer"])
+        for key in ("slots_in", "slots_out", "same_gpu", "free_riders"):
+            c[key] += e[key]
+        if e["ts"] is not None:
+            c["ts"].append(e["ts"])
+    res["chunks"] = [dict(c, layers=sorted(c["layers"]), first=min(c["ts"]) if c["ts"] else None,
+                          last=max(c["ts"]) if c["ts"] else None, ts=None) for _, c in sorted(chunks.items())]
+    for c in res["chunks"]:
+        del c["ts"]
+    return res
+
+
+def round_size(e):
+    """A batch line's size for rebalance_cost's reference rounds: decode rows on a Decode line, #new-token on a
+    Prefill/Mix line."""
+    return line_decode_rows(e) if e["kind"] == "Decode" else (e.get("new_token") or 0)
+
+
+def rebalance_cost(rounds, t, context=50, size_tol=0.1, span=1, exclude=()):
+    """The cost to the step of an op the engine ran in the round holding time t (the last round dispatched at or before
+    t, rounds = dp_rounds(..., lag=0): each round's time is the gap from its dispatch to the next). Per rank with a
+    line in that round, for each round j in [k - span, k + span] (the op delays the dispatch after it, and the
+    overlap scheduler can push part of it into a neighbour), the round's time less the median time of that rank's
+    rounds of the same kind and a size within size_tol (round_size) among the `context` rounds on each side, rounds
+    in `exclude` (other ops' rounds) left out. Returns {"round": k, "ts": its dispatch, "ms": its time, "per_rank":
+    {rank: {"kind", "size", "excess_ms" (round k), "excess_span_ms" (summed over the span), "reference_rounds"}},
+    "max_excess_ms", "max_excess_span_ms"}, or None when t precedes every round."""
+    starts = [r["ts"] for r in rounds]
+    k = bisect.bisect_right(starts, t) - 1
+    if k < 0:
+        return None
+    per_rank = {}
+    for rank in sorted(rounds[k]["lines"]):
+        span_excess, own, refs_k = 0.0, None, 0
+        for j in range(max(0, k - span), min(len(rounds), k + span + 1)):
+            if j != k and j in exclude:  # another op's round: its own cost
+                continue
+            e = rounds[j]["lines"].get(rank)
+            if e is None or rounds[j]["ms"] is None:
+                continue
+            size = round_size(e)
+            ref = [rounds[i]["ms"] for i in range(max(0, j - context), min(len(rounds), j + context + 1))
+                   if i not in exclude and abs(i - k) > span and rounds[i]["ms"] is not None
+                   and rank in rounds[i]["lines"] and rounds[i]["lines"][rank]["kind"] == e["kind"]
+                   and abs(round_size(rounds[i]["lines"][rank]) - size) <= size_tol * max(size, 1)]
+            if not ref:
+                continue
+            x = rounds[j]["ms"] - statistics.median(ref)
+            span_excess += x
+            if j == k:
+                own, refs_k = x, len(ref)
+        e = rounds[k]["lines"][rank]
+        per_rank[rank] = {"kind": e["kind"], "size": round_size(e), "excess_ms": own, "excess_span_ms": span_excess,
+                          "reference_rounds": refs_k}
+    own = [v["excess_ms"] for v in per_rank.values() if v["excess_ms"] is not None]
+    return {"round": k, "ts": rounds[k]["ts"], "ms": rounds[k]["ms"], "per_rank": per_rank,
+            "max_excess_ms": max(own) if own else None,
+            "max_excess_span_ms": max(v["excess_span_ms"] for v in per_rank.values()) if per_rank else None}
+
+
+def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, tol_s=0.02, context=50, size_tol=0.1,
+                    span=1, window=None):
+    """The `rebalance` mode: group_rebalances over the log's lines, each rebalance tied to the batch-line rounds it ran
+    in (dp_rounds at lag 0; every round is logged only at --decode-log-interval 1). Per rebalance: the Snapshot's
+    round (the round holding the first snapshot line), the Commit's (the first commit line) and the ApplyChunks', one
+    a round after the Commit's (the controller queues Commit then every ApplyChunk, the engine runs one blocking device
+    op a round), the last one the round holding the first 'applied' line; a chunk count that disagrees with those
+    rounds is flagged (chunk_rounds_match false) and each chunk keeps its own rounds' cost; per op rebalance_cost, its
+    sum over the ops (max over ranks of each op's span excess) and that sum's share of the rebalance interval
+    (interval forwards x the median round). Bytes: moved slots x slot_bytes (written into slots, every rank's commit
+    copy summed), per chunk the P2P bytes received (slots in) and sent (slots out) and the bytes the same-GPU copies and
+    free-riders write. window (start, end) keeps the rebalances whose commit falls inside."""
+    lines = list(log_lines)
+    events = parse_lines(lines)
+    staging, rebalances = group_rebalances(rebalance_events(lines), layers_per_chunk)
+    rounds = dp_rounds(events, tol_s, lag=0)
+    starts = [r["ts"] for r in rounds]
+    median_ms = statistics.median([r["ms"] for r in rounds if r["ms"] is not None]) if rounds else None
+
+    def round_of(t):
+        return bisect.bisect_right(starts, t) - 1 if t is not None and starts else None
+
+    ops = []
+    for rb in rebalances:
+        target = rb["models"].get("target") or next(iter(rb["models"].values()), {})
+        snap_t = (target.get("snapshot") or {}).get("first")
+        commit_t = (target.get("commit") or {}).get("first")
+        applied_t = rb["applied"]["first"]
+        rb["snapshot_round"], rb["commit_round"] = round_of(snap_t), round_of(commit_t)
+        rb["applied_round"] = round_of(applied_t)
+        n = len(rb["chunks"])
+        chunk_rounds = []
+        if rb["commit_round"] is not None and rb["applied_round"] is not None:
+            chunk_rounds = list(range(rb["commit_round"] + 1, rb["applied_round"] + 1))
+        rb["chunk_rounds_match"] = bool(chunk_rounds) and (n == 0 or len(chunk_rounds) == n)
+        rb["chunk_rounds"] = chunk_rounds
+        for c in rb["chunks"]:
+            c["bytes_received"] = c["slots_in"] * slot_bytes
+            c["bytes_sent"] = c["slots_out"] * slot_bytes
+            c["bytes_local"] = (c["same_gpu"] + c["free_riders"]) * slot_bytes
+        for m in rb["models"].values():
+            m["commit"]["moved_bytes"] = m["commit"]["moved_slots"] * slot_bytes
+        ops.append(rb)
+    exclude = set()
+    for rb in ops:
+        exclude.update(x for x in [rb["snapshot_round"], rb["commit_round"]] + rb["chunk_rounds"] if x is not None)
+    out = []
+    for rb in ops:
+        commit_t = rb["models"].get("target", {}).get("commit", {}).get("first") if rb["models"] else None
+        if window is not None and (commit_t is None or not window[0] <= commit_t < window[1]):
+            continue
+        cost = {}
+        for name, k in (("snapshot", rb["snapshot_round"]), ("commit", rb["commit_round"])):
+            cost[name] = None if k is None else rebalance_cost(rounds, rounds[k]["ts"], context, size_tol, span,
+                                                               exclude)
+        cost["chunks"] = [rebalance_cost(rounds, rounds[k]["ts"], context, size_tol, span, exclude)
+                          for k in rb["chunk_rounds"]]
+        for i, c in enumerate(rb["chunks"]):
+            c["cost"] = cost["chunks"][i] if i < len(cost["chunks"]) and rb["chunk_rounds_match"] else None
+        parts = [cost["snapshot"], cost["commit"]] + cost["chunks"]
+        total = sum(p["max_excess_span_ms"] for p in parts if p and p["max_excess_span_ms"] is not None)
+        forwards = rb["window"]["forward"]
+        rb.update(snapshot_cost=cost["snapshot"], commit_cost=cost["commit"], chunk_costs=cost["chunks"],
+                  cost_ms=total)
+        out.append(rb)
+    for prev, rb in zip([None] + out[:-1], out):
+        f0 = prev["window"]["forward"][0] if prev and prev["window"]["forward"] else None
+        f1 = rb["window"]["forward"][0] if rb["window"]["forward"] else None
+        rb["interval_forwards"] = f1 - f0 if f0 is not None and f1 is not None else f1
+        rb["cost_share"] = (rb["cost_ms"] / (rb["interval_forwards"] * median_ms)
+                            if rb["interval_forwards"] and median_ms else None)
+    return {"slot_bytes": slot_bytes, "layers_per_chunk": layers_per_chunk, "rounds": len(rounds),
+            "median_round_ms": median_ms, "staging": staging, "rebalances": out}
+
+
+def _rb_fmt(x, fmt="%.3f"):
+    return "-" if x is None else fmt % x
+
+
+def rebalance_markdown(res):
+    """rebalance_table as two markdown tables: one row per rebalance and model, one per chunk."""
+    rows = ["| rebalance | model | forward | sampled | routes | observed min / mean | 1/min / 1/mean | moved slots "
+            "(per rank) | moved GB | expected min / mean | 1/min / 1/mean | snapshot ms | commit ms | chunks ms | "
+            "cost ms | share |", "|" + "---|" * 16]
+    for rb in res["rebalances"]:
+        for name, m in rb["models"].items():
+            s, c = m["snapshot"], m["commit"]
+            chunks = " ".join(_rb_fmt(x["max_excess_span_ms"] if x else None, "%.1f") for x in rb["chunk_costs"])
+            rows.append("| " + " | ".join([
+                str(rb["k"]), name, ",".join(map(str, rb["window"]["forward"])),
+                ",".join(map(str, rb["window"]["sampled_forwards"])), ",".join(map(str, s["routes"])),
+                f"{_rb_fmt(s['min'])} / {_rb_fmt(s['mean'])}",
+                f"{_rb_fmt(s['busiest_over_mean_worst'], '%.4f')} / {_rb_fmt(s['busiest_over_mean_of_mean'], '%.4f')}",
+                f"{c['moved_slots']} ({','.join(map(str, c['moved_per_copy']))})", _rb_fmt(c["moved_bytes"] / 1e9),
+                f"{_rb_fmt(c['min'])} / {_rb_fmt(c['mean'])}",
+                f"{_rb_fmt(c['busiest_over_mean_worst'], '%.4f')} / {_rb_fmt(c['busiest_over_mean_of_mean'], '%.4f')}",
+                _rb_fmt((rb["snapshot_cost"] or {}).get("max_excess_span_ms"), "%.1f"),
+                _rb_fmt((rb["commit_cost"] or {}).get("max_excess_span_ms"), "%.1f"), chunks or "-",
+                _rb_fmt(rb["cost_ms"], "%.1f"), _rb_fmt(rb["cost_share"], "%.5f")]) + " |")
+    rows += ["", "| rebalance | chunk | layers with P2P lines | lines | in | out | same-GPU | free-riders | received GB | "
+             "sent GB | local GB | round | round ms | excess ms per rank | max | span max |", "|" + "---|" * 16]
+    for rb in res["rebalances"]:
+        for c in rb["chunks"]:
+            cost = c.get("cost") or {}
+            per = " ".join(f"{r}:{_rb_fmt(v['excess_ms'], '%.1f')}" for r, v in cost.get("per_rank", {}).items())
+            rows.append("| " + " | ".join([
+                str(rb["k"]), str(c["chunk"]), ",".join(map(str, c["layers"])), str(c["lines"]), str(c["slots_in"]),
+                str(c["slots_out"]), str(c["same_gpu"]), str(c["free_riders"]), _rb_fmt(c["bytes_received"] / 1e9),
+                _rb_fmt(c["bytes_sent"] / 1e9), _rb_fmt(c["bytes_local"] / 1e9), str(cost.get("round", "-")),
+                _rb_fmt(cost.get("ms"), "%.1f"), per or "-", _rb_fmt(cost.get("max_excess_ms"), "%.1f"),
+                _rb_fmt(cost.get("max_excess_span_ms"), "%.1f")]) + " |")
+    return "\n".join(rows)
+
+
+def rebalance_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py rebalance", description=(
+        "TokenSpeed's live expert rebalances (--enable-eplb) read from a server log and tied to the batch-line rounds "
+        "they ran in (rebalance_table): per rebalance the window's forwards, observed and expected balancedness and "
+        "their inverses, moved slots and bytes, and the excess time of the Snapshot, Commit and each ApplyChunk round "
+        "per rank and its max. Needs every round logged (--decode-log-interval 1) for the round times."))
+    ap.add_argument("log")
+    ap.add_argument("--slot-bytes", type=int, default=EPLB_SLOT_BYTES,
+                    help=f"bytes of one expert slot (default {EPLB_SLOT_BYTES}: Gluon Petit's DeepSeek V4.1 Flash slot)")
+    ap.add_argument("--layers-per-chunk", type=int, default=8,
+                    help="the server's --eplb-rebalance-layers-per-chunk (default 8: main's min(8, 40 layers))")
+    ap.add_argument("--window", help="START,END: keep the rebalances whose commit falls inside (ISO 8601)")
+    ap.add_argument("--peer-tol-ms", type=float, default=20.0, help="dp_rounds' pairing of the ranks' lines")
+    ap.add_argument("--context-rounds", type=int, default=50,
+                    help="reference rounds on each side of an op's round (rebalance_cost)")
+    ap.add_argument("--size-tol", type=float, default=0.1,
+                    help="a reference round's size within this share of the op round's (decode rows or #new-token)")
+    ap.add_argument("--span", type=int, default=1, help="rounds on each side of an op's round its excess sums over")
+    ap.add_argument("--json", action="store_true", help="print the table as JSON")
+    ap.add_argument("--out-json")
+    ap.add_argument("--log-utc-offset", metavar="+HH:MM",
+                    help="UTC offset of the Python lines' local times (default: the run record's time zone, else this "
+                         "process's TZ); the Rust lines carry UTC")
+    ap.add_argument("--run-record", metavar="RUN_JSON",
+                    help="manage_server.py run.json / server.json whose server_time_zone the Python lines use")
+    a = ap.parse_args(argv)
+    if a.log_utc_offset:
+        if not re.fullmatch(r"[+-]\d{2}:\d{2}", a.log_utc_offset):
+            ap.error("--log-utc-offset: +HH:MM or -HH:MM")
+        sign, hh, mm = a.log_utc_offset[0], a.log_utc_offset[1:3], a.log_utc_offset[4:6]
+        os.environ["TZ"] = f"SRV{'-' if sign == '+' else '+'}{hh}:{mm}"  # POSIX: east of UTC is negative
+        time.tzset()
+    if a.slot_bytes < 1 or a.layers_per_chunk < 1 or a.context_rounds < 1 or a.span < 0:
+        ap.error("--slot-bytes, --layers-per-chunk and --context-rounds must be positive, --span >= 0")
+    apply_record_time_zone(a, [a.log])
+    window = None
+    if a.window:
+        _, start, end = closed_window(ap, "rebalance=" + a.window)
+        window = (start, end)
+    with open(a.log, errors="replace") as fh:
+        res = rebalance_table(fh, a.layers_per_chunk, a.slot_bytes, a.peer_tol_ms / 1e3, a.context_rounds,
+                              a.size_tol, a.span, window)
+    if a.out_json:
+        with open(a.out_json, "w") as fh:
+            fh.write(json.dumps(res, indent=1) + "\n")
+    print(json.dumps(res, indent=1) if a.json else rebalance_markdown(res))
     return 0
 
 
@@ -8943,6 +9317,8 @@ if __name__ == "__main__":
         sys.exit(trace_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rounds"]:
         sys.exit(rounds_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["rebalance"]:
+        sys.exit(rebalance_main(sys.argv[2:]))
     if sys.argv[1:2] == ["interval-fit"]:
         sys.exit(interval_fit_main(sys.argv[2:]))
     if sys.argv[1:2] == ["round-sizes"]:

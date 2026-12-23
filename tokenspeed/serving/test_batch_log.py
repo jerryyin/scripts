@@ -18,6 +18,7 @@ import batch_log  # noqa: E402
 from log_fixtures import (batch, finish, finish_acc, gateway_snapshot, lockstep_engine_log, prefix_share_hour,  # noqa: E402
                           request_finished, ts, write_gateway_snapshots, write_prefix_misses_hour, write_prefix_share_hour,
                           write_ttft_parts_hour)
+import log_fixtures  # noqa: E402
 
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
@@ -3028,3 +3029,106 @@ def test_carried_view_decode_fit_bound_leaves_host_gaps_out_of_the_balance() -> 
     b = batch_log.carried_view(passes, 20.0, fit_max_ms=3000.0, decode_fit_max_ms=60.0)["balance"]
     assert b["passes"] == 4 and abs(b["fit_by_max_rows"]["b"] - 0.5) < 1e-12 and abs(b["fit_by_max_rows"]["r2"] - 1) < 1e-12
     assert batch_log.carried_view(passes, 20.0, fit_max_ms=3000.0)["balance"]["passes"] == 5
+
+
+def _rebalance_fixture():
+    """Two rebalances on two ranks, 4 layers in chunks of 2 (log_fixtures.rebalance_log): rebalance 1's snapshot in round
+    101 (+5 ms), commit in 120 (+2 ms), chunks in 121 (+30 ms) and 122 (+20 ms); rebalance 2 the same 1000 forwards
+    later at rounds 250/251/270 with chunks of +40 and +10 ms."""
+    stalls = {101: 5.0, 120: 2.0, 121: 30.0, 122: 20.0, 251: 0.0, 270: 0.0, 271: 40.0, 272: 10.0}
+    return log_fixtures.rebalance_log(T, rebalances=((100, 101, 120, 1000), (250, 251, 270, 2000)), stalls=stalls)
+
+
+def _in_utc(fn):
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    import time
+    time.tzset()
+    try:
+        return fn()
+    finally:
+        if old is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old
+        time.tzset()
+
+
+def test_rebalance_lines_parse_from_mains_format_strings() -> None:
+    """Every line kind of main's live rebalancing (Rust controller and Python updater) parses with its fields; a batch
+    line and an unrelated line are not rebalance lines."""
+    lines = _in_utc(_rebalance_fixture)
+    events = _in_utc(lambda: batch_log.rebalance_events(lines))
+    kinds = __import__("collections").Counter(e["event"] for e in events)
+    assert kinds == {"staging": 2, "window": 4, "snapshot": 4, "commit": 4, "applied": 4, "layer": 12}
+    w = batch_log.parse_rebalance_line(log_fixtures.eplb_window(T, 1000, 900))
+    assert w == {"ts": T, "event": "window", "forward": 1000, "sampled_forwards": 900}
+    # the fmt layer's ANSI field names are stripped
+    ansi = (f"[ts] \x1b[2m{ts(T)}\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mts_control::eplb\x1b[0m\x1b[2m:\x1b[0m EPLB recording "
+            "window closed \x1b[3mforward\x1b[0m\x1b[2m=\x1b[0m7 \x1b[3msampled_forwards\x1b[0m\x1b[2m=\x1b[0m3")
+    assert batch_log.parse_rebalance_line(ansi)["forward"] == 7
+    c = batch_log.parse_rebalance_line(log_fixtures.eplb_commit(T, 52, 0.95, 0.99, model="draft"))
+    assert c["model"] == "draft" and c["moved"] == 52 and c["min"] == 0.95 and c["mean"] == 0.99
+    layer = _in_utc(lambda: batch_log.parse_rebalance_line(log_fixtures.eplb_layer(T, 39, 4, 3, 2, 1, "deadbeef")))
+    assert layer == {"ts": T, "event": "layer", "layer": 39, "slots_in": 4, "slots_out": 3, "same_gpu": 2,
+                     "free_riders": 1, "plan": "deadbeef"}
+    st = _in_utc(lambda: batch_log.parse_rebalance_line(log_fixtures.eplb_staging(T, 1036.0, 8)))
+    assert st["mib"] == 1036.0 and st["ep_ranks"] == 8
+    assert batch_log.parse_rebalance_line(batch(T, "Decode", 0, running_req=3)) is None
+    assert batch_log.parse_rebalance_line("[ts] x Expert parallel size 8") is None
+
+
+def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
+    """The fixture's two rebalances: window forwards and interval, observed and expected balancedness and inverses,
+    moved slots (5 + 3 copies) and bytes, per chunk the slot counts and bytes of both ranks' lines, and the excess of
+    the snapshot, commit and chunk rounds over the 50 ms of their neighbours, per rank and max; the cost is their sum."""
+    res = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    assert res["rounds"] == 400 and abs(res["median_round_ms"] - 50.0) < 1e-3 and len(res["staging"]) == 2
+    one, two = res["rebalances"]
+    assert one["k"] == 1 and two["k"] == 2 and one["window"]["forward"] == [1000] and one["window"]["copies"] == 2
+    tgt = one["models"]["target"]
+    assert tgt["snapshot"]["min"] == 0.64 and abs(tgt["snapshot"]["busiest_over_mean_worst"] - 1 / 0.64) < 1e-12
+    assert abs(tgt["snapshot"]["busiest_over_mean_of_mean"] - 1 / 0.81) < 1e-12 and tgt["snapshot"]["agree"]
+    assert tgt["commit"]["moved_per_copy"] == [3, 5] and tgt["commit"]["moved_slots"] == 8
+    assert tgt["commit"]["moved_bytes"] == 8 * 20889600 and abs(tgt["commit"]["busiest_over_mean_worst"] - 1 / 0.95) < 1e-12
+    assert (one["snapshot_round"], one["commit_round"], one["chunk_rounds"]) == (101, 120, [121, 122])
+    assert one["chunk_rounds_match"] and two["chunk_rounds"] == [271, 272]
+    c0, c1 = one["chunks"]
+    assert c0["layers"] == [0, 1] and c0["lines"] == 3 and (c0["slots_in"], c0["slots_out"]) == (4, 5)
+    assert (c0["same_gpu"], c0["free_riders"]) == (1, 1) and c0["bytes_received"] == 4 * 20889600
+    assert c0["bytes_sent"] == 5 * 20889600 and c0["bytes_local"] == 2 * 20889600
+    assert c1["layers"] == [2, 3] and c1["slots_in"] == 4
+    for cost, want in ((c0["cost"], 30.0), (c1["cost"], 20.0), (one["snapshot_cost"], 5.0), (one["commit_cost"], 2.0)):
+        assert abs(cost["max_excess_ms"] - want) < 1e-3 and abs(cost["max_excess_span_ms"] - want) < 1e-3
+        assert sorted(cost["per_rank"]) == [0, 1] and all(abs(v["excess_ms"] - want) < 1e-3
+                                                         for v in cost["per_rank"].values())
+    assert abs(one["cost_ms"] - 57.0) < 1e-3 and abs(two["cost_ms"] - 50.0) < 1e-3
+    assert one["interval_forwards"] == 1000 and two["interval_forwards"] == 1000
+    assert abs(two["cost_share"] - 50.0 / (1000 * 50.0)) < 1e-7
+    md = batch_log.rebalance_markdown(res)
+    assert "| 1 | target | 1000 | 1000 | 123456 | 0.640 / 0.810 | 1.5625 / 1.2346 | 8 (3,5) | 0.167 |" in md
+    # a window keeps the rebalances whose commit falls inside
+    t2 = two["models"]["target"]["commit"]["first"]
+    kept = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, window=(t2 - 1, t2 + 1)))
+    assert [r["k"] for r in kept["rebalances"]] == [2]
+
+
+def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
+    log = tmp_path / "server.log"
+    log.write_text("".join(_in_utc(_rebalance_fixture)))
+    env = {**os.environ, "TZ": "UTC"}
+    out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
+                          "--json", "--log-utc-offset", "+00:00"], capture_output=True, text=True, env=env, check=True)
+    res = json.loads(out.stdout)
+    assert [r["k"] for r in res["rebalances"]] == [1, 2] and res["slot_bytes"] == 20889600
+    md = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
+                         "--slot-bytes", "1000000000", "--log-utc-offset", "+00:00"], capture_output=True, text=True,
+                        env=env, check=True).stdout
+    assert "| 1 | target |" in md and "| 8.000 |" in md
+    plain = tmp_path / "plain.log"
+    plain.write_text("".join(batch(T + i * 0.05, "Decode", 0, running_req=3) for i in range(10)))
+    empty = batch_log.rebalance_table(plain.read_text().splitlines(True))
+    assert empty["rebalances"] == [] and empty["rounds"] == 10
+    bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--span", "-1"],
+                         capture_output=True, text=True)
+    assert bad.returncode == 2
