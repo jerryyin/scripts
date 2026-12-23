@@ -444,6 +444,33 @@ def remap_plan(experts: int, redundant: int, seed: int) -> list:
     return slots
 
 
+AKR_EPLB_IMAGE = ("vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616@sha256:"
+                  "656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961")
+
+
+def akr_eplb_path():
+    """vllm/models/deepseek_v41/amd/akr_eplb.py of the vllm package this Python finds (importlib.util.find_spec on
+    the top-level package: vllm itself is not imported), or None without a vllm package."""
+    import importlib.util
+    spec = importlib.util.find_spec("vllm")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    return os.path.join(list(spec.submodule_search_locations)[0], "models", "deepseek_v41", "amd", "akr_eplb.py")
+
+
+def remap_refusal():
+    """None when router --part remap can run (akr_eplb.py present), else the message it exits with."""
+    path = akr_eplb_path()
+    if path is not None and os.path.isfile(path):
+        return None
+    where = "no vllm package is importable" if path is None else f"{path} is absent"
+    return (f"router --part remap: {where}. LayerPerm.remap (_remap_kernel) lives in vLLM's "
+            f"vllm/models/deepseek_v41/amd/akr_eplb.py, which only image {AKR_EPLB_IMAGE} ships; the pinned image "
+            "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f (sha256:fa6a0f2b) maps expert "
+            "replicas with vLLM's EPLB (model_executor/layers/fused_moe/eplb_triton.py eplb_map_and_record), which "
+            "this bench does not time. Run remap with that image's runtime Python.")
+
+
 def router_route_layout(m: int, part: str) -> dict:
     """Sizes of one route case: the FP32 logits and bias read (remap: the int32 ids read and written), the int32
     ids and FP32 weights written; vLLM's top-6 launch reads ksp slices of partials (its record's "ksp")."""
@@ -1676,6 +1703,11 @@ def main(argv=None):
     --out as a JSON list of them (one case: the object itself), which numerics/range_compare.py reads whatever the
     file's suffix."""
     a = parse_args(argv)
+    if a.kernel == "router" and a.part == "remap":
+        refusal = remap_refusal()
+        if refusal is not None:  # before torch or any GPU work: a clear message, no traceback
+            print(refusal, file=sys.stderr, flush=True)
+            return 2
     os.environ.update(cache_env(a.cache_dir))
     if a.kernel in AITER_KERNELS:
         os.environ.update(aiter_private_dirs(a.cache_dir))
