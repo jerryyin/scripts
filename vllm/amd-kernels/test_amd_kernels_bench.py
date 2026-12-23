@@ -971,3 +971,77 @@ def test_every_subcommand_help_states_the_images_route() -> None:
     assert "akr_kernels.py" not in bench.__doc__.replace("akr_kernels.py, akr_config.py and", "")
     with pytest.raises(KeyError):
         bench.served_route("nothing")
+
+
+# describe() of every case of earlier commands, json.dumps in insertion order, SHA-256 as at toolkit d70cec7e (before
+# the image fa6a0f2b changes): the options added since leave these results byte for byte as they were
+EARLIER_RESULT_HEADS = [
+    ("9a15051ef7c9a2b347aa948c3b147d9581d29baf7cb76757d5fd7e4edca6721d",
+     "sparse-mla"),
+    ("4ab96ef571990e89102bc8d541361edf905438bb2c9254c98ba930c5a52fb882",
+     "sparse-mla --requests 90 --live-rows 539 --launched-rows 676"),
+    ("418180aab47ab81b18d826fbaf8afde3394dbe646ed6f104e1d7675211442553",
+     "sparse-mla --requests 43 --live-rows 256 --launched-rows 256 --ratio 0"),
+    ("a68612b47e3a1eaf0b009c0785c758933de66c0e734db2996c364046f787a196",
+     "sparse-mla-prefill --requests 100000:2048"),
+    ("a96267eb50ca5d2e79879a5c9fb7bc9e95914fecc36d673d051a7afd37616315",
+     "sparse-mla-prefill --requests 60000:4096,140000:4096 --selection shared --q-dtype bf16"),
+    ("6d0185a422578e7b168108c5bc463e6c0178380526f33412bdc66e7e9e878816",
+     "indexer --mode consumer --entries 196608 --max-ctx 1048576"),
+    ("00401b81be91775932b90a665bde574449128534ba85a11ac1012af65a3e7fcf",
+     "indexer --mode walk --entries-list 100,700,64 --max-ctx 524288 --page-entries 128"),
+    ("05f0cd63c7237e169edc9ec06852d8c43886ac11e5896564183e305e4e8faba0",
+     "prefill-indexer --chunk 8192 --start 294912"),
+    ("f4b3b8ae4f7e82520ad82fc0d31641343919f3a55c455dcb44dbd35aaee1573e",
+     "prefill-indexer --chunk 2048 --start 0,73728 --ratio 1 --source --part logits,topk"),
+    ("e647f3cd409359c45fdd51445bddf5474876479ce65e8d33f2c9da998361d241",
+     "prefill-indexer --chunk 64 --start 0 --check-rows 8"),
+    ("27caa9ccf1b63008b2fdd431ecaf85b50cf30910f4dfe6cdcb312639f7d3d26f",
+     "wo-a --rows 384,22408 --part served,aiter-bmm --timing graph,eager --check"),
+    ("9593fd3f7c6c6b8e635e799742da1ad089302943679df6ab6873dbeba8446129",
+     "dense-gemm --n 32768 --k 1280 --rows 384,600,31083"),
+    ("b96db49dd7830ad0e7dbeb9e840f2c872ac57e13ba5a5d208ab560be84ed60dd",
+     "dense-gemm --n 1792 --k 5120 --rows 450 --entry akr-linear"),
+    ("06dc86d6522646824cc3b37849a95037fbcc8c304eaf7f2dafa5332da59864ed",
+     "router --rows 450,22408 --part gemm"),
+    ("90c6414a66b50b891a8429a7a5f1a6113cb602a3cd8a6e2bedc7e478fcd87af5",
+     "router --rows 450 --part topk --dump /d"),
+    ("65d40610e33e7585fbb01978e76dc6ed2e3977d970d8b2f931a040131589a368",
+     "router --rows 768 --part remap"),
+    ("422814d6d74067c3c5d04244d67c067761dc9397374e68ad855e80f90bc38ceb",
+     "mhc --rows 384,450,22408"),
+    ("9a175f2ab96b1500dd039dc67a8bc4522dc191108b6914eb9b921b5ba94eac82",
+     "mhc --rows 504 --path seam --no-quant --no-check"),
+]
+
+
+@pytest.mark.parametrize("digest,command", EARLIER_RESULT_HEADS)
+def test_earlier_commands_result_heads_are_unchanged(digest, command) -> None:
+    import hashlib
+    import json
+    a = bench.parse_args(command.split())
+    heads = []
+    for case in a.cases:
+        vars(a).update(case)
+        heads.append(bench.describe(a))
+    assert hashlib.sha256(json.dumps(heads).encode()).hexdigest() == digest
+
+
+def test_sparse_mla_one_context_call_is_the_earlier_formula(monkeypatch) -> None:
+    """With one --context, sparse_mla_call's positions are (context - Q + q) a row and request r's compressed rows sit
+    at r x history_rows, as before --contexts-list."""
+    torch = pytest.importorskip("torch")
+    seen = []
+    _stub_module(monkeypatch, "amd_kernels.attention", sparse_mla_decode=lambda *args: seen.append(args))
+    a = bench.parse_args(["sparse-mla", "--requests", "5", "--context", "2000", "--live-rows", "27",
+                          "--launched-rows", "32"])
+    bench.sparse_mla_call(a, torch, torch.device("cpu"))()
+    args = seen[-1]
+    pos, extra_indptr, extra_indices, cos_sin = args[11], args[5], args[6], args[12]
+    want = (2000 - 6 + torch.arange(6)).repeat(5)
+    want[27:] = 0
+    assert torch.equal(pos[:30], want) and pos[30:].tolist() == [0, 0] and cos_sin.shape == (2000, 64)
+    hist = a.layout["history_rows"]
+    for r in range(5):
+        lo = int(extra_indptr[6 * r])
+        assert int(extra_indices[lo]) == r * hist   # spread_rows starts at row 0 of request r's field
