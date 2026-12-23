@@ -94,7 +94,8 @@ table and the achieved acceptance over the requests of the AIPerf export (--intv
 
 --step-kinds (instead of a decomposition; per --log a window, every round logged): the window as a few kinds of
 attention-DP round (prefill / mixed / decode, binned by decode requests, padded graph batch and context) with their
-share of rank time, step ms, per-rank shapes, prefilled requests (--step-kinds-spans), lockstep, stability over thirds,
+share of rank time, step ms, per-rank shapes (--step-kinds-shapes: per class weighted by time, STEP_SHAPES_RULE),
+prefilled requests (--step-kinds-spans), lockstep, stability over thirds,
 a mixed kind's decode-row share (log model; with --step-kinds-trace a kernel trace's part model) and, with
 --step-kinds-spec, the step-proxy-spec/1 JSON a step proxy reads; see step_kinds and step_kinds_spec.
 
@@ -2251,7 +2252,7 @@ def trace_decode_share(trace, decode, prompt, verify_rows=6):
 
 def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
                mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
-               interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False):
+               interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False, shapes=False):
     """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
     jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
     covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
@@ -2371,11 +2372,121 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
         p = sum(e["prompt_tokens"] for e in fin); c = sum(e.get("cached_tokens", 0) for e in fin)
         out["finished_requests"] = {"n": len(fin), "prompt_tokens": _dist([e["prompt_tokens"] for e in fin]),
                                     "prefix_hit_share": c / p if p else None}
+    if shapes:
+        out["shapes_rule"] = STEP_SHAPES_RULE
+        out["shapes"] = {c: step_shapes([r for r in rounds if r["kind"] != "stall" and r["joint"] == c])
+                         for c in ("decode", "mixed") if any(r["kind"] != "stall" and r["joint"] == c for r in rounds)}
     if kinds_from:
         out["shares_of_given_kinds"] = {k: kinds[k]["share_of_rank_time"] if k in kinds else 0.0 for k in kinds_from}
         out["step_ms_median_of_given_kinds"] = {k: kinds[k]["step_ms"]["median"] if k in kinds else None
                                                 for k in kinds_from}
     return out
+
+
+STEP_SHAPE_ROW_EDGES = (16, 32, 48, 64, 72, 80, 88, 96, 112, 128, 160)
+STEP_SHAPE_CTX_EDGES = (32768, 65536, 98304, 131072, 163840, 196608, 262144, 393216, 524288)
+STEP_SHAPE_PROMPT_EDGES = (2048, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768)
+STEP_SHAPE_QUANTILES = (.1, .25, .5, .75, .9, .99)
+STEP_SHAPES_RULE = (
+    "--step-kinds-shapes: per class (decode, mixed) the shapes each attention-DP rank's kernels see, weighted by time "
+    "(each rank-round weighs its round's ms, so a rank's shape counts for as long as the round lasts): rows (the rank's "
+    "decode requests; each feeds verify_rows query tokens), graph rows (the round's largest rank's rows: with "
+    "--enable-dp-local-cuda-graph off every rank replays the graph of the DP maximum), context (the rank's Decode line "
+    "avg_seq_len, the mean KV tokens of its requests; interpolated on a Prefill/Mix line), the rank's KV tokens (rows x "
+    "context), and for mixed rounds the rank's prompt tokens, the round's largest rank's prompt tokens (one value a "
+    "round, weighted by its ms) and #cached-token; each as weighted quantiles "
+    "(STEP_SHAPE_QUANTILES), weighted mean and a histogram of time shares over bins (lower edge inclusive); and the joint "
+    "rows x context histogram (time share per cell, largest first) from which representative (rows, context) shapes are "
+    "read. Rank-rounds of a decode round with 0 rows (an idle rank) count in rows only.")
+
+
+def _wq(pairs, qs=STEP_SHAPE_QUANTILES):
+    """Weighted quantiles of (value, weight) pairs: the smallest value whose cumulative weight reaches q."""
+    pairs = sorted(p for p in pairs if p[0] is not None and p[1] > 0)
+    tot = sum(w for _, w in pairs)
+    if not tot:
+        return {}
+    out, acc, i = {}, 0.0, 0
+    for q in qs:
+        while i < len(pairs) and acc + pairs[i][1] < q * tot:
+            acc += pairs[i][1]; i += 1
+        out[f"p{round(q * 100):g}"] = pairs[min(i, len(pairs) - 1)][0]
+    out["mean"] = sum(v * w for v, w in pairs) / tot
+    out["max"] = pairs[-1][0]; out["min"] = pairs[0][0]
+    return out
+
+
+def _bin_label(v, edges):
+    lo = 0
+    for e in edges:
+        if v < e:
+            return f"[{lo},{e})"
+        lo = e
+    return f"[{lo},inf)"
+
+
+def _whist(pairs, edges):
+    tot = sum(w for v, w in pairs if v is not None)
+    h = collections.OrderedDict((_bin_label(x, edges), 0.0) for x in (0,) + tuple(edges))
+    for v, w in pairs:
+        if v is not None:
+            h[_bin_label(v, edges)] += w / tot if tot else 0.0
+    return dict(h)
+
+
+def step_shapes(rounds, row_edges=STEP_SHAPE_ROW_EDGES, ctx_edges=STEP_SHAPE_CTX_EDGES,
+                prompt_edges=STEP_SHAPE_PROMPT_EDGES):
+    """STEP_SHAPES_RULE over one class's rounds (step_rounds output with r['joint'])."""
+    rows, graph, ctx, kv, prompt, cached, joint = [], [], [], [], [], [], collections.Counter()
+    prompt_max = []
+    for r in rounds:
+        w = r["ms"] / 1e3
+        xs = list(r["ranks"].values())
+        g = max((x["decode"] for x in xs), default=0)
+        for x in xs:
+            rows.append((x["decode"], w)); graph.append((g, w))
+            if x["decode"] and x["context"] is not None:
+                ctx.append((x["context"], w)); kv.append((x["decode"] * x["context"], w))
+                joint[(_bin_label(x["decode"], row_edges), _bin_label(x["context"], ctx_edges))] += w
+            if x["class"] != "decode":
+                prompt.append((x["prompt_tokens"], w)); cached.append((x["cached_token"], w))
+        if any(x["class"] != "decode" for x in xs):
+            prompt_max.append((max(x["prompt_tokens"] for x in xs if x["class"] != "decode"), w))
+    tot = sum(joint.values())
+    out = {"rank_rounds": len(rows), "rows": _wq(rows), "rows_hist": _whist(rows, row_edges),
+           "graph_rows": _wq(graph), "graph_rows_hist": _whist(graph, row_edges),
+           "context": _wq(ctx), "context_hist": _whist(ctx, ctx_edges), "rank_kv_tokens": _wq(kv),
+           "rows_x_context": [{"rows": a, "context": b, "share": v / tot} for (a, b), v in joint.most_common()]
+           if tot else []}
+    if prompt:
+        out.update({"prompt_tokens": _wq(prompt), "prompt_tokens_hist": _whist(prompt, prompt_edges),
+                    "prompt_tokens_max_rank": _wq(prompt_max), "cached_tokens": _wq(cached)})
+    return out
+
+
+def step_shapes_markdown(label, shapes, verify_rows, top=12):
+    def q(d, nd=0):
+        return " / ".join(fmt(d.get(k), f".{nd}f") for k in ("p10", "p25", "p50", "p75", "p90", "p99", "mean", "max"))
+    out = [f"#### {label}: shapes per attention-DP rank, weighted by time ({verify_rows} query tokens a decode row)", "",
+           "| class | quantity | p10 / p25 / p50 / p75 / p90 / p99 / mean / max |", "|---|---|---|"]
+    for c, s in shapes.items():
+        for k, name in (("rows", "rows (decode requests) a rank"), ("graph_rows", "graph rows (DP max)"),
+                        ("context", "context (avg KV tokens a row)"), ("rank_kv_tokens", "KV tokens a rank"),
+                        ("prompt_tokens", "prompt tokens a rank"),
+                        ("prompt_tokens_max_rank", "prompt tokens of the round's largest rank"),
+                        ("cached_tokens", "#cached-token a rank")):
+            if s.get(k):
+                out.append(f"| {c} | {name} | {q(s[k])} |")
+    for c, s in shapes.items():
+        for k in ("rows_hist", "graph_rows_hist", "context_hist", "prompt_tokens_hist"):
+            if s.get(k):
+                out.append(f"\n{c} {k} (time share): " + ", ".join(f"{b} {v:.3f}" for b, v in s[k].items() if v))
+        if s.get("rows_x_context"):
+            cum = 0.0; cells = []
+            for x in s["rows_x_context"][:top]:
+                cum += x["share"]; cells.append(f"rows {x['rows']} x ctx {x['context']}: {x['share']:.3f} (cum {cum:.3f})")
+            out.append(f"\n{c} rows x context, largest cells: " + "; ".join(cells))
+    return "\n".join(out) + "\n"
 
 
 def _r(x, nd=1):
@@ -2587,7 +2698,8 @@ def main_step_kinds(a, ap):
                          edges(a.step_kinds_decode_edges), edges(a.step_kinds_mix_edges), a.step_kinds_stall_ms,
                          a.step_kinds_coverage, spans, finished, interval,
                          kinds_from=results[0]["chosen"] if results else None,
-                         max_context_age_s=a.step_kinds_context_age_s, split_extend=a.step_kinds_split_extend)
+                         max_context_age_s=a.step_kinds_context_age_s, split_extend=a.step_kinds_split_extend,
+                         shapes=a.step_kinds_shapes)
         res["log"] = lg; res["log_sha256"] = sha256(lg)
         if interval > 1:
             print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
@@ -2597,6 +2709,8 @@ def main_step_kinds(a, ap):
     trace = trace_mix_split(a.step_kinds_trace) if a.step_kinds_trace else None
     for lb, res in zip(labels, results):
         print(step_kinds_markdown(lb, res), end="")
+        if res.get("shapes"):
+            print("\n" + step_shapes_markdown(lb, res["shapes"], res["verify_rows"]), end="")
         if res.get("shares_of_given_kinds"):
             print(f"{lb}: shares of {labels[0]}'s kinds {json.dumps({k: round(v, 4) for k, v in res['shares_of_given_kinds'].items()})}")
             print(f"{lb}: step ms median of {labels[0]}'s kinds "
@@ -3015,6 +3129,10 @@ def main():
                     help="kernel_components.py --trace JSON of a traced run of the same build and load: the split "
                          "of its prefill-carrying step into decode-row, prompt and shared kernels (trace_mix_split); "
                          "or a step-proxy spec whose trace_mix_split is reused as recorded")
+    sk.add_argument("--step-kinds-shapes", action="store_true",
+                    help="add per class the per-rank shapes weighted by time (rows, graph rows, context, KV tokens, "
+                         "prompt and cached tokens: weighted quantiles, histograms, rows x context cells; "
+                         "STEP_SHAPES_RULE)")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
     sk.add_argument("--step-kinds-request-sample", type=int, default=0, metavar="N",
                     help="each spec kind with request spans lists up to N of its prefilled requests' [prompt, cached] "
