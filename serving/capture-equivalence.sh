@@ -565,7 +565,9 @@ done
 # the step budget, 0 and a non-integer), Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
 # on, off and a refused value), own RECIPE_SESSION_AFFINITY values (ds-<layout>-obs-affinity-{minload,p2c}:
 # correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps amd-tracking's values of that variable) and
-# serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value)
+# serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value) and live
+# rebalancing (RECIPE_EPLB with its RECIPE_EPLB_* options: ds-<layout>-obs-eplb-*, off, on, every option, with the
+# recorder, and two refusals; a layout without Gluon Petit refuses on)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -611,6 +613,12 @@ affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
 serial-on RECIPE_SHARED_EXPERT_SERIAL=on
 serial-off RECIPE_SHARED_EXPERT_SERIAL=off
 serial-bad RECIPE_SHARED_EXPERT_SERIAL=1
+eplb-off RECIPE_EPLB=off RECIPE_EPLB_WINDOW=default RECIPE_EPLB_LAYERS_PER_CHUNK=default RECIPE_EPLB_ALGORITHM=auto RECIPE_EPLB_BALANCE_DRAFT=off
+eplb-on RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000
+eplb-all RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EPLB_WINDOW=200 RECIPE_EPLB_LAYERS_PER_CHUNK=4 RECIPE_EPLB_ALGORITHM=deepseek RECIPE_EPLB_BALANCE_DRAFT=on
+eplb-record RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EXPERT_LOAD_RECORD=on
+eplb-no-interval RECIPE_EPLB=on
+eplb-option-alone RECIPE_EPLB_WINDOW=200
 CASES
   done
 }
