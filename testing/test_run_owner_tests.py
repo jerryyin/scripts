@@ -16,6 +16,7 @@ def test_reads_fixture():
     assert (Path(__file__).parent / "fixtures" / "a.txt").read_text() == "a\\n"
 def test_required_inputs():
     assert os.environ["AMD_TRACKING_ROOT"].endswith("amd-tracking")
+    assert os.environ["AMD_TRACKING_TREE"] == os.environ["AMD_TRACKING_ROOT"]  # the rejudge tests' tree
     assert os.environ["INFERENCEX_E2E"].endswith("inferencex-e2e")
 def test_gpu_query_hits_the_stub():
     r = subprocess.run(["amd-smi", "process", "--json"], capture_output=True, text=True)
@@ -52,7 +53,7 @@ def checkout(path: Path) -> str:
 
 
 def env(tmp_path: Path, **extra: str) -> dict:
-    e = {k: v for k, v in os.environ.items() if k not in ("AMD_TRACKING_ROOT", "INFERENCEX_E2E")}
+    e = {k: v for k, v in os.environ.items() if k not in ("AMD_TRACKING_ROOT", "AMD_TRACKING_TREE", "INFERENCEX_E2E")}
     e.update(extra)
     return e
 
@@ -280,3 +281,15 @@ def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
         r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "bad"), "numerics/test_*.py"], capture_output=True,
                            text=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=bad))
         assert r.returncode == 2 and "is not LO-HI" in r.stderr, bad
+
+
+def test_a_given_amd_tracking_tree_is_kept(tmp_path):
+    """AMD_TRACKING_TREE defaults to AMD_TRACKING_ROOT; one the caller set is passed on unchanged."""
+    t, out = tmp_path / "tree", tmp_path / "out"
+    (t / "numerics").mkdir(parents=True)
+    (t / "numerics" / "test_tree.py").write_text(
+        "import os\ndef test_tree():\n    assert os.environ['AMD_TRACKING_TREE'] == '/elsewhere'\n")
+    r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
+                       check=True, env=env(tmp_path, AMD_TRACKING_ROOT=checkout(tmp_path / "amd-tracking"),
+                                           AMD_TRACKING_TREE="/elsewhere"))
+    assert r.stdout.split(": ", 1)[1].startswith("1 passed"), r.stdout

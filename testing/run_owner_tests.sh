@@ -17,6 +17,9 @@
 # `git rev-parse HEAD`, so a `git archive` extract fails their tests: refused, exit 2, whenever it is set) and
 # INFERENCEX_E2E (InferenceX's inferencex-e2e directory, serving/test_agentx_probe.py reads it). Globs whose files
 # need neither (e.g. 'tokenspeed/step-timing/test_*.py') run without them; an unset one is then not exported.
+# AMD_TRACKING_TREE (serving/test_reference_table.py's rejudge tests skip without it) is exported as AMD_TRACKING_ROOT
+# when AMD_TRACKING_ROOT is set and it is not, so an owner run covers those tests (dsv41-mi355-c256-1024-vs-vllm-atom
+# r1-tk-promote: 94 passed, 4 skipped, against 98 passed with it).
 # Each run (pytest -q -p no:cacheprovider, or bash; PYTHONDONTWRITEBYTECODE=1, timeout 1200 s) writes its whole
 # output, stdout and stderr, to OUTDIR/<PATH with "/" as "_">.log (a bash test's FAIL message is its last line).
 # A pytest file of which pytest collects no test (exit 5, whose last line, e.g. "1 warning", would read as a pass)
@@ -75,6 +78,7 @@ if [[ -n ${AMD_TRACKING_ROOT:-} ]]; then
     echo "run_owner_tests.sh: AMD_TRACKING_ROOT=$AMD_TRACKING_ROOT is not a git checkout (serving/'s tests read its HEAD; clone it, do not extract it)" >&2
     exit 2; }
   export AMD_TRACKING_ROOT
+  export AMD_TRACKING_TREE=${AMD_TRACKING_TREE:-$AMD_TRACKING_ROOT}
 fi
 [[ -z ${INFERENCEX_E2E:-} ]] || export INFERENCEX_E2E
 if [[ -n ${OWNER_TESTS_PORT_RANGE:-} ]]; then
