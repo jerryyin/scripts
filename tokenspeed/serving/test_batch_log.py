@@ -2975,3 +2975,43 @@ def test_itl_budget_band_and_decode_fit_bound_on_the_cli() -> None:
         bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window",
                               f"{start},{end}", "--band", "0.85,0.95"], capture_output=True, text=True)
         assert bad.returncode == 2 and "--band needs --aiperf" in bad.stderr
+
+
+def test_closed_loop_predict_holds_or_follows_the_extend_pass() -> None:
+    """closed_loop_predict (CLOSED_LOOP_PREDICT_RULE) by hand: 16 decode-only passes of 20 ms between extend passes of
+    300 ms (fit 60 + 0.016 x Tmax, Tmax 15,000 of 60,000 over 8 ranks: phi 2, beta 0.004 ms a token), prompt tokens at
+    100 a ms (beta x rho 0.4). A decode-only pass 5 ms shorter: (A) the cycle 16 x 15 + 300 = 540 ms against 620; (B)
+    (16 x 15 + 60) / 0.6 = 500 ms against the model's 380 / 0.6; the band's p90 and the cycle's throughput follow;
+    resolve_predict_ref reads d, the extend fit, phi and the interval from a vLLM reference."""
+    tl = {"summary": {"ranks": list(range(8)),
+                      "kinds": {"decode-only": {"mean": 20.0, "n": 1600, "s": 32.0}, "mix": {"n": 100, "s": 30.0},
+                                "prefill-only": {"n": 0, "s": 0.0}},
+                      "carried_view": {"extend": {"tokens_plain_mean": 60000.0, "tokens_max_rank_plain_mean": 15000.0,
+                                                  "prompt_tokens_per_s": 100000.0}},
+                      "cadence": {"decode_only_between": {"mean": 16.0}},
+                      "fits": {"extend_by_max_tokens": {"a": 60.0, "b": 0.016}}},
+          "reconciliation": {"acceptance": 3.5, "measured_pooled_ms_per_token": 10.0}}
+    band = {"itl_p90_ms": 12.0, "band": {"terms": {"s": 0.05, "short_gap_ms": 21.0, "long_gap_ms": 400.0,
+                                                   "tokens_per_chunk": 3.5}}}
+    cp = batch_log.closed_loop_predict(tl, {"d": -5.0}, band, (1.0, 10.0, 19.0))
+    A, B = cp["predictions"]["A"], cp["predictions"]["B"]
+    assert abs(cp["baseline"]["phi"] - 2.0) < 1e-12 and abs(cp["baseline"]["beta_rho"] - 0.4) < 1e-12
+    assert abs(A["I_ms"] - 540.0) < 1e-9 and abs(A["itl_ratio"] - 540.0 / 620.0) < 1e-12
+    assert abs(B["I_ms"] - 500.0) < 1e-9 and abs(B["itl_ratio"] - 500.0 / (380.0 / 0.6)) < 1e-12
+    assert abs(B["M_ms"] - 260.0) < 1e-9 and abs(B["T"] - 50000.0) < 1e-6
+    assert abs(A["pooled_itl_ms"] - 10.0 * 540.0 / 620.0) < 1e-12
+    assert abs(A["itl_p90_ms"] - (12.0 - (0.95 * 21.0 * 0.25) / 3.5)) < 1e-9
+    assert abs(A["throughput_ratio"] - 30.0 / (20.0 + 10.0 * 540.0 / 620.0)) < 1e-12
+    base = batch_log.closed_loop_predict(tl, {"d": 0.0})["predictions"]
+    assert abs(base["A"]["itl_ratio"] - 1.0) < 1e-12 and abs(base["B"]["itl_ratio"] - 1.0) < 1e-12
+    hold = batch_log.closed_loop_predict(tl, {"interval_s": 1.0}, budget=20000)["predictions"]["B"]
+    assert abs(hold["M_ms"] - 460.0) < 1e-9 and abs(hold["N"] - 27.0) < 1e-9 and hold["over_budget"] is True  # Tmax 25,000
+    ref = {"dp_steps": {"kinds": {"prompt": {"max_prompt_tokens": {"mean": 30000.0}, "sum_prompt_tokens": {"mean": 150000.0},
+                                             "per_s": 0.75}},
+                        "fits": {"prompt_by_max_tokens": {"a": -10.0, "b": 0.0125}}, "engines": {str(i): {} for i in range(8)}},
+           "ranks": {str(i): {} for i in range(8)}}
+    sx = {"terms": [{"term": "decode_only_length", "equal_work_at_this_x_ms_a_pass": 4.0}]}
+    spec = batch_log.resolve_predict_ref({"d": "ref", "mix": "ref", "phi": "ref", "interval_s": "ref"}, tl, ref, sx)
+    assert spec["d"] == -4.0 and spec["a"] == -70.0 and spec["b"] == 0.0125 and abs(spec["phi"] - 1.6) < 1e-12
+    assert abs(spec["interval_s"] - 1 / 0.75) < 1e-12 and spec["resolved_from"] == ["d", "interval_s", "mix", "phi"]
+    assert "| B |" in batch_log.render_closed_loop_predict(batch_log.closed_loop_predict(tl, spec), "x")

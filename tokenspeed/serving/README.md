@@ -430,10 +430,20 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   with `--step-split` as well, each gap-length term of the pooled and the p90 split is split as the step split splits
   its pass lengths, at equal work, load and rest, per fit model (`length_parts`); in the p90 split the band selection
   (the band's gap length over the hour's, this run's less the reference's, `BAND_SELECTION_RULE`: the p90 requests
-  met longer prompt-carrying passes than the average request) is taken out of the rest. Tests
+  met longer prompt-carrying passes than the average request) is taken out of the rest.
+  `--predict LABEL=K:V[,K:V...]` (LOG, `--timeline`, `--carried-view`; repeatable) predicts a change's pooled ITL,
+  ITL p90 (with `--band`) and total tok/s/GPU ratio (with `--predict-cycle TTFT_S,DECODE_S,PAUSE_S`, the request
+  cycle `request_times.py --throughput-split` prints) twice, the extend pass held fixed (A) and following its load
+  (B: prompt tokens at the measured rate, the extend pass on the `extend_by_max_tokens` fit at the balance phi)
+  (`closed_loop_predict`, `CLOSED_LOOP_PREDICT_RULE`; K: `d` ms a decode-only pass, `a` ms on the extend fit's
+  intercept, `b` its slope, `phi` the largest rank's prompt tokens over the mean, `n_between`, `interval_s`; a
+  Tmax over `--predict-budget` is flagged). `d:ref`, `mix:ref`, `phi:ref` and `interval_s:ref` read the value from
+  the first `--step-split` vLLM reference (`PREDICT_REF_RULE`: its decode-only time at equal work at this run's
+  rows, its prompt-step fit, balance and spacing). Tests
   `test_itl_band_splits_each_request_and_its_terms_rebuild_the_mean_itl`,
   `test_band_split_sums_to_the_p90_difference_and_splits_its_lengths_by_the_step_split`,
-  `test_step_split_max_model_reads_the_largest_ranks_fits_and_work`, `test_itl_budget_band_and_decode_fit_bound_on_the_cli`.
+  `test_step_split_max_model_reads_the_largest_ranks_fits_and_work`, `test_itl_budget_band_and_decode_fit_bound_on_the_cli`,
+  `test_closed_loop_predict_holds_or_follows_the_extend_pass`.
   `--timeline --carried-view` (and `vllm-steps --dp-steps --carried-view` for vLLM's DP steps) adds `carried_view`
   (`CARRIED_VIEW_RULE`): the decode rows pass-, time- and row-weighted per kind (time-weighted = Little's requests in
   decode, against `agentx_probe.py requests --loop`'s rate x decode time), the ranks' balance (largest rank against the

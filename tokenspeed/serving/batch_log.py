@@ -3377,6 +3377,138 @@ def render_band_split(bs, name=""):
     return "\n".join(out)
 
 
+CLOSED_LOOP_PREDICT_RULE = (
+    "A prediction from one TokenSpeed run's --timeline (an inference, not a measurement): the pass cycle I = N x d + M "
+    "(N decode-only passes of d ms between two extend passes of M ms; every pass gives a decoding request k tokens, so "
+    "the pooled ITL follows I / ((N + 1) k)); the extend pass M = a + b x Tmax, the timeline's extend_by_max_tokens fit, "
+    "with Tmax = phi x T / n (phi the largest rank's prompt tokens over the ranks' mean, n ranks), so M = a + beta x T, "
+    "beta = b phi / n. A change (d: + ms a decode-only pass; a: + ms the extend fit's intercept; b: the fit's slope; "
+    "phi: the balance; n_between: N; interval_s: the extend passes' spacing, N then following) is predicted twice: (A) "
+    "the extend pass held fixed (its prompt tokens T as measured, M moved only by a, b and phi at that T; N as given); "
+    "(B) the extend pass following its load (prompt tokens arrive at the measured rate rho, T = rho x I, so I = (N d + "
+    "a) / (1 - beta rho) and M = a + beta rho I; with interval_s, I is set and N = (I - M) / d). Each is applied as a "
+    "ratio to its own baseline (A: the measured I; B: the model's I at the measured inputs) on the measured pooled ITL; "
+    "the ITL p90 moves by the --band's gap identity with the band's short gaps x d'/d, long gaps x M'/M and long-gap "
+    "share x (N + 1)/(N' + 1); with --predict-cycle TTFT,DECODE,PAUSE (seconds a request, request_times.py's cycle) "
+    "requests per second and so total tok/s/GPU move by cycle / (TTFT + DECODE x ITL'/ITL + PAUSE), TTFT, the pause, "
+    "busy sessions, rho and the decode rows held (what the closed loop takes back is not in it). Tmax' over --predict-"
+    "budget (a rank's prompt-token budget) is flagged: such a pass cannot carry its tokens.")
+
+
+def closed_loop_predict(tl, spec, band=None, cycle=None, budget=32768, label="what-if"):
+    """CLOSED_LOOP_PREDICT_RULE: spec {d, a, b, phi, n_between, interval_s} over a --timeline result tl."""
+    summ, rec = tl["summary"], tl["reconciliation"]
+    kd, km, kp = summ["kinds"]["decode-only"], summ["kinds"]["mix"], summ["kinds"]["prefill-only"]
+    cv = summ["carried_view"]["extend"]
+    nr = len(summ["ranks"])
+    d, n_ext = kd["mean"], km["n"] + kp["n"]
+    m = 1e3 * (km["s"] + kp["s"]) / n_ext
+    nb, k = summ["cadence"]["decode_only_between"]["mean"], rec["acceptance"]
+    fit = summ["fits"]["extend_by_max_tokens"]
+    a, b = fit["a"], fit["b"]
+    t, tmax, rho = cv["tokens_plain_mean"], cv["tokens_max_rank_plain_mean"], cv["prompt_tokens_per_s"] / 1e3
+    phi = tmax / (t / nr)
+    beta = b * phi / nr
+    spec = {k: v for k, v in spec.items() if k != "resolved_from"} | {"resolved_from": spec.get("resolved_from", [])}
+    d2, a2 = d + spec.get("d", 0.0), a + spec.get("a", 0.0)
+    b2, phi2 = spec.get("b", b), spec.get("phi", phi)
+    beta2 = b2 * phi2 / nr
+    n2 = spec.get("n_between", nb)
+    base = {"d_ms": d, "M_ms": m, "N": nb, "k": k, "a_ms": a, "b_ms_per_token": b, "T": t, "Tmax": tmax, "phi": phi,
+            "rho_tokens_per_ms": rho, "beta_rho": beta * rho, "ranks": nr}
+    # (A) the extend pass held fixed: its tokens as measured
+    ma = m + (a2 - a) + (beta2 - beta) * t
+    if "interval_s" in spec:
+        n2a = (1e3 * spec["interval_s"] - ma) / d2
+    else:
+        n2a = n2
+    ia, i0 = n2a * d2 + ma, nb * d + m
+    pred = {"A": {"I_ms": ia, "M_ms": ma, "N": n2a, "d_ms": d2, "T": t, "Tmax": t * phi2 / nr,
+                  "itl_ratio": (ia / (n2a + 1)) / (i0 / (nb + 1)), "M_base_ms": m}}
+    # (B) the extend pass following its load
+    ib0 = (nb * d + a) / (1 - beta * rho)
+    mb0 = a + beta * rho * ib0
+    if "interval_s" in spec:
+        ib = 1e3 * spec["interval_s"]
+        mb = a2 + beta2 * rho * ib
+        n2b = (ib - mb) / d2
+    else:
+        n2b = n2
+        ib = (n2b * d2 + a2) / (1 - beta2 * rho) if beta2 * rho < 1 else float("inf")
+        mb = a2 + beta2 * rho * ib
+    pred["B"] = {"I_ms": ib, "M_ms": mb, "N": n2b, "d_ms": d2, "T": rho * ib, "Tmax": rho * ib * phi2 / nr,
+                 "itl_ratio": (ib / (n2b + 1)) / (ib0 / (nb + 1)), "M_base_ms": mb0, "I_base_ms": ib0}
+    meas = rec.get("measured_pooled_ms_per_token")
+    for x in pred.values():
+        x["over_budget"] = x["Tmax"] > budget
+        x["pooled_itl_ms"] = meas * x["itl_ratio"] if meas is not None else None
+        if band:
+            bt, bb = band["band"]["terms"], band["band"]
+            g0 = ((1 - bt["s"]) * bt["short_gap_ms"] + bt["s"] * bt["long_gap_ms"]) / bt["tokens_per_chunk"]
+            s2 = bt["s"] * (nb + 1) / (x["N"] + 1)
+            g1 = ((1 - s2) * bt["short_gap_ms"] * x["d_ms"] / d + s2 * bt["long_gap_ms"] * x["M_ms"] / x["M_base_ms"]) \
+                / bt["tokens_per_chunk"]
+            x["itl_p90_ms"] = band["itl_p90_ms"] + g1 - g0
+            x["p90_interactivity"] = 1e3 / x["itl_p90_ms"]
+            x["p90_interactivity_ratio"] = band["itl_p90_ms"] / x["itl_p90_ms"]
+        if cycle:
+            ttft, dec, pause = cycle
+            x["throughput_ratio"] = (ttft + dec + pause) / (ttft + dec * x["itl_ratio"] + pause)
+    return {"rule": CLOSED_LOOP_PREDICT_RULE, "label": label, "spec": spec, "baseline": base, "budget": budget,
+            "measured_pooled_ms": meas, "measured_itl_p90_ms": band["itl_p90_ms"] if band else None,
+            "predictions": pred}
+
+
+PREDICT_REF_RULE = (
+    "--predict values read from the first --step-split reference (a vLLM vllm-steps --dp-steps --json; its fits on "
+    "the largest engine's work, STEP_SPLIT_MAX_RULE): d:ref = minus the decode-only pass length at equal work at this "
+    "run's x (the reference's fit there less this run's); mix:ref = the extend pass on the reference's prompt_by_max_tokens "
+    "fit (a moved to its intercept, b its slope); phi:ref = the reference's prompt DP steps' mean largest prompt tokens "
+    "over their mean summed prompt tokens / engines; interval_s:ref = 1 / the reference's prompt DP steps a second.")
+
+
+def resolve_predict_ref(spec, tl, ref, sx):
+    """PREDICT_REF_RULE: spec's 'ref' values from a vllm-steps --dp-steps result and the max-model step split sx."""
+    out = {k: v for k, v in spec.items() if v != "ref"}
+    dp = ref["dp_steps"]
+    kp = dp["kinds"]["prompt"]
+    if spec.get("d") == "ref":
+        t = next(x for x in sx["terms"] if x["term"] == "decode_only_length")
+        out["d"] = -t["equal_work_at_this_x_ms_a_pass"]
+    if spec.get("mix") == "ref":
+        f = dp["fits"]["prompt_by_max_tokens"]
+        out["a"] = f["a"] - tl["summary"]["fits"]["extend_by_max_tokens"]["a"]
+        out["b"] = f["b"]
+    if spec.get("phi") == "ref":
+        n = len(ref.get("ranks") or {}) or len(dp["engines"])
+        out["phi"] = kp["max_prompt_tokens"]["mean"] / (kp["sum_prompt_tokens"]["mean"] / n)
+    if spec.get("interval_s") == "ref":
+        out["interval_s"] = 1.0 / kp["per_s"]
+    for k in ("a", "b", "n_between"):
+        if spec.get(k) == "ref":
+            raise KeyError(f"{k}:ref (use mix:ref)")
+    out["resolved_from"] = sorted(k for k, v in spec.items() if v == "ref")
+    return out
+
+
+def render_closed_loop_predict(cp, name=""):
+    f = lambda v, dd=3: "-" if v is None else f"{v:.{dd}f}"  # noqa: E731
+    b = cp["baseline"]
+    out = [f"## {name} {cp['label']} (CLOSED_LOOP_PREDICT_RULE; spec {cp['spec']}): baseline d {b['d_ms']:.3f} ms, M "
+           f"{b['M_ms']:.2f} ms, N {b['N']:.2f}, k {b['k']:.4f}, extend fit {b['a_ms']:.2f} + {b['b_ms_per_token']:.6f} x "
+           f"Tmax, T {b['T']:,.0f}, Tmax {b['Tmax']:,.0f}, phi {b['phi']:.4f}, rho {b['rho_tokens_per_ms']:.3f} tokens/ms, "
+           f"beta x rho {b['beta_rho']:.4f}; measured pooled ITL {f(cp['measured_pooled_ms'])} ms, ITL p90 "
+           f"{f(cp['measured_itl_p90_ms'])} ms", "",
+           "| prediction | I ms | M ms | N | d ms | T | Tmax | over budget | ITL ratio | pooled ITL ms | ITL p90 ms | P90 "
+           "interactivity (ratio) | total tok/s/GPU ratio |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for key, x in cp["predictions"].items():
+        out.append(f"| {key} | {x['I_ms']:.1f} | {x['M_ms']:.1f} | {x['N']:.2f} | {x['d_ms']:.3f} | {x['T']:,.0f} | "
+                   f"{x['Tmax']:,.0f} | {x['over_budget']} | {x['itl_ratio']:.4f} | {f(x['pooled_itl_ms'])} | "
+                   f"{f(x.get('itl_p90_ms'))} | {f(x.get('p90_interactivity'), 2)} ({f(x.get('p90_interactivity_ratio'), 4)}) | "
+                   f"{f(x.get('throughput_ratio'), 4)} |")
+    return "\n".join(out)
+
+
 def chunk_gaps(records, long_gap_ms=250.0):
     """Any engine's per-request ITL from AIPerf records alone (aiperf_chunk_records), with each inter-chunk gap
     classed by its length: long (>= long_gap_ms) or short. Per class: gaps, share of gaps and of decode time, p10 /
@@ -3876,6 +4008,18 @@ def itl_budget_main(argv):
                     help="--step-split: the fits each length term is split by: summed work (sum, default), the largest "
                          "rank's (max: STEP_SPLIT_MAX_RULE; kept as step_split_max) or both; with --chunk-split and "
                          "--band, each such split also splits the client's gap-length terms (length_parts)")
+    ap.add_argument("--predict", metavar="LABEL=K:V[,K:V...]", action="append", default=[],
+                    help="with LOG, --timeline and --carried-view: a change's predicted pooled ITL, ITL p90 (with --band) "
+                         "and total tok/s/GPU ratio (with --predict-cycle), the extend pass held fixed (A) and following "
+                         "its load (B) (closed_loop_predict, CLOSED_LOOP_PREDICT_RULE); K: d (ms added to a decode-only "
+                         "pass), a (ms added to the extend fit's intercept), b (the extend fit's slope, ms a largest-rank "
+                         "token), phi (largest rank's prompt tokens over the mean), n_between (decode-only passes between "
+                         "extend passes), interval_s (the extend passes' spacing); repeatable")
+    ap.add_argument("--predict-cycle", metavar="TTFT_S,DECODE_S,PAUSE_S",
+                    help="--predict: the request cycle's TTFT, decode and pause seconds (request_times.py's "
+                         "throughput split cycle) for the total tok/s/GPU ratio")
+    ap.add_argument("--predict-budget", type=int, default=32768,
+                    help="--predict: a rank's prompt-token budget a pass (default 32768), above which Tmax is flagged")
     ap.add_argument("--split-json", metavar="FILE",
                     help="--chunk-split / --step-split: the splits and their means as JSON (batch_log.py split-mean "
                          "averages such files, e.g. over hours)")
@@ -3885,6 +4029,32 @@ def itl_budget_main(argv):
     a = ap.parse_args(argv)
     if a.chunk_split and (not a.aiperf or any("=" not in x for x in a.chunk_split)):
         ap.error("--chunk-split LABEL=JSON needs --aiperf")
+    predicts = []
+    for x in a.predict:
+        lab, sep, body = x.partition("=")
+        try:
+            if not sep or not lab or not body:
+                raise ValueError
+            spec = {kk: (vv if vv == "ref" else float(vv)) for kk, vv in (item.split(":", 1) for item in body.split(","))}
+        except ValueError:
+            ap.error(f"--predict {x!r}: LABEL=K:V[,K:V...]")
+        if set(spec) - {"d", "a", "b", "phi", "n_between", "interval_s", "mix"}:
+            ap.error(f"--predict {x!r}: keys d, a, b, phi, n_between, interval_s, mix")
+        if any(vv == "ref" for vv in spec.values()) and not a.step_split:
+            ap.error(f"--predict {x!r}: a value 'ref' needs --step-split (its first reference)")
+        if "mix" in spec and spec["mix"] != "ref":
+            ap.error(f"--predict {x!r}: mix takes only 'ref'")
+        if a.log is None or not a.timeline or not a.carried_view:
+            ap.error("--predict needs LOG, --timeline and --carried-view")
+        predicts.append((lab, spec))
+    pcycle = None
+    if a.predict_cycle:
+        try:
+            pcycle = tuple(float(v) for v in a.predict_cycle.split(","))
+            if len(pcycle) != 3:
+                raise ValueError
+        except ValueError:
+            ap.error("--predict-cycle TTFT_S,DECODE_S,PAUSE_S")
     band = None
     if a.band is not None:
         try:
@@ -4002,6 +4172,18 @@ def itl_budget_main(argv):
     for cs in splits.get("chunk_split", []):
         if cs.get("band_split"):
             text += "\n\n" + render_band_split(cs["band_split"], a.name)
+    for lab, spec in predicts:
+        if any(vv == "ref" for vv in spec.values()):
+            with open(a.step_split[0].split("=", 1)[1]) as fh:
+                ref0 = json.load(fh)
+            sx = step_split(res["timeline"], ref0[0] if isinstance(ref0, list) else ref0, "ref", "max")
+            try:
+                spec = resolve_predict_ref(spec, res["timeline"], ref0[0] if isinstance(ref0, list) else ref0, sx)
+            except (KeyError, TypeError, ZeroDivisionError) as e:
+                ap.error(f"--predict {lab}: the reference lacks {e}")
+        cp = closed_loop_predict(res["timeline"], spec, res.get("itl_band"), pcycle, a.predict_budget, lab)
+        res.setdefault("closed_loop_predict", []).append(cp)
+        text += "\n\n" + render_closed_loop_predict(cp, a.name)
     for pname, paths in pools:
         refs = []
         for item in paths:
