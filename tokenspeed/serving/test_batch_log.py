@@ -2901,7 +2901,11 @@ def test_band_split_sums_to_the_p90_difference_and_splits_its_lengths_by_the_ste
     assert lp["model"] == "max" and lp["long_gap_length"]["split"] == "no fit"
     x = lp["short_gap_length"]
     assert abs(x["equal_work"] - (1 - bs["this_s"]) * 4.0 / bs["this_k"]) < 1e-12
-    assert abs(x["equal_work"] + x["work"] + x["rest"] - short["ms"]) < 1e-12
+    # the band selection (BAND_SELECTION_RULE): the band's short gap over the hour's, this run's less the reference's
+    sel = bs["selection"]["short_gap_length"]
+    assert abs(sel[0] - (this["band"]["terms"]["short_gap_ms"] - this["all"]["terms"]["short_gap_ms"])) < 1e-12
+    assert abs(x["band_selection"] - (1 - bs["this_s"]) * (sel[0] - sel[1]) / bs["this_k"]) < 1e-12
+    assert abs(x["equal_work"] + x["work"] + x["band_selection"] + x["rest"] - short["ms"]) < 1e-12
     bs["length_parts"] = [lp]
     assert "| short_gap_length |" in batch_log.render_band_split(bs, "x")
     import pytest

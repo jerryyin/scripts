@@ -428,7 +428,9 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   the same `--long-gap-ms` and band), the ITL p90 difference is split into the band's short-gap length, long-gap
   length, long-gap share and tokens a chunk, its tail and the band offset (`band_split`, `BAND_SPLIT_RULE`, exact);
   with `--step-split` as well, each gap-length term of the pooled and the p90 split is split as the step split splits
-  its pass lengths, at equal work, load and rest, per fit model (`length_parts`). Tests
+  its pass lengths, at equal work, load and rest, per fit model (`length_parts`); in the p90 split the band selection
+  (the band's gap length over the hour's, this run's less the reference's, `BAND_SELECTION_RULE`: the p90 requests
+  met longer prompt-carrying passes than the average request) is taken out of the rest. Tests
   `test_itl_band_splits_each_request_and_its_terms_rebuild_the_mean_itl`,
   `test_band_split_sums_to_the_p90_difference_and_splits_its_lengths_by_the_step_split`,
   `test_step_split_max_model_reads_the_largest_ranks_fits_and_work`, `test_itl_budget_band_and_decode_fit_bound_on_the_cli`.

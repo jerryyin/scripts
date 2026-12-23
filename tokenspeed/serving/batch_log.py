@@ -3273,6 +3273,12 @@ def render_itl_band(b, name=""):
     return "\n".join(out)
 
 
+BAND_SELECTION_RULE = (
+    "In a band split's length_parts, the band selection of a gap-length term is (1 - s) (short) or s (long) x (the "
+    "band's gap length less every request's, this run's, minus the same for the reference) / k, this run's band s and "
+    "k: the part of the band's gap-length difference that comes from the band's requests having met longer (or "
+    "shorter) gaps than the hour's average decoding request, on either side, e.g. the prompt-carrying passes with the "
+    "most prompt tokens; the rest is what neither the fits nor that selection explain.")
 BAND_SPLIT_RULE = (
     "The ITL p90 difference of two runs (both itl_band at one --long-gap-ms and band) = the band's mean gap ITL "
     "difference, split by CHUNK_SPLIT_RULE's substitution of the reference band's terms in order (short-gap length, "
@@ -3304,8 +3310,12 @@ def band_split(this, ref, label="ref"):
     off_a, off_b = this["itl_p90_ms"] - a["itl_mean_ms"], ref["itl_p90_ms"] - b["itl_mean_ms"]
     terms.append({"term": "band_offset", "this": off_a, "ref": off_b, "ms": off_a - off_b})
     d = this["itl_p90_ms"] - ref["itl_p90_ms"]
+    # the band's gap lengths over every request's (BAND_SELECTION_RULE): how much longer the gaps the band's requests
+    # met were than the hour's, on each side
+    sel = {k: [a["terms"][f] - this["all"]["terms"][f], b["terms"][f] - ref["all"]["terms"][f]]
+           for k, f in (("short_gap_length", "short_gap_ms"), ("long_gap_length", "long_gap_ms"))}
     return {"rule": BAND_SPLIT_RULE, "ref": label, "this_p90_ms": this["itl_p90_ms"], "ref_p90_ms": ref["itl_p90_ms"],
-            "difference_ms": d, "sum_of_terms_ms": sum(t["ms"] for t in terms), "terms": terms,
+            "difference_ms": d, "sum_of_terms_ms": sum(t["ms"] for t in terms), "terms": terms, "selection": sel,
             "this_s": ta["s"], "this_k": ta["tokens_per_chunk"], "band": [this["lo"], this["hi"]]}
 
 
@@ -3323,6 +3333,11 @@ def length_parts(split, s0, k0, ss, value_key):
         eq, wk = w * p["equal_work_ms_a_pass"] / k0, w * p["work_ms_a_pass"] / k0
         out[term] = {"total": t[value_key], "equal_work": eq, "work": wk, "rest": t[value_key] - eq - wk,
                      "equal_work_ms_a_pass": p["equal_work_ms_a_pass"], "work_ms_a_pass": p["work_ms_a_pass"]}
+        sel = (split.get("selection") or {}).get(term)
+        if sel is not None:  # a band split: the band's selection of longer gaps (BAND_SELECTION_RULE)
+            out[term]["band_selection"] = w * (sel[0] - sel[1]) / k0
+            out[term]["band_selection_ms_a_gap"] = sel
+            out[term]["rest"] -= out[term]["band_selection"]
     return out
 
 
@@ -3347,14 +3362,18 @@ def render_band_split(bs, name=""):
     for t in bs["terms"]:
         out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms']:.3f} |")
     for lp in bs.get("length_parts", []):
-        out += ["", f"length terms by the {lp['model']}-work fits (ms): | term | total | at equal work | load (work "
-                "carried) | rest |", "|---|---|---|---|---|"]
+        out += ["", f"length terms by the {lp['model']}-work fits (ms; band selection: BAND_SELECTION_RULE, the band's "
+                "gap over the hour's, this / ref ms a gap):", "",
+                "| term | total | at equal work | load (work carried) | band selection | rest |", "|---|---|---|---|---|---|"]
         for term in ("short_gap_length", "long_gap_length"):
             x = lp[term]
             if "equal_work" in x:
-                out.append(f"| {term} | {x['total']:.3f} | {x['equal_work']:.3f} | {x['work']:.3f} | {x['rest']:.3f} |")
+                bsel = (f"{x['band_selection']:.3f} ({x['band_selection_ms_a_gap'][0]:.2f} / "
+                        f"{x['band_selection_ms_a_gap'][1]:.2f})" if "band_selection" in x else "")
+                out.append(f"| {term} | {x['total']:.3f} | {x['equal_work']:.3f} | {x['work']:.3f} | {bsel} | "
+                           f"{x['rest']:.3f} |")
             else:
-                out.append(f"| {term} | {x['total']:.3f} | no fit | | |")
+                out.append(f"| {term} | {x['total']:.3f} | no fit | | | |")
     return "\n".join(out)
 
 
@@ -4325,7 +4344,9 @@ def render_step_split(ss, name=""):
                        f"{t['equal_work_ms_per_token']:.3f} | {t['work_ms_per_token']:.3f} | {t['rest_ms_per_token']:.3f} |")
         else:
             out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms_per_token']:.3f} | | | |")
-    out += ["", f"x is the {ss.get('x', 'mean')} work of the pass kind (summed decode rows; summed prompt tokens):", "",
+    what_x = ("the largest rank's decode rows; the largest rank's prompt tokens" if ss.get("model") == "max"
+              else "summed decode rows; summed prompt tokens")
+    out += ["", f"x is the {ss.get('x', 'mean')} work of the pass kind ({what_x}):", "",
             "| length term | fit this (a ms + b ms/unit) | fit ref | x this | x ref | ms a pass: at equal work (ref's x) "
             "/ at this x / work carried / rest |", "|---|---|---|---|---|---|"]
     for t in ss["terms"]:
