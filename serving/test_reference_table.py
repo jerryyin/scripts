@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -2189,6 +2190,195 @@ class Budget(unittest.TestCase):
                           ["--position", str(table), "--point", str(root), "--toolkit", str(root), *SCENARIO[:4]]):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit), quiet_stderr():
                     quiet_main(base + extra)
+
+
+def rank_point(root: Path, name: str, conc: int, total: float, itl_p90_s: float, framework: str = "tokenspeed",
+               admissible: bool = True, ts: str = TS_OLD, export: bool = True) -> Path:
+    """A kept 8-GPU point of one engine at C for --rank-rule: kept_point's files at concurrency CONC with total
+    tok/s/GPU TOTAL (output TOTAL / 100), ITL p90 ITL_P90_S (P90 interactivity 1 / ITL_P90_S), the run.json point
+    verdict ADMISSIBLE, a reference engine's run.json without a TokenSpeed source check (FRAMEWORK not tokenspeed),
+    and with EXPORT the client records EXPORT."""
+    point = kept_point(root, 3600, name=name, ts=ts)
+    agg = json.loads((point / "agentic-c1.json").read_text())
+    (point / "agentic-c1.json").unlink()
+    agg.update(conc=conc, num_gpus=8, framework=framework)
+    agg["request_metrics"]["throughput"]["per_gpu"] = {"total_tput_tps": total, "output_tput_tps": total / 100}
+    agg["request_metrics"]["latency"] = {"ttft": {"mean": 0.6 * conc / 256, "p50": 0.5 * conc / 256,
+                                                  "p90": 1.0 * conc / 256}, "tpot": {"mean": itl_p90_s * 0.8},
+                                         "itl": {"p50": itl_p90_s * 0.9, "p90": itl_p90_s}}
+    (point / f"agentic-c{conc}.json").write_text(json.dumps(agg))
+    run = json.loads((point / "run.json").read_text())
+    run["points"] = [{"measure": f"agentic-c{conc}", "admissible": admissible,
+                      **({} if admissible else {"basis": "a visitor on GPU 0"})}]
+    if framework != "tokenspeed":
+        del run["tokenspeed_source_check"]
+    (point / "run.json").write_text(json.dumps(run))
+    if export:
+        profile_export(point, EXPORT)
+    return point
+
+
+def rank_row(id_: int, conc: int, total: float, intvty: float, date: str = "2026-12-21") -> dict:
+    return {"id": id_, "engine": "vllm", "layout": "TP8/EP8+DPA", "gpus": 8, "conc": conc, "tput_per_gpu": total,
+            "output_tput_per_gpu": total / 100, "intvty_p90": intvty, "date": date,
+            "run_started_at": f"{date} 02:43:16+00"}
+
+
+def sd1(h1: float, h2: float) -> float:
+    """RANK_SPREAD_RULE's one-hour relative SD of a pair, written out."""
+    return abs(h1 - h2) / 2 ** 0.5 / ((h1 + h2) / 2)
+
+
+class RankVerdict(unittest.TestCase):
+    """rank_verdict(): the smallest s is the worst point only beyond 2 sqrt(sigma_min^2 + sigma_next^2)."""
+
+    @staticmethod
+    def entries(*pairs, sigma=0.01, provisional=False):
+        return [{"conc": c, "s": s, "sigma_s": sigma, "provisional": provisional} for c, s in pairs]
+
+    def test_called_when_the_next_is_beyond_the_bound(self):
+        v = rt.rank_verdict(self.entries((256, 0.90), (512, 0.80), (1024, 0.70)))
+        self.assertEqual((v["verdict"], v["worst"], v["tied"], v["named"]), ("worst", 1024, [], [1024]))
+        self.assertAlmostEqual(v["checks"][0]["gap"], 0.80 / 0.70 - 1)
+        self.assertAlmostEqual(v["checks"][0]["bound"], 2 * (2 * 0.01 ** 2) ** 0.5)
+        self.assertIn("worst point C=1024", rt.verdict_text(v))
+
+    def test_tied_names_every_point_within_its_bound(self):
+        # 0.70 -> 0.72 is 2.86 %, within the bound 2 sqrt(2) x 1.5 % = 4.24 %, so 512 ties; 256 at 28.6 % does not
+        v = rt.rank_verdict(self.entries((256, 0.90), (512, 0.72), (1024, 0.70), sigma=0.015))
+        self.assertEqual((v["verdict"], v["worst"], v["named"]), ("tied", None, [1024, 512]))
+        self.assertEqual([c["within"] for c in v["checks"]], [True, False])
+        self.assertIn("tied: C=1024, C=512", rt.verdict_text(v))
+
+    def test_one_point_is_no_ranking_and_provisional_is_carried(self):
+        v = rt.rank_verdict(self.entries((256, 0.9)) + [{"conc": 512, "s": None, "sigma_s": 0.01,
+                                                          "provisional": False}])
+        self.assertEqual(v["verdict"], "no ranking")
+        v = rt.rank_verdict(self.entries((256, 0.9), (512, 0.5), provisional=True))
+        self.assertTrue(v["provisional"])
+        self.assertIn("(provisional)", rt.verdict_text(v))
+
+    def test_sigma_formulas(self):
+        self.assertAlmostEqual(rt.sigma_s([0.03, 0.04, 0.0, 0.0]), 0.025)
+        a = {"admissible": True, "dir": "a", "point": "a", "conc": 512, "tput_per_gpu": 400.0, "intvty_p90": 100.0,
+             "reasons": []}
+        b = {**a, "dir": "b", "point": "b", "tput_per_gpu": 410.0, "intvty_p90": 95.0}
+        s = rt.sigma_pair("reference", a, b, False)
+        self.assertAlmostEqual(s["axes"]["total"]["sigma"], sd1(400, 410))
+        self.assertAlmostEqual(s["axes"]["p90_interactivity"]["sigma"], sd1(100, 95))
+        with self.assertRaises(SystemExit):  # an inadmissible pair needs --rank-provisional
+            rt.sigma_pair("reference", a, {**b, "admissible": False, "reasons": ["visitor"]}, False)
+        self.assertTrue(rt.sigma_pair("reference", a, {**b, "admissible": False, "reasons": ["visitor"]},
+                                      True)["provisional"])
+
+
+@NEEDS_TOOLKIT
+@NEEDS_INFERENCEX
+class RankEndToEnd(unittest.TestCase):
+    """--rank-rule geomean-total-p90 over kept-point fixtures of two engines at three concurrencies."""
+
+    ROWS = (rank_row(450084, 256, 200.0, 210.0), rank_row(450085, 512, 400.0, 100.0),
+            rank_row(450081, 1024, 640.0, 80.0), rank_row(449000, 1024, 600.0, 70.0, date="2026-12-01"))
+
+    def build(self, root: Path, ref_1024_admissible: bool = True) -> dict:
+        p = {
+            "ts256": rank_point(root, "ts256", 256, 100.0, 0.010),
+            "ts512": rank_point(root, "ts512", 512, 300.0, 0.0125),
+            "ts1024a": rank_point(root, "ts1024a", 1024, 500.0, 0.020),
+            "ts1024b": rank_point(root, "ts1024b", 1024, 515.0, 0.020, export=False),
+            "v256": rank_point(root, "v256", 256, 200.0, 0.005, "vllm"),
+            "v512a": rank_point(root, "v512a", 512, 400.0, 0.010, "vllm"),
+            "v512b": rank_point(root, "v512b", 512, 410.0, 0.0105, "vllm"),
+            "v1024": rank_point(root, "v1024", 1024, 600.0, 0.0125, "vllm", admissible=ref_1024_admissible),
+        }
+        return p
+
+    def rank(self, root: Path, p: dict, *extra: str) -> tuple[dict, str, str]:
+        out = root / f"out{len(list(root.glob('out*')))}"
+        argv = position_argv(INFERENCEX, table_json(root, *self.ROWS), out,
+                             [p["ts256"], p["ts512"], p["ts1024a"], p["ts1024b"]], "--min-repetitions", "1",
+                             "--rank-rule", "geomean-total-p90",
+                             "--rank-spread", f"target={p['ts1024a']},{p['ts1024b']}",
+                             "--rank-spread", f"reference={p['v512a']},{p['v512b']}",
+                             "--rank-row", "450084", "--rank-row", "450085", "--rank-row", "450081", *extra)
+        for name in ("v256", "v512a", "v512b", "v1024"):
+            argv += ["--rank-reference-point", str(p[name])]
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertEqual(rt.main(argv), 0)
+        return json.loads((out / "rank.json").read_text()), (out / "rank.md").read_text(), printed.getvalue()
+
+    def test_both_bases_sigma_verdict_and_beside_values(self):
+        with scratch() as root:
+            doc, md, printed = self.rank(root, self.build(root))
+            st_t, si_t = sd1(500, 515), sd1(50, 50)
+            st_r, si_r = sd1(400, 410), sd1(100, 1 / 0.0105)
+            sig_local = 0.5 * (st_t ** 2 + si_t ** 2 + st_r ** 2 + si_r ** 2) ** 0.5
+            self.assertAlmostEqual(doc["sigma_s_local"], sig_local)
+            self.assertAlmostEqual(doc["sigma_s_published"], 0.5 * (st_t ** 2 + si_t ** 2) ** 0.5)
+            local = {e["conc"]: e for e in doc["local"]["entries"]}
+            self.assertAlmostEqual(local[256]["s"], 0.5)  # r_T 100/200, r_I 100/200
+            self.assertAlmostEqual(local[512]["r_T"], 300 / 405)  # the reference's median of its two hours
+            self.assertAlmostEqual(local[512]["r_I"], 80 / ((100 + 1 / 0.0105) / 2))
+            self.assertAlmostEqual(local[1024]["s"], ((507.5 / 600) * (50 / 80)) ** 0.5)
+            v = doc["local"]["verdict"]
+            self.assertEqual((v["verdict"], v["worst"], v["provisional"]), ("worst", 256, False))
+            pub = {e["conc"]: e for e in doc["published"]["entries"]}
+            self.assertAlmostEqual(pub[256]["s"], ((100 / 200) * (100 / 210)) ** 0.5)
+            self.assertAlmostEqual(pub[1024]["r_T"], 507.5 / 640)
+            self.assertEqual(doc["published"]["verdict"]["worst"], 256)
+            self.assertTrue(doc["verdicts_agree"])
+            # the rule and its spread formula are printed; the table's other C=1024 vLLM row is listed, older
+            for text in (rt.RANK_RULE, rt.RANK_SPREAD_RULE, "#449000 TP8/EP8+DPA 2026-12-01 (older)",
+                         "Local and published verdicts agree."):
+                self.assertIn(text, md)
+            self.assertIn(rt.RANK_RULE, printed)
+            # beside the ranking: request_times.py's pooled ms per output token and mean request time of EXPORT
+            # (the owner's rule: an errored record with a request latency is a timed request and counts)
+            kept = [x for x in EXPORT if x[0] == "profiling"]
+            pooled = sum((end - start) * 1e3 - ttft for _, _, start, end, ttft, *_ in kept) / sum(
+                x[7] - 1 for x in kept)
+            mean_s = sum(end - start for _, _, start, end, *_ in kept) / len(kept)
+            ts1024 = doc["per_concurrency"]["1024"]["target"]
+            self.assertEqual((ts1024["n_used"], ts1024["n_admissible"]), (2, 2))
+            self.assertAlmostEqual(ts1024["summary"]["pooled_ms_per_output_token"]["median"], pooled)
+            self.assertAlmostEqual(ts1024["summary"]["mean_request_time_s"]["median"], mean_s)
+            self.assertEqual(ts1024["summary"]["tput_per_gpu"], {"median": 507.5, "min": 500.0, "max": 515.0})
+            self.assertAlmostEqual(doc["per_concurrency"]["256"]["reference"]["summary"]["ttft_p90_s"]["median"], 1.0)
+            self.assertIn("| 1024 | target | 2 (2 of 2) | 507.5 [500.0, 515.0] |", md)
+
+    def test_an_inadmissible_hour_is_missing_or_provisional(self):
+        with scratch() as root:
+            p = self.build(root, ref_1024_admissible=False)
+            doc, md, _ = self.rank(root, p)
+            local = {e["conc"]: e for e in doc["local"]["entries"]}
+            self.assertEqual((local[1024]["s"], local[1024]["missing"]), (None, "no admissible reference hour"))
+            self.assertFalse(doc["local"]["verdict"]["provisional"])
+            doc, md, _ = self.rank(root, p, "--rank-provisional")
+            local = {e["conc"]: e for e in doc["local"]["entries"]}
+            self.assertTrue(local[1024]["provisional"])
+            self.assertFalse(local[256]["provisional"])
+            self.assertTrue(doc["local"]["verdict"]["provisional"])  # a provisional s enters the ranking
+            self.assertFalse(doc["published"]["verdict"]["provisional"])  # the target's hours are all admitted
+            self.assertIn(rt.RANK_PROVISIONAL_RULE, md)
+            self.assertIn("| 1024 | reference | 1 (0 of 1) |", md)
+
+    def test_refusals(self):
+        with scratch() as root:
+            p = self.build(root)
+            for extra in (["--rank-provisional"], ["--rank-row", "450084"]):  # without --rank-rule
+                with self.subTest(extra=extra), self.assertRaises(SystemExit), quiet_stderr():
+                    quiet_main(position_argv(INFERENCEX, table_json(root, *self.ROWS), root / "x", [p["ts256"]],
+                                             *extra))
+            base = position_argv(INFERENCEX, table_json(root, *self.ROWS), root / "y", [p["ts256"]],
+                                 "--rank-rule", "geomean-total-p90", "--rank-reference-point", str(p["v256"]))
+            with self.assertRaises(SystemExit), quiet_stderr():  # no spread pairs
+                quiet_main(base)
+            other = rank_point(root, "ts256-other-build", 256, 110.0, 0.010, ts=TS_NEW)
+            with self.assertRaises(SystemExit) as refused:  # two builds of one engine at one C
+                quiet_main(base + ["--point", str(other), "--rank-spread", f"target={p['ts1024a']},{p['ts1024b']}",
+                                   "--rank-spread", f"reference={p['v512a']},{p['v512b']}"])
+            self.assertIn("several builds", str(refused.exception))
 
 
 if __name__ == "__main__":

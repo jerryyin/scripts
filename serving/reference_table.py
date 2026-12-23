@@ -134,6 +134,24 @@ slot settings (CURVE_SLOT_FLAGS: --max-num-seqs and the CUDA-graph capture sizes
 (CURVE_PORT_FLAGS), with the same recipe and common-script SHA-256; refused otherwise. Each segment lists its ends'
 configurations.
 
+--rank-rule geomean-total-p90 (with --position) ranks the concurrencies by rule R (RANK_RULE, printed in the output):
+the --point directories are the target engine's hours (TokenSpeed's), --rank-reference-point DIR (repeatable) the
+reference engine's (vLLM's, read with --engine-point's waiver), --rank-spread target=A,B and --rank-spread reference=A,B
+each engine's repeated pair of full hours, and --rank-row ID (repeatable, one per C) the published rows. At each C both
+engines have, r_T and r_I are the target's medians over the reference's (total tok/s/GPU, P90 interactivity, each over
+the admitted hours: the summary --position takes, through range_compare), s(C) = sqrt(r_T x r_I); each engine's one-hour
+relative SD per axis sigma = |h1 - h2| / sqrt(2) / mean over its pair, sigma_s(C) = 1/2 x sqrt of the four squared
+sigmas, and the worst point is called only beyond 2 x sqrt(sigma_s(C_min)^2 + sigma_s(C_next)^2), else the points within
+that bound of the minimum are named as tied (RANK_SPREAD_RULE, printed). The published basis divides by each
+--rank-row's values, the reference's sigma 0, and says whether its verdict differs; each --rank-row is listed with the
+table's other rows of its engine, GPUs and C and whether each is newer. Beside the ranking, never ranked: per C and
+engine the median and [min, max] of total and output tok/s/GPU, P90 interactivity, ITL p90, TTFT p50 and p90 and, where
+the point has the client records, pooled ms per output token and mean request time, from the toolkit's
+serving/request_times.py (their owner, run as a subprocess with --json -). Several builds (GROUP_KEY) of one engine at
+one C are refused. --rank-provisional (RANK_PROVISIONAL_RULE) lets inadmissible hours stand in where an engine has no
+admissible one at a C, or for a spread pair, every value they touch labelled provisional. Writes <out>/rank.json and
+<out>/rank.md (appended to the printed output); positioning.json and positioning.md are unchanged.
+
 --budget <table.json> (no --point) writes <out>/budget.json and <out>/budget.md: what each --target row (every row
 when none is named) asks of one GPU, the work a layout must fit to reach it (BUDGET_RULE states the arithmetic):
 sessions per GPU, input, computed (uncached) prefill and output tokens per second per GPU, the requests decoding at
@@ -1843,8 +1861,376 @@ def run_position(args) -> int:
         curve_md = curve_markdown(judged)
         (args.out / "curve.md").write_text(curve_md)
         md += "\n" + curve_md
+    if args.rank_rule:
+        md += "\n" + run_rank(args, reference, rc, reps, admission, samples)
     print(md)
     return 0
+
+
+# ---- rank mode: rule R over a target engine's and a reference engine's points (--rank-rule) -------------------
+
+RANK_RULES = ("geomean-total-p90",)
+RANK_RULE = (
+    "rule R (geomean-total-p90; written 2026-12-22, before any ranking): at each concurrency C, r_T = the target "
+    "engine's total tok/s/GPU / the reference engine's and r_I = the target's P90 interactivity / the reference's "
+    "(the dashboard's: 1000 / ITL p90 in ms), each from the medians of admitted hours; s(C) = sqrt(r_T x r_I), the "
+    "geometric mean of the dashboard's two axes. The worst point is the C with the smallest s, called only when it is "
+    "below the next by more than the propagated spread; otherwise the tied points are named together. The same rule "
+    "on the published rows (--rank-row) is reported beside it, and a verdict that differs between the two is said. "
+    "Output tok/s/GPU, TTFT median and P90, pooled ms per output token and mean request time are reported beside the "
+    "ranking, never ranked.")
+RANK_SPREAD_RULE = (
+    "each engine's one-hour relative SD per axis (total tok/s/GPU, P90 interactivity) is sigma = |h1 - h2| / sqrt(2) "
+    "/ mean(h1, h2) over its repeated pair of admitted full hours (--rank-spread ROLE=A,B), carried to its other "
+    "concurrencies; sigma_s(C) = 1/2 x sqrt(sigma_T,target^2 + sigma_T,reference^2 + sigma_I,target^2 + "
+    "sigma_I,reference^2) (first order, independent, one-hour values, not divided by the number of hours). The "
+    "smallest s is the worst point when (s_next - s_min) / s_min > 2 x sqrt(sigma_s(C_min)^2 + sigma_s(C_next)^2); "
+    "otherwise every C with (s_C - s_min) / s_min <= 2 x sqrt(sigma_s(C_min)^2 + sigma_s(C)^2) is named with it as "
+    "tied. On the published basis the reference's sigma is 0 (a published row has no spread here) and the target's "
+    "is its own.")
+RANK_PROVISIONAL_RULE = (
+    "--rank-provisional: where an engine has no admissible repetition at a C (or a --rank-spread pair is not both "
+    "admissible), its repetitions that are not admissible but have an aggregate stand in, and every value they touch "
+    "(the engine's summary at C, r_T, r_I, s, sigma_s and the verdicts) is labelled provisional, with their reasons; "
+    "without it such a C has no s and such a pair stops the run.")
+RANK_ROLES = ("target", "reference")
+# (key, label, digits) of the values printed beside the ranking (never ranked): POSITION_METRICS' and request_times.py's
+RANK_BESIDE = [
+    ("tput_per_gpu", "total tok/s/GPU", 1), ("output_tput_per_gpu", "output tok/s/GPU", 1),
+    ("intvty_p90", "P90 interactivity", 2), ("itl_p90_ms", "ITL p90 ms", 3),
+    ("ttft_median_s", "TTFT p50 s", 3), ("ttft_p90_s", "TTFT p90 s", 3),
+    ("pooled_ms_per_output_token", "pooled ms/output token", 3), ("mean_request_time_s", "mean request time s", 2),
+]
+# request_times.py --json keys -> the repetition keys rank mode records them under
+REQUEST_TIMES_KEYS = {"pooled_decode_ms_per_token": "pooled_ms_per_output_token",
+                      "request_time_mean_s": "mean_request_time_s"}
+REQUEST_TIMES_EXPORTS = (Path("aiperf") / "profile_export.jsonl",
+                         Path("result") / "aiperf_artifacts" / "profile_export.jsonl")
+
+
+def request_times(toolkit: Path, reps: list[dict]) -> dict[str, dict]:
+    """Pooled ms per output token and mean request time of each repetition whose point has the client records
+    (REQUEST_TIMES_EXPORTS), by the toolkit's serving/request_times.py (their owner; run as a subprocess with
+    --json -, one input per point directory): {dir: {"pooled_ms_per_output_token", "mean_request_time_s",
+    "requests"}}. A point without the records is absent."""
+    dirs = sorted({r["dir"] for r in reps if any((Path(r["dir"]) / e).is_file() for e in REQUEST_TIMES_EXPORTS)})
+    if not dirs:
+        return {}
+    tool = toolkit / "serving" / "request_times.py"
+    run = subprocess.run([sys.executable, "-B", str(tool), "--json", "-",
+                          *[f"p{i}={d}" for i, d in enumerate(dirs)]], capture_output=True, text=True, check=False)
+    if run.returncode:
+        raise SystemExit(f"request_times.py failed ({run.returncode}): {run.stderr.strip()[-2000:]}")
+    by = {x["label"]: x for x in json.loads(run.stdout)["inputs"]}
+    return {d: {**{ours: by[f"p{i}"].get(theirs) for theirs, ours in REQUEST_TIMES_KEYS.items()},
+                "requests": by[f"p{i}"].get("requests")} for i, d in enumerate(dirs)}
+
+
+def rank_summary(rc, reps: list[dict], provisional: bool) -> dict:
+    """One engine at one C: the admissible repetitions, or with ``provisional`` (and none admissible) those with a
+    total throughput that are not, labelled provisional; median and [min, max] of each RANK_BESIDE metric over
+    them (range_compare.summarize). Refused when the repetitions used are of more than one configuration or
+    commit (GROUP_KEY): rule R takes one build's hours at each C."""
+    good = [r for r in reps if r["admissible"]]
+    used, is_provisional = good, False
+    if not good and provisional:
+        used = [r for r in reps if isinstance(r.get("tput_per_gpu"), (int, float))]
+        is_provisional = bool(used)
+    builds = sorted({tuple(str(r.get(k)) for k in GROUP_KEY) for r in used})
+    if len(builds) > 1:
+        raise SystemExit("--rank-rule: one engine's repetitions at C=" + str(used[0].get("conc")) + " are of "
+                         f"several builds ({'; '.join(', '.join(b) for b in builds)}); pass one build's points")
+    metrics = [m for m, _, _ in RANK_BESIDE]
+    srow = rc.summarize([{**r, "_k": 0} for r in used], ["_k"], metrics)[0] if used else {}
+    return {"n_used": len(used), "n_admissible": len(good), "n_total": len(reps), "provisional": is_provisional,
+            "build": dict(zip(GROUP_KEY, builds[0])) if builds else None,
+            "used": [r["point"] for r in used],
+            "reasons": sorted({x for r in used for x in r["reasons"]}) if is_provisional else [],
+            "summary": {m: stat_dict(rc.stat(srow, m)) if srow else None for m in metrics}}
+
+
+def sigma_pair(role: str, a: dict, b: dict, provisional: bool) -> dict:
+    """RANK_SPREAD_RULE's one-hour relative SD of one engine per axis from its repeated pair (two repetitions)."""
+    bad = [r for r in (a, b) if not r["admissible"]]
+    if bad and not provisional:
+        raise SystemExit(f"--rank-spread {role}: {', '.join(r['point'] for r in bad)} not admissible "
+                         f"({'; '.join(x for r in bad for x in r['reasons'])}); --rank-provisional uses it labelled")
+    out = {"role": role, "points": [point_label(Path(r["dir"])) for r in (a, b)], "conc": [a["conc"], b["conc"]],
+           "provisional": bool(bad), "reasons": sorted({x for r in bad for x in r["reasons"]}), "axes": {}}
+    for axis, key in (("total", "tput_per_gpu"), ("p90_interactivity", "intvty_p90")):
+        h1, h2 = a.get(key), b.get(key)
+        if not isinstance(h1, (int, float)) or not isinstance(h2, (int, float)):
+            raise SystemExit(f"--rank-spread {role}: no {key} in {a['point']} or {b['point']}")
+        mean = (h1 + h2) / 2
+        out["axes"][axis] = {"h1": h1, "h2": h2, "mean": mean, "abs_diff": abs(h1 - h2),
+                             "sigma": abs(h1 - h2) / 2 ** 0.5 / mean}
+    return out
+
+
+def sigma_s(sigmas: list[float]) -> float:
+    """RANK_SPREAD_RULE: the relative SD of s(C), 1/2 x sqrt of the sum of the squared per-axis sigmas."""
+    return 0.5 * sum(x * x for x in sigmas) ** 0.5
+
+
+def rank_verdict(entries: list[dict]) -> dict:
+    """RANK_SPREAD_RULE's verdict over entries {"conc", "s", "sigma_s", "provisional"}: the worst point, or the
+    points tied with the smallest s, with the arithmetic for every other C (gap = (s_C - s_min) / s_min, bound =
+    2 sqrt(sigma_s(C_min)^2 + sigma_s(C)^2))."""
+    have = sorted((e for e in entries if e.get("s") is not None), key=lambda e: (e["s"], e["conc"]))
+    if len(have) < 2:
+        return {"verdict": "no ranking", "why": f"{len(have)} concurrency with an s", "worst": None, "tied": [],
+                "named": [e["conc"] for e in have], "checks": [],
+                "provisional": any(e["provisional"] for e in have)}
+    low = have[0]
+    checks = []
+    for e in have[1:]:
+        gap = (e["s"] - low["s"]) / low["s"]
+        bound = 2 * (low["sigma_s"] ** 2 + e["sigma_s"] ** 2) ** 0.5
+        checks.append({"conc": e["conc"], "s": e["s"], "gap": gap, "bound": bound, "within": gap <= bound})
+    called = not checks[0]["within"]
+    tied = [c["conc"] for c in checks if c["within"]]
+    return {"verdict": "worst" if called else "tied", "worst": low["conc"] if called else None, "tied": tied,
+            "named": [low["conc"], *tied], "s_min": low["s"], "conc_min": low["conc"], "checks": checks,
+            "provisional": any(e["provisional"] for e in have)}
+
+
+def verdict_text(v: dict) -> str:
+    """A rank_verdict as one sentence."""
+    tag = " (provisional)" if v["provisional"] else ""
+    if v["verdict"] == "no ranking":
+        return f"no ranking: {v['why']}{tag}"
+    nxt = v["checks"][0]
+    if v["verdict"] == "worst":
+        return (f"worst point C={v['worst']}{tag}: s={v['s_min']:.4f}, below the next (C={nxt['conc']}, "
+                f"s={nxt['s']:.4f}) by {nxt['gap']:.2%} > bound {nxt['bound']:.2%}")
+    return (f"tied{tag}: C={', C='.join(str(c) for c in v['named'])} (smallest s={v['s_min']:.4f} at "
+            f"C={v['conc_min']}; " + "; ".join(f"C={c['conc']} {c['gap']:.2%} {'<=' if c['within'] else '>'} "
+                                                f"{c['bound']:.2%}" for c in v["checks"]) + ")")
+
+
+def parse_rank_spreads(specs: list[str]) -> dict[str, tuple[Path, Path]]:
+    """--rank-spread ROLE=A,B (ROLE in RANK_ROLES, once each) -> {role: (A, B)}."""
+    out: dict[str, tuple[Path, Path]] = {}
+    for spec in specs:
+        role, eq, pair = spec.partition("=")
+        dirs = [x for x in pair.split(",") if x]
+        if not eq or role not in RANK_ROLES or len(dirs) != 2:
+            raise SystemExit(f"--rank-spread {spec!r}: expected ROLE=A,B with ROLE one of {', '.join(RANK_ROLES)}")
+        if role in out:
+            raise SystemExit(f"--rank-spread {role}: given twice")
+        out[role] = (Path(dirs[0]), Path(dirs[1]))
+    missing = [r for r in RANK_ROLES if r not in out]
+    if missing:
+        raise SystemExit(f"--rank-rule needs --rank-spread for {', '.join(missing)} (each engine's repeated pair)")
+    return out
+
+
+def rank_rows(reference: dict, ids: list[str]) -> list[dict]:
+    """--rank-row IDs: the published rows of the table, one per concurrency, each with the table's other rows of its
+    engine, GPU count and concurrency ("others", each marked "newer" when its (date, run_started_at) is later than the
+    row's)."""
+    by = {str(r["id"]): r for r in reference["rows"]}
+    unknown = [i for i in ids if i not in by]
+    if unknown:
+        raise SystemExit(f"--rank-row {', '.join(unknown)}: no reference row with that id")
+    rows = [by[i] for i in ids]
+    concs = [r.get("conc") for r in rows]
+    if len(set(concs)) != len(concs):
+        raise SystemExit("--rank-row: two rows at one concurrency")
+    out = []
+    for r in rows:
+        when = lambda x: (str(x.get("date") or ""), str(x.get("run_started_at") or ""))  # noqa: E731
+        others = [{"id": o["id"], "engine": o.get("engine"), "layout": o.get("layout"), "date": o.get("date"),
+                   "run_started_at": o.get("run_started_at"), "tput_per_gpu": o.get("tput_per_gpu"),
+                   "intvty_p90": o.get("intvty_p90"), "newer": when(o) > when(r)}
+                  for o in reference["rows"] if o is not r and o.get("engine") == r.get("engine")
+                  and o.get("gpus") == r.get("gpus") and o.get("conc") == r.get("conc")]
+        out.append({**{k: r.get(k) for k in ("id", "engine", "layout", "gpus", "conc", "date", "image", "tput_per_gpu",
+                                               "output_tput_per_gpu", "intvty_p90", "itl_p90_ms", "ttft_median_s",
+                                               "ttft_p90_s", "producer_commit", "bound_commit")}, "others": others})
+    return out
+
+
+def rank(rc, reference: dict, target: list[dict], ref_reps: list[dict], spreads: dict[str, tuple[dict, dict]],
+         rows: list[dict], provisional: bool) -> dict:
+    """Rule R (RANK_RULE, RANK_SPREAD_RULE) on the local basis (target / reference medians at each C both have) and
+    on the published basis (target / --rank-row at its C)."""
+    sig = {role: sigma_pair(role, *spreads[role], provisional) for role in RANK_ROLES}
+    roles = {"target": target, "reference": ref_reps}
+    concs = sorted({r["conc"] for reps in roles.values() for r in reps if isinstance(r.get("conc"), int)}
+                   | {r["conc"] for r in rows})
+    per_c = {}
+    for c in concs:
+        per_c[c] = {role: rank_summary(rc, [r for r in reps if r["conc"] == c], provisional) if any(
+            r["conc"] == c for r in reps) else None for role, reps in roles.items()}
+    med = lambda s, m: (s["summary"][m] or {}).get("median") if s else None  # noqa: E731
+    local_sigmas = [sig[role]["axes"][axis]["sigma"] for role in RANK_ROLES for axis in ("total", "p90_interactivity")]
+    local_sig_s = sigma_s(local_sigmas)
+    published_sig_s = sigma_s([sig["target"]["axes"][a]["sigma"] for a in ("total", "p90_interactivity")])
+
+    def entry(c, t, r, tt, ti, rt_, ri, prov, s_sig, extra):
+        if None in (tt, ti, rt_, ri):
+            missing = ("no target point" if t is None else "no reference point" if r is None
+                       else "no admissible target hour" if not t["n_used"]
+                       else "no admissible reference hour" if not r["n_used"] else "no value")
+            return {"conc": c, **extra, "s": None, "sigma_s": s_sig, "provisional": prov, "missing": missing}
+        r_t, r_i = tt / rt_, ti / ri
+        return {"conc": c, **extra, "target_total": tt, "reference_total": rt_, "r_T": r_t,
+                "target_p90": ti, "reference_p90": ri, "r_I": r_i, "s": (r_t * r_i) ** 0.5,
+                "sigma_s": s_sig, "provisional": prov}
+
+    local = []
+    for c in concs:
+        t, r = per_c[c]["target"], per_c[c]["reference"]
+        prov = bool((t and t["provisional"]) or (r and r["provisional"]) or sig["target"]["provisional"]
+                    or sig["reference"]["provisional"])
+        local.append(entry(c, t, r, med(t, "tput_per_gpu"), med(t, "intvty_p90"), med(r, "tput_per_gpu"),
+                           med(r, "intvty_p90"), prov, local_sig_s, {}))
+    published = []
+    for row in rows:
+        c = row["conc"]
+        t = per_c[c]["target"]
+        prov = bool((t and t["provisional"]) or sig["target"]["provisional"])
+        published.append(entry(c, t, row, med(t, "tput_per_gpu"), med(t, "intvty_p90"), row.get("tput_per_gpu"),
+                               row.get("intvty_p90"), prov, published_sig_s, {"row": row["id"]}))
+    v_local, v_pub = rank_verdict(local), rank_verdict(published)
+    same = (v_local["verdict"], v_local["named"]) == (v_pub["verdict"], v_pub["named"])
+    return {"rule": RANK_RULE, "spread_rule": RANK_SPREAD_RULE,
+            "provisional_rule": RANK_PROVISIONAL_RULE if provisional else None, "rank_rule": RANK_RULES[0],
+            "reference": {"read_at": reference.get("read_at"), "source": reference.get("source")},
+            "sigma": sig, "sigma_s_local": local_sig_s, "sigma_s_published": published_sig_s,
+            "per_concurrency": {str(c): v for c, v in per_c.items()}, "rows": rows,
+            "local": {"entries": local, "verdict": v_local}, "published": {"entries": published, "verdict": v_pub},
+            "verdicts_agree": same if rows else None,
+            "repetitions": {role: reps for role, reps in roles.items()}}
+
+
+def rank_markdown(doc: dict) -> str:
+    """rank.md: the rule and spread formula, each engine's sigma with its inputs, both bases with their verdicts, the
+    values beside the ranking and every repetition read."""
+    p = lambda x: " (provisional)" if x else ""  # noqa: E731
+    lines = ["## Rule R (--rank-rule geomean-total-p90)", "", doc["rule"], "", "Spread: " + doc["spread_rule"], ""]
+    if doc["provisional_rule"]:
+        lines += [doc["provisional_rule"], ""]
+    src = ", ".join(f"{u} sha256 {h}" for u, h in (doc["reference"].get("source") or {}).items())
+    lines += [f"Published rows: {src or '-'}, read {doc['reference'].get('read_at')}", "",
+              "### Each engine's one-hour relative SD per axis", "",
+              "| engine | pair | axis | h1 | h2 | mean | abs(h1 - h2) | sigma | provisional |", "|" + "---|" * 9]
+    for role in RANK_ROLES:
+        s = doc["sigma"][role]
+        pair = " / ".join(point_cell(x) for x in s["points"])
+        for axis, a in s["axes"].items():
+            lines.append(f"| {role} | {pair} (C={s['conc'][0]}, {s['conc'][1]}) | {axis} | {a['h1']:.4f} | "
+                         f"{a['h2']:.4f} | {a['mean']:.4f} | {a['abs_diff']:.4f} | {a['sigma']:.6f} | "
+                         f"{'yes: ' + '; '.join(s['reasons']) if s['provisional'] else 'no'} |")
+    sg = {(role, axis): doc["sigma"][role]["axes"][axis]["sigma"] for role in RANK_ROLES
+          for axis in ("total", "p90_interactivity")}
+    lines += ["", "sigma_s local = 1/2 x sqrt(" + " + ".join(f"{sg[k]:.6f}^2" for k in sg) + f") = "
+              f"{doc['sigma_s_local']:.6f}"
+              + p(doc["sigma"]["target"]["provisional"] or doc["sigma"]["reference"]["provisional"]),
+              "sigma_s published = 1/2 x sqrt(" + " + ".join(f"{sg[('target', a)]:.6f}^2" for a in
+                                                         ("total", "p90_interactivity"))
+              + f" + 0^2 + 0^2) = {doc['sigma_s_published']:.6f}" + p(doc["sigma"]["target"]["provisional"]), ""]
+    for basis, title in (("local", "Local basis: target / reference medians of hours"),
+                         ("published", "Published basis: target medians / the published rows")):
+        part = doc[basis]
+        if basis == "published" and not part["entries"]:
+            lines += [f"### {title}", "", "No --rank-row given.", ""]
+            continue
+        ref_head = "row" if basis == "published" else "reference"
+        lines += [f"### {title}", "", ("| C | row " if basis == "published" else "| C ")
+                  + f"| target total | {ref_head} total | r_T | target P90 | {ref_head} P90 | r_I | s(C) | sigma_s(C) "
+                  "| provisional |", "|" + "---|" * (11 if basis == "published" else 10)]
+        for e in part["entries"]:
+            head = f"| {e['conc']} " + (f"| {e['row']} " if basis == "published" else "")
+            if e["s"] is None:
+                lines.append(head + f"| {e.get('missing')} |" + " - |" * 8
+                             + f" {'yes' if e['provisional'] else 'no'} |")
+                continue
+            lines.append(head + f"| {e['target_total']:.2f} | {e['reference_total']:.2f} | {e['r_T']:.4f} | "
+                         f"{e['target_p90']:.2f} | {e['reference_p90']:.2f} | {e['r_I']:.4f} | {e['s']:.4f} | "
+                         f"{e['sigma_s']:.4%} | {'yes' if e['provisional'] else 'no'} |")
+        v = part["verdict"]
+        lines += ["", "Verdict: " + verdict_text(v), ""]
+        if v["checks"]:
+            lines += ["| C | s(C) | (s(C) - s_min) / s_min | 2 x sqrt(sigma_s(C_min)^2 + sigma_s(C)^2) | within |",
+                      "|" + "---|" * 5]
+            lines += [f"| {c['conc']} | {c['s']:.4f} | {c['gap']:.4%} | {c['bound']:.4%} | "
+                      f"{'yes' if c['within'] else 'no'} |" for c in v["checks"]]
+            lines.append("")
+    if doc["verdicts_agree"] is not None:
+        lines += ["Local and published verdicts " + ("agree." if doc["verdicts_agree"] else
+                                                     "DIFFER: " + verdict_text(doc["local"]["verdict"]) + " (local) vs "
+                                                     + verdict_text(doc["published"]["verdict"]) + " (published)."), ""]
+    if doc["rows"]:
+        lines += ["### The published rows and the table's other rows of the same engine, GPUs and C", "",
+                  "| C | row | engine | layout | GPUs | date | total tok/s/GPU | output tok/s/GPU | "
+                  "P90 interactivity | ITL p90 ms | TTFT p50 s | TTFT p90 s | other rows (newer?) |", "|" + "---|" * 13]
+        for r in doc["rows"]:
+            others = "; ".join(f"#{o['id']} {o['layout']} {o['date']} ({'newer' if o['newer'] else 'older'})"
+                               for o in r["others"]) or "none"
+            lines.append(f"| {r['conc']} | {r['id']} | {r['engine']} | {r['layout']} | {r['gpus']} | {r['date']} | "
+                         f"{num(r['tput_per_gpu'], 2)} | {num(r['output_tput_per_gpu'], 2)} | "
+                         f"{num(r['intvty_p90'], 2)} | {num(r['itl_p90_ms'], 3)} | {num(r['ttft_median_s'], 3)} | "
+                         f"{num(r['ttft_p90_s'], 3)} | {others} |")
+        lines.append("")
+    lines += ["### Beside the ranking (never ranked): median [min, max] over the hours used", "",
+              "| C | engine | hours used (admissible of total) | " + " | ".join(label for _, label, _ in RANK_BESIDE)
+              + " | provisional |", "|" + "---|" * (4 + len(RANK_BESIDE))]
+    for c, both in doc["per_concurrency"].items():
+        for role in RANK_ROLES:
+            s = both[role]
+            if s is None:
+                lines.append(f"| {c} | {role} | no point |" + " - |" * len(RANK_BESIDE) + " - |")
+                continue
+            lines.append(f"| {c} | {role} | {s['n_used']} ({s['n_admissible']} of {s['n_total']}) | "
+                         + " | ".join(stat_cell(s["summary"][m], d) for m, _, d in RANK_BESIDE)
+                         + f" | {'yes: ' + '; '.join(s['reasons']) if s['provisional'] else 'no'} |")
+    lines += ["", "### Repetitions read", "",
+              "| engine | point | framework | C | admissible | " + " | ".join(label for _, label, _ in RANK_BESIDE)
+              + " | reasons |", "|" + "---|" * (6 + len(RANK_BESIDE))]
+    for role in RANK_ROLES:
+        for r in doc["repetitions"][role]:
+            lines.append(f"| {role} | {point_cell(r)} | {r.get('framework') or '-'} | {r['conc']} | "
+                         f"{'yes' if r['admissible'] else 'no'} | "
+                         + " | ".join(num(r.get(m), d) for m, _, d in RANK_BESIDE)
+                         + f" | {'; '.join(r['reasons']) or '-'} |")
+    return "\n".join(lines) + "\n"
+
+
+def run_rank(args, reference: dict, rc, target: list[dict], admission: dict | None, samples: dict) -> str:
+    """--rank-rule: read the reference engine's points (--engine-point's waiver) and the spread pairs, add
+    request_times.py's values to every repetition, rank (RANK_RULE) and write <out>/rank.json and rank.md."""
+    read: dict[tuple[str, bool], list[dict]] = {}
+
+    def reps_of(directory: Path, engine_point: bool) -> list[dict]:
+        key = (str(directory.resolve()), engine_point)
+        if key not in read:
+            read[key] = point_repetitions(directory, args.min_benchmark_duration_s, args.dataset, admission,
+                                          samples.get(directory.resolve()), None, engine_point)
+        return read[key]
+
+    for d in args.point:
+        read.setdefault((str(d.resolve()), args.engine_point), [r for r in target if r["dir"] == str(d)])
+    ref_reps = [r for d in args.rank_reference_point for r in reps_of(d, True)]
+    pairs = {}
+    for role, (a, b) in parse_rank_spreads(args.rank_spread).items():
+        got = [reps_of(d, role == "reference" or args.engine_point) for d in (a, b)]
+        if any(len(x) != 1 for x in got):
+            raise SystemExit(f"--rank-spread {role}: each point must hold one repetition")
+        pairs[role] = (got[0][0], got[1][0])
+    times = request_times(args.toolkit, [r for reps in read.values() for r in reps])
+    for reps in read.values():
+        for r in reps:
+            r.update({k: (times.get(r["dir"]) or {}).get(k) for k in REQUEST_TIMES_KEYS.values()})
+            r["request_times_requests"] = (times.get(r["dir"]) or {}).get("requests")
+    rows = rank_rows(reference, args.rank_row)
+    doc = rank(rc, reference, target, ref_reps, pairs, rows, args.rank_provisional)
+    doc["request_times"] = str(args.toolkit / "serving" / "request_times.py")
+    (args.out / "rank.json").write_text(json.dumps(doc, indent=1) + "\n")
+    md = rank_markdown(doc)
+    (args.out / "rank.md").write_text(md)
+    return md
 
 
 # ---- budget mode: what a published row asks of one GPU ---------------------------------------------------------
@@ -2053,6 +2439,25 @@ def main(argv: list[str] | None = None) -> int:
                      help="with --curve: draw these serving configurations as one curve NAME (their points join "
                           "into segments), refused unless every repetition's emitted server argv is the same apart "
                           "from the per-concurrency slot settings and ports (repeatable)")
+    rk = parser.add_argument_group("rank mode (--rank-rule, with --position)")
+    rk.add_argument("--rank-rule", choices=RANK_RULES,
+                    help="with --position: rank the concurrencies by rule R (RANK_RULE): the --point directories are "
+                         "the target engine's hours, --rank-reference-point the reference engine's, --rank-spread each "
+                         "engine's repeated pair, --rank-row the published rows; writes <out>/rank.json and rank.md")
+    rk.add_argument("--rank-reference-point", type=Path, action="append", default=[], metavar="DIR",
+                    help="with --rank-rule: a kept point of the reference engine (read as --engine-point reads one); "
+                         "repeatable, one per hour")
+    rk.add_argument("--rank-spread", action="append", default=[], metavar="ROLE=A,B",
+                    help="with --rank-rule (required, once for target and once for reference): the engine's repeated "
+                         "pair of full hours whose one-hour relative SD per axis is carried to its other "
+                         "concurrencies (RANK_SPREAD_RULE)")
+    rk.add_argument("--rank-row", action="append", default=[], metavar="ID",
+                    help="with --rank-rule: the published reference row at its concurrency (one per C, repeatable): "
+                         "the published basis, with the table's other rows of its engine, GPUs and C listed")
+    rk.add_argument("--rank-provisional", action="store_true",
+                    help="with --rank-rule: where an engine has no admissible hour at a C, or a spread pair is not "
+                         "admissible, use the inadmissible ones and label every value they touch provisional "
+                         "(RANK_PROVISIONAL_RULE)")
     bud = parser.add_argument_group("budget mode (--budget)")
     bud.add_argument("--budget", type=Path, metavar="TABLE_JSON",
                      help="a saved table.json of this tool: write <out>/budget.json and budget.md, what each --target "
@@ -2085,6 +2490,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--admission-kv-table needs --admission-from")
     if args.curve_config and not args.curve:
         parser.error("--curve-config needs --curve")
+    if (args.rank_reference_point or args.rank_spread or args.rank_row or args.rank_provisional) and not args.rank_rule:
+        parser.error("--rank-reference-point, --rank-spread, --rank-row and --rank-provisional need --rank-rule")
+    if args.rank_rule and not args.position:
+        parser.error("--rank-rule needs --position (the table of published rows) and the target's --point hours")
+    if args.rank_rule and not args.rank_reference_point:
+        parser.error("--rank-rule needs --rank-reference-point (the reference engine's hours)")
+    if args.rank_rule:
+        parse_rank_spreads(args.rank_spread)  # refused before any point is read
     if args.budget:
         return run_budget(args)
     sys.path.insert(0, str(args.inferencex.resolve()))
