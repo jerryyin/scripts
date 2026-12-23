@@ -623,7 +623,10 @@ model and fit.
     cached] pairs in scheduling order (`prefill_request_sample`), which `step_proxy.py`'s stream draws;
     `--step-kinds-finished-fallback` gives a kind without request spans the window's finished requests' prompt length
     and prefix hit share, and one without a decode context (no Decode line) their median prompt, each with its source
-    named (a run without spans or Decode lines, such as the collapsed DEP8 baseline, whose kinds a proxy can then drive).
+    named (a run without spans or Decode lines, such as the collapsed DEP8 baseline, whose kinds a proxy can then drive);
+    a spec whose mixed or prefill kind still has no prompt length or prefix hit share (no spans, and no fallback or no
+    finished request in the window) is refused, exit 2, nothing written (`step_proxy.py`'s `PROMPT_RULE`; its `plan`
+    and `drive` refuse such a kind of an older spec too, while `measure`, `estimate` and `scale` read it as before).
   Above interval 1 a logged round's gap can hold unlogged decode-only rounds (rounds x median step per class is printed).
   Tests `test_step_kinds_*` on `fixtures/step-kinds/` (a cut of two ranks' lines and one span) and synthetic lines.
 - `--predict-intvty` (with `--step-table`) predicts an AgentX run's median and P90 interactivity

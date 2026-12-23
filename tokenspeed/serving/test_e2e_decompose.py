@@ -1412,6 +1412,36 @@ def test_step_kinds_spec_finished_fallback() -> None:
     assert e2e.step_kinds_spec(with_spans, meta, finished_fallback=True) == e2e.step_kinds_spec(with_spans, meta)
 
 
+def test_step_kinds_spec_refuses_a_kind_without_a_prompt_length(tmp_path) -> None:
+    """The cut's batch lines without its span: --step-kinds-spec alone would write a mixed kind with null
+    prefill_prompt_tokens, which step_proxy.py plan cannot run; it exits 2 naming --step-kinds-finished-fallback and
+    writes nothing. With the fallback the spec is written and plans; with the fallback but no finished-request line
+    in the window (the cut's two request lines dropped) it is refused again."""
+    import step_proxy
+    cfg = tmp_path / "config.json"; cfg.write_text("{}\n")
+    sums = tmp_path / "SHA256SUMS"; sums.write_text("x  y\n")
+    log = STEP_KINDS_FX / "dp8-c1024-cut.log"
+    no_finished = tmp_path / "no-finished.log"
+    no_finished.write_text("".join(x for x in open(log) if "ts_request_finished" not in x))
+
+    def write_spec(lg, spec, *extra):
+        return subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--log", str(lg),
+                               "--window", "2026-12-05T13:14:58.121558,2026-12-05T13:14:59.216172",
+                               "--step-kinds-spec", str(spec), "--spec-commit", "a" * 40, "--spec-configuration",
+                               str(cfg), "--spec-chunk-tokens", "2560", "--spec-acceptance", "3.51",
+                               "--spec-layout", "dp=2,ep=2,gpus=2", "--spec-point", f"cut={sums}", *extra],
+                              capture_output=True, text=True)
+    out = write_spec(log, tmp_path / "plain.json")
+    assert out.returncode == 2 and "--step-kinds-finished-fallback" in out.stderr, out.stderr
+    assert "mix-d20-39-c64k-128k" in out.stderr and not (tmp_path / "plain.json").exists()
+    out = write_spec(log, tmp_path / "fb.json", "--step-kinds-finished-fallback")
+    assert out.returncode == 0, out.stderr
+    p = step_proxy.plan(step_proxy.load_spec(tmp_path / "fb.json"))
+    assert p["streams"]["mix-d20-39-c64k-128k"]["prompt_tokens"] == round((50744 + 9639) / 2)
+    out = write_spec(no_finished, tmp_path / "nofin.json", "--step-kinds-finished-fallback")
+    assert out.returncode == 2 and "no finished request" in out.stderr and not (tmp_path / "nofin.json").exists()
+
+
 def test_step_kinds_request_sample() -> None:
     """request_sample keeps every len/n-th request's own [prompt, cached] in scheduling order; the spec lists a
     mixed kind's sample only with request_sample N > 0."""
