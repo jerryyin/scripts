@@ -210,6 +210,13 @@ class VllmStepsTest(unittest.TestCase):
         self.assertEqual(k["decode_only"]["sum_decode_rows_row_weighted"], (35 * 303 ** 2 + 152 ** 2) / rd)
         lo = batch_log.vllm_dp_steps(self.steps, T0, end, fit_max_ms=100.0)
         self.assertEqual(lo["fits"]["prompt_by_sum_tokens"]["n"], 0)  # 540 ms steps left out
+        # decode_fit_max_ms bounds the decode-only fits alone: the 34 ms steps out at 33 ms, the 540 ms prompt steps in
+        dlo = batch_log.vllm_dp_steps(self.steps, T0, end, decode_fit_max_ms=33.0)
+        self.assertEqual((dlo["fits"]["decode_by_sum_rows"]["n"], dlo["fits"]["prompt_by_max_tokens"]["n"]), (1, 4))
+        self.assertEqual(dlo["decode_fit_max_ms"], 33.0)
+        # the largest engine's work weighted by the DP step's summed rows (STEP_SPLIT_MAX_RULE's x)
+        self.assertEqual(k["decode_only"]["max_decode_rows_row_weighted"], (35 * 303 * 152 + 152 * 152) / rd)
+        self.assertEqual(k["prompt"]["max_prompt_tokens_row_weighted"], 20000.0)
         cmd = [sys.executable, str(HERE / "batch_log.py"), "vllm-steps", str(FIXTURE), "--window", f"{T0},{end}",
                "--dp-steps"]
         done = subprocess.run(cmd, capture_output=True, text=True)

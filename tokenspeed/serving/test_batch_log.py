@@ -2850,3 +2850,124 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("PASS", name)
+
+
+def _band_records(gaps_by_request, osl_extra=0):
+    """AIPerf chunk records (aiperf_chunk_records' fields) whose ITL is the chunk gaps' sum over OSL - 1, one chunk of
+    3.5 tokens a gap (OSL - 1 = 3.5 x chunks, rounded) and ISL 1,000 x the request's index."""
+    out = []
+    for i, gaps in enumerate(gaps_by_request):
+        tok = round(3.5 * len(gaps)) + osl_extra
+        out.append({"start": 0.0, "end": 1.0, "ttft_s": 0.5, "osl": tok + 1, "itl_ms": sum(gaps) / tok,
+                    "icl_ms": list(gaps), "isl": 1000 * (i + 1)})
+    return out
+
+
+def test_itl_band_splits_each_request_and_its_terms_rebuild_the_mean_itl() -> None:
+    """itl_band (ITL_BAND_RULE): 20 requests of 10 gaps of 20 ms and 0 to 3 long gaps of 300 ms (in place of short
+    ones): per request S + L is its ITL (tail 0), the terms rebuild the mean gap ITL exactly, and the q0.85-q0.95 band
+    holds the requests with the most long gaps."""
+    reqs = [[20.0] * (10 - (i % 4)) + [300.0] * (i % 4) for i in range(20)]
+    b = batch_log.itl_band(_band_records(reqs), long_gap_ms=60.0, lo=0.85, hi=0.95)
+    a = b["all"]
+    assert a["requests"] == 20 and abs(a["tail_ms_per_token"]) < 1e-12
+    t = a["terms"]
+    rebuilt = ((1 - t["s"]) * t["short_gap_ms"] + t["s"] * t["long_gap_ms"]) / t["tokens_per_chunk"]
+    assert abs(rebuilt - a["gap_itl_mean_ms"]) < 1e-9 and abs(a["gap_itl_mean_ms"] - a["itl_mean_ms"]) < 1e-9
+    assert abs(t["short_gap_ms"] - 20.0) < 1e-9 and abs(t["long_gap_ms"] - 300.0) < 1e-9
+    assert a["long_gaps_a_request"] == {"0": 0.25, "1": 0.25, "2": 0.25, "3+": 0.25}
+    # ITL values: 4 distinct levels (0..3 long gaps), the band between q0.85 and q0.95 holds the 3-long-gap level
+    assert b["band"]["requests"] == 5 and b["band"]["long_gaps_a_request"]["3+"] == 1.0
+    assert abs(b["itl_p90_ms"] - batch_log.percentile([r["itl_ms"] for r in _band_records(reqs)], .9)) < 1e-12
+    assert b["band"]["osl_bins"][0]["requests"] == 5 and b["all"]["isl"]["mean"] == 10500.0
+    assert "| band | 5 |" in batch_log.render_itl_band(b, "x")
+
+
+def test_band_split_sums_to_the_p90_difference_and_splits_its_lengths_by_the_step_split() -> None:
+    """band_split (BAND_SPLIT_RULE): this run's long gaps are more frequent and its short gaps longer than the
+    reference's; the six terms add up to the ITL p90 difference exactly; length_parts splits the short-gap term as a
+    step split's decode-only pass difference (4 ms at equal work, 2 ms of load) at this band's s and k."""
+    this = batch_log.itl_band(_band_records([[25.0] * (10 - (i % 4)) + [300.0] * (i % 4) for i in range(20)]), 60.0)
+    ref = batch_log.itl_band(_band_records([[16.0] * (10 - (i % 2)) + [350.0] * (i % 2) for i in range(20)]), 60.0)
+    bs = batch_log.band_split(this, ref, "v")
+    assert abs(bs["sum_of_terms_ms"] - bs["difference_ms"]) < 1e-9
+    assert [t["term"] for t in bs["terms"]] == ["short_gap_length", "long_gap_length", "long_gap_share",
+                                                "tokens_per_chunk", "tail", "band_offset"]
+    short = bs["terms"][0]
+    assert abs(short["ms"] - (1 - bs["this_s"]) * (25.0 - 16.0) / bs["this_k"]) < 1e-9
+    ss = {"model": "max", "terms": [{"term": "decode_only_length", "equal_work_ms_a_pass": 4.0, "work_ms_a_pass": 2.0},
+                                    {"term": "mix_length"}]}
+    lp = batch_log.length_parts(bs, bs["this_s"], bs["this_k"], ss, "ms")
+    assert lp["model"] == "max" and lp["long_gap_length"]["split"] == "no fit"
+    x = lp["short_gap_length"]
+    assert abs(x["equal_work"] - (1 - bs["this_s"]) * 4.0 / bs["this_k"]) < 1e-12
+    assert abs(x["equal_work"] + x["work"] + x["rest"] - short["ms"]) < 1e-12
+    bs["length_parts"] = [lp]
+    assert "| short_gap_length |" in batch_log.render_band_split(bs, "x")
+    import pytest
+    with pytest.raises(ValueError):
+        batch_log.band_split(this, dict(ref, long_gap_ms=100.0), "v")
+
+
+def test_step_split_max_model_reads_the_largest_ranks_fits_and_work() -> None:
+    """--step-split-model max (STEP_SPLIT_MAX_RULE): the decode-only length splits by the fits on the largest rank's
+    rows at the row-weighted largest-rank x of each engine (this 30 rows: 15 + 0.25 x; reference 22 rows: 10 + 0.25 x),
+    the Mix length by the fits on the largest rank's prompt tokens; the rebuilt figures are the sum model's."""
+    k = 3.5
+    tl = {"reconciliation": {"acceptance": k, "decode_rows_summed": 10000.0,
+                             "parts_ms_per_token": {"mix": 0.1 * 330.0 / k, "prefill-only": 0.0,
+                                                    "decode-only": 0.9 * 22.5 / k},
+                             "rows_per_round": {"mix": 100.0}, "predicted_pooled_ms_per_token": (33.0 + 20.25) / k},
+          "summary": {"kinds": {"mix": {"n": 10, "per_s": 1.4}},
+                      "fits": {"decode_by_sum_rows": {"a": 15.0, "b": 0.03}, "extend_by_sum_tokens": {"a": 140.0, "b": 0.0027},
+                               "decode_by_max_rows": {"a": 15.0, "b": 0.25, "r2": 0.6},
+                               "extend_by_max_tokens": {"a": 55.0, "b": 0.0128, "r2": 0.85}},
+                      "carried": {"decode-only": {"decode_rows_sum": {"mean": 220.0}, "decode_rows_max_rank": {"mean": 29.0},
+                                                  "decode_rows_max_row_weighted": 30.0},
+                                  "mix": {"prompt_tokens_sum": {"mean": 70000.0}, "prompt_tokens_max_rank": {"mean": 21000.0},
+                                          "prompt_tokens_max_row_weighted": 21484.375}},
+                      "cadence": {"decode_only_between": {"mean": 16.0}, "seconds_between": {"mean": 0.7}}}}
+    vs = {"dp_steps": {"row_weighted_dp_steps": {"prompt": {"row_share": 0.015, "ms": 380.0},
+                                                 "decode_only": {"row_share": 0.985, "ms": 15.5},
+                                                 "per_token": {"acceptance": k, "ms_per_token": (0.015 * 380 + 0.985 * 15.5) / k}},
+                       "fits": {"decode_by_sum_rows": {"a": 11.0, "b": 0.037}, "prompt_by_sum_tokens": {"a": 187.0, "b": 0.00128},
+                                "decode_by_max_rows": {"a": 10.0, "b": 0.25, "r2": 0.9},
+                                "prompt_by_max_tokens": {"a": -13.0, "b": 0.0126, "r2": 0.77}},
+                       "kinds": {"decode_only": {"steps": 90, "sum_decode_rows": {"mean": 137.0}, "max_decode_rows": {"mean": 23.0},
+                                                 "max_decode_rows_row_weighted": 22.0},
+                                 "prompt": {"steps": 10, "per_s": 0.75, "sum_prompt_tokens": {"mean": 149000.0},
+                                            "max_prompt_tokens": {"mean": 30900.0}, "max_prompt_tokens_row_weighted": 31000.0}}},
+          "ranks": {}}
+    ss = batch_log.step_split(tl, vs, "v", model="max")
+    d = {t["term"]: t for t in ss["terms"]}
+    assert ss["model"] == "max" and ss["x"] == "row-weighted" and ss["fits_r2"]["ref_decode"] == 0.9
+    assert abs(d["decode_only_length"]["equal_work_ms_a_pass"] - 5.0) < 1e-9          # 20.5 - 15.5 at 22 rows
+    assert abs(d["decode_only_length"]["work_ms_a_pass"] - 0.25 * 8.0) < 1e-9          # 30 - 22 rows at 0.25
+    assert abs(d["mix_length"]["equal_work_ms_a_pass"] - (55.0 + 0.0128 * 31000 - (-13.0 + 0.0126 * 31000))) < 1e-9
+    sum_ss = batch_log.step_split(tl, vs, "v")
+    assert abs(sum_ss["difference_ms"] - ss["difference_ms"]) < 1e-12
+    assert "fits on the largest rank work" in batch_log.render_step_split(ss, "x")
+    import pytest
+    with pytest.raises(ValueError):
+        batch_log.step_split(tl, vs, "v", model="median")
+    assert batch_log._row_weighted_max([(10.0, 2.0, 1.0), (30.0, 4.0, 3.0)]) == {
+        "prompt_tokens_max_row_weighted": 25.0, "decode_rows_max_row_weighted": 3.5}
+
+
+def test_itl_budget_band_and_decode_fit_bound_on_the_cli() -> None:
+    """itl-budget LOG --timeline --decode-fit-max-ms 50 leaves the fixture's 100 ms decode-only passes out of the
+    decode-only fits (the Mix fits keep theirs); --aiperf --band writes itl_band; --band without --aiperf is refused."""
+    with tempfile.TemporaryDirectory() as d:
+        log, export, t = _itl_budget_fixture(Path(d))
+        start = datetime.datetime.fromtimestamp(t[0] - 1, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        end = datetime.datetime.fromtimestamp(t[-1] + 1, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{start},{end}",
+               "--aiperf", str(export), "--timeline", "--decode-fit-max-ms", "50", "--band", "0.0,1.0", "--json"]
+        out = json.loads(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout)
+        summ = out["timeline"]["summary"]
+        assert summ["decode_fit_max_ms"] == 50.0 and summ["fits"]["decode_by_sum_rows"]["n"] == 0
+        assert summ["fits"]["extend_by_sum_tokens"]["n"] == 3
+        assert out["itl_band"]["all"]["requests"] == 1 and out["itl_band"]["band"]["requests"] == 1
+        bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window",
+                              f"{start},{end}", "--band", "0.85,0.95"], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--band needs --aiperf" in bad.stderr

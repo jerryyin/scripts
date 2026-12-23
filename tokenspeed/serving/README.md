@@ -413,6 +413,25 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   sd and SE = sd sqrt(1 + 1/n) (`step_split_pool`, `STEP_SPLIT_POOL_RULE`; test
   `test_step_split_pool_reads_every_reference_at_this_runs_work`). Read its decode-only row from runs at
   `--fit-max-ms 68` and its Mix row from runs at `--fit-max-ms 3000`.
+  `--decode-fit-max-ms MS` (and `vllm-steps --dp-steps --decode-fit-max-ms MS`) bounds the decode-only fits alone, so
+  one run's decode-only fits leave the host-gap passes out while its Mix fits keep every Mix pass.
+  `--step-split-model sum|max|both` splits each length term by the fits on summed work (`sum`, default) or on the
+  largest rank's (`max`: decode-only ms on the largest rank's decode rows, Mix ms on its prompt tokens, at the
+  largest rank's work weighted by the pass's summed rows, `prompt_tokens_max_row_weighted` /
+  `decode_rows_max_row_weighted` and `max_prompt_tokens_row_weighted` / `max_decode_rows_row_weighted`;
+  `STEP_SPLIT_MAX_RULE`; kept as `step_split_max`), each with the fits' R2.
+  `--band LO,HI` (with `--aiperf`) splits each request's ITL into its short- and long-gap time per token and its tail,
+  over every request and over the requests whose ITL lies between the LO and HI quantiles (e.g. `0.85,0.95` around
+  the p90 the dashboard's P90 interactivity reads), with the band's gap terms (`(1 - s) mS + s mL) / k`, exact) and
+  what those requests are: OSL, ISL, TTFT, long gaps a request and per 1,000 tokens, answer-length bins (`itl_band`,
+  `ITL_BAND_RULE`). With `--chunk-split` against a reference that has one too (an `--aiperf --band` `--out-json` of
+  the same `--long-gap-ms` and band), the ITL p90 difference is split into the band's short-gap length, long-gap
+  length, long-gap share and tokens a chunk, its tail and the band offset (`band_split`, `BAND_SPLIT_RULE`, exact);
+  with `--step-split` as well, each gap-length term of the pooled and the p90 split is split as the step split splits
+  its pass lengths, at equal work, load and rest, per fit model (`length_parts`). Tests
+  `test_itl_band_splits_each_request_and_its_terms_rebuild_the_mean_itl`,
+  `test_band_split_sums_to_the_p90_difference_and_splits_its_lengths_by_the_step_split`,
+  `test_step_split_max_model_reads_the_largest_ranks_fits_and_work`, `test_itl_budget_band_and_decode_fit_bound_on_the_cli`.
   `--timeline --carried-view` (and `vllm-steps --dp-steps --carried-view` for vLLM's DP steps) adds `carried_view`
   (`CARRIED_VIEW_RULE`): the decode rows pass-, time- and row-weighted per kind (time-weighted = Little's requests in
   decode, against `agentx_probe.py requests --loop`'s rate x decode time), the ranks' balance (largest rank against the

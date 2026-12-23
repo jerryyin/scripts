@@ -3150,8 +3150,8 @@ ITL_BUDGET_RULE = (
 def aiperf_chunk_records(export, phase="profiling"):
     """AIPerf profile_export.jsonl records (aiperf_request_records with chunks) of `phase` without error that have a
     start, an end and a time to first token, as {"start", "end" (epoch s), "ttft_s", "osl", "itl_ms" (None when absent:
-    OSL < 2), "icl_ms" ([] when absent)}, for itl_budget."""
-    return [{k: r[k] for k in ("start", "end", "ttft_s", "osl", "itl_ms", "icl_ms")}
+    OSL < 2), "icl_ms" ([] when absent), "isl"}, for itl_budget."""
+    return [{k: r[k] for k in ("start", "end", "ttft_s", "osl", "itl_ms", "icl_ms", "isl")}
             for r in aiperf_request_records(export, chunks=True)
             if r["phase"] == phase and not r["error"] and r["start"] and r["end"] and r["ttft_s"] is not None]
 
@@ -3176,6 +3176,186 @@ def _line_fit(xs, ys):
     ss = sum((y - my) ** 2 for y in ys)
     res = sum((y - a - b * x) ** 2 for x, y in zip(xs, ys))
     return {"n": n, "a": a, "b": b, "r2": (1 - res / ss) if ss else None}
+
+
+ITL_BAND_RULE = (
+    "Per request (AIPerf records without error, OSL >= 2, with inter_chunk_latency), its ITL (AIPerf's "
+    "inter_token_latency: (request_latency - TTFT) / (OSL - 1), the value whose 90th percentile over requests is the "
+    "dashboard's ITL p90, InferenceX infx/results/agentic/request_metrics.py) is split into the time of its short "
+    "chunk gaps (< --long-gap-ms: decode-only passes) and of its long ones (a prompt-carrying pass in the gap), each "
+    "over its OSL - 1 tokens, S_r + L_r, and its tail, ITL_r - S_r - L_r (time after the last chunk). Over a set of "
+    "requests (all, or the band of requests whose ITL lies between the LO and HI quantiles of every request's ITL, "
+    "linear-interpolation percentiles as InferenceX's): the means of S_r, L_r and the tail, short and long gaps per "
+    "token c_s = mean(ns_r / tok_r), c_l = mean(nl_r / tok_r), and the CHUNK_SPLIT_RULE terms of the set's mean gap ITL "
+    "mean(S_r + L_r) = ((1 - s) x mS + s x mL) / k with k = 1 / (c_s + c_l) tokens a chunk, s = c_l / (c_s + c_l) the "
+    "long gaps' share, mS = mean(S_r) / c_s and mL = mean(L_r) / c_l the gap lengths as these requests weigh them "
+    "(exact); and what the requests are: OSL, ISL and TTFT, long gaps a request (0, 1, 2, 3+), long gaps per 1,000 "
+    "tokens, and per answer-length bin (2-99, 100-299, 300-999, 1000-2999, 3000+) the requests, share of the set, mean "
+    "ITL and mean L_r.")
+ITL_BAND_BINS = ((2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, None))
+
+
+def itl_band(records, long_gap_ms=250.0, lo=0.85, hi=0.95):
+    """ITL_BAND_RULE over every request ("all") and the [lo, hi] quantile band of per-request ITL ("band")."""
+    measured = [r["itl_ms"] for r in records if r["itl_ms"] is not None and r["osl"] >= 2]
+    qlo, qhi, p90 = percentile(measured, lo), percentile(measured, hi), percentile(measured, .9)
+    per = []
+    for r in records:
+        if r["itl_ms"] is None or r["osl"] < 2 or not r["icl_ms"]:
+            continue
+        tok = r["osl"] - 1
+        sh = [g for g in r["icl_ms"] if g < long_gap_ms]
+        lg = [g for g in r["icl_ms"] if g >= long_gap_ms]
+        per.append({"itl": r["itl_ms"], "tok": tok, "ns": len(sh), "nl": len(lg), "S": sum(sh) / tok,
+                    "L": sum(lg) / tok, "osl": r["osl"], "isl": r.get("isl"), "ttft_s": r.get("ttft_s")})
+    for p in per:
+        p["tail"] = p["itl"] - p["S"] - p["L"]
+
+    def summ(ps):
+        n = len(ps)
+        if not n:
+            return {"requests": 0}
+        m = lambda f: sum(f(p) for p in ps) / n  # noqa: E731
+        cs, cl = m(lambda p: p["ns"] / p["tok"]), m(lambda p: p["nl"] / p["tok"])
+        sbar, lbar, tbar = m(lambda p: p["S"]), m(lambda p: p["L"]), m(lambda p: p["tail"])
+        nl = collections.Counter(min(p["nl"], 3) for p in ps)
+        bins = []
+        for blo, bhi in ITL_BAND_BINS:
+            b = [p for p in ps if p["osl"] >= blo and (bhi is None or p["osl"] < bhi)]
+            bins.append({"lo": blo, "hi": bhi, "requests": len(b), "share": len(b) / n,
+                         "itl_mean_ms": sum(p["itl"] for p in b) / len(b) if b else None,
+                         "long_ms_per_token_mean": sum(p["L"] for p in b) / len(b) if b else None,
+                         "long_gaps_per_request": sum(p["nl"] for p in b) / len(b) if b else None})
+        isl = [float(p["isl"]) for p in ps if p["isl"] is not None]
+        ttft = [1e3 * p["ttft_s"] for p in ps if p["ttft_s"] is not None]
+        return {"requests": n, "itl_mean_ms": m(lambda p: p["itl"]), "itl_ms": _stats99([p["itl"] for p in ps]),
+                "short_ms_per_token": sbar, "long_ms_per_token": lbar, "tail_ms_per_token": tbar,
+                "gap_itl_mean_ms": sbar + lbar, "short_gaps_per_token": cs, "long_gaps_per_token": cl,
+                "terms": {"s": cl / (cs + cl), "short_gap_ms": sbar / cs if cs else 0.0,
+                          "long_gap_ms": lbar / cl if cl else 0.0, "tokens_per_chunk": 1.0 / (cs + cl)},
+                "long_gaps_a_request": {("3+" if k == 3 else str(k)): nl[k] / n for k in range(4)},
+                "long_gaps_per_1000_tokens": 1e3 * cl, "with_long_gap_share": sum(1 for p in ps if p["nl"]) / n,
+                "osl": _stats99([float(p["osl"]) for p in ps]), "isl": _stats99(isl), "ttft_ms": _stats99(ttft),
+                "osl_bins": bins}
+    band = [p for p in per if qlo <= p["itl"] <= qhi]
+    return {"rule": ITL_BAND_RULE, "long_gap_ms": long_gap_ms, "lo": lo, "hi": hi, "itl_lo_ms": qlo, "itl_hi_ms": qhi,
+            "itl_p90_ms": p90, "p90_interactivity": 1e3 / p90 if p90 else None, "requests_measured": len(measured),
+            "all": summ(per), "band": summ(band)}
+
+
+def render_itl_band(b, name=""):
+    f = lambda v, d=2: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
+    out = [f"## {name} per-request ITL split by kind of gap (long >= {b['long_gap_ms']:g} ms; ITL_BAND_RULE): ITL p90 "
+           f"{f(b['itl_p90_ms'], 3)} ms (P90 interactivity {f(b['p90_interactivity'])}), band q{b['lo']:g}-q{b['hi']:g} = "
+           f"[{f(b['itl_lo_ms'], 3)}, {f(b['itl_hi_ms'], 3)}] ms", "",
+           "| set | requests | ITL mean ms | short ms/token | long ms/token | tail ms/token | short gaps/token | long gaps "
+           "/1000 tokens | short gap ms | long gap ms | tokens a chunk | with a long gap | long gaps a request 0/1/2/3+ | "
+           "OSL mean/p50 | ISL mean | TTFT mean ms |", "|" + "---|" * 16]
+    for key in ("all", "band"):
+        x = b[key]
+        if not x.get("requests"):
+            out.append(f"| {key} | 0 |" + " |" * 14)
+            continue
+        t, g = x["terms"], x["long_gaps_a_request"]
+        out.append(f"| {key} | {x['requests']} | {f(x['itl_mean_ms'], 3)} | {f(x['short_ms_per_token'], 3)} | "
+                   f"{f(x['long_ms_per_token'], 3)} | {f(x['tail_ms_per_token'], 4)} | {f(x['short_gaps_per_token'], 4)} | "
+                   f"{f(x['long_gaps_per_1000_tokens'], 3)} | {f(t['short_gap_ms'])} | {f(t['long_gap_ms'], 1)} | "
+                   f"{f(t['tokens_per_chunk'], 4)} | {f(x['with_long_gap_share'], 4)} | {g['0']:.3f}/{g['1']:.3f}/"
+                   f"{g['2']:.3f}/{g['3+']:.3f} | {f(x['osl']['mean'], 1)}/{f(x['osl']['p50'], 0)} | "
+                   f"{f(x['isl']['mean'], 0)} | {f(x['ttft_ms']['mean'], 1)} |")
+    out += ["", "| set | OSL bin | requests | share | ITL mean ms | long ms/token | long gaps a request |",
+            "|---|---|---|---|---|---|---|"]
+    for key in ("all", "band"):
+        for bn in b[key].get("osl_bins", []):
+            out.append(f"| {key} | {bn['lo']}-{bn['hi'] or 'max'} | {bn['requests']} | {f(bn['share'], 4)} | "
+                       f"{f(bn['itl_mean_ms'], 3)} | {f(bn['long_ms_per_token_mean'], 3)} | "
+                       f"{f(bn['long_gaps_per_request'], 3)} |")
+    return "\n".join(out)
+
+
+BAND_SPLIT_RULE = (
+    "The ITL p90 difference of two runs (both itl_band at one --long-gap-ms and band) = the band's mean gap ITL "
+    "difference, split by CHUNK_SPLIT_RULE's substitution of the reference band's terms in order (short-gap length, "
+    "long-gap length, long-gap share, tokens a chunk), + the tail difference (time after the last chunk) + the "
+    "band offset ((p90 - band ITL mean) this less the reference's: how far the band's mean stands from its p90); "
+    "exact by construction. With --step-split, each length term is split further as step_split splits its pass "
+    "lengths (equal_work and work_ms_a_pass, per model): at equal work = (1 - s) (short) or s (long) x that "
+    "pass-level difference / k, this run's s and k, the rest the remainder (length_parts).")
+
+
+def band_split(this, ref, label="ref"):
+    """This run's ITL p90 minus REF's by BAND_SPLIT_RULE (both itl_band results)."""
+    if this["long_gap_ms"] != ref["long_gap_ms"] or (this["lo"], this["hi"]) != (ref["lo"], ref["hi"]):
+        raise ValueError("band_split: the two results use different --long-gap-ms or bands")
+    a, b = this["band"], ref["band"]
+    ta, tb = a["terms"], b["terms"]
+    cur = [ta["s"], ta["short_gap_ms"], ta["long_gap_ms"], ta["tokens_per_chunk"]]
+    P = lambda s, ms, ml, k: ((1 - s) * ms + s * ml) / k  # noqa: E731
+    terms = []
+    for name, idx, val in (("short_gap_length", 1, tb["short_gap_ms"]), ("long_gap_length", 2, tb["long_gap_ms"]),
+                           ("long_gap_share", 0, tb["s"]), ("tokens_per_chunk", 3, tb["tokens_per_chunk"])):
+        nxt = list(cur)
+        nxt[idx] = val
+        terms.append({"term": name, "this": [ta["s"], ta["short_gap_ms"], ta["long_gap_ms"],
+                                             ta["tokens_per_chunk"]][idx], "ref": val, "ms": P(*cur) - P(*nxt)})
+        cur = nxt
+    terms.append({"term": "tail", "this": a["tail_ms_per_token"], "ref": b["tail_ms_per_token"],
+                  "ms": a["tail_ms_per_token"] - b["tail_ms_per_token"]})
+    off_a, off_b = this["itl_p90_ms"] - a["itl_mean_ms"], ref["itl_p90_ms"] - b["itl_mean_ms"]
+    terms.append({"term": "band_offset", "this": off_a, "ref": off_b, "ms": off_a - off_b})
+    d = this["itl_p90_ms"] - ref["itl_p90_ms"]
+    return {"rule": BAND_SPLIT_RULE, "ref": label, "this_p90_ms": this["itl_p90_ms"], "ref_p90_ms": ref["itl_p90_ms"],
+            "difference_ms": d, "sum_of_terms_ms": sum(t["ms"] for t in terms), "terms": terms,
+            "this_s": ta["s"], "this_k": ta["tokens_per_chunk"], "band": [this["lo"], this["hi"]]}
+
+
+def length_parts(split, s0, k0, ss, value_key):
+    """A client-side split's short- and long-gap length terms (chunk_split's ms_per_token, band_split's ms) split as
+    step_split ss splits the decode-only and Mix pass lengths (BAND_SPLIT_RULE): {term: {equal_work, work, rest}}."""
+    by = {t["term"]: t for t in ss["terms"]}
+    out = {"model": ss.get("model", "sum")}
+    for term, pas, w in (("short_gap_length", "decode_only_length", 1 - s0), ("long_gap_length", "mix_length", s0)):
+        t = next(x for x in split["terms"] if x["term"] == term)
+        p = by.get(pas) or {}
+        if "equal_work_ms_a_pass" not in p:
+            out[term] = {"total": t[value_key], "split": "no fit"}
+            continue
+        eq, wk = w * p["equal_work_ms_a_pass"] / k0, w * p["work_ms_a_pass"] / k0
+        out[term] = {"total": t[value_key], "equal_work": eq, "work": wk, "rest": t[value_key] - eq - wk,
+                     "equal_work_ms_a_pass": p["equal_work_ms_a_pass"], "work_ms_a_pass": p["work_ms_a_pass"]}
+    return out
+
+
+def render_length_parts(lps, name=""):
+    out = [f"## {name}: gap-length terms at equal work and load (length_parts, BAND_SPLIT_RULE), ms per token", "",
+           "| fits | term | total | at equal work | load (work carried) | rest |", "|---|---|---|---|---|---|"]
+    for lp in lps:
+        for term in ("short_gap_length", "long_gap_length"):
+            x = lp[term]
+            if "equal_work" in x:
+                out.append(f"| {lp['model']} | {term} | {x['total']:.3f} | {x['equal_work']:.3f} | {x['work']:.3f} | "
+                           f"{x['rest']:.3f} |")
+            else:
+                out.append(f"| {lp['model']} | {term} | {x['total']:.3f} | no fit | | |")
+    return "\n".join(out)
+
+
+def render_band_split(bs, name=""):
+    out = [f"## {name} ITL p90 against {bs['ref']} (BAND_SPLIT_RULE, band q{bs['band'][0]:g}-q{bs['band'][1]:g}): "
+           f"{bs['this_p90_ms']:.3f} - {bs['ref_p90_ms']:.3f} = {bs['difference_ms']:.3f} ms (terms sum "
+           f"{bs['sum_of_terms_ms']:.3f})", "", "| term (in substitution order) | this | ref | ms |", "|---|---|---|---|"]
+    for t in bs["terms"]:
+        out.append(f"| {t['term']} | {t['this']:.4f} | {t['ref']:.4f} | {t['ms']:.3f} |")
+    for lp in bs.get("length_parts", []):
+        out += ["", f"length terms by the {lp['model']}-work fits (ms): | term | total | at equal work | load (work "
+                "carried) | rest |", "|---|---|---|---|---|"]
+        for term in ("short_gap_length", "long_gap_length"):
+            x = lp[term]
+            if "equal_work" in x:
+                out.append(f"| {term} | {x['total']:.3f} | {x['equal_work']:.3f} | {x['work']:.3f} | {x['rest']:.3f} |")
+            else:
+                out.append(f"| {term} | {x['total']:.3f} | no fit | | |")
+    return "\n".join(out)
 
 
 def chunk_gaps(records, long_gap_ms=250.0):
@@ -3619,6 +3799,9 @@ def itl_budget_main(argv):
     ap.add_argument("--host-factor", type=float, default=2.0)
     ap.add_argument("--peer-tol-ms", type=float, default=20.0)
     ap.add_argument("--fit-max-ms", type=float, default=3000.0)
+    ap.add_argument("--decode-fit-max-ms", type=float, metavar="MS",
+                    help="--timeline: the decode-only round-level fits' own bound in place of --fit-max-ms (e.g. 60: "
+                         "the host-gap passes left out of the decode-only fits, every Mix pass kept in the Mix fits)")
     ap.add_argument("--fit-bin", type=int, default=4096)
     ap.add_argument("--predict-tokens", default="8192,16384,32768")
     ap.add_argument("--name", default="")
@@ -3665,6 +3848,15 @@ def itl_budget_main(argv):
                          "the mean of several other TokenSpeed runs' (their itl-budget --timeline --out-json, e.g. a "
                          "configuration's repeats), every run's fit read at this run's x, with the references' sd and "
                          "SE = sd sqrt(1 + 1/n) (step_split_pool, STEP_SPLIT_POOL_RULE); repeatable")
+    ap.add_argument("--band", metavar="LO,HI",
+                    help="with --aiperf: each request's ITL split into its short- and long-gap time, over every request "
+                         "and over the requests whose ITL lies between the LO and HI quantiles (e.g. 0.85,0.95 around "
+                         "the p90), with what those requests are (itl_band, ITL_BAND_RULE); with --chunk-split against a "
+                         "reference that has one too, the ITL p90 difference split (band_split, BAND_SPLIT_RULE)")
+    ap.add_argument("--step-split-model", default="sum", choices=("sum", "max", "both"),
+                    help="--step-split: the fits each length term is split by: summed work (sum, default), the largest "
+                         "rank's (max: STEP_SPLIT_MAX_RULE; kept as step_split_max) or both; with --chunk-split and "
+                         "--band, each such split also splits the client's gap-length terms (length_parts)")
     ap.add_argument("--split-json", metavar="FILE",
                     help="--chunk-split / --step-split: the splits and their means as JSON (batch_log.py split-mean "
                          "averages such files, e.g. over hours)")
@@ -3674,6 +3866,16 @@ def itl_budget_main(argv):
     a = ap.parse_args(argv)
     if a.chunk_split and (not a.aiperf or any("=" not in x for x in a.chunk_split)):
         ap.error("--chunk-split LABEL=JSON needs --aiperf")
+    band = None
+    if a.band is not None:
+        try:
+            band = tuple(float(x) for x in a.band.split(","))
+            if len(band) != 2 or not 0.0 <= band[0] < band[1] <= 1.0:
+                raise ValueError
+        except ValueError:
+            ap.error("--band LO,HI: two quantiles, 0 <= LO < HI <= 1")
+        if not a.aiperf:
+            ap.error("--band needs --aiperf")
     if a.step_split and (a.log is None or not a.timeline or any("=" not in x for x in a.step_split)):
         ap.error("--step-split LABEL=JSON needs LOG and --timeline")
     pools = []
@@ -3732,7 +3934,7 @@ def itl_budget_main(argv):
             res["timeline"] = pass_timeline(events, start, end, a.verify_rows, a.acceptance,
                                             a.peer_tol_ms / 1e3, host_factor=a.host_factor, stall_ms=a.stall_ms,
                                             fit_max_ms=a.fit_max_ms, records=records, carried=a.carried_view,
-                                            hold=hold)
+                                            hold=hold, decode_fit_max_ms=a.decode_fit_max_ms)
             text += "\n\n" + render_pass_timeline(res["timeline"], a.name)
             if a.carried_view:
                 text += "\n\n" + render_carried_view(res["timeline"]["summary"]["carried_view"], a.name)
@@ -3741,6 +3943,9 @@ def itl_budget_main(argv):
             if records is not None:
                 res["chunk_detail"] = chunk_detail(records)
                 text += "\n\n" + render_chunk_detail(res["chunk_detail"], a.name)
+    if band is not None:
+        res["itl_band"] = itl_band(records, a.long_gap_ms, band[0], band[1])
+        text += "\n\n" + render_itl_band(res["itl_band"], a.name)
     splits = {}
     for x in a.chunk_split:
         lab, path = x.split("=", 1)
@@ -3749,13 +3954,35 @@ def itl_budget_main(argv):
         cs = chunk_split(res.get("chunk_gaps") or res, ref.get("chunk_gaps") or ref, lab)
         splits.setdefault("chunk_split", []).append(cs)
         text += "\n\n" + render_chunk_split(cs, a.name)
+        if band is not None and ref.get("itl_band"):
+            try:
+                cs["band_split"] = band_split(res["itl_band"], ref["itl_band"], lab)
+            except ValueError as e:
+                ap.error(str(e))
+    models = ("sum", "max") if a.step_split_model == "both" else (a.step_split_model,)
     for x in a.step_split:
         lab, path = x.split("=", 1)
         with open(path) as fh:
             ref = json.load(fh)
-        ss = step_split(res["timeline"], ref[0] if isinstance(ref, list) else ref, lab)
-        splits.setdefault("step_split", []).append(ss)
-        text += "\n\n" + render_step_split(ss, a.name)
+        for model in models:
+            ss = step_split(res["timeline"], ref[0] if isinstance(ref, list) else ref, lab, model)
+            splits.setdefault("step_split" if model == "sum" else "step_split_max", []).append(ss)
+            text += "\n\n" + render_step_split(ss, a.name)
+    # the client's gap-length terms split as the step splits split the pass lengths (one --step-split reference)
+    if a.step_split and splits.get("chunk_split"):
+        for cs in splits["chunk_split"]:
+            # each model's step split against the reference of the same label (else that model's first)
+            sss = [next((x for x in splits.get(k, []) if x["ref"] == cs["ref"]), splits[k][0])
+                   for k in ("step_split", "step_split_max") if splits.get(k)]
+            s0, _, _, k0, _ = _chunk_terms(res.get("chunk_gaps") or res)
+            cs["length_parts"] = [length_parts(cs, s0, k0, ss, "ms_per_token") for ss in sss]
+            text += "\n\n" + render_length_parts(cs["length_parts"], f"{a.name} pooled ITL against {cs['ref']}")
+            if cs.get("band_split"):
+                bs = cs["band_split"]
+                bs["length_parts"] = [length_parts(bs, bs["this_s"], bs["this_k"], ss, "ms") for ss in sss]
+    for cs in splits.get("chunk_split", []):
+        if cs.get("band_split"):
+            text += "\n\n" + render_band_split(cs["band_split"], a.name)
     for pname, paths in pools:
         refs = []
         for item in paths:
@@ -3774,6 +4001,8 @@ def itl_budget_main(argv):
             res["chunk_split"] = splits["chunk_split"][0] if len(splits["chunk_split"]) == 1 else splits["chunk_split"]
         if "step_split" in splits:
             res["step_split"] = splits["step_split"]
+        if "step_split_max" in splits:
+            res["step_split_max"] = splits["step_split_max"]
         means = {k: split_mean(v) for k, v in splits.items() if len(v) > 1}
         for k, m in means.items():
             text += "\n\n" + render_split_mean(m, f"{a.name} {k}")
@@ -3937,14 +4166,22 @@ STEP_SPLIT_RULE = (
     "one engine), its s, LM, LD, k, fits and x are read as this run's are, and the cadence beside it is both runs' own.")
 
 
+STEP_SPLIT_MAX_RULE = (
+    "--step-split-model max: the same split with each engine's fits of the pass time on the largest rank's work (decode-"
+    "only: its decode rows; Mix / prompt: its prompt tokens; TokenSpeed decode_by_max_rows and extend_by_max_tokens, vLLM "
+    "decode_by_max_rows and prompt_by_max_tokens) and x the largest rank's work weighted by the pass's summed decode "
+    "rows (sum(Xmax x R) / sum(R)); the step that waits for its slowest rank follows that rank's load.")
+
+
 def _fit_at(fit, x):
     return None if not fit or x is None or fit.get("a") is None else fit["a"] + fit["b"] * x
 
 
-def _ts_split_side(tl):
+def _ts_split_side(tl, model="sum"):
     """One TokenSpeed --timeline result's STEP_SPLIT_RULE terms: the Mix share of decode rows s, the Mix and decode-only
     row-weighted lengths LM and LD, acceptance k, the rebuilt P, the round-level fits and the row-weighted work x (the
-    plain mean where a record predates it; xw False then)."""
+    plain mean where a record predates it; xw False then). model "max": the fits on the largest rank's decode rows and
+    prompt tokens, and x the largest rank's row-weighted work."""
     rec, summ = tl.get("reconciliation"), tl["summary"]
     if not rec:
         raise ValueError("step_split: needs --timeline's reconciliation")
@@ -3952,6 +4189,13 @@ def _ts_split_side(tl):
     parts = rec["parts_ms_per_token"]
     s = summ["kinds"]["mix"]["n"] * rec["rows_per_round"]["mix"] / rec["decode_rows_summed"]
     cd, cm = summ["carried"]["decode-only"], summ["carried"]["mix"]
+    if model == "max":
+        return {"s": s, "lm": (parts["mix"] + parts.get("prefill-only", 0.0)) * k / s,
+                "ld": parts["decode-only"] * k / (1 - s), "k": k, "p": rec["predicted_pooled_ms_per_token"],
+                "fd": summ["fits"]["decode_by_max_rows"], "fm": summ["fits"]["extend_by_max_tokens"],
+                "xr": cd.get("decode_rows_max_row_weighted") or cd["decode_rows_max_rank"]["mean"],
+                "xt": cm.get("prompt_tokens_max_row_weighted") or cm["prompt_tokens_max_rank"]["mean"],
+                "xw": bool(cd.get("decode_rows_max_row_weighted") and cm.get("prompt_tokens_max_row_weighted"))}
     return {"s": s, "lm": (parts["mix"] + parts.get("prefill-only", 0.0)) * k / s,
             "ld": parts["decode-only"] * k / (1 - s), "k": k, "p": rec["predicted_pooled_ms_per_token"],
             "fd": summ["fits"]["decode_by_sum_rows"], "fm": summ["fits"]["extend_by_sum_tokens"],
@@ -3960,16 +4204,19 @@ def _ts_split_side(tl):
             "xw": bool(cd.get("decode_rows_sum_row_weighted") and cm.get("prompt_tokens_sum_row_weighted"))}
 
 
-def step_split(tl, vs, label="ref"):
+def step_split(tl, vs, label="ref", model="sum"):
     """A TokenSpeed --timeline result against a vllm-steps --dp-steps result, or against another TokenSpeed run's
-    itl-budget --timeline --out-json (its "timeline"; two builds or settings of one engine), by STEP_SPLIT_RULE."""
+    itl-budget --timeline --out-json (its "timeline"; two builds or settings of one engine), by STEP_SPLIT_RULE; model
+    "sum" (the fits on summed decode rows and prompt tokens) or "max" (on the largest rank's: STEP_SPLIT_MAX_RULE)."""
+    if model not in ("sum", "max"):
+        raise ValueError(f"step_split: model {model!r} is not sum or max")
     rec, summ = tl["reconciliation"], tl["summary"]
-    this = _ts_split_side(tl)
+    this = _ts_split_side(tl, model)
     k0, s0, lm0, ld0, p0 = this["k"], this["s"], this["lm"], this["ld"], this["p"]
     f0, g0, xr0, xt0 = this["fd"], this["fm"], this["xr"], this["xt"]
     ts_ref = isinstance(vs.get("timeline"), dict) and "reconciliation" in vs["timeline"]
     if ts_ref:
-        ref = _ts_split_side(vs["timeline"])
+        ref = _ts_split_side(vs["timeline"], model)
         k1, s1, lm1, ld1, p1 = ref["k"], ref["s"], ref["lm"], ref["ld"], ref["p"]
         f1, g1, xr1, xt1 = ref["fd"], ref["fm"], ref["xr"], ref["xt"]
         weighting = "TokenSpeed passes by their own kind (another itl-budget --timeline result)"
@@ -3988,13 +4235,21 @@ def step_split(tl, vs, label="ref"):
         k1 = pw["per_token"]["acceptance"]
         s1, lm1, ld1 = pw["prompt"]["row_share"], pw["prompt"]["ms"], pw["decode_only"]["ms"]
         p1 = pw["per_token"]["ms_per_token"]
-        f1, g1 = dp["fits"]["decode_by_sum_rows"], dp["fits"]["prompt_by_sum_tokens"]
-        # x: the decode-row-weighted mean work (_row_weighted_work), at which a linear fit gives the row-weighted
-        # length; the plain mean where a record predates it
+        # x: the decode-row-weighted mean work (_row_weighted_work, _row_weighted_max), at which a linear fit gives
+        # the row-weighted length; the plain mean where a record predates it
         kd_, kp_ = dp["kinds"]["decode_only"], dp["kinds"]["prompt"]
-        xr1 = kd_.get("sum_decode_rows_row_weighted") or kd_["sum_decode_rows"]["mean"]
-        xt1 = kp_.get("sum_prompt_tokens_row_weighted") or kp_["sum_prompt_tokens"]["mean"]
-        xw = this["xw"] and bool(kd_.get("sum_decode_rows_row_weighted") and kp_.get("sum_prompt_tokens_row_weighted"))
+        if model == "max":
+            f1, g1 = dp["fits"]["decode_by_max_rows"], dp["fits"]["prompt_by_max_tokens"]
+            xr1 = kd_.get("max_decode_rows_row_weighted") or kd_["max_decode_rows"]["mean"]
+            xt1 = kp_.get("max_prompt_tokens_row_weighted") or kp_["max_prompt_tokens"]["mean"]
+            xw = this["xw"] and bool(kd_.get("max_decode_rows_row_weighted")
+                                     and kp_.get("max_prompt_tokens_row_weighted"))
+        else:
+            f1, g1 = dp["fits"]["decode_by_sum_rows"], dp["fits"]["prompt_by_sum_tokens"]
+            xr1 = kd_.get("sum_decode_rows_row_weighted") or kd_["sum_decode_rows"]["mean"]
+            xt1 = kp_.get("sum_prompt_tokens_row_weighted") or kp_["sum_prompt_tokens"]["mean"]
+            xw = this["xw"] and bool(kd_.get("sum_decode_rows_row_weighted")
+                                     and kp_.get("sum_prompt_tokens_row_weighted"))
     P = lambda s, lm, ld, k: (s * lm + (1 - s) * ld) / k  # noqa: E731
     terms = []
     cur = [s0, lm0, ld0, k0]
@@ -4036,7 +4291,10 @@ def step_split(tl, vs, label="ref"):
         cadence.update(ref_prompt_dp_steps_per_s=kp["per_s"],
                        ref_dp_steps_between_prompt=(kd["steps"] + kp["steps"]) / kp["steps"] if kp["steps"] else None,
                        ref_engine_prompt_spacing_steps_mean=sum(spacing) / len(spacing) if spacing else None)
-    return {"rule": STEP_SPLIT_RULE, "ref": label, "ref_engine": "tokenspeed" if ts_ref else "vllm",
+    return {"rule": STEP_SPLIT_RULE if model == "sum" else STEP_SPLIT_RULE + " " + STEP_SPLIT_MAX_RULE, "model": model,
+            "fits_r2": {"this_decode": f0.get("r2"), "this_mix": g0.get("r2"), "ref_decode": f1.get("r2"),
+                        "ref_mix": g1.get("r2")},
+            "ref": label, "ref_engine": "tokenspeed" if ts_ref else "vllm",
             "this_rebuilt_ms": p0, "ref_rebuilt_ms": p1,
             "difference_ms": p0 - p1, "identity_check_ms": [P(s0, lm0, ld0, k0), P(s1, lm1, ld1, k1)],
             "terms": terms, "x": "row-weighted" if xw else "mean (a record without the row-weighted work)",
@@ -4055,7 +4313,8 @@ def step_split(tl, vs, label="ref"):
 def render_step_split(ss, name=""):
     wt = ss.get("ref_weighting", "engine steps by the engine's own kind")
     what = "passes" if ss.get("ref_engine") == "tokenspeed" else "DP steps"
-    out = [f"## {name} pooled ms per output token rebuilt from passes against {ss['ref']}'s {what} ({wt}): "
+    out = [f"## {name} pooled ms per output token rebuilt from passes against {ss['ref']}'s {what} ({wt}; fits on "
+           f"{'the largest rank' if ss.get('model') == 'max' else 'summed'} work): "
            f"{ss['this_rebuilt_ms']:.3f} - {ss['ref_rebuilt_ms']:.3f} = {ss['difference_ms']:.3f} (identity "
            f"{ss['identity_check_ms'][0]:.3f} / {ss['identity_check_ms'][1]:.3f})", "",
            "| term (in substitution order) | this | ref | ms per token | at equal work | work carried | rest |",
@@ -4230,6 +4489,15 @@ def _row_weighted_work(pairs):
     w = sum(r for _, r in pairs)
     return {"prompt_tokens_sum_row_weighted": sum(t * r for t, r in pairs) / w if w else None,
             "decode_rows_sum_row_weighted": sum(r * r for _, r in pairs) / w if w else None}
+
+
+def _row_weighted_max(triples):
+    """The largest rank's work as the decoding requests see it (STEP_SPLIT_RULE's x for --step-split-model max): from
+    (largest rank's prompt tokens, largest rank's decode rows, summed decode rows R) per pass, the R-weighted means
+    sum(Tmax x R) / sum(R) and sum(Rmax x R) / sum(R)."""
+    w = sum(r for _, _, r in triples)
+    return {"prompt_tokens_max_row_weighted": sum(t * r for t, _, r in triples) / w if w else None,
+            "decode_rows_max_row_weighted": sum(m * r for _, m, r in triples) / w if w else None}
 
 
 CARRIED_VIEW_RULE = (
@@ -4681,9 +4949,12 @@ def carried_compare_main(argv):
 
 
 def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s=0.02, lag=ROUND_LAG,
-                  host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None, carried=False, hold=None):
+                  host_factor=2.0, stall_ms=1000.0, fit_max_ms=3000.0, records=None, carried=False, hold=None,
+                  decode_fit_max_ms=None):
     """The passes of [start, end) per kind and per attention-DP rank (PASS_TIMELINE_RULE); records:
-    aiperf_chunk_records for the measured side of the reconciliation; hold: carried_view's hold (hold_replay)."""
+    aiperf_chunk_records for the measured side of the reconciliation; hold: carried_view's hold (hold_replay);
+    decode_fit_max_ms: the round-level decode-only fits' own bound (default fit_max_ms), e.g. below the host gaps."""
+    dfit_max = fit_max_ms if decode_fit_max_ms is None else decode_fit_max_ms
     import bisect
     rounds = dp_rounds(events, peer_tol_s, lag)
     sel = [i for i, r in enumerate(rounds) if start <= r["ts"] < end and r["ms"] is not None]
@@ -4729,7 +5000,11 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
                                                                 if info[i]["kind"] == k]),
                               **_row_weighted_work([(float(sum(info[i]["toks"].values())),
                                                      float(sum(info[i]["rows"].values()))) for i in sel
-                                                    if info[i]["kind"] == k])} for k in kinds}}
+                                                    if info[i]["kind"] == k]),
+                              **_row_weighted_max([(float(max(info[i]["toks"].values())),
+                                                    float(max(info[i]["rows"].values())),
+                                                    float(sum(info[i]["rows"].values()))) for i in sel
+                                                   if info[i]["kind"] == k])} for k in kinds}}
     ext_pos = [p for p, i in enumerate(sel) if info[i]["kind"] != "decode-only"]
     runs = [float(b - a - 1) for a, b in zip(ext_pos, ext_pos[1:])]
     secs = [info[sel[b]]["t0"] - info[sel[a]]["t0"] for a, b in zip(ext_pos, ext_pos[1:])]
@@ -4739,7 +5014,7 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
                          "seconds_between": _stats99(secs)}
     # round-level fits
     ext_fit = [i for i in sel if info[i]["kind"] != "decode-only" and info[i]["ms"] < fit_max_ms]
-    dec_fit = [i for i in sel if info[i]["kind"] == "decode-only" and info[i]["ms"] < fit_max_ms]
+    dec_fit = [i for i in sel if info[i]["kind"] == "decode-only" and info[i]["ms"] < dfit_max]
     fits = {"extend_by_max_tokens": _fit_resid([max(info[i]["toks"].values()) for i in ext_fit],
                                                [info[i]["ms"] for i in ext_fit]),
             "extend_by_sum_tokens": _fit_resid([sum(info[i]["toks"].values()) for i in ext_fit],
@@ -4749,6 +5024,7 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
             "decode_by_sum_rows": _fit_resid([sum(info[i]["rows"].values()) for i in dec_fit],
                                              [info[i]["ms"] for i in dec_fit])}
     window["fits"] = fits
+    window["decode_fit_max_ms"] = dfit_max
     if carried:
         window["carried_view"] = carried_view(
             [{"kind": "decode-only" if info[i]["kind"] == "decode-only" else "extend", "ms": info[i]["ms"],
@@ -6336,9 +6612,12 @@ def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda 
     return out
 
 
-def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False):
+def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False,
+                  decode_fit_max_ms=None):
     """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
-    for, the fits with residuals, and per engine the records without a decode row and the small records."""
+    for, the fits with residuals, and per engine the records without a decode row and the small records;
+    decode_fit_max_ms: the DP decode-only fits' own bound (default fit_max_ms)."""
+    dfit_max = fit_max_ms if decode_fit_max_ms is None else decode_fit_max_ms
     seconds = end - start
     by_dp = collections.defaultdict(list)
     for st in steps:
@@ -6396,13 +6675,17 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
             "engines_dummy": dict(sorted(collections.Counter(r["dummy_engines"] for r in ks).items())),
             "last_to_start": cnt("last_start"), "last_to_end": cnt("last_end_dp"), "longest": cnt("longest"),
             **{k.replace("prompt_tokens_sum", "sum_prompt_tokens").replace("decode_rows_sum", "sum_decode_rows"): v
-               for k, v in _row_weighted_work([(float(r["sum_ctx"]), float(r["sum_rows"])) for r in ks]).items()}}
-    fit = lambda rs, xf, yf: _fit_resid([r[xf] for r in rs if r[yf] < fit_max_ms],  # noqa: E731
-                                        [r[yf] for r in rs if r[yf] < fit_max_ms])
+               for k, v in _row_weighted_work([(float(r["sum_ctx"]), float(r["sum_rows"])) for r in ks]).items()},
+            **{k.replace("prompt_tokens_max", "max_prompt_tokens").replace("decode_rows_max", "max_decode_rows"): v
+               for k, v in _row_weighted_max([(float(r["max_ctx"]), float(r["max_rows"]), float(r["sum_rows"]))
+                                              for r in ks]).items()}}
+    fit = lambda rs, xf, yf, mx=fit_max_ms: _fit_resid([r[xf] for r in rs if r[yf] < mx],  # noqa: E731
+                                                       [r[yf] for r in rs if r[yf] < mx])
     pr = [r for r in rows if r["kind"] == "prompt"]
     de = [r for r in rows if r["kind"] == "decode_only"]
     fits = {"prompt_by_sum_tokens": fit(pr, "sum_ctx", "mean_ms"), "prompt_by_max_tokens": fit(pr, "max_ctx", "mean_ms"),
-            "decode_by_sum_rows": fit(de, "sum_rows", "mean_ms"), "decode_by_max_rows": fit(de, "max_rows", "mean_ms")}
+            "decode_by_sum_rows": fit(de, "sum_rows", "mean_ms", dfit_max),
+            "decode_by_max_rows": fit(de, "max_rows", "mean_ms", dfit_max)}
     engines = {}
     for d in dps:
         own = by_dp[d]
@@ -6430,7 +6713,7 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
                         acceptance=acceptance)
     dpw["rule"] = VLLM_DP_ROW_WEIGHTED_RULE
     out = {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
-           "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
+           "decode_fit_max_ms": dfit_max, "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
            "row_weighted_pooled": pooled, "row_weighted_dp_steps": dpw, "rule": VLLM_DP_STEPS_RULE}
     if carried:
         out["carried_view"] = carried_view(
@@ -6652,6 +6935,9 @@ def vllm_steps_main(argv):
                          "small records (VLLM_DP_STEPS_RULE)")
     ap.add_argument("--fit-max-ms", type=float, default=1000.0, metavar="MS",
                     help="--dp-steps: steps this long or longer are left out of every fit (default 1000)")
+    ap.add_argument("--decode-fit-max-ms", type=float, metavar="MS",
+                    help="--dp-steps: the decode-only fits' own bound in place of --fit-max-ms (e.g. 60, as "
+                         "itl-budget --decode-fit-max-ms leaves TokenSpeed's host-gap passes out)")
     ap.add_argument("--small-tokens", type=int, default=64, metavar="N",
                     help="--dp-steps: a small record schedules at most N tokens (default 64)")
     ap.add_argument("--short-ms", type=float, default=20.0, metavar="MS",
@@ -6701,7 +6987,7 @@ def vllm_steps_main(argv):
     text = None
     if a.dp_steps:
         res["dp_steps"] = vllm_dp_steps(steps, start, end, a.fit_max_ms, a.small_tokens, a.short_ms, a.acceptance,
-                                        carried=a.carried_view)
+                                        carried=a.carried_view, decode_fit_max_ms=a.decode_fit_max_ms)
         text = render_vllm_steps(res, a.name) + "\n" + render_vllm_dp_steps(res["dp_steps"])
         if a.carried_view:
             text += "\n\n" + render_carried_view(res["dp_steps"]["carried_view"], a.name)
