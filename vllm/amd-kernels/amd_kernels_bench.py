@@ -241,27 +241,42 @@ def served_rows(requests: int, rows_per_request: int, live_rows=None, launched_r
     return live, launched
 
 
-def mla_layout(requests: int, rows_per_request: int, context: int, ratio: int, window: int, topk: int,
+def mla_layout(requests: int, rows_per_request: int, context, ratio: int, window: int, topk: int,
                block: int, live_rows=None, launched_rows=None) -> dict:
     """Every size of the sparse-mla call: rows (launched; live), ring and history rows per request, cache pages,
     the window and selected rows per decode row of a request and in total over the live rows, and the bytes of q
-    and the two E4M3 caches. Ratio 0: no extra list (SWA-only)."""
-    if min(requests, rows_per_request, window, topk, block) < 1 or ratio < 0 or context < rows_per_request:
+    and the two E4M3 caches. Ratio 0: no extra list (SWA-only). ``context`` one count for every request, or a list
+    of one a request (--contexts-list: "contexts" is added, and "history_rows", "window_rows_per_row" and
+    "selected_rows_per_row" hold one entry a request, each a list for the per-row ones)."""
+    per = list(context) if isinstance(context, (list, tuple)) else None
+    ctxs = per if per is not None else [context]
+    if per is not None and len(per) != requests:
+        raise ValueError("--contexts-list needs one context a request")
+    if min(requests, rows_per_request, window, topk, block) < 1 or ratio < 0 or min(ctxs) < rows_per_request:
         raise ValueError("requests, rows per request, window, topk and block must be >= 1, ratio >= 0, "
                          "context >= rows per request")
     live, launched = served_rows(requests, rows_per_request, live_rows, launched_rows)
-    pos = row_positions(context, rows_per_request)
     ring = ring_rows(window, rows_per_request, block)
-    hist = history_rows(context, ratio, block) if ratio else 0
-    swa = [min(p + 1, window) for p in pos]
-    sel = [min((p + 1) // ratio, topk) for p in pos] if ratio else [0] * rows_per_request
-    per_row = [i % rows_per_request for i in range(live)]
-    return {"rows": launched, "live_rows": live, "ring_rows": ring, "history_rows": hist,
-            "main_cache_pages": requests * ring // block, "extra_cache_pages": requests * hist // block,
-            "window_rows_per_row": swa, "selected_rows_per_row": sel,
-            "main_indices": sum(swa[i] for i in per_row), "extra_indices": sum(sel[i] for i in per_row),
-            "q_bytes": launched * HEADS * HEAD_DIM, "main_cache_bytes": requests * ring * HEAD_DIM,
-            "extra_cache_bytes": requests * hist * HEAD_DIM}
+    hists, swas, sels = [], [], []
+    for c in ctxs:
+        pos = row_positions(c, rows_per_request)
+        hists.append(history_rows(c, ratio, block) if ratio else 0)
+        swas.append([min(p + 1, window) for p in pos])
+        sels.append([min((p + 1) // ratio, topk) for p in pos] if ratio else [0] * rows_per_request)
+    if per is None:  # one context: every request alike
+        hists, swas, sels = hists * requests, swas * requests, sels * requests
+    row_of = [(i // rows_per_request, i % rows_per_request) for i in range(live)]
+    out = {"rows": launched, "live_rows": live, "ring_rows": ring,
+           "history_rows": hists if per is not None else hists[0],
+           "main_cache_pages": requests * ring // block, "extra_cache_pages": sum(hists) // block,
+           "window_rows_per_row": swas if per is not None else swas[0],
+           "selected_rows_per_row": sels if per is not None else sels[0],
+           "main_indices": sum(swas[r][q] for r, q in row_of), "extra_indices": sum(sels[r][q] for r, q in row_of),
+           "q_bytes": launched * HEADS * HEAD_DIM, "main_cache_bytes": requests * ring * HEAD_DIM,
+           "extra_cache_bytes": sum(hists) * HEAD_DIM}
+    if per is not None:
+        out["contexts"] = per
+    return out
 
 
 def prefill_requests(text: str) -> list[tuple[int, int]]:
@@ -614,7 +629,10 @@ def parse_args(argv=None):
     m = sub.add_parser("sparse-mla", help="amd_kernels.attention.sparse_mla_decode")
     m.add_argument("--requests", type=int, default=83)
     m.add_argument("--rows-per-request", type=int, default=6, help="decode rows a request feeds (1 + DSpark 5)")
-    m.add_argument("--context", type=int, default=196608)
+    ctx = m.add_mutually_exclusive_group()
+    ctx.add_argument("--context", type=int, default=196608, help="every request's context (tokens)")
+    ctx.add_argument("--contexts-list", type=entries_list,
+                     help="each request's context: a comma list or a JSON list file (sets --requests)")
     m.add_argument("--ratio", type=int, default=2, help="compression ratio of the selected field (0: SWA-only)")
     m.add_argument("--window", type=int, default=128)
     m.add_argument("--topk", type=int, default=512)
@@ -732,8 +750,11 @@ def parse_args(argv=None):
         return a
     try:
         if a.kernel == "sparse-mla":
-            a.layout = mla_layout(a.requests, a.rows_per_request, a.context, a.ratio, a.window, a.topk, a.block,
-                                  a.live_rows, a.launched_rows)
+            if a.contexts_list is not None:
+                a.requests, a.context = len(a.contexts_list), None
+            a.layout = mla_layout(a.requests, a.rows_per_request,
+                                  a.context if a.contexts_list is None else a.contexts_list, a.ratio, a.window,
+                                  a.topk, a.block, a.live_rows, a.launched_rows)
         elif a.kernel == "sparse-mla-prefill":
             a.layout = mla_prefill_layout(a.requests, a.ratio, a.window, a.topk, a.block, a.selection)
             need = (a.layout["main_cache_bytes"] + a.layout["extra_cache_bytes"]) / 2**30
@@ -795,7 +816,9 @@ def case_name(a) -> str:
         shared = "-shared" if a.selection == "shared" else ""
         qbf16 = "-qbf16" if a.q_dtype == "bf16" else ""
         return f"p{a.ratio}-t{a.layout['tokens']}-n{a.layout['requests']}{shared}{qbf16}"
-    return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}"
+    ctx = a.layout.get("contexts")
+    mean = f"-cmean{sum(ctx) // len(ctx)}" if ctx else ""
+    return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}{mean}"
 
 
 DENSE_ENTRY_NAMES = {
@@ -811,6 +834,9 @@ ROUTER_PART_NAMES = {
     "remap": "vllm akr_eplb LayerPerm.remap (_remap_kernel, 32 redundant experts)"}
 DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "starts", "parts", "cases", "rows_list", "timings",
                  "paths")
+# options added after a subcommand's results were first recorded: left out of the result while unset (None or
+# False), so every earlier command's JSON keeps its keys
+DESCRIBE_SKIP_UNSET = ("contexts_list",)
 
 
 def describe(a) -> dict:
@@ -827,7 +853,8 @@ def describe(a) -> dict:
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
              "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
              else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode})")
-    args = {k: v for k, v in vars(a).items() if k not in DESCRIBE_SKIP}
+    args = {k: v for k, v in vars(a).items()
+            if k not in DESCRIBE_SKIP and not (k in DESCRIBE_SKIP_UNSET and v in (None, False))}
     if a.kernel == "sparse-mla-prefill":
         args["requests"] = ",".join(f"{p}:{t}" for p, t in a.requests)
     if a.kernel != "indexer":
@@ -899,7 +926,9 @@ def sparse_mla_call(a, torch, dev):
         return torch.cat((x, x.new_full((T - x.shape[0], *x.shape[1:]), fill)))
 
     req = fit(torch.arange(R, device=dev).repeat_interleave(Q), 0)
-    pos = fit((a.context - Q + torch.arange(Q, device=dev)).repeat(R), 0)
+    ctxs = L.get("contexts") or [a.context] * R   # --contexts-list: one context a request
+    ctx = torch.tensor(ctxs, dtype=torch.int64, device=dev)
+    pos = fit(ctx.repeat_interleave(Q) - Q + torch.arange(Q, device=dev).repeat(R), 0)
     is_live = torch.arange(T, device=dev) < live
 
     def fp8(shape):
@@ -912,6 +941,8 @@ def sparse_mla_call(a, torch, dev):
         return out
 
     ring, hist = L["ring_rows"], L["history_rows"]
+    hists = hist if isinstance(hist, list) else [hist] * R
+    hist_base = torch.tensor([sum(hists[:r]) for r in range(R)], dtype=torch.int64, device=dev)  # request r's rows
     main_cache = fp8((L["main_cache_pages"], a.block, HEAD_DIM))
     swa_len = (pos + 1).clamp_max(a.window) * is_live
     col = torch.arange(a.window, device=dev)
@@ -928,7 +959,7 @@ def sparse_mla_call(a, torch, dev):
         sc = torch.arange(a.topk, dtype=torch.int64, device=dev)
         rows = sc[None, :] * visible[:, None] // lens.clamp_min(1)[:, None]  # spread_rows, every row at once
         keep = sc[None, :] < lens[:, None]
-        extra_indices = (rows + (req * hist)[:, None])[keep].to(torch.int32).contiguous()
+        extra_indices = (rows + hist_base[req][:, None])[keep].to(torch.int32).contiguous()
         extra_indptr = torch.zeros(T + 1, dtype=torch.int32, device=dev)
         extra_indptr[1:] = torch.cumsum(lens, 0).to(torch.int32)
     assert main_indices.numel() == L["main_indices"]
@@ -936,7 +967,7 @@ def sparse_mla_call(a, torch, dev):
     q = fp8((T, HEADS, HEAD_DIM))
     sink = torch.randn(HEADS, device=dev, generator=g, dtype=torch.float32)
     one = torch.ones(1, device=dev, dtype=torch.float32)
-    cos_sin = torch.randn((a.context, 64), device=dev, generator=g, dtype=torch.float32)
+    cos_sin = torch.randn((max(ctxs), 64), device=dev, generator=g, dtype=torch.float32)
     out_codes = torch.empty((T, HEADS * HEAD_DIM), dtype=torch.uint8, device=dev)
     out_scales = torch.empty((T, HEADS * HEAD_DIM // 32), dtype=torch.uint8, device=dev)
     args = (q, main_cache, main_indptr, main_indices, extra_cache, extra_indptr, extra_indices, sink,
