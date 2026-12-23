@@ -283,6 +283,30 @@ def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
         assert r.returncode == 2 and "is not LO-HI" in r.stderr, bad
 
 
+NETNS_TEST = """
+import socket, subprocess, sys
+BIND = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 14998)); print(s.getsockname()[1])"
+def test_a_private_namespace_binds_no_host_port():
+    r = subprocess.run(["unshare", "-rn", sys.executable, "-c", BIND], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    t = socket.socket(); t.bind(("127.0.0.1", 0)); assert 14000 <= t.getsockname()[1] <= 14099; t.close()
+"""
+
+
+def test_binds_in_another_network_namespace_are_not_logged(tmp_path):
+    """r1-tk-promote: AtomDep8StartTest's stand-ins bind 26051, 40871 and 40872 inside `unshare -rn`, which the shim
+    logged as host binds; a process in another network namespace is left alone, the test's own binds still shimmed."""
+    if subprocess.run(["unshare", "-rn", "true"], capture_output=True).returncode != 0:
+        pytest.skip("no unprivileged network namespace (unshare -rn)")
+    t, out = tmp_path / "tree", tmp_path / "out"
+    (t / "numerics").mkdir(parents=True)
+    (t / "numerics" / "test_netns.py").write_text(NETNS_TEST)
+    r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
+                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+    assert r.stdout.splitlines()[0].startswith("numerics/test_netns.py: 1 passed"), r.stdout
+    assert "14998" not in ((out / "port-binds.log").read_text() if (out / "port-binds.log").exists() else "")
+
+
 def test_a_given_amd_tracking_tree_is_kept(tmp_path):
     """AMD_TRACKING_TREE defaults to AMD_TRACKING_ROOT; one the caller set is passed on unchanged."""
     t, out = tmp_path / "tree", tmp_path / "out"

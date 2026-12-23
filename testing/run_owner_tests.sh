@@ -32,7 +32,9 @@
 # portshim/sitecustomize.py (first on PYTHONPATH), so a bind to port 0 takes a free port of LO-HI instead of the
 # kernel's ephemeral range, and a bind to a fixed port outside it is appended to OUTDIR/port-binds.log (pid,
 # address): a campaign's port block holds for every owner-test run (dsv41-mi355-dep8-feature-ablation r2-tk-fix3,
-# where unshare -n was not permitted). Exit 2 on a range that is not LO-HI, 1 <= LO <= HI <= 65535.
+# where unshare -n was not permitted). A process in a network namespace other than this script's (a test's
+# `unshare -rn` job) binds no host port: the shim neither moves nor logs its binds. Exit 2 on a range that is not
+# LO-HI, 1 <= LO <= HI <= 65535.
 # Exit 0 once every file ran (a failing file is a line, not the exit status); 2 on a usage error.
 set -euo pipefail
 [[ $# -ge 2 ]] || { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2; }
@@ -103,6 +105,8 @@ export PATH="$OUT/stub-bin:$PATH" PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
 if [[ -n ${OWNER_TESTS_PORT_RANGE:-} ]]; then
   shim=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/portshim
   export PORT_SHIM_RANGE=$OWNER_TESTS_PORT_RANGE PORT_SHIM_LOG=$OUT/port-binds.log
+  PORT_SHIM_HOST_NETNS=$(readlink /proc/self/ns/net 2>/dev/null || true)
+  export PORT_SHIM_HOST_NETNS
   export PYTHONPATH="$shim${PYTHONPATH:+:$PYTHONPATH}"
 fi
 for f in ${files[@]+"${files[@]}"}; do

@@ -5,14 +5,28 @@ run_owner_tests.sh's OWNER_TESTS_PORT_RANGE (it shadows a system sitecustomize f
 from dsv41-mi355-dep8-feature-ablation r2-tk-fix3's portshim/sitecustomize.py (SHA-256
 499c049db9fea51f472b9858e9bcbe3f8b2586a094a6e090f372cbca8541abd5), its code unchanged: the owner tests bind port 0,
 which the kernel takes from the ephemeral range, outside a campaign's port block, and the container may not unshare
-a network namespace."""
+a network namespace.
+
+PORT_SHIM_HOST_NETNS (run_owner_tests.sh sets it to its own /proc/self/ns/net): a process in another network
+namespace (a test that runs its job under `unshare -rn`, as serving/test_reference_recipes.py's AtomDep8StartTest
+does) binds nothing of the host's, so the shim leaves its binds alone and logs none of them
+(dsv41-mi355-c256-1024-vs-vllm-atom r1-tk-promote read such binds of 26051, 40871 and 40872 as host ones)."""
 import os
 import random
 import socket
 
+
+def _own_netns() -> str:
+    try:
+        return os.readlink("/proc/self/ns/net")
+    except OSError:
+        return ""
+
+
 _RANGE = os.environ.get("PORT_SHIM_RANGE", "")
 _LOG = os.environ.get("PORT_SHIM_LOG", "")
-if _RANGE:
+_HOST_NETNS = os.environ.get("PORT_SHIM_HOST_NETNS", "")
+if _RANGE and not (_HOST_NETNS and _own_netns() not in ("", _HOST_NETNS)):
     _lo, _hi = (int(x) for x in _RANGE.split("-"))
     _orig_bind = socket.socket.bind
 
