@@ -76,7 +76,7 @@ class AgentxDatasetPinTest(unittest.TestCase):
                                  (DATASET, REV, written))
                 self.assertEqual(record["snapshot"], str(repo / "snapshots" / REV))
 
-    def emit(self, tmp: Path, revision: str | None) -> str:
+    def emit(self, tmp: Path, revision: str | None, *extra: str, code: int = 0) -> str:
         config = json.loads(CONFIG.read_text())
         for client in config["clients"]:
             if client["name"] == "smoke-agentic-c256" and revision:
@@ -88,8 +88,10 @@ class AgentxDatasetPinTest(unittest.TestCase):
             [sys.executable, str(PORT), "run", "--config", str(path), "--model-path", "/m", "--tokenspeed-source",
              str(AMD), "--inferencex", str(tmp / "infx"), "--run-dir", str(tmp / "run"), "--emit-job",
              str(tmp / "job.sh"), "--server-port", "32300", "--recipe-root", str(HERE / "recipes"),
-             "--client", "smoke-agentic-c256"], env=env, text=True, capture_output=True)
-        self.assertEqual(done.returncode, 0, done.stderr)
+             "--client", "smoke-agentic-c256", *extra], env=env, text=True, capture_output=True)
+        self.assertEqual(done.returncode, code, done.stderr)
+        if code:
+            return done.stderr
         agentic = next(c for c in json.loads(done.stdout)["clients"] if c["name"] == "smoke-agentic-c256")
         self.assertEqual(agentic["dataset_revision"], revision)
         return (tmp / "job.sh").read_text()
@@ -104,6 +106,34 @@ class AgentxDatasetPinTest(unittest.TestCase):
             job = self.emit(Path(name), None)  # unchanged without one
             self.assertNotIn("infx-dataset-pin", job)
             self.assertNotIn("HF_HUB_OFFLINE", job)
+
+    def test_agentic_python_runs_the_client_in_its_venv_and_records_its_packages(self) -> None:
+        """AGENTIC_PYTHON_RULE (r1-vllm-fair: the system Python broke nine of agentx-harness 1.0.14's pins):
+        --agentic-python PY links the runner's python, agentx and hf to PY's venv and writes PY's pip freeze beside
+        the result; a venv without agentx or hf is refused at emission; without the option the job is as before."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            venv = tmp / "agentx-venv" / "bin"
+            venv.mkdir(parents=True)
+            for tool in ("python", "agentx", "hf"):
+                (venv / tool).write_text("#!/bin/sh\n")
+                (venv / tool).chmod(0o755)
+            job = self.emit(tmp, None, "--agentic-python", str(venv / "python"))
+            runtime = tmp / "run"
+            self.assertIn(f"ln -sfn {venv / 'python'} ", job)
+            self.assertIn(f"ln -sfn {venv / 'agentx'} ", job)
+            self.assertIn(f"ln -sfn {venv / 'hf'} ", job)
+            self.assertIn(f"{venv / 'python'} -m pip freeze --all > ", job)
+            self.assertIn("smoke-agentic-c256.client-freeze.txt", job)
+            self.assertNotIn("command -v agentx", job)
+            self.assertTrue(str(runtime) in job)
+            (venv / "hf").unlink()
+            err = self.emit(tmp, None, "--agentic-python", str(venv / "python"), code=1)
+            self.assertIn(f"--agentic-python {venv / 'python'}: not executable: {venv / 'hf'}", err)
+        with tempfile.TemporaryDirectory() as name:
+            job = self.emit(Path(name), None)
+            self.assertIn("command -v agentx", job)
+            self.assertNotIn("client-freeze", job)
 
     def module(self):
         """manage_server.py imported as a module (its functions called directly, no subprocess)."""

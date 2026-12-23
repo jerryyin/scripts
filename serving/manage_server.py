@@ -442,6 +442,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="InferenceX checkout (its inferencex-e2e/infx runs the infx-agentic clients)",
     )
     config.add_argument(
+        "--agentic-python",
+        type=Path,
+        help="the python of a venv holding agentx-harness with its own pinned dependencies (as InferenceX's "
+        "infx/bench/agentic/venv.py builds it, e.g. `uv venv --python 3.11` and `uv pip install -r "
+        "infx/bench/agentic/requirements.txt`), its agentx and hf beside it: the infx-agentic clients run there, "
+        "and each writes the venv's `pip freeze` to <client>.client-freeze.txt (AGENTIC_PYTHON_RULE); without it "
+        "they run in this script's python3",
+    )
+    config.add_argument(
         "--env-file", type=Path, action="append", default=[], help="file the job sources"
     )
     config.add_argument(
@@ -3668,6 +3677,19 @@ def infx_agentic_problem(client: dict) -> str | None:
     return None
 
 
+# AGENTIC_PYTHON_RULE: by default an infx-agentic client runs in the python3 that runs this script, with
+# agentx-harness installed into it, which need not hold agentx-harness's own dependency pins
+# (dsv41-mi355-c256-1024-vs-vllm-atom r1-vllm-fair: the system Python broke nine of agentx-harness 1.0.14's pins,
+# where InferenceX's published job builds a uv venv from its requirements). `run --agentic-python PY` runs the clients
+# in that venv instead: the runner, agentx and hf are PY and the agentx and hf beside it (refused at emission when
+# either is missing), and each client first writes `PY -m pip freeze` to <client>.client-freeze.txt beside its result,
+# so the record names the client's packages.
+def agentic_python_problem(python: Path) -> str | None:
+    """Why --agentic-python PY cannot run the infx-agentic clients, or None (AGENTIC_PYTHON_RULE)."""
+    missing = [str(p) for p in (python, python.parent / "agentx", python.parent / "hf") if not os.access(p, os.X_OK)]
+    return f"--agentic-python {python}: not executable: {', '.join(missing)}" if missing else None
+
+
 def infx_agentic_command(
     client: dict,
     *,
@@ -3677,8 +3699,11 @@ def infx_agentic_command(
     model_path: Path,
     gpu_count: int,
     metrics_url: str | None,
+    client_python: Path | None = None,
 ) -> tuple[str, dict[str, str]]:
     """The bash command of one infx-agentic client and the variables it sets (recorded beside the job).
+    ``client_python`` (--agentic-python): a venv's python whose agentx and hf the client runs instead
+    (AGENTIC_PYTHON_RULE).
 
     InferenceX's agentic runner bootstraps its own uv venv unless the running python is the venv's
     (infx/bench/agentic/venv.py Runtime.active). The job instead runs the client in the python3 that runs
@@ -3724,11 +3749,20 @@ def infx_agentic_command(
     q = shlex.quote
     venv_bin = runtime / "venv" / "bin"
     # agentx and hf are looked up on the job's PATH when the client starts.
-    links = f"ln -sfn {q(sys.executable)} {q(str(venv_bin / 'python'))}" + "".join(
-        f' && {{ tool=$(command -v {tool}) || {{ echo "infx-agentic: {tool} is not on PATH'
-        f' (pip install agentx-harness)" >&2; exit 4; }}; }} && ln -sfn "$tool" {q(str(venv_bin / tool))}'
-        for tool in ("agentx", "hf")
-    )
+    if client_python is None:
+        links = f"ln -sfn {q(sys.executable)} {q(str(venv_bin / 'python'))}" + "".join(
+            f' && {{ tool=$(command -v {tool}) || {{ echo "infx-agentic: {tool} is not on PATH'
+            f' (pip install agentx-harness)" >&2; exit 4; }}; }} && ln -sfn "$tool" {q(str(venv_bin / tool))}'
+            for tool in ("agentx", "hf")
+        )
+    else:
+        # AGENTIC_PYTHON_RULE: the venv's python, agentx and hf, and its packages recorded beside the result
+        links = f"ln -sfn {q(str(client_python))} {q(str(venv_bin / 'python'))}" + "".join(
+            f" && ln -sfn {q(str(client_python.parent / tool))} {q(str(venv_bin / tool))}" for tool in ("agentx", "hf")
+        ) + (
+            f" && {q(str(client_python))} -m pip freeze --all"
+            f" > {q(str(out / (client['name'] + '.client-freeze.txt')))}"
+        )
     assignments = " ".join(f"{name}={q(value)}" for name, value in sorted(env.items()))
     pin = offline = ""
     revision = client.get("dataset_revision")
@@ -4707,6 +4741,9 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             ]
         elif kind == "infx-agentic":
             inferencex = absolute(args.inferencex)
+            client_python = absolute(args.agentic_python) if args.agentic_python is not None else None
+            if client_python is not None and agentic_python_problem(client_python):
+                raise ValueError(agentic_python_problem(client_python))
             command, agentic_env = infx_agentic_command(
                 client,
                 out=out,
@@ -4715,6 +4752,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 model_path=model_path,
                 gpu_count=config["gpu_count"],
                 metrics_url=recipe_metrics_url(resolved),
+                client_python=client_python,
             )
             argv += [
                 "--measure",
