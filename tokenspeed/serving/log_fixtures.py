@@ -388,3 +388,73 @@ def write_ttft_parts_hour(d, T=1_800_000_000.0):
     (d / "aiperf" / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
     (d / "otlp-traces.jsonl").write_text("".join(spans))
     return d / "server.log", d / "aiperf", d / "otlp-traces.jsonl"
+
+
+# TokenSpeed main's live-rebalancing lines (--enable-eplb), from its format strings at
+# 2e9b2d7692e0a29f1fa0c9587dd2e4ee28d45231: tokenspeed-engine/crates/ts-control/src/eplb/mod.rs (tracing::info! at 369,
+# 430, 535, 594; the default fmt layer writes the message, then the fields) and
+# python/tokenspeed/runtime/moe/expert_location_updater.py (logger.info at 238 and 302; configure_logger's
+# "[%(asctime)s{prefix}] %(message)s" with datefmt "%Y-%m-%d %H:%M:%S": local time, no fraction, prefix " ATTN TP RANK 0").
+def eplb_window(t, forward, sampled):
+    return f"[ts] {ts(t)}  INFO ts_control::eplb: EPLB recording window closed forward={forward} sampled_forwards={sampled}\n"
+
+
+def eplb_snapshot(t, routes, layers, lo, mean, model="target"):
+    return (f"[ts] {ts(t)}  INFO ts_control::eplb: Expert rebalance {model}: snapshot of {routes} routes over {layers} "
+            f"layers; balancedness min {lo:.3f} mean {mean:.3f}\n")
+
+
+def eplb_commit(t, moved, lo, mean, model="target"):
+    return (f"[ts] {ts(t)}  INFO ts_control::eplb: Expert rebalance {model}: committed placement moves {moved} local "
+            f"slots; expected balancedness min {lo:.3f} mean {mean:.3f}\n")
+
+
+def eplb_applied(t, k):
+    return f"[ts] {ts(t)}  INFO ts_control::eplb: Expert rebalance {k} applied\n"
+
+
+def py_local(t):
+    """python logging's asctime under datefmt "%Y-%m-%d %H:%M:%S": this process's local time, whole seconds."""
+    return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def eplb_layer(t, layer, slots_in, slots_out, same, free, plan="0a1b2c3d"):
+    return (f"[{py_local(t)} ATTN TP RANK 0] Expert rebalance layer {layer}: {slots_in} slots in, {slots_out} slots "
+            f"out, {same} same-GPU, {free} free-riders (plan {plan})\n")
+
+
+def eplb_staging(t, mib, ranks):
+    return (f"[{py_local(t)} ATTN TP RANK 0] Expert rebalance: staging buffer of {mib:.1f} MiB reserved; P2P channels "
+            f"warmed over {ranks} EP ranks\n")
+
+
+def rebalance_log(t0, ranks=2, rounds=400, base_ms=50.0, running=100, rebalances=((100, 101, 120, 1000),),
+                  stalls=None, layer_lines=None, moved=None):
+    """A TokenSpeed DP log of `rounds` decode rounds a `base_ms` apart on `ranks` ranks (every round logged), with live
+    rebalances: per (window_round, snapshot_round, commit_round, forward) the window-closed, snapshot and commit copies
+    (one a rank, 1 ms into the round), one ApplyChunk round after the commit per chunk of layer_lines (the
+    'applied' copies in the last), and stalls {round: extra ms} added to those rounds' times. layer_lines: per chunk,
+    per rank, the (layer, in, out, same, free) lines; moved: the commit copies' moved slots per rank. Lines in the
+    order of the times they were written (a Python line's own stamp is whole seconds)."""
+    stalls = dict(stalls or {})
+    layer_lines = layer_lines or [[[(0, 2, 1, 1, 0), (1, 1, 2, 0, 0)], [(0, 1, 2, 0, 1)]],
+                                  [[(2, 1, 1, 0, 0)], [(3, 2, 2, 1, 0), (2, 1, 1, 0, 0)]]]
+    moved = moved or ([5, 3] + [0] * ranks)[:ranks]
+    starts, t = [], t0
+    for j in range(rounds):
+        starts.append(t)
+        t += (base_ms + stalls.get(j, 0.0)) / 1e3
+    out = [(t0 - 60, eplb_staging(t0 - 60, 1036.0, ranks)) for _ in range(ranks)]
+    for s in starts:
+        out += [(s + 0.0001 * r, batch(s + 0.0001 * r, "Decode", r, running_req=running)) for r in range(ranks)]
+    for k, (wr, sr, cr, forward) in enumerate(rebalances, 1):
+        out += [(starts[wr] + 0.001, eplb_window(starts[wr] + 0.001, forward, forward)) for _ in range(ranks)]
+        out += [(starts[sr] + 0.001, eplb_snapshot(starts[sr] + 0.001, 123456, 4, 0.64, 0.81)) for _ in range(ranks)]
+        out += [(starts[cr] + 0.001, eplb_commit(starts[cr] + 0.001, moved[r], 0.95, 0.99)) for r in range(ranks)]
+        for c, per_rank in enumerate(layer_lines):
+            for lines in per_rank:
+                out += [(starts[cr + 1 + c] + 0.001, eplb_layer(starts[cr + 1 + c] + 0.001, *x)) for x in lines]
+        last = starts[cr + len(layer_lines)] + 0.002
+        out += [(last, eplb_applied(last, k)) for _ in range(ranks)]
+    out.sort(key=lambda x: x[0])
+    return [line for _, line in out]
