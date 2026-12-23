@@ -683,7 +683,8 @@ def test_akr_linear_blocker_asks_each_images_signature() -> None:
     assert bench.akr_linear_blocker(new, 450, 1792, 5120, "bf16", True) is None
     assert seen == [("rows", (450, 1792, 5120, "bf16", True))]
     old = types.SimpleNamespace(mxfp8_linear_blocker=lambda *args: f"declined {args}")
-    assert bench.akr_linear_blocker(old, 2048, 1792, 5120, "bf16", False) == "declined (2048, 1792, 5120, 'bf16', False)"
+    got = bench.akr_linear_blocker(old, 2048, 1792, 5120, "bf16", False)
+    assert got == "declined (2048, 1792, 5120, 'bf16', False)"
 
 
 def test_sparse_mla_contexts_list_sizes_each_request(tmp_path) -> None:
