@@ -4745,9 +4745,11 @@ def _cov_over_mean(pairs):
     return sum((x - mx) * (y - my) for x, y in pairs) / n / my if my else None
 
 
-def carried_view(passes, span_s, edges=None, fit_max_ms=None, hold=None):
+def carried_view(passes, span_s, edges=None, fit_max_ms=None, hold=None, decode_fit_max_ms=None):
     """CARRIED_VIEW_RULE over passes: dicts with kind ('extend' or 'decode-only'), ms, t0 (s), T, Tmax, R, Rmax, n;
-    passes of fit_max_ms or longer are left out of the fits and the bins (not of the rows). hold: hold_replay's
+    passes of fit_max_ms or longer are left out of the fits and the bins (not of the rows); decode_fit_max_ms, when
+    given, bounds the decode-only balance's passes and fits instead (itl-budget / vllm-steps --decode-fit-max-ms,
+    e.g. TokenSpeed's host-gap passes left out of the balance). hold: hold_replay's
     keyword arguments (holds, floor, mix_slope_ms, acceptance, cap), or a list of such, its result (or list of
     results) under "hold_replay"."""
     edges = edges or CARRIED_EDGES
@@ -4761,9 +4763,11 @@ def carried_view(passes, span_s, edges=None, fit_max_ms=None, hold=None):
         return {"passes": len(ps), "s": ms / 1e3, "mean": r / len(ps) if ps else None,
                 "time_weighted": sum(p["ms"] * p["R"] for p in ps) / ms if ms else None,
                 "row_weighted": sum(p["R"] ** 2 for p in ps) / r if r else None}
+    dshort = short if decode_fit_max_ms is None else (lambda p: p["ms"] < decode_fit_max_ms)  # noqa: E731
     out = {"rule": CARRIED_VIEW_RULE, "span_s": span_s, "fit_max_ms": fit_max_ms,
+           "decode_fit_max_ms": decode_fit_max_ms,
            "rows": {"all": rows(passes), "decode-only": rows(dec), "extend": rows(ext)}}
-    dr = [p for p in dec if p["R"] > 0 and p["n"] and short(p)]
+    dr = [p for p in dec if p["R"] > 0 and p["n"] and dshort(p)]
     rsum = sum(p["R"] for p in dr)
     fmax = _fit_resid([p["Rmax"] for p in dr], [p["ms"] for p in dr])
     fsum = _fit_resid([p["R"] for p in dr], [p["ms"] for p in dr])
@@ -5233,7 +5237,7 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
             [{"kind": "decode-only" if info[i]["kind"] == "decode-only" else "extend", "ms": info[i]["ms"],
               "t0": info[i]["t0"], "T": sum(info[i]["toks"].values()), "Tmax": max(info[i]["toks"].values()),
               "R": sum(info[i]["rows"].values()), "Rmax": max(info[i]["rows"].values()), "n": len(info[i]["rows"])}
-             for i in sel], span, fit_max_ms=fit_max_ms, hold=hold)
+             for i in sel], span, fit_max_ms=fit_max_ms, hold=hold, decode_fit_max_ms=decode_fit_max_ms)
     # the imbalance cost estimate (by-max slopes x (max - mean))
     bt, br = fits["extend_by_max_tokens"]["b"], fits["decode_by_max_rows"]["b"]
     imb = {}
@@ -6922,7 +6926,8 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
         out["carried_view"] = carried_view(
             [{"kind": "extend" if r["kind"] == "prompt" else "decode-only", "ms": r["mean_ms"], "t0": r["first_start"],
               "T": r["sum_ctx"], "Tmax": r["max_ctx"], "R": r["sum_rows"], "Rmax": r["max_rows"], "n": r["n_engines"]}
-             for r in rows if r["kind"] in ("prompt", "decode_only")], seconds, fit_max_ms=fit_max_ms)
+             for r in rows if r["kind"] in ("prompt", "decode_only")], seconds, fit_max_ms=fit_max_ms,
+            decode_fit_max_ms=decode_fit_max_ms)
     return out
 
 

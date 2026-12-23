@@ -3015,3 +3015,16 @@ def test_closed_loop_predict_holds_or_follows_the_extend_pass() -> None:
     assert spec["d"] == -4.0 and spec["a"] == -70.0 and spec["b"] == 0.0125 and abs(spec["phi"] - 1.6) < 1e-12
     assert abs(spec["interval_s"] - 1 / 0.75) < 1e-12 and spec["resolved_from"] == ["d", "interval_s", "mix", "phi"]
     assert "| B |" in batch_log.render_closed_loop_predict(batch_log.closed_loop_predict(tl, spec), "x")
+
+
+def test_carried_view_decode_fit_bound_leaves_host_gaps_out_of_the_balance() -> None:
+    """carried_view(decode_fit_max_ms=60): a 500 ms decode-only pass (a host gap) is out of the balance's passes and
+    fits, which then are exact (10 + 0.5 x Rmax); without the bound it is in and bends the fit."""
+    passes = [{"kind": "decode-only", "ms": 10.0 + 0.5 * m, "t0": float(i), "T": 0, "Tmax": 0, "R": 4 * m, "Rmax": m + 2,
+               "n": 4} for i, m in enumerate((8, 10, 12, 14))]
+    passes = [dict(p, ms=10.0 + 0.5 * p["Rmax"]) for p in passes]
+    passes.append({"kind": "decode-only", "ms": 500.0, "t0": 9.0, "T": 0, "Tmax": 0, "R": 40, "Rmax": 12, "n": 4})
+    passes.append({"kind": "extend", "ms": 300.0, "t0": 10.0, "T": 8000, "Tmax": 4000, "R": 40, "Rmax": 12, "n": 4})
+    b = batch_log.carried_view(passes, 20.0, fit_max_ms=3000.0, decode_fit_max_ms=60.0)["balance"]
+    assert b["passes"] == 4 and abs(b["fit_by_max_rows"]["b"] - 0.5) < 1e-12 and abs(b["fit_by_max_rows"]["r2"] - 1) < 1e-12
+    assert batch_log.carried_view(passes, 20.0, fit_max_ms=3000.0)["balance"]["passes"] == 5
