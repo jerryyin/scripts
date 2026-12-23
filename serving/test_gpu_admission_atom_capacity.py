@@ -1,5 +1,5 @@
 """ATOM's KV capacity for the KV check (gpu_admission.py ATOM_CAPACITY_RULE, toolkit port addition), the kv-capacity
-table's entries for ATOM's DEP8 layout over Mooncake TCP and vLLM's ee51a202 DEP8 C=256 layout, and `rejudge --emit`
+table's entries for ATOM's DEP8 layout over Mooncake TCP and vLLM's ee51a202 DEP8 C=256, 512 and 1024 layouts, and `rejudge --emit`
 (the emit record of a run directory that does not hold its own). An ATOM log has neither TokenSpeed's Cache profile
 lines nor vLLM's, so server_capacity read no pool and every ATOM point's KV check was no-expected-value or
 capacity-unknown. The log lines are r1-ref-up's atom-c256 start's (campaign dsv41-mi355-c256-1024-vs-vllm-atom round
@@ -34,6 +34,16 @@ def budget(blocks: int, free: str = "200.22") -> str:
 
 LOG = "[atom 06:01:32] sub-pool kv: entries=895376, entry_bytes=190720, reserved=159.04GB\n" + "".join(
     budget(n) for n in (895376, 895332, 902765))
+
+
+# vLLM ee51a202 DEP8 starts' lines (r1-vllm-hours' kept points, server.stdout.log): the one 'Available KV cache memory'
+# line (DP0's), and one engine core's 'GPU KV cache size' line (all eight log the same)
+VLLM_C512 = ("(Worker_DP0_EP0 pid=1542501) INFO 12-22 14:31:11 [gpu_worker.py:906] Available KV cache memory: 162.48 GiB\n"
+             "(EngineCore_DP0 pid=1542313) INFO 12-22 14:33:56 [kv_cache_utils.py:1200] GPU KV cache size: 34,688,146 tokens, "
+             "Maximum concurrency for 1,048,576 tokens per request: 33.08x\n")
+VLLM_C1024 = ("(Worker_DP0_EP0 pid=2075325) INFO 12-22 19:11:08 [gpu_worker.py:906] Available KV cache memory: 161.58 GiB\n"
+              "(EngineCore_DP0 pid=2075149) INFO 12-22 19:13:58 [kv_cache_utils.py:1200] GPU KV cache size: 34,175,332 tokens, "
+              "Maximum concurrency for 1,048,576 tokens per request: 32.59x\n")
 
 
 def load_module(name: str, path: Path):
@@ -93,10 +103,14 @@ class AtomCapacityTest(unittest.TestCase):
             self.assertIsNone(layout("atom-dspark5-dep8.sh", RECIPE_CONC=conc, RECIPE_SYNTHETIC_ACCEPTANCE="3.51"))
             self.assertIsNone(layout("atom-dspark5-dep8.sh", RECIPE_CONC=conc, RECIPE_MOONCAKE_LOAD_POOL_MIB="4096",
                                      **atom))
-        config = json.loads((CONFIGS / "agentic-vllm-dep8-ee51a202-c256.json").read_text())
-        self.assertEqual(layout(config["recipe"], **config["recipe_env"], RECIPE_STEP_RECORD="on", RECIPE_STATE_DIR="/s"),
-                         "agentic-vllm-dep8-ee51a202-c256")
-        self.assertIsNone(layout(config["recipe"], RECIPE_CONC="512", RECIPE_SYNTHETIC_ACCEPTANCE="3.51"))
+        for conc in ("256", "512", "1024"):
+            config = json.loads((CONFIGS / f"agentic-vllm-dep8-ee51a202-c{conc}.json").read_text())
+            entry = self.table["layouts"][f"agentic-vllm-dep8-ee51a202-c{conc}"]
+            self.assertEqual((entry["recipe"], entry["recipe_env"]), (config["recipe"], config["recipe_env"]))
+            self.assertEqual(layout(config["recipe"], **config["recipe_env"], RECIPE_STEP_RECORD="on",
+                                    RECIPE_STATE_DIR="/s"), f"agentic-vllm-dep8-ee51a202-c{conc}")
+        # a concurrency the recipe has no override block for has no entry either
+        self.assertIsNone(layout("vllm-dspark5-dep8-ee51a202.sh", RECIPE_CONC="1280", RECIPE_SYNTHETIC_ACCEPTANCE="3.51"))
 
     def test_the_measured_pools_match_their_entries(self) -> None:
         for layout, cap, status in (
@@ -104,9 +118,13 @@ class AtomCapacityTest(unittest.TestCase):
             ("agentic-atom-dep8-c512-tcp", self.capacity(LOG), "match"),
             ("agentic-atom-dep8-c512-tcp", self.capacity(budget(890000)), "mismatch"),  # 158.08 GiB
             ("agentic-atom-dep8-c512-tcp", self.capacity("[atom 06:01:32] no pool line\n"), "capacity-unknown"),
-            ("agentic-vllm-dep8-ee51a202-c256", self.capacity(
-                "(Worker_DP0_EP0 pid=1) INFO 12-22 08:44:00 [gpu_worker.py:847] Available KV cache memory: 162.48 GiB\n"),
-             "match"),
+            ("agentic-vllm-dep8-ee51a202-c256", self.capacity(VLLM_C512), "match"),
+            # r1-vllm-hours' c512-h1 and c512-h2 logged C=256's pool; its c1024-h1 (max-num-seqs 160) 0.90 GiB less,
+            # beyond tolerance_gib: each concurrency's start reads its own entry
+            ("agentic-vllm-dep8-ee51a202-c512", self.capacity(VLLM_C512), "match"),
+            ("agentic-vllm-dep8-ee51a202-c1024", self.capacity(VLLM_C1024), "match"),
+            ("agentic-vllm-dep8-ee51a202-c1024", self.capacity(VLLM_C512), "mismatch"),
+            ("agentic-vllm-dep8-ee51a202-c512", self.capacity(VLLM_C1024), "mismatch"),
         ):
             with self.subTest(layout=layout, status=status):
                 expected = self.ga.kv_expected(self.table, layout, "unguarded", COMMIT)

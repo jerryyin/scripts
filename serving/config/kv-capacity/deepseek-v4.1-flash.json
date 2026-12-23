@@ -1023,7 +1023,45 @@
             "image": "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d",
             "kv_pool_gib_per_rank": 162.48,
             "kv_cache_tokens_per_rank": 34688146,
-            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-ee51a202-c256 (vLLM 0.36.0rc1.dev217+g124544149 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128): 'Available KV cache memory: 162.48 GiB' (Worker_DP0_EP0, the only rank that logs it) and 'GPU KV cache size: 34,688,146 tokens' on all 8 engine cores (EngineCore_DP0-7), one unguarded start (campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, r1-ref-up's vllm-c256-r2, with RECIPE_STEP_RECORD=on and RECIPE_STATE_DIR, both pool-neutral; load window tolerable, sampler gaps only); no second start of the layout yet, and none at C=512 or 1024, whose layouts have no entry"
+            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-ee51a202-c256 (vLLM 0.36.0rc1.dev217+g124544149 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128): 'Available KV cache memory: 162.48 GiB' (Worker_DP0_EP0, the only rank that logs it) and 'GPU KV cache size: 34,688,146 tokens' on all 8 engine cores (EngineCore_DP0-7), one unguarded start (campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, r1-ref-up's vllm-c256-r2, with RECIPE_STEP_RECORD=on and RECIPE_STATE_DIR, both pool-neutral; load window tolerable, sampler gaps only); a second start, r1-vllm-hours' kept point r1-vllm-hours-vllm-c256-h1, logged the same 162.48 GiB and 34,688,146 tokens"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-vllm-dep8-ee51a202-c512": {
+      "recipe": "vllm-dspark5-dep8-ee51a202.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "512",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "vllm",
+            "image": "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d",
+            "kv_pool_gib_per_rank": 162.48,
+            "kv_cache_tokens_per_rank": 34688146,
+            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-ee51a202-c512 (vLLM 0.36.0rc1.dev217+g124544149 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128, max-num-seqs 128 a rank as at C=256; the argv differs from C=256's only in the prefill hold's ttft weight and max wait): 'Available KV cache memory: 162.48 GiB' (Worker_DP0_EP0, the only rank that logs it, gpu_admission VLLM_CAPACITY_RULE's pool) and 'GPU KV cache size: 34,688,146 tokens' on all 8 engine cores (EngineCore_DP0-7), in both unguarded starts of the layout, r1-vllm-hours' kept points r1-vllm-hours-vllm-c512-h1 and -c512-h2 (campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, server.stdout.log, with RECIPE_STEP_RECORD=on and RECIPE_STATE_DIR, both pool-neutral; both load windows tolerable, sampler gaps only, by their point verdicts), the same as the C=256 entry; every worker's 'Free memory on device' line, identical in both starts: 'Current kv cache memory in use' 162.48 (DP0, consumed memory 85.91 GiB), 162.04 (DP1-3, 86.35), 162.11 (DP4, 86.29) and 162.17 GiB (DP5-7, 86.22), peak activation 10.79 GiB and CUDA graphs 13.71 GiB on every rank"
+          }
+        ],
+        "guarded": []
+      }
+    },
+    "agentic-vllm-dep8-ee51a202-c1024": {
+      "recipe": "vllm-dspark5-dep8-ee51a202.sh",
+      "recipe_env": {
+        "RECIPE_CONC": "1024",
+        "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"
+      },
+      "expected": {
+        "unguarded": [
+          {
+            "engine": "vllm",
+            "image": "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d",
+            "kv_pool_gib_per_rank": 161.58,
+            "kv_cache_tokens_per_rank": 34175332,
+            "source": "measured deepseek-v4.1-flash agentic-vllm-dep8-ee51a202-c1024 (vLLM 0.36.0rc1.dev217+g124544149 of that image, --gpu-memory-utilization 0.9, --kv-cache-dtype fp8_e4m3, --block-size 128, max-num-seqs 160 a rank): 'Available KV cache memory: 161.58 GiB' (Worker_DP0_EP0, the only rank that logs it, gpu_admission VLLM_CAPACITY_RULE's pool) and 'GPU KV cache size: 34,175,332 tokens' on all 8 engine cores (EngineCore_DP0-7), one unguarded start, r1-vllm-hours' kept point r1-vllm-hours-vllm-c1024-h1 (campaign dsv41-mi355-c256-1024-vs-vllm-atom round 0001, server.stdout.log, with RECIPE_STEP_RECORD=on and RECIPE_STATE_DIR, both pool-neutral; load window tolerable, sampler gaps only, by its point verdict); every worker's 'Free memory on device' line: 'Current kv cache memory in use' 161.58 (DP0, consumed memory 86.81 GiB), 161.14 (DP1-3, 87.24), 161.21 (DP4, 87.18) and 161.27 GiB (DP5-7, 87.12), peak activation 10.8 GiB and CUDA graphs 13.79 GiB on every rank: each rank's consumed memory 0.90 GiB above its C=256 and 512 value (max-num-seqs 160 against 128), so the pool is 0.90 GiB under the C=256 and 512 entries, beyond tolerance_gib, and C=1024 has its own entry; no second start of the layout yet"
           }
         ],
         "guarded": []
