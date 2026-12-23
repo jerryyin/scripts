@@ -931,3 +931,27 @@ def test_indexer_ragged_is_the_routes_call(monkeypatch) -> None:
     bench.indexer_call(c, torch, torch.device("cpu"))()
     assert [k for k, _ in seen] == ["topk", "cand"] and "ragged" not in seen[0][1]
     assert set(seen[1][1]) == {"next_n", "max_ctx", "ragged"}
+
+
+def test_sparse_mla_prefill_store_mxfp8_is_the_served_epilogue(monkeypatch) -> None:
+    """--store mxfp8: the call passes inv_rope_positions (each query's position), a [max position, 64] FP32 table and
+    out_mxfp8 (E4M3 [T, 32768], E8M0 [T, 1024]) in place of out; the case and entry say so; the default call and
+    JSON are unchanged."""
+    torch = pytest.importorskip("torch")
+    seen = []
+    _stub_module(monkeypatch, "aiter.ops.triton.attention.sparse_mla",
+                 sparse_mla_fwd=lambda *args, **kw: seen.append(kw))
+    a = bench.parse_args(["sparse-mla-prefill", "--requests", "100:3,7:2", "--store", "mxfp8", "--pool-gib", "0.01"])
+    assert bench.case_name(a) == "p2-t5-n2-mxfp8" and bench.describe(a)["store"] == "mxfp8"
+    assert bench.describe(a)["kernel"].endswith("(fp8 dots, inverse RoPE + MXFP8 store)")
+    bench.sparse_mla_prefill_call(a, torch, torch.device("cpu"))()
+    kw = seen[-1]
+    assert kw["out"] is None and kw["inv_rope_positions"].tolist() == [100, 101, 102, 7, 8]
+    assert kw["inv_rope_cos_sin_cache"].shape == (103, 64) and kw["inv_rope_cos_sin_cache"].dtype == torch.float32
+    codes, scales = kw["out_mxfp8"]
+    assert codes.shape == (5, 32768) and codes.dtype == torch.float8_e4m3fn and scales.shape == (5, 1024)
+    b = bench.parse_args(["sparse-mla-prefill", "--requests", "100:3", "--pool-gib", "0.01"])
+    bench.sparse_mla_prefill_call(b, torch, torch.device("cpu"))()
+    assert seen[-1]["out"].shape == (3, 64, 512) and "out_mxfp8" not in seen[-1]
+    d = bench.describe(b)
+    assert "store" not in d and d["case"] == "p2-t3-n1" and d["kernel"].endswith("(fp8 dots)")

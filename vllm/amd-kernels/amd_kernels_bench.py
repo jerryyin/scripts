@@ -761,6 +761,10 @@ def parse_args(argv=None):
                     help="spread: each query over its own visible history; shared: its chunk's first query's rows")
     pf.add_argument("--q-dtype", choices=("fp8", "bf16"), default="fp8",
                     help="fp8: vLLM's per-tensor E4M3 q; bf16: quantized in the kernel's prologue (diagnostic)")
+    pf.add_argument("--store", choices=("bf16", "mxfp8"),
+                    help="bf16 (default): a BF16 output; mxfp8: the store image fa6a0f2b serves on gfx950, inverse "
+                         "RoPE and MXFP8 codes and scales for wo_a (_alloc_attn_out, _plain_fp8_sparse_mla's "
+                         "inv_rope_positions and out_mxfp8)")
     pf.add_argument("--pool-gib", type=float, default=2.5,
                     help="the one allocation holding both caches (>= 2 GiB: 64-bit addressing, as served)")
     common(pf, 7201)
@@ -982,7 +986,8 @@ def case_name(a) -> str:
     if a.kernel == "sparse-mla-prefill":
         shared = "-shared" if a.selection == "shared" else ""
         qbf16 = "-qbf16" if a.q_dtype == "bf16" else ""
-        return f"p{a.ratio}-t{a.layout['tokens']}-n{a.layout['requests']}{shared}{qbf16}"
+        mxfp8 = "-mxfp8" if a.store == "mxfp8" else ""
+        return f"p{a.ratio}-t{a.layout['tokens']}-n{a.layout['requests']}{shared}{qbf16}{mxfp8}"
     ctx = a.layout.get("contexts")
     mean = f"-cmean{sum(ctx) // len(ctx)}" if ctx else ""
     return f"r{a.ratio}-l{a.layout['live_rows']}-q{a.layout['rows']}{mean}"
@@ -1003,7 +1008,7 @@ DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "sta
                  "paths")
 # options added after a subcommand's results were first recorded: left out of the result while unset (None or
 # False), so every earlier command's JSON keeps its keys
-DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather", "ragged")
+DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather", "ragged", "store")
 
 
 def describe(a) -> dict:
@@ -1020,7 +1025,8 @@ def describe(a) -> dict:
              f"aiter paged_mxfp4_mqa_logits (candidate gather) + vLLM _compact_topk ({a.part})"
              if a.kernel == "prefill-indexer" and a.consumer else
              f"aiter paged_mxfp4_mqa_logits + top_k_per_row_decode ({a.part})" if a.kernel == "prefill-indexer" else
-             "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots)" if a.kernel == "sparse-mla-prefill"
+             "aiter.ops.triton.attention.sparse_mla.sparse_mla_fwd (fp8 dots"
+             + (", inverse RoPE + MXFP8 store)" if a.store == "mxfp8" else ")") if a.kernel == "sparse-mla-prefill"
              else f"amd_kernels.indexer.indexer_mxfp4_h32_d128_top512 ({a.mode}"
                   + (", ragged" if getattr(a, "ragged", False) else "") + ")")
     args = {k: v for k, v in vars(a).items()
@@ -1208,12 +1214,20 @@ def sparse_mla_prefill_call(a, torch, dev):
     sink = torch.randn(HEADS, device=dev, generator=g, dtype=torch.float32)
     one = torch.ones(1, device=dev, dtype=torch.float32)
     out = torch.empty((T, HEADS, HEAD_DIM), dtype=torch.bfloat16, device=dev)
+    store = {}
+    if a.store == "mxfp8":  # the served gfx950 store: inverse RoPE at each query's position, MXFP8 rows for wo_a
+        out = None
+        positions = torch.cat([torch.arange(p, p + t, device=dev) for p, t in a.requests])
+        cos_sin = torch.randn((max(p + t for p, t in a.requests), 64), device=dev, generator=g, dtype=torch.float32)
+        store = dict(inv_rope_positions=positions, inv_rope_cos_sin_cache=cos_sin,
+                     out_mxfp8=(torch.empty((T, HEADS * HEAD_DIM), dtype=torch.float8_e4m3fn, device=dev),
+                                torch.empty((T, HEADS * HEAD_DIM // 32), dtype=torch.uint8, device=dev)))
 
     def call():
         sparse_mla_fwd(q, main_cache, main_indptr, main_indices, HEAD_DIM ** -0.5, kv_scale=one,
                        kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0, has_invalid=False, dot_precision="fp8",
                        q_scale=one, out=out, attn_sink=sink, extra_kv=extra_cache, extra_indptr=extra_indptr,
-                       extra_indices=extra_indices)
+                       extra_indices=extra_indices, **store)
     return call
 
 
