@@ -414,7 +414,9 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `test_step_split_pool_reads_every_reference_at_this_runs_work`). Read its decode-only row from runs at
   `--fit-max-ms 68` and its Mix row from runs at `--fit-max-ms 3000`.
   `--decode-fit-max-ms MS` (and `vllm-steps --dp-steps --decode-fit-max-ms MS`) bounds the decode-only fits alone, so
-  one run's decode-only fits leave the host-gap passes out while its Mix fits keep every Mix pass.
+  one run's decode-only fits leave the host-gap passes out while its Mix fits keep every Mix pass; with
+  `--carried-view` it bounds the carried view's decode-only balance too (test
+  `test_carried_view_decode_fit_bound_leaves_host_gaps_out_of_the_balance`).
   `--step-split-model sum|max|both` splits each length term by the fits on summed work (`sum`, default) or on the
   largest rank's (`max`: decode-only ms on the largest rank's decode rows, Mix ms on its prompt tokens, at the
   largest rank's work weighted by the pass's summed rows, `prompt_tokens_max_row_weighted` /
