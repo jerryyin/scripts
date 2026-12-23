@@ -649,3 +649,25 @@ def test_load_vllm_ops_guards_vllm_c_and_loads_the_stable_ops(monkeypatch) -> No
     monkeypatch.setitem(sys.modules, "vllm._C_stable_libtorch", None)
     with pytest.raises(ImportError):
         bench.load_vllm_ops()
+
+
+def test_router_remap_refuses_an_image_without_akr_eplb(tmp_path) -> None:
+    """router --part remap needs vllm/models/deepseek_v41/amd/akr_eplb.py (image 656af39d only): without it the bench
+    exits 2 with a message naming the image that has it, before torch is imported, and no traceback."""
+    site = tmp_path / "site"
+    amd = site / "vllm" / "models" / "deepseek_v41" / "amd"
+    amd.mkdir(parents=True)
+    (site / "vllm" / "__init__.py").write_text("raise RuntimeError('vllm must not be imported')\n")
+    env = dict(os.environ, PYTHONPATH=str(site))
+    cmd = [sys.executable, str(HERE / "amd_kernels_bench.py"), "router", "--rows", "64", "--part", "remap"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "Traceback" not in r.stderr, r.stderr
+    assert "akr_eplb.py is absent" in r.stderr and "656af39d430c792ffaf5d3131f27b5f86667408ade313780a33b09b5968d0961" \
+        in r.stderr and "eplb_map_and_record" in r.stderr and r.stdout == ""
+    # present: no refusal (the GPU part is not run here)
+    (amd / "akr_eplb.py").write_text("")
+    probe = ("import sys; sys.path.insert(0, %r); import amd_kernels_bench as b; print(b.remap_refusal())" % str(HERE))
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, check=True)
+    assert out.stdout.strip() == "None"
+    # other router parts never look for it
+    assert bench.parse_args(["router", "--rows", "64", "--part", "topk"]).part == "topk"
