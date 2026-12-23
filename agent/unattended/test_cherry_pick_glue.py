@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for cherry_pick_list.sh, cherry_pick_continue.sh and resolve_conflicts.py (standard library unittest; no
+"""Tests for cherry_pick_list.sh (its --trial and --trial-chain modes), cherry_pick_continue.sh and resolve_conflicts.py (standard library unittest; no
 GPU, no network). In this directory:
 
   python3 -m unittest test_cherry_pick_glue.py
@@ -180,6 +180,67 @@ class CherryPickListTest(GitRepo):
         self.assertTrue(out[3].startswith("  git: "), out[3])
         self.assertEqual(out[-1], "done")
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def trial_chain_repo(self):
+        """main: base (the campaign base), then a change to a.txt. up on base: u1 changes a.txt (meets main's change),
+        u2 adds e.txt, u3 changes e.txt (needs u2), u4 changes a.txt again (needs u1)."""
+        cbase = self.commit("a.txt", "a\nb\nc\n", "base\n")
+        self.git("checkout", "-q", "-b", "up")
+        u1 = self.commit("a.txt", "a upstream\nb\nc\n", "up: change a\n")
+        u2 = self.commit("e.txt", "e\n", "up: add e\n")
+        u3 = self.commit("e.txt", "e2\n", "up: change e\n")
+        u4 = self.commit("a.txt", "a upstream 2\nb\nc\n", "up: change a again\n")
+        self.git("checkout", "-q", "main")
+        self.commit("a.txt", "a campaign\nb\nc\n", "main: change a\n")
+        return cbase, u1, u2, u3, u4
+
+    def test_trial_chain_marks_base_conflicts_takes_theirs_and_keeps_nothing(self) -> None:
+        """--trial-chain: picks stay for the next; a conflict is counted, its paths marked M: (changed on the base
+        since CAMPAIGN_BASE), taken as theirs, and the chain goes on; the final tree is the list with every conflict
+        taken as theirs; the tree is reset to the base."""
+        cbase, u1, u2, u3, u4 = self.trial_chain_repo()
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        env = dict(self.env)
+        env.pop("CAMPAIGN_REQUEST")
+        r = self.run_tool(PICK, "--trial-chain", lst, cbase, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], f"1 conflict {u1} regions=1 lines=2 1 files +1 -1 up: change a")
+        self.assertEqual(out[1], "  unmerged: M:a.txt")
+        self.assertEqual(out[2], "  taken: theirs")
+        self.assertEqual(out[3], f"2 clean {u2} 1 files +1 -0 up: add e")
+        self.assertEqual(out[4], f"3 clean {u3} 1 files +1 -1 up: change e")
+        # u4 applies on u1's side of the conflict
+        self.assertEqual(out[5], f"4 clean {u4} 1 files +1 -1 up: change a again")
+        self.assertEqual(out[6], f"tree {self.git('rev-parse', 'up^{tree}').strip()}")
+        self.assertEqual(out[-1], "done")
+        self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_trial_chain_marks_a_conflict_from_a_missing_commit(self) -> None:
+        """Without u2 in the list, u3's change to e.txt meets no file (modify/delete): "-:" (not changed on the base
+        since CAMPAIGN_BASE), taken as theirs; without CAMPAIGN_BASE the path is bare."""
+        cbase, u1, u2, u3, u4 = self.trial_chain_repo()
+        lst = Path(self.tmp.name) / "chain.txt"
+        lst.write_text(f"+ {u3} up: change e\n")
+        r = self.run_tool(PICK, "--trial-chain", str(lst), cbase)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout.splitlines()
+        self.assertEqual(out[0], f"1 conflict {u3} regions=0 lines=0 1 files +1 -1 up: change e")
+        self.assertEqual(out[1], "  unmerged: -:e.txt")
+        self.assertEqual(out[2], "  taken: theirs")
+        r = self.run_tool(PICK, "--trial-chain", str(lst))
+        self.assertEqual(r.stdout.splitlines()[1], "  unmerged: e.txt")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_trial_chain_refuses_a_dirty_tree(self) -> None:
+        self.build()
+        lst = self.write_list("up")
+        (self.repo / "a.txt").write_text("dirty\n")
+        r = self.run_tool(PICK, "--trial-chain", lst)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("not clean", r.stderr)
 
     def test_trial_refuses_a_dirty_tree(self) -> None:
         self.build()
