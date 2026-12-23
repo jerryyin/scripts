@@ -32,9 +32,11 @@ Analysis modes (no GPU):
                  copy (TOKENSPEED_PETIT_PIPELINED_DISPATCH: always one a wave, an expert of 64 rows or more split
                  over its destination's producers at every P), its lists with rows and rows
   petit_layer.py --replica-balance --counts REC ... --placement PLAN [--count-kind K] [--layers L ...]
-                 [--choice hash|static] [--json-out F]
+                 [--choice hash|static] [--json-out F] [--mix-permuted A --mix-seed S]
                  a placement's expected destination-rank balance per layer under TokenSpeed's replica choices
-                 (the hashed per-route choice and the static all-to-all map), records read one source rank each
+                 (the hashed per-route choice and the static all-to-all map), records read one source rank each;
+                 --mix-permuted weighs it on the records mixed with a seeded permutation of themselves (a load
+                 drifted away from the recorded hot experts). --choice hash alone imports no TokenSpeed
   petit_layer.py --hop-table OUT.json [OUT.json ...]       the --hops chain per rank and max over ranks (us)
   petit_layer.py --hop-summary OUT.json [OUT.json ...]     max over ranks of every interval, one column per run
 
@@ -1442,6 +1444,24 @@ def replica_rank_loads(source_counts, row, experts: int, choice: str, layer: int
     return by_rank.sum(1).tolist(), by_rank.max(1).values.tolist()
 
 
+def mix_permuted(sources, alpha: float, seed: int):
+    """Each source's [layers, experts] routes mixed with a seeded permutation of themselves:
+    (1 - alpha) * c + alpha * c[:, perm_l] per layer l, one permutation per layer shared by every source (so the
+    mix of the summed load is the sum of the mixes). alpha 0 returns the counts; alpha 1 keeps each layer's skew
+    and drops its relation to which experts were hot: a stand-in for traffic whose hot experts differ, to size how
+    a placement fitted on the records holds when the load drifts away from them."""
+    import torch
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError(f"--mix-permuted {alpha}: a share in [0, 1]")
+    if alpha == 0.0:
+        return sources
+    layers, experts = sources[0].shape
+    gen = torch.Generator().manual_seed(seed)
+    perm = torch.stack([torch.randperm(experts, generator=gen) for _ in range(layers)])
+    return [(1.0 - alpha) * c.to(torch.float64) + alpha * torch.gather(c.to(torch.float64), 1, perm)
+            for c in sources]
+
+
 def replica_balance_main(argv) -> int:
     ap = argparse.ArgumentParser(prog="petit_layer.py --replica-balance", description=(
         "Per layer, a placement's expected destination-rank balance (busiest rank / mean rank routes, and the busiest "
@@ -1458,10 +1478,15 @@ def replica_balance_main(argv) -> int:
     ap.add_argument("--choice", choices=REPLICA_DISPATCHES, action="append", default=None,
                     help="replica choices to weigh (repeatable; default both)")
     ap.add_argument("--json-out", default=None)
+    ap.add_argument("--mix-permuted", type=float, default=0.0, metavar="A",
+                    help="weigh the placement on the records' routes mixed with a seeded per-layer permutation of "
+                    "themselves, (1 - A) * c + A * c[perm] (mix_permuted): A = 1 keeps each layer's skew with no "
+                    "relation to the recorded hot experts (default 0: the records as they are)")
+    ap.add_argument("--mix-seed", type=int, default=0, help="seed of --mix-permuted's permutations")
     a = ap.parse_args(argv)
     import torch
     files = count_files(a.counts)
-    sources = [load_counts([str(f)], a.count_kind) for f in files]
+    sources = mix_permuted([load_counts([str(f)], a.count_kind) for f in files], a.mix_permuted, a.mix_seed)
     ranks = len(sources)
     p2l = torch.load(a.placement, weights_only=True)["physical_to_logical_map"].to(torch.int64)
     if p2l.shape[1] % ranks:
@@ -1496,6 +1521,7 @@ def replica_balance_main(argv) -> int:
               f"mean hot slot/mean {v['mean_hot_slot_over_mean']:.4f} over {len(out)} layers")
     if a.json_out:
         Path(a.json_out).write_text(json.dumps({"placement": a.placement, "count_kind": a.count_kind,
+                                                "mix_permuted": a.mix_permuted, "mix_seed": a.mix_seed,
                                                 "records": [str(f) for f in files], "layers": out,
                                                 "summary": summary}, indent=1) + "\n")
     return 0
