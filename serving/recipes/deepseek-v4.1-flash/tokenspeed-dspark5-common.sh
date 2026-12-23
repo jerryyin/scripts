@@ -434,6 +434,36 @@
 #                          whose draft placement keeps its own 128 slots while the target holds the redundant ones
 #                          ("a DSpark draft plan beside the target's redundant experts"); an older tree refuses
 #                          --init-draft-expert-location with --ep-num-redundant-experts at start
+#   RECIPE_EPLB off (default) | on -> live expert rebalancing (TokenSpeed main's --enable-eplb, bool, default False;
+#                          its checks, server_args.py validate_expert_placement_options at main 2e9b2d76: it needs
+#                          --expert-distribution-recorder-mode stat, a static --ep-dispatch-algorithm and
+#                          --eplb-rebalance-num-iterations N > 0, and refuses any --eplb-* option without it):
+#                          --expert-distribution-recorder-mode stat (once, also with RECIPE_EXPERT_LOAD_RECORD=on),
+#                          --enable-eplb, the options below, and the explicit draft choice --no-eplb-balance-draft
+#                          (--eplb-balance-draft with RECIPE_EPLB_BALANCE_DRAFT=on; main's flag is a
+#                          BooleanOptionalAction, default None, required with --enable-eplb when the draft supports
+#                          online placement). RECIPE_EXPERT_PLACEMENT stays the seed placement (--init-expert-location
+#                          seeds the first placement). A TokenSpeed whose Gluon Petit does not take live rebalancing
+#                          (main at 2e9b2d76: layers/moe/expert.py refuses enable_eplb under Petit) refuses it at
+#                          start. Named eplb=on
+#   RECIPE_EPLB_INTERVAL N -> --eplb-rebalance-num-iterations N (int, default None: required with --enable-eplb;
+#                          forwards between two load snapshots, real and DP-idle forwards both count). Needed with
+#                          RECIPE_EPLB=on. Named eplb_interval=N
+#   RECIPE_EPLB_WINDOW default | W -> --eplb-window-size W (int, default None = the full interval; the last W forwards
+#                          of each interval are sampled, 1 <= W <= N). Named eplb_window=W
+#   RECIPE_EPLB_LAYERS_PER_CHUNK default | L -> --eplb-rebalance-layers-per-chunk L (int, default None = min(8, the
+#                          target's MoE layers); MoE layers moved per scheduling round, L >= 1). Named
+#                          eplb_layers_per_chunk=L
+#   RECIPE_EPLB_ALGORITHM auto (default) | deepseek | deepseek_hierarchical -> --eplb-algorithm A (str, default "auto":
+#                          the planner of the snapshot's load, ts-control eplb/algorithm.rs Algorithm::resolve; auto
+#                          is hierarchical when the model's expert groups divide over the nodes). Named
+#                          eplb_algorithm=A
+#   RECIPE_EPLB_BALANCE_DRAFT off (default) | on -> --eplb-balance-draft in place of --no-eplb-balance-draft (the
+#                          DSpark draft gets its own redundant slots, staging buffer and chunks). Named
+#                          eplb_balance_draft=on
+#                          Every RECIPE_EPLB_* item follows the placement items above, in this order; a
+#                          RECIPE_EPLB_* other than its default without RECIPE_EPLB=on is refused, as TokenSpeed
+#                          refuses the flags without --enable-eplb.
 #                          Any of them adds --ep-dispatch-algorithm static (TokenSpeed requires an explicit algorithm
 #                          with a placement and DeepSeek V4 takes static only), all after --ep-size's value; refused
 #                          unless the recipe's --moe-backend is gluon_petit
@@ -1335,11 +1365,67 @@ recipe_apply_expert_placement_variant() {
     flags+=(--init-draft-expert-location "${draft_plan}")
     RECIPE_VARIANT_PLACEMENT+=("draft_expert_placement=sha256:$(sha256sum "${draft_plan}" | cut -d' ' -f1)")
   fi
+  recipe_apply_eplb_variant "${record}"
   ((${#flags[@]} > 0)) || return 0
   backend="$(recipe_get --moe-backend || true)"
   [[ "${backend}" == gluon_petit ]] ||
     recipe_die "RECIPE_EXPERT_LOAD_RECORD, RECIPE_EXPERT_PLACEMENT, RECIPE_EP_REDUNDANT_EXPERTS and RECIPE_DRAFT_EXPERT_PLACEMENT: TokenSpeed serves a DeepSeek V4.1 expert placement only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
   recipe_insert_after --ep-size "${flags[@]}" --ep-dispatch-algorithm static
+}
+
+# Live expert rebalancing (see the header): called by recipe_apply_expert_placement_variant with its record value; adds
+# to that function's flags and RECIPE_VARIANT_PLACEMENT. RECIPE_EPLB off (the default) with every RECIPE_EPLB_* at its
+# default adds nothing; any of them set without RECIPE_EPLB=on is refused.
+recipe_apply_eplb_variant() {
+  local record="$1" eplb="${RECIPE_EPLB:-off}" interval="${RECIPE_EPLB_INTERVAL:-}"
+  local window="${RECIPE_EPLB_WINDOW:-default}" chunk="${RECIPE_EPLB_LAYERS_PER_CHUNK:-default}"
+  local algorithm="${RECIPE_EPLB_ALGORITHM:-auto}" draft="${RECIPE_EPLB_BALANCE_DRAFT:-off}" backend
+  case "${eplb}" in off | on) ;; *) recipe_die "RECIPE_EPLB=${eplb}: expected off or on" ;; esac
+  case "${draft}" in off | on) ;; *) recipe_die "RECIPE_EPLB_BALANCE_DRAFT=${draft}: expected off or on" ;; esac
+  case "${algorithm}" in
+    auto | deepseek | deepseek_hierarchical) ;;
+    *) recipe_die "RECIPE_EPLB_ALGORITHM=${algorithm}: expected auto, deepseek or deepseek_hierarchical (TokenSpeed --eplb-algorithm)" ;;
+  esac
+  [[ -z "${interval}" || "${interval}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_EPLB_INTERVAL=${interval}: expected a positive count of forwards (--eplb-rebalance-num-iterations N > 0)"
+  [[ "${window}" == default || "${window}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_EPLB_WINDOW=${window}: expected default or a positive count of forwards (--eplb-window-size W)"
+  [[ "${chunk}" == default || "${chunk}" =~ ^[1-9][0-9]*$ ]] ||
+    recipe_die "RECIPE_EPLB_LAYERS_PER_CHUNK=${chunk}: expected default or a positive count of MoE layers (--eplb-rebalance-layers-per-chunk L)"
+  if [[ "${eplb}" == off ]]; then
+    [[ -z "${interval}" && "${window}" == default && "${chunk}" == default && "${algorithm}" == auto && "${draft}" == off ]] ||
+      recipe_die "RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW, RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT need RECIPE_EPLB=on (TokenSpeed: \"Online EPLB options have no effect without --enable-eplb\")"
+    return 0
+  fi
+  [[ -n "${interval}" ]] ||
+    recipe_die "RECIPE_EPLB=on needs RECIPE_EPLB_INTERVAL (TokenSpeed: --enable-eplb requires --eplb-rebalance-num-iterations N > 0, no default)"
+  if [[ "${window}" != default ]] && ((window > interval)); then
+    recipe_die "RECIPE_EPLB_WINDOW=${window} > RECIPE_EPLB_INTERVAL=${interval}: --eplb-window-size must be in [1, --eplb-rebalance-num-iterations]"
+  fi
+  backend="$(recipe_get --moe-backend || true)"
+  [[ "${backend}" == gluon_petit ]] ||
+    recipe_die "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend gluon_petit; this recipe uses ${backend:-?}"
+  [[ "${record}" == on ]] || flags+=(--expert-distribution-recorder-mode stat)
+  flags+=(--enable-eplb --eplb-rebalance-num-iterations "${interval}")
+  RECIPE_VARIANT_PLACEMENT+=("eplb=on" "eplb_interval=${interval}")
+  if [[ "${window}" != default ]]; then
+    flags+=(--eplb-window-size "${window}")
+    RECIPE_VARIANT_PLACEMENT+=("eplb_window=${window}")
+  fi
+  if [[ "${chunk}" != default ]]; then
+    flags+=(--eplb-rebalance-layers-per-chunk "${chunk}")
+    RECIPE_VARIANT_PLACEMENT+=("eplb_layers_per_chunk=${chunk}")
+  fi
+  if [[ "${algorithm}" != auto ]]; then
+    flags+=(--eplb-algorithm "${algorithm}")
+    RECIPE_VARIANT_PLACEMENT+=("eplb_algorithm=${algorithm}")
+  fi
+  if [[ "${draft}" == on ]]; then
+    flags+=(--eplb-balance-draft)
+    RECIPE_VARIANT_PLACEMENT+=("eplb_balance_draft=on")
+  else
+    flags+=(--no-eplb-balance-draft)
+  fi
 }
 
 # Petit sub-batch variant (see the header): RECIPE_VARIANT_SUBBATCH holds its item, named last.

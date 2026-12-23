@@ -11,7 +11,8 @@ no server, no TokenSpeed import.
 - Each observability knob, off by default, adds exactly its flags at its anchor and its variant and variant_id items
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
-  Petit layouts' chunk bound).
+  Petit layouts' chunk bound), and live rebalancing (RECIPE_EPLB with RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW,
+  RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT).
 - So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
   with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
 - So do the port's allocator and runtime memory variants (RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
@@ -451,6 +452,89 @@ class ExpertPlacementVariantTest(unittest.TestCase):
              "only under --moe-backend gluon_petit; this recipe uses auto"),
             (PORT / "tokenspeed-dspark5-tp2ep1.sh", {"RECIPE_EXPERT_LOAD_RECORD": "on"},
              "only under --moe-backend gluon_petit"),
+        ]
+        for recipe, env, says in cases:
+            assert_refused(self, recipe, env, says)
+
+
+class EplbVariantTest(unittest.TestCase):
+    """RECIPE_EPLB and its RECIPE_EPLB_* options (the port's own variant; no amd-tracking needed): off (the default)
+    changes nothing; on adds main's live-rebalancing flags after --ep-size's value (the recorder once, --enable-eplb,
+    the interval, each set option, the explicit draft choice, then --ep-dispatch-algorithm static), named last after
+    the placement items; an option without RECIPE_EPLB=on, a bad value and a layout without Gluon Petit are refused."""
+
+    def test_off_adds_nothing(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit", "dp2tp2"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            base = record(print_argv(recipe, {}))
+            off = record(print_argv(recipe, {"RECIPE_EPLB": "off", "RECIPE_EPLB_WINDOW": "default",
+                                             "RECIPE_EPLB_LAYERS_PER_CHUNK": "default", "RECIPE_EPLB_ALGORITHM": "auto",
+                                             "RECIPE_EPLB_BALANCE_DRAFT": "off"}))
+            self.assertEqual(off, base, layout)
+
+    def test_on_adds_the_flags_after_ep_size_and_names_each_set_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            plan = Path(name) / "plan-r32.pt"
+            plan.write_bytes(b"seed placement")
+            digest = "sha256:" + __import__("hashlib").sha256(b"seed placement").hexdigest()
+            recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+            base = record(print_argv(recipe, {}))
+            at = base["argv"].index("--ep-size") + 2
+            on = {"RECIPE_EPLB": "on", "RECIPE_EPLB_INTERVAL": "1000"}
+            cases = [
+                (on, ["--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                      "--eplb-rebalance-num-iterations", "1000", "--no-eplb-balance-draft"],
+                 {"eplb": "on", "eplb_interval": "1000"}),
+                ({**on, "RECIPE_EPLB_WINDOW": "200", "RECIPE_EPLB_LAYERS_PER_CHUNK": "4",
+                  "RECIPE_EPLB_ALGORITHM": "deepseek", "RECIPE_EPLB_BALANCE_DRAFT": "on"},
+                 ["--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                  "--eplb-rebalance-num-iterations", "1000", "--eplb-window-size", "200",
+                  "--eplb-rebalance-layers-per-chunk", "4", "--eplb-algorithm", "deepseek", "--eplb-balance-draft"],
+                 {"eplb": "on", "eplb_interval": "1000", "eplb_window": "200", "eplb_layers_per_chunk": "4",
+                  "eplb_algorithm": "deepseek", "eplb_balance_draft": "on"}),
+                ({**on, "RECIPE_EPLB_WINDOW": "1000", "RECIPE_EPLB_BALANCE_DRAFT": "off"},
+                 ["--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                  "--eplb-rebalance-num-iterations", "1000", "--eplb-window-size", "1000", "--no-eplb-balance-draft"],
+                 {"eplb": "on", "eplb_interval": "1000", "eplb_window": "1000"}),
+                # the recorder flag once, from RECIPE_EXPERT_LOAD_RECORD; the seed placement and its replicas first
+                ({**on, "RECIPE_EXPERT_LOAD_RECORD": "on", "RECIPE_EXPERT_PLACEMENT": str(plan),
+                  "RECIPE_EP_REDUNDANT_EXPERTS": "32"},
+                 ["--expert-distribution-recorder-mode", "stat", "--init-expert-location", str(plan),
+                  "--ep-num-redundant-experts", "32", "--enable-eplb", "--eplb-rebalance-num-iterations", "1000",
+                  "--no-eplb-balance-draft"],
+                 {"expert_load_record": "on", "expert_placement": digest, "ep_redundant_experts": "32",
+                  "eplb": "on", "eplb_interval": "1000"}),
+            ]
+            for env, flags, items in cases:
+                with self.subTest(env=env):
+                    got = record(print_argv(recipe, env))
+                    self.assertEqual(got["argv"], base["argv"][:at] + flags
+                                     + ["--ep-dispatch-algorithm", "static"] + base["argv"][at:])
+                    self.assertEqual(got["variant"], {**base["variant"], **items})
+                    self.assertEqual(got["variant_id"], base["variant_id"]
+                                     + "".join(f",{k}={v}" for k, v in items.items()))
+                    self.assertEqual(got["env"], base["env"])
+                    self.assertEqual(got["argv"].count("--expert-distribution-recorder-mode"), 1)
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        on = {"RECIPE_EPLB": "on", "RECIPE_EPLB_INTERVAL": "1000"}
+        cases = [
+            (petit, {"RECIPE_EPLB": "1"}, "RECIPE_EPLB=1: expected off or on"),
+            (petit, {"RECIPE_EPLB": "on"}, "RECIPE_EPLB=on needs RECIPE_EPLB_INTERVAL"),
+            (petit, {**on, "RECIPE_EPLB_INTERVAL": "0"}, "RECIPE_EPLB_INTERVAL=0: expected a positive count"),
+            (petit, {**on, "RECIPE_EPLB_WINDOW": "1001"}, "--eplb-window-size must be in [1, --eplb-rebalance"),
+            (petit, {**on, "RECIPE_EPLB_WINDOW": "0"}, "RECIPE_EPLB_WINDOW=0: expected default or a positive"),
+            (petit, {**on, "RECIPE_EPLB_LAYERS_PER_CHUNK": "x"}, "RECIPE_EPLB_LAYERS_PER_CHUNK=x: expected default"),
+            (petit, {**on, "RECIPE_EPLB_ALGORITHM": "lpt_2d"}, "RECIPE_EPLB_ALGORITHM=lpt_2d: expected auto"),
+            (petit, {**on, "RECIPE_EPLB_BALANCE_DRAFT": "yes"}, "RECIPE_EPLB_BALANCE_DRAFT=yes: expected off or on"),
+            (petit, {"RECIPE_EPLB_INTERVAL": "1000"}, "need RECIPE_EPLB=on"),
+            (petit, {"RECIPE_EPLB_WINDOW": "200"}, "need RECIPE_EPLB=on"),
+            (petit, {"RECIPE_EPLB_LAYERS_PER_CHUNK": "4"}, "need RECIPE_EPLB=on"),
+            (petit, {"RECIPE_EPLB_ALGORITHM": "deepseek"}, "need RECIPE_EPLB=on"),
+            (petit, {"RECIPE_EPLB_BALANCE_DRAFT": "on"}, "need RECIPE_EPLB=on"),
+            (PORT / "tokenspeed-dspark5-dp2tp2.sh", on, "only under --moe-backend gluon_petit; this recipe uses auto"),
+            (PORT / "tokenspeed-dspark5-tp2ep1.sh", on, "only under --moe-backend gluon_petit"),
         ]
         for recipe, env, says in cases:
             assert_refused(self, recipe, env, says)
