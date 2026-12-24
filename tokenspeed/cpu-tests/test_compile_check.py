@@ -115,6 +115,17 @@ def test_petit_options_apply_to_petit_kernels_only(tmp_path):
             pcc.main(base + [kernel, "--stage1-tile", "m64"])
 
 
+def test_petit_launch_needs_rows_and_takes_input_bf16_alone(tmp_path):
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    for argv in (["petit_launch", "--ep", "8"], ["stage1", "--input-bf16"],
+                 ["petit_launch", "--rows", "466", "--stage1-tile", "m64w8"],
+                 ["petit_launch", "--rows", "466", "--pipelined-dispatch"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+    assert "petit_launch" in pcc.KERNELS and "petit_launch" not in pcc.PETIT_KERNELS
+    assert pcc.PETIT_LAUNCH_STAGES[-1] == "MegaMoECombine"
+
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"
@@ -1631,3 +1642,28 @@ def test_dsv41_index_kernels_compile_on_the_tree_given(tmp_path, argv, kernels):
     name = re.search(r"name=(\S+)", done.stdout).group(1)
     assert name in kernels
     assert " vgpr_spill=0 " in done.stdout and " scratch_bytes=0 " in done.stdout
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its Petit "
+                    "launches as Invoke makes them")
+@pytest.mark.parametrize("rows", [1, 600])
+def test_petit_launch_compiles_every_stage_with_its_lds(tmp_path, rows):
+    """--kernel petit_launch at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: every
+    stage launch Invoke makes (MegaMoEStage1, MegaMoEStage2 or the fused MegaMoEStage12) passes an amdgpu-lds-size
+    request (#4809's raw_lds_attrs) and its listing reserves exactly that group segment; the combine comes last."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "petit_launch", "--ep", "8", "--capacity", "32768", "--rows",
+                           str(rows), "--asm-out", str(tmp_path / "launch.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    launches = re.search(r" launches=(\S+) ", done.stdout).group(1).split(",")
+    names = [entry.split(":")[0] for entry in launches]
+    assert names[-1] == "MegaMoECombine" and set(names[:-1]) <= {"MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage2"}
+    for entry in launches[:-1]:
+        name, lds, group = entry.split(":")
+        assert lds.startswith("lds=") and group.startswith("group_segment="), entry
+        assert lds[4:] == group[14:] and int(lds[4:]) > 0, entry
+    assert (tmp_path / "launch.s").read_text().count(".amdhsa_group_segment_fixed_size") == 1
