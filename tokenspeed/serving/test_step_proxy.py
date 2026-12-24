@@ -162,6 +162,47 @@ def test_per_rank_composition_plan_target_and_time() -> None:
     assert step_proxy.kind_target(spec["kinds"][2], 8)["decode_rows_by_rank"] == [9] * 8
 
 
+def test_plan_under_the_prefill_gate_counts_one_round_in_n_plus_one() -> None:
+    """plan --prefill-gate --gate-interval N (GATE_ESTIMATE_RULE): a mixed kind's matched round comes with N rounds the
+    gate holds decode-only, timed at the nearest decode kind's step (decode-b73: 73 requests, 132k context, against
+    the mix's 87 and 128k), so mix-d87's cycle at gate 16 is 156.5 + 16 x 93.8 = 1657.3 ms: hold 200 cycles = 331.46 s
+    (90 s cap by default), establish 5 cycles; decode kinds are not gated. r2c-ref-prep: plan said 112 s for a kind
+    whose 200 matched rounds took about 242 s under gate 16. Without the options the plan is unchanged."""
+    spec = step_proxy.load_spec(SPEC)
+    plain = step_proxy.plan(spec)
+    assert step_proxy.plan(spec, gate_interval=None) == plain and "prefill_gate" not in plain["time_estimate"]
+    assert all("gate" not in v for v in plain["time_estimate"]["kinds"].values())
+    assert step_proxy.gate_held_step(spec, spec["kinds"][0]) == (93.8, "decode-b73-c132k")
+    gated = step_proxy.plan(spec, max_hold_s=600.0, gate_interval=16)["time_estimate"]
+    mix = gated["kinds"]["mix-d87-c128k"]
+    assert math.isclose(mix["gate"]["cycle_ms"], 156.5 + 16 * 93.8) and mix["gate"]["rounds_per_matched_round"] == 17
+    assert math.isclose(mix["hold_s"], 200 * 1.6573) and math.isclose(mix["establish_s"], 5 * 1.6573)
+    assert mix["gate"]["held_step_from"] == "decode-b73-c132k" and mix["gate"]["matched_rounds_at_max_hold"] == 362
+    assert gated["kinds"]["decode-b73-c132k"] == plain["time_estimate"]["kinds"]["decode-b73-c132k"]
+    assert gated["prefill_gate"]["interval"] == 16 and gated["max_hold_s"] == 600.0
+    assert step_proxy.plan(spec, gate_interval=16)["time_estimate"]["kinds"]["mix-d87-c128k"]["hold_s"] == 90.0
+    # --gate-held-step-ms: held rounds at the mix's own step, (N + 1) x its hold
+    own = step_proxy.plan(spec, max_hold_s=6000.0, gate_interval=16, held_step_ms=156.5)["time_estimate"]
+    assert math.isclose(own["kinds"]["mix-d87-c128k"]["hold_s"], 17 * 31.3)
+    # N = 0: every round extends, the times are the ungated ones
+    zero = step_proxy.plan(spec, gate_interval=0)["time_estimate"]["kinds"]["mix-d87-c128k"]
+    assert math.isclose(zero["hold_s"], plain["time_estimate"]["kinds"]["mix-d87-c128k"]["hold_s"])
+    # a spec without a decode kind with a step: the kind's own step
+    alone = json.loads(json.dumps(spec))
+    alone["kinds"] = [k for k in alone["kinds"] if k["type"] != "decode"]
+    assert step_proxy.gate_held_step(alone, alone["kinds"][0]) == (156.5, "mix-d87-c128k")
+    run = lambda *words: subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "plan", str(SPEC), *words],  # noqa: E731
+                                        capture_output=True, text=True)
+    cli = run("--prefill-gate", "--gate-interval", "16", "--max-hold-seconds", "600")
+    assert cli.returncode == 0, cli.stderr
+    assert json.loads(cli.stdout)["time_estimate"] == gated
+    assert run().stdout == json.dumps(plain, indent=1) + "\n"
+    for words in (("--prefill-gate",), ("--gate-interval", "16"), ("--gate-held-step-ms", "30"),
+                  ("--prefill-gate", "--gate-interval", "-1")):
+        bad = run(*words)
+        assert bad.returncode == 2, words
+
+
 def test_scale_resamples_the_rank_profile_and_check_spec_refuses_a_bad_one(tmp_path) -> None:
     src, out = tmp_path / "dep8.json", tmp_path / "dp4.json"
     src.write_text(json.dumps(per_rank_spec()))
