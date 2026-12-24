@@ -63,7 +63,12 @@ The image ships amd_kernels without its benchmark scripts; this times its entrie
       list file, as indexer's --entries-list; it sets --requests) gives request i the i-th context: its rows'
       positions, window and selected rows and its own compressed history (placed after the earlier requests'), so a
       decode step with the served context distribution is timed; the layout then holds "contexts", per-request
-      "history_rows" and per-row lists a request, and the case ends in -cmean<mean context>.
+      "history_rows" and per-row lists a request, and the case ends in -cmean<mean context>. --check
+      (SPARSE_MLA_CHECK_RULE) checks one call's output, before timing, against amd_kernels' own reference
+      (sparse_mla_decode_fp8kv_h64_d512_rot64/reference.py): the fp64 attention of each live row over its listed keys
+      and the sink, the inverse RoPE, then the cosine of the kernel's dequantized MXFP8 row to it (passed when the
+      smallest is at least the package's COS_MIN, 0.9999) and the fraction of codes and scale bytes equal to the
+      reference's own MXFP8 quantization; "check" holds them (or "error" when the reference cannot run).
   amd_kernels_bench.py sparse-mla-prefill --requests PREFIX:TOKENS[,PREFIX:TOKENS...] [--ratio 2] [--window 128]
                        [--topk 512] [--block 64] [--pool-gib 2.5] [--selection spread|shared] [--q-dtype fp8|bf16]
                        [--store bf16|mxfp8] [common options]
@@ -850,6 +855,8 @@ def parse_args(argv=None):
     m.add_argument("--block", type=int, default=64)
     m.add_argument("--live-rows", type=int, help="live rows (default requests x rows per request)")
     m.add_argument("--launched-rows", type=int, help="launched rows, >= live (default max(R x Q, live))")
+    m.add_argument("--check", dest="mla_check", action="store_true",
+                   help="check one call's output against amd_kernels' reference (SPARSE_MLA_CHECK_RULE)")
     common(m, 7001)
     pf = sub.add_parser("sparse-mla-prefill", description=SERVED + served_route("sparse-mla-prefill"),
                          help="aiter sparse_mla_fwd (Gluon _sparse_mla_fp8), vLLM's prefill")
@@ -1115,7 +1122,7 @@ DESCRIBE_SKIP = ("kernel", "out", "cache_dir", "dump", "layout", "layouts", "sta
                  "paths")
 # options added after a subcommand's results were first recorded: left out of the result while unset (None or
 # False), so every earlier command's JSON keeps its keys
-DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather", "ragged", "store")
+DESCRIBE_SKIP_UNSET = ("contexts_list", "requests", "consumer", "gather", "ragged", "store", "mla_check")
 
 
 def describe(a) -> dict:
@@ -1255,7 +1262,29 @@ def sparse_mla_call(a, torch, dev):
     out_scales = torch.empty((T, HEADS * HEAD_DIM // 32), dtype=torch.uint8, device=dev)
     args = (q, main_cache, main_indptr, main_indices, extra_cache, extra_indptr, extra_indices, sink,
             HEAD_DIM ** -0.5, one, one, pos, cos_sin, out_codes, out_scales)
-    return lambda: sparse_mla_decode(*args)
+    call = lambda: sparse_mla_decode(*args)  # noqa: E731
+    if not getattr(a, "mla_check", False):
+        return call
+
+    def check(_):
+        """SPARSE_MLA_CHECK_RULE on the codes and scales the call wrote."""
+        try:
+            import importlib
+            ref = importlib.import_module("amd_kernels.attention.sparse_mla_decode_fp8kv_h64_d512_rot64.reference")
+            att = ref.attention_reference(q, 1.0, main_cache, main_indptr, main_indices, extra_cache, extra_indptr,
+                                          extra_indices, 1.0, sink, HEAD_DIM ** -0.5)
+            want = ref.inverse_rope(att, pos, cos_sin).flatten(1).double()[:live]
+            got = ref.dequant(out_codes, out_scales).double()[:live]
+            cos = torch.nn.functional.cosine_similarity(got, want, dim=1)
+            codes, scales = ref.epilogue_reference(att, pos, cos_sin)
+            return {"reference": "amd_kernels sparse_mla_decode_fp8kv_h64_d512_rot64 reference.py (fp64 attention, "
+                                 "inverse RoPE, MXFP8)", "rows": live, "cos_min": cos.min().item(),
+                    "cos_min_required": ref.COS_MIN, "passed": bool(cos.min().item() >= ref.COS_MIN),
+                    "codes_equal_fraction": (codes[:live] == out_codes[:live]).float().mean().item(),
+                    "scales_equal_fraction": (scales[:live] == out_scales[:live]).float().mean().item()}
+        except Exception as error:  # noqa: BLE001 - a failed check is recorded, the timing goes on
+            return {"error": f"{type(error).__name__}: {error}"[:300], "passed": False}
+    return call, check, {}
 
 
 def sparse_mla_prefill_call(a, torch, dev):

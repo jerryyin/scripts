@@ -1045,3 +1045,10 @@ def test_sparse_mla_one_context_call_is_the_earlier_formula(monkeypatch) -> None
     for r in range(5):
         lo = int(extra_indptr[6 * r])
         assert int(extra_indices[lo]) == r * hist   # spread_rows starts at row 0 of request r's field
+
+
+def test_sparse_mla_check_flag_parses_and_keeps_earlier_heads():
+    a = bench.parse_args(["sparse-mla", "--contexts-list", "100,196608,1000", "--check"])
+    assert a.mla_check is True
+    assert "mla_check" in bench.describe(a)
+    assert "mla_check" not in bench.describe(bench.parse_args(["sparse-mla"]))
