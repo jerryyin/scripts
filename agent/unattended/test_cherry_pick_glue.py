@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for cherry_pick_list.sh (its --trial and --trial-chain modes), cherry_pick_continue.sh and resolve_conflicts.py (standard library unittest; no
+"""Tests for cherry_pick_list.sh (its --trial, --trial-chain and --keep-paths modes), cherry_pick_continue.sh and resolve_conflicts.py (standard library unittest; no
 GPU, no network). In this directory:
 
   python3 -m unittest test_cherry_pick_glue.py
@@ -264,6 +264,47 @@ class CherryPickListTest(GitRepo):
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
             self.assertIn("CAMPAIGN_REQUEST", r.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD").strip(), before)
+
+
+class CherryPickKeepPathsTest(GitRepo):
+    def test_keep_paths_picks_kept_commits_and_splits_mixed_ones(self) -> None:
+        """--keep-paths: a commit inside the paths is picked with -x (author kept); a mixed one becomes its hunks
+        under the paths alone, cited, by the configured identity; one with nothing under them is "none"."""
+        self.commit("bench/a.txt", "a\n", "base\n")
+        self.commit("kernel/k.txt", "k\n", "base kernel\n")
+        self.git("checkout", "-q", "-b", "up")
+        self.env["GIT_AUTHOR_NAME"] = "Port Author"
+        inside = self.commit("bench/b.txt", "b\n", "bench: b\n")
+        f = self.repo / "kernel" / "k.txt"
+        f.write_text("k2\n")
+        self.git("add", "kernel/k.txt")
+        mixed = self.commit("bench/a.txt", "a2\n", "mixed: kernel and bench\n")
+        outside = self.commit("kernel/k.txt", "k3\n", "kernel only\n")
+        self.env["GIT_AUTHOR_NAME"] = "A U Thor"
+        self.git("checkout", "-q", "main")
+        lst = self.write_list("up")
+        before = self.git("rev-parse", "HEAD").strip()
+        env = dict(self.env, SPLIT_LABEL="benchmark")
+        r = self.run_tool(PICK, "--keep-paths", "bench", lst, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"1 ok {inside} -> ", r.stdout)
+        self.assertIn(f"2 split {mixed} -> ", r.stdout)
+        self.assertIn(f"3 none {outside} ", r.stdout)
+        new = self.git("rev-list", "--reverse", f"{before}..HEAD").split()
+        self.assertEqual(len(new), 2)
+        self.assertEqual(self.git("log", "-1", "--format=%an", new[0]).strip(), "Port Author")
+        self.assertIn(f"(cherry picked from commit {inside})", self.message(new[0]))
+        split = self.message(new[1])
+        self.assertEqual(self.git("log", "-1", "--format=%an", new[1]).strip(), "A U Thor")
+        self.assertTrue(split.startswith("mixed: kernel and bench [benchmark hunks]\n"), split)
+        self.assertIn(mixed, split)
+        self.assertIn("- kernel/k.txt", split)
+        self.assertEqual(split.rstrip("\n").splitlines()[-1], f"Campaign-Request: {REQ}")
+        self.assertEqual((self.repo / "bench" / "a.txt").read_text(), "a2\n")
+        self.assertEqual((self.repo / "kernel" / "k.txt").read_text(), "k\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        r = self.run_tool(PICK, "--keep-paths", "", lst)
+        self.assertEqual(r.returncode, 2)
 
 
 class CherryPickContinueTest(GitRepo):
