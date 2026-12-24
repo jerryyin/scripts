@@ -66,7 +66,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - Host memory (HOST_MEMORY_RULE): every start records the server's host-memory need per rank (--host-memory-need-bytes,
   a configuration's server.host_memory_need_bytes, or derived from the recipe record), every host NUMA node's memory,
   each leased GPU's NUMA node and the server's time zone (server.json and run.json host_memory, server_time_zone); a
-  start whose GPUs' nodes cannot hold the need is refused before the spawn (host-memory-refused), a load that stalls
+  start whose GPUs' nodes cannot hold the need, or (TokenSpeed's shared Engram layout over several ranks) whose shared
+  table files no directory has room for, is refused before the spawn (host-memory-refused), a load that stalls
   under host-memory pressure is stopped (host-memory-stalled); both exit with HOST_MEMORY_EXIT_STATUS (76) for the
   caller to re-queue. A load that stalls because the server crashed (its stderr log gained a Python traceback since
   the spawn) is a failed start instead (status failed, error "server died during startup: <exception line>", exit 1),
@@ -155,6 +156,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1346,7 +1348,8 @@ def start_server(args: argparse.Namespace, on_spawn=None) -> dict[str, object]:
         "margin_fraction": None if margin is not None else HOST_MEMORY_MARGIN_FRACTION,
         "gpu_numa_nodes": gpu_nodes,
         "at_start": memory,
-        "check": host_memory_check(need, memory, gpu_nodes, scope, margin),
+        "check": host_memory_check(need, memory, gpu_nodes, scope, margin,
+                                   engram_host_table_dirs_check(need, environment)),
     }
     plan["host_memory"] = host_memory
     plan["server_time_zone"] = server_time_zone(environment)
@@ -1575,13 +1578,26 @@ HOST_MEMORY_MARGIN_FRACTION = 0.05
 # 5.04 GB on TP2 at C=64, 4.51, 4.22 and 3.88 GB on attention DP2 at C=128, 256 and 384 (384 slots a rank);
 # rounded up above the largest.
 TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES = 5_500_000_000
+# Where TokenSpeed puts a shared host Engram table of several ranks (main 2e9b2d7692e0a29f1fa0c9587dd2e4ee28d45231,
+# models/deepseek_v41_engram.py): without NVIDIA cuMem (resolve_engram_host_alloc, host_memory.platform_supported:
+# NVIDIA only; --engram-host-table-alloc auto or mmap) one writer rank a host creates a file of the whole table, which
+# every rank maps and registers (_allocate_mmap_rows), in --engram-host-table-dir or else the first of these
+# directories, then the server's temporary directory, that is writable and has the table's bytes plus
+# ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES free (_host_table_dir), one table after the other; with none it raises OSError
+# after the spawn ("No filesystem with N free bytes for an Engram host table").
+ENGRAM_HOST_TABLE_DIRS = ("/dev/shm", "/scratch", "/tmp")
+ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES = 1 << 30
 HOST_MEMORY_RULE = (
     "need: the bytes the server pins in host memory per rank (each leased GPU one rank), --host-memory-need-bytes N, "
     "or derived (auto) from the recipe's --print-argv record: with --engram-host-table, the checkpoint's Engram "
     "tables (every layers.*.engram.embed weight and scale: rows x (dim + dim/32) bytes, rows / attention TP per rank "
     "for --engram-host-table-layout sharded, the whole table once per host for shared) plus "
     "TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES for a TokenSpeed recipe; a reference-engine recipe or no record needs 0 "
-    "(recorded, not checked). Available memory of a NUMA node: MemFree + Active(file) + Inactive(file) + "
+    "(recorded, not checked). A shared table of several ranks (unless --engram-host-table-alloc cumem) is also a file: "
+    "each table in turn needs a directory, --engram-host-table-dir or the first writable of ENGRAM_HOST_TABLE_DIRS and "
+    "the server's TMPDIR (else /tmp), whose filesystem has its bytes plus ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES free "
+    "after the tables placed before it (check node engram-host-table-dir), else refused (host-memory-refused). "
+    "Available memory of a NUMA node: MemFree + Active(file) + Inactive(file) + "
     "SReclaimable of /sys/devices/system/node/nodeN/meminfo (what reclaim can give; other users' shared memory is "
     "not in it); of the host: /proc/meminfo MemAvailable. Before the spawn (scope gpu-node, the default: ranks are "
     "not CPU-bound on ROCm, TokenSpeed binds NUMA-local CPUs on NVIDIA only, and a rank's host table is faulted "
@@ -1747,6 +1763,12 @@ def derive_host_memory_need(record: dict | None, ranks: int) -> dict:
                                          "bytes_per_rank": table_bytes if layout == "sharded" else table_bytes / max(ranks, 1)}
         parts["engram_per_rank"] = per_rank
         parts["engram_layout"], parts["attention_tp"] = layout, tp
+        if layout == "shared" and ranks > 1 and _argv_value(argv, "--engram-host-table-alloc") != "cumem":
+            parts["engram_shared_files"] = {
+                "dir": _argv_value(argv, "--engram-host-table-dir"),
+                "tables": [{"table": prefix, "bytes": (table["dim"] + table["dim"] // 32) * table["rows"]}
+                           for prefix, table in sorted(tables.items())],
+            }
         source = (f"derived: --engram-host-table ({layout}, attention TP {tp}) tables of {model} "
                   "(model.safetensors.index.json, shard headers) + TOKENSPEED_OTHER_PINNED_PER_RANK_BYTES")
     return {"per_rank_bytes": sum(v for k, v in parts.items() if k in ("engram_per_rank", "other_pinned_per_rank")),
@@ -1763,8 +1785,52 @@ def host_memory_margin(margin_bytes: int | None, total: int | None) -> int:
     return int(margin_bytes) if margin_bytes is not None else int(HOST_MEMORY_MARGIN_FRACTION * (total or 0))
 
 
-def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None) -> dict:
-    """HOST_MEMORY_RULE before the spawn: {"status": "ok" | "refused" | "not-checked", "reason", "checks"}."""
+def engram_host_table_dirs_check(need: dict, environment: dict[str, str] | None = None,
+                                 candidates: tuple[str, ...] = ENGRAM_HOST_TABLE_DIRS,
+                                 disk_usage=shutil.disk_usage, device=lambda d: os.stat(d).st_dev) -> dict | None:
+    """HOST_MEMORY_RULE's directories of a shared host Engram table's files (need's parts engram_shared_files), as
+    TokenSpeed's _host_table_dir picks them, each table in turn on the first directory whose filesystem (``device``)
+    still has its bytes plus ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES free (``disk_usage``) after the tables placed before
+    it: a check entry {"node": "engram-host-table-dir", "ok", "tables", "free", "reason"}, or None without such
+    files."""
+    files = (need.get("parts") or {}).get("engram_shared_files")
+    if not files:
+        return None
+    if files.get("dir"):
+        dirs = [str(files["dir"])]
+    else:
+        temporary = (environment or {}).get("TMPDIR") or "/tmp"
+        dirs = [*candidates, *([temporary] if temporary not in candidates else [])]
+    left: dict[object, int] = {}
+    seen: dict[str, int] = {}
+    placed = []
+    for table in files["tables"]:
+        size = int(table["bytes"])
+        for directory in dirs:
+            if not os.path.isdir(directory) or not os.access(directory, os.W_OK):
+                continue
+            key = device(directory)
+            if key not in left:
+                left[key] = int(disk_usage(directory).free)
+            seen[directory] = left[key]
+            if left[key] >= size + ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES:
+                left[key] -= size
+                placed.append({**table, "dir": directory})
+                break
+        else:
+            free = ", ".join(f"{d} {_gb(v)}" for d, v in seen.items()) or "none writable"
+            return {"node": "engram-host-table-dir", "ok": False, "tables": placed, "candidates": dirs, "free": seen,
+                    "reason": f"host-memory: no directory for the shared Engram table {table['table']} file "
+                    f"({_gb(size)} + {_gb(ENGRAM_HOST_TABLE_DIR_MARGIN_BYTES)}; free: {free}; "
+                    "give --engram-host-table-dir)"}
+    return {"node": "engram-host-table-dir", "ok": True, "tables": placed, "candidates": dirs, "free": seen,
+            "reason": None}
+
+
+def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, margin_bytes: int | None,
+                      table_dirs: dict | None = None) -> dict:
+    """HOST_MEMORY_RULE before the spawn: {"status": "ok" | "refused" | "not-checked", "reason", "checks"};
+    ``table_dirs``: engram_host_table_dirs_check's entry, refused when not ok."""
     per_gpu = int(need.get("per_rank_bytes") or 0)
     gpus = list(gpu_nodes)
     checks = []
@@ -1792,13 +1858,18 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
     host = memory.get("host") or {}
     if host.get("MemAvailable") is None:
         checks.append({"node": "host", "checked": "no MemAvailable read (proc root without meminfo)"})
-        return {"status": "ok", "reason": None, "checks": checks}
-    have, keep = int(host.get("MemAvailable") or 0), host_memory_margin(margin_bytes, host.get("MemTotal"))
-    ok = have >= len(gpus) * per_gpu + keep
-    checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu, "margin": keep, "ok": ok})
-    if not ok:
-        return {"status": "refused", "checks": checks,
-                "reason": f"host-memory: host MemAvailable {_gb(have)} < need {len(gpus)}x {_gb(per_gpu)} + margin {_gb(keep)}"}
+    else:
+        have, keep = int(host.get("MemAvailable") or 0), host_memory_margin(margin_bytes, host.get("MemTotal"))
+        ok = have >= len(gpus) * per_gpu + keep
+        checks.append({"node": "host", "ranks": len(gpus), "available": have, "need": len(gpus) * per_gpu,
+                       "margin": keep, "ok": ok})
+        if not ok:
+            return {"status": "refused", "checks": checks,
+                    "reason": f"host-memory: host MemAvailable {_gb(have)} < need {len(gpus)}x {_gb(per_gpu)} + margin {_gb(keep)}"}
+    if table_dirs is not None:
+        checks.append(table_dirs)
+        if not table_dirs["ok"]:
+            return {"status": "refused", "checks": checks, "reason": table_dirs["reason"]}
     return {"status": "ok", "reason": None, "checks": checks}
 
 

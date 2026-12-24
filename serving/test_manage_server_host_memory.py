@@ -174,6 +174,88 @@ class HostMemoryTest(unittest.TestCase):
         self.assertEqual(blind["status"], "ok")
         self.assertEqual(blind["checks"][-1]["node"], "host")
 
+    def test_a_shared_table_of_several_ranks_is_a_file_each_table_needs_room_for(self) -> None:
+        """TokenSpeed main's shared layout at DEP8 (attention TP1, eight ranks, no NVIDIA cuMem): the whole table
+        once a host (8 x 25.34 GB of Engram a rank) and, since several ranks map it, one file a table in
+        --engram-host-table-dir or the first directory with its bytes + 1 GiB free (_host_table_dir), table after
+        table. This host on 2026-12-24: /dev/shm 14.9 GB free, /scratch and /tmp one overlay with 93.8 GB."""
+        argv = ["serve", "--attn-tp-size", "1", "--data-parallel-size", "8", "--engram-host-table",
+                "--engram-host-table-layout"]
+        with tempfile.TemporaryDirectory() as name:
+            model = Path(name) / "ckpt"
+            write_checkpoint(model, ROWS)
+            argv[1:1] = ["--model", str(model)]
+            shared = self.m.derive_host_memory_need({"argv": argv + ["shared"]}, 8)
+            auto = self.m.derive_host_memory_need({"argv": argv + ["auto"]}, 8)
+            one = self.m.derive_host_memory_need({"argv": argv + ["shared"]}, 1)
+            sharded = self.m.derive_host_memory_need({"argv": argv + ["sharded"]}, 8)
+            cumem = self.m.derive_host_memory_need({"argv": argv + ["shared", "--engram-host-table-alloc", "cumem"]}, 8)
+            given = self.m.derive_host_memory_need({"argv": argv + ["shared", "--engram-host-table-dir", "/big"]}, 8)
+        tables = [{"table": "layers.1.engram.embed", "bytes": 101_377_628_352},
+                  {"table": "layers.14.engram.embed", "bytes": 101_380_404_048}]
+        self.assertEqual(shared["parts"]["engram_per_rank"], 25_344_754_050)  # 202.76 GB once over 8 ranks
+        self.assertEqual(shared["parts"]["engram_shared_files"], {"dir": None, "tables": tables})
+        self.assertEqual(auto["parts"]["engram_shared_files"], shared["parts"]["engram_shared_files"])
+        self.assertEqual(given["parts"]["engram_shared_files"], {"dir": "/big", "tables": tables})
+        for need in (one, sharded, cumem):  # anonymous memory, a rank's own, or cuMem: no file
+            self.assertNotIn("engram_shared_files", need["parts"])
+        self.assertIsNone(self.m.engram_host_table_dirs_check(sharded))
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            shm, scratch, tmp, big, server_tmp = (root / d for d in ("shm", "scratch", "tmp", "big", "server-tmp"))
+            for d in (shm, scratch, tmp, big, server_tmp):
+                d.mkdir()
+            dirs = (str(shm), str(scratch), str(tmp))
+            device = {str(shm): "shm", str(scratch): "root", str(tmp): "root", str(big): "big", str(server_tmp): "big",
+                      "/tmp": "root"}  # the server's temporary directory without TMPDIR
+
+            def check(need, free, environment=None):
+                usage = lambda d: mock.Mock(free=free[device[d]])  # noqa: E731
+                return self.m.engram_host_table_dirs_check(need, environment, dirs, usage, device.__getitem__)
+
+            # this host: neither /dev/shm nor the root overlay holds the first table
+            refused = check(shared, {"shm": 14_931_841_024, "root": 93_772_652_544})
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["candidates"], [*dirs, "/tmp"])
+            self.assertEqual(refused["reason"],
+                             f"host-memory: no directory for the shared Engram table layers.1.engram.embed file "
+                             f"(101.4 GB + 1.1 GB; free: {shm} 14.9 GB, {scratch} 93.8 GB, {tmp} 93.8 GB, "
+                             "/tmp 93.8 GB; "
+                             "give --engram-host-table-dir)")
+            # 247 GB on the root overlay (01:12Z): both tables on /scratch, the second after the first's bytes
+            fits = check(shared, {"shm": 14_931_841_024, "root": 247 * GB})
+            self.assertTrue(fits["ok"])
+            self.assertEqual([t["dir"] for t in fits["tables"]], [str(scratch), str(scratch)])
+            # room for one table only: the second is refused even though /tmp is another path of the same filesystem
+            half = check(shared, {"shm": 14_931_841_024, "root": 150 * GB})
+            self.assertFalse(half["ok"])
+            self.assertEqual([t["dir"] for t in half["tables"]], [str(scratch)])
+            self.assertIn("table layers.14.engram.embed file", half["reason"])
+            # the server's TMPDIR comes last; --engram-host-table-dir is the only directory
+            last = check(shared, {"shm": 0, "root": 0, "big": 400 * GB}, {"TMPDIR": str(server_tmp)})
+            self.assertEqual([t["dir"] for t in last["tables"]], [str(server_tmp)] * 2)
+            given["parts"]["engram_shared_files"]["dir"] = str(big)
+            plenty = {"shm": 400 * GB, "root": 400 * GB, "big": 400 * GB}
+            self.assertEqual(check(given, plenty)["candidates"], [str(big)])
+            self.assertFalse(check(given, {"shm": 400 * GB, "root": 400 * GB, "big": 100 * GB})["ok"])
+
+            # host_memory_check: the RAM need passes (4 x 30.84 GB a node), the directories refuse
+            memory = {"nodes": {"0": {"MemTotal": 1585 * GB, "available": 650 * GB, "MemFree": 400 * GB},
+                                "1": {"MemTotal": 1585 * GB, "available": 1298 * GB, "MemFree": 1085 * GB}},
+                      "host": {"MemTotal": 3170 * GB, "MemAvailable": 1930 * GB}}
+            nodes = {str(gpu): gpu // 4 for gpu in range(8)}
+            verdict = self.m.host_memory_check(shared, memory, nodes, "gpu-node", None, refused)
+            self.assertEqual(verdict["status"], "refused")
+            self.assertEqual(verdict["reason"], refused["reason"])
+            self.assertEqual([c["node"] for c in verdict["checks"]], ["0", "1", "host", "engram-host-table-dir"])
+            self.assertEqual(verdict["checks"][0]["need"], 4 * shared["per_rank_bytes"])
+            self.assertEqual(self.m.host_memory_check(shared, memory, nodes, "gpu-node", None, fits)["status"], "ok")
+            self.assertEqual(self.m.host_memory_check(shared, memory, nodes, "gpu-node", None)["status"], "ok")
+            # without MemAvailable the directories are still checked
+            blind = self.m.host_memory_check(shared, {"nodes": {}, "host": {}}, {"0": None}, "gpu-node", None, refused)
+            self.assertEqual(blind["status"], "refused")
+
     def test_a_load_stalled_like_night_1s_is_stopped_and_a_fast_one_is_not(self) -> None:
         need = {"per_rank_bytes": 207 * GB}
         nodes = {"nodes": {"1": {"MemTotal": 1585 * GB, "MemFree": 51 * GB}}, "host": {}}
