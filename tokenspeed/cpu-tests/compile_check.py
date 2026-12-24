@@ -220,11 +220,14 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                blocks (a consumer layer's call); --index-path auto (default: the tree's route), radix
                                (the one-read radix select, TOKENSPEED_DSV41_RADIX_SELECT=1) or two-pass (=0), where the
                                tree has the radix select. Prints the kernel the launch compiles (a split call's chunk
-                               select), its grid and waves, the resources and its shared memory (metadata.shared)
+                               select), its grid and waves, the resources and its shared memory (metadata.shared).
+                               A launcher that sizes its split by the device's CUs (main's select_parts_gfx950,
+                               _cu_count) gets MI355X's 256 (CU_COUNT) without a device
   dsv41_index_qpack            not MoE: the gfx950 indexer's query pack as an index call meets it: the folded RoPE and
                                pack (attention/dsv41/_gluon/indexer.py rope_pack_index_q, _rope_pack_index_queries)
                                where the tree has it, else the scorer's own pack (_pack_index_q,
-                               _pack_index_queries_padded), of BF16 q [--rows R (default 8192), 32, 128]
+                               _pack_index_queries_padded; main's takes zero and rope, None here: a rotated query),
+                               of BF16 q [--rows R (default 8192), 32, 128]
 The Petit kernels need a TokenSpeed with tokenspeed_kernel.ops.moe.gluon._megamoe_config (46671ec2c and later
 on users/jerryyin/ep4-beats-tp4, with a petit_kernel first argument; upstream main from #4071, a04b9012, on,
 without it; compile says so and exits when the owner test has none), the opt-in kernels the commits that add
@@ -1331,6 +1334,8 @@ def dense_prefill_kernels():
 
 
 INDEX_SELECT_PATHS = ("auto", "radix", "two-pass")
+# MI355X's compute units: what a launcher that sizes its grid by the device's CUs reads (main's _cu_count).
+CU_COUNT = 256
 
 
 def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int = 512, candidates: bool = False,
@@ -1377,9 +1382,14 @@ def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int 
     out = cpu(torch.zeros((rows, topk), dtype=torch.int32))
     lens = cpu(torch.zeros((rows,), dtype=torch.int32))
     saved = {n: getattr(mod, n) for n in names}
+    # main's launcher sizes a split select by the device's CUs (select_parts_gfx950 -> _cu_count): MI355X's.
+    if hasattr(mod, "_cu_count"):
+        saved["_cu_count"] = mod._cu_count
     mode = getattr(mod, "_RADIX_MODE", None)
     for n in names:
         setattr(mod, n, _Warmup(saved[n], n))
+    if "_cu_count" in saved:
+        mod._cu_count = lambda device: CU_COUNT
     if has_radix:
         mod._RADIX_MODE = {"auto": mode, "radix": "1", "two-pass": "0"}[path]
     t0 = time.time()
@@ -1429,6 +1439,9 @@ def _compile_dsv41_index_qpack(rows: int = 8192, **_):
     try:
         if folded:
             mod.rope_pack_index_q(q, torch.zeros(rows, dtype=torch.int64), torch.zeros((65536, 64)), w, 0.0156)
+        elif "rope" in inspect.signature(mod._pack_index_q).parameters:
+            # main (#4227): _pack_index_q(q, weights, zero, rope[, packed_starts]); a rotated query.
+            mod._pack_index_q(q, w, None, None)
         else:
             mod._pack_index_q(q, w)
     finally:
