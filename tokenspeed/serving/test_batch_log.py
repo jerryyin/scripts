@@ -3137,6 +3137,36 @@ def test_rebalance_cost_lines_the_updater_writes_parse() -> None:
     assert batch_log.parse_rebalance_cost_line(log_fixtures.eplb_applied(T, 2)) is None
 
 
+def test_rebalance_of_the_updaters_lines_alone_takes_their_k_and_a_negative_offset(tmp_path) -> None:
+    """fixtures/eplb-cost holds the updater's lines of rebalance 1 and no controller line: the rebalance takes k 1 from
+    them (k_from logged; it printed `| None | target | 1 | ...` and "k": null, r2c-eplb-prep), and `--log-utc-offset
+    -05:00` given apart (exit 2 before) reads as `--log-utc-offset=-05:00`."""
+    log = HERE / "fixtures" / "eplb-cost" / "tokenspeed-updater-lines.log"
+    out = {}
+    for words in (["--log-utc-offset", "-05:00"], ["--log-utc-offset=-05:00"]):
+        done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--json", *words],
+                              capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        out[len(words)] = json.loads(done.stdout)
+    assert out[1] == out[2]
+    (rb,) = out[2]["rebalances"]
+    assert (rb["k"], rb["k_from"], rb["applied"]["copies"]) == (1, "logged", 0)
+    assert rb["logged"]["target"]["chunks"][0]["host_ms_max"] == 12.5
+    md = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--log-utc-offset", "-05:00"],
+                        capture_output=True, text=True, check=True).stdout
+    assert "| 1 | target | 1 | 0,1 | 1 | 1 | 1 | 2 | 0 |" in md and "| None |" not in md
+    # a group whose cost lines name two k, or a rebalance closed by its 'applied' lines, keeps the applied count
+    lines = log.read_text().splitlines(True)
+    two = lines + [lines[1].replace("Expert rebalance 1 ", "Expert rebalance 2 ")]
+    (mixed,) = batch_log.group_rebalances(batch_log.rebalance_events(two))[1]
+    assert mixed["k"] is None and "k_from" not in mixed
+    closed = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    assert [r["k"] for r in closed["rebalances"]] == [1, 2] and all("k_from" not in r for r in closed["rebalances"])
+    assert batch_log.join_utc_offset(["x", "--log-utc-offset", "-05:00", "--log-utc-offset", "+01:00", "-v"]) == [
+        "x", "--log-utc-offset=-05:00", "--log-utc-offset", "+01:00", "-v"]
+    assert batch_log.join_utc_offset(["--log-utc-offset", "--json"]) == ["--log-utc-offset", "--json"]
+
+
 def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None:
     """The fixture with the updater's cost lines (log_fixtures.rebalance_log cost_lines): per rebalance and chunk the
     ranks' slots and bytes as logged, the slowest rank's host (stall + 1) and device (stall) milliseconds, the
