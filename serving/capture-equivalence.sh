@@ -562,9 +562,11 @@ done
 # recipe_apply_observability_variant) on each ported layout under the caller's R, every knob off, on and refused
 # (ds-<layout>-obs-*; only a port that has them gets them, so they are only-b against amd-tracking), and the port's
 # per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
-# the step budget, 0 and a non-integer), Engram storage variant (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
-# on, off and a refused value), own RECIPE_SESSION_AFFINITY values (ds-<layout>-obs-affinity-{minload,p2c}:
-# correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps amd-tracking's values of that variable) and
+# the step budget, 0 and a non-integer), Engram storage variants (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
+# on, off and a refused value; RECIPE_ENGRAM_HOST_TABLE_LAYOUT: ds-<layout>-obs-engram-layout-*, sharded, shared,
+# auto, shared with the table off and a refused value), own RECIPE_SESSION_AFFINITY values
+# (ds-<layout>-obs-affinity-{minload,p2c}: correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps
+# amd-tracking's values of that variable) and
 # serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value) and live
 # rebalancing (RECIPE_EPLB with its RECIPE_EPLB_* options: ds-<layout>-obs-eplb-*, off, on, every option, with the
 # recorder, and two refusals; a layout without Gluon Petit refuses on)
@@ -608,6 +610,11 @@ cap-bad RECIPE_LONG_PREFILL_TOKEN_THRESHOLD=8k
 engram-on RECIPE_ENGRAM_HOST_TABLE=on
 engram-off RECIPE_ENGRAM_HOST_TABLE=off
 engram-bad RECIPE_ENGRAM_HOST_TABLE=sharded
+engram-layout-sharded RECIPE_ENGRAM_HOST_TABLE_LAYOUT=sharded
+engram-layout-shared RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared
+engram-layout-auto RECIPE_ENGRAM_HOST_TABLE_LAYOUT=auto
+engram-layout-off RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared
+engram-layout-bad RECIPE_ENGRAM_HOST_TABLE_LAYOUT=interleave
 affinity-minload RECIPE_SESSION_AFFINITY=correlation-id-min-load
 affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
 serial-on RECIPE_SHARED_EXPERT_SERIAL=on

@@ -28,6 +28,9 @@ no server, no TokenSpeed import.
 - RECIPE_ENGRAM_HOST_TABLE=off drops --engram-host-table --engram-host-table-layout sharded and adds
   engram_host_table=off last, on the attention-DP layouts of at least four ranks; unset or on, every layout's record is
   byte for byte the same; off without attention DP or at DP2, and any other value, are refused.
+- RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared or auto replaces the word after --engram-host-table-layout in every layout and
+  adds engram_host_table_layout=VALUE last; unset or sharded, every record is byte for byte the same; shared and auto
+  with RECIPE_ENGRAM_HOST_TABLE=off, and any other value, are refused.
 - RECIPE_SESSION_AFFINITY's port-only values correlation-id-min-load and correlation-id-p2c-tokens keep a session's
   pin but place a new session by load (--policy manual / power_of_two with SMG's assignment flags); amd-tracking's
   values give its records, and the port's refusal of any other value names all four.
@@ -1425,6 +1428,64 @@ class EngramHostTableVariantTest(unittest.TestCase):
             for value in ("sharded", "1", "default", "OFF"):
                 cases.append((layout, {"RECIPE_ENGRAM_HOST_TABLE": value},
                               f"RECIPE_ENGRAM_HOST_TABLE={value}: expected on or off"))
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+
+class EngramHostTableLayoutVariantTest(unittest.TestCase):
+    """RECIPE_ENGRAM_HOST_TABLE_LAYOUT (the port's own variant; no amd-tracking needed): unset or sharded changes no
+    byte of any layout's record, with the table on or off; shared and auto change only the word after
+    --engram-host-table-layout and add engram_host_table_layout=VALUE last in variant and variant_id, env unchanged;
+    shared and auto with RECIPE_ENGRAM_HOST_TABLE=off, and any value but sharded, shared and auto, are refused."""
+
+    ENVS = ({}, {"RECIPE_PREFILL_CHUNK": "2048", "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"})
+
+    def test_unset_or_sharded_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in self.ENVS + ({"RECIPE_ENGRAM_HOST_TABLE": "off"},):
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_ENGRAM_HOST_TABLE_LAYOUT": "sharded"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_shared_and_auto_replace_the_layout_word_and_name_themselves_last(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            # the serial shared expert (Gluon Petit layouts only) is named after the Engram variants
+            serial = ({"RECIPE_ENGRAM_HOST_TABLE": "on", "RECIPE_SHARED_EXPERT_SERIAL": "on"},)
+            serial = serial if layout.endswith("petit") else ()
+            for env in self.ENVS + serial:
+                for value in ("shared", "auto"):
+                    with self.subTest(layout=layout, env=env, value=value):
+                        base = record(print_argv(recipe, env))
+                        got = record(print_argv(recipe, {**env, "RECIPE_ENGRAM_HOST_TABLE_LAYOUT": value}))
+                        at = base["argv"].index("--engram-host-table-layout")
+                        self.assertEqual(base["argv"][at - 1:at + 2],
+                                         ["--engram-host-table", "--engram-host-table-layout", "sharded"])
+                        self.assertEqual(got["argv"], base["argv"][:at + 1] + [value] + base["argv"][at + 2:])
+                        self.assertEqual(got["env"], base["env"])
+                        self.assertEqual(got["variant"], {**base["variant"], "engram_host_table_layout": value})
+                        item = f",engram_host_table_layout={value}"
+                        if "shared_expert_serial" in base["variant"]:  # the serial shared expert stays after it
+                            self.assertEqual(got["variant_id"], base["variant_id"].replace(
+                                ",shared_expert_serial=on", item + ",shared_expert_serial=on"))
+                        else:
+                            self.assertEqual(got["variant_id"], base["variant_id"] + item)
+                        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                         {"argv", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for value in ("shared", "auto"):
+                cases.append((layout, {"RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_HOST_TABLE_LAYOUT": value},
+                              f"RECIPE_ENGRAM_HOST_TABLE_LAYOUT={value}: needs RECIPE_ENGRAM_HOST_TABLE=on"))
+            for value in ("interleave", "SHARED", "on", "default"):
+                cases.append((layout, {"RECIPE_ENGRAM_HOST_TABLE_LAYOUT": value},
+                              f"RECIPE_ENGRAM_HOST_TABLE_LAYOUT={value}: expected sharded, shared or auto"))
         for layout, env, says in cases:
             assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 

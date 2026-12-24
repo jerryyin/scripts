@@ -24,7 +24,8 @@
 # recipe_json), the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
 # group; no item in recipe_json) and the per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD; the last flag
 # and item of recipe_apply_scheduler_variant, documented with the scheduler variants) and the Engram storage
-# variant (RECIPE_ENGRAM_HOST_TABLE; recipe_apply_engram_variant, its own header group, and its item in recipe_json),
+# variants (RECIPE_ENGRAM_HOST_TABLE, RECIPE_ENGRAM_HOST_TABLE_LAYOUT; recipe_apply_engram_variant, their own header
+# group, and their items in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port), but for a configuration that sets
@@ -619,6 +620,25 @@
 #                          --data-parallel-size 2 (dp2tp2: the Iris shards are the same 101.4 GB a rank beside the same
 #                          MoE TP2 experts). Named engram_host_table=off, last in variant and variant_id; on adds
 #                          nothing. Not pool-neutral: the tables' device share leaves the KV pool
+#   RECIPE_ENGRAM_HOST_TABLE_LAYOUT sharded (default) | shared | auto -> the word after the layout's
+#                          --engram-host-table-layout (with RECIPE_ENGRAM_HOST_TABLE=on, where it puts that flag; every
+#                          layout does). Citations: TokenSpeed main 2e9b2d7692e0a29f1fa0c9587dd2e4ee28d45231,
+#                          python/tokenspeed/runtime/utils/server_args.py (--engram-host-table-layout, choices
+#                          auto|shared|sharded, default auto) and models/deepseek_v41_engram.py: sharded (the recipe's
+#                          own) gives each rank its attention-TP share of both tables in anonymous memory (the whole
+#                          202.8 GB a rank at attention TP1) and keeps the lookup all-reduce; shared keeps one full copy
+#                          per host (RowShardedEngramEmbedding: every row, no all-reduce), which with several ranks
+#                          and no NVIDIA cuMem (resolve_engram_host_alloc, host_memory.platform_supported) is a file one
+#                          writer rank (LOCAL_RANK 0) creates and every rank maps and registers (_allocate_mmap_rows) in
+#                          the first of /dev/shm, /scratch, /tmp and the temporary directory with the table's bytes plus
+#                          1 GiB free (_host_table_dir; --engram-host-table-dir, unset here, overrides), one table at a
+#                          time: 101.4 GB each of the two; auto is TokenSpeed's own choice, sharded at attention TP > 1,
+#                          else shared (resolve_engram_host_alloc), so shared at DEP8. Named
+#                          engram_host_table_layout=VALUE, last in variant and variant_id, only when not sharded:
+#                          sharded or unset adds nothing. shared and auto refused with RECIPE_ENGRAM_HOST_TABLE=off
+#                          (no host table to lay out). Both layouts keep the tables in host memory; at attention TP1
+#                          they differ in the host bytes (one copy a host against one a rank) and their backing (a
+#                          shared file against anonymous memory), at attention TP > 1 also in the lookup all-reduce
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -1573,15 +1593,28 @@ recipe_drop() {
   TS_ARGV=("${out[@]}")
 }
 
-# Engram storage variant (see the header): RECIPE_VARIANT_ENGRAM holds its item, named last.
+# Engram storage variants (see the header): RECIPE_VARIANT_ENGRAM holds their item, named last.
 recipe_apply_engram_variant() {
-  local table="${RECIPE_ENGRAM_HOST_TABLE:-on}" dp
+  local table="${RECIPE_ENGRAM_HOST_TABLE:-on}" layout="${RECIPE_ENGRAM_HOST_TABLE_LAYOUT:-sharded}" dp
   RECIPE_VARIANT_ENGRAM=()
   case "${table}" in
-    on) return 0 ;;
-    off) ;;
+    on | off) ;;
     *) recipe_die "RECIPE_ENGRAM_HOST_TABLE=${table}: expected on or off" ;;
   esac
+  case "${layout}" in
+    sharded | shared | auto) ;;
+    *) recipe_die "RECIPE_ENGRAM_HOST_TABLE_LAYOUT=${layout}: expected sharded, shared or auto (TokenSpeed --engram-host-table-layout)" ;;
+  esac
+  if [[ "${table}" == on ]]; then
+    [[ "${layout}" == sharded ]] && return 0
+    recipe_get --engram-host-table-layout >/dev/null ||
+      recipe_die "RECIPE_ENGRAM_HOST_TABLE_LAYOUT=${layout}: the layout puts no --engram-host-table-layout in its argv"
+    recipe_set --engram-host-table-layout "${layout}"
+    RECIPE_VARIANT_ENGRAM+=("engram_host_table_layout=${layout}")
+    return 0
+  fi
+  [[ "${layout}" == sharded ]] ||
+    recipe_die "RECIPE_ENGRAM_HOST_TABLE_LAYOUT=${layout}: needs RECIPE_ENGRAM_HOST_TABLE=on (off leaves --engram-host-table and its layout out of the argv)"
   dp="$(recipe_dp_size)"
   ((dp > 1)) ||
     recipe_die "RECIPE_ENGRAM_HOST_TABLE=off: TokenSpeed shards the Engram tables over an Iris heap only under attention DP (#4375 EngramIrisShards.serves: mapping.attn.has_dp); without it they are sharded over attention TP (101.4 GB a rank at TP2, which with the 144 GB of MoE TP2 experts leaves no KV cache)"
