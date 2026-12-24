@@ -20,8 +20,8 @@
 #
 # Rust (the engine step builds tokenspeed-engine with cargo): with CARGO_HOME set, $CARGO_HOME/bin goes
 # first on PATH, and when the checkout has the engine step and $CARGO_HOME/bin/cargo is missing, rustup
-# installs a minimal stable toolchain into CARGO_HOME and RUSTUP_HOME (`sh.rustup.rs -y --profile minimal
-# --default-toolchain stable --no-modify-path`, so no shell profile is edited and nothing lands under
+# installs a minimal toolchain into CARGO_HOME and RUSTUP_HOME (`sh.rustup.rs -y --profile minimal
+# --default-toolchain <INSTALL_RUST_TOOLCHAIN, default stable> --no-modify-path`, so no shell profile is edited and nothing lands under
 # $HOME) before any package is installed. That install needs RUSTUP_HOME set as well (else exit 1, since
 # rustup would put its toolchains in ~/.rustup), plus curl and network access. Without CARGO_HOME, cargo
 # is whatever PATH holds, and the engine step installs Rust itself when cargo is missing.
