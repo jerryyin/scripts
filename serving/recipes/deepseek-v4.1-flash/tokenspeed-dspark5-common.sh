@@ -427,8 +427,8 @@
 #                          the slots by its first committed plan.
 #                          Gluon Petit serves 32 at EP8 (416 slots; under a static placement each route takes a
 #                          replica by vLLM's per-route hash, under RECIPE_EPLB=on by main's per-row hash in the
-#                          routing launch) on a TokenSpeed whose Gluon Petit serves replicas; any other count or tree
-#                          refuses it at start.
+#                          routing launch, or by the per-route hash again with RECIPE_EPLB_ROUTE_HASH=on) on a
+#                          TokenSpeed whose Gluon Petit serves replicas; any other count or tree refuses it at start.
 #                          It costs device memory the KV pool loses (N / EP more experts a rank and layer). Named
 #                          ep_redundant_experts=N
 #   RECIPE_DRAFT_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-draft-expert-location FILE.pt: the DSpark
@@ -471,6 +471,27 @@
 #   RECIPE_EPLB_BALANCE_DRAFT off (default) | on -> --eplb-balance-draft in place of --no-eplb-balance-draft (the
 #                          DSpark draft gets its own redundant slots, staging buffer and chunks). Named
 #                          eplb_balance_draft=on
+#   RECIPE_EPLB_ROUTE_HASH off (default) | on -> on exports TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1 in the server's
+#                          environment (every rank inherits it): the replica choice under live rebalancing. A
+#                          TokenSpeed that carries that switch (the dsv41-mi355-dep8-rebuild-on-main branch from
+#                          21d9403979d30da448d5f9febd69e0c8e6ff8a42 "dsv41 Petit EPLB: TOKENSPEED_PETIT_EPLB_ROUTE_HASH,
+#                          the per-route hashed replica under live rebalancing"; at
+#                          cad14b96420eb3f76a4b7f73ae1844886f58343c python/tokenspeed/runtime/utils/env.py:461
+#                          TOKENSPEED_PETIT_EPLB_ROUTE_HASH = EnvBool(False), read when a layer is built,
+#                          python/tokenspeed/runtime/models/deepseek_v41_moe.py:570 DeepseekV4MoE.__init__, only on a
+#                          Gluon Petit layer under --enable-eplb) gives each such layer petit_eplb_route_hash: every
+#                          route takes a replica of the live placement by PR 3's per-route hash
+#                          (dispatch_topk_ids_hashed, vLLM's, as a static placement with replicas does) instead of
+#                          main's per-row hash (dispatch_topk_ids_eplb, row t of source rank r taking column
+#                          ((t + r) * 2654435769) mod 2^32 mod copies), and is counted once at that slot
+#                          (_forward_routed_experts). Without it such a TokenSpeed keeps main's per-row hash; a
+#                          TokenSpeed without the switch (main) ignores the variable. Needs RECIPE_EPLB=on: refused
+#                          without it (TokenSpeed reads the switch only under --enable-eplb). Without
+#                          RECIPE_EP_REDUNDANT_EXPERTS every expert has one slot and both hashes choose it. Adds no
+#                          flag. Named eplb_route_hash=on after the other RECIPE_EPLB_* items; off adds nothing. Off
+#                          refuses TOKENSPEED_PETIT_EPLB_ROUTE_HASH in the caller's environment (set
+#                          RECIPE_EPLB_ROUTE_HASH=on instead, or unset it), so the record names every rank's replica
+#                          choice
 #                          Every RECIPE_EPLB_* item follows the placement items above, in this order; a
 #                          RECIPE_EPLB_* other than its default without RECIPE_EPLB=on is refused, as TokenSpeed
 #                          refuses the flags without --enable-eplb.
@@ -1420,14 +1441,24 @@ recipe_apply_expert_placement_variant() {
 }
 
 # Live expert rebalancing (see the header): called by recipe_apply_expert_placement_variant with its record value; adds
-# to that function's flags and RECIPE_VARIANT_PLACEMENT. RECIPE_EPLB off (the default) with every RECIPE_EPLB_* at its
-# default adds nothing; any of them set without RECIPE_EPLB=on is refused.
+# to that function's flags and RECIPE_VARIANT_PLACEMENT (RECIPE_EPLB_ROUTE_HASH=on to RECIPE_SERVER_ENV, no flag).
+# RECIPE_EPLB off (the default) with every RECIPE_EPLB_* at its default adds nothing; any of them set without
+# RECIPE_EPLB=on is refused.
 recipe_apply_eplb_variant() {
   local record="$1" eplb="${RECIPE_EPLB:-off}" interval="${RECIPE_EPLB_INTERVAL:-}"
   local window="${RECIPE_EPLB_WINDOW:-default}" chunk="${RECIPE_EPLB_LAYERS_PER_CHUNK:-default}"
   local algorithm="${RECIPE_EPLB_ALGORITHM:-auto}" draft="${RECIPE_EPLB_BALANCE_DRAFT:-off}" backend
+  local route_hash="${RECIPE_EPLB_ROUTE_HASH:-off}"
   case "${eplb}" in off | on) ;; *) recipe_die "RECIPE_EPLB=${eplb}: expected off or on" ;; esac
   case "${draft}" in off | on) ;; *) recipe_die "RECIPE_EPLB_BALANCE_DRAFT=${draft}: expected off or on" ;; esac
+  case "${route_hash}" in
+    off)
+      [[ -z "${TOKENSPEED_PETIT_EPLB_ROUTE_HASH+set}" ]] ||
+        recipe_die "TOKENSPEED_PETIT_EPLB_ROUTE_HASH=${TOKENSPEED_PETIT_EPLB_ROUTE_HASH} is set in the caller's environment: it chooses every rank's replica under live rebalancing, so set RECIPE_EPLB_ROUTE_HASH=on instead (or unset it)"
+      ;;
+    on) ;;
+    *) recipe_die "RECIPE_EPLB_ROUTE_HASH=${route_hash}: expected off or on" ;;
+  esac
   case "${algorithm}" in
     auto | deepseek | deepseek_hierarchical | vector_lpt) ;;
     *) recipe_die "RECIPE_EPLB_ALGORITHM=${algorithm}: expected auto, deepseek, deepseek_hierarchical or vector_lpt (TokenSpeed --eplb-algorithm)" ;;
@@ -1441,6 +1472,8 @@ recipe_apply_eplb_variant() {
   if [[ "${eplb}" == off ]]; then
     [[ -z "${interval}" && "${window}" == default && "${chunk}" == default && "${algorithm}" == auto && "${draft}" == off ]] ||
       recipe_die "RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW, RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT need RECIPE_EPLB=on (TokenSpeed: \"Online EPLB options have no effect without --enable-eplb\")"
+    [[ "${route_hash}" == off ]] ||
+      recipe_die "RECIPE_EPLB_ROUTE_HASH=on needs RECIPE_EPLB=on (TokenSpeed reads TOKENSPEED_PETIT_EPLB_ROUTE_HASH only on a Gluon Petit layer under --enable-eplb)"
     return 0
   fi
   [[ -n "${interval}" ]] ||
@@ -1472,6 +1505,8 @@ recipe_apply_eplb_variant() {
   else
     flags+=(--no-eplb-balance-draft)
   fi
+  recipe_env_switch RECIPE_EPLB_ROUTE_HASH TOKENSPEED_PETIT_EPLB_ROUTE_HASH eplb_route_hash=on \
+    RECIPE_VARIANT_PLACEMENT
 }
 
 # Petit sub-batch variant (see the header): RECIPE_VARIANT_SUBBATCH holds its item, named last.

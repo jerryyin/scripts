@@ -13,6 +13,10 @@ no server, no TokenSpeed import.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
   Petit layouts' chunk bound), and live rebalancing (RECIPE_EPLB with RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW,
   RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT).
+- RECIPE_EPLB_ROUTE_HASH=on (with RECIPE_EPLB=on) adds TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1 to env and
+  eplb_route_hash=on after the RECIPE_EPLB_* items, argv unchanged; unset or off, every record is byte for byte the
+  same; on without RECIPE_EPLB=on, any other value, and the variable in the caller's environment with the switch off
+  are refused.
 - So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
   with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
 - So do the port's allocator and runtime memory variants (RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
@@ -86,9 +90,10 @@ MATRIX = [
 
 def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("RECIPE_", "DIST_INIT_ADDR", "GPU_IDS"))
-             # the KV row and Engram storage switches the recipe refuses from a caller (RECIPE_KV_E4M3,
-             # RECIPE_ENGRAM_IRIS_SHARDS)
-             and k not in ("TOKENSPEED_DSV41_KV_E4M3", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS")}
+             # the KV row, Engram storage and live replica switches the recipe refuses from a caller (RECIPE_KV_E4M3,
+             # RECIPE_ENGRAM_IRIS_SHARDS, RECIPE_EPLB_ROUTE_HASH)
+             and k not in ("TOKENSPEED_DSV41_KV_E4M3", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS",
+                           "TOKENSPEED_PETIT_EPLB_ROUTE_HASH")}
     return subprocess.run(["bash", str(recipe), "--print-argv"], env={**clean, **HOST, **env}, text=True,
                           capture_output=True)
 
@@ -571,6 +576,80 @@ class EplbVariantTest(unittest.TestCase):
         ]
         for recipe, env, says in cases:
             assert_refused(self, recipe, env, says)
+
+
+class EplbRouteHashVariantTest(unittest.TestCase):
+    """RECIPE_EPLB_ROUTE_HASH (the port's own variant; no amd-tracking needed): unset or off changes no byte of any
+    layout's record, with live rebalancing off or on; on, with RECIPE_EPLB=on on dp4ep4-petit and dp8ep8-petit, adds
+    exactly TOKENSPEED_PETIT_EPLB_ROUTE_HASH=1 to env (after the variables before it, before every later variant's)
+    and eplb_route_hash=on right after the RECIPE_EPLB_* items in variant and variant_id, argv unchanged; on without
+    RECIPE_EPLB=on, on a layout without Gluon Petit, any value but off and on, and the variable in the caller's
+    environment with the switch off are refused."""
+
+    ON = {"RECIPE_EPLB": "on", "RECIPE_EPLB_INTERVAL": "1000"}
+    # r2c-eplb-prep's l1: the trivial seed of 416 slots, vLLM's interval and window, 4 layers a chunk, the two-goal
+    # planner, the draft unbalanced
+    L1 = {**ON, "RECIPE_EXPERT_PLACEMENT": "trivial", "RECIPE_EP_REDUNDANT_EXPERTS": "32", "RECIPE_EPLB_WINDOW": "1000",
+          "RECIPE_EPLB_LAYERS_PER_CHUNK": "4", "RECIPE_EPLB_ALGORITHM": "vector_lpt", "RECIPE_EPLB_BALANCE_DRAFT": "off"}
+    # the reference configuration's variants beside it (its Engram switches and a later variant's server variable)
+    REF = {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_CHUNK_BOUND": "32768",
+           "RECIPE_SESSION_AFFINITY": "correlation-id-min-load", "RECIPE_GPU_MEMORY_UTILIZATION": "0.9",
+           "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "default", "RECIPE_ENGRAM_HOST_TABLE": "off",
+           "RECIPE_ENGRAM_IRIS_SHARDS": "on"}
+
+    def test_unset_or_off_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = ({}, self.ON, self.L1) if layout.endswith("petit") else ({},)
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_EPLB_ROUTE_HASH": "off"})
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_on_adds_the_server_variable_and_names_itself_after_the_eplb_items(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in (self.ON, self.L1, {**self.L1, **self.REF}, {**self.ON, "RECIPE_EPLB_BALANCE_DRAFT": "on"}):
+                with self.subTest(layout=layout, env=env):
+                    base = record(print_argv(recipe, env))
+                    got = record(print_argv(recipe, {**env, "RECIPE_EPLB_ROUTE_HASH": "on"}))
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_PETIT_EPLB_ROUTE_HASH": "1"})
+                    # the placement variants' place among the server variables: before every later variant's
+                    later = [k for k in base["env"] if k in ("TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS",)]
+                    self.assertEqual(list(got["env"]), [k for k in base["env"] if k not in later]
+                                     + ["TOKENSPEED_PETIT_EPLB_ROUTE_HASH"] + later)
+                    self.assertEqual(got["variant"], {**base["variant"], "eplb_route_hash": "on"})
+                    last = ",eplb_balance_draft=on" if env.get("RECIPE_EPLB_BALANCE_DRAFT") == "on" else (
+                        ",eplb_algorithm=vector_lpt" if "RECIPE_EPLB_ALGORITHM" in env else ",eplb_interval=1000")
+                    self.assertEqual(got["variant_id"], base["variant_id"].replace(last, last + ",eplb_route_hash=on"))
+                    self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                     {"env", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for eplb in ({}, {"RECIPE_EPLB": "off"}):
+                cases.append((layout, {**eplb, "RECIPE_EPLB_ROUTE_HASH": "on"},
+                              "RECIPE_EPLB_ROUTE_HASH=on needs RECIPE_EPLB=on"))
+            for value in ("1", "ON", "true", "per-route"):
+                cases.append((layout, {**self.ON, "RECIPE_EPLB_ROUTE_HASH": value},
+                              f"RECIPE_EPLB_ROUTE_HASH={value}: expected off or on"))
+            for value in ("1", "0"):
+                for switch in ({}, {"RECIPE_EPLB_ROUTE_HASH": "off"}):
+                    for eplb in ({}, self.ON):
+                        if eplb and not layout.endswith("petit"):
+                            continue
+                        cases.append((layout, {**eplb, **switch, "TOKENSPEED_PETIT_EPLB_ROUTE_HASH": value},
+                                      f"TOKENSPEED_PETIT_EPLB_ROUTE_HASH={value} is set in the caller's environment"))
+        cases += [(layout, {**self.ON, "RECIPE_EPLB_ROUTE_HASH": "on"},
+                   "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend "
+                   "gluon_petit") for layout in ("dp2tp2", "tp2ep1")]
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 
 
 class SharedExpertAndNvtxVariantTest(unittest.TestCase):
