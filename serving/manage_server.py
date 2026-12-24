@@ -37,7 +37,10 @@ acceptance length an infx-agentic point achieved (InferenceX's reader over AIPer
 gsm8k-dataset-pin --revision R --output FILE pins a gsm8k client's dataset at R in the Hugging Face cache in use
 (GSM8K_PIN_RULE). tree-check --tokenspeed-source TREE --require-tokenspeed-commit SHA [--require-clean-tokenspeed]
 [--pythonpath P] [--ts-bin TS] runs run's TokenSpeed source and tree checks alone, before any lease (TREE_CHECK_CLI_RULE):
-the verdict, its reasons and each check's record as JSON, exit 0 accepted, 1 refused.
+the verdict, its reasons and each check's record as JSON, exit 0 accepted, 1 refused. host-memory-check --emit-json FILE
+[--gpus 0,...,7] [--scope gpu-node|host] runs start's host-memory check (HOST_MEMORY_RULE) of an emitted job's recipe
+record on this host now, before any lease (HOST_MEMORY_CHECK_CLI_RULE): the need, every NUMA node's memory, the GPUs'
+nodes and the check as JSON, exit 76 (HOST_MEMORY_EXIT_STATUS) when refused, else 0.
 
 Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
 skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
@@ -46,7 +49,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
   run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
   uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
   checkout holding it. An emitted job exports the value it was emitted with. The subcommands that read nothing of
-  it, infx-dataset-pin, gsm8k-dataset-pin, client-venv-check and tree-check (AMD_TRACKING_FREE_COMMANDS), run without it.
+  it, infx-dataset-pin, gsm8k-dataset-pin, client-venv-check, tree-check and host-memory-check
+  (AMD_TRACKING_FREE_COMMANDS), run without it.
 - GPU admission is the toolkit's port beside this file (serving/gpu_admission.py, whose drm-vram-importer
   attribution counts our own UMBP KV-offload server as ours); a copy in amd-tracking's own place keeps
   amd-tracking's apps/shared/gpu_admission.py.
@@ -176,7 +180,8 @@ AMD_TRACKING_PLACE = ("skills", "inference_engine", "benchmark", "scripts")
 # The subcommands that read nothing of amd-tracking (a dataset pin, the client venv check): run as this script's first
 # argument they need no AMD_TRACKING_ROOT. Unset, the root they are given is AMD_TRACKING_UNSET, a path nothing is
 # at, so a use of it fails naming it.
-AMD_TRACKING_FREE_COMMANDS = ("infx-dataset-pin", "gsm8k-dataset-pin", "client-venv-check", "tree-check")
+AMD_TRACKING_FREE_COMMANDS = ("infx-dataset-pin", "gsm8k-dataset-pin", "client-venv-check", "tree-check",
+                              "host-memory-check")
 AMD_TRACKING_UNSET = Path("/AMD_TRACKING_ROOT-unset")
 
 
@@ -690,7 +695,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                       "environment's PYTHONPATH, which run's server inherits)")
     tree.add_argument("--ts-bin", help="the server's TS_BIN (default: this environment's TS_BIN; a profiling wrapper "
                       "is read through PROF_WRAP_BIN, as run reads it)")
+    hm = subparsers.add_parser(
+        "host-memory-check",
+        help="start's host-memory check (HOST_MEMORY_RULE) of an emitted job on this host now, nothing started: the "
+             "need, the NUMA nodes' memory and the check as JSON, exit 76 when refused (HOST_MEMORY_CHECK_CLI_RULE)",
+    )
+    hm.add_argument("--emit-json", type=Path, required=True,
+                    help="the JSON run --config ... --emit-job printed (its recipe_argv record, server_env, gpu_count "
+                         "and configuration)")
+    hm.add_argument("--gpus", help="comma-separated GPU ordinals, one rank each (default 0 to the record's gpu_count - 1)")
+    hm.add_argument("--scope", choices=("gpu-node", "host"),
+                    help="as --host-memory-scope (default: the configuration's server.host_memory_scope, else gpu-node)")
+    hm.add_argument("--host-memory-need-bytes",
+                    help="as start's: auto, off or N (default: the configuration's server.host_memory_need_bytes, "
+                         "else auto: derived from the record)")
+    hm.add_argument("--host-memory-margin-bytes", type=int,
+                    help="as start's (default: the configuration's, else 5%% of each node's MemTotal)")
+    hm.add_argument("--gpu-count", type=int, default=SERVER_DEFAULTS["gpu_count_host"],
+                    help="GPUs of the host, for the KFD ordinal map (default %(default)s)")
+    hm.add_argument("--gpu-topology-root", type=Path, default=Path(SERVER_DEFAULTS["topology_root"]))
+    hm.add_argument("--node-root", type=Path, default=NODE_ROOT, help="host NUMA nodes (sysfs)")
+    hm.add_argument("--proc-root", type=Path, default=Path("/proc"))
     args = parser.parse_args(argv)
+    if args.command == "host-memory-check" and args.gpus is not None and not re.fullmatch(r"\d+(,\d+)*", args.gpus):
+        parser.error(f"--gpus {args.gpus}: comma-separated GPU ordinals, e.g. 0,1,2,3")
     if args.command == "tree-check":
         if not (args.require_tokenspeed_commit or args.require_clean_tokenspeed):
             parser.error("tree-check needs --require-tokenspeed-commit and/or --require-clean-tokenspeed")
@@ -1890,6 +1918,73 @@ def host_memory_check(need: dict, memory: dict, gpu_nodes: dict, scope: str, mar
         if not table_dirs["ok"]:
             return {"status": "refused", "checks": checks, "reason": table_dirs["reason"]}
     return {"status": "ok", "reason": None, "checks": checks}
+
+
+HOST_MEMORY_CHECK_CLI_RULE = (
+    "host-memory-check --emit-json FILE: start's check before the spawn (HOST_MEMORY_RULE), on this host now and with "
+    "nothing started: the need from the record's recipe_argv (resolve_host_memory: --host-memory-need-bytes, else "
+    "the configuration's server.host_memory_need_bytes when the configuration file still has the record's "
+    "config_sha256, else auto), gpu_numa_nodes of --gpus, host_numa_memory, engram_host_table_dirs_check under this "
+    "environment with the record's server_env applied, and host_memory_check at --scope and the margin (each setting "
+    "from the option, else the configuration, else start's default); exit 76 when refused, else 0 (ok or "
+    "not-checked). The memory is this moment's: a start later reads it again"
+)
+
+
+def host_memory_check_of_record(meta: dict, gpus: list[int] | None, scope: str | None, need_bytes: str | None,
+                                margin_bytes: int | None, gpu_count: int, topology_root: Path, node_root: Path,
+                                proc_root: Path, environment: dict[str, str]) -> dict:
+    """host-memory-check (HOST_MEMORY_CHECK_CLI_RULE) of an emitted job's record ``meta`` (emit_job's JSON)."""
+    server: dict = {}
+    config_note = "no configuration in the record"
+    if meta.get("config"):
+        path = Path(meta["config"])
+        if not path.is_file():
+            config_note = f"configuration {path} not found: its server settings not read"
+        elif meta.get("config_sha256") and sha256_file(path) != meta["config_sha256"]:
+            config_note = f"configuration {path} changed since the emission: its server settings not read"
+        else:
+            # its server.host_memory_* fields as written (load_serving_config would read amd-tracking's matrix)
+            server = json.loads(path.read_text(encoding="utf-8")).get("server") or {}
+            config_note = f"configuration {path}"
+
+    def setting(given, field: str, default):
+        if given is not None:
+            return given, "option"
+        if server.get(field) is not None:
+            return server[field], "configuration"
+        return default, "default"
+
+    need_option, need_from = setting(need_bytes, "host_memory_need_bytes", "auto")
+    scope, scope_from = setting(scope, "host_memory_scope", "gpu-node")
+    margin, margin_from = setting(margin_bytes, "host_memory_margin_bytes", None)
+    if gpus is None:
+        gpus = list(range(int(meta.get("gpu_count") or 0)))
+    record = meta.get("recipe_argv")
+    need = resolve_host_memory(argparse.Namespace(host_memory_need_bytes=need_option, gpu_ids=gpus), record)
+    try:
+        gpu_nodes = gpu_numa_nodes(topology_root, gpu_count, gpus)
+    except (OSError, RuntimeError, ValueError) as error:
+        gpu_nodes = {str(gpu): None for gpu in gpus}
+        need["gpu_nodes_error"] = f"{type(error).__name__}: {error}"
+    memory = host_numa_memory(node_root, proc_root)
+    server_env = {**environment, **{k: str(v) for k, v in (meta.get("server_env") or {}).items()}}
+    return {
+        "rule": HOST_MEMORY_CHECK_CLI_RULE,
+        "host_memory_rule": HOST_MEMORY_RULE,
+        "settings": {"need": [str(need_option), need_from], "scope": [scope, scope_from],
+                     "margin_bytes": [margin, margin_from], "configuration": config_note},
+        "need": need,
+        "gpus": gpus,
+        "ranks": len(gpus),
+        "scope": scope,
+        "margin_bytes": margin,
+        "margin_fraction": None if margin is not None else HOST_MEMORY_MARGIN_FRACTION,
+        "gpu_numa_nodes": gpu_nodes,
+        "memory": memory,
+        "check": host_memory_check(need, memory, gpu_nodes, scope, margin,
+                                   engram_host_table_dirs_check(need, server_env)),
+    }
 
 
 def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) -> int:
@@ -5406,6 +5501,15 @@ def main() -> None:
             print(line, file=sys.stderr)
         print("client venv freeze equals the lock" if same else "client venv differs from the lock")
         raise SystemExit(0 if same else 4)
+    elif args.command == "host-memory-check":
+        meta = json.loads(args.emit_json.read_text(encoding="utf-8"))
+        gpus = [int(x) for x in args.gpus.split(",")] if args.gpus is not None else None
+        result = host_memory_check_of_record(
+            meta, gpus, args.scope, args.host_memory_need_bytes, args.host_memory_margin_bytes, args.gpu_count,
+            args.gpu_topology_root.resolve(), args.node_root.resolve(), args.proc_root.resolve(), os.environ.copy())
+        result["emit_json"] = str(args.emit_json.resolve())
+        print(json.dumps(result, indent=2, sort_keys=True))
+        raise SystemExit(HOST_MEMORY_EXIT_STATUS if result["check"]["status"] == "refused" else 0)
     elif args.command == "tree-check":
         environment = os.environ.copy()
         if args.ts_bin is not None:
