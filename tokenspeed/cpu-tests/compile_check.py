@@ -209,10 +209,25 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                pages, never touched) that the launcher's device checks see as device tensors. Prints
                                the kernel name and the same resources as dsv41_selected. --kv-fp8: an E4M3
                                workspace instead, which a tree with dense_prefill_fp8.py hands to its FP8-dot kernel
-                               (gluon_dsv41_dense_prefill_fp8_kernel; a tree without it says so and exits); with
+                               (gluon_dsv41_dense_prefill_fp8_kernel, or upstream #5091's
+                               gluon_dsv41_dense_prefill_fp8_gfx950 through its own launcher
+                               launch_gluon_dsv41_dense_prefill_fp8_gfx950; a tree without it says so and exits); with
                                --qo-rope that kernel as the fused-RoPE call launches it (positions and the query's
                                and output's 64-dim tables: the query rotated in the prologue, the output back in the
-                               epilogue), where the tree has it
+                               epilogue), where the tree has it. A launcher's zero row kept by
+                               tokenspeed_kernel_amd._scratch.device_constant (main since #4986, #5091) is the
+                               factory's CPU tensor here, as it is for dsv41_selected
+  dsv41_codec_q_norm_swa, dsv41_codec_swa_rope_scatter  not MoE: the DeepSeek V4.1 cache codec's Triton kernels as
+                               the portable ops (tokenspeed_kernel/ops/attention/dsv41/triton.py) launch them on
+                               main's served path, each launch a compile and the codec's device check bypassed, CPU
+                               tensors of 444 rows: the decode's fused q-latent norm and SWA insert
+                               (_rmsnorm_fp8_group32_swa_insert, V4.1 SWA rows), the prefill's SWA insert
+                               (_swa_rope_insert)
+  dsv41_codec_pack_global, dsv41_codec_pack_swa  cache_scatter's _pack_kernel of V4.1 global / SWA rows, as above
+  dsv41_codec_gather_swa, dsv41_codec_gather_global  cache_gather of V4.1 rows into BF16, as above (on CPU tensors the
+                               byte-wise _gather_kernel)
+  dsv41_codec_gather_global_fp8, dsv41_codec_gather_swa_f32  cache_gather into E4M3 (the FP8 prefill workspace's
+                               history) and FP32, as above
   dsv41_index_select           not MoE: the gfx950 DeepSeek V4.1 indexer's row select (attention/dsv41/indexer.py)
                                as launch_gluon_dsv41_index_topk_select_gfx950 launches it: FP32 logits [--rows R
                                (default 8192), --width W (default 12288)], --index-topk K picks (default 512), live
@@ -309,7 +324,9 @@ KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
            "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm",
-           "dsv41_index_select", "dsv41_index_qpack", "eplb_routing", "petit_launch")
+           "dsv41_index_select", "dsv41_index_qpack", "eplb_routing", "petit_launch",
+           *("dsv41_codec_" + name for name in ("q_norm_swa", "swa_rope_scatter", "pack_global", "pack_swa",
+                                                 "gather_swa", "gather_global", "gather_global_fp8", "gather_swa_f32")))
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -562,6 +579,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_dsv41_index_select(**(index_select or {}))
     if kernel == "dsv41_index_qpack":
         return _compile_dsv41_index_qpack(**(index_select or {}))
+    if kernel.startswith("dsv41_codec_"):
+        return _compile_dsv41_codec(kernel.removeprefix("dsv41_codec_"))
     import test_gluon_petit as t  # the owner test's config helpers
     pk = t._import_petit_kernel()
     import lib.moe.rocm.mega_moe as fwd
@@ -1275,6 +1294,7 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
              "gluon_dsv41_selected_attention_persistent_gfx950",
              "gluon_dsv41_selected_attention_waves_gfx950",
              "gluon_dsv41_selected_attention_gfx950", "gluon_dsv41_selected_attention_reduce_gfx950",
+             "gluon_dsv41_selected_attention_waves_reduce_gfx950",
              "gluon_dsv41_selected_attention_tail_reduce_gfx950", "gluon_dsv41_selected_attention_plan_gfx950"]
     saved = {}
     for m in modules:
@@ -1282,6 +1302,17 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
             if hasattr(m, n):
                 saved[(m, n)] = getattr(m, n)
                 setattr(m, n, _Warmup(saved[(m, n)], n))
+    # the separate query RoPE a launch may run before the kernel (the launcher's rope_inplace, where the tree has one)
+    # is not compiled here: it returns its input
+    if callable(getattr(sel, "rope_inplace", None)):
+        saved[(sel, "rope_inplace")] = sel.rope_inplace
+        sel.rope_inplace = lambda values, *args, **kwargs: values
+    # a launcher that keeps a device constant in the scratch region (main's zero row, tokenspeed_kernel_amd._scratch
+    # .device_constant since upstream #4986) gets the factory's CPU tensor: the region needs a device
+    scratch = getattr(sel, "_scratch", None)
+    if scratch is not None and hasattr(scratch, "device_constant"):
+        saved[(scratch, "device_constant")] = scratch.device_constant
+        scratch.device_constant = lambda key, device, factory: factory()
     t0 = time.time()
     try:
         sel.launch_gluon_dsv41_selected_attention_gfx950(
@@ -1306,6 +1337,15 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
                  "mfma": sum(1 for i in instructions(asm) if i.startswith("v_mfma"))}
 
 
+def fp8_prefill_names(fp):
+    """(JIT kernel, launcher) names of the E4M3 workspace's FP8-dot prefill in its module ``fp``: the campaign
+    branches' gluon_dsv41_dense_prefill_fp8_kernel launched by gluon_dsv41_dense_prefill_fp8_gfx950, or upstream
+    #5091's gluon_dsv41_dense_prefill_fp8_gfx950 launched by launch_gluon_dsv41_dense_prefill_fp8_gfx950."""
+    if hasattr(fp, "gluon_dsv41_dense_prefill_fp8_kernel"):
+        return "gluon_dsv41_dense_prefill_fp8_kernel", "gluon_dsv41_dense_prefill_fp8_gfx950"
+    return "gluon_dsv41_dense_prefill_fp8_gfx950", "launch_gluon_dsv41_dense_prefill_fp8_gfx950"
+
+
 def dense_prefill_kernels():
     """The dense-workspace prefill attention's launcher and its three JIT kernels as (module, name) pairs:
     attention/dsv41/dense_prefill.py and dense_prefill_sparse.py, or in a tree before upstream #4211 (072033cca,
@@ -1326,7 +1366,7 @@ def dense_prefill_kernels():
              (sp, "gluon_dsv41_dense_prefill_sparse_k32_gfx950")]
     try:  # the opt-in E4M3 workspace's FP8-dot kernel, where the tree has it
         from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import dense_prefill_fp8 as fp
-        names.append((fp, "gluon_dsv41_dense_prefill_fp8_kernel"))
+        names.append((fp, fp8_prefill_names(fp)[0]))
     except ImportError as error:
         if not (error.name or "").startswith("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41"):
             raise
@@ -1409,6 +1449,89 @@ def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int 
                  "instructions": len(instructions(asm))}
 
 
+def _compile_dsv41_codec(name: str, rows: int = 444):
+    """The DeepSeek V4.1 cache codec's Triton kernels as the portable ops launch them on main's served path
+    (tokenspeed_kernel/ops/attention/dsv41/triton.py), each launch made a compile (JITFunction.warmup at its grid) and
+    the codec's device check bypassed, with CPU tensors: ``q_norm_swa`` the decode's fused q-latent norm and SWA insert
+    (triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter: ``rows`` rows of 1,280, V4.1 SWA rows), ``swa_rope_scatter``
+    the prefill's SWA insert (V4.1 rows, the BF16 workspace copy), ``pack_global`` / ``pack_swa`` cache_scatter's pack
+    of V4.1 global / SWA rows, ``gather_swa`` / ``gather_global`` cache_gather of V4.1 rows into BF16 (the vectorized
+    kernels), ``gather_global_fp8`` into E4M3 (the FP8 prefill workspace's history, where the tree has it) and
+    ``gather_swa_f32`` into FP32 (the byte-wise kernel). Reports the kernel the launch compiled."""
+    import torch
+    from tokenspeed_kernel.ops.attention.dsv41 import triton as T
+
+    compiled = []
+
+    class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                compiled.append((self.kernel.warmup(*args, grid=grid, **kwargs), grid))
+            return launch
+
+    # the launched kernels only (a JIT helper they call stays a JIT function)
+    launched = ("_rmsnorm_fp8_group32_swa_insert", "_swa_rope_insert", "_pack_kernel", "_gather_kernel",
+                "_gather_fp4_u32_kernel", "_gather_swa_u32_kernel")
+    jits = {n: getattr(T, n) for n in launched if hasattr(T, n)}
+    Q = T.quantization_triton
+    saved = dict(jits, _same_device=T._same_device)
+    saved_buffers = Q.rmsnorm_fp8_group32_buffers
+    for n, k in jits.items():
+        setattr(T, n, _Warmup(k))
+    T._same_device = lambda *args, **kwargs: None
+
+    def buffers(x, weight, eps, scale_layout, return_normalized):  # the canonical layout's, on the CPU
+        m, k = x.shape
+        return Q.RmsnormFp8Group32Buffers(None, torch.empty((m, k), dtype=torch.float8_e4m3fn),
+                                          torch.empty((m, k // 32), dtype=torch.uint8), m, 0)
+    Q.rmsnorm_fp8_group32_buffers = buffers
+    pages = -(-rows // 64) + 1
+    slots = torch.arange(64, 64 + rows, dtype=torch.int64)
+    swa_cache = torch.zeros((pages, 64, 528), dtype=torch.uint8)
+    global_cache = torch.zeros((pages, 64, 288), dtype=torch.uint8)
+    values = torch.zeros((rows, 512), dtype=torch.bfloat16)
+    positions = torch.zeros((rows,), dtype=torch.int64)
+    cos_sin = torch.zeros((65536, 64), dtype=torch.float32)
+    t0 = time.time()
+    try:
+        if name == "q_norm_swa":
+            T.triton_dsv41_rmsnorm_quantize_fp8_group32_swa_scatter(
+                torch.zeros((rows, 1280), dtype=torch.bfloat16), torch.ones(1280, dtype=torch.bfloat16), 1e-6,
+                "canonical", False, values, positions, cos_sin, swa_cache, slots, "swa",
+                torch.ones(512, dtype=torch.bfloat16), 1e-6)
+        elif name == "swa_rope_scatter":
+            T.triton_dsv41_swa_rope_scatter(values, positions, cos_sin, swa_cache, slots, "swa",
+                                            torch.empty_like(values), torch.ones(512, dtype=torch.bfloat16), 1e-6)
+        elif name in ("pack_global", "pack_swa"):
+            fmt = name.removeprefix("pack_")
+            T._pack(values, global_cache if fmt == "global" else swa_cache, slots, fmt)
+        else:
+            fmt, dtype = {"gather_swa": ("swa", torch.bfloat16), "gather_global": ("global", torch.bfloat16),
+                          "gather_global_fp8": ("global", torch.float8_e4m3fn),
+                          "gather_swa_f32": ("swa", torch.float32)}[name]
+            cache = global_cache if fmt == "global" else swa_cache
+            T._gather(cache, slots, fmt, torch.empty((rows, 512), dtype=dtype))
+    except ValueError as error:
+        raise SystemExit(f"compile_check.py --kernel dsv41_codec_{name}: this tree refuses the launch: {error}")
+    finally:
+        for n, k in saved.items():
+            setattr(T, n, k)
+        Q.rmsnorm_fp8_group32_buffers = saved_buffers
+    if not compiled:
+        raise SystemExit(f"compile_check.py --kernel dsv41_codec_{name}: the launch compiled no kernel")
+    k_, grid = compiled[-1]
+    asm = k_.asm["amdgcn"]
+    res = _resources(asm)
+    return asm, {"kernel": f"dsv41_codec_{name}", "name": k_.name, "rows": rows,
+                 "grid": "x".join(map(str, grid)), "compile_s": round(time.time() - t0, 1),
+                 **{k: res[k] for k in ("vgprs", "agprs", "total_vgprs", "sgprs", "vgpr_spill", "sgpr_spill",
+                                        "scratch_bytes", "occupancy_waves_per_simd")},
+                 "lds_bytes": getattr(k_.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
 def _compile_dsv41_index_qpack(rows: int = 8192, **_):
     """The gfx950 indexer's query pack as the scorer's call launches it: the folded RoPE and pack
     (tokenspeed_kernel/ops/attention/dsv41/_gluon/indexer.py rope_pack_index_q, _rope_pack_index_queries) where
@@ -1465,8 +1588,12 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
     kernel's group-32 E4M3 / UE8M0 output epilogue (its out_group32), where the tree has it."""
     import torch
     launch, names = dense_prefill_kernels()
-    if kv_fp8 and not any(n == "gluon_dsv41_dense_prefill_fp8_kernel" for _, n in names):
+    fp8 = [m for m, n in names if m.__name__.endswith(".dense_prefill_fp8")]
+    if kv_fp8 and not fp8:
         raise SystemExit("compile_check.py --kv-fp8 needs a TokenSpeed with attention/dsv41/dense_prefill_fp8.py")
+    if kv_fp8 and fp8_prefill_names(fp8[0])[1].startswith("launch_"):
+        # upstream #5091's FP8 prefill is its own registration: its launcher, not the BF16 one, takes the workspace
+        launch = getattr(fp8[0], fp8_prefill_names(fp8[0])[1])
     compiled = {}
 
     class _Warmup:  # kernel[grid](...) -> kernel.warmup(..., grid=grid)
@@ -1495,11 +1622,19 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
     for m, n in names:
         saved[(m, n)] = getattr(m, n)
         setattr(m, n, _Warmup(saved[(m, n)], n))
+    # a launcher that keeps its zero row in the scratch region (tokenspeed_kernel_amd._scratch.device_constant)
+    # gets the factory's CPU tensor: the region needs a device
+    for m in {m for m, _ in names}:
+        scratch = getattr(m, "_scratch", None)
+        if scratch is not None and hasattr(scratch, "device_constant") and (scratch, "device_constant") not in saved:
+            saved[(scratch, "device_constant")] = scratch.device_constant
+            scratch.device_constant = lambda key, device, factory: factory()
     t0 = time.time()
     try:
         if qo_rope or out_group32:
-            fp = next(m for m, n in names if n == "gluon_dsv41_dense_prefill_fp8_kernel")
-            params = inspect.signature(fp.gluon_dsv41_dense_prefill_fp8_gfx950).parameters
+            fp = fp8[0]
+            fp_launch = getattr(fp, fp8_prefill_names(fp)[1])
+            params = inspect.signature(fp_launch).parameters
             if qo_rope and "rotate_output" not in params:
                 raise SystemExit("compile_check.py --qo-rope needs a TokenSpeed whose FP8 prefill takes rotate_query "
                                  "and rotate_output")
@@ -1512,7 +1647,7 @@ def _compile_dsv41_dense_prefill(rows: int = 2560, heads: int = 64, width: int =
             rope = ({"positions": cpu(torch.zeros((rows,), dtype=torch.int64)),
                      "cos_sin": cpu(torch.zeros((4096, 64), dtype=torch.float32)), "rotate_query": True,
                      "rotate_output": True} if qo_rope else {})
-            fp.gluon_dsv41_dense_prefill_fp8_gfx950(
+            fp_launch(
                 q, kv, indices, lens, sink, 512 ** -0.5, None if out_group32 else cpu(torch.empty_like(q)),
                 **rope, **group32)
         else:
