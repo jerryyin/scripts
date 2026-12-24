@@ -2,7 +2,8 @@
 
 Everything to do with **getting a GPU board to yourself and keeping it in a state worth
 measuring on**. If a script answers "may I touch the device right now?", "who else is
-touching it?", or "is this board tuned?", it belongs here.
+touching it?", "is this board tuned?", or "is the host's disk and memory free enough to
+run on?", it belongs here.
 
 ```
 board/
@@ -31,6 +32,8 @@ board/
 ├── test_no_gpu.py         # its tests (no GPU needed)
 ├── lock-guard/            # make an UNLOCKED device launch fail by construction
 │   └── README.md          #   the two layers, and the /proc/locks trap
+├── host-cleanup/          # free a shared host's disk and /dev/shm of idle, reproducible data
+│   └── README.md          #   the tools, what idle and in use mean, cron lines, pitfalls
 └── bringup/
     └── heliosr-b0/        # post-boot tuning for one specific board
         └── README.md      #   what it does and why it is not portable
@@ -161,6 +164,10 @@ For scheduler-managed SPUR machines, use [spur-run.py](spur-run.py) and see [Run
   rewrites one while a job runs does not change that job. Tests: `test_leased_job.sh`,
   `test_gpu_job.sh`, with the stand-ins in `stand-ins/`; `serving/capture-equivalence.sh --board` captures both
   scripts' records under the same stand-ins, so two trees' records compare byte for byte.
+- `host-cleanup/` — deletes reproducible data that nothing has touched for a while and no
+  process has open: kernel caches, compiler dumps, builds, per-run installs, clean pushed
+  clones, staged `/dev/shm` copies, stale `/tmp`; links duplicate files. See its
+  [README](host-cleanup/README.md).
 - `gpu-contention.sh` — reports how many processes hold `/dev/kfd`, split into *ours* and
   *foreign*. `--selftest` drives every branch against synthetic `/proc` fixtures and needs
   no GPU, no docker and no privileges.

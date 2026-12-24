@@ -10,7 +10,7 @@ Development setup, execution infrastructure, and GPU engineering tools.
 | [containers](containers/README.md) | Docker image utilities and Kubernetes connections, pods, and storage |
 | [profiling](profiling/README.md) | Hardware trace capture, analysis, and event replay |
 | [am](am/README.md) | AM/FFM simulator execution, downloads, and instruction trace analysis |
-| [board](board/README.md) | GPU access coordination and board preparation |
+| [board](board/README.md) | GPU access coordination, board preparation, and host disk and memory cleanup |
 | [serving](serving/README.md) | Serving an inference engine for a measurement: server start/stop and the job of server, clients and admission windows; reference-engine (vLLM, SGLang) recipes and serving configurations |
 | `triton`, `iree`, `llvm`, `tokenspeed`, `vllm` | Project experiments, reproducers, analysis, build configuration, and project-specific benchmarks (for example [tokenspeed](tokenspeed/README.md), `iree/thirdparty_bench/`, [vllm](vllm/README.md)'s kernels alone and its expert plans) |
 | [numerics](numerics/README.md) | Numerical comparison and test-data generation |
