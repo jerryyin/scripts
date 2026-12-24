@@ -35,7 +35,9 @@ from it (TREE_CHECK_RULE, run.json tokenspeed_tree_check); with --emit-job JOB i
 and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
 acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
 gsm8k-dataset-pin --revision R --output FILE pins a gsm8k client's dataset at R in the Hugging Face cache in use
-(GSM8K_PIN_RULE).
+(GSM8K_PIN_RULE). tree-check --tokenspeed-source TREE --require-tokenspeed-commit SHA [--require-clean-tokenspeed]
+[--pythonpath P] [--ts-bin TS] runs run's TokenSpeed source and tree checks alone, before any lease (TREE_CHECK_CLI_RULE):
+the verdict, its reasons and each check's record as JSON, exit 0 accepted, 1 refused.
 
 Toolkit port (jerryyin/scripts serving/manage_server.py) of lightseekorg/amd-tracking
 skills/inference_engine/benchmark/scripts/manage_server.py at 312e8f3099daeebd3105280acee3369d1f104b16, the
@@ -44,7 +46,7 @@ owner of server start/stop and of the serving job. Its differences from that fil
   run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
   uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
   checkout holding it. An emitted job exports the value it was emitted with. The subcommands that read nothing of
-  it, infx-dataset-pin, gsm8k-dataset-pin and client-venv-check (AMD_TRACKING_FREE_COMMANDS), run without it.
+  it, infx-dataset-pin, gsm8k-dataset-pin, client-venv-check and tree-check (AMD_TRACKING_FREE_COMMANDS), run without it.
 - GPU admission is the toolkit's port beside this file (serving/gpu_admission.py, whose drm-vram-importer
   attribution counts our own UMBP KV-offload server as ours); a copy in amd-tracking's own place keeps
   amd-tracking's apps/shared/gpu_admission.py.
@@ -174,7 +176,7 @@ AMD_TRACKING_PLACE = ("skills", "inference_engine", "benchmark", "scripts")
 # The subcommands that read nothing of amd-tracking (a dataset pin, the client venv check): run as this script's first
 # argument they need no AMD_TRACKING_ROOT. Unset, the root they are given is AMD_TRACKING_UNSET, a path nothing is
 # at, so a use of it fails naming it.
-AMD_TRACKING_FREE_COMMANDS = ("infx-dataset-pin", "gsm8k-dataset-pin", "client-venv-check")
+AMD_TRACKING_FREE_COMMANDS = ("infx-dataset-pin", "gsm8k-dataset-pin", "client-venv-check", "tree-check")
 AMD_TRACKING_UNSET = Path("/AMD_TRACKING_ROOT-unset")
 
 
@@ -676,7 +678,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     venv_check.add_argument("--venv", type=Path, required=True, help="the client venv (its bin/python)")
     venv_check.add_argument("--lock", type=Path, required=True, help="the lock file (pip freeze lines)")
+    tree = subparsers.add_parser(
+        "tree-check",
+        help="run's --require-tokenspeed-commit / --require-clean-tokenspeed checks alone, nothing started: the "
+             "verdict and reasons as JSON, exit 0 accepted, 1 refused (TREE_CHECK_CLI_RULE)",
+    )
+    tree.add_argument("--tokenspeed-source", type=Path, required=True, help="the TokenSpeed checkout to be served")
+    tree.add_argument("--require-tokenspeed-commit", help="its required HEAD, a full 40-digit commit hash")
+    tree.add_argument("--require-clean-tokenspeed", action="store_true", help="refuse a checkout with any change")
+    tree.add_argument("--pythonpath", help="the server's PYTHONPATH (an overlay tree first; default: this "
+                      "environment's PYTHONPATH, which run's server inherits)")
+    tree.add_argument("--ts-bin", help="the server's TS_BIN (default: this environment's TS_BIN; a profiling wrapper "
+                      "is read through PROF_WRAP_BIN, as run reads it)")
     args = parser.parse_args(argv)
+    if args.command == "tree-check":
+        if not (args.require_tokenspeed_commit or args.require_clean_tokenspeed):
+            parser.error("tree-check needs --require-tokenspeed-commit and/or --require-clean-tokenspeed")
+        if args.require_tokenspeed_commit and not re.fullmatch(r"[0-9a-f]{40}", args.require_tokenspeed_commit):
+            parser.error("--require-tokenspeed-commit needs a full 40-digit commit hash")
     if args.command == "run" and args.fast_warmup_measure:
         measured = {step["name"] for step in args.steps if step["measure"]}
         stray = sorted(set(args.fast_warmup_measure) - measured)
@@ -2933,6 +2952,37 @@ def imported_tree_check(source: Path, entries: list[dict], build: dict | None) -
                        "uncommitted change(s) in them")
     record["status"] = "refused" if reasons else "ok"
     return record
+
+
+TREE_CHECK_CLI_RULE = (
+    "tree-check: run's own checks of the TokenSpeed to be served, with nothing started: tokenspeed_source_check "
+    "(--tokenspeed-source at --require-tokenspeed-commit, clean with --require-clean-tokenspeed) and "
+    "imported_tree_check (TREE_CHECK_RULE) over pythonpath_entries(--pythonpath) and installed_tokenspeed_build("
+    "tokenspeed_launcher(TS_BIN)); refused, as run refuses (status tokenspeed-source-refused), when the source check "
+    "is not ok or the tree check is refused; a tree check not-applicable (no TS_BIN: no compiled TokenSpeed read) is "
+    "accepted, as run accepts it, and says so"
+)
+
+
+def tree_check_verdict(source: Path, commit: str | None, clean: bool, pythonpath: str,
+                       environment: dict[str, str]) -> dict:
+    """tree-check (TREE_CHECK_CLI_RULE): run's tokenspeed_source_check and imported_tree_check of a TokenSpeed
+    checkout, over the PYTHONPATH and TS_BIN (``environment``) its server would have; the verdict "accepted" or
+    "refused" and every reason, beside each check's record as run.json keeps it."""
+    entries = pythonpath_entries(pythonpath)
+    build = installed_tokenspeed_build(tokenspeed_launcher(environment))
+    check = tokenspeed_source_check(source, commit, clean)
+    tree = imported_tree_check(source, entries, build)
+    refused = check["status"] != "ok" or tree["status"] == "refused"
+    return {
+        "rule": TREE_CHECK_CLI_RULE,
+        "verdict": "refused" if refused else "accepted",
+        "reasons": check["reasons"] + tree["reasons"],
+        "tokenspeed_source_check": check,
+        "tokenspeed_tree_check": tree,
+        "tokenspeed_build": build,
+        "pythonpath_entries": entries,
+    }
 
 
 def _kv_capacity(args: argparse.Namespace, summary: dict, capacity: dict) -> dict:
@@ -5356,6 +5406,15 @@ def main() -> None:
             print(line, file=sys.stderr)
         print("client venv freeze equals the lock" if same else "client venv differs from the lock")
         raise SystemExit(0 if same else 4)
+    elif args.command == "tree-check":
+        environment = os.environ.copy()
+        if args.ts_bin is not None:
+            environment["TS_BIN"] = args.ts_bin
+        pythonpath = args.pythonpath if args.pythonpath is not None else environment.get("PYTHONPATH", "")
+        result = tree_check_verdict(args.tokenspeed_source, args.require_tokenspeed_commit,
+                                    args.require_clean_tokenspeed, pythonpath, environment)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        raise SystemExit(0 if result["verdict"] == "accepted" else 1)
     elif args.command == "infx-acceptance":
         result = infx_acceptance(args.result_dir.resolve(), args.inferencex.resolve(), args.engine)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
