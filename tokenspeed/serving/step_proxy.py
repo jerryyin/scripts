@@ -21,16 +21,19 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            the layout is replaced and the source named (scaled_from); e.g. a DEP8 spec as a DP4EP4 screen
        step_proxy.py plan SPEC [--context-tol 0.10] [--min-rounds 200] [--min-hold-seconds 20]
                     [--max-hold-seconds 90] [--establish-rounds 5] [--fill-tokens-per-s N]
+                    [--stream-inflight N|auto [--round-budget N]]
            the run plan (plan()) as JSON: the decode-request groups (kinds whose decode context is within
            --context-tol share one group of distinct requests, sized per rank by its largest kind), the order of the
            kinds, the stream of each kind with prompt tokens, the prompt tokens filled on the busiest rank, and
            time_estimate: per kind establish (--establish-rounds) and hold (--min-rounds at the spec's measured
            median step, at least --min-hold-seconds, at most --max-hold-seconds) and the fill at --fill-tokens-per-s
            a rank (default: the spec's prompt-only full-budget round, decode_rows_log_model); ramps, the bank and
-           routing are not estimated
+           routing are not estimated; with --stream-inflight, stream_admission: per prompt-carrying kind and rank
+           the requests drive keeps in flight and the prompt tokens they queue against the kind's target
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
                     [--model NAME] [--kinds NAME,NAME] (only these kinds of the spec are filled and held)
                     [--no-fill] (no fill phase: a build whose prefix cache keeps none of the filled prompts)
+                    [--prefill-gate] [--stream-inflight N|auto]
                     [--profile-activities A,B --profile-dir DIR] (a server profile framing the ramps and kinds)
                     [--base-url URL] [--log SERVER_STDERR_LOG] [options]
            runs the plan against a running server (manage_server.py run --measure gives SERVER_BASE_URL and
@@ -55,7 +58,10 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                    (the client closes the stream; the server aborts the request) or the missing ones added from the
                    group's filled prompts (kind_decode_by_rank), a mixed or prefill kind's stream starts (per
                    extending rank, kind_extend_by_rank, --stream-inflight requests in flight, max_tokens 1, so every
-                   round of every extending rank has a prompt chunk and the others only decode): with a prefill_request_sample (unless --stream-median), rank r's n-th request takes entry
+                   round of every extending rank has a prompt chunk and the others only decode; --stream-inflight
+                   auto: per kind and rank as many as queue the kind's prompt target, stream_inflight_by_rank,
+                   recorded as the phase's stream inflight_by_rank): with a prefill_request_sample (unless
+                   --stream-median), rank r's n-th request takes entry
                    r + n x ranks's [prompt, cached] (entries above --stream-max-prompt dropped): the first `cached`
                    tokens of the rank's stream base (none below 64) and a distinct rest, so its chunks run at the
                    positions the full run's did (a cold prompt from 0, a warm one from its cached prefix); else
@@ -63,7 +69,13 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                    establish  until each rank's last --establish-rounds rounds match the kind (round_matches; a
                               build serving another chunk than the spec's gives it as --round-budget, so a mixed
                               rank's prompt target is that budget less its verify rows; recorded in phases.json and
-                              read by measure)
+                              read by measure). A server running the prefill-delay gate (--prefill-attempt-interval
+                              N, e.g. DEP8 C=1024's gate 16 with --prefill-single-round) extends on one round in
+                              N + 1, every other round decode-only on every rank: --prefill-gate leaves those rounds
+                              out of a mixed or prefill kind's rounds (gate_held, kind_rounds; recorded in
+                              phases.json and read by measure), so the kind is its prompt-carrying rounds, as
+                              e2e_decompose.py --step-kinds counts a gated hour's; without it such a kind never
+                              establishes (r2-proxy-fix: main 2e9b2d76, 16 of 17 rounds line-Decode)
                    hold       until each rank has --min-rounds matched rounds and --min-hold-seconds passed, or
                               --max-hold-seconds passed: the kind's window
            profile with --profile-activities A,B --profile-dir DIR: POST /start_profile {"activities": [A, B],
@@ -84,13 +96,16 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
                    semianalysis_cc_traces_weka prompt from its hash blocks (default_block_size 64): blocks of
                    --bank-block-tokens tokens, each the tokenizer's block-separation token (BOS) and tokens from a
                    pool offset the key's and block's hash picks (agentx_pool, compose_blocks); --corpus is not read
-       step_proxy.py measure --spec SPEC --log LOG (--phases PHASES_JSON | --window KIND=START,END ... [--round-budget N])
-                    [--run-json RUN_JSON] [--lease-record DIR] [--lag 1] [--out FILE]
+       step_proxy.py measure --spec SPEC --log LOG (--phases PHASES_JSON | --window KIND=START,END ... [--round-budget N]
+                    [--prefill-gate] [--establish-rounds N]) [--run-json RUN_JSON] [--lease-record DIR] [--lag 1]
+                    [--out FILE]
            per kind window of PHASES_JSON, the server log's rounds (batch_log.round_rows, every round logged) of
            every rank, timed as batch_log.dp_rounds times them (--lag 1, batch_log.ROUND_LAG: a round's time is the gap
            after the next round's dispatch, as e2e_decompose.py --step-kinds times the spec's), each checked against the kind (round_matches: line kind, decode rows, prompt tokens, decode
-           context and lockstep peers, within TOLERANCES), and over the matched rounds of all ranks the step time
-           p10 / median / p90 / mean (ms), with the matched fraction per rank, the composition achieved and the
+           context and lockstep peers, within TOLERANCES; drive's or measure's --prefill-gate leaves out the rounds
+           the gate held, gate_held_rounds), and over the matched rounds of all ranks the step time
+           p10 / median / p90 / mean (ms), with the matched fraction per rank, the composition achieved (and with
+           --establish-rounds N, established_utc: when drive's establish rule first held over the window) and the
            wall time of every phase; --run-json (manage_server.py run.json: server start to its first client = load)
            and --lease-record (board/leased-job.sh's record: lock-requested-utc to times.txt lock_acquired_utc =
            lease wait; the record dir is the latest lease's, an earlier lease of a re-queued record dir is its
@@ -495,6 +510,117 @@ def round_matches(row, target, nranks, tol=TOLERANCES):
     return True, "matched"
 
 
+def gate_held(row, target):
+    """Whether a round of a prompt-carrying kind (mixed, prefill) is one the prefill-delay gate held: no rank extends
+    in it (the row's line is Decode and no peer wrote a Prefill or Mix line). TokenSpeed's gate
+    (--prefill-attempt-interval N --prefill-any-attempt-interval N --prefill-single-round) admits prompts on one
+    round in N + 1, so between two of a mixed kind's rounds every rank decodes N rounds; drive and measure
+    --prefill-gate leave those out of the kind's rounds (kind_rounds) instead of failing it on them."""
+    return (target["type"] != "decode" and row["kind"] == "Decode"
+            and row["peer_kinds"].get("Prefill", 0) + row["peer_kinds"].get("Mix", 0) == 0)
+
+
+def kind_rounds(rows, target, nranks, tol=TOLERANCES, prefill_gate=False):
+    """Per rank, its timed rows (step_ms known) with whether each matches the target, [(row, ok, reason)] in time
+    order; with prefill_gate the rounds the gate held (gate_held) are left out and counted. Returns (by_rank, held):
+    the one view of a window drive's establish and hold and measure read."""
+    by_rank, held = collections.defaultdict(list), 0
+    for row in rows:
+        if row["step_ms"] is None:
+            continue
+        if prefill_gate and gate_held(row, target):
+            held += 1
+            continue
+        ok, why = round_matches(row, target, nranks, tol)
+        by_rank[row["rank"]].append((row, ok, why))
+    return by_rank, held
+
+
+def is_established(by_rank, ranks, n):
+    """Whether each rank's last n rounds (kind_rounds) all match: drive's establish rule."""
+    return all(len(by_rank.get(r, [])) >= n and all(x[1] for x in by_rank[r][-n:]) for r in ranks)
+
+
+def established_at(rows, target, ranks, n, tol=TOLERANCES, prefill_gate=False):
+    """The UTC time of the first row after which the establish rule (is_established) holds over rows, the window's
+    rows read in time order as drive reads them live; None when it never does (measure's replay of a window)."""
+    nranks = len(ranks)
+    last = {r: collections.deque(maxlen=n) for r in ranks}
+    for row in rows:
+        if row["step_ms"] is None or row["rank"] not in last or (prefill_gate and gate_held(row, target)):
+            continue
+        last[row["rank"]].append(round_matches(row, target, nranks, tol)[0])
+        if all(len(v) == n and all(v) for v in last.values()):
+            return row["utc"]
+    return None
+
+
+def stream_computed_tokens(stream):
+    """The prompt tokens one of a stream's requests leaves to compute past its cached prefix (stream_text): the
+    suffix, or over a prefill_request_sample the mean of each entry's (its prompt less a cached prefix of 64 tokens
+    or more, at least 16)."""
+    smp = stream.get("sample")
+    if smp:
+        return sum(max(p - c, 16) if c >= 64 else p for p, c in smp) / len(smp)
+    return stream["suffix_tokens"]
+
+
+def stream_inflight_by_rank(spec_kind, stream, nranks, verify_rows, chunk_tokens, round_budget=None):
+    """drive --stream-inflight auto: per rank, the stream requests the kind keeps in flight, so that the prompt
+    tokens queued when the rank admits are the kind's prompt target (kind_target). Under the prefill-delay gate a
+    rank admits on one round in N + 1 and its whole queue is waiting then; without it, each round. With u a request's
+    computed tokens (stream_computed_tokens) and P the rank's target: a rank whose target fills its round (P + u above
+    the round's room, the chunk (round_budget, else chunk_tokens) less its verify rows) keeps ceil(P / u) + 1, so its
+    round stays full beside the chunked remainder of the last one; any other keeps P / u rounded half up, at least 1,
+    all of which the round takes. A rank that does not extend (kind_extend_by_rank) keeps none. The fixed 4 a rank
+    queued 4 x 3,844 = 15,376 prompt tokens a round on main 2e9b2d76 at DEP8 C=1024 against the spec's 32,127
+    (r2-proxy-fix)."""
+    t = kind_target(spec_kind, nranks, verify_rows, round_budget)
+    ext = kind_extend_by_rank(spec_kind, nranks)
+    u = max(stream_computed_tokens(stream), 1.0)
+    chunk = round_budget or chunk_tokens
+    out = []
+    for r in range(nranks):
+        p = t["prompt_tokens_by_rank"][r] if t.get("prompt_tokens_by_rank") else t["prompt_tokens"]
+        if not ext[r] or not p:
+            out.append(0)
+            continue
+        room = chunk - verify_rows * (t["decode_rows_by_rank"][r] if t.get("decode_rows_by_rank") else 0)
+        out.append(int(-(-p // u)) + 1 if p + u > room else max(1, int(p / u + 0.5)))
+    return out
+
+
+def stream_admission(spec, p, inflight, round_budget=None):
+    """plan --stream-inflight N|auto: per prompt-carrying kind of plan p, what its stream queues on each rank when the
+    rank admits: the requests in flight (inflight_by_rank: N on each extending rank, or auto's
+    stream_inflight_by_rank), a request's computed tokens (stream_computed_tokens), the prompt tokens the round takes
+    (queued_prompt_tokens_by_rank: in flight x computed, at most the round's room, the chunk less the rank's verify
+    rows) and the kind's prompt target (prompt_tokens_by_rank, kind_target), each queued amount's share off it
+    (off_target_by_rank) and whether it is within TOLERANCES' prompt_tokens_rel (within_tolerance_by_rank): the check,
+    before a drive, that the stream can form the kind."""
+    n, verify = int(spec["layout"]["dp"]), spec["verify_rows_per_request"]
+    chunk = round_budget or spec["chunk_tokens"]
+    by_name = {k["name"]: k for k in spec["kinds"]}
+    out = {}
+    for name, st in p["streams"].items():
+        k = by_name[name]
+        ext = kind_extend_by_rank(k, n)
+        counts = (stream_inflight_by_rank(k, st, n, verify, chunk, round_budget) if inflight == "auto"
+                  else [int(inflight) if x else 0 for x in ext])
+        t = kind_target(k, n, verify, round_budget)
+        u = stream_computed_tokens(st)
+        targets = [t["prompt_tokens_by_rank"][r] if t.get("prompt_tokens_by_rank") else t["prompt_tokens"]
+                   if ext[r] else 0 for r in range(n)]
+        rows = t.get("decode_rows_by_rank") or [0] * n
+        queued = [min(c * u, chunk - verify * d) for c, d in zip(counts, rows)]
+        off = [q / x - 1.0 if x else None for q, x in zip(queued, targets)]
+        out[name] = {"inflight": inflight, "inflight_by_rank": counts, "computed_tokens_per_request": u,
+                     "queued_prompt_tokens_by_rank": queued, "prompt_tokens_by_rank": targets,
+                     "off_target_by_rank": off,
+                     "within_tolerance_by_rank": [x is None or abs(x) <= TOLERANCES["prompt_tokens_rel"] for x in off]}
+    return out
+
+
 def summary(values):
     if not values:
         return {"n": 0}
@@ -516,18 +642,20 @@ def sha256_file(path):
 
 # ------------------------------------------------------------------------------------------------- measure
 
-def measure_kind(rows, target, ranks, tol=TOLERANCES):
+def measure_kind(rows, target, ranks, tol=TOLERANCES, prefill_gate=False, establish_rounds=None):
+    """A kind's rounds in a window (kind_rounds): matched per rank, the reasons of the others, the matched rounds' step
+    time and the composition achieved. prefill_gate: the rounds the gate held (gate_held) are not the kind's
+    (gate_held_rounds counts them). establish_rounds: also established_utc, when the window's rows first met drive's
+    establish rule (established_at), the replay of an establish phase."""
     nranks = len(ranks)
     per_rank = {r: {"rounds": 0, "matched": 0} for r in ranks}
     reasons = collections.Counter()
     steps, rank_steps = [], collections.defaultdict(list)
     comp = collections.defaultdict(list)
     rank_comp = collections.defaultdict(lambda: collections.defaultdict(list))
-    for row in rows:
-        if row["rank"] not in per_rank or row["step_ms"] is None:
-            continue
+    by_rank, held = kind_rounds([row for row in rows if row["rank"] in per_rank], target, nranks, tol, prefill_gate)
+    for row, ok, why in sorted((x for v in by_rank.values() for x in v), key=lambda x: x[0]["ts"]):
         per_rank[row["rank"]]["rounds"] += 1
-        ok, why = round_matches(row, target, nranks, tol)
         reasons[why] += 1
         line = target_line(target, row["rank"])
         if row["kind"] == line:
@@ -555,12 +683,14 @@ def measure_kind(rows, target, ranks, tol=TOLERANCES):
                                      for x in ("decode_rows", "prompt_tokens")}}
                          for r, v in per_rank.items()},
             "min_matched_rounds_per_rank": min((v["matched"] for v in per_rank.values()), default=0),
-            "reasons": dict(reasons),
+            "reasons": dict(reasons), "prefill_gate": bool(prefill_gate), "gate_held_rounds": held,
+            **({"established_utc": established_at(rows, target, ranks, establish_rounds, tol, prefill_gate)}
+               if establish_rounds else {}),
             "composition": {k: {"median": statistics.median(v), "p10": percentile(v, .1), "p90": percentile(v, .9)}
                             for k, v in comp.items() if v}}
 
 
-def window_phases(spec, windows, round_budget=None):
+def window_phases(spec, windows, round_budget=None, prefill_gate=False, establish_rounds=None):
     """A phases document for measure from explicit KIND=START,END log windows (ranks: the spec's layout), so the
     matching rounds of any stretch of a run, not only drive's kind windows, can be timed against a kind."""
     names = {k["name"] for k in spec["kinds"]}
@@ -572,6 +702,7 @@ def window_phases(spec, windows, round_budget=None):
             raise SystemExit(f"--window {w!r}: expected KIND=START,END with a kind of the spec and START < END")
         out.append({"name": f"kind:{kind}", "type": "kind", "kind": kind, "start_utc": start, "end_utc": end})
     return {"schema": PHASES_SCHEMA, "ranks": list(range(int(spec["layout"]["dp"]))), "round_budget": round_budget,
+            "prefill_gate": bool(prefill_gate), "establish_rounds": establish_rounds,
             "phases": out, "source": "measure --window"}
 
 
@@ -613,7 +744,7 @@ def measure(spec, log, phases, run_json=None, lease_record=None, tol=None, event
         start, end = parse_time(ph["start_utc"]), parse_time(ph["end_utc"])
         rows = batch_log.round_rows(events, start, end, verify, tol["peer_tol_ms"] / 1e3, lag)
         target = kind_target(k, len(ranks), verify, phases.get("round_budget"))
-        res = measure_kind(rows, target, ranks, tol)
+        res = measure_kind(rows, target, ranks, tol, phases.get("prefill_gate", False), phases.get("establish_rounds"))
         ramp = next((p for p in phases["phases"] if p["name"] == f"ramp:{ph.get('group')}"), {})
         kinds[k["name"]] = {"type": k["type"], "share_of_rank_time": k["share_of_rank_time"],
                             "window_utc": [ph["start_utc"], ph["end_utc"]], "seconds": end - start,
@@ -964,6 +1095,8 @@ class Driver:
         doc = {"schema": PHASES_SCHEMA, "spec_file": os.path.abspath(self.a.spec),
                "spec_sha256": sha256_file(self.a.spec), "ranks": list(range(self.nranks)), "nonce": self.nonce,
                "plan": self.plan, "tolerances": self.tol, "round_budget": self.a.round_budget,
+               "prefill_gate": self.a.prefill_gate, "establish_rounds": self.a.establish_rounds,
+               "stream_inflight": self.a.stream_inflight,
                "routing": self.routing, "phases": self.phases,
                "errors": self.errors[:50], "argv": sys.argv}
         tmp = os.path.join(self.out, "phases.json.tmp")
@@ -1075,10 +1208,8 @@ class Driver:
             rows = batch_log.round_rows(fol.since(t_from), t_from, time.time() + 10,
                                         self.spec["verify_rows_per_request"], self.tol["peer_tol_ms"] / 1e3,
                                         batch_log.ROUND_LAG)
-            by_rank = collections.defaultdict(list)
-            for row in rows:
-                if row["step_ms"] is not None:
-                    by_rank[row["rank"]].append((row, round_matches(row, target, self.nranks, self.tol)[0]))
+            rounds, _ = kind_rounds(rows, target, self.nranks, self.tol, self.a.prefill_gate)
+            by_rank = {r: [(row, ok) for row, ok, _ in v] for r, v in rounds.items()}
             if until_fn(by_rank):
                 return by_rank
             time.sleep(1.0)
@@ -1091,19 +1222,27 @@ class Driver:
                                     batch_log.ROUND_LAG)
         out = collections.defaultdict(list)
         for row in rows:
+            why = "gate-held" if self.a.prefill_gate and gate_held(row, target) else \
+                round_matches(row, target, self.nranks, self.tol)[1]
             out[str(row["rank"])].append(
-                [row["kind"], row["decode_rows"], row["prompt_tokens"], row.get("avg_seq_len"),
-                 round_matches(row, target, self.nranks, self.tol)[1]])
+                [row["kind"], row["decode_rows"], row["prompt_tokens"], row.get("avg_seq_len"), why])
         return {r: v[-n:] for r, v in out.items()}
 
     def established(self, by_rank):
-        n = self.a.establish_rounds
-        return all(len(by_rank.get(r, [])) >= n and all(ok for _, ok in by_rank[r][-n:])
-                   for r in range(self.nranks))
+        return is_established(by_rank, range(self.nranks), self.a.establish_rounds)
 
     # -- streams
-    def start_stream(self, kind, ids, ranks=None):
-        """Feed the kind's stream on ranks (default every rank): --stream-inflight requests in flight a rank."""
+    def stream_inflight(self, k, ext):
+        """The requests in flight per rank of kind k's stream: --stream-inflight N on each extending rank, or with
+        auto stream_inflight_by_rank."""
+        if self.a.stream_inflight == "auto":
+            return stream_inflight_by_rank(k, self.plan["streams"][k["name"]], self.nranks,
+                                           self.spec["verify_rows_per_request"], self.spec["chunk_tokens"],
+                                           self.a.round_budget)
+        return [int(self.a.stream_inflight) if x else 0 for x in ext]
+
+    def start_stream(self, kind, ids, inflight):
+        """Feed the kind's stream: inflight[r] requests in flight on rank r."""
         stop = threading.Event()
         threads = []
 
@@ -1121,8 +1260,8 @@ class Driver:
                 else:
                     self.errors.append({"stream": kind, "rank": r, "status": status, "error": str(u)[:300]})
                     time.sleep(1.0)
-        for r in (range(self.nranks) if ranks is None else ranks):
-            for _ in range(self.a.stream_inflight):
+        for r in range(self.nranks):
+            for _ in range(inflight[r]):
                 t = threading.Thread(target=feed, args=(r,), daemon=True)
                 t.start()
                 threads.append(t)
@@ -1198,14 +1337,16 @@ class Driver:
                         self.stop_stream(stream)
                         stream = None
                     ext = kind_extend_by_rank(k, self.nranks)
+                    inflight = None
                     if name in self.plan["streams"]:
-                        stop, threads = self.start_stream(name, ids, [r for r in range(self.nranks) if ext[r]])
+                        inflight = self.stream_inflight(k, ext)
+                        stop, threads = self.start_stream(name, ids, inflight)
                         stream = (name, stop, threads)
                     target = kind_target(k, self.nranks, self.spec["verify_rows_per_request"], a.round_budget)
                     got = self.wait_kind(fol, target, t0, self.established, a.establish_timeout)
                     if got is None:
                         self.phase(f"establish:{name}", t0, type="setup", established=False,
-                                   last_rounds=self.last_reasons(fol, target, t0))
+                                   stream_inflight_by_rank=inflight, last_rounds=self.last_reasons(fol, target, t0))
                         self.errors.append({"kind": name, "error": "not established"})
                         self.note(f"kind {name} did not form within {a.establish_timeout} s; skipped")
                         continue
@@ -1223,7 +1364,8 @@ class Driver:
                     self.phase(f"kind:{name}", t1, type="kind", kind=name, group=g["name"],
                                decode_requests_per_rank=d, decode_requests_by_rank=dr,
                                extend_by_rank=[int(x) for x in ext], group_context_tokens=g["context_tokens"],
-                               stream=dict(s, inflight_per_rank=a.stream_inflight) if s else None,
+                               stream=dict(s, inflight_per_rank=a.stream_inflight, inflight_by_rank=inflight)
+                               if s else None,
                                holder_errors=[h.error for hs in holders.values() for h in hs if h.error][:5])
                 if stream is not None:
                     self.stop_stream(stream)
@@ -1283,6 +1425,19 @@ class Driver:
                     ph["stream_cached_share"] = (sum(c) / sum(p)) if c and p else None
 
 
+def inflight_arg(text):
+    """--stream-inflight: a count of at least 1, or auto."""
+    if text == "auto":
+        return text
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a count or auto, got {text!r}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"expected at least 1, got {n}")
+    return n
+
+
 def state_log():
     path = os.environ.get("MANAGE_SERVER_STATE_FILE")
     if not path:
@@ -1340,6 +1495,10 @@ def main(argv=None):
     pl.add_argument("--establish-rounds", type=int, default=5)
     pl.add_argument("--stream-median", action="store_true")
     pl.add_argument("--stream-max-prompt", type=int)
+    pl.add_argument("--stream-inflight", type=inflight_arg, metavar="N|auto",
+                    help="add stream_admission: per prompt-carrying kind and rank, the prompt tokens drive's stream "
+                         "with this --stream-inflight queues against the kind's target")
+    pl.add_argument("--round-budget", type=int, help="with --stream-inflight: drive's --round-budget")
     pl.add_argument("--fill-tokens-per-s", type=float,
                     help="prompt tokens a rank prefills per second in the fill (default: the spec's prompt-only "
                          "full-budget round, decode_rows_log_model)")
@@ -1362,9 +1521,17 @@ def main(argv=None):
     dr.add_argument("--max-probes", type=int, default=64)
     dr.add_argument("--fill-parallel", type=int, default=4, help="fill requests in flight per rank")
     dr.add_argument("--max-tokens", type=int, default=65536, help="max_tokens of a held decode request")
-    dr.add_argument("--stream-inflight", type=int, default=4,
-                    help="stream requests in flight per rank (2 let a rank's queue run dry every ~29 Mix rounds on "
-                         "DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds)")
+    dr.add_argument("--stream-inflight", type=inflight_arg, default=4, metavar="N|auto",
+                    help="stream requests in flight per extending rank (2 let a rank's queue run dry every ~29 Mix "
+                         "rounds on DP4EP4: the attention-DP prefill gate then held 10 decode-only rounds); auto: per "
+                         "kind and rank, as many as make the queue the kind's prompt target (stream_inflight_by_rank; "
+                         "4 queued 15,376 prompt tokens against the DEP8 C=1024 spec's 32,127)")
+    dr.add_argument("--prefill-gate", action="store_true",
+                    help="the server runs TokenSpeed's prefill-delay gate (--prefill-attempt-interval N, with "
+                         "--prefill-single-round): it admits prompts on one round in N + 1, so a mixed or prefill "
+                         "kind's establish, hold and measure count only the rounds in which a rank extends and skip "
+                         "the ones the gate holds (gate_held); a kind's hold then reaches --min-rounds N + 1 times "
+                         "slower, so --max-hold-seconds bounds it"),
     dr.add_argument("--no-fill", action="store_true",
                     help="skip the fill: for a build whose prefix cache does not keep the filled prompts (the ramp "
                          "then prefills every decode prompt itself; give a --ramp-timeout long enough for it)")
@@ -1399,6 +1566,12 @@ def main(argv=None):
                     help="instead of --phases: time KIND's matching rounds in this log window (ISO 8601 UTC), e.g. a "
                          "ramp or any stretch of a run not driven by drive; repeatable")
     me.add_argument("--round-budget", type=int, help="with --window: the served chunk (drive --round-budget)")
+    me.add_argument("--prefill-gate", action="store_true",
+                    help="with --window: the server ran the prefill-delay gate (drive --prefill-gate); with --phases "
+                         "the drive's own setting is read")
+    me.add_argument("--establish-rounds", type=int,
+                    help="with --window: also give established_utc, when each rank's last N rounds first all matched "
+                         "(drive's establish rule replayed over the window)")
     me.add_argument("--run-json")
     me.add_argument("--lease-record")
     me.add_argument("--lag", type=int, default=batch_log.ROUND_LAG, choices=(0, 1),
@@ -1425,9 +1598,12 @@ def main(argv=None):
             fh.write("\n")
         return 0
     if a.mode == "plan":
-        print(json.dumps(plan(load_spec(a.spec), a.context_tol, a.min_rounds, a.min_hold_seconds,
-                              a.max_hold_seconds, a.establish_rounds, a.fill_tokens_per_s, not a.stream_median,
-                              a.stream_max_prompt), indent=1))
+        spec = load_spec(a.spec)
+        p = plan(spec, a.context_tol, a.min_rounds, a.min_hold_seconds, a.max_hold_seconds, a.establish_rounds,
+                 a.fill_tokens_per_s, not a.stream_median, a.stream_max_prompt)
+        if a.stream_inflight is not None:
+            p["stream_admission"] = stream_admission(spec, p, a.stream_inflight, a.round_budget)
+        print(json.dumps(p, indent=1))
         return 0
     if a.mode == "drive":
         spec = load_spec(a.spec)
@@ -1458,7 +1634,7 @@ def main(argv=None):
         if bool(a.phases) == bool(a.window):
             ap.error("measure needs --phases or --window, not both")
         if a.window:
-            phases = window_phases(spec, a.window, a.round_budget)
+            phases = window_phases(spec, a.window, a.round_budget, a.prefill_gate, a.establish_rounds)
         else:
             with open(a.phases) as fh:
                 phases = json.load(fh)
