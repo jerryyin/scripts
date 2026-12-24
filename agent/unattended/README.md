@@ -79,8 +79,8 @@ agent/unattended/
   `+` commit inside them is picked as above (`<line> ok`); one that also changes other files is ported as its hunks
   under the paths alone, one commit by the configured identity whose subject ends `[<SPLIT_LABEL> hunks]` (default
   `kept-path`) and whose body cites the full hash and author and lists the files left out (`<line> split`); one with
-  no hunk under them is `<line> none` (r2-suites, dsv41-mi355-dep8-rebuild-on-main: the DEP8 benchmark harness and
-  suites, without their kernels).
+  no hunk under them is `<line> none`: e.g. a benchmark harness and its suites ported without the kernels they
+  measure.
 
   ```bash
   git cherry -v main "$PR_HEAD" > list.txt
