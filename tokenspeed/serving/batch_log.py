@@ -337,7 +337,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            busiest/mean per layer ...), each rebalance's "logged" block and two more tables: per chunk the ranks'
            slots and bytes, the busiest rank's received slots and the slowest rank's host and device milliseconds,
            and per series (observed / expected, total / decode / prefill) each layer's busiest/mean, mean and max
-           over the layers (summarize_rebalance_cost). Markdown, or --json.
+           over the layers (summarize_rebalance_cost). A rebalance with no 'applied' line (a log of the updater's lines
+           alone, or one still running) whose cost lines all name one K takes that K (k_from "logged"). A negative
+           --log-utc-offset is given as -05:00 or --log-utc-offset=-05:00 (every mode: join_utc_offset). Markdown, or
+           --json.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -572,6 +575,22 @@ def apply_record_time_zone(a, logs):
     if given:
         raise SystemExit(f"--run-record {given}: no server_time_zone (give --log-utc-offset)")
     return None
+
+
+def join_utc_offset(argv):
+    """argv with each `--log-utc-offset -HH:MM` written `--log-utc-offset=-HH:MM`: argparse takes a value starting
+    with '-' for an option and stopped (exit 2, "expected one argument") on a negative offset given apart
+    (r2c-eplb-prep: rebalance --log-utc-offset -05:00)."""
+    out, i = [], 0
+    argv = list(argv)
+    while i < len(argv):
+        if argv[i] == "--log-utc-offset" and i + 1 < len(argv) and re.fullmatch(r"-\d{2}:\d{2}", argv[i + 1]):
+            out.append(f"--log-utc-offset={argv[i + 1]}")
+            i += 2
+        else:
+            out.append(argv[i])
+            i += 1
+    return out
 
 
 def add_engine_args(ap, interval=True, vllm=False):
@@ -921,15 +940,20 @@ def group_rebalances(events, layers_per_chunk=8):
 
 
 def summarize_rebalance(r, layers_per_chunk):
-    """One group_rebalances group as its summary (see there)."""
+    """One group_rebalances group as its summary (see there). k is the 'applied' lines' count; a group without one
+    whose cost lines (the updater's, each naming its rebalance index) all name one k takes that k, marked k_from
+    "logged" (fixtures/eplb-cost: the updater's lines alone printed k None, r2c-eplb-prep)."""
     def times(es):
         ts = sorted(e["ts"] for e in es if e["ts"] is not None)
         return {"first": ts[0], "last": ts[-1], "copies": len(es)} if ts else {"first": None, "last": None,
                                                                               "copies": len(es)}
+    logged_k = {e["k"] for e in r["snapshot_cost"] + r["chunk_cost"] + r["chunk_balance"]}
     res = {"k": r["applied"][0]["k"] if r["applied"] else None,
            "window": dict(times(r["window"]), forward=sorted({e["forward"] for e in r["window"]}),
                           sampled_forwards=sorted({e["sampled_forwards"] for e in r["window"]})),
            "applied": times(r["applied"]), "models": {}}
+    if not r["applied"] and len(logged_k) == 1:
+        res.update(k=next(iter(logged_k)), k_from="logged")
     for e in r["snapshot"] + r["commit"]:
         m = res["models"].setdefault(e["model"], {"snapshot": [], "commit": []})
         m[e["event"]].append(e)
@@ -1234,11 +1258,11 @@ def rebalance_main(argv):
     ap.add_argument("--json", action="store_true", help="print the table as JSON")
     ap.add_argument("--out-json")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM",
-                    help="UTC offset of the Python lines' local times (default: the run record's time zone, else this "
-                         "process's TZ); the Rust lines carry UTC")
+                    help="UTC offset of the Python lines' local times, e.g. +00:00, -05:00 or --log-utc-offset=-05:00 "
+                         "(default: the run record's time zone, else this process's TZ); the Rust lines carry UTC")
     ap.add_argument("--run-record", metavar="RUN_JSON",
                     help="manage_server.py run.json / server.json whose server_time_zone the Python lines use")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(join_utc_offset(argv))
     if a.log_utc_offset:
         if not re.fullmatch(r"[+-]\d{2}:\d{2}", a.log_utc_offset):
             ap.error("--log-utc-offset: +HH:MM or -HH:MM")
@@ -9445,6 +9469,7 @@ def gateway_workers_main(argv):
 
 
 if __name__ == "__main__":
+    sys.argv[1:] = join_utc_offset(sys.argv[1:])  # a negative --log-utc-offset given apart, in every mode
     if sys.argv[1:2] == ["vllm-steps"]:
         sys.exit(vllm_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["atom-steps"]:
