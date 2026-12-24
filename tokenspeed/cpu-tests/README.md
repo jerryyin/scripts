@@ -75,6 +75,19 @@ scheduler change is tested against its own extension (`pip install --no-deps --t
 then `CPU_TESTS_PYTHONPATH=DIR`) without reinstalling. Relative entries are made absolute; a missing directory exits
 2 before anything runs.
 
+`CPU_TESTS_CARGO="ARG..."` instead runs `cargo test ARG...` from `TREE/tokenspeed-engine` once per switch set, under the
+same `no-gpu-run`, stand-in and `PYTHONPATH` (the engine's `ts-host` and `ts-scheduler` tests embed Python and import
+`tokenspeed_scheduler` and `tokenspeed.runtime`), printing each test binary's `Running` and `test result` lines and its
+failing tests, then `[SET] cargo test ARG...: P passed, F failed, I ignored in B test binaries: exit N`. Point
+`CARGO_HOME`, `RUSTUP_HOME` and `CARGO_TARGET_DIR` at a write root first, one target directory per tree (cargo judges
+freshness by file times, so a second tree built into the same target can reuse the first tree's build script outputs),
+and raise `CPU_TESTS_TIMEOUT`, which covers the build too:
+
+```bash
+CPU_TESTS_TIMEOUT=7200 CPU_TESTS_PYTHONPATH=$SCHED CPU_TESTS_CARGO="--locked -p tokenspeed-control -p tokenspeed-host" \
+  tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
+```
+
 `CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
 `test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
 the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line
