@@ -26,6 +26,15 @@
 #   "failed" and skipped. Ends with "tree <tree hash after the last pick>" (with no conflict, the list applied as it
 #   is) and "done", then resets to the base and keeps nothing. A dry run: a conflict taken as theirs is not a port.
 #   Needs a clean tree; CAMPAIGN_REQUEST is not read. Exits 0.
+# cherry_pick_list.sh --keep-paths "PATH..." LISTFILE [START_INDEX]
+#   As the sequential mode, for a port that takes only the files under the given paths (directories or files,
+#   space-separated, as git pathspecs): a "+" commit that changes nothing outside them is picked with
+#   `git cherry-pick -x` (author kept, trailer added) and printed "<line> ok ..."; one that also changes other files
+#   is ported as its hunks under the paths alone (`git diff --full-index SHA^ SHA -- PATH... | git apply -3 --index`),
+#   one commit by the configured identity with the subject "<subject> [<SPLIT_LABEL> hunks]" (SPLIT_LABEL, default
+#   "kept-path"), a body citing the full hash and its author and listing the files left out, and the trailer;
+#   printed "<line> split <sha> -> <new short sha> <subject>"; one with no hunk under the paths is "<line> none".
+#   A pick or apply that conflicts prints "<line> CONFLICT ..." and exits 1 as the sequential mode does.
 # Tests: test_cherry_pick_glue.py. From r1-build2's pick.sh (dsv41-mi355-dep8-main-baseline round 0001).
 set -uo pipefail
 # conflict_size PATHS: "<blocks> <lines>" inside the conflict markers of the files PATHS (both sides, without the
@@ -110,12 +119,43 @@ if [ "${1:-}" = "--trial" ]; then
   echo done; exit 0
 fi
 if [ -z "${CAMPAIGN_REQUEST:-}" ]; then echo "cherry_pick_list.sh: set CAMPAIGN_REQUEST to the picking request's ID" >&2; exit 2; fi
+KEEP=""
+if [ "${1:-}" = "--keep-paths" ]; then
+  if [ $# -lt 3 ] || [ $# -gt 4 ] || [ -z "$2" ]; then
+    echo "usage: cherry_pick_list.sh --keep-paths \"PATH...\" LISTFILE [START_INDEX]" >&2; exit 2
+  fi
+  KEEP=$2; shift 2
+fi
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then echo "usage: cherry_pick_list.sh LISTFILE [START_INDEX]" >&2; exit 2; fi
+# outside_paths SHA: the files SHA changes outside $KEEP, one a line
+outside_paths() {
+  # shellcheck disable=SC2086
+  comm -23 <(git show --format= --name-only "$1" | sort -u) \
+           <(git show --format= --name-only "$1" -- $KEEP | sort -u)
+}
 L=$1; i=0; S=${2:-0}
 while read -r sign sha rest; do
   i=$((i+1)); [ "$i" -le "$S" ] && continue
   [ "$sign" = "+" ] || { echo "skip $sha (already in base by patch)"; continue; }
-  if git cherry-pick -x "$sha" >/dev/null 2>&1; then
+  if [ -n "$KEEP" ] && [ -n "$(outside_paths "$sha")" ]; then
+    # shellcheck disable=SC2086
+    patch=$(git diff --full-index "$sha^" "$sha" -- $KEEP)
+    if [ -z "$patch" ]; then echo "$i none $sha $rest"; continue; fi
+    if ! printf '%s\n' "$patch" | git apply -3 --index >/dev/null 2>&1; then
+      echo "$i CONFLICT $sha $rest"; git status --short | grep -v '^M  \|^A  \|^D  ' ; exit 1
+    fi
+    git commit -q -F - <<MSG
+$rest [${SPLIT_LABEL:-kept-path} hunks]
+
+The ${SPLIT_LABEL:-kept-path} hunks of $sha (by $(git log -1 --format='%an <%ae>' "$sha")) taken alone: its changes under
+$(printf '%s\n' $KEEP | sed 's/^/- /')
+Its hunks in other files are not ported here:
+$(outside_paths "$sha" | sed 's/^/- /')
+
+Campaign-Request: $CAMPAIGN_REQUEST
+MSG
+    echo "$i split $sha -> $(git rev-parse --short HEAD) $rest"
+  elif git cherry-pick -x "$sha" >/dev/null 2>&1; then
     git commit -q --amend --no-edit --trailer "Campaign-Request: $CAMPAIGN_REQUEST"
     echo "$i ok $sha -> $(git rev-parse --short HEAD) $rest"
   else
