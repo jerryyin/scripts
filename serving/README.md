@@ -151,6 +151,13 @@ environment's `TZ`, else `/etc/localtime`: name, abbreviation, UTC offset), whic
   the host alone, as does a start whose GPUs the KFD topology gives no NUMA node. The default checks the GPUs'
   nodes because ranks are not CPU-bound on ROCm (TokenSpeed binds NUMA-local CPUs on NVIDIA only) and a rank's
   host table is faulted where it runs: a load can stall on its GPUs' node while the host has memory to spare.
+  A `shared` table of several ranks (TokenSpeed `main`'s `auto` at attention TP 1) is also a file on AMD (no cuMem):
+  the first rank of the host creates one a table in `--engram-host-table-dir`, else the first writable of
+  `/dev/shm`, `/scratch`, `/tmp` and the server's `TMPDIR` with the table's bytes plus 1 GiB free, and TokenSpeed
+  raises `OSError` after the spawn when none has; so the start is also refused when, table after table, no such
+  directory's filesystem holds it (check node `engram-host-table-dir`). DeepSeek V4.1 Flash 1017's tables are
+  101.38 GB each; on the MI355X host of 2026-12-24 `/dev/shm` was a 16 GiB tmpfs and `/scratch` and `/tmp` one
+  overlay with 93.8 GB free, so `shared` was refused there until a directory with room is given.
 - **During the load** (spawn to readiness) the start is stopped, status `host-memory-stalled`, when a leased GPU's
   node has less MemFree than the need still to pin there (the need less the server group's RssAnon + RssShmem)
   plus the margin and, at the group's growth over the last `--host-memory-stall-seconds` (300 s; 0 turns it
