@@ -1078,6 +1078,48 @@ def test_mxfp8_large_needs_mnk_and_a_three_int_config(tmp_path, capsys):
     assert pcc.CONFIG_INTS == {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 
 
+def test_shuffled_scales_apply_to_the_ue8m0_large_tile_only(tmp_path, capsys):
+    """--shuffled-scales (main's #4563 weight-scale order, as main's served call passes it) is a mode of
+    --kernel mxfp8_large with UE8M0 scales: refused for another kernel and with --fp32-scales."""
+    base = ["compile", "--ts-src", str(tmp_path), "--shuffled-scales", "--kernel"]
+    for args in (["mxfp8_decode", "--mnk", "6,5120,4096"], ["mxfp8_large", "--mnk", "600,5120,8192",
+                                                             "--fp32-scales"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + args)
+        assert "--shuffled-scales applies to --kernel mxfp8_large with UE8M0 scales only" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed main tree (#4563, #4688) to "
+                    "compile its served MXFP8 calls")
+def test_mxfp8_main_served_calls_compile_on_the_tree_given(tmp_path):
+    """On a TokenSpeed main tree (its decode._launch takes swiglu and B_preshuffled positionally, #4578 and #4688;
+    its large-tile launcher shuffled_B_scales, #4563), under board/no-gpu/no-gpu-run: the decode GEMM's plain
+    launch (before, a TypeError: "missing 2 required positional arguments"), its preshuffled weight's own config
+    at 96 x 4096 x 1280 (the indexer wq_b), and the 256x256 tile reading the shuffled scales at 22,408 rows; a tree
+    without them says so (exit 1)."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+
+    def run(*args):
+        return subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                               "--ts-src", str(tree), *args, "--asm-out", str(tmp_path / "k.s")],
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
+                                   "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                              capture_output=True, text=True)
+    decode = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/decode.py"
+    if "    swiglu,\n    B_preshuffled,\n" not in decode.read_text():
+        pytest.skip(f"{tree} has no main decode._launch (swiglu, B_preshuffled)")
+    done = run("--kernel", "mxfp8_decode", "--mnk", "200,5120,8192")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "kernel=mxfp8_decode mnk=200,5120,8192 config=" in done.stdout
+    done = run("--kernel", "mxfp8_decode", "--mnk", "96,4096,1280", "--b-preshuffled")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " b_preshuffled=True " in done.stdout
+    done = run("--kernel", "mxfp8_large", "--mnk", "22408,5120,8192", "--shuffled-scales")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " shuffled_scales=True config=256,256,1 " in done.stdout
+
+
 def test_a_kernel_is_refused_on_a_tree_without_its_file(tmp_path):
     """compile_kernel refuses a TREE_FILES kernel on a tree without its source file, naming the file, before
     importing anything of the tree (an installed TokenSpeed elsewhere on sys.path does not stand in)."""
