@@ -251,14 +251,33 @@ def test_no_tests_collected_is_not_a_pass_and_main_scripts_run(tmp_path):
     assert "ran as a script" not in (out / "numerics_test_tests_and_main.py.log").read_text()
 
 
-PORT_TEST = """
+def _port_block() -> tuple:
+    """The ports these tests bind: inside the caller's own block when they run under a port shim (PORT_SHIM_RANGE of
+    at least 200 ports, e.g. run_owner_tests.sh with OWNER_TESTS_PORT_RANGE), so an owner-test run binds nothing
+    outside it; else 14000-14999."""
+    lo, hi = 14000, 14999
+    outer = os.environ.get("PORT_SHIM_RANGE", "")
+    if outer.count("-") == 1 and all(x.isdigit() for x in outer.split("-")):
+        o_lo, o_hi = (int(x) for x in outer.split("-"))
+        if o_hi - o_lo >= 199:
+            lo, hi = o_lo, o_hi
+    return lo, hi
+
+
+LO, HI = _port_block()
+BLOCK = f"{LO}-{LO + 99}"  # the inner run's OWNER_TESTS_PORT_RANGE
+FIXED, NETNS_FIXED = HI, HI - 1  # fixed ports outside BLOCK
+# where port 0 lands in a run without OWNER_TESTS_PORT_RANGE when the caller's shim is loaded: outside BLOCK
+ELSEWHERE = f"{LO + 100}-{HI - 2}"
+
+PORT_TEST = f"""
 import socket
 def test_port_zero_lands_in_the_block():
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
-    assert 14000 <= s.getsockname()[1] <= 14099, s.getsockname()
+    assert {LO} <= s.getsockname()[1] <= {LO + 99}, s.getsockname()
     t = socket.socket()
-    t.bind(("127.0.0.1", 14999))  # a fixed port outside the block: allowed, logged
+    t.bind(("127.0.0.1", {FIXED}))  # a fixed port outside the block: allowed, logged
     s.close(); t.close()
 """
 
@@ -270,12 +289,14 @@ def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
     (t / "numerics").mkdir(parents=True)
     (t / "numerics" / "test_port.py").write_text(PORT_TEST)
     r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
-                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=BLOCK))
     assert r.stdout.splitlines()[0].startswith("numerics/test_port.py: 1 passed"), r.stdout
-    assert "14999" in (out / "port-binds.log").read_text()
-    # without it nothing is loaded, so port 0 lands in the ephemeral range and the test fails
+    assert str(FIXED) in (out / "port-binds.log").read_text()
+    # without it nothing is loaded, so port 0 lands in the ephemeral range (or, under the caller's shim, in
+    # ELSEWHERE) and the test fails
     r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "plain"), "numerics/test_*.py"], capture_output=True,
-                       text=True, check=True, env=env(tmp_path))
+                       text=True, check=True, env=env(tmp_path, PORT_SHIM_RANGE=ELSEWHERE,
+                                                      PORT_SHIM_LOG=str(tmp_path / "caller-binds.log")))
     assert "1 failed" in r.stdout and not (tmp_path / "plain" / "port-binds.log").exists()
     for bad in ("14000", "200-100", "0-10", "1-70000"):
         r = subprocess.run(["bash", str(RUN), str(t), str(tmp_path / "bad"), "numerics/test_*.py"], capture_output=True,
@@ -293,19 +314,19 @@ def test_port_range_with_a_relative_script_path(tmp_path):
     script = os.path.relpath(RUN, tmp_path)
     assert not os.path.isabs(script) and not (t / script).exists()
     r = subprocess.run(["bash", script, "tree", "out", "numerics/test_*.py"], cwd=tmp_path, capture_output=True,
-                       text=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+                       text=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=BLOCK))
     assert r.returncode == 0, r.stderr
     assert r.stdout.splitlines()[0].startswith("numerics/test_port.py: 1 passed"), r.stdout
-    assert "14999" in (tmp_path / "out" / "port-binds.log").read_text()
+    assert str(FIXED) in (tmp_path / "out" / "port-binds.log").read_text()
 
 
-NETNS_TEST = """
+NETNS_TEST = f"""
 import socket, subprocess, sys
-BIND = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 14998)); print(s.getsockname()[1])"
+BIND = "import socket; s = socket.socket(); s.bind(('127.0.0.1', {NETNS_FIXED})); print(s.getsockname()[1])"
 def test_a_private_namespace_binds_no_host_port():
     r = subprocess.run(["unshare", "-rn", sys.executable, "-c", BIND], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    t = socket.socket(); t.bind(("127.0.0.1", 0)); assert 14000 <= t.getsockname()[1] <= 14099; t.close()
+    t = socket.socket(); t.bind(("127.0.0.1", 0)); assert {LO} <= t.getsockname()[1] <= {LO + 99}; t.close()
 """
 
 
@@ -318,9 +339,9 @@ def test_binds_in_another_network_namespace_are_not_logged(tmp_path):
     (t / "numerics").mkdir(parents=True)
     (t / "numerics" / "test_netns.py").write_text(NETNS_TEST)
     r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
-                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=BLOCK))
     assert r.stdout.splitlines()[0].startswith("numerics/test_netns.py: 1 passed"), r.stdout
-    assert "14998" not in ((out / "port-binds.log").read_text() if (out / "port-binds.log").exists() else "")
+    assert str(NETNS_FIXED) not in ((out / "port-binds.log").read_text() if (out / "port-binds.log").exists() else "")
 
 
 def test_a_given_amd_tracking_tree_is_kept(tmp_path):
