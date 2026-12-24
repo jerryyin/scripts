@@ -454,10 +454,13 @@
 #   RECIPE_EPLB_LAYERS_PER_CHUNK default | L -> --eplb-rebalance-layers-per-chunk L (int, default None = min(8, the
 #                          target's MoE layers); MoE layers moved per scheduling round, L >= 1). Named
 #                          eplb_layers_per_chunk=L
-#   RECIPE_EPLB_ALGORITHM auto (default) | deepseek | deepseek_hierarchical -> --eplb-algorithm A (str, default "auto":
-#                          the planner of the snapshot's load, ts-control eplb/algorithm.rs Algorithm::resolve; auto
-#                          is hierarchical when the model's expert groups divide over the nodes). Named
-#                          eplb_algorithm=A
+#   RECIPE_EPLB_ALGORITHM auto (default) | deepseek | deepseek_hierarchical | vector_lpt -> --eplb-algorithm A (str,
+#                          default "auto": the planner of the snapshot's load, ts-control eplb/algorithm.rs
+#                          Algorithm::resolve; auto is hierarchical when the model's expert groups divide over the
+#                          nodes; vector_lpt, the two-goal planner (decode-only and prefill-carrying steps' loads
+#                          apart, per GPU the larger of the two normalised loads), only on a TokenSpeed with
+#                          dsv41-mi355-dep8-rebuild-on-main r2-eplb-dev2's series, compiled engine reinstalled: main's
+#                          refuses it at startup). Named eplb_algorithm=A
 #   RECIPE_EPLB_BALANCE_DRAFT off (default) | on -> --eplb-balance-draft in place of --no-eplb-balance-draft (the
 #                          DSpark draft gets its own redundant slots, staging buffer and chunks). Named
 #                          eplb_balance_draft=on
@@ -1383,8 +1386,8 @@ recipe_apply_eplb_variant() {
   case "${eplb}" in off | on) ;; *) recipe_die "RECIPE_EPLB=${eplb}: expected off or on" ;; esac
   case "${draft}" in off | on) ;; *) recipe_die "RECIPE_EPLB_BALANCE_DRAFT=${draft}: expected off or on" ;; esac
   case "${algorithm}" in
-    auto | deepseek | deepseek_hierarchical) ;;
-    *) recipe_die "RECIPE_EPLB_ALGORITHM=${algorithm}: expected auto, deepseek or deepseek_hierarchical (TokenSpeed --eplb-algorithm)" ;;
+    auto | deepseek | deepseek_hierarchical | vector_lpt) ;;
+    *) recipe_die "RECIPE_EPLB_ALGORITHM=${algorithm}: expected auto, deepseek, deepseek_hierarchical or vector_lpt (TokenSpeed --eplb-algorithm)" ;;
   esac
   [[ -z "${interval}" || "${interval}" =~ ^[1-9][0-9]*$ ]] ||
     recipe_die "RECIPE_EPLB_INTERVAL=${interval}: expected a positive count of forwards (--eplb-rebalance-num-iterations N > 0)"
