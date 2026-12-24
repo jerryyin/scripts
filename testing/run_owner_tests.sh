@@ -39,6 +39,7 @@
 set -euo pipefail
 [[ $# -ge 2 ]] || { sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' >&2; exit 2; }
 export LC_ALL=C  # C collation of the globs' files
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)  # before the cd into TREE: a relative script path
 TREE=$(cd "$1" && pwd)
 case $2 in /*) OUT=$2 ;; *) OUT=$PWD/$2 ;; esac
 serving_patterns=('serving/test_*.py' 'serving/test_*.sh' 'tokenspeed/serving/test_*.py' 'tokenspeed/serving/test_*.sh'
@@ -103,7 +104,7 @@ STUB
 done
 export PATH="$OUT/stub-bin:$PATH" PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
 if [[ -n ${OWNER_TESTS_PORT_RANGE:-} ]]; then
-  shim=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/portshim
+  shim=$HERE/portshim
   export PORT_SHIM_RANGE=$OWNER_TESTS_PORT_RANGE PORT_SHIM_LOG=$OUT/port-binds.log
   PORT_SHIM_HOST_NETNS=$(readlink /proc/self/ns/net 2>/dev/null || true)
   export PORT_SHIM_HOST_NETNS

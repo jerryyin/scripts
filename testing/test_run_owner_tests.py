@@ -283,6 +283,22 @@ def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
         assert r.returncode == 2 and "is not LO-HI" in r.stderr, bad
 
 
+def test_port_range_with_a_relative_script_path(tmp_path):
+    """The port shim is found when the script is named by a path relative to the caller's directory (it was resolved
+    after the cd into TREE: `bash ot-base/testing/run_owner_tests.sh ot-base ot-base-out` failed with
+    "cd: ot-base/testing: No such file or directory")."""
+    t = tmp_path / "tree"
+    (t / "numerics").mkdir(parents=True)
+    (t / "numerics" / "test_port.py").write_text(PORT_TEST)
+    script = os.path.relpath(RUN, tmp_path)
+    assert not os.path.isabs(script) and not (t / script).exists()
+    r = subprocess.run(["bash", script, "tree", "out", "numerics/test_*.py"], cwd=tmp_path, capture_output=True,
+                       text=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE="14000-14099"))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0].startswith("numerics/test_port.py: 1 passed"), r.stdout
+    assert "14999" in (tmp_path / "out" / "port-binds.log").read_text()
+
+
 NETNS_TEST = """
 import socket, subprocess, sys
 BIND = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 14998)); print(s.getsockname()[1])"
