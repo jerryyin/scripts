@@ -43,7 +43,8 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - AMD_TRACKING_ROOT (required) names the amd-tracking checkout whose measurement_record.py,
   run_evalscope_matrix.py (and its EvalScope lock), prepare_token_corpus.py and config/{models,kv-capacity} it
   uses; only a copy in amd-tracking's own place (skills/inference_engine/benchmark/scripts/) defaults to the
-  checkout holding it. An emitted job exports the value it was emitted with.
+  checkout holding it. An emitted job exports the value it was emitted with. The subcommands that read nothing of
+  it, infx-dataset-pin, gsm8k-dataset-pin and client-venv-check (AMD_TRACKING_FREE_COMMANDS), run without it.
 - GPU admission is the toolkit's port beside this file (serving/gpu_admission.py, whose drm-vram-importer
   attribution counts our own UMBP KV-offload server as ours); a copy in amd-tracking's own place keeps
   amd-tracking's apps/shared/gpu_admission.py.
@@ -168,22 +169,30 @@ from pathlib import Path
 
 # Where amd-tracking keeps this file; a copy there uses the checkout holding it.
 AMD_TRACKING_PLACE = ("skills", "inference_engine", "benchmark", "scripts")
+# The subcommands that read nothing of amd-tracking (a dataset pin, the client venv check): run as this script's first
+# argument they need no AMD_TRACKING_ROOT. Unset, the root they are given is AMD_TRACKING_UNSET, a path nothing is
+# at, so a use of it fails naming it.
+AMD_TRACKING_FREE_COMMANDS = ("infx-dataset-pin", "gsm8k-dataset-pin", "client-venv-check")
+AMD_TRACKING_UNSET = Path("/AMD_TRACKING_ROOT-unset")
 
 
-def amd_tracking_root() -> Path:
+def amd_tracking_root(argv: list[str] | None = None) -> Path:
     """The amd-tracking checkout this script uses: AMD_TRACKING_ROOT, required unless this file is in
-    amd-tracking's own place (AMD_TRACKING_PLACE), where it is the checkout holding the file."""
+    amd-tracking's own place (AMD_TRACKING_PLACE), where it is the checkout holding the file, or argv (the script's
+    arguments; None when imported) starts with one of AMD_TRACKING_FREE_COMMANDS, where it is AMD_TRACKING_UNSET."""
     configured = os.environ.get("AMD_TRACKING_ROOT")
     here = Path(__file__).resolve().parent
     if configured:
         root = Path(configured).resolve()
     elif here.parts[-len(AMD_TRACKING_PLACE):] == AMD_TRACKING_PLACE:
         root = here.parents[len(AMD_TRACKING_PLACE) - 1]
+    elif argv and argv[0] in AMD_TRACKING_FREE_COMMANDS:
+        return AMD_TRACKING_UNSET
     else:
         raise SystemExit(
             "manage_server.py: set AMD_TRACKING_ROOT to the amd-tracking checkout it uses "
             "(apps/shared/gpu_admission.py, measurement_record.py, the EvalScope matrix, config/); every command "
-            "needs it, --help and run --print-argv included"
+            f"but {', '.join(AMD_TRACKING_FREE_COMMANDS)} needs it, --help and run --print-argv included"
         )
     if not (root / "apps/shared/gpu_admission.py").is_file():
         raise SystemExit(
@@ -193,7 +202,7 @@ def amd_tracking_root() -> Path:
     return root
 
 
-REPOSITORY_ROOT = amd_tracking_root()
+REPOSITORY_ROOT = amd_tracking_root(sys.argv[1:] if __name__ == "__main__" else None)
 # The checkout holding this file when it is not amd-tracking itself (the toolkit port), else None.
 SERVING_TOOLS_ROOT = (
     None if Path(__file__).resolve().is_relative_to(REPOSITORY_ROOT) else Path(__file__).resolve().parent
