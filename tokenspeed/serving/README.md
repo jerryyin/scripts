@@ -805,13 +805,21 @@ and a round matches when its rank writes its own line (Mix or Decode) and exactl
   - per group, ramp: its decode requests streamed (`ignore_eos`, temperature 0) on the filled prompts (prefix hits);
     per kind, largest decode count first: on each rank the extra requests cancelled (stream closed) or missing ones
     added from the group's filled prompts, the kind's prompt stream
-    started (`--stream-inflight` 4 a rank, `max_tokens` 1; with the kind's `prefill_request_sample`, unless
+    started (`--stream-inflight` 4 a rank, `max_tokens` 1; `--stream-inflight auto`: per kind and rank as many as
+    queue the kind's prompt target, `stream_inflight_by_rank`: ceil(P / u) + 1 when the target P fills the round, P / u
+    rounded otherwise, u a request's computed tokens; `plan SPEC --stream-inflight N|auto` prints what each queues,
+    `stream_admission`; with the kind's `prefill_request_sample`, unless
     `--stream-median`, each request draws a [prompt, cached] entry: the first `cached` tokens of its rank's stream base,
     filled once, and a distinct rest, so prompt chunks run at the full run's spread of positions, cold prompts from 0;
     else each is the rank's cached prefix of hit x the median prompt plus a distinct suffix),
     establish (the last `--establish-rounds` rounds of every rank match; `--round-budget N` when the served chunk
     differs from the spec's: a mixed rank's prompt target is N less its verify rows, recorded for `measure`) and hold (`--min-rounds` 200 matched rounds a
-    rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window.
+    rank and `--min-hold-seconds` 20, or `--max-hold-seconds` 90): the kind's window. `--prefill-gate`, for a server
+    running the prefill-delay gate (`--prefill-attempt-interval N`, e.g. DEP8 C=1024's gate 16 with
+    `--prefill-single-round`, prompts admitted on one round in N + 1): a mixed or prefill kind's establish, hold and
+    `measure` leave out the rounds in which no rank extends (`gate_held`, counted as `gate_held_rounds`), so the kind
+    is its prompt-carrying rounds, as `e2e_decompose.py --step-kinds` counts a gated hour's; without it such a kind
+    never establishes (TokenSpeed `main` 2e9b2d76 at DEP8 C=1024, 16 rounds in 17 `line-Decode`).
   - Prompts: a bracketed key line (unique: every prompt's first page differs) and tokens of the token bank decoded to
     text. `--bank source` (default): one slice of the `--corpus` files' text encoded once with the checkpoint's
     `tokenizer.json`. `--bank agentx`: what an AgentX load sends, since expert routing depends on content: the tool
@@ -819,7 +827,9 @@ and a round matches when its rank writes its own line (Mix or Decode) and exactl
     `default_prompt_corpus: coding`), built with the checkpoint's tokenizer (`--bank-seed` 0), composed as AIPerf
     composes a trace prompt from its hash blocks: `--bank-block-tokens` 64 a block, each the block-separation token
     (BOS) and pool tokens from a key-picked offset (`agentx_pool`, `compose_blocks`; needs agentx-harness importable).
-- `measure --spec SPEC --log LOG --phases PHASES [--run-json RUN_JSON] [--lease-record DIR] [--lag 1]`: per kind
+- `measure --spec SPEC --log LOG (--phases PHASES | --window KIND=START,END ... [--round-budget N] [--prefill-gate]
+  [--establish-rounds N]) [--run-json RUN_JSON] [--lease-record DIR] [--lag 1]` (`--establish-rounds N`: also
+  `established_utc`, when drive's establish rule first held over the window, a replay of an establish phase): per kind
   window, every rank's rounds (`batch_log.round_rows`, timed by `batch_log.dp_rounds` at `ROUND_LAG` 1 as
   `e2e_decompose.py --step-kinds` times the spec's kinds, so the first round of a kind is not given the previous
   kind's time) checked against the kind (`round_matches`, `TOLERANCES`: line kind; decode

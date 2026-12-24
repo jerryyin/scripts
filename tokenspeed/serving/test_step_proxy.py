@@ -328,8 +328,11 @@ class FakeEngine:
     request, lockstep rounds, and a batch line per rank per round written to the log."""
     CHUNK, VERIFY = 100, 6
 
-    def __init__(self, log, ranks=2):
+    def __init__(self, log, ranks=2, gate=0):
         self.log, self.ranks, self.lock, self.stop = open(log, "a"), ranks, threading.Lock(), threading.Event()
+        # gate N: TokenSpeed's prefill-delay gate with --prefill-single-round, prompts admitted on one round in N + 1
+        # while any rank decodes (an idle engine admits at once)
+        self.gate, self.since_prefill = gate, 0
         self.pending = {r: [] for r in range(ranks)}   # [tokens left, done event, usage, decode-after]
         self.decoding = {r: {} for r in range(ranks)}  # id -> context
         self.cache = {r: [] for r in range(ranks)}
@@ -353,10 +356,12 @@ class FakeEngine:
         while not self.stop.is_set():
             t, dur = time.time(), 0.004
             with self.lock:
+                held = bool(self.gate) and any(self.decoding.values()) and self.since_prefill % (self.gate + 1) != 0
+                admitted = False
                 for r in range(self.ranks):
                     rows = len(self.decoding[r])
                     budget, new_seq, new_tok, cached = self.CHUNK - self.VERIFY * rows, 0, 0, 0
-                    while self.pending[r] and budget > 0:
+                    while self.pending[r] and budget > 0 and not held:
                         job = self.pending[r][0]
                         take = min(job[0], budget)
                         cached += job[4]; job[4] = 0
@@ -371,6 +376,7 @@ class FakeEngine:
                             break
                     ctx = sum(self.decoding[r].values()) / rows if rows else 0.0
                     if new_seq:
+                        admitted = True
                         kind = "Mix" if rows else "Prefill"
                         self.log.write(batch(t, kind, r, new_seq=new_seq, new_token=new_tok + self.VERIFY * rows,
                                              cached_token=cached, running_req=rows + new_seq))
@@ -378,6 +384,7 @@ class FakeEngine:
                     elif rows:
                         self.log.write(batch(t, "Decode", r, running_req=rows, seq=round(ctx, 1)))
                         dur = max(dur, 0.006)
+                self.since_prefill = 1 if admitted else self.since_prefill + 1
                 self.log.flush()
             time.sleep(dur)
 
@@ -822,3 +829,156 @@ def test_drive_holds_a_kind_in_which_one_rank_only_decodes(tmp_path) -> None:
     assert part["per_rank"]["0"]["prompt_tokens_median"] is None and part["per_rank"]["1"]["prompt_tokens_median"] == 82
     assert [p.get("extend_by_rank") for p in phases["phases"] if p["type"] == "kind"] in ([[0, 1], [1, 1]],
                                                                                          [[1, 1], [0, 1]])
+
+
+def gated_lines(gate=3, cycles=12, prompt=2038):
+    """Two ranks under the prefill-delay gate: every cycle, one Mix round (87 decode rows beside a `prompt`-token
+    chunk) and then `gate` decode-only rounds on both ranks, as TokenSpeed's gate 16 runs at DEP8 C=1024 (one round
+    in 17 extends, r2-proxy-fix)."""
+    lines, t = [], T
+    for _ in range(cycles):
+        for r in range(2):
+            lines.append(batch(t + 0.001 * r, "Mix", r, new_seq=1, new_token=prompt + 6 * 87, running_req=88))
+        t += 0.090
+        for g in range(gate):
+            for r in range(2):
+                lines.append(batch(t + 0.001 * r, "Decode", r, running_req=88, seq=128000.0))
+            # lines are written at dispatch, one round ahead (batch_log.ROUND_LAG): the gap after the first Decode
+            # line is the Mix round's
+            t += 0.150 if g == 0 else 0.090
+    return lines, t
+
+
+def test_prefill_gate_counts_a_gated_kinds_prompt_carrying_rounds_only() -> None:
+    """A mixed kind under the gate: without prefill_gate its decode-only rounds fail it (line-Decode) and the establish
+    rule never holds (main 2e9b2d76's three mixed kinds, 301 s each); with it they are gate_held, left out, and the
+    kind's rounds are its Mix rounds, established at the fifth; a Mix round off the prompt target still fails."""
+    spec = step_proxy.load_spec(SPEC)
+    lines, end = gated_lines()
+    events = batch_log.parse_lines(lines)
+    rows = batch_log.round_rows(events, T, end, verify_rows=6)
+    target = step_proxy.kind_target(spec["kinds"][0], 2, 6)
+    mix_rows = [r for r in rows if r["kind"] == "Mix" and r["step_ms"] is not None]
+    assert all(step_proxy.round_matches(r, target, 2)[0] for r in mix_rows)
+    assert all(step_proxy.gate_held(r, target) for r in rows if r["kind"] == "Decode")
+    assert not any(step_proxy.gate_held(r, step_proxy.kind_target(spec["kinds"][1], 2, 6)) for r in rows)
+    by, held = step_proxy.kind_rounds(rows, target, 2)
+    assert held == 0 and not step_proxy.is_established(by, [0, 1], 5)
+    by, held = step_proxy.kind_rounds(rows, target, 2, prefill_gate=True)
+    assert held == sum(1 for r in rows if r["kind"] == "Decode" and r["step_ms"] is not None)
+    assert step_proxy.is_established(by, [0, 1], 5) and all(len(v) == 12 for v in by.values())
+    assert step_proxy.established_at(rows, target, [0, 1], 5) is None
+    assert step_proxy.established_at(rows, target, [0, 1], 5, prefill_gate=True) == \
+        next(r["utc"] for r in rows if r["kind"] == "Mix" and r["rank"] == 1 and r["round"] == 4 * 4)
+    window = f"mix-d87-c128k={ts(T)},{ts(end)}"
+    off = step_proxy.measure(spec, None, step_proxy.window_phases(
+        dict(spec, layout={"dp": 2, "ep": 2, "gpus": 2}), [window], establish_rounds=5), events=events)
+    k = off["kinds"]["mix-d87-c128k"]
+    assert k["matched_rounds"] == 24 and k["reasons"]["line-Decode"] == k["rounds"] - 24 and k["gate_held_rounds"] == 0
+    assert k["established_utc"] is None and k["prefill_gate"] is False
+    on = step_proxy.measure(spec, None, step_proxy.window_phases(
+        dict(spec, layout={"dp": 2, "ep": 2, "gpus": 2}), [window], prefill_gate=True, establish_rounds=5),
+        events=events)["kinds"]["mix-d87-c128k"]
+    assert on["rounds"] == on["matched_rounds"] == 24 and on["reasons"] == {"matched": 24}
+    assert on["gate_held_rounds"] == k["rounds"] - 24 and on["established_utc"] is not None
+    assert math.isclose(on["step_ms"]["median"], 150.0, abs_tol=0.01)
+    # a Mix round of half the target (4 requests queued where the spec's round held 7) fails on its prompt tokens
+    small = batch_log.round_rows(batch_log.parse_lines(gated_lines(prompt=1019)[0]), T, end, verify_rows=6)
+    by, _ = step_proxy.kind_rounds(small, target, 2, prefill_gate=True)
+    assert {why for v in by.values() for _, _, why in v} == {"prompt-tokens"}
+
+
+def test_stream_inflight_auto_queues_the_kinds_prompt_target() -> None:
+    """--stream-inflight auto on the DEP8 C=1024 numbers: a kind whose target fills the 32,768-token round (32,127 at
+    85 decode rows) keeps ceil(P / u) + 1 requests of u = 3,702 computed tokens in flight, the round full beside a
+    chunked remainder; one whose target is below the round's room (9,957) keeps round(P / u); a rank that does not
+    extend keeps none. The fixed 4 queued 4 x 3,702 = 14,808 against both (plan --stream-inflight)."""
+    spec = json.loads(SPEC.read_text())
+    spec["chunk_tokens"] = 32768
+    full = dict(spec["kinds"][0], name="full", decode_requests_per_rank=76, decode_requests_by_rank=[85, 63],
+                prefill_tokens_per_step=32181, prefill_prompt_tokens=87105, prefill_prefix_hit_share=0.9575)
+    part = dict(full, name="part", decode_requests_per_rank=27, decode_requests_by_rank=[32, 23],
+                prefill_tokens_per_step=9987)
+    one = dict(full, name="one", extend_by_rank=[0, 1])
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["kinds"] = [full, part, one]
+    p = step_proxy.plan(spec)
+    assert p["streams"]["full"]["suffix_tokens"] == 3702 and step_proxy.stream_computed_tokens(p["streams"]["full"]) == 3702
+    by = {k["name"]: step_proxy.stream_inflight_by_rank(k, p["streams"][k["name"]], 2, 6, 32768) for k in spec["kinds"]}
+    # full: P 32,127 and 32,259 (32,637 less 6 x 85 and 6 x 63) -> 9 + 1; part: P 9,957 and 10,011 -> round(2.7) = 3
+    assert by == {"full": [10, 10], "part": [3, 3], "one": [0, 10]}
+    adm = step_proxy.stream_admission(spec, p, "auto")
+    assert adm["full"]["queued_prompt_tokens_by_rank"] == [32768 - 6 * 85, 32768 - 6 * 63]
+    assert adm["part"]["queued_prompt_tokens_by_rank"] == [3 * 3702, 3 * 3702]
+    assert all(all(v["within_tolerance_by_rank"]) for v in adm.values())
+    four = step_proxy.stream_admission(spec, p, 4)
+    assert four["full"]["queued_prompt_tokens_by_rank"] == [4 * 3702] * 2 and four["one"]["inflight_by_rank"] == [0, 4]
+    assert not any(four["full"]["within_tolerance_by_rank"]) and not any(four["part"]["within_tolerance_by_rank"])
+    # a sampled stream: the mean computed tokens of its entries (a cached prefix below 64 computes the whole prompt)
+    assert step_proxy.stream_computed_tokens({"sample": [[400, 380], [300, 0], [500, 450]]}) == (20 + 300 + 50) / 3
+    # a round budget other than the spec's chunk sizes against that budget: 8,192 less 6 x 85 -> ceil(2.07) + 1
+    assert step_proxy.stream_inflight_by_rank(full, p["streams"]["full"], 2, 6, 32768, round_budget=8192) == [4, 4]
+    out = subprocess.run([sys.executable, str(HERE / "step_proxy.py"), "drive", "--spec", str(SPEC), "--out", "x",
+                          "--tokenizer", "x", "--stream-inflight", "0"], capture_output=True, text=True)
+    assert out.returncode == 2 and "--stream-inflight" in out.stderr
+
+
+class BigChunkEngine(FakeEngine):
+    CHUNK = 400
+
+
+def drive_gated(tmp_path, name, extra, establish_timeout="30"):
+    """drive on a two-rank fake under gate 8 (one round in 9 admits prompts), a 400-token chunk: one mixed kind whose
+    prompt target (80 tokens a rank beside 3 decode rows) is a fifth of its round's room, as main's
+    mix-d20-39-c64k-128k is a third of its; its stream requests compute about 36 tokens each (a 40-token suffix)."""
+    spec = json.loads(SPEC.read_text())
+    spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
+    spec["chunk_tokens"] = 400
+    spec["kinds"] = [dict(spec["kinds"][0], name="mix", decode_requests_per_rank=3, decode_requests_by_rank=[3, 3],
+                          decode_context_tokens=300, prefill_tokens_per_step=80, prefill_prompt_tokens=400,
+                          prefill_prefix_hit_share=0.9)]
+    sp = tmp_path / f"{name}-spec.json"
+    sp.write_text(json.dumps(spec))
+    log = tmp_path / f"{name}.log"
+    log.write_text("")
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text(" ".join(f"w{i % 200}" for i in range(5000)))
+    engine = BigChunkEngine(log, gate=8)
+    srv = fake_server(engine)
+    out = tmp_path / name
+    try:
+        rc = step_proxy.main(["drive", "--spec", str(sp), "--out", str(out), "--base-url",
+                              f"http://127.0.0.1:{srv.server_address[1]}", "--log", str(log),
+                              "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
+                              "--corpus", str(corpus), "--min-rounds", "15", "--min-hold-seconds", "1",
+                              "--max-hold-seconds", "6", "--establish-timeout", establish_timeout,
+                              "--ramp-timeout", "30", *extra])
+    finally:
+        engine.stop.set()
+        srv.shutdown()
+    return rc, json.loads((out / "phases.json").read_text()), out
+
+
+def test_drive_forms_a_gated_mixed_kind_with_prefill_gate_and_auto_inflight(tmp_path) -> None:
+    """main 2e9b2d76's failure on a fake: under the gate, drive with the defaults never establishes the mixed kind
+    (its last rounds line-Decode); --prefill-gate alone leaves the 4 requests in flight queueing 4 x ~36 tokens
+    against the 80-token target (prompt-tokens); --prefill-gate --stream-inflight auto keeps 2 a rank and forms and
+    holds it, the gate's decode-only rounds counted as gate_held_rounds."""
+    rc, ph, _ = drive_gated(tmp_path, "plain", [], "4")
+    est = next(p for p in ph["phases"] if p["name"] == "establish:mix")
+    assert rc == 1 and not est["established"] and ph["prefill_gate"] is False
+    assert {x[4] for v in est["last_rounds"].values() for x in v} & {"line-Decode"}
+    rc, ph, _ = drive_gated(tmp_path, "gate", ["--prefill-gate"], "4")
+    est = next(p for p in ph["phases"] if p["name"] == "establish:mix")
+    assert rc == 1 and not est["established"] and est["stream_inflight_by_rank"] == [4, 4]
+    reasons = {x[4] for v in est["last_rounds"].values() for x in v}
+    # (an opening the client has not refilled in time may queue fewer, and match)
+    assert "prompt-tokens" in reasons and "line-Decode" not in reasons, reasons
+    rc, ph, out = drive_gated(tmp_path, "auto", ["--prefill-gate", "--stream-inflight", "auto"])
+    assert rc == 0, ph["errors"]
+    assert ph["prefill_gate"] is True and ph["stream_inflight"] == "auto"
+    kind = next(p for p in ph["phases"] if p["name"] == "kind:mix")
+    assert kind["stream"]["inflight_by_rank"] == [2, 2] and kind["stream"]["inflight_per_rank"] == "auto"
+    res = json.loads((out / "proxy.json").read_text())["kinds"]["mix"]
+    assert res["prefill_gate"] is True and res["gate_held_rounds"] > res["rounds"], res
+    assert res["min_matched_rounds_per_rank"] >= 5 and res["matched_fraction"] > 0.8, res
