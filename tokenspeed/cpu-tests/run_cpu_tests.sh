@@ -26,6 +26,9 @@
 # A pytest that ends with status 5 ("no tests ran") because every file it ran skipped itself at module level counts
 # as passed, its line ending "(no tests ran)"; status 5 with nothing collected or everything deselected fails.
 # CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
+# CPU_TESTS_PYTHONPATH=DIR[:DIR...] puts those directories on PYTHONPATH after this directory and before the tree's, so a
+# compiled package built from TREE outside the system Python (e.g. `pip install --target DIR ./tokenspeed-scheduler`)
+# shadows the installed one; relative entries are made absolute, and a missing directory exits 2 first.
 # CPU_TESTS_SCRIPT="PATH [ARG...]" (TREE-relative PATH, whitespace- or newline-separated, never globbed) instead runs
 # `python3 PATH ARG...` once per switch set, from PATH's directory (so a test file's sibling imports resolve),
 # in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
@@ -48,7 +51,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,47p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,50p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -58,7 +61,16 @@ asm_dir() {  # SWITCHES: the set's listing directory when several sets share CPU
   fi
 }
 export PYTHONDONTWRITEBYTECODE=1
-export PYTHONPATH=$HERE:$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
+EXTRA_PATH=""
+if [[ -n ${CPU_TESTS_PYTHONPATH:-} ]]; then
+  IFS=: read -r -a extra <<<"$CPU_TESTS_PYTHONPATH"
+  for d in "${extra[@]}"; do
+    [[ -n $d ]] || continue
+    [[ -d $d ]] || { echo "run_cpu_tests.sh: CPU_TESTS_PYTHONPATH: $d is not a directory" >&2; exit 2; }
+    EXTRA_PATH+=$(cd "$d" && pwd):
+  done
+fi
+export PYTHONPATH=$HERE:$EXTRA_PATH$TREE/tokenspeed-kernel/python:$TREE/tokenspeed-kernel-amd/python:$TREE/python
 export TS_KERNEL_TEST=$TREE/tokenspeed-kernel/test
 export CPU_TESTS_PLATFORM_STANDIN=1  # sitecustomize.py: the stand-in in child processes too
 T=${CPU_TESTS_TIMEOUT:-900}
