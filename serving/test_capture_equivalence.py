@@ -234,14 +234,15 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                                           "correlation-id-min-load or correlation-id-p2c-tokens\n")
                     self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
-            # 21 observability records, 7 of the prefill cap, 3 + 5 of the Engram storage variants (the table and its
-            # layout), 2 session-affinity values, 3 of the serial shared expert and 6 of live rebalancing (RECIPE_EPLB)
-            # a layout
-            self.assertEqual(len(obs), 4 * (21 + 7 + 8 + 2 + 3 + 6))
+            # 21 observability records, 7 of the prefill cap, 3 + 5 + 4 of the Engram storage variants (the table, its
+            # layout and the Iris shards), 2 session-affinity values, 3 of the serial shared expert and 6 of live
+            # rebalancing (RECIPE_EPLB) a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 12 + 2 + 3 + 6))
             self.assertEqual(sum("-obs-eplb-" in n for n in obs), 4 * 6)
             self.assertEqual(sum("-obs-serial-" in n for n in obs), 4 * 3)
             self.assertEqual(sum("-obs-cap-" in n for n in obs), 4 * 7)
-            self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 8)
+            self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 12)
+            self.assertEqual(sum("-obs-engram-iris-" in n for n in obs), 4 * 4)
             self.assertEqual(sum("-obs-engram-layout-" in n for n in obs), 4 * 5)
             self.assertEqual(sum("-obs-affinity-" in n for n in obs), 4 * 2)
             self.assertEqual(set(compare(tmp / "a", tmp / "b", *obs)[1].values()), {"only-b"})

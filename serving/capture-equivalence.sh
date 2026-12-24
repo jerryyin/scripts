@@ -564,7 +564,8 @@ done
 # per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD: ds-<layout>-obs-cap-*, default, set, at and above
 # the step budget, 0 and a non-integer), Engram storage variants (RECIPE_ENGRAM_HOST_TABLE: ds-<layout>-obs-engram-*,
 # on, off and a refused value; RECIPE_ENGRAM_HOST_TABLE_LAYOUT: ds-<layout>-obs-engram-layout-*, sharded, shared,
-# auto, shared with the table off and a refused value), own RECIPE_SESSION_AFFINITY values
+# auto, shared with the table off and a refused value; RECIPE_ENGRAM_IRIS_SHARDS: ds-<layout>-obs-engram-iris-*, on and
+# off with the table off, on with the table on and a refused value), own RECIPE_SESSION_AFFINITY values
 # (ds-<layout>-obs-affinity-{minload,p2c}: correlation-id-min-load and correlation-id-p2c-tokens; ds_records keeps
 # amd-tracking's values of that variable) and
 # serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value) and live
@@ -615,6 +616,10 @@ engram-layout-shared RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared
 engram-layout-auto RECIPE_ENGRAM_HOST_TABLE_LAYOUT=auto
 engram-layout-off RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared
 engram-layout-bad RECIPE_ENGRAM_HOST_TABLE_LAYOUT=interleave
+engram-iris-on RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_IRIS_SHARDS=on
+engram-iris-off RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_IRIS_SHARDS=off
+engram-iris-table-on RECIPE_ENGRAM_IRIS_SHARDS=on
+engram-iris-bad RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_IRIS_SHARDS=1
 affinity-minload RECIPE_SESSION_AFFINITY=correlation-id-min-load
 affinity-p2c RECIPE_SESSION_AFFINITY=correlation-id-p2c-tokens
 serial-on RECIPE_SHARED_EXPERT_SERIAL=on
