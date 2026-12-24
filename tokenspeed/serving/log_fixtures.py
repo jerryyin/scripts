@@ -428,14 +428,49 @@ def eplb_staging(t, mib, ranks):
             f"warmed over {ranks} EP ranks\n")
 
 
+# The cost lines of r2-eplb-dev2's updater (expert_location_updater.py note_snapshot and log_chunk), each with its own
+# UTC stamp to the microsecond; fixtures/eplb-cost/tokenspeed-updater-lines.log holds three the updater wrote itself.
+def utc_iso(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).isoformat(timespec="microseconds")
+
+
+def eplb_cost_snapshot(t, k, rank, routes, split=None, reduce=None, model="target"):
+    """split: {kind: routes}; reduce: (ranks, ms) when summed over the EP gloo group, else the group's own load."""
+    parts = f" ({', '.join(f'{kind} {n}' for kind, n in split.items())})" if split else ""
+    load = (f"summed over {reduce[0]} EP ranks in {reduce[1]:.3f} ms" if reduce
+            else "the group's (every rank counts every token)")
+    return (f"[{py_local(t)} ATTN TP RANK 0] Expert rebalance {k} {model} snapshot: EP rank {rank} counted {routes} "
+            f"routes{parts}; load {load}; at {utc_iso(t)}\n")
+
+
+def eplb_cost_chunk(t, k, chunk, layers, rank, recv, sent, same, free, slot_bytes, host_ms, device_ms=None,
+                    model="target"):
+    device = "-" if device_ms is None else f"{device_ms:.3f}"
+    return (f"[{py_local(t)} ATTN TP RANK 0] Expert rebalance {k} {model} chunk {chunk} layers "
+            f"{','.join(map(str, layers))}: EP rank {rank} received {recv} slots, sent {sent}, same-GPU {same}, "
+            f"free-riders {free}; wrote {(recv + same + free) * slot_bytes} bytes, sent {sent * slot_bytes} bytes "
+            f"({slot_bytes} a slot); apply {host_ms:.3f} ms host, {device} ms device; started {utc_iso(t)}\n")
+
+
+def eplb_cost_balance(t, k, chunk, layers, series, model="target"):
+    """series: {"observed total": [per layer], "expected total": [...], ...} in the updater's order."""
+    body = "; ".join(f"{name} {','.join(f'{v:.4f}' for v in values)}" for name, values in series.items())
+    return (f"[{py_local(t)} ATTN TP RANK 0] Expert rebalance {k} {model} chunk {chunk} balance, busiest/mean per "
+            f"layer {','.join(map(str, layers))}: {body}\n")
+
+
 def rebalance_log(t0, ranks=2, rounds=400, base_ms=50.0, running=100, rebalances=((100, 101, 120, 1000),),
-                  stalls=None, layer_lines=None, moved=None):
+                  stalls=None, layer_lines=None, moved=None, cost_lines=False):
     """A TokenSpeed DP log of `rounds` decode rounds a `base_ms` apart on `ranks` ranks (every round logged), with live
     rebalances: per (window_round, snapshot_round, commit_round, forward) the window-closed, snapshot and commit copies
     (one a rank, 1 ms into the round), one ApplyChunk round after the commit per chunk of layer_lines (the
     'applied' copies in the last), and stalls {round: extra ms} added to those rounds' times. layer_lines: per chunk,
-    per rank, the (layer, in, out, same, free) lines; moved: the commit copies' moved slots per rank. Lines in the
-    order of the times they were written (a Python line's own stamp is whole seconds)."""
+    per rank, the (layer, in, out, same, free) lines; moved: the commit copies' moved slots per rank. cost_lines: also
+    the updater's cost lines (eplb_cost_*): a snapshot line a rank (rank r counted 1000 (r + 1) routes, 600 (r + 1)
+    decode and 400 (r + 1) prefill, summed over the ranks in 2 ms), per chunk a line a rank with its layer lines'
+    slots summed, 1,000,000-byte slots, host ms = the chunk round's stall + 1 and device ms = the stall, and rank 0's
+    balance line (observed 1.5 + layer / 10, expected 1.01 per layer, total and decode). Lines in the order of the
+    times they were written (a Python line's own stamp is whole seconds)."""
     stalls = dict(stalls or {})
     layer_lines = layer_lines or [[[(0, 2, 1, 1, 0), (1, 1, 2, 0, 0)], [(0, 1, 2, 0, 1)]],
                                   [[(2, 1, 1, 0, 0)], [(3, 2, 2, 1, 0), (2, 1, 1, 0, 0)]]]
@@ -450,10 +485,27 @@ def rebalance_log(t0, ranks=2, rounds=400, base_ms=50.0, running=100, rebalances
     for k, (wr, sr, cr, forward) in enumerate(rebalances, 1):
         out += [(starts[wr] + 0.001, eplb_window(starts[wr] + 0.001, forward, forward)) for _ in range(ranks)]
         out += [(starts[sr] + 0.001, eplb_snapshot(starts[sr] + 0.001, 123456, 4, 0.64, 0.81)) for _ in range(ranks)]
+        if cost_lines:
+            out += [(starts[sr] + 0.0005, eplb_cost_snapshot(starts[sr] + 0.0005, k, r, 1000 * (r + 1),
+                                                             {"decode": 600 * (r + 1), "prefill": 400 * (r + 1)},
+                                                             (ranks, 2.0))) for r in range(ranks)]
         out += [(starts[cr] + 0.001, eplb_commit(starts[cr] + 0.001, moved[r], 0.95, 0.99)) for r in range(ranks)]
         for c, per_rank in enumerate(layer_lines):
             for lines in per_rank:
                 out += [(starts[cr + 1 + c] + 0.001, eplb_layer(starts[cr + 1 + c] + 0.001, *x)) for x in lines]
+            if cost_lines:
+                t = starts[cr + 1 + c] + 0.0015
+                layers = sorted({x[0] for lines in per_rank for x in lines})
+                stall = stalls.get(cr + 1 + c, 0.0)
+                for r, lines in enumerate(per_rank):
+                    recv, sent, same, free = (sum(x[i] for x in lines) for i in range(1, 5))
+                    out.append((t, eplb_cost_chunk(t, k, c + 1, layers, r, recv, sent, same, free, 1000000,
+                                                   stall + 1.0, stall)))
+                out.append((t, eplb_cost_balance(t, k, c + 1, layers, {
+                    "observed total": [1.5 + layer / 10 for layer in layers],
+                    "expected total": [1.01] * len(layers),
+                    "observed decode": [1.5 + layer / 10 for layer in layers],
+                    "expected decode": [1.01] * len(layers)})))
         last = starts[cr + len(layer_lines)] + 0.002
         out += [(last, eplb_applied(last, k)) for _ in range(ranks)]
     out.sort(key=lambda x: x[0])

@@ -3113,6 +3113,66 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     assert [r["k"] for r in kept["rebalances"]] == [2]
 
 
+def test_rebalance_cost_lines_the_updater_writes_parse() -> None:
+    """fixtures/eplb-cost: three lines TokenSpeed's updater wrote (r2-eplb-dev2's series, its CPU test of one chunk of
+    two layers with the step kinds apart): the snapshot's routes and split, the chunk's slots, bytes and milliseconds
+    (no device events off a GPU), and the balance line's six series."""
+    lines = (HERE / "fixtures" / "eplb-cost" / "tokenspeed-updater-lines.log").read_text().splitlines(True)
+    snap, chunk, bal = (batch_log.parse_rebalance_line(line) for line in lines)
+    assert snap["event"] == "snapshot_cost" and (snap["k"], snap["model"], snap["rank"], snap["routes"]) == (
+        1, "target", 0, 360)
+    assert snap["split"] == {"decode": 200, "prefill": 160} and snap["reduce_ms"] is None
+    assert snap["ts"] is not None
+    assert chunk["event"] == "chunk_cost" and chunk["layers"] == [0, 1] and chunk["chunk"] == 1
+    assert (chunk["received"], chunk["sent"], chunk["same_gpu"], chunk["free_riders"]) == (1, 1, 2, 0)
+    assert (chunk["bytes_written"], chunk["bytes_sent"], chunk["slot_bytes"]) == (108, 36, 36)
+    assert chunk["host_ms"] == 12.5 and chunk["device_ms"] is None
+    assert chunk["ts"] == datetime.datetime(2026, 12, 24, 3, 0, 0, 1, tzinfo=datetime.timezone.utc).timestamp()
+    assert bal["event"] == "chunk_balance" and not bal["rank_local"]
+    assert bal["series"] == {"observed total": [1.1111, 1.1111], "expected total": [1.3333, 1.1111],
+                             "observed decode": [1.6, 1.6], "expected decode": [1.0, 1.6],
+                             "observed prefill": [2.0, 2.0], "expected prefill": [1.75, 2.0]}
+    # main's own lines are not cost lines
+    assert batch_log.parse_rebalance_cost_line(log_fixtures.eplb_layer(T, 3, 1, 1, 0, 0)) is None
+    assert batch_log.parse_rebalance_cost_line(log_fixtures.eplb_applied(T, 2)) is None
+
+
+def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None:
+    """The fixture with the updater's cost lines (log_fixtures.rebalance_log cost_lines): per rebalance and chunk the
+    ranks' slots and bytes as logged, the slowest rank's host (stall + 1) and device (stall) milliseconds, the
+    snapshot's all-reduce, and per series each layer's busiest/mean; the round-excess cost is unchanged."""
+    stalls = {101: 5.0, 120: 2.0, 121: 30.0, 122: 20.0, 251: 0.0, 270: 0.0, 271: 40.0, 272: 10.0}
+    lines = _in_utc(lambda: log_fixtures.rebalance_log(T, rebalances=((100, 101, 120, 1000), (250, 251, 270, 2000)),
+                                                       stalls=stalls, cost_lines=True))
+    kinds = __import__("collections").Counter(e["event"] for e in _in_utc(lambda: batch_log.rebalance_events(lines)))
+    assert (kinds["snapshot_cost"], kinds["chunk_cost"], kinds["chunk_balance"]) == (4, 8, 4)
+    res = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    one, two = res["rebalances"]
+    assert abs(one["cost_ms"] - 57.0) < 1e-3 and abs(two["cost_ms"] - 50.0) < 1e-3
+    logged = one["logged"]["target"]
+    assert logged["snapshot"]["routes"] == {0: 1000, 1: 2000} and logged["snapshot"]["reduce_ms_max"] == 2.0
+    assert logged["snapshot"]["split"][1] == {"decode": 1200, "prefill": 800}
+    c0, c1 = logged["chunks"]
+    assert c0["layers"] == [0, 1] and c0["ranks"] == 2 and (c0["received"], c0["sent"]) == (4, 5)
+    assert (c0["same_gpu"], c0["free_riders"], c0["most_received"]) == (1, 1, 3)
+    assert c0["bytes_written"] == 6 * 1000000 and c0["bytes_sent"] == 5 * 1000000
+    assert (c0["host_ms_max"], c0["device_ms_max"]) == (31.0, 30.0) and (c1["host_ms_max"], c1["device_ms_max"]) == (
+        21.0, 20.0)
+    assert logged["host_ms_sum_of_max"] == 52.0 and logged["bytes_written"] == c0["bytes_written"] + c1["bytes_written"]
+    assert logged["balance_by_layer"]["observed total"] == {0: 1.5, 1: 1.6, 2: 1.7, 3: 1.8}
+    assert abs(logged["balance"]["observed decode"]["mean"] - 1.65) < 1e-9
+    assert logged["balance"]["expected total"]["max"] == 1.01
+    assert two["logged"]["target"]["chunks"][0]["host_ms_max"] == 41.0
+    md = batch_log.rebalance_markdown(res)
+    assert "| 1 | target | 1 | 0,1 | 2 | 4 | 5 | 1 | 1 | 0.006 | 0.005 | 3 | 31.0 | 30.0 | decode 1.5500 -> 1.0100, " \
+           "total 1.5500 -> 1.0100 |" in md
+    assert "| 1 | target | observed total | 1.6500 | 1.8000 | 4 |" in md
+    # Without cost lines (main's updater) the logged block is empty and no table is printed.
+    plain = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    assert plain["rebalances"][0]["logged"] == {}
+    assert "busiest rank received" not in batch_log.rebalance_markdown(plain)
+
+
 def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
     log = tmp_path / "server.log"
     log.write_text("".join(_in_utc(_rebalance_fixture)))

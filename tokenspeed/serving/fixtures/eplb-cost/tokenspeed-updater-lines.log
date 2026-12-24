@@ -1,0 +1,3 @@
+[2026-12-23 20:51:28 ATTN TP RANK 0] Expert rebalance 1 target snapshot: EP rank 0 counted 360 routes (decode 200, prefill 160); load the group's (every rank counts every token); at 2026-12-24T01:51:28.334614+00:00
+[2026-12-23 20:51:28 ATTN TP RANK 0] Expert rebalance 1 target chunk 1 layers 0,1: EP rank 0 received 1 slots, sent 1, same-GPU 2, free-riders 0; wrote 108 bytes, sent 36 bytes (36 a slot); apply 12.500 ms host, - ms device; started 2026-12-24T03:00:00.000001+00:00
+[2026-12-23 20:51:28 ATTN TP RANK 0] Expert rebalance 1 target chunk 1 balance, busiest/mean per layer 0,1: observed total 1.1111,1.1111; expected total 1.3333,1.1111; observed decode 1.6000,1.6000; expected decode 1.0000,1.6000; observed prefill 2.0000,2.0000; expected prefill 1.7500,2.0000

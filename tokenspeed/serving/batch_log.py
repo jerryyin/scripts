@@ -331,7 +331,13 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            round of the 'applied' line) with its excess over the median of the same rank's rounds of the same kind and
            size (--size-tol) among --context-rounds on each side, per rank and max, summed over --span rounds around
            it (rebalance_cost; rounds from dp_rounds at lag 0, so --decode-log-interval 1), the rebalance's cost (sum
-           of the ops' max) and its share of the interval (forwards x the median round). Markdown, or --json.
+           of the ops' max) and its share of the interval (forwards x the median round). Where TokenSpeed logs each
+           rebalance's cost itself (the updater's cost lines: Expert rebalance K MODEL snapshot / chunk C layers ...:
+           EP rank R received I slots, ..., wrote B bytes, ...; apply H ms host, D ms device / chunk C balance,
+           busiest/mean per layer ...), each rebalance's "logged" block and two more tables: per chunk the ranks'
+           slots and bytes, the busiest rank's received slots and the slowest rank's host and device milliseconds,
+           and per series (observed / expected, total / decode / prefill) each layer's busiest/mean, mean and max
+           over the layers (summarize_rebalance_cost). Markdown, or --json.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -764,6 +770,25 @@ EPLB_LAYER_RE = re.compile(r"Expert rebalance layer (\d+): (\d+) slots in, (\d+)
                            r"free-riders(?: \(plan ([0-9a-f]+)\))?")
 EPLB_STAGING_RE = re.compile(r"Expert rebalance: staging buffer of " + NUM + r" MiB reserved; P2P channels warmed over "
                              r"(\d+) EP ranks")
+# The cost lines TokenSpeed's Python updater writes where a live rebalance runs (dsv41-mi355-dep8-rebuild-on-main
+# r2-eplb-dev2's series, python/tokenspeed/runtime/moe/expert_location_updater.py note_snapshot and log_chunk): each
+# carries its rebalance index k (the controller's 'applied' count), the model and the EP rank, and its own UTC time to the
+# microsecond (the Python stamp is whole seconds). The snapshot line, one a rank: the routes it counted (per step kind
+# when the counters split them) and how the group's load was taken (summed over the EP gloo group in a timed all-reduce,
+# or already the group's). The chunk line, one a rank and chunk: its slots received / sent / same-GPU / free-riders,
+# bytes written into its slots and sent, the slot's bytes, and the apply's host and device milliseconds. The balance
+# line, EP rank 0 a chunk: each chunk layer's busiest rank over the mean rank, observed in the snapshot and expected under
+# the committed rows, in total and per step kind.
+EPLB_COST_SNAPSHOT_RE = re.compile(r"Expert rebalance (\d+) (\w+) snapshot: EP rank (\d+) counted (\d+) routes"
+                                   r"(?: \(([^)]*)\))?; load (.*); at (\S+)")
+EPLB_COST_REDUCE_RE = re.compile(r"summed over (\d+) EP ranks in " + NUM + " ms")
+EPLB_COST_CHUNK_RE = re.compile(r"Expert rebalance (\d+) (\w+) chunk (\d+) layers ([\d,]+): EP rank (\d+) received (\d+) "
+                                r"slots, sent (\d+), same-GPU (\d+), free-riders (\d+); wrote (\d+) bytes, sent (\d+) bytes "
+                                r"\((\d+) a slot\); apply " + NUM + r" ms host, (-|[-+]?\d+(?:\.\d+)?) ms device; "
+                                r"started (\S+)")
+EPLB_COST_BALANCE_RE = re.compile(r"Expert rebalance (\d+) (\w+) chunk (\d+) balance( \(rank-local load\))?, "
+                                  r"busiest/mean per layer ([\d,]+): (.*)$")
+EPLB_COST_SERIES_RE = re.compile(r"(observed|expected) (\w+) ([-+\w.,]+)")
 # One slot of Gluon Petit's DeepSeek V4.1 Flash MoE layer: w13 13,107,200 + w13 scale 819,200 + w2 6,553,600 + w2 scale
 # 409,600 bytes (r1-eplb section 2, dsv41-mi355-dep8-rebuild-on-main round 1).
 EPLB_SLOT_BYTES = 20889600
@@ -778,6 +803,9 @@ def parse_rebalance_line(raw):
     if "EPLB" not in line and "Expert rebalance" not in line:
         return None
     ts = parse_ts(line)[0]
+    cost = parse_rebalance_cost_line(line, ts)
+    if cost is not None:
+        return cost
     if EPLB_WINDOW_RE.search(line):
         f, s = EPLB_FORWARD_RE.search(line), EPLB_SAMPLED_RE.search(line)
         return {"ts": ts, "event": "window", "forward": int(f.group(1)) if f else None,
@@ -804,6 +832,53 @@ def parse_rebalance_line(raw):
     return None
 
 
+def _iso_epoch(text):
+    """An ISO 8601 time with its offset (the cost lines' UTC stamps) in epoch seconds, or None."""
+    try:
+        return dt.datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def parse_rebalance_cost_line(line, ts=None):
+    """One of TokenSpeed's rebalance cost lines (EPLB_COST_*_RE) as a dict with "ts" (the line's own UTC time: the
+    snapshot's 'at', the chunk's 'started'; the balance line's log stamp) and "event": snapshot_cost (k, model, rank,
+    routes, split {kind: routes}, reduce_ranks, reduce_ms, load), chunk_cost (k, model, chunk, layers, rank,
+    received, sent, same_gpu, free_riders, bytes_written, bytes_sent, slot_bytes, host_ms, device_ms) or
+    chunk_balance (k, model, chunk, layers, rank_local, series {"observed total": [per layer], ...}); None for any
+    other line."""
+    m = EPLB_COST_SNAPSHOT_RE.search(line)
+    if m:
+        split = {}
+        for part in (m.group(5) or "").split(", "):
+            if part:
+                kind, _, routes = part.rpartition(" ")
+                split[kind] = int(routes)
+        r = EPLB_COST_REDUCE_RE.search(m.group(6))
+        return {"ts": _iso_epoch(m.group(7)), "event": "snapshot_cost", "k": int(m.group(1)), "model": m.group(2),
+                "rank": int(m.group(3)), "routes": int(m.group(4)), "split": split, "load": m.group(6),
+                "reduce_ranks": int(r.group(1)) if r else None, "reduce_ms": float(r.group(2)) if r else None}
+    m = EPLB_COST_CHUNK_RE.search(line)
+    if m:
+        return {"ts": _iso_epoch(m.group(15)), "event": "chunk_cost", "k": int(m.group(1)), "model": m.group(2),
+                "chunk": int(m.group(3)), "layers": [int(x) for x in m.group(4).split(",")], "rank": int(m.group(5)),
+                "received": int(m.group(6)), "sent": int(m.group(7)), "same_gpu": int(m.group(8)),
+                "free_riders": int(m.group(9)), "bytes_written": int(m.group(10)), "bytes_sent": int(m.group(11)),
+                "slot_bytes": int(m.group(12)), "host_ms": float(m.group(13)),
+                "device_ms": None if m.group(14) == "-" else float(m.group(14))}
+    m = EPLB_COST_BALANCE_RE.search(line)
+    if m:
+        series = {}
+        for part in m.group(6).split("; "):
+            sm = EPLB_COST_SERIES_RE.fullmatch(part.strip())
+            if sm:
+                series[f"{sm.group(1)} {sm.group(2)}"] = [float(v) for v in sm.group(3).split(",")]
+        return {"ts": ts, "event": "chunk_balance", "k": int(m.group(1)), "model": m.group(2),
+                "chunk": int(m.group(3)), "layers": [int(x) for x in m.group(5).split(",")],
+                "rank_local": bool(m.group(4)), "series": series}
+    return None
+
+
 def rebalance_events(lines):
     """parse_rebalance_line over lines, in log order."""
     return [e for e in (parse_rebalance_line(l) for l in lines) if e is not None]
@@ -826,7 +901,8 @@ def group_rebalances(events, layers_per_chunk=8):
     out, cur = [], None
 
     def fresh():
-        return {"k": None, "window": [], "snapshot": [], "commit": [], "applied": [], "layer": []}
+        return {"k": None, "window": [], "snapshot": [], "commit": [], "applied": [], "layer": [], "snapshot_cost": [],
+                "chunk_cost": [], "chunk_balance": []}
 
     for e in events:
         if e["event"] == "staging":
@@ -887,6 +963,69 @@ def summarize_rebalance(r, layers_per_chunk):
                           last=max(c["ts"]) if c["ts"] else None, ts=None) for _, c in sorted(chunks.items())]
     for c in res["chunks"]:
         del c["ts"]
+    res["logged"] = summarize_rebalance_cost(r["snapshot_cost"], r["chunk_cost"], r["chunk_balance"])
+    return res
+
+
+def _series_summary(values):
+    finite = [v for v in values if v == v]
+    return {"mean": sum(finite) / len(finite) if finite else None, "max": max(finite) if finite else None,
+            "layers": len(values)}
+
+
+def summarize_rebalance_cost(snaps, chunks, balances):
+    """A rebalance's cost lines (parse_rebalance_cost_line) as its logged cost, per model: the snapshot's per-rank
+    routes and split and the all-reduce's slowest rank; per chunk (in chunk order) its layers, the ranks' lines, slots
+    and bytes summed over the ranks, the slowest rank's host and device milliseconds and the busiest rank's received
+    slots; the rebalance's sums (bytes written, the chunks' slowest host and device milliseconds); and per series
+    ("observed total", "expected decode", ...) every layer's busiest/mean from the balance lines with its mean and max
+    over the layers. Empty when the log has no cost lines (main's own updater writes none)."""
+    out = {}
+    for e in snaps:
+        m = out.setdefault(e["model"], {"snapshot": [], "chunks": {}, "balance": {}})
+        m["snapshot"].append(e)
+    for e in chunks + balances:
+        m = out.setdefault(e["model"], {"snapshot": [], "chunks": {}, "balance": {}})
+        c = m["chunks"].setdefault(e["chunk"], {"chunk": e["chunk"], "layers": e["layers"], "ranks": {},
+                                                "balance": None})
+        if e["event"] == "chunk_cost":
+            c["ranks"][e["rank"]] = e
+        else:
+            c["balance"] = e
+    res = {}
+    for name, m in out.items():
+        snap = m["snapshot"]
+        reduce = [e["reduce_ms"] for e in snap if e["reduce_ms"] is not None]
+        model = {"snapshot": {"ranks": len(snap), "routes": {e["rank"]: e["routes"] for e in snap},
+                              "split": {e["rank"]: e["split"] for e in snap},
+                              "reduce_ms_max": max(reduce) if reduce else None,
+                              "load": sorted({e["load"].split(" in ")[0] for e in snap})},
+                 "chunks": [], "balance_by_layer": {}}
+        for _, c in sorted(m["chunks"].items()):
+            ranks = c["ranks"].values()
+            host = [e["host_ms"] for e in ranks]
+            device = [e["device_ms"] for e in ranks if e["device_ms"] is not None]
+            row = {"chunk": c["chunk"], "layers": c["layers"], "ranks": len(c["ranks"]),
+                   "slot_bytes": sorted({e["slot_bytes"] for e in ranks})}
+            for key in ("received", "sent", "same_gpu", "free_riders", "bytes_written", "bytes_sent"):
+                row[key] = sum(e[key] for e in ranks)
+            row["most_received"] = max((e["received"] for e in ranks), default=None)
+            row["host_ms_max"] = max(host) if host else None
+            row["device_ms_max"] = max(device) if device else None
+            row["started"] = min((e["ts"] for e in ranks if e["ts"] is not None), default=None)
+            if c["balance"] is not None:
+                row["balance"] = {k: _series_summary(v) for k, v in c["balance"]["series"].items()}
+                row["rank_local"] = c["balance"]["rank_local"]
+                for k, v in c["balance"]["series"].items():
+                    model["balance_by_layer"].setdefault(k, {}).update(zip(c["layers"], v))
+            model["chunks"].append(row)
+        for key in ("bytes_written", "bytes_sent", "received"):
+            model[key] = sum(c[key] for c in model["chunks"])
+        for key in ("host_ms_max", "device_ms_max"):
+            vals = [c[key] for c in model["chunks"] if c[key] is not None]
+            model[key.replace("_max", "_sum_of_max")] = sum(vals) if vals else None
+        model["balance"] = {k: _series_summary([v[x] for x in sorted(v)]) for k, v in model["balance_by_layer"].items()}
+        res[name] = model
     return res
 
 
@@ -1049,6 +1188,27 @@ def rebalance_markdown(res):
                 _rb_fmt(c["bytes_sent"] / 1e9), _rb_fmt(c["bytes_local"] / 1e9), str(cost.get("round", "-")),
                 _rb_fmt(cost.get("ms"), "%.1f"), per or "-", _rb_fmt(cost.get("max_excess_ms"), "%.1f"),
                 _rb_fmt(cost.get("max_excess_span_ms"), "%.1f")]) + " |")
+    logged = [(rb, name, m) for rb in res["rebalances"] for name, m in (rb.get("logged") or {}).items()]
+    if logged:
+        rows += ["", "| rebalance | model | chunk | layers | ranks | received | sent | same-GPU | free-riders | written GB "
+                 "| sent GB | busiest rank received | host ms max | device ms max | balance mean (observed -> expected) |",
+                 "|" + "---|" * 15]
+        for rb, name, m in logged:
+            for c in m["chunks"]:
+                bal = c.get("balance") or {}
+                kinds = sorted({k.split(" ", 1)[1] for k in bal})
+                text = ", ".join(f"{kind} {_rb_fmt((bal.get('observed ' + kind) or {}).get('mean'), '%.4f')} -> "
+                                 f"{_rb_fmt((bal.get('expected ' + kind) or {}).get('mean'), '%.4f')}" for kind in kinds)
+                rows.append("| " + " | ".join([
+                    str(rb["k"]), name, str(c["chunk"]), ",".join(map(str, c["layers"])), str(c["ranks"]),
+                    str(c["received"]), str(c["sent"]), str(c["same_gpu"]), str(c["free_riders"]),
+                    _rb_fmt(c["bytes_written"] / 1e9), _rb_fmt(c["bytes_sent"] / 1e9), str(c["most_received"]),
+                    _rb_fmt(c["host_ms_max"], "%.1f"), _rb_fmt(c["device_ms_max"], "%.1f"), text or "-"]) + " |")
+        rows += ["", "| rebalance | model | series | mean busiest/mean over layers | max | layers |", "|" + "---|" * 6]
+        for rb, name, m in logged:
+            for series, v in sorted(m["balance"].items()):
+                rows.append(f"| {rb['k']} | {name} | {series} | {_rb_fmt(v['mean'], '%.4f')} | "
+                            f"{_rb_fmt(v['max'], '%.4f')} | {v['layers']} |")
     return "\n".join(rows)
 
 
