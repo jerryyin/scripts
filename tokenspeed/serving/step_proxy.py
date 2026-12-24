@@ -22,6 +22,7 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
        step_proxy.py plan SPEC [--context-tol 0.10] [--min-rounds 200] [--min-hold-seconds 20]
                     [--max-hold-seconds 90] [--establish-rounds 5] [--fill-tokens-per-s N]
                     [--stream-inflight N|auto [--round-budget N]]
+                    [--prefill-gate --gate-interval N [--gate-held-step-ms MS]]
            the run plan (plan()) as JSON: the decode-request groups (kinds whose decode context is within
            --context-tol share one group of distinct requests, sized per rank by its largest kind), the order of the
            kinds, the stream of each kind with prompt tokens, the prompt tokens filled on the busiest rank, and
@@ -29,7 +30,12 @@ usage: step_proxy.py scale SPEC --dp N --ep N --gpus N --out FILE [--uniform] [-
            median step, at least --min-hold-seconds, at most --max-hold-seconds) and the fill at --fill-tokens-per-s
            a rank (default: the spec's prompt-only full-budget round, decode_rows_log_model); ramps, the bank and
            routing are not estimated; with --stream-inflight, stream_admission: per prompt-carrying kind and rank
-           the requests drive keeps in flight and the prompt tokens they queue against the kind's target
+           the requests drive keeps in flight and the prompt tokens they queue against the kind's target; with
+           --prefill-gate --gate-interval N (drive's --prefill-gate on a server with --prefill-attempt-interval N),
+           a mixed or prefill kind counts one round in N + 1 (GATE_ESTIMATE_RULE): its establish and hold take
+           N + 1 rounds a matched round, the prompt-carrying one at its own median step and N decode-only rounds the
+           gate holds at --gate-held-step-ms (default: the median step of the spec's decode kind nearest in decode
+           requests and context, gate_held_step), before the --max-hold-seconds cap
        step_proxy.py drive --spec SPEC --out DIR --tokenizer DIR (--corpus PATH [--corpus PATH ...] | --bank agentx)
                     [--model NAME] [--kinds NAME,NAME] (only these kinds of the spec are filled and held)
                     [--no-fill] (no fill phase: a build whose prefix cache keeps none of the filled prompts)
@@ -328,7 +334,7 @@ def kind_extend_by_rank(spec_kind, nranks):
 
 
 def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
-         fill_tokens_per_s=None, stream_sample=True, stream_max_prompt=None):
+         fill_tokens_per_s=None, stream_sample=True, stream_max_prompt=None, gate_interval=None, held_step_ms=None):
     """Groups of distinct decode requests per rank, the kinds' order and streams, the prompt tokens filled, and the
     run's time estimate (time_estimate). A kind's stream draws its requests' [prompt, cached] from the kind's
     prefill_request_sample when the spec has one and stream_sample is set (entries above stream_max_prompt dropped):
@@ -402,23 +408,69 @@ def plan(spec, context_tol=0.10, min_rounds=200, min_hold_s=20.0, max_hold_s=90.
            "fill_prompt_tokens_total": sum(rank_fill),
            "fill_requests_per_rank": max(rank_req), "fill_requests_total": sum(rank_req)}
     out["time_estimate"] = time_estimate(spec, out, min_rounds, min_hold_s, max_hold_s, establish_rounds,
-                                         fill_tokens_per_s)
+                                         fill_tokens_per_s, gate_interval, held_step_ms)
     return out
 
 
+GATE_ESTIMATE_RULE = (
+    "plan --prefill-gate --gate-interval N: the server's prefill-delay gate (--prefill-attempt-interval N with "
+    "--prefill-single-round) lets ranks extend on one round in N + 1 and holds the N others decode-only, and drive "
+    "--prefill-gate counts only the extending rounds of a mixed or prefill kind (gate_held), so each of its matched "
+    "rounds comes with N held rounds: a cycle of the kind's median step plus N x the held round's step (--gate-held-step-ms, "
+    "else gate_held_step: the median step of the spec's decode kind nearest the kind in decode requests a rank and "
+    "decode context, relative distance summed; the kind's own step without one), its establish establish_rounds "
+    "cycles and its hold min_rounds cycles, at least --min-hold-seconds and at most --max-hold-seconds. A decode kind "
+    "is not gated. r2-main-base's main-1 opened the gate 249 times in 301.6 s (1.21 s a cycle) at DEP8 C=1024 gate "
+    "16, where the spec's mix-d70-99 step is 560.75 ms and its nearest decode kind's 34.79 ms (1.117 s a cycle)"
+)
+
+
+def gate_held_step(spec, kind):
+    """(ms, source) of a round the prefill-delay gate holds beside a mixed or prefill kind (GATE_ESTIMATE_RULE): the
+    measured median step of the spec's decode kind nearest it in decode requests a rank and decode context (the sum of
+    the two relative distances), or the kind's own median step when the spec has no decode kind with one."""
+    def rel(a, b):
+        a, b = float(a or 0), float(b or 0)
+        return abs(a - b) / max(abs(b), 1.0)
+    best = None
+    for k in spec["kinds"]:
+        ms = (k.get("measured_step_ms") or {}).get("median")
+        if k["type"] != "decode" or ms is None:
+            continue
+        d = rel(k["decode_requests_per_rank"], kind["decode_requests_per_rank"]) + rel(
+            k["decode_context_tokens"], kind["decode_context_tokens"])
+        if best is None or d < best[0]:
+            best = (d, ms, k["name"])
+    if best is None:
+        return (kind.get("measured_step_ms") or {}).get("median"), kind["name"]
+    return best[1], best[2]
+
+
 def time_estimate(spec, p, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, establish_rounds=5,
-                  fill_tokens_per_s=None):
+                  fill_tokens_per_s=None, gate_interval=None, held_step_ms=None):
     """Seconds the drive phases take, from the spec's measured median step per kind (every round matched): per kind
     establish (establish_rounds steps) and hold (min_rounds steps, at least min_hold_s, at most max_hold_s); the fill of
     the busiest rank's prompt tokens at fill_tokens_per_s a rank (default: the spec's prompt-only full-budget round,
     decode_rows_log_model budget_tokens / prompt_only_round_ms_median). Ramps, the token bank and routing are not
-    estimated (DP4EP4 smokes: ramps 1.4-8.4 s a group, bank about 6.5 s, routing 2.5-4.2 s)."""
+    estimated (DP4EP4 smokes: ramps 1.4-8.4 s a group, bank about 6.5 s, routing 2.5-4.2 s). gate_interval N (not
+    None): a mixed or prefill kind's rounds are gated cycles (GATE_ESTIMATE_RULE), held rounds at held_step_ms (None:
+    gate_held_step), its entry with "gate"; without it the estimate and its keys are as before."""
     by_name = {k["name"]: k for k in spec["kinds"]}
     kinds = {}
     for o in p["order"]:
         ms = (by_name[o["kind"]].get("measured_step_ms") or {}).get("median")
         if ms is None:
             kinds[o["kind"]] = None
+            continue
+        if gate_interval is not None and o["type"] != "decode":
+            held, source = (held_step_ms, "--gate-held-step-ms") if held_step_ms is not None else gate_held_step(
+                spec, by_name[o["kind"]])
+            cycle = ms + gate_interval * held
+            kinds[o["kind"]] = {"step_ms": ms, "establish_s": establish_rounds * cycle / 1e3,
+                                "hold_s": min(max(min_rounds * cycle / 1e3, min_hold_s), max_hold_s),
+                                "gate": {"interval": gate_interval, "rounds_per_matched_round": gate_interval + 1,
+                                         "held_step_ms": held, "held_step_from": source, "cycle_ms": cycle,
+                                         "matched_rounds_at_max_hold": int(max_hold_s * 1e3 // cycle)}}
             continue
         hold = min(max(min_rounds * ms / 1e3, min_hold_s), max_hold_s)
         kinds[o["kind"]] = {"step_ms": ms, "establish_s": establish_rounds * ms / 1e3, "hold_s": hold}
@@ -428,11 +480,14 @@ def time_estimate(spec, p, min_rounds=200, min_hold_s=20.0, max_hold_s=90.0, est
     fill = p["fill_prompt_tokens_per_rank"] / fill_tokens_per_s if fill_tokens_per_s else None
     timed = [v for v in kinds.values() if v]
     kinds_s = sum(v["establish_s"] + v["hold_s"] for v in timed)
-    return {"min_rounds": min_rounds, "min_hold_s": min_hold_s, "max_hold_s": max_hold_s,
-            "establish_rounds": establish_rounds, "kinds": kinds, "kinds_s": kinds_s,
-            "kinds_without_step_ms": [k for k, v in kinds.items() if v is None],
-            "fill_tokens_per_s_per_rank": fill_tokens_per_s, "fill_s": fill,
-            "total_s": kinds_s + fill if fill is not None else None}
+    out = {"min_rounds": min_rounds, "min_hold_s": min_hold_s, "max_hold_s": max_hold_s,
+           "establish_rounds": establish_rounds, "kinds": kinds, "kinds_s": kinds_s,
+           "kinds_without_step_ms": [k for k, v in kinds.items() if v is None],
+           "fill_tokens_per_s_per_rank": fill_tokens_per_s, "fill_s": fill,
+           "total_s": kinds_s + fill if fill is not None else None}
+    if gate_interval is not None:
+        out["prefill_gate"] = {"interval": gate_interval, "held_step_ms": held_step_ms, "rule": GATE_ESTIMATE_RULE}
+    return out
 
 
 # ------------------------------------------------------------------------------------------- composition rule
@@ -1502,6 +1557,14 @@ def main(argv=None):
     pl.add_argument("--fill-tokens-per-s", type=float,
                     help="prompt tokens a rank prefills per second in the fill (default: the spec's prompt-only "
                          "full-budget round, decode_rows_log_model)")
+    pl.add_argument("--prefill-gate", action="store_true",
+                    help="as drive's --prefill-gate: the server runs the prefill-delay gate, so a mixed or prefill "
+                         "kind's establish and hold count one round in N + 1 (GATE_ESTIMATE_RULE); needs --gate-interval")
+    pl.add_argument("--gate-interval", type=int, metavar="N",
+                    help="with --prefill-gate: the server's --prefill-attempt-interval N (16 at DEP8 C=1024)")
+    pl.add_argument("--gate-held-step-ms", type=float, metavar="MS",
+                    help="with --prefill-gate: the step of a round the gate holds (default: gate_held_step, the spec's "
+                         "nearest decode kind's median step)")
     dr = sub.add_parser("drive")
     dr.add_argument("--spec", required=True)
     dr.add_argument("--out", required=True, help="directory for phases.json and proxy.json")
@@ -1598,9 +1661,15 @@ def main(argv=None):
             fh.write("\n")
         return 0
     if a.mode == "plan":
+        if a.prefill_gate != (a.gate_interval is not None):
+            ap.error("plan: --prefill-gate and --gate-interval N go together")
+        if a.gate_interval is not None and a.gate_interval < 0:
+            ap.error("plan: --gate-interval N needs N >= 0")
+        if a.gate_held_step_ms is not None and (not a.prefill_gate or a.gate_held_step_ms <= 0):
+            ap.error("plan: --gate-held-step-ms needs --prefill-gate and a positive value")
         spec = load_spec(a.spec)
         p = plan(spec, a.context_tol, a.min_rounds, a.min_hold_seconds, a.max_hold_seconds, a.establish_rounds,
-                 a.fill_tokens_per_s, not a.stream_median, a.stream_max_prompt)
+                 a.fill_tokens_per_s, not a.stream_median, a.stream_max_prompt, a.gate_interval, a.gate_held_step_ms)
         if a.stream_inflight is not None:
             p["stream_admission"] = stream_admission(spec, p, a.stream_inflight, a.round_budget)
         print(json.dumps(p, indent=1))
