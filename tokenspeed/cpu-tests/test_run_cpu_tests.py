@@ -454,3 +454,23 @@ def test_a_default_set_file_the_tree_lacks_is_skipped_and_named(tmp_path):
                                "3 passed"), lines
     assert "backend: 1 passed" in lines[0]
     assert lines[1] == "[OFF] test_deepseek_v4_config.py: (absent, skipped: test/runtime/test_deepseek_v4_config.py)"
+
+
+def test_pythonpath_dirs_shadow_the_installed_package_and_a_missing_one_exits_2(tmp_path):
+    """CPU_TESTS_PYTHONPATH puts a workspace-built package (here a fake tokenspeed_scheduler) ahead of the tree's and
+    the system's, relative entries made absolute; a directory that does not exist exits 2 before any pytest."""
+    tree = fake_tree(tmp_path / "tree")
+    built = tmp_path / "built" / "tokenspeed_scheduler"
+    built.mkdir(parents=True)
+    (built / "__init__.py").write_text("BUILT_HERE = True\n")
+    (tree / "test/runtime/test_scheduler_build.py").write_text(
+        "import tokenspeed_scheduler\n\n\ndef test_built():\n    assert tokenspeed_scheduler.BUILT_HERE\n")
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ONLY="test/runtime/test_scheduler_build.py",
+               CPU_TESTS_PYTHONPATH="built")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.startswith("[OFF] test/runtime/test_scheduler_build.py: 1 passed"), r.stdout
+    env["CPU_TESTS_PYTHONPATH"] = f"built:{tmp_path / 'missing'}"
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 2 and r.stdout == "", r.stdout + r.stderr
+    assert "CPU_TESTS_PYTHONPATH" in r.stderr and "missing is not a directory" in r.stderr

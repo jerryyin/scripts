@@ -69,6 +69,12 @@ CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspe
 `CPU_TESTS_LOG=DIR` (with any run) also writes each pytest's whole output, tracebacks included, to
 `DIR/<set, directory and arguments>.log`, since the printed line keeps only the counts and failing node IDs.
 
+`CPU_TESTS_PYTHONPATH=DIR[:DIR...]` (with any run) puts those directories on `PYTHONPATH` after this directory and
+before the tree's, so a compiled package built from `TREE` outside the system Python shadows the installed one: a
+scheduler change is tested against its own extension (`pip install --no-deps --target DIR ./tokenspeed-scheduler`,
+then `CPU_TESTS_PYTHONPATH=DIR`) without reinstalling. Relative entries are made absolute; a missing directory exits
+2 before anything runs.
+
 `CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
 `test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
 the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line
