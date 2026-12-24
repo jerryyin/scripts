@@ -235,8 +235,9 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
                     self.assertEqual(err, (tmp / "b" / "argv" / f"{stem}.err").read_text(), record)
             obs = sorted(p.stem for p in (tmp / "b" / "argv").glob("ds-*-obs-*.txt"))
             # 21 observability records, 7 of the prefill cap, 3 of the Engram storage variant, 2 session-affinity
-            # values and 3 of the serial shared expert a layout
-            self.assertEqual(len(obs), 4 * (21 + 7 + 3 + 2 + 3))
+            # values, 3 of the serial shared expert and 6 of live rebalancing (RECIPE_EPLB) a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 3 + 2 + 3 + 6))
+            self.assertEqual(sum("-obs-eplb-" in n for n in obs), 4 * 6)
             self.assertEqual(sum("-obs-serial-" in n for n in obs), 4 * 3)
             self.assertEqual(sum("-obs-cap-" in n for n in obs), 4 * 7)
             self.assertEqual(sum("-obs-engram-" in n for n in obs), 4 * 3)
