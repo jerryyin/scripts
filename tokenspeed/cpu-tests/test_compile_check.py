@@ -918,6 +918,36 @@ def test_router_topk_options_apply_to_the_topk_kernels_only(tmp_path, capsys):
         assert why in capsys.readouterr().err
 
 
+def test_eplb_routing_takes_no_petit_options(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "eplb_routing", "--ep", "8"])
+    assert "--ep and --capacity apply to the Petit kernels" in capsys.readouterr().err
+
+
+def test_eplb_routing_needs_the_staging_kernel(tmp_path, capsys):
+    """A tree without MegaMoE's staging kernel file is refused before anything of it is imported."""
+    with pytest.raises(SystemExit, match="needs a TokenSpeed with tokenspeed-kernel/python/tokenspeed_kernel/ops/moe/"
+                                         "_deep_gemm/mega_moe_stage.py"):
+        pcc.compile_kernel(tmp_path, "eplb_routing")
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its online "
+                    "EPLB routing launch")
+def test_eplb_routing_compiles_on_the_tree_given(tmp_path):
+    """--kernel eplb_routing on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: the staging
+    kernel's routing-only form (no activations) at the 64-row token tile, with its EPLB arguments."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")}
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "eplb_routing", "--asm-out", str(tmp_path / "e.s")],
+                          env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.startswith("kernel=eplb_routing rows=582 block_m=64 ")
+    asm = (tmp_path / "e.s").read_text()
+    assert "_stage_mxfp4_mega_moe_inputs_kernel" in asm and "atomic" in asm
+
+
 def test_replica_hash_takes_no_petit_options(tmp_path, capsys):
     with pytest.raises(SystemExit):
         pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "replica_hash", "--ep", "8"])

@@ -85,6 +85,12 @@ writes the AMDGCN to --asm-out. KERNEL is one of
   replica_hash                 not Petit: the per-route hashed replica choice of redundant experts
                                (tokenspeed_kernel/ops/moe/_triton/replica_hash.py, dispatch_topk_ids_hashed) for
                                int32 top-6 ids of 582 rows and a [384, 8] replica table, where the tree has it
+  eplb_routing                 not Petit: online EPLB's routing launch, MegaMoE's routing-only input staging
+                               (tokenspeed_kernel/ops/moe/_deep_gemm/mega_moe_stage.py, stage_mega_moe_routing_inputs:
+                               the per-row replica hash and the slot counters), as dispatch_topk_ids_eplb launches it
+                               before Gluon Petit for DeepSeek V4.1 Flash: int32 top-6 ids of 582 rows (the 64-row
+                               token tile), FP32 weights written back in place, a [384, 33] replica table (32 redundant
+                               experts), int64 slot counters and the recording window's gate
   sqrt_softplus_topk           not Petit: the router's portable Triton top-k (tokenspeed_kernel/ops/moe/_triton/
                                sqrt_softplus_topk.py, _sqrt_softplus_topk_kernel) as triton_sqrt_softplus_topk
                                launches it for DeepSeek V4.1 Flash: FP32 logits of 582 rows x 384 experts, top-6,
@@ -290,7 +296,7 @@ KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
            "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm",
-           "dsv41_index_select", "dsv41_index_qpack")
+           "dsv41_index_select", "dsv41_index_qpack", "eplb_routing")
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -300,7 +306,9 @@ TREE_FILES = {"mxfp8_decode": (AMD_GFX950 + "gemm/mxfp8/decode.py", "the gfx950 
               "mxfp8_large": (AMD_GFX950 + "gemm/mxfp8/mm.py", "the gfx950 MXFP8 large-tile GEMM"),
               "mxfp8_grouped": (AMD_GFX950 + "gemm/mxfp8/grouped.py", "the gfx950 grouped FP8 wo_a"),
               **{kernel: (AMD_GFX950 + "mhc.py", "DeepSeek V4.1's gfx950 mHC kernels") for kernel in MHC_KERNELS},
-              "router_splitk_gemm": (AMD_GFX950 + "moe/router_gemv.py", "the gfx950 router GEMV")}
+              "router_splitk_gemm": (AMD_GFX950 + "moe/router_gemv.py", "the gfx950 router GEMV"),
+              "eplb_routing": ("tokenspeed-kernel/python/tokenspeed_kernel/ops/moe/_deep_gemm/mega_moe_stage.py",
+                               "MegaMoE's input staging kernel")}
 TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
@@ -526,6 +534,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_dsv41_dense_prefill(**(dense_prefill or {}))
     if kernel == "replica_hash":
         return _compile_replica_hash(ts_src)
+    if kernel == "eplb_routing":
+        return _compile_eplb_routing()
     if kernel in TOPK_KERNELS:
         return _compile_sqrt_softplus_topk(ts_src, kernel, **(topk or {}))
     if kernel in MHC_KERNELS:
@@ -624,6 +634,43 @@ def _compile_replica_hash(ts_src: Path):
     return asm, {"kernel": "replica_hash", "compile_s": round(time.time() - t0, 1),
                  "vgprs": _asm_field(asm, ".vgpr_count:"), "sgprs": _asm_field(asm, ".sgpr_count:"),
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_eplb_routing():
+    """Online EPLB's routing launch (MegaMoE's routing-only staging kernel) through the tree's own
+    stage_mega_moe_routing_inputs, its launch turned into a compile (JITFunction.warmup at the same grid), with the
+    arguments dispatch_topk_ids_eplb passes: int32 top-6 ids of 582 rows, the FP32 weights as input and output, a new
+    int32 id output, and an EplbDispatch of a [384, 33] replica table, int64 counters for 416 slots, the recording
+    gate and source rank 3, with a boolean live-row mask."""
+    import torch
+    from tokenspeed_kernel.ops.moe import EplbDispatch
+    from tokenspeed_kernel.ops.moe._deep_gemm import mega_moe_stage as S
+
+    rows, top_k, experts, width, slots = 582, 6, 384, 33, 416
+    ids = torch.zeros((rows, top_k), dtype=torch.int32)
+    weights = torch.zeros((rows, top_k), dtype=torch.float32)
+    dispatch = EplbDispatch(torch.zeros((experts, width), dtype=torch.int32),
+                            torch.ones(experts, dtype=torch.int32), torch.zeros(slots, dtype=torch.int64),
+                            torch.zeros((), dtype=torch.bool), 3)
+    jit, compiled = S._stage_mxfp4_mega_moe_inputs_kernel, []
+
+    class _Compile:  # kernel[grid](*args, **kwargs) compiles instead of launching
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: compiled.append(jit.warmup(*args, grid=grid, **kwargs))
+
+    t0 = time.time()
+    S._stage_mxfp4_mega_moe_inputs_kernel = _Compile()
+    try:
+        S.stage_mega_moe_routing_inputs(weights, ids, torch.zeros_like(ids), weights, None,
+                                        (dispatch, torch.ones(rows, dtype=torch.bool)))
+    finally:
+        S._stage_mxfp4_mega_moe_inputs_kernel = jit
+    (k,) = compiled
+    asm = k.asm["amdgcn"]
+    return asm, {"kernel": "eplb_routing", "rows": rows, "block_m": S._stage_block_m(rows),
+                 "compile_s": round(time.time() - t0, 1), "vgprs": _asm_field(asm, ".vgpr_count:"),
+                 "sgprs": _asm_field(asm, ".sgpr_count:"), "lds_bytes": getattr(k.metadata, "shared", None),
+                 "instructions": len(instructions(asm))}
 
 
 def _compile_sqrt_softplus_topk(ts_src: Path, kernel: str, routing: str = "bias", splits: int = 1,
