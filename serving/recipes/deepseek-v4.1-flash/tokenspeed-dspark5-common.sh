@@ -420,10 +420,15 @@
 #                          (the path is per host)
 #   RECIPE_EP_REDUNDANT_EXPERTS off (default) | N -> --ep-num-redundant-experts N: the placement holds N redundant
 #                          experts (replicas of hot experts; `tokenspeed expert-placement ... --redundant-experts N
-#                          --out FILE.pt`), so it needs RECIPE_EXPERT_PLACEMENT, a plan of that many more slots.
-#                          Gluon Petit serves 32 at EP8 (416 slots, each route taking a replica by vLLM's per-route
-#                          hash) on a TokenSpeed whose Gluon Petit serves replicas; any other count or tree refuses
-#                          it at start.
+#                          --out FILE.pt`), so it needs RECIPE_EXPERT_PLACEMENT, a plan of that many more slots,
+#                          unless RECIPE_EPLB=on: live rebalancing may start from TokenSpeed's own trivial placement
+#                          of the E + N slots (no --init-expert-location: ExpertLocationMetadata.init_trivial, slot p
+#                          holding expert p mod E, so experts 0..N-1 get a second slot on the last ranks) and moves
+#                          the slots by its first committed plan.
+#                          Gluon Petit serves 32 at EP8 (416 slots; under a static placement each route takes a
+#                          replica by vLLM's per-route hash, under RECIPE_EPLB=on by main's per-row hash in the
+#                          routing launch) on a TokenSpeed whose Gluon Petit serves replicas; any other count or tree
+#                          refuses it at start.
 #                          It costs device memory the KV pool loses (N / EP more experts a rank and layer). Named
 #                          ep_redundant_experts=N
 #   RECIPE_DRAFT_EXPERT_PLACEMENT trivial (default) | FILE.pt -> --init-draft-expert-location FILE.pt: the DSpark
@@ -1394,8 +1399,9 @@ recipe_apply_expert_placement_variant() {
   if [[ "${redundant}" != off ]]; then
     [[ "${redundant}" =~ ^[1-9][0-9]*$ ]] ||
       recipe_die "RECIPE_EP_REDUNDANT_EXPERTS=${redundant}: expected off or a positive count of redundant experts"
-    [[ "${plan}" != trivial ]] ||
-      recipe_die "RECIPE_EP_REDUNDANT_EXPERTS=${redundant}: needs RECIPE_EXPERT_PLACEMENT, a placement with that many redundant experts (tokenspeed expert-placement --redundant-experts ${redundant} --out FILE.pt)"
+    # A trivial seed of E + N slots only under live rebalancing, which moves them (TokenSpeed's init_trivial).
+    [[ "${plan}" != trivial || "${RECIPE_EPLB:-off}" == on ]] ||
+      recipe_die "RECIPE_EP_REDUNDANT_EXPERTS=${redundant}: needs RECIPE_EXPERT_PLACEMENT, a placement with that many redundant experts (tokenspeed expert-placement --redundant-experts ${redundant} --out FILE.pt), or RECIPE_EPLB=on to start live rebalancing from the trivial placement of that many more slots"
     flags+=(--ep-num-redundant-experts "${redundant}")
     RECIPE_VARIANT_PLACEMENT+=("ep_redundant_experts=${redundant}")
   fi

@@ -570,7 +570,8 @@ done
 # amd-tracking's values of that variable) and
 # serial shared expert (RECIPE_SHARED_EXPERT_SERIAL: ds-<layout>-obs-serial-*, on, off and a refused value) and live
 # rebalancing (RECIPE_EPLB with its RECIPE_EPLB_* options: ds-<layout>-obs-eplb-*, off, on, every option, with the
-# recorder, and two refusals; a layout without Gluon Petit refuses on)
+# recorder, the trivial seed of RECIPE_EP_REDUNDANT_EXPERTS more slots, and three refusals, redundant experts without
+# a placement or live rebalancing among them; a layout without Gluon Petit refuses on)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -631,6 +632,8 @@ eplb-all RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EPLB_WINDOW=200 RECIPE_
 eplb-record RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EXPERT_LOAD_RECORD=on
 eplb-no-interval RECIPE_EPLB=on
 eplb-option-alone RECIPE_EPLB_WINDOW=200
+eplb-seed-trivial RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EXPERTS=32
+eplb-redundant-alone RECIPE_EP_REDUNDANT_EXPERTS=32
 CASES
   done
 }
