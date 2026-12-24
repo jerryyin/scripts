@@ -3,7 +3,8 @@ the dataset only, so EvalScope resolved `main` at run time (round 14's r14-corr-
 first pins the dataset in the client's Hugging Face cache (gsm8k-dataset-pin) and runs EvalScope with HF_HUB_OFFLINE=1
 (GSM8K_PIN_RULE; r2-trace of dsv41-mi355-dep8-token-time lost both clients to the Hub's 429). No GPU, no server, no
 network: the pinned caches are fixtures written offline. AMD_TRACKING_ROOT names the amd-tracking checkout
-manage_server.py needs; without it every test is skipped, and the pin's tests need the datasets library.
+manage_server.py needs; without it every test but AmdTrackingFreeCommandsTest is skipped, and the pin's tests
+need the datasets library.
 """
 
 from __future__ import annotations
@@ -303,6 +304,45 @@ class ClientVenvCheckTest(unittest.TestCase):
         self.assertIn('frozen() { diff <(NO_COLOR=1 uv_ pip freeze --python "$VENV/bin/python" 2>/dev/null | sort) '
                       '<(sort "$LOCK") >/dev/null; }', (HERE / "manage_server.py").read_text())
 
+
+
+class AmdTrackingFreeCommandsTest(unittest.TestCase):
+    """AMD_TRACKING_FREE_COMMANDS: infx-dataset-pin, gsm8k-dataset-pin and client-venv-check read nothing of
+    amd-tracking and run without AMD_TRACKING_ROOT (each was refused with "set AMD_TRACKING_ROOT ...; every command
+    needs it"); every other command still needs it. No network: each stops at its own first check."""
+
+    def run_port(self, *words: str, tmp: Path) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k != "AMD_TRACKING_ROOT"}
+        env.update(PYTHONDONTWRITEBYTECODE="1", HF_HOME=str(tmp / "hf"), HF_HUB_OFFLINE="1")
+        return subprocess.run([sys.executable, str(HERE / "manage_server.py"), *words], text=True,
+                              capture_output=True, env=env, cwd=tmp)
+
+    def test_free_commands_run_without_amd_tracking_root(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            (tmp / "one.lock").write_text("evalscope==1.11.1\n")
+            done = self.run_port("client-venv-check", "--venv", str(tmp / "no-venv"), "--lock", str(tmp / "one.lock"),
+                                 tmp=tmp)
+            self.assertEqual((done.returncode, done.stdout), (4, "client venv differs from the lock\n"), done.stderr)
+            done = self.run_port("gsm8k-dataset-pin", "--revision", "main", "--output", str(tmp / "pin.json"), tmp=tmp)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("gsm8k-dataset-pin: --revision main is not a full 40-hex commit", done.stderr)
+            # an InferenceX stand-in whose corpus choice refuses: the pin reached its own first step
+            traces = tmp / "infx" / "inferencex-e2e" / "infx" / "bench" / "agentic"
+            traces.mkdir(parents=True)
+            for d in (traces.parent.parent, traces.parent, traces):
+                (d / "__init__.py").write_text("")
+            (traces / "traces.py").write_text("def resolve(prefix, override):\n    raise ValueError('stand-in')\n")
+            done = self.run_port("infx-dataset-pin", "--inferencex", str(tmp / "infx"), "--revision", REV,
+                                 "--output", str(tmp / "infx.json"), tmp=tmp)
+            self.assertEqual((done.returncode, done.stderr), (4, "infx-dataset-pin: stand-in\n"))
+            for words in (("status", "--state-file", str(tmp / "state.json")), ("--help",),
+                          ("--help", "client-venv-check")):
+                done = self.run_port(*words, tmp=tmp)
+                self.assertEqual(done.returncode, 1, words)
+                self.assertIn("manage_server.py: set AMD_TRACKING_ROOT", done.stderr, words)
+                self.assertIn("every command but infx-dataset-pin, gsm8k-dataset-pin, client-venv-check needs it",
+                              done.stderr, words)
 
 if __name__ == "__main__":
     unittest.main()
