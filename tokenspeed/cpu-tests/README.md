@@ -185,7 +185,8 @@ printed with the result, and, not Petit, `a4w4_ep_finalize`, the A4W4 EP registr
 (`TOKENSPEED_A4W4_EP_FUSED_FINALIZE`), and, not MoE, `mxfp8_decode`, the gfx950 MXFP8 decode GEMM
 (`gemm/mxfp8/decode.py`) at `--mnk M,N,K`, launched through its own `_launch` with the config
 `_choose_config` picks or `--config` (8 ints: BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS,
-SPLIT_K, NUM_XCDS); only its JIT launch becomes `warmup()` and its split-K scratch and counter check
+SPLIT_K, NUM_XCDS; `main`'s `_launch`, below); only its JIT launch becomes `warmup()` and its split-K scratch and
+counter check
 CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and scratch bytes (on a tree whose
 `_choose_config` takes `fp32_scales`, the UE8M0 config). `mxfp8_large` is the gfx950 UE8M0 MXFP8 large-tile GEMM
 (`gemm/mxfp8/mm.py`, `gluon_mm_mxfp8_gfx950`) at `--mnk M,N,K` as `launch_gluon_mm_mxfp8_gfx950` launches it (E4M3
@@ -202,15 +203,22 @@ MXFP8 GEMM of DeepSeek V4.1's wo_a (`gemm/mxfp8/grouped.py`, `TOKENSPEED_DSV41_W
 group, `--groups G`, default 8) as `_launch_grouped` launches it: up to 1,024 rows the decode kernel with `GROUP_N`
 (`grouped_decode_config`'s tile, or `--config`, `mxfp8_decode`'s 8 ints), with `--quant-out` its group-32 E4M3
 epilogue (`QUANT_OUT`); above, `mxfp8_large`'s kernel with `GROUP_N` (the separate quantize after it is not compiled);
-a tree without `grouped.py` is refused with the reason. It prints `path=decode|large_tile`, the config, grid and
-`mxfp8_large`'s resources. `--b-preshuffled` (those three) launches them on a (16, 16)-preshuffled weight
+a tree without `grouped.py` but with `main`'s grouped quantizing decode GEMM (#4815,
+`decode.py`'s `launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950`: the stacked weight always preshuffled, the output
+always quantized) compiles that launch instead, with `--quant-out` (refused without it), at the config its
+`_choose_grouped_quant_config` picks for the row (or `--config`; a row its table does not key is refused) and prints
+`path=decode_quant`; a tree with neither is refused with the reason (test
+`test_grouped_takes_mains_grouped_quant_gemm_without_grouped_py`, and with `COMPILE_CHECK_TS_SRC` the two-group
+compile in `test_grouped_mxfp8_compiles_on_the_tree_given`). It prints `path=decode|large_tile|decode_quant`, the
+config, grid and `mxfp8_large`'s resources. `--b-preshuffled` (those three) launches them on a (16, 16)-preshuffled weight
 (`b_preshuffled=True`, TokenSpeed's `gemm/mxfp8/preshuffle.py`), refused on a tree whose launchers lack it;
 `TOKENSPEED_MXFP8_PRESHUFFLE_DIRECT_B=0` in the environment keeps the decode kernel's B in LDS. Without `--config`,
 `mxfp8_decode --b-preshuffled` compiles the config the tree's `_choose_config` picks for a preshuffled weight (its
 `b_preshuffled` argument, where the tree has it; else the row-major weight's). On a TokenSpeed main tree (its `decode._launch` takes `swiglu` and `B_preshuffled` positionally, #4578 and
 #4688) `mxfp8_decode` launches the plain kernel and, with `--b-preshuffled`, main's preshuffled weight with its own
-config (`_choose_preshuffled_config`; a row without one is refused); the line adds `lds_scales` and `scale_chunk`
-where the launcher passes them. `mxfp8_large --shuffled-scales` passes the weight scales in main's #4563 shuffled
+config (`_choose_preshuffled_config`, B_preshuffled the weight's own tensor; a row without one is refused, give
+`--config`; test `test_mxfp8_decode_compiles_mains_launch`); the line adds `lds_scales` and `scale_chunk` where the
+launcher passes them. `mxfp8_large --shuffled-scales` passes the weight scales in main's #4563 shuffled
 order as well (`shuffled_B_scales`, main's served call; the line adds `shuffled_scales`, the launch's
 `SHUFFLED_B_SCALES`). Also not MoE,
 `dsv41_selected` is the gfx950 DeepSeek V4.1 selected attention (`attention/dsv41/selected.py`) as

@@ -176,8 +176,13 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                (grouped_decode_config's tile, or --config, mxfp8_decode's 8 ints), above it
                                mxfp8_large's kernel with GROUP_N; --quant-out: the group-32 E4M3 output (the decode
                                kernel's QUANT_OUT epilogue; above 1,024 rows the BF16 GEMM, the separate quantize
-                               after it not compiled). A tree without grouped.py is refused (TREE_FILES). Prints
-                               path=decode|large_tile, the config, grid and the same resources as mxfp8_large
+                               after it not compiled). A tree without grouped.py but with main's grouped quantizing
+                               decode GEMM (decode.py's launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950, #4815:
+                               the stacked weight always preshuffled, its output always quantized) compiles that
+                               launch instead, with --quant-out, at the rows its table
+                               (_choose_grouped_quant_config) keys or with --config (path=decode_quant); a tree with
+                               neither is refused (TREE_FILES). Prints path=decode|large_tile|decode_quant, the
+                               config, grid and the same resources as mxfp8_large
   dsv41_selected               not MoE: the gfx950 DeepSeek V4.1 selected attention (attention/dsv41/selected.py,
                                gluon_dsv41_selected_attention_gfx950) as launch_gluon_dsv41_selected_attention_gfx950
                                launches it, at --rows R (default 768: a 128-request decode graph x 6 rows) x --heads H
@@ -553,7 +558,9 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
     on = {name: switches[name] if name in COUNT_SWITCHES else True
           for name, _, _ in PETIT_SWITCHES if switches.get(name)}
-    if kernel in TREE_FILES and not (ts_src / TREE_FILES[kernel][0]).is_file():
+    if kernel == "mxfp8_grouped" and _main_grouped_quant(ts_src):
+        pass  # main's grouped quantizing decode GEMM stands in for grouped.py
+    elif kernel in TREE_FILES and not (ts_src / TREE_FILES[kernel][0]).is_file():
         raise SystemExit(f"compile_check.py compile --kernel {kernel} needs a TokenSpeed with {TREE_FILES[kernel][0]} "
                          f"({TREE_FILES[kernel][1]}); {ts_src} has none")
     _load_tree(ts_src)
@@ -567,6 +574,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         return _compile_mxfp8_large(*mnk, config, fp32_scales, **pre,
                                     **({"shuffled_scales": True} if shuffled_scales else {}))
     if kernel == "mxfp8_grouped":
+        if _main_grouped_quant(ts_src):
+            return _compile_mxfp8_grouped_quant(*mnk, config=config, **(grouped or {}))
         return _compile_mxfp8_grouped(*mnk, config=config, **(grouped or {}), **pre)
     if kernel == "dsv41_selected":
         return _compile_dsv41_selected(**(selected or {}))
@@ -987,7 +996,9 @@ def _require_preshuffle(fn, what: str) -> None:
 def _compile_mxfp8_decode(m: int, n: int, k: int, config=None, b_preshuffled: bool = False):
     """The decode GEMM as decode._launch launches it, with its JIT launch replaced by warmup() (compile only):
     split-K scratch and the counter check, which need a device, become CPU stand-ins. ``b_preshuffled``: B as the
-    preshuffled weight (decode._launch's b_preshuffled)."""
+    preshuffled weight (decode._launch's b_preshuffled). On a tree whose _launch takes ``swiglu`` and
+    ``B_preshuffled`` positionally (main's, #4688) the launch passes no epilogue and, with
+    ``b_preshuffled``, B as its own preshuffled copy, with the config main's _choose_preshuffled_config picks."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
     # TokenSpeed main's decode._launch (#4578, #4688) takes the SwiGLU epilogue and main's preshuffled weight
@@ -997,12 +1008,13 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None, b_preshuffled: bo
     if b_preshuffled and not main_launch:
         _require_preshuffle(dec._launch, "decode._launch")
         pre = {"b_preshuffled": True}
-    if b_preshuffled and main_launch and not config:
-        # main's launcher: the preshuffled weight's own config where its table has one, else the canonical launch
+    if not config and b_preshuffled and main_launch:
+        # main's launcher: the preshuffled weight's own config where its table has one (main's launcher reads the
+        # canonical weight at a row without one)
         config = dec._choose_preshuffled_config(m, n, k)
         if config is None:
-            raise SystemExit(f"compile_check.py mxfp8_decode --b-preshuffled: {m},{n},{k} has no preshuffled config "
-                             f"on this tree (main's launcher reads the canonical weight there)")
+            raise SystemExit(f"compile_check.py --kernel mxfp8_decode --b-preshuffled: this tree's "
+                             f"_choose_preshuffled_config has no config for M={m} N={n} K={k} (give --config)")
     if not config:
         # a tree whose _choose_config takes fp32_scales (the FP32 block-scale contract) gets the UE8M0 one, and
         # one whose _choose_config takes b_preshuffled (the preshuffled weight's own entries) the preshuffled one
@@ -1032,11 +1044,13 @@ def _compile_mxfp8_decode(m: int, n: int, k: int, config=None, b_preshuffled: bo
     dec.gluon_mm_mxfp8_decode_gfx950 = _Warmup()
     dec._get_partial_scratch = lambda device, numel: torch.empty((numel,), dtype=torch.float32)
     dec.check_splitk_counters = lambda *args: None
-    tail = ((None, torch.empty((n, k), dtype=torch.float8_e4m3fn) if b_preshuffled else None)
-            if main_launch else ())
     t0 = time.time()
     try:
-        dec._launch(a, b, a_s, b_s, c, config, counters, *tail, **pre)
+        if main_launch:
+            # main's _launch: (A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled)
+            dec._launch(a, b, a_s, b_s, c, config, counters, None, b if b_preshuffled else None)
+        else:
+            dec._launch(a, b, a_s, b_s, c, config, counters, **pre)
     finally:
         dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters = saved
     k_ = compiled["k"]
@@ -1185,6 +1199,55 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
                  "waves": f"{kw['WARPS_M']}x{kw['WARPS_N']}", "scale_mode": scale_mode, "grid": grid[0],
                  "reduce": "gluon_mm_mxfp8_reduce_gfx950" in compiled, "compile_s": round(time.time() - t0, 1),
                  **info, "mfma_op": ",".join(sorted(mfma))}
+
+
+GROUPED_QUANT_RULE = "def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950("
+
+
+def _main_grouped_quant(ts_src: Path) -> bool:
+    """Whether TREE has main's grouped quantizing decode GEMM (decode.py's GROUPED_QUANT_RULE line) and not the
+    final build's grouped.py, whose launcher mxfp8_grouped then compiles instead."""
+    if (ts_src / TREE_FILES["mxfp8_grouped"][0]).is_file():
+        return False
+    decode = ts_src / TREE_FILES["mxfp8_decode"][0]
+    return decode.is_file() and GROUPED_QUANT_RULE in decode.read_text()
+
+
+def _compile_mxfp8_grouped_quant(m: int, n: int, k: int, groups: int = 8, quant_out: bool = False, config=None):
+    """main's grouped MXFP8 decode GEMM with its group-32 E4M3 epilogue (#4815) as
+    decode.launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950 launches it, its JIT launch replaced by warmup()
+    (compile only) and its split-K scratch and counter check CPU stand-ins: A [M, groups, K], the stacked weight
+    [groups * N, K] (always read preshuffled), the config _choose_grouped_quant_config picks for the row's bucket or
+    ``config`` (mxfp8_decode's 8 ints). The launch always quantizes, so --quant-out is required."""
+    import torch
+    from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as dec
+    if not quant_out:
+        raise SystemExit("compile_check.py --kernel mxfp8_grouped on main's grouped decode GEMM "
+                         "(launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950) needs --quant-out: it always quantizes")
+    chosen = tuple(config) if config else dec._choose_grouped_quant_config(m, groups, n, k)
+    if chosen is None:
+        raise SystemExit(f"compile_check.py --kernel mxfp8_grouped: this tree's _choose_grouped_quant_config has no "
+                         f"config for M={m} G={groups} N={n} K={k} (give --config)")
+    compiled = {}
+    a = torch.empty((m, groups, k), dtype=torch.float8_e4m3fn)
+    a_s = torch.empty((m, groups * k // 32), dtype=torch.uint8)
+    b = torch.empty((groups * n, k), dtype=torch.float8_e4m3fn)
+    b_s = torch.empty((groups * n, k // 32), dtype=torch.uint8)
+    counters = torch.zeros(1 << 16, dtype=torch.int32)
+    saved = (dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters)
+    dec.gluon_mm_mxfp8_decode_gfx950 = _WarmupLaunch(saved[0], compiled, "decode")
+    dec._get_partial_scratch = lambda device, numel: torch.empty((numel,), dtype=torch.float32)
+    dec.check_splitk_counters = lambda *args: None
+    t0 = time.time()
+    try:
+        dec.launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950(a, a_s, b, b_s, counters, chosen)
+    finally:
+        dec.gluon_mm_mxfp8_decode_gfx950, dec._get_partial_scratch, dec.check_splitk_counters = saved
+    k_, grid, _ = compiled["decode"]
+    asm, info = _listing_info(k_)
+    return asm, {"kernel": "mxfp8_grouped", "mnk": f"{m},{n},{k}", "groups": groups, "quant_out": True,
+                 "b_preshuffled": True, "path": "decode_quant", "config": ",".join(map(str, chosen)),
+                 "grid": grid[0], "compile_s": round(time.time() - t0, 1), **info}
 
 
 def _compile_mxfp8_grouped(m: int, n: int, k: int, groups: int = 8, quant_out: bool = False, config=None,
