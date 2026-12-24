@@ -449,6 +449,11 @@ class ExpertPlacementVariantTest(unittest.TestCase):
         petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
         cases = [
             (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "32"}, "needs RECIPE_EXPERT_PLACEMENT"),
+            # the trivial seed of more slots only under live rebalancing
+            (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "32", "RECIPE_EPLB": "off"},
+             "or RECIPE_EPLB=on to start live rebalancing from the trivial placement of that many more slots"),
+            (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "32", "RECIPE_EXPERT_PLACEMENT": "trivial"},
+             "needs RECIPE_EXPERT_PLACEMENT"),
             (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "0"}, "expected off or a positive count"),
             (petit, {"RECIPE_EP_REDUNDANT_EXPERTS": "x"}, "expected off or a positive count"),
             (petit, {"RECIPE_EXPERT_LOAD_RECORD": "1"}, "RECIPE_EXPERT_LOAD_RECORD=1: expected off or on"),
@@ -519,6 +524,19 @@ class EplbVariantTest(unittest.TestCase):
                   "--no-eplb-balance-draft"],
                  {"expert_load_record": "on", "expert_placement": digest, "ep_redundant_experts": "32",
                   "eplb": "on", "eplb_interval": "1000"}),
+                # replicas without a placement file: TokenSpeed's trivial seed of 416 slots, moved by the first plan
+                ({**on, "RECIPE_EXPERT_PLACEMENT": "trivial", "RECIPE_EP_REDUNDANT_EXPERTS": "32"},
+                 ["--ep-num-redundant-experts", "32", "--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                  "--eplb-rebalance-num-iterations", "1000", "--no-eplb-balance-draft"],
+                 {"ep_redundant_experts": "32", "eplb": "on", "eplb_interval": "1000"}),
+                # the same seed with vLLM's interval and window, 4 layers a chunk and the two-goal planner
+                ({**on, "RECIPE_EP_REDUNDANT_EXPERTS": "32", "RECIPE_EPLB_WINDOW": "1000",
+                  "RECIPE_EPLB_LAYERS_PER_CHUNK": "4", "RECIPE_EPLB_ALGORITHM": "vector_lpt"},
+                 ["--ep-num-redundant-experts", "32", "--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                  "--eplb-rebalance-num-iterations", "1000", "--eplb-window-size", "1000",
+                  "--eplb-rebalance-layers-per-chunk", "4", "--eplb-algorithm", "vector_lpt", "--no-eplb-balance-draft"],
+                 {"ep_redundant_experts": "32", "eplb": "on", "eplb_interval": "1000", "eplb_window": "1000",
+                  "eplb_layers_per_chunk": "4", "eplb_algorithm": "vector_lpt"}),
             ]
             for env, flags, items in cases:
                 with self.subTest(env=env):
