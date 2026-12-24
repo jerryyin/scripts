@@ -6,6 +6,7 @@ resolve from without running them; the opt-in check imports them (and here fails
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -161,7 +162,11 @@ class CargoHomeTest(unittest.TestCase):
     def test_install_sh_runs_it_before_any_package(self) -> None:
         text = (HERE / "install.sh").read_text()
         call = text.index('\ncargo_home_rust "$checkout" || exit 1\n')
-        self.assertLess(call, text.index("pip install"))
+        # every pip install but INSTALL_DRY_RUN's (which installs nothing and exits before) comes after it
+        installs = [m.start() for m in re.finditer(r'"\$python" -m pip install (?!--quiet --dry-run)', text)]
+        self.assertEqual(len(installs), 5)
+        self.assertLess(call, min(installs))
+        self.assertLess(text.index("--dry-run --report"), text.index('\nif [ "${INSTALL_CHECK_ONLY:-0}" != 1 ]'))
         self.assertLess(call, text.index("install_tokenspeed_engine.sh\" ] && command -v cargo"))
 
     def test_missing_rustup_home_or_engine_step(self) -> None:
@@ -228,6 +233,154 @@ class CheckOnlyTest(unittest.TestCase):
             self.assertFalse([c for c in calls if not c.startswith("python3 ") or " pip " in f" {c} "], calls)
             self.assertFalse((root / "cargo").exists() or (root / "rustup").exists())
             self.assertEqual((purelib / "tokenspeed-build.json").read_text(), '{"head": "stamped"}\n')
+
+
+# Stands in for python3: `-m pip ...` is recorded and, for `install --dry-run --report R`, writes $FAKE_REPORT to R
+# (no index, nothing installed); any other pip call fails; everything else runs the real interpreter.
+FAKE_PYTHON = """#!/bin/bash
+echo "python3 $*" >> "$CALLS"
+if [ "${1:-} ${2:-}" = "-m pip" ]; then
+    case " $* " in
+        *" --dry-run "*) ;;
+        *) [ -n "${PIP_INSTALLS_OK:-}" ] && exit 0; echo "stub pip: not a dry run" >&2; exit 9 ;;
+    esac
+    report=
+    while [ $# -gt 0 ]; do [ "$1" = --report ] && report=$2; shift; done
+    printf '%s' "$FAKE_REPORT" > "$report"
+    exit 0
+fi
+exec @PYTHON@ "$@"
+"""
+
+
+def fake_checkout(root: Path, engine_step: str = "exit 1\n") -> Path:
+    """A TokenSpeed checkout of requirement files and packages that raise when imported (git, one commit)."""
+    checkout = root / "ts"
+    files = {
+        "tokenspeed-kernel/python/requirements/rocm.txt": "packaging\n# a comment\ntorch\n\nnumpy\n",
+        "tokenspeed-kernel/python/requirements/rocm-thirdparty.txt": "tokenspeed-triton==1.0\ntokenspeed-kernel-amd>=0.1\n",
+        "tokenspeed-kernel-amd/pyproject.toml": '[project]\nname = "a"\ndependencies = ["numpy", "einops"]\n',
+        "tokenspeed-engine/pyproject.toml": ('[build-system]\nrequires = ["setuptools>=77", "nanobind"]\n'
+                                             '[project]\nname = "e"\ndependencies = ["numpy", "setproctitle"]\n'),
+        "tokenspeed-scheduler/pyproject.toml": '[project]\nname = "s"\ndependencies = ["pybind11"]\n',
+        "python/pyproject.toml": ('[project]\nname = "t"\ndependencies = ["tokenspeed-kernel>=0.1", '
+                                  '"tokenspeed-engine", "transformers==5.12.0"]\n'),
+        "test/ci_system/install_tokenspeed_engine.sh": engine_step,
+    }
+    for d, package in (("python", "tokenspeed"), ("tokenspeed-kernel/python", "tokenspeed_kernel"),
+                       ("tokenspeed-kernel-amd/python", "tokenspeed_kernel_amd"), ("sched", "tokenspeed_scheduler")):
+        files[f"{d}/{package}/__init__.py"] = f"raise RuntimeError('{package} imported')\n"
+    for name, text in files.items():
+        (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / name).write_text(text)
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+    return checkout
+
+
+def stub_environment(root: Path, checkout: Path, report: dict | None = None) -> dict:
+    """PATH with the python3 stand-in first and cargo, curl and rustup stubs that record a call and fail; sysconfig's
+    purelib pointed at root/purelib (sitecustomize), the packages on PYTHONPATH."""
+    purelib, stub = root / "purelib", root / "stub-bin"
+    purelib.mkdir()
+    (purelib / "sitecustomize.py").write_text(
+        f"import sysconfig\n_p = sysconfig.get_paths\n"
+        f"sysconfig.get_paths = lambda *a, **k: {{**_p(*a, **k), 'purelib': {str(purelib)!r}}}\n")
+    stub.mkdir()
+    (stub / "python3").write_text(FAKE_PYTHON.replace("@PYTHON@", sys.executable))
+    for tool in ("cargo", "curl", "rustup", "rustc"):
+        (stub / tool).write_text(f'#!/bin/bash\necho "{tool} $*" >> "$CALLS"\nexit 1\n')
+    for tool in ("python3", "cargo", "curl", "rustup", "rustc"):
+        (stub / tool).chmod(0o755)
+    pythonpath = os.pathsep.join([str(purelib), *(str(checkout / d) for d in (
+        "python", "tokenspeed-kernel/python", "tokenspeed-kernel-amd/python", "sched"))])
+    return {"PATH": f"{stub}:/usr/bin:/bin", "HOME": str(root / "home"), "PYTHONPATH": pythonpath,
+            "CALLS": str(root / "calls"), "TMPDIR": str(root), "FAKE_REPORT": json.dumps(report or {"install": []})}
+
+
+class DryRunTest(unittest.TestCase):
+    """INSTALL_DRY_RUN=1 (r2c-reinstall resolved this union by hand): the union of the install steps' requirements
+    written and resolved by `pip install --dry-run --report` (a stand-in here: no index), each package it would
+    install printed, exit 3 when torch, torchvision or torchaudio would change; nothing installed, no stamp, no Rust."""
+
+    def dry_run(self, root: Path, report: dict) -> tuple[subprocess.CompletedProcess, Path]:
+        checkout = fake_checkout(root)
+        env = {**stub_environment(root, checkout, report), "INSTALL_DRY_RUN": "1",
+               "INSTALL_DRY_RUN_DIR": str(root / "dry"), "CARGO_HOME": str(root / "cargo"),
+               "RUSTUP_HOME": str(root / "rustup")}
+        done = subprocess.run(["bash", str(HERE / "install.sh"), str(checkout)], env=env, text=True,
+                              capture_output=True)
+        return done, checkout
+
+    def calls(self, root: Path) -> list:
+        return (root / "calls").read_text().splitlines()
+
+    def test_the_union_resolves_and_nothing_is_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done, _ = self.dry_run(root, {"install": [{"metadata": {"name": "einops", "version": "0.8.1"}}]})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual((root / "dry" / "requirements.txt").read_text(),
+                             "packaging\ntorch\nnumpy\ntokenspeed-triton==1.0\neinops\nsetuptools>=77\nnanobind\n"
+                             "setproctitle\npybind11\ntransformers==5.12.0\n")
+            self.assertIn("requirements: " + str(root / "dry" / "requirements.txt") + " (10 lines)", done.stdout)
+            self.assertRegex(done.stdout, r"would install einops==0\.8\.1 \(installed: \S+\)\n1 to install")
+            self.assertIn("torch, torchvision and torchaudio unchanged", done.stdout)
+            pip = [c for c in self.calls(root) if c.startswith("python3 -m pip")]
+            self.assertEqual(pip, [f"python3 -m pip install --quiet --dry-run --report {root / 'dry' / 'report.json'} "
+                                   f"-r {root / 'dry' / 'requirements.txt'}"])
+            self.assertFalse([c for c in self.calls(root) if not c.startswith("python3 ")])  # no cargo, curl, rustup
+            self.assertFalse((root / "purelib" / "tokenspeed-build.json").exists())
+            self.assertFalse((root / "cargo").exists() or (root / "rustup").exists())
+
+    def test_a_torch_change_exits_3(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done, _ = self.dry_run(root, {"install": [{"metadata": {"name": "torch", "version": "9.9.9"}},
+                                                      {"metadata": {"name": "TorchAudio", "version": "9.9.8"}}]})
+            self.assertEqual(done.returncode, 3, done.stderr)
+            self.assertRegex(done.stderr, r"error: the install would change torch \S+ -> 9\.9\.9, TorchAudio \S+ -> 9\.9\.8")
+            self.assertFalse((root / "purelib" / "tokenspeed-build.json").exists())
+
+
+class RustToolchainTest(unittest.TestCase):
+    """INSTALL_RUST_TOOLCHAIN (default stable): rustup's --default-toolchain and RUSTUP_TOOLCHAIN for the install, and
+    the stamp records it and `rustc --version` (the stable channel moved from rustc 1.100.1 to 1.101.0 between two
+    installs of the same commit, r2-reinstall-main and r2c-reinstall). pip, cargo and rustc are stand-ins."""
+
+    def install(self, root: Path, toolchain: str | None) -> tuple[subprocess.CompletedProcess, dict]:
+        checkout = fake_checkout(root, 'echo "engine RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}" >> "$CALLS"\n')
+        env = {**stub_environment(root, checkout), "PIP_INSTALLS_OK": "1"}
+        stub = root / "stub-bin"
+        (stub / "cargo").write_text('#!/bin/bash\necho "cargo 1.0.0 (stub)"\n')
+        (stub / "rustc").write_text('#!/bin/bash\necho "rustc 1.101.0 (stub ${RUSTUP_TOOLCHAIN:-})"\n')
+        if toolchain is not None:
+            env["INSTALL_RUST_TOOLCHAIN"] = toolchain
+        done = subprocess.run(["bash", str(HERE / "install.sh"), str(checkout)], env=env, text=True,
+                              capture_output=True)
+        stamp = root / "purelib" / "tokenspeed-build.json"
+        return done, json.loads(stamp.read_text()) if stamp.exists() else {}
+
+    def test_the_toolchain_reaches_the_engine_step_and_the_stamp(self) -> None:
+        for toolchain, want in ((None, "stable"), ("1.101.0", "1.101.0")):
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                done, stamp = self.install(root, toolchain)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual((stamp["rust_toolchain"], stamp["rustc"]), (want, f"rustc 1.101.0 (stub {want})"))
+                self.assertIn(f"engine RUSTUP_TOOLCHAIN={want}", (root / "calls").read_text().splitlines())
+
+    def test_rustup_installs_the_toolchain_named(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            fn = CargoHomeTest()
+            env = {"CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup"),
+                   "INSTALL_RUST_TOOLCHAIN": "1.101.0"}
+            done = fn.run_fn(root, env)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(fn.calls(root)[-1], "rustup-init -y --profile minimal --default-toolchain 1.101.0 --no-modify-path")
 
 
 if __name__ == "__main__":

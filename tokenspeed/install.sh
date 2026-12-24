@@ -20,15 +20,30 @@
 #
 # Rust (the engine step builds tokenspeed-engine with cargo): with CARGO_HOME set, $CARGO_HOME/bin goes
 # first on PATH, and when the checkout has the engine step and $CARGO_HOME/bin/cargo is missing, rustup
-# installs a minimal stable toolchain into CARGO_HOME and RUSTUP_HOME (`sh.rustup.rs -y --profile minimal
-# --default-toolchain stable --no-modify-path`, so no shell profile is edited and nothing lands under
+# installs a minimal toolchain into CARGO_HOME and RUSTUP_HOME (`sh.rustup.rs -y --profile minimal
+# --default-toolchain <INSTALL_RUST_TOOLCHAIN, default stable> --no-modify-path`, so no shell profile is edited and nothing lands under
 # $HOME) before any package is installed. That install needs RUSTUP_HOME set as well (else exit 1, since
 # rustup would put its toolchains in ~/.rustup), plus curl and network access. Without CARGO_HOME, cargo
 # is whatever PATH holds, and the engine step installs Rust itself when cargo is missing.
 #
+# Rust toolchain: INSTALL_RUST_TOOLCHAIN (default stable) is rustup's --default-toolchain above and is exported as
+# RUSTUP_TOOLCHAIN for the whole install, so a rustup-managed cargo builds the engine with it (the engine's
+# rust-toolchain.toml says only "stable", which moved from rustc 1.100.1 to 1.101.0 between two installs of
+# dsv41-mi355-dep8-rebuild-on-main round 2); give a version (e.g. 1.101.0) to pin it. The stamp records it and
+# `rustc --version` (rust_toolchain, rustc).
+#
 # Check only: INSTALL_CHECK_ONLY=1 installs and stamps nothing and runs only the check on what the first python3
 # on PATH already has (e.g. a per-build venv made earlier), printing the stamp first (so a failing check still
 # shows what the environment was built from) and then where each package resolves.
+#
+# Dry run: INSTALL_DRY_RUN=1 installs nothing, writes no stamp and needs no Rust. It writes the union of the
+# requirements the install steps resolve (requirements.txt: tokenspeed-kernel's rocm.txt and rocm-thirdparty.txt
+# without the local tokenspeed-kernel-amd, then tokenspeed-kernel-amd's dependencies, tokenspeed-engine's build
+# requires and dependencies, tokenspeed-scheduler's and python/'s without the local packages; a missing file is
+# skipped) into INSTALL_DRY_RUN_DIR (default a new directory under TMPDIR), runs
+# `python3 -m pip install --dry-run --report report.json -r requirements.txt` there (pip resolves from its index:
+# network), prints each package it would install beside the version installed now, and exits 3 when torch,
+# torchvision or torchaudio would change (0 otherwise; r2c-reinstall resolved this union by hand before installing).
 
 set -euo pipefail
 
@@ -53,11 +68,57 @@ cargo_home_rust() {
     mkdir -p "$CARGO_HOME" "$RUSTUP_HOME" || return 1
     echo "installing rustup into CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME" >&2
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-        sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path || return 1
+        sh -s -- -y --profile minimal --default-toolchain "${INSTALL_RUST_TOOLCHAIN:-stable}" --no-modify-path || return 1
     [ -x "$CARGO_HOME/bin/cargo" ] || { echo "error: rustup left no $CARGO_HOME/bin/cargo" >&2; return 1; }
     "$CARGO_HOME/bin/cargo" --version >&2
 }
+if [ "${INSTALL_DRY_RUN:-0}" = 1 ]; then  # the dry resolve of the header: nothing installed, no stamp, no Rust
+    dry=${INSTALL_DRY_RUN_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/install-dry-run.XXXXXX")}
+    mkdir -p "$dry"
+    "$python" - "$checkout" > "$dry/requirements.txt" <<'UNION'
+import pathlib, sys, tomllib
+M = pathlib.Path(sys.argv[1])
+def toml(path):
+    return tomllib.loads((M / path).read_text()) if (M / path).is_file() else {}
+out = []
+for f in ("rocm.txt", "rocm-thirdparty.txt"):
+    path = M / "tokenspeed-kernel/python/requirements" / f
+    for line in (path.read_text().splitlines() if path.is_file() else []):
+        line = line.strip()
+        if line and not line.startswith("#") and not line.startswith("tokenspeed-kernel-amd"):
+            out.append(line)
+amd = toml("tokenspeed-kernel-amd/pyproject.toml").get("project", {}).get("dependencies", [])
+eng = toml("tokenspeed-engine/pyproject.toml")
+sch = toml("tokenspeed-scheduler/pyproject.toml").get("project", {}).get("dependencies", [])
+py = [d for d in toml("python/pyproject.toml").get("project", {}).get("dependencies", [])
+      if not d.startswith(("tokenspeed-kernel", "tokenspeed-engine"))]
+print("\n".join(dict.fromkeys(out + amd + eng.get("build-system", {}).get("requires", [])
+                             + eng.get("project", {}).get("dependencies", []) + sch + py)))
+UNION
+    echo "requirements: $dry/requirements.txt ($(wc -l < "$dry/requirements.txt") lines)"
+    "$python" -m pip install --quiet --dry-run --report "$dry/report.json" -r "$dry/requirements.txt"
+    rc=0
+    "$python" - "$dry/report.json" <<'GUARD' || rc=$?
+import importlib.metadata, json, re, sys
+report = json.load(open(sys.argv[1]))
+norm = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+installed = {norm(d.metadata["Name"]): d.version for d in importlib.metadata.distributions() if d.metadata["Name"]}
+changed = []
+for item in report.get("install", []):
+    name, version = item["metadata"]["name"], item["metadata"]["version"]
+    print(f"would install {name}=={version} (installed: {installed.get(norm(name), 'none')})")
+    if norm(name) in ("torch", "torchvision", "torchaudio"):
+        changed.append(f"{name} {installed.get(norm(name), 'none')} -> {version}")
+print(f"{len(report.get('install', []))} to install (report {sys.argv[1]})")
+if changed:
+    print("error: the install would change " + ", ".join(changed), file=sys.stderr)
+    sys.exit(3)
+print("torch, torchvision and torchaudio unchanged")
+GUARD
+    exit "$rc"
+fi
 if [ "${INSTALL_CHECK_ONLY:-0}" != 1 ]; then  # the install and its stamp (not indented: the original's lines)
+export RUSTUP_TOOLCHAIN="${INSTALL_RUST_TOOLCHAIN:-stable}"
 cargo_home_rust "$checkout" || exit 1
 # The engine step installs Rust when cargo is missing, but not when it is present and broken.
 if [ -f "$checkout/test/ci_system/install_tokenspeed_engine.sh" ] && command -v cargo > /dev/null &&
@@ -80,20 +141,25 @@ if [ -f test/ci_system/install_tokenspeed_engine.sh ]; then
 fi
 "$python" -m pip install "${editable[@]}" ./python
 set +x
+# The engine step may have installed Rust into ~/.cargo for its own process only.
+rustc_version=$({ command -v rustc > /dev/null && rustc --version; } 2>/dev/null ||
+    { [ -x "$HOME/.cargo/bin/rustc" ] && "$HOME/.cargo/bin/rustc" --version; } 2>/dev/null || true)
 
 # The compiled packages' metadata names no commit, so stamp what they were built from beside them:
 # tokenspeed-build.json in the interpreter's purelib (HEAD and the compiled directories' git status),
 # which manage_server.py run records in run.json as tokenspeed_build.
-"$python" - "$checkout" "$rev" <<'STAMP'
+"$python" - "$checkout" "$rev" "$RUSTUP_TOOLCHAIN" "$rustc_version" <<'STAMP'
 import datetime, json, subprocess, sys, sysconfig
 from pathlib import Path
-checkout, rev = sys.argv[1:]
+checkout, rev, *rust = sys.argv[1:]
+toolchain, rustc = (rust + ["", ""])[:2]
 compiled = [d for d in ("tokenspeed-scheduler", "tokenspeed-engine") if (Path(checkout) / d).is_dir()]
 status = subprocess.run(["git", "-C", checkout, "status", "--porcelain", "--", *compiled], check=True,
                         capture_output=True, text=True).stdout.splitlines()
 stamp = Path(sysconfig.get_paths()["purelib"]) / "tokenspeed-build.json"
 stamp.write_text(json.dumps({"schema_version": 1, "checkout": checkout, "head": rev, "compiled": compiled,
                              "compiled_changes": status, "python": sys.executable,
+                             "rust_toolchain": toolchain or None, "rustc": rustc or None,
                              "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
                             indent=1) + "\n")
 print(f"stamped {stamp}: {rev}, {len(status)} changed path(s) in {', '.join(compiled) or 'no compiled package'}")
