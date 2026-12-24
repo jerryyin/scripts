@@ -291,7 +291,17 @@ TokenSpeed's switches in the environment apply as at a server's import. The Peti
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
 with none. A tree whose `MegaMoEStage1` / `MegaMoECombine` take the `(live, padded)` row pair (`live_rows`, before
 the `Kernel` constexpr) gets it passed; without it those compiles failed with `missing 1 required
-positional argument: 'Kernel'`. `compile_check.py compare A.s B.s` is generic: it compares the
+positional argument: 'Kernel'`. `petit_launch` compiles Petit's launches as the tree's
+`MegaMoESolutionAdapter.Invoke(params, compile_only=True)` makes them for one call of `--rows R` rows a rank (required;
+`--ep`, `--capacity`, `--profile` as for the Petit kernels): the call's own solution and tiles, the kernels the tree's
+`TOKENSPEED_PETIT_*` switches in the environment choose, and every keyword Invoke passes to each warmup (`llvm_fn_attrs`
+among them); `--input-bf16` passes BF16 rows with `input_bf16=True` (a tree whose `MegaMoEParams` lacks it is
+refused). Its line names each launch with its `amdgpu-lds-size` request and its listing's
+`.amdhsa_group_segment_fixed_size` (`launches=MegaMoEStage1:lds=65552:group_segment=65552,...`; `lds=-` for a
+launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809). The listing
+written to `--asm-out` is the first launch's; the others are in the Triton cache (tests
+`test_petit_launch_needs_rows_and_takes_input_bf16_alone`, `test_petit_launch_compiles_every_stage_with_its_lds`).
+`compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the

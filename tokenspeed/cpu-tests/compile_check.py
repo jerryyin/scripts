@@ -50,6 +50,8 @@ resources and instruction mix per source region.
                            tree whose launcher takes partials)
                            [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]]
                            (router_splitk_gemm only)
+                           --rows R [--ep 4|8] [--capacity N] [--input-bf16]   (petit_launch only: the call of R
+                                                rows a rank; --input-bf16 the BF16 rows Stage1 quantizes itself)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
                            [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
                            [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
@@ -134,6 +136,14 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                with its group-32 E4M3 / UE8M0 codes (mhc_apply_pre's and mhc_seam's quantize=True); ffn:
                                BF16 only. 20 Sinkhorn iterations, rms_eps 1e-20, hc_eps 1e-6. Prints the grid, VGPRs,
                                AGPRs, SGPRs, spills, scratch, LDS, occupancy and MFMA count
+  petit_launch                 Petit's kernels as the tree's MegaMoESolutionAdapter.Invoke launches them for one
+                               call of --rows R rows a rank (Invoke(params, compile_only=True), the call's own
+                               solution, tiles, the tree's TOKENSPEED_PETIT_* switches as the environment sets them,
+                               the profile's logical intermediate width where MegaMoEParams takes it): every
+                               warmup it makes is compiled with the keywords it passes, llvm_fn_attrs included;
+                               the info line names each launch with its amdgpu-lds-size request (lds=, "-" for
+                               none) and its listing's .amdhsa_group_segment_fixed_size (group_segment=); the
+                               listing written is the first launch's, the others are in the Triton cache
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -296,7 +306,7 @@ KERNELS = ("stage1", "stage1_n128", "stage1_bf16", "stage1_fused", "stage1_fused
            "stage2_m64", "combine", "combine_residual", "trace_ping", "a4w4_ep_finalize", "mxfp8_decode",
            "dsv41_selected", "dsv41_dense_prefill", "replica_hash", "sqrt_softplus_topk",
            "gluon_sqrt_softplus_topk", "mxfp8_large", "mxfp8_grouped", *MHC_KERNELS, "router_splitk_gemm",
-           "dsv41_index_select", "dsv41_index_qpack", "eplb_routing")
+           "dsv41_index_select", "dsv41_index_qpack", "eplb_routing", "petit_launch")
 # the kernels compiled at --mnk M,N,K with an optional --config of CONFIG_INTS[kernel] ints
 CONFIG_INTS = {"mxfp8_decode": 8, "mxfp8_large": 3, "mxfp8_grouped": 8}
 # the TokenSpeed source file a kernel needs, relative to --ts-src, and what it is: a tree without it is refused with
@@ -315,6 +325,9 @@ TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 PROFILES = {"dsv41_flash": "_DSV41_FLASH_PROFILE", "dsv41_flash_dspark": "_DSV41_FLASH_DSPARK_PROFILE",
             "dsv41_flash_r32": "_DSV41_FLASH_R32_PROFILE"}
 PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
+# Gluon Petit's launches as Invoke makes them (compile_kernel's petit_launch keywords: rows, input_bf16)
+PETIT_LAUNCH_STAGES = ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage12Combine", "MegaMoEStage2",
+                       "MegaMoECombine")
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
 PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},
@@ -504,11 +517,11 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
 def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=None, config=None, selected=None,
                    stage1_tile: str = "m32", ep: int = 4, capacity: int = 1024, dense_prefill=None, topk=None,
                    fp32_scales: bool = False, grouped=None, mhc=None, b_preshuffled: bool = False, router=None,
-                   index_select=None, **switches):
+                   index_select=None, petit_launch=None, **switches):
     """One kernel's AMDGCN listing and its info; switches: PETIT_SWITCHES' keywords (a Petit kernel's opt-in
     variant; a count or True, absent or falsy: off); topk: _compile_sqrt_softplus_topk's keywords; grouped:
     _compile_mxfp8_grouped's; mhc: _compile_mhc's; b_preshuffled: the three mxfp8 kernels' preshuffled B; router:
-    _compile_router_splitk_gemm's."""
+    _compile_router_splitk_gemm's; petit_launch: _compile_petit_launch's (rows, input_bf16)."""
     unknown = sorted(set(switches) - {name for name, _, _ in PETIT_SWITCHES})
     if unknown:
         raise TypeError(f"compile_kernel() got an unexpected keyword argument {unknown[0]!r}")
@@ -556,6 +569,8 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
     prof = getattr(t, PROFILES[profile])
     require_megamoe_config(t)
     config = megamoe_config(t, pk, prof, ep, capacity)
+    if kernel == "petit_launch":
+        return _compile_petit_launch(mod, config, ep, capacity, **(petit_launch or {}))
     adapter = mod._MegaMoESolution(config._solution_id_for_tokens(1))
     hidden = adapter.Config.kHiddenSize
     u8 = lambda n: torch.empty(n, dtype=torch.uint8)  # noqa: E731
@@ -613,6 +628,86 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}), **on,
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
+
+
+def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_bf16: bool = False):
+    """Gluon Petit's launches for one call of ``rows`` rows a rank, compiled as the tree's
+    MegaMoESolutionAdapter.Invoke(params, compile_only=True) makes them: the call's own solution
+    (config._solution_id_for_tokens(rows)), Invoke's kernel choice under the tree's switches, and every warmup
+    keyword it passes (llvm_fn_attrs among them). The launch objects are wrapped to record each warmup; the live-row
+    pair, the stream and its context are stand-ins (no device). CPU tensors stand for the weights, workspace and
+    routes (uint8, as the stage kernels' compiles here take them); --input-bf16 passes BF16 rows and
+    input_bf16=True. The profile's logical intermediate width goes to MegaMoEParams where it has the field.
+    Returns the first launch's listing and an info dict naming each launch with its amdgpu-lds-size request and
+    its listing's group segment."""
+    import contextlib
+    import dataclasses
+
+    import lib.streams
+    import torch
+
+    adapter = mod._MegaMoESolution(config._solution_id_for_tokens(rows))
+    C = adapter.Config
+    u8 = lambda n: torch.empty(n, dtype=torch.uint8)  # noqa: E731
+    bf = lambda *s: torch.empty(*s, dtype=torch.bfloat16)  # noqa: E731
+    fields = {f.name for f in dataclasses.fields(mod.MegaMoEParams)}
+    extra = {}
+    if "logical_inter_dim" in fields:
+        extra["logical_inter_dim"] = int(getattr(config, "logical_inter_dim", 0) or 0)
+    if input_bf16:
+        if "input_bf16" not in fields:
+            raise SystemExit("compile_check.py --input-bf16 needs a TokenSpeed whose MegaMoEParams has input_bf16 "
+                             "(TOKENSPEED_PETIT_FUSED_QUANT)")
+        extra["input_bf16"] = True
+    launches = []
+
+    class _Recorded:  # a launch object whose warmup compiles and records; a real launch is refused
+        def __init__(self, name, jit):
+            self.name, self.jit = name, jit
+
+        def warmup(self, *args, **kwargs):
+            k = self.jit.warmup(*args, **kwargs)
+            launches.append((self.name, kwargs.get("llvm_fn_attrs"), k))
+            return k
+
+        def __getitem__(self, grid):
+            raise RuntimeError("compile_check.py petit_launch compiles only")
+
+    names = [n for n in PETIT_LAUNCH_STAGES if hasattr(mod, n)]
+    saved = {n: getattr(mod, n) for n in (*names, "MegaMoELiveRows")}
+    saved_stream, saved_native = torch.cuda.stream, lib.streams.native_stream
+    params = mod.MegaMoEParams(
+        out=bf(4, C.kHiddenSize), output_row_stride=C.kHiddenSize, w13=u8(64), w2=u8(64), scales_w13=u8(64),
+        scales_w2=u8(64), input_tokens=bf(4, C.kHiddenSize) if input_bf16 else u8(64), input_topk_ids=u8(64),
+        input_topk_weights=u8(64), num_tokens=rows, hidden_size=C.kComputeHiddenSize, inter_dim=C.kInterDim,
+        w13_bias=None, w2_bias=None, workspace=u8(64), rank=0, reduce_routes=True, **extra)
+    t0 = time.time()
+    try:
+        for n in names:
+            setattr(mod, n, _Recorded(n, saved[n]))
+        mod.MegaMoELiveRows = lambda device: u8(64)
+        lib.streams.native_stream = lambda stream, device: None
+        torch.cuda.stream = lambda stream: contextlib.nullcontext()
+        status = adapter.Invoke(params, True)
+    finally:
+        for n, v in saved.items():
+            setattr(mod, n, v)
+        torch.cuda.stream, lib.streams.native_stream = saved_stream, saved_native
+    if status != 0 or not launches:
+        raise SystemExit(f"compile_check.py petit_launch: Invoke returned {status} with {len(launches)} launches")
+
+    def lds(attrs):
+        return next((v for k, v in (attrs or ()) if k == "amdgpu-lds-size"), "-")
+
+    desc = ",".join(f"{n}:lds={lds(a)}:group_segment={_asm_field(k.asm['amdgcn'], '.amdhsa_group_segment_fixed_size')}"
+                    for n, a, k in launches)
+    asm = launches[0][2].asm["amdgcn"]
+    return asm, {"kernel": "petit_launch", "ep": ep, "capacity": capacity, "rows": rows,
+                 "stage1_tile": mod.MegaMoEStage1Tile(config._solution_id_for_tokens(rows), rows),
+                 **({"input_bf16": True} if input_bf16 else {}),
+                 **({"logical_inter_dim": extra["logical_inter_dim"]} if "logical_inter_dim" in extra else {}),
+                 "launches": desc, "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "instructions": len(instructions(asm))}
 
 
 def _compile_replica_hash(ts_src: Path):
@@ -1695,7 +1790,10 @@ def main(argv=None) -> int:
     c.add_argument("--rows", type=int, default=None,
                    help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560); "
                         "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024); router_splitk_gemm: "
-                        "the gate's rows (default 470)")
+                        "the gate's rows (default 470); petit_launch: the call's rows a rank (required)")
+    c.add_argument("--input-bf16", action="store_true",
+                   help="petit_launch: the call hands Stage1 BF16 rows to quantize (MegaMoEParams.input_bf16, "
+                        "TOKENSPEED_PETIT_FUSED_QUANT's calls)")
     c.add_argument("--consumer", choices=("attention", "ffn"), default=None,
                    help="the mhc_* kernels: the attention seam's layer input with group-32 codes (default) or the "
                         "FFN seam's BF16 one")
@@ -1855,9 +1953,14 @@ def main(argv=None) -> int:
     elif a.config is not None and len(a.config) != CONFIG_INTS[a.kernel]:
         ap.error(f"--config takes {CONFIG_INTS[a.kernel]} ints for --kernel {a.kernel}")
     if (a.kernel not in ("dsv41_selected", "dsv41_dense_prefill", "dsv41_index_select", "dsv41_index_qpack",
-                         "router_splitk_gemm", *MHC_KERNELS) and a.rows is not None):
+                         "router_splitk_gemm", "petit_launch", *MHC_KERNELS) and a.rows is not None):
         ap.error(f"--rows applies to --kernel dsv41_selected, dsv41_dense_prefill, dsv41_index_select, "
-                 f"dsv41_index_qpack and the mhc_* kernels only (and router_splitk_gemm), not {a.kernel}")
+                 f"dsv41_index_qpack and the mhc_* kernels only (and router_splitk_gemm and petit_launch), not "
+                 f"{a.kernel}")
+    if a.kernel == "petit_launch" and a.rows is None:
+        ap.error("--kernel petit_launch needs --rows (the call's rows a rank)")
+    if a.input_bf16 and a.kernel != "petit_launch":
+        ap.error(f"--input-bf16 applies to --kernel petit_launch only, not {a.kernel}")
     index_only = (a.index_topk is not None or a.index_candidates or a.index_no_limits or a.index_path is not None)
     if a.kernel != "dsv41_index_select" and index_only:
         ap.error(f"--index-topk, --index-candidates, --index-no-limits and --index-path apply to --kernel "
@@ -1899,7 +2002,7 @@ def main(argv=None) -> int:
         ap.error("--rows and --heads must be positive")
     if (a.width is not None and a.width < 1) or (a.kv_rows is not None and a.kv_rows < 1):
         ap.error("--width and --kv-rows must be positive")
-    if a.kernel not in PETIT_KERNELS and (a.ep is not None or a.capacity is not None):
+    if a.kernel not in (*PETIT_KERNELS, "petit_launch") and (a.ep is not None or a.capacity is not None):
         ap.error(f"--ep and --capacity apply to the Petit kernels ({', '.join(PETIT_KERNELS)}) only, not {a.kernel}")
     if not a.kernel.startswith("stage1") and a.stage1_tile is not None:
         ap.error(f"--stage1-tile applies to --kernel stage1, stage1_n128, stage1_bf16, stage1_fused or "
@@ -1960,6 +2063,8 @@ def main(argv=None) -> int:
                                **({"mhc": mhc} if mhc is not None else {}),
                                **({"router": router} if router is not None else {}),
                                **({"index_select": index_select} if index_select is not None else {}),
+                               **({"petit_launch": {"rows": a.rows, "input_bf16": a.input_bf16}}
+                                  if a.kernel == "petit_launch" else {}),
                                **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
     if a.asm_out:
