@@ -1419,6 +1419,17 @@ def test_grouped_mxfp8_compiles_on_the_tree_given(tmp_path, rows, quant, path):
     done = run("--kernel", "mxfp8_grouped", "--mnk", f"{rows},1024,4096", *(["--quant-out"] if quant else []),
                "--asm-out", str(tmp_path / "grouped.s"))
     if not (mxfp8 / "grouped.py").is_file():
+        if pcc.GROUPED_QUANT_RULE in (mxfp8 / "decode.py").read_text():
+            # main's grouped quantizing decode GEMM (#4815): TP4's two groups have configs on every such tree.
+            if not quant:
+                assert done.returncode != 0 and "needs --quant-out" in done.stderr, done.stderr[-2000:]
+                pytest.skip(f"{tree}'s grouped decode GEMM always quantizes")
+            done = run("--kernel", "mxfp8_grouped", "--mnk", f"{rows},1024,4096", "--groups", "2", "--quant-out",
+                       "--asm-out", str(tmp_path / "grouped.s"))
+            assert done.returncode == 0, done.stderr[-2000:]
+            assert " path=decode_quant " in done.stdout and " vgpr_spill=0 " in done.stdout
+            assert "v_cvt_scalef32_pk_fp8_f32" in (tmp_path / "grouped.s").read_text()
+            return
         assert done.returncode == 1, done.stderr[-2000:]
         assert "compile_check.py compile --kernel mxfp8_grouped needs a TokenSpeed with" in done.stderr
         pytest.skip(f"{tree} has no grouped MXFP8 GEMM: the tool refused mxfp8_grouped")
@@ -1741,3 +1752,77 @@ def test_dsv41_attention_and_codec_compile_on_the_tree_given(tmp_path, argv, nam
     assert done.returncode == 0, done.stderr[-2000:]
     assert name in done.stdout.split(" name=")[1].split()[0]
     assert (tmp_path / "k.s").read_text()
+
+
+def test_grouped_takes_mains_grouped_quant_gemm_without_grouped_py(tmp_path, monkeypatch):
+    """A tree without gemm/mxfp8/grouped.py whose decode.py has main's grouped quantizing decode GEMM
+    (GROUPED_QUANT_RULE) compiles that launch for mxfp8_grouped; a tree with grouped.py keeps it; one with neither is
+    refused with the reason."""
+    mxfp8 = tmp_path / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8"
+    mxfp8.mkdir(parents=True)
+    (mxfp8 / "decode.py").write_text("# no grouped launcher\n")
+    assert not pcc._main_grouped_quant(tmp_path)
+    with pytest.raises(SystemExit) as refused:
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "mxfp8_grouped", "--mnk", "450,1024,4096",
+                  "--quant-out"])
+    assert "needs a TokenSpeed with" in str(refused.value)
+    (mxfp8 / "decode.py").write_text(pcc.GROUPED_QUANT_RULE + "A, A_scales, B, B_scales, counters, config=None):\n")
+    assert pcc._main_grouped_quant(tmp_path)
+    seen = {}
+    monkeypatch.setattr(pcc, "_load_tree", lambda ts_src: None)
+    monkeypatch.setattr(pcc, "_compile_mxfp8_grouped_quant",
+                        lambda *mnk, **kw: (seen.update(mnk=mnk, **kw), ("", {"kernel": "mxfp8_grouped"}))[1])
+    monkeypatch.setattr(pcc, "_compile_mxfp8_grouped", lambda *a, **k: pytest.fail("grouped.py's launch"))
+    pcc.compile_kernel(tmp_path, "mxfp8_grouped", mnk=(450, 1024, 4096), grouped={"groups": 8, "quant_out": True})
+    assert seen == {"mnk": (450, 1024, 4096), "config": None, "groups": 8, "quant_out": True}
+    (mxfp8 / "grouped.py").write_text("")
+    assert not pcc._main_grouped_quant(tmp_path)
+
+
+def test_mxfp8_decode_compiles_mains_launch(monkeypatch):
+    """On a tree whose decode._launch takes swiglu and B_preshuffled positionally (main's, #4688), mxfp8_decode
+    passes no epilogue and, with --b-preshuffled, B as its preshuffled copy with the config
+    _choose_preshuffled_config picks (refused when it has none). A stand-in decode module records the calls."""
+    import types
+    import torch  # noqa: F401
+    calls = []
+
+    class Compiled:
+        asm = {"amdgcn": "\t.vgpr_count: 64\n\tv_mov_b32 v0, v1\n"}
+        metadata = types.SimpleNamespace(shared=0)
+
+    class Kernel:
+        @staticmethod
+        def warmup(*args, grid, **kwargs):
+            return Compiled()
+
+    dec = types.ModuleType("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.decode")
+    dec._choose_config = lambda M, N, K, fp32_scales: (calls.append(("choose", fp32_scales)),
+                                                       (16, 128, 128, 1, 4, 2, 1, 8))[1]
+    dec._choose_preshuffled_config = lambda M, N, K: (calls.append(("choose_pre",)),
+                                                      None if M > 512 else (64, 64, 256, 1, 4, 4, 1, 8))[1]
+
+    def launch(A, B, A_scales, B_scales, C, config, counters, swiglu, B_preshuffled, group_n=0, quant=None):
+        calls.append(("launch", tuple(config), swiglu, B_preshuffled is B))
+        dec.gluon_mm_mxfp8_decode_gfx950[(7,)](A, B)
+    dec._launch = launch
+    dec.gluon_mm_mxfp8_decode_gfx950 = Kernel()
+    dec._get_partial_scratch = lambda device, numel: None
+    dec.check_splitk_counters = lambda *args: None
+    names = ["tokenspeed_kernel_amd", "tokenspeed_kernel_amd.ops", "tokenspeed_kernel_amd.ops.gfx950",
+             "tokenspeed_kernel_amd.ops.gfx950.gemm", "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8"]
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules[names[-1]].decode = dec
+    monkeypatch.setitem(sys.modules, dec.__name__, dec)
+
+    _, info = pcc._compile_mxfp8_decode(450, 1792, 5120)
+    assert calls == [("choose", False), ("launch", (16, 128, 128, 1, 4, 2, 1, 8), None, False)]
+    assert info["config"] == "16,128,128,1,4,2,1,8" and "b_preshuffled" not in info
+    calls.clear()
+    _, info = pcc._compile_mxfp8_decode(450, 1792, 5120, b_preshuffled=True)
+    assert calls == [("choose_pre",), ("launch", (64, 64, 256, 1, 4, 4, 1, 8), None, True)]
+    assert info["b_preshuffled"] is True
+    with pytest.raises(SystemExit) as refused:
+        pcc._compile_mxfp8_decode(600, 1792, 5120, b_preshuffled=True)
+    assert "_choose_preshuffled_config has no config" in str(refused.value)
