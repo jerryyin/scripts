@@ -492,6 +492,12 @@ class EplbVariantTest(unittest.TestCase):
                   "--eplb-rebalance-layers-per-chunk", "4", "--eplb-algorithm", "deepseek", "--eplb-balance-draft"],
                  {"eplb": "on", "eplb_interval": "1000", "eplb_window": "200", "eplb_layers_per_chunk": "4",
                   "eplb_algorithm": "deepseek", "eplb_balance_draft": "on"}),
+                # the two-goal live planner (r2-eplb-dev2's TokenSpeed series)
+                ({**on, "RECIPE_EPLB_ALGORITHM": "vector_lpt"},
+                 ["--expert-distribution-recorder-mode", "stat", "--enable-eplb",
+                  "--eplb-rebalance-num-iterations", "1000", "--eplb-algorithm", "vector_lpt",
+                  "--no-eplb-balance-draft"],
+                 {"eplb": "on", "eplb_interval": "1000", "eplb_algorithm": "vector_lpt"}),
                 ({**on, "RECIPE_EPLB_WINDOW": "1000", "RECIPE_EPLB_BALANCE_DRAFT": "off"},
                  ["--expert-distribution-recorder-mode", "stat", "--enable-eplb",
                   "--eplb-rebalance-num-iterations", "1000", "--eplb-window-size", "1000", "--no-eplb-balance-draft"],
