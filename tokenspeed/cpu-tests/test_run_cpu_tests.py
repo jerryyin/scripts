@@ -474,3 +474,60 @@ def test_pythonpath_dirs_shadow_the_installed_package_and_a_missing_one_exits_2(
     r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tmp_path)
     assert r.returncode == 2 and r.stdout == "", r.stdout + r.stderr
     assert "CPU_TESTS_PYTHONPATH" in r.stderr and "missing is not a directory" in r.stderr
+
+
+FAKE_CARGO = """#!/bin/bash
+# a cargo that reports where and how it ran, as two test binaries
+echo "cwd=$(pwd) args=$* standin=${CPU_TESTS_PLATFORM_STANDIN:-} pythonpath=$PYTHONPATH" >&2
+echo "   Compiling noise v0.1.0"
+echo "     Running unittests src/lib.rs (target/debug/deps/a)"
+echo "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+echo "     Running tests/b.rs (target/debug/deps/b)"
+if [ "${FAIL_ME:-}" = 1 ]; then
+  echo "test b::one ... FAILED"
+  echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+  exit 101
+fi
+echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+"""
+
+
+def test_cargo_runs_cargo_test_from_the_engine_per_set_and_totals_the_binaries(tmp_path):
+    """CPU_TESTS_CARGO runs `cargo test ARGS` from TREE/tokenspeed-engine under the stand-in and CPU_TESTS_PYTHONPATH,
+    keeps the Running / test result / FAILED lines and totals them per set; a tree without the engine exits 2."""
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "tokenspeed-engine").mkdir()
+    (tree / "tokenspeed-engine/Cargo.toml").write_text("[workspace]\n")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/cargo").write_text(FAKE_CARGO)
+    (tmp_path / "bin/cargo").chmod(0o755)
+    (tmp_path / "built").mkdir()
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+               CPU_TESTS_CARGO="--locked -p tokenspeed-host", CPU_TESTS_PYTHONPATH=str(tmp_path / "built"),
+               CPU_TESTS_LOG=str(tmp_path / "logs"))
+    r = subprocess.run([str(RUN), str(tree), "OFF", "FAIL_ME=1"], capture_output=True, text=True, env=env)
+    assert r.returncode == 1, r.stdout + r.stderr
+    lines = r.stdout.strip().split("\n")
+    assert "Compiling" not in r.stdout
+    assert lines[:5] == ["Running unittests src/lib.rs (target/debug/deps/a)",
+                         "test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                         "     Running tests/b.rs (target/debug/deps/b)",
+                         "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                         "[OFF] cargo test --locked -p tokenspeed-host: 5 passed, 0 failed, 1 ignored in 2 test binaries: "
+                         "exit 0"]
+    assert "test b::one ... FAILED" in lines
+    assert lines[-1] == ("[FAIL_ME=1] cargo test --locked -p tokenspeed-host: 4 passed, 1 failed, 1 ignored in 2 test "
+                         "binaries: exit 101")
+    logs = sorted((tmp_path / "logs").glob("*cargo_test*.log"))
+    assert len(logs) == 2 and "Compiling noise" in logs[0].read_text()
+    for log in logs:  # the whole output, cargo's stderr included
+        (line,) = [x for x in log.read_text().split("\n") if x.startswith("cwd=")]
+        fields = dict(f.split("=", 1) for f in line.replace("args=", "\0args=").replace(" standin=", "\0standin=")
+                      .replace(" pythonpath=", "\0pythonpath=").split("\0"))
+        assert Path(fields["cwd"].strip()).resolve() == (tree / "tokenspeed-engine").resolve()
+        assert fields["args"].strip() == "test --locked -p tokenspeed-host" and fields["standin"] == "1"
+        assert [Path(p).resolve() for p in fields["pythonpath"].split(":")[:3]] == [
+            RUN.parent.resolve(), (tmp_path / "built").resolve(), (tree / "tokenspeed-kernel/python").resolve()]
+    (tree / "tokenspeed-engine/Cargo.toml").unlink()
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
+    assert r.returncode == 2 and "no tokenspeed-engine/Cargo.toml" in r.stderr, r.stdout + r.stderr

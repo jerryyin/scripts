@@ -34,6 +34,11 @@
 # in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
 # line "[SET] PATH ARG...: exit N": a test file's script modes, e.g. test_deepseek_v41_attn_compile.py
 # --mono-isa DIR. A relative ARG naming an existing path in the caller's directory is made absolute.
+# CPU_TESTS_CARGO="ARG..." instead runs `cargo test ARG...` from TREE/tokenspeed-engine once per switch set, in the same
+# environment (no-gpu-run, the stand-in for the Python the engine's tests embed, the set's variables, CPU_TESTS_PYTHONPATH),
+# printing each test binary's Running and "test result" lines and its failing tests, then a last line
+# "[SET] cargo test ARG...: P passed, F failed, I ignored in B test binaries: exit N" (CPU_TESTS_LOG keeps the whole output;
+# CPU_TESTS_TIMEOUT covers the build too). TREE without tokenspeed-engine/Cargo.toml exits 2.
 # CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
 # more than one switch set, each set's under DIR/<set> (the set with every character outside
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
@@ -51,7 +56,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,50p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,55p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -103,6 +108,27 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   if (( rc == 5 )) && [[ $filter == summary ]] && only_skipped "$out"; then printf '(no tests ran) '; rc=0; fi
   return $rc
 }
+if [[ -n ${CPU_TESTS_CARGO:-} ]]; then
+  read -r -d '' -a cargs <<<"$CPU_TESTS_CARGO" || true  # every line's words, never globbed
+  [[ -f $TREE/tokenspeed-engine/Cargo.toml ]] ||
+    { echo "run_cpu_tests.sh: CPU_TESTS_CARGO: $TREE has no tokenspeed-engine/Cargo.toml" >&2; exit 2; }
+  for sw in "$@"; do
+    rc=0
+    # shellcheck disable=SC2086
+    out=$(cd "$TREE/tokenspeed-engine" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- cargo test "${cargs[@]}" 2>&1) || rc=$?
+    if [[ -n ${CPU_TESTS_LOG:-} ]]; then
+      mkdir -p "$CPU_TESTS_LOG"
+      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw cargo test ${cargs[*]}" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+    fi
+    printf '%s\n' "$out" | grep -E '^ +Running |^test result: |^test .* FAILED$|^error' || true
+    totals=$(printf '%s\n' "$out" | awk '/^test result: /{ n++; for (i = 1; i < NF; i++) {
+        if ($(i + 1) ~ /^passed/) p += $i; if ($(i + 1) ~ /^failed/) f += $i; if ($(i + 1) ~ /^ignored/) g += $i } }
+      END { printf "%d passed, %d failed, %d ignored in %d test binaries", p, f, g, n }')
+    echo "[$sw] cargo test ${cargs[*]}: $totals: exit $rc"
+    (( rc )) && status=1
+  done
+  exit $status
+fi
 if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
   read -r -d '' -a words <<<"$CPU_TESTS_SCRIPT" || true  # every line's words, never globbed
   path=${words[0]}
