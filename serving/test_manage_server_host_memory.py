@@ -454,5 +454,87 @@ class HostMemoryTest(unittest.TestCase):
         self.assertIn("--host-memory-need-bytes 123456789", argvs[123456789])
 
 
+class HostMemoryCheckCommandTest(unittest.TestCase):
+    """manage_server.py host-memory-check --emit-json FILE: start's check (HOST_MEMORY_RULE) of an emitted job, on fake
+    roots and with nothing started; r2-main-sides wrote a one-off bin/hostmem.py for it, r2-recipe-engram and
+    r2c-ref-prep inline Python (dsv41-mi355-dep8-rebuild-on-main round 2). It reads nothing of amd-tracking, so it
+    runs without AMD_TRACKING_ROOT."""
+
+    def run_check(self, tmp: Path, meta: dict, *words: str) -> tuple[int, dict, str]:
+        emitted = tmp / "job.emit.json"
+        emitted.write_text(json.dumps(meta))
+        env = {k: v for k, v in os.environ.items() if k != "AMD_TRACKING_ROOT"}
+        env.update(PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(tmp))
+        done = subprocess.run(
+            [sys.executable, str(PORT), "host-memory-check", "--emit-json", str(emitted),
+             "--gpu-topology-root", str(tmp / "topology"), "--node-root", str(tmp / "nodes"),
+             "--proc-root", str(tmp / "proc"), *words], env=env, text=True, capture_output=True, timeout=60)
+        return done.returncode, (json.loads(done.stdout) if done.stdout.strip() else {}), done.stderr
+
+    def roots(self, tmp: Path, free: dict[int, int], host_available: int) -> None:
+        write_topology(tmp / "topology")
+        write_nodes(tmp / "nodes", free)
+        (tmp / "proc").mkdir()
+        (tmp / "proc" / "meminfo").write_text(
+            f"MemTotal: {3170 * GB // 1024} kB\nMemFree: {host_available // 1024} kB\n"
+            f"MemAvailable: {host_available // 1024} kB\n")
+
+    def test_the_reference_configurations_record_needs_the_pinned_buffers_only(self) -> None:
+        """DEP8 without --engram-host-table (r2c-ref-prep's reference configuration): 5.5 GB a rank, 22 GB a node."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.roots(tmp, {0: 900 * GB, 1: 900 * GB}, 1800 * GB)
+            meta = {"gpu_count": 8, "recipe_argv": {"argv": ["serve", "--model", "/m", "--data-parallel-size", "8"]},
+                    "server_env": {}}
+            rc, out, err = self.run_check(tmp, meta)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["need"]["per_rank_bytes"], 5_500_000_000)
+        self.assertEqual(out["gpus"], list(range(8)))
+        self.assertEqual(out["gpu_numa_nodes"], {str(g): 0 if g < 4 else 1 for g in range(8)})
+        self.assertEqual(out["check"]["status"], "ok")
+        self.assertEqual([(c["node"], c["ranks"], c["need"]) for c in out["check"]["checks"]],
+                         [("0", 4, 22 * GB), ("1", 4, 22 * GB), ("host", 8, 44 * GB)])
+        self.assertEqual(sorted(out["memory"]["nodes"]), ["0", "1"])
+        self.assertEqual(out["settings"]["scope"], ["gpu-node", "default"])
+
+    def test_a_node_short_of_a_host_table_is_refused_with_exit_76_as_start_refuses(self) -> None:
+        """Night 1's tables on GPUs 4,5 (NUMA node 1, 100 GB free): refused with start's own reason; scope host admits
+        it; a configuration's host_memory_need_bytes (its file unchanged since the emission) is the need."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            self.roots(tmp, {0: 900 * GB, 1: 100 * GB}, 836 * GB)
+            model = tmp / "ckpt"
+            write_checkpoint(model, ROWS)
+            argv = ["serve", "--model", str(model), "--attn-tp-size", "1", "--data-parallel-size", "2",
+                    "--engram-host-table", "--engram-host-table-layout", "sharded"]
+            meta = {"gpu_count": 2, "recipe_argv": {"argv": argv}, "server_env": {}}
+            rc, out, err = self.run_check(tmp, meta, "--gpus", "4,5")
+            self.assertEqual(rc, 76, err)
+            # main's DEP8 table need a rank (r2c-ref-prep's m1): 202,758,032,400 B of Engram + 5.5 GB pinned
+            self.assertEqual(out["need"]["per_rank_bytes"], 208_258_032_400)
+            self.assertEqual(out["check"]["status"], "refused")
+            self.assertEqual(out["check"]["reason"], "host-memory: node 1 available 100.0 GB < need 2x 208.3 GB + "
+                                                     "margin 79.2 GB (MemFree 100.0 GB)")
+            rc, out, err = self.run_check(tmp, meta, "--gpus", "4,5", "--scope", "host")
+            self.assertEqual((rc, out["check"]["status"], out["settings"]["scope"]), (0, "ok", ["host", "option"]), err)
+            config = json.loads((HERE / "config/deepseek-v4.1-flash/agentic-sglang-dp2tp2-c64.json").read_text())
+            config["server"]["host_memory_need_bytes"] = 1000
+            path = tmp / "c.json"
+            path.write_text(json.dumps(config))
+            digest = __import__("hashlib").sha256(path.read_bytes()).hexdigest()
+            rc, out, err = self.run_check(tmp, {**meta, "config": str(path), "config_sha256": digest}, "--gpus", "4,5")
+            self.assertEqual((rc, out["need"]["per_rank_bytes"], out["settings"]["need"]), (0, 1000, ["1000", "configuration"]),
+                             err)
+            # a configuration changed since the emission is not read: auto, refused again
+            rc, out, _ = self.run_check(tmp, {**meta, "config": str(path), "config_sha256": "0" * 64}, "--gpus", "4,5")
+            self.assertEqual((rc, out["settings"]["need"]), (76, ["auto", "default"]))
+            self.assertIn("changed since the emission", out["settings"]["configuration"])
+            rc, out, _ = self.run_check(tmp, meta, "--gpus", "4,5", "--host-memory-need-bytes", "off")
+            self.assertEqual((rc, out["check"]["status"]), (0, "not-checked"))
+            rc, _, err = self.run_check(tmp, meta, "--gpus", "4;5")
+            self.assertEqual(rc, 2)
+            self.assertIn("comma-separated GPU ordinals", err)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -341,8 +341,8 @@ class AmdTrackingFreeCommandsTest(unittest.TestCase):
                 done = self.run_port(*words, tmp=tmp)
                 self.assertEqual(done.returncode, 1, words)
                 self.assertIn("manage_server.py: set AMD_TRACKING_ROOT", done.stderr, words)
-                self.assertIn("every command but infx-dataset-pin, gsm8k-dataset-pin, client-venv-check, tree-check "
-                              "needs it", done.stderr, words)
+                self.assertIn("every command but infx-dataset-pin, gsm8k-dataset-pin, client-venv-check, tree-check, "
+                              "host-memory-check needs it", done.stderr, words)
 
 if __name__ == "__main__":
     unittest.main()
