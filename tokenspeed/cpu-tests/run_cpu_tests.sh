@@ -39,6 +39,14 @@
 # printing each test binary's Running and "test result" lines and its failing tests, then a last line
 # "[SET] cargo test ARG...: P passed, F failed, I ignored in B test binaries: exit N" (CPU_TESTS_LOG keeps the whole output;
 # CPU_TESTS_TIMEOUT covers the build too). TREE without tokenspeed-engine/Cargo.toml exits 2.
+# CPU_TESTS_CPP="BUILD [GTEST_ARG...]" instead configures TREE/tokenspeed-scheduler into BUILD (CMake, Ninja, Release,
+# TOKENSPEED_SCHEDULER_BUILD_TESTS=ON, TOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF, FetchContent under BUILD/_deps; the
+# tokenspeed-spdlog CMake finds is the one on PYTHONPATH, so CPU_TESTS_PYTHONPATH can pin the tree's), builds
+# tokenspeed_scheduler_tests with CPU_TESTS_JOBS (4) jobs, then runs it once per switch set under no-gpu-run with
+# GTEST_ARG..., printing gtest's summary lines and a last line
+# "[SET] tokenspeed_scheduler_tests ARG...: P passed, F failed, S skipped of N: exit N" (CPU_TESTS_LOG keeps the build's
+# and each run's whole output). A failed configure or build prints its last 20 lines and exits 1; TREE without
+# tokenspeed-scheduler/CMakeLists.txt exits 2. The scheduler's C++ tests need no Python or device.
 # CPU_TESTS_ASM_DIR=DIR writes each compile's AMDGCN listing under DIR (mi350_platform_plugin.py); with
 # more than one switch set, each set's under DIR/<set> (the set with every character outside
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
@@ -56,7 +64,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,55p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,63p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -108,6 +116,42 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   if (( rc == 5 )) && [[ $filter == summary ]] && only_skipped "$out"; then printf '(no tests ran) '; rc=0; fi
   return $rc
 }
+if [[ -n ${CPU_TESTS_CPP:-} ]]; then
+  read -r -d '' -a cpp <<<"$CPU_TESTS_CPP" || true  # every line's words, never globbed
+  (( ${#cpp[@]} )) || { echo "run_cpu_tests.sh: CPU_TESTS_CPP names no build directory" >&2; exit 2; }
+  [[ -f $TREE/tokenspeed-scheduler/CMakeLists.txt ]] ||
+    { echo "run_cpu_tests.sh: CPU_TESTS_CPP: $TREE has no tokenspeed-scheduler/CMakeLists.txt" >&2; exit 2; }
+  mkdir -p "${cpp[0]}"
+  build=$(cd "${cpp[0]}" && pwd) gargs=("${cpp[@]:1}") rc=0
+  out=$(cmake -S "$TREE/tokenspeed-scheduler" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          -DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF \
+          -DFETCHCONTENT_BASE_DIR="$build/_deps" 2>&1 &&
+        cmake --build "$build" --target tokenspeed_scheduler_tests -j "${CPU_TESTS_JOBS:-4}" 2>&1) || rc=$?
+  if [[ -n ${CPU_TESTS_LOG:-} ]]; then mkdir -p "$CPU_TESTS_LOG"; printf '%s\n' "$out" > "$CPU_TESTS_LOG/cpp_build.log"; fi
+  if (( rc )); then
+    printf '%s\n' "$out" | tail -20
+    echo "run_cpu_tests.sh: CPU_TESTS_CPP: configuring or building tokenspeed_scheduler_tests in $build failed (exit $rc)"
+    exit 1
+  fi
+  for sw in "$@"; do
+    rc=0
+    # shellcheck disable=SC2086
+    out=$(cd "$build" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- ./tokenspeed_scheduler_tests "${gargs[@]}" 2>&1) || rc=$?
+    if [[ -n ${CPU_TESTS_LOG:-} ]]; then
+      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw cpp ${gargs[*]}" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+    fi
+    printf '%s\n' "$out" | grep -E '^\[==========\] [0-9]+ tests? from .* ran\.|^\[  (PASSED  |SKIPPED |FAILED  )\] ' | awk '!seen[$0]++' || true
+    totals=$(printf '%s\n' "$out" | awk '
+      /^\[==========\] [0-9]+ tests? from .* ran\./ { n = $2 }
+      /^\[  PASSED  \] [0-9]+ tests?/ { p = $4 }
+      /^\[  SKIPPED \] [0-9]+ tests?,/ { s = $4 }
+      /^\[  FAILED  \] [0-9]+ tests?,/ { f = $4 }
+      END { printf "%d passed, %d failed, %d skipped of %d", p, f, s, n }')
+    echo "[$sw] tokenspeed_scheduler_tests${gargs[*]:+ ${gargs[*]}}: $totals: exit $rc"
+    (( rc )) && status=1
+  done
+  exit $status
+fi
 if [[ -n ${CPU_TESTS_CARGO:-} ]]; then
   read -r -d '' -a cargs <<<"$CPU_TESTS_CARGO" || true  # every line's words, never globbed
   [[ -f $TREE/tokenspeed-engine/Cargo.toml ]] ||

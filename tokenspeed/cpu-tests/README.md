@@ -88,6 +88,24 @@ CPU_TESTS_TIMEOUT=7200 CPU_TESTS_PYTHONPATH=$SCHED CPU_TESTS_CARGO="--locked -p 
   tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
 ```
 
+`CPU_TESTS_CPP="BUILD [GTEST_ARG...]"` instead builds and runs the scheduler's C++ tests: it configures
+`TREE/tokenspeed-scheduler` into `BUILD` (CMake with Ninja, `Release`, `TOKENSPEED_SCHEDULER_BUILD_TESTS=ON`,
+`TOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF`, FetchContent under `BUILD/_deps`), builds `tokenspeed_scheduler_tests` with
+`CPU_TESTS_JOBS` jobs (4), and runs it from `BUILD` once per switch set under `no-gpu-run` with the given gtest
+arguments, printing gtest's summary lines (`[==========]`, `[  PASSED  ]`, `[  SKIPPED ]`, `[  FAILED  ]`) and then
+`[SET] tokenspeed_scheduler_tests ARG...: P passed, F failed, S skipped of N: exit N`. CMake takes `tokenspeed-spdlog`
+from `PYTHONPATH`, so `CPU_TESTS_PYTHONPATH=DIR` pins the tree's version (`pip install --no-deps --target DIR
+tokenspeed-spdlog==<the tree's pin in tokenspeed-scheduler/pyproject.toml>`) when the system Python holds another;
+`nanobind` comes from the system Python. A failed configure or build prints its last 20 lines and exits 1;
+`CPU_TESTS_LOG` keeps the build's output (`cpp_build.log`) and each run's. One `BUILD` per tree; a second run with the
+same tree finds the build up to date. Base against head, with a test file added to the base:
+
+```bash
+CPU_TESTS_PYTHONPATH=$DEPS CPU_TESTS_CPP="$WS/build/cpp-base --gtest_brief=1" tokenspeed/cpu-tests/run_cpu_tests.sh "$BASE" OFF
+CPU_TESTS_PYTHONPATH=$DEPS CPU_TESTS_CPP="$WS/build/cpp-head --gtest_filter=LongPrefillCap*" \
+  tokenspeed/cpu-tests/run_cpu_tests.sh "$HEAD" OFF "TS_CAP_OFF_PRINT=1"
+```
+
 `CPU_TESTS_SCRIPT="PATH [ARG...]"` instead runs one test file as a plain script (`python3 PATH ARG...`, e.g.
 `test_deepseek_v41_attn_compile.py --mono-isa DIR`, `--moe-registers`, `--moe-plan`) once per switch set, from
 the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line

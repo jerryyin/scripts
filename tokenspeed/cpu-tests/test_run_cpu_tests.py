@@ -531,3 +531,77 @@ def test_cargo_runs_cargo_test_from_the_engine_per_set_and_totals_the_binaries(t
     (tree / "tokenspeed-engine/Cargo.toml").unlink()
     r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env)
     assert r.returncode == 2 and "no tokenspeed-engine/Cargo.toml" in r.stderr, r.stdout + r.stderr
+
+
+FAKE_CMAKE = """#!/bin/bash
+# a cmake that records its calls and, for --build, writes a gtest-like tokenspeed_scheduler_tests into the build dir
+echo "cmake $* spdlog=$(python3 -c 'import tokenspeed_spdlog; print(tokenspeed_spdlog.WHERE)')" >> "$CMAKE_CALLS"
+[ "${CMAKE_FAIL:-}" = 1 ] && { echo "CMake Error: no compiler"; exit 1; }
+if [ "$1" = --build ]; then
+  cat > "$2/tokenspeed_scheduler_tests" <<'EOF'
+#!/bin/bash
+echo "args=$* cwd=$(pwd) standin=${CPU_TESTS_PLATFORM_STANDIN:-}"
+echo "[==========] Running 3 tests from 2 test suites."
+echo "[       OK ] A.one (0 ms)"
+if [ "${FAIL_ME:-}" = 1 ]; then
+  echo "[  FAILED  ] B.two (1 ms)"
+  echo "[==========] 3 tests from 2 test suites ran. (5 ms total)"
+  echo "[  PASSED  ] 1 test."
+  echo "[  SKIPPED ] 1 test, listed below:"
+  echo "[  SKIPPED ] A.skip"
+  echo "[  FAILED  ] 1 test, listed below:"
+  echo "[  FAILED  ] B.two"
+  exit 1
+fi
+echo "[==========] 3 tests from 2 test suites ran. (5 ms total)"
+echo "[  PASSED  ] 2 tests."
+echo "[  SKIPPED ] 1 test, listed below:"
+echo "[  SKIPPED ] A.skip"
+EOF
+  chmod +x "$2/tokenspeed_scheduler_tests"
+fi
+"""
+
+
+def test_cpp_builds_the_scheduler_tests_once_and_runs_them_per_set(tmp_path):
+    """CPU_TESTS_CPP configures TREE/tokenspeed-scheduler into BUILD (tests on, Python bindings off, spdlog from
+    CPU_TESTS_PYTHONPATH), builds tokenspeed_scheduler_tests, runs it per switch set from BUILD with the gtest
+    arguments and totals gtest's summary; a failed build exits 1 with its tail, a tree without the scheduler exits 2."""
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "tokenspeed-scheduler").mkdir()
+    (tree / "tokenspeed-scheduler/CMakeLists.txt").write_text("project(x)\n")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/cmake").write_text(FAKE_CMAKE)
+    (tmp_path / "bin/cmake").chmod(0o755)
+    (tmp_path / "deps/tokenspeed_spdlog").mkdir(parents=True)
+    (tmp_path / "deps/tokenspeed_spdlog/__init__.py").write_text("WHERE = 'pinned'\n")
+    calls = tmp_path / "calls.txt"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), PATH=f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+               CMAKE_CALLS=str(calls), CPU_TESTS_PYTHONPATH=str(tmp_path / "deps"), CPU_TESTS_LOG=str(tmp_path / "logs"),
+               CPU_TESTS_CPP="build --gtest_brief=1", CPU_TESTS_JOBS="2")
+    r = subprocess.run([str(RUN), str(tree), "OFF", "FAIL_ME=1"], capture_output=True, text=True, env=env,
+                       cwd=tmp_path)
+    assert r.returncode == 1, r.stdout + r.stderr
+    build = (tmp_path / "build").resolve()
+    c = calls.read_text().split("\n")
+    assert c[0] == (f"cmake -S {tree.resolve()}/tokenspeed-scheduler -B {build} -G Ninja -DCMAKE_BUILD_TYPE=Release "
+                    "-DTOKENSPEED_SCHEDULER_BUILD_TESTS=ON -DTOKENSPEED_SCHEDULER_BUILD_PYTHON=OFF "
+                    f"-DFETCHCONTENT_BASE_DIR={build}/_deps spdlog=pinned")
+    assert c[1] == f"cmake --build {build} --target tokenspeed_scheduler_tests -j 2 spdlog=pinned" and c[2] == ""
+    lines = r.stdout.strip().split("\n")
+    assert lines[:4] == ["[==========] 3 tests from 2 test suites ran. (5 ms total)", "[  PASSED  ] 2 tests.",
+                         "[  SKIPPED ] 1 test, listed below:", "[  SKIPPED ] A.skip"]
+    assert lines[4] == "[OFF] tokenspeed_scheduler_tests --gtest_brief=1: 2 passed, 0 failed, 1 skipped of 3: exit 0"
+    assert "[  FAILED  ] 1 test, listed below:" in lines and "[  FAILED  ] B.two" in lines
+    assert lines[-1] == ("[FAIL_ME=1] tokenspeed_scheduler_tests --gtest_brief=1: 1 passed, 1 failed, 1 skipped of 3: "
+                         "exit 1")
+    run_log = (tmp_path / "logs/OFF_cpp_--gtest_brief=1.log").read_text()
+    assert f"args=--gtest_brief=1 cwd={build} standin=1" in run_log
+    assert "cmake --build" not in run_log and (tmp_path / "logs/cpp_build.log").exists()
+    env["CMAKE_FAIL"] = "1"
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 1 and "CMake Error: no compiler" in r.stdout, r.stdout + r.stderr
+    assert r.stdout.strip().endswith("failed (exit 1)") and "tokenspeed_scheduler_tests:" not in r.stdout
+    (tree / "tokenspeed-scheduler/CMakeLists.txt").unlink()
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert r.returncode == 2 and "no tokenspeed-scheduler/CMakeLists.txt" in r.stderr, r.stdout + r.stderr
