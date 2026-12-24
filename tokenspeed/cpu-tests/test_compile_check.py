@@ -542,8 +542,8 @@ def test_dsv41_dense_prefill_kv_fp8_takes_the_trees_fp8_kernel(tmp_path, monkeyp
                     "dense prefill kernel")
 def test_dsv41_dense_prefill_kv_fp8_compiles_on_the_tree_given(tmp_path):
     """--kv-fp8 on the TokenSpeed tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree with
-    attention/dsv41/dense_prefill_fp8.py reports gluon_dsv41_dense_prefill_fp8_kernel; one without it is refused
-    with the reason, and the test then skips."""
+    attention/dsv41/dense_prefill_fp8.py reports its FP8 kernel (gluon_dsv41_dense_prefill_fp8_kernel, or #5091's
+    gluon_dsv41_dense_prefill_fp8_gfx950); one without it is refused with the reason, and the test then skips."""
     tree = Path(SELECTED_TREE).resolve()
     fp8 = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/dense_prefill_fp8.py"
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
@@ -554,8 +554,11 @@ def test_dsv41_dense_prefill_kv_fp8_compiles_on_the_tree_given(tmp_path):
         assert done.returncode == 1 and "--kv-fp8 needs a TokenSpeed with" in done.stderr, done.stderr[-2000:]
         pytest.skip(f"{tree} has no dense_prefill_fp8.py: the tool refused --kv-fp8")
     assert done.returncode == 0, done.stderr[-2000:]
-    assert "name=gluon_dsv41_dense_prefill_fp8_kernel " in done.stdout and " kv_dtype=fp8 " in done.stdout
-    assert "gluon_dsv41_dense_prefill_fp8_kernel" in (tmp_path / "f.s").read_text()
+    # the campaign branches' JIT kernel name, or upstream #5091's (its launcher is launch_<name>)
+    name = ("gluon_dsv41_dense_prefill_fp8_kernel" if "def gluon_dsv41_dense_prefill_fp8_kernel(" in fp8.read_text()
+            else "gluon_dsv41_dense_prefill_fp8_gfx950")
+    assert f"name={name} " in done.stdout and " kv_dtype=fp8 " in done.stdout
+    assert name in (tmp_path / "f.s").read_text()
 
 
 ASM_FACTS = """\t.text
@@ -1667,3 +1670,32 @@ def test_petit_launch_compiles_every_stage_with_its_lds(tmp_path, rows):
         assert lds.startswith("lds=") and group.startswith("group_segment="), entry
         assert lds[4:] == group[14:] and int(lds[4:]) > 0, entry
     assert (tmp_path / "launch.s").read_text().count(".amdhsa_group_segment_fixed_size") == 1
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its selected "
+                    "attention, FP8 prefill and cache codec")
+@pytest.mark.parametrize("argv,name", [
+    (["--kernel", "dsv41_selected", "--rows", "6"], "gluon_dsv41_selected_attention_gfx950"),
+    (["--kernel", "dsv41_dense_prefill", "--kv-fp8"], "fp8"),
+    (["--kernel", "dsv41_codec_q_norm_swa"], "_rmsnorm_fp8_group32_swa_insert"),
+    (["--kernel", "dsv41_codec_pack_global"], "_pack_kernel"),
+    (["--kernel", "dsv41_codec_gather_swa_f32"], "_gather_kernel"),
+])
+def test_dsv41_attention_and_codec_compile_on_the_tree_given(tmp_path, argv, name):
+    """On the TokenSpeed tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: the selected attention's
+    default kernel (a launcher that keeps its zero row in the scratch region included), the FP8 prefill (the campaign
+    branches' or #5091's naming, where the tree has one) and the cache codec's kernels compile, and the listing names
+    the kernel."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), *argv, "--asm-out", str(tmp_path / "k.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    fp8 = tree / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/attention/dsv41/dense_prefill_fp8.py"
+    if "--kv-fp8" in argv and not fp8.is_file():
+        assert done.returncode == 1 and "--kv-fp8 needs a TokenSpeed" in done.stderr
+        pytest.skip(f"{tree} has no FP8 prefill")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert name in done.stdout.split(" name=")[1].split()[0]
+    assert (tmp_path / "k.s").read_text()

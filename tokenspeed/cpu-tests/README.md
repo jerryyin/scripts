@@ -246,8 +246,20 @@ prints the kernel the launcher picked (`name=`: the 16-head-group `gluon_dsv41_d
 or 128 heads above width 128 the sparse kernel's K64 tile up to 256 workgroups, else K32) with the same resources
 as `dsv41_selected`. `--kv-fp8` makes the workspace E4M3, which a tree with `attention/dsv41/dense_prefill_fp8.py`
 (the opt-in FP8-dot prefill) hands to
-`gluon_dsv41_dense_prefill_fp8_kernel` (64 or 128 heads; the line adds `kv_dtype=fp8`); a tree without it says so
-and exits. `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call launches it (positions and the 64-dim
+`gluon_dsv41_dense_prefill_fp8_kernel` (64 or 128 heads; the line adds `kv_dtype=fp8`), or on a tree with upstream
+#5091's FP8 prefill to `gluon_dsv41_dense_prefill_fp8_gfx950` through its own launcher
+`launch_gluon_dsv41_dense_prefill_fp8_gfx950` (`fp8_prefill_names`); a tree without it says so and exits. A launcher
+that keeps a zero row in the scratch region (`tokenspeed_kernel_amd._scratch.device_constant`, `main` since #4986)
+gets the factory's CPU tensor, in `dsv41_selected` and `dsv41_dense_prefill` alike, and `dsv41_selected` compiles the
+eight-wave reduce where the launch takes it and leaves a separate query `rope_inplace` uncompiled (it returns its
+input). Also not MoE, `dsv41_codec_<name>` compiles the DeepSeek V4.1 cache codec's Triton kernels as the portable ops
+(`tokenspeed_kernel/ops/attention/dsv41/triton.py`) launch them on `main`'s served path, the codec's device check
+bypassed, over CPU tensors of 444 rows: `q_norm_swa` (the decode's fused q-latent norm and SWA insert,
+`_rmsnorm_fp8_group32_swa_insert`), `swa_rope_scatter` (the prefill's SWA insert, `_swa_rope_insert`), `pack_global` /
+`pack_swa` (`cache_scatter`'s `_pack_kernel`), `gather_swa` / `gather_global` (`cache_gather` into BF16),
+`gather_global_fp8` (into E4M3, the FP8 prefill workspace's history; a tree whose codec refuses it says so and exits)
+and `gather_swa_f32` (into FP32); on CPU tensors `cache_gather` takes the byte-wise `_gather_kernel`. The line names
+the compiled kernel (`name=`), its grid and resources (test `test_dsv41_attention_and_codec_compile_on_the_tree_given`). `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call launches it (positions and the 64-dim
 query and output tables: the query rotated in the prologue, the output rotated back in the epilogue; a tree whose
 `gluon_dsv41_dense_prefill_fp8_gfx950` lacks `rotate_output` says so and exits; the line adds `qo_rope=True`).
 Also not MoE, `mhc_post`, `mhc_mixes_project`, `mhc_mixes_reduce` and `mhc_apply_pre` are DeepSeek V4.1's served
