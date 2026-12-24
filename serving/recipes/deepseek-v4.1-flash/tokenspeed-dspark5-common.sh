@@ -24,7 +24,8 @@
 # recipe_json), the Petit chunk bound (RECIPE_PETIT_CHUNK_BOUND; recipe_apply_petit_chunk_bound, its own header
 # group; no item in recipe_json) and the per-request prefill cap (RECIPE_LONG_PREFILL_TOKEN_THRESHOLD; the last flag
 # and item of recipe_apply_scheduler_variant, documented with the scheduler variants) and the Engram storage
-# variants (RECIPE_ENGRAM_HOST_TABLE, RECIPE_ENGRAM_HOST_TABLE_LAYOUT; recipe_apply_engram_variant, their own header
+# variants (RECIPE_ENGRAM_HOST_TABLE, RECIPE_ENGRAM_HOST_TABLE_LAYOUT, RECIPE_ENGRAM_IRIS_SHARDS;
+# recipe_apply_engram_variant, their own header
 # group, and their items in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
@@ -614,7 +615,8 @@
 #                          #4375 needs no other flag for it (its server_args.py hunks add only the automatic Petit
 #                          route and a checkpoint field), and --engram-group-size, which would take the branch before
 #                          both, stays unset. So serve off with a TokenSpeed that has #4375 (main without it puts the
-#                          whole 202.7 GB on every rank). Refused without attention DP (--data-parallel-size 1, tp2ep1:
+#                          whole 202.7 GB on every rank), and where that TokenSpeed keeps the shards behind
+#                          TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS, with RECIPE_ENGRAM_IRIS_SHARDS=on (below). Refused without attention DP (--data-parallel-size 1, tp2ep1:
 #                          serves() is false and the tables are sharded over attention TP2, 101.4 GB a rank, which with
 #                          the 144 GB of MoE TP2 experts leaves no KV cache, recipe_engram_host_table) and at
 #                          --data-parallel-size 2 (dp2tp2: the Iris shards are the same 101.4 GB a rank beside the same
@@ -639,6 +641,21 @@
 #                          (no host table to lay out). Both layouts keep the tables in host memory; at attention TP1
 #                          they differ in the host bytes (one copy a host against one a rank) and their backing (a
 #                          shared file against anonymous memory), at attention TP > 1 also in the lookup all-reduce
+#   RECIPE_ENGRAM_IRIS_SHARDS off (default) | on -> on exports TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1 in the server's
+#                          environment (every rank inherits it). A TokenSpeed that carries #4375's Iris row shards
+#                          behind that switch (the dsv41-mi355-dep8-rebuild-on-main branch from
+#                          4de9895979bcaf422a4966f58d2b2c2e2a940eec "dsv41 Engram: TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS,
+#                          PR 1's Iris row shards behind a switch", python/tokenspeed/runtime/models/deepseek_v41_engram.py
+#                          engram_iris_shards_enabled: on only when the variable is "1", read when the model is built)
+#                          takes EngramIrisShards.serves (on AMD, under attention DP, one Iris heap mapping the world)
+#                          only under it: without it such a TokenSpeed keeps main's layout, both whole tables on every
+#                          rank's GPU at attention TP1. Needs RECIPE_ENGRAM_HOST_TABLE=off (with --engram-host-table the
+#                          host branch is taken first and the switch would do nothing): refused with the table on, and
+#                          so on every layout the table's off refuses (tp2ep1, dp2tp2). Named engram_iris_shards=on
+#                          right after engram_host_table=off in variant and variant_id; off adds nothing. Off refuses
+#                          TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS in the caller's environment (set
+#                          RECIPE_ENGRAM_IRIS_SHARDS=on instead, or unset it), so the record names every rank's
+#                          Engram storage. A TokenSpeed without the switch (main) ignores the variable
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -1596,6 +1613,7 @@ recipe_drop() {
 # Engram storage variants (see the header): RECIPE_VARIANT_ENGRAM holds their item, named last.
 recipe_apply_engram_variant() {
   local table="${RECIPE_ENGRAM_HOST_TABLE:-on}" layout="${RECIPE_ENGRAM_HOST_TABLE_LAYOUT:-sharded}" dp
+  local iris="${RECIPE_ENGRAM_IRIS_SHARDS:-off}"
   RECIPE_VARIANT_ENGRAM=()
   case "${table}" in
     on | off) ;;
@@ -1604,6 +1622,17 @@ recipe_apply_engram_variant() {
   case "${layout}" in
     sharded | shared | auto) ;;
     *) recipe_die "RECIPE_ENGRAM_HOST_TABLE_LAYOUT=${layout}: expected sharded, shared or auto (TokenSpeed --engram-host-table-layout)" ;;
+  esac
+  case "${iris}" in
+    off)
+      [[ -z "${TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS+set}" ]] ||
+        recipe_die "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=${TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS} is set in the caller's environment: it chooses every rank's Engram storage, so set RECIPE_ENGRAM_IRIS_SHARDS=on instead (or unset it)"
+      ;;
+    on)
+      [[ "${table}" == off ]] ||
+        recipe_die "RECIPE_ENGRAM_IRIS_SHARDS=on: needs RECIPE_ENGRAM_HOST_TABLE=off (with --engram-host-table the host table is taken first and TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS does nothing)"
+      ;;
+    *) recipe_die "RECIPE_ENGRAM_IRIS_SHARDS=${iris}: expected off or on" ;;
   esac
   if [[ "${table}" == on ]]; then
     [[ "${layout}" == sharded ]] && return 0
@@ -1623,6 +1652,8 @@ recipe_apply_engram_variant() {
   recipe_drop --engram-host-table
   recipe_drop --engram-host-table-layout
   RECIPE_VARIANT_ENGRAM+=("engram_host_table=off")
+  recipe_env_switch RECIPE_ENGRAM_IRIS_SHARDS TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS engram_iris_shards=on \
+    RECIPE_VARIANT_ENGRAM
 }
 
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.

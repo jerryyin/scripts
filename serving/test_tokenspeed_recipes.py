@@ -31,6 +31,10 @@ no server, no TokenSpeed import.
 - RECIPE_ENGRAM_HOST_TABLE_LAYOUT=shared or auto replaces the word after --engram-host-table-layout in every layout and
   adds engram_host_table_layout=VALUE last; unset or sharded, every record is byte for byte the same; shared and auto
   with RECIPE_ENGRAM_HOST_TABLE=off, and any other value, are refused.
+- RECIPE_ENGRAM_IRIS_SHARDS=on (with RECIPE_ENGRAM_HOST_TABLE=off) adds TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1 last in
+  env and engram_iris_shards=on right after engram_host_table=off; unset or off, every record is byte for byte the
+  same; on with the table on, any other value, and the variable in the caller's environment with the switch off are
+  refused.
 - RECIPE_SESSION_AFFINITY's port-only values correlation-id-min-load and correlation-id-p2c-tokens keep a session's
   pin but place a new session by load (--policy manual / power_of_two with SMG's assignment flags); amd-tracking's
   values give its records, and the port's refusal of any other value names all four.
@@ -82,7 +86,9 @@ MATRIX = [
 
 def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("RECIPE_", "DIST_INIT_ADDR", "GPU_IDS"))
-             and k != "TOKENSPEED_DSV41_KV_E4M3"}  # the KV row switch the recipe refuses from a caller (RECIPE_KV_E4M3)
+             # the KV row and Engram storage switches the recipe refuses from a caller (RECIPE_KV_E4M3,
+             # RECIPE_ENGRAM_IRIS_SHARDS)
+             and k not in ("TOKENSPEED_DSV41_KV_E4M3", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS")}
     return subprocess.run(["bash", str(recipe), "--print-argv"], env={**clean, **HOST, **env}, text=True,
                           capture_output=True)
 
@@ -1486,6 +1492,71 @@ class EngramHostTableLayoutVariantTest(unittest.TestCase):
             for value in ("interleave", "SHARED", "on", "default"):
                 cases.append((layout, {"RECIPE_ENGRAM_HOST_TABLE_LAYOUT": value},
                               f"RECIPE_ENGRAM_HOST_TABLE_LAYOUT={value}: expected sharded, shared or auto"))
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+class EngramIrisShardsVariantTest(unittest.TestCase):
+    """RECIPE_ENGRAM_IRIS_SHARDS (the port's own variant; no amd-tracking needed): unset or off changes no byte of any
+    layout's record, with the table on or off; on, with RECIPE_ENGRAM_HOST_TABLE=off on dp4ep4-petit and dp8ep8-petit,
+    adds exactly TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS=1 last in env and engram_iris_shards=on right after
+    engram_host_table=off (before the serial shared expert) in variant and variant_id, argv unchanged; on with the
+    table on, on where the table's off is refused, any value but off and on, and the variable in the caller's
+    environment with the switch off are refused."""
+
+    ENVS = ({}, {"RECIPE_PREFILL_CHUNK": "2048", "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"})
+    # the DEP8 configurations' variants (the reference configuration's, but for its Engram switches)
+    DEP8 = {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_CHUNK_BOUND": "32768",
+            "RECIPE_SESSION_AFFINITY": "correlation-id-min-load", "RECIPE_GPU_MEMORY_UTILIZATION": "0.9",
+            "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "default"}
+
+    def test_unset_or_off_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            tables = ({}, {"RECIPE_ENGRAM_HOST_TABLE": "off"}) if layout.endswith("petit") else ({},)
+            for env in [{**e, **t} for e in self.ENVS for t in tables]:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_ENGRAM_IRIS_SHARDS": "off"})
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_on_adds_the_server_variable_and_names_itself_after_the_table(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in self.ENVS + (self.DEP8, {"RECIPE_SHARED_EXPERT_SERIAL": "on"}):
+                env = {**env, "RECIPE_ENGRAM_HOST_TABLE": "off"}
+                with self.subTest(layout=layout, env=env):
+                    base = record(print_argv(recipe, env))
+                    got = record(print_argv(recipe, {**env, "RECIPE_ENGRAM_IRIS_SHARDS": "on"}))
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS": "1"})
+                    self.assertEqual(list(got["env"])[-1], "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS")
+                    self.assertEqual(got["variant"], {**base["variant"], "engram_iris_shards": "on"})
+                    self.assertEqual(got["variant_id"], base["variant_id"].replace(
+                        ",engram_host_table=off", ",engram_host_table=off,engram_iris_shards=on"))
+                    self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                     {"env", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for table in ({}, {"RECIPE_ENGRAM_HOST_TABLE": "on"}):
+                cases.append((layout, {**table, "RECIPE_ENGRAM_IRIS_SHARDS": "on"},
+                              "RECIPE_ENGRAM_IRIS_SHARDS=on: needs RECIPE_ENGRAM_HOST_TABLE=off"))
+            for value in ("1", "ON", "default", "auto"):
+                cases.append((layout, {"RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": value},
+                              f"RECIPE_ENGRAM_IRIS_SHARDS={value}: expected off or on"))
+            for value in ("1", "0"):
+                for iris in ({}, {"RECIPE_ENGRAM_IRIS_SHARDS": "off"}):
+                    cases.append((layout, {**iris, "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS": value},
+                                  f"TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS={value} is set in the caller's environment"))
+        cases += [("tp2ep1", {"RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": "on"},
+                   "RECIPE_ENGRAM_HOST_TABLE=off: TokenSpeed shards the Engram tables over an Iris heap only under "
+                   "attention DP"),
+                  ("dp2tp2", {"RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": "on"},
+                   "RECIPE_ENGRAM_HOST_TABLE=off: at --data-parallel-size 2 the Iris shards hold 101.4 GB a rank")]
         for layout, env, says in cases:
             assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 
