@@ -58,7 +58,9 @@ child processes too, and nothing else about the device. A test that needs more s
 runs as a GPU job (`tokenspeed/tests-job.sh`) instead (the two device queries above are answered; anything
 else, such as device properties or a launch, still fails). So a run can still report failures that come
 from a missing device rather than from the change being tested. Read the failing case's error before
-taking it as a regression.
+taking it as a regression. The gfx950 GPU test files (`tokenspeed-kernel/test/amd/gfx950/**`) are collected and fail
+here: their module-level `if not is_cdna4(): pytest.skip(...)` does not skip, since the stand-in answers gfx950, and
+their cases launch on the device; name none of them in `CPU_TESTS_ONLY`, run them as a GPU job.
 
 ```bash
 CPU_TESTS_ONLY="tokenspeed-kernel/test/amd/ops/moe/test_gluon_petit.py" tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF
