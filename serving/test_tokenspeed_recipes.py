@@ -17,6 +17,9 @@ no server, no TokenSpeed import.
   eplb_route_hash=on after the RECIPE_EPLB_* items, argv unchanged; unset or off, every record is byte for byte the
   same; on without RECIPE_EPLB=on, any other value, and the variable in the caller's environment with the switch off
   are refused.
+- RECIPE_EPLB_MIN_BALANCE_GAIN=G (with RECIPE_EPLB=on) adds --eplb-min-balance-gain G right after the draft's flag and
+  eplb_min_gain=G after every other RECIPE_EPLB_* item, env unchanged; unset or default, every record is byte for byte
+  the same; G without RECIPE_EPLB=on and any value but default or a decimal >= 0 are refused.
 - So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
   with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
 - So do the port's allocator and runtime memory variants (RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
@@ -646,6 +649,76 @@ class EplbRouteHashVariantTest(unittest.TestCase):
                         cases.append((layout, {**eplb, **switch, "TOKENSPEED_PETIT_EPLB_ROUTE_HASH": value},
                                       f"TOKENSPEED_PETIT_EPLB_ROUTE_HASH={value} is set in the caller's environment"))
         cases += [(layout, {**self.ON, "RECIPE_EPLB_ROUTE_HASH": "on"},
+                   "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend "
+                   "gluon_petit") for layout in ("dp2tp2", "tp2ep1")]
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+class EplbMinBalanceGainVariantTest(unittest.TestCase):
+    """RECIPE_EPLB_MIN_BALANCE_GAIN (the port's own variant; no amd-tracking needed): unset or default changes no byte
+    of any layout's record, with live rebalancing off or on; G, with RECIPE_EPLB=on on dp4ep4-petit and dp8ep8-petit,
+    adds exactly --eplb-min-balance-gain G right after the draft's flag (--no-eplb-balance-draft or
+    --eplb-balance-draft) and eplb_min_gain=G after every other RECIPE_EPLB_* item (eplb_route_hash=on included) in
+    variant and variant_id, env unchanged; G without RECIPE_EPLB=on, on a layout without Gluon Petit, and any value but
+    default or a decimal >= 0 are refused."""
+
+    ON = EplbRouteHashVariantTest.ON
+    L1 = EplbRouteHashVariantTest.L1
+    REF = EplbRouteHashVariantTest.REF
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = ({}, self.ON, self.L1) if layout.endswith("petit") else ({},)
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    for value in ("default", ""):
+                        got = print_argv(recipe, {**env, "RECIPE_EPLB_MIN_BALANCE_GAIN": value})
+                        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                         (base.returncode, base.stdout, base.stderr))
+
+    def test_gain_adds_its_flag_after_the_draft_flag_and_names_itself_last_of_the_eplb_items(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in (self.ON, self.L1, {**self.L1, **self.REF}, {**self.ON, "RECIPE_EPLB_BALANCE_DRAFT": "on"},
+                        {**self.L1, "RECIPE_EPLB_ROUTE_HASH": "on"}):
+                for gain in ("0.02", "0.01", "0", "1.5"):
+                    with self.subTest(layout=layout, env=env, gain=gain):
+                        base = record(print_argv(recipe, env))
+                        got = record(print_argv(recipe, {**env, "RECIPE_EPLB_MIN_BALANCE_GAIN": gain}))
+                        draft = ("--eplb-balance-draft" if env.get("RECIPE_EPLB_BALANCE_DRAFT") == "on"
+                                 else "--no-eplb-balance-draft")
+                        at = base["argv"].index(draft) + 1
+                        self.assertEqual(got["argv"], base["argv"][:at] + ["--eplb-min-balance-gain", gain]
+                                         + base["argv"][at:])
+                        self.assertEqual(got["env"], base["env"])
+                        self.assertEqual(got["variant"], {**base["variant"], "eplb_min_gain": gain})
+                        last = (",eplb_route_hash=on" if env.get("RECIPE_EPLB_ROUTE_HASH") == "on" else
+                                ",eplb_balance_draft=on" if env.get("RECIPE_EPLB_BALANCE_DRAFT") == "on" else
+                                ",eplb_algorithm=vector_lpt" if "RECIPE_EPLB_ALGORITHM" in env else
+                                ",eplb_interval=1000")
+                        self.assertEqual(base["variant_id"].count(last), 1)
+                        self.assertEqual(got["variant_id"],
+                                         base["variant_id"].replace(last, last + f",eplb_min_gain={gain}"))
+                        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                         {"argv", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for eplb in ({}, {"RECIPE_EPLB": "off"}):
+                cases.append((layout, {**eplb, "RECIPE_EPLB_MIN_BALANCE_GAIN": "0.02"},
+                              "RECIPE_EPLB_MIN_BALANCE_GAIN=0.02 needs RECIPE_EPLB=on"))
+            for value in ("-0.01", "1e-2", ".5", "0.", "inf", "nan", "0,02", "off", "+0.1"):
+                for eplb in ({}, self.ON):
+                    if eplb and not layout.endswith("petit"):
+                        continue
+                    cases.append((layout, {**eplb, "RECIPE_EPLB_MIN_BALANCE_GAIN": value},
+                                  f"RECIPE_EPLB_MIN_BALANCE_GAIN={value}: expected default or a decimal G >= 0"))
+        cases += [(layout, {**self.ON, "RECIPE_EPLB_MIN_BALANCE_GAIN": "0.02"},
                    "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend "
                    "gluon_petit") for layout in ("dp2tp2", "tp2ep1")]
         for layout, env, says in cases:

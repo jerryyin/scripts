@@ -572,7 +572,9 @@ done
 # rebalancing (RECIPE_EPLB with its RECIPE_EPLB_* options: ds-<layout>-obs-eplb-*, off, on, every option, with the
 # recorder, the trivial seed of RECIPE_EP_REDUNDANT_EXPERTS more slots, and three refusals, redundant experts without
 # a placement or live rebalancing among them; RECIPE_EPLB_ROUTE_HASH: ds-<layout>-obs-eplb-route-hash-*, on and off
-# with live rebalancing on, on without it and a refused value; a layout without Gluon Petit refuses on)
+# with live rebalancing on, on without it and a refused value; RECIPE_EPLB_MIN_BALANCE_GAIN:
+# ds-<layout>-obs-eplb-min-gain-*, 0.02 and default with live rebalancing on, 0.02 without it and a refused value; a
+# layout without Gluon Petit refuses on)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -639,6 +641,10 @@ eplb-route-hash-on RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_
 eplb-route-hash-off RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_EPLB_ROUTE_HASH=off
 eplb-route-hash-alone RECIPE_EPLB_ROUTE_HASH=on
 eplb-route-hash-bad RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EPLB_ROUTE_HASH=1
+eplb-min-gain-on RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_EPLB_MIN_BALANCE_GAIN=0.02
+eplb-min-gain-default RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_EPLB_MIN_BALANCE_GAIN=default
+eplb-min-gain-alone RECIPE_EPLB_MIN_BALANCE_GAIN=0.02
+eplb-min-gain-bad RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EPLB_MIN_BALANCE_GAIN=1e-2
 CASES
   done
 }

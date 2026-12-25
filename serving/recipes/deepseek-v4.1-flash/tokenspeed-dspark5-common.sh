@@ -492,6 +492,21 @@
 #                          refuses TOKENSPEED_PETIT_EPLB_ROUTE_HASH in the caller's environment (set
 #                          RECIPE_EPLB_ROUTE_HASH=on instead, or unset it), so the record names every rank's replica
 #                          choice
+#   RECIPE_EPLB_MIN_BALANCE_GAIN default | G -> --eplb-min-balance-gain G after the draft's flag
+#                          (--no-eplb-balance-draft or --eplb-balance-draft): a layer takes its replanned row only when
+#                          that lowers its expected busiest/mean rank load on the sampled window (the planner's
+#                          objectives) by more than G; the other layers keep their live rows and move nothing (rank 0
+#                          logs "Expert rebalance <model>: K of L layers keep their live rows"). Default (unset): every
+#                          replan is committed. A TokenSpeed that carries the flag (the dsv41-mi355-dep8-rebuild-on-main
+#                          branch from 55dde97d11fde3576e482bf0979837e8e9f54665 "dsv41 EPLB: --eplb-min-balance-gain,
+#                          a live replan moves only the layers it balances better"; at
+#                          523e2827d36e17ce757a9d9a8e47bd232387631d
+#                          python/tokenspeed/runtime/utils/server_args.py:724 eplb_min_balance_gain: float | None =
+#                          None, :5706 --eplb-min-balance-gain type=float, :4039 refused unless a finite number >= 0,
+#                          :4063 refused without --enable-eplb) takes it; main (2e9b2d76) has no such flag and refuses it
+#                          at start. G is a decimal >= 0 (digits and an optional fraction: 0.02, 0.01, 0); any other
+#                          value is refused. Needs RECIPE_EPLB=on: refused without it. Named eplb_min_gain=G after the
+#                          other RECIPE_EPLB_* items (eplb_route_hash=on included); default adds nothing
 #                          Every RECIPE_EPLB_* item follows the placement items above, in this order; a
 #                          RECIPE_EPLB_* other than its default without RECIPE_EPLB=on is refused, as TokenSpeed
 #                          refuses the flags without --enable-eplb.
@@ -1441,14 +1456,14 @@ recipe_apply_expert_placement_variant() {
 }
 
 # Live expert rebalancing (see the header): called by recipe_apply_expert_placement_variant with its record value; adds
-# to that function's flags and RECIPE_VARIANT_PLACEMENT (RECIPE_EPLB_ROUTE_HASH=on to RECIPE_SERVER_ENV, no flag).
-# RECIPE_EPLB off (the default) with every RECIPE_EPLB_* at its default adds nothing; any of them set without
-# RECIPE_EPLB=on is refused.
+# to that function's flags and RECIPE_VARIANT_PLACEMENT (RECIPE_EPLB_ROUTE_HASH=on to RECIPE_SERVER_ENV, no flag;
+# RECIPE_EPLB_MIN_BALANCE_GAIN's flag after the draft's). RECIPE_EPLB off (the default) with every RECIPE_EPLB_* at
+# its default adds nothing; any of them set without RECIPE_EPLB=on is refused.
 recipe_apply_eplb_variant() {
   local record="$1" eplb="${RECIPE_EPLB:-off}" interval="${RECIPE_EPLB_INTERVAL:-}"
   local window="${RECIPE_EPLB_WINDOW:-default}" chunk="${RECIPE_EPLB_LAYERS_PER_CHUNK:-default}"
   local algorithm="${RECIPE_EPLB_ALGORITHM:-auto}" draft="${RECIPE_EPLB_BALANCE_DRAFT:-off}" backend
-  local route_hash="${RECIPE_EPLB_ROUTE_HASH:-off}"
+  local route_hash="${RECIPE_EPLB_ROUTE_HASH:-off}" min_gain="${RECIPE_EPLB_MIN_BALANCE_GAIN:-default}"
   case "${eplb}" in off | on) ;; *) recipe_die "RECIPE_EPLB=${eplb}: expected off or on" ;; esac
   case "${draft}" in off | on) ;; *) recipe_die "RECIPE_EPLB_BALANCE_DRAFT=${draft}: expected off or on" ;; esac
   case "${route_hash}" in
@@ -1469,11 +1484,15 @@ recipe_apply_eplb_variant() {
     recipe_die "RECIPE_EPLB_WINDOW=${window}: expected default or a positive count of forwards (--eplb-window-size W)"
   [[ "${chunk}" == default || "${chunk}" =~ ^[1-9][0-9]*$ ]] ||
     recipe_die "RECIPE_EPLB_LAYERS_PER_CHUNK=${chunk}: expected default or a positive count of MoE layers (--eplb-rebalance-layers-per-chunk L)"
+  [[ "${min_gain}" == default || "${min_gain}" =~ ^[0-9]+(\.[0-9]+)?$ ]] ||
+    recipe_die "RECIPE_EPLB_MIN_BALANCE_GAIN=${min_gain}: expected default or a decimal G >= 0 such as 0.02 (--eplb-min-balance-gain G, a finite number >= 0)"
   if [[ "${eplb}" == off ]]; then
     [[ -z "${interval}" && "${window}" == default && "${chunk}" == default && "${algorithm}" == auto && "${draft}" == off ]] ||
       recipe_die "RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW, RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT need RECIPE_EPLB=on (TokenSpeed: \"Online EPLB options have no effect without --enable-eplb\")"
     [[ "${route_hash}" == off ]] ||
       recipe_die "RECIPE_EPLB_ROUTE_HASH=on needs RECIPE_EPLB=on (TokenSpeed reads TOKENSPEED_PETIT_EPLB_ROUTE_HASH only on a Gluon Petit layer under --enable-eplb)"
+    [[ "${min_gain}" == default ]] ||
+      recipe_die "RECIPE_EPLB_MIN_BALANCE_GAIN=${min_gain} needs RECIPE_EPLB=on (TokenSpeed: \"Online EPLB options have no effect without --enable-eplb\")"
     return 0
   fi
   [[ -n "${interval}" ]] ||
@@ -1507,6 +1526,10 @@ recipe_apply_eplb_variant() {
   fi
   recipe_env_switch RECIPE_EPLB_ROUTE_HASH TOKENSPEED_PETIT_EPLB_ROUTE_HASH eplb_route_hash=on \
     RECIPE_VARIANT_PLACEMENT
+  if [[ "${min_gain}" != default ]]; then
+    flags+=(--eplb-min-balance-gain "${min_gain}")
+    RECIPE_VARIANT_PLACEMENT+=("eplb_min_gain=${min_gain}")
+  fi
 }
 
 # Petit sub-batch variant (see the header): RECIPE_VARIANT_SUBBATCH holds its item, named last.
