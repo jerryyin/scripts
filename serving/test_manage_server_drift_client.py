@@ -124,8 +124,11 @@ class DriftClientTest(unittest.TestCase):
                           f"--input-file {data}", "--concurrency 8 --benchmark-duration 900",
                           "--warmup-request-count 8", "--extra-inputs ignore_eos:true", "--endpoint-type chat",
                           "--streaming", "sha256sum -c --strict", "drift-wildchat-c8.dataset.json", "infx-acceptance",
-                          "--use-dynamo-conv-aware-routing", "AIPERF_HTTP_TCP_USER_TIMEOUT=900000"):
+                          "AIPERF_HTTP_TCP_USER_TIMEOUT=900000"):
                 self.assertIn(words, job)
+            # options `aiperf profile` refuses ("Unknown option"): agentx profile's, for dynamo-* frameworks only
+            self.assertNotIn("--use-dynamo-conv-aware-routing", job)
+            self.assertNotIn("--dynamo-session-timeout-seconds", job)
             self.assertNotIn("--scenario", job)
             self.assertNotIn("--public-dataset", job)
 
