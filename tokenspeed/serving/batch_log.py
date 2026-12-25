@@ -321,7 +321,9 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            the Rust controller's lines (EPLB recording window closed forward= sampled_forwards=; Expert rebalance
            <model>: snapshot of R routes over L layers; balancedness min A mean B; ... committed placement moves N
            local slots; expected balancedness min A mean B; Expert rebalance K applied; one copy a rank, UTC to the
-           microsecond) and the Python updater's (Expert rebalance layer L: I slots in, O slots out, C same-GPU, F
+           microsecond; with --eplb-min-balance-gain G, EP rank 0's Expert rebalance <model>: K of L layers keep their
+           live rows (the replan lowers their expected busiest/mean by G or less), each rebalance's "hold" and a line
+           after the first table) and the Python updater's (Expert rebalance layer L: I slots in, O slots out, C same-GPU, F
            free-riders, one line a rank for each layer it exchanges by P2P, local time to the second; the startup
            staging line) grouped into rebalances and chunks of --layers-per-chunk layers. Per rebalance: the window's
            forwards, observed (snapshot) and expected (commit) balancedness and their inverses (busiest/mean of the
@@ -785,6 +787,11 @@ EPLB_SNAPSHOT_RE = re.compile(r"Expert rebalance (\w+): snapshot of (\d+) routes
 EPLB_COMMIT_RE = re.compile(r"Expert rebalance (\w+): committed placement moves (\d+) local slots; expected "
                             r"balancedness min " + NUM + " mean " + NUM)
 EPLB_APPLIED_RE = re.compile(r"Expert rebalance (\d+) applied")
+# --eplb-min-balance-gain G (dsv41-mi355-dep8-rebuild-on-main r2c-eplb-churn, TokenSpeed 55dde97d ts-control eplb/mod.rs,
+# EP rank 0's solver after the plan, before the commit): the layers whose replan does not lower their expected
+# busiest/mean by more than G keep their live rows and move nothing.
+EPLB_HOLD_RE = re.compile(r"Expert rebalance (\w+): (\d+) of (\d+) layers keep their live rows \(the replan lowers "
+                          r"their expected busiest/mean by (" + NUM[1:-1] + r") or less\)")
 EPLB_LAYER_RE = re.compile(r"Expert rebalance layer (\d+): (\d+) slots in, (\d+) slots out, (\d+) same-GPU, (\d+) "
                            r"free-riders(?: \(plan ([0-9a-f]+)\))?")
 EPLB_STAGING_RE = re.compile(r"Expert rebalance: staging buffer of " + NUM + r" MiB reserved; P2P channels warmed over "
@@ -816,7 +823,7 @@ EPLB_SLOT_BYTES = 20889600
 def parse_rebalance_line(raw):
     """One live-rebalancing line (EPLB_*_RE) as a dict with "ts" (epoch seconds; a Python line's is to the second, in
     this process's TZ) and "event": window (forward, sampled_forwards), snapshot (model, routes, layers, min, mean),
-    commit (model, moved, min, mean), applied (k), layer (layer, slots_in, slots_out, same_gpu, free_riders, plan) or
+    commit (model, moved, min, mean), applied (k), hold (model, kept, layers, min_gain), layer (layer, slots_in, slots_out, same_gpu, free_riders, plan) or
     staging (mib, ep_ranks); None for any other line."""
     line = ANSI.sub("", raw.rstrip("\n"))
     if "EPLB" not in line and "Expert rebalance" not in line:
@@ -840,6 +847,10 @@ def parse_rebalance_line(raw):
     m = EPLB_APPLIED_RE.search(line)
     if m:
         return {"ts": ts, "event": "applied", "k": int(m.group(1))}
+    m = EPLB_HOLD_RE.search(line)
+    if m:
+        return {"ts": ts, "event": "hold", "model": m.group(1), "kept": int(m.group(2)), "layers": int(m.group(3)),
+                "min_gain": float(m.group(4))}
     m = EPLB_LAYER_RE.search(line)
     if m:
         return {"ts": ts, "event": "layer", "layer": int(m.group(1)), "slots_in": int(m.group(2)),
@@ -921,7 +932,7 @@ def group_rebalances(events, layers_per_chunk=8):
 
     def fresh():
         return {"k": None, "window": [], "snapshot": [], "commit": [], "applied": [], "layer": [], "snapshot_cost": [],
-                "chunk_cost": [], "chunk_balance": []}
+                "chunk_cost": [], "chunk_balance": [], "hold": []}
 
     for e in events:
         if e["event"] == "staging":
@@ -954,11 +965,11 @@ def summarize_rebalance(r, layers_per_chunk):
            "applied": times(r["applied"]), "models": {}}
     if not r["applied"] and len(logged_k) == 1:
         res.update(k=next(iter(logged_k)), k_from="logged")
-    for e in r["snapshot"] + r["commit"]:
-        m = res["models"].setdefault(e["model"], {"snapshot": [], "commit": []})
+    for e in r["snapshot"] + r["commit"] + r["hold"]:
+        m = res["models"].setdefault(e["model"], {"snapshot": [], "commit": [], "hold": []})
         m[e["event"]].append(e)
     for name, m in res["models"].items():
-        snap, com = m["snapshot"], m["commit"]
+        snap, com, hold = m["snapshot"], m["commit"], m["hold"]
         res["models"][name] = {
             "snapshot": dict(times(snap), routes=sorted({e["routes"] for e in snap}),
                              layers=sorted({e["layers"] for e in snap}),
@@ -971,7 +982,11 @@ def summarize_rebalance(r, layers_per_chunk):
                            min=com[0]["min"] if com else None, mean=com[0]["mean"] if com else None,
                            busiest_over_mean_worst=inverse(com[0]["min"]) if com else None,
                            busiest_over_mean_of_mean=inverse(com[0]["mean"]) if com else None,
-                           agree=len({(e["min"], e["mean"]) for e in com}) <= 1)}
+                           agree=len({(e["min"], e["mean"]) for e in com}) <= 1),
+            # --eplb-min-balance-gain's line (EP rank 0 alone): the layers that kept their live rows; None without it
+            "hold": (dict(times(hold), kept=hold[0]["kept"], layers=hold[0]["layers"], min_gain=hold[0]["min_gain"],
+                          agree=len({(e["kept"], e["layers"], e["min_gain"]) for e in hold}) <= 1)
+                     if hold else None)}
     chunks = {}
     for e in r["layer"]:
         c = chunks.setdefault(e["layer"] // layers_per_chunk, {"chunk": e["layer"] // layers_per_chunk, "lines": 0,
@@ -1270,6 +1285,11 @@ def rebalance_markdown(res):
                 _rb_fmt((rb["commit_cost"] or {}).get("max_excess_span_ms"), "%.1f"), chunks or "-",
                 _rb_fmt(rb["cost_ms"], "%.1f"), _rb_fmt(rb["cost_share"], "%.5f"),
                 _rb_fmt(rb.get("net_cost_ms"), "%.1f"), str(rb.get("ops_after_prompt", "-"))]) + " |")
+    holds = [(rb["k"], name, m["hold"]) for rb in res["rebalances"] for name, m in rb["models"].items()
+             if m.get("hold")]
+    if holds:
+        rows += ["", "Layers that kept their live rows (--eplb-min-balance-gain): " + "; ".join(
+            f"rebalance {k} {name} {h['kept']} of {h['layers']} (G {h['min_gain']:g})" for k, name, h in holds) + "."]
     rows += ["", "| rebalance | chunk | layers with P2P lines | lines | in | out | same-GPU | free-riders | received GB | "
              "sent GB | local GB | round | round ms | excess ms per rank | max | span max |", "|" + "---|" * 16]
     for rb in res["rebalances"]:

@@ -3116,6 +3116,38 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     assert [r["k"] for r in kept["rebalances"]] == [2]
 
 
+def test_rebalance_reads_the_min_balance_gain_hold_line() -> None:
+    """--eplb-min-balance-gain (r2c-eplb-churn): EP rank 0's 'K of L layers keep their live rows' line parses, joins
+    the rebalance it was planned in (before that rebalance's commit) and is listed after the first table; a log without
+    it has hold None and no such line (the table as before)."""
+    h = batch_log.parse_rebalance_line(log_fixtures.eplb_hold(T, 38, 40, 0.02))
+    assert h == {"ts": T, "event": "hold", "model": "target", "kept": 38, "layers": 40, "min_gain": 0.02}
+    assert batch_log.parse_rebalance_line(log_fixtures.eplb_hold(T, 40, 40, 0))["min_gain"] == 0.0
+    lines = _in_utc(_rebalance_fixture)
+    plain = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    assert all(m["hold"] is None for rb in plain["rebalances"] for m in rb["models"].values())
+    assert "keep their live rows" not in batch_log.rebalance_markdown(plain)
+    assert "kept their live rows" not in batch_log.rebalance_markdown(plain)
+    # put the hold line right before each rebalance's first commit copy
+    held, n = [], 0
+    for line in lines:
+        if "committed placement moves" in line and (not held or "committed placement moves" not in held[-1]):
+            n += 1
+            held.append(log_fixtures.eplb_hold(T, 40 - n, 40, 0.02))
+        held.append(line)
+    res = _in_utc(lambda: batch_log.rebalance_table(held, layers_per_chunk=2))
+    one, two = res["rebalances"]
+    assert one["models"]["target"]["hold"]["kept"] == 39 and two["models"]["target"]["hold"]["kept"] == 38
+    assert one["models"]["target"]["hold"]["min_gain"] == 0.02 and one["models"]["target"]["hold"]["agree"]
+    # every other field as without the line
+    strip = lambda r: [{**rb, "models": {k: {**m, "hold": None} for k, m in rb["models"].items()}}  # noqa: E731
+                       for rb in r["rebalances"]]
+    assert strip(res) == strip(plain)
+    md = batch_log.rebalance_markdown(res)
+    assert ("Layers that kept their live rows (--eplb-min-balance-gain): rebalance 1 target 39 of 40 (G 0.02); "
+            "rebalance 2 target 38 of 40 (G 0.02).") in md
+
+
 def test_rebalance_block_cost_nets_out_the_prompt_forward_an_op_waits_for() -> None:
     """Decode rounds of 50 ms and a 32,768-token Mix round of 700 ms every 20th, timed at ROUND_LAG. An op of 30 ms
     right after the Mix of round 100 blocks behind that forward: round 99 reads 730 ms and the Mix 50 ms. Weighed
