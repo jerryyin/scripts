@@ -26,7 +26,8 @@
 # and item of recipe_apply_scheduler_variant, documented with the scheduler variants) and the Engram storage
 # variants (RECIPE_ENGRAM_HOST_TABLE, RECIPE_ENGRAM_HOST_TABLE_LAYOUT, RECIPE_ENGRAM_IRIS_SHARDS;
 # recipe_apply_engram_variant, their own header
-# group, and their items in recipe_json),
+# group, and their items in recipe_json) and the rebuilt DeepSeek V4.1 configuration (RECIPE_DSV41_REBUILT,
+# RECIPE_DSV41_WO_A_FP8; recipe_apply_dsv41_rebuilt_variant, its own header group, and their items in recipe_json),
 # each off by default and adding no flag, env or variant_id item when off: every existing configuration's
 # --print-argv record (argv, env, variant, variant_id, layout) is amd-tracking's byte for byte, only its recipe
 # and common paths and digests differ (serving/capture-equivalence.sh same-port), but for a configuration that sets
@@ -697,6 +698,40 @@
 #                          TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS in the caller's environment (set
 #                          RECIPE_ENGRAM_IRIS_SHARDS=on instead, or unset it), so the record names every rank's
 #                          Engram storage. A TokenSpeed without the switch (main) ignores the variable
+#   Rebuilt-configuration variants (toolkit port only; server-environment variants, no flag changes). The
+#   dsv41-mi355-dep8-rebuild-on-main TokenSpeed branch (a937d3a1d2cf632283240fd1bf2567a9f81573a4 and later) keeps
+#   every carried port behind its own TOKENSPEED_* switch, off by default; these variables turn on the decided set
+#   as one recipe variable (that campaign's r3-cap section 3, "the recipe that is the rebuilt configuration"), so the
+#   record names every switch a rank serves:
+#   RECIPE_DSV41_REBUILT off (default) | on -> on exports, in this order, TOKENSPEED_DSV41_SELECTED_FP8=1
+#                          TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1 TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1
+#                          TOKENSPEED_DSV41_PREFILL_FP8=1 (PR 9's FP8 eight-wave decode attention over E4M3 rows,
+#                          its early loads and fused query RoPE; PR 7's FP8 prefill attention)
+#                          TOKENSPEED_DSV41_PREFILL_ROUTE=auto (the prefill indexer's route)
+#                          TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1
+#                          TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8 TOKENSPEED_MXFP8_DESC_WALK=1
+#                          TOKENSPEED_MXFP8_QUADRANT_STORE=1 (the MXFP8 dense GEMM's DEP8 tables and kernels)
+#                          TOKENSPEED_DSV41_INDEX_ROUTE=auto (the two-level decode indexer)
+#                          TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE=1 (a Mix pass's prompt rows attend in place)
+#                          TOKENSPEED_PETIT_FUSED_STAGE2=1024 TOKENSPEED_PETIT_PIPELINED_DISPATCH=1024
+#                          TOKENSPEED_PETIT_LOGICAL_INTER=1024 TOKENSPEED_PETIT_FUSED_QUANT=1024
+#                          TOKENSPEED_PETIT_DIRECT_ROUTES=1 (PR 5's Petit decode modes)
+#                          TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_WEIGHT_POLICY=1024 (PR 6): the 19
+#                          switches and values of that campaign's step-proxy screen all-b (x1.22784 against the
+#                          reference proxy run ref-a), as its emitted job's env file held them, in its order. Implies
+#                          RECIPE_KV_E4M3=on (the E4M3 rows the FP8 attention reads; unset or on, any other value
+#                          refused), so the record also names kv_e4m3=on and TOKENSPEED_DSV41_KV_E4M3=1. Needs
+#                          RECIPE_ENGRAM_HOST_TABLE=off (the configuration keeps the Engram tables in GPU memory, no
+#                          host-pinned table): refused with the table on, explicitly or by default, and so on every
+#                          layout the table's off refuses (tp2ep1, dp2tp2). Named dsv41_rebuilt=on, last in variant
+#                          and variant_id. A TokenSpeed without the switches (main) ignores them
+#   RECIPE_DSV41_WO_A_FP8 off (default) | on -> on exports TOKENSPEED_DSV41_WO_A_FP8=1 (T2: FP8 wo_a on main's
+#                          grouped MXFP8 GEMM; over E4M3 rows its input is quantized after the attention,
+#                          a937d3a1d2cf632283240fd1bf2567a9f81573a4), with or without RECIPE_DSV41_REBUILT. Named
+#                          dsv41_wo_a_fp8=on after dsv41_rebuilt
+#                          Each refuses, on or off, a switch it owns set in the caller's environment (set the
+#                          variable instead, or unset it), so the record names every rank's switches; any value but
+#                          off and on is refused. Off or unset adds no env or variant_id item
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
@@ -921,6 +956,7 @@ recipe_apply_variant() {
   recipe_apply_host_variant
   recipe_apply_selected_waves_variant
   recipe_apply_index_balanced_variant
+  recipe_apply_dsv41_rebuilt_variant
   recipe_apply_kv_e4m3_variant
   recipe_apply_memory_variant
   recipe_apply_engram_variant
@@ -1720,6 +1756,41 @@ recipe_apply_engram_variant() {
     RECIPE_VARIANT_ENGRAM
 }
 
+# Rebuilt-configuration variants (see the header): RECIPE_VARIANT_REBUILT holds their items, named last; their
+# variables are appended to RECIPE_SERVER_ENV. Applied before the KV row format variant, which RECIPE_DSV41_REBUILT=on
+# sets to on. A switch they own in the caller's environment is refused, with the variables on or off.
+RECIPE_DSV41_REBUILT_ENV=(TOKENSPEED_DSV41_SELECTED_FP8=1 TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS=1
+  TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1 TOKENSPEED_DSV41_PREFILL_FP8=1 TOKENSPEED_DSV41_PREFILL_ROUTE=auto
+  TOKENSPEED_DSV41_MXFP8_DEP8_TABLES=1 TOKENSPEED_MXFP8_DECODE_LDS_SCALES=1 TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK=8
+  TOKENSPEED_MXFP8_DESC_WALK=1 TOKENSPEED_MXFP8_QUADRANT_STORE=1 TOKENSPEED_DSV41_INDEX_ROUTE=auto
+  TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE=1 TOKENSPEED_PETIT_FUSED_STAGE2=1024 TOKENSPEED_PETIT_PIPELINED_DISPATCH=1024
+  TOKENSPEED_PETIT_LOGICAL_INTER=1024 TOKENSPEED_PETIT_FUSED_QUANT=1024 TOKENSPEED_PETIT_DIRECT_ROUTES=1
+  TOKENSPEED_PETIT_STAGE2_SHARE_W2=1024 TOKENSPEED_PETIT_WEIGHT_POLICY=1024)
+recipe_apply_dsv41_rebuilt_variant() {
+  local rebuilt="${RECIPE_DSV41_REBUILT:-off}" woa="${RECIPE_DSV41_WO_A_FP8:-off}" item var
+  RECIPE_VARIANT_REBUILT=()
+  case "${rebuilt}" in off | on) ;; *) recipe_die "RECIPE_DSV41_REBUILT=${rebuilt}: expected off or on" ;; esac
+  case "${woa}" in off | on) ;; *) recipe_die "RECIPE_DSV41_WO_A_FP8=${woa}: expected off or on" ;; esac
+  for item in "${RECIPE_DSV41_REBUILT_ENV[@]}"; do
+    var="${item%%=*}"
+    [[ -z "${!var+set}" ]] ||
+      recipe_die "${var}=${!var} is set in the caller's environment: RECIPE_DSV41_REBUILT=on exports it (with the rest of the rebuilt configuration's switches), so set that instead (or unset it)"
+  done
+  [[ -z "${TOKENSPEED_DSV41_WO_A_FP8+set}" ]] ||
+    recipe_die "TOKENSPEED_DSV41_WO_A_FP8=${TOKENSPEED_DSV41_WO_A_FP8} is set in the caller's environment: it chooses every rank's wo_a GEMM, so set RECIPE_DSV41_WO_A_FP8=on instead (or unset it)"
+  if [[ "${rebuilt}" == on ]]; then
+    [[ "${RECIPE_ENGRAM_HOST_TABLE:-on}" == off ]] ||
+      recipe_die "RECIPE_DSV41_REBUILT=on: needs RECIPE_ENGRAM_HOST_TABLE=off (the rebuilt configuration keeps the Engram tables in GPU memory, no host-pinned table; RECIPE_ENGRAM_HOST_TABLE is ${RECIPE_ENGRAM_HOST_TABLE:-on (the default)})"
+    case "${RECIPE_KV_E4M3:-on}" in
+      on) RECIPE_KV_E4M3=on ;;
+      *) recipe_die "RECIPE_DSV41_REBUILT=on: implies RECIPE_KV_E4M3=on (the FP8 attention reads E4M3 rows), not RECIPE_KV_E4M3=${RECIPE_KV_E4M3}; leave it unset or on" ;;
+    esac
+    RECIPE_SERVER_ENV+=("${RECIPE_DSV41_REBUILT_ENV[@]}")
+    RECIPE_VARIANT_REBUILT+=("dsv41_rebuilt=on")
+  fi
+  recipe_env_switch RECIPE_DSV41_WO_A_FP8 TOKENSPEED_DSV41_WO_A_FP8 dsv41_wo_a_fp8=on RECIPE_VARIANT_REBUILT
+}
+
 # recipe_rename OLD NEW: rename flag OLD (no value) to NEW.
 recipe_rename() {
   local i
@@ -1742,7 +1813,7 @@ recipe_json() {
       "${RECIPE_VARIANT_MONO[@]}" "${RECIPE_VARIANT_OBS[@]}" "${RECIPE_VARIANT_PLACEMENT[@]}" \
       "${RECIPE_VARIANT_SUBBATCH[@]}" "${RECIPE_VARIANT_HOST[@]}" "${RECIPE_VARIANT_WAVES[@]}" \
       "${RECIPE_VARIANT_INDEX_BALANCE[@]}" "${RECIPE_VARIANT_KV_E4M3[@]}" "${RECIPE_VARIANT_MEMORY[@]}" \
-      "${RECIPE_VARIANT_ENGRAM[@]}" "${RECIPE_VARIANT_SERIAL[@]}")" \
+      "${RECIPE_VARIANT_ENGRAM[@]}" "${RECIPE_VARIANT_SERIAL[@]}" "${RECIPE_VARIANT_REBUILT[@]}")" \
     "$(printf '%s\n' "${RECIPE_VARIANT_OBS_RECORD[@]}")" \
     "${TS_ARGV[@]}" <<'PY'
 import hashlib, json, os, sys
