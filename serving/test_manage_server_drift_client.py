@@ -40,9 +40,10 @@ def module():
 
 @unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
 class DriftClientTest(unittest.TestCase):
-    def emit(self, tmp: Path, edit, *clients: str, code: int = 0):
+    def emit(self, tmp: Path, edit, *clients: str, code: int = 0, extra=()):
         config = json.loads(CONFIG.read_text())
         edit(config)
+        tmp.mkdir(parents=True, exist_ok=True)
         path = tmp / CONFIG.name
         path.write_text(json.dumps(config))
         env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
@@ -51,6 +52,7 @@ class DriftClientTest(unittest.TestCase):
                 str(tmp / "job.sh"), "--server-port", "24600", "--recipe-root", str(HERE / "recipes")]
         for name in clients:
             argv += ["--client", name]
+        argv += list(extra)
         done = subprocess.run(argv, env=env, text=True, capture_output=True)
         self.assertEqual(done.returncode, code, done.stderr)
         if code:
@@ -126,6 +128,47 @@ class DriftClientTest(unittest.TestCase):
                 self.assertIn(words, job)
             self.assertNotIn("--scenario", job)
             self.assertNotIn("--public-dataset", job)
+
+    def test_add_client_serves_a_dataset_client_the_configuration_lacks(self) -> None:
+        """ADD_CLIENT_RULE: --add-client FILE adds the entry after the configuration's clients, as if configured."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            data = tmp / "wildchat.multi_turn.jsonl"
+            data.write_text('{"session_id": "a", "turns": [{"text": "hi", "output_length": 3, "delay": 0}]}\n')
+            digest = hashlib.sha256(data.read_bytes()).hexdigest()
+            entry = self.dataset_client(data, digest)
+            added = tmp / "drift-client.json"
+            added.write_text(json.dumps(entry))
+            # the same entry in the configuration itself: the reference job
+            job_ref, record_ref = self.emit(tmp / "ref", lambda c: c["clients"].append(dict(entry)),
+                                            AGENTIC, "drift-wildchat-c8")
+            job, record = self.emit(tmp / "add", lambda c: None, AGENTIC, "drift-wildchat-c8",
+                                    extra=["--add-client", str(added)])
+            self.assertEqual([c["name"] for c in record["clients"]], [AGENTIC, "drift-wildchat-c8"])
+            self.assertEqual(json.dumps(record["clients"]).replace(str(tmp / "add"), "T"),
+                             json.dumps(record_ref["clients"]).replace(str(tmp / "ref"), "T"))
+            self.assertEqual(record["added_clients"]["files"],
+                             [{"file": str(added), "sha256": hashlib.sha256(added.read_bytes()).hexdigest(),
+                               "clients": [entry]}])
+            self.assertIn("added from", job)
+            run_ref = [l for l in job_ref.splitlines() if l.startswith("exec python3 ")]
+            run_add = [l for l in job.splitlines() if l.startswith("exec python3 ")]
+            self.assertEqual(run_add, [l.replace(str(tmp / "ref"), str(tmp / "add")) for l in run_ref])
+            # a list of entries, and the refusals: a name the configuration has, a malformed entry, no --config
+            added.write_text(json.dumps([entry, {**entry, "name": "drift-wildchat-c8-b"}]))
+            _, record = self.emit(tmp / "list", lambda c: None, extra=["--add-client", str(added)])
+            self.assertEqual([c["name"] for c in record["clients"]][-2:], ["drift-wildchat-c8", "drift-wildchat-c8-b"])
+            for bad, says in (({**entry, "name": AGENTIC}, f"client name {AGENTIC} used twice"),
+                              ({**entry, "input_sha256": "x"}, "input_sha256"), ([], "non-empty list")):
+                added.write_text(json.dumps(bad))
+                with self.subTest(says=says):
+                    err, _ = self.emit(tmp / "bad", lambda c: None, code=1, extra=["--add-client", str(added)])
+                    self.assertIn(says, err)
+            env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+            done = subprocess.run([sys.executable, str(PORT), "run", "--add-client", str(added)], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 2)
+            self.assertIn("--add-client needs --config", done.stderr)
 
     def test_the_command_checks_the_file_then_runs_aiperf(self) -> None:
         mod = module()
