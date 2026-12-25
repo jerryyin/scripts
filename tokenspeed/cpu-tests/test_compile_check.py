@@ -1051,8 +1051,11 @@ def test_combine_reducers_compiles_on_the_tree_given(tmp_path):
                            "--finish-combine", "--combine-reducers", "128", "--asm-out", str(tmp_path / "r.s")],
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
                           capture_output=True, text=True)
-    if "has no TOKENSPEED_PETIT_COMBINE_REDUCERS" in done.stderr:
-        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_COMBINE_REDUCERS")
+    # a tree without the reducers, or without the finishing combine they need (main and the trees on it, which refuse
+    # --finish-combine first), is refused with the reason
+    for lacking in ("TOKENSPEED_PETIT_COMBINE_REDUCERS", "TOKENSPEED_PETIT_FUSED_COMBINE=2"):
+        if f"has no {lacking}" in done.stderr:
+            pytest.skip(f"{tree} has no {lacking}")
     assert done.returncode == 0, done.stderr[-2000:]
     assert " combine_reducers=128 " in done.stdout
     assert "MegaMoEStage12Combine" in (tmp_path / "r.s").read_text()
