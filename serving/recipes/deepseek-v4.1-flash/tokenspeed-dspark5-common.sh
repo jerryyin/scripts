@@ -578,7 +578,14 @@
 #                          off adds nothing, so the served TokenSpeed's own default holds: since "perf(dsv41): E4M3
 #                          attention KV rows by default on gfx950 at attention DP 8 with MoE EP 8"
 #                          (3dbf41a9db1b4a14196f8a38b7013bb4eac2b3f5, v41_kv_e4m3_default_layout) the E4M3 rows on
-#                          gfx950 at DP8/EP8 (dp8ep8-petit) and the V4.1 rows elsewhere; before it, the V4.1 rows.
+#                          gfx950 at DP8/EP8 (dp8ep8-petit) and the V4.1 rows elsewhere; before it, the V4.1 rows;
+#                          on the rebuilt branch with FP8 attention by default ("dsv41 attention: FP8 attention
+#                          region table and its forcing switch", FP8_ATTENTION_REGIONS) the E4M3 rows on gfx950
+#                          wherever a rank attends at least 64 query heads without KV parallelism (dp8ep8-petit and
+#                          dp4ep4-petit; not tp2ep1 or dp2tp2, 32 heads a rank) and the V4.1 rows elsewhere.
+#                          TokenSpeed sizes the pool from the rows it resolves (the recipe computes no pool), so
+#                          off needs no change there; a KV-capacity entry binds to its TokenSpeed commits, and a
+#                          tree whose default changed is another commit range.
 #                          on -> TOKENSPEED_DSV41_KV_E4M3=1: the E4M3 rows on every layout, 512 E4M3 codes at unit
 #                          scale (vLLM's per-tensor FP8 rows) in place of the V4.1 rows: a global token costs 1,480
 #                          parent bytes instead of 920 with DSpark, so the same pool holds about 38 % fewer tokens
