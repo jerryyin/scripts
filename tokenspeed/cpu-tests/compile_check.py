@@ -61,7 +61,7 @@ resources and instruction mix per source region.
                            [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
                            [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
   compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled]
-                         [--configs]
+                         [--configs] [--outside MODULE:TABLE [--spans]]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
@@ -279,6 +279,13 @@ With --configs each run also carries its config where the default prints '-': a 
 splits=<SPLIT_K>, and a large-tile row of a tree without _native_launch_config (before TokenSpeed aa21aedf) its
 MXFP8_BLOCK_M x MXFP8_BLOCK_N tile with _mxfp8_num_splits' splits, so two trees' whole selections compare line for
 line. Without --configs the output is unchanged.
+With --outside MODULE:TABLE (OUTSIDE_RULE) each --shape routes only the rows of --rows that TREE's region table
+TABLE (a tokenspeed_kernel.regions RegionTable, imported from MODULE of TREE) leaves to main: its outside_spans
+for the key (the stand-in platform's tag, any model and layout, the shape (N, K)), each span routed on its own,
+so a run never crosses a span's edge; --spans prints the spans instead (one line each: NAME N K FIRST LAST) and
+routes nothing. So main, which has no such table, routed span by span at the head's --spans gives the lines the
+head's --outside prints when main's path is unchanged there. A tree without tokenspeed_kernel/regions.py is
+refused.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
 paths and line numbers differ; exit 0 when identical, 1 otherwise.
@@ -456,6 +463,41 @@ ROUTE_RULE = ("route: at each row M the kernel TREE's gemm.mm selects for E4M3 [
               "load would preshuffle it (N % 16 == 0, K % 32 == 0 and a large-tile shape, as "
               "TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1 loads every projection), and a large-tile row mm.psh_tile_config "
               "takes is the four-wave 128x256 tile (tile 128x256psh-gG-bB, its group size and stages)")
+
+
+OUTSIDE_RULE = ("route --outside MODULE:TABLE: per --shape, the spans of --rows where TABLE (TREE's RegionTable) runs "
+                "main: TABLE.outside_spans(RegionKey(platform=platform_tag(), model='any', layout='any', "
+                "rows=LO, shape=(N, K)), 'rows', Span(LO, HI)); each span is routed on its own")
+
+
+def outside_spans(regions, table, shapes: list[tuple[str, int, int]], lo: int, hi: int,
+                  platform: str) -> list[tuple[str, int, int, int, int]]:
+    """OUTSIDE_RULE's (name, N, K, first, last) spans: regions is TREE's tokenspeed_kernel.regions module, table
+    its RegionTable."""
+    spans = []
+    for name, n, k in shapes:
+        key = regions.RegionKey(platform=platform, model="any", layout="any", rows=lo, shape=(n, k))
+        for span in table.outside_spans(key, "rows", regions.Span(lo, hi)):
+            spans.append((name, n, k, span.lo, span.hi))
+    return spans
+
+
+def region_outside_spans(ts_src: Path, ref: str, shapes: list[tuple[str, int, int]], lo: int,
+                         hi: int) -> list[tuple[str, int, int, int, int]]:
+    """OUTSIDE_RULE on TREE: import MODULE (TREE's Python roots first, the gfx950 stand-in) and take TABLE."""
+    if not (ts_src / "tokenspeed-kernel/python/tokenspeed_kernel/regions.py").is_file():
+        raise SystemExit(f"compile_check.py route --outside needs a TokenSpeed with "
+                         f"tokenspeed-kernel/python/tokenspeed_kernel/regions.py; {ts_src} has none")
+    _load_tree(ts_src)
+    import importlib
+
+    from tokenspeed_kernel import regions
+
+    module, _, attr = ref.partition(":")
+    table = getattr(importlib.import_module(module), attr, None)
+    if not isinstance(table, regions.RegionTable):
+        raise SystemExit(f"compile_check.py route --outside: {ref} is not a RegionTable of {ts_src}")
+    return outside_spans(regions, table, shapes, lo, hi, regions.platform_tag())
 
 
 def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_preshuffled: bool = False,
@@ -2099,6 +2141,10 @@ def main(argv=None) -> int:
                    help="also each decode-kernel row's decode config (tile=dec<8 ints>, splits its SPLIT_K) and, on a "
                         "tree without _native_launch_config, a large-tile row's MXFP8_BLOCK_M x MXFP8_BLOCK_N tile and "
                         "_mxfp8_num_splits")
+    r.add_argument("--outside", metavar="MODULE:TABLE",
+                   help="route only the rows TREE's region table MODULE:TABLE leaves to main (OUTSIDE_RULE)")
+    r.add_argument("--spans", action="store_true",
+                   help="with --outside: print each shape's spans (NAME N K FIRST LAST) instead of routing them")
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
@@ -2160,9 +2206,26 @@ def main(argv=None) -> int:
         lo, sep, hi = a.rows.partition("-")
         if not sep or not lo.isdigit() or not hi.isdigit() or not 1 <= int(lo) <= int(hi):
             ap.error(f"--rows takes LO-HI with 1 <= LO <= HI, not {a.rows!r}")
+        if a.outside is not None:
+            module, sep, attr = a.outside.partition(":")
+            if not sep or not module or not attr:
+                ap.error(f"--outside takes MODULE:TABLE, not {a.outside!r}")
+        elif a.spans:
+            ap.error("--spans applies with --outside only")
         os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
-        runs = mm_route(a.ts_src.resolve(), shapes, range(int(lo), int(hi) + 1), b_preshuffled=a.b_preshuffled,
-                        configs=a.configs)
+        if a.outside is None:
+            runs = mm_route(a.ts_src.resolve(), shapes, range(int(lo), int(hi) + 1),
+                            b_preshuffled=a.b_preshuffled, configs=a.configs)
+        else:
+            spans = region_outside_spans(a.ts_src.resolve(), a.outside, shapes, int(lo), int(hi))
+            if a.spans:
+                for span in spans:
+                    print(*span)
+                return 0
+            runs = []
+            for name, n, k, first, last in spans:
+                runs += mm_route(a.ts_src.resolve(), [(name, n, k)], range(first, last + 1),
+                                 b_preshuffled=a.b_preshuffled, configs=a.configs)
         if a.json:
             import json
             print(json.dumps(runs))

@@ -1229,6 +1229,49 @@ def test_route_checks_its_options(tmp_path, capsys):
         pcc.main(base + ["--shape", "wq_b=32768,1280"])
 
 
+def test_route_outside_checks_its_option_and_tree(tmp_path, capsys):
+    """route --outside takes MODULE:TABLE and refuses a tree without tokenspeed_kernel/regions.py before importing
+    anything of it."""
+    base = ["route", "--ts-src", str(tmp_path), "--shape", "wq_b=32768,1280"]
+    for value in ("dep8_regions", ":TABLE", "module:"):
+        with pytest.raises(SystemExit):
+            pcc.main(base + ["--outside", value])
+        assert "--outside takes MODULE:TABLE" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        pcc.main(base + ["--spans"])
+    assert "--spans applies with --outside only" in capsys.readouterr().err
+    mm = tmp_path / "tokenspeed-kernel-amd/python/tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8/mm.py"
+    mm.parent.mkdir(parents=True)
+    mm.write_text("")
+    with pytest.raises(SystemExit, match="route --outside needs a TokenSpeed with .*tokenspeed_kernel/regions.py"):
+        pcc.main(base + ["--outside", "m:T"])
+
+
+def test_route_outside_spans_follow_the_table():
+    """OUTSIDE_RULE: each shape's key (platform, any model and layout, (N, K)) and --rows go to the table's
+    outside_spans; its spans come back per shape, in order."""
+    from types import SimpleNamespace
+
+    class Table:
+        def __init__(self):
+            self.keys = []
+
+        def outside_spans(self, key, axis, within):
+            self.keys.append((key, axis, within))
+            n = key["shape"][0]
+            return [SimpleNamespace(lo=within[0], hi=n - 1), SimpleNamespace(lo=n + 100, hi=within[1])]
+
+    regions = SimpleNamespace(RegionKey=lambda **kw: kw, Span=lambda lo, hi: (lo, hi))
+    table = Table()
+    spans = pcc.outside_spans(regions, table, [("a", 300, 64), ("b", 500, 128)], 1, 1000, "gfx950")
+    assert spans == [("a", 300, 64, 1, 299), ("a", 300, 64, 400, 1000), ("b", 500, 128, 1, 499),
+                     ("b", 500, 128, 600, 1000)]
+    assert [k[0] for k in table.keys] == [
+        {"platform": "gfx950", "model": "any", "layout": "any", "rows": 1, "shape": (n, k)}
+        for n, k in ((300, 64), (500, 128))]
+    assert {(axis, within) for _, axis, within in table.keys} == {("rows", (1, 1000))}
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
                     "routing")
 def test_route_lists_the_trees_selection(tmp_path):

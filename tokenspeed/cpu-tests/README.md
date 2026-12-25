@@ -411,7 +411,8 @@ python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='deco
     --inherit 'decode_common\.py|front\.py|standard\.py|core\.py|_triton|mailbox\.py|schedule\.py|trace\.py|k2\.py'
 ```
 
-`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled] [--configs]` lists, without a
+`compile_check.py route --ts-src TREE --shape NAME=N,K [--shape ...] [--rows LO-HI] [--json] [--b-preshuffled] [--configs]
+[--outside MODULE:TABLE [--spans]]` lists, without a
 device and without compiling, which kernel TREE's `gemm.mm` selects for a canonical UE8M0 MXFP8 call (E4M3 codes
 with `[M, K/32]` uint8 scales against an E4M3 `[N, K]` weight with `[N, K/32]` scales, BF16 out) at every row of
 `--rows` (default 1-1024): `mm`'s own `_mm_traits` and `_gemm_format_signature` (block size `[1, 32]`), then the
@@ -432,6 +433,15 @@ splits=<SPLIT_K>`, the marked weight's with `--b-preshuffled`), and on a tree wi
 TokenSpeed `aa21aedf`) a large-tile row's `MXFP8_BLOCK_M x MXFP8_BLOCK_N` tile with `_mxfp8_num_splits`' splits, so
 two trees' whole MXFP8 selections (an off switch against the commit before its feature) compare line for line; without
 it the output is unchanged (`test_route_configs_names_each_rows_config`).
+With `--outside MODULE:TABLE` (`OUTSIDE_RULE`) each `--shape` routes only the rows of `--rows` that TREE's region
+table `TABLE` (a `tokenspeed_kernel.regions` `RegionTable`, imported from `MODULE` of TREE, e.g.
+`tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions:DEP8_MXFP8_REGIONS`) leaves to `main`: the table's
+`outside_spans` for the key (the stand-in platform's tag, any model and layout, the shape `(N, K)`), each span routed on
+its own so no run crosses a span's edge; `--spans` prints the spans instead (`NAME N K FIRST LAST`, one a line) and
+routes nothing. `main`, which has no table, routed span by span at the head's `--spans` gives the lines the head's
+`--outside` prints when `main`'s path is unchanged outside the region (the keep-both rule's check). A tree without
+`tokenspeed_kernel/regions.py` is refused before anything of it is imported
+(`test_route_outside_checks_its_option_and_tree`, `test_route_outside_spans_follow_the_table`).
 `test_compile_check.py` checks its options and, with `COMPILE_CHECK_TS_SRC`, the runs on that tree. E.g.:
 
 ```bash
