@@ -190,8 +190,11 @@ def test_dsv41_selected_persistent_compiles_on_the_tree_given(tmp_path):
         assert done.returncode == 1 and "--waves needs a TokenSpeed with selected_waves.py" in done.stderr
         pytest.skip(f"{tree} has no eight-wave kernel: the tool refused --waves")
     if "def use_selected_persistent" not in sel.read_text():
-        assert done.returncode == 1 and "--persistent needs a TokenSpeed whose selected.py has" in done.stderr
-        pytest.skip(f"{tree} has no persistent mode: the tool refused --persistent")
+        # a launcher that chooses the eight-wave kernel by the E4M3 rows (no waves keyword: the reworked FP8 attention)
+        # refuses --waves without --kv-e4m3 first
+        assert done.returncode == 1 and ("--persistent needs a TokenSpeed whose selected.py has" in done.stderr
+                                         or "--waves needs --kv-e4m3" in done.stderr), done.stderr[-2000:]
+        pytest.skip(f"{tree} has no persistent mode: the tool refused --waves --persistent")
     assert done.returncode == 0, done.stderr[-2000:]
     assert "name=gluon_dsv41_selected_attention_persistent_gfx950 " in done.stdout and " grid=256 " in done.stdout
     assert "gluon_dsv41_selected_attention_persistent_gfx950" in (tmp_path / "persistent.s").read_text()
