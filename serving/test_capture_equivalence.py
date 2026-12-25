@@ -237,8 +237,11 @@ class TokenSpeedPortCaptureTest(unittest.TestCase):
             # 21 observability records, 7 of the prefill cap, 3 + 5 + 4 of the Engram storage variants (the table, its
             # layout and the Iris shards), 2 session-affinity values, 3 of the serial shared expert and 6 of live
             # rebalancing (RECIPE_EPLB, with the trivial seed of redundant experts and its refusal without it, the
-            # 4 of RECIPE_EPLB_ROUTE_HASH and the 4 of RECIPE_EPLB_MIN_BALANCE_GAIN) a layout
-            self.assertEqual(len(obs), 4 * (21 + 7 + 12 + 2 + 3 + 16))
+            # 4 of RECIPE_EPLB_ROUTE_HASH and the 4 of RECIPE_EPLB_MIN_BALANCE_GAIN) and 5 + 3 of the rebuilt DeepSeek
+            # V4.1 configuration (RECIPE_DSV41_REBUILT, RECIPE_DSV41_WO_A_FP8) a layout
+            self.assertEqual(len(obs), 4 * (21 + 7 + 12 + 2 + 3 + 16 + 8))
+            self.assertEqual(sum("-obs-dsv41-rebuilt-" in n for n in obs), 4 * 5)
+            self.assertEqual(sum("-obs-dsv41-woa-" in n for n in obs), 4 * 3)
             self.assertEqual(sum("-obs-eplb-" in n for n in obs), 4 * 16)
             self.assertEqual(sum("-obs-eplb-route-hash-" in n for n in obs), 4 * 4)
             self.assertEqual(sum("-obs-eplb-min-gain-" in n for n in obs), 4 * 4)

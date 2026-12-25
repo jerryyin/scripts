@@ -574,7 +574,10 @@ done
 # a placement or live rebalancing among them; RECIPE_EPLB_ROUTE_HASH: ds-<layout>-obs-eplb-route-hash-*, on and off
 # with live rebalancing on, on without it and a refused value; RECIPE_EPLB_MIN_BALANCE_GAIN:
 # ds-<layout>-obs-eplb-min-gain-*, 0.02 and default with live rebalancing on, 0.02 without it and a refused value; a
-# layout without Gluon Petit refuses on)
+# layout without Gluon Petit refuses on) and the rebuilt DeepSeek V4.1 configuration (RECIPE_DSV41_REBUILT:
+# ds-<layout>-obs-dsv41-rebuilt-*, on and off with the Engram table off, on with the table on by default, on with
+# RECIPE_KV_E4M3=v41 and a refused value; RECIPE_DSV41_WO_A_FP8: ds-<layout>-obs-dsv41-woa-*, on alone, on with the
+# rebuilt set and a refused value)
 obs_records() {
   local DS=deepseek-v4.1-flash l f n vars url=http://127.0.0.1:30003/v1/traces
   for l in dp2tp2 tp2ep1 dp4ep4-petit dp8ep8-petit; do
@@ -645,6 +648,14 @@ eplb-min-gain-on RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EX
 eplb-min-gain-default RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EP_REDUNDANT_EXPERTS=32 RECIPE_EPLB_MIN_BALANCE_GAIN=default
 eplb-min-gain-alone RECIPE_EPLB_MIN_BALANCE_GAIN=0.02
 eplb-min-gain-bad RECIPE_EPLB=on RECIPE_EPLB_INTERVAL=1000 RECIPE_EPLB_MIN_BALANCE_GAIN=1e-2
+dsv41-rebuilt-on RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_IRIS_SHARDS=on RECIPE_DSV41_REBUILT=on
+dsv41-rebuilt-off RECIPE_ENGRAM_HOST_TABLE=off RECIPE_DSV41_REBUILT=off RECIPE_DSV41_WO_A_FP8=off
+dsv41-rebuilt-table-on RECIPE_DSV41_REBUILT=on
+dsv41-rebuilt-kv-v41 RECIPE_ENGRAM_HOST_TABLE=off RECIPE_DSV41_REBUILT=on RECIPE_KV_E4M3=v41
+dsv41-rebuilt-bad RECIPE_ENGRAM_HOST_TABLE=off RECIPE_DSV41_REBUILT=1
+dsv41-woa-on RECIPE_DSV41_WO_A_FP8=on
+dsv41-woa-rebuilt RECIPE_ENGRAM_HOST_TABLE=off RECIPE_ENGRAM_IRIS_SHARDS=on RECIPE_DSV41_REBUILT=on RECIPE_DSV41_WO_A_FP8=on
+dsv41-woa-bad RECIPE_DSV41_WO_A_FP8=1
 CASES
   done
 }

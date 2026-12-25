@@ -91,12 +91,27 @@ MATRIX = [
 ]
 
 
+# the 19 TOKENSPEED_* switches RECIPE_DSV41_REBUILT=on exports, in order: the dsv41-mi355-dep8-rebuild-on-main
+# campaign's step-proxy screen all-b as its emitted job's env file held them (lease s2, r2c-kdecide's emit.sh s2 at
+# campaign tools 3d3697b0: ATT, PIDX, GEMM, SF_NOWOA, PR5, PR6; x1.22784 against ref-a, r2c-screens-s2)
+DSV41_REBUILT_ALL_B = {
+    "TOKENSPEED_DSV41_SELECTED_FP8": "1", "TOKENSPEED_DSV41_SELECTED_FP8_EARLY_LOADS": "1",
+    "TOKENSPEED_DSV41_FUSED_ATTN_ROPE": "1", "TOKENSPEED_DSV41_PREFILL_FP8": "1", "TOKENSPEED_DSV41_PREFILL_ROUTE": "auto",
+    "TOKENSPEED_DSV41_MXFP8_DEP8_TABLES": "1", "TOKENSPEED_MXFP8_DECODE_LDS_SCALES": "1",
+    "TOKENSPEED_MXFP8_DECODE_SCALE_CHUNK": "8", "TOKENSPEED_MXFP8_DESC_WALK": "1", "TOKENSPEED_MXFP8_QUADRANT_STORE": "1",
+    "TOKENSPEED_DSV41_INDEX_ROUTE": "auto", "TOKENSPEED_DSV41_MIX_PREFILL_IN_PLACE": "1",
+    "TOKENSPEED_PETIT_FUSED_STAGE2": "1024", "TOKENSPEED_PETIT_PIPELINED_DISPATCH": "1024",
+    "TOKENSPEED_PETIT_LOGICAL_INTER": "1024", "TOKENSPEED_PETIT_FUSED_QUANT": "1024",
+    "TOKENSPEED_PETIT_DIRECT_ROUTES": "1", "TOKENSPEED_PETIT_STAGE2_SHARE_W2": "1024",
+    "TOKENSPEED_PETIT_WEIGHT_POLICY": "1024"}
+
+
 def print_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("RECIPE_", "DIST_INIT_ADDR", "GPU_IDS"))
              # the KV row, Engram storage and live replica switches the recipe refuses from a caller (RECIPE_KV_E4M3,
              # RECIPE_ENGRAM_IRIS_SHARDS, RECIPE_EPLB_ROUTE_HASH)
              and k not in ("TOKENSPEED_DSV41_KV_E4M3", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS",
-                           "TOKENSPEED_PETIT_EPLB_ROUTE_HASH")}
+                           "TOKENSPEED_PETIT_EPLB_ROUTE_HASH", "TOKENSPEED_DSV41_WO_A_FP8", *DSV41_REBUILT_ALL_B)}
     return subprocess.run(["bash", str(recipe), "--print-argv"], env={**clean, **HOST, **env}, text=True,
                           capture_output=True)
 
@@ -1727,6 +1742,118 @@ class EngramIrisShardsVariantTest(unittest.TestCase):
                    "attention DP"),
                   ("dp2tp2", {"RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": "on"},
                    "RECIPE_ENGRAM_HOST_TABLE=off: at --data-parallel-size 2 the Iris shards hold 101.4 GB a rank")]
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+class Dsv41RebuiltVariantTest(unittest.TestCase):
+    """RECIPE_DSV41_REBUILT and RECIPE_DSV41_WO_A_FP8 (the port's own variants; no amd-tracking needed): unset or off
+    changes no byte of any layout's record; RECIPE_DSV41_REBUILT=on, with RECIPE_ENGRAM_HOST_TABLE=off on dp4ep4-petit
+    and dp8ep8-petit, is RECIPE_KV_E4M3=on's record plus exactly all-b's 19 switches in env (in all-b's order, right
+    before TOKENSPEED_DSV41_KV_E4M3) and dsv41_rebuilt=on last in variant and variant_id, argv unchanged, and the same
+    record with RECIPE_KV_E4M3=on given; RECIPE_DSV41_WO_A_FP8=on adds TOKENSPEED_DSV41_WO_A_FP8=1 and dsv41_wo_a_fp8=on
+    (after dsv41_rebuilt=on); the rebuilt configuration's record (the C=1024 reference variables, the cap at 8192) holds
+    every switch of all-b; RECIPE_DSV41_REBUILT=on with the table on (or by default) or a RECIPE_KV_E4M3 other than on,
+    any value but off and on, and an owned switch in the caller's environment, on or off, are refused."""
+
+    TABLE_OFF = {"RECIPE_ENGRAM_HOST_TABLE": "off"}
+    ENVS = ({}, {"RECIPE_PREFILL_CHUNK": "2048", "RECIPE_GPU_MEMORY_UTILIZATION": "0.85"},
+            {"RECIPE_SHARED_EXPERT_SERIAL": "on"}, {"RECIPE_ENGRAM_IRIS_SHARDS": "on"})
+    # the reference configuration's variables on the C=1024 file's own (the cap at the file's 8192)
+    REF = {"RECIPE_PREFILL_CHUNK": "32768", "RECIPE_PETIT_CHUNK_BOUND": "32768",
+           "RECIPE_SESSION_AFFINITY": "correlation-id-min-load", "RECIPE_GPU_MEMORY_UTILIZATION": "0.9",
+           "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192", "RECIPE_ENGRAM_HOST_TABLE": "off",
+           "RECIPE_ENGRAM_IRIS_SHARDS": "on"}
+
+    def test_unset_or_off_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = ({}, self.TABLE_OFF, self.REF) if layout.endswith("petit") else ({},)
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    for off in ({"RECIPE_DSV41_REBUILT": "off"}, {"RECIPE_DSV41_WO_A_FP8": "off"},
+                                {"RECIPE_DSV41_REBUILT": "off", "RECIPE_DSV41_WO_A_FP8": "off"},
+                                {"RECIPE_DSV41_REBUILT": ""}):
+                        got = print_argv(recipe, {**env, **off})
+                        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                         (base.returncode, base.stdout, base.stderr))
+
+    def test_rebuilt_on_adds_all_b_and_the_e4m3_rows(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in [{**e, **self.TABLE_OFF} for e in self.ENVS] + [self.REF]:
+                with self.subTest(layout=layout, env=env):
+                    base = record(print_argv(recipe, {**env, "RECIPE_KV_E4M3": "on"}))
+                    done = print_argv(recipe, {**env, "RECIPE_DSV41_REBUILT": "on"})
+                    got = record(done)
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], **DSV41_REBUILT_ALL_B})
+                    keys = list(base["env"])
+                    at = keys.index("TOKENSPEED_DSV41_KV_E4M3")
+                    self.assertEqual(list(got["env"]), keys[:at] + list(DSV41_REBUILT_ALL_B) + keys[at:])
+                    self.assertEqual(got["variant"], {**base["variant"], "dsv41_rebuilt": "on"})
+                    self.assertEqual(got["variant_id"], base["variant_id"] + ",dsv41_rebuilt=on")
+                    self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                     {"env", "variant", "variant_id"})
+                    given = print_argv(recipe, {**env, "RECIPE_DSV41_REBUILT": "on", "RECIPE_KV_E4M3": "on"})
+                    self.assertEqual((given.returncode, given.stdout, given.stderr),
+                                     (done.returncode, done.stdout, done.stderr))
+
+    def test_wo_a_fp8_on_adds_its_switch_alone_or_after_the_rebuilt_set(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = [{}]
+            if layout.endswith("petit"):
+                envs += [self.TABLE_OFF, self.REF, {**self.REF, "RECIPE_DSV41_REBUILT": "on"}]
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = record(print_argv(recipe, env))
+                    got = record(print_argv(recipe, {**env, "RECIPE_DSV41_WO_A_FP8": "on"}))
+                    self.assertEqual(got["argv"], base["argv"])
+                    self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_DSV41_WO_A_FP8": "1"})
+                    self.assertEqual(got["variant"], {**base["variant"], "dsv41_wo_a_fp8": "on"})
+                    self.assertEqual(got["variant_id"], base["variant_id"] + ",dsv41_wo_a_fp8=on")
+                    self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                     {"env", "variant", "variant_id"})
+
+    def test_the_rebuilt_configuration_serves_every_switch_of_all_b(self) -> None:
+        rec = record(print_argv(PORT / "tokenspeed-dspark5-dp8ep8-petit.sh",
+                                {**self.REF, "RECIPE_DSV41_REBUILT": "on"}))
+        served = {k: v for k, v in rec["env"].items() if k.startswith("TOKENSPEED_")}
+        self.assertEqual(served, {"TOKENSPEED_JIT_COMPILE_CHECK": "off", **DSV41_REBUILT_ALL_B,
+                                  "TOKENSPEED_DSV41_KV_E4M3": "1", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS": "1"})
+        self.assertIn("--long-prefill-token-threshold", rec["argv"])
+        self.assertTrue(rec["variant_id"].endswith(",kv_e4m3=on,gpu_memory_utilization=0.9,engram_host_table=off,"
+                                                   "engram_iris_shards=on,dsv41_rebuilt=on"), rec["variant_id"])
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for table in ({}, {"RECIPE_ENGRAM_HOST_TABLE": "on"}):
+                cases.append((layout, {**table, "RECIPE_DSV41_REBUILT": "on"},
+                              "RECIPE_DSV41_REBUILT=on: needs RECIPE_ENGRAM_HOST_TABLE=off"))
+            for name in ("RECIPE_DSV41_REBUILT", "RECIPE_DSV41_WO_A_FP8"):
+                for value in ("1", "ON", "default", "auto"):
+                    cases.append((layout, {name: value}, f"{name}={value}: expected off or on"))
+            for switch in [*DSV41_REBUILT_ALL_B, "TOKENSPEED_DSV41_WO_A_FP8"]:
+                for value in ("1", "0"):
+                    for variables in ({}, {"RECIPE_DSV41_REBUILT": "off", "RECIPE_DSV41_WO_A_FP8": "off"}):
+                        cases.append((layout, {**variables, switch: value},
+                                      f"{switch}={value} is set in the caller's environment"))
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            for kv in ("off", "v41", "1"):
+                cases.append((layout, {**self.TABLE_OFF, "RECIPE_DSV41_REBUILT": "on", "RECIPE_KV_E4M3": kv},
+                              f"RECIPE_DSV41_REBUILT=on: implies RECIPE_KV_E4M3=on (the FP8 attention reads E4M3 "
+                              f"rows), not RECIPE_KV_E4M3={kv}"))
+            for switch in ("TOKENSPEED_PETIT_FUSED_STAGE2", "TOKENSPEED_DSV41_WO_A_FP8"):
+                cases.append((layout, {**self.REF, "RECIPE_DSV41_REBUILT": "on", "RECIPE_DSV41_WO_A_FP8": "on",
+                                       switch: "1"}, f"{switch}=1 is set in the caller's environment"))
+        cases += [(layout, {**self.TABLE_OFF, "RECIPE_DSV41_REBUILT": "on"}, says) for layout, says in (
+            ("tp2ep1", "RECIPE_ENGRAM_HOST_TABLE=off: TokenSpeed shards the Engram tables over an Iris heap only "
+             "under attention DP"),
+            ("dp2tp2", "RECIPE_ENGRAM_HOST_TABLE=off: at --data-parallel-size 2 the Iris shards hold 101.4 GB a rank"))]
         for layout, env, says in cases:
             assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 
