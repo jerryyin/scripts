@@ -1023,8 +1023,18 @@ def test_drive_forms_a_gated_mixed_kind_with_prefill_gate_and_auto_inflight(tmp_
     est = next(p for p in ph["phases"] if p["name"] == "establish:mix")
     assert rc == 1 and not est["established"] and est["stream_inflight_by_rank"] == [4, 4]
     reasons = {x[4] for v in est["last_rounds"].values() for x in v}
-    # (an opening the client has not refilled in time may queue fewer, and match)
-    assert "prompt-tokens" in reasons and "line-Decode" not in reasons, reasons
+    assert "gate-held" in reasons and "line-Decode" not in reasons, reasons
+    # the prompt tokens over the whole establish window, as measure --window reads it: a rank's last 10 rounds in the
+    # record, taken one round after a gate opening (1 time in 9), hold that opening's Mix round untimed (no-next-line,
+    # ROUND_LAG) and miss the one before it, 11 rounds back (r3-tk-flaky: 2 of 20 loaded runs)
+    spec = step_proxy.load_spec(tmp_path / "gate-spec.json")
+    win = step_proxy.measure(spec, tmp_path / "gate.log", step_proxy.window_phases(
+        spec, [f"mix={est['start_utc']},{est['end_utc']}"], prefill_gate=True),
+        tol={"peer_tol_ms": float(FAKE_PEER_TOL_MS)})["kinds"]["mix"]
+    # (an opening the client has not refilled in time may queue fewer, and match; the stream's first opening may find
+    # one rank's request only, a line-Decode round of the other)
+    assert win["reasons"].get("prompt-tokens", 0) >= 5 and win["gate_held_rounds"] > win["rounds"], win
+    assert 10 * win["reasons"].get("line-Decode", 0) < win["rounds"], win
     rc, ph, out = drive_gated(tmp_path, "auto", ["--prefill-gate", "--stream-inflight", "auto"])
     assert rc == 0, ph["errors"]
     assert ph["prefill_gate"] is True and ph["stream_inflight"] == "auto"
