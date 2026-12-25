@@ -386,6 +386,35 @@ def test_script_reads_every_line_of_its_words(tmp_path):
     assert r.returncode == 0 and r.stdout.strip() == f"[TOKENSPEED_X=1] {rel} {out} --flag value: exit 0", r.stdout
     assert out.read_text() == f"{(tree / rel).parent} 1 --flag value"
 
+MODULE = """
+import os, sys
+from tokenspeed_kernel import platform
+print("module", os.getcwd(), os.environ.get("TOKENSPEED_X", "-"), *sys.argv[1:])
+try:
+    os.close(os.open("/dev/kfd", os.O_RDONLY))
+    sys.exit(3)
+except PermissionError:
+    sys.exit(0 if os.environ.get("FAIL_ME") != "1" else 1)
+"""
+
+
+def test_module_runs_python_m_per_set_from_the_tree(tmp_path):
+    """CPU_TESTS_MODULE runs `python3 -m MODULE ARG...` per set from TREE, under no-gpu-run, the module found on
+    the tree's PYTHONPATH; its output passes through before each set's exit line."""
+    tree = fake_tree(tmp_path / "tree")
+    (tree / "tokenspeed-kernel/python/tokenspeed_kernel/probe_mode.py").write_text(MODULE)
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"),
+               CPU_TESTS_MODULE="tokenspeed_kernel.probe_mode a:TABLE\n--probes")
+    r = subprocess.run([str(RUN), str(tree), "TOKENSPEED_X=1", "FAIL_ME=1"], capture_output=True,
+                       text=True, env=env, cwd=tmp_path)
+    lines = r.stdout.strip().split("\n")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert lines == [f"module {tree} 1 a:TABLE --probes",
+                     "[TOKENSPEED_X=1] -m tokenspeed_kernel.probe_mode a:TABLE --probes: exit 0",
+                     f"module {tree} - a:TABLE --probes",
+                     "[FAIL_ME=1] -m tokenspeed_kernel.probe_mode a:TABLE --probes: exit 1"], lines
+
+
 def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
     tree = fake_tree(tmp_path / "tree")
     env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_LOG=str(tmp_path / "logs"))
