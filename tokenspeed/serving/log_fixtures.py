@@ -413,6 +413,12 @@ def eplb_applied(t, k):
     return f"[ts] {ts(t)}  INFO ts_control::eplb: Expert rebalance {k} applied\n"
 
 
+def eplb_hold(t, kept, layers, gain, model="target"):
+    """--eplb-min-balance-gain's line (TokenSpeed 55dde97d ts-control eplb/mod.rs; G as Rust's f64 Display prints it)."""
+    return (f"[ts] {ts(t)}  INFO ts_control::eplb: Expert rebalance {model}: {kept} of {layers} layers keep their live "
+            f"rows (the replan lowers their expected busiest/mean by {gain} or less)\n")
+
+
 def py_local(t):
     """python logging's asctime under datefmt "%Y-%m-%d %H:%M:%S": this process's local time, whole seconds."""
     return dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
