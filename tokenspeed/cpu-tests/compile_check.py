@@ -201,7 +201,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                caches of 512-byte E4M3 rows at unit scale (TOKENSPEED_DSV41_KV_E4M3=1's format), which
                                a tree with that format (selected.py's _E4M3_ROW_BYTES) reads in the eight-wave
                                kernel's FP8 mode in place whatever --waves/--fp8 say (a tree without it: the tool
-                               says so and exits). The reported kernel is the main one the launch ran: the FP8 row
+                               says so and exits); on a tree whose launcher chooses the eight-wave kernel by the rows
+                               alone (no waves keyword: the reworked FP8 attention), --waves passes nothing with
+                               --kv-e4m3 and is refused without it. The reported kernel is the main one the launch ran: the FP8 row
                                loop (gluon_dsv41_selected_attention_loop_gfx950, TOKENSPEED_DSV41_SELECTED_FP8_LOOP=1
                                with the FP8 switch and --waves) or the work list's list kernel where the tree has
                                them, else the persistent, eight-wave or four-wave kernel
@@ -1317,7 +1319,9 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     the query's RoPE in the kernel's prologue. ``kv_e4m3``: both caches hold 512-byte E4M3 rows at unit scale
     (TOKENSPEED_DSV41_KV_E4M3=1's format), which a tree with that format reads in the eight-wave kernel's FP8 mode in
     place. ``out_group32``: launch with out_group32 (E4M3 codes [rows, heads x 512] and UE8M0 bytes [rows, heads x
-    16]), the FP8 mode's group-32 output epilogue (the FP8 wo_a's input) where the tree's launcher takes it."""
+    16]), the FP8 mode's group-32 output epilogue (the FP8 wo_a's input) where the tree's launcher takes it. A tree
+    whose launcher takes no ``waves`` keyword chooses the eight-wave kernel by the E4M3 rows alone: ``waves`` then
+    passes nothing with ``kv_e4m3`` and is refused without it."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import selected as sel
     modules = [sel]
@@ -1346,8 +1350,13 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     def cpu(t):
         return t.as_subclass(_Cpu)
 
+    # a launcher without the waves keyword runs the eight-wave kernel exactly over E4M3 rows (the rows choose it)
+    by_rows = "waves" not in inspect.signature(sel.launch_gluon_dsv41_selected_attention_gfx950).parameters
     # each switch set needs its tree to have it: refused with the reason, in this order, before anything compiles
     for lacking, why in (
+            (waves and by_rows and not kv_e4m3,
+             "--waves needs --kv-e4m3 on a TokenSpeed whose launcher chooses the eight-wave kernel by the E4M3 rows "
+             "(no waves keyword)"),
             (kv_e4m3 and getattr(sel, "_E4M3_ROW_BYTES", None) != 512,
              "--kv-e4m3 needs a TokenSpeed whose selected.py reads 512-byte E4M3 cache rows (_E4M3_ROW_BYTES)"),
             (fp8 and not hasattr(sel, "use_selected_fp8"),
@@ -1375,7 +1384,8 @@ def _compile_dsv41_selected(rows: int = 768, heads: int = 64, rope: bool = True,
     positions = cpu(torch.zeros((rows,), dtype=torch.int64)) if rope or query_rope else None
     cos_sin = cpu(torch.zeros((4096, 64), dtype=torch.float32)) if rope else None
     # the launcher's keywords of the switches set (kv_e4m3 is the caches' format above, not a keyword)
-    switches = {k: True for k, on in (("waves", waves), ("persistent", persistent), ("fp8", fp8)) if on}
+    switches = {k: True for k, on in (("waves", waves and not by_rows), ("persistent", persistent), ("fp8", fp8))
+                if on}
     if query_rope:
         switches["query_cos_sin"] = cpu(torch.zeros((4096, 64), dtype=torch.float32))
     if out_group32:
