@@ -1101,8 +1101,49 @@ def rebalance_cost(rounds, t, context=50, size_tol=0.1, span=1, exclude=()):
             "max_excess_span_ms": max(v["excess_span_ms"] for v in per_rank.values()) if per_rank else None}
 
 
+def rebalance_block_cost(rounds, a, b, context=50, size_tol=0.1, exclude=()):
+    """The cost to the step of the ops the engine ran in rounds a..b, net of where the overlap scheduler puts it
+    (rounds = dp_rounds(..., lag=ROUND_LAG), the same rounds as rebalance_table's lag-0 ones). An op that blocks on
+    the device (the updater's stream synchronize after a chunk, the snapshot's copy to the host) runs behind the
+    forward dispatched last: after a prompt-carrying round it waits for that whole forward, which then lands in the
+    round before (lag 1) or the op's own round (lag 0) instead of its own, and rebalance_cost, weighing each round
+    against rounds of its own kind, counts that forward as the op's. Here: the time of rounds a - 1 .. b + 1 together,
+    less, per rank, the sum over those rounds of the median time of that rank's rounds of the same kind and a size
+    within size_tol (round_size) among the `context` rounds on each side, none in `exclude` (every op's round and its
+    neighbours) or in the block. Returns {"rounds": [a - 1, b + 1], "after_prompt": ops of the block that ran after a
+    prompt-carrying round, "ms", "per_rank": {rank: {"excess_ms", "missing_references"}}, "max_excess_ms"}, or None
+    when the block runs past the rounds or a round in it has no time."""
+    lo, hi = a - 1, b + 1
+    if lo < 0 or hi >= len(rounds) or any(rounds[j]["ms"] is None for j in range(lo, hi + 1)):
+        return None
+    block = range(lo, hi + 1)
+    total = sum(rounds[j]["ms"] for j in block)
+    per_rank = {}
+    for rank in sorted({r for j in block for r in rounds[j]["lines"]}):
+        expected, missing = 0.0, 0
+        for j in block:
+            e = rounds[j]["lines"].get(rank)
+            if e is None:
+                missing += 1
+                continue
+            size = round_size(e)
+            ref = [rounds[i]["ms"] for i in range(max(0, j - context), min(len(rounds), j + context + 1))
+                   if i not in exclude and not lo <= i <= hi and rounds[i]["ms"] is not None
+                   and rank in rounds[i]["lines"] and rounds[i]["lines"][rank]["kind"] == e["kind"]
+                   and abs(round_size(rounds[i]["lines"][rank]) - size) <= size_tol * max(size, 1)]
+            if ref:
+                expected += statistics.median(ref)
+            else:
+                missing += 1
+        per_rank[rank] = {"excess_ms": total - expected if not missing else None, "missing_references": missing}
+    own = [v["excess_ms"] for v in per_rank.values() if v["excess_ms"] is not None]
+    after = sum(any(e["kind"] in ("Prefill", "Mix") for e in rounds[k]["lines"].values()) for k in range(a, b + 1))
+    return {"rounds": [lo, hi], "after_prompt": after, "ms": total, "per_rank": per_rank,
+            "max_excess_ms": max(own) if own else None}
+
+
 def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, tol_s=0.02, context=50, size_tol=0.1,
-                    span=1, window=None):
+                    span=1, window=None, host_factor=2.0):
     """The `rebalance` mode: group_rebalances over the log's lines, each rebalance tied to the batch-line rounds it ran
     in (dp_rounds at lag 0; every round is logged only at --decode-log-interval 1). Per rebalance: the Snapshot's
     round (the round holding the first snapshot line), the Commit's (the first commit line) and the ApplyChunks', one
@@ -1112,11 +1153,16 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
     sum over the ops (max over ranks of each op's span excess) and that sum's share of the rebalance interval
     (interval forwards x the median round). Bytes: moved slots x slot_bytes (written into slots, every rank's commit
     copy summed), per chunk the P2P bytes received (slots in) and sent (slots out) and the bytes the same-GPU copies and
-    free-riders write. window (start, end) keeps the rebalances whose commit falls inside."""
+    free-riders write. window (start, end) keeps the rebalances whose commit falls inside. Net of the overlap shift
+    (rebalance_block_cost): per rebalance the snapshot's round and the commit's through the last chunk's as blocks,
+    their summed excess (net_cost_ms) and the ops that ran after a prompt-carrying round; and over the window (the
+    whole log without one) the host gaps as itl-budget counts them (decode-only rounds, timed at ROUND_LAG, of
+    host_factor x their median or more), with how many lie in a kept rebalance's blocks."""
     lines = list(log_lines)
     events = parse_lines(lines)
     staging, rebalances = group_rebalances(rebalance_events(lines), layers_per_chunk)
     rounds = dp_rounds(events, tol_s, lag=0)
+    rounds_lag = dp_rounds(events, tol_s, lag=ROUND_LAG)  # the same rounds, timed as the step sees them
     starts = [r["ts"] for r in rounds]
     median_ms = statistics.median([r["ms"] for r in rounds if r["ms"] is not None]) if rounds else None
 
@@ -1147,6 +1193,7 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
     exclude = set()
     for rb in ops:
         exclude.update(x for x in [rb["snapshot_round"], rb["commit_round"]] + rb["chunk_rounds"] if x is not None)
+    near_ops = {j for k in exclude for j in (k - 1, k, k + 1)}
     out = []
     for rb in ops:
         commit_t = rb["models"].get("target", {}).get("commit", {}).get("first") if rb["models"] else None
@@ -1162,9 +1209,17 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
             c["cost"] = cost["chunks"][i] if i < len(cost["chunks"]) and rb["chunk_rounds_match"] else None
         parts = [cost["snapshot"], cost["commit"]] + cost["chunks"]
         total = sum(p["max_excess_span_ms"] for p in parts if p and p["max_excess_span_ms"] is not None)
+        # the same ops net of the overlap shift: the snapshot's round, and the commit's through the last chunk's
+        blocks = [(k, k) for k in [rb["snapshot_round"]] if k is not None]
+        if rb["commit_round"] is not None:
+            blocks.append((rb["commit_round"], rb["chunk_rounds"][-1] if rb["chunk_rounds"] else rb["commit_round"]))
+        net = [rebalance_block_cost(rounds_lag, a, b, context, size_tol, near_ops) for a, b in blocks]
         forwards = rb["window"]["forward"]
         rb.update(snapshot_cost=cost["snapshot"], commit_cost=cost["commit"], chunk_costs=cost["chunks"],
-                  cost_ms=total)
+                  cost_ms=total, net_costs=net,
+                  net_cost_ms=(sum(q["max_excess_ms"] for q in net)
+                               if net and all(q and q["max_excess_ms"] is not None for q in net) else None),
+                  ops_after_prompt=sum(q["after_prompt"] for q in net if q))
         out.append(rb)
     for prev, rb in zip([None] + out[:-1], out):
         f0 = prev["window"]["forward"][0] if prev and prev["window"]["forward"] else None
@@ -1172,8 +1227,22 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
         rb["interval_forwards"] = f1 - f0 if f0 is not None and f1 is not None else f1
         rb["cost_share"] = (rb["cost_ms"] / (rb["interval_forwards"] * median_ms)
                             if rb["interval_forwards"] and median_ms else None)
+    nets = [rb["net_cost_ms"] for rb in out if rb["net_cost_ms"] is not None]
+    span_lo, span_hi = window if window is not None else (float("-inf"), float("inf"))
+    decode = [i for i, r in enumerate(rounds_lag) if span_lo <= r["ts"] < span_hi and r["ms"] is not None
+              and all(e["kind"] == "Decode" for e in r["lines"].values())]
+    dmed = statistics.median([rounds_lag[i]["ms"] for i in decode]) if decode else None
+    gaps = [i for i in decode if rounds_lag[i]["ms"] >= host_factor * dmed]
+    spans = [q["rounds"] for rb in out for q in rb["net_costs"] if q]
+    in_blocks = [i for i in gaps if any(lo <= i <= hi for lo, hi in spans)]
+    host_gaps = {"factor": host_factor, "decode_median_ms": dmed, "n": len(gaps),
+                 "s": sum(rounds_lag[i]["ms"] for i in gaps) / 1e3, "in_rebalance_blocks": len(in_blocks),
+                 "in_rebalance_blocks_s": sum(rounds_lag[i]["ms"] for i in in_blocks) / 1e3,
+                 "outside": [{"round": i, "ms": rounds_lag[i]["ms"]} for i in gaps if i not in in_blocks]}
     return {"slot_bytes": slot_bytes, "layers_per_chunk": layers_per_chunk, "rounds": len(rounds),
-            "median_round_ms": median_ms, "staging": staging, "rebalances": out}
+            "median_round_ms": median_ms, "staging": staging, "rebalances": out,
+            "cost_ms": sum(rb["cost_ms"] for rb in out), "net_cost_ms": sum(nets), "net_rebalances": len(nets),
+            "host_gaps": host_gaps}
 
 
 def _rb_fmt(x, fmt="%.3f"):
@@ -1184,7 +1253,7 @@ def rebalance_markdown(res):
     """rebalance_table as two markdown tables: one row per rebalance and model, one per chunk."""
     rows = ["| rebalance | model | forward | sampled | routes | observed min / mean | 1/min / 1/mean | moved slots "
             "(per rank) | moved GB | expected min / mean | 1/min / 1/mean | snapshot ms | commit ms | chunks ms | "
-            "cost ms | share |", "|" + "---|" * 16]
+            "cost ms | share | net cost ms | ops after a prompt round |", "|" + "---|" * 18]
     for rb in res["rebalances"]:
         for name, m in rb["models"].items():
             s, c = m["snapshot"], m["commit"]
@@ -1199,7 +1268,8 @@ def rebalance_markdown(res):
                 f"{_rb_fmt(c['busiest_over_mean_worst'], '%.4f')} / {_rb_fmt(c['busiest_over_mean_of_mean'], '%.4f')}",
                 _rb_fmt((rb["snapshot_cost"] or {}).get("max_excess_span_ms"), "%.1f"),
                 _rb_fmt((rb["commit_cost"] or {}).get("max_excess_span_ms"), "%.1f"), chunks or "-",
-                _rb_fmt(rb["cost_ms"], "%.1f"), _rb_fmt(rb["cost_share"], "%.5f")]) + " |")
+                _rb_fmt(rb["cost_ms"], "%.1f"), _rb_fmt(rb["cost_share"], "%.5f"),
+                _rb_fmt(rb.get("net_cost_ms"), "%.1f"), str(rb.get("ops_after_prompt", "-"))]) + " |")
     rows += ["", "| rebalance | chunk | layers with P2P lines | lines | in | out | same-GPU | free-riders | received GB | "
              "sent GB | local GB | round | round ms | excess ms per rank | max | span max |", "|" + "---|" * 16]
     for rb in res["rebalances"]:
@@ -1212,6 +1282,16 @@ def rebalance_markdown(res):
                 _rb_fmt(c["bytes_sent"] / 1e9), _rb_fmt(c["bytes_local"] / 1e9), str(cost.get("round", "-")),
                 _rb_fmt(cost.get("ms"), "%.1f"), per or "-", _rb_fmt(cost.get("max_excess_ms"), "%.1f"),
                 _rb_fmt(cost.get("max_excess_span_ms"), "%.1f")]) + " |")
+    if "net_cost_ms" in res:
+        rows += ["", f"Summed cost of {len(res['rebalances'])} rebalances: {_rb_fmt(res['cost_ms'], '%.1f')} ms "
+                     f"(round excess, rebalance_cost); {_rb_fmt(res['net_cost_ms'], '%.1f')} ms over the "
+                     f"{res['net_rebalances']} with every block's net cost (rebalance_block_cost)."]
+        g = res.get("host_gaps")
+        if g and g["decode_median_ms"] is not None:
+            rows += ["", f"Host gaps (decode-only rounds >= {g['factor']:g} x the {g['decode_median_ms']:.1f} ms median): "
+                         f"{g['n']} ({g['s']:.2f} s), {g['in_rebalance_blocks']} of them "
+                         f"({g['in_rebalance_blocks_s']:.2f} s) in the rebalances' blocks; outside: "
+                         + (", ".join(f"round {x['round']} {x['ms']:.1f} ms" for x in g["outside"]) or "none") + "."]
     logged = [(rb, name, m) for rb in res["rebalances"] for name, m in (rb.get("logged") or {}).items()]
     if logged:
         rows += ["", "| rebalance | model | chunk | layers | ranks | received | sent | same-GPU | free-riders | written GB "
@@ -1255,6 +1335,8 @@ def rebalance_main(argv):
     ap.add_argument("--size-tol", type=float, default=0.1,
                     help="a reference round's size within this share of the op round's (decode rows or #new-token)")
     ap.add_argument("--span", type=int, default=1, help="rounds on each side of an op's round its excess sums over")
+    ap.add_argument("--host-factor", type=float, default=2.0,
+                    help="a host gap: a decode-only round of this many times their median or more (itl-budget's)")
     ap.add_argument("--json", action="store_true", help="print the table as JSON")
     ap.add_argument("--out-json")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM",
@@ -1278,7 +1360,7 @@ def rebalance_main(argv):
         window = (start, end)
     with open(a.log, errors="replace") as fh:
         res = rebalance_table(fh, a.layers_per_chunk, a.slot_bytes, a.peer_tol_ms / 1e3, a.context_rounds,
-                              a.size_tol, a.span, window)
+                              a.size_tol, a.span, window, a.host_factor)
     if a.out_json:
         with open(a.out_json, "w") as fh:
             fh.write(json.dumps(res, indent=1) + "\n")
