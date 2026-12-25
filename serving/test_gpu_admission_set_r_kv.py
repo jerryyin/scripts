@@ -26,6 +26,7 @@ KV_TABLE = HERE / "config/kv-capacity/deepseek-v4.1-flash.json"
 LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-c1024-vllm-baseline-r32-minload-waves"
 CONFIG = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate14-c1024-vllm-baseline-rev23f152f6"
 RECIPE = "tokenspeed-dspark5-dp8ep8-petit.sh"
+REBUILT_OFFLINE = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-r32-offline-minload-rebuilt"
 A = "7db6426302b79e11c66f27cd84d51e25b498fa27"
 B = "f1061d251511db24f0069eaf6fe9d235020cbea2"
 HEAD = "4974ee1b15ac9b76570ff84eb9585061b71ad273"  # campaign dsv41-mi355-dep8-feature-ablation's TokenSpeed head
@@ -101,7 +102,11 @@ class SetRLayoutTest(unittest.TestCase):
         self.assertIsNone(self.g.kv_layout(self.table, RECIPE, CONFIG_ENV))
         for name in ("RECIPE_EP_REDUNDANT_EXPERTS", "RECIPE_SELECTED_WAVES", "RECIPE_SESSION_AFFINITY"):
             with self.subTest(without=name):
-                self.assertIsNone(self.g.kv_layout(self.table, RECIPE, {k: v for k, v in env.items() if k != name}))
+                found = self.g.kv_layout(self.table, RECIPE, {k: v for k, v in env.items() if k != name})
+                # without the selected waves it is campaign dsv41-mi355-dep8-rebuild-on-main's rebuilt configuration
+                # with the offline plan (test_gpu_admission_rebuild_kv.py), a layout with no measured value: such a
+                # start still reads no-expected-value
+                self.assertEqual(found, REBUILT_OFFLINE if name == "RECIPE_SELECTED_WAVES" else None)
         self.assertIsNone(self.g.kv_layout(self.table, RECIPE, {**env, "RECIPE_EP_REDUNDANT_EXPERTS": "16"}))
         # no configuration stem names it, so a run of the configuration without the overrides never reads it
         self.assertNotIn(CONFIG, self.table["layouts"])
