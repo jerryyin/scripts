@@ -1768,6 +1768,80 @@ def test_dsv41_index_defaults_reach_the_compile(tmp_path, monkeypatch, capsys):
                     ("dsv41_index_qpack", {"rows": 96})]
 
 
+FAKE_INDEXER = """\
+gluon_dsv41_index_topk_select_gfx950 = None
+_select_gather_gfx950 = None
+gluon_dsv41_index_topk_radix_gfx950 = None
+gluon_dsv41_index_topk_radix_lds_gfx950 = None
+{mode_line}
+
+def radix_select_kernel(queries, width, topk=512, candidates=False, {flag}):
+    if not {on}:
+        return None
+    chunks = -(-int(width) // 4096)
+    return "regs" if chunks <= 4 else "lds" if chunks <= 9 else None
+
+
+def _launch_radix_select(logits, candidates, live_widths, row_out, row_lens, topk, take, {flag}):
+    kind = radix_select_kernel(*logits.shape, topk, candidates is not None, {arg})
+    kernel = gluon_dsv41_index_topk_radix_lds_gfx950 if kind == "lds" else gluon_dsv41_index_topk_radix_gfx950
+    kernel[(logits.shape[0],)](logits)
+
+
+def launch_gluon_dsv41_index_topk_select_gfx950(logits, candidates, live_widths, topk, row_out, row_lens):
+    assert logits.is_cuda  # the tool's CPU tensors pass the device check
+    queries, width = logits.shape
+    if {launcher_radix}:
+        _launch_radix_select(logits, candidates, live_widths, row_out, row_lens, topk, topk{launcher_arg})
+        return
+    gluon_dsv41_index_topk_select_gfx950[(queries,)](logits)
+"""
+# the reworked indexer: the radix select by rule in the two-level consumer select only, forced by argument in tests
+FORCED_INDEXER = FAKE_INDEXER.format(mode_line="", flag="force=False", on="force", arg="force",
+                                     launcher_radix="False", launcher_arg="")
+# a937d3a1's: TOKENSPEED_DSV41_RADIX_SELECT read into _RADIX_MODE at import, "1" taking the radix select where it fits
+MODE_INDEXER = FAKE_INDEXER.format(mode_line='_RADIX_MODE = "0"', flag="mode=None", on='(mode or _RADIX_MODE) == "1"',
+                                   arg="mode", launcher_radix="radix_select_kernel(queries, width, topk)",
+                                   launcher_arg="")
+
+
+@pytest.mark.parametrize("tree", ["forced", "mode"])
+def test_dsv41_index_select_radix_path_on_a_forced_and_a_mode_tree(tmp_path, monkeypatch, tree):
+    """RADIX_FORCE_RULE: on a tree whose radix_select_kernel takes force (the reworked indexer, no _RADIX_MODE),
+    --index-path radix compiles _launch_radix_select(..., force=True) where the keys fit (registers to 16,384
+    columns, LDS to 36,864 here) and the launcher's two-pass select past that, two-pass and auto the launcher's select,
+    and no _RADIX_MODE is left on the module; on a tree with _RADIX_MODE (a937d3a1) the mode is set for the launch and
+    restored, as before."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "indexer.py").write_text(FORCED_INDEXER if tree == "forced" else MODE_INDEXER)
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096, num_warps=16))
+    mod = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.indexer")
+    for n in ("gluon_dsv41_index_topk_select_gfx950", "_select_gather_gfx950", "gluon_dsv41_index_topk_radix_gfx950",
+              "gluon_dsv41_index_topk_radix_lds_gfx950"):
+        setattr(mod, n, Kernel())
+    select, regs, lds = ("gluon_dsv41_index_topk_select_gfx950", "gluon_dsv41_index_topk_radix_gfx950",
+                         "gluon_dsv41_index_topk_radix_lds_gfx950")
+    for width, path, name in ((12288, "radix", regs), (36864, "radix", lds), (40960, "radix", select),
+                              (12288, "two-pass", select), (12288, "auto", select)):
+        _, info = pcc._compile_dsv41_index_select(rows=8, width=width, path=path)
+        assert (info["name"], info["grid"], info["path"]) == (name, "8", path), (width, path, info)
+        if tree == "forced":
+            assert not hasattr(mod, "_RADIX_MODE")
+        else:
+            assert mod._RADIX_MODE == "0"
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its indexer "
                     "select and query pack")
 @pytest.mark.parametrize(("argv", "kernels"), [
