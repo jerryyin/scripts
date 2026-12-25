@@ -111,6 +111,14 @@ CPU_TESTS_PYTHONPATH=$DEPS CPU_TESTS_CPP="$WS/build/cpp-head --gtest_filter=Long
 the file's directory, under the same `no-gpu-run` and stand-in, its output passed through and a last line
 `[SET] PATH ARG...: exit N`; a relative argument naming an existing path is made absolute first.
 
+`CPU_TESTS_MODULE="MODULE [ARG...]"` instead runs a package's command-line mode, `python3 -m MODULE ARG...`, once per
+switch set from `TREE` (the module found on the tree's Python directories, or `CPU_TESTS_PYTHONPATH`'s), under the same
+`no-gpu-run` and stand-in, its output passed through and a last line `[SET] -m MODULE ARG...: exit N`; a relative
+argument naming an existing path is made absolute first. E.g. a region table's boundary probes as JSON lines,
+`CPU_TESTS_MODULE="tokenspeed_kernel.regions tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions:DEP8_MXFP8_REGIONS --probes"`
+(a module run as a file cannot be: `tokenspeed_kernel/platform.py` shadows the standard `platform` module there;
+test `test_module_runs_python_m_per_set_from_the_tree`).
+
 `CPU_TESTS_ASM_DIR=DIR` (with any run) makes the platform plugin also write the AMDGCN of every
 `tokenspeed_triton.compile` call a test makes (a compile test's own builds, Triton cache hits included) to
 `DIR/<node id>.<n>.<kernel>.s` (the node id with every character outside `[A-Za-z0-9_.=-]` replaced by `_`,

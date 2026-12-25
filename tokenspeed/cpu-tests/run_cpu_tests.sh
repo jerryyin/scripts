@@ -34,6 +34,12 @@
 # in the same environment (no-gpu-run, the stand-in, the set's variables), its output passed through and a last
 # line "[SET] PATH ARG...: exit N": a test file's script modes, e.g. test_deepseek_v41_attn_compile.py
 # --mono-isa DIR. A relative ARG naming an existing path in the caller's directory is made absolute.
+# CPU_TESTS_MODULE="MODULE [ARG...]" (whitespace- or newline-separated, never globbed) instead runs
+# `python3 -m MODULE ARG...` once per switch set, from TREE, in the same environment (the module importable from
+# TREE's Python directories on PYTHONPATH, or CPU_TESTS_PYTHONPATH's), its output passed through and a last line
+# "[SET] -m MODULE ARG...: exit N": a package's command-line mode, e.g. tokenspeed_kernel.regions MODULE:TABLE
+# --probes (a region table's boundary probes as JSON lines). A relative ARG naming an existing path in the caller's
+# directory is made absolute.
 # CPU_TESTS_CARGO="ARG..." instead runs `cargo test ARG...` from TREE/tokenspeed-engine once per switch set, in the same
 # environment (no-gpu-run, the stand-in for the Python the engine's tests embed, the set's variables, CPU_TESTS_PYTHONPATH),
 # printing each test binary's Running and "test result" lines and its failing tests, then a last line
@@ -64,7 +70,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,63p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '2,69p' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -187,6 +193,24 @@ if [[ -n ${CPU_TESTS_SCRIPT:-} ]]; then
     # shellcheck disable=SC2086
     (cd "$(dirname "$TREE/$path")" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 "$TREE/$path" "${args[@]}") || rc=$?
     echo "[$sw] $path ${args[*]}: exit $rc"
+    (( rc )) && status=1
+  done
+  exit $status
+fi
+if [[ -n ${CPU_TESTS_MODULE:-} ]]; then
+  read -r -d '' -a words <<<"$CPU_TESTS_MODULE" || true  # every line's words, never globbed
+  (( ${#words[@]} )) || { echo "run_cpu_tests.sh: CPU_TESTS_MODULE names no module" >&2; exit 2; }
+  module=${words[0]}
+  args=()
+  for a in "${words[@]:1}"; do
+    if [[ $a != /* && -e $a ]]; then args+=("$(cd "$(dirname "$a")" && pwd)/$(basename "$a")"); else args+=("$a"); fi
+  done
+  for sw in "$@"; do
+    asm_dir "$sw"
+    rc=0
+    # shellcheck disable=SC2086
+    (cd "$TREE" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 -m "$module" "${args[@]}") || rc=$?
+    echo "[$sw] -m $module ${args[*]}: exit $rc"
     (( rc )) && status=1
   done
   exit $status
