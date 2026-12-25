@@ -106,6 +106,10 @@ owner of server start/stop and of the serving job. Its differences from that fil
   check's WildChat-1M traffic. An infx-agentic client's agentx_args (AGENTX_ARGS_RULE) are appended to InferenceX's
   `agentx profile` through a wrapper, InferenceX unchanged (the drift check's --prompt-corpus sonnet fallback), and
   recorded in run.json.
+- run --config --add-client FILE (ADD_CLIENT_RULE) adds FILE's client entries after the configuration's own, checked as
+  a configuration's clients are, so a serving configuration that has no such client (the C=1024 AgentX configuration
+  and the drift check's aiperf-dataset client) serves one without a second copy of the configuration; the emitted
+  record's added_clients names each FILE, its SHA-256 and its entries, and the job header's clients line says it.
 - run --client-max-seconds NAME=S (CLIENT_MAX_SECONDS_RULE) stops the measured client NAME, exactly its own process
   group, S seconds after it starts, and goes on to the next client: the client's record says stopped
   "client-max-seconds", run.json client_max_seconds lists it, and its point is labelled a cut screen ("cut", never
@@ -503,6 +507,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "refused); recorded in the job header and in run.json selected_clients",
     )
     config.add_argument(
+        "--add-client",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="FILE",
+        help="add the client entries of FILE (one JSON object or a list of them, written as a configuration's "
+        "clients) after the configuration's own clients, checked as those are (repeatable, in order; a name the "
+        "configuration or an earlier FILE has is refused; ADD_CLIENT_RULE): e.g. an aiperf-dataset client of a "
+        "dataset file beside a serving configuration that has none; recorded in the emitted record's added_clients "
+        "with each FILE's SHA-256 and in the job header's clients line",
+    )
+    config.add_argument(
         "--client-duration",
         action="append",
         default=[],
@@ -772,6 +788,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("--print-argv runs nothing: not with --emit-job or --execute")
         if args.model_path is None:
             parser.error("--print-argv needs --model-path (the recipe's MODEL_PATH is in its argv)")
+    if args.command == "run" and getattr(args, "add_client", None) and args.config is None:
+        parser.error("--add-client needs --config (it adds clients to a serving configuration's; ADD_CLIENT_RULE)")
     if args.command == "run" and args.config is None:
         missing = [name for name in START_REQUIRED + ("run_dir",) if getattr(args, name) is None]
         if missing:
@@ -3694,6 +3712,16 @@ AIPERF_DATASET_DEFAULT_ENV = {
         INFX_AGENTIC_DEFAULT_ENV["AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID"],
 }
 SMOKE_TIMEOUT_SECONDS = 120  # a smoke client's curl -m without its own timeout_seconds
+# run --config --add-client FILE (ADD_CLIENT_RULE): the drift check (dsv41-mi355-dep8-rebuild-on-main r2c-place-prep)
+# serves the C=1024 AgentX configuration with an aiperf-dataset client that configuration does not have.
+ADD_CLIENT_RULE = (
+    "run --config --add-client FILE: FILE holds one client entry (a JSON object) or a list of them, written as a "
+    "serving configuration's clients; they are added after the configuration's own clients (several FILEs in the "
+    "order given) and checked with them as load_serving_config checks a configuration's clients (kind, name, the "
+    "kind's fields; a name used twice is refused), before --client selects and --client-duration and the other "
+    "client options apply. The emitted record's added_clients lists each FILE's path, SHA-256 and entries; the "
+    "job header's clients line names them"
+)
 # Matrix prompt sources: run_evalscope_matrix.py's random-token prompts (the canonical workload of
 # SKILL.md) or a prepare_token_corpus.py bank (--token-corpus).
 PROMPT_SOURCES = {"random", "token-corpus"}
@@ -3858,6 +3886,13 @@ def load_serving_config(path: Path) -> dict:
             f"{path}: server.gpu_attribution placement needs every GPU of the host "
             f"(gpu_count {config['gpu_count']} of gpu_count_host {server['gpu_count_host']}); use drm-vram"
         )
+    check_config_clients(path, config)
+    return config
+
+
+def check_config_clients(path, config: dict) -> None:
+    """Refuse a malformed client entry of a serving configuration (ValueError naming ``path``): kind and name, a name
+    used twice, each kind's fields. load_serving_config's check, and run --config --add-client's (ADD_CLIENT_RULE)."""
     allowed = matrix_flags()
     names: set[str] = set()
     for client in config["clients"]:
@@ -3911,7 +3946,28 @@ def load_serving_config(path: Path) -> dict:
             )
         if client["kind"] in ("matrix", "gsm8k") and not client.get("measure", True):
             raise ValueError(f"{path}: {client['name']}: matrix and gsm8k clients are measured")
-    return config
+
+
+def add_config_clients(config: dict, files) -> tuple[dict, list[dict]]:
+    """run --config --add-client FILE... (ADD_CLIENT_RULE): the configuration with each FILE's client entries after its
+    own, checked by check_config_clients, and the added_clients record (path, sha256, clients) of each FILE."""
+    if not files:
+        return config, []
+    clients, added = list(config["clients"]), []
+    for file in files:
+        path = Path(os.path.abspath(file))
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"--add-client {file}: not a readable JSON file ({error})") from None
+        entries = [entries] if isinstance(entries, dict) else entries
+        if not (isinstance(entries, list) and entries and all(isinstance(e, dict) for e in entries)):
+            raise ValueError(f"--add-client {file}: one client entry (a JSON object) or a non-empty list of them")
+        clients += entries
+        added.append({"file": str(path), "sha256": sha256_file(path), "clients": entries})
+    merged = {**config, "clients": clients}
+    check_config_clients(f"--add-client {' '.join(str(f) for f in files)}", merged)
+    return merged, added
 
 
 def infx_agentic_problem(client: dict) -> str | None:
@@ -4722,6 +4778,7 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 f"--env-file {env_file} sets {sorted(set(assigned))}: give a recipe variant with --recipe-env "
                 "(or a configuration), so the recorded recipe_argv is the one the server runs"
             )
+    config, added_clients = add_config_clients(config, getattr(args, "add_client", None) or [])
     configured = [client["name"] for client in config["clients"]]
     durations = {}
     for item in getattr(args, "client_duration", None) or []:
@@ -5253,6 +5310,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         meta["caller_measure"] = {"tools": caller_tools, "results": caller_results}
     if durations:
         meta["client_duration_overrides"] = durations
+    if added_clients:
+        meta["added_clients"] = {"files": added_clients, "rule": ADD_CLIENT_RULE}
     if fast:
         meta["client_fast_warmup"] = {
             name: {**INFX_FAST_WARMUP, "measure": measure} for name, measure in fast.items()
@@ -5365,6 +5424,11 @@ def emit_job(args: argparse.Namespace) -> dict:
             (" ".join(meta["selected_clients"]) + " (selected with --client)")
             if meta["selected_clients"]
             else "all configured: " + " ".join(c["name"] for c in meta["clients"])
+        )
+        + "".join(
+            f"; {' '.join(c['name'] for c in spec['clients'])} added from {spec['file']} sha256 {spec['sha256']} "
+            "(--add-client)"
+            for spec in (meta.get("added_clients") or {}).get("files", [])
         )
         + "".join(
             f"; {name} AgentX profile {seconds} s (--client-duration)"
