@@ -3103,6 +3103,9 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
         assert sorted(cost["per_rank"]) == [0, 1] and all(abs(v["excess_ms"] - want) < 1e-3
                                                          for v in cost["per_rank"].values())
     assert abs(one["cost_ms"] - 57.0) < 1e-3 and abs(two["cost_ms"] - 50.0) < 1e-3
+    # net of the overlap shift: the fixture's ops sit between decode rounds, so the blocks keep the same excess
+    assert one["ops_after_prompt"] == 0 and len(one["net_costs"]) == 2
+    assert abs(res["cost_ms"] - 107.0) < 1e-3 and res["host_gaps"]["factor"] == 2.0
     assert one["interval_forwards"] == 1000 and two["interval_forwards"] == 1000
     assert abs(two["cost_share"] - 50.0 / (1000 * 50.0)) < 1e-7
     md = batch_log.rebalance_markdown(res)
@@ -3111,6 +3114,29 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     t2 = two["models"]["target"]["commit"]["first"]
     kept = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, window=(t2 - 1, t2 + 1)))
     assert [r["k"] for r in kept["rebalances"]] == [2]
+
+
+def test_rebalance_block_cost_nets_out_the_prompt_forward_an_op_waits_for() -> None:
+    """Decode rounds of 50 ms and a 32,768-token Mix round of 700 ms every 20th, timed at ROUND_LAG. An op of 30 ms
+    right after the Mix of round 100 blocks behind that forward: round 99 reads 730 ms and the Mix 50 ms. Weighed
+    round by round against its kind, the Mix's 650 ms land on the op; the block [99, 101] keeps only its 30 ms. A
+    50-ms op after a decode round costs its 50 ms either way."""
+    def line(kind):
+        return {"kind": kind, "running": 8, "new_seq": 1 if kind == "Mix" else 0, "new_token": 32768 if kind == "Mix" else 0}
+    rounds = []
+    for i in range(300):
+        kind = "Mix" if i % 20 == 0 else "Decode"
+        rounds.append({"ts": float(i), "lines": {0: line(kind), 1: line("Decode" if kind == "Decode" else "Mix")},
+                       "ms": 700.0 if kind == "Mix" else 50.0})
+    rounds[99]["ms"], rounds[100]["ms"] = 730.0, 50.0
+    rounds[150]["ms"] = 100.0
+    exclude = {98, 99, 100, 101, 149, 150, 151}
+    net = batch_log.rebalance_block_cost(rounds, 100, 100, exclude=exclude)
+    assert net["rounds"] == [99, 101] and net["after_prompt"] == 1 and abs(net["ms"] - 830.0) < 1e-9
+    assert all(abs(v["excess_ms"] - 30.0) < 1e-9 for v in net["per_rank"].values()) and net["max_excess_ms"] == 30.0
+    decode = batch_log.rebalance_block_cost(rounds, 150, 150, exclude=exclude)
+    assert decode["after_prompt"] == 0 and abs(decode["max_excess_ms"] - 50.0) < 1e-9
+    assert batch_log.rebalance_block_cost(rounds, 0, 0) is None  # no round before the block
 
 
 def test_rebalance_cost_lines_the_updater_writes_parse() -> None:
