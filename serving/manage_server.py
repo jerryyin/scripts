@@ -3697,7 +3697,10 @@ AGENTX_ARGS_OWNED = {"--url", "--model", "--tokenizer", "--concurrency", "--benc
 # scenario takes only the AgentX traces (aiperf/common/scenario/inferencex_agentx_mvp.py require_loader, refused
 # even with --unsafe-override), so the job runs `aiperf profile` (the same CLI without the agentx scenario) with
 # the agentx scenario's request settings written out (chat endpoint, streaming, random seed, server token counts,
-# no GPU telemetry, conversation-aware routing as InferenceX passes it), --custom-dataset-type T --input-file F,
+# no GPU telemetry; the session's X-Correlation-ID, AIPerf's default session header, carries the gateway's routing
+# key: `aiperf profile` has no --use-dynamo-conv-aware-routing / --dynamo-session-timeout-seconds, which InferenceX
+# passes only to `agentx profile` and only for dynamo-* frameworks, and refuses them ("Unknown option",
+# dsv41-mi355-dep8-rebuild-on-main r2c-place-a), --custom-dataset-type T --input-file F,
 # --warmup-request-count of warmup_requests_per_lane x concurrency, and infx-agentic's plumbing: the artifacts in
 # <out>/result/aiperf_artifacts, the recipe's metrics endpoint as --server-metrics, the acceptance the point achieved
 # (infx-acceptance, <name>.acceptance.json) and INFX_AGENTIC_DEFAULT_ENV's HTTP settings. The file's SHA-256
@@ -4067,9 +4070,7 @@ def aiperf_dataset_command(
              "--concurrency", str(concurrency), "--benchmark-duration", str(client["duration"]),
              "--custom-dataset-type", dataset["dataset_type"], "--input-file", dataset["input_file"],
              "--extra-inputs", *client.get("extra_inputs", "ignore_eos:true").split(),
-             "--random-seed", str(client.get("random_seed", 42)), "--use-server-token-count", "--no-gpu-telemetry",
-             "--use-dynamo-conv-aware-routing", "--dynamo-session-timeout-seconds",
-             INFX_AGENTIC_DEFAULT_ENV["AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS"]]
+             "--random-seed", str(client.get("random_seed", 42)), "--use-server-token-count", "--no-gpu-telemetry"]
     if lanes:
         words += ["--warmup-request-count", str(lanes * concurrency)]
     if metrics_url:
