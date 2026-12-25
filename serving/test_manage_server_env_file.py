@@ -53,7 +53,9 @@ class EnvFileEmissionTest(unittest.TestCase):
     def test_an_export_the_recipe_accepts_emits_the_job(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name).resolve()  # the job names resolved paths; TMPDIR may be a symlink
-            done = self.emit(tmp, "export TS_BIN=/x/ts\nexport TOKENSPEED_DSV41_FUSED_ATTN_ROPE=1\n")
+            # a switch no recipe variable owns (RECIPE_DSV41_REBUILT owns TOKENSPEED_DSV41_FUSED_ATTN_ROPE, this test's
+            # example before it, and refuses it from the caller's environment)
+            done = self.emit(tmp, "export TS_BIN=/x/ts\nexport TOKENSPEED_DSV41_MXFP8_PRESHUFFLE=1\n")
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn(str(tmp / "job.env"), (tmp / "job.sh").read_text())
 
