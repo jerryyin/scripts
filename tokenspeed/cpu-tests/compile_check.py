@@ -246,8 +246,13 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                widths (a full layer's call; --index-no-limits: none), --index-candidates: candidate
                                blocks (a consumer layer's call); --index-path auto (default: the tree's route), radix
                                (the one-read radix select, TOKENSPEED_DSV41_RADIX_SELECT=1) or two-pass (=0), where the
-                               tree has the radix select. Prints the kernel the launch compiles (a split call's chunk
-                               select), its grid and waves, the resources and its shared memory (metadata.shared).
+                               tree has the radix select; on a tree whose radix select serves only the two-level
+                               consumer select, by rule (radix_select_kernel takes force, no TOKENSPEED_DSV41_RADIX_SELECT:
+                               the reworked indexer), radix compiles _launch_radix_select(..., force=True) wherever the
+                               row's keys fit (else the launcher's two-pass select, as =1 did) and two-pass and auto the
+                               launcher's select (RADIX_FORCE_RULE). Prints the kernel the launch compiles (a split
+                               call's chunk select), its grid and waves, the resources and its shared memory
+                               (metadata.shared).
                                A launcher that sizes its split by the device's CUs (main's select_parts_gfx950,
                                _cu_count) gets MI355X's 256 (CU_COUNT) without a device
   dsv41_index_qpack            not MoE: the gfx950 indexer's query pack as an index call meets it: the folded RoPE and
@@ -1521,6 +1526,12 @@ def dense_prefill_kernels():
 
 
 INDEX_SELECT_PATHS = ("auto", "radix", "two-pass")
+RADIX_FORCE_RULE = ("--index-path on a tree whose radix_select_kernel takes force (the radix select serves only the "
+                    "two-level consumer select, by rule; no _RADIX_MODE): radix compiles "
+                    "_launch_radix_select(logits, candidates, limits, rows, lengths, topk, topk, force=True) where "
+                    "radix_select_kernel(rows, width, topk, candidates, force=True) names a kernel, else the launcher's "
+                    "select; two-pass and auto compile launch_gluon_dsv41_index_topk_select_gfx950. A tree with "
+                    "_RADIX_MODE sets it for the launch (radix '1', two-pass '0', auto its own value) and restores it")
 # MI355X's compute units: what a launcher that sizes its grid by the device's CUs reads (main's _cu_count).
 CU_COUNT = 256
 
@@ -1532,8 +1543,9 @@ def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int 
     int32 rows [rows, topk] and lengths, with ``candidates`` int32 candidate blocks [rows, width / 8] (a consumer
     layer's call), with ``limits`` int32 live widths [rows] (a full layer's call). ``path``: the tree's own route
     ("auto"), or the register-resident radix select ("radix", TOKENSPEED_DSV41_RADIX_SELECT=1) or the two-pass
-    select ("two-pass", =0) where the tree has the radix select. Reports the one kernel the launch compiles (a
-    split call's chunk select, the first one launched, for rows past 64K columns)."""
+    select ("two-pass", =0) where the tree has the radix select; on a tree whose radix select takes ``force``
+    instead of a mode (RADIX_FORCE_RULE) "radix" launches it forced where the keys fit. Reports the one kernel the
+    launch compiles (a split call's chunk select, the first one launched, for rows past 64K columns)."""
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.attention.dsv41 import indexer as mod
     has_radix = hasattr(mod, "gluon_dsv41_index_topk_radix_gfx950")
@@ -1572,20 +1584,26 @@ def _compile_dsv41_index_select(rows: int = 8192, width: int = 12288, topk: int 
     # main's launcher sizes a split select by the device's CUs (select_parts_gfx950 -> _cu_count): MI355X's.
     if hasattr(mod, "_cu_count"):
         saved["_cu_count"] = mod._cu_count
+    # RADIX_FORCE_RULE: a radix select forced by argument (no _RADIX_MODE to set) or chosen by the module's mode
+    forced = has_radix and "force" in inspect.signature(mod.radix_select_kernel).parameters
+    by_mode = has_radix and not forced
     mode = getattr(mod, "_RADIX_MODE", None)
     for n in names:
         setattr(mod, n, _Warmup(saved[n], n))
     if "_cu_count" in saved:
         mod._cu_count = lambda device: CU_COUNT
-    if has_radix:
+    if by_mode:
         mod._RADIX_MODE = {"auto": mode, "radix": "1", "two-pass": "0"}[path]
     t0 = time.time()
     try:
-        mod.launch_gluon_dsv41_index_topk_select_gfx950(logits, blocks, live, topk, out, lens)
+        if forced and path == "radix" and mod.radix_select_kernel(rows, width, topk, candidates, force=True):
+            mod._launch_radix_select(logits, blocks, live, out, lens, topk, topk, force=True)
+        else:
+            mod.launch_gluon_dsv41_index_topk_select_gfx950(logits, blocks, live, topk, out, lens)
     finally:
         for n, k in saved.items():
             setattr(mod, n, k)
-        if has_radix:
+        if by_mode:
             mod._RADIX_MODE = mode
     name, (k_, grid) = next(iter(compiled.items()))
     asm = k_.asm["amdgcn"]

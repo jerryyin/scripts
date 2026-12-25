@@ -313,7 +313,12 @@ Also not MoE, `dsv41_index_select` is the gfx950 DeepSeek V4.1 indexer's row sel
 (default 12288) for `--index-topk K` picks (default 512), with live widths (a full layer's call; `--index-no-limits`:
 none) and with `--index-candidates` candidate blocks (a consumer's call); `--index-path radix` or `two-pass` forces the
 one-read radix select (`TOKENSPEED_DSV41_RADIX_SELECT=1`) or the two-pass select (`=0`) on a tree with the radix
-select (a tree without it is refused), `auto` (default) takes the tree's route. It prints the kernel the launch
+select (a tree without it is refused), `auto` (default) takes the tree's route. On a tree whose radix select serves
+only the two-level consumer select, by rule (`radix_select_kernel` takes `force`; no `TOKENSPEED_DSV41_RADIX_SELECT`,
+no `_RADIX_MODE`: the reworked indexer), `radix` compiles `_launch_radix_select(..., force=True)` wherever the row's
+keys fit (else the launcher's two-pass select, as `=1` did) and `two-pass` and `auto` the launcher's select, and no
+attribute is left on the module (`RADIX_FORCE_RULE`, test
+`test_dsv41_index_select_radix_path_on_a_forced_and_a_mode_tree`). It prints the kernel the launch
 compiles (`name=`: `gluon_dsv41_index_topk_select_gfx950`, `gluon_dsv41_index_topk_radix_gfx950` or
 `gluon_dsv41_index_topk_radix_lds_gfx950`), its grid and waves, `mxfp8_large`'s resource fields and `shared_bytes`
 (the kernel's LDS, `metadata.shared`: Gluon allocates it dynamically, so the AMDHSA field reads 0).
