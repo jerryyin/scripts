@@ -491,7 +491,16 @@
 #                          flag. Named eplb_route_hash=on after the other RECIPE_EPLB_* items; off adds nothing. Off
 #                          refuses TOKENSPEED_PETIT_EPLB_ROUTE_HASH in the caller's environment (set
 #                          RECIPE_EPLB_ROUTE_HASH=on instead, or unset it), so the record names every rank's replica
-#                          choice
+#                          choice. Which TokenSpeed commits read TOKENSPEED_PETIT_EPLB_ROUTE_HASH: the
+#                          dsv41-mi355-dep8-rebuild-on-main branch from 21d9403979d30da448d5f9febd69e0c8e6ff8a42 through
+#                          bea2a7bf2dce0bf3fc81256ca67d3de0370b1049 (a937d3a1d2cf632283240fd1bf2567a9f81573a4, the
+#                          branch before the dispatch rework, among them), and no other: the rework's
+#                          29e021475bfcea59750883656b0b6b42ba65b828 "dsv41 Petit EPLB: the per-route hash is Gluon
+#                          Petit's only replica choice under --enable-eplb" makes the per-route hash the only choice
+#                          under --enable-eplb and drops the switch, so from it on the variable exports a name nothing
+#                          reads (on and off serve the same replica choice there: leave it unset); main never read it.
+#                          Kept for the commits that read it: every emission made with it re-emits unchanged at its
+#                          pinned toolkit commit
 #   RECIPE_EPLB_MIN_BALANCE_GAIN default | G -> --eplb-min-balance-gain G after the draft's flag
 #                          (--no-eplb-balance-draft or --eplb-balance-draft): a layer takes its replanned row only when
 #                          that lowers its expected busiest/mean rank load on the sampled window (the planner's
@@ -553,7 +562,17 @@
 #                          most 256 SWA and 1024 global slots a row; other shapes keep the four-wave kernel); read
 #                          once at import (TokenSpeed tokenspeed-kernel-amd ops/gfx950/attention/dsv41/selected.py
 #                          and selected_waves.py, "feat(dsv41): opt-in eight-wave gfx950 selected attention with a
-#                          DMA ring"). Named selected_waves=on, after the host variants
+#                          DMA ring"). Named selected_waves=on, after the host variants. Which TokenSpeed commits read
+#                          TOKENSPEED_DSV41_SELECTED_WAVES: the throughput and C=1024 campaigns' branches from that
+#                          commit on (users/jerryyin/dsv41-dep8-top3, users/jerryyin/dsv41-dep8-token-time) and the
+#                          dsv41-mi355-dep8-rebuild-on-main branch from 130429571e63a6ecde622eee2133247381062f18
+#                          "perf(dsv41): the eight-wave gfx950 selected attention, BF16 and FP8 modes, behind switches"
+#                          through 9ae0f942cea72d697c749af3ae0aa3006ed5413b (a937d3a1 among them); not main, and not
+#                          the dispatch rework from 58b0f3e37f03f7a005c3898886ee915441b76050 "dsv41 attention: fold FP8
+#                          attention's sub-switches, drop the losing modes", where the E4M3 rows alone choose the
+#                          eight-wave FP8 kernel (FP8_ATTENTION_REGIONS, forced by TOKENSPEED_DSV41_KV_E4M3 through
+#                          RECIPE_KV_E4M3) and the variable exports a name nothing reads. Kept for the commits that
+#                          read it
 #   Indexer balance variants (toolkit port only; server-environment variants like the selected-attention one, on
 #   every layout: no flag changes, --print-argv reports them under "env", and off unsets them, so the server never
 #   inherits them from the caller; on a TokenSpeed without the switches the variables are ignored):
@@ -599,7 +618,13 @@
 #                          (serving/config/kv-capacity) keys on recipe_env. off with TOKENSPEED_DSV41_KV_E4M3 in the
 #                          caller's environment is refused (set RECIPE_KV_E4M3=on or v41 instead), so a job's own
 #                          environment cannot change the pool behind a recipe_env that does not say so. Named
-#                          kv_e4m3=on or kv_e4m3=v41, after the indexer balance variants
+#                          kv_e4m3=on or kv_e4m3=v41, after the indexer balance variants. From the dispatch rework's
+#                          9ae0f942cea72d697c749af3ae0aa3006ed5413b "dsv41 attention: FP8 attention region table and its
+#                          forcing switch" on, TOKENSPEED_DSV41_KV_E4M3 is FP8 attention's forcing switch, not only the
+#                          row format: on (=1) forces the E4M3 rows, the FP8 prefill workspace and the eight-wave FP8
+#                          decode on every layout (a server off gfx950 or with KV parallelism refuses to start), v41
+#                          (=0) forces main's V4.1 rows and BF16 attention everywhere, and off serves the region's
+#                          default (the E4M3 rows and FP8 attention at DP8/EP8, above) with nothing set
 #   Device-memory variants (toolkit port only; on every layout; named last, in this order):
 #   RECIPE_GPU_MEMORY_UTILIZATION default | F -> --gpu-memory-utilization F in place of the baseline's 0.9: the
 #                          fraction of each GPU's memory the server may take, model weights and KV pool included,
@@ -703,7 +728,14 @@
 #                          right after engram_host_table=off in variant and variant_id; off adds nothing. Off refuses
 #                          TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS in the caller's environment (set
 #                          RECIPE_ENGRAM_IRIS_SHARDS=on instead, or unset it), so the record names every rank's
-#                          Engram storage. A TokenSpeed without the switch (main) ignores the variable
+#                          Engram storage. A TokenSpeed without the switch (main) ignores the variable. From the
+#                          dispatch rework's 4b727c520b5d198ec04cac4b50e287b5bfe58a3e "dsv41 Engram: ENGRAM_REGIONS, the
+#                          Iris row shards by default in their region" on, the shards are the default in their region
+#                          (gfx950, DeepSeek V4.1, attention DP 8 at 64 heads a rank) with nothing set, and
+#                          TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS is that pull request's forcing switch ("1" the shards
+#                          wherever they can run, refused at build elsewhere; "0" main's layout everywhere): on still
+#                          exports "1", and off then serves the region's default, so a DEP8 start there needs only
+#                          RECIPE_ENGRAM_HOST_TABLE=off
 #   RECIPE_PRINT_ARGV=1 or first argument --print-argv: print one JSON line
 #     {"schema_version":1,"layout":...,"variant":{...},"variant_id":...,"argv":[...],...}
 #     on stdout and exit 0 without starting anything.
