@@ -968,10 +968,20 @@ class BigChunkEngine(FakeEngine):
     CHUNK = 400
 
 
+# a pairing tolerance below the fake's shortest round (its 4 ms sleep), above its zero spread within a round
+FAKE_PEER_TOL_MS = "2"
+
+
 def drive_gated(tmp_path, name, extra, establish_timeout="30"):
     """drive on a two-rank fake under gate 8 (one round in 9 admits prompts), a 400-token chunk: one mixed kind whose
     prompt target (80 tokens a rank beside 3 decode rows) is a fifth of its round's room, as main's
-    mix-d20-39-c64k-128k is a third of its; its stream requests compute about 36 tokens each (a 40-token suffix)."""
+    mix-d20-39-c64k-128k is a third of its; its stream requests compute about 36 tokens each (a 40-token suffix).
+    --peer-tol-ms FAKE_PEER_TOL_MS: the fake writes a round's lines with one timestamp and its rounds 4-12 ms apart,
+    under the default 20 ms pairing tolerance, so a rank's lone line followed within 20 ms by both ranks' round (rank
+    1 finishing the fill a round after rank 0, an order host load decides) paired every later round one round out of
+    phase until a 20 ms gap (batch_log.prefill_round_clusters over the whole log): measure's kind window then matched
+    no round (line-Decode, peers-not-lockstep) while drive's live view, paired from the window's start, held it
+    (r3-tk-flaky: 2 of 4 loaded runs, assert 0 >= 5)."""
     spec = json.loads(SPEC.read_text())
     spec["layout"] = {"dp": 2, "ep": 2, "gpus": 2}
     spec["chunk_tokens"] = 400
@@ -993,7 +1003,7 @@ def drive_gated(tmp_path, name, extra, establish_timeout="30"):
                               "--tokenizer", str(word_tokenizer(tmp_path / "tokenizer.json")),
                               "--corpus", str(corpus), "--min-rounds", "15", "--min-hold-seconds", "1",
                               "--max-hold-seconds", "6", "--establish-timeout", establish_timeout,
-                              "--ramp-timeout", "30", *extra])
+                              "--ramp-timeout", "30", "--peer-tol-ms", FAKE_PEER_TOL_MS, *extra])
     finally:
         engine.stop.set()
         srv.shutdown()
