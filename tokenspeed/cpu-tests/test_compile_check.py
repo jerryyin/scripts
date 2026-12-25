@@ -416,6 +416,58 @@ def test_dsv41_selected_kv_e4m3_and_the_row_loop(tmp_path, monkeypatch):
         pcc._compile_dsv41_selected(rows=6, heads=64, kv_e4m3=True)
 
 
+def test_dsv41_selected_waves_on_a_tree_that_chooses_by_the_rows(tmp_path, monkeypatch):
+    """A launcher without the waves keyword (the reworked FP8 attention: the E4M3 rows choose the eight-wave kernel)
+    gets no waves keyword with --kv-e4m3, so --kv-e4m3 --waves --query-rope compiles the served decode there, and
+    --waves without --kv-e4m3 is refused."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/attention/dsv41"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "selected.py").write_text(FAKE_SELECTED_BY_ROWS)
+    (pkg / "selected_waves.py").write_text("")
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096))
+    sel = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.attention.dsv41.selected")
+    for n in ("waves_", ""):
+        setattr(sel, f"gluon_dsv41_selected_attention_{n}gfx950", Kernel())
+    _, info = pcc._compile_dsv41_selected(rows=426, heads=64, waves=True, query_rope=True, kv_e4m3=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and info["kv"] == "e4m3"
+    assert sel.seen_keywords[-1] == ["query_cos_sin", "rope_cos_sin", "rope_positions"]
+    _, info = pcc._compile_dsv41_selected(rows=426, heads=64)
+    assert info["name"] == "gluon_dsv41_selected_attention_gfx950"
+    with pytest.raises(SystemExit, match="--waves needs --kv-e4m3"):
+        pcc._compile_dsv41_selected(rows=426, heads=64, waves=True)
+
+
+FAKE_SELECTED_BY_ROWS = """\
+_E4M3_ROW_BYTES = 512
+gluon_dsv41_selected_attention_waves_gfx950 = None
+gluon_dsv41_selected_attention_gfx950 = None
+seen_keywords = []
+
+
+def launch_gluon_dsv41_selected_attention_gfx950(q, swa, swa_slots, swa_lens, glob, global_slots, global_lens,
+                                                 attn_sink, softmax_scale, out, query_chunk_size, schedule,
+                                                 prefill_kv, prefill_indices, rope_positions=None,
+                                                 rope_cos_sin=None, query_cos_sin=None, out_scales=None):
+    assert q.is_cuda  # the tool's CPU tensors pass the device check
+    seen_keywords.append(sorted(k for k, v in (("rope_positions", rope_positions), ("rope_cos_sin", rope_cos_sin),
+                                               ("query_cos_sin", query_cos_sin)) if v is not None))
+    if swa.shape[2] == _E4M3_ROW_BYTES:  # E4M3 rows: the eight-wave FP8 kernel
+        gluon_dsv41_selected_attention_waves_gfx950[(q.shape[0],)](q)
+    else:
+        gluon_dsv41_selected_attention_gfx950[(q.shape[0], 1)](q)
+"""
+
+
 FAKE_LAUNCHER = """\
 from tokenspeed_kernel_amd.ops.gfx950.attention.{pkg}.{sparse} import sparse_launch
 
