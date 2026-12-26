@@ -1314,6 +1314,36 @@ def test_step_kinds_shapes_weight_each_rank_by_its_round_time() -> None:
     assert "| decode | rows (decode requests) a rank |" in md and "mixed rows x context, largest cells:" in md
 
 
+def test_step_kinds_shapes_row_edges_band_the_timed_rows() -> None:
+    """--step-kinds-shapes-row-edges: the rows and graph rows histograms take the given edges (a band a timed GEMM M),
+    their shares still sum to 1, the quantiles do not move, and a bad edge list is a usage error."""
+    e2e = load("e2e_decompose.py")
+    import batch_log
+    events = batch_log.parse_lines(open(STEP_KINDS_FX / "dp8-c1024-cut.log"))
+    win = (batch_log.parse_ts("2026-12-05T13:14:58.121558Z")[0], batch_log.parse_ts("2026-12-05T13:14:59.216172Z")[0])
+    base = e2e.step_kinds(events, win, shapes=True)["shapes"]
+    sh = e2e.step_kinds(events, win, shapes=True, shape_row_edges=(30, 38))["shapes"]
+    for c in ("decode", "mixed"):
+        for k in ("rows_hist", "graph_rows_hist"):
+            assert list(sh[c][k]) == ["[0,30)", "[30,38)", "[38,inf)"]
+            assert abs(sum(sh[c][k].values()) - 1) < 1e-9
+        assert sh[c]["graph_rows"] == base[c]["graph_rows"] and sh[c]["rows"] == base[c]["rows"]
+        # one count a round (not a rank-round), unweighted by its ms
+        assert sh[c]["rounds"] == sh[c]["rank_rounds"] // 2 and abs(sum(sh[c]["graph_rows_rounds_hist"].values()) - 1) < 1e-9
+    assert "decode graph_rows_rounds_hist (round share):" in e2e.step_shapes_markdown("cut", sh, 6)
+    # the mixed rounds' busiest rank holds 37-39 requests: every graph-rows share lies at or above 30
+    assert sh["mixed"]["graph_rows_hist"]["[0,30)"] == 0
+    for bad in ("38,30", "0,5", "5,x"):
+        r = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--step-kinds-shapes",
+                            "--step-kinds-shapes-row-edges", bad, "--log", "absent.log", "--window", "1,2",
+                            "--decode-log-interval", "1"], capture_output=True, text=True)
+        assert r.returncode == 2 and "--step-kinds-shapes-row-edges" in r.stderr, (bad, r.stderr[-300:])
+    r = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--step-kinds-shapes-row-edges",
+                        "30,38", "--log", "absent.log", "--window", "1,2", "--decode-log-interval", "1"],
+                       capture_output=True, text=True)
+    assert r.returncode == 2 and "needs --step-kinds-shapes" in r.stderr
+
+
 def test_step_kinds_lag0_is_step_table_convention_and_stall() -> None:
     e2e = load("e2e_decompose.py")
     import batch_log
