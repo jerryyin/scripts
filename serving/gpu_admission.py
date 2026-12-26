@@ -2027,9 +2027,13 @@ CAPACITY_TOTAL_RULE = (
 
 VLLM_CAPACITY_RULE = (
     "vLLM (toolkit port addition): a log without TokenSpeed's Cache profile lines takes each engine core's "
-    "'GPU KV cache size: N tokens' line as a rank's token capacity and each worker's 'Available KV cache memory: "
-    "X GiB' line as a rank's KV pool (vllm_kv_cache_tokens, vllm_available_kv_gib; DeepSeek V4.1 Flash DEP8 logs "
-    "the memory line on DP rank 0 only); the keys are absent when the log has no such line"
+    "'GPU KV cache size: N tokens' line as a rank's token capacity, and as a rank's KV pool each worker's last "
+    "'Extended KV cache to N blocks (X GiB).' line (vllm_extended_kv, one entry a worker: the extensible KV cache's "
+    "committed size after warm-up and graph capture, vLLM extensible_kv_cache.py extend_kv_cache; DeepSeek V4.1 "
+    "Flash DEP8 logs it on all 8 workers), or, in a log without such a line, each worker's 'Available KV cache "
+    "memory: X GiB' line (vllm_available_kv_gib, logged before warm-up; that DEP8 log has it on DP rank 0 only); "
+    "the keys are absent when the log has no such line, and vllm_extended_kv is [] in a vLLM log without extension "
+    "lines"
 )
 
 
@@ -2057,10 +2061,12 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
     end = re.compile(r"Load weight end\..*avail mem=([0-9.]+) GB")
     vllm_tokens = re.compile(r"(?:\((\S+) pid=\d+\).*)?GPU KV cache size: ([0-9,]+) tokens")
     vllm_memory = re.compile(r"(?:\((\S+) pid=\d+\).*)?Available KV cache memory: ([0-9.]+) GiB")
+    vllm_extended = re.compile(r"(?:\((\S+) pid=\d+\).*)?Extended KV cache to (\d+) blocks \(([0-9.]+) GiB\)")
     atom_budget = re.compile(r"Memory budget: .*\bblock_bytes=(\d+), num_kvcache_blocks=(\d+)")
     atom_blocks = re.compile(r"Concurrent capacity vs context length \(.*\bblock_size=(\d+),.*\bpool_blocks=(\d+)\)")
     tokens: list[dict] = []
     memory: list[dict] = []
+    extended: dict = {}  # VLLM_CAPACITY_RULE: each worker's last 'Extended KV cache' line, by first appearance
     atom_pools: list[dict] = []
     atom_block_size: dict[int, int] = {}
     out: dict = {
@@ -2097,6 +2103,11 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
                 tokens.append({"tokens": int(m[2].replace(",", "")), "rank": m[1], "log": log.name})
             elif m := vllm_memory.search(line):
                 memory.append({"gib": float(m[2]), "rank": m[1], "log": log.name})
+            elif m := vllm_extended.search(line):
+                key = (m[1], log.name) if m[1] is None else m[1]
+                lines = extended.get(key, {}).get("lines", 0) + 1
+                extended[key] = {"gib": float(m[3]), "blocks": int(m[2]), "rank": m[1], "log": log.name,
+                                 "lines": lines}
             elif m := atom_budget.search(line):
                 atom_pools.append({"blocks": int(m[2]), "block_bytes": int(m[1]), "log": log.name})
             elif m := atom_blocks.search(line):
@@ -2106,11 +2117,13 @@ def server_capacity(logs: Iterable[Path], attention_dp: int = 1) -> dict:
     out["kv_pool_gib_per_rank"] = [
         round(p["parents"] * p["parent_bytes"] / 2**30, 3) for p in out["cache_profiles"]
     ]
-    if not out["cache_profiles"] and (tokens or memory):  # vLLM (VLLM_CAPACITY_RULE)
+    if not out["cache_profiles"] and (tokens or memory or extended):  # vLLM (VLLM_CAPACITY_RULE)
         per_rank = [entry["tokens"] for entry in tokens]
         out["token_capacity_per_rank"] = per_rank
-        out["kv_pool_gib_per_rank"] = [entry["gib"] for entry in memory]
+        pools = list(extended.values()) or memory
+        out["kv_pool_gib_per_rank"] = [entry["gib"] for entry in pools]
         out["vllm_kv_cache_tokens"], out["vllm_available_kv_gib"] = tokens, memory
+        out["vllm_extended_kv"] = list(extended.values())
         out["vllm_capacity_rule"] = VLLM_CAPACITY_RULE
     elif not out["cache_profiles"] and atom_pools:  # ATOM (ATOM_CAPACITY_RULE)
         for pool in atom_pools:
@@ -3340,7 +3353,8 @@ KV_CAPACITY_RULE = (
     "git ancestry). A layout or start method without a measured value, or a commit outside every measured range, "
     "gives no-expected-value: the point does not count until a value is measured (never pass by default). "
     "A reference engine's entry (toolkit port addition) names its engine and image instead of a TokenSpeed commit "
-    "range and applies at any TokenSpeed commit; for vLLM the pool is its 'Available KV cache memory' (GiB)."
+    "range and applies at any TokenSpeed commit; for vLLM the pool is its workers' last 'Extended KV cache' size, or "
+    "without such lines its 'Available KV cache memory' (GiB; VLLM_CAPACITY_RULE)."
 )
 
 KV_SERVED_ENV_RULE = (
@@ -3355,9 +3369,12 @@ KV_SERVED_ENV_RULE = (
 
 
 def kv_pool_gib(capacity: dict) -> float | None:
-    """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its
-    'Available KV cache memory' lines, VLLM_CAPACITY_RULE; for ATOM, its Memory budget lines, ATOM_CAPACITY_RULE)."""
+    """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its workers'
+    last 'Extended KV cache' lines, else its 'Available KV cache memory' lines, VLLM_CAPACITY_RULE; for ATOM, its
+    Memory budget lines, ATOM_CAPACITY_RULE)."""
     pools = [p["parents"] * p["parent_bytes"] for p in capacity.get("cache_profiles") or []]
+    if not pools and capacity.get("vllm_extended_kv"):  # the extensible KV cache's committed size
+        return round(min(float(entry["gib"]) for entry in capacity["vllm_extended_kv"]), 3)
     if not pools and capacity.get("vllm_available_kv_gib"):
         return round(min(float(entry["gib"]) for entry in capacity["vllm_available_kv_gib"]), 3)
     if not pools and capacity.get("atom_kv_pools"):  # ATOM_CAPACITY_RULE
@@ -3898,11 +3915,14 @@ def recheck_kv(point: Path, stored: dict | None, table: dict, table_path: Path |
     capacity = json.loads(cap_path.read_text(encoding="utf-8")) if cap_path.is_file() else None
     capacity_from = "server-capacity.json"
     logs = [Path(point) / name for name in ("server.stdout.log", "server.stderr.log")]
-    if kv_pool_gib(capacity or {}) is None and any(log.is_file() for log in logs):
-        # a point kept before its engine's lines were parsed (VLLM_CAPACITY_RULE, ATOM_CAPACITY_RULE): its kept
-        # server logs, re-parsed
+    before_extended = "vllm_available_kv_gib" in (capacity or {}) and "vllm_extended_kv" not in (capacity or {})
+    if (kv_pool_gib(capacity or {}) is None or before_extended) and any(log.is_file() for log in logs):
+        # a point kept before its engine's lines were parsed (VLLM_CAPACITY_RULE, ATOM_CAPACITY_RULE), or a vLLM
+        # point kept before the 'Extended KV cache' lines were read: its kept server logs, re-parsed
         capacity = server_capacity(logs, int((capacity or {}).get("attention_dp") or 1))
-        capacity_from = "the point's server logs, re-parsed (server-capacity.json names no KV pool)"
+        capacity_from = ("the point's server logs, re-parsed (server-capacity.json predates VLLM_CAPACITY_RULE's "
+                         "'Extended KV cache' lines)" if before_extended else
+                         "the point's server logs, re-parsed (server-capacity.json names no KV pool)")
     found, found_in = _point_layout_warned(point, True, emit)
     layout = found or stored.get("layout")
     layout_from = f"emitted job's config stem ({found_in})" if found else "stored check"
