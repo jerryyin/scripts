@@ -41,15 +41,16 @@ table's KV cache GB and the load-time free memory (server_capacity(); exit 4 bel
 
   gpu_admission.py point --load-window DIR [--measure NAME=DIR ...] --capacity server-capacity.json
       --kv-table config/kv-capacity/<model>.json --layout KEY --start-method unguarded|guarded
-      --tokenspeed-commit SHA [--tokenspeed-source CHECKOUT] [--served-env NAME=VALUE ...] [--out F]
+      --tokenspeed-commit SHA [--tokenspeed-source CHECKOUT] [--served-env NAME=VALUE ...] [--engine E] [--out F]
 
 judges one server load by LOAD_WINDOW_RULE (point_verdict(); exit 0 the point counts, 3 not): a load
 window whose only violations are sampler gaps, with no foreign process, is tolerable
 (load_window_judgement()), and its point counts when no foreign process appears in the load window or
 any measurement window, the KV pool matches the expected value for the layout, start method and
 TokenSpeed commit (kv_expected(), kv_capacity_check(), KV_CAPACITY_RULE; an entry with served_env also for
-the served environment, KV_SERVED_ENV_RULE) and every measurement window is admissible; the tolerated gaps
-are listed. A measurement window whose only violations are sampler gaps is admissible when they pass
+the served environment, KV_SERVED_ENV_RULE; a reference engine's server without an expected pool in the table
+is not-applicable, KV_REFERENCE_RULE: --engine ENGINE) and every measurement window is admissible; the tolerated
+gaps are listed. A measurement window whose only violations are sampler gaps is admissible when they pass
 SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window rule reads); its verdict
 lists every gap and each condition's outcome (gap_rule).
 
@@ -58,7 +59,8 @@ lists every gap and each condition's outcome (gap_rule).
 re-judges a kept point (keep_point.sh layout) without writing anything: each measure/NAME/admission window
 from its window.json and samples (samples.jsonl or .gz; else its stored verdict.json, where the conditions that
 need samples fail as unchecked) by window_verdict and SAMPLER_GAP_RULE, then the point by point_verdict with
-the stored load-window verdict and kv-capacity-check.json; prints JSON; exit 0 every point admissible, 3 not.
+the stored load-window verdict and kv-capacity-check.json (a reference engine's point, by its emit record's engine,
+read by KV_REFERENCE_RULE); prints JSON; exit 0 every point admissible, 3 not.
 --attribution MODE re-derives every window, the load window too, from its samples under MODE instead of the
 recorded one (toolkit port addition).
 
@@ -3368,6 +3370,31 @@ KV_SERVED_ENV_RULE = (
 )
 
 
+KV_REFERENCE_RULE = (
+    "A server of a reference engine (its recipe record's engine is not tokenspeed: vLLM, ATOM, SGLang) whose start "
+    "has no expected KV pool in the table read (its layout None or not in the table, no measured value for its start "
+    "method) has no TokenSpeed layout to check: its KV condition is not-applicable, which holds (ok), with the reason "
+    "recorded (toolkit port addition, dsv41-mi355-dep8-catch-up-vllm r2-tk-fix: every traced vLLM start read "
+    "'layout None not in the kv-capacity table'). A reference layout with its expected pool in the table is checked "
+    "as any layout (match or mismatch); a TokenSpeed server, or one whose engine is unknown, keeps no-expected-value."
+)
+
+
+def kv_not_applicable(check: dict, engine: str | None) -> dict:
+    """KV_REFERENCE_RULE: ``check`` (kv_capacity_check's) as not-applicable for a reference engine's server whose
+    start has no expected pool (status no-expected-value); any other check, or engine None or tokenspeed, as is."""
+    if not engine or engine == "tokenspeed" or check.get("status") != "no-expected-value":
+        return check
+    return {
+        **check,
+        "status": "not-applicable",
+        "engine": engine,
+        "reason": f"{engine} server without an expected KV pool in the table ({check.get('reason')}): no "
+        "TokenSpeed layout to check",
+        "reference_rule": KV_REFERENCE_RULE,
+    }
+
+
 def kv_pool_gib(capacity: dict) -> float | None:
     """The smallest rank's KV pool in GiB (parents x parent_bytes of its Cache profile line; for vLLM, its workers'
     last 'Extended KV cache' lines, else its 'Available KV cache memory' lines, VLLM_CAPACITY_RULE; for ATOM, its
@@ -3490,10 +3517,11 @@ def kv_expected(
     return none(f"commit {commit} outside the measured range of {layout} started {start_method}")
 
 
-def kv_capacity_check(capacity: dict | None, expected: dict) -> dict:
-    """KV_CAPACITY_RULE: match, mismatch, no-expected-value or capacity-unknown."""
+def kv_capacity_check(capacity: dict | None, expected: dict, engine: str | None = None) -> dict:
+    """KV_CAPACITY_RULE: match, mismatch, no-expected-value or capacity-unknown; with ``engine`` a reference engine
+    (not tokenspeed), no-expected-value is not-applicable (KV_REFERENCE_RULE)."""
     if expected.get("status") != "expected":
-        return {**expected, "status": "no-expected-value", "rule": KV_CAPACITY_RULE}
+        return kv_not_applicable({**expected, "status": "no-expected-value", "rule": KV_CAPACITY_RULE}, engine)
     value = kv_pool_gib(capacity or {})
     out = {
         "rule": KV_CAPACITY_RULE,
@@ -3550,7 +3578,8 @@ def point_verdict(
             else "foreign PIDs in " + ", ".join(k for k, v in foreign.items() if v),
         },
         "kv_capacity": {
-            "ok": kv.get("status") == "match",
+            # KV_REFERENCE_RULE: a reference engine's server without an expected pool is not-applicable, which holds
+            "ok": kv.get("status") in ("match", "not-applicable"),
             "status": kv.get("status"),
             "reason": kv.get("reason")
             or f"{kv.get('kv_pool_gib_min_rank')} GiB vs expected {kv.get('expected_gib')} "
@@ -3712,6 +3741,8 @@ def _point_main(argv: list[str]) -> int:
     parser.add_argument(
         "--tokenspeed-source", type=Path, help="TokenSpeed checkout for commit ancestry"
     )
+    parser.add_argument("--engine", help="the server's engine (its recipe record's; default tokenspeed): a reference "
+                        "engine's start without an expected pool is not-applicable (KV_REFERENCE_RULE)")
     parser.add_argument("--out", type=Path, help="also write the point verdict JSON here")
     args = parser.parse_args(argv)
 
@@ -3744,7 +3775,7 @@ def _point_main(argv: list[str]) -> int:
     expected = kv_expected(
         table, layout, args.start_method, args.tokenspeed_commit, args.tokenspeed_source, served_env
     )
-    point = point_verdict(load_verdict, measures, kv_capacity_check(capacity, expected), samples)
+    point = point_verdict(load_verdict, measures, kv_capacity_check(capacity, expected, args.engine), samples)
     point["inputs"] = {
         "load_window": str(args.load_window),
         "load_verdict_sha256": _sha256(args.load_window / "verdict.json") if load_verdict else None,
@@ -3883,6 +3914,22 @@ def point_layout_source(point: Path, emit: Path | None = None) -> tuple[str | No
                 if config:
                     return Path(config).stem, f"{job.name} {JOB_CONFIG_HEADER.strip()} header"
     return None, None
+
+
+def point_engine(point: Path, emit: Path | None = None) -> str | None:
+    """The engine of a kept point's server (KV_REFERENCE_RULE): the "engine" its emit record names (``emit`` alone
+    when given, else *.emit.json, then emit.json; manage_server.py run --emit-job's record, tokenspeed or a reference
+    engine), None when no record names one."""
+    for record in _emit_records(point, emit):
+        if not record.is_file():
+            continue
+        try:
+            engine = json.loads(record.read_text(encoding="utf-8")).get("engine")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if engine:
+            return str(engine)
+    return None
 
 
 def point_layout(point: Path, warn: bool = True) -> str | None:
@@ -4049,7 +4096,8 @@ def rejudge_point(
     without writing: each measurement window by rejudge_window (``samples``: NAME -> its samples.jsonl kept
     elsewhere, checked against the stored verdict's SHA-256), the point by point_verdict with the stored load
     window (its samples when kept) and KV check, or with ``kv_table`` the KV check recheck_kv derives against
-    that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges). ``attribution``
+    that table (``tokenspeed_source``: a TokenSpeed checkout for the table's commit ranges); a reference engine's
+    point (point_engine) without an expected pool reads that check as not-applicable (KV_REFERENCE_RULE). ``attribution``
     re-derives every window under it, the load window too (from its samples, in place of its stored verdict;
     "load_window" names its source). ``own_vram_growth_mib``: the measurement windows' sampler gaps judged with
     sampler_gap_rule's option (rejudge_window). ``emit``: with ``kv_table``, the emit record the layout is read
@@ -4075,6 +4123,8 @@ def rejudge_point(
     if kv_table is not None:
         kv = recheck_kv(point, kv, json.loads(Path(kv_table).read_text(encoding="utf-8")), kv_table,
                         tokenspeed_source, emit)
+    if kv is not None:
+        kv = kv_not_applicable(kv, point_engine(point, emit))  # KV_REFERENCE_RULE, by the emit record's engine
     windows = {
         name: rejudge_window(point / "measure" / name / "admission", (samples or {}).get(name), attribution,
                              own_vram_growth_mib)

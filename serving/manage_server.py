@@ -410,6 +410,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     load.add_argument("--kv-layout", help="layout key of the kv-capacity table (--config sets it)")
     load.add_argument(
+        "--kv-engine",
+        help="the server's engine when not TokenSpeed (--config sets it from the recipe record's engine): a "
+        "reference engine's start without an expected KV pool in the table is not-applicable "
+        "(gpu_admission KV_REFERENCE_RULE)",
+    )
+    load.add_argument(
         "--start-method",
         choices=("auto", "unguarded", "guarded"),
         default="auto",
@@ -3261,6 +3267,8 @@ def _kv_capacity(args: argparse.Namespace, summary: dict, capacity: dict) -> dic
         **served,
     )
     check = GPU_ADMISSION.kv_capacity_check(capacity, expected)
+    if hasattr(GPU_ADMISSION, "kv_not_applicable"):  # the toolkit port's KV_REFERENCE_RULE
+        check = GPU_ADMISSION.kv_not_applicable(check, getattr(args, "kv_engine", None))
     check["kv_table"] = str(Path(args.kv_table).resolve()) if table is not None else None
     path = args.run_dir / "kv-capacity-check.json"
     write_state(path, check)
@@ -5234,6 +5242,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         argv += ["--kv-table", str(kv_table_path)]
         if layout is not None:
             argv += ["--kv-layout", layout]
+    if engine != "tokenspeed":  # KV_REFERENCE_RULE: a reference engine's start without an expected pool
+        argv += ["--kv-engine", engine]
     argv += ["--start-method", getattr(args, "start_method", None) or "auto"]
     argv += ["--tokenspeed-source", str(source)]
     if sink_listen is not None:

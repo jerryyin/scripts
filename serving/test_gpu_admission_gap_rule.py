@@ -310,11 +310,13 @@ class RejudgeTest(unittest.TestCase):
                 g.rejudge_point(point)
 
     def kv_point(self, root: Path, layout: str = "agentic-dp2tp2-fp8-c384-slots256", commit: str = "b" * 40,
-                 parents: int = 25580, ranks: int = 2) -> Path:
+                 parents: int = 25580, ranks: int = 2, engine: str | None = None,
+                 samples: list[dict] | None = None) -> Path:
         """make_point with a load window whose only violation is one sampler gap (its samples kept), a stored KV
         check without an expected value, the server's Cache profile (``parents`` on each of ``ranks`` DP ranks,
-        TokenSpeed ``commit``) and an emitted job naming its configuration ``layout``."""
-        point = self.make_point(root, window(), keep_samples=True)
+        TokenSpeed ``commit``) and an emitted job naming its configuration ``layout`` (and its recipe's ``engine``
+        when given); ``samples``: the measurement window's (default window(), admissible)."""
+        point = self.make_point(root, window() if samples is None else samples, keep_samples=True)
         load = window(count=400, gaps={100: 1.706})
         (point / "load-window" / "verdict.json").write_text(json.dumps(g.window_verdict({**META, "load": True}, load)))
         (point / "load-window" / "window.json").write_text(json.dumps({**META, "load": True}))
@@ -324,7 +326,8 @@ class RejudgeTest(unittest.TestCase):
             "start_method": "unguarded", "tokenspeed_commit": commit, "kv_table": "amd-tracking table"}))
         profile = {"parent_bytes": 3225600, "P": 256, "parents": parents, "token_capacity": parents * 3306}
         (point / "server-capacity.json").write_text(json.dumps({"cache_profiles": [profile] * ranks}))
-        (point / "run.emit.json").write_text(json.dumps({"config": f"/x/{layout}.json"}))
+        (point / "run.emit.json").write_text(json.dumps({"config": f"/x/{layout}.json",
+                                                         **({"engine": engine} if engine else {})}))
         return point
 
     def kv_table(self, root: Path, gib: float) -> Path:
@@ -365,6 +368,97 @@ class RejudgeTest(unittest.TestCase):
             self.assertTrue(json.loads(run.stdout)["points"]["agentic-c1"]["admissible"])
             bad = subprocess.run(cmd + ["--tokenspeed-source", tmp], capture_output=True, text=True, check=False)
             self.assertEqual(bad.returncode, 2)
+
+    def test_a_reference_point_without_an_expected_pool_reads_its_windows(self) -> None:
+        """KV_REFERENCE_RULE (dsv41-mi355-dep8-catch-up-vllm r2-tk-fix): a vLLM point (its emit record's engine) whose
+        stored KV check has no expected value (r2-trace's traced vLLM start: 'layout None not in the kv-capacity
+        table') holds its KV condition as not-applicable, so its tolerable load window's point reads its measurement
+        windows' verdicts; a TokenSpeed point, or one whose emit record names no engine, keeps no-expected-value."""
+        layout = "agentic-vllm-dep8-ee51a202-c1024-traced"
+        with tempfile.TemporaryDirectory() as tmp:
+            vllm = self.kv_point(Path(tmp) / "vllm", layout, engine="vllm")
+            before = self.tree(vllm)
+            pv = g.rejudge_point(vllm)["points"]["agentic-c1"]
+            self.assertEqual(pv["load_window"]["status"], "tolerable")
+            self.assertTrue(pv["admissible"], pv["basis"])
+            kv = pv["conditions"]["kv_capacity"]
+            self.assertEqual((kv["ok"], kv["status"]), (True, "not-applicable"))
+            self.assertEqual(kv["reason"], "vllm server without an expected KV pool in the table (layout None not in "
+                                           "the kv-capacity table): no TokenSpeed layout to check")
+            self.assertEqual(kv["check"]["engine"], "vllm")
+            self.assertIn("reference engine", kv["check"]["reference_rule"])
+            self.assertEqual(self.tree(vllm), before)
+            # its measurement window void (a 40 s sampler gap): the point reads that verdict
+            void = self.kv_point(Path(tmp) / "void", layout, engine="vllm", samples=window(gaps={200: 40.0}))
+            pv = g.rejudge_point(void)["points"]["agentic-c1"]
+            self.assertFalse(pv["admissible"])
+            self.assertEqual(pv["basis"], "load window tolerable (sampler gaps only): conditions fail: "
+                                          "measurement_windows")
+            self.assertTrue(pv["conditions"]["kv_capacity"]["ok"])
+            for engine in ("tokenspeed", None):  # unchanged
+                with self.subTest(engine=engine):
+                    ts = self.kv_point(Path(tmp) / f"ts-{engine}", engine=engine)
+                    pv = g.rejudge_point(ts)["points"]["agentic-c1"]
+                    self.assertFalse(pv["admissible"])
+                    kv = pv["conditions"]["kv_capacity"]
+                    self.assertEqual((kv["ok"], kv["status"], kv["reason"]),
+                                     (False, "no-expected-value", "layout None not in the kv-capacity table"))
+            cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--rule-only"]
+            run = subprocess.run(cmd + ["--point", str(vllm)], capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["points"]["agentic-c1"]["conditions"],
+                             {"kv_capacity": {"status": "not-applicable", "layout": None}})
+            run = subprocess.run(cmd + ["--point", str(Path(tmp) / "ts-tokenspeed")], capture_output=True, text=True,
+                                 check=False)
+            self.assertEqual(run.returncode, 3, run.stderr)
+
+    def test_a_reference_layout_with_its_pool_in_the_table_is_checked(self) -> None:
+        """KV_REFERENCE_RULE's exception: a reference engine's layout with an expected pool in the table (the
+        reference's own entry, any TokenSpeed commit) is matched as any layout, a mismatch failing the point; one
+        whose table entry has no measured value for its start method is not-applicable."""
+        layout = "agentic-vllm-dep8-ee51a202-c1024"
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.kv_point(Path(tmp), layout, engine="vllm")
+            for gib, status, ok in ((76.844, "match", True), (80.0, "mismatch", False)):
+                entry = {"engine": "vllm", "image": "vllm/vllm-openai-rocm@sha256:" + "f" * 64,
+                         "kv_pool_gib_per_rank": gib}
+                table = Path(tmp) / f"ref-{gib}.json"
+                table.write_text(json.dumps({"tolerance_gib": 0.5, "layouts": {layout: {
+                    "expected": {"unguarded": [entry], "guarded": []}}}}))
+                with self.subTest(gib=gib):
+                    pv = g.rejudge_point(point, kv_table=table)["points"]["agentic-c1"]
+                    self.assertEqual(pv["conditions"]["kv_capacity"]["status"], status)
+                    self.assertEqual(pv["admissible"], ok)
+            guarded = Path(tmp) / "guarded.json"
+            guarded.write_text(json.dumps({"tolerance_gib": 0.5, "layouts": {layout: {
+                "expected": {"unguarded": [], "guarded": [{"engine": "vllm", "kv_pool_gib_per_rank": 76.844}]}}}}))
+            pv = g.rejudge_point(point, kv_table=guarded)["points"]["agentic-c1"]
+            self.assertEqual(pv["conditions"]["kv_capacity"]["status"], "not-applicable")
+            self.assertIn(f"no measured value for {layout} started unguarded", pv["conditions"]["kv_capacity"]["reason"])
+            self.assertTrue(pv["admissible"])
+
+    def test_the_kv_check_and_the_point_command_take_the_engine(self) -> None:
+        none = g.kv_expected(None, None, "unguarded", "b" * 40)
+        self.assertEqual(g.kv_capacity_check({}, none)["status"], "no-expected-value")
+        self.assertEqual(g.kv_capacity_check({}, none, "tokenspeed")["status"], "no-expected-value")
+        self.assertEqual(g.kv_capacity_check({}, none, "atom")["status"], "not-applicable")
+        self.assertEqual(g.kv_capacity_check({}, none, "atom")["reason"],
+                         "atom server without an expected KV pool in the table (no kv-capacity table): no TokenSpeed "
+                         "layout to check")
+        match = {"status": "match", "layout": "x"}
+        self.assertIs(g.kv_not_applicable(match, "vllm"), match)
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.kv_point(Path(tmp), engine="vllm")
+            cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "point", "--load-window",
+                   str(point / "load-window"), "--measure",
+                   f"agentic-c1={point / 'measure' / 'agentic-c1' / 'admission'}",
+                   "--capacity", str(point / "server-capacity.json"), "--start-method", "unguarded"]
+            for extra, code, status in (([], 3, "no-expected-value"), (["--engine", "vllm"], 0, "not-applicable"),
+                                        (["--engine", "tokenspeed"], 3, "no-expected-value")):
+                with self.subTest(extra=extra):
+                    run = subprocess.run(cmd + extra, capture_output=True, text=True, check=False)
+                    self.assertEqual(run.returncode, code, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["conditions"]["kv_capacity"]["status"], status)
 
     def test_rejudge_cli_rule_only_keeps_the_kv_status(self) -> None:
         # a tolerable load window: the point holds or fails on the KV pool, so --rule-only keeps that condition's
