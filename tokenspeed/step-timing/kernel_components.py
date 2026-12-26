@@ -298,11 +298,19 @@ RX = {k: re.compile(v) for k, v in {
     # gluon_dsv41_index_*: every TokenSpeed DeepSeek V4.1 indexer kernel (query tile, top-k, top-k select, block max,
     # block select); the query tile and block select ran in the q-projection phase and were counted as its norms.
     # Upstream main 0eb81a54's indexer kernels _gather_index_k_workspace_kernel (ops/attention/dsa/_triton/topk.py),
-    # _index_k_layernorm_rope_fp8_scatter_kernel and _rotate_index_query_heads (ops/kvcache/triton.py) are the chain too,
-    # and TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950 takes _rope_inplace_kernel's place (and its part)
+    # _index_k_layernorm_rope_fp8_scatter_kernel and _rotate_index_query_heads (ops/kvcache/triton.py) are the chain too;
+    # the in-place RoPE (_rope_inplace_kernel, and TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950 in its place) is
+    # booked by its site (ROPE_SITE_RULE), not here
     "index": r"_compressor_|_pack_index_queries|gluon_dsv41_index_|index_topk|index_block_max|_global_slots"
-             r"|_group_slots|^_pack_kernel|gemv_a16w16|_rope_inplace_kernel|_gather_index_k_workspace_kernel"
-             r"|_index_k_layernorm_rope_fp8_scatter_kernel|_rotate_index_query_heads|gluon_dsv41_rope_inplace",
+             r"|_group_slots|^_pack_kernel|gemv_a16w16|_gather_index_k_workspace_kernel"
+             r"|_index_k_layernorm_rope_fp8_scatter_kernel|_rotate_index_query_heads",
+    # ROPE_SITE_RULE: the in-place RoPE, the launches it reads its site from (a GEMM or a prompt-row attention), the
+    # prompt-row attention, and the attention's q projection (wq_b, a Gluon MXFP8 GEMM)
+    "rope": r"^_rope_inplace_kernel|^gluon_dsv41_rope_inplace",
+    "rope_site": r"gemm|gemv|_mm_|mm_a16w16|mm_mxfp8|Cijk_|matmul|hipblaslt"
+                 r"|gluon_dsv4_prefill|gluon_dsv41_dense_prefill|_dsv41_dense_prefill_kernel",
+    "mla_prompt": r"gluon_dsv4_prefill|gluon_dsv41_dense_prefill|_dsv41_dense_prefill_kernel",
+    "wq_b": r"^gluon_mm_mxfp8",
     "router": r"router|sqrt_softplus_topk|_precomputed_topk_route",
     "moe": r"_mxfp4_quantize|_stage1_mxfp4|_stage2_mxfp4|_pipelined_moe|moe",
     # the sorted MoE path TokenSpeed 8245acc9 runs at batch 16 (moe_sorting stages, then these two between the
@@ -327,9 +335,34 @@ def layer_type(i):
     return next((t for t, layers in INDEXER_LAYER_TYPES if i in layers), PLAIN)
 
 
+ROPE_SITE_RULE = (
+    "RoPE site: the in-place RoPE (_rope_inplace_kernel; TokenSpeed #4375's gluon_dsv41_rope_inplace_gfx950) serves "
+    "three callers in a DeepSeek V4.1 layer and is booked by the nearest earlier launch of the target region that is a "
+    "GEMM or a prompt-row attention (RX rope_site): after the prompt-row attention (gluon_dsv41_dense_prefill*, "
+    "_dsv41_dense_prefill_kernel, gluon_dsv4_prefill*) it is the attention output's inverse RoPE, component sparse MLA; "
+    "after a Gluon MXFP8 GEMM in the q-projection phase (wq_b) the attention query's RoPE, component q proj + rope "
+    "(a mixed round's query RoPE outside the attention kernel; the parts maps book it to attention); after any other "
+    "GEMM the indexer's RoPE, component aux: compressor + indexer chain: on the traced builds its key RoPE follows its "
+    "hipBLASLt key projection and its query RoPE the hipBLASLt weights GEMM launched after its MXFP8 query GEMM (a "
+    "build that launched that MXFP8 GEMM right before the index query RoPE would book the RoPE as the attention "
+    "query's; a mixed round has one attention query and one output RoPE a layer, so their counts agree). Until this rule the symbol was the indexer chain by name: on r2-trace's TokenSpeed trace 11.45 of the "
+    "11.98 ms of _rope_inplace_kernel a prompt-carrying rank-step was the attention's (r2-n4)")
+
+
+def rope_site(prev, phase):
+    """ROPE_SITE_RULE: the component of an in-place RoPE launch whose nearest earlier GEMM or prompt-row attention
+    launch of the target region is prev (None: none yet) in the layer state machine's phase."""
+    if prev and RX["mla_prompt"].search(prev):
+        return "sparse MLA"
+    if prev and phase == "qproj" and RX["wq_b"].search(prev):
+        return "q proj + rope"
+    return "aux: compressor + indexer chain"
+
+
 def classify(rows):
     """rows: dicts with 'kernel' (in GPU start order). Adds 'component' and 'layer' (-1 outside target layers)."""
     region, phase, layer, engram = "glue", None, -1, False
+    site = None  # the last GEMM or prompt-row attention of the target region (ROPE_SITE_RULE)
     for r in rows:
         n = r["kernel"]
         if region == "glue" and n.startswith("_mhc_init_kernel"):
@@ -371,6 +404,8 @@ def classify(rows):
                 comp, phase = K2_MONO, "pre_ffn"
             elif RX["mla"].search(n):
                 comp, phase = "sparse MLA", "mla"
+            elif RX["rope"].search(n):
+                comp = rope_site(site, phase)
             elif RX["index"].search(n):
                 comp = "aux: compressor + indexer chain"
             elif n.startswith("_swa_rope_insert"):
@@ -414,6 +449,8 @@ def classify(rows):
                 # e.g. between the SWA insert and the selected attention: the index path the attention waits on
                 comp = "aux: compressor + indexer chain"
         r["component"] = comp
+        if region == "target" and RX["rope_site"].search(n):
+            site = n
         r["layer"] = layer if comp not in ("step glue (prep, metadata, embed)", "head + sampling/accept glue",
                                            "DSpark draft (+tail)") else -1
     # the seam after the last layer's all-reduce (mHC post + collapse before the final norm) opens no layer

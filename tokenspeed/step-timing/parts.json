@@ -6,6 +6,7 @@
   {"part": "DSpark draft", "component": "^DSpark draft"},
   {"part": "all-reduce/communication", "kernel": "iris_|nccl|rccl|all_?reduce|all_?gather|cross_device_reduce"},
   {"part": "attention", "component": "^sparse MLA$"},
+  {"part": "attention", "component": "^q proj \\+ rope$", "kernel": "^_rope_inplace_kernel|^gluon_dsv41_rope_inplace"},
   {"part": "attention", "kernel": "swa_attention|_dsv4_sparse_attention"},
   {"part": "indexer+topk", "component": "^aux: compressor \\+ indexer chain$"},
   {"part": "expert dispatch", "component": "^expert dispatch"},

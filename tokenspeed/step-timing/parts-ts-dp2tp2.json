@@ -62,6 +62,11 @@
   },
   {
    "part": "attention",
+   "component": "^q proj \\+ rope$",
+   "kernel": "^_rope_inplace_kernel|^gluon_dsv41_rope_inplace"
+  },
+  {
+   "part": "attention",
    "kernel": "swa_attention|_dsv4_sparse_attention"
   },
   {
