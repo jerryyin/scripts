@@ -482,9 +482,18 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   with the rows, the Mix prompt tokens plain and row-weighted, the Mix share of rows, the row-weighted pass lengths,
   the prompt's mean wait and the pooled ms per output token with its change, split exactly into the Mix share of
   rows, the decode-only and the Mix pass, and against the count gate at the same mean interval (the counts F to F + 6
-  interpolated); `MS` `match` replays the hold whose mean interval is the count gate's. Tests
+  interpolated); `MS` `match` replays the hold whose mean interval is the count gate's. The per-rank queue
+  (`QUEUE_REPLAY_RULE`; `--hold-replay LABEL=MS[@FLOOR][/ALPHA[:KEEP]]` with `MS` also `count` or `cost`,
+  `--hold-max-slope US`, `--hold-cost-weight 0.16`, `--hold-cost-max-wait 3.0`, `--hold-cost-model F,A,B`) keeps each
+  rank's prompt tokens across the intervals: `/ALPHA` caps each rank's chunk at ALPHA x the round's mean chunk and
+  carries the rest (`:KEEP` never holds a token back more than KEEP extend passes), `cost` releases by vLLM's
+  cost-based prefill hold (`PrefillHoldPolicy`: TTFT rent against the stall cost of an unfilled or unbalanced round,
+  the max wait, every rank together); per cadence the busiest over mean prompt tokens, the carried tokens and their
+  wait, the releases by reason and, with `--band`, the ITL p90 by the band identity (`hold_replay_band`). Tests
   `test_dp_steps_carried_view`, `CarriedViewTest`, `HoldReplayTest` (`test_vllm_steps.py`),
-  `test_itl_budget_hold_replay_on_the_cli` (`test_batch_log.py`).
+  `test_itl_budget_hold_replay_on_the_cli`, `test_hold_replay_balanced_chunk_carries_the_excess_and_keep_bounds_it`,
+  `test_hold_replay_cost_rule_releases_by_cost_or_deadline`, `test_itl_budget_hold_replay_per_rank_on_the_cli`
+  (`test_batch_log.py`).
   Tests `test_itl_budget_timeline_tables_passes_per_rank_and_reconciles_the_pooled_token_time`,
   `test_chunk_split_splits_a_pooled_itl_difference_exactly`, `test_chunk_split_repeatable_with_its_mean_and_split_mean`,
   `test_step_split_rebuilds_both_engines_and_splits_the_lengths_at_equal_work`, `test_step_split_against_another_tokenspeed_run`.
