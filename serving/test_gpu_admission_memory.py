@@ -179,10 +179,6 @@ class MemoryTimelineTest(unittest.TestCase):
             self.assertIn("88:200.0", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NoComputeVisitorTest(unittest.TestCase):
     """no_compute_visitors (window memory --no-compute-visitors, NO_COMPUTE_VISITOR_RULE)."""
 
@@ -214,3 +210,7 @@ class NoComputeVisitorTest(unittest.TestCase):
         self.assertFalse(self.admission.no_compute_visitors(*self.window(server_after=124 * GiB))["admissible"])
         self.assertFalse(self.admission.no_compute_visitors(*self.window(last=40.0))["admissible"])
         self.assertTrue(self.admission.no_compute_visitors(*self.window(last=40.0), max_visit_s=60.0)["admissible"])
+
+
+if __name__ == "__main__":
+    unittest.main()
